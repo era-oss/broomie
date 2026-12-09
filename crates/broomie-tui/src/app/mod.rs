@@ -20,7 +20,8 @@ pub use permissions::{
 };
 pub use runtime::{
     CrosstermTerminalOps, TaskKind, TerminalGuard, TerminalOps, render_app, run_tui,
-    suspend_for_elevation, suspend_for_elevation_with_runner, tui_ui_tick_interval,
+    run_tui_with_language, suspend_for_elevation, suspend_for_elevation_with_runner,
+    tui_ui_tick_interval,
 };
 pub(crate) use state::agent_node_or_descendant_matches;
 pub use state::{

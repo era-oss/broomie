@@ -1249,11 +1249,7 @@ async fn elevation_wrong_and_right_password_mixed_batch_flow() {
     // TriggerClean -> ConfirmModal notes elevated count in EN & VI
     state.apply_action(Action::TriggerClean);
     let confirm = state.confirm_modal.as_ref().unwrap();
-    assert!(
-        confirm
-            .message
-            .contains("1 item(s) require admin elevation")
-    );
+    assert!(confirm.message.contains("1 item requires admin elevation"));
 
     state.language = Language::Vi;
     state.confirm_modal = None;
@@ -2003,7 +1999,7 @@ async fn disk_large_old_thresholds_selection_and_trash_deletion() {
             modal.action,
             ConfirmAction::CleanLargeFiles { .. }
         ));
-        assert!(modal.message.contains("1 selected large file(s)"));
+        assert!(modal.message.contains("1 selected large file"));
     }
     for eff in trigger_effects {
         if let TuiEffect::DispatchCore(cmd) = eff {
@@ -5014,7 +5010,7 @@ async fn recovery_tab_subviews_events_rendering_and_safety_modals() {
         .as_ref()
         .map(|m| m.message.clone())
         .unwrap_or_default();
-    assert!(modal_msg.contains("1 item(s)"));
+    assert!(modal_msg.contains("1 item"));
     assert!(modal_msg.contains("cannot be undone"));
     // Render danger confirm modal without panics/clipping.
     let (_m_buf, m_txt) = draw_to_string(&mut state, 120, 36);
@@ -12254,7 +12250,7 @@ async fn tui_mixed_trash_and_coredump_elevated_confirm_consent_and_diagnostics()
     assert!(
         confirm_en
             .message
-            .contains("1 item(s) require admin elevation")
+            .contains("1 item requires admin elevation")
     );
     let (_buf, confirm_render_en) = draw_to_string(&mut state, 130, 38);
     assert!(confirm_render_en.contains("Permanent Elevated Removal"));
@@ -12543,7 +12539,7 @@ async fn tui_cloud_dehydrate_plus_elevated_trash_confirm_uses_user_trash_count()
         "expected user trash count 1 (not non_cloud_count 2): {en_msg}"
     );
     assert!(
-        en_msg.contains("1 user item(s) will still move to Trash"),
+        en_msg.contains("1 user item will still move to Trash"),
         "expected matching warning below: {en_msg}"
     );
 

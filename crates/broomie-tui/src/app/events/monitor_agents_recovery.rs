@@ -10,8 +10,8 @@ use broomie_core::{
 };
 use chrono::Utc;
 
-use crate::components::widgets::{format_bytes, format_pids_label};
-use crate::i18n::{tr, tr_fmt, tr_pick};
+use crate::components::widgets::{format_bytes_for, format_pids_label};
+use crate::i18n::{tr, tr_fmt, tr_plural_fmt};
 
 use crate::app::state::{
     AppState, BusyOp, ConfirmAction, ConfirmModal, RecoverySubView, StatusLevel, TabId,
@@ -93,27 +93,23 @@ impl AppState {
                 let reaped_str = format_pids_label(&report.reaped_pids);
                 let skipped_str = format_pids_label(&report.skipped_protected_pids);
                 if !report.failed.is_empty() {
-                    let msg = tr_pick(
+                    let msg = tr_fmt(
                         self.language,
-                        &format!(
-                            "Reaped PIDs: {reaped_str} ({} failed, protected skipped: {skipped_str})",
-                            report.failed.len(),
-                        ),
-                        &format!(
-                            "Đã xử lý PID: {reaped_str} ({} lỗi, giữ an toàn: {skipped_str})",
-                            report.failed.len(),
-                        ),
-                    )
-                    .to_string();
+                        "tui_m.reaped_pids_failed_skipped",
+                        &[
+                            ("reaped", &reaped_str),
+                            ("failed", &report.failed.len().to_string()),
+                            ("skipped", &skipped_str),
+                        ],
+                    );
                     self.set_banner_only(StatusLevel::Error, msg.clone());
                     self.push_toast(StatusLevel::Error, "agents", msg);
                 } else {
-                    let msg = tr_pick(
+                    let msg = tr_fmt(
                         self.language,
-                        &format!("Reaped PIDs: {reaped_str} (protected skipped: {skipped_str})"),
-                        &format!("Đã xử lý PID: {reaped_str} (giữ an toàn: {skipped_str})"),
-                    )
-                    .to_string();
+                        "tui.event.reaped_pids_protected_skipped",
+                        &[("reaped_str", &reaped_str), ("skipped_str", &skipped_str)],
+                    );
                     self.set_banner_only(StatusLevel::Success, msg.clone());
                     self.push_toast(StatusLevel::Success, "agents", msg);
                 }
@@ -121,12 +117,7 @@ impl AppState {
             }
             CoreEvent::JunkSnapshotSaved { count } => {
                 self.finish_busy(BusyOp::Snapshot);
-                let msg = tr_pick(
-                    self.language,
-                    &format!("Captured {count} directory snapshots."),
-                    &format!("Đã chụp mốc {count} thư mục."),
-                )
-                .to_string();
+                let msg = tr_plural_fmt(self.language, "tui_p.captured_dir_snapshots", count, &[]);
                 self.set_banner(StatusLevel::Success, msg);
             }
             CoreEvent::JunkReportReady(report) => {
@@ -243,57 +234,40 @@ impl AppState {
                     }
                 }
 
-                let freed_str = format_bytes(summary.bytes_freed);
-                let msg = tr_pick(
-                    self.language,
-                    &if summary.dry_run {
-                        format!(
-                            "Dry-run: would permanently delete {} Trash item(s) ({freed_str})",
-                            summary.items_removed
-                        )
-                    } else if summary.failed_count > 0 {
-                        let err_detail = summary
-                            .errors
-                            .first()
-                            .map(|e| format!(": {}", e.error))
-                            .unwrap_or_default();
-                        format!(
-                            "Emptied OS Trash: {} item(s) removed ({freed_str}), {} failed{err_detail}",
-                            summary.items_removed, summary.failed_count
-                        )
-                    } else if summary.items_removed == 0 {
-                        "OS Trash is already empty.".to_string()
-                    } else {
-                        format!(
-                            "Emptied OS Trash: {} item(s) permanently deleted ({freed_str} freed)",
-                            summary.items_removed
-                        )
-                    },
-                    &if summary.dry_run {
-                        format!(
-                            "Chạy thử: sẽ xóa vĩnh viễn {} mục trong Thùng rác ({freed_str})",
-                            summary.items_removed
-                        )
-                    } else if summary.failed_count > 0 {
-                        let err_detail = summary
-                            .errors
-                            .first()
-                            .map(|e| format!(": {}", e.error))
-                            .unwrap_or_default();
-                        format!(
-                            "Đã dọn Thùng rác: xóa {} mục ({freed_str}), {} lỗi{err_detail}",
-                            summary.items_removed, summary.failed_count
-                        )
-                    } else if summary.items_removed == 0 {
-                        "Thùng rác HĐH hiện đang trống.".to_string()
-                    } else {
-                        format!(
-                            "Đã dọn sạch Thùng rác: xóa vĩnh viễn {} mục (giải phóng {freed_str})",
-                            summary.items_removed
-                        )
-                    },
-                )
-                .to_string();
+                let freed_str = format_bytes_for(self.language, summary.bytes_freed);
+                let msg = if summary.dry_run {
+                    tr_plural_fmt(
+                        self.language,
+                        "tui_p.dryrun_trash_empty_items",
+                        summary.items_removed,
+                        &[("freed", &freed_str)],
+                    )
+                } else if summary.failed_count > 0 {
+                    let err_detail = summary
+                        .errors
+                        .first()
+                        .map(|e| format!(": {}", e.error))
+                        .unwrap_or_default();
+                    tr_plural_fmt(
+                        self.language,
+                        "tui_p.emptied_trash_failed",
+                        summary.items_removed,
+                        &[
+                            ("freed", &freed_str),
+                            ("failed", &summary.failed_count.to_string()),
+                            ("err_detail", &err_detail),
+                        ],
+                    )
+                } else if summary.items_removed == 0 {
+                    tr(self.language, "tui_m.os_trash_already_empty").to_string()
+                } else {
+                    tr_plural_fmt(
+                        self.language,
+                        "tui_p.emptied_trash_done",
+                        summary.items_removed,
+                        &[("freed", &freed_str)],
+                    )
+                };
                 let level = if summary.failed_count > 0 {
                     if summary.items_removed > 0 {
                         StatusLevel::Warning
@@ -356,8 +330,8 @@ impl AppState {
                 progress,
             } => {
                 self.recovery_scan_session_id = Some(session_id);
-                let done_s = format_bytes(progress.bytes_scanned);
-                let total_s = format_bytes(progress.total_bytes);
+                let done_s = format_bytes_for(self.language, progress.bytes_scanned);
+                let total_s = format_bytes_for(self.language, progress.total_bytes);
                 let found_s = progress.candidates_found.to_string();
                 let detail = tr_fmt(
                     self.language,
@@ -410,17 +384,12 @@ impl AppState {
                 }
                 self.mark_dirty_and_clamp_selections();
                 let count = self.recovery_candidates.len();
-                let msg = tr_pick(
-                    self.language,
-                    &format!("Recovery scan finished: {count} candidate(s) found."),
-                    &format!("Quét khôi phục hoàn tất: tìm thấy {count} mục."),
-                )
-                .to_string();
+                let msg = tr_plural_fmt(self.language, "tui_p.recovery_scan_finished", count, &[]);
                 self.set_banner(StatusLevel::Success, msg);
             }
             CoreEvent::DiskImageProgress(progress) => {
-                let done_s = format_bytes(progress.bytes_done);
-                let total_s = format_bytes(progress.total_bytes);
+                let done_s = format_bytes_for(self.language, progress.bytes_done);
+                let total_s = format_bytes_for(self.language, progress.total_bytes);
                 let detail = format!("{done_s} / {total_s}");
                 let frac = (progress.total_bytes > 0).then(|| {
                     (progress.bytes_done as f64 / progress.total_bytes as f64).clamp(0.0, 1.0)
@@ -434,12 +403,7 @@ impl AppState {
                 let bad = summary.bad_ranges.len();
                 self.recovery_image_progress = None;
                 self.recovery_image_summary = Some(summary);
-                let msg = tr_pick(
-                    self.language,
-                    &format!("Disk image complete ({bad} bad sector range(s))."),
-                    &format!("Tạo ảnh đĩa hoàn tất ({bad} vùng sector lỗi)."),
-                )
-                .to_string();
+                let msg = tr_plural_fmt(self.language, "tui_p.disk_image_bad_sectors", bad, &[]);
                 self.set_banner(StatusLevel::Success, msg);
             }
             CoreEvent::RecoveryPreviewReady {
@@ -455,22 +419,21 @@ impl AppState {
                 let failed = summary.failed;
                 let dry = summary.dry_run;
                 self.recovery_last_export = Some(summary);
-                let msg = tr_pick(
-                    self.language,
-                    &format!(
-                        "{} {succeeded} item(s) ({failed} failed).",
-                        if dry { "Dry-run verified" } else { "Recovered" }
-                    ),
-                    &format!(
-                        "{} {succeeded} mục ({failed} lỗi).",
-                        if dry {
-                            "Chạy thử hợp lệ"
-                        } else {
-                            "Đã khôi phục"
-                        }
-                    ),
-                )
-                .to_string();
+                let msg = if dry {
+                    tr_plural_fmt(
+                        self.language,
+                        "tui_p.recovery_export_dryrun_summary",
+                        succeeded,
+                        &[("failed", &failed.to_string())],
+                    )
+                } else {
+                    tr_plural_fmt(
+                        self.language,
+                        "tui_p.recovery_export_done_summary",
+                        succeeded,
+                        &[("failed", &failed.to_string())],
+                    )
+                };
                 let level = if failed > 0 {
                     StatusLevel::Warning
                 } else {
@@ -504,20 +467,12 @@ impl AppState {
                 self.recovery_preview = None;
                 self.recovery_subview = RecoverySubView::DeepScan;
                 self.mark_dirty_and_clamp_selections();
-                let msg = tr_pick(
+                let msg = tr_plural_fmt(
                     self.language,
-                    &format!(
-                        "Loaded session {} ({} candidate(s)).",
-                        session.id,
-                        self.recovery_candidates.len()
-                    ),
-                    &format!(
-                        "Đã nạp phiên {} ({} mục).",
-                        session.id,
-                        self.recovery_candidates.len()
-                    ),
-                )
-                .to_string();
+                    "tui_p.loaded_session_candidates",
+                    self.recovery_candidates.len(),
+                    &[("id", &session.id)],
+                );
                 self.set_banner(StatusLevel::Success, msg);
             }
             CoreEvent::RecoverySessionDeleted {
@@ -545,7 +500,11 @@ impl AppState {
                         .iter()
                         .take(4)
                         .map(|i| {
-                            format!("  • {} ({})", i.path.display(), format_bytes(i.size_bytes))
+                            format!(
+                                "  • {} ({})",
+                                i.path.display(),
+                                format_bytes_for(self.language, i.size_bytes)
+                            )
                         })
                         .collect();
                     let extra = if items.len() > 4 {
@@ -553,22 +512,18 @@ impl AppState {
                     } else {
                         String::new()
                     };
-                    let message = tr_pick(
+                    let preview_joined = preview.join("\n");
+                    let size_str = format_bytes_for(self.language, total_bytes);
+                    let message = tr_plural_fmt(
                         self.language,
-                        &format!(
-                            "Move {} Sentinel leftover file(s) ({}) to Trash?\n{}{extra}",
-                            items.len(),
-                            format_bytes(total_bytes),
-                            preview.join("\n")
-                        ),
-                        &format!(
-                            "Chuyển {} tệp còn sót do Sentinel phát hiện ({}) vào Thùng rác?\n{}{extra}",
-                            items.len(),
-                            format_bytes(total_bytes),
-                            preview.join("\n")
-                        ),
-                    )
-                    .to_string();
+                        "tui_p.move_sentinel_leftover_files",
+                        items.len(),
+                        &[
+                            ("size", &size_str),
+                            ("preview", &preview_joined),
+                            ("extra", &extra),
+                        ],
+                    );
                     self.confirm_modal = Some(ConfirmModal {
                         title: tr(self.language, "apps.sentinel_clean_leftovers").to_string(),
                         message,
@@ -619,8 +574,8 @@ impl AppState {
                     self.set_banner(StatusLevel::Warning, phase_lbl.clone());
                 }
                 let pass_s = prog.pass.to_string();
-                let rescued_s = format_bytes(prog.bytes_rescued);
-                let total_s = format_bytes(prog.total_bytes);
+                let rescued_s = format_bytes_for(self.language, prog.bytes_rescued);
+                let total_s = format_bytes_for(self.language, prog.total_bytes);
                 let detail = tr_fmt(
                     self.language,
                     "tasks.ddrescue_progress",
@@ -640,12 +595,18 @@ impl AppState {
             CoreEvent::DdrescueCompleted(summary) => {
                 self.finish_busy(BusyOp::RecoveryDdrescue);
                 self.ddrescue_progress = None;
-                let msg = format!(
-                    "{}: {} rescued, {} bad ({})",
-                    tr(self.language, "recovery.ddrescue.title"),
-                    format_bytes(summary.bytes_rescued),
-                    format_bytes(summary.bytes_bad),
-                    summary.mapfile_path.display()
+                let msg = tr_fmt(
+                    self.language,
+                    "tui_m.ddrescue_completed_banner",
+                    &[
+                        ("title", tr(self.language, "recovery.ddrescue.title")),
+                        (
+                            "rescued",
+                            &format_bytes_for(self.language, summary.bytes_rescued),
+                        ),
+                        ("bad", &format_bytes_for(self.language, summary.bytes_bad)),
+                        ("mapfile", &summary.mapfile_path.display().to_string()),
+                    ],
                 );
                 let level = if summary.bytes_bad > 0 {
                     StatusLevel::Warning
@@ -659,10 +620,18 @@ impl AppState {
             CoreEvent::LostPartitionsReady(report) => {
                 self.finish_busy(BusyOp::RecoveryLostPartitions);
                 let count = report.partitions.len();
-                let msg = format!(
-                    "{}: {count} partition(s) — {}",
-                    tr(self.language, "recovery.partitions.title"),
-                    tr(self.language, "recovery.partitions.read_only_guard")
+                let parts = tr_plural_fmt(self.language, "tui_p.count_partitions", count, &[]);
+                let msg = tr_fmt(
+                    self.language,
+                    "tui_m.lost_partitions_found_banner",
+                    &[
+                        ("title", tr(self.language, "recovery.partitions.title")),
+                        ("parts", &parts),
+                        (
+                            "guard",
+                            tr(self.language, "recovery.partitions.read_only_guard"),
+                        ),
+                    ],
                 );
                 self.lost_partitions = Some(*report);
                 self.lost_partition_selected = 0;
@@ -704,7 +673,7 @@ impl AppState {
                     "{}: {} [{badge}] ({})",
                     tr(self.language, "vault.protect_file"),
                     outcome.entry.original_path.display(),
-                    format_bytes(outcome.entry.size_bytes)
+                    format_bytes_for(self.language, outcome.entry.size_bytes)
                 );
                 self.last_vault_protect = Some(*outcome);
                 self.mark_dirty_and_clamp_selections();
@@ -722,7 +691,7 @@ impl AppState {
                     "{}: {} ({})",
                     tr(self.language, "vault.restore"),
                     outcome.destination.display(),
-                    format_bytes(outcome.bytes_written)
+                    format_bytes_for(self.language, outcome.bytes_written)
                 );
                 self.last_vault_restore = Some(*outcome);
                 self.set_banner(StatusLevel::Success, msg);
@@ -737,7 +706,7 @@ impl AppState {
                     "{}: {} ({})",
                     tr(self.language, "vault.prune_expired"),
                     summary.removed_count,
-                    format_bytes(summary.freed_bytes)
+                    format_bytes_for(self.language, summary.freed_bytes)
                 );
                 self.last_vault_prune = Some(summary);
                 self.set_banner(StatusLevel::Info, msg);
@@ -764,7 +733,7 @@ impl AppState {
                     report.reconstructed_video_samples,
                     report.reconstructed_audio_samples,
                     report.estimated_duration_secs,
-                    format_bytes(report.bytes_written)
+                    format_bytes_for(self.language, report.bytes_written)
                 );
                 self.last_mp4_repair = Some(*report);
                 self.set_banner(StatusLevel::Success, msg);
@@ -775,12 +744,12 @@ impl AppState {
                 let usd = format!("{:.4}", report.totals.estimated_usd);
                 self.agent_usage = Some(*report);
                 self.mark_dirty_and_clamp_selections();
-                let msg = tr_pick(
+                let msg = tr_plural_fmt(
                     self.language,
-                    &format!("Agent usage updated ({files} file(s), ~${usd})."),
-                    &format!("Đã cập nhật mức dùng Agent ({files} tệp, ~${usd})."),
-                )
-                .to_string();
+                    "tui_p.agent_usage_updated",
+                    files,
+                    &[("usd", &usd)],
+                );
                 self.set_banner(StatusLevel::Info, msg);
             }
             CoreEvent::McpSecurityAuditReady(report) => {
@@ -794,12 +763,14 @@ impl AppState {
                 };
                 self.mcp_security = Some(*report);
                 self.mark_dirty_and_clamp_selections();
-                let msg = tr_pick(
+                let servers_lbl = tr_plural_fmt(self.language, "tui_p.count_servers", servers, &[]);
+                let findings_lbl =
+                    tr_plural_fmt(self.language, "tui_p.count_findings", findings, &[]);
+                let msg = tr_fmt(
                     self.language,
-                    &format!("MCP Security audit: {servers} server(s), {findings} finding(s)."),
-                    &format!("Kiểm tra MCP: {servers} máy chủ, {findings} phát hiện."),
-                )
-                .to_string();
+                    "tui_m.mcp_sec_audit_done",
+                    &[("servers", &servers_lbl), ("findings", &findings_lbl)],
+                );
                 self.set_banner(level, msg);
             }
             CoreEvent::McpBaselineUpdated { server_id, pinned } => {
@@ -853,12 +824,7 @@ impl AppState {
                 };
                 self.mcp_firewall = Some(*report);
                 self.mark_dirty_and_clamp_selections();
-                let msg = tr_pick(
-                    self.language,
-                    &format!("MCP Behavioral Firewall sampled: {alerts} alert(s)."),
-                    &format!("Đã quét Tường lửa hành vi MCP: {alerts} cảnh báo."),
-                )
-                .to_string();
+                let msg = tr_plural_fmt(self.language, "tui_p.mcp_firewall_sampled", alerts, &[]);
                 self.set_banner(level, msg);
             }
             CoreEvent::AgentFlightSessionsReady(sessions) => {
@@ -866,12 +832,7 @@ impl AppState {
                 let count = sessions.len();
                 self.flight_sessions = sessions;
                 self.mark_dirty_and_clamp_selections();
-                let msg = tr_pick(
-                    self.language,
-                    &format!("Loaded {count} Agent Flight Recorder session(s)."),
-                    &format!("Đã nạp {count} phiên Hộp đen Agent."),
-                )
-                .to_string();
+                let msg = tr_plural_fmt(self.language, "tui_p.loaded_flight_sessions", count, &[]);
                 self.set_banner(StatusLevel::Info, msg);
             }
             CoreEvent::AgentFlightSessionUpdated(session) => {
@@ -892,13 +853,11 @@ impl AppState {
             }
             CoreEvent::AgentFlightRewound(rep) => {
                 self.finish_busy(BusyOp::FlightRewind);
-                let msg = tr_fmt(
+                let msg = tr_plural_fmt(
                     self.language,
-                    "flight.rewind_done",
-                    &[
-                        ("id", &rep.session_id),
-                        ("restored", &rep.restored_count.to_string()),
-                    ],
+                    "tui_p.flight_rewind_done",
+                    rep.restored_count,
+                    &[("id", &rep.session_id)],
                 );
                 let level = if rep.dry_run {
                     StatusLevel::Info
@@ -910,13 +869,14 @@ impl AppState {
             }
             CoreEvent::WorktreeReflinkDedupeCompleted(rep) => {
                 self.finish_busy(BusyOp::WorktreeReflink);
-                let msg = tr_fmt(
+                let msg = tr_plural_fmt(
                     self.language,
-                    "worktree.dedupe_done",
-                    &[
-                        ("files", &rep.files_deduplicated.to_string()),
-                        ("bytes", &format_bytes(rep.total_reclaimed_bytes)),
-                    ],
+                    "tui_p.worktree_dedupe_done",
+                    rep.files_deduplicated,
+                    &[(
+                        "bytes",
+                        &format_bytes_for(self.language, rep.total_reclaimed_bytes),
+                    )],
                 );
                 if !rep.dry_run && rep.files_deduplicated > 0 {
                     self.disk_rescan_needed = true;
@@ -977,15 +937,15 @@ impl AppState {
             }
             CoreEvent::SignedCleanupProposalApplied(summary) => {
                 self.finish_busy(BusyOp::ProposalApply);
-                let freed = format_bytes(summary.freed_bytes);
+                let freed = format_bytes_for(self.language, summary.freed_bytes);
                 let count = summary.succeeded_count;
                 self.cleaner_scanned = false;
-                let msg = tr_pick(
+                let msg = tr_plural_fmt(
                     self.language,
-                    &format!("Applied signed proposal: {count} item(s), reclaimed {freed}."),
-                    &format!("Đã thực thi đề xuất: {count} mục, thu hồi {freed}."),
-                )
-                .to_string();
+                    "tui_p.applied_signed_proposal",
+                    count,
+                    &[("freed", &freed)],
+                );
                 self.set_banner(StatusLevel::Success, msg);
             }
             CoreEvent::CausalForensicsReady(graph) => {
@@ -994,12 +954,13 @@ impl AppState {
                 let nodes = graph.nodes.len();
                 self.causal_forensics = Some(*graph);
                 self.mark_dirty_and_clamp_selections();
-                let msg = tr_pick(
+                let nodes_lbl = tr_plural_fmt(self.language, "tui_p.count_nodes", nodes, &[]);
+                let spikes_lbl = tr_plural_fmt(self.language, "tui_p.count_spikes", spikes, &[]);
+                let msg = tr_fmt(
                     self.language,
-                    &format!("Causal Forensics graph: {nodes} node(s), {spikes} spike(s)."),
-                    &format!("Đồ thị truy vết: {nodes} nút, {spikes} đột biến."),
-                )
-                .to_string();
+                    "tui_m.causal_forensics_graph_done",
+                    &[("nodes", &nodes_lbl), ("spikes", &spikes_lbl)],
+                );
                 self.set_banner(StatusLevel::Info, msg);
             }
             CoreEvent::HelperStatusReady(status) => {
@@ -1055,24 +1016,33 @@ impl AppState {
                     .holders
                     .first()
                     .map(|h| (h.pid.to_string(), h.process_name.clone()))
-                    .unwrap_or_else(|| ("0".to_string(), "unknown".to_string()));
+                    .unwrap_or_else(|| {
+                        (
+                            "0".to_string(),
+                            tr(self.language, "tui_m.locks_unknown_proc").to_string(),
+                        )
+                    });
                 let title = if count <= 1 {
                     tr_fmt(self.language, "locks.modal_title", &[("pid", &first_pid)])
                 } else {
-                    tr_fmt(
-                        self.language,
-                        "locks.modal_title_multi",
-                        &[("count", &count.to_string())],
-                    )
+                    tr_plural_fmt(self.language, "tui_p.locks_modal_title_multi", count, &[])
                 };
+                let holders_lbl = tr_plural_fmt(self.language, "tui_p.locks_holders", count, &[]);
+                let targets_lbl = tr_plural_fmt(
+                    self.language,
+                    "tui_p.locks_target_paths",
+                    lock_report.holders.len().max(1),
+                    &[],
+                );
                 let message = tr_fmt(
                     self.language,
-                    "locks.modal_body",
+                    "tui_m.locks_modal_body_split",
                     &[
                         ("op", &failed_operation),
                         ("name", &first_name),
                         ("pid", &first_pid),
-                        ("count", &count.to_string()),
+                        ("holders", &holders_lbl),
+                        ("targets", &targets_lbl),
                     ],
                 );
                 self.file_lock_report = Some(*lock_report.clone());
@@ -1137,7 +1107,7 @@ impl AppState {
                         tr_fmt(
                             self.language,
                             "sleep.ram_reclaimed",
-                            &[("bytes", &format_bytes(bytes))]
+                            &[("bytes", &format_bytes_for(self.language, bytes))],
                         )
                     )
                 } else {
@@ -1154,10 +1124,11 @@ impl AppState {
                 self.finish_busy(BusyOp::ProBalance);
                 let applied_count = report.outcomes.iter().filter(|o| o.applied).count();
                 let msg = if report.enabled {
-                    tr_fmt(
+                    tr_plural_fmt(
                         self.language,
-                        "probalance.status_active",
-                        &[("count", &applied_count.to_string())],
+                        "tui_p.probalance_status_active",
+                        applied_count,
+                        &[],
                     )
                 } else {
                     tr(self.language, "probalance.status_off").to_string()
@@ -1172,8 +1143,14 @@ impl AppState {
                     self.language,
                     "net_tm.total_traffic",
                     &[
-                        ("rx", &format_bytes(report.total_rx_bytes)),
-                        ("tx", &format_bytes(report.total_tx_bytes)),
+                        (
+                            "rx",
+                            &format_bytes_for(self.language, report.total_rx_bytes),
+                        ),
+                        (
+                            "tx",
+                            &format_bytes_for(self.language, report.total_tx_bytes),
+                        ),
                     ],
                 );
                 self.network_timeline = Some(*report);
@@ -1199,12 +1176,12 @@ impl AppState {
                 bytes_written,
             } => {
                 self.finish_busy(BusyOp::NetworkPcap);
-                let msg = tr_fmt(
+                let msg = tr_plural_fmt(
                     self.language,
-                    "pcap.exported_status",
+                    "tui_p.pcap_exported_status",
+                    packet_count,
                     &[
-                        ("count", &packet_count.to_string()),
-                        ("bytes", &format_bytes(bytes_written)),
+                        ("bytes", &format_bytes_for(self.language, bytes_written)),
                         ("path", &out_path.display().to_string()),
                     ],
                 );
@@ -1213,13 +1190,11 @@ impl AppState {
             }
             CoreEvent::NetworkPcapInspected(report) => {
                 self.finish_busy(BusyOp::NetworkPcap);
-                let msg = tr_fmt(
+                let msg = tr_plural_fmt(
                     self.language,
-                    "pcap.inspected_status",
-                    &[
-                        ("count", &report.packet_count.to_string()),
-                        ("path", &report.magic),
-                    ],
+                    "tui_p.pcap_inspected_status",
+                    report.packet_count,
+                    &[("path", &report.magic)],
                 );
                 self.last_pcap_inspect = Some(*report);
                 self.set_banner(StatusLevel::Info, msg);
@@ -1269,13 +1244,18 @@ impl AppState {
                 total_bytes,
             } => {
                 self.finish_busy(BusyOp::RecoveryDdrescueDomainMap);
-                let msg = format!(
-                    "{}: {} ({} ranges · {} / {})",
-                    tr(self.language, "ddrescue.domain_map_path"),
-                    output_mapfile_path.display(),
-                    range_count,
-                    format_bytes(domain_bytes),
-                    format_bytes(total_bytes),
+                let ranges_lbl =
+                    tr_plural_fmt(self.language, "tui_p.count_ranges", range_count, &[]);
+                let msg = tr_fmt(
+                    self.language,
+                    "tui_m.ddrescue_domain_map_banner",
+                    &[
+                        ("label", tr(self.language, "ddrescue.domain_map_path")),
+                        ("path", &output_mapfile_path.display().to_string()),
+                        ("ranges", &ranges_lbl),
+                        ("domain", &format_bytes_for(self.language, domain_bytes)),
+                        ("total", &format_bytes_for(self.language, total_bytes)),
+                    ],
                 );
                 self.ddrescue_domain_mapfile_path = Some(output_mapfile_path.clone());
                 self.ddrescue_use_domain_map = true;
@@ -1285,10 +1265,11 @@ impl AppState {
             }
             CoreEvent::DdrescueFillModeCompleted(report) => {
                 self.finish_busy(BusyOp::RecoveryDdrescueFill);
-                let msg = tr_fmt(
+                let msg = tr_plural_fmt(
                     self.language,
-                    "ddrescue.fill_mode_done",
-                    &[("sectors", &report.bad_ranges_filled.to_string())],
+                    "tui_p.ddrescue_fill_mode_done",
+                    report.bad_ranges_filled,
+                    &[],
                 );
                 self.ddrescue_last_fill_report = Some(*report);
                 self.set_banner(StatusLevel::Success, msg);
@@ -1323,13 +1304,14 @@ impl AppState {
             }
             CoreEvent::UnallocatedKeywordSearchReady(report) => {
                 self.finish_busy(BusyOp::RecoveryKeywordSearch);
-                let msg = tr_fmt(
+                let msg = tr_plural_fmt(
                     self.language,
-                    "forensics.keyword_hits",
-                    &[
-                        ("count", &report.hits.len().to_string()),
-                        ("bytes", &format_bytes(report.bytes_searched)),
-                    ],
+                    "tui_p.forensics_keyword_hits",
+                    report.hits.len(),
+                    &[(
+                        "bytes",
+                        &format_bytes_for(self.language, report.bytes_searched),
+                    )],
                 );
                 self.keyword_search_report = Some(*report);
                 self.set_banner(StatusLevel::Info, msg);
@@ -1380,11 +1362,8 @@ impl AppState {
             CoreEvent::ExternalCarvingRulesReloaded { count } => {
                 self.finish_busy(BusyOp::RecoveryCarvingRules);
                 self.external_carving_rules_count = count;
-                let msg = tr_fmt(
-                    self.language,
-                    "carver_rules.custom_rule_count",
-                    &[("count", &count.to_string())],
-                );
+                let msg =
+                    tr_plural_fmt(self.language, "tui_p.carver_rules_custom_count", count, &[]);
                 self.set_banner(StatusLevel::Success, msg);
             }
             CoreEvent::SmartStoryAndBenchmarkReady { stories, benchmark } => {
@@ -1443,7 +1422,7 @@ impl AppState {
                     "{}: {} ({})",
                     tr(self.language, "evac.wizard_title"),
                     plan.device_id,
-                    format_bytes(plan.total_bytes),
+                    format_bytes_for(self.language, plan.total_bytes),
                 );
                 self.evacuation_plan = Some(*plan);
                 self.set_banner(StatusLevel::Warning, msg);
@@ -1451,28 +1430,34 @@ impl AppState {
             CoreEvent::EmergencyEvacuationCompleted(summary) => {
                 self.finish_busy(BusyOp::EmergencyEvacuationRun);
                 let dest_str = summary.dest_dir.display().to_string();
-                let bytes_str = format_bytes(summary.bytes_copied);
-                let msg = tr_fmt(
+                let bytes_str = format_bytes_for(self.language, summary.bytes_copied);
+                let msg = tr_plural_fmt(
                     self.language,
-                    "evac.done",
-                    &[
-                        ("count", &summary.files_copied.to_string()),
-                        ("bytes", &bytes_str),
-                        ("dest", &dest_str),
-                    ],
+                    "tui_p.evac_done",
+                    summary.files_copied,
+                    &[("bytes", &bytes_str), ("dest", &dest_str)],
                 );
                 self.evacuation_summary = Some(*summary);
                 self.set_banner(StatusLevel::Success, msg);
             }
             CoreEvent::AcrVideoStitchCompleted(report) => {
                 self.finish_busy(BusyOp::AcrVideoStitch);
+                let gops = tr_plural_fmt(
+                    self.language,
+                    "tui_p.acr_gop_clusters",
+                    report.gop_clusters_linked,
+                    &[],
+                );
+                let streams = tr_plural_fmt(
+                    self.language,
+                    "tui_p.acr_output_files",
+                    report.output_files.len(),
+                    &[],
+                );
                 let msg = tr_fmt(
                     self.language,
-                    "acr.gops_stitched",
-                    &[
-                        ("gops", &report.gop_clusters_linked.to_string()),
-                        ("streams", &report.output_files.len().to_string()),
-                    ],
+                    "tui_m.acr_gops_stitched_join",
+                    &[("gops", &gops), ("streams", &streams)],
                 );
                 self.acr_stitch_report = Some(*report);
                 self.set_banner(StatusLevel::Success, msg);
@@ -1530,10 +1515,11 @@ impl AppState {
             CoreEvent::EcmpTracerouteReady(report) => {
                 self.finish_busy(BusyOp::EcmpTraceroute);
                 let msg = if report.ecmp_detected {
-                    tr_fmt(
+                    tr_plural_fmt(
                         self.language,
-                        "ecmp.divergent_paths",
-                        &[("paths", &report.distinct_path_count.to_string())],
+                        "tui_p.ecmp_divergent_paths",
+                        report.distinct_path_count,
+                        &[],
                     )
                 } else {
                     format!(
@@ -1555,11 +1541,8 @@ impl AppState {
                 let skipped = report.skipped_known_good;
                 self.nsrl_filter_report = Some(*report);
                 if skipped > 0 {
-                    let msg = tr_fmt(
-                        self.language,
-                        "nsrl.skipped_count",
-                        &[("count", &skipped.to_string())],
-                    );
+                    let msg =
+                        tr_plural_fmt(self.language, "tui_p.nsrl_skipped_count", skipped, &[]);
                     self.set_banner(StatusLevel::Info, msg);
                 }
             }

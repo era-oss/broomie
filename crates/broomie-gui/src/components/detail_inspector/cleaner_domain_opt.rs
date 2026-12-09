@@ -1,6 +1,6 @@
 use broomie_core::cleaners::CleanMethod;
 use broomie_core::{Language, OptimizationAction};
-use broomie_i18n::{tr, tr_fmt, tr_pick};
+use broomie_i18n::{tr, tr_plural_fmt};
 use rune::{El, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, glyphs};
 
@@ -9,9 +9,10 @@ use crate::components::inspector::{
     status_pill,
 };
 use crate::state::{
-    CleanerSubView, GuiAction, GuiState, GuiToastLevel, format_bytes, format_cleaner_category,
-    format_deletion_mode_localized, format_elevation_plan_command, format_optimization_category,
-    format_optimization_risk,
+    CleanerSubView, GuiAction, GuiState, GuiToastLevel, format_bytes_localized,
+    format_cleaner_category_localized, format_deletion_mode_localized,
+    format_elevation_plan_command, format_optimization_category_localized,
+    format_optimization_risk_localized,
 };
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
@@ -82,12 +83,12 @@ pub(super) fn render_cleaner_inspector<S: GuiHost>(
                     .wrap()
                     .grow(1.0),
             )
-            .child(risk_badge(theme, item.risk)),
+            .child(risk_badge(theme, lang, item.risk)),
     );
     if state.ui_mode.is_power() {
         content = content.child(kv_row(
             theme,
-            tr_pick(lang, "Cleaner", "Trình dọn"),
+            tr(lang, "gui.detail.cleaner"),
             &item.cleaner_id,
             true,
         ));
@@ -102,19 +103,19 @@ pub(super) fn render_cleaner_inspector<S: GuiHost>(
         .child(kv_row(
             theme,
             tr(lang, "cleaner.size"),
-            format_bytes(item.size_bytes),
+            format_bytes_localized(lang, item.size_bytes),
             true,
         ))
         .child(kv_row(
             theme,
             tr(lang, "cleaner.files"),
-            item.file_count.to_string(),
+            broomie_i18n::format_number(lang, item.file_count),
             true,
         ))
         .child(kv_row(
             theme,
             tr(lang, "cleaner.category"),
-            format_cleaner_category(item.category),
+            format_cleaner_category_localized(lang, item.category),
             false,
         ));
     if state.ui_mode.is_power() {
@@ -141,9 +142,10 @@ pub(super) fn render_cleaner_inspector<S: GuiHost>(
             .join(", ");
         content = content.child(status_pill(
             theme,
-            tr_fmt(
+            tr_plural_fmt(
                 lang,
-                "gui.detail.locked_by_active_pid_s",
+                "gui_p.locked_active_pids",
+                item.active_pids.len(),
                 &[("pids", &pids)],
             ),
             k.c.warning.fg,
@@ -270,37 +272,37 @@ fn render_domain_inspector<S: GuiHost>(
         .child(kv_row(
             theme,
             tr(lang, "privacy_domains.total_footprint"),
-            format_bytes(entry.total_bytes),
+            format_bytes_localized(lang, entry.total_bytes),
             true,
         ))
         .child(kv_row(
             theme,
             tr(lang, "privacy_domains.cookies"),
-            entry.cookie_count.to_string(),
+            broomie_i18n::format_number(lang, entry.cookie_count),
             true,
         ))
         .child(kv_row(
             theme,
             tr(lang, "privacy_domains.history"),
-            entry.history_count.to_string(),
+            broomie_i18n::format_number(lang, entry.history_count),
             true,
         ))
         .child(kv_row(
             theme,
             tr(lang, "privacy_domains.local_storage"),
-            format_bytes(entry.local_storage_bytes),
+            format_bytes_localized(lang, entry.local_storage_bytes),
             true,
         ))
         .child(kv_row(
             theme,
             tr(lang, "privacy_domains.indexed_db"),
-            format_bytes(entry.indexed_db_bytes),
+            format_bytes_localized(lang, entry.indexed_db_bytes),
             true,
         ))
         .child(kv_row(
             theme,
             tr(lang, "privacy_domains.service_worker"),
-            format_bytes(entry.service_worker_bytes),
+            format_bytes_localized(lang, entry.service_worker_bytes),
             true,
         ))
         .child(h_divider(theme))
@@ -364,13 +366,16 @@ pub(super) fn render_optimize_inspector<S: GuiHost>(
                 .flex_wrap()
                 .child(neutral_badge(
                     theme,
-                    format_optimization_category(opt.category),
+                    format_optimization_category_localized(lang, opt.category),
                 ))
-                .child(neutral_badge(theme, format_optimization_risk(opt.risk)))
+                .child(neutral_badge(
+                    theme,
+                    format_optimization_risk_localized(lang, opt.risk),
+                ))
                 .child(neutral_badge(
                     theme,
                     if opt.reversible {
-                        tr_pick(lang, "Reversible", "Có thể hoàn tác")
+                        tr(lang, "gui_m.fmt.reversible")
                     } else {
                         tr(lang, "gui.detail.not_automatic")
                     },
@@ -378,7 +383,7 @@ pub(super) fn render_optimize_inspector<S: GuiHost>(
         )
         .child(col().key("opt-detail-root-cause").child(kv_row(
             theme,
-            tr_pick(lang, "Root Cause", "Nguyên nhân gốc"),
+            tr(lang, "gui.detail.root_cause"),
             &opt.summary.root_cause,
             false,
         )))

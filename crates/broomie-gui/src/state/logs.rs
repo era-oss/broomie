@@ -433,7 +433,11 @@ impl GuiState {
         );
         entry.error_code = Some(format!("CMD_{cmd_feature}"));
         self.push_diagnostic(entry, true);
-        self.status_message = format!("Error: {formatted_msg}");
+        self.status_message = broomie_i18n::tr_fmt(
+            self.active_lang(),
+            "gui_m.logs.error_prefix",
+            &[("msg", &formatted_msg)],
+        );
         self.busy = false;
     }
 

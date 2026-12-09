@@ -12,10 +12,10 @@ use crate::app::{
     format_elapsed_compact,
 };
 use crate::components::widgets::{
-    compute_viewport_window, display_width, format_bytes, format_elevation_tool_label, glyphs,
+    compute_viewport_window, display_width, format_bytes_for, format_elevation_tool_label, glyphs,
     render_windowed_table, truncate_display, wrapped_line_count,
 };
-use crate::i18n::{tr, tr_pick};
+use crate::i18n::{format_datetime_secs, format_number, tr, tr_fmt, tr_plural, tr_plural_fmt};
 use crate::theme::ThemePalette;
 
 /// Renders whichever modal or overlay is currently open on top of a dimmed backdrop scrim.
@@ -164,15 +164,21 @@ fn render_running_apps_blocker_modal(frame: &mut Frame<'_>, area: Rect, state: &
         .enumerate()
         .map(|(i, group)| {
             let pid_count = group.processes.len();
-            let bytes = format_bytes(group.total_affected_bytes);
+            let bytes = format_bytes_for(state.language, group.total_affected_bytes);
             let status_note = group
                 .non_terminable_reason
                 .as_deref()
                 .map(|r| format!(" [{r}]"))
                 .unwrap_or_default();
-            let line = format!(
-                "{} ({} PIDs · {bytes}){status_note}",
-                group.display_name, pid_count
+            let line = tr_plural_fmt(
+                state.language,
+                "tui_p.running_app_pids",
+                pid_count,
+                &[
+                    ("name", &group.display_name),
+                    ("bytes", &bytes),
+                    ("note", &status_note),
+                ],
             );
             let style = if i == selected {
                 palette.highlight_style()
@@ -277,8 +283,8 @@ fn render_prompt_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
     }
 
     let (ok_lbl, cancel_lbl) = (
-        tr_pick(state.language, "[Enter] Submit", "[Enter] Xác nhận"),
-        tr_pick(state.language, "[Esc] Cancel", "[Esc] Hủy"),
+        tr(state.language, "tui.modal.enter_submit"),
+        tr(state.language, "tui.modal.esc_cancel"),
     );
     let mut modal_actions = Vec::new();
     render_modal_button_bar(
@@ -403,11 +409,7 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
             Style::default().add_modifier(Modifier::BOLD),
         ))];
         if review.is_system_app {
-            let warn_lbl = tr_pick(
-                language,
-                "SYSTEM APP PROTECTED GUARD",
-                "CẢNH BÁO ỨNG DỤNG HỆ THỐNG",
-            );
+            let warn_lbl = tr(language, "tui.modal.system_app_protected_guard");
             let reason = review.system_app_reason.as_deref().unwrap_or("");
             header_lines.push(Line::from(Span::styled(
                 format!("! {warn_lbl}: {reason}"),
@@ -424,36 +426,16 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
         }
         let (sel_cnt, sel_bytes) = review.selected_leftover_totals();
         let rem_mode = if review.is_system_app {
-            tr_pick(
-                language,
-                "Remnants Only (locked — system app)",
-                "Chỉ dữ liệu thừa (đã khóa — hệ thống)",
-            )
+            tr(language, "tui.modal.remnants_only_locked_system_app")
         } else if uninstall_remnants_only {
-            tr_pick(
-                language,
-                "Remnants Only (keep binary)",
-                "Chỉ dữ liệu thừa (giữ tệp chạy)",
-            )
+            tr(language, "tui.modal.remnants_only_keep_binary")
         } else {
-            tr_pick(
-                language,
-                "Full Uninstall + Leftovers",
-                "Gỡ cài đặt + Dữ liệu thừa",
-            )
+            tr(language, "tui.modal.full_uninstall_leftovers")
         };
         let keep_mode = if uninstall_keep_data {
-            tr_pick(
-                language,
-                "Keep Personal Data: ON",
-                "Giữ dữ liệu cá nhân: BẬT",
-            )
+            tr(language, "tui.modal.keep_personal_data_on")
         } else {
-            tr_pick(
-                language,
-                "Keep Personal Data: OFF",
-                "Giữ dữ liệu cá nhân: TẮT",
-            )
+            tr(language, "tui.modal.keep_personal_data_off")
         };
         let rem_pill = if review.is_system_app {
             rem_mode.to_string()
@@ -469,7 +451,7 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
                 format!(
                     "{sel_cnt}/{} ({})",
                     review.leftovers.len(),
-                    format_bytes(sel_bytes)
+                    format_bytes_for(language, sel_bytes)
                 ),
                 Style::default().fg(palette.accent),
             ),
@@ -509,7 +491,7 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
                     let i = start + rel;
                     let mark = if c.selected { "[x]" } else { "[ ]" };
                     let tag = if c.is_personal_data {
-                        tr_pick(language, " [DATA]", " [DỮ LIỆU]")
+                        tr(language, "tui.modal.data")
                     } else {
                         ""
                     };
@@ -523,7 +505,7 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
                         c.remnant.app_name,
                         tag,
                         c.remnant.path.display(),
-                        format_bytes(c.remnant.size_bytes)
+                        format_bytes_for(language, c.remnant.size_bytes)
                     ))
                     .style(row_style)
                 })
@@ -534,11 +516,7 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
             );
         }
 
-        let toggle_hint = tr_pick(
-            language,
-            " [Space] Toggle  [a] All ",
-            " [Space] Chọn/Bỏ  [a] Tất cả ",
-        );
+        let toggle_hint = tr(language, "tui.modal.space_toggle_a_all");
         let has_leftover_list = !review.scanning && !review.leftovers.is_empty();
         let mut modal_actions = Vec::new();
         render_modal_button_bar(
@@ -666,10 +644,16 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
             )));
         }
         if review.any_cloud_placeholder() {
+            let cloud_count = review
+                .reports
+                .iter()
+                .filter(|r| r.is_cloud_placeholder)
+                .count()
+                .max(1);
             body_text.lines.push(Line::from(Span::styled(
                 format!(
                     "ℹ {}",
-                    tr(state.language, "space_lens.basket_risk_cloud_title")
+                    tr_plural(state.language, "tui_p.cloud_placeholder_title", cloud_count)
                 ),
                 Style::default()
                     .fg(palette.info)
@@ -678,7 +662,7 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
             body_text.lines.push(Line::from(Span::styled(
                 format!(
                     "  {}",
-                    tr(state.language, "space_lens.basket_risk_cloud_note")
+                    tr_plural(state.language, "tui_p.cloud_placeholder_note", cloud_count)
                 ),
                 Style::default().fg(palette.info),
             )));
@@ -790,11 +774,7 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
             ),
         ],
         ConfirmAction::RecoveryEmptyTrash => {
-            let danger_btn = tr_pick(
-                state.language,
-                "[Enter/y] Empty Trash Permanently",
-                "[Enter/y] Dọn sạch Thùng rác vĩnh viễn",
-            );
+            let danger_btn = tr(state.language, "tui.modal.enter_y_empty_trash_permanently");
             vec![
                 (
                     Span::styled(format!(" {danger_btn} "), palette.pill_danger_style()),
@@ -981,7 +961,6 @@ fn render_elevation_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
         && modal.allow_permanent_for_elevated
         && !modal.elevated_items.is_empty()
     {
-        let elev_s = modal.elevated_items.len().to_string();
         let trash_count = modal
             .items
             .iter()
@@ -994,17 +973,29 @@ fn render_elevation_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
             })
             .count();
         let msg = if trash_count > 0 {
-            let trash_s = trash_count.to_string();
-            crate::i18n::tr_fmt(
+            let elev_clause = tr_plural_fmt(
                 state.language,
-                "clean.confirm.elevated_trash_mixed_warning",
-                &[("elev_count", &elev_s), ("trash_count", &trash_s)],
+                "tui_p.elev_trash_mixed_elev_clause",
+                modal.elevated_items.len(),
+                &[],
+            );
+            let user_clause = tr_plural_fmt(
+                state.language,
+                "tui_p.elev_trash_mixed_user_clause",
+                trash_count,
+                &[],
+            );
+            tr_fmt(
+                state.language,
+                "tui_m.elev_trash_mixed_warning_join",
+                &[("elev_clause", &elev_clause), ("user_clause", &user_clause)],
             )
         } else {
-            crate::i18n::tr_fmt(
+            tr_plural_fmt(
                 state.language,
-                "clean.confirm.elevated_trash_only_warning",
-                &[("elev_count", &elev_s)],
+                "tui_p.elev_trash_only_warning",
+                modal.elevated_items.len(),
+                &[],
             )
         };
         Some(Line::from(Span::styled(
@@ -1103,7 +1094,7 @@ fn render_elevation_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
                 Span::raw(format!(
                     "{} ({})",
                     item.label,
-                    format_bytes(item.size_bytes)
+                    format_bytes_for(state.language, item.size_bytes)
                 )),
             ]));
         }
@@ -1515,47 +1506,19 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
     let (active_tab_name, active_tab_line) = if state.show_logs_jobs_overlay {
         let name = tr(state.language, "overlay.logs_jobs.title");
         let line = match state.logs_jobs_tab {
-            crate::app::LogsJobsOverlayTab::Logs => tr_pick(
-                state.language,
-                "  [y] Copy Report  [Y] Copy All  [e] Save Report  [f/o] Filter  [h/l] Cycle  [x] Clear  [Tab] Jobs  [L/F9/Esc] Close",
-                "  [y] Chép Báo cáo  [Y] Chép Tất cả  [e] Lưu  [f/o] Lọc  [h/l] Đổi  [x] Xóa  [Tab] Tác vụ  [L/F9/Esc] Đóng",
-            ),
-            crate::app::LogsJobsOverlayTab::Jobs => tr_pick(
-                state.language,
-                "  [j/k] Navigate jobs  [x] Cancel job  [X] Shutdown daemon  [r] Refresh  [Tab] Logs  [L/F9/Esc] Close",
-                "  [j/k] Di chuyển  [x] Hủy tác vụ  [X] Tắt Daemon  [r] Nạp lại  [Tab] Nhật ký  [L/F9/Esc] Đóng",
-            ),
+            crate::app::LogsJobsOverlayTab::Logs => tr(state.language, "tui_m.help_logs_overlay"),
+            crate::app::LogsJobsOverlayTab::Jobs => tr(state.language, "tui_m.help_jobs_overlay"),
         };
         (name, line)
     } else {
         let name = tr(state.language, state.active_tab.i18n_key());
         let line = match state.active_tab {
             TabId::Dashboard => tr(state.language, "help.tab_dashboard"),
-            TabId::Cleaner => tr_pick(
-                state.language,
-                "  [o/O] Sort & dir ([v/O] External)  [f] Filter  [Space/a] Select/Safe  [F] Clean Safe  [E] Empty Trash  [p/m] Plan/Shred",
-                "  [o/O] Sắp xếp & chiều ([v/O] Ổ ngoài)  [f] Lọc  [Space/a] Chọn/An toàn  [F] Dọn an toàn  [E] Dọn Thùng rác  [p/m] Kế hoạch/Hủy",
-            ),
-            TabId::DevCaches => tr_pick(
-                state.language,
-                "  [o/O] Sort & dir (Size/Name/Risk/Eco)  [f] Ecosystem filter  [Space/a] Select/Safe  [c] Clean/Remove Worktrees  [h/l] Subview",
-                "  [o/O] Sắp xếp & chiều (Dung lượng/Tên/Rủi ro/Hệ)  [f] Lọc hệ sinh thái  [Space/a] Chọn/An toàn  [c] Dọn/Xóa Worktree  [h/l] Mục con",
-            ),
-            TabId::Disk => tr_pick(
-                state.language,
-                "  [Enter/Bksp] Drill  [a/B/X] Basket stage/clean/clear  [b/c] Bars/Color  [h/l] Subview (Tree/Large/Basket/Insights)",
-                "  [Enter/Bksp] Mở thư mục  [a/B/X] Thêm/Dọn/Xóa Giỏ  [b/c] Thanh/Màu  [h/l] Mục con (Cây/Tệp lớn/Giỏ/Phân tích)",
-            ),
-            TabId::Dupes => tr_pick(
-                state.language,
-                "  [m] Media/Exact  [Space/c] Select/Trash  [f/H] Reflink/Hardlink  [w] Broken & Extensions Hygiene",
-                "  [m] Media/Chính xác  [Space/c] Chọn/Thùng rác  [f/H] Reflink/Hardlink  [w] Vệ sinh tệp lỗi & đuôi xấu",
-            ),
-            TabId::Recovery => tr_pick(
-                state.language,
-                "  [ / ] Subview  [u] 1-Click Undo  [E] Empty Trash  [Space/c] Select/Export  [s/m/p] Scan/Mode/Preview",
-                "  [ / ] Mục  [u] Hoàn tác 1 chạm  [E] Dọn sạch Thùng rác  [Space/c] Chọn/Xuất  [s/m/p] Quét/Chế độ/Xem trước",
-            ),
+            TabId::Cleaner => tr(state.language, "tui.modal.o_o_sort_dir_v"),
+            TabId::DevCaches => tr(state.language, "tui.modal.o_o_sort_dir_size"),
+            TabId::Disk => tr(state.language, "tui_m.help_tab_disk"),
+            TabId::Dupes => tr(state.language, "tui_m.help_tab_dupes"),
+            TabId::Recovery => tr(state.language, "tui_m.help_tab_recovery"),
             TabId::Monitor => {
                 if state.monitor_subview == crate::app::MonitorSubView::JunkRadar {
                     tr(state.language, "help.tab_radar")
@@ -1571,16 +1534,8 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
                 }
             }
             TabId::AppsUpgrades | TabId::SystemSettings => match state.tools_subview {
-                ToolsSubView::Orphans => tr_pick(
-                    state.language,
-                    "  [o/O] Sort & dir (Size/Confidence/Name/Kind)  [f] Confidence filter  [Space/a] Select/High  [c] Clean  [h/l] Subview",
-                    "  [o/O] Sắp xếp & chiều (Dung lượng/Độ tin cậy/Tên/Loại)  [f] Lọc độ tin cậy  [Space/a] Chọn/Cao  [c] Dọn  [h/l] Mục",
-                ),
-                ToolsSubView::Apps => tr_pick(
-                    state.language,
-                    "  [o/O] Sort & dir (Name/Size/Date/Source)  [f/x/u] Reset/Force/Review  [b/D] Trace  [h/l] Subview  [w] Inspector",
-                    "  [o/O] Sắp xếp & chiều (Tên/Dung lượng/Ngày/Nguồn)  [f/x/u] Đặt lại/Gỡ/Xem  [b/D] Theo dõi  [h/l] Mục  [w] Chi tiết",
-                ),
+                ToolsSubView::Orphans => tr(state.language, "tui.modal.o_o_sort_dir_size_2"),
+                ToolsSubView::Apps => tr(state.language, "tui.modal.o_o_sort_dir_name"),
                 ToolsSubView::Update => tr(state.language, "help.tab_update"),
                 _ => tr(state.language, "help.tab_tools"),
             },
@@ -1606,11 +1561,7 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
                 .fg(palette.accent)
                 .add_modifier(Modifier::BOLD),
         )),
-        Line::from(tr_pick(
-            state.language,
-            "  1 - 9, 0 / R      Switch between 10 tabs (L/F9: Logs & Jobs / Active Jobs)",
-            "  1 - 9, 0 / R      Chuyển giữa 10 thẻ (L/F9: Nhật ký & Tác vụ)",
-        )),
+        Line::from(tr(state.language, "tui_m.help_nav_tabs")),
         Line::from(tr(state.language, "help.nav_cycle")),
         Line::from(tr(state.language, "help.nav_move")),
         Line::from(tr(state.language, "help.nav_subview")),
@@ -1631,11 +1582,7 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
         Line::from(tr(state.language, "help.ops_select")),
         Line::from(tr(state.language, "help.ops_safe")),
         Line::from(tr(state.language, "help.ops_clean")),
-        Line::from(tr_pick(
-            state.language,
-            "  Cleanup Sort     [o] Cycle (Size/Name/Risk/Cat/Eco)  [O] Asc/Desc  ([v] External)",
-            "  Sắp xếp dọn dẹp  [o] Đổi (Dung lượng/Tên/Rủi ro/Nhóm)  [O] Tăng/Giảm  ([v] Ổ ngoài)",
-        )),
+        Line::from(tr(state.language, "tui.modal.cleanup_sort_o_cycle_size")),
         Line::from(tr(state.language, "help.ops_elevate")),
         Line::from(tr(state.language, "help.ops_elev_modal")),
         Line::from(tr(state.language, "help.ops_monitor")),
@@ -1647,11 +1594,7 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
         Line::from(tr(state.language, "help.ops_radar")),
         Line::from(tr(state.language, "help.ops_agents")),
         Line::from(tr(state.language, "help.ops_disk")),
-        Line::from(tr_pick(
-            state.language,
-            "  Logs & Jobs      [L/F9] Overlay (F9->Jobs if active)  [Tab] Logs/Jobs  [f/o] Filter  [y/Y] Report/All  [e] Save  [x] Clear/Cancel  [d] Toasts",
-            "  Nhật ký & Tác vụ [L/F9] Bảng nổi (F9->Tác vụ)  [Tab] Nhật ký/Tác vụ  [f/o] Lọc  [y/Y] Báo cáo/Tất cả  [e] Lưu  [x] Xóa/Hủy  [d] Toast",
-        )),
+        Line::from(tr(state.language, "tui_m.help_ops_logs_jobs")),
         Line::from(tr(state.language, "help.ops_mouse")),
     ];
 
@@ -1824,17 +1767,9 @@ fn render_logs_jobs_overlay(frame: &mut Frame<'_>, area: Rect, state: &mut AppSt
     }
 
     let footer_hint = if state.logs_jobs_tab == LogsJobsOverlayTab::Logs {
-        tr_pick(
-            state.language,
-            " [Tab] Logs/Jobs  [f/o] Filter  [y/Y] Copy  [e] Save  [x] Clear  [Esc/L] Close ",
-            " [Tab] Nhật ký/Tác vụ  [f/o] Lọc  [y/Y] Chép  [e] Lưu  [x] Xóa  [Esc/L] Đóng ",
-        )
+        tr(state.language, "tui_m.overlay_footer_logs")
     } else {
-        tr_pick(
-            state.language,
-            " [Tab] Logs/Jobs  [j/k] Navigate  [x] Cancel Job  [X] Shutdown Daemon  [r] Refresh  [Esc/L] Close ",
-            " [Tab] Nhật ký/Tác vụ  [j/k] Di chuyển  [x] Hủy tác vụ  [X] Tắt Daemon  [r] Nạp lại  [Esc/L] Đóng ",
-        )
+        tr(state.language, "tui_m.overlay_footer_jobs")
     };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
@@ -1885,9 +1820,9 @@ fn render_overlay_jobs_tab(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
 
         let hdr = Row::new(vec![
             Cell::from("ID"),
-            Cell::from(tr_pick(state.language, "Kind", "Loại")),
-            Cell::from(tr_pick(state.language, "State", "Trạng thái")),
-            Cell::from(tr_pick(state.language, "Started", "Bắt đầu")),
+            Cell::from(tr(state.language, "tui_m.col_kind")),
+            Cell::from(tr(state.language, "tui_m.col_state")),
+            Cell::from(tr(state.language, "tui_m.col_started")),
         ])
         .style(palette.muted_style().add_modifier(Modifier::BOLD));
         frame.render_widget(
@@ -2014,10 +1949,7 @@ fn render_overlay_jobs_tab(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
         .border_style(palette.subtle_border_style())
         .style(palette.surface_style())
         .title(Line::from(Span::styled(
-            format!(
-                " {} ",
-                tr_pick(state.language, "Job Inspector", "Chi tiết tác vụ")
-            ),
+            format!(" {} ", tr(state.language, "tui_m.job_inspector_title")),
             palette.title_style(),
         )));
     let detail_inner = detail_block.inner(cols[1]);
@@ -2041,29 +1973,29 @@ fn render_overlay_jobs_tab(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
                 )),
                 Line::from(format!(
                     "{}: {}",
-                    tr_pick(state.language, "Label", "Nhãn"),
+                    tr(state.language, "tui_m.field_label"),
                     task.label
                 )),
                 Line::from(format!(
                     "{}: {}",
-                    tr_pick(state.language, "State", "Trạng thái"),
+                    tr(state.language, "tui_m.col_state"),
                     tr(state.language, "jobs.status_running")
                 )),
                 Line::from(format!(
                     "{}: {}",
-                    tr_pick(state.language, "Progress", "Tiến độ"),
+                    tr(state.language, "tui_m.field_progress"),
                     progress_str
                 )),
                 Line::from(format!(
                     "{}: {}",
-                    tr_pick(state.language, "Elapsed", "Thời gian"),
+                    tr(state.language, "tui_m.field_elapsed"),
                     format_elapsed_compact(task.started_at.elapsed().as_secs())
                 )),
             ];
             if !task.detail.is_empty() {
                 lines.push(Line::from(format!(
                     "{}: {}",
-                    tr_pick(state.language, "Detail", "Chi tiết"),
+                    tr(state.language, "key.inspector"),
                     task.detail
                 )));
             }
@@ -2082,34 +2014,34 @@ fn render_overlay_jobs_tab(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
                 )),
                 Line::from(format!(
                     "{}: {}",
-                    tr_pick(state.language, "Label", "Nhãn"),
+                    tr(state.language, "tui_m.field_label"),
                     job.label
                 )),
                 Line::from(format!(
                     "{}: {}",
-                    tr_pick(state.language, "State", "Trạng thái"),
+                    tr(state.language, "tui_m.col_state"),
                     tr(state.language, daemon_job_state_key(job.state))
                 )),
                 Line::from(format!(
                     "{}: {}",
-                    tr_pick(state.language, "Events", "Sự kiện"),
-                    job.event_count
+                    tr(state.language, "tui_m.field_events"),
+                    format_number(state.language, job.event_count)
                 )),
                 Line::from(format!(
                     "{}: {}",
-                    tr_pick(state.language, "Error", "Lỗi"),
+                    tr(state.language, "tui_m.field_error"),
                     job.error.as_deref().unwrap_or("-")
                 )),
                 Line::from(format!(
                     "{}: {}",
-                    tr_pick(state.language, "Started", "Bắt đầu"),
-                    job.started_at.format("%Y-%m-%d %H:%M:%S")
+                    tr(state.language, "tui_m.col_started"),
+                    format_datetime_secs(state.language, job.started_at)
                 )),
                 Line::from(format!(
                     "{}: {}",
-                    tr_pick(state.language, "Finished", "Kết thúc"),
+                    tr(state.language, "tui_m.field_finished"),
                     job.finished_at
-                        .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
+                        .map(|t| format_datetime_secs(state.language, t))
                         .unwrap_or_else(|| "-".to_string())
                 )),
             ]

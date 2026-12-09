@@ -17,6 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 broomie-core = { workspace = true }
+broomie-i18n = { workspace = true }
 broomie-mcp = { workspace = true }
 broomie-tui = { workspace = true }
 clap = { workspace = true }

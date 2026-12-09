@@ -24,10 +24,22 @@ use crate::cli::{CleanArgs, DevArgs, InstallersArgs, PlanArgs, ScanArgs};
 use crate::commands::daemon::submit_detached_job;
 use crate::commands::{
     ConfirmPolicy, CtrlCGuard, ElevationAttempt, ElevationRetryConfig, ElevationRetryOutcome,
-    PasswordPolicy, execute_with_elevation_retries, load_paths_from_source, resolve_cwd_path,
+    PasswordPolicy, clean_outcome_label, cleaner_category_label, deletion_mode_label,
+    execute_with_elevation_retries, load_paths_from_source, resolve_cwd_path, risk_level_label,
     run_command, run_command_core,
 };
-use crate::output::{CliExitError, format_bytes, pad_display, truncate, write_json};
+use crate::output::{
+    CliExitError, cli_tr, cli_tr_fmt, cli_tr_plural_fmt, format_bytes, format_number, pad_display,
+    truncate, write_json,
+};
+
+pub(crate) fn scan_profile_label(profile: ScanProfile) -> &'static str {
+    match profile {
+        ScanProfile::Quick => cli_tr("cli.scan.profile_quick"),
+        ScanProfile::Dev => cli_tr("cli.scan.profile_dev"),
+        ScanProfile::Deep => cli_tr("cli.scan.profile_deep"),
+    }
+}
 
 fn categories_for_profile(profile: ScanProfile) -> Option<Vec<CleanerCategory>> {
     match profile {
@@ -90,7 +102,7 @@ pub async fn run_scan(
         return write_json(out, &summary);
     }
 
-    write_scan_human(out, &summary, "Scan Summary")
+    write_scan_human(out, &summary, cli_tr("cli.scan.heading_summary"))
 }
 
 pub async fn run_plan(
@@ -117,7 +129,15 @@ pub async fn run_plan(
             CoreEvent::CleanupPlanReady(plan) => Some(*plan),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit CleanupPlanReady event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "CleanupPlanReady")],
+                )
+            )
+        })?;
 
     verify_cleanup_plan(&plan, None).map_err(miette::Report::new)?;
 
@@ -205,15 +225,25 @@ fn write_plan_human(
     plan: &CleanupPlan,
     saved_path: Option<&std::path::Path>,
 ) -> miette::Result<()> {
+    let items_str = cli_tr_plural_fmt(
+        "cli.unit.items",
+        plan.items.len(),
+        &[("count", &format_number(plan.items.len()))],
+    );
     writeln!(
         out,
-        "Verified Cleanup Plan (v{}, profile: {:?}, mode: {:?}, items: {}, total: {}, selected: {})",
-        plan.version,
-        plan.profile,
-        plan.deletion_mode,
-        plan.items.len(),
-        format_bytes(plan.total_bytes),
-        format_bytes(plan.selected_bytes)
+        "{}",
+        cli_tr_fmt(
+            "cli.scan.plan_header",
+            &[
+                ("ver", &plan.version.to_string()),
+                ("profile", scan_profile_label(plan.profile)),
+                ("mode", deletion_mode_label(plan.deletion_mode)),
+                ("items", &items_str),
+                ("total", &format_bytes(plan.total_bytes)),
+                ("selected", &format_bytes(plan.selected_bytes)),
+            ],
+        )
     )
     .into_diagnostic()?;
     writeln!(out, "  plan_sha256: {}", plan.plan_sha256).into_diagnostic()?;
@@ -232,14 +262,19 @@ fn write_plan_human(
     .into_diagnostic()?;
 
     if plan.items.is_empty() {
-        writeln!(out, "(no reclaimable items in plan)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.scan.plan_empty")).into_diagnostic()?;
         return Ok(());
     }
 
     writeln!(
         out,
-        "{:<3} {:<30} {:<11} {:<8} {:>10}  PATH",
-        "SEL", "ID", "CATEGORY", "RISK", "SIZE"
+        "{} {} {} {} {:>10}  {}",
+        pad_display(cli_tr("cli.scan.col_sel"), 3),
+        pad_display(cli_tr("cli.scan.col_id"), 30),
+        pad_display(cli_tr("cli.scan.col_category"), 11),
+        pad_display(cli_tr("cli.scan.col_risk"), 8),
+        cli_tr("cli.scan.col_size"),
+        cli_tr("cli.scan.col_path"),
     )
     .into_diagnostic()?;
     for item in &plan.items {
@@ -250,11 +285,11 @@ fn write_plan_human(
         };
         writeln!(
             out,
-            "{:<3} {} {:<11} {:<8} {:>10}  {}",
+            "{:<3} {} {} {} {:>10}  {}",
             sel,
             pad_display(&item.id, 30),
-            format!("{:?}", item.category),
-            format!("{:?}", item.risk),
+            pad_display(cleaner_category_label(item.category), 11),
+            pad_display(risk_level_label(item.risk), 8),
             format_bytes(item.size_bytes),
             item.path.display()
         )
@@ -285,7 +320,7 @@ pub async fn run_clean(
     if args.paths_from.is_some() && (args.apply_plan.is_some() || args.external.is_some()) {
         return Err(CliExitError::usage(
             "conflicting_flags",
-            "--paths-from cannot be combined with --apply-plan or --external",
+            cli_tr("cli.scan.err_conflicting_paths_from"),
         )
         .into());
     }
@@ -296,16 +331,18 @@ pub async fn run_clean(
     {
         return Err(CliExitError::usage(
             "conflicting_stdin",
-            "--paths-from - and --password-stdin cannot both consume stdin",
+            cli_tr("cli.scan.err_conflicting_stdin"),
         )
         .into());
     }
 
     if args.apply_plan.is_none() && args.password_stdin && !args.yes && mode != DeletionMode::DryRun
     {
-        return Err(miette!(
-            "--password-stdin requires -y/--yes because stdin is consumed for the password"
-        ));
+        return Err(CliExitError::usage(
+            "password_stdin_requires_yes",
+            cli_tr("cli.common.pass_stdin_requires_y"),
+        )
+        .into());
     }
 
     let only_ids: Vec<String> = args
@@ -315,9 +352,7 @@ pub async fn run_clean(
         .filter(|s| !s.is_empty())
         .collect();
     if !args.only.is_empty() && only_ids.is_empty() {
-        return Err(miette!(
-            "--only requires at least one non-empty item or cleaner ID"
-        ));
+        return Err(CliExitError::usage("invalid_only", cli_tr("cli.scan.err_only_empty")).into());
     }
 
     let report_file = args.report_file.clone().map(resolve_cwd_path).transpose()?;
@@ -489,9 +524,11 @@ pub async fn run_clean(
     deduplicate_overlapping_prune_items(&mut selected_items);
 
     if args.password_stdin && !args.yes && mode != DeletionMode::DryRun {
-        return Err(miette!(
-            "--password-stdin requires -y/--yes because stdin is consumed for the password"
-        ));
+        return Err(CliExitError::usage(
+            "password_stdin_requires_yes",
+            cli_tr("cli.common.pass_stdin_requires_y"),
+        )
+        .into());
     }
 
     let items_for_report = report_file.as_ref().map(|_| selected_items.clone());
@@ -539,12 +576,22 @@ pub async fn run_clean(
         }
 
         write_clean_human(out, &clean_summary)?;
+        let actions_str = cli_tr_plural_fmt(
+            "cli.unit.actions",
+            actions.len(),
+            &[("count", &format_number(actions.len()))],
+        );
         writeln!(
             out,
-            "Emitted auditable cleanup script (no deletions executed): {} ({} action(s), format: {:?})",
-            script_path.display(),
-            actions.len(),
-            format
+            "{}",
+            cli_tr_fmt(
+                "cli.scan.emitted_script",
+                &[
+                    ("path", &script_path.display().to_string()),
+                    ("actions", &actions_str),
+                    ("format", &format!("{format:?}")),
+                ],
+            )
         )
         .into_diagnostic()?;
         return Ok(());
@@ -560,23 +607,37 @@ pub async fn run_clean(
             .iter()
             .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
         let elev_note = if elevated_count > 0 {
-            format!(" (includes {elevated_count} admin-required item(s))")
+            let admin_str = cli_tr_plural_fmt(
+                "cli.unit.admin_items",
+                elevated_count,
+                &[("count", &format_number(elevated_count))],
+            );
+            cli_tr_fmt("cli.scan.includes_admin", &[("items", &admin_str)])
         } else {
             String::new()
         };
         let trash_elev_suffix = if elevated_count > 0 && mode == DeletionMode::Trash {
-            " (Elevated system items cannot move to Trash and will be permanently removed.)"
+            cli_tr("cli.scan.trash_elev_suffix")
         } else {
             ""
         };
-        let prompt = format!(
-            "Proceed to clean {} item(s) ({}){} using {mode:?} mode?{trash_elev_suffix}",
+        let items_str = cli_tr_plural_fmt(
+            "cli.unit.items",
             selected_items.len(),
-            format_bytes(total_bytes),
-            elev_note
+            &[("count", &format_number(selected_items.len()))],
+        );
+        let prompt = cli_tr_fmt(
+            "cli.scan.clean_confirm_prompt",
+            &[
+                ("items", &items_str),
+                ("bytes", &format_bytes(total_bytes)),
+                ("elev", &elev_note),
+                ("mode", deletion_mode_label(mode)),
+                ("trash_elev", trash_elev_suffix),
+            ],
         );
         if !confirm.confirm_destructive(&prompt, mode)? {
-            return Err(CliExitError::cancelled("clean aborted by user").into());
+            return Err(CliExitError::cancelled(cli_tr("cli.scan.clean_aborted")).into());
         }
     }
 
@@ -641,11 +702,13 @@ async fn execute_elevated_clean(
     allow_permanent_for_elevated: bool,
     profile: &PlatformProfile,
 ) -> miette::Result<Vec<CoreEvent>> {
-    let native_notice = format!(
-        "Requesting administrator privileges via system prompt for {elevated_count} elevated item(s)..."
+    let elev_items_str = cli_tr_plural_fmt(
+        "cli.unit.elevated_items",
+        elevated_count,
+        &[("count", &format_number(elevated_count))],
     );
-    let interactive_prompt =
-        format!("[sudo] Admin password for cleaning {elevated_count} elevated item(s): ");
+    let native_notice = cli_tr_fmt("cli.scan.native_notice", &[("items", &elev_items_str)]);
+    let interactive_prompt = cli_tr_fmt("cli.scan.sudo_prompt", &[("items", &elev_items_str)]);
     let outcome = execute_with_elevation_retries(
         ElevationRetryConfig {
             profile,
@@ -680,9 +743,11 @@ async fn execute_elevated_clean(
         ElevationRetryOutcome::Completed(events) => Ok(events),
         ElevationRetryOutcome::NonInteractive => {
             if elevate_flag {
-                return Err(miette!(
-                    "--elevate requires an interactive terminal or --password-stdin"
-                ));
+                return Err(CliExitError::usage(
+                    "elevate_requires_tty",
+                    cli_tr("cli.scan.elevate_requires_tty"),
+                )
+                .into());
             }
             run_command(
                 backend,
@@ -738,7 +803,7 @@ pub async fn run_dev(
         if json {
             return write_json(out, &summary);
         }
-        return write_scan_human(out, &summary, "Developer Cache Scan");
+        return write_scan_human(out, &summary, cli_tr("cli.scan.heading_dev"));
     }
 
     let mode = if args.dry_run {
@@ -774,13 +839,17 @@ pub async fn run_dev(
         let total_bytes: u64 = selected_items
             .iter()
             .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
-        let prompt = format!(
-            "Move {} selected developer cache item(s) ({}) to Trash?",
+        let items_str = cli_tr_plural_fmt(
+            "cli.unit.items",
             selected_items.len(),
-            format_bytes(total_bytes)
+            &[("count", &format_number(selected_items.len()))],
+        );
+        let prompt = cli_tr_fmt(
+            "cli.scan.dev_clean_prompt",
+            &[("items", &items_str), ("bytes", &format_bytes(total_bytes))],
         );
         if !confirm.confirm_destructive(&prompt, mode)? {
-            return Err(CliExitError::cancelled("dev clean aborted by user").into());
+            return Err(CliExitError::cancelled(cli_tr("cli.scan.dev_clean_aborted")).into());
         }
     }
 
@@ -836,7 +905,7 @@ pub async fn run_installers(
         if json {
             return write_json(out, &summary);
         }
-        return write_scan_human(out, &summary, "Installer Packages Scan");
+        return write_scan_human(out, &summary, cli_tr("cli.scan.heading_installers"));
     }
 
     let mode = if args.dry_run {
@@ -850,13 +919,19 @@ pub async fn run_installers(
         let total_bytes: u64 = selected_items
             .iter()
             .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
-        let prompt = format!(
-            "Move {} installer package(s) ({}) to Trash?",
+        let pkgs_str = cli_tr_plural_fmt(
+            "cli.unit.packages_dev",
             selected_items.len(),
-            format_bytes(total_bytes)
+            &[("count", &format_number(selected_items.len()))],
+        );
+        let prompt = cli_tr_fmt(
+            "cli.scan.installers_clean_prompt",
+            &[("items", &pkgs_str), ("bytes", &format_bytes(total_bytes))],
         );
         if !confirm.confirm_destructive(&prompt, mode)? {
-            return Err(CliExitError::cancelled("installers clean aborted by user").into());
+            return Err(
+                CliExitError::cancelled(cli_tr("cli.scan.installers_clean_aborted")).into(),
+            );
         }
     }
 
@@ -1181,10 +1256,17 @@ pub(crate) fn ensure_clean_did_not_fail_all(summary: &CleanSummary) -> miette::R
         && summary.failed_count > 0
         && summary.succeeded_count == 0
     {
-        return Err(miette!(
-            "clean failed for all {} attempted item(s) (session: {})",
+        let items_str = cli_tr_plural_fmt(
+            "cli.unit.attempted_items",
             summary.failed_count,
-            summary.session_id
+            &[("count", &format_number(summary.failed_count))],
+        );
+        return Err(miette!(
+            "{}",
+            cli_tr_fmt(
+                "cli.scan.clean_failed_all",
+                &[("items", &items_str), ("session", &summary.session_id)],
+            )
         ));
     }
     Ok(())
@@ -1197,7 +1279,15 @@ pub(crate) fn extract_scan_summary(events: Vec<CoreEvent>) -> miette::Result<Sca
             CoreEvent::ScanCompleted(summary) => Some(summary),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit ScanCompleted event"))
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "ScanCompleted")],
+                )
+            )
+        })
 }
 
 pub(crate) fn extract_clean_summary(events: Vec<CoreEvent>) -> miette::Result<CleanSummary> {
@@ -1207,25 +1297,49 @@ pub(crate) fn extract_clean_summary(events: Vec<CoreEvent>) -> miette::Result<Cl
             CoreEvent::CleanCompleted(summary) => Some(summary),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit CleanCompleted event"))
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "CleanCompleted")],
+                )
+            )
+        })
 }
 
 fn activity_badge(item: &CleanItem) -> String {
     let mut tags = Vec::new();
     if let Some(activity) = &item.activity {
         match activity {
-            ProjectActivityStatus::Stale { idle_days } => tags.push(format!("Stale {idle_days}d")),
-            ProjectActivityStatus::Recent { idle_days } => {
-                tags.push(format!("Recent {idle_days}d"))
+            ProjectActivityStatus::Stale { idle_days } => {
+                tags.push(cli_tr_fmt(
+                    "cli.scan.badge_stale",
+                    &[("days", &idle_days.to_string())],
+                ));
             }
-            ProjectActivityStatus::Active { pids } => tags.push(format!("Active pids={pids:?}")),
+            ProjectActivityStatus::Recent { idle_days } => {
+                tags.push(cli_tr_fmt(
+                    "cli.scan.badge_recent",
+                    &[("days", &idle_days.to_string())],
+                ));
+            }
+            ProjectActivityStatus::Active { pids } => {
+                tags.push(cli_tr_fmt(
+                    "cli.scan.badge_active",
+                    &[("pids", &format!("{pids:?}"))],
+                ));
+            }
         }
     }
     if !item.active_pids.is_empty() {
-        tags.push(format!("Running pids={:?}", item.active_pids));
+        tags.push(cli_tr_fmt(
+            "cli.scan.badge_running",
+            &[("pids", &format!("{:?}", item.active_pids))],
+        ));
     }
     if item.requires_elevation.is_some() {
-        tags.push("Elevated".to_string());
+        tags.push(cli_tr("cli.scan.badge_elevated").to_string());
     }
     if tags.is_empty() {
         "-".to_string()
@@ -1239,26 +1353,43 @@ fn write_scan_human(
     summary: &ScanSummary,
     heading: &str,
 ) -> miette::Result<()> {
+    let items_str = cli_tr_plural_fmt(
+        "cli.unit.items",
+        summary.items.len(),
+        &[("count", &format_number(summary.items.len()))],
+    );
     writeln!(
         out,
-        "{heading} (profile: {:?}, items: {}, total: {}, selected: {}, duration: {}ms)",
-        summary.profile,
-        summary.items.len(),
-        format_bytes(summary.total_bytes),
-        format_bytes(summary.selected_bytes),
-        summary.duration_ms
+        "{}",
+        cli_tr_fmt(
+            "cli.scan.scan_header",
+            &[
+                ("heading", heading),
+                ("profile", scan_profile_label(summary.profile)),
+                ("items", &items_str),
+                ("total", &format_bytes(summary.total_bytes)),
+                ("selected", &format_bytes(summary.selected_bytes)),
+                ("ms", &summary.duration_ms.to_string()),
+            ],
+        )
     )
     .into_diagnostic()?;
 
     if summary.items.is_empty() {
-        writeln!(out, "(no reclaimable items found)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.scan.scan_empty")).into_diagnostic()?;
         return Ok(());
     }
 
     writeln!(
         out,
-        "{:<3} {:<30} {:<11} {:<8} {:>10}  {:<18}  PATH",
-        "SEL", "ID", "CATEGORY", "RISK", "SIZE", "STATUS"
+        "{} {} {} {} {:>10}  {}  {}",
+        pad_display(cli_tr("cli.scan.col_sel"), 3),
+        pad_display(cli_tr("cli.scan.col_id"), 30),
+        pad_display(cli_tr("cli.scan.col_category"), 11),
+        pad_display(cli_tr("cli.scan.col_risk"), 8),
+        cli_tr("cli.scan.col_size"),
+        pad_display(cli_tr("cli.scan.col_status"), 18),
+        cli_tr("cli.scan.col_path"),
     )
     .into_diagnostic()?;
 
@@ -1270,11 +1401,11 @@ fn write_scan_human(
         };
         writeln!(
             out,
-            "{:<3} {} {:<11} {:<8} {:>10}  {}  {}",
+            "{:<3} {} {} {} {:>10}  {}  {}",
             sel,
             pad_display(&item.id, 30),
-            format!("{:?}", item.category),
-            format!("{:?}", item.risk),
+            pad_display(cleaner_category_label(item.category), 11),
+            pad_display(risk_level_label(item.risk), 8),
             format_bytes(item.size_bytes),
             pad_display(&activity_badge(item), 18),
             item.path.display()
@@ -1288,22 +1419,35 @@ fn write_scan_human(
 pub(crate) fn write_clean_human(out: &mut dyn Write, summary: &CleanSummary) -> miette::Result<()> {
     writeln!(
         out,
-        "Clean Summary (session: {}, mode: {:?}, freed: {}, succeeded: {}, skipped: {}, failed: {})",
-        summary.session_id,
-        summary.mode,
-        format_bytes(summary.freed_bytes),
-        summary.succeeded_count,
-        summary.skipped_count,
-        summary.failed_count
+        "{}",
+        cli_tr_fmt(
+            "cli.scan.clean_summary_header",
+            &[
+                ("session", &summary.session_id),
+                ("mode", deletion_mode_label(summary.mode)),
+                ("freed", &format_bytes(summary.freed_bytes)),
+                ("succeeded", &format_number(summary.succeeded_count)),
+                ("skipped", &format_number(summary.skipped_count)),
+                ("failed", &format_number(summary.failed_count)),
+            ],
+        )
     )
     .into_diagnostic()?;
 
     if summary.outcomes.is_empty() {
-        writeln!(out, "(no items selected for cleaning)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.scan.clean_empty")).into_diagnostic()?;
         return Ok(());
     }
 
-    writeln!(out, "{:<10} {:>10} {:<30} PATH", "OUTCOME", "SIZE", "ID").into_diagnostic()?;
+    writeln!(
+        out,
+        "{} {:>10} {} {}",
+        pad_display(cli_tr("cli.scan.col_outcome"), 10),
+        cli_tr("cli.scan.col_size"),
+        pad_display(cli_tr("cli.scan.col_id"), 30),
+        cli_tr("cli.scan.col_path"),
+    )
+    .into_diagnostic()?;
 
     for o in &summary.outcomes {
         let err_suffix = o
@@ -1313,10 +1457,10 @@ pub(crate) fn write_clean_human(out: &mut dyn Write, summary: &CleanSummary) -> 
             .unwrap_or_default();
         writeln!(
             out,
-            "{:<10} {:>10} {:<30} {}{}",
-            o.outcome,
+            "{} {:>10} {} {}{}",
+            pad_display(clean_outcome_label(&o.outcome), 10),
             format_bytes(o.size_bytes),
-            truncate(&o.item_id, 30),
+            pad_display(&truncate(&o.item_id, 30), 30),
             o.path.display(),
             err_suffix
         )

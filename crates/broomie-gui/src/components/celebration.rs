@@ -13,7 +13,7 @@ use rune_kit::{
 };
 
 use crate::components::inspector::{apply_card_surface, status_pill};
-use crate::state::{GuiAction, format_bytes, format_deletion_mode_localized};
+use crate::state::{GuiAction, format_deletion_mode_localized};
 use crate::theme::BroomieTheme;
 
 static ICON_CHECK_BADGE: Icon = Icon {
@@ -84,7 +84,7 @@ pub fn render_post_clean_impact_card<S: 'static>(
 
     let k = &theme.kit;
     let success = k.c.success;
-    let freed_str = format_bytes(summary.freed_bytes);
+    let freed_str = crate::state::format_bytes_localized(lang, summary.freed_bytes);
     let show_undo = impact.can_undo_trash
         && summary.mode == DeletionMode::Trash
         && !summary.session_id.is_empty()

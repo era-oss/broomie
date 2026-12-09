@@ -588,6 +588,15 @@ impl Default for BroomieConfig {
 }
 
 impl BroomieConfig {
+    /// Returns default configuration with [`Self::lang`] initialized from the host OS/environment locale.
+    #[must_use]
+    pub fn default_with_detected_language() -> Self {
+        Self {
+            lang: detect_system_language(),
+            ..Self::default()
+        }
+    }
+
     /// Ensures newly introduced built-in hygiene presets (such as `dev-cache-sweep`) are present
     /// in legacy configs loaded from older Broomie versions without altering custom test lists.
     pub fn ensure_builtin_hygiene_profiles(&mut self) {
@@ -637,10 +646,30 @@ impl BroomieConfig {
         keychain: &dyn KeychainBackend,
         allow_migration_write: bool,
     ) -> Result<Self, BroomieError> {
+        Self::load_from_with_keychain_and_locale(
+            path,
+            keychain,
+            allow_migration_write,
+            detect_system_language,
+        )
+    }
+
+    fn load_from_with_keychain_and_locale<F>(
+        path: &std::path::Path,
+        keychain: &dyn KeychainBackend,
+        allow_migration_write: bool,
+        detect_locale: F,
+    ) -> Result<Self, BroomieError>
+    where
+        F: FnOnce() -> Language,
+    {
         match std::fs::symlink_metadata(path) {
             Ok(_) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                let mut cfg = Self::default();
+                let mut cfg = Self {
+                    lang: detect_locale(),
+                    ..Self::default()
+                };
                 hydrate_secrets_from_keychain(&mut cfg, keychain);
                 return Ok(cfg);
             }
@@ -650,9 +679,14 @@ impl BroomieConfig {
         let mut cfg: Self = toml::from_str(&content)?;
         cfg.ensure_builtin_hygiene_profiles();
 
+        let raw_table = toml::from_str::<toml::Table>(&content).ok();
+        if !raw_table.as_ref().is_some_and(|t| t.contains_key("lang")) {
+            cfg.lang = detect_locale();
+        }
+
         let legacy_vt = normalized_secret_opt(cfg.virustotal_api_key.as_deref());
         let legacy_byok = normalized_secret_opt(cfg.explainer_byok_api_key.as_deref());
-        let raw_has_secret_keys = toml::from_str::<toml::Table>(&content).is_ok_and(|table| {
+        let raw_has_secret_keys = raw_table.as_ref().is_some_and(|table| {
             table.contains_key(KEYCHAIN_ACCOUNT_VIRUSTOTAL)
                 || table.contains_key(KEYCHAIN_ACCOUNT_EXPLAINER_BYOK)
         });
@@ -1161,5 +1195,57 @@ headers = [["Authorization", "Bearer top-secret-header"]]
         assert!(!dbg.contains("ntfy-super-secret-token"));
         assert!(!dbg.contains("top-secret-header"));
         assert!(!dbg.contains("secret-webhook-path"));
+    }
+
+    #[test]
+    fn unset_lang_falls_back_to_detected_locale_while_explicit_lang_and_default_are_preserved() {
+        assert_eq!(BroomieConfig::default().lang, Language::En);
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let unavailable = broomie_platform::MockKeychainBackend::unavailable();
+
+        let missing_path = tmp.path().join("missing.toml");
+        let cfg_missing = BroomieConfig::load_from_with_keychain_and_locale(
+            &missing_path,
+            &unavailable,
+            false,
+            || Language::Vi,
+        )
+        .expect("missing config falls back to detected locale");
+        assert_eq!(cfg_missing.lang, Language::Vi);
+
+        let unset_path = tmp.path().join("unset.toml");
+        std::fs::write(&unset_path, "idle_days = 21\n").expect("write unset config");
+        let cfg_unset = BroomieConfig::load_from_with_keychain_and_locale(
+            &unset_path,
+            &unavailable,
+            false,
+            || Language::Vi,
+        )
+        .expect("unset lang falls back to detected locale");
+        assert_eq!(cfg_unset.idle_days, 21);
+        assert_eq!(cfg_unset.lang, Language::Vi);
+
+        let explicit_en_path = tmp.path().join("explicit_en.toml");
+        std::fs::write(&explicit_en_path, "lang = \"En\"\n").expect("write explicit En");
+        let cfg_explicit_en = BroomieConfig::load_from_with_keychain_and_locale(
+            &explicit_en_path,
+            &unavailable,
+            false,
+            || Language::Vi,
+        )
+        .expect("explicit En preserved despite Vi OS locale");
+        assert_eq!(cfg_explicit_en.lang, Language::En);
+
+        let explicit_vi_path = tmp.path().join("explicit_vi.toml");
+        std::fs::write(&explicit_vi_path, "lang = \"Vi\"\n").expect("write explicit Vi");
+        let cfg_explicit_vi = BroomieConfig::load_from_with_keychain_and_locale(
+            &explicit_vi_path,
+            &unavailable,
+            false,
+            || Language::En,
+        )
+        .expect("explicit Vi preserved despite En OS locale");
+        assert_eq!(cfg_explicit_vi.lang, Language::Vi);
     }
 }

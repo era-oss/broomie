@@ -8,7 +8,7 @@ use miette::{IntoDiagnostic, miette};
 
 use crate::cli::{AutostartArgs, AutostartSubcommand};
 use crate::commands::{ConfirmPolicy, run_command};
-use crate::output::{CliExitError, write_json};
+use crate::output::{CliExitError, cli_tr, cli_tr_fmt, write_json};
 
 /// Dispatches `broomie autostart <status|enable|disable>`.
 pub async fn run_autostart(
@@ -31,20 +31,25 @@ pub async fn run_autostart(
                 let mut status = extract_autostart_status(events)?;
                 status.enabled = true;
                 status.mode = mapped_mode;
-                status.detail = format!(
-                    "Dry-run preview: would enable autostart ({}) — {}",
-                    format_mode(mapped_mode),
-                    status.detail
+                status.detail = cli_tr_fmt(
+                    "cli.autostart.dry_run_enable",
+                    &[
+                        ("mode", format_mode(mapped_mode)),
+                        ("detail", &status.detail),
+                    ],
                 );
                 return write_autostart_status(out, &status, json);
             }
             if !yes
                 && !confirm.confirm_optional_non_tty(
-                    &format!("Enable Broomie auto-start ({})?", format_mode(mapped_mode)),
-                    "autostart enable",
+                    &cli_tr_fmt(
+                        "cli.autostart.enable_prompt",
+                        &[("mode", format_mode(mapped_mode))],
+                    ),
+                    cli_tr("cli.autostart.enable_action"),
                 )?
             {
-                return Err(CliExitError::cancelled("autostart enable aborted by user").into());
+                return Err(CliExitError::cancelled(cli_tr("cli.autostart.enable_aborted")).into());
             }
             let events = run_command(
                 backend,
@@ -62,17 +67,21 @@ pub async fn run_autostart(
                 let events = run_command(backend, CoreCommand::GetAutoStartStatus).await?;
                 let mut status = extract_autostart_status(events)?;
                 status.enabled = false;
-                status.detail = format!(
-                    "Dry-run preview: would disable autostart — {}",
-                    status.detail
+                status.detail = cli_tr_fmt(
+                    "cli.autostart.dry_run_disable",
+                    &[("detail", &status.detail)],
                 );
                 return write_autostart_status(out, &status, json);
             }
             if !yes
-                && !confirm
-                    .confirm_optional_non_tty("Disable Broomie auto-start?", "autostart disable")?
+                && !confirm.confirm_optional_non_tty(
+                    cli_tr("cli.autostart.disable_prompt"),
+                    cli_tr("cli.autostart.disable_action"),
+                )?
             {
-                return Err(CliExitError::cancelled("autostart disable aborted by user").into());
+                return Err(
+                    CliExitError::cancelled(cli_tr("cli.autostart.disable_aborted")).into(),
+                );
             }
             let events = run_command(
                 backend,
@@ -95,23 +104,31 @@ fn extract_autostart_status(events: Vec<CoreEvent>) -> miette::Result<AutoStartS
             CoreEvent::AutoStartStatusReady(status) => Some(status),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit AutoStartStatusReady event"))
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "AutoStartStatusReady")],
+                )
+            )
+        })
 }
 
 fn format_backend(backend: AutoStartBackend) -> &'static str {
     match backend {
-        AutoStartBackend::LinuxXdgAutostart => "Linux XDG Autostart",
-        AutoStartBackend::LinuxSystemdUser => "Linux systemd --user",
-        AutoStartBackend::MacOsLaunchAgent => "macOS LaunchAgent",
-        AutoStartBackend::WindowsRegistryRun => "Windows Registry Run",
+        AutoStartBackend::LinuxXdgAutostart => cli_tr("cli.autostart.backend_linux_xdg"),
+        AutoStartBackend::LinuxSystemdUser => cli_tr("cli.autostart.backend_linux_systemd"),
+        AutoStartBackend::MacOsLaunchAgent => cli_tr("cli.autostart.backend_macos"),
+        AutoStartBackend::WindowsRegistryRun => cli_tr("cli.autostart.backend_windows"),
     }
 }
 
 fn format_mode(mode: AutoStartMode) -> &'static str {
     match mode {
-        AutoStartMode::Daemon => "Daemon (Background)",
-        AutoStartMode::Gui => "GUI",
-        AutoStartMode::Sentinel => "Sentinel",
+        AutoStartMode::Daemon => cli_tr("cli.autostart.mode_daemon"),
+        AutoStartMode::Gui => cli_tr("cli.autostart.mode_gui"),
+        AutoStartMode::Sentinel => cli_tr("cli.autostart.mode_sentinel"),
     }
 }
 
@@ -124,26 +141,70 @@ pub(crate) fn write_autostart_status(
         return write_json(out, status);
     }
 
-    writeln!(out, "Broomie Auto-Start Status").into_diagnostic()?;
+    writeln!(out, "{}", cli_tr("cli.autostart.title")).into_diagnostic()?;
     writeln!(
         out,
-        "  Status:   {}",
-        if status.enabled {
-            "Enabled"
-        } else {
-            "Disabled"
-        }
+        "{}",
+        cli_tr_fmt(
+            "cli.autostart.field_status",
+            &[(
+                "value",
+                if status.enabled {
+                    cli_tr("cli.autostart.status_enabled")
+                } else {
+                    cli_tr("cli.autostart.status_disabled")
+                }
+            )],
+        )
     )
     .into_diagnostic()?;
-    writeln!(out, "  Backend:  {}", format_backend(status.backend)).into_diagnostic()?;
-    writeln!(out, "  Mode:     {}", format_mode(status.mode)).into_diagnostic()?;
-    writeln!(out, "  Location: {}", status.location).into_diagnostic()?;
     writeln!(
         out,
-        "  Command:  {}",
-        status.command.as_deref().unwrap_or("(none)")
+        "{}",
+        cli_tr_fmt(
+            "cli.autostart.field_backend",
+            &[("value", format_backend(status.backend))],
+        )
     )
     .into_diagnostic()?;
-    writeln!(out, "  Detail:   {}", status.detail).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.autostart.field_mode",
+            &[("value", format_mode(status.mode))],
+        )
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.autostart.field_location",
+            &[("value", &status.location)]
+        )
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.autostart.field_command",
+            &[(
+                "value",
+                status
+                    .command
+                    .as_deref()
+                    .unwrap_or_else(|| cli_tr("cli.autostart.command_none")),
+            )],
+        )
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt("cli.autostart.field_detail", &[("value", &status.detail)])
+    )
+    .into_diagnostic()?;
     Ok(())
 }

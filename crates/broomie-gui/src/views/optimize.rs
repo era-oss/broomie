@@ -7,7 +7,7 @@ use broomie_core::{
     ExplainerKind, OptimizationAction, OptimizationCategory, OptimizationOutcome,
     OptimizationSeverity,
 };
-use broomie_i18n::{tr, tr_args, tr_fmt};
+use broomie_i18n::{tr, tr_args, tr_fmt, tr_plural_fmt};
 use rune::{Cx, El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Switch, glyphs};
 
@@ -21,9 +21,10 @@ use crate::components::inspector::{
     section_card, status_pill, unified_empty_state,
 };
 use crate::state::{
-    FolderPickTarget, GuiAction, GuiListKind, GuiState, OptimizeSubView, format_bytes,
-    format_dev_toolchain, format_optimization_category, format_optimization_outcome,
-    format_optimization_risk, format_os, format_package_manager, format_privilege_level_localized,
+    FolderPickTarget, GuiAction, GuiListKind, GuiState, OptimizeSubView, format_bytes_localized,
+    format_dev_toolchain, format_optimization_category_localized,
+    format_optimization_outcome_localized, format_optimization_risk_localized, format_os,
+    format_package_manager, format_privilege_level_localized,
 };
 use crate::theme::BroomieTheme;
 use crate::views::pagination_bar;
@@ -45,11 +46,11 @@ const ALL_OPT_SEVERITIES: [OptimizationSeverity; 3] = [
     OptimizationSeverity::Info,
 ];
 
-fn format_opt_severity(severity: OptimizationSeverity) -> &'static str {
+fn format_opt_severity(lang: Language, severity: OptimizationSeverity) -> &'static str {
     match severity {
-        OptimizationSeverity::Critical => "Critical",
-        OptimizationSeverity::Warning => "Warning",
-        OptimizationSeverity::Info => "Info",
+        OptimizationSeverity::Critical => tr(lang, "gui_m.opt.sev_critical"),
+        OptimizationSeverity::Warning => tr(lang, "gui_m.opt.sev_warning"),
+        OptimizationSeverity::Info => tr(lang, "gui.logs.info"),
     }
 }
 
@@ -161,13 +162,17 @@ pub fn render<S: GuiHost>(
         .optimizations
         .as_ref()
         .map(|r| {
-            tr_args(
+            let recs = tr_plural_fmt(
                 lang,
-                "gui.opt.recommendation_s_across_rules",
-                &[
-                    &r.recommendations.len().to_string(),
-                    &r.scanned_rules.to_string(),
-                ],
+                "gui_p.core.recommendations",
+                r.recommendations.len(),
+                &[],
+            );
+            let rules = tr_plural_fmt(lang, "gui_p.opt.rules_count", r.scanned_rules, &[]);
+            tr_fmt(
+                lang,
+                "gui_m.opt.summary",
+                &[("recs", &recs), ("rules", &rules)],
             )
         })
         .unwrap_or_else(|| tr(lang, "gui.cleaner.not_scanned_yet").to_string());
@@ -291,7 +296,7 @@ fn render_rules<S: GuiHost>(
         };
         sev_opts.push(FilterSegmentOption {
             key: format!("opt-sev-{idx}"),
-            label: format_opt_severity(sev).to_string(),
+            label: format_opt_severity(lang, sev).to_string(),
             count: None,
             dot_color: dot,
             active: state.opt_severity_filter == Some(sev),
@@ -317,7 +322,7 @@ fn render_rules<S: GuiHost>(
     for (idx, cat) in ALL_OPT_CATEGORIES.into_iter().enumerate() {
         cat_opts.push(FilterSegmentOption {
             key: format!("opt-cat-{idx}"),
-            label: format_optimization_category(cat).to_string(),
+            label: format_optimization_category_localized(lang, cat).to_string(),
             count: None,
             dot_color: None,
             active: state.opt_category_filter == Some(cat),
@@ -370,7 +375,7 @@ fn render_rules<S: GuiHost>(
         opt_chips.push(ActiveFilterChip {
             key: "opt-chip-cat".to_string(),
             facet: tr(lang, "gui.opt.filter_category").to_string(),
-            value: format_optimization_category(cat).to_string(),
+            value: format_optimization_category_localized(lang, cat).to_string(),
             dot_color: None,
             remove_action: GuiAction::SetOptCategoryFilter(None),
         });
@@ -443,7 +448,7 @@ fn render_rules<S: GuiHost>(
                 .role("status")
                 .label(format!(
                     "{}: {} — {}",
-                    format_optimization_outcome(res.outcome),
+                    format_optimization_outcome_localized(lang, res.outcome),
                     res.title,
                     res.detail
                 ))
@@ -458,9 +463,16 @@ fn render_rules<S: GuiHost>(
                 .child(status_pill(
                     theme,
                     if res.dry_run {
-                        format!("{} (Dry-Run)", format_optimization_outcome(res.outcome))
+                        tr_fmt(
+                            lang,
+                            "gui_m.fmt.opt_dry_run_suffix",
+                            &[(
+                                "outcome",
+                                format_optimization_outcome_localized(lang, res.outcome),
+                            )],
+                        )
                     } else {
-                        format_optimization_outcome(res.outcome).to_string()
+                        format_optimization_outcome_localized(lang, res.outcome).to_string()
                     },
                     role.fg,
                     role.bg,
@@ -520,7 +532,7 @@ fn render_rules<S: GuiHost>(
                 .label(format!(
                     "{} {tag} ({})",
                     rec.title,
-                    format_opt_severity(rec.severity)
+                    format_opt_severity(lang, rec.severity)
                 ))
                 .focusable(true)
                 .w_full()
@@ -557,7 +569,7 @@ fn render_rules<S: GuiHost>(
             item_row = item_row
                 .child(status_pill(
                     theme,
-                    format_opt_severity(rec.severity),
+                    format_opt_severity(lang, rec.severity),
                     sev_color,
                     k.c.layer_02,
                     sev_color.alpha(0.45),
@@ -577,8 +589,8 @@ fn render_rules<S: GuiHost>(
                         .child(
                             text(format!(
                                 "{tag} • {} • {}",
-                                format_optimization_category(rec.category),
-                                format_optimization_risk(rec.risk)
+                                format_optimization_category_localized(lang, rec.category),
+                                format_optimization_risk_localized(lang, rec.risk)
                             ))
                             .font(k.ty.small)
                             .color(k.c.text_muted),
@@ -637,11 +649,7 @@ fn render_probalance_card<S: GuiHost>(
             .probalance_last_report
             .as_ref()
             .map_or(0, |r| r.outcomes.len());
-        tr_fmt(
-            lang,
-            "probalance.status_active",
-            &[("count", &cnt.to_string())],
-        )
+        tr_plural_fmt(lang, "gui_p.opt.probalance_active", cnt, &[])
     } else {
         tr(lang, "probalance.status_off").to_string()
     };
@@ -1754,11 +1762,17 @@ fn render_utilities<S: GuiHost>(
             wsl_body = wsl_body.child(kv_row(
                 theme,
                 tr(lang, "wsl_compact.compacted_vhdx"),
-                format!(
-                    "{} • {} reclaimed (sparse={})",
-                    rep.compacted_vhdx_paths.len(),
-                    format_bytes(rep.bytes_reclaimed_estimate),
-                    rep.sparse_vhd_enabled
+                tr_fmt(
+                    lang,
+                    "gui_m.opt.wsl_summary",
+                    &[
+                        ("count", &rep.compacted_vhdx_paths.len().to_string()),
+                        (
+                            "bytes",
+                            &format_bytes_localized(lang, rep.bytes_reclaimed_estimate),
+                        ),
+                        ("sparse", &rep.sparse_vhd_enabled.to_string()),
+                    ],
                 ),
                 true,
             ));
@@ -1923,15 +1937,20 @@ fn render_utilities<S: GuiHost>(
                 let skip = c
                     .skipped_reason
                     .as_deref()
-                    .map(|r| format!(" — skipped: {r}"))
+                    .map(|r| tr_fmt(lang, "gui_m.opt.slim_skipped_reason", &[("reason", r)]))
                     .unwrap_or_default();
+                let bins = tr_plural_fmt(lang, "gui_p.opt.bins_count", c.binary_paths.len(), &[]);
                 slim_list = slim_list.child(
                     Checkbox::new(sel)
-                        .label(format!(
-                            "{} ({} bin(s), {} reclaimable){skip}",
-                            c.app_name,
-                            c.binary_paths.len(),
-                            format_bytes(c.reclaimable_bytes)
+                        .label(tr_fmt(
+                            lang,
+                            "gui_m.opt.slim_candidate",
+                            &[
+                                ("app", &c.app_name),
+                                ("bins", &bins),
+                                ("bytes", &format_bytes_localized(lang, c.reclaimable_bytes)),
+                                ("skip", &skip),
+                            ],
                         ))
                         .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::ToggleSlimCandidate(p.clone()));
@@ -1942,24 +1961,39 @@ fn render_utilities<S: GuiHost>(
         }
         for outcome in &state.last_slim_outcomes {
             let summary = if let Some(err) = &outcome.error {
-                format!(
-                    "Error ({}): {err}{}",
-                    outcome.binaries_slimmed,
-                    if outcome.rolled_back {
-                        " [Rolled back]"
-                    } else {
-                        ""
-                    }
+                let rb = if outcome.rolled_back {
+                    tr(lang, "gui_m.opt.slim_rolled_back")
+                } else {
+                    ""
+                };
+                tr_fmt(
+                    lang,
+                    "gui_m.opt.slim_err",
+                    &[
+                        ("count", &outcome.binaries_slimmed.to_string()),
+                        ("err", err),
+                        ("rb", rb),
+                    ],
                 )
             } else {
-                format!(
-                    "{} binary(ies) slimmed • backup {}",
+                let bins = tr_plural_fmt(
+                    lang,
+                    "gui_p.opt.binaries_slimmed",
                     outcome.binaries_slimmed,
+                    &[],
+                );
+                let backup = tr(
+                    lang,
                     if outcome.backup_trashed {
-                        "trashed"
+                        "gui_m.opt.backup_trashed"
                     } else {
-                        "preserved"
-                    }
+                        "gui_m.opt.backup_preserved"
+                    },
+                );
+                tr_fmt(
+                    lang,
+                    "gui_m.opt.slim_ok",
+                    &[("bins", &bins), ("backup", backup)],
                 )
             };
             slim_list = slim_list.child(kv_row(

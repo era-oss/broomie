@@ -9,7 +9,8 @@ use broomie_core::cleaners::dev::git_hygiene::{
     execute_create_agent_worktree, prune_stale_agent_worktrees_plan,
 };
 use broomie_core::cleaners::{
-    AgentStorageReport, AiModelInventory, CleanItem, GitHygieneReport, agent_storage_to_clean_items,
+    AgentStorageKind, AgentStorageReport, AiModelInventory, CleanItem, GitHygieneReport,
+    agent_storage_to_clean_items,
 };
 use broomie_core::platform::{ProcessInspector, SysProcessBackend};
 use broomie_core::{
@@ -25,7 +26,10 @@ use crate::commands::scan_clean::{
     write_clean_human,
 };
 use crate::commands::{ConfirmPolicy, resolve_cwd_path, run_command};
-use crate::output::{CliExitError, format_bytes, pad_display, truncate, write_json};
+use crate::output::{
+    CliExitError, cli_tr, cli_tr_fmt, cli_tr_plural_fmt, format_bytes, format_number, pad_display,
+    truncate, write_json,
+};
 
 /// Dispatches `broomie dev` v0.4.0 subcommands (`models`, `agent-storage`, `git`, `infra`).
 pub async fn run_dev_subcommand(
@@ -87,7 +91,15 @@ async fn run_dev_models(
             CoreEvent::AiModelsReady(inv) => Some(*inv),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit AiModelsReady event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "AiModelsReady")],
+                )
+            )
+        })?;
 
     if json {
         return write_json(out, &inventory);
@@ -99,19 +111,29 @@ pub(crate) fn write_ai_models_human(
     out: &mut dyn Write,
     inv: &AiModelInventory,
 ) -> miette::Result<()> {
+    let models_str = cli_tr_plural_fmt(
+        "cli.unit.models",
+        inv.models.len(),
+        &[("count", &format_number(inv.models.len()))],
+    );
     writeln!(
         out,
-        "Local AI/LLM Models ({} model(s), total: {}, orphans: {} [{}], duplicate reclaimable: {})",
-        inv.models.len(),
-        format_bytes(inv.total_bytes),
-        inv.orphan_blobs.len(),
-        format_bytes(inv.orphan_bytes),
-        format_bytes(inv.duplicate_reclaimable_bytes)
+        "{}",
+        cli_tr_fmt(
+            "cli.dev.models_header",
+            &[
+                ("models", &models_str),
+                ("total", &format_bytes(inv.total_bytes)),
+                ("orphans", &format_number(inv.orphan_blobs.len())),
+                ("orphan_bytes", &format_bytes(inv.orphan_bytes)),
+                ("dup_bytes", &format_bytes(inv.duplicate_reclaimable_bytes)),
+            ],
+        )
     )
     .into_diagnostic()?;
 
     if inv.models.is_empty() && inv.orphan_blobs.is_empty() {
-        writeln!(out, "(no local AI models or blobs detected)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.dev.models_empty")).into_diagnostic()?;
         return Ok(());
     }
 
@@ -119,8 +141,12 @@ pub(crate) fn write_ai_models_human(
         writeln!(out).into_diagnostic()?;
         writeln!(
             out,
-            "{:<16} {:<32} {:<10} {:>10}  PATH",
-            "RUNTIME", "MODEL", "QUANT", "SIZE"
+            "{} {} {} {:>10}  {}",
+            pad_display(cli_tr("cli.dev.col_runtime"), 16),
+            pad_display(cli_tr("cli.dev.col_model"), 32),
+            pad_display(cli_tr("cli.dev.col_quant"), 10),
+            cli_tr("cli.dev.col_size"),
+            cli_tr("cli.dev.col_path"),
         )
         .into_diagnostic()?;
         for m in &inv.models {
@@ -141,12 +167,25 @@ pub(crate) fn write_ai_models_human(
         writeln!(out).into_diagnostic()?;
         writeln!(
             out,
-            "== Orphaned Model Blobs ({}, {}) ==",
-            inv.orphan_blobs.len(),
-            format_bytes(inv.orphan_bytes)
+            "{}",
+            cli_tr_fmt(
+                "cli.dev.orphan_blobs_header",
+                &[
+                    ("count", &format_number(inv.orphan_blobs.len())),
+                    ("bytes", &format_bytes(inv.orphan_bytes)),
+                ],
+            )
         )
         .into_diagnostic()?;
-        writeln!(out, "{:<16} {:<32} {:>10}  PATH", "RUNTIME", "BLOB", "SIZE").into_diagnostic()?;
+        writeln!(
+            out,
+            "{} {} {:>10}  {}",
+            pad_display(cli_tr("cli.dev.col_runtime"), 16),
+            pad_display(cli_tr("cli.dev.col_blob"), 32),
+            cli_tr("cli.dev.col_size"),
+            cli_tr("cli.dev.col_path"),
+        )
+        .into_diagnostic()?;
         for b in &inv.orphan_blobs {
             writeln!(
                 out,
@@ -164,19 +203,34 @@ pub(crate) fn write_ai_models_human(
         writeln!(out).into_diagnostic()?;
         writeln!(
             out,
-            "== Cross-Runtime Duplicate Clusters ({}, reclaimable: {}) ==",
-            inv.duplicate_clusters.len(),
-            format_bytes(inv.duplicate_reclaimable_bytes)
+            "{}",
+            cli_tr_fmt(
+                "cli.dev.dup_clusters_header",
+                &[
+                    ("count", &format_number(inv.duplicate_clusters.len())),
+                    ("bytes", &format_bytes(inv.duplicate_reclaimable_bytes)),
+                ],
+            )
         )
         .into_diagnostic()?;
         for cluster in &inv.duplicate_clusters {
+            let copies_str = cli_tr_plural_fmt(
+                "cli.unit.copies",
+                cluster.entries.len(),
+                &[("count", &format_number(cluster.entries.len()))],
+            );
             writeln!(
                 out,
-                "  Cluster {} ({} copies, {} each, reclaimable: {})",
-                truncate(&cluster.sha256_or_key, 16),
-                cluster.entries.len(),
-                format_bytes(cluster.size_bytes),
-                format_bytes(cluster.reclaimable_bytes)
+                "{}",
+                cli_tr_fmt(
+                    "cli.dev.dup_cluster_line",
+                    &[
+                        ("key", &truncate(&cluster.sha256_or_key, 16)),
+                        ("copies", &copies_str),
+                        ("each", &format_bytes(cluster.size_bytes)),
+                        ("reclaimable", &format_bytes(cluster.reclaimable_bytes)),
+                    ],
+                )
             )
             .into_diagnostic()?;
             for entry in &cluster.entries {
@@ -211,7 +265,15 @@ async fn run_dev_agent_storage(
             CoreEvent::AgentStorageReady(r) => Some(*r),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit AgentStorageReady event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "AgentStorageReady")],
+                )
+            )
+        })?;
 
     if !clean {
         if json {
@@ -231,13 +293,17 @@ async fn run_dev_agent_storage(
         let total_bytes: u64 = items
             .iter()
             .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
-        let prompt = format!(
-            "Proceed to clean/vacuum {} AI coding agent storage item(s) ({})?",
+        let items_str = cli_tr_plural_fmt(
+            "cli.unit.items",
             items.len(),
-            format_bytes(total_bytes)
+            &[("count", &format_number(items.len()))],
+        );
+        let prompt = cli_tr_fmt(
+            "cli.dev.agent_storage_clean_prompt",
+            &[("items", &items_str), ("bytes", &format_bytes(total_bytes))],
         );
         if !confirm.confirm_destructive(&prompt, mode)? {
-            return Err(miette!("agent-storage clean aborted by user"));
+            return Err(CliExitError::cancelled(cli_tr("cli.dev.agent_storage_aborted")).into());
         }
     }
 
@@ -264,35 +330,71 @@ async fn run_dev_agent_storage(
     ensure_clean_did_not_fail_all(&clean_summary)
 }
 
+fn agent_storage_kind_label(kind: AgentStorageKind) -> &'static str {
+    match kind {
+        AgentStorageKind::CursorStateDb => cli_tr("cli.dev.kind_cursor"),
+        AgentStorageKind::ClaudeTranscripts => cli_tr("cli.dev.kind_claude_transcripts"),
+        AgentStorageKind::ClaudeFileHistory => cli_tr("cli.dev.kind_claude_history"),
+        AgentStorageKind::ClineCheckpoints => cli_tr("cli.dev.kind_cline"),
+        AgentStorageKind::RooCheckpoints => cli_tr("cli.dev.kind_roo"),
+        AgentStorageKind::CodexLogs => cli_tr("cli.dev.kind_codex"),
+        AgentStorageKind::AiderCache => cli_tr("cli.dev.kind_aider"),
+        AgentStorageKind::Other => cli_tr("cli.dev.kind_other"),
+    }
+}
+
+fn git_preset_label(preset: GitRepoOptimizePreset) -> &'static str {
+    match preset {
+        GitRepoOptimizePreset::StandardSafe => cli_tr("cli.dev.preset_safe"),
+        GitRepoOptimizePreset::DeepRepack => cli_tr("cli.dev.preset_deep"),
+        GitRepoOptimizePreset::LfsPrune => cli_tr("cli.dev.preset_lfs"),
+    }
+}
+
 fn write_agent_storage_human(
     out: &mut dyn Write,
     report: &AgentStorageReport,
 ) -> miette::Result<()> {
+    let entries_str = cli_tr_plural_fmt(
+        "cli.unit.entries",
+        report.entries.len(),
+        &[("count", &format_number(report.entries.len()))],
+    );
     writeln!(
         out,
-        "AI Coding Agent Storage ({} entry/entries, total: {})",
-        report.entries.len(),
-        format_bytes(report.total_bytes)
+        "{}",
+        cli_tr_fmt(
+            "cli.dev.agent_storage_header",
+            &[
+                ("entries", &entries_str),
+                ("total", &format_bytes(report.total_bytes)),
+            ],
+        )
     )
     .into_diagnostic()?;
 
     if report.entries.is_empty() {
-        writeln!(out, "(no AI coding agent storage artifacts detected)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.dev.agent_storage_empty")).into_diagnostic()?;
     } else {
         writeln!(
             out,
-            "{:<14} {:<18} {:>10} {:>6} {:<32} PATH",
-            "AGENT", "KIND", "SIZE", "AGE", "SAFE ACTION"
+            "{} {} {:>10} {:>6} {} {}",
+            pad_display(cli_tr("cli.dev.col_agent"), 14),
+            pad_display(cli_tr("cli.dev.col_kind"), 18),
+            cli_tr("cli.dev.col_size"),
+            cli_tr("cli.dev.col_age"),
+            pad_display(cli_tr("cli.dev.col_safe_action"), 32),
+            cli_tr("cli.dev.col_path"),
         )
         .into_diagnostic()?;
         for entry in &report.entries {
             writeln!(
                 out,
-                "{} {} {:>10} {:>5}d {} {}",
+                "{} {} {:>10} {:>6} {} {}",
                 pad_display(&entry.agent_name, 14),
-                pad_display(&format!("{:?}", entry.kind), 18),
+                pad_display(agent_storage_kind_label(entry.kind), 18),
                 format_bytes(entry.size_bytes),
-                entry.age_days,
+                format_age_days_compact(entry.age_days),
                 pad_display(&entry.safe_action_hint, 32),
                 entry.path.display()
             )
@@ -302,13 +404,17 @@ fn write_agent_storage_human(
 
     if !report.advisories.is_empty() {
         writeln!(out).into_diagnostic()?;
-        writeln!(out, "== Advisories ==").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.dev.advisories_header")).into_diagnostic()?;
         for adv in &report.advisories {
             writeln!(out, "  - {adv}").into_diagnostic()?;
         }
     }
 
     Ok(())
+}
+
+fn format_age_days_compact(days: u64) -> String {
+    cli_tr_fmt("cli.dev.age_days_compact", &[("days", &days.to_string())])
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -341,7 +447,15 @@ async fn run_dev_git(
             CoreEvent::GitHygieneReady(r) => Some(*r),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit GitHygieneReady event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "GitHygieneReady")],
+                )
+            )
+        })?;
 
     if !optimize {
         if json {
@@ -361,13 +475,20 @@ async fn run_dev_git(
         .collect();
 
     if !dry_run && !yes && !targets.is_empty() {
-        let prompt = format!(
-            "Optimize {} Git repository(ies) using {:?} preset?",
+        let repos_str = cli_tr_plural_fmt(
+            "cli.unit.repos",
             targets.len(),
-            mapped_preset
+            &[("count", &format_number(targets.len()))],
+        );
+        let prompt = cli_tr_fmt(
+            "cli.dev.git_optimize_prompt",
+            &[
+                ("repos", &repos_str),
+                ("preset", git_preset_label(mapped_preset)),
+            ],
         );
         if !confirm.confirm_action(&prompt, "dev git optimize")? {
-            return Err(CliExitError::cancelled("git optimize aborted by user").into());
+            return Err(CliExitError::cancelled(cli_tr("cli.dev.git_optimize_aborted")).into());
         }
     }
 
@@ -379,7 +500,15 @@ async fn run_dev_git(
             CoreEvent::GitReposOptimized(s) => Some(s),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit GitReposOptimized event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "GitReposOptimized")],
+                )
+            )
+        })?;
 
     if json {
         return write_json(out, &summary);
@@ -391,35 +520,48 @@ fn write_git_optimize_human(
     out: &mut dyn Write,
     summary: &GitOptimizeSummary,
 ) -> miette::Result<()> {
-    let mode_tag = if summary.dry_run { " [DRY-RUN]" } else { "" };
+    let mode_tag = if summary.dry_run {
+        cli_tr("cli.common.dry_run_tag")
+    } else {
+        ""
+    };
     writeln!(
         out,
-        "Git Repository Optimization{mode_tag}: attempted={}, succeeded={}, skipped={}, failed={}, before={}, after={}, reclaimed={}",
-        summary.attempted,
-        summary.succeeded,
-        summary.skipped,
-        summary.failed,
-        format_bytes(summary.total_before_bytes),
-        format_bytes(summary.total_after_bytes),
-        format_bytes(summary.total_reclaimed_bytes),
+        "{}",
+        cli_tr_fmt(
+            "cli.dev.git_opt_header",
+            &[
+                ("mode_tag", mode_tag),
+                ("attempted", &format_number(summary.attempted)),
+                ("succeeded", &format_number(summary.succeeded)),
+                ("skipped", &format_number(summary.skipped)),
+                ("failed", &format_number(summary.failed)),
+                ("before", &format_bytes(summary.total_before_bytes)),
+                ("after", &format_bytes(summary.total_after_bytes)),
+                ("reclaimed", &format_bytes(summary.total_reclaimed_bytes)),
+            ],
+        )
     )
     .into_diagnostic()?;
 
     for o in &summary.outcomes {
         let status = if let Some(ref reason) = o.skipped_reason {
-            format!("skipped: {reason}")
+            cli_tr_fmt("cli.dev.git_opt_skipped", &[("reason", reason)])
         } else if let Some(ref err) = o.error {
-            format!("failed: {err}")
+            cli_tr_fmt("cli.dev.git_opt_failed", &[("err", err)])
         } else if o.succeeded {
-            format!("reclaimed {}", format_bytes(o.reclaimed_bytes))
+            cli_tr_fmt(
+                "cli.dev.git_opt_reclaimed",
+                &[("bytes", &format_bytes(o.reclaimed_bytes))],
+            )
         } else {
-            "unchanged".to_string()
+            cli_tr("cli.dev.git_opt_unchanged").to_string()
         };
         writeln!(
             out,
-            "  - {} ({:?}) [{}]",
+            "  - {} ({}) [{}]",
             o.repo_root.display(),
-            o.preset,
+            git_preset_label(o.preset),
             status
         )
         .into_diagnostic()?;
@@ -436,45 +578,65 @@ pub(crate) fn write_git_hygiene_human(
 ) -> miette::Result<()> {
     writeln!(
         out,
-        "Git Repository & Worktree Hygiene (repos: {}, bloated .git: {}, worktrees: {}, orphaned worktrees: {})",
-        report.repos.len(),
-        format_bytes(report.total_bloated_git_bytes),
-        report.worktrees.len(),
-        format_bytes(report.total_orphaned_worktree_bytes)
+        "{}",
+        cli_tr_fmt(
+            "cli.dev.git_hygiene_header",
+            &[
+                ("repos", &format_number(report.repos.len())),
+                ("bloated", &format_bytes(report.total_bloated_git_bytes)),
+                ("worktrees", &format_number(report.worktrees.len())),
+                (
+                    "orphans",
+                    &format_bytes(report.total_orphaned_worktree_bytes),
+                ),
+            ],
+        )
     )
     .into_diagnostic()?;
 
     if report.repos.is_empty() && report.worktrees.is_empty() {
-        writeln!(out, "(no bloated repositories or worktrees detected)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.dev.git_hygiene_empty")).into_diagnostic()?;
         return Ok(());
     }
 
     if !report.worktrees.is_empty() {
         writeln!(out).into_diagnostic()?;
-        writeln!(out, "== Git Worktrees ({}) ==", report.worktrees.len()).into_diagnostic()?;
         writeln!(
             out,
-            "{:<10} {:<20} {:<18} {:>10}  WORKTREE PATH",
-            "STATUS", "NAME", "BRANCH", "SIZE"
+            "{}",
+            cli_tr_fmt(
+                "cli.dev.worktrees_header",
+                &[("count", &format_number(report.worktrees.len()))],
+            )
+        )
+        .into_diagnostic()?;
+        writeln!(
+            out,
+            "{} {} {} {:>10}  {}",
+            pad_display(cli_tr("cli.dev.col_status"), 10),
+            pad_display(cli_tr("cli.dev.col_name"), 20),
+            pad_display(cli_tr("cli.dev.col_branch"), 18),
+            cli_tr("cli.dev.col_size"),
+            cli_tr("cli.dev.col_wt_path"),
         )
         .into_diagnostic()?;
         for wt in &report.worktrees {
             let status = if wt.is_orphaned {
-                "ORPHANED"
+                cli_tr("cli.dev.wt_orphaned")
             } else if wt.is_prunable {
-                "PRUNABLE"
+                cli_tr("cli.dev.wt_prunable")
             } else {
-                "active"
+                cli_tr("cli.dev.wt_active")
             };
             let agent_badge = if wt.is_stale_agent_worktree {
-                " [stale-agent]"
+                cli_tr("cli.dev.wt_stale_agent")
             } else {
                 ""
             };
             writeln!(
                 out,
-                "{:<10} {} {} {:>10}  {}{}",
-                status,
+                "{} {} {} {:>10}  {}{}",
+                pad_display(status, 10),
                 pad_display(&wt.worktree_name, 20),
                 pad_display(wt.branch.as_deref().unwrap_or("-"), 18),
                 format_bytes(wt.size_bytes),
@@ -487,23 +649,40 @@ pub(crate) fn write_git_hygiene_human(
 
     if !report.repos.is_empty() {
         writeln!(out).into_diagnostic()?;
-        writeln!(out, "== Git Repositories ({}) ==", report.repos.len()).into_diagnostic()?;
         writeln!(
             out,
-            "{:<16} {:<8} {:>10} {:>10} {:>8}  REPO ROOT",
-            "BRANCH", "STATE", ".GIT", "OBJECTS", "LOOSE"
+            "{}",
+            cli_tr_fmt(
+                "cli.dev.repos_header",
+                &[("count", &format_number(report.repos.len()))],
+            )
+        )
+        .into_diagnostic()?;
+        writeln!(
+            out,
+            "{} {} {:>10} {:>10} {:>8}  {}",
+            pad_display(cli_tr("cli.dev.col_branch"), 16),
+            pad_display(cli_tr("cli.dev.col_state"), 8),
+            ".GIT",
+            cli_tr("cli.dev.col_objects"),
+            cli_tr("cli.dev.col_loose"),
+            cli_tr("cli.dev.col_repo_root"),
         )
         .into_diagnostic()?;
         for repo in &report.repos {
-            let state = if repo.is_dirty { "dirty" } else { "clean" };
+            let state = cli_tr(if repo.is_dirty {
+                "cli.dev.repo_dirty"
+            } else {
+                "cli.dev.repo_clean"
+            });
             writeln!(
                 out,
-                "{} {:<8} {:>10} {:>10} {:>8}  {}",
+                "{} {} {:>10} {:>10} {:>8}  {}",
                 pad_display(repo.branch.as_deref().unwrap_or("-"), 16),
-                state,
+                pad_display(state, 8),
                 format_bytes(repo.git_dir_bytes),
                 format_bytes(repo.objects_bytes),
-                repo.loose_objects_estimate,
+                format_number(repo.loose_objects_estimate),
                 repo.repo_root.display()
             )
             .into_diagnostic()?;
@@ -528,7 +707,15 @@ async fn run_dev_infra(
             CoreEvent::DevInfraReady(inv) => Some(*inv),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit DevInfraReady event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "DevInfraReady")],
+                )
+            )
+        })?;
 
     if json {
         return write_json(out, &inventory);
@@ -540,21 +727,29 @@ pub(crate) fn write_dev_infra_human(
     out: &mut dyn Write,
     inv: &DevInfraInventory,
 ) -> miette::Result<()> {
-    writeln!(out, "Developer Infrastructure Inventory").into_diagnostic()?;
+    writeln!(out, "{}", cli_tr("cli.dev.infra_header")).into_diagnostic()?;
 
     // 1. Xcode
     writeln!(out).into_diagnostic()?;
     writeln!(
         out,
-        "== Xcode & CoreSimulator (total: {}, reclaimable: {}, unavailable sims: {}, runtime DMGs: {}) ==",
-        format_bytes(inv.xcode.total_bytes),
-        format_bytes(inv.xcode.reclaimable_bytes),
-        inv.xcode.unavailable_simulator_count,
-        inv.xcode.runtime_dmg_count
+        "{}",
+        cli_tr_fmt(
+            "cli.dev.xcode_header",
+            &[
+                ("total", &format_bytes(inv.xcode.total_bytes)),
+                ("reclaimable", &format_bytes(inv.xcode.reclaimable_bytes)),
+                (
+                    "sims",
+                    &format_number(inv.xcode.unavailable_simulator_count),
+                ),
+                ("dmgs", &format_number(inv.xcode.runtime_dmg_count)),
+            ],
+        )
     )
     .into_diagnostic()?;
     if inv.xcode.entries.is_empty() {
-        writeln!(out, "(no Xcode artifacts detected)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.dev.xcode_empty")).into_diagnostic()?;
     } else {
         for e in &inv.xcode.entries {
             writeln!(
@@ -574,15 +769,26 @@ pub(crate) fn write_dev_infra_human(
     writeln!(out).into_diagnostic()?;
     writeln!(
         out,
-        "== Android SDK / NDK / AVD / Gradle (total: {}, NDK count: {}, AVD count: {}, Gradle dists: {}) ==",
-        format_bytes(inv.android_gradle.total_bytes),
-        inv.android_gradle.ndk_versions.len(),
-        inv.android_gradle.avd_names.len(),
-        inv.android_gradle.gradle_dist_count
+        "{}",
+        cli_tr_fmt(
+            "cli.dev.android_header",
+            &[
+                ("total", &format_bytes(inv.android_gradle.total_bytes)),
+                (
+                    "ndks",
+                    &format_number(inv.android_gradle.ndk_versions.len()),
+                ),
+                ("avds", &format_number(inv.android_gradle.avd_names.len())),
+                (
+                    "gradle",
+                    &format_number(inv.android_gradle.gradle_dist_count),
+                ),
+            ],
+        )
     )
     .into_diagnostic()?;
     if inv.android_gradle.entries.is_empty() {
-        writeln!(out, "(no Android/Gradle artifacts detected)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.dev.android_empty")).into_diagnostic()?;
     } else {
         for e in &inv.android_gradle.entries {
             writeln!(
@@ -602,30 +808,53 @@ pub(crate) fn write_dev_infra_human(
     writeln!(out).into_diagnostic()?;
     writeln!(
         out,
-        "== Toolchains & Hardlink CAS (apparent: {}, dedup: {}, hardlink saved: {}) ==",
-        format_bytes(inv.toolchains.total_apparent_bytes),
-        format_bytes(inv.toolchains.total_dedup_bytes),
-        format_bytes(inv.toolchains.total_hardlink_saved_bytes)
+        "{}",
+        cli_tr_fmt(
+            "cli.dev.toolchains_header",
+            &[
+                (
+                    "apparent",
+                    &format_bytes(inv.toolchains.total_apparent_bytes),
+                ),
+                ("dedup", &format_bytes(inv.toolchains.total_dedup_bytes)),
+                (
+                    "saved",
+                    &format_bytes(inv.toolchains.total_hardlink_saved_bytes),
+                ),
+            ],
+        )
     )
     .into_diagnostic()?;
     if inv.toolchains.entries.is_empty() {
-        writeln!(out, "(no toolchain stores detected)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.dev.toolchains_empty")).into_diagnostic()?;
     } else {
         writeln!(
             out,
-            "  {:<32} {:>10} {:>10} {:>10} {:<5} PATH",
-            "STORE", "APPARENT", "DEDUP", "SAVED", "CAS"
+            "  {} {:>10} {:>10} {:>10} {} {}",
+            pad_display(cli_tr("cli.dev.col_store"), 32),
+            cli_tr("cli.dev.col_apparent"),
+            cli_tr("cli.dev.col_dedup"),
+            cli_tr("cli.dev.col_saved"),
+            pad_display(cli_tr("cli.dev.col_cas"), 5),
+            cli_tr("cli.dev.col_path"),
         )
         .into_diagnostic()?;
         for t in &inv.toolchains.entries {
             writeln!(
                 out,
-                "  {} {:>10} {:>10} {:>10} {:<5} {}",
+                "  {} {:>10} {:>10} {:>10} {} {}",
                 pad_display(&t.name, 32),
                 format_bytes(t.apparent_bytes),
                 format_bytes(t.dedup_bytes),
                 format_bytes(t.hardlink_saved_bytes),
-                if t.uses_hardlink_cas { "yes" } else { "no" },
+                pad_display(
+                    cli_tr(if t.uses_hardlink_cas {
+                        "cli.common.yes"
+                    } else {
+                        "cli.common.no"
+                    }),
+                    5,
+                ),
                 t.path.display()
             )
             .into_diagnostic()?;
@@ -638,59 +867,121 @@ pub(crate) fn write_dev_infra_human(
         .containers
         .runtime
         .map(|r| format!("{r:?}"))
-        .unwrap_or_else(|| "None".to_string());
+        .unwrap_or_else(|| cli_tr("cli.common.none").to_string());
     writeln!(
         out,
-        "== Containers (runtime: {runtime_label}, total reclaimable: {}) ==",
-        format_bytes(inv.containers.total_reclaimable_bytes)
+        "{}",
+        cli_tr_fmt(
+            "cli.dev.containers_header",
+            &[
+                ("runtime", &runtime_label),
+                (
+                    "reclaimable",
+                    &format_bytes(inv.containers.total_reclaimable_bytes),
+                ),
+            ],
+        )
     )
     .into_diagnostic()?;
+    let builders_str = if inv.containers.inactive_buildx_builders.is_empty() {
+        cli_tr("cli.common.none").to_string()
+    } else {
+        inv.containers.inactive_buildx_builders.join(", ")
+    };
     writeln!(
         out,
-        "  Images: {} | Containers: {} | Volumes: {} | BuildKit: {} | Inactive builders: {}",
-        format_bytes(inv.containers.images_reclaimable_bytes),
-        format_bytes(inv.containers.containers_reclaimable_bytes),
-        format_bytes(inv.containers.volumes_reclaimable_bytes),
-        format_bytes(inv.containers.buildx_reclaimable_bytes),
-        if inv.containers.inactive_buildx_builders.is_empty() {
-            "none".to_string()
-        } else {
-            inv.containers.inactive_buildx_builders.join(", ")
-        }
+        "{}",
+        cli_tr_fmt(
+            "cli.dev.containers_breakdown",
+            &[
+                (
+                    "images",
+                    &format_bytes(inv.containers.images_reclaimable_bytes),
+                ),
+                (
+                    "containers",
+                    &format_bytes(inv.containers.containers_reclaimable_bytes),
+                ),
+                (
+                    "volumes",
+                    &format_bytes(inv.containers.volumes_reclaimable_bytes),
+                ),
+                (
+                    "buildkit",
+                    &format_bytes(inv.containers.buildx_reclaimable_bytes),
+                ),
+                ("builders", &builders_str),
+            ],
+        )
     )
     .into_diagnostic()?;
     for note in &inv.containers.notes {
-        writeln!(out, "  Note: {note}").into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.dev.note_line", &[("note", note)])
+        )
+        .into_diagnostic()?;
     }
 
     // 5. VM Virtual Disks & Compaction Guidance
     writeln!(out).into_diagnostic()?;
     writeln!(
         out,
-        "== VM Virtual Disks (apparent: {}, physical: {}) ==",
-        format_bytes(inv.vm_disks.total_apparent_bytes),
-        format_bytes(inv.vm_disks.total_physical_bytes)
+        "{}",
+        cli_tr_fmt(
+            "cli.dev.vm_header",
+            &[
+                ("apparent", &format_bytes(inv.vm_disks.total_apparent_bytes)),
+                ("physical", &format_bytes(inv.vm_disks.total_physical_bytes)),
+            ],
+        )
     )
     .into_diagnostic()?;
     if inv.vm_disks.disks.is_empty() {
-        writeln!(out, "(no VM virtual disk images detected)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.dev.vm_empty")).into_diagnostic()?;
     } else {
         for d in &inv.vm_disks.disks {
             writeln!(
                 out,
-                "  [{:?}] {} apparent={} physical={} reclaimable~={}",
-                d.runtime,
-                d.label,
-                format_bytes(d.apparent_bytes),
-                format_bytes(d.physical_bytes),
-                format_bytes(d.reclaimable_estimate_bytes)
+                "{}",
+                cli_tr_fmt(
+                    "cli.dev.vm_disk_line",
+                    &[
+                        ("runtime", &format!("{:?}", d.runtime)),
+                        ("label", &d.label),
+                        ("apparent", &format_bytes(d.apparent_bytes)),
+                        ("physical", &format_bytes(d.physical_bytes)),
+                        ("reclaimable", &format_bytes(d.reclaimable_estimate_bytes),),
+                    ],
+                )
             )
             .into_diagnostic()?;
-            writeln!(out, "    Path: {}", d.path.display()).into_diagnostic()?;
             writeln!(
                 out,
-                "    Compaction ({}, shutdown_required={}): {}",
-                d.compaction_plan.tool, d.compaction_plan.requires_shutdown, d.compaction_plan.note
+                "{}",
+                cli_tr_fmt(
+                    "cli.dev.vm_path_line",
+                    &[("path", &d.path.display().to_string())],
+                )
+            )
+            .into_diagnostic()?;
+            let shutdown_label = cli_tr(if d.compaction_plan.requires_shutdown {
+                "cli.common.yes"
+            } else {
+                "cli.common.no"
+            });
+            writeln!(
+                out,
+                "{}",
+                cli_tr_fmt(
+                    "cli.dev.vm_compaction_line",
+                    &[
+                        ("tool", &d.compaction_plan.tool),
+                        ("shutdown", shutdown_label),
+                        ("note", &d.compaction_plan.note),
+                    ],
+                )
             )
             .into_diagnostic()?;
             for cmd in &d.compaction_plan.commands {
@@ -699,7 +990,12 @@ pub(crate) fn write_dev_infra_human(
         }
     }
     for adv in &inv.vm_disks.advisories {
-        writeln!(out, "  Advisory: {adv}").into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.dev.advisory_line", &[("adv", adv)])
+        )
+        .into_diagnostic()?;
     }
 
     Ok(())
@@ -720,12 +1016,10 @@ async fn run_dev_worktree_dedupe(
         let scope = repo_root
             .as_ref()
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "discovered Git repositories".to_string());
-        let prompt = format!(
-            "CoW-reflink deduplicate identical node_modules/.venv/target files across sibling worktrees in {scope}?"
-        );
+            .unwrap_or_else(|| cli_tr("cli.dev.dedupe_scope_discovered").to_string());
+        let prompt = cli_tr_fmt("cli.dev.dedupe_prompt", &[("scope", &scope)]);
         if !confirm.confirm_action(&prompt, "dev worktree-dedupe")? {
-            return Err(miette!("worktree-dedupe aborted by user"));
+            return Err(CliExitError::cancelled(cli_tr("cli.dev.dedupe_aborted")).into());
         }
     }
 
@@ -740,7 +1034,15 @@ async fn run_dev_worktree_dedupe(
             CoreEvent::WorktreeReflinkDedupeCompleted(r) => Some(*r),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit WorktreeReflinkDedupeCompleted event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "WorktreeReflinkDedupeCompleted")],
+                )
+            )
+        })?;
 
     if json {
         return write_json(out, &report);
@@ -752,32 +1054,58 @@ fn write_worktree_dedupe_human(
     out: &mut dyn Write,
     report: &WorktreeReflinkReport,
 ) -> miette::Result<()> {
+    let dry_run_label = cli_tr(if report.dry_run {
+        "cli.common.yes"
+    } else {
+        "cli.common.no"
+    });
     writeln!(
         out,
-        "Worktree CoW Reflink Deduplication (dry_run: {}, worktrees_scanned: {}, deduped_files: {}, already_shared: {}, unsupported: {}, failed: {}, reclaimed: {})",
-        report.dry_run,
-        report.scanned_worktrees,
-        report.files_deduplicated,
-        report.files_already_shared,
-        report.files_skipped_unsupported,
-        report.files_failed,
-        format_bytes(report.total_reclaimed_bytes)
+        "{}",
+        cli_tr_fmt(
+            "cli.dev.dedupe_header",
+            &[
+                ("dry_run", dry_run_label),
+                ("scanned", &format_number(report.scanned_worktrees)),
+                ("deduped", &format_number(report.files_deduplicated)),
+                ("shared", &format_number(report.files_already_shared)),
+                (
+                    "unsupported",
+                    &format_number(report.files_skipped_unsupported),
+                ),
+                ("failed", &format_number(report.files_failed)),
+                ("reclaimed", &format_bytes(report.total_reclaimed_bytes)),
+            ],
+        )
     )
     .into_diagnostic()?;
 
     for cluster in &report.clusters {
         writeln!(
             out,
-            "  Repo: {} (worktrees: {}, eligible: {}, deduped: {}, reclaimed: {})",
-            cluster.repo_root.display(),
-            cluster.worktrees_inspected,
-            cluster.eligible_worktrees.len(),
-            cluster.files_deduplicated,
-            format_bytes(cluster.reclaimed_bytes)
+            "{}",
+            cli_tr_fmt(
+                "cli.dev.dedupe_repo_line",
+                &[
+                    ("repo", &cluster.repo_root.display().to_string()),
+                    ("inspected", &format_number(cluster.worktrees_inspected)),
+                    ("eligible", &format_number(cluster.eligible_worktrees.len()),),
+                    ("deduped", &format_number(cluster.files_deduplicated)),
+                    ("reclaimed", &format_bytes(cluster.reclaimed_bytes)),
+                ],
+            )
         )
         .into_diagnostic()?;
         for (wt, reason) in &cluster.skipped_worktrees {
-            writeln!(out, "    skipped {}: {reason}", wt.display()).into_diagnostic()?;
+            writeln!(
+                out,
+                "{}",
+                cli_tr_fmt(
+                    "cli.dev.dedupe_skipped_wt",
+                    &[("path", &wt.display().to_string()), ("reason", reason)],
+                )
+            )
+            .into_diagnostic()?;
         }
     }
 
@@ -787,12 +1115,25 @@ fn write_worktree_dedupe_human(
             .iter()
             .all(|c| !c.skipped_worktrees.iter().any(|(p, _)| p == wt))
         {
-            writeln!(out, "  skipped {}: {reason}", wt.display()).into_diagnostic()?;
+            writeln!(
+                out,
+                "{}",
+                cli_tr_fmt(
+                    "cli.dev.dedupe_skipped_top",
+                    &[("path", &wt.display().to_string()), ("reason", reason)],
+                )
+            )
+            .into_diagnostic()?;
         }
     }
 
     for warn in &report.warnings {
-        writeln!(out, "  warning: {warn}").into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.dev.dedupe_warning", &[("warn", warn)])
+        )
+        .into_diagnostic()?;
     }
 
     Ok(())
@@ -840,7 +1181,7 @@ async fn run_dev_worktree_create(
             "{}",
             outcome
                 .error
-                .unwrap_or_else(|| "worktree creation failed".to_string())
+                .unwrap_or_else(|| cli_tr("cli.dev.wt_create_failed").to_string())
         ));
     }
     Ok(())
@@ -850,23 +1191,65 @@ fn write_worktree_create_human(
     out: &mut dyn Write,
     outcome: &AgentWorktreeCreateOutcome,
 ) -> miette::Result<()> {
+    let succeeded_label = cli_tr(if outcome.succeeded {
+        "cli.common.yes"
+    } else {
+        "cli.common.no"
+    });
+    let files_str = cli_tr_plural_fmt(
+        "cli.unit.files",
+        usize::try_from(outcome.cow_seeded_files).unwrap_or(usize::MAX),
+        &[("count", &format_number(outcome.cow_seeded_files))],
+    );
     writeln!(
         out,
-        "Agent Git Worktree Create (succeeded: {}, branch: {})",
-        outcome.succeeded, outcome.plan.branch
+        "{}",
+        cli_tr_fmt(
+            "cli.dev.wt_create_header",
+            &[
+                ("succeeded", succeeded_label),
+                ("branch", &outcome.plan.branch),
+            ],
+        )
     )
     .into_diagnostic()?;
-    writeln!(out, "  Repo:        {}", outcome.plan.repo_root.display()).into_diagnostic()?;
-    writeln!(out, "  Target:      {}", outcome.plan.target_path.display()).into_diagnostic()?;
     writeln!(
         out,
-        "  CoW seeded:  {} file(s), {}",
-        outcome.cow_seeded_files,
-        format_bytes(outcome.cow_seeded_bytes)
+        "{}",
+        cli_tr_fmt(
+            "cli.dev.wt_create_repo",
+            &[("repo", &outcome.plan.repo_root.display().to_string())],
+        )
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.dev.wt_create_target",
+            &[("target", &outcome.plan.target_path.display().to_string())],
+        )
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.dev.wt_create_cow",
+            &[
+                ("files", &files_str),
+                ("bytes", &format_bytes(outcome.cow_seeded_bytes)),
+            ],
+        )
     )
     .into_diagnostic()?;
     if let Some(ref err) = outcome.error {
-        writeln!(out, "  Error:       {err}").into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.dev.wt_create_err", &[("err", err)])
+        )
+        .into_diagnostic()?;
     }
     Ok(())
 }
@@ -916,13 +1299,20 @@ async fn run_dev_worktree_prune(
     }
 
     if !yes {
-        let prompt = format!(
-            "Prune {} stale/orphaned Git worktree(s) ({})?",
+        let wts_str = cli_tr_plural_fmt(
+            "cli.unit.worktrees",
             clean_items.len(),
-            format_bytes(plan.reclaimable_bytes)
+            &[("count", &format_number(clean_items.len()))],
+        );
+        let prompt = cli_tr_fmt(
+            "cli.dev.wt_prune_prompt",
+            &[
+                ("worktrees", &wts_str),
+                ("bytes", &format_bytes(plan.reclaimable_bytes)),
+            ],
         );
         if !confirm.confirm_destructive(&prompt, DeletionMode::Trash)? {
-            return Err(miette!("worktree-prune aborted by user"));
+            return Err(CliExitError::cancelled(cli_tr("cli.dev.wt_prune_aborted")).into());
         }
     }
 
@@ -954,31 +1344,42 @@ fn write_worktree_prune_human(
     out: &mut dyn Write,
     output: &WorktreePruneOutput,
 ) -> miette::Result<()> {
+    let dry_run_label = cli_tr(if output.dry_run {
+        "cli.common.yes"
+    } else {
+        "cli.common.no"
+    });
     writeln!(
         out,
-        "Agent Git Worktree Prune (repo: {}, dry_run: {}, prunable: {}, protected: {}, reclaimable: {})",
-        output.plan.repo_root.display(),
-        output.dry_run,
-        output.plan.prunable_count,
-        output.plan.protected_count,
-        format_bytes(output.plan.reclaimable_bytes)
+        "{}",
+        cli_tr_fmt(
+            "cli.dev.wt_prune_header",
+            &[
+                ("repo", &output.plan.repo_root.display().to_string()),
+                ("dry_run", dry_run_label),
+                ("prunable", &format_number(output.plan.prunable_count)),
+                ("protected", &format_number(output.plan.protected_count)),
+                ("reclaimable", &format_bytes(output.plan.reclaimable_bytes)),
+            ],
+        )
     )
     .into_diagnostic()?;
 
     for cand in &output.plan.candidates {
-        let tag = if cand.prune_eligible {
-            "[PRUNE]"
+        let tag = cli_tr(if cand.prune_eligible {
+            "cli.dev.wt_tag_prune"
         } else {
-            "[KEEP]"
-        };
+            "cli.dev.wt_tag_keep"
+        });
         let note = if cand.protection_reasons.is_empty() {
-            "eligible".to_string()
+            cli_tr("cli.dev.wt_eligible").to_string()
         } else {
             cand.protection_reasons.join("; ")
         };
         writeln!(
             out,
-            "  {tag:<7} {} ({}) — {note}",
+            "  {} {} ({}) — {note}",
+            pad_display(tag, 7),
             cand.worktree.worktree_name,
             cand.worktree.worktree_path.display()
         )

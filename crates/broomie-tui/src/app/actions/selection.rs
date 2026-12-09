@@ -7,7 +7,7 @@ use broomie_core::cleaners::{
 use broomie_core::{CoreCommand, SafetyGuard, ScanProfile};
 
 use crate::action::Action;
-use crate::i18n::{tr, tr_fmt, tr_pick};
+use crate::i18n::{tr, tr_args, tr_fmt, tr_plural_fmt};
 
 use crate::app::state::{
     AgentsSubView, AppState, BusyOp, CleanerSubView, ConfirmAction, DevSubView, DiskSubView,
@@ -221,12 +221,11 @@ impl AppState {
                 {
                     let len = self.collector_basket.len();
                     self.disk_basket_selected = clamp_index(self.disk_basket_selected, len);
-                    let msg = tr_pick(
+                    let msg = tr_args(
                         self.language,
-                        &format!("Removed from Collector Basket: {}", path.display()),
-                        &format!("Đã xóa khỏi Giỏ thu gom: {}", path.display()),
-                    )
-                    .to_string();
+                        "tui.action.removed_from_collector_basket",
+                        &[&path.display().to_string()],
+                    );
                     self.set_banner(StatusLevel::Info, msg);
                 }
                 Vec::new()
@@ -492,11 +491,8 @@ impl AppState {
                                 self.selected_os_trace_ids.insert(id.clone());
                             }
                         } else {
-                            let msg = tr_pick(
-                                self.language,
-                                "Audit-only trace (shell history is never auto-deleted).",
-                                "Mục chỉ kiểm tra (lịch sử shell không bao giờ tự động xóa).",
-                            );
+                            let msg =
+                                tr(self.language, "tui.action.audit_only_trace_shell_history");
                             self.set_banner(StatusLevel::Info, msg);
                         }
                     }
@@ -697,12 +693,11 @@ impl AppState {
                 {
                     let len = self.collector_basket.len();
                     self.disk_basket_selected = clamp_index(self.disk_basket_selected, len);
-                    let msg = tr_pick(
+                    let msg = tr_args(
                         self.language,
-                        &format!("Removed from Collector Basket: {}", path.display()),
-                        &format!("Đã xóa khỏi Giỏ thu gom: {}", path.display()),
-                    )
-                    .to_string();
+                        "tui.action.removed_from_collector_basket",
+                        &[&path.display().to_string()],
+                    );
                     self.set_banner(StatusLevel::Info, msg);
                 }
                 Vec::new()
@@ -858,23 +853,18 @@ impl AppState {
                 self.selected_os_trace_ids.insert(id);
             }
             let added = self.selected_os_trace_ids.len().saturating_sub(before);
-            let msg = tr_pick(
-                self.language,
-                &format!("Selected {added} safe OS trace(s)."),
-                &format!("Đã chọn {added} dấu vết HĐH an toàn."),
-            )
-            .to_string();
+            let msg = tr_plural_fmt(self.language, "tui_p.selected_safe_os_traces", added, &[]);
             self.set_banner(StatusLevel::Success, msg);
             return;
         }
         if self.active_tab == TabId::DevCaches && self.dev_subview == DevSubView::GitHygiene {
             let added = self.select_all_safe_worktrees();
-            let msg = tr_pick(
+            let msg = tr_plural_fmt(
                 self.language,
-                &format!("Selected {added} safe Git worktree(s)."),
-                &format!("Đã chọn {added} Git worktree an toàn."),
-            )
-            .to_string();
+                "tui_p.selected_safe_git_worktrees",
+                added,
+                &[],
+            );
             self.set_banner(StatusLevel::Success, msg);
             return;
         }
@@ -892,12 +882,12 @@ impl AppState {
                 self.selected_domain_names.insert(name);
             }
             let added = self.selected_domain_names.len().saturating_sub(before);
-            let msg = tr_pick(
+            let msg = tr_plural_fmt(
                 self.language,
-                &format!("Selected {added} unprotected domain(s)."),
-                &format!("Đã chọn {added} tên miền chưa bảo vệ."),
-            )
-            .to_string();
+                "tui_p.selected_unprotected_domains",
+                added,
+                &[],
+            );
             self.set_banner(StatusLevel::Success, msg);
             return;
         }
@@ -918,12 +908,12 @@ impl AppState {
                 self.select_item_id(&id);
             }
             let added = self.selected_item_ids.len().saturating_sub(before);
-            let msg = tr_pick(
+            let msg = tr_plural_fmt(
                 self.language,
-                &format!("Selected {added} dehydrate-safe cloud cache item(s)."),
-                &format!("Đã chọn {added} mục cache đám mây an toàn giải phóng."),
-            )
-            .to_string();
+                "tui_p.selected_dehydrate_safe_cloud",
+                added,
+                &[],
+            );
             self.set_banner(StatusLevel::Success, msg);
             return;
         }
@@ -942,10 +932,13 @@ impl AppState {
                 .external_volume_selected_ids
                 .len()
                 .saturating_sub(before);
-            self.set_banner(
-                StatusLevel::Success,
-                format!("Selected {added} safe external volume item(s)."),
+            let msg = tr_plural_fmt(
+                self.language,
+                "tui_p.selected_safe_external_items",
+                added,
+                &[],
             );
+            self.set_banner(StatusLevel::Success, msg);
             return;
         }
         if matches!(self.active_tab, TabId::AppsUpgrades | TabId::SystemSettings)
@@ -962,10 +955,13 @@ impl AppState {
                 self.selected_orphan_ids.insert(id);
             }
             let added = self.selected_orphan_ids.len().saturating_sub(before);
-            self.set_banner(
-                StatusLevel::Success,
-                format!("Selected {added} high-confidence orphan(s)."),
+            let msg = tr_plural_fmt(
+                self.language,
+                "tui_p.selected_high_conf_orphans",
+                added,
+                &[],
             );
+            self.set_banner(StatusLevel::Success, msg);
             return;
         }
         if matches!(self.active_tab, TabId::Disk | TabId::Dupes)
@@ -1008,12 +1004,12 @@ impl AppState {
                 }
             }
             let added = self.selected_agent_storage_ids.len().saturating_sub(before);
-            let msg = tr_pick(
+            let msg = tr_plural_fmt(
                 self.language,
-                &format!("Selected {added} safe stale agent storage item(s)."),
-                &format!("Đã chọn {added} mục lưu trữ Agent cũ an toàn."),
-            )
-            .to_string();
+                "tui_p.selected_safe_agent_storage",
+                added,
+                &[],
+            );
             self.set_banner(StatusLevel::Success, msg);
             return;
         }
@@ -1061,12 +1057,7 @@ impl AppState {
             }
         }
         let added = self.selected_item_ids.len().saturating_sub(before);
-        let msg = tr_pick(
-            self.language,
-            &format!("Selected {added} safe/stale items."),
-            &format!("Đã chọn {added} mục an toàn/cũ."),
-        )
-        .to_string();
+        let msg = tr_plural_fmt(self.language, "tui_p.selected_safe_stale_items", added, &[]);
         self.set_banner(StatusLevel::Success, msg);
     }
 }

@@ -7,7 +7,7 @@ use broomie_core::storage::{
 use broomie_core::{Language, ResolvedSupportedAgent, UiMode, resolve_supported_coding_agents};
 use tui_tree_widget::TreeState;
 
-use crate::i18n::tr_pick;
+use crate::i18n::tr;
 
 use super::*;
 
@@ -47,6 +47,17 @@ impl AgentsSubView {
             .filter(|v| v.visible_in(mode))
             .collect()
     }
+
+    pub fn label(self, lang: Language) -> &'static str {
+        match self {
+            Self::Agents => tr(lang, "tui_m.subview_agents"),
+            Self::UsageCost => tr(lang, "tui_m.subview_usage_cost"),
+            Self::McpSecurity => tr(lang, "tui_m.subview_mcp_security"),
+            Self::FlightRecorder => tr(lang, "tui_m.subview_flight_recorder"),
+            Self::Proposals => tr(lang, "tui_m.subview_proposals"),
+            Self::JunkRadar => tr(lang, "tui_m.subview_junk_radar"),
+        }
+    }
 }
 
 /// Execution-mode filter on `Junk Radar -> Audit`.
@@ -69,9 +80,9 @@ impl AuditModeFilter {
 
     pub fn label(self, lang: Language) -> &'static str {
         match self {
-            Self::All => tr_pick(lang, "Mode: All", "Chế độ: Tất cả"),
-            Self::DryRun => tr_pick(lang, "Mode: Dry-Run", "Chế độ: Chạy thử"),
-            Self::Live => tr_pick(lang, "Mode: Live", "Chế độ: Thật"),
+            Self::All => tr(lang, "tui.state.mode_all"),
+            Self::DryRun => tr(lang, "tui.state.mode_dry_run"),
+            Self::Live => tr(lang, "tui.state.mode_live"),
         }
     }
 }
@@ -98,10 +109,10 @@ impl AuditOutcomeFilter {
 
     pub fn label(self, lang: Language) -> &'static str {
         match self {
-            Self::All => tr_pick(lang, "Outcome: All", "Kết quả: Tất cả"),
-            Self::Succeeded => tr_pick(lang, "Succeeded", "Thành công"),
-            Self::Skipped => tr_pick(lang, "Skipped", "Bỏ qua"),
-            Self::Failed => tr_pick(lang, "Failed", "Lỗi"),
+            Self::All => tr(lang, "tui.state.outcome_all"),
+            Self::Succeeded => tr(lang, "uninstaller.batch_status_succeeded"),
+            Self::Skipped => tr(lang, "impact.skipped"),
+            Self::Failed => tr(lang, "tui_m.status_failed"),
         }
     }
 }

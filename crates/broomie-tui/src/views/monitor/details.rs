@@ -1,3 +1,4 @@
+use broomie_core::Language;
 use broomie_core::monitor::{BandwidthCaptureMode, BootPhaseKind, PsiResourceMetrics};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -9,10 +10,10 @@ use ratatui::widgets::{Block, BorderType, Borders, Cell, Paragraph, Row, Table, 
 
 use crate::app::{AppState, FocusPane, ProcessSort, clamp_index};
 use crate::components::widgets::{
-    compute_viewport_window, format_bytes, format_compact_bytes, format_rate,
+    compute_viewport_window, format_bytes_for, format_compact_bytes, format_rate_for,
     render_inline_search_bar, render_windowed_table, truncate_display,
 };
-use crate::i18n::{tr, tr_fmt, tr_pick};
+use crate::i18n::{tr, tr_fmt};
 use crate::theme::ThemePalette;
 
 /// Renders `[5] Monitor`: `80×24`-safe vertical layout with multi-column CPU core meters,
@@ -132,7 +133,7 @@ pub(super) fn render_compact_hw_net_detail(
                     format!(
                         "{} [{}] ",
                         report.device_id,
-                        format_smart_protocol(report.protocol)
+                        format_smart_protocol(report.protocol, state.language)
                     ),
                     Style::default().fg(palette.fg).add_modifier(Modifier::BOLD),
                 ),
@@ -405,8 +406,8 @@ pub(super) fn render_top_processes(frame: &mut Frame<'_>, area: Rect, state: &mu
                     format!("{:.1}%{pwr_suffix}", p.cpu_percent),
                     cpu_style,
                 )),
-                Cell::from(format_bytes(p.mem_bytes)),
-                Cell::from(format_rate(p.disk_write_bytes_per_sec)),
+                Cell::from(format_bytes_for(state.language, p.mem_bytes)),
+                Cell::from(format_rate_for(state.language, p.disk_write_bytes_per_sec)),
             ])
         })
         .collect();
@@ -506,7 +507,7 @@ pub(super) fn render_bandwidth_view(frame: &mut Frame<'_>, area: Rect, state: &m
             BandwidthCaptureMode::LinuxPacketCapNetRaw => {
                 tr(lang, "telemetry.bandwidth.cap_net_raw")
             }
-            BandwidthCaptureMode::Unavailable => tr_pick(lang, "Unavailable", "Không khả dụng"),
+            BandwidthCaptureMode::Unavailable => tr(lang, "helper.status_unavailable"),
         })
         .unwrap_or("—");
     let total_str = state
@@ -515,8 +516,8 @@ pub(super) fn render_bandwidth_view(frame: &mut Frame<'_>, area: Rect, state: &m
         .map(|bw| {
             format!(
                 "↓{} ↑{}",
-                format_rate(bw.total_rx_bytes_per_sec as f64),
-                format_rate(bw.total_tx_bytes_per_sec as f64)
+                format_rate_for(lang, bw.total_rx_bytes_per_sec as f64),
+                format_rate_for(lang, bw.total_tx_bytes_per_sec as f64)
             )
         })
         .unwrap_or_default();
@@ -619,8 +620,8 @@ pub(super) fn render_bandwidth_view(frame: &mut Frame<'_>, area: Rect, state: &m
                     Row::new(vec![
                         Cell::from(p.pid.to_string()),
                         Cell::from(p.process_name.clone()),
-                        Cell::from(format_rate(p.rx_bytes_per_sec as f64)),
-                        Cell::from(format_rate(p.tx_bytes_per_sec as f64)),
+                        Cell::from(format_rate_for(lang, p.rx_bytes_per_sec as f64)),
+                        Cell::from(format_rate_for(lang, p.tx_bytes_per_sec as f64)),
                         Cell::from(p.active_sockets.to_string()),
                     ])
                 })
@@ -719,7 +720,7 @@ pub(super) fn render_bandwidth_hosts_panel(
             BandwidthCaptureMode::LinuxPacketCapNetRaw => {
                 tr(lang, "telemetry.bandwidth.cap_net_raw")
             }
-            BandwidthCaptureMode::Unavailable => tr_pick(lang, "Unavailable", "Không khả dụng"),
+            BandwidthCaptureMode::Unavailable => tr(lang, "helper.status_unavailable"),
         };
         lines.push(Line::from(Span::styled(
             format!(" {mode_lbl} "),
@@ -738,8 +739,8 @@ pub(super) fn render_bandwidth_hosts_panel(
                 lang,
                 "tui.monitor.bw_total",
                 &[
-                    ("rx", &format_bytes(proc_entry.rx_bytes_total)),
-                    ("tx", &format_bytes(proc_entry.tx_bytes_total)),
+                    ("rx", &format_bytes_for(lang, proc_entry.rx_bytes_total)),
+                    ("tx", &format_bytes_for(lang, proc_entry.tx_bytes_total)),
                     ("sockets", &proc_entry.active_sockets.to_string()),
                 ],
             )));
@@ -748,8 +749,8 @@ pub(super) fn render_bandwidth_hosts_panel(
                 lines.push(Line::from(format!(
                     "  • {}{port}  ↓{} ↑{} ({} {})",
                     h.remote_host,
-                    format_rate(h.rx_bytes_per_sec as f64),
-                    format_rate(h.tx_bytes_per_sec as f64),
+                    format_rate_for(lang, h.rx_bytes_per_sec as f64),
+                    format_rate_for(lang, h.tx_bytes_per_sec as f64),
                     h.connections,
                     tr(lang, "tui.monitor.bw_conn"),
                 )));
@@ -768,8 +769,8 @@ pub(super) fn render_bandwidth_hosts_panel(
                 lines.push(Line::from(format!(
                     "  • {}{port}  ↓{} ↑{}",
                     h.remote_host,
-                    format_rate(h.rx_bytes_per_sec as f64),
-                    format_rate(h.tx_bytes_per_sec as f64),
+                    format_rate_for(lang, h.rx_bytes_per_sec as f64),
+                    format_rate_for(lang, h.tx_bytes_per_sec as f64),
                 )));
             }
         }
@@ -930,8 +931,14 @@ pub(super) fn render_sensors_view(frame: &mut Frame<'_>, area: Rect, state: &mut
                     .map(|b| format!("{b:.0}%"))
                     .unwrap_or_else(|| "—".to_string());
                 let vram = match (gpu.vram_used_bytes, gpu.vram_total_bytes) {
-                    (Some(u), Some(t)) => format!("{} / {}", format_bytes(u), format_bytes(t)),
-                    (Some(u), None) => format_bytes(u),
+                    (Some(u), Some(t)) => {
+                        format!(
+                            "{} / {}",
+                            format_bytes_for(lang, u),
+                            format_bytes_for(lang, t)
+                        )
+                    }
+                    (Some(u), None) => format_bytes_for(lang, u),
                     _ => "—".to_string(),
                 };
                 let temp = gpu
@@ -953,8 +960,8 @@ pub(super) fn render_sensors_view(frame: &mut Frame<'_>, area: Rect, state: &mut
                 pg.process_name,
                 pg.driver,
                 pg.engine,
-                format_bytes(pg.vram_bytes),
-                format_bytes(pg.gtt_bytes)
+                format_bytes_for(lang, pg.vram_bytes),
+                format_bytes_for(lang, pg.gtt_bytes)
             )));
         }
         lines.push(Line::from(""));
@@ -976,7 +983,7 @@ pub(super) fn render_sensors_view(frame: &mut Frame<'_>, area: Rect, state: &mut
                 .unwrap_or_else(|| "—".to_string());
             let mem = npu
                 .memory_used_bytes
-                .map(format_bytes)
+                .map(|b| format_bytes_for(lang, b))
                 .unwrap_or_else(|| "—".to_string());
             lines.push(Line::from(format!(
                 "  {}: {vendor} · {}: {model} · {}: {driver}",
@@ -1016,16 +1023,16 @@ pub(super) fn render_sensors_view(frame: &mut Frame<'_>, area: Rect, state: &mut
     crate::views::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
-pub(super) fn format_boot_phase_kind(kind: BootPhaseKind) -> &'static str {
+pub(super) fn format_boot_phase_kind(kind: BootPhaseKind, lang: Language) -> &'static str {
     match kind {
-        BootPhaseKind::Firmware => "Firmware",
-        BootPhaseKind::Bootloader => "Loader",
-        BootPhaseKind::Kernel => "Kernel",
-        BootPhaseKind::Initrd => "Initrd",
-        BootPhaseKind::Userspace => "Userspace",
-        BootPhaseKind::Service => "Service",
-        BootPhaseKind::Graphical => "Graphical",
-        BootPhaseKind::Other => "Other",
+        BootPhaseKind::Firmware => tr(lang, "tui_m.boot_phase_firmware"),
+        BootPhaseKind::Bootloader => tr(lang, "tui_m.boot_phase_loader"),
+        BootPhaseKind::Kernel => tr(lang, "tui_m.boot_phase_kernel"),
+        BootPhaseKind::Initrd => tr(lang, "tui_m.boot_phase_initrd"),
+        BootPhaseKind::Userspace => tr(lang, "tui_m.boot_phase_userspace"),
+        BootPhaseKind::Service => tr(lang, "tui_m.boot_phase_service"),
+        BootPhaseKind::Graphical => tr(lang, "tui_m.boot_phase_graphical"),
+        BootPhaseKind::Other => tr(lang, "tui_m.boot_phase_other"),
     }
 }
 
@@ -1086,10 +1093,16 @@ pub(super) fn render_boot_view(frame: &mut Frame<'_>, area: Rect, state: &mut Ap
             palette.muted_style(),
         ),
         Span::styled(
-            format!(
-                "{:.2}s ({} ms)",
-                report.total_boot_ms as f64 / 1000.0,
-                report.total_boot_ms
+            tr_fmt(
+                lang,
+                "tui_m.monitor_boot_total_ms",
+                &[
+                    (
+                        "secs",
+                        &format!("{:.2}", report.total_boot_ms as f64 / 1000.0),
+                    ),
+                    ("ms", &report.total_boot_ms.to_string()),
+                ],
             ),
             Style::default()
                 .fg(palette.accent)
@@ -1117,7 +1130,7 @@ pub(super) fn render_boot_view(frame: &mut Frame<'_>, area: Rect, state: &mut Ap
             BootPhaseKind::Service | BootPhaseKind::Other => palette.success,
         };
         let label = format!("{:<10}", truncate_display(&span.name, 10));
-        let stage_tag = format_boot_phase_kind(span.kind);
+        let stage_tag = format_boot_phase_kind(span.kind, lang);
         lines.push(Line::from(vec![
             Span::styled(format!(" {label} "), Style::default().fg(palette.fg)),
             Span::styled("·".repeat(pad_left), palette.subtle_border_style()),
@@ -1311,7 +1324,7 @@ pub(super) fn render_aggregated_apps(frame: &mut Frame<'_>, area: Rect, state: &
                 Cell::from(badge.to_string()),
                 Cell::from(g.process_count.to_string()),
                 Cell::from(format!("{:.1}%", g.total_cpu_percent)),
-                Cell::from(format_bytes(g.total_memory_bytes)),
+                Cell::from(format_bytes_for(lang, g.total_memory_bytes)),
                 Cell::from(format!(
                     "↓{} ↑{}",
                     format_compact_bytes(g.total_net_rx_bytes_per_sec),

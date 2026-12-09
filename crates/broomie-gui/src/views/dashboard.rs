@@ -16,8 +16,8 @@ use std::collections::HashMap;
 
 use broomie_core::cleaners::CleanerCategory;
 use broomie_core::monitor::{HealthGrade, SmartCareDeferReason, SystemHealthScore};
-use broomie_core::{AutoStartMode, BackendMode, DeletionMode, Language};
-use broomie_i18n::{tr, tr_args, tr_fmt, tr_pick};
+use broomie_core::{DeletionMode, Language};
+use broomie_i18n::{tr, tr_args, tr_fmt, tr_plural_fmt};
 use rune::{Color, Cx, El, Icon, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
     Button, ButtonSkin, ButtonVariant, ControlSize, Progress, ProgressMetrics, RollingText, State,
@@ -34,11 +34,12 @@ use crate::components::inspector::{
     bento_card, bento_card_hero, callout_banner, kv_row, metric_tile_v2, neutral_badge, status_pill,
 };
 use crate::state::{
-    AgentsSubView, GuiAction, GuiSection, GuiState, format_autostart_mode, format_bytes, format_os,
-    format_rate, format_runtime_mode_badge,
+    AgentsSubView, GuiAction, GuiSection, GuiState, format_autostart_mode_localized,
+    format_bytes_localized, format_cleaner_category_localized, format_deletion_mode_localized,
+    format_os, format_rate_localized, format_runtime_mode_badge_localized,
 };
 use crate::theme::BroomieTheme;
-use crate::views::cleaner::{empty_state_card, localized_cleaner_category};
+use crate::views::cleaner::empty_state_card;
 use crate::views::monitor::{StatusBarKind, status_bar_style};
 use crate::widgets::GuiHost;
 
@@ -55,15 +56,6 @@ fn format_health_grade(lang: Language, grade: HealthGrade) -> &'static str {
         HealthGrade::Fair => tr(lang, "gui.dash.health_grade_fair"),
         HealthGrade::Warning => tr(lang, "gui.dash.health_grade_warning"),
         HealthGrade::Critical => tr(lang, "gui.dash.health_grade_critical"),
-    }
-}
-
-fn localized_deletion_mode(lang: Language, mode: DeletionMode) -> &'static str {
-    match mode {
-        DeletionMode::DryRun => tr(lang, "delete_mode.dry_run"),
-        DeletionMode::Trash => tr(lang, "delete_mode.trash"),
-        DeletionMode::Permanent => tr(lang, "delete_mode.permanent"),
-        DeletionMode::Shred => tr(lang, "delete_mode.shred"),
     }
 }
 
@@ -85,68 +77,37 @@ fn localized_health_factor_detail(lang: Language, detail: &str) -> String {
         "Sensor unavailable" => tr(lang, "gui.dash.factor.no_sensor").to_string(),
         "No agent anomalies, normal I/O" => tr(lang, "gui.dash.factor.healthy_io").to_string(),
         other => {
-            if other.contains("% usage, load ") {
-                tr_pick(
+            if let Some((pct, load)) = other.split_once("% usage, load ") {
+                tr_fmt(
                     lang,
-                    other,
-                    &other.replace("% usage, load ", "% sử dụng, tải "),
+                    "gui_m.dash.factor_cpu_load",
+                    &[("pct", pct), ("load", load)],
                 )
-                .to_string()
-            } else if other.ends_with(", no swap") {
-                tr_pick(lang, other, &other.replace(", no swap", ", không có swap")).to_string()
-            } else if other.contains("% used (") && other.ends_with(" GiB free)") {
-                tr_pick(
+            } else if let Some(mem) = other.strip_suffix(", no swap") {
+                tr_fmt(lang, "gui_m.dash.factor_no_swap", &[("mem", mem)])
+            } else if let Some((pct, rest)) = other.split_once("% used (")
+                && let Some(free) = rest.strip_suffix(" GiB free)")
+            {
+                tr_fmt(
                     lang,
-                    other,
-                    &other
-                        .replace("% used (", "% đã dùng (còn trống ")
-                        .replace(" GiB free)", " GiB)"),
+                    "gui_m.dash.factor_disk_free",
+                    &[("pct", pct), ("free", free)],
                 )
-                .to_string()
-            } else if other.contains(" agent anomalies, ") {
-                tr_pick(
+            } else if let Some((count_s, rest)) = other
+                .split_once(" agent anomalies, ")
+                .or_else(|| other.split_once(" agent anomaly, "))
+            {
+                let count = count_s.trim().parse::<usize>().unwrap_or(1);
+                tr_plural_fmt(
                     lang,
-                    other,
-                    &other.replace(" agent anomalies, ", " agent bất thường, "),
+                    "gui_p.dash.factor_agent_anomalies",
+                    count,
+                    &[("rest", rest)],
                 )
-                .to_string()
-            } else if other.contains(" agent anomaly, ") {
-                tr_pick(
-                    lang,
-                    other,
-                    &other.replace(" agent anomaly, ", " agent bất thường, "),
-                )
-                .to_string()
             } else {
                 other.to_string()
             }
         }
-    }
-}
-
-fn localized_runtime_mode_badge(lang: Language, mode: &BackendMode) -> String {
-    match mode {
-        BackendMode::Standalone => tr(lang, "hud.mode_standalone").to_string(),
-        BackendMode::Daemon {
-            pid, active_jobs, ..
-        } => {
-            if *active_jobs == 0 {
-                format!("Daemon • PID {pid}")
-            } else {
-                let en = format_runtime_mode_badge(mode);
-                let vi = format!("Daemon • PID {pid} • {active_jobs} tác vụ");
-                tr_pick(lang, &en, &vi).to_string()
-            }
-        }
-    }
-}
-
-fn localized_autostart_mode(lang: Language, mode: AutoStartMode) -> &'static str {
-    let en = format_autostart_mode(mode);
-    match mode {
-        AutoStartMode::Daemon => tr_pick(lang, en, tr(lang, "gui.dash.autostart_daemon")),
-        AutoStartMode::Gui => tr_pick(lang, en, "Ứng dụng Desktop"),
-        AutoStartMode::Sentinel => tr_pick(lang, en, tr(lang, "gui.dash.autostart_sentinel")),
     }
 }
 
@@ -260,8 +221,8 @@ fn render_context_banners<S: GuiHost>(
                         &[
                             &a.mount_point,
                             &format!("{:.1}", a.free_percent),
-                            &format_bytes(a.available_bytes),
-                            &format_bytes(a.total_bytes),
+                            &format_bytes_localized(lang, a.available_bytes),
+                            &format_bytes_localized(lang, a.total_bytes),
                             &a.threshold_percent.to_string(),
                         ],
                     )
@@ -331,11 +292,7 @@ fn render_context_banners<S: GuiHost>(
             theme,
             "dashboard-mcp-storm-banner",
             tr(lang, "agents.duplicate_mcp_storm"),
-            tr_fmt(
-                lang,
-                "gui.dash.duplicate_mcp_server_group_s",
-                &[("count", &count.to_string())],
-            ),
+            tr_plural_fmt(lang, "gui_p.dash.dup_mcp_groups", count, &[]),
             k.c.danger.fg,
             k.c.danger.bg,
             k.c.danger.border,
@@ -572,17 +529,14 @@ fn render_smart_care_card<S: GuiHost>(
         .unwrap_or(0);
     if hero_bytes > 0 {
         let pulse_caption = if let Some(rep) = &state.smart_care_report {
-            tr_args(
+            tr_plural_fmt(
                 lang,
-                "gui.dash.safe_item_s_ready",
-                &[&rep.safe_clean_items.len().to_string()],
+                "gui_p.dash.safe_items_ready",
+                rep.safe_clean_items.len(),
+                &[],
             )
         } else if let Some(scan) = &state.scan_summary {
-            tr_args(
-                lang,
-                "gui.dash.scanned_item_s",
-                &[&scan.items.len().to_string()],
-            )
+            tr_plural_fmt(lang, "gui_p.dash.scanned_items", scan.items.len(), &[])
         } else {
             String::new()
         };
@@ -594,12 +548,15 @@ fn render_smart_care_card<S: GuiHost>(
                 .center_y()
                 .flex_wrap()
                 .child(
-                    RollingText::new("dash-hero-reclaimable-rolling", format_bytes(hero_bytes))
-                        .font(theme.ty_hero)
-                        .color(k.c.text_accent)
-                        .duration(0.45)
-                        .reduced_motion(reduced_motion)
-                        .build(k),
+                    RollingText::new(
+                        "dash-hero-reclaimable-rolling",
+                        format_bytes_localized(lang, hero_bytes),
+                    )
+                    .font(theme.ty_hero)
+                    .color(k.c.text_accent)
+                    .duration(0.45)
+                    .reduced_motion(reduced_motion)
+                    .build(k),
                 )
                 .child(neutral_badge(theme, pulse_caption)),
         );
@@ -627,13 +584,14 @@ fn render_smart_care_card<S: GuiHost>(
             .child(kv_row(
                 theme,
                 tr(lang, "gui.dash.safe_reclaimable"),
-                tr_args(
+                tr_plural_fmt(
                     lang,
-                    "gui.dash.item_s",
-                    &[
-                        &format_bytes(report.safe_reclaimable_bytes),
-                        &report.safe_clean_items.len().to_string(),
-                    ],
+                    "gui_p.dash.items_size",
+                    report.safe_clean_items.len(),
+                    &[(
+                        "bytes",
+                        &format_bytes_localized(lang, report.safe_reclaimable_bytes),
+                    )],
                 ),
                 true,
             ))
@@ -703,7 +661,10 @@ fn render_smart_care_card<S: GuiHost>(
                 &[
                     ("pre", &pre),
                     ("post", &post),
-                    ("0", &format_bytes(res.clean_summary.freed_bytes)),
+                    (
+                        "0",
+                        &format_bytes_localized(lang, res.clean_summary.freed_bytes),
+                    ),
                     ("1", &res.clean_summary.succeeded_count.to_string()),
                     ("2", &res.clean_summary.skipped_count.to_string()),
                     ("3", &res.clean_summary.failed_count.to_string()),
@@ -780,8 +741,8 @@ fn render_smart_care_card<S: GuiHost>(
             };
             let pill_label = format!(
                 "{}: {}",
-                localized_cleaner_category(lang, cat),
-                format_bytes(bytes)
+                format_cleaner_category_localized(lang, cat),
+                format_bytes_localized(lang, bytes)
             );
             seg_bar = seg_bar.child(
                 el().grow((bytes as f32).max(1.0))
@@ -819,8 +780,8 @@ fn render_smart_care_card<S: GuiHost>(
     smart_body = smart_body.child(quick_cleaner_col);
 
     // Compact protection & host readiness strip anchored cleanly inside Smart Care card
-    let mode_label = localized_deletion_mode(lang, state.deletion_mode);
-    let runtime_label = localized_runtime_mode_badge(lang, &state.runtime_info.mode);
+    let mode_label = format_deletion_mode_localized(lang, state.deletion_mode);
+    let runtime_label = format_runtime_mode_badge_localized(lang, &state.runtime_info.mode);
     let os_label = format_os(&state.profile.os);
     let mut env_strip = row()
         .w_full()
@@ -838,7 +799,7 @@ fn render_smart_care_card<S: GuiHost>(
     if let Some(auto) = &state.auto_start_status {
         env_strip = env_strip.child(neutral_badge(
             theme,
-            localized_autostart_mode(lang, auto.mode),
+            format_autostart_mode_localized(lang, auto.mode),
         ));
     }
     smart_body = smart_body.child(env_strip);
@@ -898,11 +859,12 @@ fn render_metrics_grid<S: GuiHost>(
                 (s.selected_bytes as f32 / s.total_bytes as f32).clamp(0.0, 1.0)
             };
             (
-                format_bytes(s.total_bytes),
-                tr_args(
+                format_bytes_localized(lang, s.total_bytes),
+                tr_plural_fmt(
                     lang,
-                    "gui.dash.item_s_selected",
-                    &[&s.items.len().to_string(), &format_bytes(s.selected_bytes)],
+                    "gui_p.dash.items_selected",
+                    s.items.len(),
+                    &[("bytes", &format_bytes_localized(lang, s.selected_bytes))],
                 ),
                 ratio,
                 Some((
@@ -957,11 +919,11 @@ fn render_metrics_grid<S: GuiHost>(
             let style = status_bar_style(theme, StatusBarKind::DiskSpace, used_frac, 5.0);
             let mount = d.mount_point.display().to_string();
             (
-                format_bytes(d.available_bytes),
+                format_bytes_localized(lang, d.available_bytes),
                 format!(
                     "{mount} · {} / {}",
-                    format_bytes(used),
-                    format_bytes(d.total_bytes)
+                    format_bytes_localized(lang, used),
+                    format_bytes_localized(lang, d.total_bytes)
                 ),
                 used_frac,
                 style.fill,
@@ -1080,9 +1042,9 @@ fn render_metrics_grid<S: GuiHost>(
                 format!("{:.1}% CPU", r.cpu_total_percent),
                 format!(
                     "RAM {} / {} · ↓{}",
-                    format_bytes(r.mem_used_bytes),
-                    format_bytes(r.mem_total_bytes),
-                    format_rate(r.net_rx_bytes_per_sec)
+                    format_bytes_localized(lang, r.mem_used_bytes),
+                    format_bytes_localized(lang, r.mem_total_bytes),
+                    format_rate_localized(lang, r.net_rx_bytes_per_sec)
                 ),
                 mem_frac,
                 style.fill,
@@ -1201,9 +1163,9 @@ fn render_storage_card<S: GuiHost>(
                                     "{:.0}% {} · {} {} / {}",
                                     frac * 100.0,
                                     tr(lang, "gui.dash.used_short"),
-                                    format_bytes(disk.available_bytes),
+                                    format_bytes_localized(lang, disk.available_bytes),
                                     tr(lang, "gui.dash.free_short"),
-                                    format_bytes(disk.total_bytes),
+                                    format_bytes_localized(lang, disk.total_bytes),
                                 ))
                                 .font(theme.ty_mono_num)
                                 .color(style.value_text),
@@ -1260,7 +1222,7 @@ fn render_storage_card<S: GuiHost>(
                             .color(k.c.text_muted),
                     )
                     .child(
-                        text(format_bytes(sys_bytes))
+                        text(format_bytes_localized(lang, sys_bytes))
                             .font(theme.ty_mono_num)
                             .color(k.c.text_accent),
                     ),
@@ -1283,7 +1245,7 @@ fn render_storage_card<S: GuiHost>(
                             .color(k.c.text_muted),
                     )
                     .child(
-                        text(format_bytes(dev_bytes))
+                        text(format_bytes_localized(lang, dev_bytes))
                             .font(theme.ty_mono_num)
                             .color(k.c.info.fg),
                     ),
@@ -1406,7 +1368,7 @@ fn render_quick_actions_card<S: GuiHost>(
     let cleaner_meta = state
         .scan_summary
         .as_ref()
-        .map(|s| format_bytes(s.total_bytes))
+        .map(|s| format_bytes_localized(lang, s.total_bytes))
         .unwrap_or_else(|| tr(lang, "gui.dash.not_scanned").to_string());
 
     let dev_bytes: u64 = state
@@ -1421,7 +1383,7 @@ fn render_quick_actions_card<S: GuiHost>(
         })
         .unwrap_or(0);
     let dev_meta = if dev_bytes > 0 {
-        format_bytes(dev_bytes)
+        format_bytes_localized(lang, dev_bytes)
     } else {
         tr(lang, "gui.dash.not_scanned").to_string()
     };
@@ -1433,7 +1395,7 @@ fn render_quick_actions_card<S: GuiHost>(
         .map(|d| {
             format!(
                 "{} {}",
-                format_bytes(d.available_bytes),
+                format_bytes_localized(lang, d.available_bytes),
                 tr(lang, "gui.dash.free_short")
             )
         })
@@ -1460,13 +1422,7 @@ fn render_quick_actions_card<S: GuiHost>(
     let opt_meta = state
         .optimizations
         .as_ref()
-        .map(|o| {
-            tr_args(
-                lang,
-                "gui.dash.rec_s",
-                &[&o.recommendations.len().to_string()],
-            )
-        })
+        .map(|o| tr_plural_fmt(lang, "gui_p.dash.recs", o.recommendations.len(), &[]))
         .unwrap_or_else(|| tr(lang, "gui.dash.23_rules").to_string());
 
     let rows = col()
@@ -1681,7 +1637,7 @@ fn render_analytics_card<S: GuiHost>(
             let readout_el = if let Some(b) = hovered_bucket {
                 status_pill(
                     theme,
-                    format!("{} · {}", b.date, format_bytes(b.bytes)),
+                    format!("{} · {}", b.date, format_bytes_localized(lang, b.bytes)),
                     k.c.text_accent,
                     k.c.info.bg,
                     k.c.info.border,
@@ -1702,7 +1658,7 @@ fn render_analytics_card<S: GuiHost>(
                     .child(
                         RollingText::new(
                             "dashboard-analytics-total-rolling",
-                            format_bytes(analytics.total_bytes),
+                            format_bytes_localized(lang, analytics.total_bytes),
                         )
                         .font(theme.ty_kpi)
                         .color(k.c.text_accent)
@@ -1711,13 +1667,11 @@ fn render_analytics_card<S: GuiHost>(
                         .build(k),
                     )
                     .child(
-                        text(tr_args(
+                        text(tr_plural_fmt(
                             lang,
-                            "gui.dash.item_s_over_d",
-                            &[
-                                &analytics.total_items.to_string(),
-                                &analytics.days.to_string(),
-                            ],
+                            "gui_p.dash.items_over_days",
+                            analytics.total_items as usize,
+                            &[("days", &analytics.days.to_string())],
                         ))
                         .font(k.ty.small)
                         .color(k.c.text_muted),
@@ -1741,7 +1695,7 @@ fn render_analytics_card<S: GuiHost>(
                     128.0,
                     Some(k.c.text_accent),
                     state.dashboard_chart_hover,
-                    |v| format_bytes(v.max(0.0) as u64),
+                    move |v| format_bytes_localized(lang, v.max(0.0) as u64),
                     move |s: &mut S, idx: Option<usize>| {
                         s.gui_mut().dashboard_chart_hover = idx;
                     },
@@ -1754,13 +1708,17 @@ fn render_analytics_card<S: GuiHost>(
                     let lbl = format!(
                         "{}: {}",
                         short_date_label(&bucket.date),
-                        format_bytes(bucket.bytes)
+                        format_bytes_localized(lang, bucket.bytes)
                     );
                     day_strip = day_strip.child(
                         row()
                             .key(format!("dashboard-analytics-day-{idx}"))
                             .role("button")
-                            .label(format!("{}: {}", bucket.date, format_bytes(bucket.bytes)))
+                            .label(format!(
+                                "{}: {}",
+                                bucket.date,
+                                format_bytes_localized(lang, bucket.bytes)
+                            ))
                             .px(7.0)
                             .py(3.0)
                             .gap(4.0)
@@ -1820,7 +1778,11 @@ fn render_analytics_card<S: GuiHost>(
                 for bucket in analytics.by_cleaner.iter().take(4) {
                     cat_row = cat_row.child(neutral_badge(
                         theme,
-                        format!("{}: {}", bucket.cleaner_id, format_bytes(bucket.bytes)),
+                        format!(
+                            "{}: {}",
+                            bucket.cleaner_id,
+                            format_bytes_localized(lang, bucket.bytes)
+                        ),
                     ));
                 }
                 analytics_body = analytics_body.child(cat_row);
@@ -1857,8 +1819,8 @@ fn render_telemetry_card<S: GuiHost>(
             &[
                 &format!("{:.1}", r.cpu_total_percent),
                 &format!("{:.2}", r.load_avg[0]),
-                &format_rate(r.net_rx_bytes_per_sec),
-                &format_rate(r.net_tx_bytes_per_sec),
+                &format_rate_localized(lang, r.net_rx_bytes_per_sec),
+                &format_rate_localized(lang, r.net_tx_bytes_per_sec),
             ],
         )
     });
@@ -2067,7 +2029,7 @@ fn render_power_workbench_ribbon<S: GuiHost>(
         theme,
         format!(
             "{} · PID {}",
-            crate::state::format_runtime_mode_badge(&state.runtime_info.mode),
+            crate::state::format_runtime_mode_badge_localized(lang, &state.runtime_info.mode),
             std::process::id()
         ),
     );
@@ -2174,11 +2136,11 @@ fn render_agent_cost_mini_widget<S: GuiHost>(
         let cache_pct = format!("{:.1}%", rep.totals.prompt_cache_hit_ratio_pct);
         let bloat_count = rep.mcp_bloat_alerts.len();
         let bloat_pill = if bloat_count > 0 {
-            let count_str = bloat_count.to_string();
-            Button::new(tr_fmt(
+            Button::new(tr_plural_fmt(
                 lang,
-                "agent_usage.widget_bloat_alert",
-                &[("count", &count_str)],
+                "gui_p.agents.bloat_alert",
+                bloat_count,
+                &[],
             ))
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Mini)
@@ -2294,10 +2256,8 @@ fn render_agent_cost_mini_widget<S: GuiHost>(
 mod tests {
     use broomie_core::{AutoStartMode, BackendMode, Language};
 
-    use super::{
-        localized_autostart_mode, localized_health_factor_detail, localized_health_factor_name,
-        localized_runtime_mode_badge, short_date_label,
-    };
+    use super::{localized_health_factor_detail, localized_health_factor_name, short_date_label};
+    use crate::state::{format_autostart_mode_localized, format_runtime_mode_badge_localized};
 
     #[test]
     fn short_date_label_handles_ascii_and_multibyte_utf8_without_panicking() {
@@ -2348,11 +2308,11 @@ mod tests {
             "Không có cảm biến"
         );
         assert_eq!(
-            localized_runtime_mode_badge(Language::Vi, &BackendMode::Standalone),
+            format_runtime_mode_badge_localized(Language::Vi, &BackendMode::Standalone),
             "Độc lập"
         );
         assert_eq!(
-            localized_autostart_mode(Language::Vi, AutoStartMode::Gui),
+            format_autostart_mode_localized(Language::Vi, AutoStartMode::Gui),
             "Ứng dụng Desktop"
         );
     }

@@ -1,0 +1,124 @@
+//! Plural-aware localization lookup and formatting (`tr_plural`, `tr_plural_fmt`, `tr_plural_args`).
+
+use broomie_platform::Language;
+
+use crate::format::format_number;
+use crate::tables;
+use crate::{substitute_args, substitute_fmt};
+
+/// CLDR-aligned plural category for countable UI messages.
+///
+/// Designed for clean expansion to additional languages in future releases
+/// (e.g., French `0 | 1 -> One`, Slavic `One | Few | Many | Other`, CJK `Other`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PluralCategory {
+    Zero,
+    One,
+    Two,
+    Few,
+    Many,
+    Other,
+}
+
+/// Classifies `count` into its [`PluralCategory`] for `lang`.
+#[must_use]
+pub const fn plural_category(lang: Language, count: u64) -> PluralCategory {
+    match lang {
+        Language::En => {
+            if count == 1 {
+                PluralCategory::One
+            } else {
+                PluralCategory::Other
+            }
+        }
+        Language::Vi => PluralCategory::Other,
+    }
+}
+
+/// Entry describing singular/plural forms for a registered pluralization key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PluralEntry {
+    pub en_one: &'static str,
+    pub en_other: &'static str,
+    pub vi: Option<&'static str>,
+}
+
+/// Resolves a pluralized translation given English singular/plural candidates and optional Vietnamese.
+///
+/// Missing or blank Vietnamese falls back to the appropriate English singular/plural form,
+/// never returning `"Không rõ"` unless no English text exists at all.
+#[must_use]
+pub fn resolve_plural_translation(
+    lang: Language,
+    count: usize,
+    en_one: Option<&'static str>,
+    en_other: Option<&'static str>,
+    vi: Option<&'static str>,
+) -> &'static str {
+    let cat = plural_category(lang, count as u64);
+    let en_pick = match cat {
+        PluralCategory::One => en_one
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| en_other.filter(|s| !s.trim().is_empty())),
+        _ => en_other
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| en_one.filter(|s| !s.trim().is_empty())),
+    };
+    match lang {
+        Language::En => en_pick.unwrap_or("Unknown"),
+        Language::Vi => vi
+            .filter(|s| !s.trim().is_empty())
+            .or(en_pick)
+            .unwrap_or("Không rõ"),
+    }
+}
+
+/// Looks up a pluralized static localization string for `key` and `count`.
+///
+/// Unregistered keys return `"Unknown"` (EN) or `"Không rõ"` (VI).
+#[must_use]
+pub fn tr_plural(lang: Language, key: &str, count: usize) -> &'static str {
+    match tables::lookup_plural(key) {
+        Some(entry) => resolve_plural_translation(
+            lang,
+            count,
+            Some(entry.en_one),
+            Some(entry.en_other),
+            entry.vi,
+        ),
+        None => resolve_plural_translation(lang, count, None, None, None),
+    }
+}
+
+/// Looks up a pluralized template via [`tr_plural`] and substitutes `{name}` placeholders.
+///
+/// If the template references `{count}` and `"count"` is not explicitly supplied in `args`,
+/// `{count}` is automatically formatted with [`format_number`].
+#[must_use]
+pub fn tr_plural_fmt(lang: Language, key: &str, count: usize, args: &[(&str, &str)]) -> String {
+    let tmpl = tr_plural(lang, key, count);
+    let has_explicit_count = args.iter().any(|(k, _)| *k == "count");
+    if !has_explicit_count && tmpl.contains("{count}") {
+        let count_str = format_number(lang, count);
+        let mut combined = Vec::with_capacity(args.len() + 1);
+        combined.extend_from_slice(args);
+        combined.push(("count", count_str.as_str()));
+        substitute_fmt(tmpl, &combined)
+    } else {
+        substitute_fmt(tmpl, args)
+    }
+}
+
+/// Looks up a pluralized template via [`tr_plural`] and substitutes `{0}`, `{1}`, ... or sequential `{}`
+/// placeholders (plus `{count}` via [`format_number`] when present).
+#[must_use]
+pub fn tr_plural_args(lang: Language, key: &str, count: usize, args: &[&str]) -> String {
+    let tmpl = tr_plural(lang, key, count);
+    let substituted = substitute_args(tmpl, args);
+    if substituted.contains("{count}") {
+        let count_str = format_number(lang, count);
+        substituted.replace("{count}", &count_str)
+    } else {
+        substituted
+    }
+}

@@ -11,10 +11,10 @@ use ratatui::widgets::{Block, BorderType, Borders, Gauge, Paragraph, Wrap};
 
 use crate::app::{AppState, FocusPane, MonitorSubView};
 use crate::components::widgets::{
-    LayoutTier, format_bytes, format_compact_bytes, format_health_grade_label, format_rate,
+    LayoutTier, format_bytes_for, format_compact_bytes, format_health_grade_label, format_rate_for,
     fractional_bar, glyphs, health_grade_style, render_subview_strip, truncate_display,
 };
-use crate::i18n::{tr, tr_fmt, tr_pick};
+use crate::i18n::{tr, tr_fmt, tr_plural_fmt};
 use crate::theme::ThemePalette;
 
 /// Renders `[5] Monitor`: `80×24`-safe vertical layout with multi-column CPU core meters,
@@ -48,7 +48,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         let (lbl_overview, lbl_bw, lbl_sensors, lbl_boot, lbl_net_intel, lbl_triggers, lbl_radar) =
             if area.width >= 150 {
                 (
-                    tr_pick(state.language, "Overview", "Tổng quan"),
+                    tr(state.language, "nav.group.overview"),
                     tr(state.language, "telemetry.bandwidth.title"),
                     tr(state.language, "telemetry.sensors.title"),
                     tr(state.language, "telemetry.boot.title"),
@@ -58,11 +58,11 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 )
             } else {
                 (
-                    tr_pick(state.language, "Overview", "Tổng quan"),
-                    tr_pick(state.language, "Bandwidth", "Băng thông"),
-                    tr_pick(state.language, "Sensors", "Cảm biến"),
-                    tr_pick(state.language, "Boot", "Khởi động"),
-                    tr_pick(state.language, "Net", "Mạng"),
+                    tr(state.language, "nav.group.overview"),
+                    tr(state.language, "tui.monitor.bandwidth"),
+                    tr(state.language, "tui.monitor.sensors"),
+                    tr(state.language, "tui_m.monitor_sub_boot"),
+                    tr(state.language, "hud.net"),
                     tr(state.language, "triggers.tab_label"),
                     tr(state.language, "tab.short.junk_radar"),
                 )
@@ -111,7 +111,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                             tr(state.language, "telemetry.bandwidth.cap_net_raw")
                         }
                         BandwidthCaptureMode::Unavailable => {
-                            tr_pick(state.language, "Unavailable", "Không khả dụng")
+                            tr(state.language, "helper.status_unavailable")
                         }
                     };
                     Span::styled(format!(" {mode_lbl} "), palette.pill_secondary_style())
@@ -132,11 +132,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                             .last_probalance_report
                             .as_ref()
                             .map_or(0, |r| r.outcomes.len());
-                        tr_fmt(
-                            state.language,
-                            "probalance.status_active",
-                            &[("count", &cnt.to_string())],
-                        )
+                        tr_plural_fmt(state.language, "tui_p.probalance_status_active", cnt, &[])
                     } else {
                         tr(state.language, "probalance.status_off").to_string()
                     };
@@ -254,7 +250,7 @@ pub(super) fn render_overview(frame: &mut Frame<'_>, area: Rect, state: &mut App
         .map(|r| {
             format!(
                 "↓ {} ({})",
-                format_rate(r.net_rx_bytes_per_sec),
+                format_rate_for(state.language, r.net_rx_bytes_per_sec),
                 format_compact_bytes(r.net_total_rx_bytes),
             )
         })
@@ -265,7 +261,7 @@ pub(super) fn render_overview(frame: &mut Frame<'_>, area: Rect, state: &mut App
         .map(|r| {
             format!(
                 "↑ {} ({})",
-                format_rate(r.net_tx_bytes_per_sec),
+                format_rate_for(state.language, r.net_tx_bytes_per_sec),
                 format_compact_bytes(r.net_total_tx_bytes),
             )
         })
@@ -366,7 +362,7 @@ pub(super) fn render_health_header(frame: &mut Frame<'_>, area: Rect, state: &Ap
     let palette = state.palette();
     let mut spans = Vec::new();
     if state.resources.is_some() {
-        let live_lbl = tr_pick(state.language, " ● LIVE ", " ● TRỰC TIẾP ");
+        let live_lbl = tr(state.language, "tui.monitor.live");
         spans.push(Span::styled(live_lbl, palette.pill_success_style()));
         spans.push(Span::raw(" "));
     }
@@ -474,7 +470,7 @@ pub(super) fn render_health_header(frame: &mut Frame<'_>, area: Rect, state: &Ap
 
 pub(super) fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let palette = state.palette();
-    let cores_unit = tr_pick(state.language, "cores", "nhân");
+    let cores_unit = tr(state.language, "tui.monitor.cores");
     let title = state
         .resources
         .as_ref()
@@ -728,10 +724,10 @@ pub(super) fn render_mem_temp_panel(frame: &mut Frame<'_>, area: Rect, state: &A
     } else {
         format!(
             "RAM {} / {} ({} {})",
-            format_bytes(res.mem_used_bytes),
-            format_bytes(res.mem_total_bytes),
+            format_bytes_for(state.language, res.mem_used_bytes),
+            format_bytes_for(state.language, res.mem_total_bytes),
             tr(state.language, "monitor.avail_short"),
-            format_bytes(res.mem_available_bytes),
+            format_bytes_for(state.language, res.mem_available_bytes),
         )
     };
     let ram_gauge = Gauge::default()
@@ -755,8 +751,8 @@ pub(super) fn render_mem_temp_panel(frame: &mut Frame<'_>, area: Rect, state: &A
         } else {
             format!(
                 "Swap {} / {}",
-                format_bytes(res.swap_used_bytes),
-                format_bytes(res.swap_total_bytes),
+                format_bytes_for(state.language, res.swap_used_bytes),
+                format_bytes_for(state.language, res.swap_total_bytes),
             )
         };
         let swap_gauge = Gauge::default()
@@ -929,12 +925,12 @@ pub(super) fn format_smart_grade(
     }
 }
 
-pub(super) fn format_smart_protocol(proto: SmartProtocol) -> &'static str {
+pub(super) fn format_smart_protocol(proto: SmartProtocol, lang: Language) -> &'static str {
     match proto {
         SmartProtocol::Nvme => "NVMe",
         SmartProtocol::Sata => "SATA",
         SmartProtocol::Sas => "SAS",
-        SmartProtocol::Unknown => "Unknown",
+        SmartProtocol::Unknown => tr(lang, "monitor.smart_unknown"),
     }
 }
 

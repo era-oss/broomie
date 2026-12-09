@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use broomie_core::{BreadcrumbKind, DeletionMode, record_breadcrumb};
-use broomie_i18n::tr;
+use broomie_i18n::{format_number, tr, tr_fmt, tr_plural_fmt};
 
 use crate::app::tasks::{TaskSlot, on_slot_cancelled};
 use crate::components::modals::filtered_palette_entries;
@@ -32,7 +32,12 @@ pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiA
             if !section.supports_inspector() {
                 gui.widgets.inspector_pane.set_open(false);
             }
-            gui.status_message = format!("Loading {}...", section.label());
+            let lang = gui.active_lang();
+            gui.status_message = tr_fmt(
+                lang,
+                "gui_m.dispatch.loading_section",
+                &[("section", section.localized_label(lang))],
+            );
         }
         GuiAction::OpenSettingsTab(tab) => {
             gui.ephemeral.clear_treemap();
@@ -47,7 +52,12 @@ pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiA
                 gui.update_available_modal = None;
                 gui.update_modal_pending = false;
             }
-            gui.status_message = format!("Loading {}...", GuiSection::Settings.label());
+            let lang = gui.active_lang();
+            gui.status_message = tr_fmt(
+                lang,
+                "gui_m.dispatch.loading_section",
+                &[("section", GuiSection::Settings.localized_label(lang))],
+            );
         }
         GuiAction::SetUiMode(mode) => {
             gui.active_filter_menu = None;
@@ -112,14 +122,19 @@ pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiA
             gui.running_tasks.retain(|t| t.slot != *slot);
             gui.active_slot_count = gui.running_tasks.len();
             gui.busy = !gui.running_tasks.is_empty();
-            gui.status_message = format!("Cancelled {}", slot.default_label(gui.active_lang()));
+            let lang = gui.active_lang();
+            gui.status_message = tr_fmt(
+                lang,
+                "gui_m.dispatch.cancelled_slot",
+                &[("label", slot.default_label(lang))],
+            );
         }
         GuiAction::CancelActiveSlot => {
             gui.disk_drill_scanning_path = None;
             gui.running_tasks.clear();
             gui.active_slot_count = 0;
             gui.busy = false;
-            gui.status_message = "Cancelled active tasks".to_string();
+            gui.status_message = tr(gui.active_lang(), "gui_m.dispatch.cancelled_all").to_string();
         }
         GuiAction::SetListPage { kind, page } => {
             gui.list_pages.insert(*kind, *page);
@@ -134,7 +149,8 @@ pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiA
         }
         GuiAction::ConfirmModalCancel => {
             gui.clear_confirm_modal_state();
-            gui.status_message = "Action cancelled".to_string();
+            gui.status_message =
+                tr(gui.active_lang(), "gui_m.dispatch.action_cancelled").to_string();
         }
         GuiAction::ToggleRunningAppGroup(group_key) => {
             if let Some(modal) = &mut gui.running_apps_modal {
@@ -146,11 +162,16 @@ pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiA
             gui.pending_blocker_check = None;
             gui.ready_action_after_blocker_check = None;
             gui.busy = false;
-            gui.status_message = "Action cancelled".to_string();
+            gui.status_message =
+                tr(gui.active_lang(), "gui_m.dispatch.action_cancelled").to_string();
         }
         GuiAction::RequestUninstallApp => {
             if let Some(app_id) = gui.open_uninstall_review_modal(false) {
-                gui.status_message = format!("Reviewing uninstall for {app_id}...");
+                gui.status_message = tr_fmt(
+                    gui.active_lang(),
+                    "gui_m.dispatch.reviewing_uninstall",
+                    &[("app", &app_id)],
+                );
             }
         }
         GuiAction::ToggleUninstallLeftover(idx) => {
@@ -162,7 +183,8 @@ pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiA
         GuiAction::CancelElevation => {
             gui.widgets.clear_password();
             gui.cancel_elevation_prompt();
-            gui.status_message = "Elevation cancelled".to_string();
+            gui.status_message =
+                tr(gui.active_lang(), "gui_m.dispatch.elevation_cancelled").to_string();
         }
         GuiAction::ClearSessionElevationPassword => {
             let lang = gui.active_lang();
@@ -319,11 +341,8 @@ pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiA
                     None,
                 );
             } else {
-                gui.status_message = broomie_i18n::tr_fmt(
-                    lang,
-                    "gui.dispatch.selected_safe_item_s",
-                    &[("selected", &selected.to_string())],
-                );
+                gui.status_message =
+                    tr_plural_fmt(lang, "gui_p.selected_safe_items", selected, &[]);
             }
         }
         GuiAction::ToggleSelectAllCleanerItems => {
@@ -677,11 +696,16 @@ pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiA
             if !trimmed.is_empty() {
                 let exists = gui.is_domain_allowlisted(trimmed);
                 gui.set_allowlist_for_domains(&[trimmed.to_string()], !exists);
-                gui.status_message = if exists {
-                    format!("Removed {trimmed} from login cookie allowlist")
-                } else {
-                    format!("Added {trimmed} to login cookie allowlist")
-                };
+                let lang = gui.active_lang();
+                gui.status_message = tr_fmt(
+                    lang,
+                    if exists {
+                        "gui_m.dispatch.allowlist_removed_one"
+                    } else {
+                        "gui_m.dispatch.allowlist_added_one"
+                    },
+                    &[("domain", trimmed)],
+                );
             }
         }
         GuiAction::SetDomainSearchQuery(query) => {
@@ -725,11 +749,17 @@ pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiA
         }
         GuiAction::BatchSetDomainAllowlist { domains, protect } => {
             let changed = gui.set_allowlist_for_domains(domains, *protect);
-            gui.status_message = if *protect {
-                format!("Protected {changed} domain(s) in login cookie allowlist")
-            } else {
-                format!("Removed {changed} domain(s) from login cookie allowlist")
-            };
+            let lang = gui.active_lang();
+            gui.status_message = tr_plural_fmt(
+                lang,
+                if *protect {
+                    "gui_p.allowlist_protected"
+                } else {
+                    "gui_p.allowlist_removed"
+                },
+                changed,
+                &[],
+            );
         }
         GuiAction::SelectBrowserDomain(domain) => {
             gui.selected_browser_domain = domain.clone();
@@ -812,7 +842,8 @@ pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiA
             } else {
                 let items = gui.selected_cloud_clean_items();
                 if items.is_empty() {
-                    gui.status_message = "No cloud storage cache items selected".to_string();
+                    gui.status_message =
+                        tr(gui.active_lang(), "gui_m.dispatch.cloud_none_selected").to_string();
                 } else {
                     let mode = gui.deletion_mode;
                     gui.confirm_modal = Some(confirm_modal_for_clean(
@@ -1025,18 +1056,21 @@ pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiA
         }
         GuiAction::RequestApplyOptimization(id) => match gui.request_apply_optimization(id) {
             GuiOptimizeAction::NotFound => {
-                gui.status_message = "Optimization not found".to_string();
+                gui.status_message =
+                    tr(gui.active_lang(), "gui_m.dispatch.opt_not_found").to_string();
             }
             GuiOptimizeAction::AdvisoryOnly => {
-                gui.status_message = "Advisory optimization requires manual steps".to_string();
+                gui.status_message =
+                    tr(gui.active_lang(), "gui_m.dispatch.opt_advisory").to_string();
             }
             GuiOptimizeAction::NeedsConfirmation => {
-                gui.status_message = "Review optimization command and confirm to apply".to_string();
+                gui.status_message =
+                    tr(gui.active_lang(), "gui_m.dispatch.opt_needs_confirm").to_string();
             }
         },
         GuiAction::CancelPendingOptimization => {
             gui.cancel_pending_optimization();
-            gui.status_message = "Optimization apply cancelled".to_string();
+            gui.status_message = tr(gui.active_lang(), "gui_m.dispatch.opt_cancelled").to_string();
         }
         GuiAction::ToggleHygieneProfileEnabled(name) => {
             ensure_builtin_hygiene_profiles(&mut gui.settings_draft.hygiene_profiles);
@@ -1080,13 +1114,22 @@ pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiA
                 *stale_days,
             );
             gui.refresh_dev_sweep_steps();
+            let lang = gui.active_lang();
             gui.status_message = if *enabled {
-                format!(
-                    "Scheduled '{profile_name}' every {}h",
-                    (*interval_hours).max(1)
+                tr_fmt(
+                    lang,
+                    "gui_m.dispatch.hygiene_scheduled",
+                    &[
+                        ("profile", profile_name),
+                        ("hours", &format_number(lang, (*interval_hours).max(1))),
+                    ],
                 )
             } else {
-                format!("Schedule disabled for '{profile_name}'")
+                tr_fmt(
+                    lang,
+                    "gui_m.dispatch.hygiene_schedule_disabled",
+                    &[("profile", profile_name)],
+                )
             };
         }
         GuiAction::SetHygieneStaleDays {
@@ -1107,7 +1150,15 @@ pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiA
                 }
             }
             gui.refresh_dev_sweep_steps();
-            gui.status_message = format!("{profile_name}: stale age {}d", (*stale_days).max(1));
+            let lang = gui.active_lang();
+            gui.status_message = tr_fmt(
+                lang,
+                "gui_m.dispatch.hygiene_stale_age",
+                &[
+                    ("profile", profile_name),
+                    ("days", &format_number(lang, (*stale_days).max(1))),
+                ],
+            );
         }
         GuiAction::RunHygieneProfile {
             profile_name,
@@ -1115,7 +1166,11 @@ pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiA
         } => {
             if *dry_run {
                 gui.busy = true;
-                gui.status_message = format!("Dry-running Auto-Hygiene '{profile_name}'...");
+                gui.status_message = tr_fmt(
+                    gui.active_lang(),
+                    "gui_m.dispatch.hygiene_dry_run",
+                    &[("profile", profile_name)],
+                );
             } else {
                 let permanent = gui
                     .ensured_hygiene_profiles()
@@ -1395,7 +1450,7 @@ pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiA
         }
         GuiAction::ClearLogs => {
             gui.clear_diagnostics();
-            gui.status_message = "Diagnostic logs cleared".to_string();
+            gui.status_message = tr(gui.active_lang(), "gui_m.dispatch.logs_cleared").to_string();
         }
         GuiAction::SetRecoverySubTab(tab) => {
             gui.active_filter_menu = None;

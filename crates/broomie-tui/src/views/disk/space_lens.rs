@@ -12,10 +12,10 @@ use ratatui::widgets::{Block, BorderType, Borders, Cell, Paragraph, Row, Table, 
 
 use crate::app::{AppState, BasketPathStatus, FocusPane};
 use crate::components::widgets::{
-    checkbox_span_with, compute_viewport_window, format_bytes, fractional_bar,
+    checkbox_span_with, compute_viewport_window, format_bytes_for, fractional_bar,
     render_inline_search_bar, render_windowed_table,
 };
-use crate::i18n::{tr, tr_fmt, tr_pick};
+use crate::i18n::{format_datetime, format_number, tr, tr_fmt, tr_plural_args};
 use crate::theme::ThemePalette;
 
 use super::should_show_split_inspector;
@@ -86,7 +86,7 @@ pub(super) fn render_space_lens_summary_strip(
             format!(
                 "{}: {} ",
                 tr(lang, "space_lens.scanned"),
-                format_bytes(bd.scanned_bytes)
+                format_bytes_for(lang, bd.scanned_bytes)
             ),
             Style::default().fg(palette.info),
         ));
@@ -94,7 +94,7 @@ pub(super) fn render_space_lens_summary_strip(
             format!(
                 "│ {}: {} ",
                 tr(lang, "space_lens.purgeable"),
-                format_bytes(bd.purgeable_bytes)
+                format_bytes_for(lang, bd.purgeable_bytes)
             ),
             Style::default().fg(palette.success),
         ));
@@ -102,7 +102,7 @@ pub(super) fn render_space_lens_summary_strip(
             format!(
                 "│ {}: {} ",
                 tr(lang, "space_lens.apfs_snapshots"),
-                format_bytes(bd.apfs_local_snapshots_bytes)
+                format_bytes_for(lang, bd.apfs_local_snapshots_bytes)
             ),
             Style::default().fg(palette.warning),
         ));
@@ -110,7 +110,7 @@ pub(super) fn render_space_lens_summary_strip(
             format!(
                 "│ {}: {} ",
                 tr(lang, "space_lens.other_volumes"),
-                format_bytes(bd.container_other_volumes_bytes)
+                format_bytes_for(lang, bd.container_other_volumes_bytes)
             ),
             palette.muted_style(),
         ));
@@ -118,7 +118,7 @@ pub(super) fn render_space_lens_summary_strip(
             format!(
                 "│ {}: {} ",
                 tr(lang, "space_lens.unreadable_hidden"),
-                format_bytes(bd.unreadable_or_hidden_bytes)
+                format_bytes_for(lang, bd.unreadable_or_hidden_bytes)
             ),
             Style::default().fg(palette.danger),
         ));
@@ -152,10 +152,20 @@ pub(super) fn render_space_lens_summary_strip(
             Style::default().fg(palette.info),
         ));
     }
-    let basket_badge = format!(
-        "Basket: {} items • {}",
-        state.collector_basket.len(),
-        format_bytes(state.collector_basket.total_bytes())
+    let basket_badge = tr_fmt(
+        lang,
+        "tui_m.disk_basket_bar",
+        &[
+            ("title", tr(lang, "tui_m.disk_sub_basket_short")),
+            (
+                "items",
+                &tr_plural_args(lang, "tui_p.count_items", state.collector_basket.len(), &[]),
+            ),
+            (
+                "bytes",
+                &format_bytes_for(lang, state.collector_basket.total_bytes()),
+            ),
+        ],
     );
     if !spans.is_empty() {
         spans.push(Span::raw(" │ "));
@@ -178,7 +188,7 @@ pub(super) fn render_space_lens_summary_strip(
             format!(
                 "[Reflink] {}: {} [W]",
                 tr(lang, "worktree.reflink_badge"),
-                format_bytes(reflink_reclaimable)
+                format_bytes_for(lang, reflink_reclaimable)
             ),
             Style::default()
                 .fg(palette.success)
@@ -209,12 +219,16 @@ pub(super) fn append_volume_space_breakdown_lines(
             .fg(palette.accent_secondary)
             .add_modifier(Modifier::BOLD),
     )));
-    lines.push(Line::from(format!(
-        "  {} ({}) — {} / {} free",
-        bd.mount_point.display(),
-        bd.filesystem,
-        format_bytes(bd.used_bytes),
-        format_bytes(bd.available_bytes)
+    lines.push(Line::from(tr_fmt(
+        lang,
+        "tui_m.disk_vol_used_avail",
+        &[
+            ("mount", &bd.mount_point.display().to_string()),
+            ("fs", &bd.filesystem),
+            ("used", &format_bytes_for(lang, bd.used_bytes)),
+            ("avail", &format_bytes_for(lang, bd.available_bytes)),
+            ("free", tr(lang, "monitor.free_short")),
+        ],
     )));
     lines.push(Line::from(vec![
         Span::styled(
@@ -222,7 +236,7 @@ pub(super) fn append_volume_space_breakdown_lines(
             palette.muted_style(),
         ),
         Span::styled(
-            format_bytes(bd.scanned_bytes),
+            format_bytes_for(lang, bd.scanned_bytes),
             Style::default().fg(palette.info),
         ),
     ]));
@@ -232,7 +246,7 @@ pub(super) fn append_volume_space_breakdown_lines(
             palette.muted_style(),
         ),
         Span::styled(
-            format_bytes(bd.purgeable_bytes),
+            format_bytes_for(lang, bd.purgeable_bytes),
             Style::default().fg(palette.success),
         ),
     ]));
@@ -242,7 +256,7 @@ pub(super) fn append_volume_space_breakdown_lines(
             palette.muted_style(),
         ),
         Span::styled(
-            format_bytes(bd.apfs_local_snapshots_bytes),
+            format_bytes_for(lang, bd.apfs_local_snapshots_bytes),
             Style::default().fg(palette.warning),
         ),
     ]));
@@ -251,7 +265,7 @@ pub(super) fn append_volume_space_breakdown_lines(
             format!("  • {}: ", tr(lang, "space_lens.other_volumes")),
             palette.muted_style(),
         ),
-        Span::raw(format_bytes(bd.container_other_volumes_bytes)),
+        Span::raw(format_bytes_for(lang, bd.container_other_volumes_bytes)),
     ]));
     lines.push(Line::from(vec![
         Span::styled(
@@ -259,7 +273,7 @@ pub(super) fn append_volume_space_breakdown_lines(
             palette.muted_style(),
         ),
         Span::styled(
-            format_bytes(bd.unreadable_or_hidden_bytes),
+            format_bytes_for(lang, bd.unreadable_or_hidden_bytes),
             Style::default().fg(palette.danger),
         ),
     ]));
@@ -289,7 +303,7 @@ pub(super) fn append_volume_space_breakdown_lines(
                 format!("    • {}: ", tr(lang, "space_lens.unexplained_residual")),
                 palette.muted_style(),
             ),
-            Span::raw(format_bytes(rec.unexplained_residual_bytes)),
+            Span::raw(format_bytes_for(lang, rec.unexplained_residual_bytes)),
         ]));
         lines.push(Line::from(vec![
             Span::styled(
@@ -299,7 +313,7 @@ pub(super) fn append_volume_space_breakdown_lines(
             Span::raw(format!(
                 "{} ({})",
                 rec.permission_denied_count,
-                format_bytes(rec.permission_denied_estimated_bytes)
+                format_bytes_for(lang, rec.permission_denied_estimated_bytes)
             )),
         ]));
         lines.push(Line::from(vec![
@@ -308,6 +322,7 @@ pub(super) fn append_volume_space_breakdown_lines(
                 palette.muted_style(),
             ),
             Span::raw(format_signed_i128_bytes(
+                lang,
                 rec.sparse_clone_hardlink_delta_bytes,
             )),
         ]));
@@ -332,13 +347,29 @@ pub(super) fn append_volume_space_breakdown_lines(
                     palette.muted_style(),
                 ),
                 Span::styled(
-                    format!(
-                        "{} / {} ({:.1}%, {} sparse — {})",
-                        broomie_core::analyzer::format_btrfs_binary_bytes(meta.bytes_used),
-                        broomie_core::analyzer::format_btrfs_binary_bytes(meta.total_bytes),
-                        meta.usage_percent(),
-                        broomie_core::analyzer::format_btrfs_binary_bytes(meta.sparse_bytes),
-                        meta.profile_label,
+                    tr_fmt(
+                        lang,
+                        "tui_m.btrfs_meta_alloc_vals",
+                        &[
+                            (
+                                "used",
+                                &broomie_core::analyzer::format_btrfs_binary_bytes(meta.bytes_used),
+                            ),
+                            (
+                                "total",
+                                &broomie_core::analyzer::format_btrfs_binary_bytes(
+                                    meta.total_bytes,
+                                ),
+                            ),
+                            ("pct", &format!("{:.1}", meta.usage_percent())),
+                            (
+                                "sparse",
+                                &broomie_core::analyzer::format_btrfs_binary_bytes(
+                                    meta.sparse_bytes,
+                                ),
+                            ),
+                            ("profile", &meta.profile_label),
+                        ],
                     ),
                     Style::default().fg(if meta.is_bloated() {
                         palette.warning
@@ -353,14 +384,26 @@ pub(super) fn append_volume_space_breakdown_lines(
                         format!("    • {}: ", tr(lang, "btrfs.metadata_dup_impact")),
                         palette.muted_style(),
                     ),
-                    Span::raw(format!(
-                        "{} / {} ({}x, {} sparse physical)",
-                        broomie_core::analyzer::format_btrfs_binary_bytes(meta.disk_used),
-                        broomie_core::analyzer::format_btrfs_binary_bytes(meta.disk_total),
-                        meta.dup_multiplier,
-                        broomie_core::analyzer::format_btrfs_binary_bytes(
-                            meta.physical_sparse_bytes,
-                        ),
+                    Span::raw(tr_fmt(
+                        lang,
+                        "tui_m.btrfs_meta_dup_vals",
+                        &[
+                            (
+                                "used",
+                                &broomie_core::analyzer::format_btrfs_binary_bytes(meta.disk_used),
+                            ),
+                            (
+                                "total",
+                                &broomie_core::analyzer::format_btrfs_binary_bytes(meta.disk_total),
+                            ),
+                            ("mult", &meta.dup_multiplier.to_string()),
+                            (
+                                "sparse",
+                                &broomie_core::analyzer::format_btrfs_binary_bytes(
+                                    meta.physical_sparse_bytes,
+                                ),
+                            ),
+                        ],
                     )),
                 ]));
             }
@@ -394,9 +437,13 @@ pub(super) fn append_volume_space_breakdown_lines(
                     format!("    • {}: ", tr(lang, "btrfs.snapper_snapshots")),
                     palette.muted_style(),
                 ),
-                Span::raw(format!(
-                    "{cnt} (subvolumes: {})",
-                    btrfs.btrfs_subvolumes.len()
+                Span::raw(tr_fmt(
+                    lang,
+                    "tui_m.btrfs_subvolumes_cnt",
+                    &[
+                        ("cnt", &cnt.to_string()),
+                        ("subs", &btrfs.btrfs_subvolumes.len().to_string()),
+                    ],
                 )),
             ]));
         } else if btrfs.root_required_for_snapshots {
@@ -406,7 +453,7 @@ pub(super) fn append_volume_space_breakdown_lines(
                     palette.muted_style(),
                 ),
                 Span::styled(
-                    "Root privileges required",
+                    tr(lang, "tui_m.btrfs_root_required"),
                     Style::default().fg(palette.warning),
                 ),
             ]));
@@ -425,8 +472,8 @@ pub(super) fn append_volume_space_breakdown_lines(
                 lines.push(Line::from(format!(
                     "      {} rfer={} excl={} ({})",
                     qg.qgroupid,
-                    format_bytes(qg.rfer_bytes),
-                    format_bytes(qg.excl_bytes),
+                    format_bytes_for(lang, qg.rfer_bytes),
+                    format_bytes_for(lang, qg.excl_bytes),
                     sub
                 )));
             }
@@ -466,10 +513,22 @@ pub(super) fn append_package_ownership_lines(
         return;
     };
     let mgr_label = rep.package_manager.as_deref().unwrap_or("—");
-    lines.push(Line::from(format!(
-        "  {} ({mgr_label} · {} files)",
-        rep.root.display(),
-        rep.total_files
+    lines.push(Line::from(tr_fmt(
+        lang,
+        "tui_m.pkg_lens_root_summary",
+        &[
+            ("root", &rep.root.display().to_string()),
+            ("mgr", mgr_label),
+            (
+                "files",
+                &tr_plural_args(
+                    lang,
+                    "tui_p.count_files",
+                    usize::try_from(rep.total_files).unwrap_or(usize::MAX),
+                    &[],
+                ),
+            ),
+        ],
     )));
     lines.push(Line::from(vec![
         Span::styled(
@@ -477,10 +536,21 @@ pub(super) fn append_package_ownership_lines(
             palette.muted_style(),
         ),
         Span::styled(
-            format!(
-                "{} files ({})",
-                rep.pkg_owned_files,
-                format_bytes(rep.pkg_owned_bytes)
+            tr_fmt(
+                lang,
+                "tui_m.pkg_files_bytes",
+                &[
+                    (
+                        "files",
+                        &tr_plural_args(
+                            lang,
+                            "tui_p.count_files",
+                            usize::try_from(rep.pkg_owned_files).unwrap_or(usize::MAX),
+                            &[],
+                        ),
+                    ),
+                    ("bytes", &format_bytes_for(lang, rep.pkg_owned_bytes)),
+                ],
             ),
             Style::default().fg(palette.success),
         ),
@@ -491,10 +561,21 @@ pub(super) fn append_package_ownership_lines(
             palette.muted_style(),
         ),
         Span::styled(
-            format!(
-                "{} files ({})",
-                rep.unpackaged_files,
-                format_bytes(rep.unpackaged_bytes)
+            tr_fmt(
+                lang,
+                "tui_m.pkg_files_bytes",
+                &[
+                    (
+                        "files",
+                        &tr_plural_args(
+                            lang,
+                            "tui_p.count_files",
+                            usize::try_from(rep.unpackaged_files).unwrap_or(usize::MAX),
+                            &[],
+                        ),
+                    ),
+                    ("bytes", &format_bytes_for(lang, rep.unpackaged_bytes)),
+                ],
             ),
             Style::default().fg(palette.warning),
         ),
@@ -507,7 +588,11 @@ pub(super) fn append_package_ownership_lines(
                 Style::default().fg(palette.fg),
             ),
             Span::styled(
-                format!("({} · {})", pkg.file_count, format_bytes(pkg.total_bytes)),
+                format!(
+                    "({} · {})",
+                    pkg.file_count,
+                    format_bytes_for(lang, pkg.total_bytes)
+                ),
                 palette.muted_style(),
             ),
         ]));
@@ -516,7 +601,7 @@ pub(super) fn append_package_ownership_lines(
         lines.push(Line::from(vec![
             Span::styled("    • ", Style::default().fg(palette.warning)),
             Span::styled(
-                format!("{} ", format_bytes(entry.size_bytes)),
+                format!("{} ", format_bytes_for(lang, entry.size_bytes)),
                 Style::default().fg(palette.info),
             ),
             Span::raw(entry.path.display().to_string()),
@@ -548,9 +633,9 @@ pub(super) fn append_collector_basket_lines(
         ),
         Span::styled(
             format!(
-                "({} items • {})",
-                state.collector_basket.len(),
-                format_bytes(state.collector_basket.total_bytes())
+                "({} • {})",
+                tr_plural_args(lang, "tui_p.count_items", state.collector_basket.len(), &[]),
+                format_bytes_for(lang, state.collector_basket.total_bytes())
             ),
             Style::default().fg(palette.accent),
         ),
@@ -574,7 +659,7 @@ pub(super) fn append_collector_basket_lines(
             lines.push(Line::from(vec![
                 Span::styled("  • ", Style::default().fg(palette.accent)),
                 Span::styled(
-                    format!("{} ", format_bytes(item.size_bytes)),
+                    format!("{} ", format_bytes_for(lang, item.size_bytes)),
                     Style::default().fg(palette.warning),
                 ),
                 Span::raw(item.path.display().to_string()),
@@ -593,7 +678,7 @@ pub(super) fn append_collector_basket_lines(
     }
 }
 
-pub(super) fn format_signed_i128_bytes(bytes: i128) -> String {
+pub(super) fn format_signed_i128_bytes(lang: Language, bytes: i128) -> String {
     let sign = if bytes > 0 {
         "+"
     } else if bytes < 0 {
@@ -602,7 +687,7 @@ pub(super) fn format_signed_i128_bytes(bytes: i128) -> String {
         ""
     };
     let abs = u64::try_from(bytes.unsigned_abs()).unwrap_or(u64::MAX);
-    format!("{sign}{}", format_bytes(abs))
+    format!("{sign}{}", format_bytes_for(lang, abs))
 }
 
 pub(super) fn append_cloud_storage_lines(
@@ -636,10 +721,14 @@ pub(super) fn append_cloud_storage_lines(
         Span::styled("• ", Style::default().fg(palette.accent)),
         Span::styled(
             format!(
-                "{} ({} {})",
-                format_bytes(cs.total_hydrated_bytes),
-                cs.total_hydrated_files,
-                tr(state.language, "cleaner.files")
+                "{} ({})",
+                format_bytes_for(state.language, cs.total_hydrated_bytes),
+                tr_plural_args(
+                    state.language,
+                    "tui_p.count_files",
+                    usize::try_from(cs.total_hydrated_files).unwrap_or(usize::MAX),
+                    &[]
+                )
             ),
             Style::default()
                 .fg(palette.warning)
@@ -647,12 +736,12 @@ pub(super) fn append_cloud_storage_lines(
         ),
         Span::styled(
             format!(
-                " · {} {}",
-                cs.total_dataless_placeholders,
-                tr_pick(
+                " · {}",
+                tr_plural_args(
                     state.language,
-                    "placeholders",
-                    tr(state.language, "cloud.placeholders"),
+                    "tui_p.cloud_placeholders",
+                    usize::try_from(cs.total_dataless_placeholders).unwrap_or(usize::MAX),
+                    &[],
                 )
             ),
             palette.muted_style(),
@@ -665,7 +754,7 @@ pub(super) fn append_cloud_storage_lines(
                 format!(
                     "{}: {}",
                     tr(state.language, "cloud.reclaim_local"),
-                    format_bytes(cs.total_cache_bytes)
+                    format_bytes_for(state.language, cs.total_cache_bytes)
                 ),
                 palette.muted_style(),
             ),
@@ -692,12 +781,15 @@ pub(super) fn append_disk_snapshots_lines(
             .add_modifier(Modifier::BOLD),
     )));
     lines.push(Line::from(Span::styled(
-        format!(
-            "[n] {} · [N] Label · [D] {} · [g] Diff Pair · [x] Del · [E]{} {}",
-            tr(state.language, "snapshot.save"),
-            tr(state.language, "snapshot.diff"),
-            if state.is_power_mode() { "/[J]" } else { "" },
-            tr(state.language, "snapshot.export_ncdu"),
+        tr_fmt(
+            state.language,
+            "tui_m.disk_snap_actions",
+            &[
+                ("save", tr(state.language, "snapshot.save")),
+                ("diff", tr(state.language, "snapshot.diff")),
+                ("j_tag", if state.is_power_mode() { "/[J]" } else { "" }),
+                ("export", tr(state.language, "snapshot.export_ncdu")),
+            ],
         ),
         palette.muted_style(),
     )));
@@ -710,7 +802,7 @@ pub(super) fn append_disk_snapshots_lines(
     } else {
         for (idx, snap) in state.disk_snapshots.iter().take(5).enumerate() {
             let ts = DateTime::<Utc>::from_timestamp_millis(snap.captured_at_ms)
-                .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
+                .map(|dt| format_datetime(state.language, dt))
                 .unwrap_or_else(|| snap.captured_at_ms.to_string());
             let label = snap
                 .label
@@ -729,7 +821,7 @@ pub(super) fn append_disk_snapshots_lines(
                     Style::default().fg(palette.fg).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    format!("{} ", format_bytes(snap.total_bytes)),
+                    format!("{} ", format_bytes_for(state.language, snap.total_bytes)),
                     Style::default().fg(palette.warning),
                 ),
                 Span::styled(
@@ -757,7 +849,11 @@ pub(super) fn append_disk_snapshots_lines(
                 palette.muted_style(),
             ),
             Span::styled(
-                format!("{} ({})", path.display(), format_bytes(*written)),
+                format!(
+                    "{} ({})",
+                    path.display(),
+                    format_bytes_for(state.language, *written)
+                ),
                 Style::default().fg(palette.success),
             ),
         ]));
@@ -781,12 +877,15 @@ pub(super) fn append_disk_snapshots_lines(
                 format!("{}: ", tr(state.language, "snapshot.diff")),
                 palette.title_style(),
             ),
-            Span::styled(format_signed_i128_bytes(diff.net_delta_bytes), net_style),
+            Span::styled(
+                format_signed_i128_bytes(state.language, diff.net_delta_bytes),
+                net_style,
+            ),
             Span::styled(
                 format!(
                     " ({} -> {})",
-                    format_bytes(diff.before_total_bytes),
-                    format_bytes(diff.after_total_bytes)
+                    format_bytes_for(state.language, diff.before_total_bytes),
+                    format_bytes_for(state.language, diff.after_total_bytes)
                 ),
                 palette.muted_style(),
             ),
@@ -801,7 +900,10 @@ pub(super) fn append_disk_snapshots_lines(
             for delta in diff.top_grew.iter().take(5) {
                 lines.push(Line::from(vec![
                     Span::styled(
-                        format!("  {} ", format_signed_i128_bytes(delta.delta_bytes)),
+                        format!(
+                            "  {} ",
+                            format_signed_i128_bytes(state.language, delta.delta_bytes)
+                        ),
                         Style::default().fg(palette.warning),
                     ),
                     Span::raw(delta.relative_path.clone()),
@@ -818,7 +920,10 @@ pub(super) fn append_disk_snapshots_lines(
             for delta in diff.top_shrunk.iter().take(5) {
                 lines.push(Line::from(vec![
                     Span::styled(
-                        format!("  {} ", format_signed_i128_bytes(delta.delta_bytes)),
+                        format!(
+                            "  {} ",
+                            format_signed_i128_bytes(state.language, delta.delta_bytes)
+                        ),
                         Style::default().fg(palette.success),
                     ),
                     Span::raw(delta.relative_path.clone()),
@@ -842,7 +947,13 @@ pub(super) fn render_hidden_insights_compact_bar(
         .hidden_space_insights
         .iter()
         .take(2)
-        .map(|ins| format!("{} ({})", ins.label, format_bytes(ins.size_bytes)))
+        .map(|ins| {
+            format!(
+                "{} ({})",
+                ins.label,
+                format_bytes_for(state.language, ins.size_bytes)
+            )
+        })
         .collect();
     let extra = if state.hidden_space_insights.len() > 2 {
         format!(" +{}", state.hidden_space_insights.len() - 2)
@@ -858,7 +969,7 @@ pub(super) fn render_hidden_insights_compact_bar(
             format!(
                 " {} · {}: {}{}",
                 state.hidden_space_insights.len(),
-                format_bytes(total_bytes),
+                format_bytes_for(state.language, total_bytes),
                 items_preview.join(", "),
                 extra,
             ),
@@ -888,7 +999,7 @@ pub(super) fn append_hidden_space_insights_lines(
             "{} ({} · {})",
             tr(state.language, "disk.hidden_insights_title"),
             state.hidden_space_insights.len(),
-            format_bytes(total_bytes),
+            format_bytes_for(state.language, total_bytes),
         ),
         Style::default()
             .fg(palette.accent_secondary)
@@ -902,7 +1013,7 @@ pub(super) fn append_hidden_space_insights_lines(
                 Style::default().fg(palette.fg).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!("  {}", format_bytes(insight.size_bytes)),
+                format!("  {}", format_bytes_for(state.language, insight.size_bytes)),
                 Style::default().fg(palette.warning),
             ),
         ]));
@@ -993,7 +1104,7 @@ pub(super) fn render_large_master(frame: &mut Frame<'_>, area: Rect, state: &mut
         " {} (>= {threshold_str}) ({row_count}) · {}: {sel_count} ({}){cloud_pill} ",
         tr(state.language, "disk.large_old"),
         tr(state.language, "cleaner.selected"),
-        format_bytes(sel_bytes),
+        format_bytes_for(state.language, sel_bytes),
     );
     let border_style = if state.focus_pane == FocusPane::Master {
         palette.focused_border_style()
@@ -1102,10 +1213,13 @@ pub(super) fn render_large_master(frame: &mut Frame<'_>, area: Rect, state: &mut
                 let cloud_sz = tr_fmt(
                     state.language,
                     "gui.disk.cloud_size_suffix",
-                    &[("size", &format_bytes(entry.size_bytes))],
+                    &[("size", &format_bytes_for(state.language, entry.size_bytes))],
                 );
                 path_spans.push(Span::styled(
-                    format!("[Cloud · {cloud_sz}] "),
+                    format!(
+                        "[{} · {cloud_sz}] ",
+                        tr(state.language, "tui_m.disk_cloud_lbl")
+                    ),
                     Style::default()
                         .fg(palette.info)
                         .add_modifier(Modifier::BOLD),
@@ -1130,7 +1244,7 @@ pub(super) fn render_large_master(frame: &mut Frame<'_>, area: Rect, state: &mut
                     Style::default().fg(palette.info),
                 ))
             } else {
-                Cell::from(format!("{:>9}", format_bytes(local)))
+                Cell::from(format!("{:>9}", format_bytes_for(state.language, local)))
             };
             Row::new(vec![
                 check_cell,
@@ -1236,7 +1350,7 @@ pub(super) fn render_large_inspector(
 
     let (cat_tag, cat_color) = format_large_file_badge(&entry.path, state.language, &palette);
     let bucket_tag = format_size_bucket_tag(entry.size_bytes);
-    let type_lbl = tr_pick(state.language, "Category", "Phân loại");
+    let type_lbl = tr(state.language, "cleaner.category");
 
     let mut lines = vec![
         Line::from(vec![
@@ -1264,7 +1378,7 @@ pub(super) fn render_large_inspector(
                     let cloud_sz = tr_fmt(
                         state.language,
                         "gui.disk.cloud_size_suffix",
-                        &[("size", &format_bytes(entry.size_bytes))],
+                        &[("size", &format_bytes_for(state.language, entry.size_bytes))],
                     );
                     format!(
                         "{} · {cloud_sz}",
@@ -1273,8 +1387,8 @@ pub(super) fn render_large_inspector(
                 } else {
                     format!(
                         "{} ({} B)",
-                        format_bytes(entry.local_bytes()),
-                        entry.local_bytes()
+                        format_bytes_for(state.language, entry.local_bytes()),
+                        format_number(state.language, entry.local_bytes())
                     )
                 },
                 Style::default()
@@ -1292,7 +1406,11 @@ pub(super) fn render_large_inspector(
                 palette.muted_style(),
             ),
             Span::styled(
-                format!("{}d", entry.age_days),
+                tr_fmt(
+                    state.language,
+                    "tui_m.days_short",
+                    &[("days", &entry.age_days.to_string())],
+                ),
                 Style::default().fg(age_color).add_modifier(Modifier::BOLD),
             ),
         ]),
@@ -1301,12 +1419,15 @@ pub(super) fn render_large_inspector(
                 format!("{}: ", tr(state.language, "disk.modified")),
                 palette.muted_style(),
             ),
-            Span::raw(entry.modified_at.format("%Y-%m-%d %H:%M").to_string()),
+            Span::raw(format_datetime(state.language, entry.modified_at)),
         ]),
     ];
     if let Some(provider) = &entry.cloud_provider {
         lines.push(Line::from(vec![
-            Span::styled("Cloud: ", palette.muted_style()),
+            Span::styled(
+                format!("{}: ", tr(state.language, "tui_m.disk_cloud_lbl")),
+                palette.muted_style(),
+            ),
             Span::styled(provider.clone(), Style::default().fg(palette.info)),
         ]));
     }
@@ -1351,34 +1472,28 @@ pub(super) fn format_large_file_badge(
         ext.as_str(),
         "mp4" | "mov" | "mkv" | "avi" | "webm" | "m4v" | "flv"
     ) {
-        return ("Video", palette.accent);
+        return (tr(lang, "gui.disk.video"), palette.accent);
     }
     if matches!(
         ext.as_str(),
         "iso" | "dmg" | "img" | "vhd" | "vhdx" | "qcow2" | "vmdk"
     ) {
-        return (tr_pick(lang, "Disk Image", "Ảnh đĩa"), palette.warning);
+        return (tr(lang, "tui_m.disk_cat_disk_image"), palette.warning);
     }
     if matches!(
         ext.as_str(),
         "gguf" | "onnx" | "safetensors" | "pt" | "pth" | "bin" | "parquet" | "sqlite" | "db"
     ) {
-        return (
-            tr_pick(lang, "Model/Data", "Mô hình/Dữ liệu"),
-            palette.accent_secondary,
-        );
+        return (tr(lang, "gui.disk.model_data"), palette.accent_secondary);
     }
     match classify_file_visual_category(path) {
-        FileVisualCategory::Media => (tr_pick(lang, "Media", "Đa phương tiện"), palette.accent),
-        FileVisualCategory::Archive => (tr_pick(lang, "Archive", "Lưu trữ"), palette.warning),
-        FileVisualCategory::Code => (tr_pick(lang, "Code", "Mã nguồn"), palette.info),
-        FileVisualCategory::Document => (tr_pick(lang, "Docs", "Tài liệu"), palette.success),
-        FileVisualCategory::AppOrBinary => (
-            tr_pick(lang, "App/Bin", "Ứng dụng"),
-            palette.accent_secondary,
-        ),
-        FileVisualCategory::SystemOrCache => (tr_pick(lang, "Cache", "Bộ nhớ đệm"), palette.danger),
-        FileVisualCategory::Other => (tr_pick(lang, "Other", "Khác"), palette.fg_muted),
+        FileVisualCategory::Media => (tr(lang, "gui.disk.media"), palette.accent),
+        FileVisualCategory::Archive => (tr(lang, "tui_m.disk_cat_archive"), palette.warning),
+        FileVisualCategory::Code => (tr(lang, "gui.disk.code"), palette.info),
+        FileVisualCategory::Document => (tr(lang, "gui.disk.docs"), palette.success),
+        FileVisualCategory::AppOrBinary => (tr(lang, "gui.disk.app_bin"), palette.accent_secondary),
+        FileVisualCategory::SystemOrCache => (tr(lang, "tui_m.remnant_cache"), palette.danger),
+        FileVisualCategory::Other => (tr(lang, "dev.eco.other"), palette.fg_muted),
     }
 }
 

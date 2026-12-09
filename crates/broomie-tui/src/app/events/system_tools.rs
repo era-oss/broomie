@@ -10,9 +10,9 @@ use chrono::Utc;
 use zeroize::Zeroize;
 
 use crate::components::widgets::{
-    format_autostart_backend_label, format_autostart_mode_label, format_bytes,
+    format_autostart_backend_label, format_autostart_mode_label, format_bytes_for,
 };
-use crate::i18n::{tr, tr_fmt, tr_pick};
+use crate::i18n::{tr, tr_args, tr_fmt, tr_plural_fmt};
 
 use crate::app::state::{
     AppState, BusyOp, ConfirmAction, ConfirmModal, SshPermFixSummary, StatusLevel, ToolsSubView,
@@ -82,15 +82,16 @@ impl AppState {
                 if let Some(entry) = self.startup_entries.iter_mut().find(|e| e.id == id) {
                     entry.enabled = enabled;
                 }
-                let msg = tr_pick(
+                let state_str = if enabled {
+                    tr(self.language, "tui_m.startup_state_true")
+                } else {
+                    tr(self.language, "tui_m.startup_state_false")
+                };
+                let msg = tr_fmt(
                     self.language,
-                    &format!("Startup entry {id} -> enabled={enabled}"),
-                    &format!(
-                        "Mục khởi động {id} -> {}",
-                        if enabled { "Đã bật" } else { "Đã tắt" }
-                    ),
-                )
-                .to_string();
+                    "tui_m.startup_entry_enabled",
+                    &[("id", &id), ("state", state_str)],
+                );
                 self.set_banner(StatusLevel::Success, msg);
             }
             CoreEvent::UninstallerReady { apps, remnants } => {
@@ -136,22 +137,17 @@ impl AppState {
                     } else {
                         String::new()
                     };
-                    let msg = tr_pick(
+                    let preview_joined = preview.join(", ");
+                    let msg = tr_plural_fmt(
                         self.language,
-                        &format!(
-                            "{} leftover shell/AI config reference(s) found for {}: {}{extra}",
-                            refs.len(),
-                            app_identifier,
-                            preview.join(", ")
-                        ),
-                        &format!(
-                            "Tìm thấy {} liên kết cấu hình shell/AI còn sót cho {}: {}{extra}",
-                            refs.len(),
-                            app_identifier,
-                            preview.join(", ")
-                        ),
-                    )
-                    .to_string();
+                        "tui_p.leftover_config_refs",
+                        refs.len(),
+                        &[
+                            ("app", &app_identifier),
+                            ("preview", &preview_joined),
+                            ("extra", &extra),
+                        ],
+                    );
                     self.push_toast(StatusLevel::Info, "uninstaller", msg);
                 }
             }
@@ -328,8 +324,8 @@ impl AppState {
                 let frac = progress.overall_fraction().clamp(0.0, 1.0);
                 let stage_lbl = tr(self.language, progress.stage.i18n_key());
                 let detail = if let Some(total) = progress.total_bytes.filter(|t| *t > 0) {
-                    let done_s = format_bytes(progress.downloaded_bytes);
-                    let total_s = format_bytes(total);
+                    let done_s = format_bytes_for(self.language, progress.downloaded_bytes);
+                    let total_s = format_bytes_for(self.language, total);
                     tr_fmt(
                         self.language,
                         "tasks.update_downloading",
@@ -407,10 +403,15 @@ impl AppState {
                     .iter()
                     .filter(|c| c.skipped_reason.is_none())
                     .fold(0u64, |acc, c| acc.saturating_add(c.reclaimable_bytes));
-                let msg = format!(
-                    "Universal App Slimmer: {} app(s), {}",
-                    candidates.len(),
-                    format_bytes(total_bytes)
+                let apps_lbl =
+                    tr_plural_fmt(self.language, "tui_p.count_apps", candidates.len(), &[]);
+                let msg = tr_fmt(
+                    self.language,
+                    "tui_m.slim_candidates_banner",
+                    &[
+                        ("apps", &apps_lbl),
+                        ("bytes", &format_bytes_for(self.language, total_bytes)),
+                    ],
                 );
                 self.slim_candidates = candidates;
                 self.slim_selected = 0;
@@ -435,7 +436,12 @@ impl AppState {
                 let ok_cnt = outcomes.iter().filter(|o| o.error.is_none()).count();
                 let fail_cnt = outcomes.iter().filter(|o| o.error.is_some()).count();
                 self.last_slim_outcomes = outcomes;
-                let msg = format!("Slimmed {ok_cnt} bundle(s) ({fail_cnt} failed)");
+                let msg = tr_plural_fmt(
+                    self.language,
+                    "tui_p.slimmed_bundles",
+                    ok_cnt,
+                    &[("failed", &fail_cnt.to_string())],
+                );
                 let level = if fail_cnt > 0 {
                     StatusLevel::Warning
                 } else {
@@ -460,7 +466,11 @@ impl AppState {
                         .iter()
                         .take(4)
                         .map(|i| {
-                            format!("  • {} ({})", i.path.display(), format_bytes(i.size_bytes))
+                            format!(
+                                "  • {} ({})",
+                                i.path.display(),
+                                format_bytes_for(self.language, i.size_bytes)
+                            )
                         })
                         .collect();
                     let extra = if items.len() > 4 {
@@ -468,24 +478,18 @@ impl AppState {
                     } else {
                         String::new()
                     };
-                    let message = tr_pick(
+                    let preview_joined = preview.join("\n");
+                    let message = tr_plural_fmt(
                         self.language,
-                        &format!(
-                            "Factory reset `{}`? This moves {} config/cache/state item(s) ({}) to Trash while keeping the app binary:\n{}{extra}",
-                            app.name,
-                            items.len(),
-                            format_bytes(total_bytes),
-                            preview.join("\n")
-                        ),
-                        &format!(
-                            "Đặt lại cấu hình `{}`? Thao tác này chuyển {} mục cấu hình/cache ({}) vào Thùng rác và giữ lại ứng dụng:\n{}{extra}",
-                            app.name,
-                            items.len(),
-                            format_bytes(total_bytes),
-                            preview.join("\n")
-                        ),
-                    )
-                    .to_string();
+                        "tui_p.factory_reset_moves_items",
+                        items.len(),
+                        &[
+                            ("app", &app.name),
+                            ("bytes", &format_bytes_for(self.language, total_bytes)),
+                            ("preview", &preview_joined),
+                            ("extra", &extra),
+                        ],
+                    );
                     self.confirm_modal = Some(ConfirmModal {
                         title: tr(self.language, "apps.factory_reset").to_string(),
                         message,
@@ -512,7 +516,11 @@ impl AppState {
                         .iter()
                         .take(4)
                         .map(|i| {
-                            format!("  • {} ({})", i.path.display(), format_bytes(i.size_bytes))
+                            format!(
+                                "  • {} ({})",
+                                i.path.display(),
+                                format_bytes_for(self.language, i.size_bytes)
+                            )
                         })
                         .collect();
                     let extra = if items.len() > 4 {
@@ -520,24 +528,19 @@ impl AppState {
                     } else {
                         String::new()
                     };
-                    let message = tr_pick(
+                    let preview_joined = preview.join("\n");
+                    let target_disp = target.display().to_string();
+                    let message = tr_plural_fmt(
                         self.language,
-                        &format!(
-                            "Move {} forced-uninstall remnant(s) ({}) for `{}` to Trash?\n{}{extra}",
-                            items.len(),
-                            format_bytes(total_bytes),
-                            target.display(),
-                            preview.join("\n")
-                        ),
-                        &format!(
-                            "Chuyển {} mục dữ liệu thừa gỡ cưỡng bức ({}) của `{}` vào Thùng rác?\n{}{extra}",
-                            items.len(),
-                            format_bytes(total_bytes),
-                            target.display(),
-                            preview.join("\n")
-                        ),
-                    )
-                    .to_string();
+                        "tui_p.forced_uninstall_remnants",
+                        items.len(),
+                        &[
+                            ("bytes", &format_bytes_for(self.language, total_bytes)),
+                            ("target", &target_disp),
+                            ("preview", &preview_joined),
+                            ("extra", &extra),
+                        ],
+                    );
                     self.confirm_modal = Some(ConfirmModal {
                         title: tr(self.language, "apps.forced_uninstall").to_string(),
                         message,
@@ -553,12 +556,33 @@ impl AppState {
             }
             CoreEvent::AiModelsReady(inventory) => {
                 self.finish_busy(BusyOp::AiModels);
-                let msg = format!(
-                    "{}: {} models · {} orphans · {} dup clusters",
-                    tr(self.language, "ai_models.title"),
+                let models_lbl = tr_plural_fmt(
+                    self.language,
+                    "tui_p.count_models",
                     inventory.models.len(),
+                    &[],
+                );
+                let orphans_lbl = tr_plural_fmt(
+                    self.language,
+                    "tui_p.count_orphans",
                     inventory.orphan_blobs.len(),
+                    &[],
+                );
+                let clusters_lbl = tr_plural_fmt(
+                    self.language,
+                    "tui_p.count_dup_clusters",
                     inventory.duplicate_clusters.len(),
+                    &[],
+                );
+                let msg = tr_fmt(
+                    self.language,
+                    "tui_m.ai_models_summary_banner",
+                    &[
+                        ("title", tr(self.language, "ai_models.title")),
+                        ("models", &models_lbl),
+                        ("orphans", &orphans_lbl),
+                        ("clusters", &clusters_lbl),
+                    ],
                 );
                 self.ai_models = Some(*inventory);
                 self.mark_dirty_and_clamp_selections();
@@ -576,7 +600,7 @@ impl AppState {
                     "{}: {} ({})",
                     tr(self.language, "agent_storage.title"),
                     report.entries.len(),
-                    format_bytes(report.total_bytes),
+                    format_bytes_for(self.language, report.total_bytes),
                 );
                 self.agent_storage = Some(*report);
                 self.mark_dirty_and_clamp_selections();
@@ -597,11 +621,22 @@ impl AppState {
                     }
                 }
                 let orphaned = report.worktrees.iter().filter(|w| w.is_orphaned).count();
-                let msg = format!(
-                    "{}: {} repos · {} orphaned worktrees",
-                    tr(self.language, "git_hygiene.title"),
-                    report.repos.len(),
+                let repos_lbl =
+                    tr_plural_fmt(self.language, "tui_p.count_repos", report.repos.len(), &[]);
+                let worktrees_lbl = tr_plural_fmt(
+                    self.language,
+                    "tui_p.count_orphaned_worktrees",
                     orphaned,
+                    &[],
+                );
+                let msg = tr_fmt(
+                    self.language,
+                    "tui_m.git_hygiene_summary_banner",
+                    &[
+                        ("title", tr(self.language, "git_hygiene.title")),
+                        ("repos", &repos_lbl),
+                        ("worktrees", &worktrees_lbl),
+                    ],
                 );
                 self.git_hygiene = Some(*report);
                 self.mark_dirty_and_clamp_selections();
@@ -609,7 +644,7 @@ impl AppState {
             }
             CoreEvent::GitReposOptimized(summary) => {
                 self.finish_busy(BusyOp::GitHygiene);
-                let reclaimed = format_bytes(summary.total_reclaimed_bytes);
+                let reclaimed = format_bytes_for(self.language, summary.total_reclaimed_bytes);
                 let msg = format!(
                     "{}: {}/{} ({reclaimed})",
                     tr(self.language, "git_hygiene.repo.summary_title"),
@@ -627,12 +662,21 @@ impl AppState {
             }
             CoreEvent::DevInfraReady(inventory) => {
                 self.finish_busy(BusyOp::DevInfra);
-                let msg = format!(
-                    "Dev Infra: {} Xcode · {} Android/Gradle · {} Toolchains · {} VMs",
-                    inventory.xcode.entries.len(),
-                    inventory.android_gradle.entries.len(),
-                    inventory.toolchains.entries.len(),
-                    inventory.vm_disks.disks.len(),
+                let msg = tr_fmt(
+                    self.language,
+                    "tui_m.dev_infra_summary_banner",
+                    &[
+                        ("xcode", &inventory.xcode.entries.len().to_string()),
+                        (
+                            "android",
+                            &inventory.android_gradle.entries.len().to_string(),
+                        ),
+                        (
+                            "toolchains",
+                            &inventory.toolchains.entries.len().to_string(),
+                        ),
+                        ("vms", &inventory.vm_disks.disks.len().to_string()),
+                    ],
                 );
                 self.dev_infra = Some(*inventory);
                 self.mark_dirty_and_clamp_selections();
@@ -640,13 +684,16 @@ impl AppState {
             }
             CoreEvent::PersistenceAuditReady(report) => {
                 self.finish_busy(BusyOp::PersistenceAudit);
-                let msg = format!(
-                    "{}: {} shown / {} total ({} unsigned, {} invalid)",
-                    tr(self.language, "persistence.title"),
-                    report.entries.len(),
-                    report.total_count,
-                    report.unsigned_count,
-                    report.invalid_sig_count,
+                let msg = tr_fmt(
+                    self.language,
+                    "tui_m.persistence_audit_banner",
+                    &[
+                        ("title", tr(self.language, "persistence.title")),
+                        ("shown", &report.entries.len().to_string()),
+                        ("total", &report.total_count.to_string()),
+                        ("unsigned", &report.unsigned_count.to_string()),
+                        ("invalid", &report.invalid_sig_count.to_string()),
+                    ],
                 );
                 self.persistence_audit = Some(*report);
                 self.mark_dirty_and_clamp_selections();
@@ -675,17 +722,26 @@ impl AppState {
                             "{}: {} ({})",
                             tr(self.language, "privacy.scrub_gps_found"),
                             report.path.display(),
-                            format_bytes(report.removable_bytes)
+                            format_bytes_for(self.language, report.removable_bytes)
                         ),
                     )
                 } else {
+                    let findings_lbl = tr_plural_fmt(
+                        self.language,
+                        "tui_p.count_findings",
+                        report.findings.len(),
+                        &[],
+                    );
                     (
                         StatusLevel::Info,
-                        format!(
-                            "{}: {} ({} findings)",
-                            tr(self.language, "privacy.scrub_metadata"),
-                            report.path.display(),
-                            report.findings.len()
+                        tr_fmt(
+                            self.language,
+                            "tui_m.metadata_findings_banner",
+                            &[
+                                ("title", tr(self.language, "privacy.scrub_metadata")),
+                                ("path", &report.path.display().to_string()),
+                                ("findings", &findings_lbl),
+                            ],
                         ),
                     )
                 };
@@ -697,12 +753,14 @@ impl AppState {
                 self.finish_busy(BusyOp::FileMetadataScrub);
                 let scrubbed = results.iter().filter(|r| r.scrubbed).count();
                 let chunks: usize = results.iter().map(|r| r.chunks_removed).sum();
-                let msg = tr_pick(
+                let files_lbl = tr_plural_fmt(self.language, "tui_p.count_files", scrubbed, &[]);
+                let chunks_lbl =
+                    tr_plural_fmt(self.language, "tui_p.metadata_scrub_chunks", chunks, &[]);
+                let msg = tr_fmt(
                     self.language,
-                    &format!("Metadata scrub: {scrubbed} file(s), {chunks} chunk(s) removed"),
-                    &format!("Xóa siêu dữ liệu: {scrubbed} tệp, đã gỡ {chunks} khối"),
-                )
-                .to_string();
+                    "tui_m.metadata_scrub_done",
+                    &[("files", &files_lbl), ("chunks", &chunks_lbl)],
+                );
                 self.last_metadata_scrub_results = results;
                 self.set_banner_only(StatusLevel::Success, msg.clone());
                 self.push_toast(StatusLevel::Success, "metadata", msg);
@@ -712,10 +770,15 @@ impl AppState {
                 let valid_ids: HashSet<&str> = entries.iter().map(|e| e.id.as_str()).collect();
                 self.selected_os_trace_ids
                     .retain(|id| valid_ids.contains(id.as_str()));
-                let msg = format!(
-                    "{}: {} entries",
-                    tr(self.language, "privacy.os_traces"),
-                    entries.len()
+                let count_lbl =
+                    tr_plural_fmt(self.language, "tui_p.count_entries", entries.len(), &[]);
+                let msg = tr_fmt(
+                    self.language,
+                    "tui_m.title_count_banner",
+                    &[
+                        ("title", tr(self.language, "privacy.os_traces")),
+                        ("count_lbl", &count_lbl),
+                    ],
                 );
                 self.os_traces = entries;
                 self.mark_dirty_and_clamp_selections();
@@ -728,13 +791,22 @@ impl AppState {
                 } else {
                     StatusLevel::Info
                 };
-                let msg = format!(
-                    "{}: {} findings ({} high, {} med) — {}",
-                    tr(self.language, "privacy.secret_audit"),
+                let findings_lbl = tr_plural_fmt(
+                    self.language,
+                    "tui_p.count_findings",
                     report.findings.len(),
-                    report.high_count,
-                    report.medium_count,
-                    tr(self.language, "privacy.secret_redacted_note"),
+                    &[],
+                );
+                let msg = tr_fmt(
+                    self.language,
+                    "tui_m.secret_hygiene_banner",
+                    &[
+                        ("title", tr(self.language, "privacy.secret_audit")),
+                        ("findings", &findings_lbl),
+                        ("high", &report.high_count.to_string()),
+                        ("med", &report.medium_count.to_string()),
+                        ("note", tr(self.language, "privacy.secret_redacted_note")),
+                    ],
                 );
                 self.secret_hygiene = Some(*report);
                 self.mark_dirty_and_clamp_selections();
@@ -760,10 +832,19 @@ impl AppState {
             }
             CoreEvent::PrivacyPermissionsReady(report) => {
                 self.finish_busy(BusyOp::PrivacyPermissions);
-                let msg = format!(
-                    "{}: {} entries",
-                    tr(self.language, "privacy.permissions_audit"),
+                let count_lbl = tr_plural_fmt(
+                    self.language,
+                    "tui_p.count_entries",
                     report.entries.len(),
+                    &[],
+                );
+                let msg = tr_fmt(
+                    self.language,
+                    "tui_m.title_count_banner",
+                    &[
+                        ("title", tr(self.language, "privacy.permissions_audit")),
+                        ("count_lbl", &count_lbl),
+                    ],
                 );
                 self.privacy_permissions = Some(*report);
                 self.mark_dirty_and_clamp_selections();
@@ -771,13 +852,16 @@ impl AppState {
             }
             CoreEvent::UniversalUpgradePlanReady(plan) => {
                 self.finish_busy(BusyOp::UniversalUpgradePlan);
-                let msg = format!(
-                    "{}: {} ready · {} pinned · {} cooldown · {} manual",
-                    tr(self.language, "upgrade.title"),
-                    plan.ready_count,
-                    plan.skipped_pinned_count,
-                    plan.skipped_cooldown_count,
-                    plan.manual_only_count,
+                let msg = tr_fmt(
+                    self.language,
+                    "tui_m.upgrade_plan_ready_banner",
+                    &[
+                        ("title", tr(self.language, "upgrade.title")),
+                        ("ready", &plan.ready_count.to_string()),
+                        ("pinned", &plan.skipped_pinned_count.to_string()),
+                        ("cooldown", &plan.skipped_cooldown_count.to_string()),
+                        ("manual", &plan.manual_only_count.to_string()),
+                    ],
                 );
                 self.universal_upgrade_plan = Some(*plan);
                 self.mark_dirty_and_clamp_selections();
@@ -785,24 +869,16 @@ impl AppState {
             }
             CoreEvent::UniversalUpgradeApplied(res) => {
                 self.finish_busy(BusyOp::UniversalUpgradeApply);
-                let msg = tr_pick(
+                let msg = tr_args(
                     self.language,
-                    &format!(
-                        "{}: {} succeeded, {} failed, {} skipped",
+                    "tui.event.succeeded_failed_skipped",
+                    &[
                         tr(self.language, "upgrade.title"),
-                        res.succeeded,
-                        res.failed,
-                        res.skipped
-                    ),
-                    &format!(
-                        "{}: {} thành công, {} lỗi, {} bỏ qua",
-                        tr(self.language, "upgrade.title"),
-                        res.succeeded,
-                        res.failed,
-                        res.skipped
-                    ),
-                )
-                .to_string();
+                        &res.succeeded.to_string(),
+                        &res.failed.to_string(),
+                        &res.skipped.to_string(),
+                    ],
+                );
                 let level = if res.failed > 0 {
                     StatusLevel::Warning
                 } else {
@@ -818,11 +894,27 @@ impl AppState {
                     .as_ref()
                     .map(|p| format!(" -> {}", p.display()))
                     .unwrap_or_default();
-                let msg = format!(
-                    "{}: {} pkgs ({} managers){path_part}",
-                    tr(self.language, "upgrade.bundle_export"),
+                let pkgs_lbl = tr_plural_fmt(
+                    self.language,
+                    "tui_p.count_pkgs",
                     bundle.packages.len(),
+                    &[],
+                );
+                let managers_lbl = tr_plural_fmt(
+                    self.language,
+                    "tui_p.count_managers",
                     bundle.managers.len(),
+                    &[],
+                );
+                let msg = tr_fmt(
+                    self.language,
+                    "tui_m.machine_bundle_ready_banner",
+                    &[
+                        ("title", tr(self.language, "upgrade.bundle_export")),
+                        ("pkgs", &pkgs_lbl),
+                        ("managers", &managers_lbl),
+                        ("path_part", &path_part),
+                    ],
                 );
                 self.machine_bundle = Some(*bundle);
                 self.machine_bundle_saved_path = saved_path;
@@ -831,24 +923,36 @@ impl AppState {
             }
             CoreEvent::MachineBundleDiffReady(diff) => {
                 self.finish_busy(BusyOp::MachineBundleDiff);
-                let msg = format!(
-                    "{}: +{} -{} ~{} (={} unchanged)",
-                    tr(self.language, "upgrade.bundle_diff"),
-                    diff.added.len(),
-                    diff.removed.len(),
-                    diff.changed.len(),
-                    diff.unchanged_count,
+                let msg = tr_fmt(
+                    self.language,
+                    "tui_m.machine_bundle_diff_banner",
+                    &[
+                        ("title", tr(self.language, "upgrade.bundle_diff")),
+                        ("added", &diff.added.len().to_string()),
+                        ("removed", &diff.removed.len().to_string()),
+                        ("changed", &diff.changed.len().to_string()),
+                        ("unchanged", &diff.unchanged_count.to_string()),
+                    ],
                 );
                 self.machine_bundle_diff = Some(*diff);
                 self.set_banner_only(StatusLevel::Info, msg);
             }
             CoreEvent::InstallBaselineReady(snapshot) => {
                 self.finish_busy(BusyOp::InstallBaseline);
-                let msg = format!(
-                    "{}: {} ({} items)",
-                    tr(self.language, "install_trace.capture_before"),
-                    snapshot.label,
-                    snapshot.entries.len()
+                let items_lbl = tr_plural_fmt(
+                    self.language,
+                    "tui_p.count_items",
+                    snapshot.entries.len(),
+                    &[],
+                );
+                let msg = tr_fmt(
+                    self.language,
+                    "tui_m.install_baseline_ready_banner",
+                    &[
+                        ("title", tr(self.language, "install_trace.capture_before")),
+                        ("label", &snapshot.label),
+                        ("items", &items_lbl),
+                    ],
                 );
                 self.install_baseline = Some(*snapshot);
                 self.set_banner(StatusLevel::Success, msg);
@@ -885,7 +989,7 @@ impl AppState {
                     report.app_name,
                     report.added_paths.len(),
                     report.modified_paths.len(),
-                    format_bytes(report.total_added_bytes)
+                    format_bytes_for(self.language, report.total_added_bytes)
                 );
                 self.last_install_diff = Some(*report);
                 self.mark_dirty_and_clamp_selections();
@@ -908,7 +1012,14 @@ impl AppState {
                     let msg = format!("{}: {id}", tr(self.language, "install_trace.saved_traces"));
                     self.set_banner_only(StatusLevel::Success, msg);
                 } else {
-                    self.set_banner_only(StatusLevel::Warning, format!("Trace {id} not found"));
+                    self.set_banner_only(
+                        StatusLevel::Warning,
+                        tr_fmt(
+                            self.language,
+                            "tui_m.install_trace_not_found",
+                            &[("id", &id)],
+                        ),
+                    );
                 }
             }
             CoreEvent::WindowTargetPicked(opt_target) => {
@@ -974,26 +1085,36 @@ impl AppState {
             }
             CoreEvent::MediaElfHygieneReady(report) => {
                 self.finish_busy(BusyOp::MediaElfHygiene);
-                let msg = tr_fmt(
+                let msg = tr_plural_fmt(
                     self.language,
-                    "hygiene.elf_savings_fmt",
-                    &[
-                        ("count", &report.elf.non_stripped_binaries.len().to_string()),
-                        ("bytes", &format_bytes(report.elf.total_strippable_bytes)),
-                    ],
+                    "tui_p.hygiene_elf_savings",
+                    report.elf.non_stripped_binaries.len(),
+                    &[(
+                        "bytes",
+                        &format_bytes_for(self.language, report.elf.total_strippable_bytes),
+                    )],
                 );
                 self.media_elf_hygiene = Some(*report);
                 self.set_banner(StatusLevel::Info, msg);
             }
             CoreEvent::PupScanReady(report) => {
                 self.finish_busy(BusyOp::PupScan);
+                let findings = tr_plural_fmt(
+                    self.language,
+                    "tui_p.pup_findings_clause",
+                    report.findings.len(),
+                    &[],
+                );
+                let scanned = tr_plural_fmt(
+                    self.language,
+                    "tui_p.count_items",
+                    usize::try_from(report.scanned_files).unwrap_or(usize::MAX),
+                    &[],
+                );
                 let msg = tr_fmt(
                     self.language,
-                    "pup.results_summary",
-                    &[
-                        ("count", &report.findings.len().to_string()),
-                        ("scanned", &report.scanned_files.to_string()),
-                    ],
+                    "tui_m.pup_results_summary_join",
+                    &[("findings", &findings), ("scanned", &scanned)],
                 );
                 let level = if report.findings.is_empty() {
                     StatusLevel::Success

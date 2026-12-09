@@ -7,7 +7,9 @@ use miette::{IntoDiagnostic, miette};
 
 use crate::cli::{DatasetPackKindArg, DatasetsArgs, DatasetsSubcommand};
 use crate::commands::{ConfirmPolicy, resolve_cwd_path, run_command};
-use crate::output::{CliExitError, format_bytes, pad_display, write_json};
+use crate::output::{
+    CliExitError, cli_tr, cli_tr_fmt, format_bytes, format_number, pad_display, write_json,
+};
 
 impl From<DatasetPackKindArg> for DatasetPackKind {
     fn from(value: DatasetPackKindArg) -> Self {
@@ -35,7 +37,7 @@ pub async fn run_datasets(
             if json {
                 return write_json(out, &entries);
             }
-            write_datasets_human(out, &entries, "Optional Offline Datasets")
+            write_datasets_human(out, &entries, cli_tr("cli.datasets.list_heading"))
         }
         DatasetsSubcommand::Install {
             pack,
@@ -48,14 +50,14 @@ pub async fn run_datasets(
             if local_path.is_none() && url.is_none() {
                 return Err(CliExitError::usage(
                     "missing_dataset_source",
-                    "datasets install requires either --path <FILE> or --url <HTTPS_URL>",
+                    cli_tr("cli.datasets.require_source"),
                 )
                 .into());
             }
             if url.is_some() && sha256.is_none() {
                 return Err(CliExitError::usage(
                     "missing_dataset_sha256",
-                    "--sha256 <HEX> is mandatory when installing a dataset pack from --url",
+                    cli_tr("cli.datasets.require_sha256"),
                 )
                 .into());
             }
@@ -67,12 +69,14 @@ pub async fn run_datasets(
                     .map(|p| p.display().to_string())
                     .or_else(|| url.clone())
                     .unwrap_or_default();
-                let prompt = format!(
-                    "Install dataset pack `{}` from `{source_desc}`?",
-                    kind.as_str()
+                let prompt = cli_tr_fmt(
+                    "cli.datasets.install_prompt",
+                    &[("pack", kind.as_str()), ("source", &source_desc)],
                 );
-                if !confirm.confirm_action(&prompt, "dataset install")? {
-                    return Err(CliExitError::cancelled("dataset install aborted by user").into());
+                if !confirm.confirm_action(&prompt, cli_tr("cli.datasets.install_action"))? {
+                    return Err(
+                        CliExitError::cancelled(cli_tr("cli.datasets.install_aborted")).into(),
+                    );
                 }
             }
 
@@ -90,7 +94,7 @@ pub async fn run_datasets(
             if json {
                 return write_json(out, &entries);
             }
-            write_datasets_human(out, &entries, "Updated Offline Datasets")
+            write_datasets_human(out, &entries, cli_tr("cli.datasets.updated_heading"))
         }
     }
 }
@@ -102,7 +106,15 @@ fn extract_dataset_statuses(events: Vec<CoreEvent>) -> miette::Result<Vec<Datase
             CoreEvent::DatasetStatusReady(list) => Some(list),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit DatasetStatusReady event"))
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "DatasetStatusReady")],
+                )
+            )
+        })
 }
 
 fn write_datasets_human(
@@ -110,22 +122,37 @@ fn write_datasets_human(
     entries: &[DatasetStatusEntry],
     heading: &str,
 ) -> miette::Result<()> {
-    writeln!(out, "{heading} ({})", entries.len()).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.datasets.heading_count",
+            &[
+                ("heading", heading),
+                ("count", &format_number(entries.len())),
+            ],
+        )
+    )
+    .into_diagnostic()?;
     if entries.is_empty() {
-        writeln!(out, "(no dataset entries reported)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.datasets.empty")).into_diagnostic()?;
         return Ok(());
     }
     writeln!(
         out,
-        "{:<20} {:<10} {:>10}  {:<26}  PATH",
-        "PACK", "STATE", "SIZE", "NAME"
+        "{} {} {:>10}  {}  {}",
+        pad_display(cli_tr("cli.datasets.col_pack"), 20),
+        pad_display(cli_tr("cli.datasets.col_state"), 10),
+        cli_tr("cli.datasets.col_size"),
+        pad_display(cli_tr("cli.datasets.col_name"), 26),
+        cli_tr("cli.datasets.col_path"),
     )
     .into_diagnostic()?;
     for entry in entries {
         let state = if entry.installed {
-            "installed"
+            cli_tr("cli.datasets.state_installed")
         } else {
-            "missing"
+            cli_tr("cli.datasets.state_missing")
         };
         let size = entry
             .size_bytes
@@ -138,9 +165,9 @@ fn write_datasets_human(
             .unwrap_or_else(|| entry.note.clone().unwrap_or_else(|| "-".to_string()));
         writeln!(
             out,
-            "{} {:<10} {:>10}  {}  {}",
+            "{} {} {:>10}  {}  {}",
             pad_display(entry.kind.as_str(), 20),
-            state,
+            pad_display(state, 10),
             size,
             pad_display(&entry.name, 26),
             path_str

@@ -2,9 +2,12 @@ use std::path::{Path, PathBuf};
 
 use broomie_core::platform::{PlatformProfile, StandardPaths};
 use broomie_core::{
-    DiagnosticEntry, DiagnosticEnvironment, format_bug_report_with_env, format_bundle_report,
+    DiagnosticEntry, DiagnosticEnvironment, Language, format_bug_report_with_env,
+    format_bundle_report,
 };
 use chrono::{DateTime, Utc};
+
+use crate::i18n::{tr, tr_fmt};
 
 use super::state::{LogFilter, LogSessionFilter};
 
@@ -43,22 +46,35 @@ fn format_filter_summary(
     severity_filter: LogFilter,
     session_filter: LogSessionFilter,
     search_query: &str,
+    lang: Language,
 ) -> String {
     let severity_label = match severity_filter {
-        LogFilter::All => "All",
-        LogFilter::Errors => "Errors",
-        LogFilter::Warnings => "Warnings",
+        LogFilter::All => tr(lang, "logs.filter_all"),
+        LogFilter::Errors => tr(lang, "logs.filter_errors"),
+        LogFilter::Warnings => tr(lang, "logs.filter_warnings"),
     };
     let session_label = match session_filter {
-        LogSessionFilter::All => "All Sessions",
-        LogSessionFilter::CurrentSession => "Current session",
-        LogSessionFilter::History => "History (broomie.log)",
+        LogSessionFilter::All => tr(lang, "gui.logs.session_all"),
+        LogSessionFilter::CurrentSession => tr(lang, "gui.logs.session_live"),
+        LogSessionFilter::History => tr(lang, "gui.logs.session_history"),
     };
     let trimmed_search = search_query.trim();
     if trimmed_search.is_empty() {
-        format!("Severity={severity_label}, Session={session_label}")
+        tr_fmt(
+            lang,
+            "tui_m.diag_filter_summary",
+            &[("severity", severity_label), ("session", session_label)],
+        )
     } else {
-        format!("Severity={severity_label}, Session={session_label}, Search=\"{trimmed_search}\"")
+        tr_fmt(
+            lang,
+            "tui_m.diag_filter_summary_search",
+            &[
+                ("severity", severity_label),
+                ("session", session_label),
+                ("search", trimmed_search),
+            ],
+        )
     }
 }
 
@@ -72,13 +88,14 @@ pub fn format_filtered_diagnostic_report(
     session_filter: LogSessionFilter,
     search_query: &str,
 ) -> String {
-    format_filtered_diagnostic_report_with_env(
+    format_filtered_diagnostic_report_with_env_for(
         entries,
         profile,
         None,
         severity_filter,
         session_filter,
         search_query,
+        Language::En,
     )
 }
 
@@ -93,7 +110,29 @@ pub fn format_filtered_diagnostic_report_with_env(
     session_filter: LogSessionFilter,
     search_query: &str,
 ) -> String {
-    let filter_summary = format_filter_summary(severity_filter, session_filter, search_query);
+    format_filtered_diagnostic_report_with_env_for(
+        entries,
+        profile,
+        env,
+        severity_filter,
+        session_filter,
+        search_query,
+        Language::En,
+    )
+}
+
+/// Formats all visible/filtered [`DiagnosticEntry`] records with localized filter metadata for `lang`.
+#[must_use]
+pub fn format_filtered_diagnostic_report_with_env_for(
+    entries: &[&DiagnosticEntry],
+    profile: &PlatformProfile,
+    env: Option<&DiagnosticEnvironment>,
+    severity_filter: LogFilter,
+    session_filter: LogSessionFilter,
+    search_query: &str,
+    lang: Language,
+) -> String {
+    let filter_summary = format_filter_summary(severity_filter, session_filter, search_query, lang);
     let raw = format_bundle_report(entries, profile, env, Some(&filter_summary));
     redact_diagnostic_text(&raw)
 }

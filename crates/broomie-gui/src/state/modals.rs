@@ -20,10 +20,10 @@ use broomie_core::{
     SlimCandidate, UpdateCheckResult, UpdateMethod, build_slim_execution_plan,
     build_touchid_elevation_plan, render_sudo_local_with_tid,
 };
-use broomie_i18n::{tr, tr_fmt};
+use broomie_i18n::{tr, tr_fmt, tr_plural_fmt};
 use serde::{Deserialize, Serialize};
 
-use super::{GuiSection, format_bytes, format_deletion_mode_localized};
+use super::{GuiSection, format_bytes_localized, format_deletion_mode_localized};
 
 /// Severity level for a floating GUI toast notification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -446,16 +446,24 @@ impl GuiConfirmModal {
                 operation: "quarantine-restore-dry-run".to_string(),
                 bytes: self.total_bytes,
             }],
-            GuiConfirmAction::DedupeZeroLoss { groups, action, .. } => groups
-                .iter()
-                .flat_map(|(anchor, dups)| {
-                    dups.iter().map(move |d| DryRunDiffEntry {
-                        path: format!("{} -> {}", anchor.display(), d.display()),
-                        operation: format!("{action:?}"),
-                        bytes: 0,
+            GuiConfirmAction::DedupeZeroLoss { groups, action, .. } => {
+                let op = match action {
+                    DedupeAction::Hardlink => "hardlink",
+                    DedupeAction::Trash => "trash",
+                    DedupeAction::Reflink => "reflink",
+                    DedupeAction::ExtentDedupe => "extent-dedupe",
+                };
+                groups
+                    .iter()
+                    .flat_map(|(anchor, dups)| {
+                        dups.iter().map(move |d| DryRunDiffEntry {
+                            path: format!("{} -> {}", anchor.display(), d.display()),
+                            operation: op.to_string(),
+                            bytes: 0,
+                        })
                     })
-                })
-                .collect(),
+                    .collect()
+            }
             _ => Vec::new(),
         };
         let distinct: std::collections::BTreeSet<&str> =
@@ -1113,37 +1121,43 @@ pub fn build_clean_items_confirm_modal(
     let is_danger =
         !is_dev_caches_permanent && matches!(mode, DeletionMode::Permanent | DeletionMode::Shred);
     let (title, message) = if is_dev_caches_permanent {
-        let count_s = items.len().to_string();
-        let size_s = format_bytes(total_bytes);
+        let size_s = format_bytes_localized(lang, total_bytes);
         (
             tr(lang, "delete_mode.dev_permanent_title").to_string(),
-            broomie_i18n::tr_args(
+            tr_plural_fmt(
                 lang,
-                "gui.modal.delete_regenerable_developer_cache_i",
-                &[&count_s, &size_s],
+                "gui_p.dev_permanent_clean",
+                items.len(),
+                &[("bytes", &size_s)],
             ),
         )
     } else if is_elevated_trash_permanent {
-        let count_s = items.len().to_string();
-        let size_s = format_bytes(total_bytes);
-        let elev_s = breakdown.elevated_permanent_count.to_string();
+        let size_s = format_bytes_localized(lang, total_bytes);
+        let elev_phrase = tr_plural_fmt(
+            lang,
+            "gui_p.admin_items",
+            breakdown.elevated_permanent_count,
+            &[],
+        );
         let prompt = if breakdown.trash_user_count > 0 {
-            let trash_s = breakdown.trash_user_count.to_string();
-            broomie_i18n::tr_fmt(
+            let selected_phrase = tr_plural_fmt(lang, "gui_p.selected_items", items.len(), &[]);
+            let trash_phrase =
+                tr_plural_fmt(lang, "gui_p.user_items", breakdown.trash_user_count, &[]);
+            tr_fmt(
                 lang,
-                "clean.confirm.elevated_trash_mixed_prompt",
+                "gui_m.modal.elevated_trash_mixed_prompt",
                 &[
-                    ("count", &count_s),
+                    ("selected", &selected_phrase),
                     ("size", &size_s),
-                    ("trash_count", &trash_s),
-                    ("elev_count", &elev_s),
+                    ("trash", &trash_phrase),
+                    ("elev", &elev_phrase),
                 ],
             )
         } else {
-            broomie_i18n::tr_fmt(
+            tr_fmt(
                 lang,
-                "clean.confirm.elevated_trash_only_prompt",
-                &[("count", &count_s), ("size", &size_s)],
+                "gui_m.modal.elevated_trash_only_prompt",
+                &[("elev", &elev_phrase), ("size", &size_s)],
             )
         };
         (
@@ -1152,14 +1166,14 @@ pub fn build_clean_items_confirm_modal(
         )
     } else {
         let mode_s = format_deletion_mode_localized(lang, mode);
-        let count_s = items.len().to_string();
-        let size_s = format_bytes(total_bytes);
+        let size_s = format_bytes_localized(lang, total_bytes);
         (
             tr(lang, "gui.modal.confirm_clean_title").to_string(),
-            broomie_i18n::tr_args(
+            tr_plural_fmt(
                 lang,
-                "gui.modal.execute_on_selected_item_s",
-                &[mode_s, &count_s, &size_s],
+                "gui_p.exec_selected_items",
+                items.len(),
+                &[("mode", mode_s), ("bytes", &size_s)],
             ),
         )
     };
@@ -1226,9 +1240,12 @@ pub fn build_empty_trash_confirm_modal(
     total_bytes: u64,
 ) -> GuiConfirmModal {
     let message = if item_count > 0 {
-        tr(lang, "recovery.trash.empty_confirm_msg")
-            .replace("{count}", &item_count.to_string())
-            .replace("{size}", &format_bytes(total_bytes))
+        tr_plural_fmt(
+            lang,
+            "gui_p.empty_trash_confirm",
+            item_count,
+            &[("size", &format_bytes_localized(lang, total_bytes))],
+        )
     } else {
         tr(lang, "gui.modal.permanently_delete_all_items_current").to_string()
     };
@@ -1257,10 +1274,13 @@ pub fn build_smart_care_confirm_modal(
     } else {
         DeletionMode::Trash
     };
-    let count_s = items.len().to_string();
-    let size_s = format_bytes(total_bytes);
-    let message =
-        broomie_i18n::tr_args(lang, "gui.modal.move_safe_item_s_to", &[&count_s, &size_s]);
+    let size_s = format_bytes_localized(lang, total_bytes);
+    let message = tr_plural_fmt(
+        lang,
+        "gui_p.smart_care_move_trash",
+        items.len(),
+        &[("bytes", &size_s)],
+    );
     GuiConfirmModal {
         title: tr(lang, "modal.confirm_smart_care_title").to_string(),
         message,
@@ -1466,7 +1486,7 @@ pub fn build_forensics_remediate_confirm_modal(
         } => format!(
             "{label}: {} ({})",
             path.display(),
-            format_bytes(*estimated_bytes)
+            format_bytes_localized(lang, *estimated_bytes)
         ),
         ForensicsRemediationAction::ReapOrphanMcp {
             pid,
@@ -1519,20 +1539,16 @@ pub fn build_auto_locksmith_confirm_modal(
             &[("pid", &first_pid.to_string())],
         )
     } else {
-        tr_fmt(
-            lang,
-            "locks.modal_title_multi",
-            &[("count", &holder_count.to_string())],
-        )
+        tr_plural_fmt(lang, "gui_p.monitor.locks_modal_title", holder_count, &[])
     };
-    let message = tr_fmt(
+    let message = tr_plural_fmt(
         lang,
-        "locks.modal_body",
+        "gui_p.locks_modal_body",
+        holder_count,
         &[
             ("op", &failed_operation),
             ("name", first_name),
             ("pid", &first_pid.to_string()),
-            ("count", &holder_count.to_string()),
         ],
     );
     GuiConfirmModal {
@@ -1562,7 +1578,10 @@ pub fn build_wipe_free_space_confirm_modal(
     let confirm_text = tr_fmt(
         lang,
         "cleaner.wipe_free_confirm",
-        &[("bytes", &format_bytes(bytes)), ("path", &path_str)],
+        &[
+            ("bytes", &format_bytes_localized(lang, bytes)),
+            ("path", &path_str),
+        ],
     );
     let ssd_warn = tr(lang, "cleaner.wipe_free_ssd_warning");
     GuiConfirmModal {
@@ -1675,13 +1694,14 @@ pub fn build_sleep_app_confirm_modal(
     pids: Vec<u32>,
     unit_names: Vec<String>,
 ) -> GuiConfirmModal {
-    let count_s = pids.len().max(1).to_string();
+    let count = pids.len().max(1);
     GuiConfirmModal {
         title: tr(lang, "sleep.sleep_btn").to_string(),
-        message: tr_fmt(
+        message: tr_plural_fmt(
             lang,
-            "sleep.confirm_sleep",
-            &[("name", &display_name), ("count", &count_s)],
+            "gui_p.opt.sleep_confirm",
+            count,
+            &[("name", &display_name)],
         ),
         is_danger: false,
         requires_checkbox: false,
@@ -1815,15 +1835,19 @@ pub fn build_emergency_evacuation_confirm_modal(
         .iter()
         .filter(|i| i.selected)
         .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
-    let count_s = selected_count.to_string();
-    let bytes_s = format_bytes(selected_bytes);
+    let items_phrase = tr_plural_fmt(lang, "gui_p.prioritized_assets", selected_count, &[]);
+    let bytes_s = format_bytes_localized(lang, selected_bytes);
     let dest_s = dest_dir.display().to_string();
     GuiConfirmModal {
         title: tr(lang, "evac.run_btn").to_string(),
         message: tr_fmt(
             lang,
-            "evac.confirm",
-            &[("count", &count_s), ("bytes", &bytes_s), ("dest", &dest_s)],
+            "gui_m.modal.evac_confirm",
+            &[
+                ("items", &items_phrase),
+                ("bytes", &bytes_s),
+                ("dest", &dest_s),
+            ],
         ),
         is_danger: !dry_run,
         requires_checkbox: !dry_run,

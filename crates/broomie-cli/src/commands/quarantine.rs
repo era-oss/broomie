@@ -11,7 +11,9 @@ use serde::Serialize;
 
 use crate::cli::{QuarantineArgs, QuarantineSubcommand};
 use crate::commands::{ConfirmPolicy, resolve_cwd_path, run_command};
-use crate::output::{CliExitError, format_bytes, pad_display, write_json};
+use crate::output::{
+    CliExitError, cli_tr, cli_tr_fmt, format_bytes, format_number, pad_display, write_json,
+};
 
 #[derive(Debug, Clone, Serialize)]
 struct QuarantinePurgedOutput {
@@ -101,10 +103,22 @@ async fn run_quarantine_add(
         if err.kind() == std::io::ErrorKind::NotFound {
             miette::Report::new(CliExitError::not_found(
                 "quarantine_source_not_found",
-                format!("quarantine target `{}` does not exist", resolved.display()),
+                cli_tr_fmt(
+                    "cli.quarantine.source_not_found",
+                    &[("path", &resolved.display().to_string())],
+                ),
             ))
         } else {
-            miette!("failed to stat `{}`: {err}", resolved.display())
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.quarantine.stat_failed",
+                    &[
+                        ("path", &resolved.display().to_string()),
+                        ("error", &err.to_string()),
+                    ],
+                )
+            )
         }
     })?;
     let size_bytes = if meta.is_file() { meta.len() } else { 0 };
@@ -128,26 +142,33 @@ async fn run_quarantine_add(
         }
         writeln!(
             out,
-            "Quarantine Add [DRY-RUN]: `{}` ({}, rule: {}, severity: {}, reason: {})",
-            preview.path.display(),
-            format_bytes(preview.size_bytes),
-            preview.rule_id,
-            preview.severity,
-            preview.reason
+            "{}",
+            cli_tr_fmt(
+                "cli.quarantine.add_dry_run",
+                &[
+                    ("path", &preview.path.display().to_string()),
+                    ("bytes", &format_bytes(preview.size_bytes)),
+                    ("rule", &preview.rule_id),
+                    ("severity", &preview.severity),
+                    ("reason", &preview.reason),
+                ],
+            )
         )
         .into_diagnostic()?;
         return Ok(());
     }
 
     if !yes {
-        let prompt = format!(
-            "Encrypt and quarantine `{}` ({}, severity: {}) into vault?",
-            resolved.display(),
-            format_bytes(size_bytes),
-            severity
+        let prompt = cli_tr_fmt(
+            "cli.quarantine.add_prompt",
+            &[
+                ("path", &resolved.display().to_string()),
+                ("bytes", &format_bytes(size_bytes)),
+                ("severity", &severity),
+            ],
         );
         if !confirm.confirm_destructive(&prompt, DeletionMode::Trash)? {
-            return Err(CliExitError::cancelled("quarantine add aborted by user").into());
+            return Err(CliExitError::cancelled(cli_tr("cli.quarantine.add_aborted")).into());
         }
     }
 
@@ -167,7 +188,15 @@ async fn run_quarantine_add(
             CoreEvent::QuarantineUpdated(rec) => Some(*rec),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit QuarantineUpdated event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "QuarantineUpdated")],
+                )
+            )
+        })?;
 
     if json {
         return write_json(out, &record);
@@ -175,8 +204,16 @@ async fn run_quarantine_add(
 
     writeln!(
         out,
-        "Quarantined `{}` -> entry '{}' (vault: {}, sha/blake3: {})",
-        record.original_path, record.id, record.quarantine_path, record.blake3_hex
+        "{}",
+        cli_tr_fmt(
+            "cli.quarantine.added_line",
+            &[
+                ("orig", &record.original_path),
+                ("id", &record.id),
+                ("vault", &record.quarantine_path),
+                ("hash", &record.blake3_hex),
+            ],
+        )
     )
     .into_diagnostic()?;
     Ok(())
@@ -203,7 +240,15 @@ async fn run_quarantine_list(
             CoreEvent::QuarantineEntriesReady(list) => Some(list),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit QuarantineEntriesReady event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "QuarantineEntriesReady")],
+                )
+            )
+        })?;
 
     if json {
         return write_json(out, &entries);
@@ -230,7 +275,15 @@ async fn run_quarantine_scan(
             CoreEvent::PupScanReady(r) => Some(*r),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit PupScanReady event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "PupScanReady")],
+                )
+            )
+        })?;
 
     if json {
         return write_json(out, &report);
@@ -288,11 +341,13 @@ async fn run_quarantine_restore(
         let dest_label = dest_override
             .as_ref()
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "original location".to_string());
-        let prompt =
-            format!("Decrypt and restore quarantined entry `{entry_id}` to `{dest_label}`?");
-        if !confirm.confirm_action(&prompt, "quarantine restore")? {
-            return Err(CliExitError::cancelled("quarantine restore aborted by user").into());
+            .unwrap_or_else(|| cli_tr("cli.vault.original_location").to_string());
+        let prompt = cli_tr_fmt(
+            "cli.quarantine.restore_prompt",
+            &[("id", &entry_id), ("dest", &dest_label)],
+        );
+        if !confirm.confirm_action(&prompt, cli_tr("cli.quarantine.restore_action"))? {
+            return Err(CliExitError::cancelled(cli_tr("cli.quarantine.restore_aborted")).into());
         }
     }
 
@@ -312,28 +367,52 @@ async fn run_quarantine_restore(
             CoreEvent::QuarantineRestored(o) => Some(*o),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit QuarantineRestored event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "QuarantineRestored")],
+                )
+            )
+        })?;
 
     if json {
         return write_json(out, &outcome);
     }
 
-    let mode_tag = if outcome.dry_run { " [DRY-RUN]" } else { "" };
+    let mode_tag = if outcome.dry_run {
+        cli_tr("cli.common.dry_run_tag")
+    } else {
+        ""
+    };
     if outcome.skipped {
         writeln!(
             out,
-            "Quarantine Restore{mode_tag}: {} skipped (destination {} already exists)",
-            outcome.entry_id,
-            outcome.destination.display()
+            "{}",
+            cli_tr_fmt(
+                "cli.quarantine.restore_skipped",
+                &[
+                    ("mode_tag", mode_tag),
+                    ("id", &outcome.entry_id),
+                    ("dest", &outcome.destination.display().to_string()),
+                ],
+            )
         )
         .into_diagnostic()?;
     } else {
         writeln!(
             out,
-            "Quarantine Restore{mode_tag}: {} -> {} ({})",
-            outcome.entry_id,
-            outcome.destination.display(),
-            format_bytes(outcome.bytes_written)
+            "{}",
+            cli_tr_fmt(
+                "cli.quarantine.restore_done",
+                &[
+                    ("mode_tag", mode_tag),
+                    ("id", &outcome.entry_id),
+                    ("dest", &outcome.destination.display().to_string()),
+                    ("bytes", &format_bytes(outcome.bytes_written)),
+                ],
+            )
         )
         .into_diagnostic()?;
     }
@@ -349,11 +428,9 @@ async fn run_quarantine_purge(
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     if !yes {
-        let prompt = format!(
-            "Permanently purge encrypted quarantine entry `{entry_id}`? This cannot be undone."
-        );
-        if !confirm.confirm_action(&prompt, "quarantine purge")? {
-            return Err(CliExitError::cancelled("quarantine purge aborted by user").into());
+        let prompt = cli_tr_fmt("cli.quarantine.purge_prompt", &[("id", &entry_id)]);
+        if !confirm.confirm_action(&prompt, cli_tr("cli.quarantine.purge_action"))? {
+            return Err(CliExitError::cancelled(cli_tr("cli.quarantine.purge_aborted")).into());
         }
     }
 
@@ -364,7 +441,15 @@ async fn run_quarantine_purge(
             CoreEvent::QuarantinePurged { entry_id } => Some(entry_id),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit QuarantinePurged event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "QuarantinePurged")],
+                )
+            )
+        })?;
 
     let payload = QuarantinePurgedOutput {
         entry_id: purged_id,
@@ -374,7 +459,12 @@ async fn run_quarantine_purge(
         return write_json(out, &payload);
     }
 
-    writeln!(out, "Purged quarantine entry '{}'.", payload.entry_id).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt("cli.quarantine.purged_line", &[("id", &payload.entry_id)])
+    )
+    .into_diagnostic()?;
     Ok(())
 }
 
@@ -382,16 +472,29 @@ fn write_quarantine_list_human(
     out: &mut dyn Write,
     entries: &[QuarantineEntryRecord],
 ) -> miette::Result<()> {
-    writeln!(out, "Quarantine Vault Entries ({})", entries.len()).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.quarantine.list_title",
+            &[("count", &format_number(entries.len()))],
+        )
+    )
+    .into_diagnostic()?;
     if entries.is_empty() {
-        writeln!(out, "(no quarantine entries recorded)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.quarantine.list_empty")).into_diagnostic()?;
         return Ok(());
     }
 
     writeln!(
         out,
-        "{:<24} {:<12} {:<10} {:>10} {:<20} ORIGINAL PATH",
-        "ID", "STATUS", "SEVERITY", "SIZE", "RULE"
+        "{} {} {} {:>10} {} {}",
+        pad_display(cli_tr("cli.quarantine.col_id"), 24),
+        pad_display(cli_tr("cli.quarantine.col_status"), 12),
+        pad_display(cli_tr("cli.quarantine.col_severity"), 12),
+        cli_tr("cli.quarantine.col_size"),
+        pad_display(cli_tr("cli.quarantine.col_rule"), 20),
+        cli_tr("cli.quarantine.col_orig_path"),
     )
     .into_diagnostic()?;
     for entry in entries {
@@ -400,7 +503,7 @@ fn write_quarantine_list_human(
             "{} {} {} {:>10} {} {}",
             pad_display(&entry.id, 24),
             pad_display(&entry.status, 12),
-            pad_display(&entry.severity, 10),
+            pad_display(&entry.severity, 12),
             format_bytes(entry.size_bytes),
             pad_display(&entry.rule_id, 20),
             entry.original_path
@@ -412,41 +515,49 @@ fn write_quarantine_list_human(
 
 fn format_pup_severity(sev: PupSeverity) -> &'static str {
     match sev {
-        PupSeverity::Low => "Low",
-        PupSeverity::Medium => "Medium",
-        PupSeverity::High => "High",
-        PupSeverity::Critical => "Critical",
+        PupSeverity::Low => cli_tr("cli.common.sev_low"),
+        PupSeverity::Medium => cli_tr("cli.common.sev_medium"),
+        PupSeverity::High => cli_tr("cli.common.sev_high"),
+        PupSeverity::Critical => cli_tr("cli.common.sev_critical"),
     }
 }
 
 fn write_pup_scan_human(out: &mut dyn Write, report: &PupScanReport) -> miette::Result<()> {
     writeln!(
         out,
-        "Local PUP/Adware Scan (rules: {}, files: {}, extensions: {}, findings: {}, cancelled: {})",
-        report.rules_loaded,
-        report.scanned_files,
-        report.scanned_extensions,
-        report.findings.len(),
-        report.cancelled
+        "{}",
+        cli_tr_fmt(
+            "cli.quarantine.scan_title",
+            &[
+                ("rules", &format_number(report.rules_loaded)),
+                ("files", &format_number(report.scanned_files)),
+                ("exts", &format_number(report.scanned_extensions)),
+                ("findings", &format_number(report.findings.len())),
+                ("cancelled", &report.cancelled.to_string()),
+            ],
+        )
     )
     .into_diagnostic()?;
 
     if report.findings.is_empty() {
-        writeln!(out, "(no PUP, adware, or dropper findings detected)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.quarantine.scan_empty")).into_diagnostic()?;
         return Ok(());
     }
 
     writeln!(
         out,
-        "{:<10} {:<20} {:<24} PATH",
-        "SEVERITY", "RULE ID", "NAME"
+        "{} {} {} {}",
+        pad_display(cli_tr("cli.quarantine.col_severity"), 12),
+        pad_display(cli_tr("cli.quarantine.col_rule_id"), 20),
+        pad_display(cli_tr("cli.quarantine.col_name"), 24),
+        cli_tr("cli.quarantine.col_path"),
     )
     .into_diagnostic()?;
     for f in &report.findings {
         writeln!(
             out,
-            "{:<10} {} {} {}",
-            format_pup_severity(f.severity),
+            "{} {} {} {}",
+            pad_display(format_pup_severity(f.severity), 12),
             pad_display(&f.rule_id, 20),
             pad_display(&f.name, 24),
             f.path.display()
@@ -454,8 +565,11 @@ fn write_pup_scan_human(out: &mut dyn Write, report: &PupScanReport) -> miette::
         .into_diagnostic()?;
         writeln!(
             out,
-            "  Reason: {} | Action: {}",
-            f.reason, f.recommended_action
+            "{}",
+            cli_tr_fmt(
+                "cli.quarantine.finding_detail",
+                &[("reason", &f.reason), ("action", &f.recommended_action)],
+            )
         )
         .into_diagnostic()?;
     }

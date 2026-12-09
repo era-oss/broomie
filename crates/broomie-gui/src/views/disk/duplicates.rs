@@ -1,6 +1,6 @@
 use broomie_core::DeletionMode;
 use broomie_core::analyzer::{
-    DedupeAction, MediaDiffBadge, SmartSelectStrategy, compute_media_diff_badges,
+    DedupeAction, MediaDiffBadge, MediaKind, SmartSelectStrategy, compute_media_diff_badges,
 };
 use broomie_i18n::{tr, tr_args, tr_fmt};
 use rune::{El, SurfaceFit, Tx, col, el, row, text};
@@ -16,7 +16,7 @@ use crate::components::inspector::{
     risk_badge, section_card, status_pill,
 };
 use crate::state::disk::media_smart_strategy_i18n_key;
-use crate::state::{DupesMode, GuiAction, GuiListKind, GuiState, format_bytes};
+use crate::state::{DupesMode, GuiAction, GuiListKind, GuiState, format_bytes_localized};
 use crate::theme::BroomieTheme;
 use crate::views::{pagination_bar, pagination_bar_with_page_size};
 use crate::widgets::GuiHost;
@@ -264,7 +264,7 @@ pub(super) fn render_dupes_hygiene<S: GuiHost>(
                         tr_args(
                             lang,
                             "gui.disk.group_wasted",
-                            &[&format_bytes(grp.wasted_bytes)],
+                            &[&format_bytes_localized(lang, grp.wasted_bytes)],
                         ),
                         None,
                         None,
@@ -296,7 +296,7 @@ pub(super) fn render_dupes_hygiene<S: GuiHost>(
                             "gui.disk.ok_skipped_failed",
                             &[
                                 tr(lang, "dedupe.reclaimed_zero_loss"),
-                                &format_bytes(dedupe.total_reclaimed_bytes),
+                                &format_bytes_localized(lang, dedupe.total_reclaimed_bytes),
                                 &dedupe.succeeded_count.to_string(),
                                 &dedupe.skipped_unsupported_count.to_string(),
                                 &dedupe.failed_count.to_string(),
@@ -329,7 +329,7 @@ pub(super) fn render_dupes_hygiene<S: GuiHost>(
                             "gui.disk.groups_reclaimable_images_audio_vide",
                             &[
                                 &rep.groups.len().to_string(),
-                                &format_bytes(rep.total_wasted_bytes),
+                                &format_bytes_localized(lang, rep.total_wasted_bytes),
                                 &rep.scanned_images.to_string(),
                                 &rep.scanned_audio.to_string(),
                                 &rep.scanned_video.to_string(),
@@ -542,9 +542,13 @@ pub(super) fn render_dupes_hygiene<S: GuiHost>(
                                 .border(1.0, k.c.border_muted)
                                 .center()
                                 .child(
-                                    text(format!("{:?}", item.kind))
-                                        .font(k.ty.small_medium)
-                                        .color(k.c.text_muted),
+                                    text(match item.kind {
+                                        MediaKind::Image => tr(lang, "gui_m.disk.media_image"),
+                                        MediaKind::Audio => tr(lang, "gui_m.disk.media_audio"),
+                                        MediaKind::Video => tr(lang, "gui_m.disk.media_video"),
+                                    })
+                                    .font(k.ty.small_medium)
+                                    .color(k.c.text_muted),
                                 )
                         };
 
@@ -572,7 +576,7 @@ pub(super) fn render_dupes_hygiene<S: GuiHost>(
                                 .label(format!(
                                     "{keep_tag}{} ({}{dims})",
                                     item.path.display(),
-                                    format_bytes(item.size_bytes),
+                                    format_bytes_localized(lang, item.size_bytes),
                                 ))
                                 .w(184.0)
                                 .min_w(168.0)
@@ -593,9 +597,12 @@ pub(super) fn render_dupes_hygiene<S: GuiHost>(
                                         .truncate(),
                                 )
                                 .child(
-                                    text(format!("{}{dims}", format_bytes(item.size_bytes)))
-                                        .font(theme.ty_mono_num)
-                                        .color(k.c.text_muted),
+                                    text(format!(
+                                        "{}{dims}",
+                                        format_bytes_localized(lang, item.size_bytes)
+                                    ))
+                                    .font(theme.ty_mono_num)
+                                    .color(k.c.text_muted),
                                 ),
                         );
                     }
@@ -842,6 +849,7 @@ pub(super) fn render_dupes_hygiene<S: GuiHost>(
                 None,
                 vec![risk_badge(
                     theme,
+                    lang,
                     broomie_core::cleaners::RiskLevel::Caution,
                 )],
                 col()
@@ -849,7 +857,12 @@ pub(super) fn render_dupes_hygiene<S: GuiHost>(
                     .child(kv_row(theme, lbl_path, bf.path.display().to_string(), true))
                     .child(kv_row(theme, lbl_format, &bf.format, true))
                     .child(kv_row(theme, lbl_reason, &bf.reason, false))
-                    .child(kv_row(theme, lbl_size, format_bytes(bf.size_bytes), true)),
+                    .child(kv_row(
+                        theme,
+                        lbl_size,
+                        format_bytes_localized(lang, bf.size_bytes),
+                        true,
+                    )),
             ));
         } else if let Some(be) = selected_be {
             broken_body = broken_body.child(section_card(
@@ -861,6 +874,7 @@ pub(super) fn render_dupes_hygiene<S: GuiHost>(
                 None,
                 vec![risk_badge(
                     theme,
+                    lang,
                     broomie_core::cleaners::RiskLevel::Caution,
                 )],
                 col()
@@ -873,7 +887,12 @@ pub(super) fn render_dupes_hygiene<S: GuiHost>(
                         &be.detected_extension,
                         true,
                     ))
-                    .child(kv_row(theme, lbl_size, format_bytes(be.size_bytes), true)),
+                    .child(kv_row(
+                        theme,
+                        lbl_size,
+                        format_bytes_localized(lang, be.size_bytes),
+                        true,
+                    )),
             ));
         }
     }

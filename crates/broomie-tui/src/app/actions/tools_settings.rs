@@ -3,7 +3,7 @@ use broomie_core::{
 };
 
 use crate::components::widgets::next_icon_set;
-use crate::i18n::{next_language, tr, tr_pick};
+use crate::i18n::{next_language, tr};
 use crate::theme::next_theme;
 
 use crate::app::state::{
@@ -133,16 +133,8 @@ impl AppState {
             15 => {
                 let mib = self.config.vault_config.max_total_bytes / (1024 * 1024);
                 let (title, hint) = (
-                    tr_pick(
-                        self.language,
-                        "Vault Max Capacity (MiB)",
-                        "Dung lượng tối đa Vault (MiB)",
-                    ),
-                    tr_pick(
-                        self.language,
-                        "Enter positive MiB limit (e.g. 5120 for 5 GiB):",
-                        "Nhập giới hạn MiB dương (vd. 5120 cho 5 GiB):",
-                    ),
+                    tr(self.language, "tui.action.vault_max_capacity_mib"),
+                    tr(self.language, "tui.action.enter_positive_mib_limit_e"),
                 );
                 self.prompt_modal = Some(PromptModal::new(
                     title,
@@ -154,16 +146,8 @@ impl AppState {
             }
             16 => {
                 let (title, hint) = (
-                    tr_pick(
-                        self.language,
-                        "Vault Retention (Days)",
-                        "Thời gian lưu giữ Vault (Ngày)",
-                    ),
-                    tr_pick(
-                        self.language,
-                        "Enter retention period in days (e.g. 14):",
-                        "Nhập số ngày lưu giữ (vd. 14):",
-                    ),
+                    tr(self.language, "tui.action.vault_retention_days"),
+                    tr(self.language, "tui.action.enter_retention_period_in_days"),
                 );
                 self.prompt_modal = Some(PromptModal::new(
                     title,
@@ -186,16 +170,8 @@ impl AppState {
                     _ => "22-07".to_string(),
                 };
                 let (title, hint) = (
-                    tr_pick(
-                        self.language,
-                        "Smart Care Quiet Hours",
-                        "Giờ yên tĩnh Smart Care",
-                    ),
-                    tr_pick(
-                        self.language,
-                        "Enter `START-END` hours 0..23 (e.g. `22-07`, empty to clear):",
-                        "Nhập khoảng giờ `BẮT ĐẦU-KẾT THÚC` 0..23 (vd. `22-07`, để trống để xóa):",
-                    ),
+                    tr(self.language, "tui.tools.smart_care_quiet_hours"),
+                    tr(self.language, "tui.action.enter_start_end_hours_0"),
                 );
                 self.prompt_modal = Some(PromptModal::new(
                     title,
@@ -247,16 +223,8 @@ impl AppState {
             }
             25 => {
                 let (title, hint) = (
-                    tr_pick(
-                        self.language,
-                        "VirusTotal v3 API Key",
-                        "Khóa API VirusTotal v3",
-                    ),
-                    tr_pick(
-                        self.language,
-                        "Enter API key (empty clears configured key; never logged):",
-                        "Nhập khóa API (để trống để xóa khóa đã lưu; không bao giờ ghi log):",
-                    ),
+                    tr(self.language, "tui.tools.virustotal_v3_api_key"),
+                    tr(self.language, "tui.action.enter_api_key_empty_clears"),
                 );
                 self.prompt_modal = Some(PromptModal::new(
                     title,
@@ -271,16 +239,8 @@ impl AppState {
             }
             26 => {
                 let (title, hint) = (
-                    tr_pick(
-                        self.language,
-                        "Scan Exclusion Path / Glob",
-                        "Đường dẫn / Glob loại trừ quét",
-                    ),
-                    tr_pick(
-                        self.language,
-                        "Enter exclusion pattern to add (or `CLEAR` to reset):",
-                        "Nhập mẫu loại trừ để thêm (hoặc `CLEAR` để đặt lại):",
-                    ),
+                    tr(self.language, "tui.action.scan_exclusion_path_glob"),
+                    tr(self.language, "tui.action.enter_exclusion_pattern_to_add"),
                 );
                 self.prompt_modal = Some(PromptModal::new(
                     title,
@@ -292,16 +252,8 @@ impl AppState {
             }
             27 => {
                 let (title, hint) = (
-                    tr_pick(
-                        self.language,
-                        "Browser Domain Allowlist",
-                        "Danh sách tên miền trình duyệt được bảo vệ",
-                    ),
-                    tr_pick(
-                        self.language,
-                        "Enter domain to protect (e.g. github.com, or `CLEAR` to reset):",
-                        "Nhập tên miền cần bảo vệ (vd. github.com, hoặc `CLEAR` để đặt lại):",
-                    ),
+                    tr(self.language, "tui.action.browser_domain_allowlist"),
+                    tr(self.language, "tui.action.enter_domain_to_protect_e"),
                 );
                 self.prompt_modal = Some(PromptModal::new(
                     title,
@@ -321,15 +273,10 @@ impl AppState {
             }
             30 => {
                 let (title, hint) = (
-                    tr_pick(
+                    tr(self.language, "tui.action.import_cleanerml_xml_rule_file"),
+                    tr(
                         self.language,
-                        "Import CleanerML XML Rule File",
-                        "Nhập tệp quy tắc CleanerML XML",
-                    ),
-                    tr_pick(
-                        self.language,
-                        "Enter path to BleachBit-compatible .xml CleanerML file:",
-                        "Nhập đường dẫn tới tệp .xml CleanerML tương thích BleachBit:",
+                        "tui.action.enter_path_to_bleachbit_compatible",
                     ),
                 );
                 self.prompt_modal = Some(PromptModal::new(
@@ -346,16 +293,8 @@ impl AppState {
             }
             31 => {
                 let (title, hint) = (
-                    tr_pick(
-                        self.language,
-                        "Install Community Rule Pack (.toml)",
-                        "Cài gói quy tắc cộng đồng (.toml)",
-                    ),
-                    tr_pick(
-                        self.language,
-                        "Enter path to signed/reviewed .toml rule pack:",
-                        "Nhập đường dẫn tới gói quy tắc .toml đã ký/duyệt:",
-                    ),
+                    tr(self.language, "tui.action.install_community_rule_pack_toml"),
+                    tr(self.language, "tui.action.enter_path_to_signed_reviewed"),
                 );
                 self.prompt_modal = Some(PromptModal::new(
                     title,

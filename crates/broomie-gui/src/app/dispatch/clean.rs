@@ -6,14 +6,14 @@ use broomie_core::platform::{ElevationCredential, PrivilegeLevel};
 use broomie_core::{
     CoreCommand, DeletionMode, Language, OptimizationAction, ScanProfile, verify_cleanup_plan,
 };
-use broomie_i18n::{tr, tr_fmt};
+use broomie_i18n::{tr, tr_fmt, tr_plural_fmt};
 
 use crate::app::tasks::{SpawnOutcome, TaskSlot, build_section_commands};
 use crate::app::tray_poll::RuneAppState;
 use crate::state::{
     DevCachesSubView, GuiAction, GuiConfirmAction, GuiConfirmModal, GuiOptimizeConfirmOutcome,
     GuiSection, GuiState, GuiToastLevel, build_empty_trash_confirm_modal,
-    build_touchid_confirm_modal, format_bytes, format_deletion_mode_localized,
+    build_touchid_confirm_modal, format_bytes_localized, format_deletion_mode_localized,
 };
 
 use super::*;
@@ -36,10 +36,11 @@ pub(in crate::app) fn build_clean_git_worktrees_modal(
         has_dirty || has_untracked || matches!(mode, DeletionMode::Permanent | DeletionMode::Shred);
     GuiConfirmModal {
         title: tr(lang, "git_hygiene.confirm_title").to_string(),
-        message: broomie_i18n::tr_args(
+        message: tr_plural_fmt(
             lang,
-            "gui.dispatch.remove_selected_git_worktree_s",
-            &[&items.len().to_string(), &format_bytes(total_bytes)],
+            "gui_p.git_worktrees_remove",
+            items.len(),
+            &[("bytes", &format_bytes_localized(lang, total_bytes))],
         ),
         is_danger,
         requires_checkbox: is_danger,
@@ -71,17 +72,15 @@ pub(in crate::app) fn build_optimize_git_repos_modal(
     };
     GuiConfirmModal {
         title: tr(lang, "git_hygiene.repo.confirm_title").to_string(),
-        message: broomie_i18n::tr_args(
+        message: tr_plural_fmt(
             lang,
             if dry_run {
-                "gui.dispatch.preview_non_destructive_git_optimiza"
+                "gui_p.git_repos_preview"
             } else {
-                "gui.dispatch.optimize_git_repository_s_using"
+                "gui_p.git_repos_optimize"
             },
-            &[
-                &targets.len().to_string(),
-                &format_bytes(estimated_git_bytes),
-            ],
+            targets.len(),
+            &[("bytes", &format_bytes_localized(lang, estimated_git_bytes))],
         ),
         is_danger: false,
         requires_checkbox: false,
@@ -104,7 +103,11 @@ pub(in crate::app) fn build_delete_install_trace_modal(
 ) -> GuiConfirmModal {
     GuiConfirmModal {
         title: tr(lang, "install_trace.saved_traces").to_string(),
-        message: format!("Delete saved install trace for '{app_name}' ({id})?"),
+        message: tr_fmt(
+            lang,
+            "gui_m.dispatch.delete_install_trace",
+            &[("app", app_name), ("id", &id)],
+        ),
         is_danger: true,
         requires_checkbox: false,
         danger_acknowledged: false,
@@ -138,7 +141,11 @@ pub(in crate::app) fn build_clean_install_trace_modal(
             requires_elevation: None,
             selected_by_default: false,
             active_pids: Vec::new(),
-            notes: Some(format!("Captured by Install Trace '{}'", trace.app_name)),
+            notes: Some(tr_fmt(
+                gui.active_lang(),
+                "gui_m.dispatch.captured_install_trace",
+                &[("app", &trace.app_name)],
+            )),
             guard_process_names: Vec::new(),
             guard_app_label: None,
             activity: None,
@@ -226,10 +233,7 @@ pub(in crate::app) fn build_scrub_metadata_modal(
 ) -> GuiConfirmModal {
     GuiConfirmModal {
         title: tr(lang, "privacy.scrub_metadata").to_string(),
-        message: format!(
-            "Losslessly strip EXIF, XMP, and PDF metadata tags from {} file(s)?",
-            paths.len()
-        ),
+        message: tr_plural_fmt(lang, "gui_p.scrub_metadata_prompt", paths.len(), &[]),
         is_danger: false,
         requires_checkbox: false,
         danger_acknowledged: false,
@@ -246,9 +250,10 @@ pub(in crate::app) fn build_scrub_metadata_modal(
 pub(in crate::app) fn build_fix_ssh_perms_modal(lang: Language, path: PathBuf) -> GuiConfirmModal {
     GuiConfirmModal {
         title: tr(lang, "privacy.fix_ssh_perms").to_string(),
-        message: format!(
-            "Restrict SSH private key permissions to 0600 on {}?",
-            path.display()
+        message: tr_fmt(
+            lang,
+            "gui_m.dispatch.fix_ssh_prompt",
+            &[("path", &path.display().to_string())],
         ),
         is_danger: false,
         requires_checkbox: false,
@@ -270,17 +275,28 @@ pub(in crate::app) fn build_apply_universal_upgrade_modal(
     if plan.ready_count == 0 {
         return None;
     }
+    let upgrades_phrase = tr_plural_fmt(lang, "gui_p.upgrade_pkg", plan.ready_count, &[]);
+    let managers_phrase = tr_plural_fmt(
+        lang,
+        "gui_p.upgrade_managers",
+        plan.checked_managers.len(),
+        &[],
+    );
+    let snapshot_note = if plan.policy.pre_upgrade_snapshot {
+        tr(lang, "gui_m.dispatch.upgrade_pre_snapshot_note")
+    } else {
+        ""
+    };
     Some(GuiConfirmModal {
         title: tr(lang, "upgrade.apply_ready").to_string(),
-        message: format!(
-            "Execute {} ready package upgrade(s) across {} checked manager(s)?{}",
-            plan.ready_count,
-            plan.checked_managers.len(),
-            if plan.policy.pre_upgrade_snapshot {
-                "\nPre-upgrade CoW snapshot hook is enabled."
-            } else {
-                ""
-            }
+        message: tr_fmt(
+            lang,
+            "gui_m.dispatch.upgrade_execute_confirm",
+            &[
+                ("upgrades", &upgrades_phrase),
+                ("managers", &managers_phrase),
+                ("snapshot", snapshot_note),
+            ],
         ),
         is_danger: false,
         requires_checkbox: false,
@@ -386,25 +402,17 @@ pub(crate) fn handle_request_clean_media_duplicates(gui: &mut GuiState) {
         gui.status_message = msg.clone();
         gui.push_toast(GuiToastLevel::Warn, tr(lang, "nav.section.disk"), msg, None);
     } else {
-        let count_str = items.len().to_string();
+        let count = items.len();
         gui.status_message = match mode {
-            DeletionMode::DryRun => tr_fmt(
+            DeletionMode::DryRun => {
+                tr_plural_fmt(lang, "gui_p.media_clean_dry_run_ready", count, &[])
+            }
+            DeletionMode::Trash => tr_plural_fmt(lang, "gui_p.media_clean_trash_ready", count, &[]),
+            DeletionMode::Permanent | DeletionMode::Shred => tr_plural_fmt(
                 lang,
-                "gui.disk.media_clean_dry_run_ready",
-                &[("count", &count_str)],
-            ),
-            DeletionMode::Trash => tr_fmt(
-                lang,
-                "gui.disk.media_clean_trash_ready",
-                &[("count", &count_str)],
-            ),
-            DeletionMode::Permanent | DeletionMode::Shred => tr_fmt(
-                lang,
-                "gui.disk.media_clean_danger_ready",
-                &[
-                    ("mode", format_deletion_mode_localized(lang, mode)),
-                    ("count", &count_str),
-                ],
+                "gui_p.media_clean_danger_ready",
+                count,
+                &[("mode", format_deletion_mode_localized(lang, mode))],
             ),
         };
         gui.confirm_modal = Some(confirm_modal_for_clean(
@@ -535,12 +543,20 @@ pub(in crate::app) fn open_clean_items_modal_or_feedback(
 }
 
 pub(in crate::app) fn clean_item_from_orphan(
+    lang: Language,
     o: &broomie_core::analyzer::OrphanedAppEntry,
 ) -> CleanItem {
     broomie_core::cleaners::CleanItem {
         id: format!("orphan:{}", o.id),
         cleaner_id: "uninstaller.orphan".to_string(),
-        label: format!("Orphan ({}): {}", o.app_guess, o.path.display()),
+        label: tr_fmt(
+            lang,
+            "gui_m.dispatch.orphan_item_label",
+            &[
+                ("app", &o.app_guess),
+                ("path", &o.path.display().to_string()),
+            ],
+        ),
         path: o.path.clone(),
         allowed_root: o.path.parent().map(std::path::Path::to_path_buf),
         size_bytes: o.size_bytes,
@@ -559,10 +575,11 @@ pub(in crate::app) fn clean_item_from_orphan(
 }
 
 pub(in crate::app) fn selected_orphan_clean_items(gui: &GuiState) -> Vec<CleanItem> {
+    let lang = gui.active_lang();
     gui.orphaned_app_data
         .iter()
         .filter(|o| gui.selected_orphan_ids.contains(&o.id))
-        .map(clean_item_from_orphan)
+        .map(|o| clean_item_from_orphan(lang, o))
         .collect()
 }
 
@@ -604,7 +621,7 @@ pub(in crate::app) fn handle_request_clean_single_orphan(gui: &mut GuiState, orp
         gui.push_toast(GuiToastLevel::Warn, tr(lang, "nav.section.apps"), msg, None);
         return;
     };
-    let items = vec![clean_item_from_orphan(entry)];
+    let items = vec![clean_item_from_orphan(lang, entry)];
     let mode = DeletionMode::Trash;
     gui.confirm_modal = Some(confirm_modal_for_clean(
         gui,
@@ -660,20 +677,27 @@ pub(super) fn try_dispatch_headless(gui: &mut GuiState, action: GuiAction) -> Di
         }
         GuiAction::ConfirmPendingOptimization => match gui.confirm_pending_optimization() {
             GuiOptimizeConfirmOutcome::NonePending => {
-                gui.status_message = "No pending optimization to apply".to_string();
+                gui.status_message =
+                    tr(gui.active_lang(), "gui_m.dispatch.no_pending_opt").to_string();
             }
             GuiOptimizeConfirmOutcome::NeedsElevation => {
-                gui.status_message = "Administrator elevation required".to_string();
+                gui.status_message =
+                    tr(gui.active_lang(), "gui_m.dispatch.admin_elevation_required").to_string();
             }
             GuiOptimizeConfirmOutcome::Ready(rec) => {
-                gui.status_message = format!("Applying optimization: {}...", rec.title);
+                gui.status_message = tr_fmt(
+                    gui.active_lang(),
+                    "gui_m.dispatch.applying_opt",
+                    &[("title", &rec.title)],
+                );
             }
         },
         GuiAction::SmartCareScan => {
             gui.smart_care_auto_prompt_after_scan = false;
             gui.smart_care_scanning = true;
             gui.busy = true;
-            gui.status_message = "Running Smart Care scan...".to_string();
+            gui.status_message =
+                tr(gui.active_lang(), "gui_m.dispatch.running_smart_care").to_string();
         }
         GuiAction::SmartCarePreviewDryRun => {
             let lang = gui.active_lang();
@@ -712,16 +736,19 @@ pub(super) fn try_dispatch_headless(gui: &mut GuiState, action: GuiAction) -> Di
         GuiAction::RequestApplyUniversalUpgrade { dry_run } => {
             if let Some(plan) = gui.filtered_universal_upgrade_plan() {
                 if dry_run {
-                    gui.status_message = format!(
-                        "Dry-run universal upgrade ({} ready item(s))...",
-                        plan.ready_count
+                    gui.status_message = tr_plural_fmt(
+                        gui.active_lang(),
+                        "gui_p.upgrade_dry_run_status",
+                        plan.ready_count,
+                        &[],
                     );
                 } else if let Some(modal) =
                     build_apply_universal_upgrade_modal(gui.active_lang(), &plan)
                 {
                     gui.confirm_modal = Some(modal);
                 } else {
-                    gui.status_message = "No ready upgrades in plan".to_string();
+                    gui.status_message =
+                        tr(gui.active_lang(), "gui_m.dispatch.no_ready_upgrades").to_string();
                 }
             }
         }
@@ -745,7 +772,8 @@ pub(super) fn try_dispatch_headless(gui: &mut GuiState, action: GuiAction) -> Di
             let items = gui.ai_model_orphan_clean_items();
             let mode = gui.dev_deletion_mode;
             if items.is_empty() {
-                gui.status_message = "No orphaned AI model blobs to clean".to_string();
+                gui.status_message =
+                    tr(gui.active_lang(), "gui_m.dispatch.no_ai_orphans").to_string();
             } else {
                 gui.confirm_modal = Some(confirm_modal_for_clean(
                     gui,
@@ -763,7 +791,8 @@ pub(super) fn try_dispatch_headless(gui: &mut GuiState, action: GuiAction) -> Di
             let items = gui.selected_agent_storage_clean_items();
             let mode = gui.dev_deletion_mode;
             if items.is_empty() {
-                gui.status_message = "No agent storage entries selected".to_string();
+                gui.status_message =
+                    tr(gui.active_lang(), "gui_m.dispatch.no_agent_storage").to_string();
             } else {
                 gui.confirm_modal = Some(confirm_modal_for_clean(
                     gui,
@@ -827,7 +856,8 @@ pub(super) fn try_dispatch_headless(gui: &mut GuiState, action: GuiAction) -> Di
             let items = gui.os_trace_clean_items();
             let mode = gui.deletion_mode;
             if items.is_empty() {
-                gui.status_message = "No cleanable OS activity traces found".to_string();
+                gui.status_message =
+                    tr(gui.active_lang(), "gui_m.dispatch.no_os_traces").to_string();
             } else {
                 gui.confirm_modal = Some(confirm_modal_for_clean(
                     gui,
@@ -843,18 +873,26 @@ pub(super) fn try_dispatch_headless(gui: &mut GuiState, action: GuiAction) -> Di
         }
         GuiAction::RequestFixSshKeyPermissions { path, dry_run } => {
             if dry_run {
-                gui.status_message =
-                    format!("Dry-run SSH permission check on {}...", path.display());
+                gui.status_message = tr_fmt(
+                    gui.active_lang(),
+                    "gui_m.dispatch.ssh_dry_run",
+                    &[("path", &path.display().to_string())],
+                );
             } else {
                 gui.confirm_modal = Some(build_fix_ssh_perms_modal(gui.active_lang(), path));
             }
         }
         GuiAction::RequestScrubFileMetadata { paths, dry_run } => {
             if paths.is_empty() {
-                gui.status_message = "No files selected for metadata scrub".to_string();
-            } else if dry_run {
                 gui.status_message =
-                    format!("Dry-run metadata scrub on {} file(s)...", paths.len());
+                    tr(gui.active_lang(), "gui_m.dispatch.no_metadata_files").to_string();
+            } else if dry_run {
+                gui.status_message = tr_plural_fmt(
+                    gui.active_lang(),
+                    "gui_p.scrub_metadata_dry_run",
+                    paths.len(),
+                    &[],
+                );
             } else {
                 gui.confirm_modal = Some(build_scrub_metadata_modal(gui.active_lang(), paths));
             }
@@ -866,46 +904,67 @@ pub(super) fn try_dispatch_headless(gui: &mut GuiState, action: GuiAction) -> Di
             gui.status_message = tr(gui.active_lang(), "plan.apply_dry_run").to_string();
         }
         GuiAction::ScanAiModels => {
-            gui.status_message = "Scanning local AI/LLM models...".to_string();
+            gui.status_message =
+                tr(gui.active_lang(), "gui_m.dispatch.scanning_ai_models").to_string();
         }
         GuiAction::DedupeAiClusterReflink { .. } => {
             gui.status_message = tr(gui.active_lang(), "ai_models.dedupe_reflink").to_string();
         }
         GuiAction::ScanAgentStorage => {
-            gui.status_message = "Scanning coding agent storage...".to_string();
+            gui.status_message =
+                tr(gui.active_lang(), "gui_m.dispatch.scanning_agent_storage").to_string();
         }
         GuiAction::ScanGitHygiene => {
-            gui.status_message = "Scanning Git worktree & repository hygiene...".to_string();
+            gui.status_message =
+                tr(gui.active_lang(), "gui_m.dispatch.scanning_git_hygiene").to_string();
         }
         GuiAction::ScanDevInfra => {
-            gui.status_message = "Scanning Mobile SDKs, containers, and VM disks...".to_string();
+            gui.status_message =
+                tr(gui.active_lang(), "gui_m.dispatch.scanning_dev_infra").to_string();
         }
         GuiAction::AuditPersistence | GuiAction::TogglePersistenceHideVerifiedOs => {
-            gui.status_message = "Auditing persistence & code signatures...".to_string();
+            gui.status_message =
+                tr(gui.active_lang(), "gui_m.dispatch.auditing_persistence").to_string();
         }
         GuiAction::LookupVirusTotalHash(_) => {
             gui.status_message = tr(gui.active_lang(), "persistence.vt_lookup").to_string();
         }
         GuiAction::ScanOsTraces => {
-            gui.status_message = "Scanning OS activity traces...".to_string();
+            gui.status_message =
+                tr(gui.active_lang(), "gui_m.dispatch.scanning_os_traces").to_string();
         }
         GuiAction::AuditSecretHygiene => {
-            gui.status_message = "Auditing secret hygiene (redacted)...".to_string();
+            gui.status_message =
+                tr(gui.active_lang(), "gui_m.dispatch.auditing_secrets").to_string();
         }
         GuiAction::AuditPrivacyPermissions => {
-            gui.status_message = "Auditing application privacy permissions...".to_string();
+            gui.status_message =
+                tr(gui.active_lang(), "gui_m.dispatch.auditing_privacy_perms").to_string();
         }
         GuiAction::ProbeVolumeSanitization => {
-            gui.status_message = "Probing volume sanitization profile...".to_string();
+            gui.status_message =
+                tr(gui.active_lang(), "gui_m.dispatch.probing_sanitization").to_string();
         }
         GuiAction::InspectFileMetadata(path) => {
-            gui.status_message = format!("Inspecting metadata for {}...", path.display());
+            gui.status_message = tr_fmt(
+                gui.active_lang(),
+                "gui_m.dispatch.inspecting_metadata",
+                &[("path", &path.display().to_string())],
+            );
         }
         GuiAction::CaptureInstallBaseline { label } => {
-            gui.status_message = format!("Capturing install baseline '{label}'...");
+            gui.status_message = tr_fmt(
+                gui.active_lang(),
+                "gui_m.dispatch.capturing_baseline",
+                &[("label", &label)],
+            );
         }
         GuiAction::DiffInstallTrace { app_name } => {
-            gui.status_message = format!("Diffing install changes for '{app_name}'...");
+            gui.status_message = tr_fmt(
+                gui.active_lang(),
+                "gui_m.dispatch.diffing_install_trace",
+                &[("app", &app_name)],
+            );
         }
         GuiAction::RefreshInstallTraces => {
             gui.status_message = tr(gui.active_lang(), "install_trace.saved_traces").to_string();
@@ -927,14 +986,20 @@ pub(super) fn try_dispatch_headless(gui: &mut GuiState, action: GuiAction) -> Di
             if let Some(modal) = build_clean_install_trace_modal(gui, &id) {
                 gui.confirm_modal = Some(modal);
             } else {
-                gui.status_message = "No added files to clean in this trace".to_string();
+                gui.status_message =
+                    tr(gui.active_lang(), "gui_m.dispatch.no_trace_added_files").to_string();
             }
         }
         GuiAction::EvaluateSmartCareContext => {
-            gui.status_message = "Evaluating Smart Care context policy...".to_string();
+            gui.status_message =
+                tr(gui.active_lang(), "gui_m.dispatch.evaluating_smart_care").to_string();
         }
         GuiAction::ImportCleanerMlXml { source_label, .. } => {
-            gui.status_message = format!("Linting CleanerML '{source_label}'...");
+            gui.status_message = tr_fmt(
+                gui.active_lang(),
+                "gui_m.dispatch.linting_cleanerml",
+                &[("label", &source_label)],
+            );
         }
         GuiAction::InstallCommunityRulePack {
             filename,
@@ -942,7 +1007,11 @@ pub(super) fn try_dispatch_headless(gui: &mut GuiState, action: GuiAction) -> Di
             dry_run,
         } => {
             if dry_run {
-                gui.status_message = format!("Dry-run linting rule pack '{filename}'...");
+                gui.status_message = tr_fmt(
+                    gui.active_lang(),
+                    "gui_m.dispatch.linting_community_pack",
+                    &[("filename", &filename)],
+                );
             } else {
                 gui.confirm_modal = Some(build_install_community_rule_modal(
                     gui.active_lang(),
@@ -969,7 +1038,7 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                 s.gui.smart_care_auto_prompt_after_scan = false;
                 s.gui.smart_care_scanning = true;
                 s.gui.busy = true;
-                s.gui.status_message = "Running Smart Care scan...".to_string();
+                s.gui.status_message = tr(lang, "gui_m.dispatch.running_smart_care").to_string();
                 s.gui.push_toast(
                     GuiToastLevel::Info,
                     tr(lang, "dash.smart_care_label"),
@@ -1246,7 +1315,8 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                 {
                     s.gui.confirm_modal = Some(modal);
                 } else {
-                    s.gui.status_message = "No ready upgrades in plan".to_string();
+                    s.gui.status_message =
+                        tr(s.gui.active_lang(), "gui_m.dispatch.no_ready_upgrades").to_string();
                 }
             }
         }
@@ -1301,10 +1371,12 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                         execute_confirmed_action(s, action);
                     }
                 } else {
-                    s.gui.status_message = "No pending optimization to apply".to_string();
+                    s.gui.status_message =
+                        tr(s.gui.active_lang(), "gui_m.dispatch.no_pending_opt").to_string();
                 }
             } else {
-                s.gui.status_message = "No pending optimization to apply".to_string();
+                s.gui.status_message =
+                    tr(s.gui.active_lang(), "gui_m.dispatch.no_pending_opt").to_string();
             }
         }
         GuiAction::OpenDevCacheSweepSchedule => {
@@ -1431,12 +1503,10 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
         GuiAction::RequestApplySlimSelected => {
             let paths: Vec<PathBuf> = s.gui.selected_slim_paths.iter().cloned().collect();
             if !paths.is_empty() {
+                let lang = s.gui.active_lang();
                 s.gui.confirm_modal = Some(GuiConfirmModal {
-                    title: tr(s.gui.active_lang(), "macos.slimmer_title").to_string(),
-                    message: format!(
-                        "Strip unused x86_64 architecture slices from {} .app bundle(s)?",
-                        paths.len()
-                    ),
+                    title: tr(lang, "macos.slimmer_title").to_string(),
+                    message: tr_plural_fmt(lang, "gui_p.slimmer_confirm", paths.len(), &[]),
                     is_danger: false,
                     requires_checkbox: false,
                     danger_acknowledged: false,
@@ -1491,7 +1561,8 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
             let items = s.gui.ai_model_orphan_clean_items();
             let mode = s.gui.dev_deletion_mode;
             if items.is_empty() {
-                s.gui.status_message = "No orphaned AI model blobs to clean".to_string();
+                s.gui.status_message =
+                    tr(s.gui.active_lang(), "gui_m.dispatch.no_ai_orphans").to_string();
             } else {
                 s.gui.confirm_modal = Some(confirm_modal_for_clean(
                     &s.gui,
@@ -1704,7 +1775,8 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
             let items = s.gui.os_trace_clean_items();
             let mode = s.gui.deletion_mode;
             if items.is_empty() {
-                s.gui.status_message = "No cleanable OS activity traces found".to_string();
+                s.gui.status_message =
+                    tr(s.gui.active_lang(), "gui_m.dispatch.no_os_traces").to_string();
             } else {
                 s.gui.confirm_modal = Some(confirm_modal_for_clean(
                     &s.gui,
@@ -1750,7 +1822,8 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
         }
         GuiAction::RequestScrubFileMetadata { paths, dry_run } => {
             if paths.is_empty() {
-                s.gui.status_message = "No files selected for metadata scrub".to_string();
+                s.gui.status_message =
+                    tr(s.gui.active_lang(), "gui_m.dispatch.no_metadata_files").to_string();
             } else if dry_run {
                 s.spawn_command(
                     TaskSlot::Mutation,
@@ -1816,7 +1889,8 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
             if let Some(modal) = build_clean_install_trace_modal(&s.gui, &id) {
                 s.gui.confirm_modal = Some(modal);
             } else {
-                s.gui.status_message = "No added files to clean in this trace".to_string();
+                s.gui.status_message =
+                    tr(s.gui.active_lang(), "gui_m.dispatch.no_trace_added_files").to_string();
             }
         }
         GuiAction::EvaluateSmartCareContext => {

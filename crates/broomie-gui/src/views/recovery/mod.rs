@@ -323,7 +323,7 @@ fn render_safety_ladder<S: GuiHost>(
         if active {
             card = card.child(status_pill(
                 theme,
-                broomie_i18n::tr_pick(lang, "Active", "Đang mở"),
+                tr(lang, "gui.recovery.status_active"),
                 role.fg,
                 role.bg,
                 role.border,

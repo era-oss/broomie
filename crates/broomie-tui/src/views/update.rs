@@ -11,7 +11,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
 
 use crate::app::{AppState, FocusPane};
 use crate::components::widgets::{format_install_packaging_label, glyphs, wrapped_line_count};
-use crate::i18n::tr;
+use crate::i18n::{format_datetime, tr, tr_fmt};
 
 /// Renders `[0] Update`: version banner with 12h cache status, packaging & SHA-256 card,
 /// and scrollable Release Notes box.
@@ -77,11 +77,15 @@ fn format_next_check_duration(
     let hours = total_mins / 60;
     let mins = total_mins % 60;
     if hours > 0 {
-        format!("{hours}h {mins}m")
+        tr_fmt(
+            lang,
+            "tui_m.update_dur_hm",
+            &[("h", &hours.to_string()), ("m", &mins.to_string())],
+        )
     } else if mins > 0 {
-        format!("{mins}m")
+        tr_fmt(lang, "tui_m.update_dur_m", &[("m", &mins.to_string())])
     } else {
-        format!("{secs}s")
+        tr_fmt(lang, "tui_m.update_dur_s", &[("s", &secs.to_string())])
     }
 }
 
@@ -167,7 +171,7 @@ fn build_version_banner_lines(state: &AppState) -> Vec<Line<'static>> {
     }
 
     let last_checked_str = checked_at
-        .map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string())
+        .map(|dt| format_datetime(lang, dt))
         .unwrap_or_else(|| "—".to_string());
     let next_check_str = next_check_at
         .map(|dt| format_next_check_duration(dt, Utc::now(), lang))

@@ -11,10 +11,10 @@ use ratatui::widgets::{Block, BorderType, Borders, ListItem, Paragraph, Wrap};
 
 use crate::app::{AppState, FocusPane, RecoverySubView};
 use crate::components::widgets::{
-    checkbox_span_with, compute_viewport_window, format_bytes, glyphs, render_inline_search_bar,
-    render_subview_strip, render_windowed_list, truncate_display,
+    checkbox_span_with, compute_viewport_window, format_bytes_for, glyphs,
+    render_inline_search_bar, render_subview_strip, render_windowed_list, truncate_display,
 };
-use crate::i18n::{tr, tr_fmt, tr_pick};
+use crate::i18n::{format_datetime_secs, tr, tr_fmt, tr_plural_args};
 use crate::theme::ThemePalette;
 
 /// Renders `[R] Recovery`: 4 sub-views (`Trash & Undo`, `Snapshots`, `Deep Scan`, `Sessions & Imaging`).
@@ -42,19 +42,19 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let part_lbl = if area.width >= 130 {
         tr(state.language, "recovery.partitions.title")
     } else {
-        tr_pick(state.language, "Partitions", "Phân vùng")
+        tr(state.language, "tui.recovery.partitions")
     };
     let vault_lbl = if area.width >= 140 {
         tr(state.language, "vault.title")
     } else {
-        tr_pick(state.language, "Vault", "Kho CoW")
+        tr(state.language, "tui.recovery.vault")
     };
     let (trash_lbl, snap_lbl, deep_lbl, img_lbl) = if area.width < 110 {
         (
-            tr_pick(state.language, "Trash", "Thùng rác"),
-            tr_pick(state.language, "Snapshots", "Bản chụp"),
-            tr_pick(state.language, "Deep Scan", "Quét sâu"),
-            tr_pick(state.language, "Imaging", "Ảnh đĩa"),
+            tr(state.language, "key.trash"),
+            tr(state.language, "tui_m.rec_sub_snapshots"),
+            tr(state.language, "tui.recovery.deep_scan"),
+            tr(state.language, "tui.recovery.imaging"),
         )
     } else {
         (
@@ -90,32 +90,39 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 .recovery_trash_items
                 .iter()
                 .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
-            let empty_lbl = tr_pick(state.language, "Empty Trash", "Dọn Thùng rác");
+            let empty_lbl = tr(state.language, "cleaner.trash_pending_empty_cta");
             let sel_count = state.recovery_selected_trash_ids.len();
             let sel_prefix = if sel_count > 0 {
-                format!("{sel_count} sel · ")
+                tr_fmt(
+                    state.language,
+                    "tui_m.rec_sel_prefix",
+                    &[("count", &sel_count.to_string())],
+                )
             } else {
                 String::new()
             };
             if state.backend_read_only {
-                let ro_lbl = tr_pick(state.language, "Read-Only", "Chỉ đọc");
+                let ro_lbl = tr(state.language, "gui.sidebar.daemon_readonly");
                 Some(Span::styled(
                     format!(
                         " {sel_prefix}{total_items} · {} · [E] {empty_lbl} ({ro_lbl}) ",
-                        format_bytes(total_bytes)
+                        format_bytes_for(state.language, total_bytes)
                     ),
                     palette.pill_secondary_style(),
                 ))
             } else if total_items == 0 && state.recovery_trash_permission_notices.is_empty() {
                 Some(Span::styled(
-                    format!(" [E] {empty_lbl} (0 · 0 B) "),
+                    format!(
+                        " [E] {empty_lbl} (0 · {}) ",
+                        format_bytes_for(state.language, 0)
+                    ),
                     palette.pill_secondary_style(),
                 ))
             } else {
                 Some(Span::styled(
                     format!(
                         " {sel_prefix}{total_items} · {} · [E] {empty_lbl} ",
-                        format_bytes(total_bytes)
+                        format_bytes_for(state.language, total_bytes)
                     ),
                     palette.pill_danger_style(),
                 ))
@@ -258,23 +265,23 @@ pub(super) fn render_safety_ladder_strip(
     };
     let narrow = area.width < 76;
     let prefix = if narrow {
-        tr_pick(state.language, "Ladder: ", "Bậc: ")
+        tr(state.language, "tui.recovery.ladder")
     } else {
-        tr_pick(state.language, " Safety: ", " An toàn: ")
+        tr(state.language, "tui.recovery.safety")
     };
     let tiers: [&str; 4] = if narrow {
         [
-            tr_pick(state.language, "1 Trash", "1 Rác"),
-            tr_pick(state.language, "2 Vault", "2 Kho"),
-            tr_pick(state.language, "3 Snap", "3 Ảnh"),
-            tr_pick(state.language, "4 Scan", "4 Quét"),
+            tr(state.language, "tui.recovery.1_trash"),
+            tr(state.language, "tui.recovery.2_vault"),
+            tr(state.language, "tui.recovery.3_snap"),
+            tr(state.language, "tui.recovery.4_scan"),
         ]
     } else {
         [
-            tr_pick(state.language, "1 Trash", "1 Thùng rác"),
-            tr_pick(state.language, "2 Vault", "2 Kho bảo vệ"),
-            tr_pick(state.language, "3 Snapshots", "3 Ảnh chụp"),
-            tr_pick(state.language, "4 Deep Scan", "4 Quét sâu"),
+            tr(state.language, "tui_m.rec_ladder_1_trash"),
+            tr(state.language, "tui_m.rec_ladder_2_vault"),
+            tr(state.language, "tui.recovery.3_snapshots"),
+            tr(state.language, "tui.recovery.4_deep_scan"),
         ]
     };
     let mut spans = vec![Span::styled(prefix, palette.muted_style())];
@@ -319,11 +326,7 @@ pub(super) fn append_drive_permission_notice_lines(
 ) {
     let lang = state.language;
     let is_macos = matches!(state.profile.os, OsKind::MacOs { .. });
-    let title = tr_pick(
-        lang,
-        "Raw Drive Permission Required",
-        "Cần quyền truy cập ổ đĩa thô",
-    );
+    let title = tr(lang, "tui.recovery.raw_drive_permission_required");
     let detail = if is_macos {
         tr(lang, "recovery.drive.permission_macos_detail")
     } else {
@@ -380,11 +383,7 @@ pub(super) fn append_safe_dest_guard_lines(
             )));
         }
         Some((_, dst, DestinationCheck::Separate)) => {
-            let safe_lbl = tr_pick(
-                state.language,
-                "Safe Destination Guard ✓",
-                "Đích an toàn (khác ổ nguồn) ✓",
-            );
+            let safe_lbl = tr(state.language, "tui.recovery.safe_destination_guard");
             lines.push(Line::from(vec![
                 Span::styled(
                     format!("{safe_lbl}: "),
@@ -394,11 +393,7 @@ pub(super) fn append_safe_dest_guard_lines(
             ]));
         }
         Some((_, dst, DestinationCheck::Unknown { reason })) => {
-            let warn_lbl = tr_pick(
-                state.language,
-                "Destination check unverified",
-                "Chưa xác minh ổ đích",
-            );
+            let warn_lbl = tr(state.language, "tui.recovery.destination_check_unverified");
             lines.push(Line::from(Span::styled(
                 format!("{warn_lbl}: {} ({reason})", dst.display()),
                 Style::default().fg(palette.warning),
@@ -491,25 +486,26 @@ pub(super) fn render_trash_master(frame: &mut Frame<'_>, area: Rect, state: &mut
             || !state.recovery_trash_permission_notices.is_empty()
             || !state.recovery_trash_scanned);
     let empty_pill = if state.backend_read_only {
-        tr_pick(
-            state.language,
-            "[E] Empty Trash (Read-Only)",
-            "[E] Dọn Thùng rác (Chỉ đọc)",
+        format!(
+            "[E] {} ({})",
+            tr(state.language, "cleaner.trash_pending_empty_cta"),
+            tr(state.language, "gui.sidebar.daemon_readonly"),
         )
-        .to_string()
     } else if total_trash_items > 0 {
         format!(
             "[E] {} ({total_trash_items} · {})",
-            tr_pick(state.language, "Empty Trash", "Dọn Thùng rác"),
-            format_bytes(total_trash_bytes)
+            tr(state.language, "cleaner.trash_pending_empty_cta"),
+            format_bytes_for(state.language, total_trash_bytes)
         )
     } else {
-        tr_pick(
+        tr_fmt(
             state.language,
-            "[E] Empty Trash (Empty)",
-            "[E] Dọn Thùng rác (Trống)",
+            "tui_m.rec_empty_trash_btn_empty",
+            &[(
+                "empty",
+                tr(state.language, "cleaner.trash_pending_empty_cta"),
+            )],
         )
-        .to_string()
     };
     let empty_pill_style = if can_empty_trash && total_trash_items > 0 {
         palette.pill_danger_style()
@@ -542,10 +538,15 @@ pub(super) fn render_trash_master(frame: &mut Frame<'_>, area: Rect, state: &mut
             undo_lines.push(Line::from(vec![
                 Span::styled(format!("{} ", g.arrow), Style::default().fg(palette.accent)),
                 Span::raw(format!(
-                    "{} · {} item(s) ({})",
+                    "{} · {} ({})",
                     sess.session_id,
-                    sess.matched_items.len(),
-                    format_bytes(sess.total_bytes)
+                    tr_plural_args(
+                        state.language,
+                        "tui_p.count_items",
+                        sess.matched_items.len(),
+                        &[]
+                    ),
+                    format_bytes_for(state.language, sess.total_bytes)
                 )),
             ]));
         }
@@ -619,7 +620,7 @@ pub(super) fn render_trash_master(frame: &mut Frame<'_>, area: Rect, state: &mut
                 ),
                 Span::raw("  "),
                 Span::styled(
-                    format_bytes(item.size_bytes),
+                    format_bytes_for(state.language, item.size_bytes),
                     Style::default().fg(palette.info),
                 ),
                 Span::raw("  "),
@@ -685,7 +686,7 @@ pub(super) fn render_trash_inspector(frame: &mut Frame<'_>, area: Rect, state: &
                 format!("{}: ", tr(state.language, "recovery.trash.col.size")),
                 palette.muted_style(),
             ),
-            Span::raw(format_bytes(item.size_bytes)),
+            Span::raw(format_bytes_for(state.language, item.size_bytes)),
         ]));
         lines.push(Line::from(vec![
             Span::styled(
@@ -702,7 +703,7 @@ pub(super) fn render_trash_inspector(frame: &mut Frame<'_>, area: Rect, state: &
                     .unwrap_or_else(|| "—".to_string()),
             ),
         ]));
-        let trash_lbl = tr_pick(state.language, "Trash: ", "Thùng rác: ");
+        let trash_lbl = tr(state.language, "tui.recovery.trash");
         lines.push(Line::from(vec![
             Span::styled(trash_lbl, palette.muted_style()),
             Span::raw(item.trash_path.display().to_string()),
@@ -713,7 +714,7 @@ pub(super) fn render_trash_inspector(frame: &mut Frame<'_>, area: Rect, state: &
                     format!("{}: ", tr(state.language, "recovery.trash.col.deleted_at")),
                     palette.muted_style(),
                 ),
-                Span::raw(dt.format("%Y-%m-%d %H:%M:%S UTC").to_string()),
+                Span::raw(format_datetime_secs(state.language, dt)),
             ]));
         }
     } else {
@@ -725,11 +726,7 @@ pub(super) fn render_trash_inspector(frame: &mut Frame<'_>, area: Rect, state: &
 
     if let Some(empty_res) = &state.recovery_last_empty_trash {
         lines.push(Line::from(""));
-        let hdr = tr_pick(
-            state.language,
-            "Last Empty Trash",
-            "Lần dọn Thùng rác gần nhất",
-        );
+        let hdr = tr(state.language, "tui.recovery.last_empty_trash");
         lines.push(Line::from(Span::styled(
             tr_fmt(
                 state.language,
@@ -737,7 +734,10 @@ pub(super) fn render_trash_inspector(frame: &mut Frame<'_>, area: Rect, state: &
                 &[
                     ("hdr", hdr),
                     ("removed", &empty_res.items_removed.to_string()),
-                    ("freed", &format_bytes(empty_res.bytes_freed)),
+                    (
+                        "freed",
+                        &format_bytes_for(state.language, empty_res.bytes_freed),
+                    ),
                     ("failed", &empty_res.failed_count.to_string()),
                 ],
             ),
@@ -759,7 +759,10 @@ pub(super) fn render_trash_inspector(frame: &mut Frame<'_>, area: Rect, state: &
                     ("ok", &summary.succeeded.to_string()),
                     ("skipped", &summary.skipped.to_string()),
                     ("failed", &summary.failed.to_string()),
-                    ("bytes", &format_bytes(summary.bytes_written)),
+                    (
+                        "bytes",
+                        &format_bytes_for(state.language, summary.bytes_written),
+                    ),
                 ],
             ),
             Style::default().fg(palette.success),
@@ -892,7 +895,7 @@ pub(super) fn render_snapshot_master(frame: &mut Frame<'_>, area: Rect, state: &
             let size_txt = if entry.is_dir {
                 "DIR".to_string()
             } else {
-                format_bytes(entry.size_bytes)
+                format_bytes_for(state.language, entry.size_bytes)
             };
             items.push(ListItem::new(Line::from(vec![
                 checkbox_span_with(checked, false, state.icon_set, &palette),
@@ -997,10 +1000,10 @@ pub(super) fn render_snapshot_inspector(frame: &mut Frame<'_>, area: Rect, state
     frame.render_widget(block, area);
 
     let (lbl_restore_dest, lbl_provider, lbl_root, lbl_note) = (
-        tr_pick(state.language, "Restore Dest: ", "Đích khôi phục: "),
-        tr_pick(state.language, "Provider: ", "Nhà cung cấp: "),
-        tr_pick(state.language, "Root: ", "Thư mục gốc: "),
-        tr_pick(state.language, "Note: ", "Ghi chú: "),
+        tr(state.language, "tui.recovery.restore_dest"),
+        tr(state.language, "tui.recovery.provider"),
+        tr(state.language, "tui.recovery.root"),
+        tr(state.language, "tui.recovery.note"),
     );
     let mut lines = vec![Line::from(vec![
         Span::styled(lbl_restore_dest, palette.muted_style()),

@@ -15,7 +15,7 @@ use broomie_core::monitor::{
     SmartTrendDelta, SystemHealthScore, TriggerActionKind, TriggerComparator, TriggerMetric,
 };
 use broomie_core::{ExplainerKind, Language};
-use broomie_i18n::{tr, tr_fmt};
+use broomie_i18n::{format_decimal, format_number, tr, tr_fmt, tr_plural_fmt};
 use rune::{Align, Color, Cx, El, LoopSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{
     Button, ButtonVariant, Cell, ControlSize, Progress, ProgressMetrics, SegmentedControl, SortDir,
@@ -32,7 +32,7 @@ use crate::components::inspector::{
 use crate::components::skeleton::{skeleton_kpi_row, skeleton_table_rows};
 use crate::state::{
     FilePickTarget, GuiAction, GuiListKind, GuiSection, GuiState, MonitorSubView, ProcessSort,
-    RecoverySubTab, format_boot_phase_kind, format_bytes, format_rate,
+    RecoverySubTab, format_boot_phase_kind, format_bytes_localized, format_rate_localized,
 };
 use crate::theme::BroomieTheme;
 use crate::views::pagination_bar_with_page_size;
@@ -59,7 +59,11 @@ fn sample_time_label(lang: Language, idx: usize, len: usize) -> String {
     if len == 0 || idx + 1 >= len {
         tr(lang, "gui.monitor.now").to_string()
     } else {
-        format!("-{}s", (len - 1 - idx) * 2)
+        tr_fmt(
+            lang,
+            "gui_m.monitor.sample_ago_s",
+            &[("secs", &((len - 1 - idx) * 2).to_string())],
+        )
     }
 }
 
@@ -506,8 +510,8 @@ fn render_summary_strip(
                 "monitor-ram-bar",
                 format!(
                     "RAM {} / {}",
-                    format_bytes(res.mem_used_bytes),
-                    format_bytes(res.mem_total_bytes)
+                    format_bytes_localized(lang, res.mem_used_bytes),
+                    format_bytes_localized(lang, res.mem_total_bytes)
                 ),
                 mem_frac,
                 StatusBarKind::Memory,
@@ -517,7 +521,7 @@ fn render_summary_strip(
                 text(format!(
                     "{}: {}",
                     tr(lang, "monitor.avail_short"),
-                    format_bytes(res.mem_available_bytes)
+                    format_bytes_localized(lang, res.mem_available_bytes)
                 ))
                 .font(k.ty.small)
                 .color(k.c.text_muted)
@@ -573,8 +577,8 @@ fn render_charts_row<S: GuiHost>(
         format!(
             "{:.1}% · {} / {}",
             mem_pct,
-            format_bytes(res.mem_used_bytes),
-            format_bytes(res.mem_total_bytes)
+            format_bytes_localized(lang, res.mem_used_bytes),
+            format_bytes_localized(lang, res.mem_total_bytes)
         )
     };
     let mem_chart_title = tr(lang, "gui.monitor.memory_usage");
@@ -592,8 +596,8 @@ fn render_charts_row<S: GuiHost>(
     } else {
         format!(
             "RX {}  •  TX {}",
-            format_rate(res.net_rx_bytes_per_sec),
-            format_rate(res.net_tx_bytes_per_sec),
+            format_rate_localized(lang, res.net_rx_bytes_per_sec),
+            format_rate_localized(lang, res.net_tx_bytes_per_sec),
         )
     };
 
@@ -745,9 +749,13 @@ fn render_compute_memory_thermals<S: GuiHost>(
         "monitor-per-core-card",
         tr(lang, "gui.monitor.per_core"),
         Some(format!(
-            "{} {} • {}: {:.2}, {:.2}, {:.2}",
-            res.cpu_per_core.len(),
-            tr(lang, "gui.monitor.logical_cores"),
+            "{} • {}: {:.2}, {:.2}, {:.2}",
+            tr_plural_fmt(
+                lang,
+                "gui_p.monitor.logical_cores",
+                res.cpu_per_core.len(),
+                &[]
+            ),
             tr(lang, "monitor.load_label"),
             res.load_avg[0],
             res.load_avg[1],
@@ -770,8 +778,8 @@ fn render_compute_memory_thermals<S: GuiHost>(
             "monitor-memory-ram-bar",
             format!(
                 "RAM: {} / {}",
-                format_bytes(res.mem_used_bytes),
-                format_bytes(res.mem_total_bytes)
+                format_bytes_localized(lang, res.mem_used_bytes),
+                format_bytes_localized(lang, res.mem_total_bytes)
             ),
             ram_frac,
             StatusBarKind::Memory,
@@ -783,8 +791,8 @@ fn render_compute_memory_thermals<S: GuiHost>(
                 "monitor-memory-swap-bar",
                 format!(
                     "Swap: {} / {}",
-                    format_bytes(res.swap_used_bytes),
-                    format_bytes(res.swap_total_bytes)
+                    format_bytes_localized(lang, res.swap_used_bytes),
+                    format_bytes_localized(lang, res.swap_total_bytes)
                 ),
                 swap_frac,
                 StatusBarKind::Swap,
@@ -798,7 +806,7 @@ fn render_compute_memory_thermals<S: GuiHost>(
         .child(kv_row(
             theme,
             tr(lang, "monitor.avail_short"),
-            format_bytes(res.mem_available_bytes),
+            format_bytes_localized(lang, res.mem_available_bytes),
             true,
         ));
 
@@ -885,13 +893,14 @@ fn render_disks_section(theme: &BroomieTheme, lang: Language, disks: &[DiskStats
                 .key(format!("disk-{i}"))
                 .role("group")
                 .label(format!(
-                    "{} ({}) — {} free / {} • R {} W {}",
+                    "{} ({}) — {} {} / {} • R {} W {}",
                     d.name,
                     d.mount_point.display(),
-                    format_bytes(d.available_bytes),
-                    format_bytes(d.total_bytes),
-                    format_rate(d.read_bytes_per_sec),
-                    format_rate(d.write_bytes_per_sec)
+                    format_bytes_localized(lang, d.available_bytes),
+                    tr(lang, "monitor.free_short"),
+                    format_bytes_localized(lang, d.total_bytes),
+                    format_rate_localized(lang, d.read_bytes_per_sec),
+                    format_rate_localized(lang, d.write_bytes_per_sec)
                 ))
                 .w_full()
                 .padding(10.0)
@@ -914,8 +923,8 @@ fn render_disks_section(theme: &BroomieTheme, lang: Language, disks: &[DiskStats
                         .child(
                             text(format!(
                                 "R {}  •  W {}",
-                                format_rate(d.read_bytes_per_sec),
-                                format_rate(d.write_bytes_per_sec)
+                                format_rate_localized(lang, d.read_bytes_per_sec),
+                                format_rate_localized(lang, d.write_bytes_per_sec)
                             ))
                             .font(k.ty.mono)
                             .color(k.c.text_accent),
@@ -926,9 +935,9 @@ fn render_disks_section(theme: &BroomieTheme, lang: Language, disks: &[DiskStats
                     &format!("monitor-disk-bar-{i}"),
                     format!(
                         "{} {} / {}",
-                        format_bytes(d.available_bytes),
+                        format_bytes_localized(lang, d.available_bytes),
                         tr(lang, "monitor.free_short"),
-                        format_bytes(d.total_bytes)
+                        format_bytes_localized(lang, d.total_bytes)
                     ),
                     used_frac,
                     StatusBarKind::DiskSpace,
@@ -1020,7 +1029,9 @@ fn render_processes_section<S: GuiHost>(
         })
         .scroll_bar(true)
         .cell(move |s: &S, i, col_id| {
-            let Some(p) = s.gui().sorted_process_at(i) else {
+            let gui = s.gui();
+            let lang = gui.active_lang();
+            let Some(p) = gui.sorted_process_at(i) else {
                 return Cell::text("");
             };
             match col_id {
@@ -1039,10 +1050,9 @@ fn render_processes_section<S: GuiHost>(
                         theme_cell.kit.c.text_base
                     },
                 ),
-                "ram" => Cell::text(format_bytes(p.mem_bytes)).mono(),
+                "ram" => Cell::text(format_bytes_localized(lang, p.mem_bytes)).mono(),
                 "energy" => {
-                    let entry = s
-                        .gui()
+                    let entry = gui
                         .resources
                         .as_ref()
                         .and_then(|r| r.process_energy.iter().find(|e| e.pid == p.pid));
@@ -1060,7 +1070,7 @@ fn render_processes_section<S: GuiHost>(
                         None => Cell::text("—").muted().mono(),
                     }
                 }
-                _ => Cell::text(format_rate(p.disk_write_bytes_per_sec))
+                _ => Cell::text(format_rate_localized(lang, p.disk_write_bytes_per_sec))
                     .muted()
                     .mono(),
             }
@@ -1636,7 +1646,9 @@ fn render_bandwidth_section<S: GuiHost>(
             BandwidthCaptureMode::LinuxPacketCapNetRaw => {
                 (tr(lang, "telemetry.bandwidth.cap_net_raw"), k.c.info)
             }
-            BandwidthCaptureMode::Unavailable => ("Unavailable", k.c.warning),
+            BandwidthCaptureMode::Unavailable => {
+                (tr(lang, "gui_m.monitor.bw_unavailable"), k.c.warning)
+            }
         };
 
         body = body.child(
@@ -1657,11 +1669,25 @@ fn render_bandwidth_section<S: GuiHost>(
                 )
                 .child(neutral_badge(
                     theme,
-                    format!("Total RX {}/s", format_bytes(bw.total_rx_bytes_per_sec)),
+                    tr_fmt(
+                        lang,
+                        "gui_m.monitor.total_rx",
+                        &[(
+                            "rate",
+                            &format_rate_localized(lang, bw.total_rx_bytes_per_sec as f64),
+                        )],
+                    ),
                 ))
                 .child(neutral_badge(
                     theme,
-                    format!("Total TX {}/s", format_bytes(bw.total_tx_bytes_per_sec)),
+                    tr_fmt(
+                        lang,
+                        "gui_m.monitor.total_tx",
+                        &[(
+                            "rate",
+                            &format_rate_localized(lang, bw.total_tx_bytes_per_sec as f64),
+                        )],
+                    ),
                 )),
         );
 
@@ -1696,11 +1722,11 @@ fn render_bandwidth_section<S: GuiHost>(
                         .key(format!("bw-proc-{i}"))
                         .role("group")
                         .label(format!(
-                            "{} (PID {}) RX {}/s TX {}/s",
+                            "{} (PID {}) RX {} TX {}",
                             proc_bw.process_name,
                             proc_bw.pid,
-                            format_bytes(proc_bw.rx_bytes_per_sec),
-                            format_bytes(proc_bw.tx_bytes_per_sec)
+                            format_rate_localized(lang, proc_bw.rx_bytes_per_sec as f64),
+                            format_rate_localized(lang, proc_bw.tx_bytes_per_sec as f64)
                         ))
                         .w_full()
                         .padding(8.0)
@@ -1721,7 +1747,12 @@ fn render_bandwidth_section<S: GuiHost>(
                         )
                         .child(neutral_badge(
                             theme,
-                            format!("{} sock", proc_bw.active_sockets),
+                            tr_plural_fmt(
+                                lang,
+                                "gui_p.monitor.sockets",
+                                proc_bw.active_sockets,
+                                &[],
+                            ),
                         ))
                         .child(
                             text(hosts)
@@ -1732,9 +1763,9 @@ fn render_bandwidth_section<S: GuiHost>(
                         )
                         .child(
                             text(format!(
-                                "RX {}/s • TX {}/s",
-                                format_bytes(proc_bw.rx_bytes_per_sec),
-                                format_bytes(proc_bw.tx_bytes_per_sec)
+                                "RX {} • TX {}",
+                                format_rate_localized(lang, proc_bw.rx_bytes_per_sec as f64),
+                                format_rate_localized(lang, proc_bw.tx_bytes_per_sec as f64)
                             ))
                             .font(k.ty.mono)
                             .color(k.c.text_accent),
@@ -1750,10 +1781,10 @@ fn render_bandwidth_section<S: GuiHost>(
                 .take(5)
                 .map(|h| {
                     format!(
-                        "{} (RX {}/s, TX {}/s)",
+                        "{} (RX {}, TX {})",
                         h.remote_host,
-                        format_bytes(h.rx_bytes_per_sec),
-                        format_bytes(h.tx_bytes_per_sec)
+                        format_rate_localized(lang, h.rx_bytes_per_sec as f64),
+                        format_rate_localized(lang, h.tx_bytes_per_sec as f64)
                     )
                 })
                 .collect();
@@ -1954,14 +1985,24 @@ fn render_deep_sensors_section<S: GuiHost>(
                     _ => gpu.busy_percent.map(|b| (b / 100.0).clamp(0.0, 1.0)),
                 };
                 let vram_label = match (gpu.vram_used_bytes, gpu.vram_total_bytes) {
-                    (Some(u), Some(t)) => format!("VRAM {} / {}", format_bytes(u), format_bytes(t)),
-                    (Some(u), None) => format!("VRAM {}", format_bytes(u)),
+                    (Some(u), Some(t)) => format!(
+                        "VRAM {} / {}",
+                        format_bytes_localized(lang, u),
+                        format_bytes_localized(lang, t)
+                    ),
+                    (Some(u), None) => format!("VRAM {}", format_bytes_localized(lang, u)),
                     _ => "VRAM —".to_string(),
                 };
                 let busy_txt = gpu
                     .busy_percent
-                    .map(|b| format!("{b:.0}% busy"))
-                    .unwrap_or_else(|| "busy —".to_string());
+                    .map(|b| {
+                        tr_fmt(
+                            lang,
+                            "gui_m.monitor.gpu_busy",
+                            &[("pct", &format!("{b:.0}"))],
+                        )
+                    })
+                    .unwrap_or_else(|| tr(lang, "gui_m.monitor.gpu_busy_na").to_string());
                 let temp_txt = gpu
                     .temp_celsius
                     .map(|c| format!("{c:.0}°C"))
@@ -2004,8 +2045,8 @@ fn render_deep_sensors_section<S: GuiHost>(
                         .child(
                             text(format!(
                                 "VRAM {} • GTT {}",
-                                format_bytes(pg.vram_bytes),
-                                format_bytes(pg.gtt_bytes)
+                                format_bytes_localized(lang, pg.vram_bytes),
+                                format_bytes_localized(lang, pg.gtt_bytes)
                             ))
                             .font(k.ty.mono)
                             .color(k.c.text_accent),
@@ -2059,7 +2100,7 @@ fn render_deep_sensors_section<S: GuiHost>(
                 npu_col = npu_col.child(kv_row(
                     theme,
                     tr(lang, "npu.memory"),
-                    format_bytes(mem),
+                    format_bytes_localized(lang, mem),
                     true,
                 ));
             }
@@ -2096,11 +2137,18 @@ fn render_deep_sensors_section<S: GuiHost>(
     )
 }
 
-fn format_boot_ms(ms: u64) -> String {
+fn format_boot_ms(lang: Language, ms: u64) -> String {
     if ms >= 1000 {
-        format!("{:.2}s ({ms} ms)", ms as f64 / 1000.0)
+        tr_fmt(
+            lang,
+            "gui_m.monitor.boot_sec_ms",
+            &[
+                ("sec", &format_decimal(lang, ms as f64 / 1000.0, 2)),
+                ("ms", &format_number(lang, ms)),
+            ],
+        )
     } else {
-        format!("{ms} ms")
+        format!("{} ms", format_number(lang, ms))
     }
 }
 
@@ -2130,7 +2178,7 @@ fn render_boot_profile_section<S: GuiHost>(
                 format!(
                     "{}: {}",
                     tr(lang, "telemetry.boot.total"),
-                    format_boot_ms(rep.total_boot_ms)
+                    format_boot_ms(lang, rep.total_boot_ms)
                 ),
             )
             .key("monitor-boot-total-badge"),
@@ -2138,25 +2186,41 @@ fn render_boot_profile_section<S: GuiHost>(
         if let Some(fw) = rep.firmware_ms {
             summary_row = summary_row.child(neutral_badge(
                 theme,
-                format!("Firmware: {}", format_boot_ms(fw)),
+                tr_fmt(
+                    lang,
+                    "gui_m.monitor.boot_firmware",
+                    &[("dur", &format_boot_ms(lang, fw))],
+                ),
             ));
         }
         if let Some(ld) = rep.loader_ms {
             summary_row = summary_row.child(neutral_badge(
                 theme,
-                format!("Loader: {}", format_boot_ms(ld)),
+                tr_fmt(
+                    lang,
+                    "gui_m.monitor.boot_loader",
+                    &[("dur", &format_boot_ms(lang, ld))],
+                ),
             ));
         }
         if let Some(kn) = rep.kernel_ms {
             summary_row = summary_row.child(neutral_badge(
                 theme,
-                format!("Kernel: {}", format_boot_ms(kn)),
+                tr_fmt(
+                    lang,
+                    "gui_m.monitor.boot_kernel",
+                    &[("dur", &format_boot_ms(lang, kn))],
+                ),
             ));
         }
         if let Some(us) = rep.userspace_ms {
             summary_row = summary_row.child(neutral_badge(
                 theme,
-                format!("Userspace: {}", format_boot_ms(us)),
+                tr_fmt(
+                    lang,
+                    "gui_m.monitor.boot_userspace",
+                    &[("dur", &format_boot_ms(lang, us))],
+                ),
             ));
         }
         body = body.child(summary_row);
@@ -2213,8 +2277,8 @@ fn render_boot_profile_section<S: GuiHost>(
                             .child(
                                 text(format!(
                                     "+{} • {}",
-                                    format_boot_ms(span.start_ms),
-                                    format_boot_ms(span.duration_ms)
+                                    format_boot_ms(lang, span.start_ms),
+                                    format_boot_ms(lang, span.duration_ms)
                                 ))
                                 .font(k.ty.mono)
                                 .color(k.c.text_accent),
@@ -2242,13 +2306,15 @@ fn render_boot_profile_section<S: GuiHost>(
                         .fill(k.c.layer_02)
                         .child(text(&svc.name).font(k.ty.mono).color(k.c.text_base))
                         .child(spacer())
-                        .child(text(format_boot_ms(svc.duration_ms)).font(k.ty.mono).color(
-                            if svc.is_critical_path {
-                                k.c.danger.fg
-                            } else {
-                                k.c.text_muted
-                            },
-                        )),
+                        .child(
+                            text(format_boot_ms(lang, svc.duration_ms))
+                                .font(k.ty.mono)
+                                .color(if svc.is_critical_path {
+                                    k.c.danger.fg
+                                } else {
+                                    k.c.text_muted
+                                }),
+                        ),
                 );
             }
             body = body.child(svc_col);
@@ -2535,10 +2601,11 @@ fn render_aggregated_apps_section<S: GuiHost>(
                         .child(neutral_badge(theme, kind_badge))
                         .child(neutral_badge(
                             theme,
-                            tr_fmt(
+                            tr_plural_fmt(
                                 lang,
-                                "app_group.badge_procs_count",
-                                &[("count", &grp.process_count.to_string())],
+                                "gui_p.monitor.procs_count",
+                                grp.process_count,
+                                &[],
                             ),
                         ))
                         .child(neutral_badge(
@@ -2554,7 +2621,10 @@ fn render_aggregated_apps_section<S: GuiHost>(
                             tr_fmt(
                                 lang,
                                 "app_group.badge_ram",
-                                &[("bytes", &format_bytes(grp.total_memory_bytes))],
+                                &[(
+                                    "bytes",
+                                    &format_bytes_localized(lang, grp.total_memory_bytes),
+                                )],
                             ),
                         )),
                 )
@@ -2799,7 +2869,10 @@ fn render_app_sleep_section<S: GuiHost>(
                     tr_fmt(
                         lang,
                         "sleep.ram_reclaimed",
-                        &[("bytes", &format_bytes(rec.estimated_ram_bytes))],
+                        &[(
+                            "bytes",
+                            &format_bytes_localized(lang, rec.estimated_ram_bytes),
+                        )],
                     ),
                 ));
             if is_sleeping {
@@ -3300,8 +3373,8 @@ fn render_network_time_machine_section<S: GuiHost>(
                         lang,
                         "net_tm.total_traffic",
                         &[
-                            ("rx", &format_bytes(tm.total_rx_bytes)),
-                            ("tx", &format_bytes(tm.total_tx_bytes)),
+                            ("rx", &format_bytes_localized(lang, tm.total_rx_bytes)),
+                            ("tx", &format_bytes_localized(lang, tm.total_tx_bytes)),
                         ],
                     ),
                 )),
@@ -3317,7 +3390,7 @@ fn render_network_time_machine_section<S: GuiHost>(
             for (bi, bucket) in tm.buckets.iter().enumerate().step_by(step) {
                 let selected = state.net_tm_bucket_idx == Some(bi);
                 scrub = scrub.child(
-                    Button::new(format_bytes(bucket.total_bytes))
+                    Button::new(format_bytes_localized(lang, bucket.total_bytes))
                         .variant(if selected {
                             ButtonVariant::Submit
                         } else {
@@ -3347,8 +3420,8 @@ fn render_network_time_machine_section<S: GuiHost>(
                     &app.process_name,
                     format!(
                         "↓{} · ↑{}",
-                        format_bytes(app.rx_bytes),
-                        format_bytes(app.tx_bytes)
+                        format_bytes_localized(lang, app.rx_bytes),
+                        format_bytes_localized(lang, app.tx_bytes)
                     ),
                     true,
                 ));
@@ -3364,7 +3437,7 @@ fn render_network_time_machine_section<S: GuiHost>(
                 breakdown = breakdown.child(kv_row(
                     theme,
                     &c.country_code,
-                    format_bytes(c.total_bytes),
+                    format_bytes_localized(lang, c.total_bytes),
                     true,
                 ));
             }
@@ -3380,8 +3453,12 @@ fn render_network_time_machine_section<S: GuiHost>(
                     Some(n) => format!("AS{n} {}", asn.asn_org),
                     None => asn.asn_org.clone(),
                 };
-                breakdown =
-                    breakdown.child(kv_row(theme, &asn_lbl, format_bytes(asn.total_bytes), true));
+                breakdown = breakdown.child(kv_row(
+                    theme,
+                    &asn_lbl,
+                    format_bytes_localized(lang, asn.total_bytes),
+                    true,
+                ));
             }
         }
         if let Some(catalog) = cached_services_catalog()
@@ -3480,12 +3557,12 @@ fn render_pcap_section<S: GuiHost>(
 
     if let Some((path, count, bytes)) = state.last_pcap_export.as_deref() {
         body = body.child(
-            text(tr_fmt(
+            text(tr_plural_fmt(
                 lang,
-                "pcap.exported_status",
+                "gui_p.monitor.pcap_exported",
+                *count,
                 &[
-                    ("count", &count.to_string()),
-                    ("bytes", &format_bytes(*bytes)),
+                    ("bytes", &format_bytes_localized(lang, *bytes)),
                     ("path", &path.display().to_string()),
                 ],
             ))
@@ -3507,7 +3584,7 @@ fn render_pcap_section<S: GuiHost>(
                 rep.snaplen,
                 rep.linktype,
                 rep.packet_count,
-                format_bytes(rep.total_bytes),
+                format_bytes_localized(lang, rep.total_bytes),
             ),
             true,
         ));
@@ -3602,10 +3679,11 @@ fn render_ecmp_traceroute_section<S: GuiHost>(
                 .flex_wrap()
                 .child(status_pill(
                     theme,
-                    tr_fmt(
+                    tr_plural_fmt(
                         lang,
-                        "ecmp.divergent_paths",
-                        &[("paths", &rep.distinct_path_count.to_string())],
+                        "gui_p.monitor.ecmp_paths",
+                        rep.distinct_path_count,
+                        &[],
                     ),
                     if rep.ecmp_detected {
                         k.c.warning.fg
@@ -3625,7 +3703,12 @@ fn render_ecmp_traceroute_section<S: GuiHost>(
                 ))
                 .child(neutral_badge(
                     theme,
-                    format!("{} • {} flows", rep.tool_used, rep.flows_probed),
+                    tr_plural_fmt(
+                        lang,
+                        "gui_p.monitor.tool_flows",
+                        rep.flows_probed,
+                        &[("tool", &rep.tool_used)],
+                    ),
                 )),
         );
         for (hi, hop) in rep.hops.iter().take(12).enumerate() {

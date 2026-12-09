@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use broomie_core::cleaners::RiskLevel;
 use broomie_core::monitor::EcmpProbeConfig;
 use broomie_core::{CoreCommand, DeletionMode};
-use broomie_i18n::{tr, tr_pick};
+use broomie_i18n::{format_number, tr, tr_fmt};
 
 use crate::app::tasks::{SpawnOutcome, TaskSlot, build_section_commands};
 use crate::app::tray_poll::RuneAppState;
@@ -57,39 +57,21 @@ pub(in crate::app) fn apply_v13_sync_action(gui: &mut GuiState, action: &GuiActi
             gui.status_message = tr(lang, key).to_string();
         }
         GuiAction::KillProcessPid(pid) => {
-            let modal_title = tr_pick(
-                lang,
-                "Confirm Process Termination",
-                "Xác nhận kết thúc tiến trình",
-            )
-            .to_string();
+            let modal_title = tr(lang, "gui_m.dispatch.kill_pid_title").to_string();
             if gui.backend_read_only {
                 let msg = tr(lang, "gui.cleaner.read_only_blocked").to_string();
                 gui.status_message = msg.clone();
                 gui.push_toast(GuiToastLevel::Warn, modal_title, msg, None);
             } else {
                 let action = broomie_core::monitor::ReapAction::GracefulKill { pid: *pid };
+                let pid_str = pid.to_string();
                 let message = match resolve_process_display_name(gui, *pid) {
-                    Some(name) => tr_pick(
+                    Some(name) => tr_fmt(
                         lang,
-                        &format!(
-                            "Send graceful termination signal (SIGTERM) to process {name} (PID {pid})?"
-                        ),
-                        &format!(
-                            "Gửi tín hiệu kết thúc êm dịu (SIGTERM) tới tiến trình {name} (PID {pid})?"
-                        ),
-                    )
-                    .to_string(),
-                    None => tr_pick(
-                        lang,
-                        &format!(
-                            "Send graceful termination signal (SIGTERM) to process PID {pid}?"
-                        ),
-                        &format!(
-                            "Gửi tín hiệu kết thúc êm dịu (SIGTERM) tới tiến trình PID {pid}?"
-                        ),
-                    )
-                    .to_string(),
+                        "gui_m.dispatch.kill_named_pid_prompt",
+                        &[("name", &name), ("pid", &pid_str)],
+                    ),
+                    None => tr_fmt(lang, "gui_m.dispatch.kill_pid_prompt", &[("pid", &pid_str)]),
                 };
                 gui.confirm_modal = Some(GuiConfirmModal {
                     title: modal_title,
@@ -118,7 +100,11 @@ pub(in crate::app) fn apply_v13_sync_action(gui: &mut GuiState, action: &GuiActi
                     None,
                 );
             } else {
-                gui.status_message = format!("Safe Renice PID {pid} -> nice {nice}");
+                gui.status_message = tr_fmt(
+                    lang,
+                    "gui_m.dispatch.renice_status",
+                    &[("pid", &pid.to_string()), ("nice", &nice.to_string())],
+                );
             }
         }
         GuiAction::SetMonitorAppsView(v) => {
@@ -484,7 +470,12 @@ pub(super) fn try_dispatch_headless(gui: &mut GuiState, action: GuiAction) -> Di
             gui.status_message = tr(gui.active_lang(), "telemetry.boot.title").to_string();
         }
         GuiAction::RefreshSpaceReclaimedAnalytics { days } => {
-            gui.status_message = format!("Loading space-reclaimed analytics ({days}d)...");
+            let lang = gui.active_lang();
+            gui.status_message = tr_fmt(
+                lang,
+                "gui_m.dispatch.analytics_loading",
+                &[("days", &format_number(lang, days))],
+            );
         }
         GuiAction::RunEcmpTraceroute => {
             gui.status_message = tr(gui.active_lang(), "ecmp.run_btn").to_string();
@@ -617,7 +608,14 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
             } else {
                 match broomie_core::platform::lower_process_priority_unprivileged(pid, nice) {
                     Ok(applied_nice) => {
-                        let msg = format!("PID {pid} -> nice {applied_nice}");
+                        let msg = tr_fmt(
+                            lang,
+                            "gui_m.dispatch.renice_applied",
+                            &[
+                                ("pid", &pid.to_string()),
+                                ("nice", &applied_nice.to_string()),
+                            ],
+                        );
                         s.gui.status_message = msg.clone();
                         s.gui.push_toast(
                             GuiToastLevel::Success,

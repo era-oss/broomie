@@ -8,7 +8,7 @@ use broomie_core::recovery::{
 use broomie_core::storage::{QuarantineEntryRecord, VaultEntryRecord};
 use broomie_core::{CoreCommand, Language, UiMode};
 
-use crate::i18n::{tr, tr_pick};
+use crate::i18n::{tr, tr_fmt, tr_plural_fmt};
 
 use super::*;
 
@@ -50,9 +50,9 @@ impl RecoverabilityFilter {
 
     pub fn label(self, lang: Language) -> &'static str {
         match self {
-            Self::All => tr_pick(lang, "Recov: All", "Khôi phục: Tất cả"),
-            Self::HighOnly => tr_pick(lang, "High Only", "Chỉ mức Cao"),
-            Self::PartialOrHigher => tr_pick(lang, "High+Partial", "Cao+Một phần"),
+            Self::All => tr(lang, "tui.state.recov_all"),
+            Self::HighOnly => tr(lang, "tui.state.high_only"),
+            Self::PartialOrHigher => tr(lang, "tui.state.high_partial"),
         }
     }
 }
@@ -407,12 +407,19 @@ impl AppState {
             }
             DestinationCheck::Unknown { reason } => {
                 let title = tr(self.language, "recovery.warn.unknown_drive_title").to_string();
-                let message = format!(
-                    "{}\n\n{}\n-> {} ({} item(s))",
-                    tr(self.language, "recovery.warn.unknown_drive_confirm"),
-                    reason,
-                    dest_dir.display(),
-                    candidate_ids.len(),
+                let warn = tr(self.language, "recovery.warn.unknown_drive_confirm");
+                let dest_display = dest_dir.display().to_string();
+                let items =
+                    tr_plural_fmt(self.language, "tui_p.count_items", candidate_ids.len(), &[]);
+                let message = tr_fmt(
+                    self.language,
+                    "tui_m.recovery_export_unknown_drive_msg",
+                    &[
+                        ("warn", warn),
+                        ("reason", &reason),
+                        ("dest", &dest_display),
+                        ("items", &items),
+                    ],
                 );
                 self.confirm_modal = Some(ConfirmModal {
                     title,
@@ -428,13 +435,13 @@ impl AppState {
             DestinationCheck::Separate => {
                 let title = tr(self.language, "recovery.confirm.export_title").to_string();
                 let count = candidate_ids.len();
-                let dest_display = dest_dir.display();
-                let message = tr_pick(
+                let dest_display = dest_dir.display().to_string();
+                let message = tr_plural_fmt(
                     self.language,
-                    &format!("Export {count} recovered file(s) to:\n{dest_display}"),
-                    &format!("Xuất {count} tệp đã khôi phục tới:\n{dest_display}"),
-                )
-                .to_string();
+                    "tui_p.export_recovered_files_to",
+                    count,
+                    &[("dest", &dest_display)],
+                );
                 self.confirm_modal = Some(ConfirmModal {
                     title,
                     message,

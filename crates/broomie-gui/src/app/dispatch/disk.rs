@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use broomie_core::analyzer::{BasketItem, DedupeAction, LargeOldFilter};
 use broomie_core::{CoreCommand, DeletionMode, Language};
-use broomie_i18n::{tr, tr_fmt};
+use broomie_i18n::{tr, tr_fmt, tr_plural_fmt};
 use rune::{FileDialogOptions, Tx};
 
 use crate::app::tasks::{SpawnOutcome, TaskSlot, build_disk_meta_commands, build_section_commands};
@@ -10,8 +10,8 @@ use crate::app::tray_poll::RuneAppState;
 use crate::state::{
     BasketRiskReviewState, DiskSubView, GuiAction, GuiConfirmAction, GuiConfirmModal, GuiListKind,
     GuiSection, GuiState, GuiToastLevel, build_compact_wsl_vhdx_confirm_modal,
-    build_run_custom_disk_hook_confirm_modal, format_bytes, format_deletion_mode_localized,
-    is_likely_protected_large_path,
+    build_run_custom_disk_hook_confirm_modal, format_bytes_localized,
+    format_deletion_mode_localized, is_likely_protected_large_path,
 };
 
 use super::*;
@@ -36,14 +36,25 @@ pub(in crate::app) fn build_zero_loss_dedupe_modal(
         .into_iter()
         .map(|(keep, targets, _)| (keep, targets))
         .collect();
+    let dry_suffix = if dry_run {
+        tr(lang, "gui_m.dispatch.dry_run_suffix")
+    } else {
+        ""
+    };
+    let files_phrase = tr_plural_fmt(lang, "gui_p.files_count", item_count, &[]);
+    let bytes_str = format_bytes_localized(lang, total_bytes);
     let (title, message, is_danger, requires_checkbox, mode) = match action {
         DedupeAction::Hardlink => (
             tr(lang, "dedupe.action_hardlink").to_string(),
-            format!(
-                "{}\n({item_count} file(s), {}{})",
-                tr(lang, "dedupe.hardlink_warn"),
-                format_bytes(total_bytes),
-                if dry_run { " [Dry-Run]" } else { "" }
+            tr_fmt(
+                lang,
+                "gui_m.dispatch.dedupe_warn_summary",
+                &[
+                    ("warn", tr(lang, "dedupe.hardlink_warn")),
+                    ("files", &files_phrase),
+                    ("bytes", &bytes_str),
+                    ("dry", dry_suffix),
+                ],
             ),
             !dry_run,
             !dry_run,
@@ -51,10 +62,11 @@ pub(in crate::app) fn build_zero_loss_dedupe_modal(
         ),
         DedupeAction::Trash => (
             tr(lang, "dedupe.action_trash").to_string(),
-            format!(
-                "Move {item_count} duplicate file(s) ({}) to Trash{}?",
-                format_bytes(total_bytes),
-                if dry_run { " [Dry-Run]" } else { "" }
+            tr_plural_fmt(
+                lang,
+                "gui_p.move_dupes_trash",
+                item_count,
+                &[("bytes", &bytes_str), ("dry", dry_suffix)],
             ),
             false,
             false,
@@ -66,11 +78,15 @@ pub(in crate::app) fn build_zero_loss_dedupe_modal(
         ),
         DedupeAction::Reflink => (
             tr(lang, "dedupe.action_reflink").to_string(),
-            format!(
-                "{}\n({item_count} file(s), {}{})",
-                tr(lang, "dedupe.reflink_desc"),
-                format_bytes(total_bytes),
-                if dry_run { " [Dry-Run]" } else { "" }
+            tr_fmt(
+                lang,
+                "gui_m.dispatch.dedupe_warn_summary",
+                &[
+                    ("warn", tr(lang, "dedupe.reflink_desc")),
+                    ("files", &files_phrase),
+                    ("bytes", &bytes_str),
+                    ("dry", dry_suffix),
+                ],
             ),
             false,
             false,
@@ -78,11 +94,15 @@ pub(in crate::app) fn build_zero_loss_dedupe_modal(
         ),
         DedupeAction::ExtentDedupe => (
             tr(lang, "dedupe.action_extent").to_string(),
-            format!(
-                "{}\n({item_count} file(s), {}{})",
-                tr(lang, "dedupe.extent_desc"),
-                format_bytes(total_bytes),
-                if dry_run { " [Dry-Run]" } else { "" }
+            tr_fmt(
+                lang,
+                "gui_m.dispatch.dedupe_warn_summary",
+                &[
+                    ("warn", tr(lang, "dedupe.extent_desc")),
+                    ("files", &files_phrase),
+                    ("bytes", &bytes_str),
+                    ("dry", dry_suffix),
+                ],
             ),
             false,
             false,
@@ -112,7 +132,7 @@ pub(in crate::app) fn build_delete_disk_snapshot_modal(
 ) -> GuiConfirmModal {
     GuiConfirmModal {
         title: tr(lang, "snapshot.list").to_string(),
-        message: format!("Delete saved disk snapshot `{id}`?"),
+        message: tr_fmt(lang, "gui_m.dispatch.delete_disk_snapshot", &[("id", &id)]),
         is_danger: true,
         requires_checkbox: false,
         danger_acknowledged: false,
@@ -134,13 +154,13 @@ pub(in crate::app) fn build_clean_collector_basket_modal(
     let lang = gui.active_lang();
     let mode = gui.deletion_mode;
     let is_danger = matches!(mode, DeletionMode::Permanent | DeletionMode::Shred);
-    let message = broomie_i18n::tr_args(
+    let message = tr_plural_fmt(
         lang,
-        "gui.dispatch.execute_on_staged_collector_basket",
+        "gui_p.basket_confirm",
+        items.len(),
         &[
-            format_deletion_mode_localized(lang, mode),
-            &items.len().to_string(),
-            &format_bytes(total_bytes),
+            ("mode", format_deletion_mode_localized(lang, mode)),
+            ("bytes", &format_bytes_localized(lang, total_bytes)),
         ],
     );
     Some(GuiConfirmModal {
@@ -177,13 +197,13 @@ pub(in crate::app) fn build_clean_large_files_modal(
         .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
     let lang = gui.active_lang();
     let is_danger = matches!(mode, DeletionMode::Permanent | DeletionMode::Shred);
-    let message = broomie_i18n::tr_args(
+    let message = tr_plural_fmt(
         lang,
-        "gui.modal.execute_on_selected_item_s",
+        "gui_p.exec_selected_items",
+        items.len(),
         &[
-            format_deletion_mode_localized(lang, mode),
-            &items.len().to_string(),
-            &format_bytes(total_bytes),
+            ("mode", format_deletion_mode_localized(lang, mode)),
+            ("bytes", &format_bytes_localized(lang, total_bytes)),
         ],
     );
     Some(GuiConfirmModal {
@@ -507,13 +527,15 @@ pub(super) fn try_dispatch_headless(gui: &mut GuiState, action: GuiAction) -> Di
             handle_request_clean_media_duplicates(gui);
         }
         GuiAction::ScanDiskRoot => {
-            gui.status_message = "Scanning disk usage...".to_string();
+            gui.status_message =
+                tr(gui.active_lang(), "gui_m.dispatch.scanning_disk_usage").to_string();
         }
         GuiAction::ScanExactDuplicates => {
-            gui.status_message = "Scanning exact duplicates...".to_string();
+            gui.status_message = tr(gui.active_lang(), "gui_m.dispatch.scanning_dupes").to_string();
         }
         GuiAction::ScanHygiene => {
-            gui.status_message = "Scanning broken files & hygiene...".to_string();
+            gui.status_message =
+                tr(gui.active_lang(), "gui_m.dispatch.scanning_hygiene").to_string();
         }
         GuiAction::RequestDedupeZeroLoss { action } => {
             let lang = gui.active_lang();
@@ -523,7 +545,7 @@ pub(super) fn try_dispatch_headless(gui: &mut GuiState, action: GuiAction) -> Di
                 gui.status_message = msg.clone();
                 gui.push_toast(GuiToastLevel::Warn, tr(lang, "nav.section.disk"), msg, None);
             } else if gui.selected_zero_loss_dedupe_groups().is_empty() {
-                gui.status_message = "No duplicates selected".to_string();
+                gui.status_message = tr(lang, "gui_m.dispatch.no_dupes_selected").to_string();
             } else {
                 gui.confirm_modal = build_zero_loss_dedupe_modal(gui, action, dry_run);
             }
@@ -613,25 +635,48 @@ pub(super) fn try_dispatch_headless(gui: &mut GuiState, action: GuiAction) -> Di
             }
         }
         GuiAction::DiffDiskSnapshotVsLive { before_id } => {
-            gui.status_message = format!("Diffing snapshot {before_id} vs live disk...");
+            gui.status_message = tr_fmt(
+                gui.active_lang(),
+                "gui_m.dispatch.diffing_snapshot_live",
+                &[("before", &before_id)],
+            );
         }
         GuiAction::DiffDiskSnapshots {
             before_id,
             after_id,
         } => {
+            let lang = gui.active_lang();
             gui.status_message = match &after_id {
-                Some(after) => format!("Diffing snapshots {before_id} -> {after}..."),
-                None => format!("Diffing snapshot {before_id} vs live disk..."),
+                Some(after) => tr_fmt(
+                    lang,
+                    "gui_m.dispatch.diffing_snapshots",
+                    &[("before", &before_id), ("after", after)],
+                ),
+                None => tr_fmt(
+                    lang,
+                    "gui_m.dispatch.diffing_snapshot_live",
+                    &[("before", &before_id)],
+                ),
             };
         }
         GuiAction::FlushIrreversibleCountdownNow => {
             if let Some(cd) = gui.pending_irreversible_countdown.take() {
-                gui.status_message = format!("Executing {}...", cd.label);
+                gui.status_message = tr_fmt(
+                    gui.active_lang(),
+                    "gui_m.dispatch.executing",
+                    &[("label", &cd.label)],
+                );
             }
         }
         GuiAction::TickIrreversibleCountdown => {
             if let Some((action, _allow_nested)) = gui.tick_irreversible_countdown(now_ms_epoch()) {
-                gui.status_message = format!("Executing {:?}...", action);
+                let lang = gui.active_lang();
+                let target_label = match &action {
+                    GuiConfirmAction::EmptyTrash => tr(lang, "recovery.empty_trash"),
+                    _ => tr(lang, "gui.cleaner.run_clean"),
+                };
+                gui.status_message =
+                    tr_fmt(lang, "gui_m.dispatch.executing", &[("label", target_label)]);
             }
         }
         other => return DispatchOutcome::Unhandled(other),
@@ -662,7 +707,8 @@ pub(super) fn try_dispatch_live(
         }
         GuiAction::ScanDiskRoot => {
             if spawn_disk_section_tasks(s, true) {
-                s.gui.status_message = "Scanning disk...".to_string();
+                s.gui.status_message =
+                    tr(s.gui.active_lang(), "gui_m.dispatch.scanning_disk").to_string();
             }
             s.gui.active_slot_count = s.tasks.active_count();
         }
@@ -679,15 +725,24 @@ pub(super) fn try_dispatch_live(
                 {
                     s.gui.disk_drill_scanning_path = Some(scan_path.clone());
                     s.gui.busy = true;
-                    s.gui.status_message = format!("Scanning {}...", scan_path.display());
+                    s.gui.status_message = tr_fmt(
+                        s.gui.active_lang(),
+                        "gui_m.dispatch.scanning_path",
+                        &[("path", &scan_path.display().to_string())],
+                    );
                 }
                 s.gui.active_slot_count = s.tasks.active_count();
             }
         }
         GuiAction::RequestCleanHiddenSpaceInsight(idx) => {
             if let Err(msg) = s.gui.request_clean_hidden_space_insight(idx) {
-                s.gui
-                    .push_toast(GuiToastLevel::Warn, "Hidden Space Insights", msg, None);
+                let lang = s.gui.active_lang();
+                s.gui.push_toast(
+                    GuiToastLevel::Warn,
+                    tr(lang, "disk.hidden_insights_title"),
+                    msg,
+                    None,
+                );
             }
         }
         GuiAction::ReviewHiddenSpaceInsight(idx) => {
@@ -722,9 +777,14 @@ pub(super) fn try_dispatch_live(
             } else {
                 s.gui.disk_root.clone()
             };
+            let label = tr_fmt(
+                s.gui.active_lang(),
+                "gui_m.dispatch.disk_scan_job",
+                &[("path", &root.display().to_string())],
+            );
             submit_daemon_job_helper(
                 s,
-                format!("Disk scan: {}", root.display()),
+                label,
                 CoreCommand::ScanDisk {
                     root,
                     max_depth: Some(3),
@@ -936,7 +996,8 @@ pub(super) fn try_dispatch_live(
                 s.gui
                     .push_toast(GuiToastLevel::Warn, tr(lang, "nav.section.disk"), msg, None);
             } else if s.gui.selected_zero_loss_dedupe_groups().is_empty() {
-                s.gui.status_message = "No duplicates selected".to_string();
+                s.gui.status_message =
+                    tr(s.gui.active_lang(), "gui_m.dispatch.no_dupes_selected").to_string();
             } else {
                 s.gui.confirm_modal = build_zero_loss_dedupe_modal(&s.gui, action, dry_run);
             }

@@ -1,13 +1,13 @@
 use broomie_core::analyzer::FileVisualCategory;
 use broomie_core::{CleanItemOutcome, DeletionMode, Language};
-use broomie_i18n::{tr, tr_args, tr_fmt, tr_pick};
+use broomie_i18n::{tr, tr_args, tr_fmt, tr_plural_fmt};
 use rune::{El, ScrollSpec, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, RollingText, ScrollBar, glyphs};
 
 use crate::components::inspector::{
     StickyActionDock, bento_card, deletion_mode_bar_for_mode, neutral_badge, status_pill,
 };
-use crate::state::{DiskSubView, GuiAction, GuiState, format_bytes};
+use crate::state::{DiskSubView, GuiAction, GuiState, format_bytes_localized};
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
 
@@ -15,9 +15,9 @@ use super::{localized_deletion_mode, localized_outcome_label};
 
 pub(super) fn format_basket_kind(lang: Language, is_dir: bool) -> &'static str {
     if is_dir {
-        tr_pick(lang, "Folder", "Thư mục")
+        tr(lang, "gui.disk.folder_short")
     } else {
-        tr_pick(lang, "File", "Tệp")
+        tr(lang, "gui.disk.file_short")
     }
 }
 
@@ -28,8 +28,8 @@ fn format_basket_category(lang: Language, category: FileVisualCategory) -> &'sta
         FileVisualCategory::Code => tr(lang, "gui.disk.code"),
         FileVisualCategory::Document => tr(lang, "gui.disk.docs"),
         FileVisualCategory::AppOrBinary => tr(lang, "gui.disk.app_bin"),
-        FileVisualCategory::SystemOrCache => tr_pick(lang, "Cache", "Bộ nhớ đệm"),
-        FileVisualCategory::Other => tr_pick(lang, "Other", "Khác"),
+        FileVisualCategory::SystemOrCache => tr(lang, "gui.disk.cache_short"),
+        FileVisualCategory::Other => tr(lang, "gui.disk.other_short"),
     }
 }
 
@@ -54,7 +54,7 @@ pub(super) fn render_basket_clean_summary_banner<S: GuiHost>(
         &[
             tr(lang, "space_lens.basket_summary_title"),
             localized_deletion_mode(lang, summary.mode),
-            &format_bytes(summary.freed_bytes),
+            &format_bytes_localized(lang, summary.freed_bytes),
             &summary.succeeded_count.to_string(),
             &summary.skipped_count.to_string(),
             &summary.failed_count.to_string(),
@@ -167,7 +167,7 @@ fn render_basket_items_list<S: GuiHost>(
                     .truncate(),
             )
             .child(
-                text(format_bytes(item.size_bytes))
+                text(format_bytes_localized(lang, item.size_bytes))
                     .font(theme.ty_mono_num)
                     .color(k.c.text_accent),
             )
@@ -190,7 +190,7 @@ fn render_basket_items_list<S: GuiHost>(
             .label(format!(
                 "{} ({})",
                 item.path.display(),
-                format_bytes(item.size_bytes)
+                format_bytes_localized(lang, item.size_bytes)
             ))
             .w_full()
             .min_w(0.0)
@@ -334,16 +334,19 @@ pub fn render_sticky_collector_basket_dock<S: GuiHost>(
             .label(tr(lang, "space_lens.basket_title"));
     }
 
-    let total_rolling = RollingText::new("disk-basket-total-rolling", format_bytes(total))
-        .font(theme.ty_mono_num)
-        .color(if is_danger {
-            k.c.danger.fg
-        } else {
-            k.c.warning.fg
-        })
-        .duration(0.36)
-        .reduced_motion(reduced_motion)
-        .build(k);
+    let total_rolling = RollingText::new(
+        "disk-basket-total-rolling",
+        format_bytes_localized(lang, total),
+    )
+    .font(theme.ty_mono_num)
+    .color(if is_danger {
+        k.c.danger.fg
+    } else {
+        k.c.warning.fg
+    })
+    .duration(0.36)
+    .reduced_motion(reduced_motion)
+    .build(k);
 
     let summary_lead = row()
         .gap(8.0)
@@ -378,7 +381,7 @@ pub fn render_sticky_collector_basket_dock<S: GuiHost>(
             .label(format!(
                 "{} ({})",
                 item.path.display(),
-                format_bytes(item.size_bytes)
+                format_bytes_localized(lang, item.size_bytes)
             ))
             .h(24.0)
             .pl(8.0)
@@ -464,12 +467,15 @@ pub(super) fn render_collector_basket_tab<S: GuiHost>(
         .build(k)
         .key("disk-basket-tab-execute-btn");
 
-    let total_rolling = RollingText::new("disk-basket-tab-total-rolling", format_bytes(total))
-        .font(theme.ty_kpi)
-        .color(k.c.warning.fg)
-        .duration(0.40)
-        .reduced_motion(reduced_motion)
-        .build(k);
+    let total_rolling = RollingText::new(
+        "disk-basket-tab-total-rolling",
+        format_bytes_localized(lang, total),
+    )
+    .font(theme.ty_kpi)
+    .color(k.c.warning.fg)
+    .duration(0.40)
+    .reduced_motion(reduced_motion)
+    .build(k);
 
     let mut body = col()
         .w_full()
@@ -485,11 +491,7 @@ pub(super) fn render_collector_basket_tab<S: GuiHost>(
                 .child(total_rolling)
                 .child(neutral_badge(
                     theme,
-                    tr_fmt(
-                        lang,
-                        "gui.disk.item_s_staged",
-                        &[("count", &count.to_string())],
-                    ),
+                    tr_plural_fmt(lang, "gui_p.disk.items_staged", count, &[]),
                 )),
         )
         .child(deletion_mode_bar_for_mode(
@@ -566,10 +568,11 @@ pub(super) fn render_collector_basket_tab<S: GuiHost>(
         ));
     }
 
-    let subtitle = tr_fmt(
+    let subtitle = tr_plural_fmt(
         lang,
-        "gui.disk.item_s_staged_2",
-        &[("count", &count.to_string()), ("0", &format_bytes(total))],
+        "gui_p.disk.items_staged_bytes",
+        count,
+        &[("bytes", &format_bytes_localized(lang, total))],
     );
 
     col()

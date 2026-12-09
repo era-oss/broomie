@@ -9,7 +9,7 @@ use broomie_core::{
     BroomieError, CoreBackend, CoreCommand, CoreEvent, DEFAULT_UPDATE_REPO, DiagnosticEntry,
     Language, RealCoreBackend, ScanProfile, UpdatePackage, global_diagnostics,
 };
-use broomie_i18n::{tr, tr_fmt};
+use broomie_i18n::{format_number, tr, tr_fmt};
 use rune::{AppHandle, Tx};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use super::tray_poll::{RuneAppState, is_daemon_ipc_disconnect_error, schedule_toast_prune};
 use crate::app_icons::AppIconLoader;
 use crate::state::{
-    CompletedJobNotice, GuiSection, GuiState, GuiToastLevel, format_bytes, now_epoch_ms,
+    CompletedJobNotice, GuiSection, GuiState, GuiToastLevel, format_bytes_localized, now_epoch_ms,
 };
 pub use crate::state::{RunningTaskInfo, TaskSlot};
 
@@ -66,6 +66,7 @@ pub struct GuiTaskManager {
     last_diag_id: Arc<AtomicU64>,
     pub(super) last_jobs_poll: Instant,
     icon_loader: AppIconLoader,
+    pub(super) lang: Language,
 }
 
 impl GuiTaskManager {
@@ -94,7 +95,12 @@ impl GuiTaskManager {
             last_diag_id,
             last_jobs_poll: Instant::now(),
             icon_loader,
+            lang: Language::En,
         }
+    }
+
+    pub(super) fn set_lang(&mut self, lang: Language) {
+        self.lang = lang;
     }
 
     /// Queues non-blocking background decoding for the currently selected and filtered
@@ -226,7 +232,11 @@ impl GuiTaskManager {
             .map(|&slot| {
                 if let Some(info) = self.meta.get(&slot) {
                     let mut info = info.clone();
-                    if info.total_steps > 1 && info.label == slot.default_label(Language::En) {
+                    if info.total_steps > 1
+                        && Language::ALL
+                            .iter()
+                            .any(|&l| info.label == slot.default_label(l))
+                    {
                         info.label = slot.default_label(lang).to_string();
                     }
                     if info.progress_fraction.is_none() && info.total_steps > 1 {
@@ -263,7 +273,7 @@ impl GuiTaskManager {
             prev.cancel.cancel();
             Some(info.unwrap_or_else(|| RunningTaskInfo {
                 slot,
-                label: slot.default_label(Language::En).to_string(),
+                label: slot.default_label(self.lang).to_string(),
                 detail: String::new(),
                 total_steps: 1,
                 completed_steps: 0,
@@ -370,11 +380,11 @@ impl GuiTaskManager {
         let first_feature = cmds
             .first()
             .map(|c| c.feature_context().1.to_string())
-            .unwrap_or_else(|| slot.default_label(broomie_core::Language::En).to_string());
+            .unwrap_or_else(|| slot.default_label(self.lang).to_string());
         let label = if total_steps == 1 {
             first_feature.clone()
         } else {
-            slot.default_label(broomie_core::Language::En).to_string()
+            slot.default_label(self.lang).to_string()
         };
         self.slots.insert(
             slot,
@@ -989,8 +999,8 @@ fn progress_update_from_event(lang: Language, ev: &CoreEvent) -> Option<(Option<
                     lang,
                     "tasks.update_downloading",
                     &[
-                        ("done", &format_bytes(p.downloaded_bytes)),
-                        ("total", &format_bytes(total)),
+                        ("done", &format_bytes_localized(lang, p.downloaded_bytes)),
+                        ("total", &format_bytes_localized(lang, total)),
                     ],
                 ),
                 _ => tr_fmt(
@@ -1011,8 +1021,8 @@ fn progress_update_from_event(lang: Language, ev: &CoreEvent) -> Option<(Option<
                 "tasks.scan_progress",
                 &[
                     ("module", module_id),
-                    ("files", &scanned_files.to_string()),
-                    ("bytes", &format_bytes(*found_bytes)),
+                    ("files", &format_number(lang, *scanned_files)),
+                    ("bytes", &format_bytes_localized(lang, *found_bytes)),
                 ],
             ),
         )),
@@ -1026,9 +1036,9 @@ fn progress_update_from_event(lang: Language, ev: &CoreEvent) -> Option<(Option<
                 lang,
                 "tasks.clean_progress",
                 &[
-                    ("completed", &completed.to_string()),
-                    ("total", &total.to_string()),
-                    ("bytes", &format_bytes(*freed_bytes)),
+                    ("completed", &format_number(lang, *completed)),
+                    ("total", &format_number(lang, *total)),
+                    ("bytes", &format_bytes_localized(lang, *freed_bytes)),
                 ],
             ),
         )),
@@ -1043,9 +1053,12 @@ fn progress_update_from_event(lang: Language, ev: &CoreEvent) -> Option<(Option<
                     "tasks.recovery_scan_progress",
                     &[
                         ("phase", &progress.phase),
-                        ("done", &format_bytes(progress.bytes_scanned)),
-                        ("total", &format_bytes(progress.total_bytes)),
-                        ("found", &progress.candidates_found.to_string()),
+                        (
+                            "done",
+                            &format_bytes_localized(lang, progress.bytes_scanned),
+                        ),
+                        ("total", &format_bytes_localized(lang, progress.total_bytes)),
+                        ("found", &format_number(lang, progress.candidates_found)),
                     ],
                 ),
             ))
@@ -1057,24 +1070,25 @@ fn progress_update_from_event(lang: Language, ev: &CoreEvent) -> Option<(Option<
                 frac,
                 format!(
                     "{} / {}",
-                    format_bytes(p.bytes_done),
-                    format_bytes(p.total_bytes)
+                    format_bytes_localized(lang, p.bytes_done),
+                    format_bytes_localized(lang, p.total_bytes)
                 ),
             ))
         }
         CoreEvent::DdrescueProgress(p) => {
             let frac = (p.total_bytes > 0)
                 .then(|| (p.bytes_rescued as f32 / p.total_bytes as f32).clamp(0.0, 1.0));
+            let phase_label = crate::state::format_ddrescue_phase_localized(lang, p.phase);
             Some((
                 frac,
                 tr_fmt(
                     lang,
                     "tasks.ddrescue_progress",
                     &[
-                        ("phase", &format!("{:?}", p.phase)),
-                        ("pass", &p.pass.to_string()),
-                        ("rescued", &format_bytes(p.bytes_rescued)),
-                        ("total", &format_bytes(p.total_bytes)),
+                        ("phase", phase_label),
+                        ("pass", &format_number(lang, p.pass)),
+                        ("rescued", &format_bytes_localized(lang, p.bytes_rescued)),
+                        ("total", &format_bytes_localized(lang, p.total_bytes)),
                     ],
                 ),
             ))

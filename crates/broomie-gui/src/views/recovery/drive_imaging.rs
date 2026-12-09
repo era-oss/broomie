@@ -6,7 +6,7 @@ use broomie_core::recovery::{
     DdrescuePhase, DestinationCheck, EmergencyEvacuationPriority, LostPartitionStatus,
     PartitionConfidence, PartitionDiscoverySource, PartitionEntry,
 };
-use broomie_i18n::{tr, tr_fmt};
+use broomie_i18n::{format_number, tr, tr_fmt, tr_plural_fmt};
 use rune::{El, Tx, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Progress, Switch, TextInput};
 
@@ -15,9 +15,9 @@ use crate::components::inspector::{
     callout_banner, empty_state, kv_row, neutral_badge, section_card, status_pill,
 };
 use crate::state::{
-    DDRESCUE_SIZE_PRESETS, FilePickTarget, FolderPickTarget, GuiAction, GuiState, format_bytes,
-    format_ddrescue_size_label, format_encryption_status, format_partition_scheme,
-    format_sector_hex_dump,
+    DDRESCUE_SIZE_PRESETS, FilePickTarget, FolderPickTarget, GuiAction, GuiState,
+    format_bytes_localized, format_ddrescue_phase_localized, format_ddrescue_size_label,
+    format_encryption_status, format_partition_scheme_localized, format_sector_hex_dump,
 };
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
@@ -76,7 +76,7 @@ pub(super) fn render_imaging<S: GuiHost>(
             .flex_wrap()
             .child(neutral_badge(
                 theme,
-                format_partition_scheme(insp.drive.scheme),
+                format_partition_scheme_localized(lang, insp.drive.scheme),
             ))
             .child(neutral_badge(
                 theme,
@@ -92,7 +92,11 @@ pub(super) fn render_imaging<S: GuiHost>(
             ))
             .child(neutral_badge(
                 theme,
-                format!("{} sector", insp.drive.sector_size),
+                tr_fmt(
+                    lang,
+                    "gui_m.rec.sector_size",
+                    &[("bytes", &format_number(lang, insp.drive.sector_size))],
+                ),
             ));
         if let Some((rep, trend_opt)) = smart_match {
             let (grade_lbl, role) = match rep.grade {
@@ -153,12 +157,12 @@ pub(super) fn render_imaging<S: GuiHost>(
             pcol = pcol.child(kv_row(
                 theme,
                 tr(lang, "recovery.imaging.est_free"),
-                format_bytes(free),
+                format_bytes_localized(lang, free),
                 true,
             ));
         }
         for p in &insp.partitions {
-            pcol = pcol.child(render_partition_row(theme, p));
+            pcol = pcol.child(render_partition_row(theme, lang, p));
         }
         pcol
     } else {
@@ -446,10 +450,10 @@ pub(super) fn render_imaging<S: GuiHost>(
                 .child(
                     text(format!(
                         "{} / {} • {}: {}",
-                        format_bytes(prog.bytes_done),
-                        format_bytes(prog.total_bytes),
+                        format_bytes_localized(lang, prog.bytes_done),
+                        format_bytes_localized(lang, prog.total_bytes),
                         tr(lang, "recovery.imaging.bad_sectors"),
-                        format_bytes(prog.bytes_unreadable)
+                        format_bytes_localized(lang, prog.bytes_unreadable)
                     ))
                     .font(k.ty.small)
                     .color(k.c.text_muted),
@@ -466,7 +470,7 @@ pub(super) fn render_imaging<S: GuiHost>(
                 "recovery.imaging.last_summary",
                 &[
                     ("path", &sum.image_path.display().to_string()),
-                    ("written", &format_bytes(sum.bytes_written)),
+                    ("written", &format_bytes_localized(lang, sum.bytes_written)),
                     ("bad", &sum.bad_ranges.len().to_string()),
                 ],
             ),
@@ -746,12 +750,15 @@ pub(super) fn render_imaging<S: GuiHost>(
         img_col = img_col.child(kv_row(
             theme,
             tr(lang, "ddrescue.domain_map_path"),
-            format!(
-                "{} • {} range(s) ({} / {})",
-                path.display(),
-                range_count,
-                format_bytes(*domain_bytes),
-                format_bytes(*total_bytes)
+            tr_plural_fmt(
+                lang,
+                "gui_p.rec.domain_map_ranges",
+                *range_count,
+                &[
+                    ("path", &path.display().to_string()),
+                    ("domain", &format_bytes_localized(lang, *domain_bytes)),
+                    ("total", &format_bytes_localized(lang, *total_bytes)),
+                ],
             ),
             true,
         ));
@@ -761,10 +768,11 @@ pub(super) fn render_imaging<S: GuiHost>(
         img_col = img_col.child(
             status_pill(
                 theme,
-                tr_fmt(
+                tr_plural_fmt(
                     lang,
-                    "ddrescue.fill_mode_done",
-                    &[("sectors", &fill_rep.bad_ranges_filled.to_string())],
+                    "gui_p.rec.ddrescue_fill_done",
+                    fill_rep.bad_ranges_filled,
+                    &[],
                 ),
                 k.c.success.fg,
                 k.c.success.bg,
@@ -790,7 +798,7 @@ pub(super) fn render_imaging<S: GuiHost>(
             );
         for (idx, item) in rec.bad_sector_impact_reports.iter().take(10).enumerate() {
             let pct_s = format!("{:.1}", item.corrupted_percent);
-            let bytes_s = format_bytes(item.corrupted_bytes);
+            let bytes_s = format_bytes_localized(lang, item.corrupted_bytes);
             impact_col = impact_col.child(
                 kv_row(
                     theme,
@@ -891,13 +899,19 @@ pub(super) fn render_imaging<S: GuiHost>(
                         lang,
                         "recovery.ddrescue.progress_detail",
                         &[
-                            ("phase", &dp.phase.to_string()),
+                            ("phase", format_ddrescue_phase_localized(lang, dp.phase)),
                             ("pass", &dp.pass.to_string()),
-                            ("rescued", &format_bytes(dp.bytes_rescued)),
-                            ("untried", &format_bytes(dp.bytes_non_tried)),
-                            ("non_trimmed", &format_bytes(dp.bytes_non_trimmed)),
-                            ("non_scraped", &format_bytes(dp.bytes_non_scraped)),
-                            ("bad", &format_bytes(dp.bytes_bad)),
+                            ("rescued", &format_bytes_localized(lang, dp.bytes_rescued)),
+                            ("untried", &format_bytes_localized(lang, dp.bytes_non_tried)),
+                            (
+                                "non_trimmed",
+                                &format_bytes_localized(lang, dp.bytes_non_trimmed),
+                            ),
+                            (
+                                "non_scraped",
+                                &format_bytes_localized(lang, dp.bytes_non_scraped),
+                            ),
+                            ("bad", &format_bytes_localized(lang, dp.bytes_bad)),
                         ],
                     ))
                     .font(k.ty.small)
@@ -953,8 +967,8 @@ pub(super) fn render_imaging<S: GuiHost>(
                         "recovery.ddrescue.heatmap_summary",
                         &[
                             ("title", tr(lang, "recovery.ddrescue.heatmap")),
-                            ("rescued", &format_bytes(sum.bytes_rescued)),
-                            ("bad", &format_bytes(sum.bytes_bad)),
+                            ("rescued", &format_bytes_localized(lang, sum.bytes_rescued)),
+                            ("bad", &format_bytes_localized(lang, sum.bytes_bad)),
                             ("retries", &sum.retries_performed.to_string()),
                         ],
                     ))
@@ -1015,12 +1029,12 @@ pub(super) fn render_imaging<S: GuiHost>(
                                 .truncate(),
                             )
                             .child(
-                                text(tr_fmt(
+                                text(tr_plural_fmt(
                                     lang,
-                                    "recovery.sessions.row_status",
+                                    "gui_p.rec.session_row_status",
+                                    usize::try_from(sess.candidate_count).unwrap_or(usize::MAX),
                                     &[
                                         ("status", &sess.status.to_string()),
-                                        ("count", &sess.candidate_count.to_string()),
                                         ("bad", &sess.bad_ranges.len().to_string()),
                                     ],
                                 ))
@@ -1156,7 +1170,7 @@ pub(super) fn render_imaging<S: GuiHost>(
                 .border(1.0, k.c.border_muted)
                 .child(
                     text(if hex_dump.is_empty() {
-                        "No sector bytes loaded. Select a drive or disk image to inspect sector 0."
+                        tr(lang, "gui_m.rec.hex_empty")
                     } else {
                         &hex_dump
                     })
@@ -1325,10 +1339,11 @@ fn render_emergency_evacuation_wizard_card<S: GuiHost>(
             .child(kv_row(
                 theme,
                 tr(lang, "evac.wizard_title"),
-                format!(
-                    "{} item(s) • {}",
+                tr_plural_fmt(
+                    lang,
+                    "gui_p.rec.evac_items",
                     plan.items.len(),
-                    format_bytes(plan.total_bytes)
+                    &[("bytes", &format_bytes_localized(lang, plan.total_bytes))],
                 ),
                 true,
             ));
@@ -1358,7 +1373,7 @@ fn render_emergency_evacuation_wizard_card<S: GuiHost>(
                         text(format!(
                             "{} ({})",
                             item.source_path.display(),
-                            format_bytes(item.size_bytes)
+                            format_bytes_localized(lang, item.size_bytes)
                         ))
                         .font(k.ty.small)
                         .color(k.c.text_base)
@@ -1374,12 +1389,12 @@ fn render_emergency_evacuation_wizard_card<S: GuiHost>(
         body = body.child(
             status_pill(
                 theme,
-                tr_fmt(
+                tr_plural_fmt(
                     lang,
-                    "evac.done",
+                    "gui_p.rec.evac_done",
+                    sum.files_copied,
                     &[
-                        ("count", &sum.files_copied.to_string()),
-                        ("bytes", &format_bytes(sum.bytes_copied)),
+                        ("bytes", &format_bytes_localized(lang, sum.bytes_copied)),
                         ("dest", &sum.dest_dir.display().to_string()),
                     ],
                 ),
@@ -1437,15 +1452,22 @@ fn render_lost_partitions_card<S: GuiHost>(
                 .flex_wrap()
                 .child(neutral_badge(
                     theme,
-                    format_partition_scheme(rep.primary_scheme),
+                    format_partition_scheme_localized(lang, rep.primary_scheme),
                 ))
-                .child(neutral_badge(theme, format!("{}B sector", rep.sector_size)))
+                .child(neutral_badge(
+                    theme,
+                    tr_fmt(
+                        lang,
+                        "gui_m.rec.sector_bytes",
+                        &[("bytes", &format_number(lang, rep.sector_size))],
+                    ),
+                ))
                 .child(status_pill(
                     theme,
                     if rep.backup_gpt_valid {
-                        "Backup GPT: Valid"
+                        tr(lang, "gui_m.rec.backup_gpt_valid")
                     } else {
-                        "Backup GPT: None"
+                        tr(lang, "gui_m.rec.backup_gpt_none")
                     },
                     if rep.backup_gpt_valid {
                         k.c.success.fg
@@ -1486,9 +1508,9 @@ fn render_lost_partitions_card<S: GuiHost>(
                     ),
                 };
                 let conf_lbl = match part.confidence {
-                    PartitionConfidence::High => "High",
-                    PartitionConfidence::Medium => "Medium",
-                    PartitionConfidence::Low => "Low",
+                    PartitionConfidence::High => tr(lang, "gui_m.rec.conf_high"),
+                    PartitionConfidence::Medium => tr(lang, "gui_m.rec.conf_med"),
+                    PartitionConfidence::Low => tr(lang, "gui_m.rec.conf_low"),
                 };
                 let start_offset = part.start_offset;
                 let size_bytes = part.size_bytes;
@@ -1500,7 +1522,7 @@ fn render_lost_partitions_card<S: GuiHost>(
                             "#{} {} ({}) — {status_lbl} • {conf_lbl}",
                             part.index,
                             part.filesystem,
-                            format_bytes(part.size_bytes)
+                            format_bytes_localized(lang, part.size_bytes)
                         ))
                         .w_full()
                         .padding(8.0)
@@ -1542,7 +1564,7 @@ fn render_lost_partitions_card<S: GuiHost>(
                                     text(format!(
                                         "offset 0x{:x} • {} • {}",
                                         part.start_offset,
-                                        format_bytes(part.size_bytes),
+                                        format_bytes_localized(lang, part.size_bytes),
                                         format_partition_discovery_source(part.scheme_source, lang)
                                     ))
                                     .font(k.ty.mono)
@@ -1591,7 +1613,7 @@ fn render_lost_partitions_card<S: GuiHost>(
     )
 }
 
-fn render_partition_row(theme: &BroomieTheme, p: &PartitionEntry) -> El {
+fn render_partition_row(theme: &BroomieTheme, lang: Language, p: &PartitionEntry) -> El {
     let k = &theme.kit;
     row()
         .key(format!("recovery-part-row-{}", p.index))
@@ -1622,14 +1644,16 @@ fn render_partition_row(theme: &BroomieTheme, p: &PartitionEntry) -> El {
                     text(format!(
                         "offset 0x{:x} • fs: {}",
                         p.start_offset,
-                        p.filesystem_hint.as_deref().unwrap_or("unknown")
+                        p.filesystem_hint
+                            .as_deref()
+                            .unwrap_or(tr(lang, "gui_m.rec.fs_unknown"))
                     ))
                     .font(k.ty.small)
                     .color(k.c.text_muted),
                 ),
         )
         .child(
-            text(format_bytes(p.size_bytes))
+            text(format_bytes_localized(lang, p.size_bytes))
                 .font(k.ty.mono)
                 .color(k.c.text_muted),
         )

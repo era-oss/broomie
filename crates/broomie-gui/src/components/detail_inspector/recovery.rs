@@ -1,13 +1,14 @@
 use broomie_core::Language;
 use broomie_core::recovery::{DestinationCheck, PreviewKind, Recoverability, ValidationLevel};
-use broomie_i18n::{tr, tr_args};
+use broomie_i18n::{tr, tr_args, tr_plural_args};
 use rune::{El, SurfaceFit, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Progress};
 
 use crate::components::inspector::{empty_state, h_divider, kv_row, neutral_badge, status_pill};
 use crate::state::{
-    FolderPickTarget, GuiAction, GuiState, RecoveryInspectorTarget, RecoverySubTab, format_bytes,
-    format_recoverability, format_snapshot_provider, format_validation_level,
+    FolderPickTarget, GuiAction, GuiState, RecoveryInspectorTarget, RecoverySubTab,
+    format_bytes_localized, format_recoverability, format_snapshot_provider_localized,
+    format_validation_level,
 };
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
@@ -224,18 +225,19 @@ pub(super) fn render_recovery_inspector<S: GuiHost>(
                     .child(kv_row(
                         theme,
                         tr(lang, "cleaner.size"),
-                        format_bytes(cand.size_bytes),
+                        format_bytes_localized(lang, cand.size_bytes),
                         true,
                     ))
                     .child(kv_row(
                         theme,
                         tr(lang, "gui.detail.offset_extents"),
-                        tr_args(
+                        tr_plural_args(
                             lang,
-                            "gui.detail.0x_extent_s",
+                            "gui_p.offset_extents",
+                            cand.extents.len(),
                             &[
                                 &format!("{:x}", cand.offset),
-                                &cand.extents.len().to_string(),
+                                &broomie_i18n::format_number(lang, cand.extents.len()),
                             ],
                         ),
                         true,
@@ -407,7 +409,7 @@ pub(super) fn render_recovery_inspector<S: GuiHost>(
                 let selected = rec.selected_trash_ids.contains(&item.id);
                 let deleted_str = item
                     .deleted_at
-                    .map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string())
+                    .map(|dt| broomie_i18n::format_datetime(lang, dt))
                     .unwrap_or_else(|| "—".to_string());
                 return col()
                     .key("recovery-inspector-trash")
@@ -452,7 +454,7 @@ pub(super) fn render_recovery_inspector<S: GuiHost>(
                     .child(kv_row(
                         theme,
                         tr(lang, "cleaner.size"),
-                        format_bytes(item.size_bytes),
+                        format_bytes_localized(lang, item.size_bytes),
                         true,
                     ))
                     .child(kv_row(
@@ -588,14 +590,19 @@ pub(super) fn render_recovery_inspector<S: GuiHost>(
                     .child(kv_row(
                         theme,
                         tr(lang, "cleaner.size"),
-                        format_bytes(entry.size_bytes),
+                        format_bytes_localized(lang, entry.size_bytes),
                         true,
                     ))
-                    .child(kv_row(theme, "BLAKE3", short_hash, true))
+                    .child(kv_row(
+                        theme,
+                        tr(lang, "gui_m.modal.blake3_label"),
+                        short_hash,
+                        true,
+                    ))
                     .child(kv_row(
                         theme,
                         tr(lang, "privacy_domains.protected"),
-                        entry.created_at.format("%Y-%m-%d %H:%M UTC").to_string(),
+                        broomie_i18n::format_datetime(lang, entry.created_at),
                         true,
                     ))
                     .child(h_divider(theme))
@@ -657,7 +664,7 @@ pub(super) fn render_recovery_inspector<S: GuiHost>(
                 let root_path = snap.root_path.clone();
                 let created_str = snap
                     .created_at
-                    .map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string())
+                    .map(|dt| broomie_i18n::format_datetime(lang, dt))
                     .unwrap_or_else(|| "—".to_string());
                 return col()
                     .key("recovery-inspector-snapshot")
@@ -675,7 +682,7 @@ pub(super) fn render_recovery_inspector<S: GuiHost>(
                         tr_args(
                             lang,
                             "gui.detail.read_only_snapshot",
-                            &[format_snapshot_provider(snap.provider)],
+                            &[format_snapshot_provider_localized(lang, snap.provider)],
                         ),
                         k.c.info.fg,
                         k.c.info.bg,
@@ -764,7 +771,12 @@ pub(super) fn render_recovery_inspector<S: GuiHost>(
                     .key("recovery-inspector-quarantine")
                     .w_full()
                     .gap(8.0)
-                    .child(kv_row(theme, "ID", &entry.id, true))
+                    .child(kv_row(
+                        theme,
+                        tr(lang, "gui_m.modal.id_label"),
+                        &entry.id,
+                        true,
+                    ))
                     .child(kv_row(
                         theme,
                         tr(lang, "cleaner.path"),
@@ -777,7 +789,12 @@ pub(super) fn render_recovery_inspector<S: GuiHost>(
                         &entry.rule_id,
                         false,
                     ))
-                    .child(kv_row(theme, "BLAKE3", &entry.blake3_hex, true))
+                    .child(kv_row(
+                        theme,
+                        tr(lang, "gui_m.modal.blake3_label"),
+                        &entry.blake3_hex,
+                        true,
+                    ))
                     .child(kv_row(
                         theme,
                         tr(lang, "quarantine.aead_badge"),

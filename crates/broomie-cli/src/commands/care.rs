@@ -2,19 +2,25 @@ use std::io::Write;
 use std::sync::Arc;
 
 use broomie_core::monitor::{
-    SmartCareContextEvaluation, SmartCareDeferReason, SystemHealthScore, TimerStatus,
+    HealthGrade, SmartCareContextEvaluation, SmartCareDeferReason, SystemHealthScore, TimerStatus,
 };
 use broomie_core::{
     CleanSummary, CoreBackend, CoreCommand, CoreEvent, DEV_CACHE_SWEEP_PROFILE_NAME, DeletionMode,
     DevCacheSweepStepInfo, HygieneProfile, SmartCareApplyResult, SmartCareReport,
     inspect_dev_cache_sweep_steps,
 };
+use broomie_i18n::format_datetime_secs;
 use miette::{IntoDiagnostic, miette};
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{CareArgs, HygieneArgs, HygieneSubcommand};
-use crate::commands::{ConfirmPolicy, run_command};
-use crate::output::{CliExitError, format_bytes, pad_display, truncate, write_json};
+use crate::commands::{
+    ConfirmPolicy, clean_outcome_label, cleaner_category_label, deletion_mode_label, run_command,
+};
+use crate::output::{
+    CliExitError, cli_tr, cli_tr_fmt, cli_tr_plural_fmt, current_cli_lang, format_bytes,
+    format_number, pad_display, truncate, write_json,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CareApplyOutput {
@@ -64,13 +70,16 @@ pub async fn run_care(
     }
 
     if !args.dry_run && !args.yes && !report.safe_clean_items.is_empty() {
-        let prompt = format!(
-            "Proceed to safely move {} Smart Care item(s) ({}) to Trash?",
-            report.safe_clean_items.len(),
-            format_bytes(report.safe_reclaimable_bytes)
+        let items_str = cli_tr_plural_fmt("cli.unit.items", report.safe_clean_items.len(), &[]);
+        let prompt = cli_tr_fmt(
+            "cli.care.safe_clean_prompt",
+            &[
+                ("items", &items_str),
+                ("bytes", &format_bytes(report.safe_reclaimable_bytes)),
+            ],
         );
         if !confirm.confirm_destructive(&prompt, DeletionMode::Trash)? {
-            return Err(CliExitError::cancelled("smart care apply aborted by user").into());
+            return Err(CliExitError::cancelled(cli_tr("cli.care.apply_aborted")).into());
         }
     }
 
@@ -132,11 +141,11 @@ pub async fn run_hygiene(
             if !dry_run
                 && !yes
                 && !confirm.confirm_optional_non_tty(
-                    &format!("Run auto-hygiene profile '{profile_name}'?"),
-                    "hygiene run",
+                    &cli_tr_fmt("cli.care.hygiene_prompt", &[("profile", &profile_name)]),
+                    cli_tr("cli.care.hygiene_action"),
                 )?
             {
-                return Err(CliExitError::cancelled("hygiene run aborted by user").into());
+                return Err(CliExitError::cancelled(cli_tr("cli.care.hygiene_aborted")).into());
             }
             let events = run_command(
                 backend,
@@ -167,12 +176,16 @@ pub async fn run_hygiene(
             let matched = profiles.iter().find(|p| p.name == profile).ok_or_else(|| {
                 let valid_names: Vec<&str> = profiles.iter().map(|p| p.name.as_str()).collect();
                 let available = if valid_names.is_empty() {
-                    "(none)".to_string()
+                    cli_tr("cli.bundle.none_paren").to_string()
                 } else {
                     valid_names.join(", ")
                 };
                 miette!(
-                    "unknown hygiene profile '{profile}'; valid configured profiles: {available}"
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.care.unknown_profile",
+                        &[("profile", &profile), ("avail", &available)],
+                    )
                 )
             })?;
             let hours = interval_hours.unwrap_or(matched.interval_hours).max(1);
@@ -187,9 +200,13 @@ pub async fn run_hygiene(
                 let mut status = extract_hygiene_timer_updated(events)?;
                 status.installed = true;
                 status.interval_minutes = Some(hours.saturating_mul(60));
-                status.detail = format!(
-                    "Dry-run preview: would install {}h timer for profile '{profile}' — {}",
-                    hours, status.detail
+                status.detail = cli_tr_fmt(
+                    "cli.care.dry_run_install_timer",
+                    &[
+                        ("hours", &hours.to_string()),
+                        ("profile", &profile),
+                        ("detail", &status.detail),
+                    ],
                 );
                 if json {
                     return write_json(out, &status);
@@ -198,12 +215,15 @@ pub async fn run_hygiene(
             }
             if !yes
                 && !confirm.confirm_optional_non_tty(
-                    &format!("Install auto-hygiene background timer ({hours}h) for '{profile}'?"),
-                    "hygiene install-timer",
+                    &cli_tr_fmt(
+                        "cli.care.install_timer_prompt",
+                        &[("hours", &hours.to_string()), ("profile", &profile)],
+                    ),
+                    cli_tr("cli.care.install_timer_action"),
                 )?
             {
                 return Err(
-                    CliExitError::cancelled("hygiene timer install aborted by user").into(),
+                    CliExitError::cancelled(cli_tr("cli.care.install_timer_aborted")).into(),
                 );
             }
             let events = run_command(
@@ -238,9 +258,9 @@ pub async fn run_hygiene(
                 let mut status = extract_hygiene_timer_updated(events)?;
                 status.installed = false;
                 status.active = Some(false);
-                status.detail = format!(
-                    "Dry-run preview: would uninstall timer for profile '{profile}' — {}",
-                    status.detail
+                status.detail = cli_tr_fmt(
+                    "cli.care.dry_run_uninstall_timer",
+                    &[("profile", &profile), ("detail", &status.detail)],
                 );
                 if json {
                     return write_json(out, &status);
@@ -249,12 +269,12 @@ pub async fn run_hygiene(
             }
             if !yes
                 && !confirm.confirm_optional_non_tty(
-                    &format!("Uninstall auto-hygiene background timer for '{profile}'?"),
-                    "hygiene uninstall-timer",
+                    &cli_tr_fmt("cli.care.uninstall_timer_prompt", &[("profile", &profile)]),
+                    cli_tr("cli.care.uninstall_timer_action"),
                 )?
             {
                 return Err(
-                    CliExitError::cancelled("hygiene timer uninstall aborted by user").into(),
+                    CliExitError::cancelled(cli_tr("cli.care.uninstall_timer_aborted")).into(),
                 );
             }
             let events = run_command(
@@ -284,12 +304,16 @@ pub async fn run_hygiene(
                         .map(|p| p.name.as_str())
                         .collect();
                     let available = if valid_names.is_empty() {
-                        "(none)".to_string()
+                        cli_tr("cli.bundle.none_paren").to_string()
                     } else {
                         valid_names.join(", ")
                     };
                     miette!(
-                        "unknown hygiene profile '{profile}'; valid configured profiles: {available}"
+                        "{}",
+                        cli_tr_fmt(
+                            "cli.care.unknown_profile",
+                            &[("profile", &profile), ("avail", &available)],
+                        )
                     )
                 })?;
             let events = run_command(
@@ -328,30 +352,54 @@ fn extract_smart_care_context(
             CoreEvent::SmartCareContextReady(eval) => Some(*eval),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit SmartCareContextReady event"))
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "SmartCareContextReady")],
+                )
+            )
+        })
 }
 
 pub(crate) fn write_care_context_human(
     out: &mut dyn Write,
     eval: &SmartCareContextEvaluation,
 ) -> miette::Result<()> {
+    let evaluated_ts = format_datetime_secs(current_cli_lang(), eval.evaluated_at);
     writeln!(
         out,
-        "Smart Care Context Evaluation (should_run: {}, evaluated_at: {})",
-        if eval.should_run { "yes" } else { "no" },
-        eval.evaluated_at.to_rfc3339()
+        "{}",
+        cli_tr_fmt(
+            "cli.care.context_header",
+            &[
+                (
+                    "run",
+                    if eval.should_run {
+                        cli_tr("cli.common.yes")
+                    } else {
+                        cli_tr("cli.common.no")
+                    },
+                ),
+                ("ts", &evaluated_ts),
+            ],
+        )
     )
     .into_diagnostic()?;
 
-    let mut battery_status = "ok".to_string();
-    let mut quiet_status = "ok".to_string();
-    let mut agents_status = "ok".to_string();
+    let mut battery_status = cli_tr("cli.care.status_ok").to_string();
+    let mut quiet_status = cli_tr("cli.care.status_ok").to_string();
+    let mut agents_status = cli_tr("cli.care.status_ok").to_string();
     for reason in &eval.defer_reasons {
         match reason {
             SmartCareDeferReason::OnBattery { percent } => {
                 battery_status = match percent {
-                    Some(pct) => format!("deferred ({pct:.1}% battery)"),
-                    None => "deferred (on battery)".to_string(),
+                    Some(pct) => cli_tr_fmt(
+                        "cli.care.deferred_battery_pct",
+                        &[("pct", &format!("{pct:.1}"))],
+                    ),
+                    None => cli_tr("cli.care.deferred_battery").to_string(),
                 };
             }
             SmartCareDeferReason::QuietHours {
@@ -359,35 +407,75 @@ pub(crate) fn write_care_context_human(
                 start_hour,
                 end_hour,
             } => {
-                quiet_status =
-                    format!("deferred (hour {current_hour}:00 in {start_hour}:00..{end_hour}:00)");
+                quiet_status = cli_tr_fmt(
+                    "cli.care.deferred_quiet",
+                    &[
+                        ("cur", &current_hour.to_string()),
+                        ("start", &start_hour.to_string()),
+                        ("end", &end_hour.to_string()),
+                    ],
+                );
             }
             SmartCareDeferReason::ActiveCodingAgents { count, harnesses } => {
                 let list = if harnesses.is_empty() {
-                    "unknown".to_string()
+                    cli_tr("cli.telemetry.mem_pressure_unknown").to_string()
                 } else {
                     harnesses.join(", ")
                 };
-                agents_status = format!("deferred ({count} active: {list})");
+                agents_status = cli_tr_fmt(
+                    "cli.care.deferred_agents",
+                    &[("count", &format_number(*count)), ("list", &list)],
+                );
             }
         }
     }
 
-    writeln!(out, "  Battery Guard:          {battery_status}").into_diagnostic()?;
-    writeln!(out, "  Quiet Hours Guard:      {quiet_status}").into_diagnostic()?;
-    writeln!(out, "  Active Agents Guard:    {agents_status}").into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt("cli.care.guard_battery", &[("value", &battery_status)])
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt("cli.care.guard_quiet", &[("value", &quiet_status)])
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt("cli.care.guard_agents", &[("value", &agents_status)])
+    )
+    .into_diagnostic()?;
 
     if eval.defer_reasons.is_empty() {
-        writeln!(out, "  Deferral Reasons:       none").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.care.deferrals_none")).into_diagnostic()?;
     } else {
-        writeln!(out, "  Deferral Reasons ({}):", eval.defer_reasons.len()).into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt(
+                "cli.care.deferrals_count",
+                &[("count", &format_number(eval.defer_reasons.len()))],
+            )
+        )
+        .into_diagnostic()?;
         for reason in &eval.defer_reasons {
             match reason {
                 SmartCareDeferReason::OnBattery { percent } => match percent {
-                    Some(pct) => {
-                        writeln!(out, "    - On battery power ({pct:.1}%)").into_diagnostic()?
+                    Some(pct) => writeln!(
+                        out,
+                        "{}",
+                        cli_tr_fmt(
+                            "cli.care.reason_battery_pct",
+                            &[("pct", &format!("{pct:.1}"))],
+                        )
+                    )
+                    .into_diagnostic()?,
+                    None => {
+                        writeln!(out, "{}", cli_tr("cli.care.reason_battery")).into_diagnostic()?
                     }
-                    None => writeln!(out, "    - On battery power").into_diagnostic()?,
                 },
                 SmartCareDeferReason::QuietHours {
                     current_hour,
@@ -396,15 +484,27 @@ pub(crate) fn write_care_context_human(
                 } => {
                     writeln!(
                         out,
-                        "    - Quiet hours active (current hour {current_hour:02}:00 within {start_hour:02}:00-{end_hour:02}:00)"
+                        "{}",
+                        cli_tr_fmt(
+                            "cli.care.reason_quiet",
+                            &[
+                                ("cur", &format!("{current_hour:02}")),
+                                ("start", &format!("{start_hour:02}")),
+                                ("end", &format!("{end_hour:02}")),
+                            ],
+                        )
                     )
                     .into_diagnostic()?;
                 }
                 SmartCareDeferReason::ActiveCodingAgents { count, harnesses } => {
                     writeln!(
                         out,
-                        "    - {count} active coding agent(s): {}",
-                        harnesses.join(", ")
+                        "{}",
+                        cli_tr_plural_fmt(
+                            "cli.unit.active_agents",
+                            *count,
+                            &[("list", &harnesses.join(", "))],
+                        )
                     )
                     .into_diagnostic()?;
                 }
@@ -413,18 +513,31 @@ pub(crate) fn write_care_context_human(
     }
 
     if eval.low_disk_alerts.is_empty() {
-        writeln!(out, "  Low-Disk Alerts:        none").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.care.low_disk_none")).into_diagnostic()?;
     } else {
-        writeln!(out, "  Low-Disk Alerts ({}):", eval.low_disk_alerts.len()).into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt(
+                "cli.care.low_disk_count",
+                &[("count", &format_number(eval.low_disk_alerts.len()))],
+            )
+        )
+        .into_diagnostic()?;
         for alert in &eval.low_disk_alerts {
             writeln!(
                 out,
-                "    - {} free={:.1}% (threshold <= {}%, avail={} / {})",
-                alert.mount_point,
-                alert.free_percent,
-                alert.threshold_percent,
-                format_bytes(alert.available_bytes),
-                format_bytes(alert.total_bytes),
+                "{}",
+                cli_tr_fmt(
+                    "cli.care.low_disk_line",
+                    &[
+                        ("mount", &alert.mount_point),
+                        ("free", &format!("{:.1}", alert.free_percent)),
+                        ("thresh", &alert.threshold_percent.to_string()),
+                        ("avail", &format_bytes(alert.available_bytes)),
+                        ("total", &format_bytes(alert.total_bytes)),
+                    ],
+                )
             )
             .into_diagnostic()?;
         }
@@ -440,7 +553,15 @@ fn extract_smart_care_report(events: Vec<CoreEvent>) -> miette::Result<SmartCare
             CoreEvent::SmartCareReady(report) => Some(*report),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit SmartCareReady event"))
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "SmartCareReady")],
+                )
+            )
+        })
 }
 
 fn extract_smart_care_apply_result(events: Vec<CoreEvent>) -> miette::Result<SmartCareApplyResult> {
@@ -450,7 +571,15 @@ fn extract_smart_care_apply_result(events: Vec<CoreEvent>) -> miette::Result<Sma
             CoreEvent::SmartCareApplied(result) => Some(*result),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit SmartCareApplied event"))
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "SmartCareApplied")],
+                )
+            )
+        })
 }
 
 fn extract_hygiene_completed(events: Vec<CoreEvent>) -> miette::Result<(String, CleanSummary)> {
@@ -463,7 +592,15 @@ fn extract_hygiene_completed(events: Vec<CoreEvent>) -> miette::Result<(String, 
             } => Some((profile_name, summary)),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit HygieneProfileCompleted event"))
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "HygieneProfileCompleted")],
+                )
+            )
+        })
 }
 
 fn extract_hygiene_timer_updated(events: Vec<CoreEvent>) -> miette::Result<TimerStatus> {
@@ -473,71 +610,129 @@ fn extract_hygiene_timer_updated(events: Vec<CoreEvent>) -> miette::Result<Timer
             CoreEvent::HygieneTimerUpdated { status, .. } => Some(status),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit HygieneTimerUpdated event"))
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "HygieneTimerUpdated")],
+                )
+            )
+        })
+}
+
+fn health_grade_label(grade: HealthGrade) -> &'static str {
+    match grade {
+        HealthGrade::Healthy => cli_tr("cli.care.grade_healthy"),
+        HealthGrade::Fair => cli_tr("cli.care.grade_fair"),
+        HealthGrade::Warning => cli_tr("cli.care.grade_warning"),
+        HealthGrade::Critical => cli_tr("cli.care.grade_critical"),
+    }
 }
 
 fn format_health(health: Option<&SystemHealthScore>) -> String {
     match health {
-        Some(h) => format!("{}/100 ({:?})", h.score, h.grade),
-        None => "unavailable".to_string(),
+        Some(h) => format!("{}/100 ({})", h.score, health_grade_label(h.grade)),
+        None => cli_tr("cli.common.unavailable").to_string(),
     }
 }
 
 fn write_care_scan_human(out: &mut dyn Write, report: &SmartCareReport) -> miette::Result<()> {
     writeln!(
         out,
-        "Broomie Smart Care Scan (duration: {}ms)",
-        report.duration_ms
+        "{}",
+        cli_tr_fmt(
+            "cli.care.scan_header",
+            &[("ms", &report.duration_ms.to_string())],
+        )
     )
     .into_diagnostic()?;
     writeln!(
         out,
-        "  Pre-Health Score:       {}",
-        format_health(report.pre_health.as_ref())
+        "{}",
+        cli_tr_fmt(
+            "cli.care.pre_health",
+            &[("value", &format_health(report.pre_health.as_ref()))],
+        )
+    )
+    .into_diagnostic()?;
+    let safe_items_str = cli_tr_plural_fmt("cli.unit.items", report.safe_clean_items.len(), &[]);
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.care.safe_reclaimable",
+            &[
+                ("items", &safe_items_str),
+                ("bytes", &format_bytes(report.safe_reclaimable_bytes)),
+            ],
+        )
+    )
+    .into_diagnostic()?;
+    let skipped_items_str = cli_tr_plural_fmt("cli.unit.items", report.skipped_non_safe_count, &[]);
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.care.skipped_non_safe",
+            &[("items", &skipped_items_str)]
+        )
+    )
+    .into_diagnostic()?;
+    let recs_str = cli_tr_plural_fmt(
+        "cli.unit.recommendations",
+        report.optimizations.recommendations.len(),
+        &[],
+    );
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt("cli.care.optimizations_line", &[("recs", &recs_str)])
     )
     .into_diagnostic()?;
     writeln!(
         out,
-        "  Safe Reclaimable:       {} item(s) ({})",
-        report.safe_clean_items.len(),
-        format_bytes(report.safe_reclaimable_bytes)
+        "{}",
+        cli_tr_fmt(
+            "cli.care.agent_anomalies",
+            &[("value", &format_number(report.agent_anomalies))],
+        )
     )
     .into_diagnostic()?;
     writeln!(
         out,
-        "  Skipped (Non-Safe):     {} item(s)",
-        report.skipped_non_safe_count
+        "{}",
+        cli_tr_fmt(
+            "cli.care.hygiene_items",
+            &[("value", &format_number(report.hygiene_count))],
+        )
     )
     .into_diagnostic()?;
-    writeln!(
-        out,
-        "  Optimizations:          {} recommendation(s)",
-        report.optimizations.recommendations.len()
-    )
-    .into_diagnostic()?;
-    writeln!(out, "  Agent Anomalies:        {}", report.agent_anomalies).into_diagnostic()?;
-    writeln!(out, "  Hygiene Items:          {}", report.hygiene_count).into_diagnostic()?;
 
     if !report.safe_clean_items.is_empty() {
         writeln!(out).into_diagnostic()?;
-        writeln!(out, "{:<30} {:<11} {:>10}  PATH", "ID", "CATEGORY", "SIZE").into_diagnostic()?;
+        writeln!(
+            out,
+            "{} {} {:>10}  {}",
+            pad_display(cli_tr("cli.care.col_id"), 30),
+            pad_display(cli_tr("cli.care.col_category"), 13),
+            cli_tr("cli.care.col_size"),
+            cli_tr("cli.care.col_path"),
+        )
+        .into_diagnostic()?;
         for item in &report.safe_clean_items {
             writeln!(
                 out,
-                "{} {:<11} {:>10}  {}",
+                "{} {} {:>10}  {}",
                 pad_display(&item.id, 30),
-                format!("{:?}", item.category),
+                pad_display(cleaner_category_label(item.category), 13),
                 format_bytes(item.size_bytes),
                 item.path.display()
             )
             .into_diagnostic()?;
         }
         writeln!(out).into_diagnostic()?;
-        writeln!(
-            out,
-            "Run `broomie care --apply` to safely move these items to Trash (or `--apply --dry-run` to preview)."
-        )
-        .into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.care.apply_hint")).into_diagnostic()?;
     }
 
     Ok(())
@@ -549,34 +744,71 @@ fn write_care_apply_human(out: &mut dyn Write, output: &CareApplyOutput) -> miet
 
     writeln!(
         out,
-        "Broomie Smart Care Apply (mode: {:?}, dry-run: {}, session: {})",
-        summary.mode, output.result.dry_run, summary.session_id
+        "{}",
+        cli_tr_fmt(
+            "cli.care.apply_header",
+            &[
+                ("mode", deletion_mode_label(summary.mode)),
+                ("dry", &output.result.dry_run.to_string()),
+                ("session", &summary.session_id),
+            ],
+        )
     )
     .into_diagnostic()?;
     writeln!(
         out,
-        "  Health Score:           {} -> {}",
-        format_health(output.pre_health.as_ref()),
-        format_health(output.result.post_health.as_ref())
+        "{}",
+        cli_tr_fmt(
+            "cli.care.health_score",
+            &[
+                ("pre", &format_health(output.pre_health.as_ref())),
+                ("post", &format_health(output.result.post_health.as_ref())),
+            ],
+        )
     )
     .into_diagnostic()?;
     writeln!(
         out,
-        "  Freed Bytes:            {}",
-        format_bytes(summary.freed_bytes)
+        "{}",
+        cli_tr_fmt(
+            "cli.care.freed_bytes",
+            &[("value", &format_bytes(summary.freed_bytes))],
+        )
     )
     .into_diagnostic()?;
     writeln!(
         out,
-        "  Succeeded / Failed:     {} / {}",
-        summary.succeeded_count, summary.failed_count
+        "{}",
+        cli_tr_fmt(
+            "cli.care.succeeded_failed",
+            &[
+                ("ok", &format_number(summary.succeeded_count)),
+                ("fail", &format_number(summary.failed_count)),
+            ],
+        )
     )
     .into_diagnostic()?;
-    writeln!(out, "  Skipped Count:          {total_skipped}").into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.care.skipped_count",
+            &[("value", &format_number(total_skipped))],
+        )
+    )
+    .into_diagnostic()?;
 
     if !summary.outcomes.is_empty() {
         writeln!(out).into_diagnostic()?;
-        writeln!(out, "{:<10} {:>10} {:<30} PATH", "OUTCOME", "SIZE", "ID").into_diagnostic()?;
+        writeln!(
+            out,
+            "{} {:>10} {} {}",
+            pad_display(cli_tr("cli.care.col_outcome"), 12),
+            cli_tr("cli.care.col_size"),
+            pad_display(cli_tr("cli.care.col_id"), 30),
+            cli_tr("cli.care.col_path"),
+        )
+        .into_diagnostic()?;
         for o in &summary.outcomes {
             let err_suffix = o
                 .error
@@ -585,8 +817,8 @@ fn write_care_apply_human(out: &mut dyn Write, output: &CareApplyOutput) -> miet
                 .unwrap_or_default();
             writeln!(
                 out,
-                "{:<10} {:>10} {:<30} {}{}",
-                o.outcome,
+                "{} {:>10} {:<30} {}{}",
+                pad_display(clean_outcome_label(&o.outcome), 12),
                 format_bytes(o.size_bytes),
                 truncate(&o.item_id, 30),
                 o.path.display(),
@@ -603,37 +835,51 @@ fn write_hygiene_list_human(
     out: &mut dyn Write,
     profiles: &[HygieneProfile],
 ) -> miette::Result<()> {
-    writeln!(out, "Auto-Hygiene Profiles ({})", profiles.len()).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.care.hygiene_list_header",
+            &[("count", &format_number(profiles.len()))],
+        )
+    )
+    .into_diagnostic()?;
     if profiles.is_empty() {
-        writeln!(out, "(no hygiene profiles configured)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.care.hygiene_list_empty")).into_diagnostic()?;
         return Ok(());
     }
 
     writeln!(
         out,
-        "{:<16} {:<7} {:>8}  {:<10} {:<12} {:>10}  CATEGORIES",
-        "NAME", "ENABLED", "INTERVAL", "MODE", "DRY_RUN_ONLY", "MAX_BYTES"
+        "{} {} {:>8}  {} {} {:>10}  {}",
+        pad_display(cli_tr("cli.care.col_name"), 16),
+        pad_display(cli_tr("cli.care.col_enabled"), 7),
+        cli_tr("cli.care.col_interval"),
+        pad_display(cli_tr("cli.care.col_mode"), 10),
+        pad_display(cli_tr("cli.care.col_dry_only"), 12),
+        cli_tr("cli.care.col_max_bytes"),
+        cli_tr("cli.care.col_categories"),
     )
     .into_diagnostic()?;
     for p in profiles {
         let max_bytes = p
             .max_bytes_per_run
             .map(format_bytes)
-            .unwrap_or_else(|| "unlimited".to_string());
-        let mode_lbl = format!("{:?}", p.effective_deletion_mode(false));
+            .unwrap_or_else(|| cli_tr("cli.care.unlimited").to_string());
+        let mode_lbl = deletion_mode_label(p.effective_deletion_mode(false));
         let cats = p
             .categories
             .iter()
-            .map(|c| format!("{c:?}"))
+            .map(|c| cleaner_category_label(*c))
             .collect::<Vec<_>>()
             .join(", ");
         writeln!(
             out,
-            "{} {:<7} {:>7}h  {:<10} {:<12} {:>10}  {}",
+            "{} {:<7} {:>7}h  {} {:<12} {:>10}  {}",
             pad_display(&p.name, 16),
             p.enabled,
             p.interval_hours,
-            mode_lbl,
+            pad_display(mode_lbl, 10),
             p.dry_run_only,
             max_bytes,
             cats
@@ -647,22 +893,35 @@ fn write_hygiene_run_human(out: &mut dyn Write, output: &HygieneRunOutput) -> mi
     let s = &output.summary;
     writeln!(
         out,
-        "Hygiene Profile '{}' (mode: {:?}, freed: {}, succeeded: {}, skipped: {}, failed: {})",
-        output.profile_name,
-        s.mode,
-        format_bytes(s.freed_bytes),
-        s.succeeded_count,
-        s.skipped_count,
-        s.failed_count
+        "{}",
+        cli_tr_fmt(
+            "cli.care.hygiene_run_header",
+            &[
+                ("name", &output.profile_name),
+                ("mode", deletion_mode_label(s.mode)),
+                ("freed", &format_bytes(s.freed_bytes)),
+                ("ok", &format_number(s.succeeded_count)),
+                ("skip", &format_number(s.skipped_count)),
+                ("fail", &format_number(s.failed_count)),
+            ],
+        )
     )
     .into_diagnostic()?;
 
     if s.outcomes.is_empty() {
-        writeln!(out, "(no matching safe hygiene items found)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.care.hygiene_run_empty")).into_diagnostic()?;
         return Ok(());
     }
 
-    writeln!(out, "{:<10} {:>10} {:<30} PATH", "OUTCOME", "SIZE", "ID").into_diagnostic()?;
+    writeln!(
+        out,
+        "{} {:>10} {} {}",
+        pad_display(cli_tr("cli.care.col_outcome"), 12),
+        cli_tr("cli.care.col_size"),
+        pad_display(cli_tr("cli.care.col_id"), 30),
+        cli_tr("cli.care.col_path"),
+    )
+    .into_diagnostic()?;
     for o in &s.outcomes {
         let note = o
             .error
@@ -671,8 +930,8 @@ fn write_hygiene_run_human(out: &mut dyn Write, output: &HygieneRunOutput) -> mi
             .unwrap_or_default();
         writeln!(
             out,
-            "{:<10} {:>10} {:<30} {}{}",
-            o.outcome,
+            "{} {:>10} {:<30} {}{}",
+            pad_display(clean_outcome_label(&o.outcome), 12),
             format_bytes(o.size_bytes),
             truncate(&o.item_id, 30),
             o.path.display(),
@@ -688,25 +947,82 @@ fn write_hygiene_timer_human(
     profile_name: &str,
     status: &TimerStatus,
 ) -> miette::Result<()> {
-    writeln!(out, "Auto-Hygiene Timer Status ({profile_name})").into_diagnostic()?;
-    writeln!(out, "  Installed: {}", status.installed).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt("cli.care.timer_header", &[("name", profile_name)])
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.care.field_installed",
+            &[("value", &status.installed.to_string())],
+        )
+    )
+    .into_diagnostic()?;
     if let Some(active) = status.active {
-        writeln!(out, "  Active:    {active}").into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.care.field_active", &[("value", &active.to_string())])
+        )
+        .into_diagnostic()?;
     }
-    writeln!(out, "  Backend:   {}", status.backend).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt("cli.care.field_backend", &[("value", &status.backend)])
+    )
+    .into_diagnostic()?;
     if let Some(mins) = status.interval_minutes {
-        writeln!(out, "  Interval:  {}h ({mins}m)", mins / 60).into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt(
+                "cli.care.field_interval",
+                &[
+                    ("hours", &(mins / 60).to_string()),
+                    ("mins", &mins.to_string()),
+                ],
+            )
+        )
+        .into_diagnostic()?;
     }
     if let Some(last) = &status.last_run_at {
-        writeln!(out, "  Last Run:  {last}").into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.care.field_last_run", &[("value", last)])
+        )
+        .into_diagnostic()?;
     }
     if let Some(next) = &status.next_run_at {
-        writeln!(out, "  Next Run:  {next}").into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.care.field_next_run", &[("value", next)])
+        )
+        .into_diagnostic()?;
     }
     if let Some(unit) = &status.unit_path {
-        writeln!(out, "  Unit Path: {}", unit.display()).into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt(
+                "cli.care.field_unit_path",
+                &[("value", &unit.display().to_string())],
+            )
+        )
+        .into_diagnostic()?;
     }
-    writeln!(out, "  Detail:    {}", status.detail).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt("cli.care.field_detail", &[("value", &status.detail)])
+    )
+    .into_diagnostic()?;
     Ok(())
 }
 
@@ -714,23 +1030,71 @@ fn write_hygiene_status_human(
     out: &mut dyn Write,
     status: &HygieneStatusOutput,
 ) -> miette::Result<()> {
-    writeln!(out, "Auto-Hygiene Profile Status ({})", status.profile.name).into_diagnostic()?;
-    writeln!(out, "  Enabled:       {}", status.profile.enabled).into_diagnostic()?;
-    writeln!(out, "  Cadence:       {}h", status.profile.interval_hours).into_diagnostic()?;
-    writeln!(out, "  Deletion Mode: {}", status.deletion_mode).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.care.profile_status_header",
+            &[("name", &status.profile.name)],
+        )
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.care.field_enabled",
+            &[("value", &status.profile.enabled.to_string())],
+        )
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.care.field_cadence",
+            &[("hours", &status.profile.interval_hours.to_string())],
+        )
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.care.field_del_mode",
+            &[("value", &status.deletion_mode)]
+        )
+    )
+    .into_diagnostic()?;
     if let Some(days) = status.profile.stale_days {
-        writeln!(out, "  Stale Window:  {days}d").into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.care.field_stale_win", &[("days", &days.to_string())])
+        )
+        .into_diagnostic()?;
     }
     write_hygiene_timer_human(out, &status.profile.name, &status.timer)?;
     if !status.steps.is_empty() {
-        writeln!(out, "  Included Steps ({}):", status.steps.len()).into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt(
+                "cli.care.steps_header",
+                &[("count", &format_number(status.steps.len()))],
+            )
+        )
+        .into_diagnostic()?;
         for step in &status.steps {
             let avail = if step.tool_available {
-                "ready"
+                cli_tr("cli.care.step_ready")
             } else {
-                "tool absent (skips safely)"
+                cli_tr("cli.care.step_absent")
             };
-            let cmd = step.command_hint.as_deref().unwrap_or("native scan");
+            let cmd = step
+                .command_hint
+                .as_deref()
+                .unwrap_or_else(|| cli_tr("cli.care.step_native"));
             writeln!(out, "    - {} [{cmd}] ({avail})", step.id).into_diagnostic()?;
         }
     }

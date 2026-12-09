@@ -10,8 +10,8 @@ use broomie_core::recovery::ConflictPolicy;
 use broomie_core::{CoreCommand, DeletionMode, ScanProfile, clean_item_from_hygiene_path};
 
 use crate::action::Action;
-use crate::components::widgets::format_bytes;
-use crate::i18n::{tr, tr_args, tr_fmt, tr_pick};
+use crate::components::widgets::format_bytes_for;
+use crate::i18n::{tr, tr_args, tr_fmt, tr_plural_fmt};
 
 use crate::app::state::{
     AiModelListRow, AppState, BasketRiskReviewState, BusyOp, CleanerCategoryFilter, CleanerSubView,
@@ -97,7 +97,11 @@ impl AppState {
                             .iter()
                             .take(5)
                             .map(|i| {
-                                format!("  • {} ({})", i.path.display(), format_bytes(i.size_bytes))
+                                format!(
+                                    "  • {} ({})",
+                                    i.path.display(),
+                                    format_bytes_for(self.language, i.size_bytes)
+                                )
                             })
                             .collect();
                         if items.len() > 5 {
@@ -114,10 +118,14 @@ impl AppState {
                             ));
                         }
                         let preview_block = preview.join("\n");
-                        let message = self.format_deletion_confirm_message(
-                            "selected large file(s)",
-                            "tệp lớn đã chọn",
+                        let subject = tr_plural_fmt(
+                            self.language,
+                            "tui_p.subj_large_files",
                             items.len(),
+                            &[],
+                        );
+                        let message = self.format_deletion_confirm_message(
+                            &subject,
                             total_bytes,
                             0,
                             Some(&preview_block),
@@ -152,14 +160,14 @@ impl AppState {
                         let total_bytes: u64 = items
                             .iter()
                             .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
-                        let message = self.format_deletion_confirm_message(
-                            "selected duplicate/hygiene item(s)",
-                            "mục trùng lặp/vệ sinh đã chọn",
+                        let subject = tr_plural_fmt(
+                            self.language,
+                            "tui_p.subj_dupes_hygiene",
                             items.len(),
-                            total_bytes,
-                            0,
-                            None,
+                            &[],
                         );
+                        let message =
+                            self.format_deletion_confirm_message(&subject, total_bytes, 0, None);
                         self.confirm_modal = Some(ConfirmModal {
                             title: tr(self.language, "modal.confirm_title").to_string(),
                             message,
@@ -198,18 +206,12 @@ impl AppState {
                                 self.confirm_modal = Some(ConfirmModal {
                                     title: tr(self.language, "recovery.confirm.restore_title")
                                         .to_string(),
-                                    message: tr_pick(
+                                    message: tr_plural_fmt(
                                         self.language,
-                                        &format!(
-                                            "Restore {} selected Trash item(s)?",
-                                            item_ids.len()
-                                        ),
-                                        &format!(
-                                            "Khôi phục {} mục Thùng rác đã chọn?",
-                                            item_ids.len()
-                                        ),
-                                    )
-                                    .to_string(),
+                                        "tui_p.restore_selected_trash_items",
+                                        item_ids.len(),
+                                        &[],
+                                    ),
                                     action: ConfirmAction::RecoveryRestoreTrash {
                                         item_ids,
                                         dest_dir: None,
@@ -250,23 +252,16 @@ impl AppState {
                                     );
                                 } else {
                                     let dest_dir = self.recovery_restore_dest.clone();
+                                    let dest_str = dest_dir.display().to_string();
                                     self.confirm_modal = Some(ConfirmModal {
                                         title: tr(self.language, "recovery.confirm.restore_title")
                                             .to_string(),
-                                        message: tr_pick(
+                                        message: tr_plural_fmt(
                                             self.language,
-                                            &format!(
-                                                "Restore {} snapshot item(s) to:\n{}",
-                                                rel_paths.len(),
-                                                dest_dir.display()
-                                            ),
-                                            &format!(
-                                                "Khôi phục {} mục bản chụp tới:\n{}",
-                                                rel_paths.len(),
-                                                dest_dir.display()
-                                            ),
-                                        )
-                                        .to_string(),
+                                            "tui_p.restore_snapshot_items_to",
+                                            rel_paths.len(),
+                                            &[("dest", &dest_str)],
+                                        ),
                                         action: ConfirmAction::RecoveryRestoreSnapshot {
                                             snapshot_id,
                                             rel_paths,
@@ -346,22 +341,33 @@ impl AppState {
                         let total_bytes: u64 = items
                             .iter()
                             .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
-                        let size_str = crate::components::widgets::format_bytes(total_bytes);
+                        let size_str = format_bytes_for(self.language, total_bytes);
                         let all_dehydrate = dehydrate_count == items.len();
                         let elev_trash_warn = if mode == DeletionMode::Trash && elevated_count > 0 {
-                            let elev_s = elevated_count.to_string();
                             if trash_user_count > 0 {
-                                let trash_s = trash_user_count.to_string();
+                                let elev_clause = tr_plural_fmt(
+                                    self.language,
+                                    "tui_p.elev_trash_mixed_elev_clause",
+                                    elevated_count,
+                                    &[],
+                                );
+                                let user_clause = tr_plural_fmt(
+                                    self.language,
+                                    "tui_p.elev_trash_mixed_user_clause",
+                                    trash_user_count,
+                                    &[],
+                                );
                                 Some(tr_fmt(
                                     self.language,
-                                    "clean.confirm.elevated_trash_mixed_warning",
-                                    &[("elev_count", &elev_s), ("trash_count", &trash_s)],
+                                    "tui_m.elev_trash_mixed_warning_join",
+                                    &[("elev_clause", &elev_clause), ("user_clause", &user_clause)],
                                 ))
                             } else {
-                                Some(tr_fmt(
+                                Some(tr_plural_fmt(
                                     self.language,
-                                    "clean.confirm.elevated_trash_only_warning",
-                                    &[("elev_count", &elev_s)],
+                                    "tui_p.elev_trash_only_warning",
+                                    elevated_count,
+                                    &[],
                                 ))
                             }
                         } else {
@@ -374,36 +380,29 @@ impl AppState {
                         };
                         let message = if all_dehydrate {
                             match mode {
-                                DeletionMode::DryRun => tr_pick(
+                                DeletionMode::DryRun => tr_plural_fmt(
                                     self.language,
-                                    &format!(
-                                        "[Dry-Run] Simulate dehydrating {dehydrate_count} local cloud file(s) ({size_str})? No blocks will be evicted."
-                                    ),
-                                    &format!(
-                                        "[Chạy thử] Mô phỏng giải phóng bản cục bộ {dehydrate_count} tệp đám mây ({size_str})? Sẽ không có dữ liệu nào bị xóa."
-                                    ),
-                                )
-                                .to_string(),
-                                _ => tr_pick(
+                                    "tui_p.dryrun_dehydrate_cloud_files",
+                                    dehydrate_count,
+                                    &[("size", &size_str)],
+                                ),
+                                _ => tr_plural_fmt(
                                     self.language,
-                                    &format!(
-                                        "Dehydrate {dehydrate_count} local cloud file(s) ({size_str})?\nLocal SSD blocks will be evicted while cloud copies remain intact."
-                                    ),
-                                    &format!(
-                                        "Giải phóng bản cục bộ {dehydrate_count} tệp đám mây ({size_str})?\nDữ liệu trên đám mây vẫn được giữ nguyên."
-                                    ),
-                                )
-                                .to_string(),
+                                    "tui_p.confirm_dehydrate_cloud_files",
+                                    dehydrate_count,
+                                    &[("size", &size_str)],
+                                ),
                             }
                         } else if dehydrate_count > 0 {
                             let non_cloud_count = items.len() - dehydrate_count;
                             let elev_note = if elevated_count > 0 {
                                 format!(
                                     "\n{}",
-                                    tr_fmt(
+                                    tr_plural_fmt(
                                         self.language,
-                                        "clean.confirm.elevated_require_admin_note",
-                                        &[("count", &elevated_count.to_string())],
+                                        "tui_p.elev_require_admin_note",
+                                        elevated_count,
+                                        &[],
                                     )
                                 )
                             } else {
@@ -416,84 +415,134 @@ impl AppState {
                             let danger_warn = tr(self.language, "delete_mode.danger_warning");
                             let shred_warn = self.format_shred_warning_block();
                             let count = items.len();
+                            let selected = tr_plural_fmt(
+                                self.language,
+                                "tui_p.subj_selected_items",
+                                count,
+                                &[],
+                            );
+                            let clean_items = tr_plural_fmt(
+                                self.language,
+                                "tui_p.count_items",
+                                non_cloud_count,
+                                &[],
+                            );
+                            let cloud_items = tr_plural_fmt(
+                                self.language,
+                                "tui_p.count_items",
+                                dehydrate_count,
+                                &[],
+                            );
                             match mode {
                                 DeletionMode::Trash => {
-                                    let base = tr_pick(
+                                    let base = tr_fmt(
                                         self.language,
-                                        &format!(
-                                            "Process {count} selected item(s) ({size_str}): {trash_user_count} to Trash, {dehydrate_count} Cloud Dehydrate?{elev_note}"
-                                        ),
-                                        &format!(
-                                            "Xử lý {count} mục đã chọn ({size_str}): {trash_user_count} vào Thùng rác, {dehydrate_count} giải phóng đám mây?{elev_note}"
-                                        ),
-                                    )
-                                    .to_string();
+                                        "tui_m.clean_mixed_trash_prompt",
+                                        &[
+                                            ("selected", &selected),
+                                            ("size", &size_str),
+                                            ("trash_count", &trash_user_count.to_string()),
+                                            ("dehydrate_count", &dehydrate_count.to_string()),
+                                            ("elev_note", &elev_note),
+                                        ],
+                                    );
                                     format!("{base}{warn_suffix}")
                                 }
-                                DeletionMode::Permanent => tr_pick(
+                                DeletionMode::Permanent => tr_fmt(
                                     self.language,
-                                    &format!(
-                                        "PERMANENTLY DELETE {non_cloud_count} item(s) and Cloud Dehydrate {dehydrate_count} item(s) ({size_str})?{elev_note}\n\n{danger_warn}"
-                                    ),
-                                    &format!(
-                                        "XÓA VĨNH VIỄN {non_cloud_count} mục và giải phóng đám mây {dehydrate_count} mục ({size_str})?{elev_note}\n\n{danger_warn}"
-                                    ),
-                                )
-                                .to_string(),
-                                DeletionMode::Shred => tr_pick(
+                                    "tui_m.clean_mixed_perm_prompt",
+                                    &[
+                                        ("clean_items", &clean_items),
+                                        ("cloud_items", &cloud_items),
+                                        ("size", &size_str),
+                                        ("elev_note", &elev_note),
+                                        ("warn", danger_warn),
+                                    ],
+                                ),
+                                DeletionMode::Shred => tr_fmt(
                                     self.language,
-                                    &format!(
-                                        "SHRED {non_cloud_count} item(s) and Cloud Dehydrate {dehydrate_count} item(s) ({size_str})?{elev_note}{shred_warn}"
-                                    ),
-                                    &format!(
-                                        "HỦY AN TOÀN {non_cloud_count} mục và giải phóng đám mây {dehydrate_count} mục ({size_str})?{elev_note}{shred_warn}"
-                                    ),
-                                )
-                                .to_string(),
-                                DeletionMode::DryRun => tr_pick(
+                                    "tui_m.clean_mixed_shred_prompt",
+                                    &[
+                                        ("clean_items", &clean_items),
+                                        ("cloud_items", &cloud_items),
+                                        ("size", &size_str),
+                                        ("elev_note", &elev_note),
+                                        ("warn", &shred_warn),
+                                    ],
+                                ),
+                                DeletionMode::DryRun => tr_fmt(
                                     self.language,
-                                    &format!(
-                                        "[Dry-Run] Simulate {count} item(s) ({size_str}): {non_cloud_count} clean, {dehydrate_count} Cloud Dehydrate? No files will be deleted.{elev_note}"
-                                    ),
-                                    &format!(
-                                        "[Chạy thử] Mô phỏng {count} mục ({size_str}): {non_cloud_count} dọn, {dehydrate_count} giải phóng đám mây? Sẽ không có tệp nào bị xóa.{elev_note}"
-                                    ),
-                                )
-                                .to_string(),
+                                    "tui_m.clean_mixed_dryrun_prompt",
+                                    &[
+                                        ("selected", &selected),
+                                        ("size", &size_str),
+                                        ("non_cloud", &non_cloud_count.to_string()),
+                                        ("dehydrate_count", &dehydrate_count.to_string()),
+                                        ("elev_note", &elev_note),
+                                    ],
+                                ),
                             }
                         } else if let Some(warn) = elev_trash_warn {
-                            let count_s = items.len().to_string();
-                            let elev_s = elevated_count.to_string();
+                            let admin = tr_plural_fmt(
+                                self.language,
+                                "tui_p.elev_prompt_admin_system",
+                                elevated_count,
+                                &[],
+                            );
                             let prompt = if trash_user_count > 0 {
-                                let trash_s = trash_user_count.to_string();
+                                let selected = tr_plural_fmt(
+                                    self.language,
+                                    "tui_p.subj_selected_items",
+                                    items.len(),
+                                    &[],
+                                );
+                                let user = tr_plural_fmt(
+                                    self.language,
+                                    "tui_p.elev_prompt_user_trash",
+                                    trash_user_count,
+                                    &[],
+                                );
                                 tr_fmt(
                                     self.language,
-                                    "clean.confirm.elevated_trash_mixed_prompt",
+                                    "tui_m.elev_trash_mixed_prompt",
                                     &[
-                                        ("count", &count_s),
+                                        ("selected", &selected),
                                         ("size", &size_str),
-                                        ("trash_count", &trash_s),
-                                        ("elev_count", &elev_s),
+                                        ("user", &user),
+                                        ("admin", &admin),
                                     ],
                                 )
                             } else {
                                 tr_fmt(
                                     self.language,
-                                    "clean.confirm.elevated_trash_only_prompt",
-                                    &[("count", &count_s), ("size", &size_str)],
+                                    "tui_m.elev_trash_only_prompt",
+                                    &[("admin", &admin), ("size", &size_str)],
                                 )
                             };
-                            let elev_note = tr_fmt(
+                            let elev_note = tr_plural_fmt(
                                 self.language,
-                                "clean.confirm.elevated_require_admin_note",
-                                &[("count", &elev_s)],
+                                "tui_p.elev_require_admin_note",
+                                elevated_count,
+                                &[],
                             );
-                            format!("{prompt}\n{elev_note}\n\n{warn}")
+                            tr_fmt(
+                                self.language,
+                                "tui_m.elev_confirm_body_join",
+                                &[
+                                    ("prompt", &prompt),
+                                    ("elev_note", &elev_note),
+                                    ("warn", &warn),
+                                ],
+                            )
                         } else {
-                            self.format_deletion_confirm_message(
-                                "selected item(s)",
-                                "mục đã chọn",
+                            let subject = tr_plural_fmt(
+                                self.language,
+                                "tui_p.subj_selected_items",
                                 items.len(),
+                                &[],
+                            );
+                            self.format_deletion_confirm_message(
+                                &subject,
                                 total_bytes,
                                 elevated_count,
                                 None,
@@ -578,12 +627,8 @@ impl AppState {
                         ));
                     } else {
                         let lbl = self.deletion_mode_label(active_mode);
-                        let msg = tr_pick(
-                            self.language,
-                            &format!("Deletion Mode: {lbl}"),
-                            &format!("Chế độ xóa: {lbl}"),
-                        )
-                        .to_string();
+                        let msg =
+                            tr_fmt(self.language, "tui.action.deletion_mode", &[("lbl", lbl)]);
                         self.set_banner(StatusLevel::Info, msg);
                     }
                 }
@@ -641,11 +686,7 @@ impl AppState {
                         }));
                     }
                 } else {
-                    let msg = tr_pick(
-                        self.language,
-                        "Select a file in Disk -> Large/Old to inspect metadata.",
-                        "Chọn tệp trong Ổ đĩa -> Lớn/Cũ để kiểm tra siêu dữ liệu.",
-                    );
+                    let msg = tr(self.language, "tui.action.select_a_file_in_disk");
                     self.set_banner(StatusLevel::Info, msg);
                 }
             }
@@ -663,12 +704,8 @@ impl AppState {
                     }
                 });
                 let (title, hint) = (
-                    tr_pick(self.language, "Scan External Volume", "Quét Ổ đĩa Ngoài"),
-                    tr_pick(
-                        self.language,
-                        "Enter mount point or external drive path to scan (read-only until cleaned):",
-                        "Nhập đường dẫn thư mục gắn kết / ổ đĩa ngoài cần quét:",
-                    ),
+                    tr(self.language, "tui_m.scan_external_volume_title"),
+                    tr(self.language, "tui.action.enter_mount_point_or_external"),
                 );
                 self.prompt_modal = Some(PromptModal::new(
                     title,
@@ -690,27 +727,21 @@ impl AppState {
                     _ => 7,
                 };
                 self.cleaner_idle_days_override = Some(next);
-                let msg = tr_pick(
+                let msg = tr_fmt(
                     self.language,
-                    &format!("Dev/Cache Idle Threshold: {next} days (press [r] to rescan)"),
-                    &format!("Ngưỡng nhàn rỗi: {next} ngày (nhấn [r] để quét lại)"),
-                )
-                .to_string();
+                    "tui.action.dev_cache_idle_threshold_days",
+                    &[("next", &next.to_string())],
+                );
                 self.set_banner(StatusLevel::Info, msg);
             }
             Action::ToggleIncludeRecentProjects => {
                 self.include_recent_projects = !self.include_recent_projects;
                 let msg = if self.include_recent_projects {
-                    tr_pick(
-                        self.language,
-                        "Include Recent Projects: ON (press [r] to rescan)",
-                        "Bao gồm dự án gần đây: BẬT (nhấn [r] để quét lại)",
-                    )
+                    tr(self.language, "tui.action.include_recent_projects_on_press")
                 } else {
-                    tr_pick(
+                    tr(
                         self.language,
-                        "Include Recent Projects: OFF (active repos safe)",
-                        "Bao gồm dự án gần đây: TẮT (bảo vệ dự án đang làm)",
+                        "tui.action.include_recent_projects_off_active",
                     )
                 };
                 self.set_banner(StatusLevel::Info, msg);
@@ -718,12 +749,11 @@ impl AppState {
             Action::CycleCargoSweepOption => {
                 self.cargo_sweep_option = self.cargo_sweep_option.next();
                 let lbl = self.cargo_sweep_option.label(self.language);
-                let msg = tr_pick(
+                let msg = tr_fmt(
                     self.language,
-                    &format!("Cargo Sweep Preset: {lbl} (press [r] to scan)"),
-                    &format!("Mốc Cargo Sweep: {lbl} (nhấn [r] để quét)"),
-                )
-                .to_string();
+                    "tui.action.cargo_sweep_preset_press_r",
+                    &[("lbl", lbl)],
+                );
                 self.set_banner(StatusLevel::Info, msg);
             }
             Action::CleanSelectedBrokenOrBadExt => {
@@ -733,11 +763,7 @@ impl AppState {
                     if all_entries.is_empty() {
                         self.set_banner(
                             StatusLevel::Info,
-                            tr_pick(
-                                self.language,
-                                "No broken or bad-extension files found.",
-                                "Không có tệp hỏng hoặc sai phần mở rộng.",
-                            ),
+                            tr(self.language, "tui.action.no_broken_or_bad_extension"),
                         );
                     } else {
                         let clean_items: Vec<CleanItem> = all_entries
@@ -752,14 +778,14 @@ impl AppState {
                         let total_bytes: u64 = clean_items
                             .iter()
                             .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
-                        let msg = self.format_deletion_confirm_message(
-                            "broken / mismatched-extension file(s)",
-                            "tệp hỏng / sai phần mở rộng",
+                        let subject = tr_plural_fmt(
+                            self.language,
+                            "tui_p.subj_broken_bad_ext",
                             clean_items.len(),
-                            total_bytes,
-                            0,
-                            None,
+                            &[],
                         );
+                        let msg =
+                            self.format_deletion_confirm_message(&subject, total_bytes, 0, None);
                         self.confirm_modal = Some(ConfirmModal {
                             title: tr(self.language, "modal.confirm_title").to_string(),
                             message: msg,
@@ -772,14 +798,13 @@ impl AppState {
                     let total_bytes: u64 = items
                         .iter()
                         .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
-                    let msg = self.format_deletion_confirm_message(
-                        "selected broken/mismatched file(s)",
-                        "tệp hỏng / sai phần mở rộng đã chọn",
+                    let subject = tr_plural_fmt(
+                        self.language,
+                        "tui_p.subj_selected_broken_bad_ext",
                         items.len(),
-                        total_bytes,
-                        0,
-                        None,
+                        &[],
                     );
+                    let msg = self.format_deletion_confirm_message(&subject, total_bytes, 0, None);
                     self.confirm_modal = Some(ConfirmModal {
                         title: tr(self.language, "modal.confirm_title").to_string(),
                         message: msg,
@@ -794,16 +819,8 @@ impl AppState {
                     .map(|r| r.path.display().to_string())
                     .unwrap_or_default();
                 let (title, hint) = (
-                    tr_pick(
-                        self.language,
-                        "Scrub EXIF/GPS Metadata",
-                        "Xóa Siêu dữ liệu EXIF/GPS",
-                    ),
-                    tr_pick(
-                        self.language,
-                        "Enter one or more comma-separated file paths:",
-                        "Nhập một hoặc nhiều đường dẫn tệp (cách nhau bằng dấu phẩy):",
-                    ),
+                    tr(self.language, "tui.action.scrub_exif_gps_metadata"),
+                    tr(self.language, "tui.action.enter_one_or_more_comma"),
                 );
                 self.prompt_modal = Some(PromptModal::new(
                     title,
@@ -1035,14 +1052,9 @@ impl AppState {
                 let total_bytes: u64 = items
                     .iter()
                     .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
-                let message = self.format_deletion_confirm_message(
-                    "orphaned AI model blob(s)",
-                    "mảnh mô hình AI mồ côi",
-                    items.len(),
-                    total_bytes,
-                    0,
-                    None,
-                );
+                let subject =
+                    tr_plural_fmt(self.language, "tui_p.subj_ai_orphans", items.len(), &[]);
+                let message = self.format_deletion_confirm_message(&subject, total_bytes, 0, None);
                 self.confirm_modal = Some(ConfirmModal {
                     title: tr(self.language, "ai_models.orphans").to_string(),
                     message,
@@ -1081,15 +1093,11 @@ impl AppState {
                 let total_bytes: u64 = items
                     .iter()
                     .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
-                let vacuum_note = tr_pick(
-                    self.language,
-                    "(SQLite stores use VACUUM; file entries follow active deletion mode.)",
-                    "(Kho SQLite dùng VACUUM; tệp dữ liệu tuân theo chế độ xóa đang chọn.)",
-                );
+                let vacuum_note = tr(self.language, "tui.action.sqlite_stores_use_vacuum_file");
+                let subject =
+                    tr_plural_fmt(self.language, "tui_p.subj_agent_storage", items.len(), &[]);
                 let message = self.format_deletion_confirm_message(
-                    "coding agent storage item(s)",
-                    "mục lưu trữ Coding Agent",
-                    items.len(),
+                    &subject,
                     total_bytes,
                     0,
                     Some(vacuum_note),
@@ -1183,14 +1191,24 @@ impl AppState {
                 if !dirty_names.is_empty() {
                     warnings.push(format!(
                         "{} {}",
-                        tr(self.language, "git_hygiene.confirm_dirty_warn"),
+                        tr_plural_fmt(
+                            self.language,
+                            "tui_p.git_confirm_dirty_warn",
+                            dirty_names.len(),
+                            &[],
+                        ),
                         dirty_names.join(", ")
                     ));
                 }
                 if !unmerged_names.is_empty() {
                     warnings.push(format!(
                         "{} {}",
-                        tr(self.language, "git_hygiene.confirm_unmerged_warn"),
+                        tr_plural_fmt(
+                            self.language,
+                            "tui_p.git_confirm_unmerged_warn",
+                            unmerged_names.len(),
+                            &[],
+                        ),
                         unmerged_names.join(", ")
                     ));
                 }
@@ -1199,10 +1217,10 @@ impl AppState {
                 } else {
                     Some(warnings.join("\n"))
                 };
+                let subject =
+                    tr_plural_fmt(self.language, "tui_p.subj_git_worktrees", items.len(), &[]);
                 let message = self.format_deletion_confirm_message(
-                    "selected Git worktree(s)",
-                    "Git worktree đã chọn",
-                    items.len(),
+                    &subject,
                     total_bytes,
                     0,
                     warn_extra.as_deref(),
@@ -1281,14 +1299,13 @@ impl AppState {
             .iter()
             .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
         let mode = self.cleaner_deletion_mode;
-        let message = self.format_deletion_confirm_message(
-            "external volume item(s)",
-            "mục trên ổ đĩa ngoài",
+        let subject = tr_plural_fmt(
+            self.language,
+            "tui_p.subj_external_volume",
             items.len(),
-            total_bytes,
-            0,
-            None,
+            &[],
         );
+        let message = self.format_deletion_confirm_message(&subject, total_bytes, 0, None);
         self.confirm_modal = Some(ConfirmModal {
             title: tr(self.language, "modal.confirm_title").to_string(),
             message,
@@ -1311,19 +1328,17 @@ impl AppState {
             return Vec::new();
         };
         let msg = if protected {
-            tr_pick(
+            tr_fmt(
                 self.language,
-                &format!("Added {domain} to login cookie allowlist"),
-                &format!("Đã thêm {domain} vào danh sách bảo vệ cookie đăng nhập"),
+                "tui.action.added_to_login_cookie_allowlist",
+                &[("domain", &domain)],
             )
-            .to_string()
         } else {
-            tr_pick(
+            tr_fmt(
                 self.language,
-                &format!("Removed {domain} from login cookie allowlist"),
-                &format!("Đã bỏ {domain} khỏi danh sách bảo vệ cookie đăng nhập"),
+                "tui.action.removed_from_login_cookie_allowlist",
+                &[("domain", &domain)],
             )
-            .to_string()
         };
         self.set_banner_only(StatusLevel::Success, msg.clone());
         self.push_toast(StatusLevel::Success, "privacy", msg);
@@ -1351,11 +1366,7 @@ impl AppState {
         }
         let items = self.browser_privacy_clean_items();
         if items.is_empty() {
-            let msg = tr_pick(
-                self.language,
-                "Run Scan [s] in Cleaner first to detect prunable browser cookie/history databases.",
-                "Hãy quét [s] trong Dọn rác trước để phát hiện cơ sở dữ liệu cookie/lịch sử trình duyệt.",
-            );
+            let msg = tr(self.language, "tui.action.run_scan_s_in_cleaner");
             self.set_banner_only(StatusLevel::Info, msg.to_string());
             self.push_toast(StatusLevel::Info, "privacy", msg.to_string());
             return Vec::new();
@@ -1365,20 +1376,20 @@ impl AppState {
             .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
         let mode = self.cleaner_deletion_mode;
         let protected_count = self.config.whitelist_domains.len();
-        let allowlist_note = tr_pick(
+        let allowlist_note = tr_plural_fmt(
             self.language,
-            &format!("{protected_count} allowlisted domain(s) will be preserved."),
-            &format!("{protected_count} tên miền được bảo vệ sẽ được giữ lại."),
-        )
-        .to_string();
-        let message = self.format_deletion_confirm_message(
-            "browser privacy database(s)",
-            "cơ sở dữ liệu riêng tư trình duyệt",
-            items.len(),
-            total_bytes,
-            0,
-            Some(&allowlist_note),
+            "tui_p.allowlisted_domains_preserved",
+            protected_count,
+            &[],
         );
+        let subject = tr_plural_fmt(
+            self.language,
+            "tui_p.subj_browser_privacy_db",
+            items.len(),
+            &[],
+        );
+        let message =
+            self.format_deletion_confirm_message(&subject, total_bytes, 0, Some(&allowlist_note));
         self.open_confirm_modal(
             tr(self.language, "privacy.domains").to_string(),
             message,
@@ -1417,54 +1428,32 @@ impl AppState {
             .filter(|i| matches!(i.method, CleanMethod::CloudDehydrate))
             .count();
         let message = if dehydrate_count > 0 {
-            let cloud_note = tr_pick(
+            let cloud_note = tr_plural_fmt(
                 self.language,
-                &format!(
-                    "({dehydrate_count} local hydrated file(s) will keep their cloud copies intact.)"
-                ),
-                &format!("({dehydrate_count} tệp cục bộ sẽ giữ nguyên bản gốc trên đám mây.)"),
-            )
-            .to_string();
+                "tui_p.local_hydrated_files_intact",
+                dehydrate_count,
+                &[],
+            );
+            let size_str = format_bytes_for(self.language, total_bytes);
             if self.cleaner_deletion_mode == DeletionMode::DryRun {
-                tr_pick(
+                tr_plural_fmt(
                     self.language,
-                    &format!(
-                        "[Dry-Run] Simulate dehydrating / cleaning {} cloud cache item(s) ({})? No blocks or files will be removed.\n{cloud_note}",
-                        selected.len(),
-                        format_bytes(total_bytes),
-                    ),
-                    &format!(
-                        "[Chạy thử] Mô phỏng giải phóng / dọn {} mục cache đám mây ({})? Sẽ không có dữ liệu nào bị xóa.\n{cloud_note}",
-                        selected.len(),
-                        format_bytes(total_bytes),
-                    ),
+                    "tui_p.dryrun_dehydrate_cloud_cache",
+                    selected.len(),
+                    &[("size", &size_str), ("note", &cloud_note)],
                 )
-                .to_string()
             } else {
-                tr_pick(
+                tr_plural_fmt(
                     self.language,
-                    &format!(
-                        "Dehydrate / clean {} cloud cache item(s) ({})?\n{cloud_note}",
-                        selected.len(),
-                        format_bytes(total_bytes),
-                    ),
-                    &format!(
-                        "Giải phóng / dọn {} mục cache đám mây ({})?\n{cloud_note}",
-                        selected.len(),
-                        format_bytes(total_bytes),
-                    ),
+                    "tui_p.confirm_dehydrate_cloud_cache",
+                    selected.len(),
+                    &[("size", &size_str), ("note", &cloud_note)],
                 )
-                .to_string()
             }
         } else {
-            self.format_deletion_confirm_message(
-                "cloud cache item(s)",
-                "mục cache đám mây",
-                selected.len(),
-                total_bytes,
-                0,
-                None,
-            )
+            let subject =
+                tr_plural_fmt(self.language, "tui_p.subj_cloud_cache", selected.len(), &[]);
+            self.format_deletion_confirm_message(&subject, total_bytes, 0, None)
         };
         self.open_confirm_modal(
             tr(self.language, "cloud.clean_selected").to_string(),
@@ -1569,14 +1558,8 @@ impl AppState {
         let total_bytes: u64 = items
             .iter()
             .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
-        let message = self.format_deletion_confirm_message(
-            "OS trace file(s)",
-            "tệp dấu vết HĐH",
-            items.len(),
-            total_bytes,
-            0,
-            None,
-        );
+        let subject = tr_plural_fmt(self.language, "tui_p.subj_os_trace_files", items.len(), &[]);
+        let message = self.format_deletion_confirm_message(&subject, total_bytes, 0, None);
         self.confirm_modal = Some(ConfirmModal {
             title: tr(self.language, "privacy.os_traces").to_string(),
             message,
@@ -1592,11 +1575,7 @@ impl AppState {
             .as_deref()
             .is_some_and(|k| !k.trim().is_empty());
         if !has_key {
-            let msg = tr_pick(
-                self.language,
-                "VirusTotal lookup is opt-in: set `virustotal_api_key` in config first.",
-                "Tra cứu VirusTotal là tùy chọn: hãy cấu hình `virustotal_api_key` trước.",
-            );
+            let msg = tr(self.language, "tui.action.virustotal_lookup_is_opt_in");
             self.set_banner(StatusLevel::Warning, msg);
             return Vec::new();
         }
@@ -1605,11 +1584,7 @@ impl AppState {
             .get(clamp_index(self.persistence_selected, entries.len()))
             .and_then(|e| e.trust.sha256.clone());
         let Some(sha256) = sha256 else {
-            let msg = tr_pick(
-                self.language,
-                "Selected persistence item has no local SHA-256 digest.",
-                "Mục khởi chạy đang chọn không có mã SHA-256 cục bộ.",
-            );
+            let msg = tr(self.language, "tui.action.selected_persistence_item_has_no");
             self.set_banner(StatusLevel::Info, msg);
             return Vec::new();
         };
@@ -1624,25 +1599,17 @@ impl AppState {
 
     pub(super) fn request_scrub_file_metadata(&mut self) {
         let Some(report) = &self.last_metadata_report else {
-            let msg = tr_pick(
-                self.language,
-                "Inspect a JPEG/PNG/WebP/PDF file first (press [M] in Disk -> Large/Old).",
-                "Hãy kiểm tra tệp JPEG/PNG/WebP/PDF trước (nhấn [M] ở Ổ đĩa -> Lớn/Cũ).",
-            );
+            let msg = tr(self.language, "tui.action.inspect_a_jpeg_png_webp");
             self.set_banner(StatusLevel::Info, msg);
             return;
         };
         if !report.supported_for_scrub {
-            let msg = tr_pick(
-                self.language,
-                "Selected file format is not supported for metadata scrubbing.",
-                "Định dạng tệp này không hỗ trợ xóa siêu dữ liệu.",
-            );
+            let msg = tr(self.language, "tui.action.selected_file_format_is_not");
             self.set_banner(StatusLevel::Warning, msg);
             return;
         }
         let path = report.path.clone();
-        let bytes_str = format_bytes(report.removable_bytes);
+        let bytes_str = format_bytes_for(self.language, report.removable_bytes);
         let path_str = path.display().to_string();
         let message = tr_args(
             self.language,
@@ -1671,21 +1638,20 @@ impl AppState {
 
     pub(super) fn format_deletion_confirm_message(
         &self,
-        subject_en: &str,
-        subject_vi: &str,
-        count: usize,
+        subject: &str,
         total_bytes: u64,
         elevated_count: usize,
         extra_suffix: Option<&str>,
     ) -> String {
-        let size_str = format_bytes(total_bytes);
+        let size_str = format_bytes_for(self.language, total_bytes);
         let elev_note = if elevated_count > 0 {
             format!(
                 "\n{}",
-                tr_fmt(
+                tr_plural_fmt(
                     self.language,
-                    "clean.confirm.elevated_require_admin_note",
-                    &[("count", &elevated_count.to_string())],
+                    "tui_p.elev_require_admin_note",
+                    elevated_count,
+                    &[],
                 )
             )
         } else {
@@ -1701,65 +1667,68 @@ impl AppState {
         let danger_warn = tr(self.language, "delete_mode.danger_warning");
         let shred_warn = self.format_shred_warning_block();
         match mode {
-            DeletionMode::Trash => tr_pick(
+            DeletionMode::Trash => tr_fmt(
                 self.language,
-                &format!("Move {count} {subject_en} ({size_str}) to Trash?{elev_note}{suffix}"),
-                &format!(
-                    "Chuyển {count} {subject_vi} ({size_str}) vào Thùng rác?{elev_note}{suffix}"
-                ),
-            )
-            .to_string(),
-            DeletionMode::Permanent if is_dev_cache_op => tr_pick(
+                "tui_m.del_confirm_trash",
+                &[
+                    ("subject", subject),
+                    ("size", &size_str),
+                    ("elev_note", &elev_note),
+                    ("suffix", &suffix),
+                ],
+            ),
+            DeletionMode::Permanent if is_dev_cache_op => tr_fmt(
                 self.language,
-                &format!(
-                    "Permanently delete {count} {subject_en} ({size_str})?{elev_note}\n\nReclaims disk space immediately instead of moving gigabytes of regenerable dev caches to OS Trash.{suffix}"
-                ),
-                &format!(
-                    "Xóa vĩnh viễn {count} {subject_vi} ({size_str})?{elev_note}\n\nGiải phóng dung lượng ổ đĩa ngay lập tức thay vì đẩy hàng GB cache phát triển (có thể tạo lại) vào Thùng rác.{suffix}"
-                ),
-            )
-            .to_string(),
-            DeletionMode::Permanent => tr_pick(
+                "tui_m.del_confirm_perm_dev",
+                &[
+                    ("subject", subject),
+                    ("size", &size_str),
+                    ("elev_note", &elev_note),
+                    ("suffix", &suffix),
+                ],
+            ),
+            DeletionMode::Permanent => tr_fmt(
                 self.language,
-                &format!(
-                    "PERMANENTLY DELETE {count} {subject_en} ({size_str})?{elev_note}\n\n{danger_warn}{suffix}"
-                ),
-                &format!(
-                    "XÓA VĨNH VIỄN {count} {subject_vi} ({size_str})?{elev_note}\n\n{danger_warn}{suffix}"
-                ),
-            )
-            .to_string(),
-            DeletionMode::Shred => tr_pick(
+                "tui_m.del_confirm_perm",
+                &[
+                    ("subject", subject),
+                    ("size", &size_str),
+                    ("elev_note", &elev_note),
+                    ("warn", danger_warn),
+                    ("suffix", &suffix),
+                ],
+            ),
+            DeletionMode::Shred => tr_fmt(
                 self.language,
-                &format!(
-                    "SHRED {count} {subject_en} ({size_str})?{elev_note}{shred_warn}{suffix}"
-                ),
-                &format!(
-                    "HỦY AN TOÀN {count} {subject_vi} ({size_str})?{elev_note}{shred_warn}{suffix}"
-                ),
-            )
-            .to_string(),
-            DeletionMode::DryRun => tr_pick(
+                "tui_m.del_confirm_shred",
+                &[
+                    ("subject", subject),
+                    ("size", &size_str),
+                    ("elev_note", &elev_note),
+                    ("warn", &shred_warn),
+                    ("suffix", &suffix),
+                ],
+            ),
+            DeletionMode::DryRun => tr_fmt(
                 self.language,
-                &format!(
-                    "[Dry-Run] Simulate cleaning {count} {subject_en} ({size_str})? No files will be deleted.{elev_note}{suffix}"
-                ),
-                &format!(
-                    "[Chạy thử] Mô phỏng dọn {count} {subject_vi} ({size_str})? Sẽ không có tệp nào bị xóa.{elev_note}{suffix}"
-                ),
-            )
-            .to_string(),
+                "tui_m.del_confirm_dryrun",
+                &[
+                    ("subject", subject),
+                    ("size", &size_str),
+                    ("elev_note", &elev_note),
+                    ("suffix", &suffix),
+                ],
+            ),
         }
     }
 
     pub(super) fn emit_sort_banner(&mut self, sort_label: &str, desc: bool) {
         let arrow = if desc { "↓" } else { "↑" };
-        let msg = tr_pick(
+        let msg = tr_fmt(
             self.language,
-            &format!("Sort: {sort_label} {arrow}"),
-            &format!("Sắp xếp: {sort_label} {arrow}"),
-        )
-        .to_string();
+            "tui.action.sort",
+            &[("sort_label", sort_label), ("arrow", arrow)],
+        );
         self.set_banner(StatusLevel::Info, msg);
     }
 

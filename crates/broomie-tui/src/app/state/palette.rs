@@ -3,7 +3,7 @@ use broomie_core::ui_model::{CleanupSortBy, DevSortBy, OrphanSortBy};
 use tui_input::Input;
 
 use crate::action::Action;
-use crate::i18n::{tr, tr_pick};
+use crate::i18n::tr;
 
 use super::*;
 
@@ -153,31 +153,19 @@ fn localized_palette_commands(lang: Language) -> Vec<PaletteCommand> {
         },
         PaletteCommand {
             id: "recovery.empty_trash",
-            label: tr_pick(
-                lang,
-                "Empty OS Trash / Recycle Bin",
-                "Dọn sạch Thùng rác HĐH",
-            ),
+            label: tr(lang, "tui.state.empty_os_trash_recycle_bin"),
             hint: "E",
             action: Action::RecoveryEmptyTrash,
         },
         PaletteCommand {
             id: "logs.copy_selected",
-            label: tr_pick(
-                lang,
-                "Copy Selected Diagnostic Report",
-                "Chép báo cáo chẩn đoán đã chọn",
-            ),
+            label: tr(lang, "tui.state.copy_selected_diagnostic_report"),
             hint: "y",
             action: Action::CopyBugReport,
         },
         PaletteCommand {
             id: "logs.copy_all",
-            label: tr_pick(
-                lang,
-                "Copy All Visible Diagnostic Logs",
-                "Chép tất cả nhật ký đang hiển thị",
-            ),
+            label: tr(lang, "tui.state.copy_all_visible_diagnostic_logs"),
             hint: "Y",
             action: Action::CopyAllBugReports,
         },
@@ -327,101 +315,61 @@ fn localized_palette_commands(lang: Language) -> Vec<PaletteCommand> {
         },
         PaletteCommand {
             id: "cleaner.sort_cycle",
-            label: tr_pick(
-                lang,
-                "Cleaner: Cycle Sort (Size / Name / Risk / Category)",
-                "Dọn dẹp: Đổi sắp xếp (Dung lượng / Tên / Rủi ro / Nhóm)",
-            ),
+            label: tr(lang, "tui.state.cleaner_cycle_sort_size_name"),
             hint: "o",
             action: Action::CycleCleanupSort,
         },
         PaletteCommand {
             id: "cleaner.sort_dir",
-            label: tr_pick(
-                lang,
-                "Cleaner: Toggle Sort Direction (Asc/Desc)",
-                "Dọn dẹp: Đổi chiều sắp xếp (Tăng/Giảm)",
-            ),
+            label: tr(lang, "tui.state.cleaner_toggle_sort_direction_asc"),
             hint: "O",
             action: Action::ToggleCleanupSortDir,
         },
         PaletteCommand {
             id: "dev.sort_cycle",
-            label: tr_pick(
-                lang,
-                "Developer Cleanup: Cycle Sort (Size / Name / Risk / Ecosystem)",
-                "Dọn dẹp Developer: Đổi sắp xếp (Dung lượng / Tên / Rủi ro / Hệ)",
-            ),
+            label: tr(lang, "tui.state.developer_cleanup_cycle_sort_size"),
             hint: "o",
             action: Action::CycleDevSort,
         },
         PaletteCommand {
             id: "dev.sort_dir",
-            label: tr_pick(
-                lang,
-                "Developer Cleanup: Toggle Sort Direction (Asc/Desc)",
-                "Dọn dẹp Developer: Đổi chiều sắp xếp (Tăng/Giảm)",
-            ),
+            label: tr(lang, "tui.state.developer_cleanup_toggle_sort_direct"),
             hint: "O",
             action: Action::ToggleDevSortDir,
         },
         PaletteCommand {
             id: "cleaner.sort_size",
-            label: tr_pick(
-                lang,
-                "Cleaner: Sort by Size (Largest First)",
-                "Dọn rác: Sắp xếp theo Dung lượng (Lớn nhất trước)",
-            ),
+            label: tr(lang, "tui_m.palette_cleaner_sort_size"),
             hint: "",
             action: Action::SetCleanerItemsSort(CleanupSortBy::Size),
         },
         PaletteCommand {
             id: "domains.sort_size",
-            label: tr_pick(
-                lang,
-                "Browser Domains: Sort by Size (Largest First)",
-                "Tên miền trình duyệt: Sắp xếp theo Dung lượng (Lớn nhất trước)",
-            ),
+            label: tr(lang, "tui_m.palette_domains_sort_size"),
             hint: "",
             action: Action::SetDomainSort(DomainSortBy::Size),
         },
         PaletteCommand {
             id: "dev.sort_size",
-            label: tr_pick(
-                lang,
-                "Developer Cleanup: Sort by Size (Largest First)",
-                "Dọn dẹp Developer: Sắp xếp theo Dung lượng (Lớn nhất trước)",
-            ),
+            label: tr(lang, "tui.state.developer_cleanup_sort_by_size"),
             hint: "",
             action: Action::SetDevSort(DevSortBy::Size),
         },
         PaletteCommand {
             id: "orphans.sort_cycle",
-            label: tr_pick(
-                lang,
-                "Orphaned App Data: Cycle Sort (Size / Confidence / Name / Kind)",
-                "Dữ liệu mồ côi: Đổi sắp xếp (Dung lượng / Độ tin cậy / Tên / Loại)",
-            ),
+            label: tr(lang, "tui.state.orphaned_app_data_cycle_sort"),
             hint: "o",
             action: Action::CycleOrphanSort,
         },
         PaletteCommand {
             id: "orphans.sort_dir",
-            label: tr_pick(
-                lang,
-                "Orphaned App Data: Toggle Sort Direction (Asc/Desc)",
-                "Dữ liệu mồ côi: Đổi chiều sắp xếp (Tăng/Giảm)",
-            ),
+            label: tr(lang, "tui.state.orphaned_app_data_toggle_sort"),
             hint: "O",
             action: Action::ToggleOrphanSortDir,
         },
         PaletteCommand {
             id: "orphans.sort_size",
-            label: tr_pick(
-                lang,
-                "Orphaned App Data: Sort by Size (Largest First)",
-                "Dữ liệu mồ côi: Sắp xếp theo Dung lượng (Lớn nhất trước)",
-            ),
+            label: tr(lang, "tui_m.palette_orphans_sort_size"),
             hint: "",
             action: Action::SetOrphanSort(OrphanSortBy::Size),
         },
@@ -657,7 +605,7 @@ fn localized_palette_commands(lang: Language) -> Vec<PaletteCommand> {
         },
         PaletteCommand {
             id: "smart_care.context",
-            label: tr_pick(lang, "Smart Care Context", "Ngữ cảnh Smart Care"),
+            label: tr(lang, "tui.state.smart_care_context"),
             hint: "",
             action: Action::EvaluateSmartCareContext,
         },
@@ -705,21 +653,13 @@ fn localized_palette_commands(lang: Language) -> Vec<PaletteCommand> {
         },
         PaletteCommand {
             id: "agents.sub_usage",
-            label: tr_pick(
-                lang,
-                "Agents: Switch to Usage & Cost",
-                "Coding Agent: Chuyển tới Chi phí & Token",
-            ),
+            label: tr(lang, "tui_m.palette_agents_sub_usage"),
             hint: "",
             action: Action::SelectAgentsSubView(AgentsSubView::UsageCost),
         },
         PaletteCommand {
             id: "agents.sub_mcp",
-            label: tr_pick(
-                lang,
-                "Agents: Switch to MCP Security",
-                "Coding Agent: Chuyển tới Bảo mật MCP",
-            ),
+            label: tr(lang, "tui_m.palette_agents_sub_mcp"),
             hint: "",
             action: Action::SelectAgentsSubView(AgentsSubView::McpSecurity),
         },

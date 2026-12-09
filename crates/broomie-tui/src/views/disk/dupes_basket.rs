@@ -11,10 +11,10 @@ use ratatui::widgets::{Block, BorderType, Borders, ListItem, Paragraph, Wrap};
 
 use crate::app::{AppState, DupeListRow, FocusPane, MediaDupeListRow};
 use crate::components::widgets::{
-    checkbox_span_with, compute_viewport_window, display_width, format_bytes, glyphs,
+    checkbox_span_with, compute_viewport_window, display_width, format_bytes_for, glyphs,
     render_inline_search_bar, render_windowed_list, truncate_display,
 };
-use crate::i18n::{tr, tr_pick};
+use crate::i18n::{tr, tr_fmt, tr_plural_fmt};
 use crate::theme::ThemePalette;
 
 use super::should_show_split_inspector;
@@ -61,7 +61,7 @@ pub(super) fn render_basket_master(frame: &mut Frame<'_>, area: Rect, state: &mu
         " {} ({} · {}) ",
         tr(lang, "gui.disk.tab_basket"),
         row_count,
-        format_bytes(state.collector_basket.total_bytes()),
+        format_bytes_for(lang, state.collector_basket.total_bytes()),
     );
     let block = Block::default()
         .borders(Borders::ALL)
@@ -116,7 +116,7 @@ pub(super) fn render_basket_master(frame: &mut Frame<'_>, area: Rect, state: &mu
             } else {
                 String::new()
             };
-            let right = format!("{:>9}", format_bytes(item.size_bytes));
+            let right = format!("{:>9}", format_bytes_for(lang, item.size_bytes));
             let badge = format!("[{cat_lbl} · {kind_lbl}{cloud_tag}] ");
             let fixed = display_width(&badge) + display_width(&right) + 2;
             let path_s = truncate_display(
@@ -200,7 +200,7 @@ pub(super) fn render_basket_inspector(
         lines.push(Line::from(format!(
             "{}: {}",
             tr(lang, "disk.exact_size"),
-            format_bytes(item.size_bytes)
+            format_bytes_for(lang, item.size_bytes)
         )));
         if state.is_basket_item_cloud_placeholder(item) {
             lines.push(Line::from(Span::styled(
@@ -293,16 +293,16 @@ pub(super) fn render_insights_master(frame: &mut Frame<'_>, area: Rect, state: &
         .map(|ins| {
             let guidance_tag = match classify_hidden_space_insight(ins) {
                 HiddenSpaceInsightGuidance::Actionable(_) => {
-                    (tr_pick(lang, "[Clean]", "[Dọn]"), palette.success)
+                    (tr(lang, "tui.disk.clean"), palette.success)
                 }
                 HiddenSpaceInsightGuidance::ReviewInLargeOld { .. } => {
-                    (tr_pick(lang, "[Review]", "[Xem]"), palette.info)
+                    (tr(lang, "tui.disk.review"), palette.info)
                 }
                 HiddenSpaceInsightGuidance::ManualOnly { .. } => {
-                    (tr_pick(lang, "[Manual]", "[Thủ công]"), palette.warning)
+                    (tr(lang, "tui.disk.manual"), palette.warning)
                 }
             };
-            let right = format!("{:>9}", format_bytes(ins.size_bytes));
+            let right = format!("{:>9}", format_bytes_for(lang, ins.size_bytes));
             let fixed = display_width(guidance_tag.0) + display_width(&right) + 3;
             let lbl = truncate_display(&ins.label, content_w.saturating_sub(fixed).max(8));
             let pad = content_w.saturating_sub(fixed + display_width(&lbl));
@@ -439,7 +439,7 @@ pub(super) fn render_dupes_pane(frame: &mut Frame<'_>, area: Rect, state: &mut A
             " {} ({matched_groups}) · {}: {sel_dupe_count} ({}) ",
             tr(state.language, "disk.duplicates"),
             tr(state.language, "cleaner.selected"),
-            format_bytes(sel_dupe_bytes),
+            format_bytes_for(state.language, sel_dupe_bytes),
         )
     } else {
         format!(
@@ -502,10 +502,7 @@ pub(super) fn render_dupes_pane(frame: &mut Frame<'_>, area: Rect, state: &mut A
                     .fg(palette.info)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(
-                tr_pick(state.language, "Trash", "Thùng rác"),
-                palette.muted_style(),
-            ),
+            Span::styled(tr(state.language, "key.trash"), palette.muted_style()),
             Span::styled(" · ", palette.subtle_border_style()),
             Span::styled(
                 "[z] ",
@@ -591,8 +588,8 @@ pub(super) fn render_dupes_pane(frame: &mut Frame<'_>, area: Rect, state: &mut A
                     ),
                     Span::raw(format!(
                         "{} x{copy_count} ({}) ",
-                        format_bytes(file_size),
-                        format_bytes(wasted_bytes)
+                        format_bytes_for(state.language, file_size),
+                        format_bytes_for(state.language, wasted_bytes)
                     )),
                 ];
                 if sel_in_grp > 0 {
@@ -675,7 +672,7 @@ pub(super) fn format_media_item_meta(
     if let Some(dur_ms) = item.duration_ms {
         parts.push(format!("{:.1}s", dur_ms as f64 / 1000.0));
     }
-    parts.push(format_bytes(item.size_bytes));
+    parts.push(format_bytes_for(lang, item.size_bytes));
     parts.join(" · ")
 }
 
@@ -725,7 +722,7 @@ pub(super) fn append_age_matrix_lines(
         lines.push(Line::from(format!(
             "  [{:<6}] {} ({})",
             label,
-            format_bytes(bytes),
+            format_bytes_for(lang, bytes),
             count
         )));
     }
@@ -741,15 +738,19 @@ pub(super) fn append_btrfs_compsize_lines(
     };
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        format!("Btrfs compsize ({:.1}%)", rep.compression_ratio * 100.0),
+        tr_fmt(
+            state.language,
+            "tui_m.disk_btrfs_compsize",
+            &[("pct", &format!("{:.1}", rep.compression_ratio * 100.0))],
+        ),
         Style::default()
             .fg(palette.accent_secondary)
             .add_modifier(Modifier::BOLD),
     )));
     lines.push(Line::from(format!(
         "  {} -> {} ({})",
-        format_bytes(rep.uncompressed_bytes),
-        format_bytes(rep.disk_compressed_bytes),
+        format_bytes_for(state.language, rep.uncompressed_bytes),
+        format_bytes_for(state.language, rep.disk_compressed_bytes),
         rep.target_path.display()
     )));
 }
@@ -805,7 +806,7 @@ pub(super) fn render_media_dupes_pane(frame: &mut Frame<'_>, area: Rect, state: 
             tr(state.language, "disk.media_duplicates"),
             tr(state.language, "disk.media_page_label"),
             tr(state.language, "cleaner.selected"),
-            format_bytes(sel_bytes),
+            format_bytes_for(state.language, sel_bytes),
         )
     } else {
         format!(
@@ -959,7 +960,10 @@ pub(super) fn render_media_dupes_pane(frame: &mut Frame<'_>, area: Rect, state: 
                         format!("d≤{max_hamming_distance} "),
                         Style::default().fg(palette.accent_secondary),
                     ),
-                    Span::raw(format!("x{item_count} ({}) ", format_bytes(wasted_bytes))),
+                    Span::raw(format!(
+                        "x{item_count} ({}) ",
+                        format_bytes_for(state.language, wasted_bytes)
+                    )),
                 ];
                 if sel_in_grp > 0 {
                     spans.push(Span::styled(
@@ -1128,11 +1132,7 @@ pub(super) fn render_hygiene_pane(
                 Style::default().fg(palette.warning),
             ),
             Span::styled(
-                tr_pick(
-                    state.language,
-                    "  ([x] Clean broken/bad)",
-                    "  ([x] Dọn tệp lỗi/sai đuôi)",
-                ),
+                tr(state.language, "tui.disk.x_clean_broken_bad"),
                 palette.muted_style(),
             ),
         ]);
@@ -1240,7 +1240,7 @@ pub(super) fn render_hygiene_pane(
                             Style::default().fg(palette.accent_secondary),
                         ),
                         Span::styled(
-                            format!("{} ", format_bytes(entry.size_bytes)),
+                            format!("{} ", format_bytes_for(state.language, entry.size_bytes)),
                             Style::default().fg(palette.info),
                         ),
                         Span::styled(
@@ -1280,7 +1280,10 @@ pub(super) fn render_hygiene_pane(
                             ),
                             Style::default().fg(palette.info),
                         ),
-                        Span::styled(format_bytes(entry.size_bytes), palette.muted_style()),
+                        Span::styled(
+                            format_bytes_for(state.language, entry.size_bytes),
+                            palette.muted_style(),
+                        ),
                     ]),
                     Line::from(vec![
                         Span::raw("  "),
@@ -1337,12 +1340,25 @@ pub(super) fn append_remote_ssh_lines(
             .unwrap_or_default();
         let port_part = rep.target.port.map(|p| format!(":{p}")).unwrap_or_default();
         lines.push(Line::from(Span::styled(
-            format!(
-                "  ssh://{user_part}{}{port_part}{} — {} entries ({})",
-                rep.target.host,
-                rep.target.remote_path,
-                rep.entry_count,
-                format_bytes(rep.tree.size_bytes)
+            tr_fmt(
+                lang,
+                "tui_m.ssh_entries_line",
+                &[
+                    ("user", &user_part),
+                    ("host", &rep.target.host),
+                    ("port", &port_part),
+                    ("path", &rep.target.remote_path),
+                    (
+                        "entries",
+                        &tr_plural_fmt(
+                            lang,
+                            "tui_p.count_entries",
+                            usize::try_from(rep.entry_count).unwrap_or(usize::MAX),
+                            &[],
+                        ),
+                    ),
+                    ("bytes", &format_bytes_for(lang, rep.tree.size_bytes)),
+                ],
             ),
             Style::default().fg(palette.success),
         )));

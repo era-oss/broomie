@@ -14,7 +14,7 @@ use broomie_core::recovery::{
 };
 use broomie_core::{
     ActiveCleanBlockersReport, BackendMode, BackgroundJobInfo, BackgroundJobState, CoreCommand,
-    DatasetPackKind, DeletionMode, ElevationPreference, HiddenSpaceInsightAction,
+    DatasetPackKind, DeletionMode, ElevationPreference, HiddenSpaceInsightAction, Language,
     OptimizationAction, OptimizationRecommendation, QuitProcessTarget, UpdateCheckResult,
     UpdatePackage, build_slim_execution_plan,
 };
@@ -22,7 +22,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tui_input::Input;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_plural_fmt};
 
 use super::*;
 
@@ -1319,14 +1319,24 @@ impl ElevationModal {
 
     /// Creates an [`ElevationModal`] targeting macOS Touch ID sudo PAM setup.
     pub fn for_touchid(enabled: bool, plan: ElevationPlan, password_supported: bool) -> Self {
+        Self::for_touchid_for(enabled, plan, password_supported, Language::En)
+    }
+
+    /// Creates a localized [`ElevationModal`] targeting macOS Touch ID sudo PAM setup.
+    pub fn for_touchid_for(
+        enabled: bool,
+        plan: ElevationPlan,
+        password_supported: bool,
+        lang: Language,
+    ) -> Self {
         let password_supported = password_supported && plan.sudo_stdin_command().is_some();
         let placeholder_item = CleanItem {
             id: "macos.touchid".to_string(),
             cleaner_id: "touchid".to_string(),
             label: if enabled {
-                "Enable Touch ID for sudo (/etc/pam.d/sudo_local)".to_string()
+                tr(lang, "tui_m.enable_touchid_sudo").to_string()
             } else {
-                "Disable Touch ID for sudo (/etc/pam.d/sudo_local)".to_string()
+                tr(lang, "tui_m.disable_touchid_sudo").to_string()
             },
             path: PathBuf::from("/etc/pam.d/sudo_local"),
             allowed_root: None,
@@ -1365,12 +1375,22 @@ impl ElevationModal {
 
     /// Creates an [`ElevationModal`] targeting macOS Universal App Slimming.
     pub fn for_slim(paths: Vec<PathBuf>, plan: ElevationPlan, password_supported: bool) -> Self {
+        Self::for_slim_for(paths, plan, password_supported, Language::En)
+    }
+
+    /// Creates a localized [`ElevationModal`] targeting macOS Universal App Slimming.
+    pub fn for_slim_for(
+        paths: Vec<PathBuf>,
+        plan: ElevationPlan,
+        password_supported: bool,
+        lang: Language,
+    ) -> Self {
         let password_supported = password_supported && plan.sudo_stdin_command().is_some();
         let first_path = paths.first().cloned().unwrap_or_default();
         let placeholder_item = CleanItem {
             id: "macos.slim".to_string(),
             cleaner_id: "slim".to_string(),
-            label: format!("Slim {} Universal .app bundle(s)", paths.len()),
+            label: tr_plural_fmt(lang, "tui_p.slim_universal_app_bundles", paths.len(), &[]),
             path: first_path,
             allowed_root: None,
             size_bytes: 0,
@@ -1423,9 +1443,11 @@ impl AppState {
             })
             .count();
         if local_count > 0 {
-            items.push(format!(
-                "{} ({local_count})",
-                tr(self.language, "update.bg_local_tasks")
+            items.push(tr_plural_fmt(
+                self.language,
+                "tui_p.update_bg_local_tasks",
+                local_count,
+                &[],
             ));
         }
 
@@ -1445,12 +1467,12 @@ impl AppState {
             } else {
                 String::new()
             };
-            items.push(format!(
-                "{} ({}: {}{})",
-                tr(self.language, "update.bg_daemon_jobs"),
+            let preview_joined = preview.join(", ");
+            items.push(tr_plural_fmt(
+                self.language,
+                "tui_p.update_bg_daemon_jobs_preview",
                 running_jobs.len(),
-                preview.join(", "),
-                suffix,
+                &[("preview", &preview_joined), ("suffix", &suffix)],
             ));
         } else {
             let daemon_active_jobs = match (&self.daemon_status_info, &self.runtime_info.mode) {
@@ -1459,9 +1481,11 @@ impl AppState {
                 _ => 0,
             };
             if daemon_active_jobs > 0 {
-                items.push(format!(
-                    "{} ({daemon_active_jobs})",
-                    tr(self.language, "update.bg_daemon_jobs")
+                items.push(tr_plural_fmt(
+                    self.language,
+                    "tui_p.update_bg_daemon_jobs",
+                    daemon_active_jobs,
+                    &[],
                 ));
             }
         }

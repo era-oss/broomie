@@ -16,7 +16,7 @@ use broomie_core::platform::{MountedVolumeInfo, StandardPaths};
 use broomie_core::ui_model::BasketPathStatus;
 use broomie_core::{DeletionMode, Language, UiMode, clean_item_from_hygiene_path};
 
-use crate::i18n::tr_pick;
+use crate::i18n::{tr, tr_fmt};
 
 use super::*;
 
@@ -150,7 +150,7 @@ impl LargeAgeFilter {
 
     pub fn label(self, lang: Language) -> &'static str {
         match self {
-            Self::All => tr_pick(lang, "Any Age", "Mọi tuổi"),
+            Self::All => tr(lang, "tui.state.any_age"),
             Self::Days30 => ">30d",
             Self::Days90 => ">90d",
             Self::Days180 => ">180d",
@@ -924,16 +924,24 @@ impl AppState {
             out.push((
                 b.path.clone(),
                 b.size_bytes,
-                format!("[BROKEN {}] {}", b.format, b.reason),
+                tr_fmt(
+                    self.language,
+                    "tui_m.broken_file_tag",
+                    &[("fmt", &b.format), ("reason", &b.reason)],
+                ),
             ));
         }
         for e in &report.bad_extensions {
             out.push((
                 e.path.clone(),
                 e.size_bytes,
-                format!(
-                    "[BAD EXT .{} != .{}]",
-                    e.current_extension, e.detected_extension
+                tr_fmt(
+                    self.language,
+                    "tui_m.bad_ext_tag",
+                    &[
+                        ("cur", &e.current_extension),
+                        ("det", &e.detected_extension),
+                    ],
                 ),
             ));
         }
@@ -987,24 +995,20 @@ impl AppState {
     /// Returns a human-friendly localized badge label for a [`DeletionMode`].
     pub fn deletion_mode_label(&self, mode: DeletionMode) -> &'static str {
         match mode {
-            DeletionMode::DryRun => {
-                tr_pick(self.language, "Dry-Run (Simulate)", "Chạy thử (Không xóa)")
-            }
-            DeletionMode::Trash => tr_pick(self.language, "Trash (Safe)", "Thùng rác (An toàn)"),
-            DeletionMode::Permanent => tr_pick(self.language, "Permanent Delete", "Xóa vĩnh viễn"),
-            DeletionMode::Shred => {
-                tr_pick(self.language, "Shred (Overwrite)", "Hủy dữ liệu (Ghi đè)")
-            }
+            DeletionMode::DryRun => tr(self.language, "tui.state.dry_run_simulate"),
+            DeletionMode::Trash => tr(self.language, "tui.state.trash_safe"),
+            DeletionMode::Permanent => tr(self.language, "hygiene.permanent_delete_badge"),
+            DeletionMode::Shred => tr(self.language, "tui.state.shred_overwrite"),
         }
     }
 
     /// Short compact pill tag for a [`DeletionMode`] in subview header strips.
     pub fn deletion_mode_short_label(&self, mode: DeletionMode) -> &'static str {
         match mode {
-            DeletionMode::DryRun => tr_pick(self.language, "DryRun", "Thử"),
-            DeletionMode::Trash => tr_pick(self.language, "Trash", "Thùng rác"),
-            DeletionMode::Permanent => tr_pick(self.language, "Perm", "Vĩnh viễn"),
-            DeletionMode::Shred => tr_pick(self.language, "Shred", "Hủy"),
+            DeletionMode::DryRun => tr(self.language, "tui.state.dryrun"),
+            DeletionMode::Trash => tr(self.language, "key.trash"),
+            DeletionMode::Permanent => tr(self.language, "tui.state.perm"),
+            DeletionMode::Shred => tr(self.language, "tui_m.mode_shred_short_plain"),
         }
     }
 }

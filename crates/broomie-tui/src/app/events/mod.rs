@@ -76,7 +76,7 @@ impl AppState {
                     },
                     source: outcome.item_id.clone(),
                     message: if reason.is_empty() {
-                        "Skipped item".to_string()
+                        crate::i18n::tr(self.language, "tui_m.clean_skipped_item").to_string()
                     } else {
                         reason.to_string()
                     },
@@ -87,10 +87,9 @@ impl AppState {
                 false,
             );
         } else if outcome.outcome == "Failed" {
-            let err_msg = outcome
-                .error
-                .clone()
-                .unwrap_or_else(|| "Failed to clean item".to_string());
+            let err_msg = outcome.error.clone().unwrap_or_else(|| {
+                crate::i18n::tr(self.language, "tui_m.clean_failed_item").to_string()
+            });
             let (category, error_code) = broomie_core::classify_clean_outcome_error(&err_msg);
             self.push_diagnostic(
                 DiagnosticEntry {

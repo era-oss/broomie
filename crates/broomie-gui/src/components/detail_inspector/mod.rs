@@ -10,7 +10,7 @@ mod dev_caches;
 mod recovery;
 
 use broomie_core::Language;
-use broomie_i18n::{tr, tr_pick};
+use broomie_i18n::tr;
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, glyphs};
 
@@ -54,7 +54,7 @@ pub fn render_inspector<S: GuiHost>(
             agents_disk::render_large_file_inspector(state, theme, lang, dispatch),
         ),
         GuiSection::Disk => (
-            tr_pick(lang, "Collector Basket", "Giỏ dọn dẹp"),
+            tr(lang, "gui.detail.collector_basket"),
             agents_disk::render_disk_basket_inspector(state, theme, lang, dispatch),
         ),
         GuiSection::Recovery => (

@@ -88,12 +88,12 @@ pub(super) fn update_disk_local(state: &GuiState, f: impl FnOnce(&mut DiskUiLoca
     state.ephemeral.update_disk_local(f);
 }
 
-pub(super) const SNAPSHOT_LABEL_PRESETS: [(Option<&str>, &str, &str); 5] = [
-    (None, "Auto (Timestamp)", "Tự động (Thời gian)"),
-    (Some("Pre-Cleanup"), "Pre-Cleanup", "Trước khi dọn"),
-    (Some("Weekly Baseline"), "Weekly Baseline", "Mốc hàng tuần"),
-    (Some("Post-Build"), "Post-Build", "Sau khi build"),
-    (Some("Before Upgrade"), "Before Upgrade", "Trước nâng cấp"),
+pub(super) const SNAPSHOT_LABEL_PRESETS: [(Option<&str>, &str); 5] = [
+    (None, "gui_m.disk.snap_preset_auto"),
+    (Some("Pre-Cleanup"), "gui_m.disk.snap_preset_pre"),
+    (Some("Weekly Baseline"), "gui_m.disk.snap_preset_weekly"),
+    (Some("Post-Build"), "gui_m.disk.snap_preset_post"),
+    (Some("Before Upgrade"), "gui_m.disk.snap_preset_upgrade"),
 ];
 
 #[cfg(test)]

@@ -6,10 +6,10 @@ use ratatui::widgets::{Block, BorderType, Borders, Cell, Paragraph, Row, Table, 
 
 use crate::app::{AppState, FocusPane, RadarSubView};
 use crate::components::widgets::{
-    compute_viewport_window, format_bytes, format_rate, format_signed_bytes, fractional_bar,
-    render_inline_search_bar, render_subview_strip, render_windowed_table,
+    compute_viewport_window, format_bytes_for, format_rate_for, format_signed_bytes_for,
+    fractional_bar, render_inline_search_bar, render_subview_strip, render_windowed_table,
 };
-use crate::i18n::{tr, tr_pick};
+use crate::i18n::{format_datetime, tr, tr_fmt, tr_plural_fmt};
 use crate::theme::ThemePalette;
 
 /// Renders `[7] Junk Radar`: 1-row borderless subview strip + Timer badge,
@@ -42,24 +42,26 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
 
     let term_w = state.last_terminal_width.max(area.width);
     let timer_lbl = tr(state.language, "radar.timer_label");
+    let on_lbl = tr(state.language, "tui.agents.on");
+    let off_lbl = tr(state.language, "tui.agents.off");
     let right_badge = Some(match &state.radar_timer {
         Some(timer) if timer.installed => {
             let label = if term_w >= 115 {
-                format!(" {timer_lbl}: ON ({}) ", timer.backend)
+                format!(" {timer_lbl}: {on_lbl} ({}) ", timer.backend)
             } else {
-                format!(" {timer_lbl}: ON ")
+                format!(" {timer_lbl}: {on_lbl} ")
             };
             Span::styled(label, palette.pill_success_style())
         }
         Some(timer) => {
             let label = if term_w >= 115 {
-                format!(" {timer_lbl}: OFF ({}) ", timer.backend)
+                format!(" {timer_lbl}: {off_lbl} ({}) ", timer.backend)
             } else {
-                format!(" {timer_lbl}: OFF ")
+                format!(" {timer_lbl}: {off_lbl} ")
             };
             Span::styled(label, palette.muted_style())
         }
-        None => Span::styled(format!(" {timer_lbl}: OFF "), palette.muted_style()),
+        None => Span::styled(format!(" {timer_lbl}: {off_lbl} "), palette.muted_style()),
     });
 
     let mut subview_areas = std::mem::take(&mut state.radar_subview_bar_areas);
@@ -104,21 +106,16 @@ fn render_causal_forensics_banner(
     }
     let lang = state.language;
     let line = if let Some(graph) = &state.causal_forensics {
+        let nodes_lbl = tr_plural_fmt(lang, "tui_p.count_nodes", graph.nodes.len(), &[]);
+        let spikes_lbl = tr_plural_fmt(lang, "tui_p.count_spikes", graph.spikes.len(), &[]);
         let mut spans = vec![
             Span::styled(
                 format!(" {} ", tr(lang, "forensics.tab_label")),
                 palette.pill_accent_style(),
             ),
             Span::raw(format!(
-                " {} {} · {} ({}) ",
-                graph.nodes.len(),
-                tr_pick(lang, "nodes", "nút"),
-                format_bytes(graph.total_attributed_growth_bytes),
-                tr_pick(
-                    lang,
-                    &format!("{} spike(s)", graph.spikes.len()),
-                    &format!("{} đột biến", graph.spikes.len()),
-                ),
+                " {nodes_lbl} · {} ({spikes_lbl}) ",
+                format_bytes_for(lang, graph.total_attributed_growth_bytes),
             )),
         ];
         if let Some(top_spike) = graph.spikes.first() {
@@ -131,7 +128,7 @@ fn render_causal_forensics_banner(
             format!(
                 " [F] {} · [K] {}",
                 tr(lang, "forensics.build_btn"),
-                tr_pick(lang, "Remediate", "Khắc phục")
+                tr(lang, "tui_m.radar_remediate")
             ),
             palette.muted_style(),
         ));
@@ -166,7 +163,7 @@ fn append_causal_forensics_lines(
             "{} ([F] {} · [K] {})",
             tr(lang, "forensics.title"),
             tr(lang, "forensics.build_btn"),
-            tr_pick(lang, "Remediate", "Khắc phục")
+            tr(lang, "tui_m.radar_remediate")
         ),
         Style::default()
             .fg(palette.accent_secondary)
@@ -184,12 +181,24 @@ fn append_causal_forensics_lines(
             format!("  {}: ", tr(lang, "forensics.causal_graph_title")),
             palette.muted_style(),
         ),
-        Span::raw(format!(
-            "{} nodes · {} edges · {} ({}h)",
-            graph.nodes.len(),
-            graph.edges.len(),
-            format_bytes(graph.total_attributed_growth_bytes),
-            graph.window_hours
+        Span::raw(tr_fmt(
+            lang,
+            "tui_m.forensics_graph_summary",
+            &[
+                (
+                    "nodes",
+                    &tr_plural_fmt(lang, "tui_p.count_nodes", graph.nodes.len(), &[]),
+                ),
+                (
+                    "edges",
+                    &tr_plural_fmt(lang, "tui_p.count_edges", graph.edges.len(), &[]),
+                ),
+                (
+                    "bytes",
+                    &format_bytes_for(lang, graph.total_attributed_growth_bytes),
+                ),
+                ("hours", &graph.window_hours.to_string()),
+            ],
         )),
     ]));
     lines.push(Line::from(Span::styled(
@@ -213,7 +222,7 @@ fn append_causal_forensics_lines(
             Span::styled(
                 format!(
                     "[{} · {:.0}%] ",
-                    format_bytes(spike.spike_bytes),
+                    format_bytes_for(lang, spike.spike_bytes),
                     spike.confidence * 100.0
                 ),
                 Style::default().fg(palette.warning),
@@ -230,7 +239,7 @@ fn append_causal_forensics_lines(
                     tr(lang, "forensics.remediate_cache_btn"),
                     format!(
                         "{label} ({} · {})",
-                        format_bytes(*estimated_bytes),
+                        format_bytes_for(lang, *estimated_bytes),
                         path.display()
                     ),
                 ),
@@ -418,12 +427,12 @@ fn render_writers_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
             let rate_cell = Line::from(vec![
                 Span::styled(bar, Style::default().fg(bar_color)),
                 Span::raw(" "),
-                Span::raw(format_rate(w.peak_rate_bytes_per_sec)),
+                Span::raw(format_rate_for(state.language, w.peak_rate_bytes_per_sec)),
             ]);
             Row::new(vec![
                 Cell::from(w.app_group.clone()),
                 Cell::from(w.process_name.clone()),
-                Cell::from(format_bytes(w.total_written_bytes)),
+                Cell::from(format_bytes_for(state.language, w.total_written_bytes)),
                 Cell::from(rate_cell),
                 Cell::from(w.sample_count.to_string()),
             ])
@@ -540,7 +549,7 @@ fn render_writers_inspector(
                     palette.muted_style(),
                 ),
                 Span::styled(
-                    format_bytes(w.total_written_bytes),
+                    format_bytes_for(state.language, w.total_written_bytes),
                     Style::default()
                         .fg(palette.warning)
                         .add_modifier(Modifier::BOLD),
@@ -554,7 +563,7 @@ fn render_writers_inspector(
                 Span::raw(format!(
                     "{}  {}",
                     fractional_bar(ratio, 12, state.icon_set),
-                    format_rate(w.peak_rate_bytes_per_sec)
+                    format_rate_for(state.language, w.peak_rate_bytes_per_sec)
                 )),
             ]),
             Line::from(vec![
@@ -572,14 +581,14 @@ fn render_writers_inspector(
                     format!("{}: ", tr(state.language, "radar.field_window_start")),
                     palette.muted_style(),
                 ),
-                Span::raw(report.since.format("%Y-%m-%d %H:%M UTC").to_string()),
+                Span::raw(format_datetime(state.language, report.since)),
             ]));
             lines.push(Line::from(vec![
                 Span::styled(
                     format!("{}: ", tr(state.language, "radar.field_generated")),
                     palette.muted_style(),
                 ),
-                Span::raw(report.generated_at.format("%Y-%m-%d %H:%M UTC").to_string()),
+                Span::raw(format_datetime(state.language, report.generated_at)),
             ]));
         }
     } else {
@@ -621,7 +630,7 @@ fn render_growth_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
     let total_txt = state
         .junk_report
         .as_ref()
-        .map(|r| format_signed_bytes(r.total_growth_bytes))
+        .map(|r| format_signed_bytes_for(state.language, r.total_growth_bytes))
         .unwrap_or_else(|| "—".to_string());
     let border_style = if state.focus_pane == FocusPane::Master {
         palette.focused_border_style()
@@ -717,11 +726,11 @@ fn render_growth_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
             Row::new(vec![
                 Cell::from(g.category.clone()),
                 Cell::from(Span::styled(
-                    format_signed_bytes(g.delta_bytes),
+                    format_signed_bytes_for(state.language, g.delta_bytes),
                     delta_style,
                 )),
-                Cell::from(format_bytes(g.baseline_bytes)),
-                Cell::from(format_bytes(g.current_bytes)),
+                Cell::from(format_bytes_for(state.language, g.baseline_bytes)),
+                Cell::from(format_bytes_for(state.language, g.current_bytes)),
                 Cell::from(g.dir_path.clone()),
             ])
         })
@@ -825,21 +834,24 @@ fn render_growth_inspector(
                     format!("{}: ", tr(state.language, "radar.col_delta")),
                     palette.muted_style(),
                 ),
-                Span::styled(format_signed_bytes(g.delta_bytes), delta_style),
+                Span::styled(
+                    format_signed_bytes_for(state.language, g.delta_bytes),
+                    delta_style,
+                ),
             ]),
             Line::from(vec![
                 Span::styled(
                     format!("{}: ", tr(state.language, "radar.col_baseline")),
                     palette.muted_style(),
                 ),
-                Span::raw(format_bytes(g.baseline_bytes)),
+                Span::raw(format_bytes_for(state.language, g.baseline_bytes)),
             ]),
             Line::from(vec![
                 Span::styled(
                     format!("{}: ", tr(state.language, "radar.col_current")),
                     palette.muted_style(),
                 ),
-                Span::raw(format_bytes(g.current_bytes)),
+                Span::raw(format_bytes_for(state.language, g.current_bytes)),
             ]),
             Line::from(""),
             Line::from(Span::styled(
@@ -855,8 +867,8 @@ fn render_growth_inspector(
                 ),
                 Span::raw(format!(
                     "{} → {}",
-                    g.baseline_at.format("%Y-%m-%d %H:%M"),
-                    g.current_at.format("%Y-%m-%d %H:%M")
+                    format_datetime(state.language, g.baseline_at),
+                    format_datetime(state.language, g.current_at)
                 )),
             ]),
         ]);
@@ -981,7 +993,7 @@ fn render_audit_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
                 Cell::from(log.cleaner_id.clone()),
                 Cell::from(log.deletion_mode.clone()),
                 Cell::from(Span::styled(log.outcome.clone(), outcome_style)),
-                Cell::from(format_bytes(log.size_bytes)),
+                Cell::from(format_bytes_for(state.language, log.size_bytes)),
                 Cell::from(log.path.clone()),
             ])
         })
@@ -1103,7 +1115,7 @@ fn render_audit_inspector(
                     format!("{}: ", tr(state.language, "radar.col_size")),
                     palette.muted_style(),
                 ),
-                Span::raw(format_bytes(log.size_bytes)),
+                Span::raw(format_bytes_for(state.language, log.size_bytes)),
             ]),
             Line::from(vec![
                 Span::styled(
@@ -1249,8 +1261,8 @@ fn render_sentinel_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
         list_body_rect.height as usize,
         row_count,
     );
-    let ack_lbl = tr_pick(state.language, "Ack", "Đã xem");
-    let new_lbl = tr_pick(state.language, "New", "Mới");
+    let ack_lbl = tr(state.language, "tui.radar.ack");
+    let new_lbl = tr(state.language, "tui.radar.new");
     let rows: Vec<Row<'_>> = events[start..end]
         .iter()
         .map(|ev| {
@@ -1267,7 +1279,7 @@ fn render_sentinel_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
             Row::new(vec![
                 Cell::from(ev.app_name.clone()),
                 Cell::from(ev.remnant_count.to_string()),
-                Cell::from(format_bytes(ev.remnant_bytes)),
+                Cell::from(format_bytes_for(state.language, ev.remnant_bytes)),
                 status_cell,
                 Cell::from(ev.trigger_path.clone()),
             ])
@@ -1409,7 +1421,11 @@ fn render_sentinel_inspector(
                     palette.muted_style(),
                 ),
                 Span::styled(
-                    format!("{} ({})", ev.remnant_count, format_bytes(ev.remnant_bytes)),
+                    format!(
+                        "{} ({})",
+                        ev.remnant_count,
+                        format_bytes_for(state.language, ev.remnant_bytes)
+                    ),
                     Style::default().fg(palette.warning),
                 ),
             ]),
@@ -1418,7 +1434,7 @@ fn render_sentinel_inspector(
                     format!("{}: ", tr(state.language, "radar.field_timestamp")),
                     palette.muted_style(),
                 ),
-                Span::raw(ev.captured_at.format("%Y-%m-%d %H:%M UTC").to_string()),
+                Span::raw(format_datetime(state.language, ev.captured_at)),
             ]),
             Line::from(vec![
                 Span::styled(

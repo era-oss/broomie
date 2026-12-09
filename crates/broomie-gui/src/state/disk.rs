@@ -17,7 +17,7 @@ use broomie_core::{
     CleanSummary, DeletionMode, HiddenSpaceInsightGuidance, classify_hidden_space_insight,
     clean_item_from_duplicate_path, clean_item_from_hygiene_path, clean_item_from_large_file,
 };
-use broomie_i18n::{tr, tr_args, tr_fmt};
+use broomie_i18n::{tr, tr_args};
 use chrono::{DateTime, Datelike, Local, Utc};
 
 use super::GuiState;
@@ -1129,7 +1129,8 @@ impl GuiState {
         if let Some(active) =
             resolve_active_disk_node(self.disk_tree.as_ref(), &self.disk_breadcrumb)
         {
-            self.widgets.sync_disk_tree(active);
+            let lang = self.active_lang();
+            self.widgets.sync_disk_tree(lang, active);
         } else {
             self.widgets.disk_tree_model.clear();
         }
@@ -1709,12 +1710,12 @@ impl GuiState {
             BasketAddOutcome::AlreadyCoveredByAncestor => {
                 tr_args(lang, "gui.disk.is_already_covered_by_a", &[&path_str])
             }
-            BasketAddOutcome::ReplacedChildren(n) => tr_args(
+            BasketAddOutcome::ReplacedChildren(n) => broomie_i18n::tr_plural_fmt(
                 lang,
-                "gui.disk.staged_in_collector_basket_replaced",
-                &[&path_str],
-            )
-            .replace("{n}", &n.to_string()),
+                "gui_p.basket_replaced_children",
+                n,
+                &[("path", &path_str)],
+            ),
         };
         outcome
     }
@@ -2332,11 +2333,12 @@ impl GuiState {
         );
         self.selected_media_paths = chosen.into_iter().collect();
         self.prune_media_selection();
-        let count_str = self.selected_media_paths.len().to_string();
-        self.status_message = tr_fmt(
-            self.active_lang(),
-            "media_dupes.selected_similars",
-            &[("count", &count_str)],
+        let lang = self.active_lang();
+        self.status_message = broomie_i18n::tr_plural_fmt(
+            lang,
+            "gui_p.media_selected_similars",
+            self.selected_media_paths.len(),
+            &[],
         );
     }
 
@@ -2355,11 +2357,12 @@ impl GuiState {
         }
         self.selected_media_paths = next;
         self.prune_media_selection();
-        let count_str = self.selected_media_paths.len().to_string();
-        self.status_message = tr_fmt(
-            self.active_lang(),
-            "media_dupes.selected_all_non_keep",
-            &[("count", &count_str)],
+        let lang = self.active_lang();
+        self.status_message = broomie_i18n::tr_plural_fmt(
+            lang,
+            "gui_p.media_selected_non_keep",
+            self.selected_media_paths.len(),
+            &[],
         );
     }
 

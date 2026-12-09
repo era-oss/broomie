@@ -10,12 +10,12 @@ use zeroize::Zeroize;
 use crate::action::Action;
 use crate::components::widgets::{icon_set_name, next_icon_set};
 use crate::error::TuiError;
-use crate::i18n::{language_name, next_language, tr, tr_pick};
+use crate::i18n::{language_name, next_language, tr, tr_args, tr_fmt, tr_plural_fmt};
 use crate::theme::{next_theme, theme_name};
 
 use crate::app::clipboard::ClipboardWriter;
 use crate::app::diagnostics_report::{
-    diagnostic_reports_dir, format_filtered_diagnostic_report_with_env,
+    diagnostic_reports_dir, format_filtered_diagnostic_report_with_env_for,
     format_selected_diagnostic_report_with_env, parse_diagnostic_report_count,
     save_diagnostic_report_to_dir,
 };
@@ -124,36 +124,33 @@ impl AppState {
                 self.theme_kind = next_theme(self.theme_kind);
                 self.config.theme = self.theme_kind;
                 self.config_dirty = true;
-                let msg = tr_pick(
+                let msg = tr_args(
                     self.language,
-                    &format!("Theme: {}", theme_name(self.theme_kind)),
-                    &format!("Giao diện: {}", theme_name(self.theme_kind)),
-                )
-                .to_string();
+                    "tui.action.theme",
+                    &[theme_name(self.theme_kind)],
+                );
                 self.set_banner(StatusLevel::Info, msg);
             }
             Action::CycleLanguage => {
                 self.language = next_language(self.language);
                 self.config.lang = self.language;
                 self.config_dirty = true;
-                let msg = tr_pick(
+                let msg = tr_args(
                     self.language,
-                    &format!("Language: {}", language_name(self.language)),
-                    &format!("Ngôn ngữ: {}", language_name(self.language)),
-                )
-                .to_string();
+                    "tui.action.language",
+                    &[language_name(self.language)],
+                );
                 self.set_banner(StatusLevel::Info, msg);
             }
             Action::CycleIconSet => {
                 self.icon_set = next_icon_set(self.icon_set);
                 self.config.icon_set = self.icon_set;
                 self.config_dirty = true;
-                let msg = tr_pick(
+                let msg = tr_args(
                     self.language,
-                    &format!("Icons: {}", icon_set_name(self.icon_set)),
-                    &format!("Biểu tượng: {}", icon_set_name(self.icon_set)),
-                )
-                .to_string();
+                    "tui.action.icons",
+                    &[icon_set_name(self.icon_set)],
+                );
                 self.set_banner(StatusLevel::Info, msg);
             }
             Action::ToggleLogsJobsOverlay => {
@@ -271,11 +268,7 @@ impl AppState {
                 self.diagnostic_logs.clear();
                 self.unread_error_count = 0;
                 self.logs_selected = 0;
-                let msg = tr_pick(
-                    self.language,
-                    "Diagnostic logs cleared",
-                    "Đã xóa nhật ký chẩn đoán",
-                );
+                let msg = tr(self.language, "tui.action.diagnostic_logs_cleared");
                 self.set_banner(StatusLevel::Info, msg);
                 effects.push(TuiEffect::DispatchCore(CoreCommand::ClearDiagnosticLogs {
                     cleared_after: Some(cutoff),
@@ -315,13 +308,12 @@ impl AppState {
             }
             Action::RequestDaemonShutdown => {
                 if self.daemon_status_info.is_some() {
-                    let msg = tr_pick(
+                    let msg = tr(
                         self.language,
-                        "Gracefully shut down background Broomie daemon?",
-                        "Tắt daemon nền Broomie một cách an toàn?",
+                        "tui.action.gracefully_shut_down_background_broo",
                     );
                     self.confirm_modal = Some(ConfirmModal {
-                        title: "Daemon Shutdown".to_string(),
+                        title: tr(self.language, "tui_m.daemon_shutdown_title").to_string(),
                         message: msg.to_string(),
                         action: ConfirmAction::ShutdownDaemon { graceful: true },
                     });
@@ -1108,12 +1100,8 @@ impl AppState {
                                     CoreCommand::ProposeSignedCleanupPlan {
                                         profile: ScanProfile::Quick,
                                         deletion_mode: self.cleaner_deletion_mode,
-                                        summary: tr_pick(
-                                            self.language,
-                                            "TUI quick cleanup proposal",
-                                            "Đề xuất dọn dẹp nhanh từ TUI",
-                                        )
-                                        .to_string(),
+                                        summary: tr(self.language, "tui_m.quick_cleanup_proposal")
+                                            .to_string(),
                                         persist: true,
                                     },
                                 )]
@@ -1408,13 +1396,14 @@ impl AppState {
             return None;
         }
         let env = self.build_diagnostic_environment();
-        let report = format_filtered_diagnostic_report_with_env(
+        let report = format_filtered_diagnostic_report_with_env_for(
             &filtered,
             &self.profile,
             Some(&env),
             self.log_filter,
             self.log_session_filter,
             self.search_input.value(),
+            self.language,
         );
         Some((filtered.len(), report))
     }
@@ -1446,22 +1435,20 @@ impl AppState {
         };
         match self.save_diagnostic_report_snapshot(&report) {
             Ok(path) => {
-                let msg = tr_pick(
+                let msg = tr_args(
                     self.language,
-                    &format!("Saved diagnostic report to: {}", path.display()),
-                    &format!("Đã lưu báo cáo chẩn đoán tại: {}", path.display()),
-                )
-                .to_string();
+                    "tui.action.saved_diagnostic_report_to",
+                    &[&path.display().to_string()],
+                );
                 self.set_banner_only(StatusLevel::Success, msg.clone());
                 self.push_toast(StatusLevel::Success, "logs", msg);
             }
             Err(err) => {
-                let msg = tr_pick(
+                let msg = tr_fmt(
                     self.language,
-                    &format!("Failed to save diagnostic report: {err}"),
-                    &format!("Không thể lưu báo cáo chẩn đoán: {err}"),
-                )
-                .to_string();
+                    "tui.action.failed_to_save_diagnostic_report",
+                    &[("err", &err.to_string())],
+                );
                 self.set_banner_only(StatusLevel::Error, msg.clone());
                 self.push_toast(StatusLevel::Error, "logs", msg);
             }
@@ -1470,26 +1457,19 @@ impl AppState {
 
     pub(super) fn diagnostic_success_message(&self, entry_count: Option<usize>) -> String {
         if let Some(saved_path) = &self.last_saved_diagnostic_report_path {
-            let path_disp = saved_path.display();
+            let path_disp = saved_path.display().to_string();
             return match entry_count {
-                None => tr_pick(
+                None => tr_fmt(
                     self.language,
-                    &format!("Copied diagnostic report & saved: {path_disp}"),
-                    &format!("Đã sao chép báo cáo chẩn đoán & lưu tại: {path_disp}"),
-                )
-                .to_string(),
-                Some(1) => tr_pick(
+                    "tui.action.copied_diagnostic_report_saved",
+                    &[("path_disp", &path_disp)],
+                ),
+                Some(n) => tr_plural_fmt(
                     self.language,
-                    &format!("Copied 1 diagnostic log & saved: {path_disp}"),
-                    &format!("Đã sao chép 1 mục nhật ký chẩn đoán & lưu tại: {path_disp}"),
-                )
-                .to_string(),
-                Some(n) => tr_pick(
-                    self.language,
-                    &format!("Copied {n} diagnostic logs & saved: {path_disp}"),
-                    &format!("Đã sao chép {n} mục nhật ký chẩn đoán & lưu tại: {path_disp}"),
-                )
-                .to_string(),
+                    "tui_p.copied_diag_logs_saved",
+                    n,
+                    &[("path_disp", &path_disp)],
+                ),
             };
         }
         match entry_count {
@@ -1498,51 +1478,29 @@ impl AppState {
                 "tui.action.copied_diagnostic_report_to_clipboard",
             )
             .to_string(),
-            Some(1) => tr_pick(
-                self.language,
-                "Copied 1 diagnostic log to clipboard.",
-                "Đã sao chép 1 mục nhật ký chẩn đoán vào clipboard.",
-            )
-            .to_string(),
-            Some(n) => tr_pick(
-                self.language,
-                &format!("Copied {n} diagnostic logs to clipboard."),
-                &format!("Đã sao chép {n} mục nhật ký chẩn đoán vào clipboard."),
-            )
-            .to_string(),
+            Some(n) => tr_plural_fmt(self.language, "tui_p.copied_diag_logs_clipboard", n, &[]),
         }
     }
 
     pub(super) fn diagnostic_failure_message(&self, err_msg: &str) -> String {
         if let Some(saved_path) = &self.last_saved_diagnostic_report_path {
-            let path_disp = saved_path.display();
-            return tr_pick(
+            let path_disp = saved_path.display().to_string();
+            return tr_fmt(
                 self.language,
-                &format!("Clipboard unavailable ({err_msg}) — saved report to: {path_disp}"),
-                &format!(
-                    "Không thể sao chép vào clipboard ({err_msg}) — đã lưu báo cáo tại: {path_disp}"
-                ),
-            )
-            .to_string();
+                "tui.action.clipboard_unavailable_saved_report_t",
+                &[("err_msg", err_msg), ("path_disp", &path_disp)],
+            );
         }
-        tr_pick(
+        tr_fmt(
             self.language,
-            &format!("Clipboard unavailable ({err_msg}); view report in Detail pane."),
-            &format!(
-                "Không thể sao chép vào clipboard ({err_msg}); xem chi tiết ở khung Chi tiết."
-            ),
+            "tui.action.clipboard_unavailable_view_report_in",
+            &[("err_msg", err_msg)],
         )
-        .to_string()
     }
 
     pub(super) fn push_no_log_to_copy_error(&mut self, multi: bool) {
         let msg = if multi {
-            tr_pick(
-                self.language,
-                "No visible diagnostic logs to copy.",
-                "Không có nhật ký nào đang hiển thị để sao chép.",
-            )
-            .to_string()
+            tr(self.language, "tui.action.no_visible_diagnostic_logs_to").to_string()
         } else {
             tr(self.language, "status.no_log_selected").to_string()
         };
@@ -1620,12 +1578,7 @@ impl AppState {
         let Some((count, report)) = self.filtered_diagnostic_report() else {
             self.push_no_log_to_copy_error(true);
             return Err(TuiError::Clipboard(
-                tr_pick(
-                    self.language,
-                    "No visible diagnostic logs to copy.",
-                    "Không có nhật ký nào đang hiển thị để sao chép.",
-                )
-                .to_string(),
+                tr(self.language, "tui.action.no_visible_diagnostic_logs_to").to_string(),
             ));
         };
         if let Err(err) = self.save_diagnostic_report_snapshot(&report) {
@@ -1645,12 +1598,11 @@ impl AppState {
         } else if text.starts_with("https://") || text.starts_with("http://") {
             match result {
                 Ok(()) => {
-                    let msg = tr_pick(
+                    let msg = tr_fmt(
                         self.language,
-                        &format!("Copied release URL to clipboard ({text})"),
-                        &format!("Đã sao chép URL phát hành vào clipboard ({text})"),
-                    )
-                    .to_string();
+                        "tui.action.copied_release_url_to_clipboard",
+                        &[("text", text)],
+                    );
                     self.set_banner(StatusLevel::Success, msg);
                 }
                 Err(_) => {

@@ -4,11 +4,11 @@ use std::sync::Arc;
 
 use broomie_core::analyzer::{
     AppRemnant, AppSource, BrowserExtensionInfo, ConfigReference, InstallDiffReport,
-    InstallSnapshot, InstalledApp, OrphanedAppEntry, RemnantConfidence, StartupEntry,
-    official_uninstaller_warning,
+    InstallSnapshot, InstalledApp, OrphanedAppEntry, RemnantConfidence, RemnantKind,
+    StartupBackend, StartupEntry, official_uninstaller_warning,
 };
 use broomie_core::cleaners::privacy::{
-    FileMetadataReport, MetadataScrubResult, OsTraceEntry, os_traces_to_clean_items,
+    FileMetadataReport, MetadataScrubResult, OsTraceEntry, OsTraceKind, os_traces_to_clean_items,
 };
 use broomie_core::cleaners::{CleanItem, DomainStorageEntry};
 use broomie_core::platform::VolumeSanitizationProfile;
@@ -16,6 +16,7 @@ use broomie_core::storage::InstallTraceRecord;
 use broomie_core::{
     CleanSummary, CoreBackend, CoreCommand, CoreEvent, DeletionMode, clean_item_from_remnant,
 };
+use broomie_i18n::format_datetime;
 use miette::{IntoDiagnostic, miette};
 use serde::{Deserialize, Serialize};
 
@@ -28,8 +29,57 @@ use crate::commands::scan_clean::{
     ensure_clean_did_not_fail_all, evaluate_dry_run_with_safety, extract_clean_summary,
     write_clean_human,
 };
-use crate::commands::{ConfirmPolicy, load_paths_from_source, resolve_cwd_path, run_command};
-use crate::output::{CliExitError, format_bytes, pad_display, write_json};
+use crate::commands::{
+    ConfirmPolicy, clean_outcome_label, deletion_mode_label, load_paths_from_source,
+    resolve_cwd_path, run_command,
+};
+use crate::output::{
+    CliExitError, cli_tr, cli_tr_fmt, cli_tr_plural_fmt, current_cli_lang, format_bytes,
+    format_number, pad_display, write_json,
+};
+
+fn app_source_label(source: AppSource) -> &'static str {
+    match source {
+        AppSource::Pacman => cli_tr("cli.tools.src_pacman"),
+        AppSource::Apt => cli_tr("cli.tools.src_apt"),
+        AppSource::Dnf => cli_tr("cli.tools.src_dnf"),
+        AppSource::Flatpak => cli_tr("cli.tools.src_flatpak"),
+        AppSource::Brew => cli_tr("cli.tools.src_brew"),
+        AppSource::MacAppBundle => cli_tr("cli.tools.src_mac_app"),
+        AppSource::WindowsUninstall => cli_tr("cli.tools.src_win_uninst"),
+        AppSource::Other => cli_tr("cli.tools.src_other"),
+    }
+}
+
+fn remnant_kind_label(kind: RemnantKind) -> &'static str {
+    match kind {
+        RemnantKind::Config => cli_tr("cli.tools.rem_config"),
+        RemnantKind::Cache => cli_tr("cli.tools.rem_cache"),
+        RemnantKind::Data => cli_tr("cli.tools.rem_data"),
+        RemnantKind::Log => cli_tr("cli.tools.rem_log"),
+        RemnantKind::LaunchAgent => cli_tr("cli.tools.rem_launch_agent"),
+    }
+}
+
+fn os_trace_kind_label(kind: OsTraceKind) -> &'static str {
+    match kind {
+        OsTraceKind::RecentFilesXbel => cli_tr("cli.tools.trace_xbel"),
+        OsTraceKind::MacOsRecentItems => cli_tr("cli.tools.trace_mac_recent"),
+        OsTraceKind::WindowsJumpLists => cli_tr("cli.tools.trace_win_jump"),
+        OsTraceKind::WindowsRecentDocs => cli_tr("cli.tools.trace_win_docs"),
+        OsTraceKind::ShellHistoryAuditNote => cli_tr("cli.tools.trace_shell"),
+    }
+}
+
+fn startup_backend_label(backend: StartupBackend) -> &'static str {
+    match backend {
+        StartupBackend::SystemdUser => cli_tr("cli.tools.startup_systemd"),
+        StartupBackend::XdgAutostart => cli_tr("cli.tools.startup_xdg"),
+        StartupBackend::LaunchAgent => cli_tr("cli.tools.startup_launch"),
+        StartupBackend::WindowsRunKey => cli_tr("cli.tools.startup_win_run"),
+        StartupBackend::WindowsStartupFolder => cli_tr("cli.tools.startup_win_folder"),
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StartupUpdatedOutput {
@@ -98,7 +148,15 @@ async fn fetch_startup_entries(
             CoreEvent::StartupListReady(entries) => Some(entries),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit StartupListReady event"))
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "StartupListReady")],
+                )
+            )
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -122,7 +180,7 @@ async fn set_startup_state(
         .ok_or_else(|| {
             CliExitError::not_found(
                 "startup_entry_not_found",
-                format!("startup entry '{id}' not found"),
+                cli_tr_fmt("cli.tools.startup_not_found", &[("id", &id)]),
             )
         })?;
 
@@ -137,32 +195,43 @@ async fn set_startup_state(
                 },
             );
         }
-        let target_state = if enabled { "enabled" } else { "disabled" };
+        let target_state = cli_tr(if enabled {
+            "cli.common.enabled"
+        } else {
+            "cli.common.disabled"
+        });
         writeln!(
             out,
-            "Dry-run preview: startup entry '{}' would be {}.",
-            entry.id, target_state
+            "{}",
+            cli_tr_fmt(
+                "cli.tools.startup_dry_preview",
+                &[("id", &entry.id), ("state", target_state)],
+            )
         )
         .into_diagnostic()?;
         return Ok(());
     }
 
-    let action_label = if enabled { "Enable" } else { "Disable" };
+    let prompt = cli_tr_fmt(
+        if enabled {
+            "cli.tools.startup_enable_prompt"
+        } else {
+            "cli.tools.startup_disable_prompt"
+        },
+        &[("name", &entry.name), ("id", &entry.id)],
+    );
     let scope_label = if enabled {
         "startup enable"
     } else {
         "startup disable"
     };
-    if !yes
-        && !confirm.confirm_optional_non_tty(
-            &format!(
-                "{action_label} startup entry '{}' ({})?",
-                entry.name, entry.id
-            ),
-            scope_label,
-        )?
-    {
-        return Err(CliExitError::cancelled(format!("{scope_label} aborted by user")).into());
+    if !yes && !confirm.confirm_optional_non_tty(&prompt, scope_label)? {
+        return Err(CliExitError::cancelled(cli_tr(if enabled {
+            "cli.tools.startup_enable_aborted"
+        } else {
+            "cli.tools.startup_disable_aborted"
+        }))
+        .into());
     }
 
     let events = run_command(backend, CoreCommand::SetStartupEnabled { entry, enabled }).await?;
@@ -173,7 +242,15 @@ async fn set_startup_state(
             CoreEvent::StartupUpdated { id, enabled } => Some((id, enabled)),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit StartupUpdated event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "StartupUpdated")],
+                )
+            )
+        })?;
 
     if json {
         return write_json(
@@ -188,12 +265,21 @@ async fn set_startup_state(
 
     writeln!(
         out,
-        "Startup entry '{updated_id}' is now {}.",
-        if updated_enabled {
-            "enabled"
-        } else {
-            "disabled"
-        }
+        "{}",
+        cli_tr_fmt(
+            "cli.tools.startup_now_state",
+            &[
+                ("id", &updated_id),
+                (
+                    "state",
+                    cli_tr(if updated_enabled {
+                        "cli.common.enabled"
+                    } else {
+                        "cli.common.disabled"
+                    }),
+                ),
+            ],
+        )
     )
     .into_diagnostic()?;
     Ok(())
@@ -222,7 +308,15 @@ pub async fn run_uninstall(
                 CoreEvent::OrphanedAppDataReady(entries) => Some(entries),
                 _ => None,
             })
-            .ok_or_else(|| miette!("backend did not emit OrphanedAppDataReady event"))?;
+            .ok_or_else(|| {
+                miette!(
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.common.missing_backend_event",
+                        &[("event", "OrphanedAppDataReady")],
+                    )
+                )
+            })?;
 
         if let Some(ref filter) = args.app {
             let needle = filter.to_ascii_lowercase();
@@ -243,9 +337,9 @@ pub async fn run_uninstall(
     }
 
     if args.reset {
-        let app_identifier = args
-            .app
-            .ok_or_else(|| miette!("--reset requires an application name or identifier"))?;
+        let app_identifier = args.app.ok_or_else(|| {
+            CliExitError::usage("missing_app", cli_tr("cli.tools.reset_requires_app"))
+        })?;
         return run_app_factory_reset(
             app_identifier,
             args.dry_run,
@@ -273,7 +367,15 @@ pub async fn run_uninstall(
                 CoreEvent::UninstallerReady { apps, remnants } => Some((apps, remnants)),
                 _ => None,
             })
-            .ok_or_else(|| miette!("backend did not emit UninstallerReady event"))?;
+            .ok_or_else(|| {
+                miette!(
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.common.missing_backend_event",
+                        &[("event", "UninstallerReady")],
+                    )
+                )
+            })?;
 
         let output = UninstallerListOutput { apps, remnants };
         if json {
@@ -302,7 +404,15 @@ pub async fn run_uninstall(
                 CoreEvent::UninstallerReady { apps, remnants } => Some((apps, remnants)),
                 _ => None,
             })
-            .ok_or_else(|| miette!("backend did not emit UninstallerReady event"))?;
+            .ok_or_else(|| {
+                miette!(
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.common.missing_backend_event",
+                        &[("event", "UninstallerReady")],
+                    )
+                )
+            })?;
 
         let has_matching_app = !args.remnants_only
             && apps.iter().any(|a| {
@@ -331,7 +441,8 @@ pub async fn run_uninstall(
             }
             writeln!(
                 out,
-                "No matching app or remnants found for '{app_identifier}'."
+                "{}",
+                cli_tr_fmt("cli.tools.no_matching_app", &[("app", &app_identifier)])
             )
             .into_diagnostic()?;
             return Ok(());
@@ -339,15 +450,18 @@ pub async fn run_uninstall(
     }
 
     if mode != DeletionMode::DryRun && !args.yes {
-        let scope = match (args.remnants_only, args.keep_data) {
-            (true, true) => "remnants only, keeping personal data",
-            (true, false) => "remnants only",
-            (false, true) => "application and remnants, keeping personal data",
-            (false, false) => "application and remnants",
-        };
-        let prompt = format!("Proceed to uninstall '{app_identifier}' ({scope})?");
+        let scope = cli_tr(match (args.remnants_only, args.keep_data) {
+            (true, true) => "cli.tools.scope_remnants_keep",
+            (true, false) => "cli.tools.scope_remnants",
+            (false, true) => "cli.tools.scope_app_keep",
+            (false, false) => "cli.tools.scope_app",
+        });
+        let prompt = cli_tr_fmt(
+            "cli.tools.uninstall_prompt",
+            &[("app", &app_identifier), ("scope", scope)],
+        );
         if !confirm.confirm_destructive(&prompt, mode)? {
-            return Err(CliExitError::cancelled("uninstall aborted by user").into());
+            return Err(CliExitError::cancelled(cli_tr("cli.tools.uninstall_aborted")).into());
         }
     }
 
@@ -382,7 +496,15 @@ pub async fn run_uninstall(
         }
     }
 
-    let summary = summary.ok_or_else(|| miette!("backend did not emit CleanCompleted event"))?;
+    let summary = summary.ok_or_else(|| {
+        miette!(
+            "{}",
+            cli_tr_fmt(
+                "cli.common.missing_backend_event",
+                &[("event", "CleanCompleted")],
+            )
+        )
+    })?;
 
     if json {
         write_json(
@@ -397,18 +519,28 @@ pub async fn run_uninstall(
     }
 
     if let Some(ref warning) = official_warning {
-        writeln!(out, "WARNING: {warning}").into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.tools.warning_prefix", &[("warning", warning)])
+        )
+        .into_diagnostic()?;
     }
 
     writeln!(
         out,
-        "Uninstall Summary (session: {}, mode: {:?}, freed: {}, succeeded: {}, skipped: {}, failed: {})",
-        summary.session_id,
-        summary.mode,
-        format_bytes(summary.freed_bytes),
-        summary.succeeded_count,
-        summary.skipped_count,
-        summary.failed_count
+        "{}",
+        cli_tr_fmt(
+            "cli.tools.uninstall_summary",
+            &[
+                ("session", &summary.session_id),
+                ("mode", deletion_mode_label(summary.mode)),
+                ("freed", &format_bytes(summary.freed_bytes)),
+                ("succeeded", &format_number(summary.succeeded_count)),
+                ("skipped", &format_number(summary.skipped_count)),
+                ("failed", &format_number(summary.failed_count)),
+            ],
+        )
     )
     .into_diagnostic()?;
 
@@ -420,8 +552,8 @@ pub async fn run_uninstall(
             .unwrap_or_default();
         writeln!(
             out,
-            "  [{:<7}] {:>10}  {} -> {}{}",
-            o.outcome,
+            "  [{}] {:>10}  {} -> {}{}",
+            pad_display(clean_outcome_label(&o.outcome), 7),
             format_bytes(o.size_bytes),
             o.item_id,
             o.path.display(),
@@ -434,17 +566,25 @@ pub async fn run_uninstall(
         writeln!(out).into_diagnostic()?;
         writeln!(
             out,
-            "== Post-Uninstall Config References ({}) ==",
-            config_refs.len()
+            "{}",
+            cli_tr_fmt(
+                "cli.tools.post_uninstall_refs",
+                &[("count", &format_number(config_refs.len()))],
+            )
         )
         .into_diagnostic()?;
         for r in &config_refs {
             writeln!(
                 out,
-                "  {}:{} (matched: {})",
-                r.file.display(),
-                r.line,
-                r.matched_token
+                "{}",
+                cli_tr_fmt(
+                    "cli.tools.ref_matched_line",
+                    &[
+                        ("file", &r.file.display().to_string()),
+                        ("line", &r.line.to_string()),
+                        ("token", &r.matched_token),
+                    ],
+                )
             )
             .into_diagnostic()?;
         }
@@ -496,7 +636,15 @@ async fn run_uninstall_trace(
                     CoreEvent::InstallBaselineReady(s) => Some(*s),
                     _ => None,
                 })
-                .ok_or_else(|| miette!("backend did not emit InstallBaselineReady event"))?;
+                .ok_or_else(|| {
+                    miette!(
+                        "{}",
+                        cli_tr_fmt(
+                            "cli.common.missing_backend_event",
+                            &[("event", "InstallBaselineReady")],
+                        )
+                    )
+                })?;
 
             if let Some(ref path) = out_path {
                 if let Some(parent) = path.parent()
@@ -514,16 +662,36 @@ async fn run_uninstall_trace(
 
             writeln!(
                 out,
-                "Install Baseline Captured: id={} label={} entries={} roots={} truncated={}",
-                snapshot.id,
-                snapshot.label,
-                snapshot.entries.len(),
-                snapshot.roots.len(),
-                snapshot.truncated
+                "{}",
+                cli_tr_fmt(
+                    "cli.tools.baseline_captured",
+                    &[
+                        ("id", &snapshot.id),
+                        ("label", &snapshot.label),
+                        ("entries", &format_number(snapshot.entries.len())),
+                        ("roots", &format_number(snapshot.roots.len())),
+                        (
+                            "truncated",
+                            cli_tr(if snapshot.truncated {
+                                "cli.common.yes"
+                            } else {
+                                "cli.common.no"
+                            }),
+                        ),
+                    ],
+                )
             )
             .into_diagnostic()?;
             if let Some(path) = out_path {
-                writeln!(out, "  Saved baseline JSON: {}", path.display()).into_diagnostic()?;
+                writeln!(
+                    out,
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.tools.saved_baseline_json",
+                        &[("path", &path.display().to_string())],
+                    )
+                )
+                .into_diagnostic()?;
             }
             Ok(())
         }
@@ -545,7 +713,15 @@ async fn run_uninstall_trace(
                     CoreEvent::InstallDiffReady(r) => Some(*r),
                     _ => None,
                 })
-                .ok_or_else(|| miette!("backend did not emit InstallDiffReady event"))?;
+                .ok_or_else(|| {
+                    miette!(
+                        "{}",
+                        cli_tr_fmt(
+                            "cli.common.missing_backend_event",
+                            &[("event", "InstallDiffReady")],
+                        )
+                    )
+                })?;
 
             if json {
                 return write_json(out, &report);
@@ -561,7 +737,15 @@ async fn run_uninstall_trace(
                     CoreEvent::InstallTracesReady(list) => Some(list),
                     _ => None,
                 })
-                .ok_or_else(|| miette!("backend did not emit InstallTracesReady event"))?;
+                .ok_or_else(|| {
+                    miette!(
+                        "{}",
+                        cli_tr_fmt(
+                            "cli.common.missing_backend_event",
+                            &[("event", "InstallTracesReady")],
+                        )
+                    )
+                })?;
 
             if json {
                 return write_json(out, &traces);
@@ -577,24 +761,41 @@ async fn run_uninstall_trace(
                     CoreEvent::InstallTraceDeleted { id, deleted } => Some((id, deleted)),
                     _ => None,
                 })
-                .ok_or_else(|| miette!("backend did not emit InstallTraceDeleted event"))?;
+                .ok_or_else(|| {
+                    miette!(
+                        "{}",
+                        cli_tr_fmt(
+                            "cli.common.missing_backend_event",
+                            &[("event", "InstallTraceDeleted")],
+                        )
+                    )
+                })?;
 
             let payload = InstallTraceDeletedOutput { id, deleted };
             if !payload.deleted {
                 if !json {
-                    writeln!(out, "Install trace '{}' was not found.", payload.id)
-                        .into_diagnostic()?;
+                    writeln!(
+                        out,
+                        "{}",
+                        cli_tr_fmt("cli.tools.trace_not_found", &[("id", &payload.id)])
+                    )
+                    .into_diagnostic()?;
                 }
                 return Err(CliExitError::not_found(
                     "install_trace_not_found",
-                    format!("install trace '{}' was not found", payload.id),
+                    cli_tr_fmt("cli.tools.trace_not_found_err", &[("id", &payload.id)]),
                 )
                 .into());
             }
             if json {
                 return write_json(out, &payload);
             }
-            writeln!(out, "Deleted install trace '{}'.", payload.id).into_diagnostic()?;
+            writeln!(
+                out,
+                "{}",
+                cli_tr_fmt("cli.tools.trace_deleted", &[("id", &payload.id)])
+            )
+            .into_diagnostic()?;
             Ok(())
         }
     }
@@ -603,19 +804,34 @@ async fn run_uninstall_trace(
 fn write_install_diff_human(out: &mut dyn Write, report: &InstallDiffReport) -> miette::Result<()> {
     writeln!(
         out,
-        "Install Trace Diff: {} (trace_id: {}, added: {}, modified: {}, total_added: {})",
-        report.app_name,
-        report.trace_id,
-        report.added_paths.len(),
-        report.modified_paths.len(),
-        format_bytes(report.total_added_bytes)
+        "{}",
+        cli_tr_fmt(
+            "cli.tools.install_diff_header",
+            &[
+                ("app", &report.app_name),
+                ("id", &report.trace_id),
+                ("added", &format_number(report.added_paths.len())),
+                ("modified", &format_number(report.modified_paths.len())),
+                ("bytes", &format_bytes(report.total_added_bytes)),
+            ],
+        )
     )
     .into_diagnostic()?;
 
+    let dir_tag = cli_tr("cli.tools.tag_dir");
+    let file_tag = cli_tr("cli.tools.tag_file");
     if !report.added_paths.is_empty() {
-        writeln!(out, "  Added Paths ({}):", report.added_paths.len()).into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt(
+                "cli.tools.added_paths_header",
+                &[("count", &format_number(report.added_paths.len()))],
+            )
+        )
+        .into_diagnostic()?;
         for entry in report.added_paths.iter().take(50) {
-            let kind = if entry.is_dir { "DIR " } else { "FILE" };
+            let kind = if entry.is_dir { dir_tag } else { file_tag };
             writeln!(
                 out,
                 "    [{kind}] {:>10}  {}",
@@ -627,9 +843,17 @@ fn write_install_diff_human(out: &mut dyn Write, report: &InstallDiffReport) -> 
     }
 
     if !report.modified_paths.is_empty() {
-        writeln!(out, "  Modified Paths ({}):", report.modified_paths.len()).into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt(
+                "cli.tools.modified_paths_header",
+                &[("count", &format_number(report.modified_paths.len()))],
+            )
+        )
+        .into_diagnostic()?;
         for entry in report.modified_paths.iter().take(50) {
-            let kind = if entry.is_dir { "DIR " } else { "FILE" };
+            let kind = if entry.is_dir { dir_tag } else { file_tag };
             writeln!(
                 out,
                 "    [{kind}] {:>10}  {}",
@@ -647,27 +871,41 @@ fn write_install_traces_list_human(
     out: &mut dyn Write,
     traces: &[InstallTraceRecord],
 ) -> miette::Result<()> {
-    writeln!(out, "Saved Install Traces ({})", traces.len()).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.tools.traces_list_header",
+            &[("count", &format_number(traces.len()))],
+        )
+    )
+    .into_diagnostic()?;
     if traces.is_empty() {
-        writeln!(out, "(no install traces recorded)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.tools.traces_empty")).into_diagnostic()?;
         return Ok(());
     }
     writeln!(
         out,
-        "{:<24} {:<20} {:>7} {:>8} {:>12}  CREATED",
-        "TRACE ID", "APP NAME", "ADDED", "MODIFIED", "ADDED BYTES"
+        "{} {} {:>7} {:>8} {:>12}  {}",
+        pad_display(cli_tr("cli.tools.col_trace_id"), 24),
+        pad_display(cli_tr("cli.tools.col_app_name"), 20),
+        cli_tr("cli.tools.col_added"),
+        cli_tr("cli.tools.col_modified"),
+        cli_tr("cli.tools.col_added_bytes"),
+        cli_tr("cli.tools.col_created"),
     )
     .into_diagnostic()?;
+    let lang = current_cli_lang();
     for t in traces {
         writeln!(
             out,
             "{} {} {:>7} {:>8} {:>12}  {}",
             pad_display(&t.id, 24),
             pad_display(&t.app_name, 20),
-            t.added_paths.len(),
-            t.modified_paths.len(),
+            format_number(t.added_paths.len()),
+            format_number(t.modified_paths.len()),
             format_bytes(t.total_added_bytes),
-            t.created_at.format("%Y-%m-%d %H:%M")
+            format_datetime(lang, t.created_at)
         )
         .into_diagnostic()?;
     }
@@ -675,27 +913,44 @@ fn write_install_traces_list_human(
 }
 
 fn write_startup_human(out: &mut dyn Write, entries: &[StartupEntry]) -> miette::Result<()> {
-    writeln!(out, "Startup Applications & Services ({})", entries.len()).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.tools.startup_header",
+            &[("count", &format_number(entries.len()))],
+        )
+    )
+    .into_diagnostic()?;
     if entries.is_empty() {
-        writeln!(out, "(no startup entries detected)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.tools.startup_empty")).into_diagnostic()?;
         return Ok(());
     }
 
     writeln!(
         out,
-        "{:<8} {:<24} {:<22} {:<16} COMMAND",
-        "STATE", "ID", "NAME", "BACKEND"
+        "{} {} {} {} {}",
+        pad_display(cli_tr("cli.tools.col_state"), 8),
+        pad_display(cli_tr("cli.scan.col_id"), 24),
+        pad_display(cli_tr("cli.tools.col_name"), 22),
+        pad_display(cli_tr("cli.tools.col_backend"), 16),
+        cli_tr("cli.tools.col_command"),
     )
     .into_diagnostic()?;
 
     for entry in entries {
+        let state = cli_tr(if entry.enabled {
+            "cli.common.enabled"
+        } else {
+            "cli.common.disabled"
+        });
         writeln!(
             out,
-            "{:<8} {} {} {:<16} {}",
-            if entry.enabled { "enabled" } else { "disabled" },
+            "{} {} {} {} {}",
+            pad_display(state, 8),
             pad_display(&entry.id, 24),
             pad_display(&entry.name, 22),
-            format!("{:?}", entry.backend),
+            pad_display(startup_backend_label(entry.backend), 16),
             entry.command
         )
         .into_diagnostic()?;
@@ -707,14 +962,26 @@ fn write_uninstaller_list_human(
     out: &mut dyn Write,
     output: &UninstallerListOutput,
 ) -> miette::Result<()> {
-    writeln!(out, "== Installed Applications ({}) ==", output.apps.len()).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.tools.apps_header",
+            &[("count", &format_number(output.apps.len()))],
+        )
+    )
+    .into_diagnostic()?;
     if output.apps.is_empty() {
-        writeln!(out, "(none detected)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.tools.none_detected")).into_diagnostic()?;
     } else {
         writeln!(
             out,
-            "{:<26} {:<24} {:<12} {:<10} VERSION",
-            "NAME", "IDENTIFIER", "SOURCE", "SIZE"
+            "{} {} {} {} {}",
+            pad_display(cli_tr("cli.tools.col_name"), 26),
+            pad_display(cli_tr("cli.tools.col_identifier"), 24),
+            pad_display(cli_tr("cli.tools.col_source"), 12),
+            pad_display(cli_tr("cli.scan.col_size"), 10),
+            cli_tr("cli.tools.col_version"),
         )
         .into_diagnostic()?;
         for app in &output.apps {
@@ -724,11 +991,11 @@ fn write_uninstaller_list_human(
                 .unwrap_or_else(|| "-".to_string());
             writeln!(
                 out,
-                "{} {} {:<12} {:<10} {}",
+                "{} {} {} {} {}",
                 pad_display(&app.name, 26),
                 pad_display(&app.identifier, 24),
-                format!("{:?}", app.source),
-                size,
+                pad_display(app_source_label(app.source), 12),
+                pad_display(&size, 10),
                 app.version.as_deref().unwrap_or("-")
             )
             .into_diagnostic()?;
@@ -736,17 +1003,33 @@ fn write_uninstaller_list_human(
     }
 
     writeln!(out).into_diagnostic()?;
-    writeln!(out, "== Detected Remnants ({}) ==", output.remnants.len()).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.tools.remnants_header",
+            &[("count", &format_number(output.remnants.len()))],
+        )
+    )
+    .into_diagnostic()?;
     if output.remnants.is_empty() {
-        writeln!(out, "(none detected)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.tools.none_detected")).into_diagnostic()?;
     } else {
-        writeln!(out, "{:<20} {:<12} {:>10}  PATH", "APP", "KIND", "SIZE").into_diagnostic()?;
+        writeln!(
+            out,
+            "{} {} {:>10}  {}",
+            pad_display(cli_tr("cli.tools.col_app"), 20),
+            pad_display(cli_tr("cli.tools.col_kind"), 12),
+            cli_tr("cli.scan.col_size"),
+            cli_tr("cli.scan.col_path"),
+        )
+        .into_diagnostic()?;
         for rem in &output.remnants {
             writeln!(
                 out,
-                "{} {:<12} {:>10}  {}",
+                "{} {} {:>10}  {}",
                 pad_display(&rem.app_name, 20),
-                format!("{:?}", rem.kind),
+                pad_display(remnant_kind_label(rem.kind), 12),
                 format_bytes(rem.size_bytes),
                 rem.path.display()
             )
@@ -759,10 +1042,10 @@ fn write_uninstaller_list_human(
 
 pub(crate) fn format_confidence_tag(confidence: RemnantConfidence) -> &'static str {
     match confidence {
-        RemnantConfidence::Definite => "[Definite]",
-        RemnantConfidence::High => "[High]",
-        RemnantConfidence::Medium => "[Medium]",
-        RemnantConfidence::Low => "[Low]",
+        RemnantConfidence::Definite => cli_tr("cli.tools.conf_definite"),
+        RemnantConfidence::High => cli_tr("cli.tools.conf_high"),
+        RemnantConfidence::Medium => cli_tr("cli.tools.conf_medium"),
+        RemnantConfidence::Low => cli_tr("cli.tools.conf_low"),
     }
 }
 
@@ -773,31 +1056,41 @@ fn write_orphaned_app_data_human(
     let total_bytes: u64 = entries.iter().map(|e| e.size_bytes).sum();
     writeln!(
         out,
-        "== Orphaned App Data ({}, total: {}) ==",
-        entries.len(),
-        format_bytes(total_bytes)
+        "{}",
+        cli_tr_fmt(
+            "cli.tools.orphaned_header",
+            &[
+                ("count", &format_number(entries.len())),
+                ("total", &format_bytes(total_bytes)),
+            ],
+        )
     )
     .into_diagnostic()?;
 
     if entries.is_empty() {
-        writeln!(out, "(no orphaned app data detected)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.tools.orphaned_empty")).into_diagnostic()?;
         return Ok(());
     }
 
     writeln!(
         out,
-        "{:<10} {:<20} {:<12} {:>10}  {:<36}  REASON",
-        "CONFIDENCE", "APP", "KIND", "SIZE", "PATH"
+        "{} {} {} {:>10}  {}  {}",
+        pad_display(cli_tr("cli.tools.col_confidence"), 10),
+        pad_display(cli_tr("cli.tools.col_app"), 20),
+        pad_display(cli_tr("cli.tools.col_kind"), 12),
+        cli_tr("cli.scan.col_size"),
+        pad_display(cli_tr("cli.scan.col_path"), 36),
+        cli_tr("cli.tools.col_reason"),
     )
     .into_diagnostic()?;
 
     for entry in entries {
         writeln!(
             out,
-            "{:<10} {} {:<12} {:>10}  {}  {}",
-            format_confidence_tag(entry.confidence),
+            "{} {} {} {:>10}  {}  {}",
+            pad_display(format_confidence_tag(entry.confidence), 10),
             pad_display(&entry.app_guess, 20),
-            format!("{:?}", entry.kind),
+            pad_display(remnant_kind_label(entry.kind), 12),
             format_bytes(entry.size_bytes),
             pad_display(&entry.path.display().to_string(), 36),
             entry.reason
@@ -824,7 +1117,15 @@ async fn run_app_factory_reset(
             CoreEvent::UninstallerReady { apps, .. } => Some(apps),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit UninstallerReady event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "UninstallerReady")],
+                )
+            )
+        })?;
 
     let matched_app = apps
         .into_iter()
@@ -856,9 +1157,17 @@ async fn run_app_factory_reset(
             CoreEvent::AppFactoryResetReady { app, remnants } => Some((*app, remnants)),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit AppFactoryResetReady event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "AppFactoryResetReady")],
+                )
+            )
+        })?;
 
-    let scope = format!("factory-reset '{}' remnants", app.name);
+    let scope = cli_tr_fmt("cli.tools.scope_factory_reset", &[("app", &app.name)]);
     let summary = execute_remnant_trash(&remnants, dry_run, yes, &scope, backend, confirm).await?;
 
     if json {
@@ -872,11 +1181,18 @@ async fn run_app_factory_reset(
             },
         )?;
     } else {
+        let rems_str = cli_tr_plural_fmt(
+            "cli.unit.remnants",
+            remnants.len(),
+            &[("count", &format_number(remnants.len()))],
+        );
         writeln!(
             out,
-            "App Factory Reset: {} (remnants: {})",
-            app.name,
-            remnants.len()
+            "{}",
+            cli_tr_fmt(
+                "cli.tools.factory_reset_header",
+                &[("app", &app.name), ("remnants", &rems_str)],
+            )
         )
         .into_diagnostic()?;
         write_remnant_preview_human(out, &remnants)?;
@@ -909,9 +1225,20 @@ async fn run_forced_uninstall(
             CoreEvent::ForcedUninstallReady { target, remnants } => Some((target, remnants)),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit ForcedUninstallReady event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "ForcedUninstallReady")],
+                )
+            )
+        })?;
 
-    let scope = format!("force-uninstall '{}'", resolved_target.display());
+    let scope = cli_tr_fmt(
+        "cli.tools.scope_force_uninstall",
+        &[("target", &resolved_target.display().to_string())],
+    );
     let summary = execute_remnant_trash(&remnants, dry_run, yes, &scope, backend, confirm).await?;
 
     if json {
@@ -927,9 +1254,14 @@ async fn run_forced_uninstall(
     } else {
         writeln!(
             out,
-            "Forced Uninstall: {} (targets: {})",
-            resolved_target.display(),
-            remnants.len()
+            "{}",
+            cli_tr_fmt(
+                "cli.tools.forced_uninstall_header",
+                &[
+                    ("target", &resolved_target.display().to_string()),
+                    ("count", &format_number(remnants.len())),
+                ],
+            )
         )
         .into_diagnostic()?;
         write_remnant_preview_human(out, &remnants)?;
@@ -953,13 +1285,25 @@ async fn execute_remnant_trash(
         let total_bytes: u64 = items
             .iter()
             .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
-        let prompt = format!(
-            "Proceed to {scope} — move {} item(s) ({}) to Trash?",
+        let items_str = cli_tr_plural_fmt(
+            "cli.unit.items",
             items.len(),
-            format_bytes(total_bytes)
+            &[("count", &format_number(items.len()))],
+        );
+        let prompt = cli_tr_fmt(
+            "cli.tools.remnant_trash_prompt",
+            &[
+                ("scope", scope),
+                ("items", &items_str),
+                ("bytes", &format_bytes(total_bytes)),
+            ],
         );
         if !confirm.confirm_destructive(&prompt, DeletionMode::Trash)? {
-            return Err(miette!("{scope} aborted by user"));
+            return Err(CliExitError::cancelled(cli_tr_fmt(
+                "cli.tools.scope_aborted",
+                &[("scope", scope)],
+            ))
+            .into());
         }
     }
 
@@ -981,16 +1325,24 @@ async fn execute_remnant_trash(
 
 fn write_remnant_preview_human(out: &mut dyn Write, remnants: &[AppRemnant]) -> miette::Result<()> {
     if remnants.is_empty() {
-        writeln!(out, "(no matching remnants found)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.tools.remnant_preview_empty")).into_diagnostic()?;
         return Ok(());
     }
-    writeln!(out, "{:<20} {:<12} {:>10}  PATH", "APP", "KIND", "SIZE").into_diagnostic()?;
+    writeln!(
+        out,
+        "{} {} {:>10}  {}",
+        pad_display(cli_tr("cli.tools.col_app"), 20),
+        pad_display(cli_tr("cli.tools.col_kind"), 12),
+        cli_tr("cli.scan.col_size"),
+        cli_tr("cli.scan.col_path"),
+    )
+    .into_diagnostic()?;
     for rem in remnants {
         writeln!(
             out,
-            "{} {:<12} {:>10}  {}",
+            "{} {} {:>10}  {}",
             pad_display(&rem.app_name, 20),
-            format!("{:?}", rem.kind),
+            pad_display(remnant_kind_label(rem.kind), 12),
             format_bytes(rem.size_bytes),
             rem.path.display()
         )
@@ -1016,7 +1368,15 @@ pub async fn run_privacy(
                     CoreEvent::BrowserDomainStorageReady(list) => Some(list),
                     _ => None,
                 })
-                .ok_or_else(|| miette!("backend did not emit BrowserDomainStorageReady event"))?;
+                .ok_or_else(|| {
+                    miette!(
+                        "{}",
+                        cli_tr_fmt(
+                            "cli.common.missing_backend_event",
+                            &[("event", "BrowserDomainStorageReady")],
+                        )
+                    )
+                })?;
 
             if json {
                 return write_json(out, &entries);
@@ -1035,7 +1395,15 @@ pub async fn run_privacy(
                     CoreEvent::OsTracesReady(list) => Some(list),
                     _ => None,
                 })
-                .ok_or_else(|| miette!("backend did not emit OsTracesReady event"))?;
+                .ok_or_else(|| {
+                    miette!(
+                        "{}",
+                        cli_tr_fmt(
+                            "cli.common.missing_backend_event",
+                            &[("event", "OsTracesReady")],
+                        )
+                    )
+                })?;
 
             if !clean {
                 if json {
@@ -1055,13 +1423,17 @@ pub async fn run_privacy(
                 let total_bytes: u64 = items
                     .iter()
                     .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
-                let prompt = format!(
-                    "Move {} OS activity trace item(s) ({}) to Trash?",
+                let items_str = cli_tr_plural_fmt(
+                    "cli.unit.items",
                     items.len(),
-                    format_bytes(total_bytes)
+                    &[("count", &format_number(items.len()))],
+                );
+                let prompt = cli_tr_fmt(
+                    "cli.tools.traces_clean_prompt",
+                    &[("items", &items_str), ("bytes", &format_bytes(total_bytes))],
                 );
                 if !confirm.confirm_destructive(&prompt, mode)? {
-                    return Err(miette!("privacy traces clean aborted by user"));
+                    return Err(CliExitError::cancelled(cli_tr("cli.tools.traces_aborted")).into());
                 }
             }
 
@@ -1091,35 +1463,57 @@ pub async fn run_privacy(
 }
 
 fn write_os_traces_human(out: &mut dyn Write, entries: &[OsTraceEntry]) -> miette::Result<()> {
-    writeln!(out, "OS Activity Traces ({} entry/entries)", entries.len()).into_diagnostic()?;
+    let entries_str = cli_tr_plural_fmt(
+        "cli.unit.entries",
+        entries.len(),
+        &[("count", &format_number(entries.len()))],
+    );
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt("cli.tools.os_traces_header", &[("entries", &entries_str)])
+    )
+    .into_diagnostic()?;
     if entries.is_empty() {
-        writeln!(out, "(no OS activity traces detected)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.tools.os_traces_empty")).into_diagnostic()?;
         return Ok(());
     }
 
     writeln!(
         out,
-        "{:<10} {:<22} {:>10} {:<28} PATH",
-        "CLEANABLE", "KIND", "SIZE", "NAME"
+        "{} {} {:>10} {} {}",
+        pad_display(cli_tr("cli.tools.col_cleanable"), 10),
+        pad_display(cli_tr("cli.tools.col_kind"), 22),
+        cli_tr("cli.scan.col_size"),
+        pad_display(cli_tr("cli.tools.col_name"), 28),
+        cli_tr("cli.scan.col_path"),
     )
     .into_diagnostic()?;
     for entry in entries {
         writeln!(
             out,
-            "{:<10} {} {:>10} {} {}",
-            if entry.safe_to_clean {
-                "yes"
-            } else {
-                "audit-only"
-            },
-            pad_display(&format!("{:?}", entry.kind), 22),
+            "{} {} {:>10} {} {}",
+            pad_display(
+                cli_tr(if entry.safe_to_clean {
+                    "cli.common.yes"
+                } else {
+                    "cli.tools.audit_only"
+                }),
+                10,
+            ),
+            pad_display(os_trace_kind_label(entry.kind), 22),
             format_bytes(entry.size_bytes),
             pad_display(&entry.name, 28),
             entry.path.display()
         )
         .into_diagnostic()?;
         if !entry.note.is_empty() {
-            writeln!(out, "           Note: {}", entry.note).into_diagnostic()?;
+            writeln!(
+                out,
+                "{}",
+                cli_tr_fmt("cli.tools.note_indent", &[("note", &entry.note)])
+            )
+            .into_diagnostic()?;
         }
     }
     Ok(())
@@ -1150,7 +1544,7 @@ pub async fn run_scrub(
     if resolved_paths.is_empty() {
         return Err(CliExitError::usage(
             "scrub_missing_paths",
-            "no target paths provided (pass positional <PATHS>... or non-empty --paths-from)",
+            cli_tr("cli.tools.scrub_missing_paths"),
         )
         .into());
     }
@@ -1165,7 +1559,15 @@ pub async fn run_scrub(
                     CoreEvent::FileMetadataReady(r) => Some(*r),
                     _ => None,
                 })
-                .ok_or_else(|| miette!("backend did not emit FileMetadataReady event"))?;
+                .ok_or_else(|| {
+                    miette!(
+                        "{}",
+                        cli_tr_fmt(
+                            "cli.common.missing_backend_event",
+                            &[("event", "FileMetadataReady")],
+                        )
+                    )
+                })?;
             reports.push(report);
         }
 
@@ -1176,12 +1578,14 @@ pub async fn run_scrub(
     }
 
     if !args.dry_run && !args.yes {
-        let prompt = format!(
-            "Losslessly scrub embedded metadata from {} file(s)?",
-            resolved_paths.len()
+        let files_str = cli_tr_plural_fmt(
+            "cli.unit.files",
+            resolved_paths.len(),
+            &[("count", &format_number(resolved_paths.len()))],
         );
+        let prompt = cli_tr_fmt("cli.tools.scrub_prompt", &[("files", &files_str)]);
         if !confirm.confirm_action(&prompt, "metadata scrub")? {
-            return Err(CliExitError::cancelled("metadata scrub aborted by user").into());
+            return Err(CliExitError::cancelled(cli_tr("cli.tools.scrub_aborted")).into());
         }
     }
 
@@ -1199,7 +1603,15 @@ pub async fn run_scrub(
             CoreEvent::MetadataScrubCompleted(res) => Some(res),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit MetadataScrubCompleted event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "MetadataScrubCompleted")],
+                )
+            )
+        })?;
 
     if json {
         return write_json(out, &results);
@@ -1211,32 +1623,56 @@ fn write_metadata_inspect_human(
     out: &mut dyn Write,
     reports: &[FileMetadataReport],
 ) -> miette::Result<()> {
+    let files_str = cli_tr_plural_fmt(
+        "cli.unit.files",
+        reports.len(),
+        &[("count", &format_number(reports.len()))],
+    );
     writeln!(
         out,
-        "Embedded File Metadata Inspection ({} file(s))",
-        reports.len()
+        "{}",
+        cli_tr_fmt("cli.tools.inspect_header", &[("files", &files_str)])
     )
     .into_diagnostic()?;
     for report in reports {
         writeln!(
             out,
-            "  {} [{:?}, gps={}, removable={}, scrub_supported={}]",
-            report.path.display(),
-            report.format,
-            if report.has_gps { "yes" } else { "no" },
-            format_bytes(report.removable_bytes),
-            if report.supported_for_scrub {
-                "yes"
-            } else {
-                "no"
-            }
+            "{}",
+            cli_tr_fmt(
+                "cli.tools.inspect_file_line",
+                &[
+                    ("path", &report.path.display().to_string()),
+                    ("format", &format!("{:?}", report.format)),
+                    (
+                        "gps",
+                        cli_tr(if report.has_gps {
+                            "cli.common.yes"
+                        } else {
+                            "cli.common.no"
+                        }),
+                    ),
+                    ("removable", &format_bytes(report.removable_bytes)),
+                    (
+                        "supported",
+                        cli_tr(if report.supported_for_scrub {
+                            "cli.common.yes"
+                        } else {
+                            "cli.common.no"
+                        }),
+                    ),
+                ],
+            )
         )
         .into_diagnostic()?;
         if report.findings.is_empty() {
-            writeln!(out, "    (no embedded metadata findings)").into_diagnostic()?;
+            writeln!(out, "{}", cli_tr("cli.tools.inspect_empty")).into_diagnostic()?;
         } else {
             for f in &report.findings {
-                let tag = if f.sensitive { "[SENSITIVE] " } else { "" };
+                let tag = if f.sensitive {
+                    cli_tr("cli.tools.tag_sensitive")
+                } else {
+                    ""
+                };
                 writeln!(out, "    - {tag}{}: {}", f.key, f.summary).into_diagnostic()?;
             }
         }
@@ -1248,25 +1684,40 @@ fn write_metadata_scrub_human(
     out: &mut dyn Write,
     results: &[MetadataScrubResult],
 ) -> miette::Result<()> {
-    writeln!(out, "File Metadata Scrub ({} file(s))", results.len()).into_diagnostic()?;
+    let files_str = cli_tr_plural_fmt(
+        "cli.unit.files",
+        results.len(),
+        &[("count", &format_number(results.len()))],
+    );
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt("cli.tools.scrub_header", &[("files", &files_str)])
+    )
+    .into_diagnostic()?;
     for res in results {
-        let status = if res.dry_run {
-            "DryRun"
+        let status = cli_tr(if res.dry_run {
+            "cli.tools.scrub_status_dry"
         } else if res.scrubbed {
-            "Scrubbed"
+            "cli.tools.scrub_status_ok"
         } else {
-            "Skipped"
-        };
+            "cli.tools.scrub_status_skip"
+        });
         writeln!(
             out,
-            "  [{:<8}] [{:?}] {} -> {} (chunks removed: {}) {} ({})",
-            status,
-            res.format,
-            format_bytes(res.bytes_before),
-            format_bytes(res.bytes_after),
-            res.chunks_removed,
-            res.path.display(),
-            res.note
+            "{}",
+            cli_tr_fmt(
+                "cli.tools.scrub_result_line",
+                &[
+                    ("status", status),
+                    ("format", &format!("{:?}", res.format)),
+                    ("before", &format_bytes(res.bytes_before)),
+                    ("after", &format_bytes(res.bytes_after)),
+                    ("chunks", &format_number(res.chunks_removed)),
+                    ("path", &res.path.display().to_string()),
+                    ("note", &res.note),
+                ],
+            )
         )
         .into_diagnostic()?;
     }
@@ -1296,7 +1747,15 @@ pub async fn run_sanitize(
                     CoreEvent::VolumeSanitizationReady(p) => Some(p),
                     _ => None,
                 })
-                .ok_or_else(|| miette!("backend did not emit VolumeSanitizationReady event"))?;
+                .ok_or_else(|| {
+                    miette!(
+                        "{}",
+                        cli_tr_fmt(
+                            "cli.common.missing_backend_event",
+                            &[("event", "VolumeSanitizationReady")],
+                        )
+                    )
+                })?;
 
             if json {
                 return write_json(out, &profile);
@@ -1312,25 +1771,65 @@ fn write_sanitize_probe_human(
     profile: &VolumeSanitizationProfile,
 ) -> miette::Result<()> {
     let ssd_str = match profile.is_ssd {
-        Some(true) => "yes (SSD/NVMe)",
-        Some(false) => "no (rotational HDD)",
-        None => "unknown",
+        Some(true) => cli_tr("cli.tools.ssd_yes"),
+        Some(false) => cli_tr("cli.tools.ssd_no"),
+        None => cli_tr("monitor.smart_unknown"),
     };
-    writeln!(out, "Volume Sanitization Probe: {}", path.display()).into_diagnostic()?;
     writeln!(
         out,
-        "  Filesystem:    {}",
-        profile.filesystem.as_deref().unwrap_or("unknown")
+        "{}",
+        cli_tr_fmt(
+            "cli.tools.sanitize_header",
+            &[("path", &path.display().to_string())],
+        )
     )
     .into_diagnostic()?;
-    writeln!(out, "  Solid-State:   {ssd_str}").into_diagnostic()?;
     writeln!(
         out,
-        "  Copy-on-Write: {}",
-        if profile.is_cow_fs { "yes" } else { "no" }
+        "{}",
+        cli_tr_fmt(
+            "cli.tools.sanitize_fs",
+            &[(
+                "fs",
+                profile
+                    .filesystem
+                    .as_deref()
+                    .unwrap_or_else(|| cli_tr("monitor.smart_unknown")),
+            )],
+        )
     )
     .into_diagnostic()?;
-    writeln!(out, "  NIST Guidance: {}", profile.nist_guidance).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt("cli.tools.sanitize_ssd", &[("ssd", ssd_str)])
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.tools.sanitize_cow",
+            &[(
+                "cow",
+                cli_tr(if profile.is_cow_fs {
+                    "cli.common.yes"
+                } else {
+                    "cli.common.no"
+                }),
+            )],
+        )
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.tools.sanitize_nist",
+            &[("guidance", &profile.nist_guidance)],
+        )
+    )
+    .into_diagnostic()?;
     Ok(())
 }
 
@@ -1338,16 +1837,31 @@ fn write_privacy_domains_human(
     out: &mut dyn Write,
     entries: &[DomainStorageEntry],
 ) -> miette::Result<()> {
-    writeln!(out, "Browser Domain Storage ({} domain(s))", entries.len()).into_diagnostic()?;
+    let domains_str = cli_tr_plural_fmt(
+        "cli.unit.domains",
+        entries.len(),
+        &[("count", &format_number(entries.len()))],
+    );
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt("cli.tools.domains_header", &[("domains", &domains_str)])
+    )
+    .into_diagnostic()?;
     if entries.is_empty() {
-        writeln!(out, "(no browser domain storage found)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.tools.domains_empty")).into_diagnostic()?;
         return Ok(());
     }
 
     writeln!(
         out,
-        "{:<28} {:<20} {:>8} {:>12} {:<12} SUGGESTED LOGIN",
-        "DOMAIN", "BROWSERS", "COOKIES", "STORAGE", "ALLOWLISTED"
+        "{} {} {:>8} {:>12} {} {}",
+        pad_display(cli_tr("cli.tools.col_domain"), 28),
+        pad_display(cli_tr("cli.tools.col_browsers"), 20),
+        cli_tr("cli.tools.col_cookies"),
+        cli_tr("cli.tools.col_storage"),
+        pad_display(cli_tr("cli.tools.col_allowlisted"), 12),
+        cli_tr("cli.tools.col_login"),
     )
     .into_diagnostic()?;
     for entry in entries {
@@ -1358,17 +1872,24 @@ fn write_privacy_domains_human(
         };
         writeln!(
             out,
-            "{} {} {:>8} {:>12} {:<12} {}",
+            "{} {} {:>8} {:>12} {} {}",
             pad_display(&entry.domain, 28),
             pad_display(&browsers, 20),
-            entry.cookie_count,
+            format_number(entry.cookie_count),
             format_bytes(entry.total_bytes),
-            if entry.is_allowlisted { "yes" } else { "no" },
-            if entry.is_suggested_login {
-                "yes"
+            pad_display(
+                cli_tr(if entry.is_allowlisted {
+                    "cli.common.yes"
+                } else {
+                    "cli.common.no"
+                }),
+                12,
+            ),
+            cli_tr(if entry.is_suggested_login {
+                "cli.common.yes"
             } else {
-                "no"
-            }
+                "cli.common.no"
+            }),
         )
         .into_diagnostic()?;
     }
@@ -1391,7 +1912,15 @@ pub async fn run_extensions(
                     CoreEvent::BrowserExtensionsReady(list) => Some(list),
                     _ => None,
                 })
-                .ok_or_else(|| miette!("backend did not emit BrowserExtensionsReady event"))?;
+                .ok_or_else(|| {
+                    miette!(
+                        "{}",
+                        cli_tr_fmt(
+                            "cli.common.missing_backend_event",
+                            &[("event", "BrowserExtensionsReady")],
+                        )
+                    )
+                })?;
 
             if json {
                 return write_json(out, &extensions);
@@ -1405,28 +1934,39 @@ fn write_extensions_human(
     out: &mut dyn Write,
     extensions: &[BrowserExtensionInfo],
 ) -> miette::Result<()> {
+    let exts_str = cli_tr_plural_fmt(
+        "cli.unit.extensions",
+        extensions.len(),
+        &[("count", &format_number(extensions.len()))],
+    );
     writeln!(
         out,
-        "Browser Extensions ({} extension(s))",
-        extensions.len()
+        "{}",
+        cli_tr_fmt("cli.tools.extensions_header", &[("extensions", &exts_str)])
     )
     .into_diagnostic()?;
     if extensions.is_empty() {
-        writeln!(out, "(no browser extensions detected)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.tools.extensions_empty")).into_diagnostic()?;
         return Ok(());
     }
 
     writeln!(
         out,
-        "{:<10} {:<16} {:<28} {:<12} {:>10} {:<9} HIGH-RISK FLAGS",
-        "BROWSER", "PROFILE", "NAME", "VERSION", "SIZE", "STATE"
+        "{} {} {} {} {:>10} {} {}",
+        pad_display(cli_tr("cli.tools.col_browser"), 10),
+        pad_display(cli_tr("cli.tools.col_profile"), 16),
+        pad_display(cli_tr("cli.tools.col_name"), 28),
+        pad_display(cli_tr("cli.tools.col_version"), 12),
+        cli_tr("cli.scan.col_size"),
+        pad_display(cli_tr("cli.tools.col_state"), 9),
+        cli_tr("cli.tools.col_risk_flags"),
     )
     .into_diagnostic()?;
     for ext in extensions {
         let state = match ext.enabled {
-            Some(true) => "enabled",
-            Some(false) => "disabled",
-            None => "unknown",
+            Some(true) => cli_tr("cli.common.enabled"),
+            Some(false) => cli_tr("cli.common.disabled"),
+            None => cli_tr("monitor.smart_unknown"),
         };
         let flags = if ext.risk_flags.is_empty() {
             "-".to_string()
@@ -1435,13 +1975,13 @@ fn write_extensions_human(
         };
         writeln!(
             out,
-            "{} {} {} {} {:>10} {:<9} {}",
+            "{} {} {} {} {:>10} {} {}",
             pad_display(&ext.browser, 10),
             pad_display(&ext.profile, 16),
             pad_display(&ext.name, 28),
             pad_display(&ext.version, 12),
             format_bytes(ext.size_bytes),
-            state,
+            pad_display(state, 9),
             flags
         )
         .into_diagnostic()?;

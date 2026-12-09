@@ -13,11 +13,11 @@ use crate::app::{
     AppState, FocusPane, OrphanConfidenceFilter, UiModelLabelExt, UpgradeManagerFilter, clamp_index,
 };
 use crate::components::widgets::{
-    FilterPillSpec, SortBarSpec, compute_viewport_window, format_bytes, format_remnant_kind_label,
-    glyphs, render_filter_and_sort_strip, render_inline_search_bar, render_windowed_list,
-    render_windowed_table,
+    FilterPillSpec, SortBarSpec, compute_viewport_window, format_bytes_for,
+    format_remnant_kind_label, glyphs, render_filter_and_sort_strip, render_inline_search_bar,
+    render_windowed_list, render_windowed_table,
 };
-use crate::i18n::{tr, tr_fmt, tr_pick};
+use crate::i18n::{format_date, tr, tr_args, tr_fmt, tr_plural_fmt};
 
 pub(super) fn render_upgrades(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let show_split = state.last_layout_tier.shows_inspector();
@@ -140,14 +140,11 @@ pub(super) fn render_upgrades_master(frame: &mut Frame<'_>, area: Rect, state: &
         };
         let dry_badge = if state.upgrade_dry_run {
             Span::styled(
-                tr_pick(lang, " [D] DRY-RUN ", " [D] CHẠY THỬ "),
+                tr(lang, "tui.tools.d_dry_run"),
                 palette.pill_warning_style(),
             )
         } else {
-            Span::styled(
-                tr_pick(lang, " [D] LIVE ", " [D] CHẠY THẬT "),
-                palette.pill_secondary_style(),
-            )
+            Span::styled(tr(lang, "tui.tools.d_live"), palette.pill_secondary_style())
         };
         let filter_badge = Span::styled(
             format!(
@@ -165,11 +162,7 @@ pub(super) fn render_upgrades_master(frame: &mut Frame<'_>, area: Rect, state: &
                 filter_badge,
                 Span::raw(" "),
                 Span::styled(
-                    tr_pick(
-                        lang,
-                        "[Enter] Apply · [p] Pin · [e] Bundle · [b] Diff",
-                        "[Enter] Nâng · [p] Ghim · [e] Gói · [b] So sánh",
-                    ),
+                    tr(lang, "tui.tools.enter_apply_p_pin_e"),
                     Style::default().fg(palette.info),
                 ),
             ]),
@@ -265,7 +258,7 @@ pub(super) fn render_upgrades_master(frame: &mut Frame<'_>, area: Rect, state: &
                     Style::default().fg(palette.warning),
                 ),
                 UpgradeDecision::SkippedFiltered => (
-                    tr_pick(lang, "Filtered", "Đã lọc").to_string(),
+                    tr(lang, "tui.tools.filtered").to_string(),
                     palette.muted_style(),
                 ),
                 UpgradeDecision::ManualOnly { .. } => (
@@ -340,10 +333,7 @@ pub(super) fn render_upgrades_master(frame: &mut Frame<'_>, area: Rect, state: &
         .collect();
     drop(items);
     let materialized_count = windowed_rows.len();
-    let (hdr_mgr, hdr_status) = (
-        tr_pick(lang, "Manager", "Trình quản lý"),
-        tr_pick(lang, "Status", "Trạng thái"),
-    );
+    let (hdr_mgr, hdr_status) = (tr(lang, "gui.disk.manager"), tr(lang, "gui.sort.status"));
     let table = Table::new(
         windowed_rows,
         [
@@ -450,10 +440,10 @@ pub(super) fn render_upgrades_inspector(
         ver_line.push(Span::raw(format!(" · {}", tr(lang, bucket_key))));
         lines.push(Line::from(ver_line));
         let (lbl_cmd, lbl_released, lbl_notes, lbl_filtered) = (
-            tr_pick(lang, "Command", "Lệnh"),
-            tr_pick(lang, "Released", "Phát hành"),
-            tr_pick(lang, "Notes", "Ghi chú"),
-            tr_pick(lang, "Filtered", "Đã lọc"),
+            tr(lang, "opt.command"),
+            tr(lang, "tui.tools.released"),
+            tr(lang, "cleaner.notes"),
+            tr(lang, "tui.tools.filtered"),
         );
         lines.push(Line::from(format!(
             "{lbl_cmd}: {}",
@@ -462,7 +452,7 @@ pub(super) fn render_upgrades_inspector(
         if let Some(released_at) = item.candidate.released_at {
             lines.push(Line::from(format!(
                 "{lbl_released}: {}",
-                released_at.format("%Y-%m-%d")
+                format_date(lang, released_at)
             )));
         }
         if let Some(url) = &item.candidate.release_notes_url {
@@ -512,10 +502,11 @@ pub(super) fn render_upgrades_inspector(
             }
         }
         lines.push(Line::from(format!(
-            "[p] {} · [D] {} · [b] {} · [V] Verify Bundle",
+            "[p] {} · [D] {} · [b] {} · [V] {}",
             tr(lang, "upgrade.status_pinned"),
             tr(lang, "key.dry_run"),
             tr(lang, "upgrade.bundle_diff"),
+            tr(lang, "tui_m.tools_verify_bundle_btn"),
         )));
         lines.push(Line::from(""));
     } else {
@@ -531,20 +522,16 @@ pub(super) fn render_upgrades_inspector(
             tr(lang, "upgrade.apply_ready"),
             palette.title_style(),
         )));
-        lines.push(Line::from(
-            tr_pick(
-                lang,
-                &format!(
-                    "Attempted: {} · Succeeded: {} · Failed: {} · Skipped: {}",
-                    res.attempted, res.succeeded, res.failed, res.skipped
-                ),
-                &format!(
-                    "Đã thử: {} · Thành công: {} · Lỗi: {} · Bỏ qua: {}",
-                    res.attempted, res.succeeded, res.failed, res.skipped
-                ),
-            )
-            .to_string(),
-        ));
+        lines.push(Line::from(tr_args(
+            lang,
+            "tui.tools.attempted_succeeded_failed_skipped",
+            &[
+                &res.attempted.to_string(),
+                &res.succeeded.to_string(),
+                &res.failed.to_string(),
+                &res.skipped.to_string(),
+            ],
+        )));
         if let Some(snap) = &res.snapshot {
             lines.push(Line::from(format!(
                 "{} ({}): {}",
@@ -578,22 +565,29 @@ pub(super) fn render_upgrades_inspector(
             tr(lang, "upgrade.bundle_export"),
             palette.title_style(),
         )));
-        let pkgs_lbl = tr_pick(lang, "pkgs", "gói");
-        let mgrs_lbl = tr_pick(lang, "managers", "trình quản lý");
-        lines.push(Line::from(format!(
-            "{} · {} ({} {pkgs_lbl}, {} {mgrs_lbl})",
-            bundle.hostname,
-            bundle.os,
-            bundle.packages.len(),
-            bundle.managers.len()
+        lines.push(Line::from(tr_fmt(
+            lang,
+            "tui_m.tools_bundle_pkgs_mgrs",
+            &[
+                ("host", &bundle.hostname),
+                ("os", &bundle.os),
+                (
+                    "pkgs",
+                    &tr_plural_fmt(lang, "tui_p.count_pkgs", bundle.packages.len(), &[]),
+                ),
+                (
+                    "mgrs",
+                    &tr_plural_fmt(lang, "tui_p.count_managers", bundle.managers.len(), &[]),
+                ),
+            ],
         )));
         if let Some(path) = &state.machine_bundle_saved_path {
-            let path_lbl = tr_pick(lang, "Path", "Đường dẫn");
+            let path_lbl = tr(lang, "cleaner.path");
             lines.push(Line::from(format!("{path_lbl}: {}", path.display())));
         }
     }
     if let Some(diff) = &state.machine_bundle_diff {
-        let unchanged_lbl = tr_pick(lang, "unchanged", "không đổi");
+        let unchanged_lbl = tr(lang, "tui_m.tools_unchanged_word");
         lines.push(Line::from(Span::styled(
             format!(
                 "{}: +{} -{} ~{} (={} {unchanged_lbl})",
@@ -659,7 +653,7 @@ pub(super) fn render_upgrades_inspector(
 
 pub(super) fn format_upgrade_filter_label(filter: &UpgradeManagerFilter, lang: Language) -> String {
     match filter {
-        UpgradeManagerFilter::All => tr_pick(lang, "All", "Tất cả").to_string(),
+        UpgradeManagerFilter::All => tr(lang, "gui.cleaner.cat_all").to_string(),
         UpgradeManagerFilter::Os => "OS".to_string(),
         UpgradeManagerFilter::Dev => "Dev".to_string(),
         UpgradeManagerFilter::Named(name) => name.clone(),
@@ -716,12 +710,11 @@ pub(super) fn render_orphans_master(frame: &mut Frame<'_>, area: Rect, state: &m
                 palette.pill_secondary_style(),
             ),
             Span::styled(
-                tr_pick(
+                tr_fmt(
                     lang,
-                    &format!("· {selected_count} sel · [a] High · [c] Clean "),
-                    &format!("· {selected_count} chọn · [a] Cao · [c] Dọn "),
-                )
-                .to_string(),
+                    "tui.tools.sel_a_high_x_clean",
+                    &[("selected_count", &selected_count.to_string())],
+                ),
                 palette.muted_style(),
             ),
         ]));
@@ -800,13 +793,9 @@ pub(super) fn render_orphans_master(frame: &mut Frame<'_>, area: Rect, state: &m
         state.list_body_area = Rect::default();
         state.tools_orphans_table_state.select(None);
         frame.render_widget(
-            Paragraph::new(tr_pick(
-                lang,
-                "No orphaned app data found. Press [r] to re-scan.",
-                "Không thấy dữ liệu ứng dụng mồ côi. Nhấn [r] để quét lại.",
-            ))
-            .style(palette.muted_style())
-            .wrap(Wrap { trim: false }),
+            Paragraph::new(tr(lang, "tui.tools.no_orphaned_app_data_found"))
+                .style(palette.muted_style())
+                .wrap(Wrap { trim: false }),
             content_area,
         );
         return;
@@ -859,16 +848,16 @@ pub(super) fn render_orphans_master(frame: &mut Frame<'_>, area: Rect, state: &m
                 Cell::from(Span::styled(conf_lbl, conf_style)),
                 Cell::from(entry.app_guess.clone()),
                 Cell::from(kind_lbl),
-                Cell::from(format_bytes(entry.size_bytes)),
+                Cell::from(format_bytes_for(lang, entry.size_bytes)),
             ])
         })
         .collect();
     drop(filtered);
     let materialized_count = windowed_rows.len();
     let (hdr_conf, hdr_kind, hdr_size) = (
-        tr_pick(lang, "Conf", "Độ tin cậy"),
-        tr_pick(lang, "Kind", "Loại"),
-        tr_pick(lang, "Size", "Dung lượng"),
+        tr(lang, "tui.recovery.conf"),
+        tr(lang, "tui_m.col_kind"),
+        tr(lang, "gui.sort.size"),
     );
     let table = Table::new(
         windowed_rows,
@@ -953,37 +942,29 @@ pub(super) fn render_orphans_inspector(
         )));
         lines.push(Line::from(format!(
             "{}: {}",
-            tr_pick(lang, "Path", "Đường dẫn"),
+            tr(lang, "cleaner.path"),
             entry.path.display()
         )));
         lines.push(Line::from(format!(
             "{}: {} · {}: {}",
-            tr_pick(lang, "Kind", "Loại"),
+            tr(lang, "tui_m.col_kind"),
             format_remnant_kind_label(entry.kind, lang),
-            tr_pick(lang, "Size", "Dung lượng"),
-            format_bytes(entry.size_bytes)
+            tr(lang, "gui.sort.size"),
+            format_bytes_for(lang, entry.size_bytes)
         )));
         lines.push(Line::from(format!(
             "{}: {}",
-            tr_pick(lang, "Reason", "Lý do"),
+            tr(lang, "modal.elevate_reason"),
             entry.reason
         )));
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            tr_pick(
-                lang,
-                "[Space] Toggle · [a] Select High · [Enter]/[c] Clean Selected",
-                "[Space] Chọn · [a] Chọn độ tin cậy cao · [Enter]/[c] Dọn",
-            ),
+            tr(lang, "tui.tools.space_toggle_a_select_high"),
             Style::default().fg(palette.info),
         )));
     } else {
         lines.push(Line::from(Span::styled(
-            tr_pick(
-                lang,
-                "Select an orphaned folder or preference file to inspect.",
-                "Chọn thư mục hoặc tệp mồ côi để xem chi tiết.",
-            ),
+            tr(lang, "tui.tools.select_an_orphaned_folder_or"),
             palette.muted_style(),
         )));
     }
@@ -1072,13 +1053,9 @@ pub(super) fn render_extensions_master(frame: &mut Frame<'_>, area: Rect, state:
         state.list_body_area = Rect::default();
         state.tools_extensions_table_state.select(None);
         frame.render_widget(
-            Paragraph::new(tr_pick(
-                lang,
-                "No browser extensions found. Press [r] to scan browsers.",
-                "Không tìm thấy tiện ích trình duyệt. Nhấn [r] để quét lại.",
-            ))
-            .style(palette.muted_style())
-            .wrap(Wrap { trim: false }),
+            Paragraph::new(tr(lang, "tui.tools.no_browser_extensions_found_press"))
+                .style(palette.muted_style())
+                .wrap(Wrap { trim: false }),
             content_area,
         );
         return;
@@ -1120,7 +1097,7 @@ pub(super) fn render_extensions_master(frame: &mut Frame<'_>, area: Rect, state:
                 Cell::from(ext.browser.clone()),
                 Cell::from(ext.name.clone()),
                 Cell::from(ext.version.clone()),
-                Cell::from(format_bytes(ext.size_bytes)),
+                Cell::from(format_bytes_for(lang, ext.size_bytes)),
                 Cell::from(state_lbl),
                 Cell::from(risk_cell),
             ])
@@ -1129,10 +1106,10 @@ pub(super) fn render_extensions_master(frame: &mut Frame<'_>, area: Rect, state:
     drop(filtered);
     let materialized_count = windowed_rows.len();
     let (hdr_browser, hdr_name, hdr_size, hdr_risk) = (
-        tr_pick(lang, "Browser", "Trình duyệt"),
-        tr_pick(lang, "Extension", "Tiện ích"),
-        tr_pick(lang, "Size", "Dung lượng"),
-        tr_pick(lang, "Risk", "Rủi ro"),
+        tr(lang, "gui.filter.browser"),
+        tr(lang, "tui.tools.extension"),
+        tr(lang, "gui.sort.size"),
+        tr(lang, "cleaner.risk"),
     );
     let table = Table::new(
         windowed_rows,
@@ -1217,11 +1194,19 @@ pub(super) fn render_extensions_inspector(
             format!("[{}] {} v{}", ext.browser, ext.name, ext.version),
             palette.title_style(),
         )));
-        lines.push(Line::from(format!(
-            "ID: {} · Profile: {}",
-            ext.id, ext.profile
+        lines.push(Line::from(tr_fmt(
+            lang,
+            "tui_m.tools_ext_id_profile",
+            &[("id", &ext.id), ("profile", &ext.profile)],
         )));
-        lines.push(Line::from(format!("Path: {}", ext.path.display())));
+        lines.push(Line::from(tr_fmt(
+            lang,
+            "tui_m.tools_field_line",
+            &[
+                ("lbl", tr(lang, "cleaner.path")),
+                ("val", &ext.path.display().to_string()),
+            ],
+        )));
         if let Some(desc) = &ext.description {
             lines.push(Line::from(desc.clone()));
         }
@@ -1242,12 +1227,11 @@ pub(super) fn render_extensions_inspector(
             lines.push(Line::from(""));
         }
         lines.push(Line::from(Span::styled(
-            tr_pick(
+            tr_args(
                 lang,
-                &format!("Permissions ({}):", ext.permissions.len()),
-                &format!("Quyền API ({}):", ext.permissions.len()),
-            )
-            .to_string(),
+                "tui.tools.permissions",
+                &[&ext.permissions.len().to_string()],
+            ),
             palette.title_style(),
         )));
         for perm in ext.permissions.iter().take(12) {
@@ -1255,12 +1239,11 @@ pub(super) fn render_extensions_inspector(
         }
         if !ext.host_permissions.is_empty() {
             lines.push(Line::from(Span::styled(
-                tr_pick(
+                tr_args(
                     lang,
-                    &format!("Host Origins ({}):", ext.host_permissions.len()),
-                    &format!("Tên miền truy cập ({}):", ext.host_permissions.len()),
-                )
-                .to_string(),
+                    "tui.tools.host_origins",
+                    &[&ext.host_permissions.len().to_string()],
+                ),
                 palette.title_style(),
             )));
             for host in ext.host_permissions.iter().take(10) {
@@ -1269,11 +1252,7 @@ pub(super) fn render_extensions_inspector(
         }
     } else {
         lines.push(Line::from(Span::styled(
-            tr_pick(
-                lang,
-                "Select an extension to inspect its permissions and host origins.",
-                "Chọn tiện ích để kiểm tra quyền và tên miền truy cập.",
-            ),
+            tr(lang, "tui.tools.select_an_extension_to_inspect"),
             palette.muted_style(),
         )));
     }
@@ -1316,18 +1295,11 @@ pub(super) fn render_permissions_master(frame: &mut Frame<'_>, area: Rect, state
         .border_style(border_style)
         .style(palette.base_style())
         .title(Line::from(Span::styled(
-            tr_pick(
+            tr_args(
                 lang,
-                &format!(
-                    " System Permissions ({}) · [r] Probe · [g] Grant ",
-                    entries.len()
-                ),
-                &format!(
-                    " Quyền hệ thống ({}) · [r] Kiểm tra · [g] Cấp quyền ",
-                    entries.len()
-                ),
-            )
-            .to_string(),
+                "tui.tools.system_permissions_r_probe_g",
+                &[&entries.len().to_string()],
+            ),
             palette.title_style(),
         )));
     let inner = block.inner(area);
@@ -1407,7 +1379,7 @@ pub(super) fn render_permissions_inspector(
         .border_style(border_style)
         .style(palette.base_style())
         .title(Line::from(Span::styled(
-            tr_pick(lang, " Permission Inspector ", " Chi tiết quyền "),
+            tr(lang, "tui.tools.permission_inspector"),
             palette.title_style(),
         )));
     let inner = block.inner(area);
@@ -1483,11 +1455,7 @@ pub(super) fn render_permissions_inspector(
         }
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            tr_pick(
-                lang,
-                "[g] Grant / Open Settings · [r] Re-probe Status",
-                "[g] Cấp quyền / Mở Cài đặt · [r] Kiểm tra lại",
-            ),
+            tr(lang, "tui.tools.g_grant_open_settings_r"),
             Style::default().fg(palette.success),
         )));
     }

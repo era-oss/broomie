@@ -1,8 +1,6 @@
 use broomie_core::Language;
-use broomie_core::cleaners::{
-    CleanItem, CleanMethod, GitRepoOptimizePreset, ProjectActivityStatus, RiskLevel,
-};
-use broomie_i18n::{tr, tr_fmt, tr_pick};
+use broomie_core::cleaners::{CleanItem, CleanMethod, GitRepoOptimizePreset, RiskLevel};
+use broomie_i18n::{tr, tr_fmt, tr_plural_fmt};
 use rune::{El, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize};
 
@@ -11,8 +9,8 @@ use crate::components::inspector::{
 };
 use crate::state::{
     DevCachesSubView, GuiAction, GuiState, classify_dev_ecosystem, dev_ecosystem_i18n_key,
-    format_activity, format_agent_storage_kind, format_bytes, format_cleaner_category,
-    format_elevation_plan_command,
+    format_agent_storage_kind, format_bytes_localized, format_cleaner_category_localized,
+    format_elevation_plan_command, format_project_staleness,
 };
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
@@ -26,10 +24,12 @@ fn dev_clean_method_desc(item: &CleanItem, lang: Language) -> String {
                 format!("$ {program} {}", args.join(" "))
             }
         }
-        CleanMethod::SqliteVacuum => "SQLite VACUUM".to_string(),
-        CleanMethod::SqliteDomainPrune { .. } => "SQLite Domain Prune".to_string(),
-        CleanMethod::CloudDehydrate => "Cloud Dehydrate".to_string(),
-        CleanMethod::NativeRecycleBin => "Native Recycle Bin".to_string(),
+        CleanMethod::SqliteVacuum => tr(lang, "gui_m.fmt.dev_method_vacuum").to_string(),
+        CleanMethod::SqliteDomainPrune { .. } => {
+            tr(lang, "gui_m.fmt.dev_method_domain_prune").to_string()
+        }
+        CleanMethod::CloudDehydrate => tr(lang, "gui_m.fmt.dev_method_cloud_dehydrate").to_string(),
+        CleanMethod::NativeRecycleBin => tr(lang, "gui_m.fmt.dev_method_recycle").to_string(),
         CleanMethod::FileDelete => tr(lang, "gui.detail.move_to_trash_delete").to_string(),
     }
 }
@@ -138,7 +138,7 @@ pub(super) fn render_dev_caches_inspector<S: GuiHost>(
                         .child(kv_row(
                             theme,
                             tr(lang, "dev.inspector.reclaimable"),
-                            format_bytes(m.size_bytes),
+                            format_bytes_localized(lang, m.size_bytes),
                             true,
                         ))
                         .child(kv_row(
@@ -250,7 +250,7 @@ pub(super) fn render_dev_caches_inspector<S: GuiHost>(
                         .child(kv_row(
                             theme,
                             tr(lang, "dev.inspector.reclaimable"),
-                            format_bytes(entry.size_bytes),
+                            format_bytes_localized(lang, entry.size_bytes),
                             true,
                         ))
                         .child(kv_row(
@@ -301,7 +301,7 @@ pub(super) fn render_dev_caches_inspector<S: GuiHost>(
                                     Button::new(if selected {
                                         tr(lang, "gui.cleaner.clear_sel")
                                     } else {
-                                        tr_pick(lang, "Select", "Chọn")
+                                        tr(lang, "gui.disk.select")
                                     })
                                     .variant(ButtonVariant::Outline)
                                     .control_size(ControlSize::Small)
@@ -418,7 +418,7 @@ pub(super) fn render_dev_caches_inspector<S: GuiHost>(
                         .child(kv_row(
                             theme,
                             ".git",
-                            format_bytes(repo.git_dir_bytes),
+                            format_bytes_localized(lang, repo.git_dir_bytes),
                             true,
                         ))
                         .child(kv_row(
@@ -428,9 +428,9 @@ pub(super) fn render_dev_caches_inspector<S: GuiHost>(
                                 lang,
                                 "git_hygiene.repo.objects_packs_val",
                                 &[
-                                    ("objects", &format_bytes(repo.objects_bytes)),
-                                    ("packs", &format_bytes(repo.pack_bytes)),
-                                    ("count", &repo.pack_count.to_string()),
+                                    ("objects", &format_bytes_localized(lang, repo.objects_bytes)),
+                                    ("packs", &format_bytes_localized(lang, repo.pack_bytes)),
+                                    ("count", &broomie_i18n::format_number(lang, repo.pack_count)),
                                 ],
                             ),
                             true,
@@ -440,8 +440,8 @@ pub(super) fn render_dev_caches_inspector<S: GuiHost>(
                             tr(lang, "git_hygiene.repo.loose_garbage"),
                             format!(
                                 "{} / {}",
-                                repo.loose_objects_estimate,
-                                format_bytes(repo.garbage_bytes)
+                                broomie_i18n::format_number(lang, repo.loose_objects_estimate),
+                                format_bytes_localized(lang, repo.garbage_bytes)
                             ),
                             true,
                         ));
@@ -449,7 +449,7 @@ pub(super) fn render_dev_caches_inspector<S: GuiHost>(
                         insp = insp.child(kv_row(
                             theme,
                             "Git LFS",
-                            format_bytes(repo.lfs_bytes),
+                            format_bytes_localized(lang, repo.lfs_bytes),
                             true,
                         ));
                     }
@@ -671,7 +671,7 @@ pub(super) fn render_dev_caches_inspector<S: GuiHost>(
                         .child(kv_row(
                             theme,
                             tr(lang, "dev.inspector.reclaimable"),
-                            format_bytes(wt.size_bytes),
+                            format_bytes_localized(lang, wt.size_bytes),
                             true,
                         ));
                     if wt.dirty_count > 0 || wt.untracked_count > 0 || wt.ahead_count > 0 {
@@ -709,7 +709,14 @@ pub(super) fn render_dev_caches_inspector<S: GuiHost>(
                                             },
                                         ),
                                     ),
-                                    ("pids", &format!("{:?}", wt.active_git_pids)),
+                                    (
+                                        "pids",
+                                        &wt.active_git_pids
+                                            .iter()
+                                            .map(|p| p.to_string())
+                                            .collect::<Vec<_>>()
+                                            .join(", "),
+                                    ),
                                 ],
                             ),
                             true,
@@ -837,19 +844,19 @@ pub(super) fn render_dev_caches_inspector<S: GuiHost>(
                     .child(kv_row(
                         theme,
                         "Xcode",
-                        format_bytes(infra.xcode.reclaimable_bytes),
+                        format_bytes_localized(lang, infra.xcode.reclaimable_bytes),
                         true,
                     ))
                     .child(kv_row(
                         theme,
                         "Android / Gradle",
-                        format_bytes(infra.android_gradle.total_bytes),
+                        format_bytes_localized(lang, infra.android_gradle.total_bytes),
                         true,
                     ))
                     .child(kv_row(
                         theme,
                         tr(lang, "dev_infra.toolchains"),
-                        format_bytes(infra.toolchains.total_dedup_bytes),
+                        format_bytes_localized(lang, infra.toolchains.total_dedup_bytes),
                         true,
                     ))
                     .child(kv_row(
@@ -899,20 +906,7 @@ pub(super) fn render_dev_caches_inspector<S: GuiHost>(
     let reveal_path = item.path.clone();
     let copy_path = item.path.clone();
     let exclude_pattern = item.path.display().to_string();
-    let staleness = match item.activity.as_ref() {
-        Some(ProjectActivityStatus::Stale { idle_days }) => format!(
-            "{} • {idle_days}{}",
-            format_activity(item.activity.as_ref()),
-            tr(lang, "dev.inspector.stale_days_suffix")
-        ),
-        Some(ProjectActivityStatus::Recent { idle_days }) => {
-            format!("{} • {idle_days}d", format_activity(item.activity.as_ref()))
-        }
-        Some(ProjectActivityStatus::Active { pids }) => {
-            format!("Active ({} PID)", pids.len())
-        }
-        None => format_activity(None).to_string(),
-    };
+    let staleness = format_project_staleness(lang, item.activity.as_ref());
     let safety_hint = match item.risk {
         RiskLevel::Safe => tr(lang, "dev.inspector.safe_hint"),
         RiskLevel::Moderate => tr(lang, "dev.inspector.moderate_hint"),
@@ -959,7 +953,7 @@ pub(super) fn render_dev_caches_inspector<S: GuiHost>(
                                     k.c.layer_02,
                                     eco_color,
                                 ))
-                                .child(risk_badge(theme, item.risk)),
+                                .child(risk_badge(theme, lang, item.risk)),
                         ),
                 ),
         )
@@ -972,13 +966,13 @@ pub(super) fn render_dev_caches_inspector<S: GuiHost>(
         .child(kv_row(
             theme,
             tr(lang, "dev.inspector.reclaimable"),
-            format_bytes(item.size_bytes),
+            format_bytes_localized(lang, item.size_bytes),
             true,
         ))
         .child(kv_row(
             theme,
             tr(lang, "cleaner.files"),
-            item.file_count.to_string(),
+            broomie_i18n::format_number(lang, item.file_count),
             true,
         ))
         .child(kv_row(
@@ -996,7 +990,7 @@ pub(super) fn render_dev_caches_inspector<S: GuiHost>(
         .child(kv_row(
             theme,
             tr(lang, "cleaner.category"),
-            format_cleaner_category(item.category),
+            format_cleaner_category_localized(lang, item.category),
             false,
         ))
         .child(kv_row(
@@ -1015,9 +1009,10 @@ pub(super) fn render_dev_caches_inspector<S: GuiHost>(
             .join(", ");
         out = out.child(status_pill(
             theme,
-            tr_fmt(
+            tr_plural_fmt(
                 lang,
-                "gui.detail.locked_by_active_pid_s",
+                "gui_p.locked_active_pids",
+                item.active_pids.len(),
                 &[("pids", &pids)],
             ),
             k.c.warning.fg,
@@ -1082,7 +1077,7 @@ pub(super) fn render_dev_caches_inspector<S: GuiHost>(
                 Button::new(if selected {
                     tr(lang, "gui.cleaner.clear_sel")
                 } else {
-                    tr_pick(lang, "Select", "Chọn")
+                    tr(lang, "gui.disk.select")
                 })
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)

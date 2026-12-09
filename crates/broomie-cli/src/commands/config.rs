@@ -12,7 +12,9 @@ use serde_json::Value;
 
 use crate::cli::{ConfigArgs, ConfigSubcommand, ConfigWhitelistArgs, ConfigWhitelistSubcommand};
 use crate::commands::{ConfirmPolicy, run_command};
-use crate::output::{CliExitError, write_json};
+use crate::output::{
+    CliExitError, cli_tr, cli_tr_fmt, cli_tr_plural_fmt, format_number, write_json,
+};
 
 const REDACTED_MARKER: &str = "[REDACTED]";
 
@@ -244,7 +246,7 @@ fn set_dot_path(root: &mut Value, dot_path: &str, new_value_raw: &str) -> miette
     if parts.is_empty() || parts.iter().any(|p| p.trim().is_empty()) {
         return Err(CliExitError::usage(
             "invalid_config_key",
-            format!("invalid config key '{dot_path}'"),
+            cli_tr_fmt("cli.config.invalid_key", &[("key", dot_path)]),
         )
         .into());
     }
@@ -255,13 +257,13 @@ fn set_dot_path(root: &mut Value, dot_path: &str, new_value_raw: &str) -> miette
             Value::Object(map) => map.get_mut(*part).ok_or_else(|| {
                 miette::Report::new(CliExitError::not_found(
                     "config_key_not_found",
-                    format!("configuration key '{dot_path}' not found"),
+                    cli_tr_fmt("cli.config.key_not_found", &[("key", dot_path)]),
                 ))
             })?,
             _ => {
                 return Err(CliExitError::not_found(
                     "config_key_not_found",
-                    format!("configuration key '{dot_path}' not found"),
+                    cli_tr_fmt("cli.config.key_not_found", &[("key", dot_path)]),
                 )
                 .into());
             }
@@ -272,14 +274,14 @@ fn set_dot_path(root: &mut Value, dot_path: &str, new_value_raw: &str) -> miette
     let Value::Object(map) = cur else {
         return Err(CliExitError::not_found(
             "config_key_not_found",
-            format!("configuration key '{dot_path}' not found"),
+            cli_tr_fmt("cli.config.key_not_found", &[("key", dot_path)]),
         )
         .into());
     };
     let slot = map.get_mut(leaf).ok_or_else(|| {
         miette::Report::new(CliExitError::not_found(
             "config_key_not_found",
-            format!("configuration key '{dot_path}' not found"),
+            cli_tr_fmt("cli.config.key_not_found", &[("key", dot_path)]),
         ))
     })?;
     *slot = parse_cli_config_value(new_value_raw, Some(slot));
@@ -294,49 +296,52 @@ fn validate_config_semantics(
     let mut warnings = Vec::new();
 
     if !cfg.runaway_cpu_percent.is_finite() || cfg.runaway_cpu_percent <= 0.0 {
-        errors.push("runaway_cpu_percent must be a positive finite number".to_string());
+        errors.push(cli_tr("cli.config.err_runaway_cpu").to_string());
     }
     if cfg.runaway_rss_mb == 0 {
-        errors.push("runaway_rss_mb must be >= 1".to_string());
+        errors.push(cli_tr("cli.config.err_runaway_rss").to_string());
     }
     if cfg.radar_interval_minutes == 0 {
-        errors.push("radar_interval_minutes must be >= 1".to_string());
+        errors.push(cli_tr("cli.config.err_radar_interval").to_string());
     }
     if let Some(ref ep) = cfg.explainer_ollama_endpoint {
         let lower = ep.trim().to_ascii_lowercase();
         if !lower.starts_with("http://") && !lower.starts_with("https://") {
-            errors
-                .push("explainer_ollama_endpoint must start with http:// or https://".to_string());
+            errors.push(cli_tr("cli.config.err_ollama_endpoint").to_string());
         }
     }
     for hook in &cfg.custom_disk_hooks {
         if hook.id.trim().is_empty() {
-            errors.push("custom_disk_hooks entry has an empty id".to_string());
+            errors.push(cli_tr("cli.config.err_empty_hook_id").to_string());
             continue;
         }
         if let Err(err) = build_custom_disk_hook_argv(&hook.command_template, &paths.home) {
-            errors.push(format!("custom disk hook '{}' invalid: {err}", hook.id));
+            errors.push(cli_tr_fmt(
+                "cli.config.err_invalid_hook",
+                &[("id", &hook.id), ("err", &err.to_string())],
+            ));
         }
     }
     if let Some(c) = cfg.ddrescue_thermal_pause_celsius
         && !(20..=110).contains(&c)
     {
-        warnings.push(format!(
-            "ddrescue_thermal_pause_celsius={c} is outside typical 20..=110°C operating range"
+        warnings.push(cli_tr_fmt(
+            "cli.config.warn_thermal_range",
+            &[("c", &c.to_string())],
         ));
     }
 
     let wl_path = paths.config_dir.join("whitelist");
     if let Ok(meta) = std::fs::symlink_metadata(&wl_path) {
         if meta.file_type().is_symlink() {
-            errors.push(format!(
-                "whitelist file '{}' must not be a symlink (skipped by SafetyGuard)",
-                wl_path.display()
+            errors.push(cli_tr_fmt(
+                "cli.config.err_whitelist_symlink",
+                &[("path", &wl_path.display().to_string())],
             ));
         } else if meta.len() > 1024 * 1024 {
-            errors.push(format!(
-                "whitelist file '{}' exceeds 1 MiB safety limit",
-                wl_path.display()
+            errors.push(cli_tr_fmt(
+                "cli.config.err_whitelist_too_big",
+                &[("path", &wl_path.display().to_string())],
             ));
         }
     }
@@ -356,12 +361,21 @@ async fn run_config_show(
     }
 
     let cfg_path = backend.paths().broomie_config_path();
-    writeln!(out, "Broomie Configuration ({})", cfg_path.display()).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.config.show_header",
+            &[("path", &cfg_path.display().to_string())],
+        )
+    )
+    .into_diagnostic()?;
     if let Some(obj) = val.as_object() {
         for (k, v) in obj {
             let rendered = match v {
                 Value::String(s) => s.clone(),
-                other => serde_json::to_string(other).unwrap_or_else(|_| "<invalid>".to_string()),
+                other => serde_json::to_string(other)
+                    .unwrap_or_else(|_| cli_tr("cli.config.invalid_render").to_string()),
             };
             writeln!(out, "  {k:<32} = {rendered}").into_diagnostic()?;
         }
@@ -380,7 +394,7 @@ async fn run_config_get(
     let found = lookup_dot_path(&val, key).cloned().ok_or_else(|| {
         miette::Report::new(CliExitError::not_found(
             "config_key_not_found",
-            format!("configuration key '{key}' not found"),
+            cli_tr_fmt("cli.config.key_not_found", &[("key", key)]),
         ))
     })?;
 
@@ -429,7 +443,7 @@ async fn run_config_set(
     if is_secret_key(key) {
         return Err(CliExitError::usage(
             "secret_key_cli_forbidden",
-            "API keys and webhook tokens must not be passed via `broomie config set` arguments; use OS keychain or interactive settings",
+            cli_tr("cli.config.secret_forbidden"),
         )
         .into());
     }
@@ -441,7 +455,10 @@ async fn run_config_set(
     let mut updated: BroomieConfig = serde_json::from_value(val).map_err(|err| {
         miette::Report::new(CliExitError::usage(
             "invalid_config_value",
-            format!("invalid value for '{key}': {err}"),
+            cli_tr_fmt(
+                "cli.config.invalid_value",
+                &[("key", key), ("err", &err.to_string())],
+            ),
         ))
     })?;
     // Preserve loaded secrets unchanged in memory.
@@ -453,9 +470,9 @@ async fn run_config_set(
     if !errors.is_empty() {
         return Err(CliExitError::usage(
             "invalid_config_value",
-            format!(
-                "invalid configuration after setting '{key}': {}",
-                errors.join("; ")
+            cli_tr_fmt(
+                "cli.config.invalid_after_set",
+                &[("key", key), ("errors", &errors.join("; "))],
             ),
         )
         .into());
@@ -484,11 +501,22 @@ async fn run_config_set(
         return write_json(out, &payload);
     }
 
-    let mode_tag = if dry_run { " [DRY-RUN]" } else { "" };
+    let mode_tag = if dry_run {
+        cli_tr("cli.common.dry_run_tag")
+    } else {
+        ""
+    };
     writeln!(
         out,
-        "Configuration updated{mode_tag}: {key} -> {}",
-        payload.config_path.display()
+        "{}",
+        cli_tr_fmt(
+            "cli.config.updated_line",
+            &[
+                ("mode_tag", mode_tag),
+                ("key", key),
+                ("path", &payload.config_path.display().to_string()),
+            ],
+        )
     )
     .into_diagnostic()?;
     Ok(())
@@ -504,12 +532,12 @@ async fn run_config_reset(
 ) -> miette::Result<()> {
     let cfg_path = backend.paths().broomie_config_path();
     if !dry_run && !yes {
-        let prompt = format!(
-            "Reset configuration `{}` to default settings?",
-            cfg_path.display()
+        let prompt = cli_tr_fmt(
+            "cli.config.reset_prompt",
+            &[("path", &cfg_path.display().to_string())],
         );
         if !confirm.confirm_action(&prompt, "config reset")? {
-            return Err(CliExitError::cancelled("config reset aborted by user").into());
+            return Err(CliExitError::cancelled(cli_tr("cli.config.reset_aborted")).into());
         }
     }
 
@@ -537,11 +565,21 @@ async fn run_config_reset(
         return write_json(out, &payload);
     }
 
-    let mode_tag = if dry_run { " [DRY-RUN]" } else { "" };
+    let mode_tag = if dry_run {
+        cli_tr("cli.common.dry_run_tag")
+    } else {
+        ""
+    };
     writeln!(
         out,
-        "Reset configuration{mode_tag} at {}.",
-        payload.config_path.display()
+        "{}",
+        cli_tr_fmt(
+            "cli.config.reset_line",
+            &[
+                ("mode_tag", mode_tag),
+                ("path", &payload.config_path.display().to_string()),
+            ],
+        )
     )
     .into_diagnostic()?;
     Ok(())
@@ -571,9 +609,9 @@ async fn run_config_validate(
         let (sem_err, sem_warn) = validate_config_semantics(&cfg, &paths);
         errors.extend(sem_err);
         warnings.extend(sem_warn);
-        warnings.push(format!(
-            "config file `{}` does not exist yet (defaults active)",
-            cfg_path.display()
+        warnings.push(cli_tr_fmt(
+            "cli.config.warn_missing_file",
+            &[("path", &cfg_path.display().to_string())],
         ));
     }
 
@@ -590,26 +628,50 @@ async fn run_config_validate(
     } else {
         writeln!(
             out,
-            "Config Validation ({}): {}",
-            payload.config_path.display(),
-            if payload.valid { "VALID" } else { "INVALID" }
+            "{}",
+            cli_tr_fmt(
+                "cli.config.validate_header",
+                &[
+                    ("path", &payload.config_path.display().to_string()),
+                    (
+                        "status",
+                        cli_tr(if payload.valid {
+                            "cli.config.status_valid"
+                        } else {
+                            "cli.config.status_invalid"
+                        }),
+                    ),
+                ],
+            )
         )
         .into_diagnostic()?;
         for w in &payload.warnings {
-            writeln!(out, "  WARN:  {w}").into_diagnostic()?;
+            writeln!(
+                out,
+                "{}",
+                cli_tr_fmt("cli.config.validate_warn", &[("msg", w)])
+            )
+            .into_diagnostic()?;
         }
         for e in &payload.errors {
-            writeln!(out, "  ERROR: {e}").into_diagnostic()?;
+            writeln!(
+                out,
+                "{}",
+                cli_tr_fmt("cli.config.validate_err", &[("msg", e)])
+            )
+            .into_diagnostic()?;
         }
     }
 
     if !valid {
+        let err_count = cli_tr_plural_fmt(
+            "cli.unit.errors",
+            payload.errors.len(),
+            &[("count", &format_number(payload.errors.len()))],
+        );
         return Err(CliExitError::findings(
             "config_invalid",
-            format!(
-                "configuration validation failed with {} error(s)",
-                payload.errors.len()
-            ),
+            cli_tr_fmt("cli.config.validate_failed", &[("errors", &err_count)]),
         )
         .into());
     }
@@ -621,20 +683,29 @@ fn read_raw_whitelist_lines(wl_path: &std::path::Path) -> miette::Result<Vec<Str
         Ok(meta) => {
             if meta.file_type().is_symlink() {
                 return Err(miette!(
-                    "refusing to read/modify symlinked whitelist file '{}'",
-                    wl_path.display()
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.config.wl_refuse_symlink",
+                        &[("path", &wl_path.display().to_string())],
+                    )
                 ));
             }
             if !meta.is_file() {
                 return Err(miette!(
-                    "whitelist path '{}' is not a regular file",
-                    wl_path.display()
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.config.wl_not_regular",
+                        &[("path", &wl_path.display().to_string())],
+                    )
                 ));
             }
             if meta.len() > 1024 * 1024 {
                 return Err(miette!(
-                    "whitelist file '{}' exceeds 1 MiB limit",
-                    wl_path.display()
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.config.wl_exceeds_limit",
+                        &[("path", &wl_path.display().to_string())],
+                    )
                 ));
             }
             let raw = std::fs::read_to_string(wl_path).into_diagnostic()?;
@@ -658,14 +729,17 @@ fn write_whitelist_lines_atomic(
         && meta.file_type().is_symlink()
     {
         return Err(miette!(
-            "refusing to overwrite symlinked whitelist file '{}'",
-            wl_path.display()
+            "{}",
+            cli_tr_fmt(
+                "cli.config.wl_refuse_overwrite",
+                &[("path", &wl_path.display().to_string())],
+            )
         ));
     }
     let parent = wl_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| miette!("invalid whitelist path"))?;
+        .ok_or_else(|| miette!("{}", cli_tr("cli.config.wl_invalid_path")))?;
     std::fs::create_dir_all(parent).into_diagnostic()?;
 
     let mut body =
@@ -715,23 +789,46 @@ async fn run_config_whitelist(
             if json {
                 return write_json(out, &output);
             }
+            let paths_str = cli_tr_plural_fmt(
+                "cli.unit.paths",
+                output.whitelist_paths.len(),
+                &[("count", &format_number(output.whitelist_paths.len()))],
+            );
+            let domains_str = cli_tr_plural_fmt(
+                "cli.unit.domains",
+                output.whitelist_domains.len(),
+                &[("count", &format_number(output.whitelist_domains.len()))],
+            );
+            let excludes_str = cli_tr_plural_fmt(
+                "cli.unit.excludes",
+                output.config_excludes.len(),
+                &[("count", &format_number(output.config_excludes.len()))],
+            );
             writeln!(
                 out,
-                "Whitelist ({}): {} path(s), {} domain(s), {} config exclude(s)",
-                output.whitelist_file.display(),
-                output.whitelist_paths.len(),
-                output.whitelist_domains.len(),
-                output.config_excludes.len()
+                "{}",
+                cli_tr_fmt(
+                    "cli.config.wl_list_header",
+                    &[
+                        ("path", &output.whitelist_file.display().to_string()),
+                        ("paths", &paths_str),
+                        ("domains", &domains_str),
+                        ("excludes", &excludes_str),
+                    ],
+                )
             )
             .into_diagnostic()?;
+            let tag_path = cli_tr("cli.config.wl_tag_path");
+            let tag_domain = cli_tr("cli.config.wl_tag_domain");
+            let tag_exclude = cli_tr("cli.config.wl_tag_exclude");
             for entry in &output.whitelist_paths {
-                writeln!(out, "  [path]    {entry}").into_diagnostic()?;
+                writeln!(out, "  {tag_path:<9} {entry}").into_diagnostic()?;
             }
             for dom in &output.whitelist_domains {
-                writeln!(out, "  [domain]  {dom}").into_diagnostic()?;
+                writeln!(out, "  {tag_domain:<9} {dom}").into_diagnostic()?;
             }
             for ex in &output.config_excludes {
-                writeln!(out, "  [exclude] {ex}").into_diagnostic()?;
+                writeln!(out, "  {tag_exclude:<9} {ex}").into_diagnostic()?;
             }
             Ok(())
         }
@@ -744,10 +841,15 @@ async fn run_config_whitelist(
             if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
                 return Err(CliExitError::usage(
                     "invalid_whitelist_entry",
-                    "whitelist entry must be a single non-empty line",
+                    cli_tr("cli.config.wl_invalid_entry"),
                 )
                 .into());
             }
+            let mode_tag = if dry_run {
+                cli_tr("cli.common.dry_run_tag")
+            } else {
+                ""
+            };
             if domain {
                 let mut cfg = load_effective_config(backend)?;
                 let mut changed = false;
@@ -772,10 +874,22 @@ async fn run_config_whitelist(
                 }
                 writeln!(
                     out,
-                    "Domain whitelist{}: {} ({})",
-                    if dry_run { " [DRY-RUN]" } else { "" },
-                    payload.entry.as_deref().unwrap_or(""),
-                    if changed { "added" } else { "already present" }
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.config.wl_domain_add_line",
+                        &[
+                            ("mode_tag", mode_tag),
+                            ("entry", payload.entry.as_deref().unwrap_or("")),
+                            (
+                                "status",
+                                cli_tr(if changed {
+                                    "cli.config.wl_added"
+                                } else {
+                                    "cli.config.wl_already_present"
+                                }),
+                            ),
+                        ],
+                    )
                 )
                 .into_diagnostic()?;
                 return Ok(());
@@ -804,10 +918,22 @@ async fn run_config_whitelist(
             }
             writeln!(
                 out,
-                "Path whitelist{}: {} ({})",
-                if dry_run { " [DRY-RUN]" } else { "" },
-                payload.entry.as_deref().unwrap_or(""),
-                if changed { "added" } else { "already present" }
+                "{}",
+                cli_tr_fmt(
+                    "cli.config.wl_path_add_line",
+                    &[
+                        ("mode_tag", mode_tag),
+                        ("entry", payload.entry.as_deref().unwrap_or("")),
+                        (
+                            "status",
+                            cli_tr(if changed {
+                                "cli.config.wl_added"
+                            } else {
+                                "cli.config.wl_already_present"
+                            }),
+                        ),
+                    ],
+                )
             )
             .into_diagnostic()?;
             Ok(())
@@ -818,6 +944,11 @@ async fn run_config_whitelist(
             dry_run,
         } => {
             let trimmed = entry.trim().to_string();
+            let mode_tag = if dry_run {
+                cli_tr("cli.common.dry_run_tag")
+            } else {
+                ""
+            };
             if domain {
                 let mut cfg = load_effective_config(backend)?;
                 let before = cfg.whitelist_domains.len();
@@ -825,7 +956,7 @@ async fn run_config_whitelist(
                 if cfg.whitelist_domains.len() == before {
                     return Err(CliExitError::not_found(
                         "whitelist_entry_not_found",
-                        format!("domain whitelist entry '{trimmed}' not found"),
+                        cli_tr_fmt("cli.config.wl_domain_not_found", &[("entry", &trimmed)]),
                     )
                     .into());
                 }
@@ -846,9 +977,14 @@ async fn run_config_whitelist(
                 }
                 writeln!(
                     out,
-                    "Removed domain whitelist entry{} '{}'.",
-                    if dry_run { " [DRY-RUN]" } else { "" },
-                    payload.entry.as_deref().unwrap_or("")
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.config.wl_domain_removed_line",
+                        &[
+                            ("mode_tag", mode_tag),
+                            ("entry", payload.entry.as_deref().unwrap_or("")),
+                        ],
+                    )
                 )
                 .into_diagnostic()?;
                 return Ok(());
@@ -860,7 +996,7 @@ async fn run_config_whitelist(
             if lines.len() == before {
                 return Err(CliExitError::not_found(
                     "whitelist_entry_not_found",
-                    format!("path whitelist entry '{trimmed}' not found"),
+                    cli_tr_fmt("cli.config.wl_path_not_found", &[("entry", &trimmed)]),
                 )
                 .into());
             }
@@ -881,9 +1017,14 @@ async fn run_config_whitelist(
             }
             writeln!(
                 out,
-                "Removed path whitelist entry{} '{}'.",
-                if dry_run { " [DRY-RUN]" } else { "" },
-                payload.entry.as_deref().unwrap_or("")
+                "{}",
+                cli_tr_fmt(
+                    "cli.config.wl_path_removed_line",
+                    &[
+                        ("mode_tag", mode_tag),
+                        ("entry", payload.entry.as_deref().unwrap_or("")),
+                    ],
+                )
             )
             .into_diagnostic()?;
             Ok(())
@@ -894,17 +1035,23 @@ async fn run_config_whitelist(
             yes,
         } => {
             if !dry_run && !yes {
-                let target_desc = if domain {
-                    "all whitelist domains"
+                let prompt = cli_tr(if domain {
+                    "cli.config.wl_clear_domains_prompt"
                 } else {
-                    "all whitelist paths"
-                };
-                let prompt = format!("Clear {target_desc}?");
-                if !confirm.confirm_action(&prompt, "whitelist clear")? {
-                    return Err(CliExitError::cancelled("whitelist clear aborted by user").into());
+                    "cli.config.wl_clear_paths_prompt"
+                });
+                if !confirm.confirm_action(prompt, "whitelist clear")? {
+                    return Err(
+                        CliExitError::cancelled(cli_tr("cli.config.wl_clear_aborted")).into(),
+                    );
                 }
             }
 
+            let mode_tag = if dry_run {
+                cli_tr("cli.common.dry_run_tag")
+            } else {
+                ""
+            };
             if domain {
                 let mut cfg = load_effective_config(backend)?;
                 let changed = !cfg.whitelist_domains.is_empty();
@@ -926,8 +1073,11 @@ async fn run_config_whitelist(
                 }
                 writeln!(
                     out,
-                    "Cleared domain whitelist{}.",
-                    if dry_run { " [DRY-RUN]" } else { "" }
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.config.wl_domain_cleared_line",
+                        &[("mode_tag", mode_tag)],
+                    )
                 )
                 .into_diagnostic()?;
                 return Ok(());
@@ -952,8 +1102,8 @@ async fn run_config_whitelist(
             }
             writeln!(
                 out,
-                "Cleared path whitelist{}.",
-                if dry_run { " [DRY-RUN]" } else { "" }
+                "{}",
+                cli_tr_fmt("cli.config.wl_path_cleared_line", &[("mode_tag", mode_tag)])
             )
             .into_diagnostic()?;
             Ok(())

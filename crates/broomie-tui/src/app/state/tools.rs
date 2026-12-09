@@ -15,7 +15,7 @@ use broomie_core::ui_model::{
 use broomie_core::{CoreCommand, Language, OptimizationRecommendation, UiMode};
 
 use crate::components::widgets::format_optimization_category_label;
-use crate::i18n::{tr, tr_pick};
+use crate::i18n::tr;
 
 use super::*;
 
@@ -53,7 +53,7 @@ impl OrphanConfidenceFilter {
 
     pub fn label(self, lang: Language) -> &'static str {
         match self {
-            Self::All => tr_pick(lang, "All", "Tất cả"),
+            Self::All => tr(lang, "privacy_domains.filter_all"),
             Self::Definite => tr(lang, "uninstaller.bcu_definite"),
             Self::High => tr(lang, "uninstaller.bcu_high"),
             Self::Medium => tr(lang, "uninstaller.bcu_medium"),
@@ -82,9 +82,9 @@ impl ExtensionFilter {
 
     pub fn label(self, lang: Language) -> &'static str {
         match self {
-            Self::All => tr_pick(lang, "All", "Tất cả"),
-            Self::RiskyOnly => tr_pick(lang, "Risky", "Rủi ro cao"),
-            Self::DisabledOnly => tr_pick(lang, "Disabled", "Đã tắt"),
+            Self::All => tr(lang, "privacy_domains.filter_all"),
+            Self::RiskyOnly => tr(lang, "tui.state.risky"),
+            Self::DisabledOnly => tr(lang, "tui_m.status_disabled"),
         }
     }
 }
@@ -170,6 +170,14 @@ impl DevEcosystem {
             Self::CppZig => "C/Zig",
             Self::OtherLangs => "Lang",
             Self::Other => "Other",
+        }
+    }
+
+    /// Localized compact row tag suitable for 80-column tables.
+    pub fn short_tag_for(self, lang: Language) -> &'static str {
+        match self {
+            Self::Other => tr(lang, "dev.eco.other"),
+            _ => self.short_tag(),
         }
     }
 }
@@ -443,6 +451,23 @@ impl ToolsSubView {
             UiMode::Standard => {
                 !matches!(self, Self::Extensions | Self::Persistence | Self::Secrets)
             }
+        }
+    }
+
+    pub fn label(self, lang: Language) -> &'static str {
+        match self {
+            Self::Apps => tr(lang, "tools.sub_apps"),
+            Self::Startup => tr(lang, "tools.sub_startup"),
+            Self::Optimize => tr(lang, "tui_m.subview_optimize"),
+            Self::Persistence => tr(lang, "tui_m.subview_persistence"),
+            Self::Secrets => tr(lang, "tui_m.subview_secrets"),
+            Self::Privacy => tr(lang, "tui_m.subview_privacy"),
+            Self::Settings => tr(lang, "tools.sub_settings"),
+            Self::Upgrades => tr(lang, "tui_m.subview_upgrades"),
+            Self::Orphans => tr(lang, "tui_m.subview_orphans"),
+            Self::Extensions => tr(lang, "tui_m.subview_extensions"),
+            Self::Permissions => tr(lang, "tui_m.subview_permissions"),
+            Self::Update => tr(lang, "tab.update"),
         }
     }
 }
@@ -1746,9 +1771,9 @@ impl AppState {
         let mode_label = self.deletion_mode_short_label(self.cleaner_deletion_mode);
         let remnants_only = self.uninstall_remnants_only;
         let verb = if remnants_only {
-            tr_pick(self.language, "Remove remnants for", "Dọn dữ liệu thừa cho")
+            tr(self.language, "tui.state.remove_remnants_for")
         } else {
-            tr_pick(self.language, "Uninstall", "Gỡ cài đặt")
+            tr(self.language, "tui.state.uninstall")
         };
         let mut msg = format!("{verb} `{}` ({}) [{mode_label}]?", app.name, app.identifier);
         if let Some(reason) = system_app_reason {

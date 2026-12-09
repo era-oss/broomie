@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use crate::cli::{DiskArgs, DiskSubcommand};
 use crate::commands::{ConfirmPolicy, resolve_cwd_path, run_command};
-use crate::output::{CliExitError, write_json};
+use crate::output::{CliExitError, cli_tr, cli_tr_fmt, write_json};
 
 #[derive(Debug, Clone, Serialize)]
 struct DiskHookDryRunOutput {
@@ -80,9 +80,7 @@ async fn run_disk_hook(
         .ok_or_else(|| {
             miette::Report::new(CliExitError::not_found(
                 "disk_hook_not_found",
-                format!(
-                    "custom disk hook '{needle}' is not registered in config.custom_disk_hooks"
-                ),
+                cli_tr_fmt("cli.disk.hook_not_found", &[("needle", needle)]),
             ))
         })?;
 
@@ -103,29 +101,34 @@ async fn run_disk_hook(
         }
         writeln!(
             out,
-            "[DRY-RUN] Custom disk hook '{}' ({}) -> {} {} (target: {})",
-            preview.hook_id,
-            preview.label,
-            preview.program,
-            preview.args.join(" "),
-            preview.target_path.display()
+            "{}",
+            cli_tr_fmt(
+                "cli.disk.dry_run_preview",
+                &[
+                    ("id", &preview.hook_id),
+                    ("label", &preview.label),
+                    ("program", &preview.program),
+                    ("args", &preview.args.join(" ")),
+                    ("target", &preview.target_path.display().to_string()),
+                ],
+            )
         )
         .into_diagnostic()?;
         return Ok(());
     }
 
     if !yes {
-        let prompt = format!(
-            "Run custom disk hook `{}` (`{} {}`) against `{}`?",
-            registered.id,
-            program,
-            argv.join(" "),
-            target_path.display()
+        let prompt = cli_tr_fmt(
+            "cli.disk.run_prompt",
+            &[
+                ("id", &registered.id),
+                ("program", &program),
+                ("args", &argv.join(" ")),
+                ("target", &target_path.display().to_string()),
+            ],
         );
-        if !confirm.confirm_action(&prompt, "disk hook execution")? {
-            return Err(
-                CliExitError::cancelled("custom disk hook execution aborted by user").into(),
-            );
+        if !confirm.confirm_action(&prompt, cli_tr("cli.disk.run_action"))? {
+            return Err(CliExitError::cancelled(cli_tr("cli.disk.run_aborted")).into());
         }
     }
 
@@ -160,33 +163,59 @@ async fn run_disk_hook(
             }),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit CustomDiskHookCompleted event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "CustomDiskHookCompleted")],
+                )
+            )
+        })?;
 
     if json {
         write_json(out, &completed)?;
     } else {
         writeln!(
             out,
-            "Custom Disk Hook '{}' (target: {}, exit: {}, truncated: {})",
-            completed.hook_id,
-            completed.target_path.display(),
-            completed.exit_code,
-            completed.truncated
+            "{}",
+            cli_tr_fmt(
+                "cli.disk.completed_header",
+                &[
+                    ("id", &completed.hook_id),
+                    ("target", &completed.target_path.display().to_string()),
+                    ("exit", &completed.exit_code.to_string()),
+                    ("truncated", &completed.truncated.to_string()),
+                ],
+            )
         )
         .into_diagnostic()?;
         if !completed.stdout.trim().is_empty() {
             writeln!(out, "{}", completed.stdout.trim_end()).into_diagnostic()?;
         }
         if !completed.stderr.trim().is_empty() {
-            writeln!(out, "STDERR: {}", completed.stderr.trim_end()).into_diagnostic()?;
+            writeln!(
+                out,
+                "{}",
+                cli_tr_fmt(
+                    "cli.disk.stderr_line",
+                    &[("text", completed.stderr.trim_end())]
+                )
+            )
+            .into_diagnostic()?;
         }
     }
 
     if completed.exit_code != 0 {
         return Err(miette!(
-            "custom disk hook '{}' exited with code {}",
-            completed.hook_id,
-            completed.exit_code
+            "{}",
+            cli_tr_fmt(
+                "cli.disk.non_zero_exit",
+                &[
+                    ("id", &completed.hook_id),
+                    ("code", &completed.exit_code.to_string()),
+                ],
+            )
         ));
     }
     Ok(())

@@ -6,9 +6,25 @@ use broomie_core::recovery::{
     ConflictPolicy, EncryptedContainerKind, MdatStrategy, MediaCategory, ScanMode,
     VirtualRaidLayout, VirtualRaidLevel,
 };
-use broomie_core::{AutoStartMode, DeletionMode, ScanProfile};
+use broomie_core::{AutoStartMode, DeletionMode, Language, ScanProfile};
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
+
+/// CLI language override for human-readable output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliLanguageArg {
+    En,
+    Vi,
+}
+
+impl From<CliLanguageArg> for Language {
+    fn from(value: CliLanguageArg) -> Self {
+        match value {
+            CliLanguageArg::En => Language::En,
+            CliLanguageArg::Vi => Language::Vi,
+        }
+    }
+}
 
 /// `broomie` — cross-platform system & developer-cache cleaner, resource monitor,
 /// coding-agent zombie reaper, junk radar, analyzer suite, and read-only MCP server.
@@ -45,6 +61,10 @@ pub struct Cli {
     /// Disable ANSI color output (also honors non-empty NO_COLOR env var)
     #[arg(long, global = true)]
     pub no_color: bool,
+
+    /// Output language for human-readable output (`en` or `vi`; overrides BROOMIE_LANG / locale)
+    #[arg(long, global = true, value_enum, value_name = "LANG")]
+    pub lang: Option<CliLanguageArg>,
 
     #[command(subcommand)]
     pub command: Option<Commands>,

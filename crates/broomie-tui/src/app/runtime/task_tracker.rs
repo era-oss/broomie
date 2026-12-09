@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use broomie_core::{
-    BreadcrumbKind, BroomieError, CoreBackend, CoreCommand, CoreEvent, record_breadcrumb,
+    BreadcrumbKind, BroomieError, CoreBackend, CoreCommand, CoreEvent, Language, record_breadcrumb,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -772,6 +772,7 @@ pub(in crate::app) enum SpawnOutcome {
 
 pub(in crate::app) struct TaskTracker {
     root_cancel: CancellationToken,
+    language: Language,
     slots: HashMap<TaskKind, (u64, CancellationToken)>,
     contexts: HashMap<(TaskKind, u64), (&'static str, &'static str)>,
     in_flight: HashSet<(TaskKind, u64)>,
@@ -783,12 +784,17 @@ impl TaskTracker {
     pub(in crate::app) fn new(root_cancel: CancellationToken) -> Self {
         Self {
             root_cancel,
+            language: Language::En,
             slots: HashMap::new(),
             contexts: HashMap::new(),
             in_flight: HashSet::new(),
             active_dedup_keys: HashMap::new(),
             resource_in_flight: false,
         }
+    }
+
+    pub(in crate::app) fn set_language(&mut self, language: Language) {
+        self.language = language;
     }
 
     pub(in crate::app) fn is_kind_in_flight(&self, kind: TaskKind) -> bool {
@@ -899,6 +905,7 @@ impl TaskTracker {
             }
         });
 
+        let lang = self.language;
         tokio::spawn(async move {
             if let Err(join_err) = exec_handle.await {
                 tracing::error!(
@@ -913,8 +920,14 @@ impl TaskTracker {
                         .send(TaggedCoreMsg::Event {
                             kind,
                             generation: next_gen,
-                            event: Box::new(CoreEvent::Error(format!(
-                                "[{cmd_module} / {cmd_feature}] Background task failed unexpectedly: {join_err}"
+                            event: Box::new(CoreEvent::Error(crate::i18n::tr_fmt(
+                                lang,
+                                "tui_m.task_failed_unexpectedly",
+                                &[
+                                    ("module", cmd_module),
+                                    ("feature", cmd_feature),
+                                    ("err", &join_err.to_string()),
+                                ],
                             ))),
                         })
                         .await

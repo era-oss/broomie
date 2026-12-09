@@ -51,8 +51,9 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::sync::Mutex;
 
+use broomie_core::cleaners::{CleanerCategory, RiskLevel};
 use broomie_core::platform::{
-    ElevationCredential, ElevationPassword, PlatformProfile, SystemElevationRunner,
+    ElevationCredential, ElevationPassword, OsKind, PlatformProfile, SystemElevationRunner,
 };
 use broomie_core::{BroomieError, CoreBackend, CoreCommand, CoreEvent, DeletionMode};
 use broomie_tui::TabId;
@@ -63,7 +64,60 @@ use tokio_util::sync::CancellationToken;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::cli::{Cli, Commands, DaemonSubcommand, ReportFormatArg};
-use crate::output::{CliExitError, CliRuntimeOptions, effective_no_color};
+use crate::output::{
+    CLI_LANG, CliExitError, CliRuntimeOptions, cli_tr, cli_tr_fmt, effective_no_color,
+    resolve_cli_language,
+};
+
+pub(crate) fn deletion_mode_label(mode: DeletionMode) -> &'static str {
+    match mode {
+        DeletionMode::Trash => cli_tr("cli.common.mode_trash"),
+        DeletionMode::Permanent => cli_tr("cli.common.mode_permanent"),
+        DeletionMode::Shred => cli_tr("cli.common.mode_shred"),
+        DeletionMode::DryRun => cli_tr("cli.common.mode_dry_run"),
+    }
+}
+
+pub(crate) fn risk_level_label(risk: RiskLevel) -> &'static str {
+    match risk {
+        RiskLevel::Safe => cli_tr("cli.common.risk_safe"),
+        RiskLevel::Moderate => cli_tr("cli.common.risk_moderate"),
+        RiskLevel::Caution => cli_tr("cli.common.risk_caution"),
+    }
+}
+
+pub(crate) fn cleaner_category_label(cat: CleanerCategory) -> &'static str {
+    match cat {
+        CleanerCategory::System => cli_tr("cli.common.cat_system"),
+        CleanerCategory::Browser => cli_tr("cli.common.cat_browser"),
+        CleanerCategory::App => cli_tr("cli.common.cat_app"),
+        CleanerCategory::DevGlobal => cli_tr("cli.common.cat_dev_global"),
+        CleanerCategory::DevProject => cli_tr("cli.common.cat_dev_project"),
+        CleanerCategory::Privacy => cli_tr("cli.common.cat_privacy"),
+        CleanerCategory::AiAgent => cli_tr("cli.common.cat_ai_agent"),
+        CleanerCategory::Remnant => cli_tr("cli.common.cat_remnant"),
+        CleanerCategory::Duplicate => cli_tr("cli.common.cat_duplicate"),
+        CleanerCategory::Disk => cli_tr("cli.common.cat_disk"),
+    }
+}
+
+pub(crate) fn clean_outcome_label(outcome: &str) -> &str {
+    match outcome {
+        "succeeded" | "Succeeded" => cli_tr("cli.common.outcome_succeeded"),
+        "skipped" | "Skipped" => cli_tr("cli.common.outcome_skipped"),
+        "failed" | "Failed" => cli_tr("cli.common.outcome_failed"),
+        "dry_run" | "DryRun" => cli_tr("cli.common.outcome_dry_run"),
+        other => other,
+    }
+}
+
+pub(crate) fn os_kind_short(os: &OsKind) -> &'static str {
+    match os {
+        OsKind::Linux(_) => "Linux",
+        OsKind::MacOs { .. } => "macOS",
+        OsKind::Windows { .. } => "Windows",
+    }
+}
 
 /// Policy governing interactive confirmation prompts for destructive operations.
 #[derive(Debug, Clone)]
@@ -86,7 +140,13 @@ pub enum ConfirmPolicy {
 
 impl ConfirmPolicy {
     pub fn confirm_destructive(&self, prompt: &str, mode: DeletionMode) -> miette::Result<bool> {
-        self.confirm_action(prompt, &format!("{mode:?} clean"))
+        let action = match mode {
+            DeletionMode::Trash => cli_tr("cli.mod.action_trash_clean"),
+            DeletionMode::Permanent => cli_tr("cli.mod.action_permanent_clean"),
+            DeletionMode::Shred => cli_tr("cli.mod.action_shred_clean"),
+            DeletionMode::DryRun => cli_tr("cli.mod.action_dry_run_clean"),
+        };
+        self.confirm_action(prompt, action)
     }
 
     pub fn confirm_action(&self, prompt: &str, action_label: &str) -> miette::Result<bool> {
@@ -105,14 +165,20 @@ impl ConfirmPolicy {
             #[cfg(test)]
             ConfirmPolicy::RefuseNonInteractive => Err(CliExitError::usage(
                 "non_interactive_confirmation_required",
-                format!("refusing non-interactive {action_label} without -y or --dry-run"),
+                cli_tr_fmt(
+                    "cli.mod.refuse_non_interactive",
+                    &[("action", action_label)],
+                ),
             )
             .into()),
             ConfirmPolicy::Interactive => {
                 if !std::io::stdin().is_terminal() {
                     return Err(CliExitError::usage(
                         "non_interactive_confirmation_required",
-                        format!("refusing non-interactive {action_label} without -y or --dry-run"),
+                        cli_tr_fmt(
+                            "cli.mod.refuse_non_interactive",
+                            &[("action", action_label)],
+                        ),
                     )
                     .into());
                 }
@@ -144,7 +210,10 @@ impl ConfirmPolicy {
             #[cfg(test)]
             ConfirmPolicy::RefuseNonInteractive => Err(CliExitError::usage(
                 "non_interactive_confirmation_required",
-                format!("refusing non-interactive {action_label} without -y or --dry-run"),
+                cli_tr_fmt(
+                    "cli.mod.refuse_non_interactive",
+                    &[("action", action_label)],
+                ),
             )
             .into()),
             ConfirmPolicy::Interactive => {
@@ -247,9 +316,11 @@ impl PasswordPolicy {
             Self::Interactive => prompt_password_interactive(prompt),
             Self::Stdin => read_password_from_stdin(),
             #[cfg(test)]
-            Self::NonInteractive => Err(miette!(
-                "--elevate requires an interactive terminal or --password-stdin"
-            )),
+            Self::NonInteractive => Err(CliExitError::usage(
+                "usage_error",
+                cli_tr("cli.mod.elevate_requires_tty_or_stdin"),
+            )
+            .into()),
             #[cfg(test)]
             Self::Scripted {
                 interactive,
@@ -257,9 +328,11 @@ impl PasswordPolicy {
                 ..
             } => {
                 if !*interactive {
-                    return Err(miette!(
-                        "--elevate requires an interactive terminal or --password-stdin"
-                    ));
+                    return Err(CliExitError::usage(
+                        "usage_error",
+                        cli_tr("cli.mod.elevate_requires_tty_or_stdin"),
+                    )
+                    .into());
                 }
                 let next = {
                     let mut guard = responses
@@ -385,9 +458,11 @@ fn finish_prompt_line(err: &mut dyn Write) {
 
 fn prompt_password_interactive(prompt: &str) -> miette::Result<ElevationPassword> {
     if !std::io::stdin().is_terminal() {
-        return Err(miette!(
-            "--elevate requires an interactive terminal or --password-stdin"
-        ));
+        return Err(CliExitError::usage(
+            "usage_error",
+            cli_tr("cli.mod.elevate_requires_tty_or_stdin"),
+        )
+        .into());
     }
 
     let guard = RawModeGuard::enter()?;
@@ -423,7 +498,9 @@ fn prompt_password_interactive(prompt: &str) -> miette::Result<ElevationPassword
             Ok(PromptStep::Cancel) => {
                 drop(guard);
                 finish_prompt_line(&mut err);
-                return Err(miette!("elevation authentication cancelled"));
+                return Err(
+                    CliExitError::cancelled(cli_tr("cli.mod.elevation_auth_cancelled")).into(),
+                );
             }
             Err(step_err) => {
                 drop(guard);
@@ -504,7 +581,7 @@ pub async fn execute_detached_scan(cli: Cli, out: &mut dyn Write) -> miette::Res
             recover::run_recover_detached(args, json, standalone, out).await
         }
         _ => Err(
-            CliExitError::usage("detach_unsupported", "command does not support --detach").into(),
+            CliExitError::usage("detach_unsupported", cli_tr("cli.mod.detach_unsupported")).into(),
         ),
     }
 }
@@ -544,10 +621,15 @@ pub async fn execute_cli_with_policies(
     password: &PasswordPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
-    Box::pin(execute_cli_with_policies_inner(
-        cli, backend, confirm, password, out,
-    ))
-    .await
+    let lang = resolve_cli_language(cli.lang.map(Into::into), Some(backend.config().lang));
+    CLI_LANG
+        .scope(
+            lang,
+            Box::pin(execute_cli_with_policies_inner(
+                cli, backend, confirm, password, out,
+            )),
+        )
+        .await
 }
 
 async fn execute_cli_with_policies_inner(
@@ -559,22 +641,24 @@ async fn execute_cli_with_policies_inner(
 ) -> miette::Result<()> {
     let standalone = cli.standalone;
     let json = cli.json;
+    let lang = resolve_cli_language(cli.lang.map(Into::into), Some(backend.config().lang));
     let runtime_opts = CliRuntimeOptions {
         json: cli.json,
         quiet: cli.quiet,
         verbose: cli.verbose,
         no_color: effective_no_color(cli.no_color),
+        lang,
     };
     match cli.command {
         None => {
             if runtime_opts.json {
                 return Err(CliExitError::usage(
                     "json_requires_subcommand",
-                    "--json requires a non-interactive CLI subcommand",
+                    cli_tr("cli.mod.json_requires_subcommand"),
                 )
                 .into());
             }
-            broomie_tui::run_tui(backend, None)
+            broomie_tui::run_tui_with_language(backend, None, Some(lang))
                 .await
                 .map_err(|e| miette!("{e}"))
         }
@@ -583,11 +667,11 @@ async fn execute_cli_with_policies_inner(
                 if runtime_opts.json {
                     return Err(CliExitError::usage(
                         "monitor_json_requires_locks",
-                        "--json requires --locks <PATH...> on `broomie monitor`",
+                        cli_tr("cli.mod.monitor_json_requires_locks"),
                     )
                     .into());
                 }
-                broomie_tui::run_tui(backend, Some(TabId::Monitor))
+                broomie_tui::run_tui_with_language(backend, Some(TabId::Monitor), Some(lang))
                     .await
                     .map_err(|e| miette!("{e}"))
             } else {
@@ -650,12 +734,13 @@ async fn execute_cli_with_policies_inner(
             if status.success() {
                 Ok(())
             } else {
+                let status_str = status
+                    .code()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| cli_tr("cli.common.signal").to_string());
                 Err(miette!(
-                    "wrapped command exited with status {}",
-                    status
-                        .code()
-                        .map(|c| c.to_string())
-                        .unwrap_or_else(|| "signal".to_string())
+                    "{}",
+                    cli_tr_fmt("cli.mod.wrapped_cmd_exited", &[("status", &status_str)])
                 ))
             }
         }
@@ -897,9 +982,10 @@ where
         }
         return match attempt_fn(ElevationCredential::NativePrompt).await? {
             ElevationAttempt::Done(v) => Ok(ElevationRetryOutcome::Completed(v)),
-            ElevationAttempt::AuthFailed(msg) => {
-                Err(miette!("elevation authentication failed: {msg}"))
-            }
+            ElevationAttempt::AuthFailed(msg) => Err(miette!(
+                "{}",
+                cli_tr_fmt("cli.mod.elevation_auth_failed", &[("reason", &msg)])
+            )),
             ElevationAttempt::Failed(report) => Err(report),
         };
     }
@@ -912,9 +998,10 @@ where
         let pwd = stdin_policy.read_stdin_password()?;
         return match attempt_fn(ElevationCredential::Password(pwd)).await? {
             ElevationAttempt::Done(v) => Ok(ElevationRetryOutcome::Completed(v)),
-            ElevationAttempt::AuthFailed(msg) => {
-                Err(miette!("elevation authentication failed: {msg}"))
-            }
+            ElevationAttempt::AuthFailed(msg) => Err(miette!(
+                "{}",
+                cli_tr_fmt("cli.mod.elevation_auth_failed", &[("reason", &msg)])
+            )),
             ElevationAttempt::Failed(report) => Err(report),
         };
     }
@@ -942,14 +1029,25 @@ where
                 ElevationAttempt::AuthFailed(msg) => {
                     if attempt + 1 < MAX_AUTH_ATTEMPTS {
                         let mut err = std::io::stderr();
-                        if writeln!(err, "Authentication failed ({msg}); please try again.")
-                            .is_err()
+                        if writeln!(
+                            err,
+                            "{}",
+                            cli_tr_fmt("cli.mod.auth_retry_prompt", &[("reason", &msg)])
+                        )
+                        .is_err()
                         {
                             // Non-fatal stderr notice failure; continue retry loop.
                         }
                     } else {
                         return Err(miette!(
-                            "elevation authentication failed after {MAX_AUTH_ATTEMPTS} attempts: {msg}"
+                            "{}",
+                            cli_tr_fmt(
+                                "cli.mod.elevation_auth_failed_attempts",
+                                &[
+                                    ("attempts", &MAX_AUTH_ATTEMPTS.to_string()),
+                                    ("reason", &msg)
+                                ]
+                            )
                         ));
                     }
                 }
@@ -957,7 +1055,11 @@ where
             }
         }
         return Err(miette!(
-            "elevation authentication failed after {MAX_AUTH_ATTEMPTS} attempts"
+            "{}",
+            cli_tr_fmt(
+                "cli.mod.elevation_auth_failed_max",
+                &[("attempts", &MAX_AUTH_ATTEMPTS.to_string())]
+            )
         ));
     }
 
@@ -1072,7 +1174,7 @@ pub(crate) fn load_paths_from_source(
         if buf.len() > MAX_PATHS_INPUT_BYTES {
             return Err(CliExitError::usage(
                 "paths_input_too_large",
-                "stdin --paths-from input exceeds 16 MiB limit",
+                cli_tr("cli.mod.stdin_paths_too_large"),
             )
             .into());
         }
@@ -1083,9 +1185,9 @@ pub(crate) fn load_paths_from_source(
         if meta.is_dir() {
             return Err(CliExitError::usage(
                 "paths_input_is_directory",
-                format!(
-                    "--paths-from target '{}' is a directory",
-                    resolved.display()
+                cli_tr_fmt(
+                    "cli.mod.paths_target_is_dir",
+                    &[("path", &resolved.display().to_string())],
                 ),
             )
             .into());
@@ -1093,9 +1195,9 @@ pub(crate) fn load_paths_from_source(
         if meta.len() > MAX_PATHS_INPUT_BYTES as u64 {
             return Err(CliExitError::usage(
                 "paths_input_too_large",
-                format!(
-                    "--paths-from file '{}' exceeds 16 MiB limit",
-                    resolved.display()
+                cli_tr_fmt(
+                    "cli.mod.paths_file_too_large",
+                    &[("path", &resolved.display().to_string())],
                 ),
             )
             .into());
@@ -1113,11 +1215,9 @@ pub(crate) fn load_paths_from_source(
         }
     }
     if resolved_out.is_empty() {
-        return Err(CliExitError::usage(
-            "empty_paths_input",
-            "--paths-from produced no file or directory paths",
-        )
-        .into());
+        return Err(
+            CliExitError::usage("empty_paths_input", cli_tr("cli.mod.empty_paths_input")).into(),
+        );
     }
     Ok(resolved_out)
 }
@@ -1143,7 +1243,7 @@ pub(crate) fn parse_paths_from_bytes(
                 let s = std::str::from_utf8(chunk).map_err(|e| {
                     miette::Report::new(CliExitError::usage(
                         "invalid_paths_encoding",
-                        format!("non-UTF-8 path entry in NUL stream: {e}"),
+                        cli_tr_fmt("cli.mod.non_utf8_nul_path", &[("error", &e.to_string())]),
                     ))
                 })?;
                 if !s.is_empty() {
@@ -1155,7 +1255,7 @@ pub(crate) fn parse_paths_from_bytes(
         let text = std::str::from_utf8(raw_bytes).map_err(|e| {
             miette::Report::new(CliExitError::usage(
                 "invalid_paths_encoding",
-                format!("--paths-from input must be valid UTF-8 unless -0 is set: {e}"),
+                cli_tr_fmt("cli.mod.paths_must_be_utf8", &[("error", &e.to_string())]),
             ))
         })?;
         for raw_line in text.lines() {

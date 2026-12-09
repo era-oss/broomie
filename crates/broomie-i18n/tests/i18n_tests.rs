@@ -1,10 +1,15 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
+use broomie_i18n::tables::lookup_plural;
 use broomie_i18n::{
-    ALL_KEYS, Language, has_key, language_name, next_language, resolve_translation, tr, tr_args,
-    tr_fmt, tr_pick,
+    ALL_KEYS, ALL_PLURAL_KEYS, Language, format_bytes, format_compact_bytes, format_date,
+    format_datetime, format_datetime_secs, format_decimal, format_number, format_rate,
+    format_signed_bytes, format_signed_i128_bytes, format_time, has_key, language_name,
+    next_language, resolve_translation, tr, tr_args, tr_fmt, tr_pick, tr_plural, tr_plural_args,
+    tr_plural_fmt,
 };
+use chrono::TimeZone;
 
 #[test]
 fn all_keys_are_unique_and_have_non_empty_en_and_vi_translations() {
@@ -22,7 +27,7 @@ fn all_keys_are_unique_and_have_non_empty_en_and_vi_translations() {
             !en.trim().is_empty(),
             "EN translation is empty for key: {key}"
         );
-        if key != "monitor.smart_unknown" {
+        if key != "monitor.smart_unknown" && key != "gui_m.cleaner.meta_unknown" {
             assert_ne!(en, "Unknown", "EN translation returned fallback for: {key}");
         }
 
@@ -35,7 +40,7 @@ fn all_keys_are_unique_and_have_non_empty_en_and_vi_translations() {
             vi, "Unknown",
             "VI translation returned EN fallback for: {key}"
         );
-        if key != "monitor.smart_unknown" {
+        if key != "monitor.smart_unknown" && key != "gui_m.cleaner.meta_unknown" {
             assert_ne!(
                 vi, "Không rõ",
                 "VI translation returned fallback for: {key}"
@@ -85,8 +90,18 @@ fn language_helpers_and_unknown_fallback_work() {
         "Các mục đã chuyển vào Thùng rác vẫn chiếm 4.2 GB dung lượng cho đến khi dọn Thùng rác."
     );
     assert_eq!(
-        tr_args(Language::En, "gui.detail.item_s", &["3", "12.0 MB"]),
-        "3 item(s) · 12.0 MB"
+        tr_args(Language::En, "gui.apps.selected", &["3", "10"]),
+        "3 / 10 selected"
+    );
+    assert_eq!(tr_plural_fmt(Language::En, "gui_p.items", 1, &[]), "1 item");
+    assert_eq!(
+        tr_plural_fmt(Language::En, "gui_p.items", 3, &[]),
+        "3 items"
+    );
+    assert_eq!(tr_plural_fmt(Language::Vi, "gui_p.items", 3, &[]), "3 mục");
+    assert_eq!(
+        tr_plural_args(Language::En, "gui_p.selected_items", 2, &[]),
+        "2 selected items"
     );
     assert_eq!(tr_pick(Language::Vi, "Fallback EN", ""), "Fallback EN");
     assert_eq!(
@@ -108,7 +123,6 @@ fn v0_3_0_feature_keys_present_in_both_languages() {
         "dedupe.reclaimed_zero_loss",
         "cloud.title",
         "cloud.dehydrate",
-        "cloud.placeholder_skipped",
         "cloud.reclaim_local",
         "cloud.empty",
         "snapshot.save",
@@ -121,9 +135,6 @@ fn v0_3_0_feature_keys_present_in_both_languages() {
         "apps.factory_reset",
         "apps.forced_uninstall",
         "apps.sentinel_clean_leftovers",
-        "apps.silent_uninstall",
-        "optimize.winsxs",
-        "optimize.macos_maintenance",
         "privacy.domains",
         "privacy.allowlist",
         "privacy.extensions",
@@ -226,8 +237,6 @@ fn v0_5_0_feature_keys_present_in_both_languages() {
         "space_lens.basket_badge_blocked",
         "space_lens.basket_badge_markers",
         "space_lens.basket_badge_cloud_only",
-        "space_lens.basket_risk_cloud_title",
-        "space_lens.basket_risk_cloud_note",
         "space_lens.basket_risk_error_wait",
         "space_lens.basket_risk_error_all_blocked",
         "space_lens.basket_risk_error_ack",
@@ -453,7 +462,6 @@ fn v0_10_0_six_hub_and_tui_consolidation_keys_present_in_both_languages() {
         "ui_mode.power",
         "ui_mode.standard_desc",
         "ui_mode.power_desc",
-        "ui_mode.toggle_hint",
         "tab.dupes",
         "tab.short.dupes",
         "tab.short.recovery",
@@ -470,8 +478,6 @@ fn v0_10_0_six_hub_and_tui_consolidation_keys_present_in_both_languages() {
         "settings.group.cleaning_vault",
         "settings.group.smart_care_automation",
         "settings.group.daemon_elevation_updates",
-        "settings.group.toggle_hint",
-        "gui.palette.open_updates",
         "gui.palette.toggle_ui_mode",
         "gui.palette.sub_orphans",
         "gui.palette.sub_ai_models",
@@ -492,7 +498,6 @@ fn v0_10_0_six_hub_and_tui_consolidation_keys_present_in_both_languages() {
         "gui.onboarding.vault_undo_desc",
         "gui.onboarding.dev_permanent_title",
         "gui.onboarding.dev_permanent_desc",
-        "gui.disk.hygiene_scan_btn",
     ];
 
     let all: HashSet<&str> = ALL_KEYS.iter().copied().collect();
@@ -514,7 +519,6 @@ fn v0_11_0_space_lens_and_parity_keys_present_in_both_languages() {
         "btrfs.compsize_title",
         "btrfs.inspect_compsize",
         "btrfs.qgroups_title",
-        "countdown.banner_fmt",
         "countdown.cancelled",
         "countdown.flush_now",
         "countdown.undo_cancel",
@@ -530,13 +534,11 @@ fn v0_11_0_space_lens_and_parity_keys_present_in_both_languages() {
         "disk.btrfs_compsize_ready",
         "disk.media_page_label",
         "disk.media_select_similars",
-        "disk.media_similars_selected_notice",
         "disk.media_strategy_lowest_res",
         "disk.media_strategy_newest",
         "disk.media_strategy_oldest",
         "disk.media_strategy_path_prio",
         "disk.media_strategy_smallest",
-        "disk.wsl_compact_done",
         "media_dupes.adaptive_learning_prompt",
         "media_dupes.badge_earlier_exif",
         "media_dupes.load_thumbnails",
@@ -548,8 +550,6 @@ fn v0_11_0_space_lens_and_parity_keys_present_in_both_languages() {
         "media_dupes.save_rule_btn",
         "media_dupes.select_all_non_keep",
         "media_dupes.select_similars_label",
-        "media_dupes.selected_all_non_keep",
-        "media_dupes.selected_similars",
         "recovery.empty_trash",
         "snapshot.export_ncdu2",
         "space_lens.age_matrix_label",
@@ -561,7 +561,6 @@ fn v0_11_0_space_lens_and_parity_keys_present_in_both_languages() {
         "space_lens.discrepancy_badge",
         "space_lens.discrepancy_warn",
         "space_lens.ext_breakdown_title",
-        "space_lens.fda_unreadable_banner",
         "space_lens.flat_col_allocated",
         "space_lens.flat_col_apparent",
         "space_lens.flat_col_ext",
@@ -585,7 +584,6 @@ fn v0_11_0_space_lens_and_parity_keys_present_in_both_languages() {
         "space_lens.reconciled_pct",
         "space_lens.reconciler_title",
         "space_lens.reconciliation_title",
-        "space_lens.rescanning_non_blocking",
         "space_lens.reveal_app",
         "space_lens.scanned_at_hhmm",
         "space_lens.show_readonly_dmg",
@@ -607,7 +605,6 @@ fn v0_11_0_space_lens_and_parity_keys_present_in_both_languages() {
         "wsl_compact.compact_btn",
         "wsl_compact.compact_docker_btn",
         "wsl_compact.compacted_vhdx",
-        "wsl_compact.completed_status",
         "wsl_compact.desc",
         "wsl_compact.title",
     ];
@@ -636,7 +633,6 @@ fn v0_12_0_command_center_and_helper_keys_present_in_both_languages() {
         "agent_usage.widget_rolling_5h",
         "agent_usage.widget_cache_hit",
         "agent_usage.widget_burn_rate",
-        "agent_usage.widget_bloat_alert",
         "agent_usage.widget_bloat_none",
         "agent_usage.widget_open_details",
         "agent_usage.widget_empty",
@@ -659,7 +655,6 @@ fn v0_12_0_command_center_and_helper_keys_present_in_both_languages() {
         "agent_usage.by_day",
         "agent_usage.mcp_bloat_title",
         "agent_usage.mcp_bloat_desc",
-        "agent_usage.unpriced_models",
         "agent_usage.empty",
         // Coding Agents Sub-tabs & Supported Agents Catalog
         "agents.tab_live_tree",
@@ -703,13 +698,11 @@ fn v0_12_0_command_center_and_helper_keys_present_in_both_languages() {
         "flight.title",
         "flight.recorder_enabled",
         "flight.recorder_desc",
-        "flight.high_autonomy_flag",
         "flight.autonomy_flags_label",
         "flight.cow_checkpoint_btn",
         "flight.cow_checkpoint_badge",
         "flight.rewind_btn",
         "flight.rewind_confirm",
-        "flight.rewind_done",
         "flight.terminate_on_rewind",
         "flight.blast_radius_title",
         "flight.blast_tokens",
@@ -744,9 +737,7 @@ fn v0_12_0_command_center_and_helper_keys_present_in_both_languages() {
         "proposal.signature_kind",
         "proposal.source_tool",
         "proposal.expires_at",
-        "proposal.status_pending",
         "proposal.status_applied",
-        "proposal.status_rejected",
         "proposal.apply_confirm",
         "proposal.readonly_mcp_hint",
         "proposal.empty",
@@ -771,17 +762,6 @@ fn v0_12_0_command_center_and_helper_keys_present_in_both_languages() {
         "worktree.dedupe_btn",
         "worktree.dedupe_zero_loss",
         "worktree.dedupe_confirm",
-        "worktree.dedupe_done",
-        "worktree.active_lock_skipped",
-        "worktree.no_hardlink_note",
-        "worktree.create_btn",
-        "worktree.prune_btn",
-        "worktree.cargo_sweep_toolchains",
-        "worktree.keep_latest_sdks_title",
-        "worktree.keep_latest_sdks_desc",
-        "worktree.keep_latest_n_label",
-        "worktree.nix_current_protected",
-        "worktree.empty",
         // Settings -> System Helper
         "helper.title",
         "helper.tab_label",
@@ -808,7 +788,6 @@ fn v0_12_0_command_center_and_helper_keys_present_in_both_languages() {
         "helper.ebpf_fallback_note",
         "helper.install_confirm",
         "helper.uninstall_confirm",
-        "helper.daemon_ipc_rejected",
     ];
 
     let all: HashSet<&str> = ALL_KEYS.iter().copied().collect();
@@ -846,8 +825,6 @@ fn extract_placeholders(template: &str) -> Vec<&str> {
 fn v0_13_0_keys_present_in_both_languages() {
     let required_keys = [
         // Helper extensions
-        "helper.ipc_endpoint",
-        "helper.telemetry_mode",
         // Ambient Tray Live Popover & Floating Mini-Widget
         "tray.popover.title",
         "tray.popover.cpu",
@@ -881,35 +858,24 @@ fn v0_13_0_keys_present_in_both_languages() {
         "triggers.tab_label",
         "triggers.subtitle",
         "triggers.rule_name",
-        "triggers.metric_label",
         "triggers.metric_cpu_percent",
         "triggers.metric_ram_percent",
         "triggers.metric_swap_percent",
         "triggers.metric_disk_free_gib",
         "triggers.metric_nvme_temp_c",
-        "triggers.metric_cpu_temp_c",
-        "triggers.metric_battery_percent",
-        "triggers.metric_smart_degraded",
-        "triggers.metric_public_ip_changed",
-        "triggers.comparator_label",
         "triggers.comparator_gt",
         "triggers.comparator_gte",
         "triggers.comparator_lt",
         "triggers.comparator_lte",
-        "triggers.comparator_changed",
         "triggers.threshold_label",
         "triggers.sustained_secs",
         "triggers.cooldown_secs",
-        "triggers.action_label",
         "triggers.action_os_notification",
         "triggers.action_dry_run_clean",
-        "triggers.action_suggest_sleep",
         "triggers.action_probalance_restrain",
         "triggers.action_hook",
-        "triggers.action_webhook",
         "triggers.action_target",
         "triggers.hook_allowlist_note",
-        "triggers.public_ip_opt_in_note",
         "triggers.add_btn",
         "triggers.save_btn",
         "triggers.delete_btn",
@@ -922,17 +888,10 @@ fn v0_13_0_keys_present_in_both_languages() {
         "locks.subtitle",
         "locks.path_placeholder",
         "locks.inspect_btn",
-        "locks.col_pid",
-        "locks.col_process",
-        "locks.col_fd",
-        "locks.col_mode",
-        "locks.col_path",
         "locks.badge_helper",
         "locks.badge_userspace",
         "locks.partial_permission_warn",
         "locks.modal_title",
-        "locks.modal_title_multi",
-        "locks.modal_body",
         "locks.modal_confirm_btn",
         "locks.modal_skip_btn",
         "locks.no_locks_found",
@@ -943,11 +902,8 @@ fn v0_13_0_keys_present_in_both_languages() {
         "app_group.toggle_bg_services",
         "app_group.badge_app",
         "app_group.badge_bg_service",
-        "app_group.badge_procs_count",
         "app_group.badge_cpu",
         "app_group.badge_ram",
-        "app_group.badge_vram",
-        "app_group.badge_net",
         "app_group.action_explain",
         "app_group.action_locks",
         "app_group.action_renice",
@@ -988,26 +944,19 @@ fn v0_13_0_keys_present_in_both_languages() {
         "pcap.export_btn",
         "pcap.inspect_btn",
         "pcap.max_bounds_note",
-        "pcap.exported_status",
-        "pcap.inspected_status",
         "pcap.empty",
         // Winapp2.ini Transpiler
         "winapp2.title",
         "winapp2.import_btn",
         "winapp2.sha256_label",
         "winapp2.sha256_verified",
-        "winapp2.regkey_skipped_notice",
-        "winapp2.linter_rejected_notice",
         "winapp2.preview_title",
         "winapp2.warnings_label",
-        "winapp2.dry_run_notice",
-        "winapp2.installed_status",
         // Uninstaller 2.0 (BCU 4-Tier, Batch Queue, Hunter Mode)
         "uninstaller.bcu_definite",
         "uninstaller.bcu_high",
         "uninstaller.bcu_medium",
         "uninstaller.bcu_low",
-        "uninstaller.bcu_definite_desc",
         "uninstaller.bcu_counts",
         "uninstaller.batch_title",
         "uninstaller.batch_add_btn",
@@ -1021,28 +970,22 @@ fn v0_13_0_keys_present_in_both_languages() {
         "uninstaller.batch_status_failed",
         "uninstaller.batch_status_manual",
         "uninstaller.hunter_btn",
-        "uninstaller.hunter_instructions",
         "uninstaller.hunter_result",
         "uninstaller.hunter_unavailable",
         // Plain-English Explainer
         "explainer.title",
-        "explainer.risk_label",
         "explainer.purpose_label",
-        "explainer.impact_label",
         "explainer.safety_tip_label",
         "explainer.offline_badge",
         "explainer.ai_opt_in_badge",
         "explainer.ai_opt_in_notice",
-        "explainer.ask_ai_btn",
         "explainer.explain_btn",
         "explainer.loading",
         "explainer.unavailable",
         // Cleaner Extensions
         "cleaner.undo_bar_title",
         "cleaner.undo_restore_btn",
-        "cleaner.undo_empty",
         "cleaner.dry_run_diff_title",
-        "cleaner.dry_run_diff_summary",
         "cleaner.dry_run_diff_empty",
         "cleaner.emit_script_btn",
         "cleaner.emit_script_done",
@@ -1052,29 +995,20 @@ fn v0_13_0_keys_present_in_both_languages() {
         "cleaner.wipe_free_confirm",
         "cleaner.wipe_free_done",
         "cleaner.wipe_free_cancelled",
-        "cleaner.whitelist_note",
-        "cleaner.operations_log_note",
         // Hygiene Pack & Local PUP Scanner
         "hygiene.sanitizer_title",
         "hygiene.sanitizer_preview_btn",
         "hygiene.sanitizer_apply_btn",
         "hygiene.sanitizer_collision_note",
         "hygiene.sanitizer_empty",
-        "hygiene.video_scan_title",
         "hygiene.video_scan_btn",
         "hygiene.video_ffprobe_unavailable",
         "hygiene.video_empty",
-        "hygiene.elf_title",
-        "hygiene.elf_savings_fmt",
         "hygiene.elf_empty",
         "pup.title",
         "pup.scan_btn",
         "pup.ondemand_note",
-        "pup.col_name",
-        "pup.col_severity",
-        "pup.col_sha256",
         "pup.quarantine_btn",
-        "pup.results_summary",
         "pup.empty",
         // Encrypted Quarantine Vault
         "quarantine.title",
@@ -1088,7 +1022,6 @@ fn v0_13_0_keys_present_in_both_languages() {
         "quarantine.purge_confirm",
         "quarantine.blake3_verified",
         "quarantine.aead_badge",
-        "quarantine.tamper_error",
         "quarantine.status_quarantined",
         "quarantine.status_restored",
         "quarantine.status_purged",
@@ -1104,7 +1037,6 @@ fn v0_13_0_keys_present_in_both_languages() {
         "datasets.install_btn",
         "datasets.refresh_btn",
         "datasets.status_embedded",
-        "datasets.status_override",
         "datasets.status_installed",
         "datasets.status_not_installed",
         "datasets.verified_badge",
@@ -1114,13 +1046,10 @@ fn v0_13_0_keys_present_in_both_languages() {
         "datasets.pack_app_blueprints",
         "datasets.pack_explainer_db",
         "datasets.pack_pup_signatures",
-        "datasets.entries_fmt",
         // Reversible App Sleep & ProBalance-Lite
         "sleep.title",
         "sleep.sleep_btn",
         "sleep.wake_btn",
-        "sleep.confirm_sleep",
-        "sleep.protected_refusal",
         "sleep.ram_reclaimed",
         "sleep.status_sleeping",
         "sleep.status_awake",
@@ -1133,9 +1062,7 @@ fn v0_13_0_keys_present_in_both_languages() {
         "probalance.target_nice_label",
         "probalance.fg_pressure_label",
         "probalance.run_pass_btn",
-        "probalance.status_active",
         "probalance.status_off",
-        "probalance.restraints_title",
         "probalance.safety_note",
         // Upgrade Semver Buckets
         "upgrade.bucket_patch",
@@ -1143,12 +1070,6 @@ fn v0_13_0_keys_present_in_both_languages() {
         "upgrade.bucket_major",
         "upgrade.bucket_unknown",
         // Pagination
-        "pagination.showing_range",
-        "pagination.page_size",
-        "pagination.prev_page",
-        "pagination.next_page",
-        "pagination.page_of",
-        "pagination.items_per_page",
         // TUI Monitor Presets & :port Filter
         "monitor.preset_mode_banner",
         "monitor.preset_hint",
@@ -1187,7 +1108,6 @@ fn v0_14_0_keys_present_in_both_languages() {
         "ddrescue.domain_map_path",
         "ddrescue.fill_mode_label",
         "ddrescue.fill_mode_btn",
-        "ddrescue.fill_mode_done",
         "ddrescue.thermal_pause_label",
         "ddrescue.thermal_paused_banner",
         "ddrescue.corruption_impact_btn",
@@ -1203,22 +1123,16 @@ fn v0_14_0_keys_present_in_both_languages() {
         // Stage A: MACB timeline & unallocated keyword/regex search
         "forensics.macb_title",
         "forensics.macb_export_csv",
-        "forensics.macb_exported",
         "forensics.macb_cluster",
         "forensics.macb_empty",
         "forensics.keyword_title",
         "forensics.keyword_input",
         "forensics.keyword_regex",
-        "forensics.keyword_case_insensitive",
         "forensics.keyword_search_btn",
-        "forensics.keyword_hits",
-        "forensics.keyword_truncated",
         "forensics.keyword_empty",
         // Stage A: NSRL Bloom Filter & Datasets
         "nsrl.skip_toggle",
-        "nsrl.skipped_count",
         "datasets.nsrl_pack_name",
-        "datasets.nsrl_pack_desc",
         // Stage A: Snapper diff & rollback
         "snapper.title",
         "snapper.config_label",
@@ -1235,13 +1149,9 @@ fn v0_14_0_keys_present_in_both_languages() {
         // Stage A: External TOML carving rules
         "carver_rules.external_rules_loaded",
         "carver_rules.reload_btn",
-        "carver_rules.custom_rule_count",
         // Stage A: DriveDx SMART storytelling, TRIM/bench, RMA bundle & Emergency Evacuation
         "smart_story.title",
         "smart_story.lifetime_left",
-        "smart_story.lifetime_days",
-        "smart_story.power_on_hours",
-        "smart_story.tbw_written",
         "smart_story.trim_check_btn",
         "smart_story.trim_supported",
         "smart_story.trim_unsupported",
@@ -1251,26 +1161,15 @@ fn v0_14_0_keys_present_in_both_languages() {
         "evac.wizard_title",
         "evac.alert_banner",
         "evac.scan_btn",
-        "evac.dry_run_btn",
         "evac.run_btn",
         "evac.dest_label",
-        "evac.confirm",
-        "evac.done",
-        "evac.readonly_note",
         "evac.tier_keys",
         "evac.tier_docs",
         "evac.tier_img",
         "evac.empty",
         // Stage B: Filesystem metadata & In-RAM volume unlock
-        "fs_meta.hfs_btree",
-        "fs_meta.ext4_tree",
-        "fs_meta.apfs_undelete",
-        "fs_meta.btrfs_undelete",
-        "fs_meta.xfs_undelete",
-        "fs_meta.tree_paths_reconstructed",
         "unlock.title",
         "unlock.passphrase_label",
-        "unlock.key_file_label",
         "unlock.unlock_btn",
         "unlock.close_btn",
         "unlock.in_ram_badge",
@@ -1279,12 +1178,10 @@ fn v0_14_0_keys_present_in_both_languages() {
         "unlock.luks2",
         "unlock.bitlocker",
         "unlock.filevault",
-        "unlock.elephant_unsupported",
         // Stage C: Reference-free ACR video stitcher & Virtual Software RAID/NAS
         "acr.title",
         "acr.stitch_btn",
         "acr.include_lrv",
-        "acr.gops_stitched",
         "acr.empty",
         "raid.title",
         "raid.level",
@@ -1293,10 +1190,7 @@ fn v0_14_0_keys_present_in_both_languages() {
         "raid.missing_slot",
         "raid.assemble_btn",
         "raid.scan_btn",
-        "raid.close_btn",
         "raid.degraded_badge",
-        "raid.mdadm_detect",
-        "raid.shr",
         "raid.empty",
         // Homelab Extensions: Remote SSH, Cascading Upgrade, Prometheus, ECMP, Bluetooth & Energy
         "homelab.ssh_analyze_title",
@@ -1315,7 +1209,6 @@ fn v0_14_0_keys_present_in_both_languages() {
         "ecmp.title",
         "ecmp.target",
         "ecmp.run_btn",
-        "ecmp.divergent_paths",
         "ecmp.empty",
         "bluetooth.batteries_title",
         "bluetooth.empty",
@@ -1360,9 +1253,7 @@ fn v1_0_1_sync_and_parity_keys_present_in_both_languages() {
         "tasks.update_downloading",
         "tasks.update_stage",
         "update.ready_banner",
-        "update.open_update_btn",
         "update.restart_now_btn",
-        "update.updating_strip",
         "tray.update_available",
         "tray.restart_to_update",
         // macOS code-signing & stale-TCC guidance
@@ -1378,7 +1269,6 @@ fn v1_0_1_sync_and_parity_keys_present_in_both_languages() {
         "update.tcc_regrant_once_note",
         // Standard vs Power mode
         "ui_mode.header_badge_power",
-        "ui_mode.header_badge_tooltip",
         "ui_mode.toast_power_title",
         "ui_mode.toast_power_detail",
         "ui_mode.toast_standard_title",
@@ -1428,10 +1318,7 @@ fn v1_0_1_sync_and_parity_keys_present_in_both_languages() {
         "tui.recovery.virtual_tree_badge",
         "tui.recovery.flat_list_badge",
         "tui.update.restart_pill",
-        "tui.update.packaging_card_title",
         "tui.update.packaging_label",
-        "tui.update.copy_release_url",
-        "tui.update.no_notes_hint",
         "tui.update.auto_detected_asset",
         "tui.update.confirm_upgrade_msg",
         "tui.undo.quick_bar",
@@ -1614,7 +1501,6 @@ fn gui_filter_bar_keys_present_with_en_vi_and_placeholder_parity() {
         "gui.filter.sort_direction_desc",
         "gui.filter.group_by",
         "gui.filter.ecosystem",
-        "gui.filter.smart_select",
         "gui.filter.source",
         "gui.filter.provider",
         "gui.filter.browser",
@@ -1622,7 +1508,6 @@ fn gui_filter_bar_keys_present_with_en_vi_and_placeholder_parity() {
         "gui.filter.privileges",
         "gui.filter.items_count",
         "gui.filter.items_filtered",
-        "gui.filter.select_all_count",
         "gui.filter.select_safe_short",
         "gui.filter.select_safe_stale_short",
         "gui.filter.select_high_conf_short",
@@ -1678,29 +1563,154 @@ fn gui_filter_bar_keys_present_with_en_vi_and_placeholder_parity() {
         "14 / 40"
     );
     assert_eq!(
-        tr_fmt(
-            Language::En,
-            "gui.filter.select_all_count",
-            &[("count", "40")]
-        ),
-        "Select all (40)"
-    );
-    assert_eq!(
-        tr_fmt(
-            Language::Vi,
-            "gui.filter.select_all_count",
-            &[("count", "40")]
-        ),
-        "Chọn tất cả (40)"
-    );
-    assert_eq!(
-        tr_fmt(Language::En, "gui.filter.undo_sessions", &[("count", "2")]),
-        "Undo Trash (2)"
-    );
-    assert_eq!(
         tr_fmt(Language::Vi, "gui.filter.undo_sessions", &[("count", "2")]),
         "Hoàn tác Thùng rác (2)"
     );
+}
+
+fn scan_rust_string_literals(src: &str) -> HashSet<String> {
+    let mut literals = HashSet::new();
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    while i < n {
+        let c = bytes[i];
+        if c == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            let mut depth = 1usize;
+            i += 2;
+            while i < n && depth > 0 {
+                if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if i + 1 < n && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        let prev_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if !prev_ident
+            && (c == b'r' || ((c == b'b' || c == b'c') && i + 1 < n && bytes[i + 1] == b'r'))
+        {
+            let mut j = i + if c == b'r' { 1 } else { 2 };
+            let mut hashes = 0usize;
+            while j < n && bytes[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < n && bytes[j] == b'"' {
+                let start = j + 1;
+                let end_pat = format!("\"{}", "#".repeat(hashes));
+                if let Some(rel_end) = src[start..].find(&end_pat) {
+                    literals.insert(src[start..start + rel_end].to_string());
+                    i = start + rel_end + end_pat.len();
+                    continue;
+                }
+            }
+        }
+        if !prev_ident
+            && (c == b'"' || ((c == b'b' || c == b'c') && i + 1 < n && bytes[i + 1] == b'"'))
+        {
+            let q = i + usize::from(c != b'"');
+            let start = q + 1;
+            let mut j = start;
+            while j < n {
+                if bytes[j] == b'\\' {
+                    j += 2;
+                } else if bytes[j] == b'"' {
+                    break;
+                } else {
+                    j += 1;
+                }
+            }
+            if j <= n {
+                literals.insert(src[start..j].to_string());
+            }
+            i = j + 1;
+            continue;
+        }
+        if c == b'\'' || (!prev_ident && c == b'b' && i + 1 < n && bytes[i + 1] == b'\'') {
+            let q = i + usize::from(c == b'b');
+            if q + 1 < n {
+                if bytes[q + 1] == b'\\' {
+                    let mut k = q + 3;
+                    while k < n && bytes[k] != b'\'' {
+                        k += 1;
+                    }
+                    i = k + 1;
+                    continue;
+                } else if q + 2 < n && bytes[q + 2] == b'\'' {
+                    i = q + 3;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    literals
+}
+
+fn collect_rs_string_literals_excluding_tables(
+    dir: &Path,
+    tables_dir: &Path,
+    literals: &mut HashSet<String>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == tables_dir {
+            continue;
+        }
+        if path.is_dir() {
+            collect_rs_string_literals_excluding_tables(&path, tables_dir, literals);
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) == Some("rs")
+            && let Ok(content) = std::fs::read_to_string(&path)
+        {
+            literals.extend(scan_rust_string_literals(&content));
+        }
+    }
+}
+
+fn collect_rs_tr_pick_hits(dir: &Path, workspace_root: &Path, hits: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rs_tr_pick_hits(&path, workspace_root, hits);
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let rel = path
+            .strip_prefix(workspace_root)
+            .unwrap_or(&path)
+            .display()
+            .to_string();
+        for (idx, line) in content.lines().enumerate() {
+            if line.contains("tr_pick") {
+                hits.push(format!("{rel}:{}: {}", idx + 1, line.trim()));
+            }
+        }
+    }
 }
 
 /// Scans `crates/broomie-gui/src` and `crates/broomie-tui/src` (outside `#[cfg(test)]` and
@@ -1776,7 +1786,8 @@ fn zero_inline_language_branches_in_gui_and_tui() {
 fn collect_rs_tr_literal_keys(
     dir: &Path,
     workspace_root: &Path,
-    all_keys: &HashSet<&str>,
+    all_std_keys: &HashSet<&str>,
+    all_plural_keys: &HashSet<&str>,
     missing: &mut Vec<String>,
 ) {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -1785,7 +1796,13 @@ fn collect_rs_tr_literal_keys(
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            collect_rs_tr_literal_keys(&path, workspace_root, all_keys, missing);
+            collect_rs_tr_literal_keys(
+                &path,
+                workspace_root,
+                all_std_keys,
+                all_plural_keys,
+                missing,
+            );
             continue;
         }
         if path.extension().and_then(|e| e.to_str()) != Some("rs") {
@@ -1802,52 +1819,72 @@ fn collect_rs_tr_literal_keys(
         let bytes = content.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() {
-            let fn_len = if bytes[i..].starts_with(b"tr_fmt(") {
-                Some(6)
+            // (prefix_len_without_paren, is_plural, skip_first_arg)
+            let spec: Option<(usize, bool, bool)> = if bytes[i..].starts_with(b"tr_plural_fmt(") {
+                Some((13, true, true))
+            } else if bytes[i..].starts_with(b"tr_plural_args(") {
+                Some((14, true, true))
+            } else if bytes[i..].starts_with(b"tr_plural(") {
+                Some((9, true, true))
+            } else if bytes[i..].starts_with(b"tr_fmt(") {
+                Some((6, false, true))
             } else if bytes[i..].starts_with(b"tr_args(") {
-                Some(7)
+                Some((7, false, true))
             } else if bytes[i..].starts_with(b"tr(") {
-                Some(2)
+                Some((2, false, true))
+            } else if bytes[i..].starts_with(b"cli_tr_plural_fmt(") {
+                Some((17, true, false))
+            } else if bytes[i..].starts_with(b"cli_tr_plural_args(") {
+                Some((18, true, false))
+            } else if bytes[i..].starts_with(b"cli_tr_plural(") {
+                Some((13, true, false))
+            } else if bytes[i..].starts_with(b"cli_tr_fmt(") {
+                Some((10, false, false))
+            } else if bytes[i..].starts_with(b"cli_tr_args(") {
+                Some((11, false, false))
+            } else if bytes[i..].starts_with(b"cli_tr(") {
+                Some((6, false, false))
             } else {
                 None
             };
-            if let Some(name_len) = fn_len {
+            if let Some((name_len, is_plural, skip_first)) = spec {
                 let prev_ok = i == 0
                     || !(bytes[i - 1].is_ascii_alphanumeric()
                         || bytes[i - 1] == b'_'
                         || bytes[i - 1] == b'.');
                 if prev_ok {
-                    // Advance past `(` and first argument (up to top-level `,`)
                     let mut j = i + name_len + 1;
-                    let mut depth = 0usize;
-                    let mut in_str = false;
-                    while j < bytes.len() {
-                        if in_str {
-                            if bytes[j] == b'\\' {
-                                j += 2;
-                                continue;
-                            }
-                            if bytes[j] == b'"' {
-                                in_str = false;
-                            }
-                        } else {
-                            match bytes[j] {
-                                b'"' => in_str = true,
-                                b'(' | b'[' | b'{' => depth += 1,
-                                b')' | b']' | b'}' => {
-                                    if depth == 0 {
+                    if skip_first {
+                        let mut depth = 0usize;
+                        let mut in_str = false;
+                        while j < bytes.len() {
+                            if in_str {
+                                if bytes[j] == b'\\' {
+                                    j += 2;
+                                    continue;
+                                }
+                                if bytes[j] == b'"' {
+                                    in_str = false;
+                                }
+                            } else {
+                                match bytes[j] {
+                                    b'"' => in_str = true,
+                                    b'(' | b'[' | b'{' => depth += 1,
+                                    b')' | b']' | b'}' => {
+                                        if depth == 0 {
+                                            break;
+                                        }
+                                        depth -= 1;
+                                    }
+                                    b',' if depth == 0 => {
+                                        j += 1;
                                         break;
                                     }
-                                    depth -= 1;
+                                    _ => {}
                                 }
-                                b',' if depth == 0 => {
-                                    j += 1;
-                                    break;
-                                }
-                                _ => {}
                             }
+                            j += 1;
                         }
-                        j += 1;
                     }
                     while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                         j += 1;
@@ -1868,7 +1905,12 @@ fn collect_rs_tr_literal_keys(
                         }
                         if valid && j < bytes.len() {
                             let key = &content[start..j];
-                            if !all_keys.contains(key) {
+                            let registered = if is_plural {
+                                all_plural_keys.contains(key)
+                            } else {
+                                all_std_keys.contains(key)
+                            };
+                            if !registered {
                                 let line = content[..i].bytes().filter(|&b| b == b'\n').count() + 1;
                                 missing.push(format!("{rel}:{line}: \"{key}\""));
                             }
@@ -1884,21 +1926,28 @@ fn collect_rs_tr_literal_keys(
 #[test]
 fn all_ui_tr_literal_keys_exist_in_all_keys() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let workspace_root = manifest_dir
-        .parent()
-        .and_then(Path::parent)
-        .expect("workspace root");
-    let all_keys: HashSet<&str> = ALL_KEYS.iter().copied().collect();
+    let Some(workspace_root) = manifest_dir.parent().and_then(Path::parent) else {
+        panic!("workspace root");
+    };
+    let all_std_keys: HashSet<&str> = ALL_KEYS.iter().copied().collect();
+    let all_plural_keys: HashSet<&str> = ALL_PLURAL_KEYS.iter().copied().collect();
     let mut missing = Vec::new();
     for dir in [
+        workspace_root.join("crates/broomie-cli/src"),
         workspace_root.join("crates/broomie-gui/src"),
         workspace_root.join("crates/broomie-tui/src"),
     ] {
-        collect_rs_tr_literal_keys(&dir, workspace_root, &all_keys, &mut missing);
+        collect_rs_tr_literal_keys(
+            &dir,
+            workspace_root,
+            &all_std_keys,
+            &all_plural_keys,
+            &mut missing,
+        );
     }
     assert!(
         missing.is_empty(),
-        "found {} tr/tr_fmt/tr_args call(s) referencing unregistered key(s):\n{}",
+        "found {} tr/cli_tr call(s) referencing unregistered key(s):\n{}",
         missing.len(),
         missing.join("\n")
     );
@@ -1989,16 +2038,18 @@ fn bottom_progress_bar_and_dedup_keys_present_with_en_vi_and_placeholder_parity(
 
 #[test]
 fn elevated_trash_confirmation_keys_present_with_en_vi_and_placeholder_parity() {
-    let required_keys = [
+    let required_std_keys = [
         "clean.confirm.elevated_permanent_title",
-        "clean.confirm.elevated_trash_mixed_warning",
-        "clean.confirm.elevated_trash_only_warning",
-        "clean.confirm.elevated_trash_mixed_prompt",
-        "clean.confirm.elevated_trash_only_prompt",
-        "clean.confirm.elevated_require_admin_note",
+        "gui_m.modal.elevated_trash_mixed_warning",
+        "gui_m.modal.elevated_trash_only_warning",
+        "gui_m.modal.elevated_trash_mixed_prompt",
+        "gui_m.modal.elevated_trash_only_prompt",
+        "tui_m.elev_trash_mixed_prompt",
+        "tui_m.elev_trash_only_prompt",
+        "tui_m.elev_trash_mixed_warning_join",
     ];
     let all: HashSet<&str> = ALL_KEYS.iter().copied().collect();
-    for key in required_keys {
+    for key in required_std_keys {
         assert!(all.contains(key), "missing elevated confirm key: {key}");
         let en = tr(Language::En, key);
         let vi = tr(Language::Vi, key);
@@ -2007,28 +2058,217 @@ fn elevated_trash_confirmation_keys_present_with_en_vi_and_placeholder_parity() 
         assert_ne!(en, "Unknown", "missing EN string for {key}");
         assert_ne!(vi, "Không rõ", "missing VI string for {key}");
         assert_ne!(vi, "Unknown", "fallback EN string in VI for {key}");
-        assert_ne!(en, vi, "expected distinct VI translation for {key}");
+        if key != "tui_m.elev_trash_mixed_warning_join" {
+            assert_ne!(en, vi, "expected distinct VI translation for {key}");
+        }
+        let mut pe = extract_placeholders(en);
+        let mut pv = extract_placeholders(vi);
+        pe.sort_unstable();
+        pv.sort_unstable();
         assert_eq!(
-            extract_placeholders(en),
-            extract_placeholders(vi),
+            pe, pv,
             "mismatched placeholders between EN and VI for {key}"
         );
     }
 
+    let elev_en = tr_plural_fmt(Language::En, "gui_p.admin_items", 6, &[]);
+    let trash_en = tr_plural_fmt(Language::En, "gui_p.user_items", 3, &[]);
     assert_eq!(
         tr_fmt(
             Language::En,
-            "clean.confirm.elevated_trash_mixed_warning",
-            &[("elev_count", "6"), ("trash_count", "3")]
+            "gui_m.modal.elevated_trash_mixed_warning",
+            &[("elev", &elev_en), ("trash", &trash_en)],
         ),
-        "6 admin/system item(s) cannot be moved to Trash and will be permanently removed via elevation; 3 user item(s) will still move to Trash."
+        "6 admin/system items cannot be moved to Trash and will be permanently removed via elevation; 3 user items will still move to Trash."
     );
+    let elev_vi = tr_plural_fmt(Language::Vi, "gui_p.admin_items", 6, &[]);
+    let trash_vi = tr_plural_fmt(Language::Vi, "gui_p.user_items", 3, &[]);
     assert!(
         tr_fmt(
             Language::Vi,
-            "clean.confirm.elevated_trash_mixed_warning",
-            &[("elev_count", "6"), ("trash_count", "3")]
+            "gui_m.modal.elevated_trash_mixed_warning",
+            &[("elev", &elev_vi), ("trash", &trash_vi)],
         )
         .contains("6 mục quản trị/hệ thống")
     );
+}
+
+#[test]
+fn m2_plural_keys_placeholder_parity_and_no_parenthetical_s_workarounds() {
+    let std_set: HashSet<&str> = ALL_KEYS.iter().copied().collect();
+    assert!(
+        !ALL_PLURAL_KEYS.is_empty(),
+        "ALL_PLURAL_KEYS must not be empty"
+    );
+
+    for &key in ALL_KEYS {
+        let en = tr(Language::En, key);
+        let vi = tr(Language::Vi, key);
+        let mut pe = extract_placeholders(en);
+        let mut pv = extract_placeholders(vi);
+        pe.sort_unstable();
+        pv.sort_unstable();
+        assert_eq!(
+            pe, pv,
+            "placeholder mismatch between EN and VI for standard key: {key}\nEN: {en}\nVI: {vi}"
+        );
+        for needle in ["(s)", "(es)", "(ies)"] {
+            assert!(
+                !en.to_ascii_lowercase().contains(needle)
+                    && !vi.to_ascii_lowercase().contains(needle),
+                "found legacy workaround {needle} in standard key {key}: en={en:?} vi={vi:?}"
+            );
+        }
+    }
+
+    let mut seen_plural = HashSet::with_capacity(ALL_PLURAL_KEYS.len());
+    for &key in ALL_PLURAL_KEYS {
+        assert!(
+            seen_plural.insert(key),
+            "duplicate key in ALL_PLURAL_KEYS: {key}"
+        );
+        assert!(
+            !std_set.contains(key),
+            "key registered in both ALL_KEYS and ALL_PLURAL_KEYS: {key}"
+        );
+        let Some(entry) = lookup_plural(key) else {
+            panic!("lookup_plural returned None for registered plural key: {key}");
+        };
+        assert!(!entry.en_one.trim().is_empty(), "empty EN one for {key}");
+        assert!(
+            !entry.en_other.trim().is_empty(),
+            "empty EN other for {key}"
+        );
+        let Some(vi) = entry.vi else {
+            panic!("missing VI translation for plural key: {key}");
+        };
+        assert!(!vi.trim().is_empty(), "blank VI translation for {key}");
+
+        let filter_non_count = |tmpl: &'static str| -> Vec<&'static str> {
+            let mut phs: Vec<&str> = extract_placeholders(tmpl)
+                .into_iter()
+                .filter(|p| *p != "count")
+                .collect();
+            phs.sort_unstable();
+            phs
+        };
+        assert_eq!(
+            filter_non_count(entry.en_one),
+            filter_non_count(entry.en_other),
+            "non-{{count}} placeholder mismatch between one/other for {key}"
+        );
+        assert_eq!(
+            filter_non_count(entry.en_other),
+            filter_non_count(vi),
+            "non-{{count}} placeholder mismatch between other/vi for {key}"
+        );
+        for (label, text) in [("one", entry.en_one), ("other", entry.en_other), ("vi", vi)] {
+            let lower = text.to_ascii_lowercase();
+            for needle in ["(s)", "(es)", "(ies)"] {
+                assert!(
+                    !lower.contains(needle),
+                    "found legacy workaround {needle} in plural key {key} ({label}): {text:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn m2_zero_dead_keys_and_zero_tr_pick_across_cli_tui_gui() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let Some(workspace_root) = manifest_dir.parent().and_then(Path::parent) else {
+        panic!("workspace root");
+    };
+    let tables_dir = workspace_root.join("crates/broomie-i18n/src/tables");
+    let mut literals = HashSet::new();
+    for crate_name in [
+        "broomie-cli",
+        "broomie-tui",
+        "broomie-gui",
+        "broomie-core",
+        "broomie-i18n",
+    ] {
+        let src_dir = workspace_root.join("crates").join(crate_name).join("src");
+        collect_rs_string_literals_excluding_tables(&src_dir, &tables_dir, &mut literals);
+    }
+
+    let mut dead_keys: BTreeSet<&str> = BTreeSet::new();
+    for &key in ALL_KEYS.iter().chain(ALL_PLURAL_KEYS.iter()) {
+        if !literals.contains(key) {
+            dead_keys.insert(key);
+        }
+    }
+    assert!(
+        dead_keys.is_empty(),
+        "found {} dead/unused i18n key(s):\n{}",
+        dead_keys.len(),
+        dead_keys.into_iter().collect::<Vec<_>>().join("\n")
+    );
+
+    let mut tr_pick_hits = Vec::new();
+    for crate_name in ["broomie-cli", "broomie-tui", "broomie-gui"] {
+        let src_dir = workspace_root.join("crates").join(crate_name).join("src");
+        collect_rs_tr_pick_hits(&src_dir, workspace_root, &mut tr_pick_hits);
+    }
+    assert!(
+        tr_pick_hits.is_empty(),
+        "found {} tr_pick call(s) remaining in cli/tui/gui src:\n{}",
+        tr_pick_hits.len(),
+        tr_pick_hits.join("\n")
+    );
+}
+
+#[test]
+fn m2_tr_plural_and_unified_locale_formatters() {
+    assert_eq!(tr_plural(Language::En, "gui_p.items", 1), "{count} item");
+    assert_eq!(tr_plural(Language::En, "gui_p.items", 0), "{count} items");
+    assert_eq!(tr_plural(Language::En, "gui_p.items", 2), "{count} items");
+    assert_eq!(tr_plural(Language::Vi, "gui_p.items", 1), "{count} mục");
+
+    assert_eq!(
+        tr_args(Language::En, "gui.apps.selected", &["3", "10"]),
+        "3 / 10 selected"
+    );
+    assert_eq!(tr_plural_fmt(Language::En, "gui_p.items", 1, &[]), "1 item");
+    assert_eq!(
+        tr_plural_fmt(Language::En, "gui_p.items", 1_234, &[]),
+        "1,234 items"
+    );
+    assert_eq!(
+        tr_plural_fmt(Language::Vi, "gui_p.items", 1_234, &[]),
+        "1.234 mục"
+    );
+
+    assert_eq!(format_number(Language::En, 1_234_567u64), "1,234,567");
+    assert_eq!(format_number(Language::Vi, 1_234_567u64), "1.234.567");
+    assert_eq!(format_decimal(Language::En, 1234.56, 2), "1,234.56");
+    assert_eq!(format_decimal(Language::Vi, 1234.56, 2), "1.234,56");
+    assert_eq!(format_bytes(Language::En, 1_000), "1,000 B");
+    assert_eq!(format_bytes(Language::Vi, 1_000), "1.000 B");
+    assert_eq!(format_bytes(Language::En, 1_536), "1.5 KiB");
+    assert_eq!(format_signed_bytes(Language::En, -1_536), "-1.5 KiB");
+    assert_eq!(format_signed_i128_bytes(Language::Vi, 1_000), "+1.000 B");
+    assert_eq!(format_rate(Language::En, 1_536.0), "1.5 KiB/s");
+    assert_eq!(format_compact_bytes(1_048_576), "1M");
+
+    let Some(dt) = chrono::Utc
+        .with_ymd_and_hms(2026, 12, 9, 14, 30, 5)
+        .single()
+    else {
+        panic!("valid UTC timestamp");
+    };
+    assert_eq!(format_date(Language::En, dt), "2026-12-09");
+    assert_eq!(format_date(Language::Vi, dt), "09/12/2026");
+    assert_eq!(format_datetime(Language::En, dt), "2026-12-09 14:30 UTC");
+    assert_eq!(format_datetime(Language::Vi, dt), "09/12/2026 14:30 UTC");
+    assert_eq!(
+        format_datetime_secs(Language::En, dt),
+        "2026-12-09 14:30:05 UTC"
+    );
+    assert_eq!(
+        format_datetime_secs(Language::Vi, dt),
+        "09/12/2026 14:30:05 UTC"
+    );
+    assert_eq!(format_time(dt), "14:30:05");
 }

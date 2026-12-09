@@ -9,10 +9,10 @@ use ratatui::widgets::{Block, BorderType, Borders, ListItem, Paragraph, Wrap};
 use crate::app::{AppState, SettingsGroup, SettingsRow, clamp_index};
 use crate::components::widgets::{
     compute_viewport_window, format_autostart_backend_label, format_autostart_mode_label,
-    format_bytes, format_default_autostart_backend_label, format_profile_label, icon_set_name,
+    format_bytes_for, format_default_autostart_backend_label, format_profile_label, icon_set_name,
     render_windowed_list,
 };
-use crate::i18n::{language_name, tr, tr_pick};
+use crate::i18n::{language_name, tr, tr_fmt, tr_plural_args};
 use crate::theme::theme_name;
 
 pub(super) fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -314,7 +314,7 @@ pub(super) fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &mut App
                 };
                 let sz = ds
                     .size_bytes
-                    .map(|b| format!(" ({})", format_bytes(b)))
+                    .map(|b| format!(" ({})", format_bytes_for(state.language, b)))
                     .unwrap_or_default();
                 let p_str = ds
                     .path
@@ -441,10 +441,9 @@ pub(super) fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &mut App
         detail_lines.splice(helper_insert_idx..helper_insert_idx, helper_lines);
         if !state.daemon_background_jobs.is_empty() {
             detail_lines.push(Line::from(Span::styled(
-                tr_pick(
+                tr(
                     state.language,
-                    "Background Jobs ([x] Cancel selected · [X] Shutdown daemon):",
-                    "Tác vụ nền ([x] Hủy tác vụ chọn · [X] Tắt daemon):",
+                    "tui.tools.background_jobs_x_cancel_selected",
                 ),
                 palette.title_style(),
             )));
@@ -455,10 +454,12 @@ pub(super) fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &mut App
             for (idx, job) in state.daemon_background_jobs.iter().take(4).enumerate() {
                 let marker = if idx == sel { "▶ " } else { "  • " };
                 let state_lbl = match job.state {
-                    BackgroundJobState::Running => "RUNNING",
-                    BackgroundJobState::Completed => "OK",
-                    BackgroundJobState::Failed => "FAIL",
-                    BackgroundJobState::Cancelled => "CANCELLED",
+                    BackgroundJobState::Running => tr(state.language, "tui_m.tools_job_running"),
+                    BackgroundJobState::Completed => tr(state.language, "tui_m.tools_job_ok"),
+                    BackgroundJobState::Failed => tr(state.language, "tui_m.tools_job_fail"),
+                    BackgroundJobState::Cancelled => {
+                        tr(state.language, "tui_m.tools_job_cancelled")
+                    }
                 };
                 detail_lines.push(Line::from(vec![
                     Span::styled(marker, Style::default().fg(palette.accent)),
@@ -595,45 +596,45 @@ pub(super) fn render_setting_item_by_id(
                 )
             },
         ),
-        13 => simple_row(
-            tr_pick(lang, "Auto-Start Mode", "Chế độ tự khởi động"),
-            as_mode.to_string(),
-        ),
+        13 => simple_row(tr(lang, "gui.dash.autostart_mode"), as_mode.to_string()),
         14 => simple_row(
-            tr_pick(lang, "Recovery Vault", "Kho khôi phục (Vault)"),
+            tr(lang, "tui.tools.recovery_vault"),
             on_off(state.config.vault_config.enabled),
         ),
         15 => simple_row(
-            tr_pick(lang, "Vault Max Capacity", "Giới hạn dung lượng Kho"),
+            tr(lang, "tui.tools.vault_max_capacity"),
             format!(
                 "{} MiB",
                 state.config.vault_config.max_total_bytes / (1024 * 1024)
             ),
         ),
         16 => simple_row(
-            tr_pick(lang, "Vault Retention", "Thời gian giữ Kho"),
-            format!("{}d", state.config.vault_config.retention_days),
+            tr(lang, "tui.tools.vault_retention"),
+            tr_fmt(
+                lang,
+                "tui_m.days_short",
+                &[(
+                    "days",
+                    &state.config.vault_config.retention_days.to_string(),
+                )],
+            ),
         ),
         17 => simple_row(
-            tr_pick(lang, "Smart Care Schedule", "Lịch Smart Care"),
+            tr(lang, "tui.tools.smart_care_schedule"),
             on_off(state.config.smart_care_schedule.enabled),
         ),
         18 => simple_row(
-            tr_pick(lang, "Smart Care Quiet Hours", "Giờ yên tĩnh Smart Care"),
+            tr(lang, "tui.tools.smart_care_quiet_hours"),
             match (
                 state.config.smart_care_schedule.quiet_hours_start,
                 state.config.smart_care_schedule.quiet_hours_end,
             ) {
                 (Some(s), Some(e)) => format!("{s:02}:00–{e:02}:00"),
-                _ => tr_pick(lang, "Off", "Tắt").to_string(),
+                _ => tr(lang, "tools.off").to_string(),
             },
         ),
         19 => simple_row(
-            tr_pick(
-                lang,
-                "Low Disk Alert Free %",
-                "Cảnh báo ổ đĩa đầy (% trống)",
-            ),
+            tr(lang, "tui.tools.low_disk_alert_free"),
             if state.config.smart_care_schedule.low_disk_alert_free_percent == 0 {
                 tr(lang, "tools.off").to_string()
             } else {
@@ -644,102 +645,84 @@ pub(super) fn render_setting_item_by_id(
             },
         ),
         20 => simple_row(
-            tr_pick(lang, "Defer Schedule On Battery", "Hoãn lịch khi dùng pin"),
+            tr(lang, "tui.tools.defer_schedule_on_battery"),
             on_off(state.config.smart_care_schedule.defer_on_battery),
         ),
         21 => simple_row(
-            tr_pick(lang, "Defer When Agents Active", "Hoãn khi Agent đang chạy"),
+            tr(lang, "tui.tools.defer_when_agents_active"),
             on_off(state.config.smart_care_schedule.defer_when_agents_active),
         ),
         22 => simple_row(
-            tr_pick(lang, "Upgrade Release Cooldown", "Chờ phát hành nâng cấp"),
-            format!("{}d", state.config.min_release_age_days),
+            tr(lang, "tui.tools.upgrade_release_cooldown"),
+            tr_fmt(
+                lang,
+                "tui_m.days_short",
+                &[("days", &state.config.min_release_age_days.to_string())],
+            ),
         ),
         23 => simple_row(
-            tr_pick(lang, "Pre-Upgrade Snapshot Hook", "Snapshot trước nâng cấp"),
+            tr(lang, "tui_m.tools_pre_upgrade_snapshot_hook"),
             on_off(state.config.pre_upgrade_snapshot),
         ),
         24 => simple_row(
-            tr_pick(lang, "Packet Bandwidth Probe", "Đo băng thông theo gói tin"),
+            tr(lang, "tui.tools.packet_bandwidth_probe"),
             on_off(state.config.enable_packet_bandwidth_probe),
         ),
         25 => simple_row(
-            tr_pick(lang, "VirusTotal v3 API Key", "Khóa API VirusTotal v3"),
+            tr(lang, "tui.tools.virustotal_v3_api_key"),
             if state
                 .config
                 .virustotal_api_key
                 .as_deref()
                 .is_some_and(|k| !k.trim().is_empty())
             {
-                tr_pick(lang, "Configured (masked)", "Đã cấu hình (được ẩn)").to_string()
+                tr(lang, "tui.tools.configured_masked").to_string()
             } else {
-                tr_pick(lang, "Not set ([Enter] edit)", "Chưa đặt ([Enter] nhập)").to_string()
+                tr(lang, "tui.tools.not_set_enter_edit").to_string()
             },
         ),
         26 => simple_row(
-            tr_pick(lang, "Edit Scan Excludes", "Sửa danh sách loại trừ quét"),
-            tr_pick(
+            tr(lang, "tui.tools.edit_scan_excludes"),
+            tr_plural_args(
                 lang,
-                &format!(
-                    "{} rule(s) ([Enter] + / CLEAR)",
-                    state.config.excludes.len()
-                ),
-                &format!(
-                    "{} quy tắc ([Enter] + / CLEAR)",
-                    state.config.excludes.len()
-                ),
-            )
-            .to_string(),
+                "tui_p.tools_rules_hint",
+                state.config.excludes.len(),
+                &[],
+            ),
         ),
         27 => simple_row(
-            tr_pick(lang, "Edit Domain Allowlist", "Sửa tên miền được phép"),
-            tr_pick(
+            tr(lang, "tui.tools.edit_domain_allowlist"),
+            tr_plural_args(
                 lang,
-                &format!(
-                    "{} domain(s) ([Enter] + / CLEAR)",
-                    state.config.whitelist_domains.len()
-                ),
-                &format!(
-                    "{} miền ([Enter] + / CLEAR)",
-                    state.config.whitelist_domains.len()
-                ),
-            )
-            .to_string(),
+                "tui_p.tools_domains_hint",
+                state.config.whitelist_domains.len(),
+                &[],
+            ),
         ),
         28 => simple_row(
-            tr_pick(
-                lang,
-                "Embed Sentinel In Daemon",
-                "Nhúng Sentinel vào Daemon",
-            ),
+            tr(lang, "tui.tools.embed_sentinel_in_daemon"),
             on_off(state.config.daemon_embed_sentinel),
         ),
         29 => simple_row(
-            tr_pick(lang, "Minimize To Tray", "Thu nhỏ xuống khay"),
+            tr(lang, "tui.tools.minimize_to_tray"),
             on_off(state.config.minimize_to_tray),
         ),
         30 => simple_row(
             tr(lang, "rules.import_cleanerml"),
-            tr_pick(lang, "[Enter] Import .xml", "[Enter] Nhập tệp .xml").to_string(),
+            tr(lang, "tui.tools.enter_import_xml").to_string(),
         ),
         31 => simple_row(
             tr(lang, "rules.community_packs"),
-            tr_pick(lang, "[Enter] Install .toml", "[Enter] Cài gói .toml").to_string(),
+            tr(lang, "tui.tools.enter_install_toml").to_string(),
         ),
         32 => simple_row(
-            tr_pick(lang, "Daemon Control & Jobs", "Điều khiển Daemon & Tác vụ"),
-            tr_pick(
+            tr(lang, "tui.tools.daemon_control_jobs"),
+            tr_plural_args(
                 lang,
-                &format!(
-                    "{} job(s) · [Enter] Refresh · [x] Cancel · [X] Stop",
-                    state.daemon_background_jobs.len()
-                ),
-                &format!(
-                    "{} tác vụ · [Enter] Làm mới · [x] Hủy · [X] Tắt",
-                    state.daemon_background_jobs.len()
-                ),
-            )
-            .to_string(),
+                "tui_p.tools_jobs_hint",
+                state.daemon_background_jobs.len(),
+                &[],
+            ),
         ),
         33 => simple_row(
             tr(lang, "elevation.pref.label"),
@@ -805,7 +788,12 @@ pub(super) fn render_setting_item_by_id(
         ),
         39 => simple_row(
             tr(lang, "tui.settings.custom_hooks"),
-            format!("{} hook(s)", state.config.custom_disk_hooks.len()),
+            tr_plural_args(
+                lang,
+                "tui_p.tools_custom_hooks_count",
+                state.config.custom_disk_hooks.len(),
+                &[],
+            ),
         ),
         40 => simple_row(
             tr(lang, "tui.settings.ddrescue_thermal"),
