@@ -4,8 +4,13 @@ all-features = true
 [advisories]
 unmaintained = "workspace"
 unsound = "all"
-# `chrono` is used across workspace crates and by transitive dependencies.
-ignore = ["RUSTSEC-2026-0543"]
+# `chrono` is used across workspace crates and by transitive `rune` dependencies.
+# Audit justification: RUSTSEC-2026-0543 is an informational "unmaintained" notice
+# (no security vulnerability/CVE; no upstream patched version exists).
+# Expiry / re-review date: 2027-06-01 (evaluate `jiff` / `time` migration if upstream `rune` drops `chrono`).
+ignore = [
+  { id = "RUSTSEC-2026-0543", reason = "Informational unmaintained advisory for chrono 0.4.x (no patched upstream release; zero CVE); required by workspace and transitive rune dependencies. Re-evaluate before 2027-06-01." },
+]
 
 [licenses]
 allow = [

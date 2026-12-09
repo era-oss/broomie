@@ -1,21 +1,23 @@
 #!/bin/sh
-# Broomie CLI / TUI (and optional Desktop GUI) installer for Linux and macOS.
+# Broomie CLI / TUI, Desktop GUI, and Opt-In Helper installer for Linux and macOS.
 #
 # Defaults to the latest GitHub Release from era-oss/broomie and verifies SHA-256
 # checksums before installing. Supports pinning any custom release version.
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh -s -- --version v1.0.0
-#   BROOMIE_VERSION=1.0.0 curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh -s -- --version v1.1.0
+#   curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh -s -- --cli --helper
+#   BROOMIE_VERSION=1.1.0 curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh
 
 set -eu
 
 REPO="${BROOMIE_REPO:-era-oss/broomie}"
 VERSION="${BROOMIE_VERSION:-latest}"
 INSTALL_DIR="${BROOMIE_INSTALL_DIR:-$HOME/.local/bin}"
-PACKAGE="broomie-cli"
-BINARY="broomie"
+WANT_CLI=0
+WANT_GUI=0
+WANT_HELPER=0
 VERIFY_CHECKSUM=1
 SHOW_HELP=0
 
@@ -27,10 +29,13 @@ USAGE:
     install.sh [OPTIONS]
 
 OPTIONS:
-    -v, --version <VERSION>   Install a specific release version (e.g. v1.0.0 or 1.0.0).
+    -v, --version <VERSION>   Install a specific release version (e.g. v1.1.0 or 1.1.0).
                               Defaults to "latest" (latest GitHub Release).
     -d, --dir <PATH>          Installation directory (default: ~/.local/bin).
-        --gui                 Install the desktop GUI binary (broomie-gui) instead of CLI/TUI.
+        --cli                 Install the CLI/TUI binary (broomie). Default when no
+                              component flag is given.
+        --gui                 Install the desktop GUI binary (broomie-gui).
+        --helper              Install the opt-in minimal-privilege helper (broomie-helper).
         --repo <OWNER/REPO>   Override GitHub repository (default: era-oss/broomie).
         --skip-checksum       Skip SHA-256 checksum verification (not recommended).
     -h, --help                Show this help message.
@@ -78,9 +83,16 @@ parse_args() {
                 INSTALL_DIR="${1#*=}"
                 shift
                 ;;
+            --cli)
+                WANT_CLI=1
+                shift
+                ;;
             --gui)
-                PACKAGE="broomie-gui"
-                BINARY="broomie-gui"
+                WANT_GUI=1
+                shift
+                ;;
+            --helper)
+                WANT_HELPER=1
                 shift
                 ;;
             --repo)
@@ -105,6 +117,10 @@ parse_args() {
                 ;;
         esac
     done
+
+    if [ "$WANT_CLI" -eq 0 ] && [ "$WANT_GUI" -eq 0 ] && [ "$WANT_HELPER" -eq 0 ]; then
+        WANT_CLI=1
+    fi
 }
 
 detect_target() {
@@ -173,6 +189,67 @@ compute_sha256() {
     fi
 }
 
+install_component() {
+    pkg="$1"
+    bin="$2"
+    target="$3"
+    base_url="$4"
+    version_label="$5"
+    tmp_dir="$6"
+
+    archive="${pkg}-${target}.tar.xz"
+    archive_url="${base_url}/${archive}"
+    checksum_url="${archive_url}.sha256"
+
+    stage_dir="${tmp_dir}/${pkg}"
+    mkdir -p "$stage_dir"
+
+    say "Downloading ${bin} (${version_label}) for ${target}..."
+    download_file "$archive_url" "${stage_dir}/${archive}" \
+        || err "failed to download ${archive_url} (check version '${version_label}' exists on GitHub Releases)"
+
+    if [ "$VERIFY_CHECKSUM" -eq 1 ]; then
+        download_file "$checksum_url" "${stage_dir}/${archive}.sha256" \
+            || err "failed to download SHA-256 checksum from ${checksum_url}"
+        expected_hash="$(awk 'NR==1 {print tolower($1)}' "${stage_dir}/${archive}.sha256")"
+        actual_hash="$(compute_sha256 "${stage_dir}/${archive}" | tr '[:upper:]' '[:lower:]')"
+        if [ -z "$expected_hash" ] || [ "$expected_hash" != "$actual_hash" ]; then
+            err "SHA-256 mismatch for ${archive}: expected '${expected_hash}', got '${actual_hash}'"
+        fi
+        say "Verified SHA-256 checksum (${actual_hash})."
+    fi
+
+    tar -xJf "${stage_dir}/${archive}" -C "$stage_dir" \
+        || err "failed to extract ${archive} (ensure xz is installed)"
+
+    extracted_bin=""
+    if [ -f "${stage_dir}/${pkg}-${target}/${bin}" ]; then
+        extracted_bin="${stage_dir}/${pkg}-${target}/${bin}"
+    elif [ -f "${stage_dir}/${bin}" ]; then
+        extracted_bin="${stage_dir}/${bin}"
+    else
+        extracted_bin="$(find "$stage_dir" -type f -name "$bin" | head -n 1 || true)"
+    fi
+
+    if [ -z "$extracted_bin" ] || [ ! -f "$extracted_bin" ]; then
+        err "could not locate '${bin}' inside ${archive}"
+    fi
+
+    mkdir -p "$INSTALL_DIR"
+    dest="${INSTALL_DIR}/${bin}"
+    tmp_dest="${dest}.tmp.$$"
+    cp "$extracted_bin" "$tmp_dest"
+    chmod 0755 "$tmp_dest"
+    mv -f "$tmp_dest" "$dest"
+
+    if [ "$bin" = "broomie-helper" ]; then
+        say "Installed ${bin} (${version_label}) -> ${dest}"
+    else
+        installed_ver="$("$dest" --version 2>/dev/null || printf '%s' "$version_label")"
+        say "Installed ${installed_ver} -> ${dest}"
+    fi
+}
+
 main() {
     parse_args "$@"
     if [ "$SHOW_HELP" -eq 1 ]; then
@@ -186,7 +263,6 @@ main() {
 
     target="$(detect_target)"
     tag="$(resolve_version_tag "$VERSION")"
-    archive="${PACKAGE}-${target}.tar.xz"
 
     if [ "$tag" = "latest" ]; then
         base_url="https://github.com/${REPO}/releases/latest/download"
@@ -196,57 +272,25 @@ main() {
         version_label="${tag}"
     fi
 
-    archive_url="${base_url}/${archive}"
-    checksum_url="${archive_url}.sha256"
-
     tmp_dir="$(mktemp -d)"
     trap 'rm -rf "$tmp_dir"' EXIT INT TERM
 
-    say "Downloading ${BINARY} (${version_label}) for ${target}..."
-    download_file "$archive_url" "${tmp_dir}/${archive}" \
-        || err "failed to download ${archive_url} (check version '${version_label}' exists on GitHub Releases)"
-
-    if [ "$VERIFY_CHECKSUM" -eq 1 ]; then
-        download_file "$checksum_url" "${tmp_dir}/${archive}.sha256" \
-            || err "failed to download SHA-256 checksum from ${checksum_url}"
-        expected_hash="$(awk 'NR==1 {print tolower($1)}' "${tmp_dir}/${archive}.sha256")"
-        actual_hash="$(compute_sha256 "${tmp_dir}/${archive}" | tr '[:upper:]' '[:lower:]')"
-        if [ -z "$expected_hash" ] || [ "$expected_hash" != "$actual_hash" ]; then
-            err "SHA-256 mismatch for ${archive}: expected '${expected_hash}', got '${actual_hash}'"
-        fi
-        say "Verified SHA-256 checksum (${actual_hash})."
+    if [ "$WANT_CLI" -eq 1 ]; then
+        install_component "broomie-cli" "broomie" "$target" "$base_url" "$version_label" "$tmp_dir"
+    fi
+    if [ "$WANT_GUI" -eq 1 ]; then
+        install_component "broomie-gui" "broomie-gui" "$target" "$base_url" "$version_label" "$tmp_dir"
+    fi
+    if [ "$WANT_HELPER" -eq 1 ]; then
+        install_component "broomie-helper" "broomie-helper" "$target" "$base_url" "$version_label" "$tmp_dir"
     fi
 
-    tar -xJf "${tmp_dir}/${archive}" -C "$tmp_dir" \
-        || err "failed to extract ${archive} (ensure xz is installed)"
-
-    extracted_bin=""
-    if [ -f "${tmp_dir}/${PACKAGE}-${target}/${BINARY}" ]; then
-        extracted_bin="${tmp_dir}/${PACKAGE}-${target}/${BINARY}"
-    elif [ -f "${tmp_dir}/${BINARY}" ]; then
-        extracted_bin="${tmp_dir}/${BINARY}"
+    if [ "$WANT_GUI" -eq 1 ] && [ "$WANT_CLI" -eq 0 ]; then
+        launch_hint="Run 'broomie-gui' to launch the Broomie Desktop GUI."
+    elif [ "$WANT_HELPER" -eq 1 ] && [ "$WANT_CLI" -eq 0 ] && [ "$WANT_GUI" -eq 0 ]; then
+        launch_hint="Run 'broomie helper install' (after installing broomie) or 'broomie-helper --help' to configure the opt-in helper."
     else
-        extracted_bin="$(find "$tmp_dir" -type f -name "$BINARY" | head -n 1 || true)"
-    fi
-
-    if [ -z "$extracted_bin" ] || [ ! -f "$extracted_bin" ]; then
-        err "could not locate '${BINARY}' inside ${archive}"
-    fi
-
-    mkdir -p "$INSTALL_DIR"
-    dest="${INSTALL_DIR}/${BINARY}"
-    tmp_dest="${dest}.tmp.$$"
-    cp "$extracted_bin" "$tmp_dest"
-    chmod 0755 "$tmp_dest"
-    mv -f "$tmp_dest" "$dest"
-
-    installed_ver="$("$dest" --version 2>/dev/null || printf '%s' "$version_label")"
-    say "Installed ${installed_ver} -> ${dest}"
-
-    if [ "$PACKAGE" = "broomie-gui" ]; then
-        launch_hint="Run '${BINARY}' to launch the Broomie Desktop GUI."
-    else
-        launch_hint="Run '${BINARY}' to launch the TUI or '${BINARY} --help' for CLI commands."
+        launch_hint="Run 'broomie' to launch the TUI or 'broomie --help' for CLI commands."
     fi
 
     case ":${PATH}:" in

@@ -1,22 +1,64 @@
 {
   "version": "1.1.0",
-  "description": "Cross-platform system/dev cleaner, resource monitor, coding-agent reaper, and read-only recovery CLI/TUI",
+  "description": "Cross-platform system/dev cleaner, resource monitor, coding-agent reaper, native GPU GUI, and read-only recovery suite",
   "homepage": "https://github.com/era-oss/broomie",
   "license": "GPL-3.0-only",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/era-oss/broomie/releases/download/v1.1.0/broomie-cli-x86_64-pc-windows-msvc.zip",
-      "hash": "ef9a13eb4d1ed3e083269dd022b77066a1467c61fbcf6affa734ee1f027e9100"
+      "url": [
+        "https://github.com/era-oss/broomie/releases/download/v1.1.0/broomie-cli-x86_64-pc-windows-msvc.zip",
+        "https://github.com/era-oss/broomie/releases/download/v1.1.0/broomie-gui-x86_64-pc-windows-msvc.zip",
+        "https://github.com/era-oss/broomie/releases/download/v1.1.0/broomie-helper-x86_64-pc-windows-msvc.zip"
+      ],
+      "hash": [
+        "ef9a13eb4d1ed3e083269dd022b77066a1467c61fbcf6affa734ee1f027e9100",
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0000000000000000000000000000000000000000000000000000000000000000"
+      ]
+    },
+    "arm64": {
+      "url": [
+        "https://github.com/era-oss/broomie/releases/download/v1.1.0/broomie-cli-aarch64-pc-windows-msvc.zip",
+        "https://github.com/era-oss/broomie/releases/download/v1.1.0/broomie-gui-aarch64-pc-windows-msvc.zip",
+        "https://github.com/era-oss/broomie/releases/download/v1.1.0/broomie-helper-aarch64-pc-windows-msvc.zip"
+      ],
+      "hash": [
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0000000000000000000000000000000000000000000000000000000000000000"
+      ]
     }
   },
   "bin": [
-    "broomie.exe"
+    "broomie.exe",
+    "broomie-gui.exe",
+    "broomie-helper.exe"
+  ],
+  "shortcuts": [
+    [
+      "broomie-gui.exe",
+      "Broomie"
+    ]
   ],
   "checkver": "github",
   "autoupdate": {
     "architecture": {
       "64bit": {
-        "url": "https://github.com/era-oss/broomie/releases/download/v$version/broomie-cli-x86_64-pc-windows-msvc.zip",
+        "url": [
+          "https://github.com/era-oss/broomie/releases/download/v$version/broomie-cli-x86_64-pc-windows-msvc.zip",
+          "https://github.com/era-oss/broomie/releases/download/v$version/broomie-gui-x86_64-pc-windows-msvc.zip",
+          "https://github.com/era-oss/broomie/releases/download/v$version/broomie-helper-x86_64-pc-windows-msvc.zip"
+        ],
+        "hash": {
+          "url": "$url.sha256"
+        }
+      },
+      "arm64": {
+        "url": [
+          "https://github.com/era-oss/broomie/releases/download/v$version/broomie-cli-aarch64-pc-windows-msvc.zip",
+          "https://github.com/era-oss/broomie/releases/download/v$version/broomie-gui-aarch64-pc-windows-msvc.zip",
+          "https://github.com/era-oss/broomie/releases/download/v$version/broomie-helper-aarch64-pc-windows-msvc.zip"
+        ],
         "hash": {
           "url": "$url.sha256"
         }

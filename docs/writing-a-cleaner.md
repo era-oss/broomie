@@ -35,7 +35,12 @@ risk = "Safe"
 
 ### Non-Cleaner Metadata TOMLs & `< 2 MiB` Dataset Budget
 
-Non-cleaner curated datasets under `rules/data/` (such as `app_blueprints.toml`, `explainer.toml`, `pup_signatures.toml`, and `carving_rules.toml`) are explicitly exempted from cleaner rule parsing via `rule_engine::is_non_cleaner_metadata_toml`. All embedded rules and datasets under `rules/` must remain strictly under `2 MiB` total with zero startup network calls.
+Non-cleaner curated metadata files and datasets are explicitly exempted from cleaner rule parsing via `rule_engine::is_non_cleaner_metadata_toml`. Specifically, the engine skips:
+- **Entire `rules/data/` directory**: `app_blueprints.toml`, `explainer.toml`, `pup_signatures.toml`, `carving_rules.toml`, `services_ports.tsv`, and any other files placed under `rules/data/`.
+- **Non-cleaner metadata files under `rules/agents/`**: `rules/agents/signatures.toml`, `rules/agents/pricing.toml`, and `rules/agents/mcp_poisoning.toml`.
+- **Reserved metadata filenames** anywhere in `rules/` or user rules directories: `signatures.toml`, `pricing.toml`, `mcp_poisoning.toml`, `app_blueprints.toml`, `explainer.toml`, `pup_signatures.toml`, `triggers.toml`, and `carving_rules.toml`.
+
+All embedded rules and datasets under `rules/` must remain strictly under `2 MiB` total with zero startup network calls.
 
 ## Option 2: Rust `CleanerModule`
 
@@ -58,4 +63,4 @@ Never mutate the filesystem inside `scan()`. All deletions are executed through 
 ## Related Guides
 
 - **English**: [Architecture](architecture.md) · [Safety Model](safety-model.md) · [CLI Reference](cli-reference.md) · [MCP & Helper Guide](mcp-and-helper-guide.md)
-- **Tiếng Việt**: [Tổng quan](vi/README.md) · [Kiến trúc](vi/architecture.md) · [Mô hình an toàn](vi/safety-model.md)
+- **Tiếng Việt**: [Tổng quan](vi/README.md) · [Hướng dẫn viết Cleaner](vi/writing-a-cleaner.md) · [Kiến trúc](vi/architecture.md) · [Mô hình an toàn](vi/safety-model.md)

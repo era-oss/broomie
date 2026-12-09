@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability Report (Private)
+    url: https://github.com/era-oss/broomie/security/advisories/new
+    about: Report security vulnerabilities privately via GitHub Security Advisories instead of a public issue.

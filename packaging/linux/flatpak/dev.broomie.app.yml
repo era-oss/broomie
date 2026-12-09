@@ -27,10 +27,12 @@ modules:
       - install -Dm755 target/release/broomie /app/bin/broomie
       - install -Dm755 target/release/broomie-gui /app/bin/broomie-gui
       - install -Dm644 packaging/man/broomie.1 /app/share/man/man1/broomie.1
+      - target/release/broomie completions bash | install -Dm644 /dev/stdin /app/share/bash-completion/completions/broomie
+      - target/release/broomie completions zsh | install -Dm644 /dev/stdin /app/share/zsh/site-functions/_broomie
+      - target/release/broomie completions fish | install -Dm644 /dev/stdin /app/share/fish/vendor_completions.d/broomie.fish
       - install -Dm644 assets/linux/broomie.desktop /app/share/applications/dev.broomie.app.desktop
       - desktop-file-edit --set-key=Icon --set-value=dev.broomie.app /app/share/applications/dev.broomie.app.desktop
       - install -Dm644 packaging/linux/dev.broomie.app.metainfo.xml /app/share/metainfo/dev.broomie.app.metainfo.xml
-      - sed -i 's|<launchable type="desktop-id">broomie.desktop</launchable>|<launchable type="desktop-id">dev.broomie.app.desktop</launchable>|' /app/share/metainfo/dev.broomie.app.metainfo.xml
       - install -Dm644 assets/icons/broomie.svg /app/share/icons/hicolor/scalable/apps/dev.broomie.app.svg
       - install -Dm644 assets/icons/broomie-256.png /app/share/icons/hicolor/256x256/apps/dev.broomie.app.png
       - install -Dm644 LICENSE /app/share/licenses/dev.broomie.app/LICENSE

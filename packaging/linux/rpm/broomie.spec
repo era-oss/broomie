@@ -1,3 +1,7 @@
+%{!?_userunitdir:%global _userunitdir /usr/lib/systemd/user}
+%{!?_unitdir:%global _unitdir /usr/lib/systemd/system}
+%{!?_metainfodir:%global _metainfodir %{_datadir}/metainfo}
+
 Name:           broomie
 Version:        1.1.0
 Release:        1%{?dist}
@@ -41,7 +45,8 @@ install -Dm755 target/release/broomie-helper %{buildroot}%{_bindir}/broomie-help
 install -Dm755 target/release/broomie-gui %{buildroot}%{_bindir}/broomie-gui
 install -Dm644 packaging/man/broomie.1 %{buildroot}%{_mandir}/man1/broomie.1
 install -Dm644 packaging/linux/broomie.service %{buildroot}%{_userunitdir}/broomie.service
-install -Dm644 assets/linux/broomie.desktop %{buildroot}%{_datadir}/applications/broomie.desktop
+install -Dm644 packaging/linux/broomie-helper.service %{buildroot}%{_unitdir}/broomie-helper.service
+install -Dm644 assets/linux/broomie.desktop %{buildroot}%{_datadir}/applications/dev.broomie.app.desktop
 install -Dm644 packaging/linux/dev.broomie.app.metainfo.xml %{buildroot}%{_metainfodir}/dev.broomie.app.metainfo.xml
 install -Dm644 assets/icons/broomie.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/broomie.svg
 install -Dm644 assets/icons/broomie-256.png %{buildroot}%{_datadir}/icons/hicolor/256x256/apps/broomie.png
@@ -56,6 +61,7 @@ install -Dm644 assets/icons/broomie-256.png %{buildroot}%{_datadir}/icons/hicolo
 %{_bindir}/broomie-helper
 %{_mandir}/man1/broomie.1*
 %{_userunitdir}/broomie.service
+%{_unitdir}/broomie-helper.service
 %{_datadir}/bash-completion/completions/broomie
 %{_datadir}/zsh/site-functions/_broomie
 %{_datadir}/fish/vendor_completions.d/broomie.fish
@@ -63,7 +69,7 @@ install -Dm644 assets/icons/broomie-256.png %{buildroot}%{_datadir}/icons/hicolo
 %files gui
 %license LICENSE
 %{_bindir}/broomie-gui
-%{_datadir}/applications/broomie.desktop
+%{_datadir}/applications/dev.broomie.app.desktop
 %{_metainfodir}/dev.broomie.app.metainfo.xml
 %{_datadir}/icons/hicolor/scalable/apps/broomie.svg
 %{_datadir}/icons/hicolor/256x256/apps/broomie.png

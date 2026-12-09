@@ -113,14 +113,26 @@ plutil -lint "$APP_DIR/Contents/Info.plist"
 
 REQUESTED_MODE="${MACOS_SIGNING_MODE:-}"
 NOTARY_API_KEY_B64="${APPLE_API_KEY_BASE64:-${APPLE_NOTARY_KEY:-}}"
+IS_TAG_RELEASE=0
+if [[ "${GITHUB_REF_TYPE:-}" == "tag" || "${GITHUB_WORKFLOW:-}" == "Release" ]]; then
+  IS_TAG_RELEASE=1
+fi
+ALLOW_SMOKE=0
+if [[ "${BROOMIE_ALLOW_UNSIGNED_SMOKE:-0}" == "1" && "$IS_TAG_RELEASE" -eq 0 ]]; then
+  ALLOW_SMOKE=1
+fi
 
-SIGNING_MODE="adhoc"
+SIGNING_MODE=""
 CERT_B64=""
 CERT_PASS=""
 SIGNING_IDENTITY=""
 CERT_SHA1=""
 
 if [[ "$REQUESTED_MODE" == "adhoc" ]]; then
+  if [[ "$ALLOW_SMOKE" -ne 1 ]]; then
+    echo "error: MACOS_SIGNING_MODE=adhoc is disallowed for release DMG packaging (set BROOMIE_ALLOW_UNSIGNED_SMOKE=1 only for non-release smoke builds)" >&2
+    exit 1
+  fi
   SIGNING_MODE="adhoc"
 elif [[ -n "${APPLE_CERTIFICATE_BASE64:-}" && -n "${APPLE_CERTIFICATE_PASSWORD:-}" && -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
   CERT_B64="$APPLE_CERTIFICATE_BASE64"
@@ -144,11 +156,8 @@ elif [[ -n "${MACOS_SELF_SIGNED_CERT_BASE64:-}" && -n "${MACOS_SELF_SIGNED_CERT_
   CERT_PASS="$MACOS_SELF_SIGNED_CERT_PASSWORD"
   SIGNING_IDENTITY="$MACOS_SELF_SIGNED_IDENTITY"
 else
-  if [[ "$REQUESTED_MODE" == "developer-id" || "$REQUESTED_MODE" == "self-signed" ]]; then
-    echo "error: MACOS_SIGNING_MODE='$REQUESTED_MODE' requested but signing secrets are unset" >&2
-    exit 1
-  fi
-  SIGNING_MODE="adhoc"
+  echo "error: macOS signing secrets (APPLE_CERTIFICATE_BASE64/PASSWORD/IDENTITY or MACOS_SELF_SIGNED_*) are unset; fail-closed signing refuses ad-hoc/unsigned DMG release builds." >&2
+  exit 1
 fi
 
 setup_ephemeral_keychain() {
@@ -289,7 +298,7 @@ if [[ "$SIGNING_MODE" != "adhoc" ]]; then
     resolve_self_signed_sha1
   fi
 else
-  echo "warning: Apple signing secrets unset; applying ad-hoc codesign to Broomie.app. Ad-hoc builds reset macOS TCC grants across updates unless users run 'broomie permissions stabilize-signing'." >&2
+  echo "warning: BROOMIE_ALLOW_UNSIGNED_SMOKE=1 active; applying ad-hoc codesign to Broomie.app for non-release smoke build." >&2
 fi
 
 # Strictly inside-out signing: nested binaries first with explicit stable reverse-DNS identifiers,
@@ -328,6 +337,9 @@ if [[ "$SIGNING_MODE" == "developer-id" ]]; then
       --team-id "$APPLE_TEAM_ID" \
       --wait
     xcrun stapler staple "$APP_DIR"
+  elif [[ "${BROOMIE_REQUIRE_NOTARIZATION:-0}" == "1" ]]; then
+    echo "error: BROOMIE_REQUIRE_NOTARIZATION=1 but Apple notarization credentials are unset" >&2
+    exit 1
   else
     echo "info: Developer ID signed Broomie.app; skipping notarization because notary credentials are unset."
   fi

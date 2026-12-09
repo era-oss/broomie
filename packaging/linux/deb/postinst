@@ -1,0 +1,12 @@
+#!/bin/sh
+set -e
+
+# Keep broomie.service (user unit) and broomie-helper.service (opt-in system helper)
+# opt-in/disabled until explicitly enabled by the user or `broomie helper install`.
+if [ "$1" = "configure" ] && command -v systemd-tmpfiles >/dev/null 2>&1; then
+    systemd-tmpfiles --create >/dev/null 2>&1 || true
+fi
+
+#DEBHELPER#
+
+exit 0

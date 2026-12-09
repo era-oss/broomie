@@ -16,10 +16,12 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  CARGO_DIST_VERSION: "0.34.0"
+  CARGO_DIST_SH_SHA256: "abb014a8486f08a3c2d9dd8bbf2c646c62fab61b1f1c9ff5bf2811ab305d17b1"
 
 jobs:
   check:
-    name: Format, Clippy & Test (${{ matrix.os }})
+    name: Format, Lint, Audit & Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 55
     strategy:
@@ -31,14 +33,16 @@ jobs:
         if: runner.os == 'Windows'
         run: git config --global core.autocrlf false
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt, clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Install Linux system dependencies for rune and arboard
         if: runner.os == 'Linux'
@@ -55,17 +59,24 @@ jobs:
             libfontconfig1-dev \
             pkg-config
 
-      - name: Check formatting
+      - name: Check Rust formatting
         run: cargo fmt --all -- --check
 
-      - name: Install typos-cli (Linux)
-        if: runner.os == 'Linux'
-        uses: taiki-e/install-action@v2
+      - name: Install taplo
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+        with:
+          tool: taplo
+
+      - name: Check TOML formatting
+        shell: bash
+        run: taplo fmt --check *.toml .config/*.toml crates/*/*.toml rules/*/*.toml
+
+      - name: Install typos-cli
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: typos-cli
 
-      - name: Check typos (Linux)
-        if: runner.os == 'Linux'
+      - name: Check typos
         run: typos
 
       - name: Clippy (all targets)
@@ -75,7 +86,7 @@ jobs:
         run: cargo clippy -p broomie-gui --no-default-features --all-targets -- -D warnings
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: cargo-nextest
 
@@ -85,15 +96,35 @@ jobs:
       - name: Run headless GUI tests (--no-default-features)
         run: cargo nextest run -p broomie-gui --no-default-features --locked --profile ci
 
-      - name: Install cargo-deny (Linux)
-        if: runner.os == 'Linux'
-        uses: taiki-e/install-action@v2
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: cargo-deny
 
-      - name: Check cargo-deny (Linux)
-        if: runner.os == 'Linux'
+      - name: Check cargo-deny
         run: cargo deny check
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+        with:
+          tool: cargo-audit
+
+      - name: Run cargo-audit (all OSes)
+        run: |
+          cargo audit fetch
+          cargo audit --no-fetch
+
+      - name: Run supply chain audit script (Linux)
+        if: runner.os == 'Linux'
+        run: bash scripts/audit/supply_chain_audit.sh
+
+      - name: Install cargo-machete
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+        with:
+          tool: cargo-machete
+
+      - name: Check unused dependencies with cargo-machete
+        run: cargo machete
 
       - name: Run v1.0.0 GA audit suites (Linux)
         if: runner.os == 'Linux'
@@ -102,37 +133,193 @@ jobs:
           cargo test --locked -p broomie-cli --test v100_packaging_and_docs_audit
           cargo test --locked -p broomie-core --test v100_supply_chain_audit
 
-      - name: Validate packaging manifests & shell scripts (Linux)
-        if: runner.os == 'Linux'
+  gui-smoke:
+    name: Linux Xvfb GUI Binary Smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install Linux GUI and Xvfb dependencies
         run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libfontconfig1-dev \
+            pkg-config \
+            xvfb \
+            xauth \
+            dbus-x11 \
+            libvulkan1 \
+            mesa-vulkan-drivers \
+            libgl1-mesa-dri
+
+      - name: Build broomie-gui binary
+        run: cargo build --locked -p broomie-gui
+
+      - name: Run broomie-gui smoke tests under xvfb-run
+        run: |
+          set -euo pipefail
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE_DIR"' EXIT
+          export BROOMIE_HOME="$SMOKE_DIR/home"
+          export HOME="$SMOKE_DIR/home"
+          export XDG_CONFIG_HOME="$SMOKE_DIR/xdg-cfg"
+          export XDG_DATA_HOME="$SMOKE_DIR/xdg-data"
+          export XDG_CACHE_HOME="$SMOKE_DIR/xdg-cache"
+          export XDG_STATE_HOME="$SMOKE_DIR/xdg-state"
+          mkdir -p "$BROOMIE_HOME"
+
+          xvfb-run -a target/debug/broomie-gui --list-scenes | grep -q "dashboard-dark"
+
+          xvfb-run -a target/debug/broomie-gui \
+            --scene dashboard-dark \
+            --tree "$SMOKE_DIR/tree.json" \
+            --snap "$SMOKE_DIR/snap.png"
+          test -s "$SMOKE_DIR/tree.json"
+          test -s "$SMOKE_DIR/snap.png"
+          python3 -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$SMOKE_DIR/tree.json"
+
+          set +e
+          timeout 4s xvfb-run -a target/debug/broomie-gui --standalone >"$SMOKE_DIR/live.log" 2>&1
+          rc=$?
+          set -e
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; then
+            cat "$SMOKE_DIR/live.log" >&2
+            exit "$rc"
+          fi
+
+  packaging-smoke:
+    name: Packaging Manifests, Scripts & .deb/.rpm Smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install packaging validation & Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            debhelper \
+            dpkg-dev \
+            rpm \
+            appstream \
+            desktop-file-utils \
+            python3-yaml \
+            shellcheck \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libfontconfig1-dev \
+            pkg-config
+
+      - name: Validate manifests, YAML, AppStream, desktop entry & scripts
+        run: |
+          set -euo pipefail
           python3 scripts/release/update_packaging_manifests.py --check
-          bash -n scripts/audit/supply_chain_audit.sh scripts/bench/run_v100_benchmarks.sh scripts/release/package-linux-appimage.sh scripts/release/package-macos-dmg.sh
-          sh -n scripts/install.sh
+          bash -n scripts/audit/supply_chain_audit.sh scripts/bench/run_v100_benchmarks.sh scripts/release/package-linux-appimage.sh scripts/release/package-macos-dmg.sh scripts/release/sign-macos-standalone.sh
+          sh -n scripts/install.sh packaging/linux/deb/postinst
+          shellcheck scripts/install.sh scripts/release/*.sh scripts/audit/*.sh scripts/bench/*.sh
+          desktop-file-validate assets/linux/broomie.desktop
+          appstreamcli validate --pedantic --no-net packaging/linux/dev.broomie.app.metainfo.xml
+          python3 - <<'PY'
+          import pathlib, yaml
+          paths = [
+              *pathlib.Path(".github").rglob("*.yml"),
+              *pathlib.Path("packaging").rglob("*.yml"),
+              *pathlib.Path("packaging").rglob("*.yaml"),
+              pathlib.Path("snapcraft.yaml"),
+          ]
+          for p in sorted(paths):
+              yaml.safe_load(p.read_text(encoding="utf-8"))
+              print(f"YAML ok: {p}")
+          PY
+
+      - name: Smoke test .deb and .rpm packaging builds
+        run: |
+          set -euo pipefail
+          VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')"
+          rpmspec -P packaging/linux/rpm/broomie.spec >/dev/null
+
+          # Build .deb in an isolated copy of the repository so git working tree remains clean.
+          STAGE="$(mktemp -d)"
+          trap 'rm -rf "$STAGE"' EXIT
+          mkdir -p "$STAGE/src" "$STAGE/rpm/BUILD" "$STAGE/rpm/RPMS" "$STAGE/rpm/SOURCES" "$STAGE/rpm/SPECS" "$STAGE/rpm/SRPMS"
+          tar --exclude='./target' --exclude='./.git' -cf - . | tar -xf - -C "$STAGE/src"
+          cp -a packaging/linux/deb "$STAGE/src/debian"
+          (
+            cd "$STAGE/src"
+            DEB_BUILD_OPTIONS=nocheck dpkg-buildpackage -us -uc -b
+          )
+          ls -la "$STAGE"/broomie*.deb
+          for deb in "$STAGE"/broomie*.deb; do
+            dpkg-deb -I "$deb"
+            dpkg-deb -c "$deb"
+          done
+
+          # Reuse target/release compiled above for fast RPM smoke build.
+          ln -s "$STAGE/src/target" "$STAGE/shared-target"
+          tar --transform="s,^\.,broomie-${VERSION}," --exclude='./target' --exclude='./.git' -czf "$STAGE/rpm/SOURCES/v${VERSION}.tar.gz" .
+          cp packaging/linux/rpm/broomie.spec "$STAGE/rpm/SPECS/broomie.spec"
+          CARGO_TARGET_DIR="$STAGE/shared-target" rpmbuild -bb --nodeps \
+            --define "_topdir $STAGE/rpm" \
+            "$STAGE/rpm/SPECS/broomie.spec"
+          find "$STAGE/rpm/RPMS" -name '*.rpm' -exec rpm -qlp {} +
 
   dist-plan:
     name: Validate cargo-dist Plan
     runs-on: ubuntu-latest
     steps:
-      - name: Preserve LF line endings on Windows
-        if: runner.os == 'Windows'
-        run: git config --global core.autocrlf false
-
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
-      - name: Install cargo-dist
+      - name: Install cargo-dist (SHA-256 verified)
         shell: bash
         run: |
-          curl --proto '=https' --tlsv1.2 -LsSf "https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0/cargo-dist-installer.sh" | sh
+          set -euo pipefail
+          INSTALLER="$(mktemp)"
+          trap 'rm -f "$INSTALLER"' EXIT
+          curl --proto '=https' --tlsv1.2 -LsSf \
+            "https://github.com/axodotdev/cargo-dist/releases/download/v${CARGO_DIST_VERSION}/cargo-dist-installer.sh" \
+            -o "$INSTALLER"
+          echo "${CARGO_DIST_SH_SHA256}  ${INSTALLER}" | sha256sum -c -
+          sh "$INSTALLER"
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
-      - name: Validate dual CLI+GUI dist plan
+      - name: Validate dual CLI+GUI & Windows ARM64 dist plan
         run: |
           set -euo pipefail
           dist plan --tag=v0.0.0-ci --force-tag --output-format=json > dist-plan.json
           jq -e '([.releases[].app_name] | contains(["broomie-cli", "broomie-gui"]))' dist-plan.json
+          jq -e '(.artifacts | keys | any(contains("aarch64-pc-windows-msvc")))' dist-plan.json
           python3 - <<'PY'
           import pathlib, tomllib
           missing = []
