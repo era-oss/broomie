@@ -9,7 +9,7 @@ use broomie_core::{
     load_logs_cleared_after, prepare_daemon_for_self_update, read_recent_log_file_after,
     redact_diagnostic_text, resolve_daemon_endpoint, save_diagnostic_report_to_dir,
 };
-use broomie_i18n::{tr, tr_fmt};
+use broomie_i18n::{tr, tr_fmt, tr_plural_fmt};
 use rune::Tx;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -345,7 +345,11 @@ pub(in crate::app) fn open_gui_elevation_prompt(
         prompt.error = Some(err);
     }
     s.gui.elevation_prompt = Some(prompt);
-    s.gui.status_message = "Administrator elevation required".to_string();
+    s.gui.status_message = tr(
+        s.gui.active_lang(),
+        "gui_m.dispatch.admin_elevation_required",
+    )
+    .to_string();
 }
 
 pub(crate) fn apply_elevation_probe_result(s: &mut RuneAppState, probe_gen: u64, active: bool) {
@@ -515,22 +519,27 @@ pub(in crate::app) fn execute_elevation_target(
         },
     };
     s.gui.busy = true;
+    let lang = s.gui.active_lang();
     s.gui.status_message = match &cmd {
         CoreCommand::CleanItemsElevated { .. } => {
-            tr(s.gui.active_lang(), "gui.cleaner.cleaning_in_progress").to_string()
+            tr(lang, "gui.cleaner.cleaning_in_progress").to_string()
         }
-        CoreCommand::ApplyOptimization { recommendation, .. } => {
-            format!("Applying optimization: {}...", recommendation.title)
-        }
-        CoreCommand::SetTouchId { enabled, .. } => {
+        CoreCommand::ApplyOptimization { recommendation, .. } => tr_fmt(
+            lang,
+            "gui_m.dispatch.applying_opt",
+            &[("title", &recommendation.title)],
+        ),
+        CoreCommand::SetTouchId { enabled, .. } => tr(
+            lang,
             if *enabled {
-                "Enabling Touch ID for sudo...".to_string()
+                "gui_m.dispatch.touchid_enabling"
             } else {
-                "Disabling Touch ID for sudo...".to_string()
-            }
-        }
+                "gui_m.dispatch.touchid_disabling"
+            },
+        )
+        .to_string(),
         CoreCommand::SlimUniversalApps { paths, .. } => {
-            format!("Slimming {} universal app(s)...", paths.len())
+            tr_plural_fmt(lang, "gui_p.slimming_apps", paths.len(), &[])
         }
         _ => String::new(),
     };
@@ -994,7 +1003,11 @@ pub(in crate::app) fn spawn_stabilize_macos_signing(s: &mut RuneAppState) {
                     );
                 }
                 Err(err) => {
-                    app.gui.status_message = format!("Signing stabilization task failed: {err}");
+                    app.gui.status_message = tr_fmt(
+                        lang,
+                        "gui_m.dispatch.signing_task_failed",
+                        &[("err", &err.to_string())],
+                    );
                 }
             }
             schedule_toast_prune(&app.gui, tx);
@@ -1063,7 +1076,11 @@ pub(in crate::app) fn spawn_permissions_task(s: &mut RuneAppState, op: Permissio
                     }
                 }
                 Err(err) => {
-                    app.gui.status_message = format!("Permission probe failed: {err}");
+                    app.gui.status_message = tr_fmt(
+                        lang,
+                        "gui_m.dispatch.perm_probe_failed",
+                        &[("err", &err.to_string())],
+                    );
                 }
             }
             schedule_toast_prune(&app.gui, tx);
@@ -1081,15 +1098,24 @@ pub(super) fn try_dispatch_headless(
             if matches!(gui.section, GuiSection::Optimize | GuiSection::DevCaches) {
                 gui.refresh_dev_sweep_steps();
             }
-            gui.status_message = format!("Refreshing {}...", gui.section.label());
+            let lang = gui.active_lang();
+            gui.status_message = tr_fmt(
+                lang,
+                "gui_m.dispatch.refreshing_section",
+                &[("section", gui.section.localized_label(lang))],
+            );
         }
         GuiAction::ToggleAutoStart => {
             let (next_enabled, _) = next_autostart_toggle_target(gui);
-            gui.status_message = if next_enabled {
-                "Enabling Start with System...".to_string()
-            } else {
-                "Disabling Start with System...".to_string()
-            };
+            gui.status_message = tr(
+                gui.active_lang(),
+                if next_enabled {
+                    "gui_m.dispatch.autostart_enabling"
+                } else {
+                    "gui_m.dispatch.autostart_disabling"
+                },
+            )
+            .to_string();
         }
         GuiAction::CopyText {
             text: payload,
@@ -1302,16 +1328,21 @@ pub(super) fn try_dispatch_headless(
         GuiAction::CopyPathToClipboard(path) => {
             let value = path.display().to_string();
             tx.copy(value.clone());
-            gui.status_message = format!("Copied {value}");
+            let lang = gui.active_lang();
+            gui.status_message = tr_fmt(lang, "gui_m.dispatch.copied_value", &[("value", &value)]);
             gui.push_toast(
                 GuiToastLevel::Success,
-                tr(gui.active_lang(), "dev.inspector.copy_path"),
+                tr(lang, "dev.inspector.copy_path"),
                 value,
                 None,
             );
         }
         GuiAction::RevealPath(path) => {
-            gui.status_message = format!("Reveal: {}", path.display());
+            gui.status_message = tr_fmt(
+                gui.active_lang(),
+                "gui_m.dispatch.reveal_path",
+                &[("path", &path.display().to_string())],
+            );
         }
         GuiAction::CancelBackgroundJob(job_id) => {
             if let Some(job) = gui.background_jobs.iter_mut().find(|j| j.job_id == job_id) {
@@ -1351,7 +1382,12 @@ pub(super) fn try_dispatch_live(
             } else if section == GuiSection::Disk {
                 if spawn_disk_section_tasks(s, true) {
                     s.gui.mark_section_dirty(section);
-                    s.gui.status_message = format!("Refreshing {}...", section.label());
+                    let lang = s.gui.active_lang();
+                    s.gui.status_message = tr_fmt(
+                        lang,
+                        "gui_m.dispatch.refreshing_section",
+                        &[("section", section.localized_label(lang))],
+                    );
                 }
                 s.gui.active_slot_count = s.tasks.active_count();
             } else {
@@ -1365,7 +1401,12 @@ pub(super) fn try_dispatch_live(
                     if section == GuiSection::DevCaches {
                         s.gui.clear_dev_clean_report();
                     }
-                    s.gui.status_message = format!("Refreshing {}...", section.label());
+                    let lang = s.gui.active_lang();
+                    s.gui.status_message = tr_fmt(
+                        lang,
+                        "gui_m.dispatch.refreshing_section",
+                        &[("section", section.localized_label(lang))],
+                    );
                     if section == GuiSection::Settings {
                         s.refresh_daemon_jobs_async();
                         if s.gui.settings_tab == crate::state::SettingsTab::Permissions {
@@ -1398,7 +1439,8 @@ pub(super) fn try_dispatch_live(
             s.sync_task_state();
             s.gui.disk_drill_scanning_path = None;
             s.gui.busy = !s.gui.running_tasks.is_empty();
-            s.gui.status_message = "Cancelled active tasks".to_string();
+            s.gui.status_message =
+                tr(s.gui.active_lang(), "gui_m.dispatch.cancelled_all").to_string();
         }
         GuiAction::CancelRunningTask(slot) => {
             if slot == TaskSlot::DiskTree {
@@ -1413,7 +1455,12 @@ pub(super) fn try_dispatch_live(
                     tx.wake_after(Duration::from_millis(remaining_ms));
                 }
             }
-            s.gui.status_message = format!("Cancelled {}", slot.default_label(s.gui.active_lang()));
+            let lang = s.gui.active_lang();
+            s.gui.status_message = tr_fmt(
+                lang,
+                "gui_m.dispatch.cancelled_slot",
+                &[("label", slot.default_label(lang))],
+            );
         }
         GuiAction::ToggleJobsDrawer | GuiAction::OpenJobsDrawer => {
             if s.gui.jobs_drawer_open {
@@ -1810,9 +1857,10 @@ pub(super) fn try_dispatch_live(
             });
         }
         GuiAction::RequestStopDaemon => {
+            let lang = s.gui.active_lang();
             s.gui.confirm_modal = Some(GuiConfirmModal {
-                title: tr(s.gui.active_lang(), "jobs.stop_daemon").to_string(),
-                message: "Stop the shared background Broomie daemon?".to_string(),
+                title: tr(lang, "jobs.stop_daemon").to_string(),
+                message: tr(lang, "gui_m.dispatch.stop_daemon_prompt").to_string(),
                 is_danger: true,
                 requires_checkbox: false,
                 danger_acknowledged: false,
@@ -1895,16 +1943,22 @@ pub(super) fn try_dispatch_live(
         GuiAction::CopyPathToClipboard(path) => {
             let value = path.display().to_string();
             tx.copy(value.clone());
-            s.gui.status_message = format!("Copied {value}");
+            let lang = s.gui.active_lang();
+            s.gui.status_message =
+                tr_fmt(lang, "gui_m.dispatch.copied_value", &[("value", &value)]);
             s.gui.push_toast(
                 GuiToastLevel::Success,
-                tr(s.gui.active_lang(), "dev.inspector.copy_path"),
+                tr(lang, "dev.inspector.copy_path"),
                 value,
                 None,
             );
         }
         GuiAction::RevealPath(path) => {
-            s.gui.status_message = format!("Revealing {}...", path.display());
+            s.gui.status_message = tr_fmt(
+                s.gui.active_lang(),
+                "gui_m.dispatch.revealing_path",
+                &[("path", &path.display().to_string())],
+            );
             spawn_reveal_in_file_manager(path);
         }
         GuiAction::OpenPrivacySettings => {

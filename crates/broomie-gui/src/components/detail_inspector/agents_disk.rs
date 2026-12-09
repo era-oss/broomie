@@ -1,6 +1,6 @@
 use broomie_core::Language;
 use broomie_core::monitor::{AgentRole, AgentState, ReapAction};
-use broomie_i18n::{tr, tr_args};
+use broomie_i18n::{tr, tr_args, tr_fmt, tr_plural_fmt};
 use rune::{El, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, glyphs};
 
@@ -9,8 +9,9 @@ use crate::components::inspector::{
     status_pill,
 };
 use crate::state::{
-    GuiAction, GuiState, LargeFileCategory, format_agent_role, format_agent_state, format_bytes,
-    format_deletion_mode_localized, is_likely_protected_large_path,
+    GuiAction, GuiState, LargeFileCategory, format_agent_role_localized,
+    format_agent_state_localized, format_bytes_localized, format_deletion_mode_localized,
+    is_likely_protected_large_path,
 };
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
@@ -32,12 +33,7 @@ pub(super) fn render_agent_inspector<S: GuiHost>(
     };
 
     let pid = node.pid;
-    let role_str = match node.role {
-        AgentRole::AcpAdapter => tr(lang, "agents.role_acp"),
-        AgentRole::SandboxRuntime => tr(lang, "agents.role_sandbox"),
-        AgentRole::AgentDaemon => tr(lang, "agents.role_daemon"),
-        other => format_agent_role(other),
-    };
+    let role_str = format_agent_role_localized(lang, node.role);
 
     let state_fg = theme.agent_state_color(node.state);
     let (state_bg, state_border) = match node.state {
@@ -60,7 +56,7 @@ pub(super) fn render_agent_inspector<S: GuiHost>(
         )
         .child(status_pill(
             theme,
-            format_agent_state(node.state),
+            format_agent_state_localized(lang, node.state),
             state_fg,
             state_bg,
             state_border,
@@ -110,7 +106,7 @@ pub(super) fn render_agent_inspector<S: GuiHost>(
             format!(
                 "{:.1}% · {}",
                 node.cpu_percent,
-                format_bytes(node.memory_bytes)
+                format_bytes_localized(lang, node.memory_bytes)
             ),
             true,
         ))
@@ -311,9 +307,9 @@ pub(super) fn render_large_file_inspector<S: GuiHost>(
     let size_value = if is_cloud {
         tr(lang, "gui.disk.cloud_only_local_zero").to_string()
     } else {
-        format_bytes(entry.local_bytes())
+        format_bytes_localized(lang, entry.local_bytes())
     };
-    let modified_str = entry.modified_at.format("%Y-%m-%d %H:%M").to_string();
+    let modified_str = broomie_i18n::format_datetime(lang, entry.modified_at);
 
     let mut content = col()
         .key("inspector-large-file-details")
@@ -340,10 +336,10 @@ pub(super) fn render_large_file_inspector<S: GuiHost>(
         content = content.child(kv_row(
             theme,
             tr(lang, "space_lens.basis_apparent"),
-            tr_args(
+            tr_fmt(
                 lang,
                 "gui.disk.cloud_size_suffix",
-                &[&format_bytes(entry.size_bytes)],
+                &[("size", &format_bytes_localized(lang, entry.size_bytes))],
             ),
             true,
         ));
@@ -353,7 +349,7 @@ pub(super) fn render_large_file_inspector<S: GuiHost>(
         .child(kv_row(
             theme,
             tr(lang, "gui.disk.age_field"),
-            tr_args(lang, "gui.disk.day_s", &[&entry.age_days.to_string()]),
+            tr_plural_fmt(lang, "gui_p.day_age", entry.age_days as usize, &[]),
             true,
         ))
         .child(kv_row(
@@ -496,9 +492,12 @@ pub(super) fn render_disk_basket_inspector<S: GuiHost>(
             .w_full()
             .center_y()
             .justify_between()
-            .child(neutral_badge(theme, format!("{} item(s)", items.len())))
+            .child(neutral_badge(
+                theme,
+                tr_plural_fmt(lang, "gui_p.items", items.len(), &[]),
+            ))
             .child(
-                text(format_bytes(basket.total_bytes()))
+                text(format_bytes_localized(lang, basket.total_bytes()))
                     .font(theme.ty_mono_num)
                     .color(k.c.text_accent),
             ),
@@ -526,7 +525,7 @@ pub(super) fn render_disk_basket_inspector<S: GuiHost>(
                         .min_w(0.0),
                 )
                 .child(
-                    text(format_bytes(item.size_bytes))
+                    text(format_bytes_localized(lang, item.size_bytes))
                         .font(k.ty.small)
                         .color(k.c.text_muted),
                 )

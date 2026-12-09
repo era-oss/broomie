@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use broomie_core::Language;
 use broomie_core::platform::OsKind;
 use broomie_core::recovery::DestinationCheck;
-use broomie_i18n::{tr, tr_args, tr_fmt};
+use broomie_i18n::{format_date, format_datetime, tr, tr_args, tr_fmt, tr_plural_fmt};
 use rune::{Align, El, Tx, col, el, row, text};
 use rune_kit::{
     Button, ButtonVariant, Cell, Checkbox, ControlSize, RollingText, Table, TableColumn,
@@ -21,7 +21,7 @@ use crate::components::inspector::{
 };
 use crate::state::{
     FilePickTarget, FolderPickTarget, GuiAction, GuiState, PermissionId, RecoveryInspectorTarget,
-    TaskSlot, format_bytes,
+    TaskSlot, format_bytes_localized,
 };
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
@@ -73,18 +73,27 @@ pub(super) fn render_trash_undo<S: GuiHost>(
                                         && !sess.unmatched_paths.is_empty()
                                         && !rec.trash_permission_notices.is_empty()
                                     {
-                                        format!(
-                                            "{} · {} tracked item(s) ({})",
-                                            sess.session_id,
+                                        tr_plural_fmt(
+                                            lang,
+                                            "gui_p.rec.undo_tracked",
                                             sess.unmatched_paths.len(),
-                                            tr(lang, "recovery.undo.fda_needed"),
+                                            &[
+                                                ("id", &sess.session_id),
+                                                ("fda", tr(lang, "recovery.undo.fda_needed")),
+                                            ],
                                         )
                                     } else {
-                                        format!(
-                                            "{} · {} matched item(s) ({})",
-                                            sess.session_id,
+                                        tr_plural_fmt(
+                                            lang,
+                                            "gui_p.rec.undo_matched",
                                             sess.matched_items.len(),
-                                            format_bytes(sess.total_bytes)
+                                            &[
+                                                ("id", &sess.session_id),
+                                                (
+                                                    "bytes",
+                                                    &format_bytes_localized(lang, sess.total_bytes),
+                                                ),
+                                            ],
                                         )
                                     },
                                 )
@@ -96,7 +105,7 @@ pub(super) fn render_trash_undo<S: GuiHost>(
                                 text(format!(
                                     "{} · {}",
                                     sess.cleaner_ids.join(", "),
-                                    sess.timestamp.format("%Y-%m-%d %H:%M UTC")
+                                    format_datetime(lang, sess.timestamp)
                                 ))
                                 .font(k.ty.small)
                                 .color(k.c.text_muted)
@@ -199,7 +208,7 @@ pub(super) fn render_trash_undo<S: GuiHost>(
                 "gui.cleaner.selected",
                 &[&rec.selected_trash_ids.len().to_string()],
             ),
-            format_bytes(selected_trash_bytes),
+            format_bytes_localized(lang, selected_trash_bytes),
         ),
         dispatch,
     );
@@ -304,12 +313,12 @@ pub(super) fn render_trash_undo<S: GuiHost>(
                 .mono(),
                 "deleted" => Cell::text(
                     item.deleted_at
-                        .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
+                        .map(|dt| format_datetime(g.active_lang(), dt))
                         .unwrap_or_else(|| "—".to_string()),
                 )
                 .muted()
                 .mono(),
-                _ => Cell::text(format_bytes(item.size_bytes))
+                _ => Cell::text(format_bytes_localized(g.active_lang(), item.size_bytes))
                     .mono()
                     .color(accent),
             }
@@ -370,7 +379,7 @@ pub(super) fn render_trash_undo<S: GuiHost>(
             "{} ({} · {})",
             tr(lang, "recovery.trash.empty_btn"),
             trash_count,
-            format_bytes(trash_total_bytes)
+            format_bytes_localized(lang, trash_total_bytes)
         )
     } else {
         tr(lang, "recovery.trash.empty_btn").to_string()
@@ -389,7 +398,7 @@ pub(super) fn render_trash_undo<S: GuiHost>(
                 theme,
                 tr(lang, "recovery.trash.empty_last_summary")
                     .replace("{count}", &emptied.items_removed.to_string())
-                    .replace("{size}", &format_bytes(emptied.bytes_freed)),
+                    .replace("{size}", &format_bytes_localized(lang, emptied.bytes_freed)),
                 role.fg,
                 role.bg,
                 role.border,
@@ -400,7 +409,10 @@ pub(super) fn render_trash_undo<S: GuiHost>(
     trash_header_actions.push(
         neutral_badge(
             theme,
-            format!("{trash_count} · {}", format_bytes(trash_total_bytes)),
+            format!(
+                "{trash_count} · {}",
+                format_bytes_localized(lang, trash_total_bytes)
+            ),
         )
         .key("recovery-trash-stats-pill"),
     );
@@ -493,7 +505,7 @@ pub(super) fn render_trash_undo<S: GuiHost>(
         .leading(
             RollingText::new(
                 "recovery-trash-dock-bytes",
-                format_bytes(selected_trash_bytes),
+                format_bytes_localized(lang, selected_trash_bytes),
             )
             .font(theme.ty_kpi)
             .color(k.c.text_accent)
@@ -725,8 +737,12 @@ pub(super) fn render_cow_vault<S: GuiHost>(
                 "{} -> {} ({}){}",
                 restored.entry_id,
                 restored.destination.display(),
-                format_bytes(restored.bytes_written),
-                if restored.dry_run { " [Dry-Run]" } else { "" }
+                format_bytes_localized(lang, restored.bytes_written),
+                if restored.dry_run {
+                    tr(lang, "recovery.tag_dry_run")
+                } else {
+                    ""
+                }
             ),
             true,
         ));
@@ -735,10 +751,13 @@ pub(super) fn render_cow_vault<S: GuiHost>(
         vault_body = vault_body.child(kv_row(
             theme,
             tr(lang, "vault.prune_expired"),
-            format!(
-                "{} removed ({})",
-                pruned.removed_count,
-                format_bytes(pruned.freed_bytes)
+            tr_fmt(
+                lang,
+                "gui_m.rec.vault_pruned",
+                &[
+                    ("count", &pruned.removed_count.to_string()),
+                    ("bytes", &format_bytes_localized(lang, pruned.freed_bytes)),
+                ],
             ),
             true,
         ));
@@ -779,7 +798,7 @@ pub(super) fn render_cow_vault<S: GuiHost>(
                     .label(format!(
                         "{} ({}) — {} {}",
                         entry.original_path,
-                        format_bytes(entry.size_bytes),
+                        format_bytes_localized(lang, entry.size_bytes),
                         tr(lang, "vault.restore"),
                         vault_dest_label
                     ))
@@ -828,12 +847,9 @@ pub(super) fn render_cow_vault<S: GuiHost>(
                                     lang,
                                     "vault.entry_meta",
                                     &[
-                                        ("size", &format_bytes(entry.size_bytes)),
+                                        ("size", &format_bytes_localized(lang, entry.size_bytes)),
                                         ("root", &entry.watched_root),
-                                        (
-                                            "expires",
-                                            &entry.expires_at.format("%Y-%m-%d").to_string(),
-                                        ),
+                                        ("expires", &format_date(lang, entry.expires_at)),
                                     ],
                                 ))
                                 .font(k.ty.small)

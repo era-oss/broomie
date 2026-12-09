@@ -17,14 +17,15 @@ use broomie_core::{
     CleanItemOutcome, CleanSummary, DeletionMode, DiagnosticLevel, Language, ScanProfile,
     ScanSummary,
 };
-use broomie_i18n::tr;
+use broomie_i18n::{format_number, tr, tr_fmt, tr_plural_fmt};
 
 use super::modals::{
     ElevationTarget, GuiCleanAction, GuiConfirmAction, GuiElevationPrompt, GuiToastLevel,
     build_clean_items_confirm_modal, build_smart_care_confirm_modal,
 };
 use super::{
-    GuiSection, GuiState, format_bytes, format_cleaner_category, format_deletion_mode_localized,
+    GuiSection, GuiState, format_bytes_localized, format_cleaner_category,
+    format_deletion_mode_localized,
 };
 
 /// Sub-tabs inside the System & Junk Cleaner view, including Domain Privacy & Cloud Storage.
@@ -1526,12 +1527,12 @@ impl GuiState {
         }
         let items = report.safe_clean_items.clone();
         let total_bytes = report.safe_reclaimable_bytes;
-        let count_str = items.len().to_string();
-        let size_str = format_bytes(total_bytes);
-        self.status_message = broomie_i18n::tr_args(
+        let size_str = format_bytes_localized(lang, total_bytes);
+        self.status_message = tr_plural_fmt(
             lang,
-            "gui.cleaner.smart_care_review_safe_item",
-            &[&count_str, &size_str],
+            "gui_p.clean_review_smart_care",
+            items.len(),
+            &[("bytes", &size_str)],
         );
         self.confirm_modal = Some(build_smart_care_confirm_modal(
             lang,
@@ -1592,12 +1593,12 @@ impl GuiState {
             .iter()
             .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
         let mode = self.deletion_mode;
-        let count_str = items.len().to_string();
-        let size_str = format_bytes(total_bytes);
-        self.status_message = broomie_i18n::tr_args(
+        let size_str = format_bytes_localized(lang, total_bytes);
+        self.status_message = tr_plural_fmt(
             lang,
-            "gui.cleaner.review_safe_item_s_before",
-            &[&count_str, &size_str],
+            "gui_p.clean_review_safe_before",
+            items.len(),
+            &[("bytes", &size_str)],
         );
         self.confirm_modal = Some(build_clean_items_confirm_modal(
             lang,
@@ -2189,23 +2190,19 @@ impl GuiState {
         {
             self.git_worktree_deletion_mode = DeletionMode::Trash;
         }
+        let lang = self.active_lang();
         if summary.failed_count > 0 {
-            let lang = self.active_lang();
-            self.record_clean_failures(
-                "broomie_gui::clean",
-                &format!("Clean completed with {} failure(s)", summary.failed_count),
-                &summary,
-            );
+            let failure_msg =
+                tr_plural_fmt(lang, "gui_p.clean_failures", summary.failed_count, &[]);
+            self.record_clean_failures("broomie_gui::clean", &failure_msg, &summary);
             self.push_toast(
                 GuiToastLevel::Error,
                 tr(lang, "nav.section.cleaner"),
-                broomie_i18n::tr_fmt(
+                tr_plural_fmt(
                     lang,
-                    "toast.cleaner.failed_summary",
-                    &[
-                        ("failed", &summary.failed_count.to_string()),
-                        ("succeeded", &summary.succeeded_count.to_string()),
-                    ],
+                    "gui_p.clean_failed_summary",
+                    summary.failed_count,
+                    &[("succeeded", &format_number(lang, summary.succeeded_count))],
                 ),
                 None,
             );
@@ -2213,7 +2210,7 @@ impl GuiState {
             if summary.skipped_count > 0 {
                 self.record_clean_failures(
                     "broomie_gui::clean",
-                    "Some items were skipped during cleanup",
+                    tr(lang, "gui_m.clean.some_skipped"),
                     &summary,
                 );
             }
@@ -2225,40 +2222,50 @@ impl GuiState {
             } else {
                 None
             };
+            let freed_str = format_bytes_localized(lang, summary.freed_bytes);
             if summary.skipped_count > 0 {
+                let body = tr_plural_fmt(
+                    lang,
+                    "gui_p.cleaned_freed_skipped",
+                    summary.succeeded_count,
+                    &[
+                        ("bytes", &freed_str),
+                        ("skipped", &format_number(lang, summary.skipped_count)),
+                    ],
+                );
                 self.push_toast_with_undo(
                     GuiToastLevel::Warn,
-                    "Cleaner",
-                    format!(
-                        "Cleaned {} item(s) ({} freed, {} skipped)",
-                        summary.succeeded_count,
-                        super::format_bytes(summary.freed_bytes),
-                        summary.skipped_count,
-                    ),
+                    tr(lang, "nav.section.cleaner"),
+                    body,
                     None,
                     undo_session,
                 );
             } else {
+                let body = tr_plural_fmt(
+                    lang,
+                    "gui_p.cleaned_freed",
+                    summary.succeeded_count,
+                    &[("bytes", &freed_str)],
+                );
                 self.push_toast_with_undo(
                     GuiToastLevel::Success,
-                    "Cleaner",
-                    format!(
-                        "Cleaned {} item(s) ({} freed)",
-                        summary.succeeded_count,
-                        super::format_bytes(summary.freed_bytes)
-                    ),
+                    tr(lang, "nav.section.cleaner"),
+                    body,
                     None,
                     undo_session,
                 );
             }
         }
-        self.status_message = format!(
-            "Clean complete ({}): {} freed, {} succeeded, {} skipped, {} failed",
-            format_deletion_mode_localized(self.active_lang(), summary.mode),
-            super::format_bytes(summary.freed_bytes),
-            summary.succeeded_count,
-            summary.skipped_count,
-            summary.failed_count
+        self.status_message = tr_fmt(
+            lang,
+            "gui_m.clean.complete_status",
+            &[
+                ("mode", format_deletion_mode_localized(lang, summary.mode)),
+                ("bytes", &format_bytes_localized(lang, summary.freed_bytes)),
+                ("succeeded", &format_number(lang, summary.succeeded_count)),
+                ("skipped", &format_number(lang, summary.skipped_count)),
+                ("failed", &format_number(lang, summary.failed_count)),
+            ],
         );
         self.clean_summary = Some(summary);
         self.busy = false;
@@ -3784,19 +3791,19 @@ pub fn format_selection_summary(
     if !scanned {
         return tr(lang, "gui.cleaner.not_scanned_yet").to_string();
     }
-    let vis_sel_cnt = stats.visible_selected_count.to_string();
-    let vis_cnt = stats.visible_count.to_string();
-    let vis_sel_bytes = format_bytes(stats.visible_selected_bytes);
+    let vis_sel_cnt = format_number(lang, stats.visible_selected_count);
+    let vis_cnt = format_number(lang, stats.visible_count);
+    let vis_sel_bytes = format_bytes_localized(lang, stats.visible_selected_bytes);
     if stats.visible_count == stats.section_count {
-        let vis_tot_bytes = format_bytes(stats.visible_total_bytes);
+        let vis_tot_bytes = format_bytes_localized(lang, stats.visible_total_bytes);
         broomie_i18n::tr_args(
             lang,
             "gui.cleaner.selected_reclaimable",
             &[&vis_sel_cnt, &vis_cnt, &vis_sel_bytes, &vis_tot_bytes],
         )
     } else {
-        let sec_sel_cnt = stats.section_selected_count.to_string();
-        let sec_sel_bytes = format_bytes(stats.section_selected_bytes);
+        let sec_sel_cnt = format_number(lang, stats.section_selected_count);
+        let sec_sel_bytes = format_bytes_localized(lang, stats.section_selected_bytes);
         broomie_i18n::tr_args(
             lang,
             "gui.cleaner.shown_selected_total_selected",

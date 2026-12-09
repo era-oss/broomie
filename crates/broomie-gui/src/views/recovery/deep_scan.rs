@@ -5,7 +5,7 @@ use broomie_core::monitor::SmartHealthGrade;
 use broomie_core::recovery::{
     DestinationCheck, MdatStrategy, ScanMode, VirtualRaidLayout, VirtualRaidLevel,
 };
-use broomie_i18n::{tr, tr_args, tr_fmt};
+use broomie_i18n::{format_decimal, tr, tr_args, tr_fmt, tr_plural_fmt};
 use rune::{El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{
     Button, ButtonVariant, Checkbox, ControlSize, Progress, SegmentedControl, TextInput, Tree,
@@ -24,8 +24,9 @@ use crate::components::filter_bar::{
 use crate::components::inspector::{empty_state, kv_row, neutral_badge, section_card, status_pill};
 use crate::state::{
     ALL_MEDIA_CATEGORIES, FilePickTarget, FolderPickTarget, GuiAction, GuiListKind, GuiState,
-    RecoveryInspectorTarget, RecoverySubTab, RecoveryViewMode, format_bytes,
-    format_encryption_status, media_category_label_localized,
+    RecoveryInspectorTarget, RecoverySubTab, RecoveryViewMode, format_bytes_localized,
+    format_encrypted_container_kind, format_encryption_status, format_virtual_raid_level,
+    media_category_label_localized,
 };
 use crate::theme::BroomieTheme;
 use crate::views::pagination_bar_with_page_size;
@@ -57,7 +58,7 @@ pub(super) fn render_deep_scan<S: GuiHost>(
             "{} ({}) • {}",
             d.name,
             d.filesystem.as_deref().unwrap_or("raw"),
-            format_bytes(d.total_bytes)
+            format_bytes_localized(lang, d.total_bytes)
         );
         drive_row = drive_row.child(
             Button::new(label)
@@ -453,14 +454,14 @@ pub(super) fn render_deep_scan<S: GuiHost>(
                 .w_full()
                 .gap(4.0)
                 .child(
-                    text(tr_fmt(
+                    text(tr_plural_fmt(
                         lang,
-                        "recovery.scan.progress_detail",
+                        "gui_p.rec.scan_progress",
+                        prog.candidates_found,
                         &[
                             ("phase", &prog.phase.to_string()),
-                            ("done", &format_bytes(prog.bytes_scanned)),
-                            ("total", &format_bytes(prog.total_bytes)),
-                            ("found", &prog.candidates_found.to_string()),
+                            ("done", &format_bytes_localized(lang, prog.bytes_scanned)),
+                            ("total", &format_bytes_localized(lang, prog.total_bytes)),
                             ("bad", &prog.bad_sector_ranges.to_string()),
                         ],
                     ))
@@ -709,7 +710,10 @@ pub(super) fn render_deep_scan<S: GuiHost>(
                         row()
                             .key(format!("recovery-cand-row-{cid}"))
                             .role("button")
-                            .label(format!("{display_name} ({})", format_bytes(c.size_bytes)))
+                            .label(format!(
+                                "{display_name} ({})",
+                                format_bytes_localized(lang, c.size_bytes)
+                            ))
                             .w_full()
                             .padding(8.0)
                             .gap(8.0)
@@ -771,7 +775,7 @@ pub(super) fn render_deep_scan<S: GuiHost>(
                             )
                             .child(recoverability_badge(theme, lang, c.recoverability))
                             .child(
-                                text(format_bytes(c.size_bytes))
+                                text(format_bytes_localized(lang, c.size_bytes))
                                     .font(k.ty.mono)
                                     .color(k.c.text_muted),
                             ),
@@ -1181,14 +1185,17 @@ fn render_mp4_repair_card<S: GuiHost>(
                             tr(lang, "recovery.mp4_repair.strategy_headerless")
                         }
                     };
-                    tr_fmt(
+                    tr_plural_fmt(
                         lang,
-                        "recovery.mp4_repair.reconstructed_summary",
+                        "gui_p.rec.mp4_reconstructed",
+                        report.reference_tracks,
                         &[
-                            ("tracks", &report.reference_tracks.to_string()),
                             ("streams", &streams),
-                            ("dur", &format!("{:.1}", report.estimated_duration_secs)),
-                            ("bytes", &format_bytes(report.bytes_written)),
+                            (
+                                "dur",
+                                &format_decimal(lang, report.estimated_duration_secs, 1),
+                            ),
+                            ("bytes", &format_bytes_localized(lang, report.bytes_written)),
                             ("strategy", strategy),
                         ],
                     )
@@ -1248,7 +1255,7 @@ fn render_encrypted_unlock_card<S: GuiHost>(
     if let (Some(sess_id), Some(info)) =
         (&rec.active_unlocked_session_id, &rec.unlocked_volume_info)
     {
-        let kind_s = format!("{:?}", info.container_kind);
+        let kind_s = format_encrypted_container_kind(lang, info.container_kind);
         body = body.child(
             row()
                 .key("recovery-unlock-active-row")
@@ -1261,7 +1268,7 @@ fn render_encrypted_unlock_card<S: GuiHost>(
                     tr_fmt(
                         lang,
                         "unlock.unlocked_status",
-                        &[("kind", &kind_s), ("id", sess_id)],
+                        &[("kind", kind_s), ("id", sess_id)],
                     ),
                     k.c.success.fg,
                     k.c.success.bg,
@@ -1273,7 +1280,7 @@ fn render_encrypted_unlock_card<S: GuiHost>(
                         "{} • {}-bit • {}",
                         info.cipher,
                         info.key_bits,
-                        format_bytes(info.volume_size_bytes)
+                        format_bytes_localized(lang, info.volume_size_bytes)
                     ),
                 ))
                 .child(spacer())
@@ -1426,13 +1433,19 @@ fn render_acr_video_stitch_card<S: GuiHost>(
         body = body.child(
             status_pill(
                 theme,
-                tr_fmt(
+                tr_plural_fmt(
                     lang,
-                    "acr.gops_stitched",
-                    &[
-                        ("gops", &rep.gop_clusters_linked.to_string()),
-                        ("streams", &rep.output_files.len().to_string()),
-                    ],
+                    "gui_p.rec.acr_gops_stitched",
+                    rep.gop_clusters_linked,
+                    &[(
+                        "streams",
+                        &tr_plural_fmt(
+                            lang,
+                            "gui_p.rec.acr_output_files",
+                            rep.output_files.len(),
+                            &[],
+                        ),
+                    )],
                 ),
                 k.c.success.fg,
                 k.c.success.bg,
@@ -1520,9 +1533,14 @@ fn render_forensics_tools_row<S: GuiHost>(
         ));
         for (idx, cl) in rep.clusters.iter().take(6).enumerate() {
             macb_body = macb_body.child(
-                text(format!(
-                    "{} ({} evt): {}",
-                    cl.window_start, cl.event_count, cl.summary
+                text(tr_plural_fmt(
+                    lang,
+                    "gui_p.rec.macb_events",
+                    cl.event_count,
+                    &[
+                        ("start", &cl.window_start.to_string()),
+                        ("summary", &cl.summary),
+                    ],
                 ))
                 .key(format!("recovery-macb-cluster-{idx}"))
                 .font(k.ty.small)
@@ -1606,7 +1624,7 @@ fn render_forensics_tools_row<S: GuiHost>(
                 "forensics.keyword_hits",
                 &[
                     ("count", &kw.hits.len().to_string()),
-                    ("bytes", &format_bytes(kw.bytes_searched)),
+                    ("bytes", &format_bytes_localized(lang, kw.bytes_searched)),
                 ],
             ),
         ));
@@ -1882,12 +1900,18 @@ fn render_virtual_raid_builder_card<S: GuiHost>(
             .center_y()
             .child(neutral_badge(
                 theme,
-                format!(
-                    "{:?} • {}/{} disks • {}",
-                    insp.level,
-                    insp.present_members,
+                tr_plural_fmt(
+                    lang,
+                    "gui_p.rec.raid_inspection",
                     insp.total_members,
-                    format_bytes(insp.logical_size_bytes)
+                    &[
+                        ("level", format_virtual_raid_level(insp.level)),
+                        ("present", &insp.present_members.to_string()),
+                        (
+                            "bytes",
+                            &format_bytes_localized(lang, insp.logical_size_bytes),
+                        ),
+                    ],
                 ),
             ));
         if insp.degraded {

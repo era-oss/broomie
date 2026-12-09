@@ -13,7 +13,7 @@ use rune_kit::{ControlSize, IconButton, IconButtonVariant, Loader, glyphs};
 
 use crate::components::toasts::{ICON_CHECK_CIRCLE, ICON_INFO_CIRCLE, ICON_OCTAGON_X};
 use crate::state::{
-    BottomProgressSource, BottomProgressView, GuiAction, GuiState, format_elapsed_secs,
+    BottomProgressSource, BottomProgressView, GuiAction, GuiState, format_elapsed_secs_localized,
     now_epoch_ms,
 };
 use crate::theme::BroomieTheme;
@@ -135,7 +135,7 @@ pub fn render_bottom_progress_bar<S: GuiHost>(
                 );
             }
             right_controls = right_controls.child(
-                text(format_elapsed_secs(elapsed_secs))
+                text(format_elapsed_secs_localized(lang, elapsed_secs))
                     .font(theme.ty_mono_num)
                     .color(k.c.text_faint)
                     .nowrap(),
@@ -243,7 +243,7 @@ pub fn render_bottom_progress_bar<S: GuiHost>(
                     tr_fmt(lang, "progress.bar.failed_fmt", &[("label", &notice.label)]),
                 )
             } else {
-                let elapsed = format_elapsed_secs(notice.duration_secs);
+                let elapsed = format_elapsed_secs_localized(lang, notice.duration_secs);
                 (
                     k.c.success.fg,
                     &ICON_CHECK_CIRCLE,

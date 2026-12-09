@@ -6,8 +6,8 @@ use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, TextInput};
 
 use crate::components::inspector::{empty_state, kv_row, neutral_badge, section_card, status_pill};
 use crate::state::{
-    FolderPickTarget, GuiAction, GuiListKind, GuiState, RecoveryInspectorTarget, format_bytes,
-    format_snapshot_provider,
+    FolderPickTarget, GuiAction, GuiListKind, GuiState, RecoveryInspectorTarget,
+    format_bytes_localized, format_snapshot_provider_localized,
 };
 use crate::theme::BroomieTheme;
 use crate::views::pagination_bar_with_page_size;
@@ -70,7 +70,7 @@ pub(super) fn render_snapshots<S: GuiHost>(
                     .label(format!(
                         "{} ({})",
                         snap.name,
-                        format_snapshot_provider(snap.provider)
+                        format_snapshot_provider_localized(lang, snap.provider)
                     ))
                     .focusable(true)
                     .w_full()
@@ -111,7 +111,7 @@ pub(super) fn render_snapshots<S: GuiHost>(
                             .child(
                                 text(format!(
                                     "{} • {}",
-                                    format_snapshot_provider(snap.provider),
+                                    format_snapshot_provider_localized(lang, snap.provider),
                                     snap.volume
                                 ))
                                 .font(k.ty.small)
@@ -206,7 +206,7 @@ pub(super) fn render_snapshots<S: GuiHost>(
                 text(if entry.is_dir {
                     tr(lang, "recovery.snapshots.dir_tag").to_string()
                 } else {
-                    format_bytes(entry.size_bytes)
+                    format_bytes_localized(lang, entry.size_bytes)
                 })
                 .font(k.ty.mono)
                 .color(k.c.text_muted),
@@ -251,7 +251,7 @@ pub(super) fn render_snapshots<S: GuiHost>(
             .child(kv_row(
                 theme,
                 tr(lang, "gui.sort.provider"),
-                format_snapshot_provider(snap.provider),
+                format_snapshot_provider_localized(lang, snap.provider),
                 false,
             ))
             .child(kv_row(

@@ -4,6 +4,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 
+use broomie_core::Language;
 use broomie_core::analyzer::DiskTreeNode;
 use broomie_core::recovery::{PreviewKind, PreviewPayload, VirtualTreeNode};
 use rune::{Pixels, TextEdit, Tx};
@@ -12,7 +13,7 @@ use rune_kit::{TableState, ToastStack, TreeModel};
 use zeroize::Zeroize;
 
 use crate::app_icons::AppIconCache;
-use crate::state::{GuiAction, GuiState, format_bytes};
+use crate::state::{GuiAction, GuiState, format_bytes_localized};
 
 /// Node payload stored inside [`GuiWidgets::disk_tree_model`].
 #[derive(Debug, Clone)]
@@ -263,10 +264,17 @@ impl GuiWidgets {
     }
 
     /// Rebuilds [`Self::disk_tree_model`] from a [`DiskTreeNode`] (capped for 60fps on 100k+ trees).
-    pub fn sync_disk_tree(&mut self, root: &DiskTreeNode) {
+    pub fn sync_disk_tree(&mut self, lang: Language, root: &DiskTreeNode) {
         self.disk_tree_model.clear();
         let mut remaining = 1_500usize;
-        insert_disk_tree_node(&mut self.disk_tree_model, None, root, 0, &mut remaining);
+        insert_disk_tree_node(
+            &mut self.disk_tree_model,
+            lang,
+            None,
+            root,
+            0,
+            &mut remaining,
+        );
         let root_id = root.path.to_string_lossy().into_owned();
         self.disk_tree_model.set_expanded(&root_id, true);
     }
@@ -326,11 +334,11 @@ impl GuiWidgets {
     }
 
     /// Rebuilds [`Self::recovery_tree_model`] from a list of [`VirtualTreeNode`] roots.
-    pub fn sync_recovery_tree(&mut self, roots: &[VirtualTreeNode]) {
+    pub fn sync_recovery_tree(&mut self, lang: Language, roots: &[VirtualTreeNode]) {
         self.recovery_tree_model.clear();
         for (idx, root) in roots.iter().enumerate() {
             let prefix = format!("r{idx}");
-            insert_recovery_tree_node(&mut self.recovery_tree_model, None, &prefix, root, 0);
+            insert_recovery_tree_node(&mut self.recovery_tree_model, lang, None, &prefix, root, 0);
             self.recovery_tree_model.set_expanded(&prefix, true);
         }
     }
@@ -352,6 +360,7 @@ impl GuiWidgets {
 
 fn insert_disk_tree_node(
     model: &mut TreeModel<DiskTreeNodeData>,
+    lang: Language,
     parent: Option<&str>,
     node: &DiskTreeNode,
     depth: usize,
@@ -364,7 +373,7 @@ fn insert_disk_tree_node(
     let id = node.path.to_string_lossy().into_owned();
     let data = DiskTreeNodeData {
         label: node.name.clone(),
-        size_label: format_bytes(node.size_bytes),
+        size_label: format_bytes_localized(lang, node.size_bytes),
         path: node.path.clone(),
         size_bytes: node.size_bytes,
         is_dir: !node.children.is_empty(),
@@ -377,13 +386,14 @@ fn insert_disk_tree_node(
             if *remaining == 0 {
                 break;
             }
-            insert_disk_tree_node(model, Some(&id), child, depth + 1, remaining);
+            insert_disk_tree_node(model, lang, Some(&id), child, depth + 1, remaining);
         }
     }
 }
 
 fn insert_recovery_tree_node(
     model: &mut TreeModel<RecoveryTreeNodeData>,
+    lang: Language,
     parent: Option<&str>,
     node_id: &str,
     node: &VirtualTreeNode,
@@ -392,7 +402,7 @@ fn insert_recovery_tree_node(
     let data = RecoveryTreeNodeData {
         label: node.name.clone(),
         virtual_path: node.virtual_path.clone(),
-        size_label: format_bytes(node.size_bytes),
+        size_label: format_bytes_localized(lang, node.size_bytes),
         is_dir: node.is_dir,
         candidate_id: node.candidate_id,
     };
@@ -402,7 +412,7 @@ fn insert_recovery_tree_node(
         model.insert_branch(parent, node_id, data);
         for (idx, child) in node.children.iter().enumerate() {
             let child_id = format!("{node_id}.{idx}");
-            insert_recovery_tree_node(model, Some(node_id), &child_id, child, depth + 1);
+            insert_recovery_tree_node(model, lang, Some(node_id), &child_id, child, depth + 1);
         }
     }
 }

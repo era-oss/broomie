@@ -157,11 +157,17 @@ impl TrayNotificationTracker {
                         ev.app_name,
                         ev.event_kind
                     );
-                    let body = format!(
-                        "{} • {} file(s) ({})",
-                        ev.trigger_path,
-                        ev.remnant_count,
-                        super::format_bytes(ev.remnant_bytes)
+                    let body = broomie_i18n::tr_plural_fmt(
+                        ctx.lang,
+                        "gui_p.sentinel_notif_body",
+                        usize::try_from(ev.remnant_count).unwrap_or(usize::MAX),
+                        &[
+                            ("path", &ev.trigger_path),
+                            (
+                                "bytes",
+                                &super::format_bytes_localized(ctx.lang, ev.remnant_bytes),
+                            ),
+                        ],
                     );
                     out.push(DesktopNotification::new(title, body).with_urgency(urgency));
                 }

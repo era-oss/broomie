@@ -5,7 +5,7 @@ use broomie_core::{
     CoreEvent, DeletionMode, DiagnosticLevel, OptimizationOutcome, ScanProfile, UpdateProgress,
     UpdateStage,
 };
-use broomie_i18n::{tr, tr_fmt};
+use broomie_i18n::{tr, tr_fmt, tr_plural_fmt};
 
 use super::formatting::format_os;
 use super::*;
@@ -15,7 +15,12 @@ impl GuiState {
     pub fn apply_event(&mut self, event: CoreEvent) {
         match event {
             CoreEvent::PlatformDetected(profile) => {
-                self.status_message = format!("Platform detected: {}", format_os(&profile.os));
+                let lang = self.active_lang();
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.core.platform_detected",
+                    &[("os", &format_os(&profile.os))],
+                );
                 self.profile = *profile;
                 self.sync_permissions_baseline();
             }
@@ -24,9 +29,15 @@ impl GuiState {
                 scanned_files,
                 found_bytes,
             } => {
-                self.status_message = format!(
-                    "Scanning {module_id}: {scanned_files} files ({})",
-                    format_bytes(found_bytes)
+                let lang = self.active_lang();
+                self.status_message = tr_plural_fmt(
+                    lang,
+                    "gui_p.core.scanning_module",
+                    scanned_files as usize,
+                    &[
+                        ("module", &module_id),
+                        ("bytes", &format_bytes_localized(lang, found_bytes)),
+                    ],
                 );
             }
             CoreEvent::ScanCompleted(summary) => {
@@ -40,12 +51,17 @@ impl GuiState {
                 } else {
                     self.mark_section_loaded(GuiSection::Cleaner);
                 }
+                let lang = self.active_lang();
                 if let Some(scan) = &self.scan_summary {
-                    self.status_message = format!(
-                        "Scan complete ({}): {} items, {} reclaimable",
-                        format_scan_profile(scan.profile),
-                        scan.items.len(),
-                        format_bytes(scan.total_bytes)
+                    let items_label = tr_plural_fmt(lang, "gui_p.items", scan.items.len(), &[]);
+                    self.status_message = tr_fmt(
+                        lang,
+                        "gui_m.core.scan_complete",
+                        &[
+                            ("profile", format_scan_profile_localized(lang, scan.profile)),
+                            ("items", &items_label),
+                            ("bytes", &format_bytes_localized(lang, scan.total_bytes)),
+                        ],
                     );
                 }
                 self.busy = false;
@@ -58,9 +74,15 @@ impl GuiState {
                 total,
                 freed_bytes,
             } => {
-                self.status_message = format!(
-                    "Cleaning {completed}/{total} ({} freed)",
-                    format_bytes(freed_bytes)
+                let lang = self.active_lang();
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.core.clean_progress",
+                    &[
+                        ("completed", &completed.to_string()),
+                        ("total", &total.to_string()),
+                        ("bytes", &format_bytes_localized(lang, freed_bytes)),
+                    ],
                 );
             }
             CoreEvent::CleanCompleted(summary) => {
@@ -102,23 +124,35 @@ impl GuiState {
                 } else if !self.try_open_passwordless_fallback(&msg) {
                     self.try_open_cached_elevation_fallback(&msg);
                 }
+                let lang = self.active_lang();
+                let auth_msg = tr_fmt(lang, "gui_m.core.auth_failed", &[("msg", &msg)]);
                 let entry = self.make_diagnostic(
                     DiagnosticLevel::Warn,
                     "broomie_gui::elevation",
-                    format!("Authentication failed: {msg}"),
+                    auth_msg.clone(),
                     None,
                 );
                 self.push_diagnostic(entry, true);
-                self.status_message = format!("Authentication failed: {msg}");
+                self.status_message = auth_msg;
                 self.busy = false;
             }
             CoreEvent::ResourceTick(snapshot) => {
+                let lang = self.active_lang();
                 self.push_resource_history(&snapshot);
-                self.status_message = format!(
-                    "Resources: CPU {:.1}%, RAM {}/{}",
-                    snapshot.cpu_total_percent,
-                    format_bytes(snapshot.mem_used_bytes),
-                    format_bytes(snapshot.mem_total_bytes)
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.core.resources",
+                    &[
+                        ("cpu", &format!("{:.1}", snapshot.cpu_total_percent)),
+                        (
+                            "used",
+                            &format_bytes_localized(lang, snapshot.mem_used_bytes),
+                        ),
+                        (
+                            "total",
+                            &format_bytes_localized(lang, snapshot.mem_total_bytes),
+                        ),
+                    ],
                 );
                 self.resources = Some(*snapshot);
                 self.rebuild_process_cache();
@@ -126,11 +160,17 @@ impl GuiState {
                 self.busy = false;
             }
             CoreEvent::AgentTick(snapshot) => {
+                let lang = self.active_lang();
                 let anomalies =
                     snapshot.zombie_count + snapshot.orphan_count + snapshot.runaway_count;
-                self.status_message = format!(
-                    "Agents: {} total ({} active, {anomalies} anomalies)",
-                    snapshot.total_agents, snapshot.active_count
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.core.agents_summary",
+                    &[
+                        ("total", &snapshot.total_agents.to_string()),
+                        ("active", &snapshot.active_count.to_string()),
+                        ("anomalies", &anomalies.to_string()),
+                    ],
                 );
                 self.agents = Some(snapshot);
                 self.rebuild_agent_cache();
@@ -138,6 +178,7 @@ impl GuiState {
                 self.busy = false;
             }
             CoreEvent::AgentsReaped(report) => {
+                let lang = self.active_lang();
                 if !report.failed.is_empty() {
                     for (pid, err) in &report.failed {
                         let entry = self.make_diagnostic(
@@ -148,7 +189,6 @@ impl GuiState {
                         );
                         self.push_diagnostic(entry, false);
                     }
-                    let lang = self.active_lang();
                     self.push_toast(
                         GuiToastLevel::Error,
                         tr(lang, "nav.section.agents"),
@@ -163,7 +203,6 @@ impl GuiState {
                         None,
                     );
                 } else {
-                    let lang = self.active_lang();
                     let tag = if report.dry_run {
                         tr(lang, "recovery.tag_dry_run")
                     } else {
@@ -183,19 +222,28 @@ impl GuiState {
                         None,
                     );
                 }
-                self.status_message = format!(
-                    "Agent reap{}: {} reaped, {} skipped, {} failed",
-                    if report.dry_run { " (dry-run)" } else { "" },
-                    report.reaped_pids.len(),
-                    report.skipped_protected_pids.len(),
-                    report.failed.len()
+                let tag = if report.dry_run {
+                    tr(lang, "gui_m.dispatch.dry_run_paren")
+                } else {
+                    ""
+                };
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.core.agent_reap_status",
+                    &[
+                        ("tag", tag),
+                        ("reaped", &report.reaped_pids.len().to_string()),
+                        ("skipped", &report.skipped_protected_pids.len().to_string()),
+                        ("failed", &report.failed.len().to_string()),
+                    ],
                 );
                 self.last_reap = Some(report);
                 self.busy = false;
             }
             CoreEvent::JunkSnapshotSaved { count } => {
                 let lang = self.active_lang();
-                self.status_message = format!("Saved {count} hot directory snapshots");
+                self.status_message =
+                    tr_plural_fmt(lang, "gui_p.core.saved_hot_snapshots", count, &[]);
                 self.push_toast(
                     GuiToastLevel::Success,
                     tr(lang, "nav.section.radar"),
@@ -209,11 +257,30 @@ impl GuiState {
                 self.busy = false;
             }
             CoreEvent::JunkReportReady(report) => {
-                self.status_message = format!(
-                    "Junk Radar: {} top writers, {} tracked dirs ({} net growth)",
+                let lang = self.active_lang();
+                let writers = tr_plural_fmt(
+                    lang,
+                    "gui_p.core.top_writers",
                     report.top_writers.len(),
+                    &[],
+                );
+                let dirs = tr_plural_fmt(
+                    lang,
+                    "gui_p.core.tracked_dirs",
                     report.dir_growth.len(),
-                    format_signed_bytes(report.total_growth_bytes)
+                    &[],
+                );
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.core.junk_radar_ready",
+                    &[
+                        ("writers", &writers),
+                        ("dirs", &dirs),
+                        (
+                            "bytes",
+                            &format_signed_bytes_localized(lang, report.total_growth_bytes),
+                        ),
+                    ],
                 );
                 self.junk_report = Some(report);
                 self.mark_section_loaded(GuiSection::JunkRadar);
@@ -222,10 +289,17 @@ impl GuiState {
             CoreEvent::ConfigUpdated(config) => {
                 let from_settings_save = std::mem::take(&mut self.settings_save_pending);
                 if from_settings_save {
-                    self.status_message = format!(
-                        "Configuration saved (idle threshold {}d, profile {})",
-                        config.idle_days,
-                        format_scan_profile(config.default_profile)
+                    let lang = config.lang;
+                    self.status_message = tr_fmt(
+                        lang,
+                        "gui_m.core.config_saved",
+                        &[
+                            ("days", &config.idle_days.to_string()),
+                            (
+                                "profile",
+                                format_scan_profile_localized(lang, config.default_profile),
+                            ),
+                        ],
                     );
                 }
                 let mut config = config;
@@ -275,24 +349,33 @@ impl GuiState {
                 self.busy = false;
             }
             CoreEvent::AutoStartStatusReady(status) => {
+                let lang = self.active_lang();
                 self.config.start_with_system = status.enabled;
                 self.settings_draft.start_with_system = status.enabled;
                 self.selected_autostart_mode = status.mode;
-                let state_label = if status.enabled {
-                    "enabled"
-                } else {
-                    "disabled"
-                };
-                self.status_message = format!(
-                    "Start with System {state_label} ({} • {})",
-                    format_autostart_backend(status.backend),
-                    format_autostart_mode(status.mode),
+                let state_label = tr(
+                    lang,
+                    if status.enabled {
+                        "gui_m.core.state_enabled"
+                    } else {
+                        "gui_m.core.state_disabled"
+                    },
+                );
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.core.autostart_status",
+                    &[
+                        ("state", state_label),
+                        ("backend", format_autostart_backend(status.backend)),
+                        ("mode", format_autostart_mode_localized(lang, status.mode)),
+                    ],
                 );
                 self.auto_start_status = Some(status);
                 self.mark_section_loaded(GuiSection::AppsStartup);
                 self.busy = false;
             }
             CoreEvent::DiskTreeReady(tree) => {
+                let lang = self.active_lang();
                 if self.disk_drill_scanning_path.as_deref() == Some(tree.path.as_path())
                     && self.merge_disk_subtree(&tree)
                 {
@@ -305,10 +388,13 @@ impl GuiState {
                     self.space_lens_cache.invalidate();
                     #[cfg(feature = "rune-ui")]
                     self.sync_active_disk_tree_widget();
-                    self.status_message = format!(
-                        "Disk scan ready: {} ({})",
-                        tree.name,
-                        format_bytes(tree.size_bytes)
+                    self.status_message = tr_fmt(
+                        lang,
+                        "gui_m.core.disk_scan_ready",
+                        &[
+                            ("name", &tree.name),
+                            ("bytes", &format_bytes_localized(lang, tree.size_bytes)),
+                        ],
                     );
                     self.busy = false;
                     return;
@@ -319,10 +405,13 @@ impl GuiState {
                 self.disk_rescanning = false;
                 self.disk_scanned_root = Some(tree.path.clone());
                 self.disk_rescan_needed = false;
-                self.status_message = format!(
-                    "Disk scan ready: {} ({})",
-                    tree.name,
-                    format_bytes(tree.size_bytes)
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.core.disk_scan_ready",
+                    &[
+                        ("name", &tree.name),
+                        ("bytes", &format_bytes_localized(lang, tree.size_bytes)),
+                    ],
                 );
                 let prev_root = self.disk_root.clone();
                 self.disk_root = tree.path.clone();
@@ -473,15 +562,18 @@ impl GuiState {
             CoreEvent::WslVhdxCompacted(report) => {
                 self.wsl_compacting = false;
                 self.busy = false;
+                let lang = self.active_lang();
                 self.status_message = tr_fmt(
-                    self.active_lang(),
+                    lang,
                     "wsl_compact.completed_status",
                     &[
                         ("count", &report.compacted_vhdx_paths.len().to_string()),
-                        ("bytes", &format_bytes(report.bytes_reclaimed_estimate)),
+                        (
+                            "bytes",
+                            &format_bytes_localized(lang, report.bytes_reclaimed_estimate),
+                        ),
                     ],
                 );
-                let lang = self.active_lang();
                 self.push_toast(
                     GuiToastLevel::Success,
                     tr(lang, "wsl_compact.title"),
@@ -495,7 +587,9 @@ impl GuiState {
                 self.busy = false;
             }
             CoreEvent::HiddenSpaceInsightsReady(insights) => {
-                self.status_message = format!("Found {} hidden space insight(s)", insights.len());
+                let lang = self.active_lang();
+                self.status_message =
+                    tr_plural_fmt(lang, "gui_p.core.hidden_insights", insights.len(), &[]);
                 self.hidden_space_insights = insights;
                 self.busy = false;
             }
@@ -513,17 +607,22 @@ impl GuiState {
                     self.disk_rescan_needed = true;
                     self.large_files_scanned_root = None;
                     self.large_files_scanned_min_age = None;
+                    let base = broomie_i18n::tr(lang, "disk.hidden_insight_result_ok");
                     let msg = if result.reclaimed_bytes > 0 {
-                        format!(
-                            "{} ({insight_label} • {} freed)",
-                            broomie_i18n::tr(lang, "disk.hidden_insight_result_ok"),
-                            format_bytes(result.reclaimed_bytes)
+                        tr_fmt(
+                            lang,
+                            "gui_m.core.hidden_insight_freed",
+                            &[
+                                ("base", base),
+                                ("label", &insight_label),
+                                (
+                                    "bytes",
+                                    &format_bytes_localized(lang, result.reclaimed_bytes),
+                                ),
+                            ],
                         )
                     } else {
-                        format!(
-                            "{} ({insight_label})",
-                            broomie_i18n::tr(lang, "disk.hidden_insight_result_ok")
-                        )
+                        format!("{base} ({insight_label})")
                     };
                     let detail = if !result.stdout.is_empty() {
                         Some(result.stdout.clone())
@@ -545,18 +644,17 @@ impl GuiState {
                         .clone()
                         .filter(|s| !s.is_empty())
                         .or_else(|| (!result.stderr.is_empty()).then(|| result.stderr.clone()))
-                        .unwrap_or_else(|| "Cleanup command failed".to_string());
+                        .unwrap_or_else(|| tr(lang, "gui_m.core.cleanup_cmd_failed").to_string());
                     let msg = format!(
                         "{} ({insight_label}): {err_reason}",
                         broomie_i18n::tr(lang, "disk.hidden_insight_result_fail")
                     );
+                    let exit_str = result
+                        .exit_code
+                        .map_or_else(|| "none".to_string(), |c| c.to_string());
                     let diag_detail = format!(
-                        "insight_id={}\ncommand={}\nexit_code={:?}\nstdout={}\nstderr={}",
-                        result.insight_id,
-                        result.command_display,
-                        result.exit_code,
-                        result.stdout,
-                        result.stderr
+                        "insight_id={}\ncommand={}\nexit_code={exit_str}\nstdout={}\nstderr={}",
+                        result.insight_id, result.command_display, result.stdout, result.stderr
                     );
                     let entry = self.make_diagnostic(
                         DiagnosticLevel::Error,
@@ -576,7 +674,9 @@ impl GuiState {
                 self.last_hidden_insight_result = Some(result);
             }
             CoreEvent::LargeOldReady(entries) => {
-                self.status_message = format!("Found {} large/old files", entries.len());
+                let lang = self.active_lang();
+                self.status_message =
+                    tr_plural_fmt(lang, "gui_p.core.large_old_files", entries.len(), &[]);
                 self.large_files_scanned_root =
                     Some(self.pending_large_files_root.take().unwrap_or_else(|| {
                         if !self.disk_root.as_os_str().is_empty() {
@@ -601,10 +701,19 @@ impl GuiState {
                 self.busy = false;
             }
             CoreEvent::HygieneReady(hygiene) => {
-                self.status_message = format!(
-                    "Hygiene: {} empty dirs, {} broken symlinks",
-                    hygiene.empty_dirs.len(),
-                    hygiene.broken_symlinks.len()
+                let lang = self.active_lang();
+                let dirs =
+                    tr_plural_fmt(lang, "gui_p.core.empty_dirs", hygiene.empty_dirs.len(), &[]);
+                let links = tr_plural_fmt(
+                    lang,
+                    "gui_p.core.broken_symlinks",
+                    hygiene.broken_symlinks.len(),
+                    &[],
+                );
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.core.hygiene_summary",
+                    &[("dirs", &dirs), ("links", &links)],
                 );
                 let present: BTreeSet<PathBuf> = hygiene
                     .empty_dirs
@@ -620,12 +729,29 @@ impl GuiState {
                 duplicates,
                 hygiene,
             } => {
-                self.status_message = format!(
-                    "Duplicates: {} groups ({} wasted), {} empty dirs, {} broken symlinks",
-                    duplicates.groups.len(),
-                    format_bytes(duplicates.total_wasted_bytes),
-                    hygiene.empty_dirs.len(),
-                    hygiene.broken_symlinks.len()
+                let lang = self.active_lang();
+                let groups =
+                    tr_plural_fmt(lang, "gui_p.core.dup_groups", duplicates.groups.len(), &[]);
+                let dirs =
+                    tr_plural_fmt(lang, "gui_p.core.empty_dirs", hygiene.empty_dirs.len(), &[]);
+                let links = tr_plural_fmt(
+                    lang,
+                    "gui_p.core.broken_symlinks",
+                    hygiene.broken_symlinks.len(),
+                    &[],
+                );
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.core.duplicates_summary",
+                    &[
+                        ("groups", &groups),
+                        (
+                            "bytes",
+                            &format_bytes_localized(lang, duplicates.total_wasted_bytes),
+                        ),
+                        ("dirs", &dirs),
+                        ("links", &links),
+                    ],
                 );
                 self.duplicates = Some(duplicates);
                 self.hygiene = Some(hygiene);
@@ -642,27 +768,36 @@ impl GuiState {
                 self.busy = false;
             }
             CoreEvent::RadarTimerUpdated(status) => {
-                self.status_message =
-                    format!("Radar timer ({}): {}", status.backend, status.detail);
+                let lang = self.active_lang();
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.core.radar_timer_updated",
+                    &[("backend", &status.backend), ("detail", &status.detail)],
+                );
                 self.radar_timer = Some(status);
                 self.busy = false;
             }
             CoreEvent::AuditLogsReady(logs) => {
-                self.status_message = format!("Loaded {} audit records", logs.len());
+                let lang = self.active_lang();
+                self.status_message =
+                    tr_plural_fmt(lang, "gui_p.core.audit_records", logs.len(), &[]);
                 self.audit_logs = logs;
                 self.rebuild_audit_cache();
                 self.mark_section_loaded(GuiSection::JunkRadar);
                 self.busy = false;
             }
             CoreEvent::DiagnosticLogsReady(entries) => {
+                let lang = self.active_lang();
                 let count = entries.len();
                 self.merge_diagnostic_logs(entries);
-                self.status_message = format!("Loaded {count} diagnostic entries");
+                self.status_message = tr_plural_fmt(lang, "gui_p.core.diag_entries", count, &[]);
                 self.mark_section_loaded(GuiSection::Logs);
                 self.busy = false;
             }
             CoreEvent::StartupListReady(entries) => {
-                self.status_message = format!("Loaded {} startup entries", entries.len());
+                let lang = self.active_lang();
+                self.status_message =
+                    tr_plural_fmt(lang, "gui_p.core.startup_entries", entries.len(), &[]);
                 self.startup_entries = entries;
                 self.busy = false;
             }
@@ -672,11 +807,20 @@ impl GuiState {
                         entry.enabled = enabled;
                     }
                 }
-                self.status_message = format!(
-                    "Startup entry {id} {}",
-                    if enabled { "enabled" } else { "disabled" }
-                );
                 let lang = self.active_lang();
+                let state = tr(
+                    lang,
+                    if enabled {
+                        "gui_m.core.state_enabled"
+                    } else {
+                        "gui_m.core.state_disabled"
+                    },
+                );
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.core.startup_updated",
+                    &[("id", &id), ("state", state)],
+                );
                 self.push_toast(
                     GuiToastLevel::Success,
                     tr(lang, "toast.source.startup"),
@@ -686,10 +830,14 @@ impl GuiState {
                 self.busy = false;
             }
             CoreEvent::UninstallerReady { apps, remnants } => {
-                self.status_message = format!(
-                    "Uninstaller: {} apps, {} remnants",
-                    apps.len(),
-                    remnants.len()
+                let lang = self.active_lang();
+                let apps_label = tr_plural_fmt(lang, "gui_p.core.apps_count", apps.len(), &[]);
+                let remnants_label =
+                    tr_plural_fmt(lang, "gui_p.core.remnants_count", remnants.len(), &[]);
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.core.uninstaller_ready",
+                    &[("apps", &apps_label), ("remnants", &remnants_label)],
                 );
                 let dropped_match = self
                     .pending_dropped_app_path
@@ -762,8 +910,11 @@ impl GuiState {
                         format!("{app_identifier}: {warning}"),
                         None,
                     );
-                    self.status_message =
-                        format!("Uninstaller warning ({app_identifier}): {warning}");
+                    self.status_message = tr_fmt(
+                        lang,
+                        "gui_m.core.uninstaller_warning",
+                        &[("app", &app_identifier), ("warning", warning)],
+                    );
                 }
                 if !refs.is_empty() {
                     let first = &refs[0];
@@ -788,9 +939,11 @@ impl GuiState {
                         Some(detail),
                     );
                     if official_warning.is_none() {
-                        self.status_message = format!(
-                            "Found {} config reference(s) for {app_identifier}",
-                            refs.len()
+                        self.status_message = tr_plural_fmt(
+                            lang,
+                            "gui_p.core.found_config_refs",
+                            refs.len(),
+                            &[("app", &app_identifier)],
                         );
                     }
                 }
@@ -810,10 +963,19 @@ impl GuiState {
                 {
                     self.pending_opt_confirm = None;
                 }
-                self.status_message = format!(
-                    "Optimization scan complete: {} recommendation(s) ({} rules scanned)",
+                let lang = self.active_lang();
+                let recs = tr_plural_fmt(
+                    lang,
+                    "gui_p.core.recommendations",
                     report.recommendations.len(),
-                    report.scanned_rules
+                    &[],
+                );
+                let rules =
+                    tr_plural_fmt(lang, "gui_p.core.rules_scanned", report.scanned_rules, &[]);
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.core.opt_scan_complete",
+                    &[("recs", &recs), ("rules", &rules)],
                 );
                 self.optimizations = Some(report);
                 self.reset_list_page(GuiListKind::OptimizeRules);
@@ -898,25 +1060,40 @@ impl GuiState {
                         );
                     }
                 }
-                self.status_message = format!(
-                    "Optimization {} ({}): {}",
-                    res.title,
-                    format_optimization_outcome(res.outcome),
-                    res.detail
+                let outcome_label = format_optimization_outcome_localized(lang, res.outcome);
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.core.opt_applied_status",
+                    &[
+                        ("title", &res.title),
+                        ("outcome", outcome_label),
+                        ("detail", &res.detail),
+                    ],
                 );
                 self.last_opt_result = Some(res);
                 self.busy = false;
             }
             CoreEvent::SmartCareReady(report) => {
+                let lang = self.active_lang();
                 self.smart_care_scanning = false;
                 let safe_count = report.safe_clean_items.len();
                 let safe_bytes = report.safe_reclaimable_bytes;
-                let summary_msg = format!(
-                    "Smart Care scan ready: {} safe item(s) ({}), {} skipped, {} optimization(s)",
-                    safe_count,
-                    format_bytes(safe_bytes),
-                    report.skipped_non_safe_count,
+                let safe_label = tr_plural_fmt(lang, "gui_p.core.safe_items", safe_count, &[]);
+                let opts_label = tr_plural_fmt(
+                    lang,
+                    "gui_p.core.optimizations",
                     report.optimizations.recommendations.len(),
+                    &[],
+                );
+                let summary_msg = tr_fmt(
+                    lang,
+                    "gui_m.core.smart_care_ready",
+                    &[
+                        ("safe", &safe_label),
+                        ("bytes", &format_bytes_localized(lang, safe_bytes)),
+                        ("skipped", &report.skipped_non_safe_count.to_string()),
+                        ("opts", &opts_label),
+                    ],
                 );
                 self.status_message = summary_msg.clone();
                 self.smart_care_report = Some(*report);
@@ -931,7 +1108,7 @@ impl GuiState {
                         } else {
                             GuiToastLevel::Info
                         },
-                        "Smart Care",
+                        tr(lang, "gui_m.core.smart_care_title"),
                         summary_msg,
                         None,
                     );
@@ -962,6 +1139,7 @@ impl GuiState {
                             .or_else(|| self.health_score().map(|h| h.score));
                     }
                 }
+                let lang = self.active_lang();
                 let pre_score = self
                     .smart_care_report
                     .as_ref()
@@ -969,18 +1147,31 @@ impl GuiState {
                     .or_else(|| self.health_score().map(|h| h.score));
                 let post_score = res.post_health.as_ref().map(|h| h.score);
                 let health_label = match (pre_score, post_score) {
-                    (Some(pre), Some(post)) => format!("Health {pre} -> {post}"),
-                    (None, Some(post)) => format!("Health -> {post}"),
-                    (Some(pre), None) => format!("Health {pre} -> n/a"),
-                    (None, None) => "Health n/a".to_string(),
+                    (Some(pre), Some(post)) => tr_fmt(
+                        lang,
+                        "gui_m.core.health_delta_pair",
+                        &[("pre", &pre.to_string()), ("post", &post.to_string())],
+                    ),
+                    (None, Some(post)) => tr_fmt(
+                        lang,
+                        "gui_m.core.health_delta_post",
+                        &[("post", &post.to_string())],
+                    ),
+                    (Some(pre), None) => tr_fmt(
+                        lang,
+                        "gui_m.core.health_delta_pre",
+                        &[("pre", &pre.to_string())],
+                    ),
+                    (None, None) => tr(lang, "gui_m.core.health_delta_na").to_string(),
                 };
-                let lang = self.active_lang();
                 if res.clean_summary.failed_count > 0 {
                     self.record_clean_failures(
                         "broomie_gui::smart_care",
-                        &format!(
-                            "Smart Care completed with {} failure(s)",
-                            res.clean_summary.failed_count
+                        &tr_plural_fmt(
+                            lang,
+                            "gui_p.clean_failures",
+                            res.clean_summary.failed_count,
+                            &[],
                         ),
                         &res.clean_summary,
                     );
@@ -995,7 +1186,13 @@ impl GuiState {
                                 &[
                                     ("failed", &res.clean_summary.failed_count.to_string()),
                                     ("succeeded", &res.clean_summary.succeeded_count.to_string()),
-                                    ("bytes", &format_bytes(res.clean_summary.freed_bytes)),
+                                    (
+                                        "bytes",
+                                        &format_bytes_localized(
+                                            lang,
+                                            res.clean_summary.freed_bytes
+                                        ),
+                                    ),
                                 ],
                             ),
                         ),
@@ -1024,7 +1221,10 @@ impl GuiState {
                             "toast.smart_care.done_summary",
                             &[
                                 ("tag", dry_tag),
-                                ("bytes", &format_bytes(res.clean_summary.freed_bytes)),
+                                (
+                                    "bytes",
+                                    &format_bytes_localized(lang, res.clean_summary.freed_bytes),
+                                ),
                                 ("count", &res.clean_summary.succeeded_count.to_string()),
                                 ("skipped", &res.skipped_non_safe_or_elevated.to_string()),
                                 ("health", &health_label),
@@ -1034,13 +1234,23 @@ impl GuiState {
                         undo_session,
                     );
                 }
-                self.status_message = format!(
-                    "Smart Care applied ({}): {} freed, {} succeeded, {} skipped, {} failed • {health_label}",
-                    format_deletion_mode_localized(self.active_lang(), res.clean_summary.mode),
-                    format_bytes(res.clean_summary.freed_bytes),
-                    res.clean_summary.succeeded_count,
-                    res.skipped_non_safe_or_elevated,
-                    res.clean_summary.failed_count,
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.core.smart_care_applied",
+                    &[
+                        (
+                            "mode",
+                            format_deletion_mode_localized(lang, res.clean_summary.mode),
+                        ),
+                        (
+                            "bytes",
+                            &format_bytes_localized(lang, res.clean_summary.freed_bytes),
+                        ),
+                        ("succeeded", &res.clean_summary.succeeded_count.to_string()),
+                        ("skipped", &res.skipped_non_safe_or_elevated.to_string()),
+                        ("failed", &res.clean_summary.failed_count.to_string()),
+                        ("health", &health_label),
+                    ],
                 );
                 self.last_smart_care_result = Some(*res);
                 self.busy = false;
@@ -1062,8 +1272,8 @@ impl GuiState {
                     self.record_clean_failures(
                         "broomie_gui::hygiene",
                         &format!(
-                            "Hygiene profile '{profile_name}' completed with {} failure(s)",
-                            summary.failed_count
+                            "{} ({profile_name})",
+                            tr_plural_fmt(lang, "gui_p.clean_failures", summary.failed_count, &[])
                         ),
                         &summary,
                     );
@@ -1077,7 +1287,7 @@ impl GuiState {
                                 ("profile", &profile_name),
                                 ("failed", &summary.failed_count.to_string()),
                                 ("succeeded", &summary.succeeded_count.to_string()),
-                                ("bytes", &format_bytes(summary.freed_bytes)),
+                                ("bytes", &format_bytes_localized(lang, summary.freed_bytes)),
                             ],
                         ),
                         None,
@@ -1092,29 +1302,35 @@ impl GuiState {
                             &[
                                 ("profile", &profile_name),
                                 ("succeeded", &summary.succeeded_count.to_string()),
-                                ("bytes", &format_bytes(summary.freed_bytes)),
+                                ("bytes", &format_bytes_localized(lang, summary.freed_bytes)),
                             ],
                         ),
                         None,
                     );
                 }
-                self.status_message = format!(
-                    "Hygiene profile '{profile_name}' complete ({}): {} freed, {} succeeded, {} skipped, {} failed",
-                    format_deletion_mode_localized(self.active_lang(), summary.mode),
-                    format_bytes(summary.freed_bytes),
-                    summary.succeeded_count,
-                    summary.skipped_count,
-                    summary.failed_count
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.core.hygiene_completed",
+                    &[
+                        ("profile", &profile_name),
+                        ("mode", format_deletion_mode_localized(lang, summary.mode)),
+                        ("bytes", &format_bytes_localized(lang, summary.freed_bytes)),
+                        ("succeeded", &summary.succeeded_count.to_string()),
+                        ("skipped", &summary.skipped_count.to_string()),
+                        ("failed", &summary.failed_count.to_string()),
+                    ],
                 );
                 self.clean_summary = Some(summary);
                 self.busy = false;
             }
             CoreEvent::OrphanedAppDataReady(entries) => {
+                let lang = self.active_lang();
                 let total_bytes: u64 = entries.iter().map(|e| e.size_bytes).sum();
-                self.status_message = format!(
-                    "Orphaned app data: {} entry(s) ({})",
+                self.status_message = tr_plural_fmt(
+                    lang,
+                    "gui_p.core.orphaned_app_data",
                     entries.len(),
-                    format_bytes(total_bytes)
+                    &[("bytes", &format_bytes_localized(lang, total_bytes))],
                 );
                 let present: BTreeSet<String> = entries.iter().map(|e| e.id.clone()).collect();
                 self.selected_orphan_ids.retain(|id| present.contains(id));
@@ -1127,42 +1343,74 @@ impl GuiState {
                 self.busy = false;
             }
             CoreEvent::OutdatedPackagesReady(report) => {
-                self.status_message = format!(
-                    "Outdated packages: {} update(s) across {} manager(s)",
-                    report.packages.len(),
-                    report.checked_managers.len()
+                let lang = self.active_lang();
+                let updates =
+                    tr_plural_fmt(lang, "gui_p.core.updates_count", report.packages.len(), &[]);
+                let managers = tr_plural_fmt(
+                    lang,
+                    "gui_p.core.managers_count",
+                    report.checked_managers.len(),
+                    &[],
+                );
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.core.outdated_packages",
+                    &[("updates", &updates), ("managers", &managers)],
                 );
                 self.outdated_report = Some(report);
                 self.busy = false;
             }
             CoreEvent::HardwareHealthReady(snapshot) => {
+                let lang = self.active_lang();
                 let battery_summary = snapshot
                     .battery
                     .as_ref()
-                    .map(|b| format!("battery {}", b.detail))
-                    .unwrap_or_else(|| "no battery".to_string());
-                self.status_message = format!(
-                    "Hardware health: {} SMART disk(s), {battery_summary}",
-                    snapshot.smart_disks.len()
+                    .map(|b| tr_fmt(lang, "gui_m.core.battery_detail", &[("detail", &b.detail)]))
+                    .unwrap_or_else(|| tr(lang, "gui_m.core.no_battery").to_string());
+                let disks = tr_plural_fmt(
+                    lang,
+                    "gui_p.core.smart_disks",
+                    snapshot.smart_disks.len(),
+                    &[],
+                );
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.core.hardware_health",
+                    &[("disks", &disks), ("battery", &battery_summary)],
                 );
                 self.hardware_health = Some(snapshot);
                 self.busy = false;
             }
             CoreEvent::ProcessNetworkReady(summaries) => {
+                let lang = self.active_lang();
                 self.status_message =
-                    format!("Process network: {} active process(es)", summaries.len());
+                    tr_plural_fmt(lang, "gui_p.core.active_processes", summaries.len(), &[]);
                 self.process_network = summaries;
                 self.rebuild_process_cache();
                 self.busy = false;
             }
             CoreEvent::MediaDuplicatesReady(report) => {
-                self.status_message = format!(
-                    "Media duplicates: {} group(s) ({} reclaimable across {} image(s), {} audio, {} video)",
-                    report.groups.len(),
-                    format_bytes(report.total_wasted_bytes),
-                    report.scanned_images,
-                    report.scanned_audio,
-                    report.scanned_video
+                let lang = self.active_lang();
+                let groups = tr_plural_fmt(lang, "gui_p.core.dup_groups", report.groups.len(), &[]);
+                let images = tr_plural_fmt(
+                    lang,
+                    "gui_p.core.images_count",
+                    usize::try_from(report.scanned_images).unwrap_or(usize::MAX),
+                    &[],
+                );
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.core.media_duplicates",
+                    &[
+                        ("groups", &groups),
+                        (
+                            "bytes",
+                            &format_bytes_localized(lang, report.total_wasted_bytes),
+                        ),
+                        ("images", &images),
+                        ("audio", &report.scanned_audio.to_string()),
+                        ("video", &report.scanned_video.to_string()),
+                    ],
                 );
                 self.media_duplicates = Some(report);
                 self.reset_list_page(GuiListKind::DiskMediaDupes);
@@ -1172,11 +1420,27 @@ impl GuiState {
                 self.busy = false;
             }
             CoreEvent::BrokenFilesReady(report) => {
-                self.status_message = format!(
-                    "Integrity scan: {} broken file(s), {} mismatched extension(s) ({} scanned)",
+                let lang = self.active_lang();
+                let broken = tr_plural_fmt(
+                    lang,
+                    "gui_p.core.broken_files",
                     report.broken_files.len(),
+                    &[],
+                );
+                let exts = tr_plural_fmt(
+                    lang,
+                    "gui_p.core.mismatched_exts",
                     report.bad_extensions.len(),
-                    report.scanned_files
+                    &[],
+                );
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.core.integrity_scan",
+                    &[
+                        ("broken", &broken),
+                        ("exts", &exts),
+                        ("scanned", &report.scanned_files.to_string()),
+                    ],
                 );
                 let present: BTreeSet<PathBuf> = report
                     .broken_files
@@ -1190,19 +1454,30 @@ impl GuiState {
                 self.busy = false;
             }
             CoreEvent::SentinelEventsReady(events) => {
-                self.status_message = format!("Sentinel: {} recent event(s)", events.len());
+                let lang = self.active_lang();
+                self.status_message =
+                    tr_plural_fmt(lang, "gui_p.core.sentinel_events", events.len(), &[]);
                 self.sentinel_events = events;
                 self.busy = false;
             }
             CoreEvent::SentinelStatusReady(status) => {
-                self.status_message = format!("Sentinel ({}): {}", status.backend, status.detail);
+                let lang = self.active_lang();
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.core.sentinel_status",
+                    &[("backend", &status.backend), ("detail", &status.detail)],
+                );
                 self.sentinel_status = Some(status);
                 self.busy = false;
             }
             CoreEvent::SentinelEventAcknowledged { id } => {
                 let lang = self.active_lang();
                 self.mark_sentinel_event_acknowledged(id);
-                self.status_message = format!("Sentinel event #{id} acknowledged");
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.core.sentinel_acked",
+                    &[("id", &id.to_string())],
+                );
                 self.push_toast(
                     GuiToastLevel::Success,
                     tr(lang, "toast.source.sentinel"),
@@ -1215,9 +1490,15 @@ impl GuiState {
                 profile_name,
                 status,
             } => {
-                self.status_message = format!(
-                    "Hygiene timer '{profile_name}' ({}): {}",
-                    status.backend, status.detail
+                let lang = self.active_lang();
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.core.hygiene_timer",
+                    &[
+                        ("profile", &profile_name),
+                        ("backend", &status.backend),
+                        ("detail", &status.detail),
+                    ],
                 );
                 if let Some(last) = &status.last_run_at {
                     self.hygiene_last_runs
@@ -1232,13 +1513,18 @@ impl GuiState {
                 total_bytes,
                 duration_ms,
             } => {
+                let lang = self.active_lang();
                 self.cleaner_item_outcomes.clear();
                 self.clean_banner_visible = false;
-                self.status_message = format!(
-                    "External volume {}: {} item(s) ({})",
-                    root.display(),
-                    items.len(),
-                    format_bytes(total_bytes)
+                let items_label = tr_plural_fmt(lang, "gui_p.items", items.len(), &[]);
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.core.external_vol",
+                    &[
+                        ("path", &root.display().to_string()),
+                        ("items", &items_label),
+                        ("bytes", &format_bytes_localized(lang, total_bytes)),
+                    ],
                 );
                 let present: BTreeSet<String> = items.iter().map(|i| i.id.clone()).collect();
                 self.selected_external_ids.retain(|id| present.contains(id));
@@ -1268,12 +1554,20 @@ impl GuiState {
                 } else if res.update_available && prev_latest != Some(res.latest_version.as_str()) {
                     self.update_banner_dismissed = false;
                 }
-                self.status_message = if res.update_available {
-                    format!("Update available: v{}", res.latest_version)
-                } else {
-                    format!("Up to date (v{})", res.current_version)
-                };
                 let lang = self.active_lang();
+                self.status_message = if res.update_available {
+                    tr_fmt(
+                        lang,
+                        "gui_m.core.update_available",
+                        &[("ver", &res.latest_version)],
+                    )
+                } else {
+                    tr_fmt(
+                        lang,
+                        "gui_m.core.up_to_date",
+                        &[("ver", &res.current_version)],
+                    )
+                };
                 let force_after = std::mem::take(&mut self.update_force_after_check);
                 let prompt_after = std::mem::take(&mut self.update_prompt_after_check);
                 let latest_snapshot = (*res).clone();
@@ -1359,14 +1653,17 @@ impl GuiState {
                 self.busy = false;
             }
             CoreEvent::TouchIdStatusReady(status) => {
-                self.status_message = format!(
-                    "Touch ID for sudo: {}",
+                let lang = self.active_lang();
+                let state = tr(
+                    lang,
                     if status.enabled {
-                        "enabled"
+                        "gui_m.core.state_enabled"
                     } else {
-                        "disabled"
-                    }
+                        "gui_m.core.state_disabled"
+                    },
                 );
+                self.status_message =
+                    tr_fmt(lang, "gui_m.core.touchid_status", &[("state", state)]);
                 self.touchid_status = Some(status);
                 self.sync_touchid_permission();
                 self.busy = false;
@@ -1393,9 +1690,17 @@ impl GuiState {
                     self.clear_pending_elevation_password_only();
                 }
                 self.elevation_prompt = None;
-                let tag = if dry_run { " (dry-run)" } else { "" };
-                self.status_message = format!("Touch ID{tag}: {detail}");
                 let lang = self.active_lang();
+                let tag = if dry_run {
+                    tr(lang, "gui_m.dispatch.dry_run_paren")
+                } else {
+                    ""
+                };
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.core.touchid_updated",
+                    &[("tag", tag), ("detail", &detail)],
+                );
                 self.push_toast(
                     GuiToastLevel::Info,
                     tr(lang, "toast.source.touch_id"),
@@ -1408,11 +1713,17 @@ impl GuiState {
                 self.busy = false;
             }
             CoreEvent::SlimCandidatesReady(candidates) => {
+                let lang = self.active_lang();
                 let total_reclaim: u64 = candidates.iter().map(|c| c.reclaimable_bytes).sum();
-                self.status_message = format!(
-                    "Universal Apps: {} candidate(s), {} reclaimable",
-                    candidates.len(),
-                    format_bytes(total_reclaim)
+                let cand_label =
+                    tr_plural_fmt(lang, "gui_p.core.candidates_count", candidates.len(), &[]);
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.core.slim_candidates",
+                    &[
+                        ("candidates", &cand_label),
+                        ("bytes", &format_bytes_localized(lang, total_reclaim)),
+                    ],
                 );
                 let present: BTreeSet<PathBuf> =
                     candidates.iter().map(|c| c.bundle_path.clone()).collect();
@@ -1436,15 +1747,18 @@ impl GuiState {
                 self.elevation_prompt = None;
                 let succeeded = outcomes.iter().filter(|o| o.error.is_none()).count();
                 let failed = outcomes.iter().filter(|o| o.error.is_some()).count();
-                self.status_message = format!(
-                    "Universal App Slimmer: {succeeded} bundle(s) processed, {failed} failed"
+                let lang = self.active_lang();
+                let bundles_label = tr_plural_fmt(lang, "gui_p.core.bundles_count", succeeded, &[]);
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.core.slim_applied",
+                    &[("bundles", &bundles_label), ("failed", &failed.to_string())],
                 );
                 let level = if failed > 0 {
                     GuiToastLevel::Warn
                 } else {
                     GuiToastLevel::Success
                 };
-                let lang = self.active_lang();
                 self.push_toast(
                     level,
                     tr(lang, "toast.source.slimmer"),
@@ -1459,19 +1773,20 @@ impl GuiState {
                 items,
                 permission_notices,
             } => {
-                self.status_message = if permission_notices.is_empty() {
-                    format!(
-                        "Recovery: {} audit session(s), {} trash item(s)",
-                        sessions.len(),
-                        items.len()
-                    )
+                let lang = self.active_lang();
+                let sessions_label =
+                    tr_plural_fmt(lang, "gui_p.core.audit_sessions", sessions.len(), &[]);
+                let items_label = tr_plural_fmt(lang, "gui_p.core.trash_items", items.len(), &[]);
+                let key = if permission_notices.is_empty() {
+                    "gui_m.core.recovery_trash_summary"
                 } else {
-                    format!(
-                        "Recovery: {} audit session(s), {} trash item(s) (Full Disk Access required for ~/.Trash)",
-                        sessions.len(),
-                        items.len()
-                    )
+                    "gui_m.core.recovery_trash_summary_fda"
                 };
+                self.status_message = tr_fmt(
+                    lang,
+                    key,
+                    &[("sessions", &sessions_label), ("items", &items_label)],
+                );
                 let live_ids: BTreeSet<String> = items.iter().map(|i| i.id.clone()).collect();
                 self.recovery
                     .selected_trash_ids
@@ -1490,7 +1805,9 @@ impl GuiState {
                 self.busy = false;
             }
             CoreEvent::SnapshotsReady(snaps) => {
-                self.status_message = format!("Recovery: {} snapshot(s) detected", snaps.len());
+                let lang = self.active_lang();
+                self.status_message =
+                    tr_plural_fmt(lang, "gui_p.core.snapshots_detected", snaps.len(), &[]);
                 if self
                     .recovery
                     .selected_snapshot_id
@@ -1523,11 +1840,13 @@ impl GuiState {
                 self.busy = false;
             }
             CoreEvent::DriveInspectionReady(inspection) => {
+                let lang = self.active_lang();
                 self.recovery.selected_source_path = Some(inspection.drive.device_path.clone());
                 if let Some(ref notice) = inspection.permission_notice {
-                    self.status_message = format!(
-                        "Recovery: {} requires elevation to inspect raw sectors",
-                        notice.path.display()
+                    self.status_message = tr_fmt(
+                        lang,
+                        "gui_m.core.drive_elevation_req",
+                        &[("path", &notice.path.display().to_string())],
                     );
                 }
                 self.recovery.inspection = Some(*inspection);
@@ -1565,11 +1884,14 @@ impl GuiState {
                 session_id,
                 progress,
             } => {
+                let lang = self.active_lang();
                 self.recovery.active_session_id = Some(session_id);
                 self.recovery.scanning = true;
-                self.status_message = format!(
-                    "Recovery scan ({}): {} candidate(s)",
-                    progress.phase, progress.candidates_found
+                self.status_message = tr_plural_fmt(
+                    lang,
+                    "gui_p.core.recovery_scan_prog",
+                    progress.candidates_found,
+                    &[("phase", &progress.phase)],
                 );
                 self.recovery.scan_progress = Some(progress);
             }
@@ -1585,6 +1907,7 @@ impl GuiState {
                 mut summary,
                 virtual_tree,
             } => {
+                let lang = self.active_lang();
                 self.recovery.scanning = false;
                 self.recovery.active_session_id = Some(session_id);
                 if !summary.candidates.is_empty() {
@@ -1603,43 +1926,70 @@ impl GuiState {
                     }
                 }
                 #[cfg(feature = "rune-ui")]
-                self.widgets.sync_recovery_tree(&self.recovery.virtual_tree);
-                self.status_message = format!(
-                    "Recovery scan finished: {} candidate(s) on {}",
+                self.widgets
+                    .sync_recovery_tree(lang, &self.recovery.virtual_tree);
+                let cand_label = tr_plural_fmt(
+                    lang,
+                    "gui_p.core.candidates_count",
                     self.recovery.candidates.len(),
-                    summary.filesystem
+                    &[],
+                );
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.core.recovery_scan_finished",
+                    &[("candidates", &cand_label), ("fs", &summary.filesystem)],
                 );
                 self.recovery.scan_summary = Some(*summary);
                 self.busy = false;
             }
             CoreEvent::DiskImageProgress(progress) => {
+                let lang = self.active_lang();
                 self.recovery.imaging = true;
-                self.status_message = format!(
-                    "Disk imaging: {} / {} ({} unreadable)",
-                    format_bytes(progress.bytes_done),
-                    format_bytes(progress.total_bytes),
-                    format_bytes(progress.bytes_unreadable)
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.core.disk_imaging_prog",
+                    &[
+                        ("done", &format_bytes_localized(lang, progress.bytes_done)),
+                        ("total", &format_bytes_localized(lang, progress.total_bytes)),
+                        (
+                            "bad",
+                            &format_bytes_localized(lang, progress.bytes_unreadable),
+                        ),
+                    ],
                 );
                 self.recovery.image_progress = Some(progress);
             }
             CoreEvent::DiskImageCompleted(summary) => {
+                let lang = self.active_lang();
                 self.recovery.imaging = false;
                 let level = if summary.completed && !summary.cancelled {
                     GuiToastLevel::Success
                 } else {
                     GuiToastLevel::Warn
                 };
-                self.status_message = format!(
-                    "Disk image {} ({} written, {} unreadable)",
+                let state = tr(
+                    lang,
                     if summary.cancelled {
-                        "paused/cancelled"
+                        "gui_m.core.disk_image_paused"
                     } else {
-                        "complete"
+                        "gui_m.core.disk_image_complete"
                     },
-                    format_bytes(summary.bytes_written),
-                    format_bytes(summary.bytes_unreadable)
                 );
-                let lang = self.active_lang();
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.core.disk_image_done",
+                    &[
+                        ("state", state),
+                        (
+                            "written",
+                            &format_bytes_localized(lang, summary.bytes_written),
+                        ),
+                        (
+                            "bad",
+                            &format_bytes_localized(lang, summary.bytes_unreadable),
+                        ),
+                    ],
+                );
                 self.push_toast(
                     level,
                     tr(lang, "recovery.imaging.title"),
@@ -1662,21 +2012,32 @@ impl GuiState {
                 self.busy = false;
             }
             CoreEvent::RecoveryExportCompleted(summary) => {
+                let lang = self.active_lang();
                 self.recovery.exporting = false;
                 let level = if summary.failed > 0 {
                     GuiToastLevel::Warn
                 } else {
                     GuiToastLevel::Success
                 };
-                let tag = if summary.dry_run { " (dry-run)" } else { "" };
-                self.status_message = format!(
-                    "Recovery export{tag}: {} succeeded, {} skipped, {} failed ({})",
-                    summary.succeeded,
-                    summary.skipped,
-                    summary.failed,
-                    format_bytes(summary.bytes_written)
+                let tag = if summary.dry_run {
+                    tr(lang, "gui_m.dispatch.dry_run_paren")
+                } else {
+                    ""
+                };
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.core.recovery_export_done",
+                    &[
+                        ("tag", tag),
+                        ("succeeded", &summary.succeeded.to_string()),
+                        ("skipped", &summary.skipped.to_string()),
+                        ("failed", &summary.failed.to_string()),
+                        (
+                            "bytes",
+                            &format_bytes_localized(lang, summary.bytes_written),
+                        ),
+                    ],
                 );
-                let lang = self.active_lang();
                 self.push_toast(
                     level,
                     tr(lang, "nav.section.recovery"),
@@ -1704,6 +2065,7 @@ impl GuiState {
                 candidates,
                 virtual_tree,
             } => {
+                let lang = self.active_lang();
                 let next_source = PathBuf::from(&session.source_path);
                 let source_changed =
                     self.recovery.selected_source_path.as_ref() != Some(&next_source);
@@ -1720,7 +2082,8 @@ impl GuiState {
                 self.recovery.virtual_tree = virtual_tree;
                 #[cfg(feature = "rune-ui")]
                 {
-                    self.widgets.sync_recovery_tree(&self.recovery.virtual_tree);
+                    self.widgets
+                        .sync_recovery_tree(lang, &self.recovery.virtual_tree);
                     self.widgets.recovery_preview_pixels = None;
                     if source_changed {
                         self.widgets.recovery_hex_offset_edit.text = "0".to_string();
@@ -1731,10 +2094,11 @@ impl GuiState {
                 self.recovery.preview = None;
                 self.recovery.scan_summary = None;
                 self.recovery.scan_progress = None;
-                self.status_message = format!(
-                    "Loaded recovery session {}: {} candidate(s)",
-                    session.id,
-                    self.recovery.candidates.len()
+                self.status_message = tr_plural_fmt(
+                    lang,
+                    "gui_p.core.loaded_rec_session",
+                    self.recovery.candidates.len(),
+                    &[("id", &session.id)],
                 );
                 self.busy = false;
             }
@@ -1742,6 +2106,7 @@ impl GuiState {
                 session_id,
                 deleted,
             } => {
+                let lang = self.active_lang();
                 if deleted {
                     self.recovery.sessions.retain(|s| s.id != session_id);
                     if self.recovery.active_session_id.as_deref() == Some(session_id.as_str()) {
@@ -1750,7 +2115,7 @@ impl GuiState {
                         self.recovery.virtual_tree.clear();
                         #[cfg(feature = "rune-ui")]
                         {
-                            self.widgets.sync_recovery_tree(&[]);
+                            self.widgets.sync_recovery_tree(lang, &[]);
                             self.widgets.recovery_preview_pixels = None;
                         }
                         self.recovery.selected_candidate_ids.clear();
@@ -1759,29 +2124,65 @@ impl GuiState {
                         self.recovery.scan_summary = None;
                         self.recovery.scan_progress = None;
                     }
-                    self.status_message = format!("Deleted recovery session {session_id}");
+                    self.status_message = tr_fmt(
+                        lang,
+                        "gui_m.core.recovery_session_deleted",
+                        &[("id", &session_id)],
+                    );
                 }
                 self.busy = false;
             }
             CoreEvent::CloudStorageReady(summary) => {
-                self.status_message = format!(
-                    "Cloud storage: {} hydrated ({} file(s), {} placeholders)",
-                    format_bytes(summary.total_hydrated_bytes),
-                    summary.total_hydrated_files,
-                    summary.total_dataless_placeholders
+                let lang = self.active_lang();
+                let files = tr_plural_fmt(
+                    lang,
+                    "gui_p.files_count",
+                    summary.total_hydrated_files as usize,
+                    &[],
+                );
+                let placeholders = tr_plural_fmt(
+                    lang,
+                    "gui_p.core.placeholders",
+                    summary.total_dataless_placeholders as usize,
+                    &[],
+                );
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.core.cloud_storage_ready",
+                    &[
+                        (
+                            "bytes",
+                            &format_bytes_localized(lang, summary.total_hydrated_bytes),
+                        ),
+                        ("files", &files),
+                        ("placeholders", &placeholders),
+                    ],
                 );
                 self.cloud_storage = Some(*summary);
                 self.busy = false;
             }
             CoreEvent::ZeroLossDedupeCompleted(report) => {
-                let title = broomie_i18n::tr(self.active_lang(), "dedupe.reclaimed_zero_loss");
-                let summary_msg = format!(
-                    "{title}: {} ({} succeeded, {} skipped, {} failed){}",
-                    format_bytes(report.total_reclaimed_bytes),
-                    report.succeeded_count,
-                    report.skipped_unsupported_count,
-                    report.failed_count,
-                    if report.dry_run { " [Dry-Run]" } else { "" }
+                let lang = self.active_lang();
+                let title = broomie_i18n::tr(lang, "dedupe.reclaimed_zero_loss");
+                let dry = if report.dry_run {
+                    tr(lang, "gui_m.dispatch.dry_run_suffix")
+                } else {
+                    ""
+                };
+                let summary_msg = tr_fmt(
+                    lang,
+                    "gui_m.core.zero_loss_dedupe",
+                    &[
+                        ("title", title),
+                        (
+                            "bytes",
+                            &format_bytes_localized(lang, report.total_reclaimed_bytes),
+                        ),
+                        ("succeeded", &report.succeeded_count.to_string()),
+                        ("skipped", &report.skipped_unsupported_count.to_string()),
+                        ("failed", &report.failed_count.to_string()),
+                        ("dry", dry),
+                    ],
                 );
                 let level = if report.failed_count > 0
                     || (report.skipped_unsupported_count > 0 && report.succeeded_count == 0)
@@ -1802,7 +2203,6 @@ impl GuiState {
                         }
                     }
                 }
-                let lang = self.active_lang();
                 self.status_message = summary_msg.clone();
                 self.push_toast(
                     level,
@@ -1814,16 +2214,20 @@ impl GuiState {
                 self.busy = false;
             }
             CoreEvent::DiskSnapshotSaved(summary) => {
+                let lang = self.active_lang();
                 let id = summary.id.clone();
                 self.disk_snapshots.retain(|s| s.id != id);
                 self.disk_snapshots.insert(0, summary.clone());
                 self.selected_disk_snapshot_id = Some(id.clone());
-                self.status_message = format!(
-                    "Saved disk snapshot {id} ({}, {})",
-                    summary.root_path,
-                    format_bytes(summary.total_bytes)
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.core.disk_snap_saved",
+                    &[
+                        ("id", &id),
+                        ("root", &summary.root_path),
+                        ("bytes", &format_bytes_localized(lang, summary.total_bytes)),
+                    ],
                 );
-                let lang = self.active_lang();
                 self.push_toast(
                     GuiToastLevel::Success,
                     tr(lang, "toast.source.disk_snapshot"),
@@ -1833,6 +2237,7 @@ impl GuiState {
                 self.busy = false;
             }
             CoreEvent::DiskSnapshotsReady(snapshots) => {
+                let lang = self.active_lang();
                 let keep_sel = self
                     .selected_disk_snapshot_id
                     .as_ref()
@@ -1840,16 +2245,34 @@ impl GuiState {
                 if !keep_sel {
                     self.selected_disk_snapshot_id = snapshots.first().map(|s| s.id.clone());
                 }
-                self.status_message = format!("Loaded {} disk snapshot(s)", snapshots.len());
+                self.status_message = tr_plural_fmt(
+                    lang,
+                    "gui_p.core.disk_snapshots_loaded",
+                    snapshots.len(),
+                    &[],
+                );
                 self.disk_snapshots = snapshots;
                 self.busy = false;
             }
             CoreEvent::DiskSnapshotDiffReady(diff) => {
-                self.status_message = format!(
-                    "Disk snapshot diff: {} -> {} (net {})",
-                    format_bytes(diff.before_total_bytes),
-                    format_bytes(diff.after_total_bytes),
-                    format_signed_i128_bytes(diff.net_delta_bytes)
+                let lang = self.active_lang();
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.core.disk_snap_diff",
+                    &[
+                        (
+                            "before",
+                            &format_bytes_localized(lang, diff.before_total_bytes),
+                        ),
+                        (
+                            "after",
+                            &format_bytes_localized(lang, diff.after_total_bytes),
+                        ),
+                        (
+                            "net",
+                            &format_signed_i128_bytes_localized(lang, diff.net_delta_bytes),
+                        ),
+                    ],
                 );
                 self.disk_snapshot_diff = Some(*diff);
                 self.busy = false;
@@ -1861,8 +2284,9 @@ impl GuiState {
                         self.selected_disk_snapshot_id =
                             self.disk_snapshots.first().map(|s| s.id.clone());
                     }
-                    self.status_message = format!("Deleted disk snapshot {id}");
                     let lang = self.active_lang();
+                    self.status_message =
+                        tr_fmt(lang, "gui_m.core.disk_snap_deleted", &[("id", &id)]);
                     self.push_toast(
                         GuiToastLevel::Info,
                         tr(lang, "toast.source.disk_snapshot"),
@@ -1876,12 +2300,15 @@ impl GuiState {
                 out_path,
                 bytes_written,
             } => {
-                self.status_message = format!(
-                    "Exported ncdu snapshot to {} ({})",
-                    out_path.display(),
-                    format_bytes(bytes_written)
-                );
                 let lang = self.active_lang();
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.core.disk_snap_exported",
+                    &[
+                        ("path", &out_path.display().to_string()),
+                        ("bytes", &format_bytes_localized(lang, bytes_written)),
+                    ],
+                );
                 self.push_toast(
                     GuiToastLevel::Success,
                     tr(lang, "toast.source.disk_snapshot"),

@@ -26,9 +26,9 @@ use crate::components::sidebar::ICON_BRAND;
 use crate::state::{
     FilePickTarget, FolderPickTarget, GuiAction, GuiState, MacosSigningKindSummary,
     PermissionEntry, PermissionId, PermissionRequirement, PermissionStatus, SettingsTab,
-    format_autostart_backend, format_autostart_mode, format_deletion_mode_localized, format_os,
-    format_privilege_level_localized, format_runtime_mode_badge, format_scan_profile,
-    theme_i18n_key,
+    format_autostart_backend, format_autostart_mode_localized, format_deletion_mode_localized,
+    format_os, format_privilege_level_localized, format_runtime_mode_badge_localized,
+    format_scan_profile_localized, theme_i18n_key,
 };
 use crate::theme::BroomieTheme;
 use crate::views::update;
@@ -1609,7 +1609,7 @@ fn render_daemon_startup_tab<S: GuiHost>(
                     format!(
                         "{} ({})",
                         format_autostart_backend(st.backend),
-                        format_autostart_mode(st.mode)
+                        format_autostart_mode_localized(lang, st.mode)
                     ),
                     false,
                 ))
@@ -1773,7 +1773,7 @@ fn render_daemon_startup_tab<S: GuiHost>(
     let mut daemon_ctrl_col = col().w_full().min_w(0.0).gap(6.0).child(kv_row(
         theme,
         tr(lang, "gui.modal.confirm_mode"),
-        format_runtime_mode_badge(&state.runtime_info.mode),
+        format_runtime_mode_badge_localized(lang, &state.runtime_info.mode),
         false,
     ));
     if let Some(info) = &state.daemon_status {
@@ -2491,7 +2491,7 @@ fn render_updates_about_tab<S: GuiHost>(
             .child(kv_row(
                 theme,
                 tr(lang, "settings.env.runtime"),
-                format_runtime_mode_badge(&state.runtime_info.mode),
+                format_runtime_mode_badge_localized(lang, &state.runtime_info.mode),
                 false,
             ))
             .child(kv_row(
@@ -2503,7 +2503,7 @@ fn render_updates_about_tab<S: GuiHost>(
             .child(kv_row(
                 theme,
                 tr(lang, "settings.env.default_profile"),
-                format_scan_profile(state.config.default_profile),
+                format_scan_profile_localized(lang, state.config.default_profile),
                 false,
             )),
     );

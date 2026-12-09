@@ -20,7 +20,7 @@ use rune_kit::{
     RollingText, ScrollBar, context_menu, glyphs,
 };
 
-use crate::state::{GuiAction, GuiUiEphemeral, TreemapContextMenuState, format_bytes};
+use crate::state::{GuiAction, GuiUiEphemeral, TreemapContextMenuState, format_bytes_localized};
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
 
@@ -198,18 +198,23 @@ pub fn render_health_ring_localized(
     )
 }
 
-/// Renders Health Ring 2.0 using English grade labels (`render_health_ring_localized` supports EN/VI).
+/// Renders Health Ring 2.0 using localized grade labels.
 pub fn render_health_ring(
     theme: &BroomieTheme,
+    lang: Language,
     health: Option<&SystemHealthScore>,
     reduced_motion: bool,
 ) -> El {
-    render_health_ring_localized(theme, Language::En, health, reduced_motion)
+    render_health_ring_localized(theme, lang, health, reduced_motion)
 }
 
 /// Backward-compatible alias delegating to [`render_health_ring`] (`reduced_motion = false`).
-pub fn health_radial_gauge(theme: &BroomieTheme, health: Option<&SystemHealthScore>) -> El {
-    render_health_ring(theme, health, false)
+pub fn health_radial_gauge(
+    theme: &BroomieTheme,
+    lang: Language,
+    health: Option<&SystemHealthScore>,
+) -> El {
+    render_health_ring(theme, lang, health, false)
 }
 
 fn evenly_spaced_time_labels(max_len: usize) -> Vec<String> {
@@ -940,6 +945,7 @@ struct TreemapTileHeaderMetrics {
 }
 
 fn compute_treemap_tile_header_metrics(
+    lang: Language,
     tile_w: f32,
     tile_h: f32,
     size_bytes: u64,
@@ -947,7 +953,7 @@ fn compute_treemap_tile_header_metrics(
     is_staged: bool,
     prov_tag: Option<&str>,
 ) -> TreemapTileHeaderMetrics {
-    let short_size = format_bytes(size_bytes);
+    let short_size = format_bytes_localized(lang, size_bytes);
     let full_size = format!("{short_size} ({pct:.0}%)");
     let short_chars = short_size.chars().count() as f32;
     let full_chars = full_size.chars().count() as f32;
@@ -1318,7 +1324,7 @@ pub fn interactive_treemap_v2<S: GuiHost>(
         };
         let tile_label = format!(
             "{display_name} — {} ({pct:.1}%)",
-            format_bytes(r.size_bytes)
+            format_bytes_localized(lang, r.size_bytes)
         );
 
         let path_click = r.path.clone();
@@ -1338,8 +1344,15 @@ pub fn interactive_treemap_v2<S: GuiHost>(
         let pad = 1.5;
         let tile_w = (r.w - pad * 2.0).max(4.0);
         let tile_h = (r.h - pad * 2.0).max(4.0);
-        let header_metrics =
-            compute_treemap_tile_header_metrics(tile_w, tile_h, r.size_bytes, pct, is_staged, None);
+        let header_metrics = compute_treemap_tile_header_metrics(
+            lang,
+            tile_w,
+            tile_h,
+            r.size_bytes,
+            pct,
+            is_staged,
+            None,
+        );
 
         let mut tile = col()
             .key(format!("disk-treemap-tile-{idx}"))
@@ -1564,9 +1577,12 @@ pub fn interactive_treemap_v2<S: GuiHost>(
                         .center_y()
                         .flex_wrap()
                         .child(
-                            text(format!("{} ({pct:.1}%)", format_bytes(r.size_bytes)))
-                                .font(theme.ty_mono_num)
-                                .color(k.c.text_accent),
+                            text(format!(
+                                "{} ({pct:.1}%)",
+                                format_bytes_localized(lang, r.size_bytes)
+                            ))
+                            .font(theme.ty_mono_num)
+                            .color(k.c.text_accent),
                         )
                         .child(
                             text(tr_fmt(
@@ -1703,11 +1719,12 @@ pub fn interactive_treemap_v2<S: GuiHost>(
     menu.build(k, layer)
 }
 
-/// Backward-compatible responsive squarified treemap entry point delegating to
+/// Localized responsive squarified treemap entry point delegating to
 /// [`interactive_treemap_v2`].
 #[allow(clippy::too_many_arguments)]
 pub fn interactive_treemap<S: GuiHost>(
     theme: &BroomieTheme,
+    lang: Language,
     rects: &[TreemapRect],
     width: f32,
     height: f32,
@@ -1721,7 +1738,7 @@ pub fn interactive_treemap<S: GuiHost>(
     let ephemeral = GuiUiEphemeral::default();
     interactive_treemap_v2(
         theme,
-        Language::En,
+        lang,
         rects,
         None,
         None,
@@ -1861,6 +1878,7 @@ pub fn interactive_treemap_v3<S: GuiHost>(
                 .unwrap_or(NodeProvenanceFlags::NONE);
             let prov_tag = provenance_short_tag(prov_flags);
             compute_treemap_tile_header_metrics(
+                lang,
                 tile_w,
                 tile_h,
                 r.size_bytes,
@@ -1960,7 +1978,7 @@ pub fn interactive_treemap_v3<S: GuiHost>(
         };
         let tile_label = format!(
             "{display_name} — {} ({pct:.1}%)",
-            format_bytes(r.size_bytes)
+            format_bytes_localized(lang, r.size_bytes)
         );
 
         let path_click = r.path.clone();
@@ -2289,7 +2307,7 @@ pub fn interactive_treemap_v3<S: GuiHost>(
                         .child(
                             text(format!(
                                 "{} ({pct:.1}%) • {basis_label}",
-                                format_bytes(r.size_bytes)
+                                format_bytes_localized(lang, r.size_bytes)
                             ))
                             .font(theme.ty_mono_num)
                             .color(k.c.text_accent),
@@ -2541,7 +2559,7 @@ pub fn interactive_sunburst<S: GuiHost>(
                 .truncate(),
         )
         .child(
-            text(format_bytes(total_bytes))
+            text(format_bytes_localized(lang, total_bytes))
                 .font(k.ty.small_medium)
                 .color(k.c.text_accent)
                 .w_full()
@@ -2585,7 +2603,7 @@ pub fn interactive_sunburst<S: GuiHost>(
         let name_part = format!("{}{}", if arc.depth > 1 { "↳ " } else { "" }, arc.name);
         let size_part = format!(
             "{} ({:.1}%)",
-            format_bytes(arc.size_bytes),
+            format_bytes_localized(lang, arc.size_bytes),
             arc.ratio * 100.0
         );
         let label = format!("{name_part} — {size_part}");
@@ -2709,7 +2727,12 @@ mod tests {
             reduced_motion: bool,
         }
         fn view(s: &State, _: &mut Cx<State>) -> El {
-            render_health_ring(&s.theme, s.health.as_ref(), s.reduced_motion)
+            render_health_ring(
+                &s.theme,
+                broomie_core::Language::En,
+                s.health.as_ref(),
+                s.reduced_motion,
+            )
         }
 
         for (kind, dark, score, grade, rm) in [

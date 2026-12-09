@@ -10,7 +10,7 @@
 use broomie_core::Language;
 use broomie_core::cleaners::{CleanItem, CleanMethod, DomainStorageEntry};
 use broomie_core::platform::CloudProvider;
-use broomie_i18n::{tr, tr_args, tr_fmt};
+use broomie_i18n::{tr, tr_args, tr_fmt, tr_plural_fmt};
 use rune::{Color, El, Tx, col, el, row, spacer, text};
 use rune_kit::{
     Button, ButtonVariant, Checkbox, ControlSize, IconButton, IconButtonVariant, Placement,
@@ -28,7 +28,8 @@ use crate::components::inspector::{
     h_divider, metric_tile_v2, neutral_badge, risk_badge, section_card, status_pill,
 };
 use crate::state::{
-    CloudSortBy, DomainFilterMode, DomainSortBy, GuiAction, GuiListKind, GuiState, format_bytes,
+    CloudSortBy, DomainFilterMode, DomainSortBy, GuiAction, GuiListKind, GuiState,
+    format_bytes_localized,
 };
 use crate::theme::BroomieTheme;
 use crate::views::cleaner::{empty_state_card, outcome_subtitle_color, render_clean_outcome_badge};
@@ -266,7 +267,7 @@ pub(crate) fn render_cloud_storage_card_with_motion<S: GuiHost>(
         .leading(
             RollingText::new(
                 "cloud-dock-bytes-rolling",
-                format_bytes(cloud_stats.section_selected_bytes),
+                format_bytes_localized(lang, cloud_stats.section_selected_bytes),
             )
             .font(theme.ty_kpi)
             .color(k.c.text_accent)
@@ -330,23 +331,32 @@ fn render_cloud_storage_body<S: GuiHost>(
 
     // 2. Hero Summary KPI Strip (unified MetricTile Compact + RollingText)
     let provider_count = summary.providers.len();
-    let hydrated_detail = tr_args(
+    let hydrated_detail = tr_fmt(
         lang,
-        "gui.cleaner_storage.file_s_provider_s",
+        "gui_m.storage.files_providers_fmt",
         &[
-            &summary.total_hydrated_files.to_string(),
-            &provider_count.to_string(),
+            (
+                "files",
+                &tr_plural_fmt(
+                    lang,
+                    "gui_p.files_count",
+                    summary.total_hydrated_files as usize,
+                    &[],
+                ),
+            ),
+            (
+                "providers",
+                &tr_plural_fmt(lang, "gui_p.storage.providers", provider_count, &[]),
+            ),
         ],
     );
     let cache_detail = tr(lang, "gui.cleaner_storage.sync_temp_content_caches").to_string();
     let placeholder_detail = tr(lang, "gui.cleaner_storage.0_b_local_ssd_used").to_string();
-    let selected_detail = tr_args(
+    let selected_detail = tr_plural_fmt(
         lang,
-        "gui.cleaner_storage.item_s",
-        &[
-            &cloud_stats.section_selected_count.to_string(),
-            &cloud_stats.section_count.to_string(),
-        ],
+        "gui_p.storage.ratio_items",
+        cloud_stats.section_count,
+        &[("sel", &cloud_stats.section_selected_count.to_string())],
     );
 
     content = content.child(
@@ -360,7 +370,7 @@ fn render_cloud_storage_body<S: GuiHost>(
                 theme,
                 "cloud-kpi-hydrated",
                 tr(lang, "cloud.hydrated_local"),
-                format_bytes(summary.total_hydrated_bytes),
+                format_bytes_localized(lang, summary.total_hydrated_bytes),
                 hydrated_detail,
                 Some(k.c.info.fg),
                 true,
@@ -370,7 +380,7 @@ fn render_cloud_storage_body<S: GuiHost>(
                 theme,
                 "cloud-kpi-cache",
                 tr(lang, "cloud.internal_cache"),
-                format_bytes(summary.total_cache_bytes),
+                format_bytes_localized(lang, summary.total_cache_bytes),
                 cache_detail,
                 Some(k.c.warning.fg),
                 true,
@@ -390,7 +400,7 @@ fn render_cloud_storage_body<S: GuiHost>(
                 theme,
                 "cloud-kpi-selected",
                 tr(lang, "cloud.selected_reclaimable"),
-                format_bytes(cloud_stats.section_selected_bytes),
+                format_bytes_localized(lang, cloud_stats.section_selected_bytes),
                 selected_detail,
                 Some(k.c.text_accent),
                 true,
@@ -479,7 +489,7 @@ fn render_cloud_storage_body<S: GuiHost>(
                 .child(badges)
                 .child(spacer())
                 .child(
-                    text(format_bytes(local_total))
+                    text(format_bytes_localized(lang, local_total))
                         .font(theme.ty_mono_num)
                         .color(accent),
                 );
@@ -518,7 +528,7 @@ fn render_cloud_storage_body<S: GuiHost>(
                     tr(lang, "cloud.hydrated_local"),
                     format!(
                         "{} ({})",
-                        format_bytes(prov.hydrated_bytes),
+                        format_bytes_localized(lang, prov.hydrated_bytes),
                         prov.hydrated_files
                     ),
                 ))
@@ -526,7 +536,7 @@ fn render_cloud_storage_body<S: GuiHost>(
                     theme,
                     k.c.warning.fg,
                     tr(lang, "cloud.internal_cache"),
-                    format_bytes(prov.cache_bytes),
+                    format_bytes_localized(lang, prov.cache_bytes),
                 ))
                 .child(legend_chip(
                     theme,
@@ -570,10 +580,10 @@ fn render_cloud_storage_body<S: GuiHost>(
                     "gui.cleaner_storage.hydrated_files_dataless_placeholders",
                     &[
                         ("name", name),
-                        ("0", &format_bytes(prov.hydrated_bytes)),
+                        ("0", &format_bytes_localized(lang, prov.hydrated_bytes)),
                         ("1", &prov.hydrated_files.to_string()),
                         ("2", &prov.dataless_placeholders.to_string()),
-                        ("3", &format_bytes(prov.cache_bytes)),
+                        ("3", &format_bytes_localized(lang, prov.cache_bytes)),
                     ],
                 ))
                 .w_full()
@@ -828,13 +838,11 @@ fn render_cloud_items_section<S: GuiHost>(
         ));
     }
 
-    let sel_summary = tr_args(
+    let sel_summary = tr_plural_fmt(
         lang,
-        "gui.cleaner_storage.item_s",
-        &[
-            &stats.section_selected_count.to_string(),
-            &filtered.len().to_string(),
-        ],
+        "gui_p.storage.ratio_items",
+        filtered.len(),
+        &[("sel", &stats.section_selected_count.to_string())],
     );
     let sel_header = list_selection_header(
         theme,
@@ -959,7 +967,7 @@ fn render_cloud_item_row<S: GuiHost>(
                 k.c.warning.border,
             )
         })
-        .child(risk_badge(theme, item.risk));
+        .child(risk_badge(theme, lang, item.risk));
 
     if let Some(outcome) = state.cleaner_item_outcome(&item.id)
         && let Some(badge) =
@@ -977,13 +985,11 @@ fn render_cloud_item_row<S: GuiHost>(
         )
     } else {
         (
-            tr_args(
+            tr_plural_fmt(
                 lang,
-                "gui.cleaner.file_s_3",
-                &[
-                    &item.file_count.to_string(),
-                    &item.path.display().to_string(),
-                ],
+                "gui_p.storage.file_path",
+                item.file_count as usize,
+                &[("path", &item.path.display().to_string())],
             ),
             k.c.text_muted,
         )
@@ -994,7 +1000,7 @@ fn render_cloud_item_row<S: GuiHost>(
         .label(format!(
             "{} — {} — {}",
             item.label,
-            format_bytes(item.size_bytes),
+            format_bytes_localized(lang, item.size_bytes),
             item.path.display()
         ))
         .w_full()
@@ -1018,7 +1024,11 @@ fn render_cloud_item_row<S: GuiHost>(
 
     InteractiveRow::new(
         format!("cloud-item-row-{idx}"),
-        format!("{} ({})", item.label, format_bytes(item.size_bytes)),
+        format!(
+            "{} ({})",
+            item.label,
+            format_bytes_localized(lang, item.size_bytes)
+        ),
         info_col,
     )
     .selected(focused || checked)
@@ -1055,7 +1065,7 @@ fn render_cloud_item_row<S: GuiHost>(
             .build(k),
     )
     .trailing(
-        text(format_bytes(item.size_bytes))
+        text(format_bytes_localized(lang, item.size_bytes))
             .font(theme.ty_mono_num)
             .color(k.c.text_accent),
     )
@@ -1254,7 +1264,7 @@ pub(crate) fn render_browser_domains_card_with_motion<S: GuiHost>(
         .leading(
             RollingText::new(
                 "browser-domain-dock-bytes",
-                format_bytes(stats.selected_bytes),
+                format_bytes_localized(lang, stats.selected_bytes),
             )
             .font(theme.ty_kpi)
             .color(k.c.text_accent)
@@ -1301,30 +1311,39 @@ fn render_browser_domains_body<S: GuiHost>(
     let all_selected = state.are_all_filtered_domains_selected();
 
     // 1. Hero Overview Summary Strip (unified MetricTile Compact + RollingText)
-    let total_detail = tr_args(
+    let total_detail = tr_fmt(
         lang,
-        "gui.cleaner_storage.domain_s_cookies_history",
+        "gui_m.storage.domains_stats_fmt",
         &[
-            &stats.total_domains.to_string(),
-            &stats.total_cookies.to_string(),
-            &stats.total_history.to_string(),
+            (
+                "domains",
+                &tr_plural_fmt(lang, "gui_p.storage.domains", stats.total_domains, &[]),
+            ),
+            (
+                "cookies",
+                &tr_plural_fmt(
+                    lang,
+                    "gui_p.storage.cookies",
+                    usize::try_from(stats.total_cookies).unwrap_or(usize::MAX),
+                    &[],
+                ),
+            ),
+            ("history", &stats.total_history.to_string()),
         ],
     );
-    let protected_detail = tr_args(
+    let protected_detail = tr_plural_fmt(
         lang,
-        "gui.cleaner_storage.domain_s_allowlisted",
-        &[&stats.protected_count.to_string()],
+        "gui_p.storage.domains_allowlisted",
+        stats.protected_count,
+        &[],
     );
-    let unprotected_detail = tr_args(
+    let unprotected_detail = tr_plural_fmt(
         lang,
-        "gui.cleaner_storage.domain_s_prunable",
-        &[&stats.unprotected_count.to_string()],
+        "gui_p.storage.domains_prunable",
+        stats.unprotected_count,
+        &[],
     );
-    let selected_detail = tr_args(
-        lang,
-        "gui.cleaner_storage.domain_s",
-        &[&stats.selected_count.to_string()],
-    );
+    let selected_detail = tr_plural_fmt(lang, "gui_p.storage.domains", stats.selected_count, &[]);
 
     let kpi_strip = row()
         .key("browser-domain-kpi-strip")
@@ -1336,7 +1355,7 @@ fn render_browser_domains_body<S: GuiHost>(
             theme,
             "browser-domain-kpi-total",
             tr(lang, "privacy_domains.total_footprint"),
-            format_bytes(stats.total_bytes),
+            format_bytes_localized(lang, stats.total_bytes),
             total_detail,
             Some(k.c.info.fg),
             true,
@@ -1346,7 +1365,7 @@ fn render_browser_domains_body<S: GuiHost>(
             theme,
             "browser-domain-kpi-protected",
             tr(lang, "privacy_domains.protected"),
-            format_bytes(stats.protected_bytes),
+            format_bytes_localized(lang, stats.protected_bytes),
             protected_detail,
             Some(k.c.success.fg),
             true,
@@ -1356,7 +1375,7 @@ fn render_browser_domains_body<S: GuiHost>(
             theme,
             "browser-domain-kpi-unprotected",
             tr(lang, "privacy_domains.unprotected"),
-            format_bytes(stats.unprotected_bytes),
+            format_bytes_localized(lang, stats.unprotected_bytes),
             unprotected_detail,
             Some(k.c.warning.fg),
             true,
@@ -1366,7 +1385,7 @@ fn render_browser_domains_body<S: GuiHost>(
             theme,
             "browser-domain-kpi-selected",
             tr(lang, "privacy_domains.selected"),
-            format_bytes(stats.selected_bytes),
+            format_bytes_localized(lang, stats.selected_bytes),
             selected_detail,
             Some(k.c.text_accent),
             true,
@@ -1605,7 +1624,7 @@ fn render_browser_domains_body<S: GuiHost>(
             "gui.cleaner.selected",
             &[&state.selected_browser_domains.len().to_string()],
         ),
-        format_bytes(stats.selected_bytes),
+        format_bytes_localized(lang, stats.selected_bytes),
     );
     let dom_selection_header = list_selection_header(
         theme,
@@ -1768,7 +1787,7 @@ fn render_domain_row<S: GuiHost>(
             theme,
             k.c.info.fg,
             tr(lang, "privacy_domains.local_storage"),
-            format_bytes(entry.local_storage_bytes),
+            format_bytes_localized(lang, entry.local_storage_bytes),
         ));
     }
     if entry.indexed_db_bytes > 0 {
@@ -1776,7 +1795,7 @@ fn render_domain_row<S: GuiHost>(
             theme,
             theme.chart_palette[5],
             tr(lang, "privacy_domains.indexed_db"),
-            format_bytes(entry.indexed_db_bytes),
+            format_bytes_localized(lang, entry.indexed_db_bytes),
         ));
     }
     if entry.service_worker_bytes > 0 {
@@ -1784,7 +1803,7 @@ fn render_domain_row<S: GuiHost>(
             theme,
             k.c.warning.fg,
             tr(lang, "privacy_domains.service_worker"),
-            format_bytes(entry.service_worker_bytes),
+            format_bytes_localized(lang, entry.service_worker_bytes),
         ));
     }
 
@@ -1797,7 +1816,7 @@ fn render_domain_row<S: GuiHost>(
                 &entry.domain,
                 &entry.browsers.join(", "),
                 &entry.cookie_count.to_string(),
-                &format_bytes(entry.total_bytes),
+                &format_bytes_localized(lang, entry.total_bytes),
             ],
         ))
         .w_full()
@@ -1815,7 +1834,7 @@ fn render_domain_row<S: GuiHost>(
         .child(chips);
 
     let size_text = if entry.total_bytes > 0 {
-        format_bytes(entry.total_bytes)
+        format_bytes_localized(lang, entry.total_bytes)
     } else {
         tr(lang, "privacy_domains.cookies_history_only").to_string()
     };
@@ -1884,7 +1903,7 @@ fn render_domain_row<S: GuiHost>(
                 &entry.domain,
                 &entry.browsers.join(", "),
                 &entry.cookie_count.to_string(),
-                &format_bytes(entry.total_bytes),
+                &format_bytes_localized(lang, entry.total_bytes),
             ],
         ),
         center_col,

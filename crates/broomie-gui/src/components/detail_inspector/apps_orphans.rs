@@ -1,6 +1,6 @@
 use broomie_core::Language;
 use broomie_core::analyzer::RemnantConfidence;
-use broomie_i18n::{tr, tr_args, tr_fmt, tr_pick};
+use broomie_i18n::{tr, tr_args, tr_fmt, tr_plural_fmt};
 use rune::{El, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Switch, glyphs};
 
@@ -9,8 +9,8 @@ use crate::components::inspector::{
     status_pill,
 };
 use crate::state::{
-    GuiAction, GuiState, format_app_source, format_bytes, format_remnant_confidence_localized,
-    format_remnant_kind, format_remnant_kind_detail, format_remnant_kind_localized,
+    GuiAction, GuiState, format_app_source_localized, format_bytes_localized,
+    format_remnant_confidence_localized, format_remnant_kind_detail, format_remnant_kind_localized,
     friendly_orphan_title_localized, orphan_location_root,
 };
 use crate::theme::BroomieTheme;
@@ -55,24 +55,20 @@ pub(super) fn render_app_inspector<S: GuiHost>(
                 .child(kv_row(
                     theme,
                     tr(lang, "gui.detail.remnants"),
-                    tr_args(
+                    tr_plural_fmt(
                         lang,
-                        "gui.detail.item_s",
-                        &[
-                            &forced_remnants.len().to_string(),
-                            &format_bytes(total_forced_bytes),
-                        ],
+                        "gui_p.items_bytes",
+                        forced_remnants.len(),
+                        &[("bytes", &format_bytes_localized(lang, total_forced_bytes))],
                     ),
                     true,
                 ))
                 .child(
-                    text(tr_args(
+                    text(tr_plural_fmt(
                         lang,
-                        "gui.detail.remnant_s",
-                        &[
-                            tr(lang, "apps.forced_uninstall"),
-                            &forced_remnants.len().to_string(),
-                        ],
+                        "gui_p.title_remnants",
+                        forced_remnants.len(),
+                        &[("title", tr(lang, "apps.forced_uninstall"))],
                     ))
                     .font(k.ty.small_medium)
                     .color(k.c.danger.fg),
@@ -145,7 +141,7 @@ pub(super) fn render_app_inspector<S: GuiHost>(
     let total_footprint = app_size.saturating_add(remnants_size);
     let installed_str = app
         .installed_at
-        .map(|dt| dt.format("%Y-%m-%d").to_string())
+        .map(|dt| broomie_i18n::format_date(lang, dt))
         .unwrap_or_else(|| "—".to_string());
 
     let is_system_app = app.is_system_app();
@@ -239,12 +235,12 @@ pub(super) fn render_app_inspector<S: GuiHost>(
                         .fill(k.c.layer_01)
                         .border(1.0, k.c.border_weak)
                         .child(
-                            text(tr_pick(lang, "App", "Ứng dụng"))
+                            text(tr(lang, "gui.apps.col_app"))
                                 .font(k.ty.small)
                                 .color(k.c.text_muted),
                         )
                         .child(
-                            text(format_bytes(app_size))
+                            text(format_bytes_localized(lang, app_size))
                                 .font(theme.ty_mono_num)
                                 .color(k.c.text_accent),
                         ),
@@ -263,7 +259,7 @@ pub(super) fn render_app_inspector<S: GuiHost>(
                                 .color(k.c.text_muted),
                         )
                         .child(
-                            text(format_bytes(total_footprint))
+                            text(format_bytes_localized(lang, total_footprint))
                                 .font(theme.ty_mono_num)
                                 .color(k.c.text_base),
                         ),
@@ -273,7 +269,7 @@ pub(super) fn render_app_inspector<S: GuiHost>(
         .child(kv_row(
             theme,
             tr(lang, "gui.apps.filter_source"),
-            format_app_source(app.source),
+            format_app_source_localized(lang, app.source),
             false,
         ))
         .child(kv_row(
@@ -284,17 +280,18 @@ pub(super) fn render_app_inspector<S: GuiHost>(
         ))
         .child(kv_row(
             theme,
-            tr_pick(lang, "Installed", "Ngày cài"),
+            tr(lang, "gui.apps.col_installed"),
             installed_str,
             true,
         ))
         .child(kv_row(
             theme,
             tr(lang, "gui.detail.remnants"),
-            tr_args(
+            tr_plural_fmt(
                 lang,
-                "gui.detail.item_s",
-                &[&remnants.len().to_string(), &format_bytes(remnants_size)],
+                "gui_p.items_bytes",
+                remnants.len(),
+                &[("bytes", &format_bytes_localized(lang, remnants_size))],
             ),
             true,
         ))
@@ -405,10 +402,11 @@ pub(super) fn render_app_inspector<S: GuiHost>(
         && reset_app.identifier == app.identifier
     {
         let mut fcol = col().key("app-factory-reset-card").w_full().gap(6.0).child(
-            text(format!(
-                "{} ({} remnant(s))",
-                tr(lang, "apps.factory_reset"),
-                reset_remnants.len()
+            text(tr_plural_fmt(
+                lang,
+                "gui_p.title_remnants",
+                reset_remnants.len(),
+                &[("title", tr(lang, "apps.factory_reset"))],
             ))
             .font(k.ty.small_medium)
             .color(k.c.warning.fg),
@@ -420,7 +418,10 @@ pub(super) fn render_app_inspector<S: GuiHost>(
                     .w_full()
                     .gap(6.0)
                     .center_y()
-                    .child(neutral_badge(theme, format_remnant_kind(rem.kind)))
+                    .child(neutral_badge(
+                        theme,
+                        format_remnant_kind_localized(lang, rem.kind),
+                    ))
                     .child(
                         text(rem.path.display().to_string())
                             .font(k.ty.mono)
@@ -451,13 +452,11 @@ pub(super) fn render_app_inspector<S: GuiHost>(
             .w_full()
             .gap(6.0)
             .child(
-                text(tr_args(
+                text(tr_plural_fmt(
                     lang,
-                    "gui.detail.remnant_s",
-                    &[
-                        tr(lang, "apps.forced_uninstall"),
-                        &forced_remnants.len().to_string(),
-                    ],
+                    "gui_p.title_remnants",
+                    forced_remnants.len(),
+                    &[("title", tr(lang, "apps.forced_uninstall"))],
                 ))
                 .font(k.ty.small_medium)
                 .color(k.c.danger.fg),
@@ -518,7 +517,7 @@ pub(super) fn render_app_inspector<S: GuiHost>(
                             .grow(1.0),
                     )
                     .child(
-                        text(format_bytes(rem.size_bytes))
+                        text(format_bytes_localized(lang, rem.size_bytes))
                             .font(k.ty.small)
                             .color(k.c.text_muted),
                     ),
@@ -533,9 +532,13 @@ pub(super) fn render_app_inspector<S: GuiHost>(
             .w_full()
             .gap(6.0)
             .child(
-                text(format!("Post-Uninstall References ({ref_app})"))
-                    .font(k.ty.small_medium)
-                    .color(k.c.warning.fg),
+                text(tr_fmt(
+                    lang,
+                    "gui_m.detail.post_uninstall_refs",
+                    &[("app", ref_app)],
+                ))
+                .font(k.ty.small_medium)
+                .color(k.c.warning.fg),
             );
         if let Some(warn_msg) = warning {
             ref_col = ref_col.child(
@@ -620,9 +623,13 @@ pub(super) fn render_orphan_inspector<S: GuiHost>(
         0.0
     };
     let size_value = if total_orphan_bytes > 0 {
-        format!("{} ({:.1}%)", format_bytes(entry.size_bytes), share_pct)
+        format!(
+            "{} ({:.1}%)",
+            format_bytes_localized(lang, entry.size_bytes),
+            share_pct
+        )
     } else {
-        format_bytes(entry.size_bytes)
+        format_bytes_localized(lang, entry.size_bytes)
     };
 
     let (conf_role, guidance_key) = match entry.confidence {
@@ -840,7 +847,7 @@ pub(super) fn render_orphan_inspector<S: GuiHost>(
         ))
         .child(kv_row(
             theme,
-            tr_pick(lang, "Location", "Vị trí"),
+            tr(lang, "gui.detail.location"),
             location_root_wrapped,
             true,
         ));

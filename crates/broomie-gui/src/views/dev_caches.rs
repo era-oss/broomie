@@ -14,7 +14,7 @@ use broomie_core::cleaners::{
     AgentStorageKind, CleanItem, CleanMethod, GitRepoOptimizePreset, ProjectActivityStatus,
 };
 use broomie_core::{DeletionMode, Language};
-use broomie_i18n::{tr, tr_args, tr_fmt, tr_pick};
+use broomie_i18n::{tr, tr_args, tr_fmt, tr_plural_fmt};
 use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{
     Button, ButtonVariant, Checkbox, ControlSize, IconButton, IconButtonVariant, MenuEntry,
@@ -41,7 +41,8 @@ use crate::state::{
     AgentStorageSortBy, AiModelSortBy, CargoSweepOption, DevCacheGroup, DevCachesSubView,
     DevEcosystem, DevEcosystemStat, DevGroupBy, DevSortBy, GitHygieneSortBy, GuiAction,
     GuiListKind, GuiState, TaskSlot, classify_dev_ecosystem, dev_ecosystem_i18n_key,
-    dev_ecosystem_slug, format_activity, format_bytes,
+    dev_ecosystem_slug, format_activity_localized, format_bytes_localized,
+    format_deletion_mode_localized,
 };
 use crate::theme::BroomieTheme;
 use crate::views::cleaner::{
@@ -54,23 +55,11 @@ use crate::widgets::GuiHost;
 const IDLE_DAY_PRESETS: [u64; 5] = [7, 14, 30, 60, 90];
 
 fn localized_deletion_mode(lang: Language, mode: DeletionMode) -> &'static str {
-    match mode {
-        DeletionMode::DryRun => tr(lang, "delete_mode.dry_run"),
-        DeletionMode::Trash => tr(lang, "delete_mode.trash"),
-        DeletionMode::Permanent => tr(lang, "delete_mode.permanent"),
-        DeletionMode::Shred => tr(lang, "delete_mode.shred"),
-    }
+    format_deletion_mode_localized(lang, mode)
 }
 
 fn localized_activity(lang: Language, activity: Option<&ProjectActivityStatus>) -> &'static str {
-    let en = format_activity(activity);
-    let vi = match activity {
-        Some(ProjectActivityStatus::Stale { .. }) => "Cũ",
-        Some(ProjectActivityStatus::Recent { .. }) => "Gần đây",
-        Some(ProjectActivityStatus::Active { .. }) => "Đang chạy",
-        None => "Tiêu chuẩn",
-    };
-    tr_pick(lang, en, vi)
+    format_activity_localized(lang, activity)
 }
 
 fn ecosystem_palette_key(eco: DevEcosystem) -> &'static str {
@@ -236,7 +225,7 @@ fn staleness_temperature_pill(
     let (label, role) = match activity {
         ProjectActivityStatus::Active { pids } => {
             let txt = if pids.is_empty() {
-                tr_pick(lang, "Active", "Đang hoạt động").to_string()
+                tr(lang, "gui.dev.active_short").to_string()
             } else {
                 tr_args(lang, "gui.dev.active_pid", &[&pids.len().to_string()])
             };
@@ -338,7 +327,7 @@ fn render_clickable_ecosystem_breakdown_bar<S: GuiHost>(
         let label = format!(
             "{}: {} ({})",
             tr(lang, dev_ecosystem_i18n_key(eco)),
-            format_bytes(stat.total_bytes),
+            format_bytes_localized(lang, stat.total_bytes),
             stat.count
         );
         seg_row = seg_row.child(
@@ -593,18 +582,14 @@ fn render_dev_hero_strip<S: GuiHost>(
         .fold(0u64, |acc, st| acc.saturating_add(st.total_bytes))
         .max(stats.section_total_bytes);
 
-    let reclaim_detail = tr_args(
-        lang,
-        "gui.dev.item_s_scanned",
-        &[&stats.section_count.to_string()],
-    );
+    let reclaim_detail = tr_plural_fmt(lang, "gui_p.dev.items_scanned", stats.section_count, &[]);
     let top_eco_detail = eco_stats
         .first()
         .map(|top| {
             format!(
                 "{} • {}",
                 tr(lang, top.ecosystem.i18n_key()),
-                format_bytes(top.total_bytes)
+                format_bytes_localized(lang, top.total_bytes)
             )
         })
         .unwrap_or_else(|| tr(lang, "dev.empty_hint").to_string());
@@ -626,7 +611,7 @@ fn render_dev_hero_strip<S: GuiHost>(
             theme,
             "dev-hero-kpi-reclaimable",
             tr(lang, "dev.hero.reclaimable"),
-            format_bytes(total_all_bytes),
+            format_bytes_localized(lang, total_all_bytes),
             reclaim_detail,
             Some(k.c.info.fg),
             true,
@@ -646,7 +631,7 @@ fn render_dev_hero_strip<S: GuiHost>(
             theme,
             "dev-hero-kpi-selected",
             tr(lang, "dev.hero.selected"),
-            format_bytes(stats.section_selected_bytes),
+            format_bytes_localized(lang, stats.section_selected_bytes),
             selected_detail,
             Some(k.c.text_accent),
             true,
@@ -814,7 +799,7 @@ fn render_dev_caches_tab<S: GuiHost>(
     let mut eco_menu_opts = vec![FilterMenuOption {
         key: "dev-eco-chip-all".to_string(),
         label: tr(lang, "dev.filter.all").to_string(),
-        badge: (total_eco_count > 0).then(|| format_bytes(total_eco_bytes)),
+        badge: (total_eco_count > 0).then(|| format_bytes_localized(lang, total_eco_bytes)),
         active: state.dev_ecosystem_filter == DevEcosystem::All,
         action: GuiAction::SetDevEcosystemFilter(DevEcosystem::All),
     }];
@@ -826,7 +811,7 @@ fn render_dev_caches_tab<S: GuiHost>(
             badge: Some(format!(
                 "{} · {}",
                 stat.count,
-                format_bytes(stat.total_bytes)
+                format_bytes_localized(lang, stat.total_bytes)
             )),
             active: state.dev_ecosystem_filter == eco,
             action: GuiAction::SetDevEcosystemFilter(eco),
@@ -1217,7 +1202,7 @@ fn render_dev_caches_tab<S: GuiHost>(
         .leading(
             RollingText::new(
                 "dev-dock-bytes-rolling",
-                format_bytes(dev_stats.section_selected_bytes),
+                format_bytes_localized(lang, dev_stats.section_selected_bytes),
             )
             .font(theme.ty_kpi)
             .color(if is_danger_mode {
@@ -1344,7 +1329,7 @@ fn render_ai_models_tab<S: GuiHost>(
                     "gui.dev.models",
                     &[
                         &inv.models.len().to_string(),
-                        &format_bytes(inv.total_bytes),
+                        &format_bytes_localized(lang, inv.total_bytes),
                     ],
                 ),
             ))
@@ -1355,7 +1340,7 @@ fn render_ai_models_tab<S: GuiHost>(
                     "gui.dev.orphans",
                     &[
                         &inv.orphan_blobs.len().to_string(),
-                        &format_bytes(inv.orphan_bytes),
+                        &format_bytes_localized(lang, inv.orphan_bytes),
                     ],
                 ),
             ))
@@ -1366,7 +1351,7 @@ fn render_ai_models_tab<S: GuiHost>(
                     "gui.dev.dup_clusters",
                     &[
                         &inv.duplicate_clusters.len().to_string(),
-                        &format_bytes(inv.duplicate_reclaimable_bytes),
+                        &format_bytes_localized(lang, inv.duplicate_reclaimable_bytes),
                     ],
                 ),
             ))
@@ -1389,7 +1374,10 @@ fn render_ai_models_tab<S: GuiHost>(
             tr_args(
                 lang,
                 "gui.dev.orphans",
-                &[&orphan_items.len().to_string(), &format_bytes(orphan_bytes)],
+                &[
+                    &orphan_items.len().to_string(),
+                    &format_bytes_localized(lang, orphan_bytes),
+                ],
             ),
         ))
         .center(deletion_mode_pills_compact_keyed(
@@ -1475,20 +1463,18 @@ fn render_ai_models_tab<S: GuiHost>(
 
     // Highlight AI Models duplicate reflink reclaimable savings prominently!
     if inv.duplicate_reclaimable_bytes > 0 && !inv.duplicate_clusters.is_empty() {
-        let savings_str = format_bytes(inv.duplicate_reclaimable_bytes);
-        let title_en = format!("Zero-Loss Reflink Deduplication Ready — Save {savings_str}");
-        let title_vi =
-            format!("Chống trùng lặp Reflink không mất dữ liệu — Tiết kiệm {savings_str}");
-        let detail_en = format!(
-            "{} duplicate model weight cluster(s) across local AI runtimes can be deduplicated via CoW/APFS reflinks with 0 data loss.",
-            inv.duplicate_clusters.len()
+        let savings_str = format_bytes_localized(lang, inv.duplicate_reclaimable_bytes);
+        let title = tr_fmt(
+            lang,
+            "gui_m.dev.reflink_savings_title",
+            &[("bytes", &savings_str)],
         );
-        let detail_vi = format!(
-            "{} cụm trọng số mô hình trùng giữa các runtime AI có thể gộp bằng CoW/APFS reflink mà không mất dữ liệu.",
-            inv.duplicate_clusters.len()
+        let detail = tr_plural_fmt(
+            lang,
+            "gui_p.dev.reflink_savings_detail",
+            inv.duplicate_clusters.len(),
+            &[],
         );
-        let title = tr_pick(lang, &title_en, &title_vi).to_string();
-        let detail = tr_pick(lang, &detail_en, &detail_vi).to_string();
         out = out.child(callout_banner(
             theme,
             "ai-models-reflink-savings-banner",
@@ -1569,7 +1555,7 @@ fn render_ai_models_tab<S: GuiHost>(
                             tr_args(
                                 lang,
                                 "gui.dev.reclaimable_0_data_loss",
-                                &[&format_bytes(cluster.reclaimable_bytes)],
+                                &[&format_bytes_localized(lang, cluster.reclaimable_bytes)],
                             ),
                             k.c.success.fg,
                             k.c.success.bg,
@@ -1622,13 +1608,14 @@ fn render_ai_models_tab<S: GuiHost>(
             theme,
             "ai-duplicates-card",
             tr(lang, "ai_models.duplicates"),
-            Some(tr_args(
+            Some(tr_plural_fmt(
                 lang,
-                "gui.dev.cluster_s_reclaimable_via_reflink",
-                &[
-                    &inv.duplicate_clusters.len().to_string(),
-                    &format_bytes(inv.duplicate_reclaimable_bytes),
-                ],
+                "gui_p.dev.clusters_reflink",
+                inv.duplicate_clusters.len(),
+                &[(
+                    "bytes",
+                    &format_bytes_localized(lang, inv.duplicate_reclaimable_bytes),
+                )],
             )),
             Some(k.c.success.fg),
             Some(&glyphs::SPARKLE),
@@ -1686,7 +1673,7 @@ fn render_ai_models_tab<S: GuiHost>(
             .label(format!(
                 "{} [{rt_name}] ({}) — {}",
                 m.model_name,
-                format_bytes(m.size_bytes),
+                format_bytes_localized(lang, m.size_bytes),
                 m.path.display()
             ))
             .w_full()
@@ -1720,7 +1707,7 @@ fn render_ai_models_tab<S: GuiHost>(
                         .build(k),
                 )
                 .trailing(
-                    text(format_bytes(m.size_bytes))
+                    text(format_bytes_localized(lang, m.size_bytes))
                         .font(theme.ty_mono_num)
                         .color(k.c.text_accent),
                 )
@@ -1742,10 +1729,11 @@ fn render_ai_models_tab<S: GuiHost>(
         theme,
         "ai-models-card",
         tr(lang, "ai_models.title"),
-        Some(tr_args(
+        Some(tr_plural_fmt(
             lang,
-            "gui.dev.model_s",
-            &[&inv.models.len().to_string()],
+            "gui_p.dev.models_count",
+            inv.models.len(),
+            &[],
         )),
         Some(theme.ecosystem_color_by_key("ai")),
         Some(&glyphs::SPARKLE),
@@ -1775,7 +1763,7 @@ fn render_ai_models_tab<S: GuiHost>(
                     "{} [{}] ({}) — {}",
                     o.model_name,
                     o.runtime.display_name(),
-                    format_bytes(o.size_bytes),
+                    format_bytes_localized(lang, o.size_bytes),
                     o.path.display()
                 ))
                 .w_full()
@@ -1811,7 +1799,7 @@ fn render_ai_models_tab<S: GuiHost>(
                     .accent(k.c.warning.fg)
                     .padding(10.0, 8.0)
                     .trailing(
-                        text(format_bytes(o.size_bytes))
+                        text(format_bytes_localized(lang, o.size_bytes))
                             .font(theme.ty_mono_num)
                             .color(k.c.warning.fg),
                     )
@@ -1836,7 +1824,7 @@ fn render_ai_models_tab<S: GuiHost>(
             Some(format!(
                 "{} • {}",
                 inv.orphan_blobs.len(),
-                format_bytes(inv.orphan_bytes)
+                format_bytes_localized(lang, inv.orphan_bytes)
             )),
             Some(k.c.warning.fg),
             None,
@@ -1855,25 +1843,23 @@ fn format_agent_storage_kind(lang: Language, kind: AgentStorageKind) -> &'static
         AgentStorageKind::ClaudeTranscripts => tr(lang, "gui.dev.claude_transcripts"),
         AgentStorageKind::ClaudeFileHistory => tr(lang, "gui.dev.claude_file_history"),
         AgentStorageKind::ClineCheckpoints => tr(lang, "gui.state.cline_checkpoints"),
-        AgentStorageKind::RooCheckpoints => tr_pick(lang, "Roo Checkpoints", "Điểm lưu Roo"),
-        AgentStorageKind::CodexLogs => tr_pick(lang, "Codex Logs", "Nhật ký Codex"),
-        AgentStorageKind::AiderCache => tr_pick(lang, "Aider Cache", "Bộ nhớ đệm Aider"),
-        AgentStorageKind::Other => tr_pick(lang, "Other", "Khác"),
+        AgentStorageKind::RooCheckpoints => tr(lang, "gui.dev.roo_checkpoints"),
+        AgentStorageKind::CodexLogs => tr(lang, "gui.dev.codex_logs"),
+        AgentStorageKind::AiderCache => tr(lang, "gui.dev.aider_cache"),
+        AgentStorageKind::Other => tr(lang, "gui.dev.other"),
     }
 }
 
 fn agent_storage_kind_badge_label(lang: Language, kind: AgentStorageKind) -> &'static str {
     match kind {
         AgentStorageKind::CursorStateDb => tr(lang, "gui.dev.sqlite_db"),
-        AgentStorageKind::ClaudeTranscripts => {
-            tr_pick(lang, "Session Transcripts", "Lịch sử hội thoại")
-        }
+        AgentStorageKind::ClaudeTranscripts => tr(lang, "gui.dev.session_transcripts"),
         AgentStorageKind::ClaudeFileHistory => tr(lang, "gui.dev.file_history"),
         AgentStorageKind::ClineCheckpoints | AgentStorageKind::RooCheckpoints => {
             tr(lang, "gui.dev.checkpoints")
         }
-        AgentStorageKind::CodexLogs => tr_pick(lang, "Logs", "Nhật ký"),
-        AgentStorageKind::AiderCache => tr_pick(lang, "Cache", "Bộ nhớ đệm"),
+        AgentStorageKind::CodexLogs => tr(lang, "gui.dev.logs"),
+        AgentStorageKind::AiderCache => tr(lang, "gui.dev.cache"),
         AgentStorageKind::Other => tr(lang, "gui.dev.agent_data"),
     }
 }
@@ -1952,16 +1938,19 @@ fn render_agent_storage_tab<S: GuiHost>(
             tr_args(lang, "gui.cleaner.selected", &[&ag_sel_count.to_string()]),
         ))
         .leading(
-            RollingText::new("agent-storage-dock-bytes", format_bytes(ag_sel_bytes))
-                .font(theme.ty_kpi)
-                .color(if is_danger_mode {
-                    k.c.danger.fg
-                } else {
-                    k.c.text_accent
-                })
-                .duration(0.38)
-                .reduced_motion(reduced_motion)
-                .build(k),
+            RollingText::new(
+                "agent-storage-dock-bytes",
+                format_bytes_localized(lang, ag_sel_bytes),
+            )
+            .font(theme.ty_kpi)
+            .color(if is_danger_mode {
+                k.c.danger.fg
+            } else {
+                k.c.text_accent
+            })
+            .duration(0.38)
+            .reduced_motion(reduced_motion)
+            .build(k),
         )
         .center(deletion_mode_pills_compact_keyed(
             theme,
@@ -2070,8 +2059,8 @@ fn render_agent_storage_tab<S: GuiHost>(
         &[
             ("ag_sel_count", &ag_sel_count.to_string()),
             ("ag_total_count", &ag_total_count.to_string()),
-            ("0", &format_bytes(ag_sel_bytes)),
-            ("1", &format_bytes(ag_total_bytes)),
+            ("0", &format_bytes_localized(lang, ag_sel_bytes)),
+            ("1", &format_bytes_localized(lang, ag_total_bytes)),
         ],
     );
     let ag_selection_header = list_selection_header(
@@ -2194,7 +2183,7 @@ fn render_agent_storage_tab<S: GuiHost>(
             .label(format!(
                 "{} ({kind_label}) — {}",
                 entry.agent_name,
-                format_bytes(entry.size_bytes)
+                format_bytes_localized(lang, entry.size_bytes)
             ))
             .w_full()
             .min_w(0.0)
@@ -2227,7 +2216,7 @@ fn render_agent_storage_tab<S: GuiHost>(
             format!(
                 "{} ({kind_label}) — {}",
                 entry.agent_name,
-                format_bytes(entry.size_bytes)
+                format_bytes_localized(lang, entry.size_bytes)
             ),
             body,
         )
@@ -2245,7 +2234,7 @@ fn render_agent_storage_tab<S: GuiHost>(
                 .key(format!("agent-storage-check-{idx}")),
         )
         .trailing(
-            text(format_bytes(entry.size_bytes))
+            text(format_bytes_localized(lang, entry.size_bytes))
                 .font(theme.ty_mono_num)
                 .color(k.c.text_accent),
         )
@@ -2275,7 +2264,7 @@ fn render_agent_storage_tab<S: GuiHost>(
             "gui.dev.store_s",
             &[
                 &report.entries.len().to_string(),
-                &format_bytes(report.total_bytes),
+                &format_bytes_localized(lang, report.total_bytes),
             ],
         )),
         Some(theme.ecosystem_color_by_key("ai")),
@@ -2384,7 +2373,7 @@ fn render_git_hygiene_tab<S: GuiHost>(
                     "gui.dev.repos",
                     &[
                         &report.repos.len().to_string(),
-                        &format_bytes(report.total_bloated_git_bytes),
+                        &format_bytes_localized(lang, report.total_bloated_git_bytes),
                     ],
                 ),
             ))
@@ -2397,9 +2386,9 @@ fn render_git_hygiene_tab<S: GuiHost>(
                         &[
                             ("wt_sel_count", &wt_sel_count.to_string()),
                             ("wt_rem_count", &wt_rem_count.to_string()),
-                            ("0", &format_bytes(wt_sel_bytes)),
+                            ("0", &format_bytes_localized(lang, wt_sel_bytes)),
                             ("1", &report.worktrees.len().to_string()),
-                            ("2", &format_bytes(wt_total_bytes)),
+                            ("2", &format_bytes_localized(lang, wt_total_bytes)),
                         ],
                     ),
                 )
@@ -2456,9 +2445,9 @@ fn render_git_hygiene_tab<S: GuiHost>(
                 format!(
                     "{} — {} -> {} (reclaimed {}, loose {} -> {})",
                     item.repo_root.display(),
-                    format_bytes(item.before_git_bytes),
-                    format_bytes(item.after_git_bytes),
-                    format_bytes(item.reclaimed_bytes),
+                    format_bytes_localized(lang, item.before_git_bytes),
+                    format_bytes_localized(lang, item.after_git_bytes),
+                    format_bytes_localized(lang, item.reclaimed_bytes),
                     item.loose_before,
                     item.loose_after,
                 )
@@ -2483,14 +2472,26 @@ fn render_git_hygiene_tab<S: GuiHost>(
             theme,
             "git-optimize-summary-card",
             tr(lang, "git_hygiene.repo.summary_title"),
-            Some(format!(
-                "{} -> {} · reclaimed {} ({} ok, {} skipped, {} failed)",
-                format_bytes(opt_summary.total_before_bytes),
-                format_bytes(opt_summary.total_after_bytes),
-                format_bytes(opt_summary.total_reclaimed_bytes),
-                opt_summary.succeeded,
-                opt_summary.skipped,
-                opt_summary.failed,
+            Some(tr_fmt(
+                lang,
+                "gui_m.dev.git_opt_summary",
+                &[
+                    (
+                        "before",
+                        &format_bytes_localized(lang, opt_summary.total_before_bytes),
+                    ),
+                    (
+                        "after",
+                        &format_bytes_localized(lang, opt_summary.total_after_bytes),
+                    ),
+                    (
+                        "reclaimed",
+                        &format_bytes_localized(lang, opt_summary.total_reclaimed_bytes),
+                    ),
+                    ("ok", &opt_summary.succeeded.to_string()),
+                    ("skipped", &opt_summary.skipped.to_string()),
+                    ("failed", &opt_summary.failed.to_string()),
+                ],
             )),
             Some(accent.fg),
             Some(&glyphs::SPARKLE),
@@ -2755,7 +2756,7 @@ fn render_git_hygiene_tab<S: GuiHost>(
                 .label(format!(
                     "{} ({})",
                     wt.worktree_name,
-                    format_bytes(wt.size_bytes)
+                    format_bytes_localized(lang, wt.size_bytes)
                 ))
                 .w_full()
                 .min_w(0.0)
@@ -2789,7 +2790,7 @@ fn render_git_hygiene_tab<S: GuiHost>(
                 .gap(8.0)
                 .center_y()
                 .child(
-                    text(format_bytes(wt.size_bytes))
+                    text(format_bytes_localized(lang, wt.size_bytes))
                         .font(theme.ty_mono_num)
                         .color(k.c.text_accent),
                 )
@@ -2815,7 +2816,11 @@ fn render_git_hygiene_tab<S: GuiHost>(
 
             let card = InteractiveRow::new(
                 format!("git-worktree-row-{idx}"),
-                format!("{} ({})", wt.worktree_name, format_bytes(wt.size_bytes)),
+                format!(
+                    "{} ({})",
+                    wt.worktree_name,
+                    format_bytes_localized(lang, wt.size_bytes)
+                ),
                 body,
             )
             .selected(inspected || selected)
@@ -2880,13 +2885,24 @@ fn render_git_hygiene_tab<S: GuiHost>(
         theme,
         "git-worktrees-card",
         tr(lang, "git_hygiene.worktrees_card"),
-        Some(tr_args(
+        Some(tr_fmt(
             lang,
-            "gui.dev.worktree_s_orphaned",
+            "gui_m.dev.worktree_stats",
             &[
-                &report.worktrees.len().to_string(),
-                &format_bytes(wt_total_bytes),
-                &format_bytes(report.total_orphaned_worktree_bytes),
+                (
+                    "wts",
+                    &tr_plural_fmt(
+                        lang,
+                        "gui_p.dev.worktrees_count",
+                        report.worktrees.len(),
+                        &[],
+                    ),
+                ),
+                ("total", &format_bytes_localized(lang, wt_total_bytes)),
+                (
+                    "orphaned",
+                    &format_bytes_localized(lang, report.total_orphaned_worktree_bytes),
+                ),
             ],
         )),
         Some(k.c.warning.fg),
@@ -2997,7 +3013,7 @@ fn render_git_hygiene_tab<S: GuiHost>(
             }
 
             let lfs_suffix = if repo.lfs_bytes > 0 {
-                format!(" • lfs {}", format_bytes(repo.lfs_bytes))
+                format!(" • lfs {}", format_bytes_localized(lang, repo.lfs_bytes))
             } else {
                 String::new()
             };
@@ -3005,11 +3021,11 @@ fn render_git_hygiene_tab<S: GuiHost>(
                 lang,
                 "gui.dev.git_pack_packs_loose_garbage",
                 &[
-                    &format_bytes(repo.git_dir_bytes),
-                    &format_bytes(repo.pack_bytes),
+                    &format_bytes_localized(lang, repo.git_dir_bytes),
+                    &format_bytes_localized(lang, repo.pack_bytes),
                     &repo.pack_count.to_string(),
                     &repo.loose_objects_estimate.to_string(),
-                    &format_bytes(repo.garbage_bytes),
+                    &format_bytes_localized(lang, repo.garbage_bytes),
                     &lfs_suffix,
                 ],
             );
@@ -3020,7 +3036,7 @@ fn render_git_hygiene_tab<S: GuiHost>(
                 .label(format!(
                     "{} ({})",
                     repo.repo_root.display(),
-                    format_bytes(repo.git_dir_bytes)
+                    format_bytes_localized(lang, repo.git_dir_bytes)
                 ))
                 .w_full()
                 .min_w(0.0)
@@ -3045,7 +3061,7 @@ fn render_git_hygiene_tab<S: GuiHost>(
                 .gap(6.0)
                 .center_y()
                 .child(
-                    text(format_bytes(repo.git_dir_bytes))
+                    text(format_bytes_localized(lang, repo.git_dir_bytes))
                         .font(theme.ty_mono_num)
                         .color(k.c.text_accent),
                 )
@@ -3094,7 +3110,7 @@ fn render_git_hygiene_tab<S: GuiHost>(
                 format!(
                     "{} ({})",
                     repo.repo_root.display(),
-                    format_bytes(repo.git_dir_bytes)
+                    format_bytes_localized(lang, repo.git_dir_bytes)
                 ),
                 body,
             )
@@ -3197,13 +3213,19 @@ fn render_git_hygiene_tab<S: GuiHost>(
             theme,
             "git-repos-card",
             tr(lang, "git_hygiene.repo_bloat"),
-            Some(tr_args(
+            Some(tr_fmt(
                 lang,
-                "gui.dev.repo_s_bloated",
+                "gui_m.dev.repo_stats",
                 &[
-                    &report.repos.len().to_string(),
-                    &format_bytes(report.total_bloated_git_bytes),
-                    &bloated_count.to_string(),
+                    (
+                        "repos",
+                        &tr_plural_fmt(lang, "gui_p.dev.repos_count", report.repos.len(), &[]),
+                    ),
+                    (
+                        "bytes",
+                        &format_bytes_localized(lang, report.total_bloated_git_bytes),
+                    ),
+                    ("bloated", &bloated_count.to_string()),
                 ],
             )),
             None,
@@ -3219,10 +3241,16 @@ fn render_git_hygiene_tab<S: GuiHost>(
     } else {
         tr_fmt(
             lang,
-            "gui.dev.worktree_s_repo_s",
+            "gui_m.dev.worktree_repo_sel",
             &[
-                ("wt_sel_count", &wt_sel_count.to_string()),
-                ("repo_sel_count", &repo_sel_count.to_string()),
+                (
+                    "wt",
+                    &tr_plural_fmt(lang, "gui_p.dev.worktrees_count", wt_sel_count, &[]),
+                ),
+                (
+                    "repos",
+                    &tr_plural_fmt(lang, "gui_p.dev.repos_count", repo_sel_count, &[]),
+                ),
             ],
         )
     };
@@ -3255,7 +3283,7 @@ fn render_git_hygiene_tab<S: GuiHost>(
         .leading(
             RollingText::new(
                 "git-hygiene-dock-bytes-rolling",
-                format_bytes(total_dock_bytes),
+                format_bytes_localized(lang, total_dock_bytes),
             )
             .font(theme.ty_kpi)
             .color(k.c.text_accent)
@@ -3376,7 +3404,7 @@ fn render_vm_dual_comparison_bar(
                         .child(phys_fill),
                 )
                 .child(
-                    text(format_bytes(physical_bytes))
+                    text(format_bytes_localized(lang, physical_bytes))
                         .font(theme.ty_mono_num)
                         .color(k.c.info.fg),
                 ),
@@ -3410,7 +3438,7 @@ fn render_vm_dual_comparison_bar(
                         ),
                 )
                 .child(
-                    text(format_bytes(apparent_bytes))
+                    text(format_bytes_localized(lang, apparent_bytes))
                         .font(theme.ty_mono_num)
                         .color(k.c.text_muted),
                 ),
@@ -3424,7 +3452,10 @@ fn render_vm_dual_comparison_bar(
                 .flex_wrap()
                 .child(status_pill(
                     theme,
-                    format!("{reclaim_lbl}: ~{}", format_bytes(reclaimable_bytes)),
+                    format!(
+                        "{reclaim_lbl}: ~{}",
+                        format_bytes_localized(lang, reclaimable_bytes)
+                    ),
                     k.c.warning.fg,
                     k.c.warning.bg,
                     k.c.warning.border,
@@ -3498,7 +3529,7 @@ fn render_dev_infra_tab<S: GuiHost>(
                 lang,
                 "gui.dev.unavailable_sims_runtime_dmgs",
                 &[
-                    &format_bytes(infra.xcode.total_bytes),
+                    &format_bytes_localized(lang, infra.xcode.total_bytes),
                     &infra.xcode.unavailable_simulator_count.to_string(),
                     &infra.xcode.runtime_dmg_count.to_string(),
                 ],
@@ -3512,7 +3543,7 @@ fn render_dev_infra_tab<S: GuiHost>(
                 lang,
                 "gui.dev.android_ndk_avd_gradle_dists",
                 &[
-                    &format_bytes(infra.android_gradle.total_bytes),
+                    &format_bytes_localized(lang, infra.android_gradle.total_bytes),
                     &infra.android_gradle.ndk_versions.len().to_string(),
                     &infra.android_gradle.avd_names.len().to_string(),
                     &infra.android_gradle.gradle_dist_count.to_string(),
@@ -3553,7 +3584,7 @@ fn render_dev_infra_tab<S: GuiHost>(
                 .child(text(&entry.name).font(k.ty.ui_medium).color(k.c.text_base))
                 .child(spacer())
                 .child(
-                    text(format_bytes(entry.size_bytes))
+                    text(format_bytes_localized(lang, entry.size_bytes))
                         .font(theme.ty_mono_num)
                         .color(k.c.text_accent),
                 ),
@@ -3595,7 +3626,7 @@ fn render_dev_infra_tab<S: GuiHost>(
                 .child(text(&entry.name).font(k.ty.ui_medium).color(k.c.text_base))
                 .child(spacer())
                 .child(
-                    text(format_bytes(entry.size_bytes))
+                    text(format_bytes_localized(lang, entry.size_bytes))
                         .font(theme.ty_mono_num)
                         .color(k.c.text_accent),
                 ),
@@ -3623,9 +3654,9 @@ fn render_dev_infra_tab<S: GuiHost>(
             lang,
             "gui.dev.dedup_apparent_saved",
             &[
-                &format_bytes(infra.toolchains.total_dedup_bytes),
-                &format_bytes(infra.toolchains.total_apparent_bytes),
-                &format_bytes(infra.toolchains.total_hardlink_saved_bytes),
+                &format_bytes_localized(lang, infra.toolchains.total_dedup_bytes),
+                &format_bytes_localized(lang, infra.toolchains.total_apparent_bytes),
+                &format_bytes_localized(lang, infra.toolchains.total_hardlink_saved_bytes),
             ],
         ),
         true,
@@ -3660,8 +3691,8 @@ fn render_dev_infra_tab<S: GuiHost>(
                         lang,
                         "gui.dev.dedup_saved",
                         &[
-                            &format_bytes(tc.dedup_bytes),
-                            &format_bytes(tc.hardlink_saved_bytes),
+                            &format_bytes_localized(lang, tc.dedup_bytes),
+                            &format_bytes_localized(lang, tc.hardlink_saved_bytes),
                         ],
                     ))
                     .font(theme.ty_mono_num)
@@ -3686,16 +3717,16 @@ fn render_dev_infra_tab<S: GuiHost>(
     // 3. Containers
     let mut c_col = col().w_full().min_w(0.0).gap(6.0).child(kv_row(
         theme,
-        tr_pick(lang, "Reclaimable", "Có thể giải phóng"),
+        tr(lang, "gui.dev.reclaimable"),
         tr_args(
             lang,
             "gui.dev.images_containers_volumes_buildkit",
             &[
-                &format_bytes(infra.containers.total_reclaimable_bytes),
-                &format_bytes(infra.containers.images_reclaimable_bytes),
-                &format_bytes(infra.containers.containers_reclaimable_bytes),
-                &format_bytes(infra.containers.volumes_reclaimable_bytes),
-                &format_bytes(infra.containers.buildx_reclaimable_bytes),
+                &format_bytes_localized(lang, infra.containers.total_reclaimable_bytes),
+                &format_bytes_localized(lang, infra.containers.images_reclaimable_bytes),
+                &format_bytes_localized(lang, infra.containers.containers_reclaimable_bytes),
+                &format_bytes_localized(lang, infra.containers.volumes_reclaimable_bytes),
+                &format_bytes_localized(lang, infra.containers.buildx_reclaimable_bytes),
             ],
         ),
         true,
@@ -3736,8 +3767,8 @@ fn render_dev_infra_tab<S: GuiHost>(
             lang,
             "gui.dev.physical_apparent",
             &[
-                &format_bytes(infra.vm_disks.total_physical_bytes),
-                &format_bytes(infra.vm_disks.total_apparent_bytes),
+                &format_bytes_localized(lang, infra.vm_disks.total_physical_bytes),
+                &format_bytes_localized(lang, infra.vm_disks.total_apparent_bytes),
             ],
         ),
         true,
@@ -3784,8 +3815,8 @@ fn render_dev_infra_tab<S: GuiHost>(
                             lang,
                             "gui.dev.phys_app",
                             &[
-                                &format_bytes(disk.physical_bytes),
-                                &format_bytes(disk.apparent_bytes),
+                                &format_bytes_localized(lang, disk.physical_bytes),
+                                &format_bytes_localized(lang, disk.apparent_bytes),
                             ],
                         ))
                         .font(theme.ty_mono_num)
@@ -3856,10 +3887,11 @@ fn render_dev_group<S: GuiHost>(
         theme,
         &format!("dev-group-{}", title.to_ascii_lowercase().replace(' ', "-")),
         title,
-        Some(tr_args(
+        Some(tr_plural_fmt(
             lang,
-            "gui.dev.item_s",
-            &[&group_items.len().to_string(), &format_bytes(total_bytes)],
+            "gui_p.dev.items_bytes_parens",
+            group_items.len(),
+            &[("bytes", &format_bytes_localized(lang, total_bytes))],
         )),
         None,
         None,
@@ -3889,16 +3921,20 @@ fn render_dev_collapsible_group<S: GuiHost>(
     let group_ratio = (group.total_bytes as f32 / max_group_bytes.max(1) as f32).clamp(0.0, 1.0);
     let all_in_group_selected = state.are_all_dev_group_items_selected(group);
 
-    let count_text = tr_args(lang, "gui.dev.item_s_2", &[&group.items.len().to_string()]);
+    let count_text = tr_plural_fmt(lang, "gui_p.items", group.items.len(), &[]);
 
     let key_toggle = group.group_key.clone();
     let mut toggle_header = row()
         .key(format!("dev-group-toggle-{slug}"))
         .role("button")
-        .label(format!(
-            "{} ({count_text}, {})",
-            group.label,
-            format_bytes(group.total_bytes)
+        .label(tr_fmt(
+            lang,
+            "gui_m.dev.group_count_bytes",
+            &[
+                ("label", &group.label),
+                ("count", &count_text),
+                ("bytes", &format_bytes_localized(lang, group.total_bytes)),
+            ],
         ))
         .grow(1.0)
         .min_w(0.0)
@@ -3938,7 +3974,7 @@ fn render_dev_collapsible_group<S: GuiHost>(
             "gui.dev.selected_2",
             &[
                 &group.selected_count.to_string(),
-                &format_bytes(group.selected_bytes),
+                &format_bytes_localized(lang, group.selected_bytes),
             ],
         );
         toggle_header = toggle_header.child(status_pill(
@@ -3958,7 +3994,7 @@ fn render_dev_collapsible_group<S: GuiHost>(
             accent_color,
         )))
         .child(
-            text(format_bytes(group.total_bytes))
+            text(format_bytes_localized(lang, group.total_bytes))
                 .font(theme.ty_mono_num)
                 .color(k.c.text_accent),
         );
@@ -4076,7 +4112,7 @@ fn render_dev_item_rows<S: GuiHost>(
                     k.c.border_weak,
                 )
             })
-            .child(risk_badge(theme, item.risk));
+            .child(risk_badge(theme, lang, item.risk));
         if let Some(act) = &item.activity {
             title_row = title_row.child(staleness_temperature_pill(
                 theme,
@@ -4129,7 +4165,7 @@ fn render_dev_item_rows<S: GuiHost>(
                 "{} [{}] ({}) [{activity_str}]",
                 item.label,
                 tr(lang, eco.i18n_key()),
-                format_bytes(item.size_bytes),
+                format_bytes_localized(lang, item.size_bytes),
             ))
             .w_full()
             .min_w(0.0)
@@ -4148,7 +4184,7 @@ fn render_dev_item_rows<S: GuiHost>(
             );
 
         let mut trailing = row().shrink().min_w(0.0).gap(8.0).center_y().child(
-            text(format_bytes(item.size_bytes))
+            text(format_bytes_localized(lang, item.size_bytes))
                 .font(theme.ty_mono_num)
                 .color(k.c.text_accent),
         );
@@ -4167,7 +4203,11 @@ fn render_dev_item_rows<S: GuiHost>(
 
         let outer = InteractiveRow::new(
             format!("dev-row-{idx}"),
-            format!("{} ({})", item.label, format_bytes(item.size_bytes)),
+            format!(
+                "{} ({})",
+                item.label,
+                format_bytes_localized(lang, item.size_bytes)
+            ),
             inspect_body,
         )
         .selected(inspected || checked)
@@ -4233,7 +4273,7 @@ fn render_dev_clean_report_card<S: GuiHost>(
     let summary = state.dev_clean_report.as_ref()?;
     let k = &theme.kit;
     let lang = state.active_lang();
-    let freed_str = format_bytes(summary.freed_bytes);
+    let freed_str = format_bytes_localized(lang, summary.freed_bytes);
 
     let role = if summary.mode == DeletionMode::DryRun {
         k.c.info
@@ -4415,22 +4455,22 @@ fn render_dev_clean_report_card<S: GuiHost>(
             let size_summary = if is_failed || is_skipped {
                 format!(
                     "{} ({})",
-                    format_bytes(outcome.size_bytes),
+                    format_bytes_localized(lang, outcome.size_bytes),
                     tr(lang, "dev.clean_report.unchanged")
                 )
             } else if is_dry {
-                format_bytes(outcome.size_bytes)
+                format_bytes_localized(lang, outcome.size_bytes)
             } else if pre_bytes > 0 && outcome.size_bytes != pre_bytes {
                 format!(
                     "{} {} / {}",
-                    format_bytes(outcome.size_bytes),
+                    format_bytes_localized(lang, outcome.size_bytes),
                     tr(lang, "dev.clean_report.freed"),
-                    format_bytes(pre_bytes)
+                    format_bytes_localized(lang, pre_bytes)
                 )
             } else {
                 format!(
                     "{} {}",
-                    format_bytes(outcome.size_bytes),
+                    format_bytes_localized(lang, outcome.size_bytes),
                     tr(lang, "dev.clean_report.freed")
                 )
             };

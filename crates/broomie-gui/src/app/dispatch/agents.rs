@@ -1,5 +1,5 @@
-use broomie_core::{CoreCommand, ProposalVerifyStatus};
-use broomie_i18n::tr;
+use broomie_core::{CoreCommand, Language, ProposalVerifyStatus};
+use broomie_i18n::{tr, tr_fmt};
 
 use crate::app::tasks::{SpawnOutcome, TaskSlot};
 use crate::app::tray_poll::RuneAppState;
@@ -13,6 +13,42 @@ use crate::state::{
 };
 
 use super::*;
+
+fn format_reap_action_label(lang: Language, action: &broomie_core::monitor::ReapAction) -> String {
+    match action {
+        broomie_core::monitor::ReapAction::GracefulKill { pid } => tr_fmt(
+            lang,
+            "gui_m.dispatch.reap_graceful",
+            &[("pid", &pid.to_string())],
+        ),
+        broomie_core::monitor::ReapAction::ForceTreeKill { pid } => tr_fmt(
+            lang,
+            "gui_m.dispatch.reap_force_tree",
+            &[("pid", &pid.to_string())],
+        ),
+        broomie_core::monitor::ReapAction::ReapZombieParent {
+            zombie_pid,
+            parent_pid,
+            ..
+        } => tr_fmt(
+            lang,
+            "gui_m.dispatch.reap_zombie_parent",
+            &[
+                ("zombie", &zombie_pid.to_string()),
+                ("parent", &parent_pid.to_string()),
+            ],
+        ),
+        broomie_core::monitor::ReapAction::ReapAllOrphans { force } => tr(
+            lang,
+            if *force {
+                "gui_m.dispatch.reap_all_orphans_force"
+            } else {
+                "gui_m.dispatch.reap_all_orphans"
+            },
+        )
+        .to_string(),
+    }
+}
 
 pub(in crate::app) fn apply_v12_sync_action(gui: &mut GuiState, action: &GuiAction) {
     match action {
@@ -198,8 +234,11 @@ pub(super) fn try_dispatch_headless(gui: &mut GuiState, action: GuiAction) -> Di
             dry_run,
         } => {
             if dry_run {
-                gui.status_message =
-                    format!("Dry-run migrating {server_name}:{env_var} to keychain...");
+                gui.status_message = tr_fmt(
+                    gui.active_lang(),
+                    "gui_m.dispatch.migrate_secret_dry",
+                    &[("server", &server_name), ("env", &env_var)],
+                );
             } else {
                 gui.confirm_modal = Some(build_migrate_mcp_secret_confirm_modal(
                     gui.active_lang(),
@@ -216,12 +255,22 @@ pub(super) fn try_dispatch_headless(gui: &mut GuiState, action: GuiAction) -> Di
             gui.status_message = tr(gui.active_lang(), "firewall.title").to_string();
         }
         GuiAction::RequestReapAgents { action, dry_run } => {
+            let lang = gui.active_lang();
+            let action_label = format_reap_action_label(lang, &action);
             if dry_run {
-                gui.status_message = format!("Dry-run agent reap ({action:?})...");
+                gui.status_message = tr_fmt(
+                    lang,
+                    "gui_m.dispatch.reap_dry_run",
+                    &[("action", &action_label)],
+                );
             } else {
                 gui.confirm_modal = Some(GuiConfirmModal {
-                    title: tr(gui.active_lang(), "gui.modal.confirm_reap_title").to_string(),
-                    message: format!("Execute agent signal action ({action:?})?"),
+                    title: tr(lang, "gui.modal.confirm_reap_title").to_string(),
+                    message: tr_fmt(
+                        lang,
+                        "gui_m.dispatch.reap_confirm",
+                        &[("action", &action_label)],
+                    ),
                     is_danger: true,
                     requires_checkbox: false,
                     danger_acknowledged: false,
@@ -257,7 +306,11 @@ pub(super) fn try_dispatch_headless(gui: &mut GuiState, action: GuiAction) -> Di
             ));
         }
         GuiAction::DryRunRewindAgentFlightSession { session_id } => {
-            gui.status_message = format!("Dry-run rewinding {session_id}...");
+            gui.status_message = tr_fmt(
+                gui.active_lang(),
+                "gui_m.dispatch.rewind_dry_run",
+                &[("id", &session_id)],
+            );
         }
         GuiAction::ProposeSignedCleanupPlan { .. }
         | GuiAction::VerifySignedCleanupProposal { .. } => {
@@ -267,7 +320,11 @@ pub(super) fn try_dispatch_headless(gui: &mut GuiState, action: GuiAction) -> Di
             open_signed_proposal_confirm_or_feedback(gui);
         }
         GuiAction::DryRunSignedProposal { proposal_hash } => {
-            gui.status_message = format!("Dry-run proposal {proposal_hash}...");
+            gui.status_message = tr_fmt(
+                gui.active_lang(),
+                "gui_m.dispatch.proposal_dry_run",
+                &[("hash", &proposal_hash)],
+            );
         }
         GuiAction::BuildCausalForensicsGraph { .. } => {
             gui.status_message = tr(gui.active_lang(), "forensics.title").to_string();
@@ -319,9 +376,15 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                     },
                 );
             } else {
+                let lang = s.gui.active_lang();
+                let action_label = format_reap_action_label(lang, &action);
                 s.gui.confirm_modal = Some(GuiConfirmModal {
-                    title: tr(s.gui.active_lang(), "gui.modal.confirm_reap_title").to_string(),
-                    message: format!("Execute agent signal action ({action:?})?"),
+                    title: tr(lang, "gui.modal.confirm_reap_title").to_string(),
+                    message: tr_fmt(
+                        lang,
+                        "gui_m.dispatch.reap_confirm",
+                        &[("action", &action_label)],
+                    ),
                     is_danger: true,
                     requires_checkbox: false,
                     danger_acknowledged: false,

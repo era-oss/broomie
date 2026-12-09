@@ -17,7 +17,7 @@ use broomie_core::{
     CoreBackend, CoreCommand, DEFAULT_UPDATE_REPO, ThemeKind, UpdateMethod, UpdatePackage,
     global_diagnostics,
 };
-use broomie_i18n::{tr, tr_fmt};
+use broomie_i18n::{format_number, tr, tr_fmt, tr_plural_fmt};
 use rune::{
     App, AppSpec, CloseResponse, Cx, El, Env, FieldMenuRequest, PopupMenuRequest, Runtime,
     ScrollSpec, Spring, Titlebar, Tx, col, el, icon, row, text,
@@ -32,7 +32,7 @@ use crate::components::inspector::hub_tabs_bar;
 use crate::components::modals::{OverlayMenuState, mount_global_overlays};
 use crate::components::sidebar::render_sidebar;
 use crate::components::toasts::render_toast_stack;
-use crate::state::{DiskSubView, GuiAction, GuiHub, GuiSection, GuiState, format_bytes};
+use crate::state::{DiskSubView, GuiAction, GuiHub, GuiSection, GuiState, format_bytes_localized};
 use crate::theme::BroomieTheme;
 use crate::views;
 use crate::widgets::GuiHost;
@@ -521,14 +521,17 @@ fn render_irreversible_countdown_bar<S: GuiHost>(
     let k = &theme.kit;
     let secs_left = cd.remaining_ms.div_ceil(1000).max(1);
     let pct = 1.0 - (cd.remaining_ms as f32 / cd.duration_ms.max(1) as f32).clamp(0.0, 1.0);
-    let msg = tr_fmt(
+    let msg = tr_plural_fmt(
         active_lang,
-        "countdown.banner_fmt",
+        "gui_p.countdown_banner",
+        cd.item_count,
         &[
             ("label", &cd.label),
-            ("count", &cd.item_count.to_string()),
-            ("bytes", &format_bytes(cd.total_bytes)),
-            ("secs", &secs_left.to_string()),
+            (
+                "bytes",
+                &format_bytes_localized(active_lang, cd.total_bytes),
+            ),
+            ("secs", &format_number(active_lang, secs_left)),
         ],
     );
     col()

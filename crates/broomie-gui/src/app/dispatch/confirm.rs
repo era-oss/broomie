@@ -4,7 +4,7 @@ use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel}
 use broomie_core::monitor::{ForensicsRemediationAction, ReapAction};
 use broomie_core::platform::{ElevationCredential, PrivilegeLevel};
 use broomie_core::{CoreCommand, DeletionMode, UpdateProgress, UpdateStage};
-use broomie_i18n::{tr, tr_fmt};
+use broomie_i18n::{tr, tr_fmt, tr_plural_fmt};
 use rune::Tx;
 
 use crate::app::tasks::TaskSlot;
@@ -531,7 +531,11 @@ pub(in crate::app) fn execute_confirmed_action_with_basket_flag(
             s.gui.hidden_insight_running = Some(insight_id.clone());
             s.gui.last_hidden_insight_result = None;
             s.gui.busy = true;
-            s.gui.status_message = format!("Running cleanup for {label}...");
+            s.gui.status_message = tr_fmt(
+                s.gui.active_lang(),
+                "gui_m.dispatch.running_insight_cleanup",
+                &[("label", &label)],
+            );
             s.spawn_command(
                 TaskSlot::DiskInsightCleanup,
                 CoreCommand::RunHiddenSpaceInsightCleanup { insight_id, action },
@@ -1104,7 +1108,8 @@ pub(super) fn try_dispatch_headless(
                 if let Some(prompt) = gui.build_elevation_prompt_for_confirm(&modal.action) {
                     gui.widgets.clear_password();
                     gui.elevation_prompt = Some(prompt);
-                    gui.status_message = "Administrator elevation required".to_string();
+                    gui.status_message =
+                        tr(lang, "gui_m.dispatch.admin_elevation_required").to_string();
                     return DispatchOutcome::EarlyReturn;
                 }
                 if GuiState::is_irreversible_confirm_action(&modal.action) {
@@ -1133,8 +1138,11 @@ pub(super) fn try_dispatch_headless(
                 match modal.action {
                     GuiConfirmAction::UninstallApp { app_identifier, .. } => {
                         let count = selected_leftovers.as_ref().map_or(0, Vec::len);
-                        gui.status_message = format!(
-                            "Confirmed uninstall for {app_identifier} ({count} leftover item(s))..."
+                        gui.status_message = tr_plural_fmt(
+                            lang,
+                            "gui_p.confirm_uninstall_status",
+                            count,
+                            &[("app", &app_identifier)],
                         );
                     }
                     GuiConfirmAction::ApplyUpdate { force } => {
@@ -1191,68 +1199,101 @@ pub(super) fn try_dispatch_headless(
                         gui.status_message = tr(lang, "smart.override_failing").to_string();
                     }
                     GuiConfirmAction::ScrubFileMetadata { paths, dry_run } => {
-                        gui.status_message = format!(
-                            "Scrubbing metadata on {} file(s){}...",
+                        let dry = if dry_run {
+                            tr(lang, "gui_m.dispatch.dry_run_paren")
+                        } else {
+                            ""
+                        };
+                        gui.status_message = tr_plural_fmt(
+                            lang,
+                            "gui_p.scrub_metadata_running",
                             paths.len(),
-                            if dry_run { " (dry-run)" } else { "" }
+                            &[("dry", dry)],
                         );
                     }
                     GuiConfirmAction::FixSshKeyPermissions { path, dry_run } => {
-                        gui.status_message = format!(
-                            "Fixing SSH permissions on {}{}...",
-                            path.display(),
-                            if dry_run { " (dry-run)" } else { "" }
+                        let dry = if dry_run {
+                            tr(lang, "gui_m.dispatch.dry_run_paren")
+                        } else {
+                            ""
+                        };
+                        gui.status_message = tr_fmt(
+                            lang,
+                            "gui_m.dispatch.fix_ssh_status",
+                            &[("path", &path.display().to_string()), ("dry", dry)],
                         );
                     }
                     GuiConfirmAction::CleanCollectorBasket { items, mode }
                     | GuiConfirmAction::CleanLargeFiles { items, mode } => {
-                        gui.status_message = format!(
-                            "Cleaning {} basket item(s) ({})...",
+                        gui.status_message = tr_plural_fmt(
+                            lang,
+                            "gui_p.cleaning_basket_status",
                             items.len(),
-                            format_deletion_mode_localized(lang, mode)
+                            &[("mode", format_deletion_mode_localized(lang, mode))],
                         );
                     }
                     GuiConfirmAction::ApplyUniversalUpgrade { plan, dry_run } => {
-                        gui.status_message = format!(
-                            "Applying {} universal upgrade(s){}...",
+                        let dry = if dry_run {
+                            tr(lang, "gui_m.dispatch.dry_run_paren")
+                        } else {
+                            ""
+                        };
+                        gui.status_message = tr_plural_fmt(
+                            lang,
+                            "gui_p.upgrade_applying_status",
                             plan.ready_count,
-                            if dry_run { " (dry-run)" } else { "" }
+                            &[("dry", dry)],
                         );
                     }
                     GuiConfirmAction::DeleteInstallTrace { id } => {
                         gui.install_traces.retain(|t| t.id != id);
-                        gui.status_message = format!("Deleted install trace {id}");
+                        gui.status_message =
+                            tr_fmt(lang, "gui_m.dispatch.deleted_install_trace", &[("id", &id)]);
                     }
                     GuiConfirmAction::RestoreVaultEntry {
                         entry_id, dry_run, ..
                     } => {
-                        gui.status_message = format!(
-                            "Restoring vault entry {entry_id}{}...",
-                            if dry_run { " (dry-run)" } else { "" }
+                        let dry = if dry_run {
+                            tr(lang, "gui_m.dispatch.dry_run_paren")
+                        } else {
+                            ""
+                        };
+                        gui.status_message = tr_fmt(
+                            lang,
+                            "gui_m.dispatch.restoring_vault_entry",
+                            &[("id", &entry_id), ("dry", dry)],
                         );
                     }
                     GuiConfirmAction::PruneVaultExpired => {
-                        gui.status_message =
-                            "Pruning expired Recovery Vault entries...".to_string();
+                        gui.status_message = tr(lang, "gui_m.dispatch.pruning_vault").to_string();
                     }
                     GuiConfirmAction::InstallCommunityRulePack {
                         filename, dry_run, ..
                     } => {
-                        gui.status_message = format!(
-                            "Installing community rule '{filename}'{}...",
-                            if dry_run { " (dry-run)" } else { "" }
+                        let dry = if dry_run {
+                            tr(lang, "gui_m.dispatch.dry_run_paren")
+                        } else {
+                            ""
+                        };
+                        gui.status_message = tr_fmt(
+                            lang,
+                            "gui_m.dispatch.installing_community_rule",
+                            &[("filename", &filename), ("dry", dry)],
                         );
                     }
                     GuiConfirmAction::RunHiddenSpaceInsightCleanup {
                         insight_id, label, ..
                     } => {
                         if gui.hidden_insight_running.is_some() {
-                            gui.status_message =
-                                tr(gui.active_lang(), "disk.hidden_insight_busy").to_string();
+                            gui.status_message = tr(lang, "disk.hidden_insight_busy").to_string();
                         } else {
                             gui.hidden_insight_running = Some(insight_id);
                             gui.last_hidden_insight_result = None;
-                            gui.status_message = format!("Running cleanup for {label}...");
+                            gui.status_message = tr_fmt(
+                                lang,
+                                "gui_m.dispatch.running_insight_cleanup",
+                                &[("label", &label)],
+                            );
                         }
                     }
                     GuiConfirmAction::CleanItems { .. } => {
@@ -1274,14 +1315,19 @@ pub(super) fn try_dispatch_headless(
                                 attempts: 0,
                                 submitting: false,
                             });
-                            gui.status_message = "Administrator elevation required".to_string();
+                            gui.status_message =
+                                tr(lang, "gui_m.dispatch.admin_elevation_required").to_string();
                         } else {
                             gui.busy = true;
-                            gui.status_message = if enabled {
-                                "Enabling Touch ID for sudo...".to_string()
-                            } else {
-                                "Disabling Touch ID for sudo...".to_string()
-                            };
+                            gui.status_message = tr(
+                                lang,
+                                if enabled {
+                                    "gui_m.dispatch.touchid_enabling"
+                                } else {
+                                    "gui_m.dispatch.touchid_disabling"
+                                },
+                            )
+                            .to_string();
                         }
                     }
                     GuiConfirmAction::SmartCareApply { dry_run, .. } => {
@@ -1299,8 +1345,11 @@ pub(super) fn try_dispatch_headless(
                     }
                     GuiConfirmAction::RunHygieneProfile { profile_name, .. } => {
                         gui.busy = true;
-                        gui.status_message =
-                            format!("Running Auto-Hygiene profile '{profile_name}'...");
+                        gui.status_message = tr_fmt(
+                            lang,
+                            "gui_m.dispatch.running_hygiene_profile",
+                            &[("profile", &profile_name)],
+                        );
                     }
                     GuiConfirmAction::MigrateMcpSecretToKeychain {
                         server_name,
@@ -1308,16 +1357,27 @@ pub(super) fn try_dispatch_headless(
                         ..
                     } => {
                         gui.busy = true;
-                        gui.status_message =
-                            format!("Migrating {server_name}:{env_var} to OS Keychain...");
+                        gui.status_message = tr_fmt(
+                            lang,
+                            "gui_m.dispatch.migrating_mcp_secret",
+                            &[("server", &server_name), ("env", &env_var)],
+                        );
                     }
                     GuiConfirmAction::RewindAgentFlightSession { session_id, .. } => {
                         gui.busy = true;
-                        gui.status_message = format!("Rewinding flight session {session_id}...");
+                        gui.status_message = tr_fmt(
+                            lang,
+                            "gui_m.dispatch.rewinding_flight",
+                            &[("id", &session_id)],
+                        );
                     }
                     GuiConfirmAction::ApplySignedCleanupProposal { proposal_hash, .. } => {
                         gui.busy = true;
-                        gui.status_message = format!("Applying signed proposal {proposal_hash}...");
+                        gui.status_message = tr_fmt(
+                            lang,
+                            "gui_m.dispatch.applying_proposal",
+                            &[("hash", &proposal_hash)],
+                        );
                     }
                     GuiConfirmAction::DeduplicateWorktreeReflinks { .. } => {
                         gui.busy = true;
@@ -1600,7 +1660,8 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
             s.tasks.cancel_slot(TaskSlot::BlockerInspect);
             s.tasks.cancel_slot(TaskSlot::BlockerQuit);
             s.gui.busy = false;
-            s.gui.status_message = "Action cancelled".to_string();
+            s.gui.status_message =
+                tr(s.gui.active_lang(), "gui_m.dispatch.action_cancelled").to_string();
         }
         other => return DispatchOutcome::Unhandled(other),
     }

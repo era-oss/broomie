@@ -1,17 +1,20 @@
-use broomie_core::analyzer::{AppSource, InstalledApp, PersistenceCategory, PersistenceScope};
+use broomie_core::analyzer::{
+    AppSource, InstalledApp, PersistenceCategory, PersistenceScope, PupSeverity,
+};
 use broomie_core::cleaners::{AgentStorageKind, CleanerCategory, ProjectActivityStatus, RiskLevel};
 use broomie_core::monitor::{AgentRole, AgentState, BootPhaseKind};
 use broomie_core::platform::{
     DevToolchain, ElevationPlan, LinuxDistro, OsKind, PackageManager, PrivilegeLevel, TrustStatus,
 };
 use broomie_core::recovery::{
-    EncryptionStatus, PartitionScheme, Recoverability, SnapshotProvider, ValidationLevel,
+    DdrescuePhase, EncryptedContainerKind, EncryptionStatus, PartitionScheme, Recoverability,
+    SnapshotProvider, ValidationLevel, VirtualRaidLevel,
 };
 use broomie_core::{
     AutoStartBackend, AutoStartMode, BackendMode, DeletionMode, Language, OptimizationCategory,
-    OptimizationOutcome, OptimizationRisk, ScanProfile, ThemeKind,
+    OptimizationOutcome, OptimizationRisk, ProposalVerifyStatus, ScanProfile, ThemeKind,
 };
-use broomie_i18n::{tr, tr_pick};
+use broomie_i18n::{tr, tr_fmt, tr_plural_fmt};
 
 use super::GuiState;
 
@@ -81,6 +84,15 @@ pub fn format_scan_profile(profile: ScanProfile) -> &'static str {
     }
 }
 
+/// Formats a [`ScanProfile`] into a localized label.
+pub fn format_scan_profile_localized(lang: Language, profile: ScanProfile) -> &'static str {
+    match profile {
+        ScanProfile::Quick => tr(lang, "gui.cleaner.profile_quick"),
+        ScanProfile::Dev => tr(lang, "gui.cleaner.profile_dev"),
+        ScanProfile::Deep => tr(lang, "gui.cleaner.profile_deep"),
+    }
+}
+
 /// Formats a [`DeletionMode`] into a human-readable label.
 pub fn format_deletion_mode(mode: DeletionMode) -> &'static str {
     match mode {
@@ -131,12 +143,50 @@ pub fn format_cleaner_category(category: CleanerCategory) -> &'static str {
     }
 }
 
+/// Formats a [`CleanerCategory`] into a localized label.
+pub fn format_cleaner_category_localized(
+    lang: Language,
+    category: CleanerCategory,
+) -> &'static str {
+    match category {
+        CleanerCategory::System => tr(lang, "gui.cleaner.cat_system"),
+        CleanerCategory::Browser => tr(lang, "gui.cleaner.cat_browser"),
+        CleanerCategory::App => tr(lang, "gui.apps.uninstall_target_label"),
+        CleanerCategory::DevGlobal => tr(lang, "gui_m.fmt.cleaner_dev_global"),
+        CleanerCategory::DevProject => tr(lang, "gui_m.fmt.cleaner_dev_project"),
+        CleanerCategory::Privacy => tr(lang, "gui_m.fmt.cleaner_privacy"),
+        CleanerCategory::AiAgent => tr(lang, "gui.cleaner.cat_ai_agent"),
+        CleanerCategory::Remnant => tr(lang, "gui_m.fmt.cleaner_remnant"),
+        CleanerCategory::Duplicate => tr(lang, "gui.cleaner.cat_duplicate"),
+        CleanerCategory::Disk => tr(lang, "gui.cleaner.cat_disk"),
+    }
+}
+
 /// Formats a [`RiskLevel`] into a human-readable label.
 pub fn format_risk_level(risk: RiskLevel) -> &'static str {
     match risk {
         RiskLevel::Safe => "Safe",
         RiskLevel::Moderate => "Moderate",
         RiskLevel::Caution => "Caution",
+    }
+}
+
+/// Formats a [`RiskLevel`] into a localized label.
+pub fn format_risk_level_localized(lang: Language, risk: RiskLevel) -> &'static str {
+    match risk {
+        RiskLevel::Safe => tr(lang, "gui.cleaner.risk_safe"),
+        RiskLevel::Moderate => tr(lang, "gui.cleaner.risk_moderate"),
+        RiskLevel::Caution => tr(lang, "gui.cleaner.risk_caution"),
+    }
+}
+
+/// Formats a [`PupSeverity`] into a localized label.
+pub fn format_pup_severity_localized(lang: Language, severity: PupSeverity) -> &'static str {
+    match severity {
+        PupSeverity::Low => tr(lang, "uninstaller.bcu_low"),
+        PupSeverity::Medium => tr(lang, "uninstaller.bcu_medium"),
+        PupSeverity::High => tr(lang, "uninstaller.bcu_high"),
+        PupSeverity::Critical => tr(lang, "gui.dash.health_grade_critical"),
     }
 }
 
@@ -152,6 +202,21 @@ pub fn format_agent_role(role: AgentRole) -> &'static str {
         AgentRole::AcpAdapter => "ACP Adapter",
         AgentRole::SandboxRuntime => "Sandbox Runtime",
         AgentRole::AgentDaemon => "Agent Daemon",
+    }
+}
+
+/// Formats an [`AgentRole`] into a localized label.
+pub fn format_agent_role_localized(lang: Language, role: AgentRole) -> &'static str {
+    match role {
+        AgentRole::Harness => tr(lang, "gui_m.fmt.role_harness"),
+        AgentRole::McpServer => tr(lang, "gui_m.fmt.role_mcp"),
+        AgentRole::HeadlessBrowser => tr(lang, "gui_m.fmt.role_browser"),
+        AgentRole::Lsp => tr(lang, "gui_m.fmt.role_lsp"),
+        AgentRole::DevServer => tr(lang, "gui_m.fmt.role_dev_server"),
+        AgentRole::Helper => tr(lang, "gui_m.fmt.role_helper"),
+        AgentRole::AcpAdapter => tr(lang, "agents.role_acp"),
+        AgentRole::SandboxRuntime => tr(lang, "agents.role_sandbox"),
+        AgentRole::AgentDaemon => tr(lang, "agents.role_daemon"),
     }
 }
 
@@ -189,7 +254,7 @@ pub fn format_tray_tooltip(gui: &GuiState) -> String {
             format!(
                 " • {}: {}",
                 broomie_i18n::tr(lang, "analytics.total_reclaimed"),
-                format_bytes(a.total_bytes)
+                broomie_i18n::format_bytes(lang, a.total_bytes)
             )
         })
         .unwrap_or_default();
@@ -229,17 +294,21 @@ pub fn format_tray_menu_summary(gui: &GuiState) -> TrayMenuSummary {
         .space_reclaimed_analytics
         .as_ref()
         .map(|a| {
-            format!(
-                "{} ({}d): {}",
-                broomie_i18n::tr(lang, "analytics.total_reclaimed"),
-                a.days,
-                format_bytes(a.total_bytes)
+            tr_fmt(
+                lang,
+                "gui_m.tray.reclaimed_days_fmt",
+                &[
+                    ("label", broomie_i18n::tr(lang, "analytics.total_reclaimed")),
+                    ("days", &broomie_i18n::format_number(lang, a.days)),
+                    ("bytes", &broomie_i18n::format_bytes(lang, a.total_bytes)),
+                ],
             )
         })
         .unwrap_or_else(|| {
-            format!(
-                "{} (30d): —",
-                broomie_i18n::tr(lang, "analytics.total_reclaimed")
+            tr_fmt(
+                lang,
+                "gui_m.tray.reclaimed_30d_none",
+                &[("label", broomie_i18n::tr(lang, "analytics.total_reclaimed"))],
             )
         });
     let low_disk_text = gui
@@ -248,11 +317,14 @@ pub fn format_tray_menu_summary(gui: &GuiState) -> TrayMenuSummary {
         .filter(|ctx| !ctx.low_disk_alerts.is_empty())
         .map(|ctx| {
             let first = &ctx.low_disk_alerts[0];
-            format!(
-                "{}: {} ({:.0}% free)",
-                broomie_i18n::tr(lang, "smart_care.low_disk_alert"),
-                first.mount_point,
-                first.free_percent
+            tr_fmt(
+                lang,
+                "gui_m.tray.low_disk_free",
+                &[
+                    ("label", broomie_i18n::tr(lang, "smart_care.low_disk_alert")),
+                    ("mount", &first.mount_point),
+                    ("pct", &format!("{:.0}", first.free_percent)),
+                ],
             )
         });
     let daemon_text = match &gui.runtime_info.mode {
@@ -294,12 +366,37 @@ pub fn format_optimization_category(category: OptimizationCategory) -> &'static 
     }
 }
 
+/// Formats an [`OptimizationCategory`] into a localized label.
+pub fn format_optimization_category_localized(
+    lang: Language,
+    category: OptimizationCategory,
+) -> &'static str {
+    match category {
+        OptimizationCategory::Storage => tr(lang, "gui_m.fmt.opt_storage"),
+        OptimizationCategory::Filesystem => tr(lang, "gui_m.fmt.opt_filesystem"),
+        OptimizationCategory::Virtualization => tr(lang, "gui_m.fmt.opt_virtualization"),
+        OptimizationCategory::System => tr(lang, "gui.cleaner.cat_system"),
+        OptimizationCategory::Memory => tr(lang, "gui_m.fmt.opt_memory"),
+        OptimizationCategory::Container => tr(lang, "gui_m.fmt.opt_container"),
+        OptimizationCategory::Developer => tr(lang, "gui_m.fmt.opt_developer"),
+    }
+}
+
 /// Formats an [`OptimizationRisk`] into a human-readable label.
 pub fn format_optimization_risk(risk: OptimizationRisk) -> &'static str {
     match risk {
         OptimizationRisk::Safe => "Safe",
         OptimizationRisk::Moderate => "Moderate",
         OptimizationRisk::Caution => "Caution",
+    }
+}
+
+/// Formats an [`OptimizationRisk`] into a localized label.
+pub fn format_optimization_risk_localized(lang: Language, risk: OptimizationRisk) -> &'static str {
+    match risk {
+        OptimizationRisk::Safe => tr(lang, "gui.cleaner.risk_safe"),
+        OptimizationRisk::Moderate => tr(lang, "gui.cleaner.risk_moderate"),
+        OptimizationRisk::Caution => tr(lang, "gui.cleaner.risk_caution"),
     }
 }
 
@@ -313,6 +410,22 @@ pub fn format_optimization_outcome(outcome: OptimizationOutcome) -> &'static str
         OptimizationOutcome::Unavailable => "Unavailable",
         OptimizationOutcome::Attention => "Attention",
         OptimizationOutcome::Failed => "Failed",
+    }
+}
+
+/// Formats an [`OptimizationOutcome`] into a localized label.
+pub fn format_optimization_outcome_localized(
+    lang: Language,
+    outcome: OptimizationOutcome,
+) -> &'static str {
+    match outcome {
+        OptimizationOutcome::Applied => tr(lang, "proposal.status_applied"),
+        OptimizationOutcome::DryRun => tr(lang, "gui_m.fmt.opt_dry_run"),
+        OptimizationOutcome::Unchanged => tr(lang, "gui_m.fmt.opt_unchanged"),
+        OptimizationOutcome::Skipped => tr(lang, "gui.disk.outcome.skipped"),
+        OptimizationOutcome::Unavailable => tr(lang, "gui_m.fmt.opt_unavailable"),
+        OptimizationOutcome::Attention => tr(lang, "gui_m.fmt.opt_attention"),
+        OptimizationOutcome::Failed => tr(lang, "gui.disk.outcome.failed"),
     }
 }
 
@@ -334,7 +447,7 @@ pub fn format_remnant_kind_localized(
 ) -> &'static str {
     match kind {
         broomie_core::analyzer::RemnantKind::Config => tr(lang, "gui.state.config"),
-        broomie_core::analyzer::RemnantKind::Cache => tr_pick(lang, "Cache", "Bộ nhớ đệm"),
+        broomie_core::analyzer::RemnantKind::Cache => tr(lang, "gui.dev.cache"),
         broomie_core::analyzer::RemnantKind::Data => tr(lang, "gui.state.data"),
         broomie_core::analyzer::RemnantKind::Log => tr(lang, "gui.state.log"),
         broomie_core::analyzer::RemnantKind::LaunchAgent => tr(lang, "gui.state.launchagent"),
@@ -498,57 +611,42 @@ pub fn friendly_orphan_title_localized(lang: Language, app_guess: &str) -> Strin
 
 /// Formats a byte count into human-readable IEC units.
 pub fn format_bytes(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = KIB * 1024.0;
-    const GIB: f64 = MIB * 1024.0;
-    const TIB: f64 = GIB * 1024.0;
+    broomie_i18n::format_bytes(Language::En, bytes)
+}
 
-    let value = bytes as f64;
-    if value >= TIB {
-        format!("{:.2} TiB", value / TIB)
-    } else if value >= GIB {
-        format!("{:.2} GiB", value / GIB)
-    } else if value >= MIB {
-        format!("{:.1} MiB", value / MIB)
-    } else if value >= KIB {
-        format!("{:.1} KiB", value / KIB)
-    } else {
-        format!("{bytes} B")
-    }
+/// Formats a byte count into localized human-readable IEC units.
+pub fn format_bytes_localized(lang: Language, bytes: u64) -> String {
+    broomie_i18n::format_bytes(lang, bytes)
 }
 
 /// Formats a signed byte delta with explicit sign prefix.
 pub fn format_signed_bytes(delta: i64) -> String {
-    if delta < 0 {
-        format!("-{}", format_bytes(delta.unsigned_abs()))
-    } else if delta > 0 {
-        format!("+{}", format_bytes(delta.unsigned_abs()))
-    } else {
-        "0 B".to_string()
-    }
+    broomie_i18n::format_signed_bytes(Language::En, delta)
+}
+
+/// Formats a signed byte delta with locale-aware formatting.
+pub fn format_signed_bytes_localized(lang: Language, delta: i64) -> String {
+    broomie_i18n::format_signed_bytes(lang, delta)
 }
 
 /// Formats a signed 128-bit byte delta with explicit sign prefix.
 pub fn format_signed_i128_bytes(delta: i128) -> String {
-    if delta < 0 {
-        let mag = u64::try_from(delta.unsigned_abs()).unwrap_or(u64::MAX);
-        format!("-{}", format_bytes(mag))
-    } else if delta > 0 {
-        let mag = u64::try_from(delta.unsigned_abs()).unwrap_or(u64::MAX);
-        format!("+{}", format_bytes(mag))
-    } else {
-        "0 B".to_string()
-    }
+    broomie_i18n::format_signed_i128_bytes(Language::En, delta)
+}
+
+/// Formats a signed 128-bit byte delta with locale-aware formatting.
+pub fn format_signed_i128_bytes_localized(lang: Language, delta: i128) -> String {
+    broomie_i18n::format_signed_i128_bytes(lang, delta)
 }
 
 /// Formats a byte rate per second into human-readable units.
 pub fn format_rate(bytes_per_sec: f64) -> String {
-    let clamped = if bytes_per_sec.is_finite() && bytes_per_sec > 0.0 {
-        bytes_per_sec
-    } else {
-        0.0
-    };
-    format!("{}/s", format_bytes(clamped as u64))
+    broomie_i18n::format_rate(Language::En, bytes_per_sec)
+}
+
+/// Formats a byte rate per second into locale-aware units.
+pub fn format_rate_localized(lang: Language, bytes_per_sec: f64) -> String {
+    broomie_i18n::format_rate(lang, bytes_per_sec)
 }
 
 /// Formats a [`ProjectActivityStatus`] badge when present.
@@ -558,6 +656,51 @@ pub fn format_activity(activity: Option<&ProjectActivityStatus>) -> &'static str
         Some(ProjectActivityStatus::Recent { .. }) => "Recent",
         Some(ProjectActivityStatus::Active { .. }) => "Active",
         None => "Standard",
+    }
+}
+
+/// Formats a [`ProjectActivityStatus`] badge localized via `broomie-i18n`.
+pub fn format_activity_localized(
+    lang: Language,
+    activity: Option<&ProjectActivityStatus>,
+) -> &'static str {
+    match activity {
+        Some(ProjectActivityStatus::Stale { .. }) => tr(lang, "gui.dev.activity_stale"),
+        Some(ProjectActivityStatus::Recent { .. }) => tr(lang, "gui.dev.activity_recent"),
+        Some(ProjectActivityStatus::Active { .. }) => tr(lang, "gui.dev.activity_active"),
+        None => tr(lang, "gui.dev.activity_standard"),
+    }
+}
+
+/// Formats detailed project staleness status including day count or active PID count.
+pub fn format_project_staleness(
+    lang: Language,
+    activity: Option<&ProjectActivityStatus>,
+) -> String {
+    match activity {
+        Some(ProjectActivityStatus::Stale { idle_days }) => tr_fmt(
+            lang,
+            "gui_m.fmt.project_activity_stale",
+            &[
+                ("activity", format_activity_localized(lang, activity)),
+                ("days", &broomie_i18n::format_number(lang, *idle_days)),
+                ("suffix", tr(lang, "dev.inspector.stale_days_suffix")),
+            ],
+        ),
+        Some(ProjectActivityStatus::Recent { idle_days }) => tr_fmt(
+            lang,
+            "gui_m.fmt.project_activity_days",
+            &[
+                ("activity", format_activity_localized(lang, activity)),
+                ("days", &broomie_i18n::format_number(lang, *idle_days)),
+            ],
+        ),
+        Some(ProjectActivityStatus::Active { pids }) => tr_fmt(
+            lang,
+            "gui_m.fmt.project_activity_active_pid",
+            &[("pids", &broomie_i18n::format_number(lang, pids.len()))],
+        ),
+        None => format_activity_localized(lang, None).to_string(),
     }
 }
 
@@ -627,6 +770,20 @@ pub fn format_app_source(source: AppSource) -> &'static str {
         AppSource::MacAppBundle => "macOS App",
         AppSource::WindowsUninstall => "Windows App",
         AppSource::Other => "Other",
+    }
+}
+
+/// Formats an [`AppSource`] into a localized badge string.
+pub fn format_app_source_localized(lang: Language, source: AppSource) -> &'static str {
+    match source {
+        AppSource::Pacman => "Pacman",
+        AppSource::Apt => "APT",
+        AppSource::Dnf => "DNF",
+        AppSource::Flatpak => "Flatpak",
+        AppSource::Brew => "Homebrew",
+        AppSource::MacAppBundle => tr(lang, "gui_m.fmt.source_mac_app"),
+        AppSource::WindowsUninstall => tr(lang, "gui_m.fmt.source_win_app"),
+        AppSource::Other => tr(lang, "gui.dev.other"),
     }
 }
 
@@ -777,6 +934,17 @@ pub fn format_snapshot_provider(prov: SnapshotProvider) -> &'static str {
     }
 }
 
+/// Formats a [`SnapshotProvider`] into a localized backend label.
+pub fn format_snapshot_provider_localized(lang: Language, prov: SnapshotProvider) -> &'static str {
+    match prov {
+        SnapshotProvider::Snapper => tr(lang, "gui_m.fmt.snapshot_snapper"),
+        SnapshotProvider::Timeshift => tr(lang, "gui_m.fmt.snapshot_timeshift"),
+        SnapshotProvider::Zfs => tr(lang, "gui_m.fmt.snapshot_zfs"),
+        SnapshotProvider::ApfsTimeMachine => tr(lang, "gui_m.fmt.snapshot_apfs"),
+        SnapshotProvider::WindowsVss => tr(lang, "gui_m.fmt.snapshot_vss"),
+    }
+}
+
 /// Formats a [`PartitionScheme`] into a readable partition table label.
 pub fn format_partition_scheme(scheme: PartitionScheme) -> &'static str {
     match scheme {
@@ -784,6 +952,39 @@ pub fn format_partition_scheme(scheme: PartitionScheme) -> &'static str {
         PartitionScheme::Mbr => "MBR",
         PartitionScheme::Superfloppy => "Unpartitioned",
         PartitionScheme::Unknown => "Unknown Scheme",
+    }
+}
+
+/// Formats a [`PartitionScheme`] into a localized partition table label.
+pub fn format_partition_scheme_localized(lang: Language, scheme: PartitionScheme) -> &'static str {
+    match scheme {
+        PartitionScheme::Gpt => "GPT",
+        PartitionScheme::Mbr => "MBR",
+        PartitionScheme::Superfloppy => tr(lang, "gui_m.fmt.partition_unpartitioned"),
+        PartitionScheme::Unknown => tr(lang, "gui_m.fmt.partition_unknown"),
+    }
+}
+
+/// Formats an [`EncryptedContainerKind`] into a localized container label.
+pub fn format_encrypted_container_kind(
+    lang: Language,
+    kind: EncryptedContainerKind,
+) -> &'static str {
+    match kind {
+        EncryptedContainerKind::Luks2 => tr(lang, "unlock.luks2"),
+        EncryptedContainerKind::BitLocker => tr(lang, "unlock.bitlocker"),
+        EncryptedContainerKind::FileVault => tr(lang, "gui_m.fmt.container_filevault"),
+    }
+}
+
+/// Formats a [`VirtualRaidLevel`] into a clean user-facing RAID level string.
+pub const fn format_virtual_raid_level(level: VirtualRaidLevel) -> &'static str {
+    match level {
+        VirtualRaidLevel::Raid0 => "RAID 0",
+        VirtualRaidLevel::Raid1 => "RAID 1",
+        VirtualRaidLevel::Raid5 => "RAID 5",
+        VirtualRaidLevel::Raid6 => "RAID 6",
+        VirtualRaidLevel::Raid10 => "RAID 10",
     }
 }
 
@@ -809,6 +1010,16 @@ pub fn format_agent_state(state: AgentState) -> &'static str {
     }
 }
 
+/// Formats an [`AgentState`] into a localized badge string.
+pub fn format_agent_state_localized(lang: Language, state: AgentState) -> &'static str {
+    match state {
+        AgentState::Active => tr(lang, "gui.agents.active"),
+        AgentState::TrueZombie => tr(lang, "gui_m.fmt.state_true_zombie"),
+        AgentState::OrphanedHelper => tr(lang, "gui_m.fmt.state_orphaned_helper"),
+        AgentState::Runaway => tr(lang, "gui.agents.runaway"),
+    }
+}
+
 /// Formats an [`AutoStartBackend`] into an OS-native human-readable mechanism label.
 pub fn format_autostart_backend(backend: AutoStartBackend) -> &'static str {
     match backend {
@@ -825,6 +1036,15 @@ pub fn format_autostart_mode(mode: AutoStartMode) -> &'static str {
         AutoStartMode::Daemon => "Daemon (Background)",
         AutoStartMode::Gui => "Desktop App",
         AutoStartMode::Sentinel => "Sentinel Watcher",
+    }
+}
+
+/// Formats an [`AutoStartMode`] into a localized launch mode label.
+pub fn format_autostart_mode_localized(lang: Language, mode: AutoStartMode) -> &'static str {
+    match mode {
+        AutoStartMode::Daemon => tr(lang, "gui_m.fmt.autostart_daemon_full"),
+        AutoStartMode::Gui => tr(lang, "gui.dash.autostart_gui_short"),
+        AutoStartMode::Sentinel => tr(lang, "gui.dash.autostart_sentinel"),
     }
 }
 
@@ -845,13 +1065,86 @@ pub fn format_runtime_mode_badge(mode: &BackendMode) -> String {
     }
 }
 
+/// Formats a [`BackendMode`] into a localized runtime mode badge label.
+pub fn format_runtime_mode_badge_localized(lang: Language, mode: &BackendMode) -> String {
+    match mode {
+        BackendMode::Standalone => tr(lang, "hud.mode_standalone").to_string(),
+        BackendMode::Daemon {
+            pid, active_jobs, ..
+        } => {
+            let pid_str = pid.to_string();
+            if *active_jobs == 0 {
+                tr_fmt(lang, "gui_m.fmt.runtime_daemon_pid", &[("pid", &pid_str)])
+            } else {
+                tr_plural_fmt(
+                    lang,
+                    "gui_p.runtime_daemon_jobs",
+                    *active_jobs,
+                    &[("pid", &pid_str)],
+                )
+            }
+        }
+    }
+}
+
 /// Formats an elapsed duration in seconds into a compact human-readable string.
 pub fn format_elapsed_secs(elapsed_secs: u64) -> String {
+    format_elapsed_secs_localized(Language::En, elapsed_secs)
+}
+
+/// Formats an elapsed duration in seconds into a compact localized string.
+pub fn format_elapsed_secs_localized(lang: Language, elapsed_secs: u64) -> String {
     if elapsed_secs < 60 {
-        format!("{elapsed_secs}s")
+        tr_fmt(
+            lang,
+            "gui_m.fmt.elapsed_secs",
+            &[("s", &broomie_i18n::format_number(lang, elapsed_secs))],
+        )
     } else if elapsed_secs < 3600 {
-        format!("{}m {}s", elapsed_secs / 60, elapsed_secs % 60)
+        tr_fmt(
+            lang,
+            "gui_m.fmt.elapsed_mins_secs",
+            &[
+                ("m", &broomie_i18n::format_number(lang, elapsed_secs / 60)),
+                ("s", &broomie_i18n::format_number(lang, elapsed_secs % 60)),
+            ],
+        )
     } else {
-        format!("{}h {}m", elapsed_secs / 3600, (elapsed_secs % 3600) / 60)
+        tr_fmt(
+            lang,
+            "gui_m.fmt.elapsed_hours_mins",
+            &[
+                ("h", &broomie_i18n::format_number(lang, elapsed_secs / 3600)),
+                (
+                    "m",
+                    &broomie_i18n::format_number(lang, (elapsed_secs % 3600) / 60),
+                ),
+            ],
+        )
+    }
+}
+
+/// Formats a [`DdrescuePhase`] into a localized recovery phase label.
+pub fn format_ddrescue_phase_localized(lang: Language, phase: DdrescuePhase) -> &'static str {
+    match phase {
+        DdrescuePhase::Copy => tr(lang, "gui_m.ddrescue.phase_copy"),
+        DdrescuePhase::Trim => tr(lang, "gui_m.ddrescue.phase_trim"),
+        DdrescuePhase::Scrape => tr(lang, "gui_m.ddrescue.phase_scrape"),
+        DdrescuePhase::Retry => tr(lang, "gui_m.ddrescue.phase_retry"),
+        DdrescuePhase::Finished => tr(lang, "gui_m.ddrescue.phase_finished"),
+    }
+}
+
+/// Formats a [`ProposalVerifyStatus`] into a localized verification status label.
+pub fn format_proposal_verify_status_localized(
+    lang: Language,
+    status: ProposalVerifyStatus,
+) -> &'static str {
+    match status {
+        ProposalVerifyStatus::Verified => tr(lang, "gui_m.fmt.proposal_verified"),
+        ProposalVerifyStatus::UnsignedNoDeviceKey => tr(lang, "gui_m.fmt.proposal_unsigned"),
+        ProposalVerifyStatus::SignatureMismatch => tr(lang, "gui_m.fmt.proposal_sig_mismatch"),
+        ProposalVerifyStatus::HashMismatch => tr(lang, "gui_m.fmt.proposal_hash_mismatch"),
+        ProposalVerifyStatus::Expired => tr(lang, "gui_m.fmt.proposal_expired"),
     }
 }

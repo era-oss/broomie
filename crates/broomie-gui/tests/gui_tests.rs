@@ -790,7 +790,7 @@ async fn disk_refresh_populates_hidden_space_insights_and_uninstall_refs_emit_to
     assert!(state.toasts.iter().any(|t| {
         t.level == GuiToastLevel::Info
             && t.message.contains("GhostApp")
-            && t.message.contains("1 config reference(s)")
+            && t.message.contains("1 config reference")
     }));
 
     // End-to-end UninstallApp through MockCoreBackend triggers UninstallConfigRefsReady.
@@ -2458,10 +2458,7 @@ mod rune_headless_tests {
         rt.pointer_down(tx, ty);
         rt.pointer_up(tx, ty);
         rt.frame(0.0);
-        assert_eq!(
-            rt.state.status_message,
-            "Ready to trash 1 media duplicate(s)"
-        );
+        assert_eq!(rt.state.status_message, "Ready to trash 1 media duplicate");
     }
 
     #[tokio::test]
@@ -2499,9 +2496,9 @@ mod rune_headless_tests {
             "expected Sentinel status in labels: {labels:?}"
         );
         assert!(
-            labels.iter().any(|l| l.contains("Slack")
-                && l.contains("2 remnant(s)")
-                && l.contains("18.0 MiB")),
+            labels
+                .iter()
+                .any(|l| l.contains("Slack") && l.contains("2 remnants") && l.contains("18.0 MiB")),
             "expected Sentinel event details in labels: {labels:?}"
         );
 
@@ -7597,7 +7594,7 @@ fn headless_uninstall_system_app_warning_and_leftover_review_modal() {
     rt.frame(0.0);
     assert!(rt.state.confirm_modal.is_none());
     assert!(rt.state.uninstall_review.is_none());
-    assert!(rt.state.status_message.contains("1 leftover item(s)"));
+    assert!(rt.state.status_message.contains("1 leftover item"));
 }
 
 #[tokio::test]

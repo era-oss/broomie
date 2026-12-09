@@ -1,6 +1,6 @@
 use broomie_core::storage::DiskSnapshotSummary;
 use broomie_core::{HiddenSpaceInsightGuidance, Language, classify_hidden_space_insight};
-use broomie_i18n::{tr, tr_args, tr_fmt, tr_pick};
+use broomie_i18n::{format_decimal, tr, tr_args, tr_fmt, tr_plural_fmt};
 use rune::{El, Tx, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, TextInput, glyphs};
 
@@ -9,8 +9,8 @@ use crate::components::inspector::{
     empty_state, kv_row, neutral_badge, status_pill, unified_empty_state,
 };
 use crate::state::{
-    FilePickTarget, GuiAction, GuiListKind, GuiState, RmaExportFormat, format_bytes,
-    format_signed_i128_bytes,
+    FilePickTarget, GuiAction, GuiListKind, GuiState, RmaExportFormat, format_bytes_localized,
+    format_signed_i128_bytes_localized,
 };
 use crate::theme::BroomieTheme;
 use crate::views::pagination_bar_with_page_size;
@@ -236,12 +236,25 @@ fn render_smart_story_benchmark_rma_card<S: GuiHost>(
         if let Some(read_mb) = bench.sequential_read_mb_per_sec {
             let write_str = bench
                 .sequential_write_mb_per_sec
-                .map(|w| format!(" • Write: {w:.1} MB/s"))
+                .map(|w| {
+                    tr_fmt(
+                        lang,
+                        "gui_m.disk.bench_write",
+                        &[("rate", &format_decimal(lang, w, 1))],
+                    )
+                })
                 .unwrap_or_default();
             bench_col = bench_col.child(kv_row(
                 theme,
                 tr(lang, "smart_story.trim_check_btn"),
-                format!("Read: {read_mb:.1} MB/s{write_str}"),
+                tr_fmt(
+                    lang,
+                    "gui_m.disk.bench_read",
+                    &[
+                        ("rate", &format_decimal(lang, read_mb, 1)),
+                        ("write", &write_str),
+                    ],
+                ),
                 true,
             ));
         }
@@ -252,17 +265,15 @@ fn render_smart_story_benchmark_rma_card<S: GuiHost>(
     }
 
     if let Some((out_path, dev_cnt)) = state.last_rma_bundle.as_deref() {
+        let rma = tr_fmt(
+            lang,
+            "rma.export_done",
+            &[("path", &out_path.display().to_string())],
+        );
         body = body.child(
             status_pill(
                 theme,
-                format!(
-                    "{} ({dev_cnt} drive(s))",
-                    tr_fmt(
-                        lang,
-                        "rma.export_done",
-                        &[("path", &out_path.display().to_string())],
-                    )
-                ),
+                tr_plural_fmt(lang, "gui_p.disk.drives_parens", *dev_cnt, &[("rma", &rma)]),
                 k.c.success.fg,
                 k.c.success.bg,
                 k.c.success.border,
@@ -341,13 +352,21 @@ fn render_remote_ssh_card<S: GuiHost>(
                         "{}:{} ({})",
                         rep.target.host,
                         rep.target.remote_path,
-                        format_bytes(rep.tree.size_bytes)
+                        format_bytes_localized(lang, rep.tree.size_bytes)
                     ),
                     k.c.success.fg,
                     k.c.success.bg,
                     k.c.success.border,
                 ))
-                .child(neutral_badge(theme, format!("{} entries", rep.entry_count))),
+                .child(neutral_badge(
+                    theme,
+                    tr_plural_fmt(
+                        lang,
+                        "gui_p.core.entries_count",
+                        usize::try_from(rep.entry_count).unwrap_or(usize::MAX),
+                        &[],
+                    ),
+                )),
         );
     }
 
@@ -585,7 +604,7 @@ fn render_hidden_space_insights_card<S: GuiHost>(
                 tr_args(
                     lang,
                     "gui.disk.freed",
-                    &[&format_bytes(res.reclaimed_bytes)],
+                    &[&format_bytes_localized(lang, res.reclaimed_bytes)],
                 ),
             ));
         }
@@ -732,7 +751,7 @@ fn render_hidden_space_insights_card<S: GuiHost>(
                     .center_y()
                     .flex_wrap()
                     .child(
-                        text(format_bytes(ins.size_bytes))
+                        text(format_bytes_localized(lang, ins.size_bytes))
                             .font(theme.ty_mono_num)
                             .color(k.c.text_accent),
                     )
@@ -745,7 +764,7 @@ fn render_hidden_space_insights_card<S: GuiHost>(
             .label(format!(
                 "{} — {} — {} — {}",
                 ins.label,
-                format_bytes(ins.size_bytes),
+                format_bytes_localized(lang, ins.size_bytes),
                 p_str,
                 ins.hint
             ))
@@ -771,7 +790,7 @@ fn render_hidden_space_insights_card<S: GuiHost>(
                 ));
             }
             HiddenSpaceInsightGuidance::ManualOnly { note_en, note_vi } => {
-                let note = tr_pick(lang, note_en, note_vi);
+                let note = lang.pick(note_en, note_vi);
                 item_col = item_col.child(
                     text(note)
                         .font(k.ty.small)
@@ -839,7 +858,7 @@ fn render_package_lens_card<S: GuiHost>(
                     "{}: {} ({})",
                     tr(lang, "pkg_lens.packaged"),
                     rep.pkg_owned_files,
-                    format_bytes(rep.pkg_owned_bytes)
+                    format_bytes_localized(lang, rep.pkg_owned_bytes)
                 ),
                 k.c.info.fg,
                 k.c.info.bg,
@@ -851,7 +870,7 @@ fn render_package_lens_card<S: GuiHost>(
                     "{}: {} ({})",
                     tr(lang, "pkg_lens.unpackaged"),
                     rep.unpackaged_files,
-                    format_bytes(rep.unpackaged_bytes)
+                    format_bytes_localized(lang, rep.unpackaged_bytes)
                 ),
                 k.c.warning.fg,
                 k.c.warning.bg,
@@ -891,7 +910,10 @@ fn render_package_lens_card<S: GuiHost>(
                             text(tr_args(
                                 lang,
                                 "gui.disk.files",
-                                &[&pkg.file_count.to_string(), &format_bytes(pkg.total_bytes)],
+                                &[
+                                    &pkg.file_count.to_string(),
+                                    &format_bytes_localized(lang, pkg.total_bytes),
+                                ],
                             ))
                             .font(theme.ty_mono_num)
                             .color(k.c.text_accent),
@@ -928,7 +950,7 @@ fn render_package_lens_card<S: GuiHost>(
                                 .min_w(0.0),
                         )
                         .child(
-                            text(format_bytes(entry.size_bytes))
+                            text(format_bytes_localized(lang, entry.size_bytes))
                                 .font(theme.ty_mono_num)
                                 .color(k.c.warning.fg),
                         ),
@@ -998,9 +1020,9 @@ fn render_volume_breakdown_card<S: GuiHost>(
                     bd.mount_point.display(),
                     bd.filesystem,
                     tr(lang, "gui.disk.used"),
-                    format_bytes(bd.used_bytes),
-                    format_bytes(bd.total_bytes),
-                    format_bytes(bd.available_bytes),
+                    format_bytes_localized(lang, bd.used_bytes),
+                    format_bytes_localized(lang, bd.total_bytes),
+                    format_bytes_localized(lang, bd.available_bytes),
                     tr(lang, "gui.disk.avail"),
                 ),
                 true,
@@ -1008,46 +1030,54 @@ fn render_volume_breakdown_card<S: GuiHost>(
             .child(kv_row(
                 theme,
                 tr(lang, "space_lens.scanned"),
-                format_bytes(bd.scanned_bytes),
+                format_bytes_localized(lang, bd.scanned_bytes),
                 true,
             ))
             .child(kv_row(
                 theme,
                 tr(lang, "space_lens.purgeable"),
-                format_bytes(bd.purgeable_bytes),
+                format_bytes_localized(lang, bd.purgeable_bytes),
                 true,
             ))
             .child(kv_row(
                 theme,
                 tr(lang, "space_lens.apfs_snapshots"),
-                format!(
-                    "{} ({} snapshot)",
-                    format_bytes(bd.apfs_local_snapshots_bytes),
-                    bd.apfs_snapshots.len()
+                tr_plural_fmt(
+                    lang,
+                    "gui_p.disk.snapshots_paren",
+                    bd.apfs_snapshots.len(),
+                    &[(
+                        "bytes",
+                        &format_bytes_localized(lang, bd.apfs_local_snapshots_bytes),
+                    )],
                 ),
                 true,
             ))
             .child(kv_row(
                 theme,
                 tr(lang, "space_lens.other_volumes"),
-                format_bytes(bd.container_other_volumes_bytes),
+                format_bytes_localized(lang, bd.container_other_volumes_bytes),
                 true,
             ))
             .child(kv_row(
                 theme,
                 tr(lang, "space_lens.unreadable_hidden"),
-                format_bytes(bd.unreadable_or_hidden_bytes),
+                format_bytes_localized(lang, bd.unreadable_or_hidden_bytes),
                 true,
             ));
         for snap in &bd.apfs_snapshots {
             let est = snap
                 .estimated_bytes
-                .map(format_bytes)
+                .map(|b| format_bytes_localized(lang, b))
                 .unwrap_or_else(|| "—".to_string());
             body = body.child(
-                text(format!("APFS Snapshot: {} ({est})", snap.name))
-                    .font(k.ty.mono)
-                    .color(k.c.text_muted),
+                text(tr_fmt(
+                    lang,
+                    "gui_m.disk.apfs_snap_row",
+                    &[("name", &snap.name), ("est", &est)],
+                ))
+                .font(k.ty.mono)
+                .color(k.c.text_muted),
             );
         }
         if let Some(ref btrfs) = bd.btrfs_audit {
@@ -1150,8 +1180,8 @@ fn render_volume_breakdown_card<S: GuiHost>(
                             &qg.qgroupid,
                             format!(
                                 "rfer {} • excl {} ({})",
-                                format_bytes(qg.rfer_bytes),
-                                format_bytes(qg.excl_bytes),
+                                format_bytes_localized(lang, qg.rfer_bytes),
+                                format_bytes_localized(lang, qg.excl_bytes),
                                 qg.subvolume_path.as_deref().unwrap_or("—")
                             ),
                             true,
@@ -1177,29 +1207,33 @@ fn render_volume_breakdown_card<S: GuiHost>(
                 .child(kv_row(
                     theme,
                     tr(lang, "space_lens.cloud_apparent"),
-                    format_bytes(rec.cloud_placeholder_apparent_bytes),
+                    format_bytes_localized(lang, rec.cloud_placeholder_apparent_bytes),
                     true,
                 ))
                 .child(kv_row(
                     theme,
                     tr(lang, "space_lens.unreadable_est"),
-                    format!(
-                        "{} ({} dirs)",
-                        format_bytes(rec.permission_denied_estimated_bytes),
-                        rec.permission_denied_count
+                    tr_plural_fmt(
+                        lang,
+                        "gui_p.disk.dirs_paren",
+                        usize::try_from(rec.permission_denied_count).unwrap_or(usize::MAX),
+                        &[(
+                            "bytes",
+                            &format_bytes_localized(lang, rec.permission_denied_estimated_bytes),
+                        )],
                     ),
                     true,
                 ))
                 .child(kv_row(
                     theme,
                     tr(lang, "space_lens.sparse_clone_delta"),
-                    format_signed_i128_bytes(rec.sparse_clone_hardlink_delta_bytes),
+                    format_signed_i128_bytes_localized(lang, rec.sparse_clone_hardlink_delta_bytes),
                     true,
                 ))
                 .child(kv_row(
                     theme,
                     tr(lang, "space_lens.unexplained_residual"),
-                    format_bytes(rec.unexplained_residual_bytes),
+                    format_bytes_localized(lang, rec.unexplained_residual_bytes),
                     true,
                 ));
         }
@@ -1213,12 +1247,24 @@ fn render_volume_breakdown_card<S: GuiHost>(
                 .child(kv_row(
                     theme,
                     tr(lang, "btrfs.compsize_ratio"),
-                    format!(
-                        "{:.1}% • {} disk / {} uncompressed ({})",
-                        comp.compression_ratio * 100.0,
-                        format_bytes(comp.disk_compressed_bytes),
-                        format_bytes(comp.uncompressed_bytes),
-                        comp.source
+                    tr_fmt(
+                        lang,
+                        "gui_m.disk.btrfs_comp_summary",
+                        &[
+                            (
+                                "pct",
+                                &format_decimal(lang, comp.compression_ratio * 100.0, 1),
+                            ),
+                            (
+                                "disk",
+                                &format_bytes_localized(lang, comp.disk_compressed_bytes),
+                            ),
+                            (
+                                "uncomp",
+                                &format_bytes_localized(lang, comp.uncompressed_bytes),
+                            ),
+                            ("src", &comp.source),
+                        ],
                     ),
                     true,
                 ));
@@ -1267,7 +1313,7 @@ fn render_disk_snapshots_panel<S: GuiHost>(
     let pair_after_opt = local.pair_after_id;
     let chosen_label: Option<String> = SNAPSHOT_LABEL_PRESETS
         .get(preset_idx)
-        .and_then(|(val, _, _)| val.map(str::to_string));
+        .and_then(|(val, _)| val.map(str::to_string));
 
     let save_label = chosen_label.clone();
     let save_btn = Button::new(tr(lang, "snapshot.save"))
@@ -1364,9 +1410,9 @@ fn render_disk_snapshots_panel<S: GuiHost>(
                 .font(k.ty.small_medium)
                 .color(k.c.text_muted),
         );
-    for (idx, (_, en_lbl, vi_lbl)) in SNAPSHOT_LABEL_PRESETS.iter().enumerate() {
+    for (idx, (_, lbl_key)) in SNAPSHOT_LABEL_PRESETS.iter().enumerate() {
         let active = preset_idx == idx;
-        let lbl = tr_pick(lang, en_lbl, vi_lbl);
+        let lbl = tr(lang, lbl_key);
         label_bar = label_bar.child(
             Button::new(lbl)
                 .variant(if active {
@@ -1440,7 +1486,10 @@ fn render_disk_snapshots_panel<S: GuiHost>(
                         .center_y()
                         .flex_wrap()
                         .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
-                        .child(neutral_badge(theme, format_bytes(snap.total_bytes))),
+                        .child(neutral_badge(
+                            theme,
+                            format_bytes_localized(lang, snap.total_bytes),
+                        )),
                 )
                 .child(
                     text(tr_args(
@@ -1511,7 +1560,7 @@ fn render_disk_snapshots_panel<S: GuiHost>(
                     format!(
                         "{title} ({}) • {}",
                         snap.root_path,
-                        format_bytes(snap.total_bytes)
+                        format_bytes_localized(lang, snap.total_bytes)
                     ),
                     row_body,
                 )
@@ -1546,9 +1595,9 @@ fn render_disk_snapshots_panel<S: GuiHost>(
                 tr(lang, "snapshot.diff"),
                 format!(
                     "{} → {} ({})",
-                    format_bytes(diff.before_total_bytes),
-                    format_bytes(diff.after_total_bytes),
-                    format_signed_i128_bytes(diff.net_delta_bytes)
+                    format_bytes_localized(lang, diff.before_total_bytes),
+                    format_bytes_localized(lang, diff.after_total_bytes),
+                    format_signed_i128_bytes_localized(lang, diff.net_delta_bytes)
                 ),
                 true,
             ));
@@ -1575,7 +1624,7 @@ fn render_disk_snapshots_panel<S: GuiHost>(
                                 .min_w(0.0),
                         )
                         .child(
-                            text(format_signed_i128_bytes(g.delta_bytes))
+                            text(format_signed_i128_bytes_localized(lang, g.delta_bytes))
                                 .font(theme.ty_mono_num)
                                 .color(k.c.warning.fg),
                         ),
@@ -1605,7 +1654,7 @@ fn render_disk_snapshots_panel<S: GuiHost>(
                                 .min_w(0.0),
                         )
                         .child(
-                            text(format_signed_i128_bytes(sh.delta_bytes))
+                            text(format_signed_i128_bytes_localized(lang, sh.delta_bytes))
                                 .font(theme.ty_mono_num)
                                 .color(k.c.success.fg),
                         ),
@@ -1619,7 +1668,11 @@ fn render_disk_snapshots_panel<S: GuiHost>(
         body = body.child(kv_row(
             theme,
             tr(lang, "snapshot.export_ncdu"),
-            format!("{} ({})", out_path.display(), format_bytes(*bytes)),
+            format!(
+                "{} ({})",
+                out_path.display(),
+                format_bytes_localized(lang, *bytes)
+            ),
             true,
         ));
     }
@@ -1878,14 +1931,14 @@ fn render_snapshot_pair_diff_selector<S: GuiHost>(
                     MetricTile::new(
                         "disk-pair-delta-bytes",
                         format!("{b_lbl} → {a_lbl}"),
-                        format_signed_i128_bytes(byte_delta),
+                        format_signed_i128_bytes_localized(lang, byte_delta),
                     )
                     .size(MetricTileSize::Compact)
                     .accent(delta_color)
                     .detail(format!(
                         "{} → {}",
-                        format_bytes(before_snap.total_bytes),
-                        format_bytes(after_snap.total_bytes)
+                        format_bytes_localized(lang, before_snap.total_bytes),
+                        format_bytes_localized(lang, after_snap.total_bytes)
                     ))
                     .build(theme),
                 )

@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::path::PathBuf;
 
 use broomie_core::{DeletionMode, Language};
-use broomie_i18n::{tr, tr_args, tr_fmt};
+use broomie_i18n::{format_date, tr, tr_args, tr_plural_fmt};
 use rune::{Align, El, Tx, col, el, row, text};
 use rune_kit::{
     Button, ButtonVariant, Cell, Checkbox, ControlSize, IconButton, IconButtonVariant, RollingText,
@@ -23,7 +23,8 @@ use crate::components::inspector::{
 use crate::components::skeleton::skeleton_table_rows;
 use crate::state::{
     AgeThresholdFilter, GUI_LARGE_FILE_THRESHOLDS_MB, GuiAction, GuiState, LargeFileCategory,
-    LargeFileSortBy, format_bytes, format_compact_parent_path, is_likely_protected_large_path,
+    LargeFileSortBy, format_bytes_localized, format_compact_parent_path,
+    is_likely_protected_large_path,
 };
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
@@ -84,7 +85,7 @@ pub fn render_sticky_large_old_dock<S: GuiHost>(
     let mut leading_el = row().min_w(0.0).gap(8.0).center_y();
     let total_rolling = RollingText::new(
         "disk-large-total-rolling",
-        format_bytes(stats.selected_local_bytes),
+        format_bytes_localized(lang, stats.selected_local_bytes),
     )
     .font(k.ty.ui_medium)
     .color(if stats.selected_count > 0 {
@@ -401,7 +402,7 @@ pub(super) fn render_large_old<S: GuiHost>(
             "gui.cleaner.selected",
             &[&stats.selected_count.to_string()],
         ),
-        format_bytes(stats.selected_local_bytes),
+        format_bytes_localized(lang, stats.selected_local_bytes),
     );
     let large_sel_header = list_selection_header(
         theme,
@@ -614,7 +615,7 @@ pub(super) fn render_large_old<S: GuiHost>(
                             .color(theme_cell.kit.c.text_base),
                         )
                         .child(
-                            text(entry.modified_at.format("%Y-%m-%d").to_string())
+                            text(format_date(cell_lang, entry.modified_at))
                                 .font(theme_cell.kit.ty.small)
                                 .color(theme_cell.kit.c.text_muted),
                         ),
@@ -634,14 +635,14 @@ pub(super) fn render_large_old<S: GuiHost>(
                                     text(tr_args(
                                         cell_lang,
                                         "gui.disk.cloud_size_suffix",
-                                        &[&format_bytes(entry.size_bytes)],
+                                        &[&format_bytes_localized(cell_lang, entry.size_bytes)],
                                     ))
                                     .font(theme_cell.kit.ty.small)
                                     .color(theme_cell.kit.c.text_muted),
                                 ),
                         )
                     } else {
-                        Cell::text(format_bytes(entry.local_bytes()))
+                        Cell::text(format_bytes_localized(cell_lang, entry.local_bytes()))
                             .mono()
                             .color(accent)
                     }
@@ -807,14 +808,14 @@ pub(super) fn render_large_old<S: GuiHost>(
                             if is_cloud {
                                 tr(lang, "gui.disk.cloud_only_local_zero").to_string()
                             } else {
-                                format_bytes(entry.local_bytes())
+                                format_bytes_localized(lang, entry.local_bytes())
                             },
                             true,
                         ))
                         .child(kv_row(
                             theme,
                             tr(lang, "gui.disk.age_field"),
-                            tr_args(lang, "gui.disk.day_s", &[&entry.age_days.to_string()]),
+                            tr_plural_fmt(lang, "gui_p.disk.days", entry.age_days as usize, &[]),
                             true,
                         ))
                         .child(kv_row(
@@ -872,8 +873,8 @@ fn render_large_files_histogram_card<S: GuiHost>(
         Some(theme.chart_palette[0]),
         chart_hovered,
         move |v| {
-            let n = v.round().max(0.0) as u32;
-            tr_fmt(lang, "gui.disk.file_s", &[("n", &n.to_string())])
+            let n = v.round().max(0.0) as usize;
+            tr_plural_fmt(lang, "gui_p.disk.files", n, &[])
         },
         |s: &mut S, idx| {
             update_disk_local(s.gui(), |entry| {
@@ -916,7 +917,7 @@ fn render_large_files_histogram_card<S: GuiHost>(
                 "{} ({} · {})",
                 large_size_bucket_label(idx),
                 counts[idx],
-                format_bytes(bucket_bytes[idx])
+                format_bytes_localized(lang, bucket_bytes[idx])
             )
         } else {
             format!("{} (0)", large_size_bucket_label(idx))

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use broomie_core::Language;
 use broomie_core::analyzer::{DiskColorMode, DiskSizeBasis, NodeProvenanceFlags};
-use broomie_i18n::{tr, tr_args, tr_fmt, tr_pick};
+use broomie_i18n::{format_date, tr, tr_args, tr_fmt, tr_plural_fmt};
 use chrono::Utc;
 use rune::{El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{
@@ -16,7 +16,7 @@ use crate::components::inspector::{bento_card, neutral_badge, status_pill, unifi
 use crate::components::skeleton::{skeleton_table_rows, skeleton_treemap};
 use crate::state::{
     BasketPathStatus, DiskSortBy, DiskSubView, GUI_LIST_PAGE_SIZE, GuiAction, GuiListKind,
-    GuiState, SpaceLensViewMode, format_bytes,
+    GuiState, SpaceLensViewMode, format_bytes_localized,
 };
 use crate::theme::BroomieTheme;
 use crate::views::{pagination_bar, pagination_bar_with_page_size};
@@ -168,8 +168,8 @@ fn render_space_lens_top_strip<S: GuiHost>(
             let vol_title = format!("{}{}", vol.name, ro_tag);
             let vol_usage = format!(
                 "{}/{}",
-                format_bytes(vol.used_bytes),
-                format_bytes(vol.total_bytes)
+                format_bytes_localized(lang, vol.used_bytes),
+                format_bytes_localized(lang, vol.total_bytes)
             );
             let label = format!("{vol_title} ({vol_usage})");
             vol_row = vol_row.child(
@@ -293,7 +293,6 @@ fn render_space_lens_top_strip<S: GuiHost>(
     if let Some(extras) = &state.disk_tree_extras
         && extras.permission_denied_count > 0
     {
-        let denied_cnt = extras.permission_denied_count.to_string();
         let banner = row()
             .key("disk-fda-banner")
             .role("status")
@@ -307,10 +306,11 @@ fn render_space_lens_top_strip<S: GuiHost>(
             .fill(k.c.warning.bg)
             .border(1.0, k.c.warning.border)
             .child(
-                text(tr_fmt(
+                text(tr_plural_fmt(
                     lang,
-                    "space_lens.fda_unreadable_banner",
-                    &[("count", &denied_cnt)],
+                    "gui_p.disk.fda_unreadable",
+                    usize::try_from(extras.permission_denied_count).unwrap_or(usize::MAX),
+                    &[],
                 ))
                 .font(k.ty.small_medium)
                 .color(k.c.warning.fg)
@@ -411,7 +411,7 @@ fn render_age_mime_and_hooks_strip<S: GuiHost>(
             cell.year,
             cell.month,
             cell.file_count,
-            format_bytes(cell.bytes)
+            format_bytes_localized(lang, cell.bytes)
         );
         age_row = age_row.child(
             Button::new(lbl)
@@ -440,7 +440,7 @@ fn render_age_mime_and_hooks_strip<S: GuiHost>(
         let active = state.disk_selected_mime_group.as_deref() == Some(entry.mime_group.as_str());
         let metric_part = format!(
             "{} ({:.1}%)",
-            format_bytes(entry.bytes),
+            format_bytes_localized(lang, entry.bytes),
             entry.ratio * 100.0
         );
         let label = format!("{} • {metric_part}", entry.mime_group);
@@ -836,7 +836,7 @@ pub(super) fn render_space_lens<S: GuiHost>(
         .disk_tree
         .as_ref()
         .map(|t| t.name.as_str())
-        .unwrap_or_else(|| tr_pick(lang, "Root", "Thư mục gốc"));
+        .unwrap_or_else(|| tr(lang, "gui.disk.root"));
     let root_crumb_display = truncate_middle_for_ui(root_crumb_full, 28);
     let mut crumbs = row()
         .key("disk-breadcrumbs")
@@ -926,7 +926,7 @@ pub(super) fn render_space_lens<S: GuiHost>(
                 text(format!(
                     "{}: {} — {}",
                     tr(lang, "worktree.reflink_overlay"),
-                    format_bytes(reflink_reclaimable_bytes),
+                    format_bytes_localized(lang, reflink_reclaimable_bytes),
                     tr(lang, "worktree.dedupe_zero_loss")
                 ))
                 .font(k.ty.small)
@@ -1276,7 +1276,7 @@ pub(super) fn render_space_lens<S: GuiHost>(
                         let is_cloud = state
                             .disk_node_provenance(child)
                             .contains(NodeProvenanceFlags::CLOUD_PLACEHOLDER);
-                        let size_str = format_bytes(bytes);
+                        let size_str = format_bytes_localized(lang, bytes);
                         let mut row_content = col().w_full().min_w(0.0).gap(3.0).child(
                             row()
                                 .w_full()
@@ -1305,14 +1305,15 @@ pub(super) fn render_space_lens<S: GuiHost>(
                             row_content = row_content.child(
                                 status_pill(
                                     theme,
-                                    "[Cloud-only]",
+                                    tr(lang, "gui_m.disk.cloud_only_tag"),
                                     k.c.info.fg,
                                     k.c.info.bg,
                                     k.c.info.border,
                                 )
-                                .label(format!(
-                                    "[Cloud-only]: {}",
-                                    tr(lang, "space_lens.prov_cloud_placeholder_tip")
+                                .label(tr_fmt(
+                                    lang,
+                                    "gui_m.disk.cloud_only_tip",
+                                    &[("tip", tr(lang, "space_lens.prov_cloud_placeholder_tip"))],
                                 )),
                             );
                         }
@@ -1368,7 +1369,7 @@ pub(super) fn render_space_lens<S: GuiHost>(
                             ".{} ({} • {})",
                             ext.extension,
                             ext.file_count,
-                            format_bytes(ext.total_bytes)
+                            format_bytes_localized(lang, ext.total_bytes)
                         ))
                         .variant(if active_ext {
                             ButtonVariant::Submit
@@ -1454,7 +1455,7 @@ pub(super) fn render_space_lens<S: GuiHost>(
                                     .min_w(0.0),
                             )
                             .child(
-                                text(format_bytes(bytes))
+                                text(format_bytes_localized(lang, bytes))
                                     .key(format!("disk-flat-size-{fidx}"))
                                     .font(theme.ty_mono_num)
                                     .color(k.c.text_accent)
@@ -1675,7 +1676,7 @@ pub(super) fn render_space_lens<S: GuiHost>(
 
             let mod_str = child
                 .modified_at
-                .map(|m| m.format("%Y-%m-%d").to_string())
+                .map(|m| format_date(lang, m))
                 .unwrap_or_else(|| "—".to_string());
             let items_count = child.file_count + child.dir_count;
 
@@ -1711,7 +1712,7 @@ pub(super) fn render_space_lens<S: GuiHost>(
                 );
             }
             title_row = title_row.child(
-                text(format_bytes(child_bytes))
+                text(format_bytes_localized(lang, child_bytes))
                     .key(format!("disk-tree-size-{idx}"))
                     .font(theme.ty_mono_num)
                     .color(k.c.text_base)
@@ -1841,7 +1842,7 @@ pub(super) fn render_space_lens<S: GuiHost>(
                 .label(format!(
                     "{} ({}, {:.0}%)",
                     child.name,
-                    format_bytes(child_bytes),
+                    format_bytes_localized(lang, child_bytes),
                     pct * 100.0
                 ))
                 .w_full()
@@ -1932,7 +1933,7 @@ pub(super) fn render_space_lens<S: GuiHost>(
             &active.name,
             Some(format!(
                 "{} • {}",
-                format_bytes(state.disk_size_basis.node_bytes(active)),
+                format_bytes_localized(lang, state.disk_size_basis.node_bytes(active)),
                 truncate_middle_for_ui(&active.path.display().to_string(), 56)
             )),
             None,

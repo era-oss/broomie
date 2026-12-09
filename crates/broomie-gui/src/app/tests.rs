@@ -13097,7 +13097,7 @@ async fn gui_mixed_trash_and_coredump_confirm_warning_and_explicit_consent() {
             .as_ref()
             .unwrap()
             .message
-            .contains("move 1 user item(s) to Trash")
+            .contains("move 1 user item to Trash")
     );
     let mut modal_rt = new_headless_runtime(rt.state.gui.clone(), (1280.0, 900.0));
     modal_rt.frame(0.0);

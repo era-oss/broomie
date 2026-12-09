@@ -2,7 +2,7 @@
 //! progress -> SHA-256 verify -> atomic install -> Restart Now), 12-hour cached GitHub
 //! Releases check, install-method detection, and release notes.
 
-use broomie_core::{UpdateCheckResult, UpdateMethod, UpdateSigningOutcome, UpdateStage};
+use broomie_core::{Language, UpdateCheckResult, UpdateMethod, UpdateSigningOutcome, UpdateStage};
 use broomie_i18n::tr;
 use chrono::Utc;
 use rune::{Cx, El, Tx, col, row, text};
@@ -13,22 +13,26 @@ use crate::components::inspector::{
     neutral_badge, section_card, status_pill,
 };
 use crate::components::markdown::render_markdown;
-use crate::state::{GuiAction, GuiState, TaskSlot, format_bytes};
+use crate::state::{GuiAction, GuiState, TaskSlot, format_bytes_localized};
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
 
-fn format_remaining_cooldown(upd: &UpdateCheckResult) -> String {
+fn format_remaining_cooldown(lang: Language, upd: &UpdateCheckResult) -> String {
     let Some(next_at) = upd.next_check_at else {
         return "—".to_string();
     };
     let delta = next_at.signed_duration_since(Utc::now());
     let secs = delta.num_seconds();
     if secs <= 0 {
-        return "0h 00m".to_string();
+        return broomie_i18n::tr(lang, "gui_m.update.cooldown_zero").to_string();
     }
     let hours = secs / 3600;
     let mins = (secs % 3600) / 60;
-    format!("{hours}h {mins:02}m")
+    broomie_i18n::tr_fmt(
+        lang,
+        "gui_m.update.cooldown_fmt",
+        &[("h", &hours.to_string()), ("m", &format!("{mins:02}"))],
+    )
 }
 
 pub fn render<S: GuiHost>(
@@ -176,7 +180,9 @@ pub fn render<S: GuiHost>(
         };
         let (planned_asset, _, planned_size) = state.planned_update_asset_display(upd);
         let detail = match (planned_asset, planned_size) {
-            (Some(name), Some(sz)) if sz > 0 => format!("{name} ({})", format_bytes(sz)),
+            (Some(name), Some(sz)) if sz > 0 => {
+                format!("{name} ({})", format_bytes_localized(lang, sz))
+            }
             (Some(name), _) => name,
             _ => tr(
                 lang,
@@ -342,10 +348,12 @@ pub fn render<S: GuiHost>(
         let bytes_line = match progress.total_bytes {
             Some(total) if progress.stage == UpdateStage::Downloading => format!(
                 "{} / {}",
-                format_bytes(progress.downloaded_bytes),
-                format_bytes(total)
+                format_bytes_localized(lang, progress.downloaded_bytes),
+                format_bytes_localized(lang, total)
             ),
-            _ if progress.downloaded_bytes > 0 => format_bytes(progress.downloaded_bytes),
+            _ if progress.downloaded_bytes > 0 => {
+                format_bytes_localized(lang, progress.downloaded_bytes)
+            }
             _ => String::new(),
         };
         let mut prog_col = col()
@@ -559,9 +567,9 @@ pub fn render<S: GuiHost>(
 
         let last_checked_str = upd
             .checked_at
-            .map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string())
+            .map(|dt| broomie_i18n::format_datetime(lang, dt))
             .unwrap_or_else(|| "—".to_string());
-        let cooldown_str = format_remaining_cooldown(upd);
+        let cooldown_str = format_remaining_cooldown(lang, upd);
 
         let mut rate_col = col()
             .w_full()
@@ -636,7 +644,9 @@ pub fn render<S: GuiHost>(
         let (planned_asset_name, planned_sha_url, planned_asset_size) =
             state.planned_update_asset_display(upd);
         let asset_display = match (planned_asset_name.as_deref(), planned_asset_size) {
-            (Some(name), Some(sz)) if sz > 0 => format!("{name} ({})", format_bytes(sz)),
+            (Some(name), Some(sz)) if sz > 0 => {
+                format!("{name} ({})", format_bytes_localized(lang, sz))
+            }
             (Some(name), _) => name.to_string(),
             _ => "—".to_string(),
         };

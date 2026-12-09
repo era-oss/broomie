@@ -93,23 +93,28 @@ pub(crate) fn pagination_bar_with_page_size<S: GuiHost>(
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_muted)
         .child(
-            text(
-                broomie_i18n::tr_args(
-                    lang,
-                    "gui.views.showing_of",
-                    &[&(start + 1).to_string(), &end.to_string()],
-                )
-                .replace("{total_items}", &total_items.to_string()),
-            )
+            text(broomie_i18n::tr_fmt(
+                lang,
+                "gui_m.views.showing_of",
+                &[
+                    ("start", &(start + 1).to_string()),
+                    ("end", &end.to_string()),
+                    ("total", &total_items.to_string()),
+                ],
+            ))
             .font(k.ty.small_medium)
             .color(k.c.text_muted),
         )
         .child(spacer())
         .child(
-            text(
-                broomie_i18n::tr_args(lang, "gui.views.page", &[&(page + 1).to_string()])
-                    .replace("{total_pages}", &total_pages.to_string()),
-            )
+            text(broomie_i18n::tr_fmt(
+                lang,
+                "gui_m.views.page_of",
+                &[
+                    ("page", &(page + 1).to_string()),
+                    ("total", &total_pages.to_string()),
+                ],
+            ))
             .font(k.ty.small)
             .color(k.c.text_faint),
         )

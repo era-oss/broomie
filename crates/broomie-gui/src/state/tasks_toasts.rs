@@ -11,7 +11,7 @@ use broomie_core::{
 };
 use broomie_i18n::{tr, tr_fmt};
 
-use super::formatting::{format_bytes, now_epoch_ms};
+use super::formatting::{format_bytes_localized, now_epoch_ms};
 use super::modals::{GuiToast, GuiToastLevel, build_daemon_busy_force_update_modal};
 use super::palette::{GuiListKind, GuiSection, SettingsTab};
 use super::permissions::{PermissionId, PermissionStatus, baseline_for_profile_with_touchid};
@@ -1106,8 +1106,8 @@ impl GuiState {
                         lang,
                         "tasks.update_downloading",
                         &[
-                            ("done", &format_bytes(p.downloaded_bytes)),
-                            ("total", &format_bytes(total)),
+                            ("done", &format_bytes_localized(lang, p.downloaded_bytes)),
+                            ("total", &format_bytes_localized(lang, total)),
                         ],
                     ),
                     _ => tr(lang, p.stage.i18n_key()).to_string(),

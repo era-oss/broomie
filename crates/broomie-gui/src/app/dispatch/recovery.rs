@@ -5,7 +5,7 @@ use broomie_core::recovery::{
     SecretRecoveryKey, UnlockCredential,
 };
 use broomie_core::{CoreCommand, Language};
-use broomie_i18n::{tr, tr_fmt};
+use broomie_i18n::{tr, tr_fmt, tr_plural_fmt};
 use rune::Tx;
 
 use crate::app::tasks::{SpawnOutcome, TaskSlot};
@@ -15,7 +15,7 @@ use crate::state::{
     RecoveryInspectorTarget, RecoverySubTab, build_acr_stitch_confirm_modal,
     build_ddrescue_fill_mode_confirm_modal, build_emergency_evacuation_confirm_modal,
     build_mp4_repair_streaming_confirm_modal, build_remote_upgrade_confirm_modal,
-    build_snapper_rollback_confirm_modal, format_bytes,
+    build_snapper_rollback_confirm_modal, format_bytes_localized,
 };
 
 use super::*;
@@ -35,14 +35,22 @@ pub(in crate::app) fn build_recovery_undo_audit_modal(
     let item_ids: Vec<String> = session.matched_items.iter().map(|i| i.id.clone()).collect();
     let dry_run = gui.recovery.dry_run;
     let lang = gui.active_lang();
+    let dry = if dry_run {
+        tr(lang, "gui_m.dispatch.dry_run_suffix")
+    } else {
+        ""
+    };
     Some(GuiConfirmModal {
         title: tr(lang, "recovery.confirm.restore_title").to_string(),
-        message: format!(
-            "1-Click Undo session {}: restore {} item(s) ({}) to original paths{}?",
-            session.session_id,
+        message: tr_plural_fmt(
+            lang,
+            "gui_p.recovery_undo_audit",
             item_ids.len(),
-            format_bytes(session.total_bytes),
-            if dry_run { " [Dry-Run]" } else { "" }
+            &[
+                ("id", &session.session_id),
+                ("bytes", &format_bytes_localized(lang, session.total_bytes)),
+                ("dry", dry),
+            ],
         ),
         is_danger: false,
         requires_checkbox: false,
@@ -72,22 +80,30 @@ pub(in crate::app) fn build_recovery_restore_trash_modal(
         .iter()
         .filter(|i| gui.recovery.selected_trash_ids.contains(&i.id))
         .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
+    let lang = gui.active_lang();
     let dest_label = gui
         .recovery
         .trash_restore_dest
         .as_ref()
         .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "original paths".to_string());
+        .unwrap_or_else(|| tr(lang, "gui_m.dispatch.original_paths").to_string());
     let dry_run = gui.recovery.dry_run;
-    let lang = gui.active_lang();
+    let dry = if dry_run {
+        tr(lang, "gui_m.dispatch.dry_run_suffix")
+    } else {
+        ""
+    };
     Some(GuiConfirmModal {
         title: tr(lang, "recovery.confirm.restore_title").to_string(),
-        message: format!(
-            "Restore {} selected Trash item(s) ({}) to {}{}?",
+        message: tr_plural_fmt(
+            lang,
+            "gui_p.recovery_restore_trash",
             item_ids.len(),
-            format_bytes(total_bytes),
-            dest_label,
-            if dry_run { " [Dry-Run]" } else { "" }
+            &[
+                ("bytes", &format_bytes_localized(lang, total_bytes)),
+                ("dest", &dest_label),
+                ("dry", dry),
+            ],
         ),
         is_danger: false,
         requires_checkbox: false,
@@ -120,14 +136,22 @@ pub(in crate::app) fn build_recovery_restore_snapshot_modal(
         .collect();
     let dry_run = gui.recovery.dry_run;
     let lang = gui.active_lang();
+    let dry = if dry_run {
+        tr(lang, "gui_m.dispatch.dry_run_suffix")
+    } else {
+        ""
+    };
     Some(GuiConfirmModal {
         title: tr(lang, "recovery.confirm.restore_title").to_string(),
-        message: format!(
-            "Copy {} snapshot item(s) from {} to {}{}?",
+        message: tr_plural_fmt(
+            lang,
+            "gui_p.recovery_copy_snapshot",
             rel_paths.len(),
-            snapshot_id,
-            dest_dir.display(),
-            if dry_run { " [Dry-Run]" } else { "" }
+            &[
+                ("snapshot", &snapshot_id),
+                ("dest", &dest_dir.display().to_string()),
+                ("dry", dry),
+            ],
         ),
         is_danger: false,
         requires_checkbox: false,
@@ -165,14 +189,22 @@ pub(in crate::app) fn build_recovery_export_modal(gui: &GuiState) -> Option<GuiC
         .fold(0u64, |acc, c| acc.saturating_add(c.size_bytes));
     let dry_run = gui.recovery.dry_run;
     let lang = gui.active_lang();
+    let dry = if dry_run {
+        tr(lang, "gui_m.dispatch.dry_run_suffix")
+    } else {
+        ""
+    };
     Some(GuiConfirmModal {
         title: tr(lang, "recovery.confirm.export_title").to_string(),
-        message: format!(
-            "Export {} recovered file(s) ({}) to {}{}?",
+        message: tr_plural_fmt(
+            lang,
+            "gui_p.recovery_export_files",
             candidate_ids.len(),
-            format_bytes(total_bytes),
-            dest_dir.display(),
-            if dry_run { " [Dry-Run]" } else { "" }
+            &[
+                ("bytes", &format_bytes_localized(lang, total_bytes)),
+                ("dest", &dest_dir.display().to_string()),
+                ("dry", dry),
+            ],
         ),
         is_danger: false,
         requires_checkbox: false,
@@ -197,7 +229,11 @@ pub(in crate::app) fn build_delete_recovery_session_modal(
 ) -> GuiConfirmModal {
     GuiConfirmModal {
         title: tr(lang, "recovery.sessions.delete").to_string(),
-        message: format!("Delete saved recovery session {session_id} and its candidate index?"),
+        message: tr_fmt(
+            lang,
+            "gui_m.dispatch.delete_recovery_session",
+            &[("id", &session_id)],
+        ),
         is_danger: true,
         requires_checkbox: false,
         danger_acknowledged: false,
@@ -224,12 +260,21 @@ pub(in crate::app) fn build_restore_vault_entry_modal(
         .as_ref()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| entry.original_path.clone());
+    let dry = if dry_run {
+        tr(lang, "gui_m.dispatch.dry_run_suffix")
+    } else {
+        ""
+    };
     Some(GuiConfirmModal {
         title: tr(lang, "vault.restore").to_string(),
-        message: format!(
-            "Restore vault snapshot ({}) to {dest_label}{}?",
-            format_bytes(entry.size_bytes),
-            if dry_run { " [Dry-Run]" } else { "" }
+        message: tr_fmt(
+            lang,
+            "gui_m.dispatch.restore_vault_confirm",
+            &[
+                ("bytes", &format_bytes_localized(lang, entry.size_bytes)),
+                ("dest", &dest_label),
+                ("dry", dry),
+            ],
         ),
         is_danger: false,
         requires_checkbox: false,
@@ -251,8 +296,7 @@ pub(in crate::app) fn build_prune_vault_expired_modal(
 ) -> GuiConfirmModal {
     GuiConfirmModal {
         title: tr(lang, "vault.prune_expired").to_string(),
-        message: "Remove expired Recovery Vault snapshots and reclaim vault quota space?"
-            .to_string(),
+        message: tr(lang, "gui_m.dispatch.prune_vault_confirm").to_string(),
         is_danger: true,
         requires_checkbox: false,
         danger_acknowledged: false,
@@ -703,7 +747,8 @@ pub(super) fn try_dispatch_headless(gui: &mut GuiState, action: GuiAction) -> Di
         }
         GuiAction::CancelRecoveryScan => {
             gui.recovery.scanning = false;
-            gui.status_message = "Recovery scan cancelled".to_string();
+            gui.status_message =
+                tr(gui.active_lang(), "gui_m.dispatch.recovery_scan_cancelled").to_string();
         }
         GuiAction::StartRecoveryDiskImage => {
             if gui.recovery.can_start_imaging() {
@@ -713,13 +758,18 @@ pub(super) fn try_dispatch_headless(gui: &mut GuiState, action: GuiAction) -> Di
         }
         GuiAction::CancelRecoveryDiskImage => {
             gui.recovery.imaging = false;
-            gui.status_message = "Disk imaging cancelled".to_string();
+            gui.status_message =
+                tr(gui.active_lang(), "gui_m.dispatch.imaging_cancelled").to_string();
         }
         GuiAction::RefreshVaultEntries => {
             gui.status_message = tr(gui.active_lang(), "vault.title").to_string();
         }
         GuiAction::RequestProtectFileInVault { path, .. } => {
-            gui.status_message = format!("Protecting {} in Recovery Vault...", path.display());
+            gui.status_message = tr_fmt(
+                gui.active_lang(),
+                "gui_m.dispatch.protecting_vault",
+                &[("path", &path.display().to_string())],
+            );
         }
         GuiAction::RequestRestoreVaultEntry {
             entry_id,
@@ -733,10 +783,21 @@ pub(super) fn try_dispatch_headless(gui: &mut GuiState, action: GuiAction) -> Di
             gui.confirm_modal = Some(build_prune_vault_expired_modal(gui.active_lang()));
         }
         GuiAction::RunMp4Repair { dry_run } => {
-            gui.status_message = format!(
-                "{}{}...",
-                tr(gui.active_lang(), "recovery.mp4_repair.run"),
-                if dry_run { " (dry-run)" } else { "" }
+            let lang = gui.active_lang();
+            gui.status_message = tr_fmt(
+                lang,
+                "gui_m.dispatch.mp4_repair_status",
+                &[
+                    ("label", tr(lang, "recovery.mp4_repair.run")),
+                    (
+                        "dry",
+                        if dry_run {
+                            tr(lang, "gui_m.dispatch.dry_run_paren")
+                        } else {
+                            ""
+                        },
+                    ),
+                ],
             );
         }
         GuiAction::GenerateDdrescueDomainMapfile => {
@@ -751,13 +812,26 @@ pub(super) fn try_dispatch_headless(gui: &mut GuiState, action: GuiAction) -> Di
             gui.status_message = tr(gui.active_lang(), "evac.scan_btn").to_string();
         }
         GuiAction::RunMp4RepairStreaming { dry_run: true } => {
-            gui.status_message = format!(
-                "{} (dry-run)...",
-                tr(gui.active_lang(), "recovery.mp4_repair.run")
+            let lang = gui.active_lang();
+            gui.status_message = tr_fmt(
+                lang,
+                "gui_m.dispatch.mp4_repair_status",
+                &[
+                    ("label", tr(lang, "recovery.mp4_repair.run")),
+                    ("dry", tr(lang, "gui_m.dispatch.dry_run_paren")),
+                ],
             );
         }
         GuiAction::StitchCameraVideoAcr { dry_run: true } => {
-            gui.status_message = format!("{} (dry-run)", tr(gui.active_lang(), "acr.stitch_btn"));
+            let lang = gui.active_lang();
+            gui.status_message = tr_fmt(
+                lang,
+                "gui_m.dispatch.acr_stitch_dry",
+                &[
+                    ("label", tr(lang, "acr.stitch_btn")),
+                    ("dry", tr(lang, "gui_m.dispatch.dry_run_paren")),
+                ],
+            );
         }
         GuiAction::BuildRecoveryMacbTimeline => {
             gui.status_message = tr(gui.active_lang(), "forensics.macb_title").to_string();
@@ -923,7 +997,8 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
         GuiAction::RequestOverrideFailingDrive => {
             if s.gui.recovery.allow_failing_drive {
                 s.gui.recovery.allow_failing_drive = false;
-                s.gui.status_message = "Failing-drive scan override disabled".to_string();
+                s.gui.status_message =
+                    tr(s.gui.active_lang(), "gui_m.dispatch.failing_override_off").to_string();
             } else if let Some(src) = &s.gui.recovery.selected_source_path {
                 s.gui.confirm_modal =
                     Some(build_override_failing_drive_modal(s.gui.active_lang(), src));
@@ -949,7 +1024,8 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                     s.gui.recovery.virtual_tree.clear();
                     #[cfg(feature = "rune-ui")]
                     {
-                        s.gui.widgets.sync_recovery_tree(&[]);
+                        let lang = s.gui.active_lang();
+                        s.gui.widgets.sync_recovery_tree(lang, &[]);
                         s.gui.widgets.recovery_preview_pixels = None;
                     }
                     s.gui.recovery.selected_candidate_ids.clear();
@@ -966,9 +1042,14 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                 && let Some(source_path) = s.gui.recovery.selected_source_path.clone()
             {
                 let categories = recovery_scan_categories(&s.gui.recovery.selected_categories);
+                let job_label = tr_fmt(
+                    s.gui.active_lang(),
+                    "gui_m.dispatch.recovery_scan_job",
+                    &[("path", &source_path.display().to_string())],
+                );
                 submit_daemon_job_helper(
                     s,
-                    format!("Recovery scan: {}", source_path.display()),
+                    job_label,
                     CoreCommand::StartRecoveryScan {
                         source_path,
                         mode: s.gui.recovery.scan_mode,
@@ -983,7 +1064,11 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
         }
         GuiAction::CancelRecoveryScan => {
             s.cancel_slot(TaskSlot::RecoveryScan);
-            s.gui.status_message = "Recovery scan cancelled".to_string();
+            s.gui.status_message = tr(
+                s.gui.active_lang(),
+                "gui_m.dispatch.recovery_scan_cancelled",
+            )
+            .to_string();
         }
         GuiAction::InspectRecoveryItem(RecoveryInspectorTarget::DeepScanCandidate(
             candidate_id,
@@ -1184,7 +1269,8 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                     s.gui.recovery.virtual_tree.clear();
                     #[cfg(feature = "rune-ui")]
                     {
-                        s.gui.widgets.sync_recovery_tree(&[]);
+                        let lang = s.gui.active_lang();
+                        s.gui.widgets.sync_recovery_tree(lang, &[]);
                         s.gui.widgets.recovery_preview_pixels = None;
                     }
                     s.gui.recovery.selected_candidate_ids.clear();
@@ -1210,9 +1296,14 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                         .image_resume_map_path
                         .clone()
                         .unwrap_or_else(|| dest_img_path.with_extension("mapfile"));
+                    let job_label = tr_fmt(
+                        s.gui.active_lang(),
+                        "gui_m.dispatch.ddrescue_job",
+                        &[("path", &source_path.display().to_string())],
+                    );
                     submit_daemon_job_helper(
                         s,
-                        format!("ddrescue image: {}", source_path.display()),
+                        job_label,
                         CoreCommand::CreateDdrescueImage {
                             source_path,
                             image_path: dest_img_path,
@@ -1221,9 +1312,14 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                         },
                     );
                 } else {
+                    let job_label = tr_fmt(
+                        s.gui.active_lang(),
+                        "gui_m.dispatch.disk_image_job",
+                        &[("path", &source_path.display().to_string())],
+                    );
                     submit_daemon_job_helper(
                         s,
-                        format!("Disk image: {}", source_path.display()),
+                        job_label,
                         CoreCommand::CreateDiskImage {
                             source_path,
                             dest_img_path,
@@ -1236,7 +1332,8 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
         }
         GuiAction::CancelRecoveryDiskImage => {
             s.cancel_slot(TaskSlot::RecoveryImage);
-            s.gui.status_message = "Disk imaging cancelled".to_string();
+            s.gui.status_message =
+                tr(s.gui.active_lang(), "gui_m.dispatch.imaging_cancelled").to_string();
         }
         GuiAction::RefreshRecoverySessions => {
             s.spawn_command(
