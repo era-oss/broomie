@@ -30,4 +30,5 @@ tracing = { workspace = true }
 broomie-core = { workspace = true, default-features = false, features = [
   "test-support",
 ] }
+proptest = { workspace = true }
 tempfile = { workspace = true }
