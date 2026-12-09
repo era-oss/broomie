@@ -17,6 +17,7 @@ pub mod formatting;
 mod m3_events;
 pub mod palette;
 pub mod tasks_toasts;
+pub mod ui_prefs;
 mod v14_events;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -77,7 +78,9 @@ use broomie_core::{
 };
 use chrono::{DateTime, Utc};
 
-pub use actions::{FilePickTarget, FolderPickTarget, GuiAction};
+pub use actions::{
+    FilePickTarget, FolderPickTarget, GuiAction, SnapshotExportFormat, SnapshotViewKind,
+};
 pub use agents::{AgentsSubView, FlatAgentRow};
 pub use cleaner::{
     AgentStorageSortBy, AiModelSortBy, CargoSweepOption, CleanerCategoryFilter, CleanerSortBy,
@@ -176,6 +179,12 @@ pub use palette::{V13TextEdits, V14TextEdits};
 pub use tasks_toasts::{
     BottomProgressSource, BottomProgressView, CompletedJobNotice, RunningTaskInfo, TaskSlot,
 };
+pub use ui_prefs::{
+    FONT_SCALE_DEFAULT, FONT_SCALE_MAX, FONT_SCALE_MIN, FONT_SCALE_PRESETS, GuiUiPreferences,
+    atomic_write_bytes, clamp_font_scale, env_reduced_motion, font_scale_preset_index,
+    format_font_scale_label, gui_prefs_path, load_gui_ui_prefs, parse_env_bool,
+    reduced_motion_from_env_with, save_gui_ui_prefs, step_font_scale,
+};
 
 /// UI-framework-agnostic state model synchronized from `broomie-core` [`CoreEvent`]s.
 #[derive(Debug, Clone)]
@@ -187,6 +196,10 @@ pub struct GuiState {
     pub settings_tab: SettingsTab,
     pub monitor_subview: MonitorSubView,
     pub sidebar_vibrancy: bool,
+    pub ui_font_scale: f32,
+    pub ui_reduced_motion: bool,
+    pub prefs_config_dir: Option<PathBuf>,
+    pub export_dir: Option<PathBuf>,
     pub search_query: String,
     pub command_palette: CommandPaletteState,
     pub jobs_drawer_open: bool,
@@ -795,6 +808,10 @@ impl GuiState {
             settings_tab: SettingsTab::Appearance,
             monitor_subview: MonitorSubView::Overview,
             sidebar_vibrancy: false,
+            ui_font_scale: FONT_SCALE_DEFAULT,
+            ui_reduced_motion: false,
+            prefs_config_dir: None,
+            export_dir: None,
             search_query: String::new(),
             command_palette: CommandPaletteState::default(),
             jobs_drawer_open: false,

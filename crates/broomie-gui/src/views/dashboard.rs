@@ -34,9 +34,10 @@ use crate::components::inspector::{
     bento_card, bento_card_hero, callout_banner, kv_row, metric_tile_v2, neutral_badge, status_pill,
 };
 use crate::state::{
-    AgentsSubView, GuiAction, GuiSection, GuiState, format_autostart_mode_localized,
-    format_bytes_localized, format_cleaner_category_localized, format_deletion_mode_localized,
-    format_os, format_rate_localized, format_runtime_mode_badge_localized,
+    AgentsSubView, GuiAction, GuiSection, GuiState, SnapshotExportFormat, SnapshotViewKind,
+    format_autostart_mode_localized, format_bytes_localized, format_cleaner_category_localized,
+    format_deletion_mode_localized, format_os, format_rate_localized,
+    format_runtime_mode_badge_localized,
 };
 use crate::theme::BroomieTheme;
 use crate::views::cleaner::empty_state_card;
@@ -2057,12 +2058,59 @@ pub fn render<S: GuiHost>(
             .child(cpu_spark_card)
     };
 
+    let k = &theme.kit;
+    let export_bar = row()
+        .key("dashboard-export-bar")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .child(spacer())
+        .child(
+            Button::new(tr(lang, "gui_m.export.svg_btn"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::ExportViewSnapshot {
+                            view: SnapshotViewKind::Dashboard,
+                            format: SnapshotExportFormat::Svg,
+                        },
+                    );
+                })
+                .build(k)
+                .label(tr(lang, "gui_m.export.svg_a11y"))
+                .key("dashboard-export-svg-btn"),
+        )
+        .child(
+            Button::new(tr(lang, "gui_m.export.png_btn"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::ExportViewSnapshot {
+                            view: SnapshotViewKind::Dashboard,
+                            format: SnapshotExportFormat::Png,
+                        },
+                    );
+                })
+                .build(k)
+                .label(tr(lang, "gui_m.export.png_a11y"))
+                .key("dashboard-export-png-btn"),
+        );
+
     let mut root = col()
         .key("view-dashboard")
         .w_full()
         .min_w(0.0)
         .min_h(0.0)
-        .gap(12.0);
+        .gap(12.0)
+        .child(export_bar);
     for banner in context_banners {
         root = root.child(banner);
     }

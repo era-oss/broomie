@@ -15,6 +15,7 @@ pub mod dev_v04;
 pub mod diagnostics;
 pub mod disk;
 pub mod doctor;
+pub mod envelope;
 pub mod explain;
 pub mod fleet;
 pub mod forecast;
@@ -71,7 +72,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::cli::{Cli, Commands, DaemonSubcommand, ReportFormatArg};
+use crate::cli::{Cli, Commands, DaemonSubcommand, McpTransportArg, ReportFormatArg};
 use crate::output::{
     CLI_LANG, CliExitError, CliRuntimeOptions, cli_tr, cli_tr_fmt, effective_no_color,
     resolve_cli_language,
@@ -543,7 +544,7 @@ pub(crate) fn command_supports_update_notice(cli: &Cli) -> bool {
     match &cli.command {
         None
         | Some(
-            Commands::Mcp
+            Commands::Mcp(_)
             | Commands::SecretRun(_)
             | Commands::Completions(_)
             | Commands::Manpage
@@ -744,13 +745,42 @@ async fn execute_cli_with_policies_inner(
         Some(Commands::Policy(args)) => {
             Box::pin(policy::run_policy(args, json, &backend, out)).await
         }
+        Some(Commands::Envelope(args)) => {
+            Box::pin(envelope::run_envelope(args, json, &backend, out)).await
+        }
         Some(Commands::CiClean(args)) => {
             Box::pin(ci_clean::run_ci_clean(args, json, &backend, out)).await
         }
         Some(Commands::Fleet(args)) => Box::pin(fleet::run_fleet(args, json, &backend, out)).await,
-        Some(Commands::Mcp) => broomie_mcp::run_stdio_server(backend)
-            .await
-            .map_err(|e| miette!("{e}")),
+        Some(Commands::Mcp(args)) => match args.transport {
+            McpTransportArg::Stdio => broomie_mcp::run_stdio_server(backend)
+                .await
+                .map_err(|e| miette!("{e}")),
+            McpTransportArg::StreamableHttp => {
+                let bind_addr =
+                    args.bind
+                        .trim()
+                        .parse::<std::net::SocketAddr>()
+                        .map_err(|err| {
+                            CliExitError::usage(
+                                "invalid_mcp_bind",
+                                cli_tr_fmt(
+                                    "cli.mcp.invalid_bind",
+                                    &[("bind", &args.bind), ("err", &err.to_string())],
+                                ),
+                            )
+                        })?;
+                let http_cfg = broomie_mcp::StreamableHttpConfig::from_env(
+                    bind_addr,
+                    &args.bearer_token_env,
+                    args.allowed_origins,
+                )
+                .map_err(|e| miette!("{e}"))?;
+                broomie_mcp::run_streamable_http_server(backend, http_cfg)
+                    .await
+                    .map_err(|e| miette!("{e}"))
+            }
+        },
         Some(Commands::SecretRun(args)) => {
             let status = secret_run::run_secret_run(args)?;
             if status.success() {

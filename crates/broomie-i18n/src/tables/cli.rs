@@ -5350,6 +5350,66 @@ crate::i18n_table! {
     "cli.analyze.win_audit_stats" => {
         en: "    vss_used={vss_used} | vss_alloc={vss_alloc} | pagefile={pagefile} | hiberfil={hiberfil} | swapfile={swapfile} | unaccounted={unaccounted}",
         vi: "    vss_dùng={vss_used} | vss_cấp={vss_alloc} | pagefile={pagefile} | hiberfil={hiberfil} | swapfile={swapfile} | chưa_hạch_toán={unaccounted}"
+    },
+    "cli.mcp.invalid_bind" => {
+        en: "invalid --bind address '{bind}': {err}",
+        vi: "địa chỉ --bind '{bind}' không hợp lệ: {err}"
+    },
+    "cli.envelope.invalid_max_gb" => {
+        en: "invalid --max-gb-per-day '{val}': must be finite and > 0",
+        vi: "--max-gb-per-day '{val}' không hợp lệ: phải là số hữu hạn và > 0"
+    },
+    "cli.envelope.list_header" => {
+        en: "Policy Envelopes (default={mode}, active_autonomous={active}, reclaimed_today={reclaimed}):",
+        vi: "Phong bì chính sách (mặc_định={mode}, tự_động_hoạt_động={active}, đã_thu_hồi_hôm_nay={reclaimed}):"
+    },
+    "cli.envelope.list_empty" => {
+        en: "(no signed policy envelopes configured; headless daemon runs strictly in Propose & Notify mode)",
+        vi: "(chưa cấu hình phong bì chính sách nào; daemon chạy ngầm chỉ hoạt động ở chế độ Đề xuất & Thông báo)"
+    },
+    "cli.envelope.col_id" => { en: "ID", vi: "ID" },
+    "cli.envelope.col_status" => { en: "STATUS", vi: "TRẠNG THÁI" },
+    "cli.envelope.col_risk" => { en: "RISK", vi: "RỦI RO" },
+    "cli.envelope.col_budget" => { en: "MAX/DAY", vi: "TỐI ĐA/NGÀY" },
+    "cli.envelope.col_expires" => { en: "EXPIRES (UTC)", vi: "HẾT HẠN (UTC)" },
+    "cli.envelope.col_categories" => { en: "CATEGORIES", vi: "DANH MỤC" },
+    "cli.envelope.status_active" => { en: "active", vi: "hoạt động" },
+    "cli.envelope.status_disabled" => { en: "disabled", vi: "đã tắt" },
+    "cli.envelope.status_expired" => { en: "expired", vi: "hết hạn" },
+    "cli.envelope.status_revoked" => { en: "revoked", vi: "đã thu hồi" },
+    "cli.envelope.status_sig_invalid" => { en: "sig_invalid", vi: "chữ ký sai" },
+    "cli.envelope.status_policy_violation" => { en: "policy_violation", vi: "vi phạm chính sách" },
+    "cli.envelope.signed" => {
+        en: "Signed policy envelope '{id}' (risk=Safe, max/day={budget}, snapshot_required={snapshot}, expires={expires}, pubkey={pubkey})",
+        vi: "Đã ký phong bì chính sách '{id}' (rủi_ro=Safe, tối_đa/ngày={budget}, cần_bản_chụp={snapshot}, hết_hạn={expires}, khóa_công_khai={pubkey})"
+    },
+    "cli.envelope.verify_header" => {
+        en: "Envelope Verification ({id}): status={status} | signature_valid={sig} | expired={expired} | revoked={revoked}",
+        vi: "Xác minh phong bì ({id}): trạng_thái={status} | chữ_ký_hợp_lệ={sig} | hết_hạn={expired} | đã_thu_hồi={revoked}"
+    },
+    "cli.envelope.verify_failed" => {
+        en: "policy envelope '{id}' is not active/valid (status={status})",
+        vi: "phong bì chính sách '{id}' không hợp lệ hoặc không hoạt động (trạng_thái={status})"
+    },
+    "cli.envelope.dry_run_header" => {
+        en: "Envelope Dry-Run ({id}): status={status} | candidates={candidates} | eligible={eligible} | rejected={rejected} | remaining_budget={budget}",
+        vi: "Chạy thử phong bì ({id}): trạng_thái={status} | ứng_viên={candidates} | đủ_điều_kiện={eligible} | bị_từ_chối={rejected} | ngân_sách_còn={budget}"
+    },
+    "cli.envelope.dry_run_empty" => {
+        en: "(no cleanup candidates evaluated)",
+        vi: "(không có mục dọn dẹp nào được đánh giá)"
+    },
+    "cli.envelope.item_eligible" => {
+        en: "  [ELIGIBLE] {id} ({cat}, {size}) -> {path}",
+        vi: "  [ĐỦ ĐIỀU KIỆN] {id} ({cat}, {size}) -> {path}"
+    },
+    "cli.envelope.item_rejected" => {
+        en: "  [REJECTED] {id} ({cat}, {size}) -> {path} ({reason})",
+        vi: "  [TỪ CHỐI] {id} ({cat}, {size}) -> {path} ({reason})"
+    },
+    "cli.envelope.revoked" => {
+        en: "Revoked policy envelope '{id}'.",
+        vi: "Đã thu hồi phong bì chính sách '{id}'."
     }
 }
 

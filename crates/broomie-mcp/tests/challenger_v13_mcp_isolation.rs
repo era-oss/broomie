@@ -63,7 +63,7 @@ fn snapshot_tree_no_shm_wal(root: &Path) -> Vec<(PathBuf, bool, Vec<u8>)> {
 #[tokio::test]
 async fn mcp_41_tools_reject_unknown_fields_oversized_empty_paths_and_mutating_invocations() {
     let tools = list_tools();
-    assert_eq!(tools.len(), 59, "expected exactly 59 canonical MCP tools");
+    assert_eq!(tools.len(), 60, "expected exactly 60 canonical MCP tools");
 
     let backend: Arc<dyn CoreBackend> = Arc::new(broomie_core::MockCoreBackend::new());
 

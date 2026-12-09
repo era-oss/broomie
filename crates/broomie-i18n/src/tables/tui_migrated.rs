@@ -452,6 +452,10 @@ crate::i18n_table! {
     "tui_m.nix.empty" => { en: "Press [N] to inspect Nix auto GC roots", vi: "Nhấn [N] để kiểm tra Nix auto GC roots" },
     "tui_m.nix.dangling" => { en: "dangling", vi: "treo" },
     "tui_m.triggers.disk_days_remaining" => { en: "Disk ETA (days)", vi: "Số ngày còn lại của ổ đĩa" },
+    "tui_m.settings.reduced_motion" => { en: "Reduce Motion (BROOMIE_REDUCED_MOTION)", vi: "Giảm chuyển động (BROOMIE_REDUCED_MOTION)" },
+    "tui_m.export.svg_saved" => { en: "SVG snapshot saved: {path}", vi: "Đã lưu ảnh chụp SVG: {path}" },
+    "tui_m.export.svg_failed" => { en: "SVG export failed: {err}", vi: "Xuất SVG thất bại: {err}" },
+    "tui_m.key.export_svg" => { en: "Export SVG", vi: "Xuất SVG" },
 }
 
 crate::i18n_plural_table! {

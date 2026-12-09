@@ -1565,7 +1565,7 @@ async fn tui_settings_auto_check_updates_and_skipped_version_controls() {
         Some(TabId::SystemSettings),
     );
     state.tools_subview = ToolsSubView::Settings;
-    assert_eq!(SETTINGS_COUNT, 46);
+    assert_eq!(SETTINGS_COUNT, 47);
     assert!(state.config.auto_check_updates);
     assert_eq!(state.config.skipped_update_version, None);
 

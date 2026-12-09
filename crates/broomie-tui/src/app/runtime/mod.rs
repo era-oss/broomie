@@ -690,8 +690,12 @@ pub(in crate::app::runtime) enum AsyncUiMsg {
 }
 
 /// Returns the UI tick interval for [`run_tui`]: fast (`150ms`) while busy, detached daemon
-/// jobs, or toast/completion animations are active, and relaxed (`750ms`) when completely idle.
+/// jobs, or toast/completion animations are active (unless `reduced_motion` suppresses spinner
+/// ticks), and relaxed (`750ms`) when completely idle or under reduced motion.
 pub fn tui_ui_tick_interval(state: &AppState) -> Duration {
+    if state.effective_reduced_motion() {
+        return IDLE_UI_TICK;
+    }
     if state.is_busy
         || !state.active_tasks.is_empty()
         || state.has_running_daemon_jobs()
@@ -1861,9 +1865,10 @@ pub async fn run_tui_with_language(
                 if state.prune_expired_completed_job(now) {
                     needs_redraw = true;
                 }
-                if state.is_busy
-                    || !state.active_tasks.is_empty()
-                    || state.has_running_daemon_jobs()
+                if !state.effective_reduced_motion()
+                    && (state.is_busy
+                        || !state.active_tasks.is_empty()
+                        || state.has_running_daemon_jobs())
                 {
                     state.throbber_state.calc_next();
                     needs_redraw = true;

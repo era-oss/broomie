@@ -969,9 +969,41 @@ pub(super) fn try_dispatch_headless(
                 }
             }
         }
+        GuiAction::ExportViewSnapshot { view, format } => {
+            let export_dir = gui.resolved_export_dir();
+            let res = crate::export::save_view_snapshot(gui, &export_dir, view, format, true);
+            apply_export_snapshot_outcome(gui, res);
+        }
         other => return DispatchOutcome::Unhandled(other),
     }
     DispatchOutcome::Handled
+}
+
+fn apply_export_snapshot_outcome(gui: &mut GuiState, res: Result<std::path::PathBuf, String>) {
+    let lang = gui.active_lang();
+    match res {
+        Ok(path) => {
+            let path_str = path.display().to_string();
+            let msg = tr_fmt(lang, "gui_m.export.snapshot_saved", &[("path", &path_str)]);
+            gui.status_message = msg.clone();
+            gui.push_toast(
+                GuiToastLevel::Success,
+                tr(lang, "toast.source.report"),
+                msg,
+                Some(path_str),
+            );
+        }
+        Err(err) => {
+            let msg = tr_fmt(lang, "gui_m.export.snapshot_failed", &[("err", &err)]);
+            gui.status_message = msg.clone();
+            gui.push_toast(
+                GuiToastLevel::Error,
+                tr(lang, "toast.source.report"),
+                msg,
+                Some(err),
+            );
+        }
+    }
 }
 
 pub(super) fn try_dispatch_live(
@@ -1355,6 +1387,28 @@ pub(super) fn try_dispatch_live(
                 let act = entries[idx].action.clone();
                 dispatch_live(s, tx, GuiAction::ExecutePaletteAction(act));
             }
+        }
+        GuiAction::ExportViewSnapshot { view, format } => {
+            let export_dir = s.gui.resolved_export_dir();
+            let prepared =
+                crate::export::prepare_view_snapshot_bytes(&s.gui, &export_dir, view, format, true);
+            let handle = s.app_handle.clone();
+            s.rt_handle.spawn(async move {
+                let save_res = match prepared {
+                    Ok((dest, bytes)) => tokio::task::spawn_blocking(move || {
+                        crate::state::atomic_write_bytes(&dest, &bytes)
+                            .map(|()| dest)
+                            .map_err(|e| e.to_string())
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string())),
+                    Err(err) => Err(err),
+                };
+                handle.update(move |state: &mut RuneAppState, tx_upd: &mut Tx| {
+                    apply_export_snapshot_outcome(&mut state.gui, save_res);
+                    schedule_toast_prune(&state.gui, tx_upd);
+                });
+            });
         }
         other => return DispatchOutcome::Unhandled(other),
     }

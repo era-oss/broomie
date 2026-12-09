@@ -2542,7 +2542,21 @@ Skip interactive confirmation prompt
 .RE
 .TP
 \fBbroomie mcp\fR
-Run the read\-only MCP server over stdio (JSON\-RPC 2.0)
+Run the read\-only MCP server over stdio or opt\-in authenticated Streamable HTTP (JSON\-RPC 2.0)
+.RS
+.TP
+\fB\-\-transport\fR \fITRANSPORT\fR
+MCP server transport (`stdio` or opt\-in `streamable\-http`)
+.TP
+\fB\-\-bind\fR \fIHOST:PORT\fR
+Bind address for `\-\-transport streamable\-http`
+.TP
+\fB\-\-bearer\-token\-env\fR \fIENV_VAR\fR
+Environment variable holding the required Bearer token for `\-\-transport streamable\-http`
+.TP
+\fB\-\-allowed\-origin\fR \fIORIGIN\fR
+Explicit allowed HTTP Origin header value(s) for DNS\-rebinding protection (repeatable)
+.RE
 .TP
 \fBbroomie secret\-run\fR
 Execute a command with an OS Keychain secret injected into its environment
@@ -3022,6 +3036,61 @@ Path to `policy.toml` or `.broomie.toml`
 .TP
 \fB\-\-repo\-root\fR \fIDIR\fR
 Optional repository root directory for confining `.broomie.toml`
+.RE
+.RE
+.TP
+\fBbroomie envelope\fR
+Manage Ed25519\-signed Two\-Tier local Policy Envelopes for bounded autonomous daemon cleanup
+.RS
+.TP
+\fBbroomie envelope list\fR
+List locally signed policy envelopes, Ed25519 verification status, and today's reclaimed bytes
+.TP
+\fBbroomie envelope sign\fR
+Sign a bounded local policy envelope with the user's Ed25519 key (strictly Safe + reversible)
+.RS
+.TP
+\fB\-\-id\fR \fIID\fR
+Unique envelope identifier (`[A\-Za\-z0\-9_\-]{1,64}`)
+.TP
+\fB\-\-categories\fR \fICATS\fR
+Allowed CleanerCategory list (comma\-separated or repeatable, e.g. `system,dev_global`)
+.TP
+\fB\-\-max\-gb\-per\-day\fR \fIN\fR
+Maximum daily reclaimed byte budget expressed in GiB (must be > 0)
+.TP
+\fB\-\-expires\-days\fR \fID\fR
+Validity window in days from now (1..=365, default 30)
+.TP
+\fB\-\-require\-snapshot\fR
+Require a verified PreMutationGuard snapshot/vault before any autonomous deletion
+.TP
+\fB\-\-description\fR \fITEXT\fR
+Optional human\-readable rationale embedded in the signed envelope
+.RE
+.TP
+\fBbroomie envelope verify\fR
+Verify a signed policy envelope JSON file against the local trusted Ed25519 public key
+.RS
+.TP
+\fIPATH\fR
+Path to the signed policy envelope JSON file
+.RE
+.TP
+\fBbroomie envelope dry\-run\fR
+Simulate policy envelope execution in read\-only mode enforcing all 6 hard invariants
+.RS
+.TP
+\fIID\fR
+Envelope identifier to evaluate
+.RE
+.TP
+\fBbroomie envelope revoke\fR
+Revoke a policy envelope by ID so autonomous execution is immediately blocked
+.RS
+.TP
+\fIID\fR
+Envelope identifier to revoke
 .RE
 .RE
 .TP

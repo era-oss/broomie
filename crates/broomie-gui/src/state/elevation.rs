@@ -21,7 +21,74 @@ impl GuiState {
         let paths = backend.paths();
         state.disk_root = paths.home.clone();
         state.logs_cleared_after = load_logs_cleared_after(&paths);
+        let prefs = super::ui_prefs::load_gui_ui_prefs(&paths.config_dir);
+        state.ui_font_scale = prefs.font_scale;
+        state.ui_reduced_motion = prefs.reduced_motion;
+        state.prefs_config_dir = Some(paths.config_dir);
+        state.export_dir = Some(paths.data_dir.join("exports"));
         state
+    }
+
+    /// Returns `true` when reduced motion is active via persisted GUI toggle, environment override
+    /// (`BROOMIE_REDUCED_MOTION=1` / `PREFERS_REDUCED_MOTION=1`), or OS host preference.
+    pub fn effective_reduced_motion(&self, host_reduced_motion: bool) -> bool {
+        self.ui_reduced_motion
+            || host_reduced_motion
+            || super::ui_prefs::env_reduced_motion().unwrap_or(false)
+    }
+
+    /// Persists the current UI accessibility preferences when `prefs_config_dir` is configured.
+    pub fn persist_ui_prefs(&self) {
+        if let Some(dir) = &self.prefs_config_dir {
+            let prefs = super::ui_prefs::GuiUiPreferences {
+                font_scale: self.ui_font_scale,
+                reduced_motion: self.ui_reduced_motion,
+            };
+            if let Err(err) = super::ui_prefs::save_gui_ui_prefs(dir, &prefs) {
+                tracing::warn!(%err, dir = %dir.display(), "failed to persist GUI UI preferences");
+            }
+        }
+    }
+
+    /// Sets the clamped UI font scale (`0.9..=1.3`) and persists it immediately.
+    pub fn set_ui_font_scale(&mut self, scale: f32) {
+        self.ui_font_scale = super::ui_prefs::clamp_font_scale(scale);
+        self.persist_ui_prefs();
+    }
+
+    /// Steps the UI font scale by `delta_steps` (`0.1x` increments) and persists it immediately.
+    pub fn step_ui_font_scale(&mut self, delta_steps: i32) {
+        self.ui_font_scale = super::ui_prefs::step_font_scale(self.ui_font_scale, delta_steps);
+        self.persist_ui_prefs();
+    }
+
+    /// Resets the UI font scale to `1.0x` and persists it immediately.
+    pub fn reset_ui_font_scale(&mut self) {
+        self.ui_font_scale = super::ui_prefs::FONT_SCALE_DEFAULT;
+        self.persist_ui_prefs();
+    }
+
+    /// Sets the GUI reduced-motion preference and persists it immediately.
+    pub fn set_ui_reduced_motion(&mut self, enabled: bool) {
+        self.ui_reduced_motion = enabled;
+        self.persist_ui_prefs();
+    }
+
+    /// Toggles the GUI reduced-motion preference and persists it immediately.
+    pub fn toggle_ui_reduced_motion(&mut self) {
+        self.ui_reduced_motion = !self.ui_reduced_motion;
+        self.persist_ui_prefs();
+    }
+
+    /// Resolves the target export directory for SVG/PNG view snapshots.
+    pub fn resolved_export_dir(&self) -> std::path::PathBuf {
+        if let Some(dir) = &self.export_dir {
+            return dir.clone();
+        }
+        if !self.disk_root.as_os_str().is_empty() {
+            return self.disk_root.join(".broomie-exports");
+        }
+        std::env::temp_dir().join("broomie-exports")
     }
 
     /// Returns the active UI language, honoring live preview edits when `settings_dirty` is set.

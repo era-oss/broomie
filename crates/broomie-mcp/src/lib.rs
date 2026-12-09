@@ -1,16 +1,17 @@
-//! Safe read-only stdio MCP server (`2025-06-18`) for `broomie`.
+//! Safe read-only stdio and opt-in Streamable HTTP MCP server (`2025-06-18`) for `broomie`.
 //!
-//! Exposes 59 strictly read-only inspection and planning tools (plus 4 `broomie_`-prefixed
+//! Exposes 60 strictly read-only inspection and planning tools (plus 4 `broomie_`-prefixed
 //! backward-compatible aliases), 6 read-only resources (`broomie://health`, `broomie://config`,
 //! `broomie://logs/recent`, `broomie://snapshots`, `broomie://backups/status`,
 //! `broomie://forecast`), 1 resource
 //! template (`broomie://plan/{hash}`), and 4 diagnostic prompt workflows (`triage-disk-bloat`,
 //! `audit-agent-security`, `prepare-safe-cleanup`, `verify-backup-readiness`) over
-//! newline-delimited JSON-RPC 2.0.
+//! newline-delimited JSON-RPC 2.0 or opt-in authenticated Streamable HTTP + SSE.
 //!
 //! Strictly isolated from `broomie-helper` (zero Cargo dependency and zero helper IPC).
 
 pub mod error;
+pub mod http_transport;
 pub mod prompts;
 pub mod protocol;
 pub mod resources;
@@ -18,6 +19,12 @@ pub mod server;
 pub mod tools;
 
 pub use error::McpError;
+pub use http_transport::{
+    DEFAULT_BEARER_TOKEN_ENV, DEFAULT_MAX_HTTP_BODY_BYTES, DEFAULT_MAX_HTTP_CONNECTIONS,
+    DEFAULT_STREAMABLE_HTTP_BIND, MAX_ACTIVE_MCP_SESSIONS, MAX_HTTP_HEADER_BYTES,
+    MCP_PROTOCOL_VERSION_HEADER, MCP_SESSION_ID_HEADER, StreamableHttpConfig,
+    bind_streamable_http_listener, run_streamable_http_server, serve_streamable_http_on_listener,
+};
 pub use prompts::{
     PROMPT_AUDIT_AGENT_SECURITY, PROMPT_PREPARE_SAFE_CLEANUP, PROMPT_TRIAGE_DISK_BLOAT,
     PROMPT_VERIFY_BACKUP_READINESS, get_prompt, list_prompts,
@@ -52,15 +59,16 @@ pub use tools::{
     TOOL_FLEET_STATUS, TOOL_FORECAST_DISK, TOOL_GGUF_VRAM_ADVISOR, TOOL_HELPER_STATUS,
     TOOL_JUNK_REPORT, TOOL_LINT_CLEANERML, TOOL_LIST_AGENTS, TOOL_LIST_AI_MODELS, TOOL_LIST_APPS,
     TOOL_LIST_AUDIT_LOGS, TOOL_LIST_BROWSER_EXTENSIONS, TOOL_LIST_GIT_WORKTREES,
-    TOOL_LIST_INSTALL_TRACES, TOOL_LIST_SNAPSHOTS, TOOL_LIST_TRASH, TOOL_LIST_VAULT_ENTRIES,
-    TOOL_MCP_FIREWALL, TOOL_MCP_SECURITY_AUDIT, TOOL_NETWORK_TIMELINE_SUMMARY, TOOL_NIX_GCROOTS,
-    TOOL_PACKAGE_DISK_OWNERSHIP, TOOL_PLAN_CLEANUP, TOOL_PLAN_UNIVERSAL_UPGRADE,
-    TOOL_POLICY_VALIDATE, TOOL_POOL_HEALTH, TOOL_PROFILE_BOOT_TIME, TOOL_PROPOSE_CLEANUP_PLAN,
-    TOOL_QUARANTINE_LIST, TOOL_SAMPLE_DEEP_SENSORS, TOOL_SAMPLE_PROCESS_BANDWIDTH,
-    TOOL_SCAN_AGENT_STORAGE, TOOL_SCAN_BROKEN_FILES, TOOL_SCAN_DISK_TREE, TOOL_SCAN_JUNK,
-    TOOL_SCAN_MEDIA_DUPLICATES, TOOL_SCAN_OPTIMIZATIONS, TOOL_SEARCH_LOST_PARTITIONS,
-    TOOL_SMART_CARE, TOOL_SMART_CARE_CONTEXT, TOOL_SMART_STORY, TOOL_SPACE_RECLAIMED_ANALYTICS,
-    TOOL_SYSTEM_HEALTH, TOOL_VERIFY_AUDIT_CHAIN, TOOL_VOLUME_SPACE_BREAKDOWN, call_tool,
-    call_tool_cancellable, call_tool_rpc_cancellable_with_options,
-    call_tool_rpc_cancellable_with_options_and_progress, list_tools,
+    TOOL_LIST_INSTALL_TRACES, TOOL_LIST_POLICY_ENVELOPES, TOOL_LIST_SNAPSHOTS, TOOL_LIST_TRASH,
+    TOOL_LIST_VAULT_ENTRIES, TOOL_MCP_FIREWALL, TOOL_MCP_SECURITY_AUDIT,
+    TOOL_NETWORK_TIMELINE_SUMMARY, TOOL_NIX_GCROOTS, TOOL_PACKAGE_DISK_OWNERSHIP,
+    TOOL_PLAN_CLEANUP, TOOL_PLAN_UNIVERSAL_UPGRADE, TOOL_POLICY_VALIDATE, TOOL_POOL_HEALTH,
+    TOOL_PROFILE_BOOT_TIME, TOOL_PROPOSE_CLEANUP_PLAN, TOOL_QUARANTINE_LIST,
+    TOOL_SAMPLE_DEEP_SENSORS, TOOL_SAMPLE_PROCESS_BANDWIDTH, TOOL_SCAN_AGENT_STORAGE,
+    TOOL_SCAN_BROKEN_FILES, TOOL_SCAN_DISK_TREE, TOOL_SCAN_JUNK, TOOL_SCAN_MEDIA_DUPLICATES,
+    TOOL_SCAN_OPTIMIZATIONS, TOOL_SEARCH_LOST_PARTITIONS, TOOL_SMART_CARE, TOOL_SMART_CARE_CONTEXT,
+    TOOL_SMART_STORY, TOOL_SPACE_RECLAIMED_ANALYTICS, TOOL_SYSTEM_HEALTH, TOOL_VERIFY_AUDIT_CHAIN,
+    TOOL_VOLUME_SPACE_BREAKDOWN, call_tool, call_tool_cancellable,
+    call_tool_rpc_cancellable_with_options, call_tool_rpc_cancellable_with_options_and_progress,
+    list_tools,
 };

@@ -525,7 +525,7 @@ impl SettingsGroup {
 
     pub const fn setting_ids(self) -> &'static [usize] {
         match self {
-            Self::GeneralAppearance => &[38, 0, 1, 3, 29],
+            Self::GeneralAppearance => &[38, 0, 1, 3, 29, 46],
             Self::CleaningVault => &[2, 4, 11, 12, 26, 27, 30, 31, 14, 15, 16, 39, 40],
             Self::SmartCareAutomation => &[17, 18, 19, 20, 21, 5, 6, 7, 24, 25, 41, 42, 43],
             Self::DaemonElevationUpdates => {

@@ -99,7 +99,7 @@ impl McpServerOptions {
 }
 
 #[derive(Debug)]
-struct TokenBucketRateLimiter {
+pub(crate) struct TokenBucketRateLimiter {
     tokens: f64,
     capacity: f64,
     refill_per_sec: f64,
@@ -107,7 +107,7 @@ struct TokenBucketRateLimiter {
 }
 
 impl TokenBucketRateLimiter {
-    fn new(config: McpRateLimitConfig) -> Self {
+    pub(crate) fn new(config: McpRateLimitConfig) -> Self {
         let capacity = config.burst.clamp(1, MAX_RATE_LIMIT_CONFIG) as f64;
         let refill_per_sec = config
             .requests_per_sec
@@ -120,7 +120,7 @@ impl TokenBucketRateLimiter {
         }
     }
 
-    fn try_acquire(&mut self) -> Result<(), u64> {
+    pub(crate) fn try_acquire(&mut self) -> Result<(), u64> {
         let now = Instant::now();
         let elapsed = now
             .saturating_duration_since(self.last_refill)
@@ -142,7 +142,7 @@ impl TokenBucketRateLimiter {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum RequestIdKey {
+pub(crate) enum RequestIdKey {
     Str(String),
     Int(i64),
     Uint(u64),
@@ -260,7 +260,7 @@ impl<R: AsyncRead + Unpin> BoundedLineReader<R> {
     }
 }
 
-enum ParsedRequest {
+pub(crate) enum ParsedRequest {
     ImmediateResponse(String),
     CancelNotification(Option<RequestIdKey>),
     NoopNotification,
@@ -636,7 +636,7 @@ fn parse_error_line(message: &str, data: Option<Value>) -> Option<String> {
     JsonRpcResponse::error(Value::Null, error_codes::PARSE_ERROR, message, data).to_json_line()
 }
 
-fn rate_limit_error_line(id: Value, retry_after_ms: u64) -> Option<String> {
+pub(crate) fn rate_limit_error_line(id: Value, retry_after_ms: u64) -> Option<String> {
     JsonRpcResponse::error(
         id,
         error_codes::RATE_LIMITED,
@@ -694,7 +694,7 @@ pub async fn handle_json_rpc_line(line: &str, backend: &Arc<dyn CoreBackend>) ->
     }
 }
 
-fn tool_outcome_to_rpc_response(
+pub(crate) fn tool_outcome_to_rpc_response(
     id: Value,
     outcome: Result<CallToolResult, McpError>,
 ) -> JsonRpcResponse {
@@ -724,7 +724,7 @@ fn tool_outcome_to_rpc_response(
     }
 }
 
-fn resource_outcome_to_rpc_response(
+pub(crate) fn resource_outcome_to_rpc_response(
     id: Value,
     outcome: Result<ReadResourceResult, McpError>,
 ) -> JsonRpcResponse {
@@ -764,7 +764,7 @@ fn resource_outcome_to_rpc_response(
     }
 }
 
-fn parse_and_route(line: &str) -> ParsedRequest {
+pub(crate) fn parse_and_route(line: &str) -> ParsedRequest {
     let parsed: Value = match serde_json::from_str(line) {
         Ok(val) => val,
         Err(err) => {

@@ -228,6 +228,10 @@ pub enum TaskKind {
     ValidatePolicyCode,
     DiffPolicyCode,
     RunCiClean,
+    InspectPolicyEnvelopes,
+    SignPolicyEnvelope,
+    EvaluatePolicyEnvelopeDryRun,
+    RevokePolicyEnvelope,
 }
 
 impl TaskKind {
@@ -465,6 +469,10 @@ impl TaskKind {
             CoreCommand::ValidatePolicyCode { .. } => Self::ValidatePolicyCode,
             CoreCommand::DiffPolicyCode { .. } => Self::DiffPolicyCode,
             CoreCommand::RunCiClean(_) => Self::RunCiClean,
+            CoreCommand::InspectPolicyEnvelopes => Self::InspectPolicyEnvelopes,
+            CoreCommand::SignPolicyEnvelope(_) => Self::SignPolicyEnvelope,
+            CoreCommand::EvaluatePolicyEnvelopeDryRun { .. } => Self::EvaluatePolicyEnvelopeDryRun,
+            CoreCommand::RevokePolicyEnvelope { .. } => Self::RevokePolicyEnvelope,
         }
     }
 
@@ -602,6 +610,8 @@ impl TaskKind {
                 | Self::RunFleetProposals
                 | Self::ValidatePolicyCode
                 | Self::DiffPolicyCode
+                | Self::InspectPolicyEnvelopes
+                | Self::EvaluatePolicyEnvelopeDryRun
         )
     }
 
@@ -814,7 +824,11 @@ impl TaskKind {
             | Self::SyncCommunityRulePack
             | Self::ValidatePolicyCode
             | Self::DiffPolicyCode
-            | Self::RunCiClean => None,
+            | Self::RunCiClean
+            | Self::InspectPolicyEnvelopes
+            | Self::SignPolicyEnvelope
+            | Self::EvaluatePolicyEnvelopeDryRun
+            | Self::RevokePolicyEnvelope => None,
         }
     }
 }

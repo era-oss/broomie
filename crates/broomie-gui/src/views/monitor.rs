@@ -33,7 +33,8 @@ use crate::components::inspector::{
 use crate::components::skeleton::{skeleton_kpi_row, skeleton_table_rows};
 use crate::state::{
     FilePickTarget, GuiAction, GuiListKind, GuiSection, GuiState, MonitorSubView, ProcessSort,
-    RecoverySubTab, format_boot_phase_kind, format_bytes_localized, format_rate_localized,
+    RecoverySubTab, SnapshotExportFormat, SnapshotViewKind, format_boot_phase_kind,
+    format_bytes_localized, format_rate_localized,
 };
 use crate::theme::BroomieTheme;
 use crate::views::pagination_bar_with_page_size;
@@ -444,6 +445,40 @@ fn render_controls_bar<S: GuiHost>(
     )
     .key("monitor-health");
 
+    let export_svg_btn = Button::new(tr(lang, "gui_m.export.svg_btn"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(
+                s,
+                tx,
+                GuiAction::ExportViewSnapshot {
+                    view: SnapshotViewKind::Monitor,
+                    format: SnapshotExportFormat::Svg,
+                },
+            );
+        })
+        .build(k)
+        .label(tr(lang, "gui_m.export.svg_a11y"))
+        .key("monitor-export-svg-btn");
+
+    let export_png_btn = Button::new(tr(lang, "gui_m.export.png_btn"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(
+                s,
+                tx,
+                GuiAction::ExportViewSnapshot {
+                    view: SnapshotViewKind::Monitor,
+                    format: SnapshotExportFormat::Png,
+                },
+            );
+        })
+        .build(k)
+        .label(tr(lang, "gui_m.export.png_a11y"))
+        .key("monitor-export-png-btn");
+
     let bar = row()
         .key("monitor-controls")
         .w_full()
@@ -456,6 +491,8 @@ fn render_controls_bar<S: GuiHost>(
         .child(live_switch)
         .child(refresh_btn)
         .child(health_pill)
+        .child(export_svg_btn)
+        .child(export_png_btn)
         .child(spacer())
         .child(
             SegmentedControl::new(&sort_labels, sort_idx)

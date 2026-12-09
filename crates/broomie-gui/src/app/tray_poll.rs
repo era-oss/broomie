@@ -852,6 +852,20 @@ pub(crate) fn handle_key_capture<S: GuiHost>(
             dispatch(host, tx, GuiAction::RefreshActiveSection);
             return true;
         }
+        if Chord::parse("mod+=").is_ok_and(|c| c.matches_tx(ev, tx))
+            || Chord::parse("mod++").is_ok_and(|c| c.matches_tx(ev, tx))
+        {
+            dispatch(host, tx, GuiAction::StepUiFontScale(1));
+            return true;
+        }
+        if Chord::parse("mod+-").is_ok_and(|c| c.matches_tx(ev, tx)) {
+            dispatch(host, tx, GuiAction::StepUiFontScale(-1));
+            return true;
+        }
+        if Chord::parse("mod+0").is_ok_and(|c| c.matches_tx(ev, tx)) {
+            dispatch(host, tx, GuiAction::ResetUiFontScale);
+            return true;
+        }
     }
 
     if host.gui().command_palette.open {

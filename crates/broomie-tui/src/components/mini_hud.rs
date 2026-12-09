@@ -874,7 +874,13 @@ pub fn render_header(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     render_top_header(frame, area, state);
 }
 
-fn render_progress_track(cells: usize, frac: Option<f32>, step: usize, ascii: bool) -> String {
+fn render_progress_track(
+    cells: usize,
+    frac: Option<f32>,
+    step: usize,
+    ascii: bool,
+    reduced_motion: bool,
+) -> String {
     if cells == 0 {
         return String::new();
     }
@@ -886,6 +892,9 @@ fn render_progress_track(cells: usize, frac: Option<f32>, step: usize, ascii: bo
         } else {
             format!("[{}{}]", "█".repeat(filled), "░".repeat(empty))
         }
+    } else if reduced_motion {
+        let fill = if ascii { "=" } else { "─" };
+        format!("[{}]", fill.repeat(cells))
     } else {
         let pulse_len = 3usize.min(cells);
         let travel = cells.saturating_sub(pulse_len) + 1;
@@ -976,9 +985,12 @@ pub fn render_bottom_progress_bar(frame: &mut Frame<'_>, area: Rect, state: &mut
         return;
     }
 
+    let reduced_motion = state.effective_reduced_motion();
     const BRAILLE_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
     const ASCII_FRAMES: [&str; 4] = ["|", "/", "-", "\\"];
-    let spin = if ascii {
+    let spin = if reduced_motion {
+        if ascii { "*" } else { "●" }
+    } else if ascii {
         ASCII_FRAMES[step % ASCII_FRAMES.len()]
     } else {
         BRAILLE_FRAMES[step % BRAILLE_FRAMES.len()]
@@ -1004,7 +1016,13 @@ pub fn render_bottom_progress_bar(frame: &mut Frame<'_>, area: Rect, state: &mut
     let mut track_str = if bar_cells > 0 {
         format!(
             "{} ",
-            render_progress_track(bar_cells, snap.progress_fraction, step, ascii)
+            render_progress_track(
+                bar_cells,
+                snap.progress_fraction,
+                step,
+                ascii,
+                reduced_motion,
+            )
         )
     } else {
         String::new()
@@ -1559,6 +1577,7 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                 ("F", "gui.cleaner.clean_safe"),
                 ("s", "key.scan"),
                 ("c", "key.clean"),
+                ("X", "tui_m.key.export_svg"),
                 ("Ctrl+P", "key.palette"),
             ],
             TabId::Cleaner => match state.cleaner_subview {
@@ -1692,6 +1711,7 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                         ("v", "space_lens.breakdown_title"),
                         ("n", "key.snapshot"),
                         ("D", "snapshot.diff"),
+                        ("X", "tui_m.key.export_svg"),
                         ("Bksp", "key.up"),
                         ("h/l", "key.subview"),
                         ("s", "key.scan"),
@@ -1782,6 +1802,7 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                             ("r", "key.refresh"),
                             ("/", "key.filter"),
                             ("p", "monitor.preset_hint"),
+                            ("X", "tui_m.key.export_svg"),
                             ("Ctrl+P", "key.palette"),
                         ]
                     } else {
@@ -1792,6 +1813,7 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                             ("r", "key.refresh"),
                             ("/", "key.filter"),
                             ("p", "monitor.preset_hint"),
+                            ("X", "tui_m.key.export_svg"),
                             ("Ctrl+P", "key.palette"),
                         ]
                     }

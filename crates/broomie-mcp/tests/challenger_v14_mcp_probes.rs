@@ -15,8 +15,8 @@ fn challenger_v14_mcp_remains_54_strictly_read_only_tools() {
     let tools = list_tools();
     assert_eq!(
         tools.len(),
-        59,
-        "broomie-mcp must expose 59 canonical tools"
+        60,
+        "broomie-mcp must expose 60 canonical tools"
     );
     for tool in &tools {
         assert!(tool.annotations.read_only_hint, "{}", tool.name);

@@ -65,11 +65,40 @@ impl SafetyGuard {
         progress_cb: Option<&dyn Fn(usize, usize, u64)>,
         snapshot_ref_json: Option<&str>,
     ) -> Result<CleanSummary, BroomieError> {
+        self.execute_clean_with_session_and_snapshot(
+            items,
+            mode,
+            allow_active,
+            inspector,
+            storage,
+            cancel,
+            progress_cb,
+            snapshot_ref_json,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_clean_with_session_and_snapshot(
+        &self,
+        items: &[CleanItem],
+        mode: DeletionMode,
+        allow_active: bool,
+        inspector: &dyn ProcessInspector,
+        storage: Option<&StorageDb>,
+        cancel: &CancellationToken,
+        progress_cb: Option<&dyn Fn(usize, usize, u64)>,
+        snapshot_ref_json: Option<&str>,
+        session_id_override: Option<&str>,
+    ) -> Result<CleanSummary, BroomieError> {
         if cancel.is_cancelled() {
             return Err(BroomieError::Cancelled);
         }
 
         let mut batch = CleanBatchAcc::new(items.len(), mode, &self.paths.state_dir);
+        if let Some(session_id) = session_id_override {
+            batch.set_session_id(session_id.to_string());
+        }
         batch.set_snapshot_ref_json(snapshot_ref_json.map(str::to_string));
         let mut proc_snapshot = BatchProcessSnapshot::new();
         let active_swaps = load_active_linux_swapfiles();

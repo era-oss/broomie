@@ -160,6 +160,9 @@ pub struct MockCoreBackend {
     trash_emptied: RwLock<bool>,
     process_backend: Arc<MockProcessBackend>,
     unlocked_volumes: Arc<Mutex<HashMap<String, UnlockedVolumeEntry>>>,
+    policy_envelopes: RwLock<Vec<crate::policy_envelope::SignedPolicyEnvelope>>,
+    revoked_envelope_ids: RwLock<Vec<String>>,
+    envelope_keypair: broomie_platform::crypto_sign::Ed25519Keypair,
 }
 
 impl Drop for MockCoreBackend {
@@ -425,6 +428,11 @@ impl MockCoreBackend {
             trash_emptied: RwLock::new(false),
             process_backend: Arc::new(MockProcessBackend::default()),
             unlocked_volumes: Arc::new(Mutex::new(HashMap::new())),
+            policy_envelopes: RwLock::new(Vec::new()),
+            revoked_envelope_ids: RwLock::new(Vec::new()),
+            envelope_keypair: broomie_platform::crypto_sign::Ed25519Keypair::from_seed_bytes(
+                [0x42u8; 32],
+            ),
         }
     }
 
@@ -1520,7 +1528,11 @@ const fn mock_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::SyncCommunityRulePack { .. }
         | CoreCommand::ValidatePolicyCode { .. }
         | CoreCommand::DiffPolicyCode { .. }
-        | CoreCommand::RunCiClean(_) => 8,
+        | CoreCommand::RunCiClean(_)
+        | CoreCommand::InspectPolicyEnvelopes
+        | CoreCommand::SignPolicyEnvelope(_)
+        | CoreCommand::EvaluatePolicyEnvelopeDryRun { .. }
+        | CoreCommand::RevokePolicyEnvelope { .. } => 8,
     }
 }
 
@@ -7002,6 +7014,228 @@ impl MockCoreBackend {
                     |item, _dry| Ok(item.size_bytes),
                 )?;
                 RealCoreBackend::emit(&events, CoreEvent::CiCleanCompleted(Box::new(report))).await;
+                Ok(())
+            }
+            CoreCommand::InspectPolicyEnvelopes => {
+                let now = Utc::now();
+                let revoked = self
+                    .revoked_envelope_ids
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                let pk = self.envelope_keypair.public_key();
+                let summaries: Vec<crate::policy_envelope::PolicyEnvelopeSummary> = self
+                    .policy_envelopes
+                    .read()
+                    .map(|g| {
+                        g.iter()
+                            .map(|env| {
+                                crate::policy_envelope::verify_policy_envelope(
+                                    env,
+                                    Some(&pk),
+                                    &revoked,
+                                    now,
+                                    None,
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let active_autonomous_enabled = summaries
+                    .iter()
+                    .any(|s| s.status == crate::policy_envelope::PolicyEnvelopeStatus::Active);
+                let report = crate::policy_envelope::PolicyEnvelopeListReport {
+                    generated_at_utc: now,
+                    default_mode: "propose_and_notify".to_string(),
+                    active_autonomous_enabled,
+                    trusted_pubkey_hex: Some(pk.to_hex()),
+                    reclaimed_today_bytes: 0,
+                    envelopes: summaries,
+                };
+                RealCoreBackend::emit(&events, CoreEvent::PolicyEnvelopesListed(Box::new(report)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::SignPolicyEnvelope(draft) => {
+                if self.read_only {
+                    return Err(BroomieError::ReadOnly(
+                        "cannot sign policy envelope in read-only mode".to_string(),
+                    ));
+                }
+                let envelope_id = crate::policy_envelope::validate_envelope_id(&draft.envelope_id)?;
+                if draft.allowed_categories.is_empty() {
+                    return Err(BroomieError::Other(
+                        "policy envelope must specify at least one allowed category".to_string(),
+                    ));
+                }
+                let mut canonical_categories = Vec::with_capacity(draft.allowed_categories.len());
+                for cat in &draft.allowed_categories {
+                    let norm = crate::policy_envelope::normalize_allowed_category(cat)?;
+                    if !canonical_categories.iter().any(|existing| existing == norm) {
+                        canonical_categories.push(norm.to_string());
+                    }
+                }
+                if draft.max_bytes_per_day == 0 {
+                    return Err(BroomieError::Other(
+                        "policy envelope max_bytes_per_day must be greater than 0".to_string(),
+                    ));
+                }
+                let now = Utc::now();
+                let expires_at_utc = draft.expires_at_utc.unwrap_or_else(|| {
+                    let days = draft
+                        .expires_days
+                        .unwrap_or(crate::policy_envelope::DEFAULT_ENVELOPE_EXPIRES_DAYS)
+                        .clamp(1, crate::policy_envelope::MAX_ENVELOPE_EXPIRES_DAYS);
+                    now + ChronoDuration::days(i64::from(days))
+                });
+                let signed = crate::policy_envelope::sign_policy_envelope_with_keypair(
+                    &self.envelope_keypair,
+                    crate::policy_envelope::PolicyEnvelopePayload {
+                        version: crate::policy_envelope::POLICY_ENVELOPE_VERSION,
+                        envelope_id: envelope_id.clone(),
+                        enabled: draft.enabled,
+                        risk_ceiling: RiskLevel::Safe,
+                        allowed_categories: canonical_categories,
+                        max_bytes_per_day: draft.max_bytes_per_day,
+                        require_snapshot: draft.require_snapshot,
+                        reversible_only: true,
+                        created_at_utc: now,
+                        expires_at_utc,
+                        description: draft.description,
+                    },
+                )?;
+                if let Ok(mut guard) = self.policy_envelopes.write() {
+                    guard.retain(|e| e.payload.envelope_id != envelope_id);
+                    guard.push(signed.clone());
+                }
+                RealCoreBackend::emit(&events, CoreEvent::PolicyEnvelopeSigned(Box::new(signed)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::EvaluatePolicyEnvelopeDryRun { envelope_id } => {
+                let valid_id = crate::policy_envelope::validate_envelope_id(&envelope_id)?;
+                let envelope = self
+                    .policy_envelopes
+                    .read()
+                    .ok()
+                    .and_then(|g| {
+                        g.iter()
+                            .find(|e| e.payload.envelope_id == valid_id)
+                            .cloned()
+                    })
+                    .ok_or_else(|| {
+                        BroomieError::NotFound(format!("policy envelope '{valid_id}' not found"))
+                    })?;
+                let now = Utc::now();
+                let revoked = self
+                    .revoked_envelope_ids
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                let summary = crate::policy_envelope::verify_policy_envelope(
+                    &envelope,
+                    Some(&self.envelope_keypair.public_key()),
+                    &revoked,
+                    now,
+                    None,
+                );
+                let mut evals = Vec::with_capacity(self.items.len());
+                let mut eligible_count = 0usize;
+                let mut running_bytes = 0u64;
+                for item in &self.items {
+                    let cat_key =
+                        crate::policy_envelope::cleaner_category_key(item.category).to_string();
+                    let reason =
+                        if summary.status != crate::policy_envelope::PolicyEnvelopeStatus::Active {
+                            Some(format!("envelope status is {:?}", summary.status))
+                        } else if item.risk != RiskLevel::Safe {
+                            Some(format!(
+                                "Invariant 2: risk {:?} exceeds Safe ceiling",
+                                item.risk
+                            ))
+                        } else if !envelope
+                            .payload
+                            .allowed_categories
+                            .iter()
+                            .any(|c| c == &cat_key)
+                        {
+                            Some(format!(
+                                "Invariant 2: category '{cat_key}' not in allowed_categories"
+                            ))
+                        } else if item.requires_elevation.is_some() {
+                            Some("target requires elevation".to_string())
+                        } else if running_bytes.saturating_add(item.size_bytes)
+                            > envelope.payload.max_bytes_per_day
+                        {
+                            Some("Invariant 4: daily budget cap exceeded".to_string())
+                        } else {
+                            running_bytes = running_bytes.saturating_add(item.size_bytes);
+                            None
+                        };
+                    let eligible = reason.is_none();
+                    if eligible {
+                        eligible_count += 1;
+                    }
+                    evals.push(crate::policy_envelope::EnvelopeItemEvaluation {
+                        item_id: item.id.clone(),
+                        cleaner_id: item.cleaner_id.clone(),
+                        category: cat_key,
+                        path: item.path.clone(),
+                        size_bytes: item.size_bytes,
+                        risk: item.risk,
+                        eligible,
+                        applied: false,
+                        rejection_reason: reason,
+                        snapshot_ref_id: None,
+                    });
+                }
+                let report = crate::policy_envelope::PolicyEnvelopeEvalReport {
+                    evaluated_at_utc: now,
+                    envelope_id: valid_id,
+                    dry_run: true,
+                    envelope_status: summary.status,
+                    all_invariants_passed: summary.status
+                        == crate::policy_envelope::PolicyEnvelopeStatus::Active,
+                    invariant_failures: summary.validation_errors,
+                    daily_budget_bytes: envelope.payload.max_bytes_per_day,
+                    reclaimed_today_before_bytes: 0,
+                    reclaimed_this_run_bytes: 0,
+                    remaining_budget_bytes: envelope.payload.max_bytes_per_day,
+                    candidate_count: evals.len(),
+                    eligible_count,
+                    applied_count: 0,
+                    rejected_count: evals.len().saturating_sub(eligible_count),
+                    snapshot_ref_json: None,
+                    audit_session_id: None,
+                    notification_sent: false,
+                    items: evals,
+                };
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::PolicyEnvelopeDryRunReady(Box::new(report)),
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::RevokePolicyEnvelope { envelope_id } => {
+                if self.read_only {
+                    return Err(BroomieError::ReadOnly(
+                        "cannot revoke policy envelope in read-only mode".to_string(),
+                    ));
+                }
+                let valid_id = crate::policy_envelope::validate_envelope_id(&envelope_id)?;
+                if let Ok(mut guard) = self.revoked_envelope_ids.write()
+                    && !guard.iter().any(|existing| existing == &valid_id)
+                {
+                    guard.push(valid_id.clone());
+                }
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::PolicyEnvelopeRevoked {
+                        envelope_id: valid_id,
+                    },
+                )
+                .await;
                 Ok(())
             }
             _ => unreachable!("mock slice 8 received unexpected command"),

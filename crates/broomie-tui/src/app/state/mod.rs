@@ -146,7 +146,7 @@ pub const MEDIA_DUPE_GROUPS_PER_PAGE: usize = 20;
 pub(in crate::app) const MAX_DIAGNOSTIC_LOGS: usize = 500;
 
 /// Number of settings entries in `0: Settings`.
-pub const SETTINGS_COUNT: usize = 46;
+pub const SETTINGS_COUNT: usize = 47;
 
 /// Number of interactive Quick Actions on `1: Dashboard`.
 pub const DASHBOARD_ACTIONS_COUNT: usize = 5;
@@ -250,6 +250,7 @@ pub struct AppState {
     pub active_tab: TabId,
     pub theme_kind: ThemeKind,
     pub no_color: bool,
+    pub reduced_motion: bool,
     pub language: Language,
     pub icon_set: IconSet,
     pub focus_pane: FocusPane,
@@ -938,10 +939,12 @@ impl AppState {
         let system_permissions =
             SystemPermissionsSnapshot::baseline_for_profile(&profile, None, config.lang);
         let logs_cleared_after = load_logs_cleared_after(&paths);
+        let tui_prefs = crate::export::load_tui_prefs(&paths.config_dir);
         Self {
             active_tab: initial_tab.unwrap_or(TabId::Dashboard),
             theme_kind: config.theme,
             no_color: crate::theme::is_no_color_enabled(),
+            reduced_motion: tui_prefs.reduced_motion,
             language: config.lang,
             icon_set: config.icon_set,
             focus_pane: FocusPane::Master,
@@ -1608,6 +1611,29 @@ impl AppState {
 
     pub fn palette(&self) -> ThemePalette {
         ThemePalette::from_kind_with_no_color(self.theme_kind, self.no_color)
+    }
+
+    /// Returns `true` when reduced motion is enabled via TUI settings or env (`BROOMIE_REDUCED_MOTION=1` / `PREFERS_REDUCED_MOTION=1`).
+    #[must_use]
+    pub fn effective_reduced_motion(&self) -> bool {
+        self.reduced_motion || crate::export::env_reduced_motion().unwrap_or(false)
+    }
+
+    /// Sets TUI reduced motion and persists it atomically into `paths.config_dir/tui_prefs.json`.
+    pub fn set_reduced_motion(&mut self, enabled: bool) {
+        self.reduced_motion = enabled;
+        let prefs = crate::export::TuiPreferences {
+            reduced_motion: enabled,
+        };
+        if let Err(err) = crate::export::save_tui_prefs(&self.paths.config_dir, &prefs) {
+            tracing::debug!(%err, dir = %self.paths.config_dir.display(), "failed to persist TUI preferences");
+        }
+    }
+
+    /// Toggles TUI reduced motion and persists the updated value.
+    pub fn toggle_reduced_motion(&mut self) {
+        let next = !self.effective_reduced_motion();
+        self.set_reduced_motion(next);
     }
 
     /// Marks selection state dirty so [`Self::clamp_selections`] refreshes indices before rendering.

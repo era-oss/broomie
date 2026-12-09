@@ -589,6 +589,7 @@ impl DaemonServer {
         let v13_fast_task = spawn_v13_fast_loop(Arc::clone(&state));
         let v13_rollup_task = spawn_v13_rollup_loop(Arc::clone(&state));
         let agent_quota_task = spawn_m3_agent_quota_loop(Arc::clone(&state));
+        let policy_envelope_task = spawn_m5_policy_envelope_loop(Arc::clone(&state));
         let prometheus_task = spawn_m4_prometheus_server(&state);
         let otlp_task = spawn_m4_otlp_loop(Arc::clone(&state));
 
@@ -729,6 +730,7 @@ impl DaemonServer {
         v13_fast_task.abort();
         v13_rollup_task.abort();
         agent_quota_task.abort();
+        policy_envelope_task.abort();
         if let Some(handle) = prometheus_task {
             handle.abort();
         }
@@ -1070,6 +1072,59 @@ fn spawn_m3_agent_quota_loop(state: Arc<ServerState>) -> tokio::task::JoinHandle
                             Ok(None) => {}
                             Err(err) => {
                                 tracing::debug!(%err, "m3 agent quota daemon tick failed");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn spawn_m5_policy_envelope_loop(state: Arc<ServerState>) -> tokio::task::JoinHandle<()> {
+    let cancel = state.shutdown.child_token();
+    tokio::spawn(async move {
+        loop {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let active = state.config.headless;
+            if !active {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    _ = state.state_notify.notified() => continue,
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_secs(300)) => {
+                    if state.config.headless {
+                        match state.backend.run_m5_policy_envelope_tick().await {
+                            Ok(crate::policy_envelope::PolicyEnvelopeTickOutcome::ProposeAndNotifyOnly {
+                                candidate_count,
+                                proposal_uri: Some(uri),
+                            }) => {
+                                tracing::info!(
+                                    candidate_count,
+                                    uri = %uri,
+                                    "headless policy envelope default emitted Propose & Notify proposal (0 auto-deletions)"
+                                );
+                            }
+                            Ok(crate::policy_envelope::PolicyEnvelopeTickOutcome::AutonomousExecuted {
+                                reports,
+                            }) => {
+                                let applied: usize = reports.iter().map(|r| r.applied_count).sum();
+                                tracing::info!(
+                                    envelope_count = reports.len(),
+                                    applied_items = applied,
+                                    "headless policy envelope tick completed"
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                tracing::debug!(%err, "m5 policy envelope daemon tick failed");
                             }
                         }
                     }

@@ -1075,6 +1075,32 @@ pub enum GuiAction {
     RunFleetStatus,
     RunFleetProposals,
     SetFleetTagFilter(String),
+
+    // Track E UI Polish (M5 Wave 5A)
+    SetUiFontScale(f32),
+    StepUiFontScale(i32),
+    ResetUiFontScale,
+    SetUiReducedMotion(bool),
+    ToggleUiReducedMotion,
+    ExportViewSnapshot {
+        view: SnapshotViewKind,
+        format: SnapshotExportFormat,
+    },
+}
+
+/// View surface supported by SVG & PNG snapshot export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotViewKind {
+    Dashboard,
+    Monitor,
+    SpaceLens,
+}
+
+/// Output image format for GUI view snapshot export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotExportFormat {
+    Svg,
+    Png,
 }
 
 /// Target slot for a native folder-picker dialog.

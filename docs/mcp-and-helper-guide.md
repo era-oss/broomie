@@ -6,14 +6,15 @@ Broomie separates **untrusted AI inspection**, **credential-isolated execution**
 
 ## 1. Strictly Read-Only MCP Server (`broomie mcp`)
 
-`broomie mcp` runs over newline-delimited stdio JSON-RPC 2.0 (`MAX_JSON_RPC_LINE_BYTES = 2 MiB`) against `RealCoreBackend::new_read_only()`:
+`broomie mcp` runs over newline-delimited stdio JSON-RPC 2.0 (`MAX_JSON_RPC_LINE_BYTES = 2 MiB`) by default, or opt-in **Streamable HTTP** (`--transport streamable-http --bind 127.0.0.1:8787 --bearer-token-env BROOMIE_MCP_TOKEN [--allowed-origin <ORIGIN>...]`) against `RealCoreBackend::new_read_only()`:
 
 - **Zero Disk Writes**: Creates, modifies, or deletes **0 bytes** across `telemetry.db`, `operations.log`, `quarantine/`, and `proposal.key`.
-- **Zero `broomie-helper` Dependency**: `crates/broomie-mcp/Cargo.toml` has zero dependency on `broomie-helper` (and zero transitive `trash`, `broomie-i18n`, or `ureq`), and `broomie mcp` never opens or connects to helper IPC sockets or the background daemon.
+- **Zero `broomie-helper` Dependency**: `crates/broomie-mcp/Cargo.toml` has zero dependency on `broomie-helper` (and zero transitive `trash`, `broomie-i18n`, `ureq`, `reqwest`, `hyper`, or `axum`), and `broomie mcp` never opens or connects to helper IPC sockets or the background daemon.
+- **Opt-In Streamable HTTP (`2025-06-18`) Security**: Built purely on `tokio::net::TcpListener` + HTTP/1.1 + SSE framing (`POST /mcp`, `GET /mcp`, `DELETE /mcp`, `GET /healthz`, `Mcp-Session-Id`). Refuses startup if `--bearer-token-env` is unset or empty, enforces constant-time Bearer token auth (`401`), strict `Origin` & `Host` DNS-rebinding checks (`403`), `1 MiB` body cap (`413`), and connection limits.
 - **MCP Spec `2025-06-18` Protocol Negotiation & Capabilities**:
   - `initialize` advertises `protocolVersion: "2025-06-18"` (echoing `"2024-11-05"` for backward-compatible clients) and `serverInfo: { "name": "broomie", "version": "1.1.0" }`.
   - Advertises `capabilities: { "tools": {}, "resources": { "subscribe": false, "listChanged": false }, "prompts": { "listChanged": false } }`.
-- **Strict Tool Annotations, `outputSchema` & `structuredContent`**: Every one of the **59 canonical tools** declares:
+- **Strict Tool Annotations, `outputSchema` & `structuredContent`**: Every one of the **60 canonical tools** declares:
   - `readOnlyHint: true`
   - `destructiveHint: false`
   - `idempotentHint: true`
@@ -42,7 +43,7 @@ Broomie separates **untrusted AI inspection**, **credential-isolated execution**
 }
 ```
 
-### Complete Catalog of All 59 Read-Only MCP Tools
+### Complete Catalog of All 60 Read-Only MCP Tools
 
 All 41 original tools remain 100% backward-compatible. The 4 legacy unprefixed tools (`find_large_files`, `scan_optimizations`, `scan_media_duplicates`, `scan_broken_files`) keep their canonical names in `tools/list` and also accept `broomie_`-prefixed aliases (`broomie_find_large_files`, `broomie_scan_optimizations`, `broomie_scan_media_duplicates`, `broomie_scan_broken_files`) in `tools/call`:
 
@@ -107,6 +108,7 @@ All 41 original tools remain 100% backward-compatible. The 4 legacy unprefixed t
 | 57 | `broomie_fleet_status` | Homelab & Policy | Read-only zero-port SSH homelab fleet status across configured targets (`inventory_path`, `tag`). |
 | 58 | `broomie_policy_validate` | Homelab & Policy | Secret-free Policy-as-Code (`policy.toml` / `.broomie.toml`) validator (`path` required, `repo_root` optional). |
 | 59 | `broomie_nix_gcroots` | Coding Agents | Read-only Nix `/nix/var/nix/gcroots/auto` GC-root pin attribution (`.direnv`, `.devenv`, `.devbox`, `lorri`, `result`) & store sizes. |
+| 60 | `broomie_list_policy_envelopes` | Homelab & Policy | Read-only inspector listing locally signed Two-Tier policy envelopes, Ed25519 verification/expiry/revocation status, allowed categories, and daily reclaimed budget usage. |
 
 ### Read-Only MCP Resources & Resource Templates
 

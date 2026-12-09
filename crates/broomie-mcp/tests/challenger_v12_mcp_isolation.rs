@@ -69,7 +69,7 @@ fn snapshot_tree_no_shm(root: &Path) -> Vec<(PathBuf, bool, Vec<u8>)> {
 #[tokio::test]
 async fn all_41_tools_enforce_read_only_hints_and_reject_unknown_fields() {
     let tools = list_tools();
-    assert_eq!(tools.len(), 59);
+    assert_eq!(tools.len(), 60);
 
     let backend: Arc<dyn CoreBackend> = Arc::new(broomie_core::MockCoreBackend::new());
 

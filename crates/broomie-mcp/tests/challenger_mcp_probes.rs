@@ -621,7 +621,7 @@ async fn sequential_multi_message_session_full_handshake_and_all_twenty_two_tool
     assert_eq!(responses[1]["id"], 2);
     assert_eq!(
         responses[1]["result"]["tools"].as_array().map(Vec::len),
-        Some(59)
+        Some(60)
     );
 
     for (idx, expected_id) in (2..24).zip(3_i64..=24) {
@@ -1896,7 +1896,7 @@ async fn all_forty_one_mcp_tools_dispatch_only_strictly_read_only_core_commands(
     let commands = recorded.lock().expect("lock recorded").clone();
     assert!(
         !commands.is_empty(),
-        "expected recorded CoreCommands across 59 tools"
+        "expected recorded CoreCommands across 60 tools"
     );
     for cmd in &commands {
         assert!(

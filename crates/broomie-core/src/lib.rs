@@ -18,6 +18,7 @@ pub mod media_cache;
 pub mod optimizer;
 pub mod plan;
 pub mod policy_code;
+pub mod policy_envelope;
 pub mod pre_mutation;
 pub mod process_quit;
 pub mod proposal;
@@ -170,6 +171,23 @@ pub use policy_code::{
     SandboxedRepoPolicy, diff_policy_against_active, load_repo_policy, load_repo_policy_from_file,
     validate_policy_file,
 };
+pub use policy_envelope::{
+    DEFAULT_ENVELOPE_EXPIRES_DAYS, ENVELOPE_ED25519_KEY_FILENAME, ENVELOPE_ED25519_PUB_FILENAME,
+    EnvelopeItemEvaluation, MAX_ENVELOPE_EXPIRES_DAYS, MAX_POLICY_ENVELOPE_BYTES,
+    POLICY_ENVELOPE_DIR_NAME, POLICY_ENVELOPE_VERSION, PolicyEnvelopeDraft,
+    PolicyEnvelopeEvalReport, PolicyEnvelopeListReport, PolicyEnvelopePayload,
+    PolicyEnvelopeStatus, PolicyEnvelopeSummary, PolicyEnvelopeTickOutcome,
+    REVOKED_ENVELOPES_FILENAME, SignedPolicyEnvelope, cleaner_category_key,
+    default_envelope_pre_mutation_policy, envelope_signing_key_path, envelope_trusted_pubkey_path,
+    evaluate_and_apply_policy_envelope_with, generate_or_load_envelope_signing_key,
+    inspect_policy_envelopes, inspect_policy_envelopes_at,
+    is_path_in_dirty_or_unpushed_git_worktree, load_active_signed_envelopes,
+    load_policy_envelope_file, load_revoked_envelope_ids, load_trusted_envelope_pubkey,
+    normalize_allowed_category, policy_envelope_file_path, policy_envelopes_dir,
+    query_reclaimed_today_bytes, revoke_policy_envelope, revoked_envelopes_path,
+    sign_and_save_policy_envelope, sign_policy_envelope_at, sign_policy_envelope_with_keypair,
+    validate_envelope_id, verify_policy_envelope, verify_policy_envelope_file,
+};
 pub use pre_mutation::{
     DEFAULT_PRE_MUTATION_MAX_AGE_SECS, DEFAULT_PRE_MUTATION_MAX_SNAPSHOTS,
     DEFAULT_PRE_MUTATION_SIZE_THRESHOLD_BYTES, DEFAULT_PRE_MUTATION_VAULT_MAX_BYTES,
@@ -184,13 +202,17 @@ pub use process_quit::{
     inspect_active_clean_blockers, quit_blocking_processes,
 };
 pub use proposal::{
-    CanonicalProposalPayload, PROPOSAL_DEFAULT_TTL_SECS, PROPOSAL_KEY_FILENAME,
-    PROPOSAL_URI_PREFIX, ProposalVerifyStatus, SIGNATURE_KIND_BLAKE3_KEYED_DEVICE,
-    SIGNATURE_KIND_UNSIGNED_NO_KEY, SIGNED_PROPOSAL_VERSION, SignedCleanupProposal,
-    VerifiedProposalInspection, build_signed_cleanup_proposal, constant_time_eq_bytes,
-    ensure_proposal_device_key, load_proposal_device_key, normalize_proposal_hash,
-    proposal_device_key_path, proposal_from_storage_record, proposal_to_storage_record,
-    verify_signed_cleanup_proposal, verify_signed_cleanup_proposal_at,
+    CanonicalProposalPayload, PROPOSAL_DEFAULT_TTL_SECS, PROPOSAL_ED25519_KEY_FILENAME,
+    PROPOSAL_KEY_FILENAME, PROPOSAL_URI_PREFIX, ProposalVerifyStatus,
+    SIGNATURE_KIND_BLAKE3_KEYED_DEVICE, SIGNATURE_KIND_ED25519, SIGNATURE_KIND_ED25519_PREFIX,
+    SIGNATURE_KIND_UNSIGNED_NO_KEY, SIGNED_PROPOSAL_VERSION, SignatureScheme,
+    SignedCleanupProposal, VerifiedProposalInspection, build_ed25519_signed_cleanup_proposal,
+    build_ed25519_signed_cleanup_proposal_with_keypair, build_signed_cleanup_proposal,
+    constant_time_eq_bytes, ensure_proposal_device_key, generate_or_load_proposal_signing_key,
+    load_proposal_device_key, load_proposal_signing_key, normalize_proposal_hash,
+    proposal_device_key_path, proposal_ed25519_key_path, proposal_from_storage_record,
+    proposal_to_storage_record, verify_proposal_with_pubkey, verify_signed_cleanup_proposal,
+    verify_signed_cleanup_proposal_at,
 };
 pub use remote_upgrade::{
     RemoteHostProbe, RemoteHostUpgradeOutcome, RemotePackageManager, RemoteSshOutput,

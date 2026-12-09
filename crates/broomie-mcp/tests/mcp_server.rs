@@ -22,8 +22,8 @@ use broomie_mcp::{
     TOOL_GGUF_VRAM_ADVISOR, TOOL_HELPER_STATUS, TOOL_JUNK_REPORT, TOOL_LINT_CLEANERML,
     TOOL_LIST_AGENTS, TOOL_LIST_AI_MODELS, TOOL_LIST_APPS, TOOL_LIST_AUDIT_LOGS,
     TOOL_LIST_BROWSER_EXTENSIONS, TOOL_LIST_GIT_WORKTREES, TOOL_LIST_INSTALL_TRACES,
-    TOOL_LIST_SNAPSHOTS, TOOL_LIST_TRASH, TOOL_LIST_VAULT_ENTRIES, TOOL_MCP_FIREWALL,
-    TOOL_MCP_SECURITY_AUDIT, TOOL_NETWORK_TIMELINE_SUMMARY, TOOL_NIX_GCROOTS,
+    TOOL_LIST_POLICY_ENVELOPES, TOOL_LIST_SNAPSHOTS, TOOL_LIST_TRASH, TOOL_LIST_VAULT_ENTRIES,
+    TOOL_MCP_FIREWALL, TOOL_MCP_SECURITY_AUDIT, TOOL_NETWORK_TIMELINE_SUMMARY, TOOL_NIX_GCROOTS,
     TOOL_PACKAGE_DISK_OWNERSHIP, TOOL_PLAN_CLEANUP, TOOL_PLAN_UNIVERSAL_UPGRADE,
     TOOL_POLICY_VALIDATE, TOOL_POOL_HEALTH, TOOL_PROFILE_BOOT_TIME, TOOL_PROPOSE_CLEANUP_PLAN,
     TOOL_QUARANTINE_LIST, TOOL_SAMPLE_DEEP_SENSORS, TOOL_SAMPLE_PROCESS_BANDWIDTH,
@@ -163,7 +163,7 @@ async fn tools_list_exposes_only_forty_one_read_only_tools() {
     let tools = resp["result"]["tools"]
         .as_array()
         .expect("tools should be an array");
-    assert_eq!(tools.len(), 59);
+    assert_eq!(tools.len(), 60);
 
     let names: HashSet<&str> = tools
         .iter()
@@ -231,6 +231,7 @@ async fn tools_list_exposes_only_forty_one_read_only_tools() {
             TOOL_FLEET_STATUS,
             TOOL_POLICY_VALIDATE,
             TOOL_NIX_GCROOTS,
+            TOOL_LIST_POLICY_ENVELOPES,
         ])
     );
 
@@ -1124,7 +1125,7 @@ async fn run_reader_writer_streams_newline_delimited_json_rpc() {
     assert_eq!(r2["id"], 2);
     assert_eq!(r2["result"], json!({}));
     assert_eq!(r3["id"], 3);
-    assert_eq!(r3["result"]["tools"].as_array().map(Vec::len), Some(59));
+    assert_eq!(r3["result"]["tools"].as_array().map(Vec::len), Some(60));
 }
 
 fn collect_tree_snapshot(

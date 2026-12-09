@@ -335,7 +335,7 @@ async fn async_main(
     cli: Cli,
     opts: CliRuntimeOptions,
 ) -> Result<(), (miette::Report, broomie_i18n::Language)> {
-    let is_mcp = matches!(cli.command, Some(Commands::Mcp));
+    let is_mcp = matches!(cli.command, Some(Commands::Mcp(_)));
     let is_tui = cli.command.is_none()
         || matches!(&cli.command, Some(Commands::Monitor(m)) if m.locks.is_empty());
     let is_daemon_run = matches!(

@@ -33,6 +33,7 @@ pub mod disk;
 pub(crate) mod flight_recorder;
 pub mod m3;
 pub(crate) mod m4;
+pub mod m5;
 #[cfg(any(test, feature = "test-support"))]
 pub mod mock;
 mod monitor_agents;
@@ -844,6 +845,10 @@ const fn real_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::ValidatePolicyCode { .. }
         | CoreCommand::DiffPolicyCode { .. }
         | CoreCommand::RunCiClean(_)
+        | CoreCommand::InspectPolicyEnvelopes
+        | CoreCommand::SignPolicyEnvelope(_)
+        | CoreCommand::EvaluatePolicyEnvelopeDryRun { .. }
+        | CoreCommand::RevokePolicyEnvelope { .. }
         | CoreCommand::ScanTrashAndAuditUndo
         | CoreCommand::RestoreTrashItems { .. }
         | CoreCommand::EmptyTrash { .. }
@@ -1947,6 +1952,17 @@ impl RealCoreBackend {
                 self.cmd_diff_policy_code(path, repo_root, events).await
             }
             CoreCommand::RunCiClean(req) => self.cmd_run_ci_clean(req, events, cancel).await,
+            CoreCommand::InspectPolicyEnvelopes => self.cmd_inspect_policy_envelopes(events).await,
+            CoreCommand::SignPolicyEnvelope(draft) => {
+                self.cmd_sign_policy_envelope(draft, events).await
+            }
+            CoreCommand::EvaluatePolicyEnvelopeDryRun { envelope_id } => {
+                self.cmd_evaluate_policy_envelope_dry_run(envelope_id, events, cancel)
+                    .await
+            }
+            CoreCommand::RevokePolicyEnvelope { envelope_id } => {
+                self.cmd_revoke_policy_envelope(envelope_id, events).await
+            }
 
             cmd @ (CoreCommand::ScanTrashAndAuditUndo
             | CoreCommand::RestoreTrashItems { .. }

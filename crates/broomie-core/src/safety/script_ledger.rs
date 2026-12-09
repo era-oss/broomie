@@ -1864,6 +1864,10 @@ impl CleanBatchAcc {
         self.snapshot_ref_json = snapshot_ref_json;
     }
 
+    pub(super) fn set_session_id(&mut self, session_id: String) {
+        self.session_id = session_id;
+    }
+
     pub(super) fn push_audit(
         &mut self,
         item: &CleanItem,
