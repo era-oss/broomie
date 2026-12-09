@@ -8,12 +8,14 @@ use broomie_core::platform::{
 };
 use broomie_core::{
     BackgroundJobInfo, CoreBackend, CoreCommand, CoreEvent, DaemonControl, DaemonStatusInfo,
-    DaemonUpdatePrepOutcome, RealCoreBackend, SafetyError, SafetyGuard, ensure_daemon_pid_stopped,
-    force_stop_running_daemon, resolve_daemon_endpoint,
+    DaemonUpdatePrepOutcome, Language, RealCoreBackend, SafetyError, SafetyGuard,
+    ensure_daemon_pid_stopped, force_stop_running_daemon, resolve_daemon_endpoint,
 };
 use tokio::sync::mpsc;
 
 use crate::app::state::{AppState, LogsJobsOverlayTab, StatusLevel};
+use crate::components::widgets::{format_bytes_for, format_mode_label};
+use crate::i18n::{format_datetime, format_number, tr, tr_fmt};
 
 use super::AsyncUiMsg;
 use super::task_tracker::{SpawnOutcome, TaggedCoreMsg, TaskKind, TaskTracker};
@@ -89,7 +91,8 @@ pub(in crate::app) fn apply_tagged_core_msg(
                 {
                     review.scanning = false;
                     if review.error.is_none() {
-                        review.error = Some("Basket risk inspection did not complete".to_string());
+                        review.error =
+                            Some(tr(state.language, "tui_m.basket_risk_incomplete").to_string());
                     }
                 }
                 if matches!(
@@ -211,6 +214,7 @@ pub(in crate::app) fn dispatch_core_command_in_tui(
         }
         return SpawnOutcome::AlreadyRunning;
     }
+    tracker.set_language(state.language);
     let outcome = tracker.spawn(backend.clone(), cmd, core_tx.clone());
     if outcome == SpawnOutcome::Spawned {
         if let Some(op) = kind.busy_op() {
@@ -291,27 +295,48 @@ pub(in crate::app) async fn handle_shutdown_daemon_effect(
 }
 
 pub(super) fn render_clean_report_markdown(state: &AppState) -> String {
+    let lang = state.language;
+    let ts = format_datetime(lang, chrono::Utc::now());
+    let mode_label = format_mode_label(state.cleaner_deletion_mode, lang);
     let mut lines = vec![
-        "# Broomie Clean Summary Report".to_string(),
+        tr(lang, "tui_m.clean_report_title").to_string(),
         String::new(),
-        format!("- Generated: {}", chrono::Utc::now().to_rfc3339()),
-        format!("- Deletion mode: {:?}", state.cleaner_deletion_mode),
+        tr_fmt(lang, "tui_m.clean_report_generated", &[("ts", &ts)]),
+        tr_fmt(
+            lang,
+            "tui_m.clean_report_deletion_mode",
+            &[("mode", mode_label)],
+        ),
     ];
     if let Some(summary) = &state.last_clean_summary {
-        lines.push(format!("- Session: `{}`", summary.session_id));
-        lines.push(format!("- Freed bytes: `{}`", summary.freed_bytes));
-        lines.push(format!(
-            "- Outcomes: {} succeeded, {} failed, {} skipped",
-            summary.succeeded_count, summary.failed_count, summary.skipped_count
+        let freed_raw = format_number(lang, summary.freed_bytes);
+        let freed_human = format_bytes_for(lang, summary.freed_bytes);
+        let ok_s = format_number(lang, summary.succeeded_count);
+        let fail_s = format_number(lang, summary.failed_count);
+        let skip_s = format_number(lang, summary.skipped_count);
+        lines.push(tr_fmt(
+            lang,
+            "tui_m.clean_report_session",
+            &[("id", &summary.session_id)],
+        ));
+        lines.push(tr_fmt(
+            lang,
+            "tui_m.clean_report_freed_bytes",
+            &[("bytes", &freed_raw), ("human", &freed_human)],
+        ));
+        lines.push(tr_fmt(
+            lang,
+            "tui_m.clean_report_outcomes_summary",
+            &[("ok", &ok_s), ("failed", &fail_s), ("skipped", &skip_s)],
         ));
         lines.push(String::new());
-        lines.push("## Outcomes".to_string());
+        lines.push(tr(lang, "tui_m.clean_report_outcomes_header").to_string());
         for o in summary.outcomes.iter().take(200) {
             lines.push(format!(
-                "- [{}] `{}` ({} B){}",
+                "- [{}] `{}` ({}){}",
                 o.outcome,
                 o.path.display(),
-                o.size_bytes,
+                format_bytes_for(lang, o.size_bytes),
                 o.error
                     .as_deref()
                     .map(|e| format!(" — {e}"))
@@ -319,10 +344,21 @@ pub(super) fn render_clean_report_markdown(state: &AppState) -> String {
             ));
         }
     } else if let Some(scan) = &state.scan_summary {
-        lines.push(format!("- Pending scan items: {}", scan.items.len()));
-        lines.push(format!("- Total reclaimable bytes: {}", scan.total_bytes));
+        let items_s = format_number(lang, scan.items.len());
+        let total_raw = format_number(lang, scan.total_bytes);
+        let total_human = format_bytes_for(lang, scan.total_bytes);
+        lines.push(tr_fmt(
+            lang,
+            "tui_m.clean_report_pending_items",
+            &[("count", &items_s)],
+        ));
+        lines.push(tr_fmt(
+            lang,
+            "tui_m.clean_report_total_reclaimable",
+            &[("bytes", &total_raw), ("human", &total_human)],
+        ));
     } else {
-        lines.push("- No scan or clean batch recorded yet.".to_string());
+        lines.push(tr(lang, "tui_m.clean_report_empty").to_string());
     }
     lines.push(String::new());
     lines.join("\n")
@@ -431,10 +467,20 @@ pub(crate) fn filter_cleanup_script_items(
     filter_cleanup_script_items_with(&state.paths, &state.profile, items)
 }
 
+#[cfg(test)]
 pub(crate) fn filter_cleanup_script_items_with(
     paths: &StandardPaths,
     profile: &PlatformProfile,
     items: Vec<CleanItem>,
+) -> Result<(Vec<CleanItem>, usize), String> {
+    filter_cleanup_script_items_with_lang(paths, profile, items, Language::En)
+}
+
+pub(crate) fn filter_cleanup_script_items_with_lang(
+    paths: &StandardPaths,
+    profile: &PlatformProfile,
+    items: Vec<CleanItem>,
+    lang: Language,
 ) -> Result<(Vec<CleanItem>, usize), String> {
     let guard = SafetyGuard::new(paths, profile.privilege);
     let inspector = SysProcessBackend::new();
@@ -483,7 +529,11 @@ pub(crate) fn filter_cleanup_script_items_with(
                 Err(
                     err @ (SafetyError::ProtectedPath { .. } | SafetyError::SymlinkEscape { .. }),
                 ) => {
-                    return Err(format!("Safety violation: {err}"));
+                    return Err(tr_fmt(
+                        lang,
+                        "tui_m.safety_violation",
+                        &[("err", &err.to_string())],
+                    ));
                 }
                 Err(_) => {
                     skipped += 1;

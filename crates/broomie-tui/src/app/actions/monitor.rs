@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use broomie_core::{CoreCommand, UiMode};
 
 use crate::action::Action;
-use crate::i18n::{tr, tr_fmt};
+use crate::i18n::{tr, tr_fmt, tr_plural_fmt};
 
 use crate::app::state::{
     AppState, BusyOp, ConfirmAction, ConfirmModal, FocusPane, MonitorSubView, ProcessSort,
@@ -26,8 +26,8 @@ impl AppState {
             }
             Action::SelectMonitorSubView(sub) => {
                 if !sub.visible_in(self.ui_mode()) && !self.is_power_mode() {
-                    let sub_label = format!("{sub:?}");
-                    effects.extend(self.apply_ui_mode_change(UiMode::Power, Some(&sub_label)));
+                    let sub_label = sub.label(self.language);
+                    effects.extend(self.apply_ui_mode_change(UiMode::Power, Some(sub_label)));
                 }
                 self.active_tab = TabId::Monitor;
                 self.monitor_subview = sub;
@@ -198,13 +198,11 @@ impl AppState {
                     if let Some(group) =
                         apps.get(clamp_index(self.aggregated_apps_selected, apps.len()))
                     {
-                        let msg = tr_fmt(
+                        let msg = tr_plural_fmt(
                             self.language,
-                            "sleep.confirm_sleep",
-                            &[
-                                ("name", &group.display_name),
-                                ("count", &group.pids.len().to_string()),
-                            ],
+                            "tui_p.sleep_confirm",
+                            group.pids.len(),
+                            &[("name", &group.display_name)],
                         );
                         self.confirm_modal = Some(ConfirmModal {
                             title: tr(self.language, "sleep.title").to_string(),
@@ -220,10 +218,11 @@ impl AppState {
                 } else if self.active_tab == TabId::Monitor {
                     let procs = self.filtered_top_processes();
                     if let Some(proc) = procs.get(clamp_index(self.monitor_selected, procs.len())) {
-                        let msg = tr_fmt(
+                        let msg = tr_plural_fmt(
                             self.language,
-                            "sleep.confirm_sleep",
-                            &[("name", &proc.name), ("count", "1")],
+                            "tui_p.sleep_confirm",
+                            1,
+                            &[("name", &proc.name)],
                         );
                         self.confirm_modal = Some(ConfirmModal {
                             title: tr(self.language, "sleep.title").to_string(),
@@ -252,10 +251,11 @@ impl AppState {
                         })
                         .unwrap_or_default();
                     let count = pids.len().max(1);
-                    let msg = tr_fmt(
+                    let msg = tr_plural_fmt(
                         self.language,
-                        "sleep.confirm_sleep",
-                        &[("name", &app.name), ("count", &count.to_string())],
+                        "tui_p.sleep_confirm",
+                        count,
+                        &[("name", &app.name)],
                     );
                     self.confirm_modal = Some(ConfirmModal {
                         title: tr(self.language, "sleep.title").to_string(),
@@ -416,7 +416,7 @@ impl AppState {
             Action::PromptAddTriggerRule => {
                 self.prompt_modal = Some(PromptModal::new(
                     tr(self.language, "triggers.add_btn"),
-                    "name|metric|comparator|threshold|action (e.g. High CPU|cpu_percent|gt|90|os_notification)",
+                    tr(self.language, "tui_m.trigger_rule_hint"),
                     "High CPU|cpu_percent|gt|90|os_notification",
                     false,
                     PromptAction::AddTriggerRuleSpec,

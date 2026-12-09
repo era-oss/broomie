@@ -13,10 +13,10 @@ use ratatui::widgets::{Block, BorderType, Borders, Cell, ListItem, Paragraph, Ro
 
 use crate::app::{AppState, FocusPane};
 use crate::components::widgets::{
-    compute_viewport_window, format_bytes, render_inline_search_bar, render_windowed_list,
+    compute_viewport_window, format_bytes_for, render_inline_search_bar, render_windowed_list,
     render_windowed_table, wrapped_line_count,
 };
-use crate::i18n::{tr, tr_fmt, tr_pick};
+use crate::i18n::{format_number, tr, tr_fmt, tr_plural_args, tr_plural_fmt};
 use crate::theme::ThemePalette;
 
 use super::vault_forensics::{
@@ -52,12 +52,12 @@ pub(super) fn format_encryption_label(
     lang: broomie_core::Language,
 ) -> &'static str {
     match status {
-        EncryptionStatus::Unencrypted => tr_pick(lang, "Unencrypted", "Không mã hóa"),
-        EncryptionStatus::Luks { .. } => tr_pick(lang, "LUKS Locked", "LUKS đang khóa"),
-        EncryptionStatus::BitLocker => tr_pick(lang, "BitLocker Locked", "BitLocker đang khóa"),
-        EncryptionStatus::FileVault => tr_pick(lang, "FileVault Locked", "FileVault đang khóa"),
-        EncryptionStatus::DmCrypt => tr_pick(lang, "Unlocked dm-crypt", "dm-crypt đã mở khóa"),
-        EncryptionStatus::Unknown => tr_pick(lang, "Unknown", "Không rõ"),
+        EncryptionStatus::Unencrypted => tr(lang, "gui.state.unencrypted"),
+        EncryptionStatus::Luks { .. } => tr(lang, "tui.recovery.luks_locked"),
+        EncryptionStatus::BitLocker => tr(lang, "tui.recovery.bitlocker_locked"),
+        EncryptionStatus::FileVault => tr(lang, "tui.recovery.filevault_locked"),
+        EncryptionStatus::DmCrypt => tr(lang, "tui.recovery.unlocked_dm_crypt"),
+        EncryptionStatus::Unknown => tr(lang, "monitor.smart_unknown"),
     }
 }
 
@@ -68,8 +68,8 @@ pub(super) fn format_scheme_label(
     match scheme {
         PartitionScheme::Gpt => "GPT",
         PartitionScheme::Mbr => "MBR",
-        PartitionScheme::Superfloppy => tr_pick(lang, "Raw Volume", "Ổ đĩa thô"),
-        PartitionScheme::Unknown => tr_pick(lang, "Unknown", "Không rõ"),
+        PartitionScheme::Superfloppy => tr(lang, "tui.recovery.raw_volume"),
+        PartitionScheme::Unknown => tr(lang, "monitor.smart_unknown"),
     }
 }
 
@@ -139,21 +139,21 @@ pub(super) fn render_deep_scan_master(frame: &mut Frame<'_>, area: Rect, state: 
     // Source / Drive list with SSD TRIM / Locked Encryption / System Volume warnings
     let mut drive_lines = Vec::new();
     let cat_lbl = if state.recovery_categories == ScanCategories::all() {
-        tr_pick(state.language, "All Types", "Mọi loại")
+        tr(state.language, "tui.recovery.all_types")
     } else if state.recovery_categories.contains(MediaCategory::Image) {
-        "Images"
+        tr(state.language, "recovery.media_cat.image")
     } else if state.recovery_categories.contains(MediaCategory::Video) {
-        "Videos"
+        tr(state.language, "gui.disk.cat_videos")
     } else if state.recovery_categories.contains(MediaCategory::Audio) {
-        "Audio"
+        tr(state.language, "recovery.media_cat.audio")
     } else if state.recovery_categories.contains(MediaCategory::Document) {
-        "Docs"
+        tr(state.language, "gui.disk.docs")
     } else {
-        "Archives"
+        tr(state.language, "gui.disk.cat_archives")
     };
     let policy_lbl = match state.recovery_conflict_policy {
-        ConflictPolicy::Rename => tr_pick(state.language, "Rename", "Đổi tên"),
-        ConflictPolicy::Skip => tr_pick(state.language, "Skip", "Bỏ qua"),
+        ConflictPolicy::Rename => tr(state.language, "tui.recovery.rename"),
+        ConflictPolicy::Skip => tr(state.language, "tui.recovery.skip"),
     };
     let mut header_spans = vec![
         Span::styled(
@@ -237,7 +237,11 @@ pub(super) fn render_deep_scan_master(frame: &mut Frame<'_>, area: Rect, state: 
             let tag_str = warn_tags.join(" ");
             drive_lines.push(Line::from(vec![
                 Span::styled(
-                    format!("{prefix}{} ({})", drv.name, format_bytes(drv.total_bytes)),
+                    format!(
+                        "{prefix}{} ({})",
+                        drv.name,
+                        format_bytes_for(state.language, drv.total_bytes)
+                    ),
                     if active {
                         palette.highlight_style()
                     } else {
@@ -305,15 +309,15 @@ pub(super) fn render_deep_scan_master(frame: &mut Frame<'_>, area: Rect, state: 
                     };
                     let icon = if r.is_dir { "📁 " } else { "└─ " };
                     let count_or_type = if r.is_dir {
-                        format!("{} files", r.child_count)
+                        tr_plural_args(state.language, "tui_p.count_files", r.child_count, &[])
                     } else {
-                        "File".to_string()
+                        tr(state.language, "disk.kind_file").to_string()
                     };
                     Row::new(vec![
                         Cell::from(marker.to_string()),
                         Cell::from(format!("{indent}{icon}{}", r.name)),
                         Cell::from(count_or_type),
-                        Cell::from(format_bytes(r.size_bytes)),
+                        Cell::from(format_bytes_for(state.language, r.size_bytes)),
                         Cell::from(r.virtual_path.clone()),
                     ])
                 })
@@ -385,8 +389,8 @@ pub(super) fn render_deep_scan_master(frame: &mut Frame<'_>, area: Rect, state: 
                 "{} — {} ({} / {})",
                 tr(state.language, "recovery.status.scanning"),
                 prog.phase,
-                format_bytes(prog.bytes_scanned),
-                format_bytes(prog.total_bytes)
+                format_bytes_for(state.language, prog.bytes_scanned),
+                format_bytes_for(state.language, prog.total_bytes)
             )
         } else if let Some((_, dst, DestinationCheck::SameDrive { reason })) =
             &state.recovery_dest_check
@@ -442,7 +446,7 @@ pub(super) fn render_deep_scan_master(frame: &mut Frame<'_>, area: Rect, state: 
                 Cell::from(check_str),
                 Cell::from(display_name.to_string()),
                 Cell::from(cand.kind.clone()),
-                Cell::from(format_bytes(cand.size_bytes)),
+                Cell::from(format_bytes_for(state.language, cand.size_bytes)),
                 Cell::from(Span::styled(
                     badge_txt,
                     Style::default()
@@ -458,10 +462,10 @@ pub(super) fn render_deep_scan_master(frame: &mut Frame<'_>, area: Rect, state: 
     state.list_body_area = body_area;
 
     let (col_name, col_type, col_size, col_score) = (
-        tr_pick(state.language, "Name", "Tên"),
-        tr_pick(state.language, "Type", "Loại"),
-        tr_pick(state.language, "Size", "Kích thước"),
-        tr_pick(state.language, "Score", "Độ tin cậy"),
+        tr(state.language, "privacy_domains.sort_name"),
+        tr(state.language, "gui.disk.type"),
+        tr(state.language, "cleaner.size"),
+        tr(state.language, "tui.recovery.score"),
     );
     let header = Row::new(vec!["", col_name, col_type, col_size, col_score]).style(
         Style::default()
@@ -576,10 +580,10 @@ pub(super) fn render_deep_scan_inspector(frame: &mut Frame<'_>, area: Rect, stat
     append_safe_dest_guard_lines(&mut lines, state, &palette);
 
     let (lbl_cand, lbl_rec, lbl_dest, lbl_unsupp) = (
-        tr_pick(state.language, "Candidate #", "Ứng viên #"),
-        tr_pick(state.language, "Recoverability: ", "Khả năng phục hồi: "),
-        tr_pick(state.language, "Export Dest: ", "Đích xuất tệp: "),
-        tr_pick(state.language, "Unsupported", "Không hỗ trợ"),
+        tr(state.language, "tui.recovery.candidate"),
+        tr(state.language, "tui.recovery.recoverability"),
+        tr(state.language, "tui.recovery.export_dest"),
+        tr(state.language, "tui.recovery.unsupported"),
     );
 
     if let Some(cand) = state.selected_deep_scan_candidate() {
@@ -591,7 +595,7 @@ pub(super) fn render_deep_scan_inspector(frame: &mut Frame<'_>, area: Rect, stat
                 "{} · {} ({})",
                 cand.id,
                 cand.kind,
-                format_bytes(cand.size_bytes)
+                format_bytes_for(state.language, cand.size_bytes)
             )),
         ]));
         lines.push(Line::from(vec![
@@ -615,23 +619,22 @@ pub(super) fn render_deep_scan_inspector(frame: &mut Frame<'_>, area: Rect, stat
             match preview.kind {
                 PreviewKind::ImageThumbnailPng => {
                     lines.push(Line::from(Span::styled(
-                        format!(
-                            "{}: {}x{} ({} {})",
-                            tr_pick(state.language, "PNG Thumbnail", "Ảnh thu nhỏ PNG"),
-                            preview.width.unwrap_or(0),
-                            preview.height.unwrap_or(0),
-                            preview.data.len(),
-                            tr_pick(state.language, "bytes", "byte"),
+                        tr_fmt(
+                            state.language,
+                            "tui.recovery.png_thumbnail_x_bytes",
+                            &[
+                                ("0", &preview.width.unwrap_or(0).to_string()),
+                                ("1", &preview.height.unwrap_or(0).to_string()),
+                                ("2", &format_number(state.language, preview.data.len())),
+                            ],
                         ),
                         Style::default().fg(palette.info),
                     )));
                 }
                 PreviewKind::TextSnippet | PreviewKind::HexDump => {
                     let kind_lbl = match preview.kind {
-                        PreviewKind::HexDump => {
-                            tr_pick(state.language, "Hex Preview:", "Xem trước Hex:")
-                        }
-                        _ => tr_pick(state.language, "Text Preview:", "Xem trước văn bản:"),
+                        PreviewKind::HexDump => tr(state.language, "tui.recovery.hex_preview"),
+                        _ => tr(state.language, "tui.recovery.text_preview"),
                     };
                     lines.push(Line::from(Span::styled(
                         kind_lbl,
@@ -729,7 +732,6 @@ pub(super) fn render_sessions_master(frame: &mut Frame<'_>, area: Rect, state: &
         return;
     }
 
-    let items_unit = tr_pick(state.language, "items", "mục");
     let sess_len = state.recovery_sessions.len();
     let selected = state
         .recovery_session_selected
@@ -752,8 +754,15 @@ pub(super) fn render_sessions_master(frame: &mut Frame<'_>, area: Rect, state: &
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(format!(
-                    "{} · {} ({} {items_unit})",
-                    s.id, s.source_path, s.candidate_count
+                    "{} · {} ({})",
+                    s.id,
+                    s.source_path,
+                    tr_plural_args(
+                        state.language,
+                        "tui_p.count_items",
+                        usize::try_from(s.candidate_count).unwrap_or(usize::MAX),
+                        &[],
+                    )
                 )),
             ]))
         })
@@ -801,18 +810,22 @@ pub(super) fn render_imaging_inspector(frame: &mut Frame<'_>, area: Rect, state:
             tr(state.language, "recovery.status.imaging"),
             Style::default().fg(palette.info),
         )));
-        lines.push(Line::from(format!(
-            "{}: {} / {} ({}: {})",
-            tr_pick(state.language, "Progress", "Tiến độ"),
-            format_bytes(prog.bytes_done),
-            format_bytes(prog.total_bytes),
-            tr_pick(state.language, "unreadable", "không đọc được"),
-            format_bytes(prog.bytes_unreadable)
+        lines.push(Line::from(tr_fmt(
+            state.language,
+            "tui.recovery.progress_unreadable",
+            &[
+                ("0", &format_bytes_for(state.language, prog.bytes_done)),
+                ("1", &format_bytes_for(state.language, prog.total_bytes)),
+                (
+                    "2",
+                    &format_bytes_for(state.language, prog.bytes_unreadable),
+                ),
+            ],
         )));
     } else if let Some(summary) = &state.recovery_image_summary {
         let (lbl_img, lbl_written) = (
-            tr_pick(state.language, "Image", "Ảnh đĩa"),
-            tr_pick(state.language, "Written", "Đã ghi"),
+            tr(state.language, "tui.recovery.image"),
+            tr(state.language, "radar.col_written"),
         );
         lines.push(Line::from(format!(
             "{lbl_img}: {} -> {}",
@@ -821,7 +834,7 @@ pub(super) fn render_imaging_inspector(frame: &mut Frame<'_>, area: Rect, state:
         )));
         lines.push(Line::from(format!(
             "{lbl_written}: {} · {}: {}",
-            format_bytes(summary.bytes_written),
+            format_bytes_for(state.language, summary.bytes_written),
             tr(state.language, "recovery.imaging.bad_sectors"),
             summary.bad_ranges.len()
         )));
@@ -842,8 +855,8 @@ pub(super) fn render_imaging_inspector(frame: &mut Frame<'_>, area: Rect, state:
     if let Some(insp) = &state.recovery_inspection {
         lines.push(Line::from(""));
         let (lbl_enc, lbl_layout) = (
-            tr_pick(state.language, "Encryption", "Mã hóa"),
-            tr_pick(state.language, "Layout", "Cấu trúc"),
+            tr(state.language, "tui.recovery.encryption"),
+            tr(state.language, "tui.recovery.layout"),
         );
         lines.push(Line::from(format!(
             "{lbl_enc}: {} · {lbl_layout}: {}",
@@ -1061,17 +1074,22 @@ pub(super) fn append_ddrescue_lines(
         .config
         .ddrescue_thermal_pause_celsius
         .map(|c| format!("{c}°C"))
-        .unwrap_or_else(|| "Off".to_string());
+        .unwrap_or_else(|| tr(lang, "tools.off").to_string());
+    let alloc_lbl = if state.ddrescue_allocated_only {
+        tr(lang, "tui.agents.on")
+    } else {
+        tr(lang, "tui.agents.off")
+    };
     lines.push(Line::from(Span::styled(
-        format!(
-            "{}: {thermal_cfg} · AllocOnly: {} · Fill: `{}`",
-            tr(lang, "ddrescue.thermal_pause_label"),
-            if state.ddrescue_allocated_only {
-                "ON"
-            } else {
-                "OFF"
-            },
-            state.ddrescue_fill_marker,
+        tr_fmt(
+            lang,
+            "tui_m.rec_ddrescue_alloc_fill",
+            &[
+                ("lbl", tr(lang, "ddrescue.thermal_pause_label")),
+                ("thermal", &thermal_cfg),
+                ("alloc", alloc_lbl),
+                ("fill", &state.ddrescue_fill_marker),
+            ],
         ),
         palette.muted_style(),
     )));
@@ -1094,14 +1112,17 @@ pub(super) fn append_ddrescue_lines(
             )));
         }
         lines.push(ddrescue_phase_strip(Some(prog.phase), &[], lang, palette));
-        lines.push(Line::from(format!(
-            "+Rescued: {} / {}  ·  -Bad: {}  ·  *Trim: {}  ·  /Scrape: {}  ·  ?Untried: {}",
-            format_bytes(prog.bytes_rescued),
-            format_bytes(prog.total_bytes),
-            format_bytes(prog.bytes_bad),
-            format_bytes(prog.bytes_non_trimmed),
-            format_bytes(prog.bytes_non_scraped),
-            format_bytes(prog.bytes_non_tried),
+        lines.push(Line::from(tr_fmt(
+            lang,
+            "tui_m.rec_ddrescue_stats",
+            &[
+                ("rescued", &format_bytes_for(lang, prog.bytes_rescued)),
+                ("total", &format_bytes_for(lang, prog.total_bytes)),
+                ("bad", &format_bytes_for(lang, prog.bytes_bad)),
+                ("trim", &format_bytes_for(lang, prog.bytes_non_trimmed)),
+                ("scrape", &format_bytes_for(lang, prog.bytes_non_scraped)),
+                ("untried", &format_bytes_for(lang, prog.bytes_non_tried)),
+            ],
         )));
     } else if let Some(summary) = &state.ddrescue_summary {
         let active = summary.completed.then_some(DdrescuePhase::Finished);
@@ -1111,12 +1132,15 @@ pub(super) fn append_ddrescue_lines(
             lang,
             palette,
         ));
-        lines.push(Line::from(format!(
-            "+Rescued: {} / {}  ·  -Bad: {}  ·  Retries: {}",
-            format_bytes(summary.bytes_rescued),
-            format_bytes(summary.total_bytes),
-            format_bytes(summary.bytes_bad),
-            summary.retries_performed
+        lines.push(Line::from(tr_fmt(
+            lang,
+            "tui_m.rec_ddrescue_done_stats",
+            &[
+                ("rescued", &format_bytes_for(lang, summary.bytes_rescued)),
+                ("total", &format_bytes_for(lang, summary.total_bytes)),
+                ("bad", &format_bytes_for(lang, summary.bytes_bad)),
+                ("retries", &summary.retries_performed.to_string()),
+            ],
         )));
         lines.push(Line::from(vec![
             Span::styled(
@@ -1138,27 +1162,45 @@ pub(super) fn append_ddrescue_lines(
             palette,
         )));
         lines.push(Line::from(vec![
-            Span::styled("+ good ", Style::default().fg(palette.success)),
-            Span::styled("- bad ", Style::default().fg(palette.danger)),
-            Span::styled("* trim ", Style::default().fg(palette.warning)),
-            Span::styled("/ scrape ", Style::default().fg(palette.info)),
-            Span::styled("? untried", palette.muted_style()),
+            Span::styled(
+                tr(lang, "tui_m.rec_ddrescue_legend_good"),
+                Style::default().fg(palette.success),
+            ),
+            Span::styled(
+                tr(lang, "tui_m.rec_ddrescue_legend_bad"),
+                Style::default().fg(palette.danger),
+            ),
+            Span::styled(
+                tr(lang, "tui_m.rec_ddrescue_legend_trim"),
+                Style::default().fg(palette.warning),
+            ),
+            Span::styled(
+                tr(lang, "tui_m.rec_ddrescue_legend_scrape"),
+                Style::default().fg(palette.info),
+            ),
+            Span::styled(
+                tr(lang, "tui_m.rec_ddrescue_legend_untried"),
+                palette.muted_style(),
+            ),
         ]));
     } else {
         lines.push(ddrescue_phase_strip(None, &[], lang, palette));
         lines.push(Line::from(Span::styled(
-            format!(
-                "[D] {} · [K] Retries: {} · [O] Mapfile",
-                tr(lang, "recovery.ddrescue.title"),
-                state.ddrescue_max_retries
+            tr_fmt(
+                lang,
+                "tui_m.rec_ddrescue_idle_hint",
+                &[
+                    ("title", tr(lang, "recovery.ddrescue.title")),
+                    ("retries", &state.ddrescue_max_retries.to_string()),
+                ],
             ),
             palette.muted_style(),
         )));
     }
     let dom_badge = if state.ddrescue_use_domain_map {
-        "ON"
+        tr(lang, "tui.agents.on")
     } else {
-        "OFF"
+        tr(lang, "tui.agents.off")
     };
     lines.push(Line::from(vec![
         Span::styled(
@@ -1177,12 +1219,19 @@ pub(super) fn append_ddrescue_lines(
     if let Some((path, range_count, domain_bytes, total_bytes)) = &state.ddrescue_domain_map_summary
     {
         lines.push(Line::from(Span::styled(
-            format!(
-                "  {}: {} ({range_count} ranges · {} / {})",
-                tr(lang, "ddrescue.domain_map_path"),
-                path.display(),
-                format_bytes(*domain_bytes),
-                format_bytes(*total_bytes),
+            tr_fmt(
+                lang,
+                "tui_m.rec_ddrescue_domain_summary",
+                &[
+                    ("lbl", tr(lang, "ddrescue.domain_map_path")),
+                    ("path", &path.display().to_string()),
+                    (
+                        "ranges",
+                        &tr_plural_args(lang, "tui_p.count_ranges", *range_count, &[]),
+                    ),
+                    ("dom", &format_bytes_for(lang, *domain_bytes)),
+                    ("total", &format_bytes_for(lang, *total_bytes)),
+                ],
             ),
             palette.muted_style(),
         )));
@@ -1191,9 +1240,10 @@ pub(super) fn append_ddrescue_lines(
         lines.push(Line::from(Span::styled(
             format!(
                 "  {}",
-                tr_fmt(
+                tr_plural_fmt(
                     lang,
-                    "ddrescue.fill_mode_done",
+                    "tui_p.ddrescue_fill_mode_done",
+                    fill.bad_ranges_filled,
                     &[("sectors", &fill.bad_ranges_filled.to_string())],
                 )
             ),

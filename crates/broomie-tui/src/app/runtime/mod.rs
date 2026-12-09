@@ -9,7 +9,7 @@ use broomie_core::cleaners::CleanItem;
 use broomie_core::platform::ElevationPlan;
 use broomie_core::{
     BackgroundJobInfo, BreadcrumbKind, BroomieError, CleanupPlan, CoreBackend, CoreCommand,
-    CoreEvent, DEFAULT_UPDATE_REPO, DaemonStatusInfo, ScriptFormat, UpdatePackage,
+    CoreEvent, DEFAULT_UPDATE_REPO, DaemonStatusInfo, Language, ScriptFormat, UpdatePackage,
     clean_items_to_script_actions, emit_script, global_diagnostics, record_breadcrumb,
     verify_cleanup_plan,
 };
@@ -28,10 +28,10 @@ use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
 use crate::action::{Action, map_key_event, map_mouse_event};
-use crate::components::widgets::LayoutTier;
+use crate::components::widgets::{LayoutTier, format_mode_label};
 use crate::components::{mini_hud, modals, toasts};
 use crate::error::TuiError;
-use crate::i18n::{tr, tr_fmt, tr_pick};
+use crate::i18n::{format_number, tr, tr_args, tr_fmt, tr_plural_fmt};
 use crate::views;
 
 use crate::app::clipboard::{ClipboardResult, PersistentClipboard};
@@ -48,7 +48,7 @@ use effects::{
 };
 pub(in crate::app) use effects::{
     DaemonJobsPollResult, FAST_UI_TICK, IDLE_UI_TICK, apply_daemon_jobs_poll_result,
-    apply_tagged_core_msg, dispatch_core_command_in_tui, filter_cleanup_script_items_with,
+    apply_tagged_core_msg, dispatch_core_command_in_tui, filter_cleanup_script_items_with_lang,
     maybe_spawn_daemon_jobs_poll, should_poll_daemon_jobs,
 };
 #[cfg(test)]
@@ -392,6 +392,7 @@ async fn suspend_for_elevation_outcome_with_async_runner<O, F, Fut>(
     item: &CleanItem,
     plan: &ElevationPlan,
     runner: F,
+    lang: Language,
 ) -> Result<ElevationRunResult, TuiError>
 where
     O: TerminalOps,
@@ -407,17 +408,22 @@ where
             true,
             "Deleted".to_string(),
             None,
-            format!("Elevated command succeeded: {}", plan.display_command()),
+            tr_fmt(
+                lang,
+                "tui_m.elevated_cmd_succeeded",
+                &[("cmd", &plan.display_command())],
+            ),
         ),
         Ok(false) => {
-            let msg = format!(
-                "Elevated command exited non-zero: {}",
-                plan.display_command()
+            let msg = tr_fmt(
+                lang,
+                "tui_m.elevated_cmd_nonzero",
+                &[("cmd", &plan.display_command())],
             );
             (false, "Failed".to_string(), Some(msg.clone()), msg)
         }
         Err(err) => {
-            let msg = format!("Failed to launch elevated command: {err}");
+            let msg = tr_fmt(lang, "tui_m.elevated_cmd_launch_failed", &[("err", &err)]);
             (false, "Failed".to_string(), Some(msg.clone()), msg)
         }
     };
@@ -444,11 +450,18 @@ where
     })
 }
 
-async fn run_interactive_elevated_command(plan: ElevationPlan) -> Result<bool, String> {
+async fn run_interactive_elevated_command(
+    plan: ElevationPlan,
+    lang: Language,
+) -> Result<bool, String> {
     tokio::task::spawn_blocking(move || {
         println!(
-            "\n[broomie] Running elevated command: {}\n",
-            plan.display_command()
+            "{}",
+            tr_fmt(
+                lang,
+                "tui_m.running_elevated_cmd",
+                &[("cmd", &plan.display_command())],
+            )
         );
         std::process::Command::new(&plan.command)
             .args(&plan.args)
@@ -457,7 +470,13 @@ async fn run_interactive_elevated_command(plan: ElevationPlan) -> Result<bool, S
             .map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| format!("elevated command task failed: {e}"))?
+    .map_err(|e| {
+        tr_fmt(
+            lang,
+            "tui_m.elevated_task_failed",
+            &[("err", &e.to_string())],
+        )
+    })?
 }
 
 /// Suspends the TUI cleanly, executes an elevated command via `runner`, records the outcome
@@ -473,9 +492,14 @@ where
     O: TerminalOps,
     F: FnOnce(&ElevationPlan) -> Result<bool, String>,
 {
-    suspend_for_elevation_outcome_with_async_runner(guard, backend, item, plan, |p| async move {
-        runner(&p)
-    })
+    suspend_for_elevation_outcome_with_async_runner(
+        guard,
+        backend,
+        item,
+        plan,
+        |p| async move { runner(&p) },
+        Language::En,
+    )
     .await
     .map(|r| r.summary_msg)
 }
@@ -493,7 +517,8 @@ pub async fn suspend_for_elevation(
         backend,
         item,
         plan,
-        run_interactive_elevated_command,
+        |p| run_interactive_elevated_command(p, Language::En),
+        Language::En,
     )
     .await
     .map(|r| r.summary_msg)
@@ -795,13 +820,20 @@ pub async fn run_tui_with_language(
                 }
                 TuiEffect::ImportCleanerMlFile(path) => {
                     let tx = async_ui_tx.clone();
+                    let lang = state.language;
                     tokio::spawn(async move {
                         let read_path = path.clone();
                         let res = tokio::task::spawn_blocking(move || {
                             std::fs::read_to_string(&read_path).map_err(|e| e.to_string())
                         })
                         .await
-                        .unwrap_or_else(|e| Err(format!("read task panicked: {e}")));
+                        .unwrap_or_else(|e| {
+                            Err(tr_fmt(
+                                lang,
+                                "tui_m.task_panicked_read",
+                                &[("err", &e.to_string())],
+                            ))
+                        });
                         drop(
                             tx.send(AsyncUiMsg::CleanerMlFileRead { path, result: res })
                                 .await,
@@ -810,13 +842,20 @@ pub async fn run_tui_with_language(
                 }
                 TuiEffect::InstallRulePackFile { path, dry_run } => {
                     let tx = async_ui_tx.clone();
+                    let lang = state.language;
                     tokio::spawn(async move {
                         let read_path = path.clone();
                         let res = tokio::task::spawn_blocking(move || {
                             std::fs::read_to_string(&read_path).map_err(|e| e.to_string())
                         })
                         .await
-                        .unwrap_or_else(|e| Err(format!("read task panicked: {e}")));
+                        .unwrap_or_else(|e| {
+                            Err(tr_fmt(
+                                lang,
+                                "tui_m.task_panicked_read",
+                                &[("err", &e.to_string())],
+                            ))
+                        });
                         drop(
                             tx.send(AsyncUiMsg::RulePackFileRead {
                                 path,
@@ -830,13 +869,20 @@ pub async fn run_tui_with_language(
                 TuiEffect::ExportCleanReportMarkdown(path) => {
                     let report = render_clean_report_markdown(&state);
                     let tx = async_ui_tx.clone();
+                    let lang = state.language;
                     tokio::spawn(async move {
                         let write_path = path.clone();
                         let res = tokio::task::spawn_blocking(move || {
                             std::fs::write(&write_path, report).map_err(|e| e.to_string())
                         })
                         .await
-                        .unwrap_or_else(|e| Err(format!("write task panicked: {e}")));
+                        .unwrap_or_else(|e| {
+                            Err(tr_fmt(
+                                lang,
+                                "tui_m.task_panicked_write",
+                                &[("err", &e.to_string())],
+                            ))
+                        });
                         drop(
                             tx.send(AsyncUiMsg::MarkdownReportWritten { path, result: res })
                                 .await,
@@ -846,16 +892,29 @@ pub async fn run_tui_with_language(
                 TuiEffect::ExportCleanupPlanJson(path) => {
                     if let Some(plan) = state.last_cleanup_plan.clone() {
                         let tx = async_ui_tx.clone();
+                        let lang = state.language;
                         tokio::spawn(async move {
                             let write_path = path.clone();
                             let res = tokio::task::spawn_blocking(move || {
-                                let json = serde_json::to_string_pretty(&plan)
-                                    .map_err(|e| format!("Serialize failed: {e}"))?;
-                                std::fs::write(&write_path, json)
-                                    .map_err(|e| format!("Write failed: {e}"))
+                                let json = serde_json::to_string_pretty(&plan).map_err(|e| {
+                                    tr_fmt(
+                                        lang,
+                                        "tui_m.serialize_failed",
+                                        &[("err", &e.to_string())],
+                                    )
+                                })?;
+                                std::fs::write(&write_path, json).map_err(|e| {
+                                    tr_fmt(lang, "tui_m.write_failed", &[("err", &e.to_string())])
+                                })
                             })
                             .await
-                            .unwrap_or_else(|e| Err(format!("write task panicked: {e}")));
+                            .unwrap_or_else(|e| {
+                                Err(tr_fmt(
+                                    lang,
+                                    "tui_m.task_panicked_write",
+                                    &[("err", &e.to_string())],
+                                ))
+                            });
                             drop(
                                 tx.send(AsyncUiMsg::CleanupPlanWritten { path, result: res })
                                     .await,
@@ -865,6 +924,7 @@ pub async fn run_tui_with_language(
                 }
                 TuiEffect::VerifyCleanupPlanJson(path) => {
                     let tx = async_ui_tx.clone();
+                    let lang = state.language;
                     tokio::spawn(async move {
                         let res = tokio::task::spawn_blocking(move || {
                             let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
@@ -874,7 +934,13 @@ pub async fn run_tui_with_language(
                             Ok((plan, ver))
                         })
                         .await
-                        .unwrap_or_else(|e| Err(format!("verify task panicked: {e}")));
+                        .unwrap_or_else(|e| {
+                            Err(tr_fmt(
+                                lang,
+                                "tui_m.task_panicked_verify",
+                                &[("err", &e.to_string())],
+                            ))
+                        });
                         drop(
                             tx.send(AsyncUiMsg::CleanupPlanVerified { result: res })
                                 .await,
@@ -894,16 +960,23 @@ pub async fn run_tui_with_language(
                     let paths = state.paths.clone();
                     let profile = state.profile.clone();
                     let tx = async_ui_tx.clone();
+                    let lang = state.language;
                     tokio::spawn(async move {
                         let out_path = path.clone();
                         let res = tokio::task::spawn_blocking(move || {
-                            let (safe_items, skipped) =
-                                filter_cleanup_script_items_with(&paths, &profile, items)?;
+                            let (safe_items, skipped) = filter_cleanup_script_items_with_lang(
+                                &paths, &profile, items, lang,
+                            )?;
                             if safe_items.is_empty() {
                                 return Ok(None);
                             }
                             let actions = clean_items_to_script_actions(&safe_items, mode);
-                            emit_script(format, &format!("Cleaner ({mode:?})"), &actions)
+                            let script_header = tr_fmt(
+                                lang,
+                                "tui_m.emit_script_header",
+                                &[("mode", format_mode_label(mode, lang))],
+                            );
+                            emit_script(format, &script_header, &actions)
                                 .and_then(|script| {
                                     if let Some(parent) = out_path.parent()
                                         && !parent.as_os_str().is_empty()
@@ -917,7 +990,13 @@ pub async fn run_tui_with_language(
                                 .map_err(|e| e.to_string())
                         })
                         .await
-                        .unwrap_or_else(|e| Err(format!("script emit task panicked: {e}")));
+                        .unwrap_or_else(|e| {
+                            Err(tr_fmt(
+                                lang,
+                                "tui_m.task_panicked_script",
+                                &[("err", &e.to_string())],
+                            ))
+                        });
                         drop(
                             tx.send(AsyncUiMsg::CleanupScriptEmitted { path, result: res })
                                 .await,
@@ -930,13 +1009,20 @@ pub async fn run_tui_with_language(
                     dry_run,
                 } => {
                     let tx = async_ui_tx.clone();
+                    let lang = state.language;
                     tokio::spawn(async move {
                         let read_path = path.clone();
                         let res = tokio::task::spawn_blocking(move || {
                             std::fs::read_to_string(&read_path).map_err(|e| e.to_string())
                         })
                         .await
-                        .unwrap_or_else(|e| Err(format!("read task panicked: {e}")));
+                        .unwrap_or_else(|e| {
+                            Err(tr_fmt(
+                                lang,
+                                "tui_m.task_panicked_read",
+                                &[("err", &e.to_string())],
+                            ))
+                        });
                         drop(
                             tx.send(AsyncUiMsg::Winapp2FileRead {
                                 path,
@@ -983,10 +1069,9 @@ pub async fn run_tui_with_language(
                             );
                         });
                     } else {
-                        let msg = tr_pick(
+                        let msg = tr(
                             state.language,
-                            "Standalone backend active (no background daemon socket connected).",
-                            "Đang chạy chế độ độc lập (chưa kết nối daemon nền).",
+                            "tui.runtime.standalone_backend_active_no_backgro",
                         );
                         state.set_banner(StatusLevel::Info, msg);
                     }
@@ -1159,12 +1244,19 @@ pub async fn run_tui_with_language(
                 }
                 TuiEffect::StabilizeMacosSigning => {
                     let tx = elev_probe_tx.clone();
+                    let lang = state.language;
                     tokio::spawn(async move {
-                        let res = tokio::task::spawn_blocking(
-                            crate::app::permissions::stabilize_macos_signing_for_tui,
-                        )
+                        let res = tokio::task::spawn_blocking(move || {
+                            crate::app::permissions::stabilize_macos_signing_for_tui_lang(lang)
+                        })
                         .await
-                        .unwrap_or_else(|e| Err(format!("signing join error: {e}")));
+                        .unwrap_or_else(|e| {
+                            Err(tr_fmt(
+                                lang,
+                                "tui_m.signing_join_error",
+                                &[("err", &e.to_string())],
+                            ))
+                        });
                         drop(
                             tx.send(AsyncElevationProbeMsg::SigningStabilized(res))
                                 .await,
@@ -1176,12 +1268,14 @@ pub async fn run_tui_with_language(
                     if let Some(mut reader) = input_reader.take() {
                         reader.stop_and_join_async().await;
                     }
+                    let lang = state.language;
                     let elev_res = suspend_for_elevation_outcome_with_async_runner(
                         &mut guard,
                         &backend,
                         &item,
                         &plan,
-                        run_interactive_elevated_command,
+                        move |p| run_interactive_elevated_command(p, lang),
+                        lang,
                     )
                     .await;
                     input_reader = Some(InputReaderHandle::spawn(input_tx.clone())?);
@@ -1211,7 +1305,7 @@ pub async fn run_tui_with_language(
                     let child_cancel = cancel.child_token();
                     let (local_tx, mut local_rx) = mpsc::channel::<CoreEvent>(64);
                     guard.suspend()?;
-                    println!("\n[broomie] Running elevated operation...\n");
+                    println!("{}", tr(state.language, "tui_m.running_elevated_op"));
                     let exec_res = tokio::select! {
                         res = backend.execute(cmd, local_tx, child_cancel.clone()) => Some(res),
                         _ = wait_for_sigterm(&mut sigterm) => {
@@ -1423,7 +1517,11 @@ pub async fn run_tui_with_language(
                         Err(err) => {
                             state.set_banner(
                                 StatusLevel::Error,
-                                format!("Failed to read {}: {err}", path.display()),
+                                tr_fmt(
+                                    state.language,
+                                    "tui_m.failed_to_read_file",
+                                    &[("path", &path.display().to_string()), ("err", &err)],
+                                ),
                             );
                         }
                     },
@@ -1452,29 +1550,39 @@ pub async fn run_tui_with_language(
                         Err(err) => {
                             state.set_banner(
                                 StatusLevel::Error,
-                                format!("Failed to read {}: {err}", path.display()),
+                                tr_fmt(
+                                    state.language,
+                                    "tui_m.failed_to_read_file",
+                                    &[("path", &path.display().to_string()), ("err", &err)],
+                                ),
                             );
                         }
                     },
                     AsyncUiMsg::MarkdownReportWritten { path, result } => match result {
                         Ok(()) => {
                             state.last_clean_report_path = Some(path.clone());
-                            let msg = tr_pick(
+                            let msg = tr_args(
                                 state.language,
-                                &format!("Exported clean report to {}", path.display()),
-                                &format!("Đã xuất báo cáo dọn dẹp tới {}", path.display()),
-                            )
-                            .to_string();
+                                "tui.runtime.exported_clean_report_to",
+                                &[&path.display().to_string()],
+                            );
                             state.set_banner(StatusLevel::Success, msg);
                         }
                         Err(err) => {
-                            state.set_banner(StatusLevel::Error, format!("Export failed: {err}"));
+                            state.set_banner(
+                                StatusLevel::Error,
+                                tr_fmt(state.language, "tui_m.export_failed", &[("err", &err)]),
+                            );
                         }
                     },
                     AsyncUiMsg::CleanupPlanWritten { path, result } => match result {
                         Ok(()) => {
                             state.last_cleanup_plan_path = Some(path.clone());
-                            let msg = format!("Saved Cleanup Plan JSON to {}", path.display());
+                            let msg = tr_fmt(
+                                state.language,
+                                "tui_m.saved_cleanup_plan_json",
+                                &[("path", &path.display().to_string())],
+                            );
                             state.set_banner(StatusLevel::Success, msg);
                         }
                         Err(err) => {
@@ -1486,15 +1594,20 @@ pub async fn run_tui_with_language(
                             let (level, msg) = match ver_res {
                                 Ok(()) => (
                                     StatusLevel::Success,
-                                    format!(
-                                        "Verified CleanupPlan ({}, {} items)",
-                                        plan.plan_sha256,
-                                        plan.items.len()
+                                    tr_plural_fmt(
+                                        state.language,
+                                        "tui_p.verified_cleanup_plan",
+                                        plan.items.len(),
+                                        &[("sha", &plan.plan_sha256)],
                                     ),
                                 ),
                                 Err(err) => (
                                     StatusLevel::Warning,
-                                    format!("Plan verification failed: {err}"),
+                                    tr_fmt(
+                                        state.language,
+                                        "tui_m.plan_verification_failed",
+                                        &[("err", &err)],
+                                    ),
                                 ),
                             };
                             state.last_plan_verification = Some(msg.clone());
@@ -1504,7 +1617,7 @@ pub async fn run_tui_with_language(
                         Err(err) => {
                             state.set_banner(
                                 StatusLevel::Error,
-                                format!("Invalid plan JSON: {err}"),
+                                tr_fmt(state.language, "tui_m.invalid_plan_json", &[("err", &err)]),
                             );
                         }
                     },
@@ -1523,7 +1636,11 @@ pub async fn run_tui_with_language(
                                 &[("path", &path.display().to_string())],
                             );
                             if skipped > 0 {
-                                msg.push_str(&format!(" ({skipped} skipped)"));
+                                msg.push_str(&tr_fmt(
+                                    state.language,
+                                    "tui_m.skipped_suffix",
+                                    &[("count", &format_number(state.language, skipped))],
+                                ));
                             }
                             state.set_banner(StatusLevel::Success, msg);
                         }
@@ -1562,7 +1679,11 @@ pub async fn run_tui_with_language(
                             state.pending_winapp2_import_path = None;
                             state.set_banner(
                                 StatusLevel::Error,
-                                format!("Failed to read {}: {err}", path.display()),
+                                tr_fmt(
+                                    state.language,
+                                    "tui_m.failed_to_read_file",
+                                    &[("path", &path.display().to_string()), ("err", &err)],
+                                ),
                             );
                         }
                     },
@@ -1579,18 +1700,14 @@ pub async fn run_tui_with_language(
                                 state.apply_daemon_jobs_snapshot(job_list);
                                 next_daemon_poll =
                                     tokio::time::Instant::now() + DAEMON_JOBS_POLL_INTERVAL;
-                                let msg = tr_pick(
+                                let msg = tr_args(
                                     state.language,
-                                    &format!(
-                                        "Daemon jobs refreshed ({} total)",
-                                        state.daemon_background_jobs.len()
-                                    ),
-                                    &format!(
-                                        "Đã làm mới tác vụ daemon ({} tác vụ)",
-                                        state.daemon_background_jobs.len()
-                                    ),
-                                )
-                                .to_string();
+                                    "tui.runtime.daemon_jobs_refreshed_total",
+                                    &[&format_number(
+                                        state.language,
+                                        state.daemon_background_jobs.len(),
+                                    )],
+                                );
                                 state.set_banner(StatusLevel::Info, msg);
                             }
                             Err(DaemonJobsRefreshError::Failed(err)) => {
@@ -1599,7 +1716,7 @@ pub async fn run_tui_with_language(
                             Err(DaemonJobsRefreshError::TimedOut) => {
                                 state.set_banner(
                                     StatusLevel::Warning,
-                                    "Timed out querying daemon background jobs",
+                                    tr(state.language, "tui_m.timed_out_daemon_jobs"),
                                 );
                             }
                         }
@@ -1612,9 +1729,17 @@ pub async fn run_tui_with_language(
                             next_daemon_poll =
                                 tokio::time::Instant::now() + DAEMON_JOBS_POLL_INTERVAL;
                             let msg = if cancelled {
-                                format!("Cancelled daemon job {job_id}")
+                                tr_fmt(
+                                    state.language,
+                                    "tui_m.cancelled_daemon_job",
+                                    &[("id", &job_id)],
+                                )
                             } else {
-                                format!("Job {job_id} already finished or missing")
+                                tr_fmt(
+                                    state.language,
+                                    "tui_m.daemon_job_already_finished",
+                                    &[("id", &job_id)],
+                                )
                             };
                             state.set_banner(StatusLevel::Info, msg);
                         }

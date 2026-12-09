@@ -96,10 +96,22 @@ pub fn render_toasts(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
 
     for (toast, card_h) in visible {
         let (color, icon_label) = match toast.level {
-            StatusLevel::Error => (palette.danger, format!("{} ERROR", g.error)),
-            StatusLevel::Warning => (palette.warning, format!("{} WARN", g.warn)),
-            StatusLevel::Success => (palette.success, format!("{} OK", g.ok)),
-            StatusLevel::Info => (palette.info, format!("{} INFO", g.info)),
+            StatusLevel::Error => (
+                palette.danger,
+                format!("{} {}", g.error, tr(state.language, "tui_m.toast_error")),
+            ),
+            StatusLevel::Warning => (
+                palette.warning,
+                format!("{} {}", g.warn, tr(state.language, "tui_m.toast_warn")),
+            ),
+            StatusLevel::Success => (
+                palette.success,
+                format!("{} {}", g.ok, tr(state.language, "tui_m.toast_ok")),
+            ),
+            StatusLevel::Info => (
+                palette.info,
+                format!("{} {}", g.info, tr(state.language, "tui_m.toast_info")),
+            ),
         };
 
         let repeat_badge = if toast.repeat_count > 1 {

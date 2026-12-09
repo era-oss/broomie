@@ -11,8 +11,8 @@ use broomie_core::{
 use chrono::Utc;
 
 use crate::action::Action;
-use crate::components::widgets::format_bytes;
-use crate::i18n::{tr, tr_pick};
+use crate::components::widgets::format_bytes_for;
+use crate::i18n::{tr, tr_args, tr_fmt, tr_plural_fmt};
 
 use crate::app::state::{
     APPS_UPGRADES_SUBVIEWS, AiModelListRow, AppSortBy, AppState, BusyOp, ConfirmAction,
@@ -128,8 +128,8 @@ impl AppState {
             }
             Action::SelectToolsSubView(sub) => {
                 if !sub.visible_in(self.ui_mode()) && !self.is_power_mode() {
-                    let sub_label = format!("{sub:?}");
-                    effects.extend(self.apply_ui_mode_change(UiMode::Power, Some(&sub_label)));
+                    let sub_label = sub.label(self.language);
+                    effects.extend(self.apply_ui_mode_change(UiMode::Power, Some(sub_label)));
                 }
                 if APPS_UPGRADES_SUBVIEWS.contains(&sub) {
                     self.active_tab = TabId::AppsUpgrades;
@@ -451,23 +451,23 @@ impl AppState {
                     ));
                 }
                 let lbl = self.deletion_mode_label(active_mode);
-                let msg = tr_pick(
-                    self.language,
-                    &format!("Deletion Mode: {lbl}"),
-                    &format!("Chế độ xóa: {lbl}"),
-                )
-                .to_string();
+                let msg = tr_fmt(self.language, "tui.action.deletion_mode", &[("lbl", lbl)]);
                 self.set_banner(StatusLevel::Info, msg);
             }
             Action::DryRunCleanupPlan => {
                 if let Some(plan) = &self.last_cleanup_plan {
                     let summary_note = match broomie_core::verify_cleanup_plan(plan, None) {
-                        Ok(()) => format!(
-                            "Plan verified ({}, {} items) — simulating dry-run",
-                            plan.plan_sha256,
-                            plan.items.len()
+                        Ok(()) => tr_plural_fmt(
+                            self.language,
+                            "tui_p.plan_verified_simulating",
+                            plan.items.len(),
+                            &[("sha", &plan.plan_sha256)],
                         ),
-                        Err(err) => format!("Plan verification warning: {err}"),
+                        Err(err) => tr_fmt(
+                            self.language,
+                            "tui_m.plan_verification_warning",
+                            &[("err", &err.to_string())],
+                        ),
                     };
                     let plan_items = plan.items.clone();
                     let label = tr(self.language, "plan.title").to_string();
@@ -482,11 +482,7 @@ impl AppState {
                 } else {
                     self.set_banner(
                         StatusLevel::Info,
-                        tr_pick(
-                            self.language,
-                            "Press [p] first to generate a Cleanup Plan.",
-                            "Nhấn [p] trước để tạo Kế hoạch Dọn dẹp.",
-                        ),
+                        tr(self.language, "tui.action.press_p_first_to_generate"),
                     );
                 }
             }
@@ -496,16 +492,8 @@ impl AppState {
                     Utc::now().format("%Y%m%d-%H%M%S")
                 ));
                 let (title, hint) = (
-                    tr_pick(
-                        self.language,
-                        "Export Markdown Clean Report",
-                        "Xuất Báo cáo Dọn dẹp Markdown",
-                    ),
-                    tr_pick(
-                        self.language,
-                        "Output file path for Markdown report:",
-                        "Đường dẫn tệp đầu ra Markdown:",
-                    ),
+                    tr(self.language, "tui.action.export_markdown_clean_report"),
+                    tr(self.language, "tui.action.output_file_path_for_markdown"),
                 );
                 self.prompt_modal = Some(PromptModal::new(
                     title,
@@ -519,25 +507,13 @@ impl AppState {
                 if self.last_cleanup_plan.is_none() {
                     self.set_banner(
                         StatusLevel::Warning,
-                        tr_pick(
-                            self.language,
-                            "Press [p] first to generate a Cleanup Plan.",
-                            "Nhấn [p] trước để tạo Kế hoạch Dọn dẹp.",
-                        ),
+                        tr(self.language, "tui.action.press_p_first_to_generate"),
                     );
                 } else {
                     let default_path = self.paths.data_dir.join("cleanup-plan.json");
                     let (title, hint) = (
-                        tr_pick(
-                            self.language,
-                            "Export Cleanup Plan JSON",
-                            "Xuất Kế hoạch Dọn dẹp JSON",
-                        ),
-                        tr_pick(
-                            self.language,
-                            "Save signed CleanupPlan JSON to path:",
-                            "Đường dẫn lưu tệp JSON:",
-                        ),
+                        tr(self.language, "tui.action.export_cleanup_plan_json"),
+                        tr(self.language, "tui.action.save_signed_cleanupplan_json_to"),
                     );
                     self.prompt_modal = Some(PromptModal::new(
                         title,
@@ -554,16 +530,8 @@ impl AppState {
                     .clone()
                     .unwrap_or_else(|| self.paths.data_dir.join("cleanup-plan.json"));
                 let (title, hint) = (
-                    tr_pick(
-                        self.language,
-                        "Verify & Load Cleanup Plan JSON",
-                        "Xác minh & Tải Kế hoạch Dọn dẹp JSON",
-                    ),
-                    tr_pick(
-                        self.language,
-                        "Enter CleanupPlan JSON file path:",
-                        "Nhập đường dẫn tệp CleanupPlan JSON:",
-                    ),
+                    tr(self.language, "tui.action.verify_load_cleanup_plan_json"),
+                    tr(self.language, "tui.action.enter_cleanupplan_json_file_path"),
                 );
                 self.prompt_modal = Some(PromptModal::new(
                     title,
@@ -603,10 +571,9 @@ impl AppState {
                     {
                         *remnants_only = true;
                     }
-                    let msg = tr_pick(
+                    let msg = tr(
                         self.language,
-                        "Protected system app: full uninstall is disabled (remnants-only locked).",
-                        "Ứng dụng hệ thống được bảo vệ: đã khóa chế độ chỉ xóa dữ liệu thừa.",
+                        "tui.action.protected_system_app_full_uninstall",
                     );
                     self.set_banner(StatusLevel::Warning, msg);
                 } else {
@@ -653,10 +620,14 @@ impl AppState {
                             tr(self.language, "install_trace.empty"),
                         );
                     } else {
-                        let msg = self.format_deletion_confirm_message(
-                            &format!("traced item(s) installed by '{}'", trace.app_name),
-                            &format!("mục đã cài đặt bởi '{}'", trace.app_name),
+                        let subject = tr_plural_fmt(
+                            self.language,
+                            "tui_p.subj_traced_items_by",
                             items.len(),
+                            &[("app", &trace.app_name)],
+                        );
+                        let msg = self.format_deletion_confirm_message(
+                            &subject,
                             items
                                 .iter()
                                 .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes)),
@@ -679,15 +650,13 @@ impl AppState {
             }
             Action::PromptInstallBaselineLabel => {
                 let (title, hint) = (
-                    tr_pick(
+                    tr(
                         self.language,
-                        "Capture Pre-Install Baseline Snapshot",
-                        "Chụp Mốc Trước Khi Cài Đặt",
+                        "tui.action.capture_pre_install_baseline_snapsho",
                     ),
-                    tr_pick(
+                    tr(
                         self.language,
-                        "Enter label for baseline snapshot:",
-                        "Nhập nhãn cho ảnh chụp mốc:",
+                        "tui.action.enter_label_for_baseline_snapshot",
                     ),
                 );
                 self.prompt_modal = Some(PromptModal::new(
@@ -710,16 +679,8 @@ impl AppState {
                         .map(|a| a.name.clone())
                         .unwrap_or_else(|| "TracedApp".to_string());
                     let (title, hint) = (
-                        tr_pick(
-                            self.language,
-                            "Diff Against Install Baseline",
-                            "So sánh Sau Khi Cài Đặt",
-                        ),
-                        tr_pick(
-                            self.language,
-                            "Enter installed app name for diff trace:",
-                            "Nhập tên ứng dụng đã cài để lưu dấu vết:",
-                        ),
+                        tr(self.language, "tui.action.diff_against_install_baseline"),
+                        tr(self.language, "tui.action.enter_installed_app_name_for"),
                     );
                     self.prompt_modal = Some(PromptModal::new(
                         title,
@@ -742,17 +703,9 @@ impl AppState {
             Action::ToggleUpgradeDryRun => {
                 self.upgrade_dry_run = !self.upgrade_dry_run;
                 let msg = if self.upgrade_dry_run {
-                    tr_pick(
-                        self.language,
-                        "Universal Upgrade Mode: DRY-RUN (Simulate only)",
-                        "Nâng cấp Gói: CHẠY THỬ (Không thay đổi hệ thống)",
-                    )
+                    tr(self.language, "tui.action.universal_upgrade_mode_dry_run")
                 } else {
-                    tr_pick(
-                        self.language,
-                        "Universal Upgrade Mode: LIVE",
-                        "Nâng cấp Gói: CHẠY THẬT",
-                    )
+                    tr(self.language, "tui.action.universal_upgrade_mode_live")
                 };
                 self.set_banner(StatusLevel::Info, msg);
             }
@@ -800,10 +753,13 @@ impl AppState {
                         .position(|p| p == &scoped || p == &plain)
                     {
                         self.config.pinned_packages.remove(pos);
-                        self.set_banner(StatusLevel::Info, format!("Unpinned {scoped}"));
+                        let msg =
+                            tr_fmt(self.language, "tui_m.unpinned_pkg", &[("scoped", &scoped)]);
+                        self.set_banner(StatusLevel::Info, msg);
                     } else {
                         self.config.pinned_packages.push(scoped.clone());
-                        self.set_banner(StatusLevel::Success, format!("Pinned {scoped}"));
+                        let msg = tr_fmt(self.language, "tui_m.pinned_pkg", &[("scoped", &scoped)]);
+                        self.set_banner(StatusLevel::Success, msg);
                     }
                     self.config_dirty = true;
                     effects.push(TuiEffect::DispatchCore(CoreCommand::SaveConfig(
@@ -823,16 +779,11 @@ impl AppState {
                     .clone()
                     .unwrap_or_else(|| self.paths.data_dir.join("machine-bundle.json"));
                 let (title, hint) = (
-                    tr_pick(
+                    tr(
                         self.language,
-                        "Diff Machine Bundle Against Baseline",
-                        "So sánh Gói Máy tính với Bản gốc",
+                        "tui.action.diff_machine_bundle_against_baseline",
                     ),
-                    tr_pick(
-                        self.language,
-                        "Enter path to baseline machine-bundle JSON:",
-                        "Nhập đường dẫn tệp machine-bundle JSON gốc:",
-                    ),
+                    tr(self.language, "tui.action.enter_path_to_baseline_machine"),
                 );
                 self.prompt_modal = Some(PromptModal::new(
                     title,
@@ -861,7 +812,12 @@ impl AppState {
                     if prof.is_dev_cache_sweep() {
                         effects.push(self.refresh_dev_sweep_steps_effect());
                     }
-                    self.set_banner(StatusLevel::Info, format!("Hygiene Profile: {name}"));
+                    let msg = tr_fmt(
+                        self.language,
+                        "tui_m.hygiene_profile_banner",
+                        &[("name", &name)],
+                    );
+                    self.set_banner(StatusLevel::Info, msg);
                     effects.push(TuiEffect::DispatchCore(CoreCommand::HygieneTimerStatus {
                         profile_name: name,
                     }));
@@ -884,11 +840,15 @@ impl AppState {
                         .get(&prof.name)
                         .is_some_and(|t| t.installed);
                     let enabled = installed || prof.enabled;
-                    let cadence_lbl = match (self.language, next_hours) {
-                        (_, 24) => tr(self.language, "hygiene.cadence_daily").to_string(),
-                        (_, 72) => tr(self.language, "hygiene.cadence_every_3d").to_string(),
-                        (_, 168) => tr(self.language, "hygiene.cadence_weekly").to_string(),
-                        _ => format!("{next_hours}h"),
+                    let cadence_lbl = match next_hours {
+                        24 => tr(self.language, "hygiene.cadence_daily").to_string(),
+                        72 => tr(self.language, "hygiene.cadence_every_3d").to_string(),
+                        168 => tr(self.language, "hygiene.cadence_weekly").to_string(),
+                        _ => tr_fmt(
+                            self.language,
+                            "tui_m.hygiene_cadence_hours",
+                            &[("hours", &next_hours.to_string())],
+                        ),
                     };
                     self.set_banner(
                         StatusLevel::Info,
@@ -936,11 +896,7 @@ impl AppState {
                 if !matches!(self.profile.os, OsKind::MacOs { .. }) {
                     self.set_banner(
                         StatusLevel::Info,
-                        tr_pick(
-                            self.language,
-                            "Touch ID sudo configuration is macOS-only.",
-                            "Cấu hình Touch ID sudo chỉ hỗ trợ trên macOS.",
-                        ),
+                        tr(self.language, "tui.action.touch_id_sudo_configuration_is"),
                     );
                 } else {
                     let currently_enabled = self.touchid_status.as_ref().is_some_and(|t| t.enabled);
@@ -953,10 +909,14 @@ impl AppState {
                             credential: ElevationCredential::NativePrompt,
                         }));
                     } else {
-                        let action_lbl = if next_enabled { "Enable" } else { "Disable" };
+                        let msg = if next_enabled {
+                            tr(self.language, "tui_m.confirm_enable_touchid_pam")
+                        } else {
+                            tr(self.language, "tui_m.confirm_disable_touchid_pam")
+                        };
                         effects.extend(self.open_confirm_modal(
-                            "Touch ID sudo".to_string(),
-                            format!("{action_lbl} Touch ID (pam_tid.so) in /etc/pam.d/sudo_local?"),
+                            tr(self.language, "tui_m.touchid_sudo_title").to_string(),
+                            msg.to_string(),
                             ConfirmAction::SetTouchId {
                                 enabled: next_enabled,
                                 dry_run: false,
@@ -969,11 +929,7 @@ impl AppState {
                 if !matches!(self.profile.os, OsKind::MacOs { .. }) {
                     self.set_banner(
                         StatusLevel::Info,
-                        tr_pick(
-                            self.language,
-                            "Universal App Slimmer is macOS Apple Silicon only.",
-                            "Thu gọn Universal App chỉ hỗ trợ macOS Apple Silicon.",
-                        ),
+                        tr(self.language, "tui.action.universal_app_slimmer_is_macos"),
                     );
                 } else if self
                     .guard_scan_not_active(BusyOp::UniversalApps, Some("scan.universal_apps"))
@@ -988,7 +944,7 @@ impl AppState {
                 if !matches!(self.profile.os, OsKind::MacOs { .. }) {
                     self.set_banner(
                         StatusLevel::Info,
-                        "Universal App Slimmer is macOS Apple Silicon only.",
+                        tr(self.language, "tui.action.universal_app_slimmer_is_macos"),
                     );
                 } else {
                     let paths: Vec<PathBuf> = if !self.slim_selected_paths.is_empty() {
@@ -1003,15 +959,17 @@ impl AppState {
                     if paths.is_empty() {
                         self.set_banner(
                             StatusLevel::Info,
-                            "Press [z] first to scan Universal .app bundles.",
+                            tr(self.language, "tui_m.press_z_scan_universal"),
                         );
                     } else {
-                        let msg = format!(
-                            "Strip x86_64 slices from {} Universal .app bundle(s)? (backup cloned before lipo)",
-                            paths.len()
+                        let msg = tr_plural_fmt(
+                            self.language,
+                            "tui_p.confirm_strip_universal_x86",
+                            paths.len(),
+                            &[],
                         );
                         effects.extend(self.open_confirm_modal(
-                            "Universal App Slimmer".to_string(),
+                            tr(self.language, "tui_m.universal_slimmer_title").to_string(),
                             msg,
                             ConfirmAction::SlimUniversalApps {
                                 paths,
@@ -1027,8 +985,8 @@ impl AppState {
                     .clone()
                     .unwrap_or_else(|| PathBuf::from("/Applications"));
                 self.prompt_modal = Some(PromptModal::new(
-                    "Scan Universal .app Bundles",
-                    "Enter root directory path (empty = /Applications):",
+                    tr(self.language, "tui_m.scan_universal_title"),
+                    tr(self.language, "tui_m.scan_universal_hint"),
                     default_root.display().to_string(),
                     false,
                     PromptAction::SlimUniversalAppsRoot,
@@ -1301,7 +1259,11 @@ impl AppState {
         };
         match &rec.action {
             OptimizationAction::Command { .. } => {
-                let label = format!("Dry-run: {}", rec.title);
+                let label = tr_fmt(
+                    self.language,
+                    "tui_m.dry_run_opt_label",
+                    &[("title", &rec.title)],
+                );
                 self.start_busy(BusyOp::ApplyOptimization, Some(label));
                 vec![TuiEffect::DispatchCore(CoreCommand::ApplyOptimization {
                     recommendation: Box::new(rec),
@@ -1525,26 +1487,26 @@ impl AppState {
         } else {
             String::new()
         };
-        let message = tr_pick(
+        let head = tr_plural_fmt(
             self.language,
-            &format!(
-                "Apply {} ready upgrade(s) ({} pinned, {} cooldown, {} manual skipped)?\n{}{extra}{snap_note}",
-                plan.ready_count,
-                plan.skipped_pinned_count,
-                plan.skipped_cooldown_count,
-                plan.manual_only_count,
-                preview.join("\n")
-            ),
-            &format!(
-                "Thực hiện {} bản nâng cấp sẵn sàng (bỏ qua {} đã ghim, {} chờ nguội, {} thủ công)?\n{}{extra}{snap_note}",
-                plan.ready_count,
-                plan.skipped_pinned_count,
-                plan.skipped_cooldown_count,
-                plan.manual_only_count,
-                preview.join("\n")
-            ),
-        )
-        .to_string();
+            "tui_p.apply_ready_upgrades_head",
+            plan.ready_count,
+            &[],
+        );
+        let preview_joined = preview.join("\n");
+        let message = tr_fmt(
+            self.language,
+            "tui_m.apply_ready_upgrades_body",
+            &[
+                ("head", &head),
+                ("pinned", &plan.skipped_pinned_count.to_string()),
+                ("cooldown", &plan.skipped_cooldown_count.to_string()),
+                ("manual", &plan.manual_only_count.to_string()),
+                ("preview", &preview_joined),
+                ("extra", &extra),
+                ("snap_note", &snap_note),
+            ],
+        );
         self.confirm_modal = Some(ConfirmModal {
             title: tr(self.language, "upgrade.apply_ready").to_string(),
             message,
@@ -1586,23 +1548,17 @@ impl AppState {
         }
         let keep = paths[0].clone();
         let targets = paths[1..].to_vec();
-        let reclaim_str = format_bytes(cluster.reclaimable_bytes);
-        let message = tr_pick(
+        let reclaim_str = format_bytes_for(self.language, cluster.reclaimable_bytes);
+        let message = tr_plural_fmt(
             self.language,
-            &format!(
-                "{}\n\nKeep: {}\nTargets: {} file(s) ({reclaim_str} reclaimable)",
-                tr(self.language, "dedupe.reflink_desc"),
-                keep.display(),
-                targets.len()
-            ),
-            &format!(
-                "{}\n\nGiữ gốc: {}\nMục tiêu: {} tệp (tiết kiệm {reclaim_str})",
-                tr(self.language, "dedupe.reflink_desc"),
-                keep.display(),
-                targets.len()
-            ),
-        )
-        .to_string();
+            "tui_p.dedupe_reflink_reclaimable",
+            targets.len(),
+            &[
+                ("desc", tr(self.language, "dedupe.reflink_desc")),
+                ("keep", &keep.display().to_string()),
+                ("size", &reclaim_str),
+            ],
+        );
         self.confirm_modal = Some(ConfirmModal {
             title: tr(self.language, "ai_models.dedupe_reflink").to_string(),
             message,
@@ -1647,14 +1603,13 @@ impl AppState {
         let total_bytes: u64 = items
             .iter()
             .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
-        let msg = self.format_deletion_confirm_message(
-            "orphaned app data item(s)",
-            "mục dữ liệu ứng dụng mồ côi",
+        let subject = tr_plural_fmt(
+            self.language,
+            "tui_p.subj_orphaned_app_data",
             items.len(),
-            total_bytes,
-            0,
-            None,
+            &[],
         );
+        let msg = self.format_deletion_confirm_message(&subject, total_bytes, 0, None);
         self.confirm_modal = Some(ConfirmModal {
             title: tr(self.language, "modal.confirm_title").to_string(),
             message: msg,
@@ -1675,24 +1630,16 @@ impl AppState {
                     .and_then(|r| r.findings.iter().find(|f| f.can_fix_permissions))
             });
         let Some(finding) = target else {
-            let msg = tr_pick(
-                self.language,
-                "No weak SSH key permission findings to fix.",
-                "Không có khóa SSH yếu quyền nào cần sửa.",
-            );
+            let msg = tr(self.language, "tui.action.no_weak_ssh_key_permission");
             self.set_banner(StatusLevel::Info, msg);
             return;
         };
         let path = finding.path.clone();
-        let message = tr_pick(
+        let message = tr_args(
             self.language,
-            &format!(
-                "Restrict SSH key permissions to 0600 on:\n{}",
-                path.display()
-            ),
-            &format!("Giới hạn quyền khóa SSH về 0600 cho:\n{}", path.display()),
-        )
-        .to_string();
+            "tui.action.restrict_ssh_key_permissions_to",
+            &[&path.display().to_string()],
+        );
         self.confirm_modal = Some(ConfirmModal {
             title: tr(self.language, "privacy.fix_ssh_perms").to_string(),
             message,
@@ -1709,18 +1656,12 @@ impl AppState {
         let rec = &self.install_traces[idx];
         let id = rec.id.clone();
         let app_name = rec.app_name.clone();
-        let message = tr_pick(
+        let message = tr_plural_fmt(
             self.language,
-            &format!(
-                "Delete saved install trace for '{app_name}' ({} added paths)?",
-                rec.added_paths.len()
-            ),
-            &format!(
-                "Xóa bản theo dõi cài đặt đã lưu của '{app_name}' ({} đường dẫn)?",
-                rec.added_paths.len()
-            ),
-        )
-        .to_string();
+            "tui_p.delete_saved_install_trace",
+            rec.added_paths.len(),
+            &[("app", &app_name)],
+        );
         self.confirm_modal = Some(ConfirmModal {
             title: tr(self.language, "install_trace.saved_traces").to_string(),
             message,

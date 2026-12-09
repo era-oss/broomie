@@ -14,10 +14,10 @@ use crate::app::{
     AppState, DiskSubView, FocusPane, LargeFileCategory, LargeSortBy, SpaceLensViewMode, TabId,
 };
 use crate::components::widgets::{
-    compute_viewport_window, format_bytes, fractional_bar, glyphs, render_inline_search_bar,
+    compute_viewport_window, format_bytes_for, fractional_bar, glyphs, render_inline_search_bar,
     render_subview_strip, render_windowed_list, render_windowed_table, truncate_display,
 };
-use crate::i18n::{tr, tr_pick};
+use crate::i18n::{tr, tr_fmt, tr_plural_fmt};
 use crate::theme::ThemePalette;
 
 mod dupes_basket;
@@ -55,16 +55,16 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             if area.width >= 115 {
                 tr(state.language, "gui.disk.tab_basket")
             } else {
-                tr_pick(state.language, "Basket", "Giỏ thu")
+                tr(state.language, "tui_m.disk_sub_basket_short")
             },
             state.collector_basket.len()
         )
     } else if area.width >= 115 {
         tr(state.language, "gui.disk.tab_basket").to_string()
     } else {
-        tr_pick(state.language, "Basket", "Giỏ thu").to_string()
+        tr(state.language, "tui_m.disk_sub_basket_short").to_string()
     };
-    let insights_lbl = tr_pick(state.language, "Insights", "Phân tích");
+    let insights_lbl = tr(state.language, "tui.disk.insights");
     let effective_subview = if state.active_tab == TabId::Dupes {
         DiskSubView::Duplicates
     } else {
@@ -82,8 +82,8 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             ]
         } else {
             vec![
-                tr_pick(state.language, "Tree", "Cây đĩa"),
-                tr_pick(state.language, "Large", "Lớn/Cũ"),
+                tr(state.language, "tui_m.disk_sub_tree_short"),
+                tr(state.language, "tui.disk.large"),
                 basket_lbl.as_str(),
                 insights_lbl,
             ]
@@ -122,10 +122,15 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 LargeSortBy::Category => tr(state.language, "cleaner.category"),
             };
             let cloud_flag = if state.large_include_cloud_placeholders {
-                "ON"
+                tr(state.language, "tui.agents.on")
             } else {
-                "OFF"
+                tr(state.language, "tui.agents.off")
             };
+            let cloud_str = tr_fmt(
+                state.language,
+                "tui_m.disk_large_cloud_flag",
+                &[("flag", cloud_flag)],
+            );
             let mode_suffix = if state.cleaner_deletion_mode == DeletionMode::Trash {
                 String::new()
             } else {
@@ -136,7 +141,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             };
             Some(Span::styled(
                 format!(
-                    " >= {threshold_str} [m] │ {age_lbl} [A] │ {cat_lbl} [f] │ {sort_lbl} [O] │ Cloud:{cloud_flag} [C]{mode_suffix} "
+                    " >= {threshold_str} [m] │ {age_lbl} [A] │ {cat_lbl} [f] │ {sort_lbl} [O] │ {cloud_str} [C]{mode_suffix} "
                 ),
                 palette.pill_accent_style(),
             ))
@@ -144,18 +149,19 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         DiskSubView::Duplicates => {
             if state.media_dupe_mode {
                 let vid_lbl = if state.media_include_video {
-                    "ON"
+                    tr(state.language, "tui.agents.on")
                 } else {
-                    "OFF"
+                    tr(state.language, "tui.agents.off")
                 };
+                let vid_str = tr_fmt(state.language, "tui_m.disk_vid_flag", &[("flag", vid_lbl)]);
                 let wasted = state
                     .media_duplicates
                     .as_ref()
                     .map_or(0, |r| r.total_wasted_bytes);
                 Some(Span::styled(
                     format!(
-                        " {} │ [g] dHash<={} │ [V] Vid:{vid_lbl} ",
-                        format_bytes(wasted),
+                        " {} │ [g] dHash<={} │ [V] {vid_str} ",
+                        format_bytes_for(state.language, wasted),
                         state.media_hamming_distance,
                     ),
                     palette.pill_accent_style(),
@@ -163,7 +169,10 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             } else {
                 state.duplicates.as_ref().map(|r| {
                     Span::styled(
-                        format!(" {} ", format_bytes(r.total_wasted_bytes)),
+                        format!(
+                            " {} ",
+                            format_bytes_for(state.language, r.total_wasted_bytes)
+                        ),
                         Style::default()
                             .fg(palette.warning)
                             .add_modifier(Modifier::BOLD),
@@ -211,7 +220,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                         " {root_hint}{vol_hint} │ [c] {color_lbl} │ {}: {} • {} ",
                         tr(state.language, "gui.disk.tab_basket"),
                         state.collector_basket.len(),
-                        format_bytes(state.collector_basket.total_bytes())
+                        format_bytes_for(state.language, state.collector_basket.total_bytes())
                     ),
                     palette.pill_accent_style(),
                 ))
@@ -230,7 +239,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 ))
             } else {
                 let ro_hint = if state.disk_include_readonly_mounts {
-                    " │ [Y] RO"
+                    tr(state.language, "tui_m.disk_ro_flag")
                 } else {
                     ""
                 };
@@ -248,7 +257,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                     format!(
                         " {} • {} ",
                         state.collector_basket.len(),
-                        format_bytes(state.collector_basket.total_bytes())
+                        format_bytes_for(state.language, state.collector_basket.total_bytes())
                     ),
                     palette.pill_accent_style(),
                 ))
@@ -491,7 +500,7 @@ pub(super) fn render_tree_master(
             " {}{mode_suffix} [{basis_label}] — {} ({}) ",
             tr(state.language, "disk.tree"),
             node.path.display(),
-            format_bytes(basis.node_bytes(node))
+            format_bytes_for(state.language, basis.node_bytes(node))
         )
     } else {
         format!(" {} ", tr(state.language, "disk.tree"))
@@ -687,11 +696,15 @@ pub(super) fn render_tree_master(
             state.disk_bar_list_state.select(None);
             frame.render_widget(
                 Paragraph::new(format!(
-                    "{} ({}, {} {})",
+                    "{} ({}, {})",
                     node_path_disp,
-                    format_bytes(node_size),
-                    node_files,
-                    tr(state.language, "cleaner.files")
+                    format_bytes_for(state.language, node_size),
+                    tr_plural_fmt(
+                        state.language,
+                        "tui_p.count_files",
+                        usize::try_from(node_files).unwrap_or(usize::MAX),
+                        &[],
+                    )
                 ))
                 .wrap(Wrap { trim: false }),
                 body_area,
@@ -768,7 +781,7 @@ pub(super) fn render_tree_master(
             };
             let mut spans = vec![
                 Span::styled(
-                    format!("{:>9} ", format_bytes(row.size_bytes)),
+                    format!("{:>9} ", format_bytes_for(state.language, row.size_bytes)),
                     Style::default().fg(palette.warning),
                 ),
                 Span::styled(format!("{pct:5.1}% "), palette.muted_style()),
@@ -823,11 +836,15 @@ pub(super) fn render_tree_master(
         state.disk_tree_table_state.select(None);
         frame.render_widget(
             Paragraph::new(format!(
-                "{} ({}, {} {})",
+                "{} ({}, {})",
                 node_path_disp,
-                format_bytes(node_size),
-                node_files,
-                tr(state.language, "cleaner.files")
+                format_bytes_for(state.language, node_size),
+                tr_plural_fmt(
+                    state.language,
+                    "tui_p.count_files",
+                    usize::try_from(node_files).unwrap_or(usize::MAX),
+                    &[],
+                )
             ))
             .wrap(Wrap { trim: false }),
             body_area,
@@ -907,15 +924,19 @@ pub(super) fn render_tree_master(
         }
         table_rows.push(Row::new(vec![
             Cell::from(Line::from(entry_spans)),
-            Cell::from(format!("{:>9}", format_bytes(child_bytes))),
+            Cell::from(format!(
+                "{:>9}",
+                format_bytes_for(state.language, child_bytes)
+            )),
             Cell::from(Line::from(vec![
                 Span::styled(bar, Style::default().fg(bar_color)),
                 Span::styled(format!(" {:5.1}%", pct), palette.muted_style()),
             ])),
-            Cell::from(format!(
-                "{} {}",
-                child.file_count,
-                tr(state.language, "cleaner.files")
+            Cell::from(tr_plural_fmt(
+                state.language,
+                "tui_p.count_files",
+                usize::try_from(child.file_count).unwrap_or(usize::MAX),
+                &[],
             )),
         ]));
     }
@@ -1025,8 +1046,14 @@ pub(super) fn render_flat_files_table(
             }
             Row::new(vec![
                 Cell::from(Line::from(spans)),
-                Cell::from(format!("{:>10}", format_bytes(entry.size_bytes))),
-                Cell::from(format!("{:>10}", format_bytes(entry.apparent_bytes))),
+                Cell::from(format!(
+                    "{:>10}",
+                    format_bytes_for(state.language, entry.size_bytes)
+                )),
+                Cell::from(format!(
+                    "{:>10}",
+                    format_bytes_for(state.language, entry.apparent_bytes)
+                )),
                 Cell::from(entry.extension.clone()),
                 Cell::from(Span::styled(
                     entry.path.display().to_string(),
@@ -1118,7 +1145,7 @@ pub(super) fn render_miller_columns(
                 ListItem::new(Line::from(vec![
                     Span::styled(format!("{prefix}{}", c.name), style),
                     Span::styled(
-                        format!(" {}", format_bytes(basis.node_bytes(c))),
+                        format!(" {}", format_bytes_for(state.language, basis.node_bytes(c))),
                         palette.muted_style(),
                     ),
                 ]))
@@ -1185,7 +1212,7 @@ pub(super) fn render_miller_columns(
             let mut spans = vec![
                 Span::raw(format!("{icon} {}{kind} ", child.name)),
                 Span::styled(
-                    format_bytes(basis.node_bytes(child)),
+                    format_bytes_for(state.language, basis.node_bytes(child)),
                     Style::default().fg(palette.warning),
                 ),
             ];
@@ -1215,17 +1242,34 @@ pub(super) fn render_miller_columns(
                     let icon = if grand.is_dir { g.folder } else { g.file };
                     ListItem::new(Line::from(vec![
                         Span::raw(format!("{icon} {} ", grand.name)),
-                        Span::styled(format_bytes(basis.node_bytes(grand)), palette.muted_style()),
+                        Span::styled(
+                            format_bytes_for(state.language, basis.node_bytes(grand)),
+                            palette.muted_style(),
+                        ),
                     ]))
                 })
                 .collect();
             frame.render_widget(ratatui::widgets::List::new(preview_items), prev_inner);
         } else {
-            let summary = format!(
-                "{}\n{} ({} files)",
-                child.path.display(),
-                format_bytes(basis.node_bytes(child)),
-                child.file_count
+            let summary = tr_fmt(
+                state.language,
+                "tui_m.disk_child_file_summary",
+                &[
+                    ("path", &child.path.display().to_string()),
+                    (
+                        "bytes",
+                        &format_bytes_for(state.language, basis.node_bytes(child)),
+                    ),
+                    (
+                        "files",
+                        &tr_plural_fmt(
+                            state.language,
+                            "tui_p.count_files",
+                            usize::try_from(child.file_count).unwrap_or(usize::MAX),
+                            &[],
+                        ),
+                    ),
+                ],
             );
             frame.render_widget(
                 Paragraph::new(summary)
@@ -1399,7 +1443,7 @@ pub(super) fn render_tree_inspector(
                         if is_cloud {
                             tr(state.language, "gui.disk.cloud_only_local_zero").to_string()
                         } else {
-                            format_bytes(entry.size_bytes)
+                            format_bytes_for(state.language, entry.size_bytes)
                         },
                         Style::default().fg(palette.warning),
                     ),
@@ -1409,7 +1453,7 @@ pub(super) fn render_tree_inspector(
                         palette.muted_style(),
                     ),
                     Span::styled(
-                        format_bytes(entry.apparent_bytes),
+                        format_bytes_for(state.language, entry.apparent_bytes),
                         Style::default().fg(palette.info),
                     ),
                 ]),
@@ -1428,7 +1472,7 @@ pub(super) fn render_tree_inspector(
                 lines.push(Line::from(format!(
                     "  .{:<10} {} ({} · {:.1}%)",
                     ext.extension,
-                    format_bytes(ext.total_bytes),
+                    format_bytes_for(state.language, ext.total_bytes),
                     ext.file_count,
                     ext.ratio * 100.0
                 )));
@@ -1448,7 +1492,7 @@ pub(super) fn render_tree_inspector(
                 lines.push(Line::from(format!(
                     "  [{:<10}] {} ({} · {:.1}%)",
                     m.mime_group,
-                    format_bytes(m.bytes),
+                    format_bytes_for(state.language, m.bytes),
                     m.file_count,
                     m.ratio * 100.0
                 )));
@@ -1516,7 +1560,11 @@ pub(super) fn render_tree_inspector(
                                 palette.muted_style(),
                             ),
                             Span::styled(
-                                format!("{} ({} B)", format_bytes(row.size_bytes), row.size_bytes),
+                                format!(
+                                    "{} ({} B)",
+                                    format_bytes_for(state.language, row.size_bytes),
+                                    row.size_bytes
+                                ),
                                 Style::default().fg(palette.warning),
                             ),
                         ]),
@@ -1576,7 +1624,7 @@ pub(super) fn render_tree_inspector(
                             ),
                             Span::raw(format!(
                                 "{} ({} B)",
-                                format_bytes(basis.node_bytes(parent)),
+                                format_bytes_for(state.language, basis.node_bytes(parent)),
                                 basis.node_bytes(parent)
                             )),
                         ]),
@@ -1627,10 +1675,10 @@ pub(super) fn render_tree_inspector(
                             Span::styled(
                                 format!(
                                     "{} ({} B) · {}: {}",
-                                    format_bytes(child_bytes),
+                                    format_bytes_for(state.language, child_bytes),
                                     child_bytes,
                                     tr(state.language, "space_lens.flat_col_apparent"),
-                                    format_bytes(child.apparent_bytes),
+                                    format_bytes_for(state.language, child.apparent_bytes),
                                 ),
                                 Style::default().fg(palette.warning),
                             ),
@@ -1722,7 +1770,7 @@ pub(super) fn render_tree_inspector(
                 lines.push(Line::from(format!(
                     "  [{:<10}] {} ({} · {:.1}%)",
                     m.mime_group,
-                    format_bytes(m.bytes),
+                    format_bytes_for(state.language, m.bytes),
                     m.file_count,
                     m.ratio * 100.0
                 )));
@@ -1766,7 +1814,7 @@ pub(super) fn render_tree_inspector(
             lines.push(Line::from(format!(
                 "  {}: {} ([W] {})",
                 tr(state.language, "worktree.reflink_badge"),
-                format_bytes(reflink_reclaimable),
+                format_bytes_for(state.language, reflink_reclaimable),
                 tr(state.language, "worktree.dedupe_btn"),
             )));
         }
@@ -1774,9 +1822,13 @@ pub(super) fn render_tree_inspector(
             lines.push(Line::from(format!(
                 "  {} ({}): {} / {}",
                 tr(state.language, "worktree.reflink_badge"),
-                if wt.dry_run { "dry-run" } else { "applied" },
+                if wt.dry_run {
+                    tr(state.language, "tui_m.disk_wt_dry_run")
+                } else {
+                    tr(state.language, "tui_m.disk_wt_applied")
+                },
                 wt.files_deduplicated,
-                format_bytes(wt.total_reclaimed_bytes)
+                format_bytes_for(state.language, wt.total_reclaimed_bytes)
             )));
         }
     }

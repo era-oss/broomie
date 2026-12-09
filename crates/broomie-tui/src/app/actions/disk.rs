@@ -13,8 +13,8 @@ use broomie_core::{
 use chrono::Utc;
 
 use crate::action::Action;
-use crate::components::widgets::format_bytes;
-use crate::i18n::{tr, tr_fmt, tr_pick};
+use crate::components::widgets::format_bytes_for;
+use crate::i18n::{tr, tr_args, tr_fmt, tr_plural_fmt};
 
 use crate::app::state::{
     AppState, BasketRiskReviewState, BusyOp, ConfirmAction, ConfirmModal, DevInfraRow, DiskSubView,
@@ -379,16 +379,8 @@ impl AppState {
             }
             Action::PromptDiskRoot => {
                 let (title, hint) = (
-                    tr_pick(
-                        self.language,
-                        "Custom Disk Analysis Root",
-                        "Chọn Thư mục Gốc Phân tích Đĩa",
-                    ),
-                    tr_pick(
-                        self.language,
-                        "Enter root directory path for Space Lens / Large Files / Duplicates:",
-                        "Nhập đường dẫn thư mục gốc cho Space Lens / Tệp lớn / Trùng lặp:",
-                    ),
+                    tr(self.language, "tui.action.custom_disk_analysis_root"),
+                    tr(self.language, "tui.action.enter_root_directory_path_for"),
                 );
                 self.prompt_modal = Some(PromptModal::new(
                     title,
@@ -403,12 +395,11 @@ impl AppState {
                 self.disk_selected = 0;
                 self.mark_dirty_and_clamp_selections();
                 let lbl = self.large_age_filter.label(self.language);
-                let msg = tr_pick(
+                let msg = tr_fmt(
                     self.language,
-                    &format!("Large & Old Age Filter: {lbl}"),
-                    &format!("Lọc theo tuổi tệp: {lbl}"),
-                )
-                .to_string();
+                    "tui.action.large_old_age_filter",
+                    &[("lbl", lbl)],
+                );
                 self.set_banner(StatusLevel::Info, msg);
             }
             Action::CycleMediaHammingDistance => {
@@ -419,46 +410,33 @@ impl AppState {
                     10 => 16,
                     _ => 0,
                 };
-                let msg = tr_pick(
+                let msg = tr_args(
                     self.language,
-                    &format!(
-                        "Perceptual Similarity Threshold: dHash <= {} (press [r] to scan)",
-                        self.media_hamming_distance
-                    ),
-                    &format!(
-                        "Ngưỡng tương đồng dHash <= {} (nhấn [r] để quét)",
-                        self.media_hamming_distance
-                    ),
-                )
-                .to_string();
+                    "tui.action.perceptual_similarity_threshold_dhas",
+                    &[&self.media_hamming_distance.to_string()],
+                );
                 self.set_banner(StatusLevel::Info, msg);
             }
             Action::ToggleMediaIncludeVideo => {
                 self.media_include_video = !self.media_include_video;
                 let state_s = if self.media_include_video {
-                    "ON"
+                    tr(self.language, "tui_m.state_on")
                 } else {
-                    "OFF"
+                    tr(self.language, "tui_m.state_off")
                 };
-                let msg = tr_pick(
+                let msg = tr_fmt(
                     self.language,
-                    &format!("Media Dedupe Include Video: {state_s}"),
-                    &format!("Quét Video trùng lặp: {state_s}"),
-                )
-                .to_string();
+                    "tui.action.media_dedupe_include_video",
+                    &[("state_s", state_s)],
+                );
                 self.set_banner(StatusLevel::Info, msg);
             }
             Action::PromptSaveDiskSnapshotLabel => {
                 let (title, hint) = (
-                    tr_pick(
+                    tr(self.language, "tui.action.save_disk_snapshot_with_label"),
+                    tr(
                         self.language,
-                        "Save Disk Snapshot with Label",
-                        "Lưu Ảnh chụp Ổ đĩa kèm Nhãn",
-                    ),
-                    tr_pick(
-                        self.language,
-                        "Enter optional label for snapshot of current Space Lens root:",
-                        "Nhập nhãn tùy chọn cho ảnh chụp thư mục gốc hiện tại:",
+                        "tui.action.enter_optional_label_for_snapshot",
                     ),
                 );
                 self.prompt_modal = Some(PromptModal::new(
@@ -471,26 +449,14 @@ impl AppState {
             }
             Action::PromptDiffDiskSnapshots => {
                 if self.disk_snapshots.len() < 2 {
-                    let msg = tr_pick(
-                        self.language,
-                        "Save at least 2 disk snapshots first (press [n] or [N]).",
-                        "Hãy lưu ít nhất 2 ảnh chụp ổ đĩa trước (nhấn [n] hoặc [N]).",
-                    );
+                    let msg = tr(self.language, "tui.action.save_at_least_2_disk");
                     self.set_banner(StatusLevel::Info, msg);
                 } else {
                     let before_id = self.disk_snapshots[1].id.clone();
                     let after_id = self.disk_snapshots[0].id.clone();
                     let (title, hint) = (
-                        tr_pick(
-                            self.language,
-                            "Diff Any Two Disk Snapshots",
-                            "So sánh 2 Ảnh chụp Ổ đĩa",
-                        ),
-                        tr_pick(
-                            self.language,
-                            "Enter `before_id after_id` (space-separated, or just `before_id`):",
-                            "Nhập `before_id after_id` (cách nhau bằng dấu cách):",
-                        ),
+                        tr(self.language, "tui.action.diff_any_two_disk_snapshots"),
+                        tr(self.language, "tui.action.enter_before_id_after_id"),
                     );
                     self.prompt_modal = Some(PromptModal::new(
                         title,
@@ -508,26 +474,18 @@ impl AppState {
                 )) {
                     let id = snap.id.clone();
                     let label = snap.label.clone().unwrap_or_else(|| id.clone());
-                    let msg = tr_pick(
+                    let msg = tr_fmt(
                         self.language,
-                        &format!("Delete disk snapshot '{label}' ({id})?"),
-                        &format!("Xóa ảnh chụp ổ đĩa '{label}' ({id})?"),
-                    )
-                    .to_string();
+                        "tui.action.delete_disk_snapshot",
+                        &[("label", &label), ("id", &id)],
+                    );
                     self.confirm_modal = Some(ConfirmModal {
                         title: tr(self.language, "modal.confirm_title").to_string(),
                         message: msg,
                         action: ConfirmAction::DeleteDiskSnapshot { id },
                     });
                 } else {
-                    self.set_banner(
-                        StatusLevel::Info,
-                        tr_pick(
-                            self.language,
-                            "No disk snapshots available to delete.",
-                            "Không có bản chụp ổ đĩa nào để xóa.",
-                        ),
-                    );
+                    self.set_banner(StatusLevel::Info, tr(self.language, "snapshot.none"));
                 }
             }
             Action::ScanFilenameSanitize => {
@@ -716,10 +674,11 @@ impl AppState {
                         let msg = format!(
                             "{}: {}",
                             tr(self.language, "hygiene.sanitizer_apply_btn"),
-                            tr_fmt(
+                            tr_plural_fmt(
                                 self.language,
-                                "hygiene.sanitizer_candidates",
-                                &[("count", &report.candidates.len().to_string())],
+                                "tui_p.sanitizer_candidates",
+                                report.candidates.len(),
+                                &[],
                             )
                         );
                         self.confirm_modal = Some(ConfirmModal {
@@ -892,11 +851,7 @@ impl AppState {
 
     pub(super) fn request_zero_loss_dedupe(&mut self, action: DedupeAction) -> Vec<TuiEffect> {
         if self.media_dupe_mode {
-            let msg = tr_pick(
-                self.language,
-                "Zero-loss reflink/hardlink only supports byte-identical exact duplicates.",
-                "Reflink/Hardlink không mất dữ liệu chỉ hỗ trợ bản trùng khớp từng byte.",
-            );
+            let msg = tr(self.language, "tui.action.zero_loss_reflink_hardlink_only");
             self.set_banner(StatusLevel::Info, msg);
             return Vec::new();
         }
@@ -955,68 +910,59 @@ impl AppState {
             (group.paths[0].clone(), group.paths[1..].to_vec())
         };
 
-        let reclaim_str = format_bytes(group.file_size.saturating_mul(targets.len() as u64));
+        let reclaim_str = format_bytes_for(
+            self.language,
+            group.file_size.saturating_mul(targets.len() as u64),
+        );
+        let keep_disp = keep.display().to_string();
         let (title, message) = match action {
             DedupeAction::Reflink => (
                 tr(self.language, "dedupe.action_reflink").to_string(),
-                tr_pick(
+                tr_plural_fmt(
                     self.language,
-                    &format!(
-                        "{}\n\nKeep: {}\nTargets: {} file(s) ({reclaim_str})",
-                        tr(self.language, "dedupe.reflink_desc"),
-                        keep.display(),
-                        targets.len(),
-                    ),
-                    &format!(
-                        "{}\n\nGiữ gốc: {}\nMục tiêu: {} tệp ({reclaim_str})",
-                        tr(self.language, "dedupe.reflink_desc"),
-                        keep.display(),
-                        targets.len(),
-                    ),
-                )
-                .to_string(),
+                    "tui_p.dedupe_confirm_desc",
+                    targets.len(),
+                    &[
+                        ("desc", tr(self.language, "dedupe.reflink_desc")),
+                        ("keep", &keep_disp),
+                        ("size", &reclaim_str),
+                    ],
+                ),
             ),
             DedupeAction::Hardlink => (
                 tr(self.language, "dedupe.action_hardlink").to_string(),
-                tr_pick(
+                tr_plural_fmt(
                     self.language,
-                    &format!(
-                        "WARNING: {}\n\nKeep: {}\nTargets: {} file(s) ({reclaim_str})",
-                        tr(self.language, "dedupe.hardlink_warn"),
-                        keep.display(),
-                        targets.len(),
-                    ),
-                    &format!(
-                        "CẢNH BÁO: {}\n\nGiữ gốc: {}\nMục tiêu: {} tệp ({reclaim_str})",
-                        tr(self.language, "dedupe.hardlink_warn"),
-                        keep.display(),
-                        targets.len(),
-                    ),
-                )
-                .to_string(),
+                    "tui_p.dedupe_confirm_hardlink_warn",
+                    targets.len(),
+                    &[
+                        ("warn", tr(self.language, "dedupe.hardlink_warn")),
+                        ("keep", &keep_disp),
+                        ("size", &reclaim_str),
+                    ],
+                ),
             ),
             DedupeAction::Trash => (
                 tr(self.language, "dedupe.action_trash").to_string(),
-                format!("Move {} file(s) ({reclaim_str}) to Trash?", targets.len()),
+                tr_plural_fmt(
+                    self.language,
+                    "tui_p.dedupe_move_files_trash",
+                    targets.len(),
+                    &[("size", &reclaim_str)],
+                ),
             ),
             DedupeAction::ExtentDedupe => (
                 tr(self.language, "dedupe.action_extent").to_string(),
-                tr_pick(
+                tr_plural_fmt(
                     self.language,
-                    &format!(
-                        "{}\n\nKeep: {}\nTargets: {} file(s) ({reclaim_str})",
-                        tr(self.language, "dedupe.extent_desc"),
-                        keep.display(),
-                        targets.len(),
-                    ),
-                    &format!(
-                        "{}\n\nGiữ gốc: {}\nMục tiêu: {} tệp ({reclaim_str})",
-                        tr(self.language, "dedupe.extent_desc"),
-                        keep.display(),
-                        targets.len(),
-                    ),
-                )
-                .to_string(),
+                    "tui_p.dedupe_confirm_desc",
+                    targets.len(),
+                    &[
+                        ("desc", tr(self.language, "dedupe.extent_desc")),
+                        ("keep", &keep_disp),
+                        ("size", &reclaim_str),
+                    ],
+                ),
             ),
         };
 
@@ -1097,24 +1043,26 @@ impl AppState {
                 tr(self.language, "space_lens.basket_add"),
                 path.display(),
                 self.collector_basket.len(),
-                format_bytes(self.collector_basket.total_bytes())
+                format_bytes_for(self.language, self.collector_basket.total_bytes())
             ),
-            BasketAddOutcome::AlreadyPresent => tr_pick(
+            BasketAddOutcome::AlreadyPresent => tr_args(
                 self.language,
-                &format!("Already in Collector Basket: {}", path.display()),
-                &format!("Đã có trong Giỏ thu gom: {}", path.display()),
-            )
-            .to_string(),
-            BasketAddOutcome::AlreadyCoveredByAncestor => tr_pick(
+                "tui.action.already_in_collector_basket",
+                &[&path.display().to_string()],
+            ),
+            BasketAddOutcome::AlreadyCoveredByAncestor => tr_args(
                 self.language,
-                &format!("Parent directory already in basket: {}", path.display()),
-                &format!("Thư mục cha đã có trong giỏ: {}", path.display()),
-            )
-            .to_string(),
-            BasketAddOutcome::ReplacedChildren(n) => format!(
-                "{}: {} (replaced {n} child entry/entries)",
-                tr(self.language, "space_lens.basket_add"),
-                path.display()
+                "tui.action.parent_directory_already_in_basket",
+                &[&path.display().to_string()],
+            ),
+            BasketAddOutcome::ReplacedChildren(n) => tr_plural_fmt(
+                self.language,
+                "tui_p.basket_replaced_children",
+                n,
+                &[
+                    ("action", tr(self.language, "space_lens.basket_add")),
+                    ("path", &path.display().to_string()),
+                ],
             ),
         };
         self.set_banner(StatusLevel::Info, msg);
@@ -1133,7 +1081,13 @@ impl AppState {
         let preview: Vec<String> = items
             .iter()
             .take(5)
-            .map(|i| format!("  • {} ({})", i.path.display(), format_bytes(i.size_bytes)))
+            .map(|i| {
+                format!(
+                    "  • {} ({})",
+                    i.path.display(),
+                    format_bytes_for(self.language, i.size_bytes)
+                )
+            })
             .collect();
         let extra = if items.len() > 5 {
             format!("\n  ... +{}", items.len() - 5)
@@ -1141,14 +1095,14 @@ impl AppState {
             String::new()
         };
         let preview_block = format!("{}{extra}", preview.join("\n"));
-        let message = self.format_deletion_confirm_message(
-            "staged Collector Basket item(s)",
-            "mục trong Giỏ thu gom",
+        let subject = tr_plural_fmt(
+            self.language,
+            "tui_p.subj_staged_basket_items",
             items.len(),
-            total_bytes,
-            0,
-            Some(&preview_block),
+            &[],
         );
+        let message =
+            self.format_deletion_confirm_message(&subject, total_bytes, 0, Some(&preview_block));
         self.basket_risk_review = Some(BasketRiskReviewState {
             scanning: true,
             reports: Vec::new(),
@@ -1250,20 +1204,18 @@ impl AppState {
         };
         match classify_hidden_space_insight(&ins) {
             HiddenSpaceInsightGuidance::Actionable(plan) => {
-                let size_str = format_bytes(plan.size_bytes);
+                let size_str = format_bytes_for(self.language, plan.size_bytes);
                 let impact = plan.impact_summary(self.language);
-                let message = tr_pick(
+                let message = tr_fmt(
                     self.language,
-                    &format!(
-                        "{} ({size_str})\nCommand: {}\n\n{impact}",
-                        plan.label, plan.command_display
-                    ),
-                    &format!(
-                        "{} ({size_str})\nLệnh: {}\n\n{impact}",
-                        plan.label, plan.command_display
-                    ),
-                )
-                .to_string();
+                    "tui_m.insight_action_confirm",
+                    &[
+                        ("label", &plan.label),
+                        ("size", &size_str),
+                        ("cmd", &plan.command_display),
+                        ("impact", impact),
+                    ],
+                );
                 self.confirm_modal = Some(ConfirmModal {
                     title: tr(self.language, "disk.hidden_insights_title").to_string(),
                     message,
@@ -1294,7 +1246,7 @@ impl AppState {
                 })]
             }
             HiddenSpaceInsightGuidance::ManualOnly { note_en, note_vi } => {
-                let note = tr_pick(self.language, note_en, note_vi);
+                let note = self.language.pick(note_en, note_vi);
                 self.set_banner_only(StatusLevel::Info, note);
                 self.push_toast(StatusLevel::Info, "disk", note);
                 Vec::new()
@@ -1370,10 +1322,11 @@ impl AppState {
             self.language,
             media_strategy_i18n_key(self.media_select_strategy),
         );
-        let msg = tr_fmt(
+        let msg = tr_plural_fmt(
             self.language,
-            "disk.media_similars_selected_notice",
-            &[("count", &added.to_string()), ("strategy", strategy_lbl)],
+            "tui_p.media_similars_selected_notice",
+            added,
+            &[("strategy", strategy_lbl)],
         );
         self.set_banner(StatusLevel::Success, msg);
     }

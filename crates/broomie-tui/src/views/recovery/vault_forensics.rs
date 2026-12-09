@@ -1,6 +1,6 @@
 use broomie_core::recovery::{
     EncryptedContainerKind, LostPartitionStatus, MdatStrategy, PartitionConfidence,
-    PartitionDiscoverySource,
+    PartitionDiscoverySource, VirtualRaidLevel,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -10,10 +10,10 @@ use ratatui::widgets::{Block, BorderType, Borders, Cell, ListItem, Paragraph, Ro
 
 use crate::app::{AppState, FocusPane};
 use crate::components::widgets::{
-    LayoutTier, compute_viewport_window, format_bytes, render_inline_search_bar,
+    LayoutTier, compute_viewport_window, format_bytes_for, render_inline_search_bar,
     render_windowed_list, render_windowed_table, truncate_display,
 };
-use crate::i18n::{tr, tr_fmt, tr_pick};
+use crate::i18n::{format_date, format_datetime, tr, tr_fmt, tr_plural_args, tr_plural_fmt};
 use crate::theme::ThemePalette;
 
 /// Renders `[R] Recovery`: 4 sub-views (`Trash & Undo`, `Snapshots`, `Deep Scan`, `Sessions & Imaging`).
@@ -44,12 +44,10 @@ pub(super) fn format_partition_source(
     lang: broomie_core::Language,
 ) -> &'static str {
     match src {
-        PartitionDiscoverySource::PrimaryGpt => tr_pick(lang, "Primary GPT", "GPT chính"),
+        PartitionDiscoverySource::PrimaryGpt => tr(lang, "gui.rec_img.primary_gpt"),
         PartitionDiscoverySource::BackupGpt => "Backup GPT",
         PartitionDiscoverySource::Mbr => "MBR",
-        PartitionDiscoverySource::FilesystemSignatureScan => {
-            tr_pick(lang, "FS Signature", "Chữ ký FS")
-        }
+        PartitionDiscoverySource::FilesystemSignatureScan => tr(lang, "tui.recovery.fs_signature"),
     }
 }
 
@@ -58,9 +56,19 @@ pub(super) fn format_partition_confidence(
     lang: broomie_core::Language,
 ) -> &'static str {
     match conf {
-        PartitionConfidence::High => tr_pick(lang, "High", "Cao"),
-        PartitionConfidence::Medium => tr_pick(lang, "Med", "TB"),
-        PartitionConfidence::Low => tr_pick(lang, "Low", "Thấp"),
+        PartitionConfidence::High => tr(lang, "uninstaller.bcu_high"),
+        PartitionConfidence::Medium => tr(lang, "tui_m.rec_conf_med"),
+        PartitionConfidence::Low => tr(lang, "uninstaller.bcu_low"),
+    }
+}
+
+fn format_virtual_raid_level(level: VirtualRaidLevel) -> &'static str {
+    match level {
+        VirtualRaidLevel::Raid0 => "RAID 0",
+        VirtualRaidLevel::Raid1 => "RAID 1",
+        VirtualRaidLevel::Raid5 => "RAID 5",
+        VirtualRaidLevel::Raid6 => "RAID 6",
+        VirtualRaidLevel::Raid10 => "RAID 10",
     }
 }
 
@@ -186,7 +194,7 @@ pub(super) fn render_partitions_master(frame: &mut Frame<'_>, area: Rect, state:
             Row::new(vec![
                 Cell::from(format!("#{}", part.index)),
                 Cell::from(format!("0x{:X}", part.start_offset)),
-                Cell::from(format_bytes(part.size_bytes)),
+                Cell::from(format_bytes_for(lang, part.size_bytes)),
                 Cell::from(part.filesystem.clone()),
                 Cell::from(part.label.clone().unwrap_or_else(|| "—".to_string())),
                 Cell::from(Span::styled(
@@ -205,11 +213,11 @@ pub(super) fn render_partitions_master(frame: &mut Frame<'_>, area: Rect, state:
     state.list_body_area = body_area;
 
     let (col_off, col_sz, col_lbl, col_status, col_conf) = (
-        tr_pick(lang, "Offset", "Vị trí"),
-        tr_pick(lang, "Size", "Cỡ"),
-        tr_pick(lang, "Label", "Nhãn"),
-        tr_pick(lang, "Status", "Trạng thái"),
-        tr_pick(lang, "Conf", "Tin cậy"),
+        tr(lang, "tui.recovery.offset"),
+        tr(lang, "tui_m.rec_col_size_short"),
+        tr(lang, "tui.recovery.label"),
+        tr(lang, "gui.sort.status"),
+        tr(lang, "tui.recovery.conf"),
     );
     let table = Table::new(
         rows,
@@ -284,20 +292,20 @@ pub(super) fn render_partitions_inspector(frame: &mut Frame<'_>, area: Rect, sta
             lbl_disc,
             lbl_label,
         ) = (
-            tr_pick(lang, "Source", "Nguồn"),
-            tr_pick(lang, "Scheme", "Cấu trúc"),
-            tr_pick(lang, "Valid", "Hợp lệ"),
-            tr_pick(lang, "None/Invalid", "Không có/Lỗi"),
-            "Sector",
-            tr_pick(lang, "Partition", "Phân vùng"),
-            tr_pick(lang, "Offset", "Vị trí"),
-            tr_pick(lang, "Discovery", "Phát hiện"),
-            tr_pick(lang, "Label", "Nhãn"),
+            tr(lang, "gui.filter.source"),
+            tr(lang, "tui.recovery.scheme"),
+            tr(lang, "tui.recovery.valid"),
+            tr(lang, "tui.recovery.none_invalid"),
+            tr(lang, "tui.recovery.sector"),
+            tr(lang, "tui.recovery.partition"),
+            tr(lang, "tui.recovery.offset"),
+            tr(lang, "tui.recovery.discovery"),
+            tr(lang, "tui.recovery.label"),
         );
         lines.push(Line::from(format!(
             "{lbl_src}: {} ({})",
             report.source_path.display(),
-            format_bytes(report.total_bytes)
+            format_bytes_for(lang, report.total_bytes)
         )));
         lines.push(Line::from(format!(
             "{lbl_scheme}: {} · Backup GPT: {} · {lbl_sector}: {}B",
@@ -325,7 +333,7 @@ pub(super) fn render_partitions_inspector(frame: &mut Frame<'_>, area: Rect, sta
                     "{lbl_part} #{} — {} ({})",
                     part.index,
                     part.filesystem,
-                    format_bytes(part.size_bytes)
+                    format_bytes_for(lang, part.size_bytes)
                 ),
                 palette.title_style(),
             )));
@@ -422,14 +430,19 @@ pub(super) fn append_mp4_repair_lines(
             &[("ms", &rep.drift_compensated_ms.to_string())],
         );
         lines.push(Line::from(Span::styled(
-            format!(
-                "  -> {} ({} tracks, {}v/{}a, {:.1}s, {}, {streams}, {drift})",
-                rep.output_path.display(),
-                rep.reference_tracks,
-                rep.reconstructed_video_samples,
-                rep.reconstructed_audio_samples,
-                rep.estimated_duration_secs,
-                format_bytes(rep.bytes_written)
+            tr_fmt(
+                lang,
+                "tui_m.rec_mp4_repaired_row",
+                &[
+                    ("out", &rep.output_path.display().to_string()),
+                    ("tracks", &rep.reference_tracks.to_string()),
+                    ("v", &rep.reconstructed_video_samples.to_string()),
+                    ("a", &rep.reconstructed_audio_samples.to_string()),
+                    ("secs", &format!("{:.1}", rep.estimated_duration_secs)),
+                    ("bytes", &format_bytes_for(lang, rep.bytes_written)),
+                    ("streams", &streams),
+                    ("drift", &drift),
+                ],
             ),
             Style::default().fg(palette.success),
         )));
@@ -581,10 +594,26 @@ pub(super) fn append_acr_stitch_lines(
                 "  {}",
                 tr_fmt(
                     lang,
-                    "acr.gops_stitched",
+                    "tui_m.acr_gops_stitched_join",
                     &[
-                        ("gops", &rep.gop_clusters_linked.to_string()),
-                        ("streams", &rep.output_files.len().to_string()),
+                        (
+                            "gops",
+                            &tr_plural_args(
+                                lang,
+                                "tui_p.acr_gop_clusters",
+                                rep.gop_clusters_linked,
+                                &[],
+                            ),
+                        ),
+                        (
+                            "streams",
+                            &tr_plural_args(
+                                lang,
+                                "tui_p.acr_output_files",
+                                rep.output_files.len(),
+                                &[],
+                            ),
+                        ),
                     ],
                 )
             ),
@@ -615,19 +644,23 @@ pub(super) fn append_virtual_raid_lines(
     )));
     if let Some(sid) = &state.virtual_raid_session_id {
         lines.push(Line::from(Span::styled(
-            format!("  Session: {sid}"),
+            tr_fmt(
+                lang,
+                "tui_m.rec_raid_session",
+                &[("lbl", tr(lang, "radar.field_session")), ("sid", sid)],
+            ),
             Style::default().fg(palette.info),
         )));
     }
     if let Some(insp) = &state.virtual_raid_inspection {
         lines.push(Line::from(format!(
-            "  {}: {:?} · {}: {}/{} ({})",
+            "  {}: {} · {}: {}/{} ({})",
             tr(lang, "raid.level"),
-            insp.level,
+            format_virtual_raid_level(insp.level),
             tr(lang, "raid.members"),
             insp.present_members,
             insp.total_members,
-            format_bytes(insp.logical_size_bytes),
+            format_bytes_for(lang, insp.logical_size_bytes),
         )));
         if insp.degraded {
             lines.push(Line::from(Span::styled(
@@ -671,7 +704,7 @@ pub(super) fn append_stage_abc_forensics_lines(
                     "ddrescue.corruption_pct",
                     &[
                         ("pct", &format!("{:.1}", entry.corrupted_percent)),
-                        ("bytes", &format_bytes(entry.corrupted_bytes)),
+                        ("bytes", &format_bytes_for(lang, entry.corrupted_bytes)),
                     ],
                 )
             )));
@@ -710,14 +743,14 @@ pub(super) fn append_stage_abc_forensics_lines(
     )));
     if let Some(plan) = &state.evacuation_plan {
         lines.push(Line::from(format!(
-            "  {} -> {} ({}, {} items)",
+            "  {} -> {} ({}, {})",
             plan.device_id,
             plan.dest_dir
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "—".to_string()),
-            format_bytes(plan.total_bytes),
-            plan.items.len()
+            format_bytes_for(lang, plan.total_bytes),
+            tr_plural_args(lang, "tui_p.count_items", plan.items.len(), &[]),
         )));
     } else {
         lines.push(Line::from(Span::styled(
@@ -727,13 +760,14 @@ pub(super) fn append_stage_abc_forensics_lines(
     }
     if let Some(summary) = &state.evacuation_summary {
         let dest_s = summary.dest_dir.display().to_string();
-        let bytes_s = format_bytes(summary.bytes_copied);
+        let bytes_s = format_bytes_for(lang, summary.bytes_copied);
         lines.push(Line::from(Span::styled(
             format!(
                 "  {}",
-                tr_fmt(
+                tr_plural_fmt(
                     lang,
-                    "evac.done",
+                    "tui_p.evac_done",
+                    summary.files_copied,
                     &[
                         ("count", &summary.files_copied.to_string()),
                         ("bytes", &bytes_s),
@@ -747,9 +781,9 @@ pub(super) fn append_stage_abc_forensics_lines(
 
     lines.push(Line::from(""));
     let nsrl_state = if state.nsrl_skip_known_good {
-        "ON"
+        tr(lang, "tui.agents.on")
     } else {
-        "OFF"
+        tr(lang, "tui.agents.off")
     };
     let nsrl_skipped = state
         .nsrl_filter_report
@@ -757,9 +791,10 @@ pub(super) fn append_stage_abc_forensics_lines(
         .map(|r| {
             format!(
                 " ({})",
-                tr_fmt(
+                tr_plural_fmt(
                     lang,
-                    "nsrl.skipped_count",
+                    "tui_p.nsrl_skipped_count",
+                    r.skipped_known_good,
                     &[("count", &r.skipped_known_good.to_string())],
                 )
             )
@@ -769,9 +804,10 @@ pub(super) fn append_stage_abc_forensics_lines(
         "[b] {}: {nsrl_state}{nsrl_skipped} · [n] {} ({})",
         tr(lang, "nsrl.skip_toggle"),
         tr(lang, "carver_rules.reload_btn"),
-        tr_fmt(
+        tr_plural_fmt(
             lang,
-            "carver_rules.custom_rule_count",
+            "tui_p.carver_rules_custom_count",
+            state.external_carving_rules_count,
             &[("count", &state.external_carving_rules_count.to_string())],
         )
     )));
@@ -803,12 +839,13 @@ pub(super) fn append_stage_abc_forensics_lines(
     if let Some(kw) = &state.keyword_search_report {
         lines.push(Line::from(format!(
             "  {}",
-            tr_fmt(
+            tr_plural_fmt(
                 lang,
-                "forensics.keyword_hits",
+                "tui_p.forensics_keyword_hits",
+                kw.hits.len(),
                 &[
                     ("count", &kw.hits.len().to_string()),
-                    ("bytes", &format_bytes(kw.bytes_searched)),
+                    ("bytes", &format_bytes_for(lang, kw.bytes_searched)),
                 ],
             )
         )));
@@ -886,12 +923,14 @@ pub(super) fn render_vault_master(frame: &mut Frame<'_>, area: Rect, state: &mut
             palette.muted_style(),
         )),
         Line::from(Span::styled(
-            format!(
-                "[Enter/c] {} · [x] {} · [p] {} · [o] {}",
-                tr(lang, "vault.restore"),
-                tr(lang, "vault.prune_expired"),
-                tr(lang, "vault.protect_file"),
-                tr_pick(lang, "Dest", "Đích khôi phục"),
+            tr_fmt(
+                lang,
+                "tui.recovery.enter_c_x_p_o",
+                &[
+                    ("0", tr(lang, "vault.restore")),
+                    ("1", tr(lang, "vault.prune_expired")),
+                    ("2", tr(lang, "vault.protect_file")),
+                ],
             ),
             Style::default().fg(palette.info),
         )),
@@ -953,9 +992,10 @@ pub(super) fn render_vault_master(frame: &mut Frame<'_>, area: Rect, state: &mut
                 ),
                 Span::styled(
                     format!(
-                        "({} · exp {})",
-                        format_bytes(entry.size_bytes),
-                        entry.expires_at.format("%Y-%m-%d")
+                        "({} · {} {})",
+                        format_bytes_for(lang, entry.size_bytes),
+                        tr(lang, "tui_m.rec_exp_short"),
+                        format_date(lang, entry.expires_at),
                     ),
                     palette.muted_style(),
                 ),
@@ -1034,19 +1074,19 @@ pub(super) fn render_vault_inspector(
             Span::styled(entry.id.clone(), palette.title_style()),
         ]));
         let (lbl_orig, lbl_vault, lbl_root, lbl_sz, lbl_created, lbl_exp) = (
-            tr_pick(lang, "Original", "Đường dẫn gốc"),
-            tr_pick(lang, "Vault", "Kho bảo vệ"),
-            tr_pick(lang, "Watched Root", "Thư mục theo dõi"),
-            tr_pick(lang, "Size", "Kích thước"),
-            tr_pick(lang, "Created", "Ngày tạo"),
-            tr_pick(lang, "Expires", "Hết hạn"),
+            tr(lang, "tui.recovery.original"),
+            tr(lang, "tui_m.rec_tier_vault"),
+            tr(lang, "tui.recovery.watched_root"),
+            tr(lang, "cleaner.size"),
+            tr(lang, "gui.detail.created"),
+            tr(lang, "tui.recovery.expires"),
         );
         lines.push(Line::from(format!("{lbl_orig}: {}", entry.original_path)));
         lines.push(Line::from(format!("{lbl_vault}: {}", entry.vault_path)));
         lines.push(Line::from(format!("{lbl_root}: {}", entry.watched_root)));
         lines.push(Line::from(format!(
             "{lbl_sz}: {}",
-            format_bytes(entry.size_bytes)
+            format_bytes_for(lang, entry.size_bytes)
         )));
         lines.push(Line::from(format!(
             "BLAKE3: {}",
@@ -1054,18 +1094,19 @@ pub(super) fn render_vault_inspector(
         )));
         lines.push(Line::from(format!(
             "{lbl_created}: {}  ·  {lbl_exp}: {}",
-            entry.created_at.format("%Y-%m-%d %H:%M"),
-            entry.expires_at.format("%Y-%m-%d %H:%M")
+            format_datetime(lang, entry.created_at),
+            format_datetime(lang, entry.expires_at),
         )));
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            format!(
-                "[Enter/c] {} · [x] {} · [p] {} · [o] {} ({})",
-                tr(lang, "vault.restore"),
-                tr(lang, "vault.prune_expired"),
-                tr_pick(lang, "Protect", "Bảo vệ"),
-                tr_pick(lang, "Dest", "Đích"),
-                state.recovery_restore_dest.display()
+            tr_fmt(
+                lang,
+                "tui.recovery.enter_c_x_p_protect",
+                &[
+                    ("0", tr(lang, "vault.restore")),
+                    ("1", tr(lang, "vault.prune_expired")),
+                    ("2", &state.recovery_restore_dest.display().to_string()),
+                ],
             ),
             Style::default().fg(palette.info),
         )));
@@ -1097,19 +1138,19 @@ pub(super) fn render_vault_inspector(
                 tr(lang, "vault.restore"),
                 restore.entry_id,
                 restore.destination.display(),
-                format_bytes(restore.bytes_written)
+                format_bytes_for(lang, restore.bytes_written)
             ),
             Style::default().fg(palette.success),
         )));
     }
     if let Some(prune) = &state.last_vault_prune {
-        let removed_lbl = tr_pick(lang, "removed", "đã xóa");
+        let removed_lbl = tr(lang, "tui.recovery.removed");
         lines.push(Line::from(Span::styled(
             format!(
                 "{}: {} {removed_lbl} ({})",
                 tr(lang, "vault.prune_expired"),
                 prune.removed_count,
-                format_bytes(prune.freed_bytes)
+                format_bytes_for(lang, prune.freed_bytes)
             ),
             Style::default().fg(palette.info),
         )));
@@ -1247,7 +1288,7 @@ pub(super) fn render_quarantine_master(frame: &mut Frame<'_>, area: Rect, state:
                 &format!(
                     " {} · {} · {} ",
                     entry.original_path,
-                    format_bytes(entry.size_bytes),
+                    format_bytes_for(lang, entry.size_bytes),
                     entry.severity,
                 ),
                 max_w.saturating_sub(status_lbl.len() + 3),
@@ -1335,15 +1376,38 @@ pub(super) fn render_quarantine_inspector(
             Span::raw(" "),
             Span::styled(entry.id.clone(), palette.title_style()),
         ]));
-        lines.push(Line::from(format!("Path: {}", entry.original_path)));
-        lines.push(Line::from(format!("Blob: {}", entry.quarantine_path)));
-        lines.push(Line::from(format!(
-            "Size: {} · Rule: {} ({})",
-            format_bytes(entry.size_bytes),
-            entry.rule_id,
-            entry.severity
+        lines.push(Line::from(tr_fmt(
+            lang,
+            "tui_m.rec_quarantine_field_line",
+            &[
+                ("lbl", tr(lang, "cleaner.path")),
+                ("val", &entry.original_path),
+            ],
         )));
-        lines.push(Line::from(format!("Reason: {}", entry.reason)));
+        lines.push(Line::from(tr_fmt(
+            lang,
+            "tui_m.rec_quarantine_blob_line",
+            &[("path", &entry.quarantine_path)],
+        )));
+        lines.push(Line::from(tr_fmt(
+            lang,
+            "tui_m.rec_quarantine_size_rule",
+            &[
+                ("size_lbl", tr(lang, "cleaner.size")),
+                ("bytes", &format_bytes_for(lang, entry.size_bytes)),
+                ("rule_lbl", tr(lang, "quarantine.rule_label")),
+                ("rule", &entry.rule_id),
+                ("sev", &entry.severity),
+            ],
+        )));
+        lines.push(Line::from(tr_fmt(
+            lang,
+            "tui_m.rec_quarantine_field_line",
+            &[
+                ("lbl", tr(lang, "modal.elevate_reason")),
+                ("val", &entry.reason),
+            ],
+        )));
         lines.push(Line::from(format!(
             "{} · BLAKE3: {}",
             entry.cipher_suite,

@@ -11,10 +11,10 @@ use crate::app::{
     ToolsSubView, format_elapsed_compact,
 };
 use crate::components::widgets::{
-    Glyphs, LayoutTier, format_bytes, format_compact_bytes, format_os_label, glyphs,
+    Glyphs, LayoutTier, format_bytes_for, format_compact_bytes, format_os_label, glyphs,
     health_grade_style, icon_set_name, truncate_display,
 };
-use crate::i18n::{tr, tr_fmt, tr_pick};
+use crate::i18n::{tr, tr_fmt, tr_plural_fmt};
 use crate::theme::{ThemePalette, theme_name};
 
 fn tab_icon(g: &Glyphs, tab: TabId) -> &'static str {
@@ -87,12 +87,18 @@ fn runtime_badge_text_and_style(
             pid, active_jobs, ..
         } => {
             let label = if include_jobs && *active_jobs > 0 {
-                format!(
-                    " Daemon #{pid} • {active_jobs} {} ",
-                    tr(state.language, "hud.jobs")
+                tr_plural_fmt(
+                    state.language,
+                    "tui_p.daemon_badge_jobs",
+                    *active_jobs,
+                    &[("pid", &pid.to_string())],
                 )
             } else {
-                format!(" Daemon #{pid} ")
+                tr_fmt(
+                    state.language,
+                    "tui_m.daemon_pid_badge",
+                    &[("pid", &pid.to_string())],
+                )
             };
             (label, palette.pill_success_style())
         }
@@ -369,7 +375,10 @@ pub fn render_left_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
                 && badge_y < max_tab_y
             {
                 let jobs_line = truncate_display(
-                    &format!("  • {active_jobs} {}", tr(state.language, "hud.jobs")),
+                    &format!(
+                        "  • {}",
+                        tr_plural_fmt(state.language, "tui_p.count_jobs", *active_jobs, &[],)
+                    ),
                     inner.width as usize,
                 );
                 frame.render_widget(
@@ -452,12 +461,12 @@ pub fn render_left_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
                 let lbl = if pb_cnt > 0 {
                     format!("PB:{pb_cnt}")
                 } else {
-                    tr_pick(state.language, "PB:ON", "PB:BẬT").to_string()
+                    tr(state.language, "tui_m.pb_on").to_string()
                 };
                 (lbl, palette.pill_success_style())
             } else {
                 (
-                    tr_pick(state.language, "PB:OFF", "PB:TẮT").to_string(),
+                    tr(state.language, "tui_m.pb_off").to_string(),
                     palette.muted_style(),
                 )
             };
@@ -465,7 +474,7 @@ pub fn render_left_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
                 if pb_cnt > 0 {
                     format!("ProBalance:{pb_cnt}")
                 } else {
-                    tr_pick(state.language, "ProBalance:ON", "ProBalance:BẬT").to_string()
+                    tr(state.language, "tui_m.probalance_on").to_string()
                 }
             } else {
                 pb_text
@@ -489,7 +498,7 @@ pub fn render_left_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
     // Bottom rail status: theme, language, icon set (+ dirty marker if unsaved)
     if inner.height >= 14 {
         let bottom_y = inner.bottom().saturating_sub(1);
-        let lang_code = tr_pick(state.language, "EN", "VI");
+        let lang_code = tr(state.language, "tui.hud.en");
         let dirty = if state.config_dirty { "*" } else { "" };
         let status_text = truncate_display(
             &format!(
@@ -1242,8 +1251,8 @@ fn build_telemetry_spans(
         } else {
             format!(
                 "{}/{}",
-                format_bytes(res.mem_used_bytes),
-                format_bytes(res.mem_total_bytes)
+                format_bytes_for(state.language, res.mem_used_bytes),
+                format_bytes_for(state.language, res.mem_total_bytes)
             )
         };
         let net = format!(
@@ -1258,7 +1267,7 @@ fn build_telemetry_spans(
                 if compact_units {
                     format_compact_bytes(d.available_bytes)
                 } else {
-                    format_bytes(d.available_bytes)
+                    format_bytes_for(state.language, d.available_bytes)
                 }
             })
             .unwrap_or_else(|| "—".to_string());
@@ -2115,7 +2124,7 @@ fn build_keycap_bar(state: &AppState, palette: &ThemePalette, width: u16) -> Lin
     let help_w = Span::raw(help_key).width() + 1 + Span::raw(help_verb).width();
 
     let quit_key = "[q]";
-    let quit_verb = tr_pick(state.language, "Quit", "Thoát");
+    let quit_verb = tr(state.language, "tui.hud.quit");
     let quit_w = Span::raw(quit_key).width() + 1 + Span::raw(quit_verb).width();
     let tail_w = help_w + 2 + quit_w;
 
@@ -2179,8 +2188,8 @@ fn build_keycap_bar(state: &AppState, palette: &ThemePalette, width: u16) -> Lin
 
 fn resolve_hint_verb(lang: broomie_core::Language, verb_key: &str) -> &'static str {
     match verb_key {
-        "tui.key.copy_all_logs" => tr_pick(lang, "Copy All", "Chép tất cả"),
-        "tui.key.empty_trash" => tr_pick(lang, "Empty Trash", "Dọn Thùng rác"),
+        "tui.key.copy_all_logs" => tr(lang, "tui.hud.copy_all"),
+        "tui.key.empty_trash" => tr(lang, "tui_m.key_empty_trash"),
         _ => tr(lang, verb_key),
     }
 }

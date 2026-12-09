@@ -4,7 +4,7 @@
 //! All OS probing types and functions delegate directly to [`broomie_core::platform::permissions`]
 //! (via Layer 0/1) so zero duplicated permission probing lives in `broomie-tui`.
 
-use broomie_core::{StabilizeSigningReport, TouchIdStatus, stabilize_installed_target};
+use broomie_core::{Language, StabilizeSigningReport, TouchIdStatus, stabilize_installed_target};
 
 pub use broomie_core::platform::permissions::{
     MACOS_SETTINGS_ACCESSIBILITY, MACOS_SETTINGS_APP_MANAGEMENT, MACOS_SETTINGS_AUTOMATION,
@@ -44,7 +44,14 @@ pub fn resolve_default_macos_signing_target() -> Option<std::path::PathBuf> {
 
 /// Stabilizes the installed macOS bundle/binary using the persistent local signing identity.
 pub fn stabilize_macos_signing_for_tui() -> Result<StabilizeSigningReport, String> {
+    stabilize_macos_signing_for_tui_lang(Language::En)
+}
+
+/// Stabilizes the installed macOS bundle/binary with localized error messages for `lang`.
+pub fn stabilize_macos_signing_for_tui_lang(
+    lang: Language,
+) -> Result<StabilizeSigningReport, String> {
     let target = resolve_default_macos_signing_target()
-        .ok_or_else(|| "Could not determine Broomie.app or executable path".to_string())?;
+        .ok_or_else(|| crate::i18n::tr(lang, "tui_m.perm_signing_target_missing").to_string())?;
     stabilize_installed_target(&target, false, false).map_err(|e| e.to_string())
 }

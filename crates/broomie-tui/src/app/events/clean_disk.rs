@@ -9,8 +9,8 @@ use broomie_core::{
 use chrono::Utc;
 use zeroize::Zeroize;
 
-use crate::components::widgets::format_bytes;
-use crate::i18n::{tr, tr_fmt, tr_pick};
+use crate::components::widgets::format_bytes_for;
+use crate::i18n::{tr, tr_fmt, tr_plural_fmt};
 
 use crate::app::state::{
     AppState, BasketRiskReviewState, BusyOp, ConfirmAction, ConfirmModal, RunningAppsBlockerModal,
@@ -35,7 +35,7 @@ impl AppState {
                     BusyOp::CleanerScan
                 };
                 let files_s = scanned_files.to_string();
-                let bytes_s = format_bytes(found_bytes);
+                let bytes_s = format_bytes_for(self.language, found_bytes);
                 let detail = tr_fmt(
                     self.language,
                     "tasks.scan_progress",
@@ -117,12 +117,12 @@ impl AppState {
                 self.scan_summary = Some(summary);
                 self.mark_dirty_and_clamp_selections();
 
-                let msg = tr_pick(
+                let msg = tr_plural_fmt(
                     self.language,
-                    &format!("Scan complete: {found_count} items found ({duration_ms} ms)"),
-                    &format!("Quét hoàn tất: tìm thấy {found_count} mục ({duration_ms} ms)"),
-                )
-                .to_string();
+                    "tui_p.scan_complete_items_found_ms",
+                    found_count,
+                    &[("ms", &duration_ms.to_string())],
+                );
                 self.set_banner(StatusLevel::Success, msg);
                 if !is_dev_profile && std::mem::take(&mut self.pending_clean_safe_after_scan) {
                     self.open_clean_safe_confirm_modal_or_feedback();
@@ -142,7 +142,7 @@ impl AppState {
                 };
                 let completed_s = completed.to_string();
                 let total_s = total.to_string();
-                let bytes_s = format_bytes(freed_bytes);
+                let bytes_s = format_bytes_for(self.language, freed_bytes);
                 let detail = tr_fmt(
                     self.language,
                     "tasks.clean_progress",
@@ -346,7 +346,7 @@ impl AppState {
                         self.mark_dirty_and_clamp_selections();
                     }
                 }
-                let freed_str = format_bytes(summary.freed_bytes);
+                let freed_str = format_bytes_for(self.language, summary.freed_bytes);
                 let (trashed_count, trashed_bytes) = summary.trashed_totals();
                 let moved_to_trash =
                     summary.mode == DeletionMode::Trash && trashed_bytes > 0 && trashed_count > 0;
@@ -372,13 +372,8 @@ impl AppState {
                         summary.succeeded_count, summary.failed_count, summary.skipped_count
                     ),
                 );
-                let trash_note_en = if moved_to_trash {
-                    " — moved to OS Trash; empty Trash ([E]) to reclaim disk space"
-                } else {
-                    ""
-                };
-                let trash_note_vi = if moved_to_trash {
-                    " — đã chuyển vào Thùng rác; dọn Thùng rác ([E]) để giải phóng ổ đĩa"
+                let trash_note = if moved_to_trash {
+                    tr(self.language, "tui_m.clean_moved_to_trash_note")
                 } else {
                     ""
                 };
@@ -387,32 +382,40 @@ impl AppState {
                     .iter()
                     .find(|o| o.outcome == "Failed")
                     .and_then(|o| o.error.as_deref());
-                let msg = tr_pick(
+                let cleaned_lbl = tr_plural_fmt(
                     self.language,
-                    &if let Some(err) = first_error {
-                        format!(
-                            "Cleaned {} item(s) — {freed_str} freed{trash_note_en} ({} skipped, {} failed: {err})",
-                            summary.succeeded_count, summary.skipped_count, summary.failed_count
-                        )
-                    } else {
-                        format!(
-                            "Cleaned {} item(s) — {freed_str} freed{trash_note_en} ({} skipped, {} failed)",
-                            summary.succeeded_count, summary.skipped_count, summary.failed_count
-                        )
-                    },
-                    &if let Some(err) = first_error {
-                        format!(
-                            "Đã dọn {} mục — đã giải phóng {freed_str}{trash_note_vi} (bỏ qua {}, lỗi {}: {err})",
-                            summary.succeeded_count, summary.skipped_count, summary.failed_count
-                        )
-                    } else {
-                        format!(
-                            "Đã dọn {} mục — đã giải phóng {freed_str}{trash_note_vi} (bỏ qua {}, lỗi {})",
-                            summary.succeeded_count, summary.skipped_count, summary.failed_count
-                        )
-                    },
-                )
-                .to_string();
+                    "tui_p.cleaned_items_prefix",
+                    summary.succeeded_count,
+                    &[],
+                );
+                let skipped_s = summary.skipped_count.to_string();
+                let failed_s = summary.failed_count.to_string();
+                let msg = if let Some(err) = first_error {
+                    tr_fmt(
+                        self.language,
+                        "tui_m.cleaned_summary_with_err",
+                        &[
+                            ("cleaned", &cleaned_lbl),
+                            ("freed", &freed_str),
+                            ("trash_note", trash_note),
+                            ("skipped", &skipped_s),
+                            ("failed", &failed_s),
+                            ("err", err),
+                        ],
+                    )
+                } else {
+                    tr_fmt(
+                        self.language,
+                        "tui_m.cleaned_summary_no_err",
+                        &[
+                            ("cleaned", &cleaned_lbl),
+                            ("freed", &freed_str),
+                            ("trash_note", trash_note),
+                            ("skipped", &skipped_s),
+                            ("failed", &failed_s),
+                        ],
+                    )
+                };
                 if summary.failed_count > 0 {
                     self.set_banner_only(StatusLevel::Error, msg.clone());
                     self.push_toast(StatusLevel::Error, "clean", msg);
@@ -454,13 +457,17 @@ impl AppState {
                 if res.succeeded {
                     self.disk_rescan_needed = true;
                     self.large_files_scanned_root = None;
-                    let msg = format!("Hidden space cleanup succeeded: {}", res.command_display);
+                    let msg = tr_fmt(
+                        self.language,
+                        "tui_m.hidden_space_cleanup_ok",
+                        &[("cmd", &res.command_display)],
+                    );
                     self.set_banner_only(StatusLevel::Success, msg.clone());
                     self.push_toast(StatusLevel::Success, "disk", msg);
                 } else {
-                    let err = res
-                        .error
-                        .unwrap_or_else(|| "Hidden space cleanup failed".to_string());
+                    let err = res.error.unwrap_or_else(|| {
+                        tr(self.language, "tui_m.hidden_space_cleanup_failed").to_string()
+                    });
                     self.set_banner_only(StatusLevel::Error, err.clone());
                     self.push_toast(StatusLevel::Error, "disk", err);
                 }
@@ -510,18 +517,14 @@ impl AppState {
             CoreEvent::SmartCareReady(report) => {
                 self.finish_busy(BusyOp::SmartCareScan);
                 let safe_count = report.safe_clean_items.len();
-                let safe_bytes = format_bytes(report.safe_reclaimable_bytes);
+                let safe_bytes = format_bytes_for(self.language, report.safe_reclaimable_bytes);
                 let skipped = report.skipped_non_safe_count;
-                let msg = tr_pick(
+                let msg = tr_plural_fmt(
                     self.language,
-                    &format!(
-                        "Smart Care ready: {safe_count} Safe items ({safe_bytes}), {skipped} kept untouched"
-                    ),
-                    &format!(
-                        "Smart Care sẵn sàng: {safe_count} mục an toàn ({safe_bytes}), giữ nguyên {skipped} mục"
-                    ),
-                )
-                .to_string();
+                    "tui_p.smart_care_ready_items",
+                    safe_count,
+                    &[("bytes", &safe_bytes), ("skipped", &skipped.to_string())],
+                );
                 self.set_banner_only(StatusLevel::Info, msg.clone());
                 self.push_toast(StatusLevel::Info, "smart_care", msg);
                 self.smart_care_report = Some(*report);
@@ -573,7 +576,7 @@ impl AppState {
                     }
                 }
 
-                let freed_str = format_bytes(res.clean_summary.freed_bytes);
+                let freed_str = format_bytes_for(self.language, res.clean_summary.freed_bytes);
                 let moved_to_trash = !res.dry_run
                     && res.clean_summary.mode == DeletionMode::Trash
                     && res.clean_summary.freed_bytes > 0
@@ -583,40 +586,41 @@ impl AppState {
                         .post_clean_trash_pending_bytes
                         .saturating_add(res.clean_summary.freed_bytes);
                 }
-                let trash_note_en = if moved_to_trash {
-                    " (moved to Trash; empty Trash to reclaim space)"
-                } else {
-                    ""
-                };
-                let trash_note_vi = if moved_to_trash {
-                    " (đã chuyển vào Thùng rác; dọn Thùng rác để giải phóng ổ đĩa)"
+                let trash_note = if moved_to_trash {
+                    tr(self.language, "tui_m.smart_care_moved_to_trash_note")
                 } else {
                     ""
                 };
                 let cleaned = res.clean_summary.succeeded_count;
                 let failed = res.clean_summary.failed_count;
-                let msg = tr_pick(
-                    self.language,
-                    &if failed > 0 {
-                        format!(
-                            "Smart Care cleaned {cleaned} items ({freed_str}, {failed} failed){trash_note_en} | Health {pre_score} -> {post_score}"
-                        )
-                    } else {
-                        format!(
-                            "Smart Care cleaned {cleaned} items ({freed_str}){trash_note_en} | Health {pre_score} -> {post_score}"
-                        )
-                    },
-                    &if failed > 0 {
-                        format!(
-                            "Smart Care đã dọn {cleaned} mục ({freed_str}, {failed} lỗi){trash_note_vi} | Sức khỏe {pre_score} -> {post_score}"
-                        )
-                    } else {
-                        format!(
-                            "Smart Care đã dọn {cleaned} mục ({freed_str}){trash_note_vi} | Sức khỏe {pre_score} -> {post_score}"
-                        )
-                    },
-                )
-                .to_string();
+                let head =
+                    tr_plural_fmt(self.language, "tui_p.smart_care_cleaned_head", cleaned, &[]);
+                let msg = if failed > 0 {
+                    tr_fmt(
+                        self.language,
+                        "tui_m.smart_care_cleaned_with_fail",
+                        &[
+                            ("head", &head),
+                            ("freed", &freed_str),
+                            ("failed", &failed.to_string()),
+                            ("trash_note", trash_note),
+                            ("pre", &pre_score),
+                            ("post", &post_score),
+                        ],
+                    )
+                } else {
+                    tr_fmt(
+                        self.language,
+                        "tui_m.smart_care_cleaned_ok",
+                        &[
+                            ("head", &head),
+                            ("freed", &freed_str),
+                            ("trash_note", trash_note),
+                            ("pre", &pre_score),
+                            ("post", &post_score),
+                        ],
+                    )
+                };
                 if failed > 0 {
                     self.set_banner_only(StatusLevel::Error, msg.clone());
                     self.push_toast(StatusLevel::Error, "smart_care", msg);
@@ -681,41 +685,46 @@ impl AppState {
                 }
 
                 let cleaned = summary.succeeded_count;
-                let freed_str = format_bytes(summary.freed_bytes);
+                let freed_str = format_bytes_for(self.language, summary.freed_bytes);
                 let failed = summary.failed_count;
                 if !dry_run {
                     self.hygiene_last_runs
                         .insert(profile_name.clone(), Utc::now().to_rfc3339());
                 }
                 self.last_hygiene_summary = Some((profile_name.clone(), summary));
-                let msg = tr_pick(
-                    self.language,
-                    &if failed > 0 {
-                        format!(
-                            "Hygiene '{profile_name}' finished: {cleaned} items ({freed_str}, {failed} failed)"
-                        )
-                    } else if dry_run {
-                        format!(
-                            "Hygiene '{profile_name}' dry-run: {cleaned} items ({freed_str})"
-                        )
-                    } else {
-                        format!(
-                            "Hygiene '{profile_name}' completed: {cleaned} items ({freed_str} freed)"
-                        )
-                    },
-                    &if failed > 0 {
-                        format!(
-                            "Hồ sơ '{profile_name}' hoàn tất: {cleaned} mục ({freed_str}, {failed} lỗi)"
-                        )
-                    } else if dry_run {
-                        format!("Hồ sơ '{profile_name}' chạy thử: {cleaned} mục ({freed_str})")
-                    } else {
-                        format!(
-                            "Hồ sơ '{profile_name}' hoàn tất: {cleaned} mục (giải phóng {freed_str})"
-                        )
-                    },
-                )
-                .to_string();
+                let items_lbl = tr_plural_fmt(self.language, "tui_p.count_items", cleaned, &[]);
+                let msg = if failed > 0 {
+                    tr_fmt(
+                        self.language,
+                        "tui_m.hygiene_finished_with_fail",
+                        &[
+                            ("profile", &profile_name),
+                            ("count", &items_lbl),
+                            ("freed", &freed_str),
+                            ("failed", &failed.to_string()),
+                        ],
+                    )
+                } else if dry_run {
+                    tr_fmt(
+                        self.language,
+                        "tui_m.hygiene_dry_run_done",
+                        &[
+                            ("profile", &profile_name),
+                            ("count", &items_lbl),
+                            ("freed", &freed_str),
+                        ],
+                    )
+                } else {
+                    tr_fmt(
+                        self.language,
+                        "tui_m.hygiene_completed_done",
+                        &[
+                            ("profile", &profile_name),
+                            ("count", &items_lbl),
+                            ("freed", &freed_str),
+                        ],
+                    )
+                };
                 if failed > 0 {
                     self.set_banner_only(StatusLevel::Error, msg.clone());
                     self.push_toast(StatusLevel::Error, "hygiene", msg);
@@ -790,22 +799,23 @@ impl AppState {
                 self.external_volume_items = items;
                 self.external_volume_total_bytes = total_bytes;
                 self.external_volume_selected = 0;
-                let msg = tr_pick(
+                let items_lbl = tr_plural_fmt(
                     self.language,
-                    &format!(
-                        "External volume {}: {} item(s), {} ({duration_ms}ms)",
-                        root.display(),
-                        self.external_volume_items.len(),
-                        format_bytes(total_bytes)
-                    ),
-                    &format!(
-                        "Ổ ngoài {}: {} mục, {} ({duration_ms}ms)",
-                        root.display(),
-                        self.external_volume_items.len(),
-                        format_bytes(total_bytes)
-                    ),
-                )
-                .to_string();
+                    "tui_p.count_items",
+                    self.external_volume_items.len(),
+                    &[],
+                );
+                let bytes_str = format_bytes_for(self.language, total_bytes);
+                let msg = tr_fmt(
+                    self.language,
+                    "tui_m.external_vol_scan_done",
+                    &[
+                        ("root", &root.display().to_string()),
+                        ("items", &items_lbl),
+                        ("bytes", &bytes_str),
+                        ("ms", &duration_ms.to_string()),
+                    ],
+                );
                 self.mark_dirty_and_clamp_selections();
                 self.set_banner_only(StatusLevel::Info, msg.clone());
                 self.push_toast(StatusLevel::Info, "external", msg);
@@ -847,39 +857,25 @@ impl AppState {
                         self.mark_dirty_and_clamp_selections();
                     }
                 }
-                let reclaimed_str = format_bytes(report.total_reclaimed_bytes);
+                let reclaimed_str = format_bytes_for(self.language, report.total_reclaimed_bytes);
                 let label = tr(self.language, "dedupe.reclaimed_zero_loss");
                 let first_err = report.results.iter().find_map(|r| r.error.as_deref());
-                let msg = tr_pick(
+                let base = tr_fmt(
                     self.language,
-                    &{
-                        let base = format!(
-                            "{label}: {reclaimed_str} ({} succeeded, {} skipped, {} failed)",
-                            report.succeeded_count,
-                            report.skipped_unsupported_count,
-                            report.failed_count
-                        );
-                        if let Some(err) = first_err {
-                            format!("{base} — {err}")
-                        } else {
-                            base
-                        }
-                    },
-                    &{
-                        let base = format!(
-                            "{label}: {reclaimed_str} ({} thành công, {} bỏ qua, {} lỗi)",
-                            report.succeeded_count,
-                            report.skipped_unsupported_count,
-                            report.failed_count
-                        );
-                        if let Some(err) = first_err {
-                            format!("{base} — {err}")
-                        } else {
-                            base
-                        }
-                    },
-                )
-                .to_string();
+                    "tui_m.zero_loss_dedupe_summary",
+                    &[
+                        ("label", label),
+                        ("reclaimed", &reclaimed_str),
+                        ("ok", &report.succeeded_count.to_string()),
+                        ("skipped", &report.skipped_unsupported_count.to_string()),
+                        ("failed", &report.failed_count.to_string()),
+                    ],
+                );
+                let msg = if let Some(err) = first_err {
+                    format!("{base} — {err}")
+                } else {
+                    base
+                };
                 let level = if report.failed_count > 0 {
                     StatusLevel::Error
                 } else if report.skipped_unsupported_count > 0 && report.succeeded_count == 0 {
@@ -897,7 +893,7 @@ impl AppState {
                     "{}: {} ({})",
                     tr(self.language, "snapshot.save"),
                     summary.id,
-                    format_bytes(summary.total_bytes)
+                    format_bytes_for(self.language, summary.total_bytes)
                 );
                 self.disk_snapshots.retain(|s| s.id != summary.id);
                 self.disk_snapshots.insert(0, summary);
@@ -918,9 +914,9 @@ impl AppState {
                 let msg = format!(
                     "{}: {sign}{} ({} -> {})",
                     tr(self.language, "snapshot.diff"),
-                    format_bytes(abs_delta),
-                    format_bytes(diff.before_total_bytes),
-                    format_bytes(diff.after_total_bytes),
+                    format_bytes_for(self.language, abs_delta),
+                    format_bytes_for(self.language, diff.before_total_bytes),
+                    format_bytes_for(self.language, diff.after_total_bytes),
                 );
                 self.disk_snapshot_diff = Some(*diff);
                 self.set_banner_only(StatusLevel::Info, msg.clone());
@@ -931,16 +927,15 @@ impl AppState {
                 if deleted {
                     self.disk_snapshots.retain(|s| s.id != id);
                     self.mark_dirty_and_clamp_selections();
-                    let msg = tr_pick(
+                    let msg = tr_fmt(
                         self.language,
-                        &format!("Deleted disk snapshot: {id}"),
-                        &format!("Đã xóa ảnh chụp ổ đĩa: {id}"),
-                    )
-                    .to_string();
+                        "tui.event.deleted_disk_snapshot",
+                        &[("id", &id)],
+                    );
                     self.set_banner_only(StatusLevel::Success, msg.clone());
                     self.push_toast(StatusLevel::Success, "disk_snapshot", msg);
                 } else {
-                    let msg = format!("Snapshot {id} not found");
+                    let msg = tr_fmt(self.language, "tui_m.snapshot_not_found", &[("id", &id)]);
                     self.set_banner_only(StatusLevel::Warning, msg);
                 }
             }
@@ -953,7 +948,7 @@ impl AppState {
                     "{}: {} ({})",
                     tr(self.language, "snapshot.export_ncdu"),
                     out_path.display(),
-                    format_bytes(bytes_written)
+                    format_bytes_for(self.language, bytes_written)
                 );
                 self.last_disk_snapshot_export = Some((out_path, bytes_written));
                 self.set_banner_only(StatusLevel::Success, msg.clone());
@@ -963,20 +958,26 @@ impl AppState {
                 self.finish_busy(BusyOp::CleanupPlan);
                 let verified = verify_cleanup_plan(&plan, None).is_ok();
                 let count = plan.items.len();
-                let selected_str = format_bytes(plan.selected_bytes);
+                let selected_str = format_bytes_for(self.language, plan.selected_bytes);
                 let short_sha: String = plan.plan_sha256.chars().take(12).collect();
                 let msg = if verified {
-                    format!(
-                        "{}: {count} items ({selected_str}) · sha256:{short_sha}",
-                        tr(self.language, "plan.verify_sha256")
+                    let items_lbl = tr_plural_fmt(self.language, "tui_p.count_items", count, &[]);
+                    tr_fmt(
+                        self.language,
+                        "tui_m.cleanup_plan_ready_verified",
+                        &[
+                            ("label", tr(self.language, "plan.verify_sha256")),
+                            ("items", &items_lbl),
+                            ("size", &selected_str),
+                            ("sha", &short_sha),
+                        ],
                     )
                 } else {
-                    tr_pick(
+                    tr_fmt(
                         self.language,
-                        &format!("Cleanup plan SHA-256 verification failed ({short_sha})"),
-                        &format!("Xác minh SHA-256 kế hoạch dọn thất bại ({short_sha})"),
+                        "tui.event.cleanup_plan_sha_256_verification",
+                        &[("short_sha", &short_sha)],
                     )
-                    .to_string()
                 };
                 let level = if verified {
                     StatusLevel::Success
@@ -1007,23 +1008,35 @@ impl AppState {
                 let (level, msg) = if !report.rejected_entries.is_empty() {
                     (
                         StatusLevel::Warning,
-                        format!(
-                            "{}: {} ({} {}, {} rejected)",
-                            tr(self.language, "rules.linter_rejected"),
-                            report.source_label,
-                            report.imported_rules.len(),
-                            tr(self.language, "dash.items"),
-                            report.rejected_entries.len()
+                        tr_fmt(
+                            self.language,
+                            "tui_m.cleanerml_imported_rejected",
+                            &[
+                                ("label", tr(self.language, "rules.linter_rejected")),
+                                ("src", &report.source_label),
+                                ("imported", &report.imported_rules.len().to_string()),
+                                ("items_lbl", tr(self.language, "dash.items")),
+                                ("rejected", &report.rejected_entries.len().to_string()),
+                            ],
                         ),
                     )
                 } else {
+                    let rules = tr_plural_fmt(
+                        self.language,
+                        "tui_p.cleaner_rules_count",
+                        report.imported_rules.len(),
+                        &[],
+                    );
                     (
                         StatusLevel::Success,
-                        format!(
-                            "{}: {} ({} rules)",
-                            tr(self.language, "rules.import_cleanerml"),
-                            report.source_label,
-                            report.imported_rules.len()
+                        tr_fmt(
+                            self.language,
+                            "tui_m.cleanerml_imported_rules",
+                            &[
+                                ("label", tr(self.language, "rules.import_cleanerml")),
+                                ("src", &report.source_label),
+                                ("rules", &rules),
+                            ],
                         ),
                     )
                 };
@@ -1037,12 +1050,17 @@ impl AppState {
                 dry_run,
             } => {
                 self.finish_busy(BusyOp::CommunityRuleInstall);
-                let msg = format!(
-                    "{}: {} -> {} ({} warnings)",
-                    tr(self.language, "rules.community_packs"),
-                    rule_id,
-                    path.display(),
-                    warnings.len()
+                let warns =
+                    tr_plural_fmt(self.language, "tui_p.warning_count", warnings.len(), &[]);
+                let msg = tr_fmt(
+                    self.language,
+                    "tui_m.community_rule_installed_banner",
+                    &[
+                        ("label", tr(self.language, "rules.community_packs")),
+                        ("rule_id", &rule_id),
+                        ("path", &path.display().to_string()),
+                        ("warns", &warns),
+                    ],
                 );
                 self.last_community_rule_install = Some((path, rule_id, warnings, dry_run));
                 self.set_banner(StatusLevel::Success, msg);
@@ -1138,9 +1156,21 @@ impl AppState {
             } => {
                 let preview = stdout.lines().next().unwrap_or("").trim();
                 let msg = if preview.is_empty() {
-                    format!("{hook_id}: exit {exit_code}")
+                    tr_fmt(
+                        self.language,
+                        "tui_m.hook_exit_status",
+                        &[("hook_id", &hook_id), ("code", &exit_code.to_string())],
+                    )
                 } else {
-                    format!("{hook_id}: exit {exit_code} ({preview})")
+                    tr_fmt(
+                        self.language,
+                        "tui_m.hook_exit_status_preview",
+                        &[
+                            ("hook_id", &hook_id),
+                            ("code", &exit_code.to_string()),
+                            ("preview", preview),
+                        ],
+                    )
                 };
                 self.set_banner(
                     if exit_code == 0 {
@@ -1153,13 +1183,14 @@ impl AppState {
             }
             CoreEvent::MediaThumbnailReady { .. } => {}
             CoreEvent::WslVhdxCompacted(rep) => {
-                let msg = tr_fmt(
+                let msg = tr_plural_fmt(
                     self.language,
-                    "disk.wsl_compact_done",
-                    &[
-                        ("count", &rep.compacted_vhdx_paths.len().to_string()),
-                        ("bytes", &format_bytes(rep.bytes_reclaimed_estimate)),
-                    ],
+                    "tui_p.wsl_compact_done",
+                    rep.compacted_vhdx_paths.len(),
+                    &[(
+                        "bytes",
+                        &format_bytes_for(self.language, rep.bytes_reclaimed_estimate),
+                    )],
                 );
                 self.set_banner(StatusLevel::Success, msg);
             }
@@ -1169,8 +1200,14 @@ impl AppState {
                     self.language,
                     "disk.btrfs_compsize_ready",
                     &[
-                        ("disk", &format_bytes(rep.disk_compressed_bytes)),
-                        ("uncompressed", &format_bytes(rep.uncompressed_bytes)),
+                        (
+                            "disk",
+                            &format_bytes_for(self.language, rep.disk_compressed_bytes),
+                        ),
+                        (
+                            "uncompressed",
+                            &format_bytes_for(self.language, rep.uncompressed_bytes),
+                        ),
                         ("ratio", &ratio_pct),
                     ],
                 );
@@ -1204,10 +1241,11 @@ impl AppState {
                         ));
                     }
                     if !report.rejected_entries.is_empty() {
-                        lines.push(tr_fmt(
+                        lines.push(tr_plural_fmt(
                             self.language,
-                            "winapp2.linter_rejected_notice",
-                            &[("count", &report.rejected_entries.len().to_string())],
+                            "tui_p.winapp2_linter_rejected",
+                            report.rejected_entries.len(),
+                            &[],
                         ));
                     }
                     lines.push(tr_fmt(
@@ -1221,16 +1259,14 @@ impl AppState {
                         action: ConfirmAction::ApplyWinapp2Import { path },
                     });
                 }
-                let msg = tr_fmt(
+                let msg = tr_plural_fmt(
                     self.language,
-                    "winapp2.installed_status",
-                    &[
-                        ("count", &report.imported_rules.len().to_string()),
-                        (
-                            "sha256",
-                            &report.sha256.chars().take(12).collect::<String>(),
-                        ),
-                    ],
+                    "tui_p.winapp2_installed_status",
+                    report.imported_rules.len(),
+                    &[(
+                        "sha256",
+                        &report.sha256.chars().take(12).collect::<String>(),
+                    )],
                 );
                 self.last_winapp2_import = Some(*report);
                 self.set_banner(StatusLevel::Success, msg);
@@ -1243,7 +1279,10 @@ impl AppState {
                     tr_fmt(
                         self.language,
                         "cleaner.wipe_free_done",
-                        &[("bytes", &format_bytes(report.bytes_written))],
+                        &[(
+                            "bytes",
+                            &format_bytes_for(self.language, report.bytes_written),
+                        )],
                     )
                 };
                 self.last_wipe_free_report = Some(*report);

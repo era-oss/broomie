@@ -12,11 +12,11 @@ use crate::app::{
     AgentsSubView, AppState, FocusPane, agent_node_or_descendant_matches, clamp_index,
 };
 use crate::components::widgets::{
-    agent_state_badge, compute_viewport_window, format_agent_role_label, format_bytes,
+    agent_state_badge, compute_viewport_window, format_agent_role_label, format_bytes_for,
     format_compact_bytes, format_pids_label, format_ports_label, glyphs, render_inline_search_bar,
     render_subview_strip, render_windowed_list,
 };
-use crate::i18n::{tr, tr_fmt, tr_pick};
+use crate::i18n::{format_datetime, tr, tr_args, tr_fmt, tr_plural_fmt};
 use crate::theme::ThemePalette;
 
 /// Renders `[8] Agents`: Command Center 2.0 (`Live Tree`, `Usage & Cost`, `MCP Security`,
@@ -159,18 +159,24 @@ fn render_tree_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         return;
     }
 
-    let total_lbl = tr_pick(state.language, "total", "tổng");
-    let catalog_lbl = tr_pick(state.language, "Catalog", "Danh mục");
-    let dry_reap_lbl = tr_pick(state.language, "Dry-Reap", "Dọn thử");
+    let total_lbl = tr(state.language, "gui.monitor.total_short");
+    let catalog_lbl = tr(state.language, "tui_m.agents_catalog");
+    let dry_reap_lbl = tr(state.language, "tui_m.agents_dry_reap");
     let title = if let Some(snap) = &state.agents {
-        format!(
-            " {} ({} {total_lbl} · A:{} Z:{} O:{} R:{}) [g] {catalog_lbl} [D] {dry_reap_lbl} ",
-            tr(state.language, "agents.title"),
-            snap.total_agents,
-            snap.active_count,
-            snap.zombie_count,
-            snap.orphan_count,
-            snap.runaway_count
+        tr_fmt(
+            state.language,
+            "tui_m.agents_header_summary",
+            &[
+                ("title", tr(state.language, "agents.title")),
+                ("total_val", &snap.total_agents.to_string()),
+                ("total_lbl", total_lbl),
+                ("a", &snap.active_count.to_string()),
+                ("z", &snap.zombie_count.to_string()),
+                ("o", &snap.orphan_count.to_string()),
+                ("r", &snap.runaway_count.to_string()),
+                ("catalog", catalog_lbl),
+                ("dry_reap", dry_reap_lbl),
+            ],
         )
     } else {
         format!(" {} [g] {catalog_lbl} ", tr(state.language, "agents.title"))
@@ -404,33 +410,23 @@ fn render_inspector_pane(
                 .iter()
                 .map(|c| tr(state.language, c.i18n_key()))
                 .collect();
-            let hint = tr_pick(
+            let hint = state
+                .language
+                .pick(entry.agent.hint_en.as_str(), entry.agent.hint_vi.as_str());
+            let stats_line = tr_args(
                 state.language,
-                entry.agent.hint_en.as_str(),
-                entry.agent.hint_vi.as_str(),
+                "tui.agents.running_storage_entries",
+                &[
+                    &entry.running_process_count.to_string(),
+                    &entry.detected_storage_count.to_string(),
+                    &format_bytes_for(state.language, entry.detected_storage_bytes),
+                ],
             );
-            let stats_line = tr_pick(
+            let caps_line = tr_args(
                 state.language,
-                &format!(
-                    "Running: {} · Storage entries: {} ({})",
-                    entry.running_process_count,
-                    entry.detected_storage_count,
-                    format_bytes(entry.detected_storage_bytes)
-                ),
-                &format!(
-                    "Đang chạy: {} · Mục lưu trữ: {} ({})",
-                    entry.running_process_count,
-                    entry.detected_storage_count,
-                    format_bytes(entry.detected_storage_bytes)
-                ),
-            )
-            .to_string();
-            let caps_line = tr_pick(
-                state.language,
-                &format!("Capabilities: {}", caps.join(", ")),
-                &format!("Khả năng: {}", caps.join(", ")),
-            )
-            .to_string();
+                "tui.agents.capabilities",
+                &[&caps.join(", ")],
+            );
             lines.extend([
                 Line::from(Span::styled(
                     entry.agent.display_name.to_string(),
@@ -445,11 +441,7 @@ fn render_inspector_pane(
                 Line::from(hint.to_string()),
             ]);
         } else {
-            let empty_msg = tr_pick(
-                state.language,
-                "No matching coding agents.",
-                "Không có coding agent phù hợp.",
-            );
+            let empty_msg = tr(state.language, "tui.agents.no_matching_coding_agents");
             lines.push(Line::from(Span::styled(empty_msg, palette.muted_style())));
         }
         super::render_inspector_paragraph(frame, detail_inner, lines, state, None);
@@ -473,24 +465,13 @@ fn render_inspector_pane(
         // Anomaly callout banner + state-scoped action hints
         match node.state {
             AgentState::TrueZombie => {
-                let msg = tr_pick(
+                let msg = tr_args(
                     state.language,
-                    &format!(
-                        " {} TrueZombie — defunct child awaiting parent reap ",
-                        g.error
-                    ),
-                    &format!(
-                        " {} TrueZombie — tiến trình chết chờ tiến trình cha thu hồi ",
-                        g.error
-                    ),
-                )
-                .to_string();
-                lines.push(Line::from(Span::styled(msg, palette.pill_danger_style())));
-                let hint_z = tr_pick(
-                    state.language,
-                    "[z] Reap Parent  [x] Graceful Kill  [X] Force Tree",
-                    "[z] Thu hồi tiến trình cha  [x] Dừng êm  [X] Buộc dừng cây",
+                    "tui.agents.truezombie_defunct_child_awaiting_pa",
+                    &[g.error],
                 );
+                lines.push(Line::from(Span::styled(msg, palette.pill_danger_style())));
+                let hint_z = tr(state.language, "tui.agents.z_reap_parent_x_graceful");
                 lines.push(Line::from(Span::styled(
                     hint_z,
                     Style::default()
@@ -500,18 +481,13 @@ fn render_inspector_pane(
                 lines.push(Line::from(""));
             }
             AgentState::OrphanedHelper => {
-                let msg = tr_pick(
+                let msg = tr_args(
                     state.language,
-                    &format!(" {} OrphanedHelper — parent process exited ", g.warn),
-                    &format!(" {} Tiến trình mồ côi — tiến trình cha đã thoát ", g.warn),
-                )
-                .to_string();
-                lines.push(Line::from(Span::styled(msg, palette.pill_warning_style())));
-                let hint_o = tr_pick(
-                    state.language,
-                    "[x] Graceful Kill  [X] Force Tree  [R] Reap All Orphans",
-                    "[x] Dừng êm  [X] Buộc dừng cây  [R] Dọn toàn bộ mồ côi",
+                    "tui.agents.orphanedhelper_parent_process_exited",
+                    &[g.warn],
                 );
+                lines.push(Line::from(Span::styled(msg, palette.pill_warning_style())));
+                let hint_o = tr(state.language, "tui.agents.x_graceful_kill_x_force");
                 lines.push(Line::from(Span::styled(
                     hint_o,
                     Style::default()
@@ -521,18 +497,13 @@ fn render_inspector_pane(
                 lines.push(Line::from(""));
             }
             AgentState::Runaway => {
-                let msg = tr_pick(
+                let msg = tr_args(
                     state.language,
-                    &format!(" {} Runaway — exceeded CPU/RAM safety threshold ", g.error),
-                    &format!(" {} Quá tải — vượt ngưỡng CPU/RAM an toàn ", g.error),
-                )
-                .to_string();
-                lines.push(Line::from(Span::styled(msg, palette.pill_danger_style())));
-                let hint_r = tr_pick(
-                    state.language,
-                    "[x] Graceful Kill  [X] Force Tree  [R] Reap All Orphans",
-                    "[x] Dừng êm  [X] Buộc dừng cây  [R] Dọn toàn bộ mồ côi",
+                    "tui.agents.runaway_exceeded_cpu_ram_safety",
+                    &[g.error],
                 );
+                lines.push(Line::from(Span::styled(msg, palette.pill_danger_style())));
+                let hint_r = tr(state.language, "tui.agents.x_graceful_kill_x_force");
                 lines.push(Line::from(Span::styled(
                     hint_r,
                     Style::default()
@@ -542,37 +513,32 @@ fn render_inspector_pane(
                 lines.push(Line::from(""));
             }
             AgentState::Active => {
-                let msg = tr_pick(
+                let msg = tr_args(
                     state.language,
-                    &format!("{} Active — healthy agent process", g.active),
-                    &format!("{} Đang chạy — tiến trình hoạt động bình thường", g.active),
-                )
-                .to_string();
+                    "tui.agents.active_healthy_agent_process",
+                    &[g.active],
+                );
                 lines.push(Line::from(Span::styled(
                     msg,
                     Style::default()
                         .fg(palette.success)
                         .add_modifier(Modifier::BOLD),
                 )));
-                let hint_a = tr_pick(
-                    state.language,
-                    "[x] Graceful Kill  [X] Force Tree",
-                    "[x] Dừng êm  [X] Buộc dừng cây",
-                );
+                let hint_a = tr(state.language, "tui.agents.x_graceful_kill_x_force_2");
                 lines.push(Line::from(Span::styled(hint_a, palette.muted_style())));
                 lines.push(Line::from(""));
             }
         }
 
         let (lbl_harness, lbl_proc, lbl_state, lbl_reason, lbl_ports, lbl_res, age_lbl, wt_lbl) = (
-            tr_pick(state.language, "Harness:    ", "Công cụ:    "),
-            tr_pick(state.language, "Process:    ", "Tiến trình: "),
-            tr_pick(state.language, "State:      ", "Trạng thái: "),
-            tr_pick(state.language, "Reason:     ", "Lý do:      "),
-            tr_pick(state.language, "Ports:      ", "Cổng mạng:  "),
-            tr_pick(state.language, "Resources:  ", "Tài nguyên: "),
-            tr_pick(state.language, "age", "tuổi"),
-            " (worktree)",
+            tr(state.language, "tui.agents.harness"),
+            tr(state.language, "tui.agents.process"),
+            tr(state.language, "tui.agents.state"),
+            tr(state.language, "tui.agents.reason"),
+            tr(state.language, "tui.agents.ports"),
+            tr(state.language, "tui.agents.resources"),
+            tr(state.language, "tui.agents.age"),
+            tr(state.language, "tui.agents.worktree"),
         );
         lines.extend([
             Line::from(vec![
@@ -587,7 +553,10 @@ fn render_inspector_pane(
                 ),
             ]),
             Line::from(vec![
-                Span::styled("PID / PPID: ", palette.muted_style()),
+                Span::styled(
+                    tr(state.language, "tui_m.agents_pid_ppid_label"),
+                    palette.muted_style(),
+                ),
                 Span::raw(format!(
                     "{} / {}",
                     node.pid,
@@ -603,7 +572,10 @@ fn render_inspector_pane(
                 Span::raw(node.reason.clone()),
             ]),
             Line::from(vec![
-                Span::styled("CWD:        ", palette.muted_style()),
+                Span::styled(
+                    tr(state.language, "tui_m.agents_cwd_label"),
+                    palette.muted_style(),
+                ),
                 Span::raw(
                     node.cwd
                         .as_ref()
@@ -612,7 +584,10 @@ fn render_inspector_pane(
                 ),
             ]),
             Line::from(vec![
-                Span::styled("Git:        ", palette.muted_style()),
+                Span::styled(
+                    tr(state.language, "tui_m.agents_git_label"),
+                    palette.muted_style(),
+                ),
                 Span::raw(format!(
                     "{}{}",
                     node.git_branch.as_deref().unwrap_or("—"),
@@ -625,11 +600,15 @@ fn render_inspector_pane(
             ]),
             Line::from(vec![
                 Span::styled(lbl_res, palette.muted_style()),
-                Span::raw(format!(
-                    "{:.1}% CPU · {} · {age_lbl} {}s",
-                    node.cpu_percent,
-                    format_bytes(node.memory_bytes),
-                    node.age_secs
+                Span::raw(tr_fmt(
+                    state.language,
+                    "tui_m.agents_res_line",
+                    &[
+                        ("cpu", &format!("{:.1}", node.cpu_percent)),
+                        ("mem", &format_bytes_for(state.language, node.memory_bytes)),
+                        ("age_lbl", age_lbl),
+                        ("secs", &node.age_secs.to_string()),
+                    ],
                 )),
             ]),
         ]);
@@ -657,7 +636,7 @@ fn render_inspector_pane(
                     Span::styled(
                         format!(
                             "({}, {})",
-                            format_bytes(alert.total_rss_bytes),
+                            format_bytes_for(state.language, alert.total_rss_bytes),
                             alert.harnesses.join(", ")
                         ),
                         palette.muted_style(),
@@ -668,22 +647,15 @@ fn render_inspector_pane(
 
         if let Some(report) = &state.last_reap_report {
             lines.push(Line::from(""));
-            let reap_msg = tr_pick(
+            let reap_msg = tr_args(
                 state.language,
-                &format!(
-                    "Last Reap: attempted {}, reaped {}, protected {}",
-                    format_pids_label(&report.attempted_pids),
-                    format_pids_label(&report.reaped_pids),
-                    format_pids_label(&report.skipped_protected_pids),
-                ),
-                &format!(
-                    "Thu hồi gần nhất: đã thử {}, thu hồi {}, được bảo vệ {}",
-                    format_pids_label(&report.attempted_pids),
-                    format_pids_label(&report.reaped_pids),
-                    format_pids_label(&report.skipped_protected_pids),
-                ),
-            )
-            .to_string();
+                "tui.agents.last_reap_attempted_reaped_protected",
+                &[
+                    &format_pids_label(&report.attempted_pids),
+                    &format_pids_label(&report.reaped_pids),
+                    &format_pids_label(&report.skipped_protected_pids),
+                ],
+            );
             lines.push(Line::from(Span::styled(
                 reap_msg,
                 Style::default().fg(palette.info),
@@ -811,7 +783,11 @@ fn render_catalog_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
         .filter_map(|i| entries.get(i))
         .map(|entry| {
             let run_tag = if entry.running_process_count > 0 {
-                format!("[RUN {}] ", entry.running_process_count)
+                tr_fmt(
+                    state.language,
+                    "tui_m.agents_run_tag",
+                    &[("count", &entry.running_process_count.to_string())],
+                )
             } else if entry.detected_storage_bytes > 0 {
                 format!("[{}] ", format_compact_bytes(entry.detected_storage_bytes))
             } else {
@@ -940,21 +916,31 @@ fn render_usage_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
                 format!("{}: ", tr(lang, "agent_usage.rolling_window_title")),
                 palette.muted_style(),
             ),
-            Span::raw(format!(
-                "${:.4} (${:.2}/hr, {:.0} tok/min)",
-                report.rolling_window.window_usd,
-                report.rolling_window.burn_rate_usd_per_hour,
-                report.rolling_window.burn_rate_tokens_per_min
+            Span::raw(tr_fmt(
+                lang,
+                "tui_m.agents_rolling_window_line",
+                &[
+                    ("win", &format!("{:.4}", report.rolling_window.window_usd)),
+                    (
+                        "usd_hr",
+                        &format!("{:.2}", report.rolling_window.burn_rate_usd_per_hour),
+                    ),
+                    (
+                        "tok_min",
+                        &format!("{:.0}", report.rolling_window.burn_rate_tokens_per_min),
+                    ),
+                ],
             )),
             Span::raw(" · "),
             Span::styled(
                 if report.mcp_bloat_alerts.is_empty() {
                     tr(lang, "agent_usage.widget_bloat_none").to_string()
                 } else {
-                    tr_fmt(
+                    tr_plural_fmt(
                         lang,
-                        "agent_usage.widget_bloat_alert",
-                        &[("count", &report.mcp_bloat_alerts.len().to_string())],
+                        "tui_p.mcp_bloat_alerts",
+                        report.mcp_bloat_alerts.len(),
+                        &[],
                     )
                 },
                 if report.mcp_bloat_alerts.is_empty() {
@@ -1008,11 +994,20 @@ fn render_usage_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
                             format!("${:.4} ", h.totals.estimated_usd),
                             Style::default().fg(palette.success),
                         ),
-                        Span::raw(format!(
-                            "· {} tok · {:.1}% cache · {} files",
-                            h.totals.total_tokens,
-                            h.totals.prompt_cache_hit_ratio_pct,
-                            h.file_count
+                        Span::raw(tr_fmt(
+                            lang,
+                            "tui_m.agents_harness_usage_stats",
+                            &[
+                                ("tok", &h.totals.total_tokens.to_string()),
+                                (
+                                    "cache",
+                                    &format!("{:.1}", h.totals.prompt_cache_hit_ratio_pct),
+                                ),
+                                (
+                                    "files",
+                                    &tr_plural_fmt(lang, "tui_p.count_files", h.file_count, &[]),
+                                ),
+                            ],
                         )),
                     ]))
                 })
@@ -1092,14 +1087,21 @@ fn render_usage_inspector(
             report.totals.cache_read_tokens,
         )),
         Line::from(format!(
-            "{}: {} · {}: {}",
+            "{}: {} · {}",
             tr(lang, "agent_usage.eta_limit"),
             report
                 .rolling_window
                 .estimated_minutes_to_limit
-                .map_or_else(|| "—".to_string(), |m| format!("{m} min")),
-            tr(lang, "agent_usage.unpriced_models"),
-            report.unpriced_model_count,
+                .map_or_else(
+                    || "—".to_string(),
+                    |m| tr_fmt(lang, "tui_m.agents_eta_mins", &[("m", &m.to_string())]),
+                ),
+            tr_plural_fmt(
+                lang,
+                "tui_p.unpriced_models_count",
+                usize::try_from(report.unpriced_model_count).unwrap_or(usize::MAX),
+                &[],
+            ),
         )),
     ]);
     if !report.by_project.is_empty() {
@@ -1109,9 +1111,15 @@ fn render_usage_inspector(
             palette.title_style(),
         )));
         for p in report.by_project.iter().take(6) {
-            lines.push(Line::from(format!(
-                "  {} [{}] — ${:.4} ({} tok)",
-                p.project_path, p.harness_id, p.totals.estimated_usd, p.totals.total_tokens
+            lines.push(Line::from(tr_fmt(
+                lang,
+                "tui_m.agents_project_usage_line",
+                &[
+                    ("path", &p.project_path),
+                    ("harness", &p.harness_id),
+                    ("usd", &format!("{:.4}", p.totals.estimated_usd)),
+                    ("tok", &p.totals.total_tokens.to_string()),
+                ],
             )));
         }
     }
@@ -1122,12 +1130,18 @@ fn render_usage_inspector(
             palette.title_style(),
         )));
         for d in report.by_day.iter().take(5) {
-            lines.push(Line::from(format!(
-                "  {} — ${:.4} ({} tok, {:.1}% cache)",
-                d.day,
-                d.totals.estimated_usd,
-                d.totals.total_tokens,
-                d.totals.prompt_cache_hit_ratio_pct
+            lines.push(Line::from(tr_fmt(
+                lang,
+                "tui_m.agents_day_usage_line",
+                &[
+                    ("day", &d.day),
+                    ("usd", &format!("{:.4}", d.totals.estimated_usd)),
+                    ("tok", &d.totals.total_tokens.to_string()),
+                    (
+                        "cache",
+                        &format!("{:.1}", d.totals.prompt_cache_hit_ratio_pct),
+                    ),
+                ],
             )));
         }
     }
@@ -1289,12 +1303,19 @@ fn render_mcp_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                     .filter_map(|i| rep.findings.get(i))
                     .map(|f| {
                         let (sev_lbl, sev_style) = match f.severity {
-                            McpSecuritySeverity::Critical => ("CRIT", palette.pill_danger_style()),
-                            McpSecuritySeverity::High => ("HIGH", palette.pill_warning_style()),
-                            McpSecuritySeverity::Medium => {
-                                ("MED", Style::default().fg(palette.warning))
+                            McpSecuritySeverity::Critical => {
+                                (tr(lang, "tui_m.mcp_sev_crit"), palette.pill_danger_style())
                             }
-                            McpSecuritySeverity::Low => ("LOW", palette.muted_style()),
+                            McpSecuritySeverity::High => {
+                                (tr(lang, "tui_m.mcp_sev_high"), palette.pill_warning_style())
+                            }
+                            McpSecuritySeverity::Medium => (
+                                tr(lang, "tui_m.mcp_sev_med"),
+                                Style::default().fg(palette.warning),
+                            ),
+                            McpSecuritySeverity::Low => {
+                                (tr(lang, "tui_m.mcp_sev_low"), palette.muted_style())
+                            }
                         };
                         let cat_lbl = match f.category {
                             McpFindingCategory::RugPullDrift => tr(lang, "mcp_sec.rug_pull_badge"),
@@ -1344,9 +1365,22 @@ fn render_mcp_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                         };
                         ListItem::new(Line::from(vec![
                             Span::styled(format!(" {badge} "), style),
-                            Span::raw(format!(
-                                " {} ({}) — {} tools",
-                                srv.server_name, srv.harness_source, srv.tools_count
+                            Span::raw(tr_fmt(
+                                lang,
+                                "tui_m.mcp_server_tools_line",
+                                &[
+                                    ("name", &srv.server_name),
+                                    ("source", &srv.harness_source),
+                                    (
+                                        "tools",
+                                        &tr_plural_fmt(
+                                            lang,
+                                            "tui_p.count_tools",
+                                            usize::try_from(srv.tools_count).unwrap_or(usize::MAX),
+                                            &[],
+                                        ),
+                                    ),
+                                ],
                             )),
                         ]))
                     })
@@ -1603,13 +1637,24 @@ fn render_flight_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
                         format!("[{status_lbl}] "),
                         Style::default().fg(palette.accent),
                     ),
-                    Span::raw(format!(
-                        "{} (PID {}) · {} files ({}) · ${:.3}",
-                        s.harness_id,
-                        s.pid,
-                        s.checkpoint_file_count,
-                        format_compact_bytes(s.checkpoint_total_bytes),
-                        s.estimated_usd
+                    Span::raw(tr_fmt(
+                        lang,
+                        "tui_m.flight_session_row",
+                        &[
+                            ("harness", &s.harness_id),
+                            ("pid", &s.pid.to_string()),
+                            (
+                                "files",
+                                &tr_plural_fmt(
+                                    lang,
+                                    "tui_p.count_files",
+                                    s.checkpoint_file_count,
+                                    &[],
+                                ),
+                            ),
+                            ("bytes", &format_compact_bytes(s.checkpoint_total_bytes)),
+                            ("usd", &format!("{:.3}", s.estimated_usd)),
+                        ],
                     )),
                 ]))
             })
@@ -1763,7 +1808,7 @@ fn render_flight_inspector(
             Line::from(format!(
                 "{}: {} · {}: {} · {}: {}",
                 tr(lang, "flight.blast_disk"),
-                format_bytes(sess.disk_written_bytes),
+                format_bytes_for(lang, sess.disk_written_bytes),
                 tr(lang, "flight.blast_sockets"),
                 sess.outbound_sockets,
                 tr(lang, "flight.blast_files"),
@@ -1779,7 +1824,10 @@ fn render_flight_inspector(
                 }
             )),
             Line::from(format!(
-                "CWD: {}",
+                "{}: {}",
+                tr(lang, "tui_m.agents_cwd_label")
+                    .trim_end()
+                    .trim_end_matches(':'),
                 sess.cwd
                     .as_ref()
                     .map(|p| p.display().to_string())
@@ -1796,13 +1844,11 @@ fn render_flight_inspector(
     if let Some(rw) = &state.last_flight_rewind {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            tr_fmt(
+            tr_plural_fmt(
                 lang,
-                "flight.rewind_done",
-                &[
-                    ("id", &rw.session_id),
-                    ("restored", &rw.restored_count.to_string()),
-                ],
+                "tui_p.flight_rewind_done",
+                rw.restored_count,
+                &[("id", &rw.session_id)],
             ),
             Style::default().fg(palette.success),
         )));
@@ -1936,12 +1982,18 @@ fn render_proposals_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
                     format!("[{}] ", p.signature_kind),
                     Style::default().fg(palette.accent),
                 ),
-                Span::raw(format!(
-                    "{} ({} items, {}) — {}",
-                    p.uri,
-                    p.plan.items.len(),
-                    format_bytes(p.plan.total_bytes),
-                    p.summary
+                Span::raw(tr_fmt(
+                    lang,
+                    "tui_m.proposal_row",
+                    &[
+                        ("uri", &p.uri),
+                        (
+                            "items",
+                            &tr_plural_fmt(lang, "tui_p.count_items", p.plan.items.len(), &[]),
+                        ),
+                        ("bytes", &format_bytes_for(lang, p.plan.total_bytes)),
+                        ("summary", &p.summary),
+                    ],
                 )),
             ]))
         })
@@ -2012,12 +2064,18 @@ fn render_proposals_inspector(
                 tr(lang, "proposal.source_tool"),
                 p.source_tool
             )),
-            Line::from(format!(
-                "{}: {} · {} items ({})",
-                tr(lang, "proposal.expires_at"),
-                p.expires_at,
-                p.plan.items.len(),
-                format_bytes(p.plan.total_bytes)
+            Line::from(tr_fmt(
+                lang,
+                "tui_m.proposal_expires_line",
+                &[
+                    ("label", tr(lang, "proposal.expires_at")),
+                    ("exp", &format_datetime(lang, p.expires_at)),
+                    (
+                        "items",
+                        &tr_plural_fmt(lang, "tui_p.count_items", p.plan.items.len(), &[]),
+                    ),
+                    ("bytes", &format_bytes_for(lang, p.plan.total_bytes)),
+                ],
             )),
             Line::from(p.summary.clone()),
         ]);

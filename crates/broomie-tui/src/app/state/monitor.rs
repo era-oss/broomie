@@ -1,8 +1,10 @@
-use broomie_core::UiMode;
 use broomie_core::monitor::{
     AggregatedAppGroup, ProcessBandwidthEntry, SystemHealthScore, TopProcessEntry,
     compute_health_score_with_hardware,
 };
+use broomie_core::{Language, UiMode};
+
+use crate::i18n::tr;
 
 use super::*;
 
@@ -52,6 +54,18 @@ impl MonitorSubView {
             .copied()
             .filter(|v| v.visible_in(mode))
             .collect()
+    }
+
+    pub fn label(self, lang: Language) -> &'static str {
+        match self {
+            Self::Overview => tr(lang, "tui_m.subview_overview"),
+            Self::Bandwidth => tr(lang, "tui_m.subview_bandwidth"),
+            Self::Sensors => tr(lang, "tui_m.subview_sensors"),
+            Self::Boot => tr(lang, "tui_m.subview_boot"),
+            Self::NetworkIntel => tr(lang, "tui_m.subview_net_intel"),
+            Self::TriggersLocks => tr(lang, "tui_m.subview_triggers_locks"),
+            Self::JunkRadar => tr(lang, "tui_m.subview_junk_radar"),
+        }
     }
 }
 

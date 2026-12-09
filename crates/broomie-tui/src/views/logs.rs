@@ -1,4 +1,4 @@
-use broomie_core::DiagnosticLevel;
+use broomie_core::{DiagnosticCategory, DiagnosticLevel};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -484,7 +484,20 @@ fn render_detail_pane(
             )));
             lines.push(Line::from(""));
         }
-        let cat_key = format!("logs.cat.{}", entry.category.as_str());
+        let cat_key = match entry.category {
+            DiagnosticCategory::General => "logs.cat.general",
+            DiagnosticCategory::Ipc => "logs.cat.ipc",
+            DiagnosticCategory::FsWalk => "logs.cat.fs_walk",
+            DiagnosticCategory::TccPermission => "logs.cat.tcc_permission",
+            DiagnosticCategory::CloudPlaceholder => "logs.cat.cloud_placeholder",
+            DiagnosticCategory::Update => "logs.cat.update",
+            DiagnosticCategory::Database => "logs.cat.database",
+            DiagnosticCategory::Cleaner => "logs.cat.cleaner",
+            DiagnosticCategory::Recovery => "logs.cat.recovery",
+            DiagnosticCategory::Daemon => "logs.cat.daemon",
+            DiagnosticCategory::Elevation => "logs.cat.elevation",
+            DiagnosticCategory::Security => "logs.cat.security",
+        };
         lines.extend([
             Line::from(vec![
                 Span::styled(
@@ -505,7 +518,7 @@ fn render_detail_pane(
                     format!("{}: ", tr(state.language, "logs.field_category")),
                     palette.muted_style(),
                 ),
-                Span::raw(tr(state.language, &cat_key)),
+                Span::raw(tr(state.language, cat_key)),
             ]),
             Line::from(vec![
                 Span::styled(
@@ -594,7 +607,11 @@ fn render_detail_pane(
                     format!("{}: ", tr(state.language, "logs.field_session_ver")),
                     palette.muted_style(),
                 ),
-                Span::raw(format!("{sess} · v{ver} · schema {sch}")),
+                Span::raw(tr_fmt(
+                    state.language,
+                    "tui_m.logs_session_schema",
+                    &[("sess", sess), ("ver", ver), ("sch", &sch)],
+                )),
             ]));
         }
         if entry.occurrence_count > 1 {

@@ -462,7 +462,7 @@ fn v14_recovery_stage_abc_events_and_render_en_vi() {
                 assert!(tall.contains("report.pdf"));
             }
             if sv == RecoverySubView::Partitions {
-                assert!(rendered.contains("Raid5"));
+                assert!(rendered.contains("RAID 5"));
             }
         }
     }

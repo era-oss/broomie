@@ -9,8 +9,8 @@ use broomie_core::recovery::{
 use chrono::Utc;
 
 use crate::action::Action;
-use crate::components::widgets::format_bytes;
-use crate::i18n::{tr, tr_fmt, tr_pick};
+use crate::components::widgets::format_bytes_for;
+use crate::i18n::{tr, tr_args, tr_fmt, tr_plural_fmt};
 
 use crate::app::state::{
     AppState, BusyOp, ConfirmAction, ConfirmModal, FocusPane, PromptAction, PromptModal,
@@ -47,22 +47,18 @@ impl AppState {
                     } else {
                         self.confirm_modal = Some(ConfirmModal {
                             title: tr(self.language, "recovery.confirm.restore_title").to_string(),
-                            message: tr_pick(
+                            message: tr_plural_fmt(
                                 self.language,
-                                &format!(
-                                    "1-Click Undo clean session `{}` ({} item(s), {})?",
-                                    session.session_id,
-                                    item_ids.len(),
-                                    format_bytes(session.total_bytes),
-                                ),
-                                &format!(
-                                    "Hoàn tác phiên dọn `{}` ({} mục, {})?",
-                                    session.session_id,
-                                    item_ids.len(),
-                                    format_bytes(session.total_bytes),
-                                ),
-                            )
-                            .to_string(),
+                                "tui_p.undo_clean_session_confirm",
+                                item_ids.len(),
+                                &[
+                                    ("id", &session.session_id),
+                                    (
+                                        "size",
+                                        &format_bytes_for(self.language, session.total_bytes),
+                                    ),
+                                ],
+                            ),
                             action: ConfirmAction::RecoveryUndoSession {
                                 session_id: session.session_id.clone(),
                                 item_ids,
@@ -85,12 +81,7 @@ impl AppState {
                     && self.recovery_trash_permission_notices.is_empty()
                     && self.post_clean_trash_pending_bytes == 0
                 {
-                    let msg = tr_pick(
-                        self.language,
-                        "OS Trash is already empty.",
-                        "Thùng rác HĐH hiện đang trống.",
-                    )
-                    .to_string();
+                    let msg = tr(self.language, "tui_m.os_trash_already_empty").to_string();
                     self.set_banner_only(StatusLevel::Info, msg.clone());
                     self.push_toast(StatusLevel::Info, "recovery", msg);
                     return ActionDispatch::HandledSkipUpdateFlush(effects);
@@ -100,35 +91,27 @@ impl AppState {
                     .recovery_trash_items
                     .iter()
                     .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
-                let size_str = format_bytes(total_bytes.max(self.post_clean_trash_pending_bytes));
-                let title =
-                    tr_pick(self.language, "Empty OS Trash", "Dọn sạch Thùng rác HĐH").to_string();
-                let message = tr_pick(
+                let size_str = format_bytes_for(
                     self.language,
-                    &if item_count > 0 {
-                        format!(
-                            "PERMANENTLY EMPTY OS Trash ({item_count} item(s), {size_str})?\n\nAll trashed files and folders will be permanently deleted and cannot be undone."
-                        )
-                    } else if self.post_clean_trash_pending_bytes > 0 {
-                        format!(
-                            "PERMANENTLY EMPTY OS Trash (at least {size_str} moved to Trash)?\n\nAll trashed files and folders will be permanently deleted and cannot be undone."
-                        )
-                    } else {
-                        "PERMANENTLY EMPTY OS Trash?\n\nAll accessible items currently in OS Trash / Recycle Bin will be permanently deleted and cannot be undone.".to_string()
-                    },
-                    &if item_count > 0 {
-                        format!(
-                            "DỌN SẠCH VĨNH VIỄN Thùng rác HĐH ({item_count} mục, {size_str})?\n\nToàn bộ tệp và thư mục trong Thùng rác sẽ bị xóa vĩnh viễn và không thể hoàn tác."
-                        )
-                    } else if self.post_clean_trash_pending_bytes > 0 {
-                        format!(
-                            "DỌN SẠCH VĨNH VIỄN Thùng rác HĐH (ít nhất {size_str} vừa chuyển vào Thùng rác)?\n\nToàn bộ tệp và thư mục trong Thùng rác sẽ bị xóa vĩnh viễn và không thể hoàn tác."
-                        )
-                    } else {
-                        "DỌN SẠCH VĨNH VIỄN Thùng rác HĐH?\n\nTất cả mục có thể truy cập trong Thùng rác HĐH sẽ bị xóa vĩnh viễn và không thể hoàn tác.".to_string()
-                    },
-                )
-                .to_string();
+                    total_bytes.max(self.post_clean_trash_pending_bytes),
+                );
+                let title = tr(self.language, "tui_m.empty_os_trash_title").to_string();
+                let message = if item_count > 0 {
+                    tr_plural_fmt(
+                        self.language,
+                        "tui_p.empty_trash_confirm_count",
+                        item_count,
+                        &[("size", &size_str)],
+                    )
+                } else if self.post_clean_trash_pending_bytes > 0 {
+                    tr_fmt(
+                        self.language,
+                        "tui_m.empty_trash_confirm_pending",
+                        &[("size", &size_str)],
+                    )
+                } else {
+                    tr(self.language, "tui_m.empty_trash_confirm_generic").to_string()
+                };
                 self.confirm_modal = Some(ConfirmModal {
                     title,
                     message,
@@ -171,20 +154,14 @@ impl AppState {
                     let dest_img_path = self.recovery_export_dest.join(format!("{stem}.img"));
                     self.confirm_modal = Some(ConfirmModal {
                         title: tr(self.language, "recovery.imaging.create").to_string(),
-                        message: tr_pick(
+                        message: tr_args(
                             self.language,
-                            &format!(
-                                "Create disk image of `{}` at `{}`?",
-                                drive.device_path.display(),
-                                dest_img_path.display()
-                            ),
-                            &format!(
-                                "Tạo ảnh đĩa của `{}` tại `{}`?",
-                                drive.device_path.display(),
-                                dest_img_path.display()
-                            ),
-                        )
-                        .to_string(),
+                            "tui.action.create_disk_image_of_at",
+                            &[
+                                &drive.device_path.display().to_string(),
+                                &dest_img_path.display().to_string(),
+                            ],
+                        ),
                         action: ConfirmAction::RecoveryCreateImage {
                             source_path: drive.device_path,
                             dest_img_path,
@@ -204,12 +181,11 @@ impl AppState {
                 )) {
                     self.confirm_modal = Some(ConfirmModal {
                         title: tr(self.language, "recovery.sessions.delete").to_string(),
-                        message: tr_pick(
+                        message: tr_args(
                             self.language,
-                            &format!("Delete saved recovery session `{}`?", session.id),
-                            &format!("Xóa phiên khôi phục đã lưu `{}`?", session.id),
-                        )
-                        .to_string(),
+                            "tui.action.delete_saved_recovery_session",
+                            &[&session.id],
+                        ),
                         action: ConfirmAction::RecoveryDeleteSession {
                             session_id: session.id.clone(),
                         },
@@ -289,34 +265,19 @@ impl AppState {
                 self.recovery_subview = RecoverySubView::SessionsImaging;
                 if let Some(rep) = failing {
                     self.recovery_scan_source_path = Some(PathBuf::from(&rep.device_id));
-                    let msg = tr_pick(
+                    let msg = tr_args(
                         self.language,
-                        &format!(
-                            "SMART Alert on {} — switched to Recovery Image-First view. Press [i] or [D] to image drive!",
-                            rep.device_id
-                        ),
-                        &format!(
-                            "Cảnh báo SMART trên {} — đã chuyển sang Tạo ảnh đĩa Khôi phục!",
-                            rep.device_id
-                        ),
-                    )
-                    .to_string();
+                        "tui.action.smart_alert_on_switched_to",
+                        &[&rep.device_id],
+                    );
                     self.set_banner(StatusLevel::Warning, msg);
                 }
                 effects.extend(self.effects_for_recovery_subview());
             }
             Action::PromptVaultProtectFile => {
                 let (title, hint) = (
-                    tr_pick(
-                        self.language,
-                        "Protect File in Recovery Vault",
-                        "Bảo vệ Tệp trong Kho Khôi phục",
-                    ),
-                    tr_pick(
-                        self.language,
-                        "Enter full path of file to snapshot into CoW Vault:",
-                        "Nhập đường dẫn tệp cần lưu bản sao bảo vệ:",
-                    ),
+                    tr(self.language, "tui.action.protect_file_in_recovery_vault"),
+                    tr(self.language, "tui.action.enter_full_path_of_file"),
                 );
                 self.prompt_modal = Some(PromptModal::new(
                     title,
@@ -333,16 +294,8 @@ impl AppState {
                     .copied()
                 {
                     let (title, hint) = (
-                        tr_pick(
-                            self.language,
-                            "Restore Vault Entry to Custom Destination",
-                            "Khôi phục Từ Kho tới Đích Tùy chọn",
-                        ),
-                        tr_pick(
-                            self.language,
-                            "Enter custom restore path (empty restores to original location):",
-                            "Nhập đường dẫn đích (để trống = khôi phục về vị trí gốc):",
-                        ),
+                        tr(self.language, "tui.action.restore_vault_entry_to_custom"),
+                        tr(self.language, "tui.action.enter_custom_restore_path_empty"),
                     );
                     self.prompt_modal = Some(PromptModal::new(
                         title,
@@ -363,16 +316,8 @@ impl AppState {
                     && !self.recovery_candidates.is_empty()
                 {
                     let (title, hint) = (
-                        tr_pick(
-                            self.language,
-                            "Recovery Export Destination",
-                            "Thư mục Đích Xuất Khôi phục",
-                        ),
-                        tr_pick(
-                            self.language,
-                            "Enter directory on a separate drive for exported files:",
-                            "Nhập thư mục trên ổ đĩa khác để xuất tệp:",
-                        ),
+                        tr(self.language, "tui.action.recovery_export_destination"),
+                        tr(self.language, "tui.action.enter_directory_on_a_separate"),
                     );
                     self.prompt_modal = Some(PromptModal::new(
                         title,
@@ -387,16 +332,8 @@ impl AppState {
                         .clone()
                         .unwrap_or_else(|| self.recovery_export_dest.join("disk.img"));
                     let (title, hint) = (
-                        tr_pick(
-                            self.language,
-                            "Inspect Custom Disk / Image Source",
-                            "Kiểm tra Nguồn Đĩa / Ảnh .img Tùy chọn",
-                        ),
-                        tr_pick(
-                            self.language,
-                            "Enter device path or raw .img file path:",
-                            "Nhập đường dẫn thiết bị hoặc tệp .img:",
-                        ),
+                        tr(self.language, "tui.action.inspect_custom_disk_image_source"),
+                        tr(self.language, "tui.action.enter_device_path_or_raw"),
                     );
                     self.prompt_modal = Some(PromptModal::new(
                         title,
@@ -413,16 +350,10 @@ impl AppState {
                     ConflictPolicy::Skip => ConflictPolicy::Rename,
                 };
                 let lbl = match self.recovery_conflict_policy {
-                    ConflictPolicy::Rename => tr_pick(
-                        self.language,
-                        "Conflict Policy: Auto-Rename",
-                        "Xung đột tên tệp: Tự đổi tên",
-                    ),
-                    _ => tr_pick(
-                        self.language,
-                        "Conflict Policy: Skip Existing",
-                        "Xung đột tên tệp: Bỏ qua nếu đã tồn tại",
-                    ),
+                    ConflictPolicy::Rename => {
+                        tr(self.language, "tui.action.conflict_policy_auto_rename")
+                    }
+                    _ => tr(self.language, "tui.action.conflict_policy_skip_existing"),
                 };
                 self.set_banner(StatusLevel::Info, lbl);
             }
@@ -430,16 +361,11 @@ impl AppState {
                 self.recovery_dry_run = !self.recovery_dry_run;
                 self.mp4_repair_dry_run = self.recovery_dry_run;
                 let lbl = if self.recovery_dry_run {
-                    tr_pick(
-                        self.language,
-                        "Recovery Restore/Export Dry-Run: ON",
-                        "Chạy thử Khôi phục/Xuất: BẬT",
-                    )
+                    tr(self.language, "tui.action.recovery_restore_export_dry_run")
                 } else {
-                    tr_pick(
+                    tr(
                         self.language,
-                        "Recovery Restore/Export Dry-Run: OFF (Live)",
-                        "Chạy thử Khôi phục/Xuất: TẮT (Thật)",
+                        "tui.action.recovery_restore_export_dry_run_2",
                     )
                 };
                 self.set_banner(StatusLevel::Info, lbl);
@@ -509,11 +435,7 @@ impl AppState {
                         },
                     ));
                 } else {
-                    let msg = tr_pick(
-                        self.language,
-                        "Select a drive or inspect an .img first.",
-                        "Hãy chọn ổ đĩa hoặc kiểm tra tệp .img trước.",
-                    );
+                    let msg = tr(self.language, "tui.action.select_a_drive_or_inspect");
                     self.set_banner(StatusLevel::Info, msg);
                 }
             }
@@ -533,16 +455,8 @@ impl AppState {
                     })
                 {
                     let (title, hint) = (
-                        tr_pick(
-                            self.language,
-                            "Inspect Hex Sector Offset",
-                            "Kiểm tra Offset Sector Hex",
-                        ),
-                        tr_pick(
-                            self.language,
-                            "Enter hex (`0x1000`) or decimal byte offset:",
-                            "Nhập offset byte hex (`0x1000`) hoặc thập phân:",
-                        ),
+                        tr(self.language, "tui.action.inspect_hex_sector_offset"),
+                        tr(self.language, "tui.action.enter_hex_0x1000_or_decimal"),
                     );
                     self.prompt_modal = Some(PromptModal::new(
                         title,
@@ -552,11 +466,7 @@ impl AppState {
                         PromptAction::RecoveryHexOffset { source_path: src },
                     ));
                 } else {
-                    let msg = tr_pick(
-                        self.language,
-                        "Select a drive or inspect an .img first.",
-                        "Hãy chọn ổ đĩa hoặc kiểm tra tệp .img trước.",
-                    );
+                    let msg = tr(self.language, "tui.action.select_a_drive_or_inspect");
                     self.set_banner(StatusLevel::Info, msg);
                 }
             }
@@ -566,15 +476,11 @@ impl AppState {
                     2 => 5,
                     _ => 0,
                 };
-                let msg = tr_pick(
+                let msg = tr_args(
                     self.language,
-                    &format!("ddrescue Max Retries: {}x", self.ddrescue_max_retries),
-                    &format!(
-                        "Số lần thử lại tối đa ddrescue: {}x",
-                        self.ddrescue_max_retries
-                    ),
-                )
-                .to_string();
+                    "tui.action.ddrescue_max_retries_x",
+                    &[&self.ddrescue_max_retries.to_string()],
+                );
                 self.set_banner(StatusLevel::Info, msg);
             }
             Action::RecoveryPromptDdrescueMapfile => {
@@ -599,16 +505,8 @@ impl AppState {
                         .recovery_export_dest
                         .join(format!("{stem}.ddrescue.mapfile"));
                     let (title, hint) = (
-                        tr_pick(
-                            self.language,
-                            "ddrescue Mapfile Path",
-                            "Đường dẫn Mapfile ddrescue",
-                        ),
-                        tr_pick(
-                            self.language,
-                            "Enter .mapfile path for resumable 4-phase imaging:",
-                            "Nhập đường dẫn .mapfile cho sao lưu ảnh 4 pha có thể tiếp tục:",
-                        ),
+                        tr(self.language, "tui.action.ddrescue_mapfile_path"),
+                        tr(self.language, "tui.action.enter_mapfile_path_for_resumable"),
                     );
                     self.prompt_modal = Some(PromptModal::new(
                         title,
@@ -625,16 +523,8 @@ impl AppState {
             Action::RecoveryPromptMp4Repair => {
                 let default_broken = self.recovery_export_dest.join("broken.mp4");
                 let (title, hint) = (
-                    tr_pick(
-                        self.language,
-                        "MP4 / MOV Header Repair — Broken File",
-                        "Sửa header MP4 / MOV — Tệp hỏng",
-                    ),
-                    tr_pick(
-                        self.language,
-                        "Step 1/3: Enter path to broken MP4/MOV file:",
-                        "Bước 1/3: Nhập đường dẫn tới tệp MP4/MOV bị hỏng:",
-                    ),
+                    tr(self.language, "tui.action.mp4_mov_header_repair_broken"),
+                    tr(self.language, "tui.action.step_1_3_enter_path"),
                 );
                 self.prompt_modal = Some(PromptModal::new(
                     title,
@@ -954,16 +844,13 @@ impl AppState {
                         .dest_dir
                         .clone()
                         .unwrap_or_else(|| self.recovery_export_dest.join("evacuation"));
-                    let bytes_lbl = format_bytes(plan.total_bytes);
+                    let bytes_lbl = format_bytes_for(self.language, plan.total_bytes);
                     let dest_lbl = dest_dir.display().to_string();
-                    let msg = tr_fmt(
+                    let msg = tr_plural_fmt(
                         self.language,
-                        "evac.confirm",
-                        &[
-                            ("count", &plan.items.len().to_string()),
-                            ("bytes", &bytes_lbl),
-                            ("dest", &dest_lbl),
-                        ],
+                        "tui_p.evac_confirm",
+                        plan.items.len(),
+                        &[("bytes", &bytes_lbl), ("dest", &dest_lbl)],
                     );
                     self.confirm_modal = Some(ConfirmModal {
                         title: tr(self.language, "evac.run_btn").to_string(),
@@ -1093,22 +980,15 @@ impl AppState {
         let mapfile_path = self
             .recovery_export_dest
             .join(format!("{stem}.ddrescue.mapfile"));
-        let message = tr_pick(
+        let message = tr_args(
             self.language,
-            &format!(
-                "Run 4-phase ddrescue imager (Copy -> Trim -> Scrape -> Retry)?\nSource: {}\nImage: {}\nMapfile: {}",
-                source_path.display(),
-                image_path.display(),
-                mapfile_path.display()
-            ),
-            &format!(
-                "Chạy tạo ảnh đĩa 4 pha ddrescue (Sao chép -> Cắt tỉa -> Quét -> Thử lại)?\nNguồn: {}\nẢnh đĩa: {}\nMapfile: {}",
-                source_path.display(),
-                image_path.display(),
-                mapfile_path.display()
-            ),
-        )
-        .to_string();
+            "tui.action.run_4_phase_ddrescue_imager",
+            &[
+                &source_path.display().to_string(),
+                &image_path.display().to_string(),
+                &mapfile_path.display().to_string(),
+            ],
+        );
         self.confirm_modal = Some(ConfirmModal {
             title: tr(self.language, "recovery.ddrescue.title").to_string(),
             message,
@@ -1266,20 +1146,15 @@ impl AppState {
         } else {
             tr(self.language, "vault.copy_badge")
         };
-        let message = tr_pick(
+        let message = tr_fmt(
             self.language,
-            &format!(
-                "Restore vault snapshot [{badge}] ({}) to:\n{}",
-                format_bytes(entry.size_bytes),
-                original_path.display()
-            ),
-            &format!(
-                "Khôi phục bản sao Kho [{badge}] ({}) về:\n{}",
-                format_bytes(entry.size_bytes),
-                original_path.display()
-            ),
-        )
-        .to_string();
+            "tui_m.restore_vault_snapshot",
+            &[
+                ("badge", badge),
+                ("size", &format_bytes_for(self.language, entry.size_bytes)),
+                ("dest", &original_path.display().to_string()),
+            ],
+        );
         self.confirm_modal = Some(ConfirmModal {
             title: tr(self.language, "vault.restore").to_string(),
             message,
@@ -1297,18 +1172,14 @@ impl AppState {
             .iter()
             .filter(|e| e.expires_at <= now)
             .count();
-        let message = tr_pick(
+        let message = tr_fmt(
             self.language,
-            &format!(
-                "Prune expired Recovery Vault entries ({expired_count} expired of {} total)?",
-                self.vault_entries.len()
-            ),
-            &format!(
-                "Dọn các mục Kho khôi phục đã hết hạn ({expired_count} hết hạn / {} tổng)?",
-                self.vault_entries.len()
-            ),
-        )
-        .to_string();
+            "tui_m.prune_expired_vault_entries",
+            &[
+                ("expired", &expired_count.to_string()),
+                ("total", &self.vault_entries.len().to_string()),
+            ],
+        );
         self.confirm_modal = Some(ConfirmModal {
             title: tr(self.language, "vault.prune_expired").to_string(),
             message,

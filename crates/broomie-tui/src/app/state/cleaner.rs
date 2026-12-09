@@ -9,7 +9,7 @@ use broomie_core::ui_model::{
 };
 use broomie_core::{DeletionMode, Language};
 
-use crate::i18n::{tr, tr_pick};
+use crate::i18n::{tr, tr_fmt, tr_plural_fmt};
 
 use super::*;
 
@@ -26,10 +26,10 @@ pub trait CleanupSortOsTracesLabelExt {
 impl UiModelLabelExt for CleanupSortBy {
     fn label(self, lang: Language) -> &'static str {
         match self {
-            Self::Size => tr_pick(lang, "Size", "Dung lượng"),
-            Self::Name => tr_pick(lang, "Name", "Tên"),
-            Self::Risk => tr_pick(lang, "Risk", "Rủi ro"),
-            Self::Category => tr_pick(lang, "Category", "Nhóm"),
+            Self::Size => tr(lang, "privacy_domains.sort_size"),
+            Self::Name => tr(lang, "privacy_domains.sort_name"),
+            Self::Risk => tr(lang, "gui.sort.risk"),
+            Self::Category => tr(lang, "tui_m.category_short"),
         }
     }
 }
@@ -37,7 +37,7 @@ impl UiModelLabelExt for CleanupSortBy {
 impl CleanupSortOsTracesLabelExt for CleanupSortBy {
     fn label_for_os_traces(self, lang: Language) -> &'static str {
         match self {
-            Self::Category => tr_pick(lang, "Kind", "Loại"),
+            Self::Category => tr(lang, "gui.detail.kind"),
             _ => self.label(lang),
         }
     }
@@ -46,10 +46,10 @@ impl CleanupSortOsTracesLabelExt for CleanupSortBy {
 impl UiModelLabelExt for CloudSortBy {
     fn label(self, lang: Language) -> &'static str {
         match self {
-            Self::Size => tr_pick(lang, "Size", "Dung lượng"),
-            Self::Name => tr_pick(lang, "Name", "Tên"),
-            Self::Provider => tr_pick(lang, "Provider", "Nhà cung cấp"),
-            Self::Status => tr_pick(lang, "Status", "Trạng thái"),
+            Self::Size => tr(lang, "privacy_domains.sort_size"),
+            Self::Name => tr(lang, "privacy_domains.sort_name"),
+            Self::Provider => tr(lang, "gui.filter.provider"),
+            Self::Status => tr(lang, "macos.touchid_status"),
         }
     }
 }
@@ -57,10 +57,10 @@ impl UiModelLabelExt for CloudSortBy {
 impl UiModelLabelExt for DevSortBy {
     fn label(self, lang: Language) -> &'static str {
         match self {
-            Self::Size => tr_pick(lang, "Size", "Dung lượng"),
-            Self::Name => tr_pick(lang, "Name", "Tên"),
-            Self::Risk => tr_pick(lang, "Risk", "Rủi ro"),
-            Self::Ecosystem => tr_pick(lang, "Ecosystem", "Hệ sinh thái"),
+            Self::Size => tr(lang, "privacy_domains.sort_size"),
+            Self::Name => tr(lang, "privacy_domains.sort_name"),
+            Self::Risk => tr(lang, "gui.sort.risk"),
+            Self::Ecosystem => tr(lang, "dev.inspector.ecosystem"),
         }
     }
 }
@@ -68,10 +68,10 @@ impl UiModelLabelExt for DevSortBy {
 impl UiModelLabelExt for OrphanSortBy {
     fn label(self, lang: Language) -> &'static str {
         match self {
-            Self::Size => tr_pick(lang, "Size", "Dung lượng"),
-            Self::Confidence => tr_pick(lang, "Confidence", "Độ tin cậy"),
-            Self::Name => tr_pick(lang, "Name", "Tên"),
-            Self::Kind => tr_pick(lang, "Kind", "Loại"),
+            Self::Size => tr(lang, "privacy_domains.sort_size"),
+            Self::Confidence => tr(lang, "gui.apps.filter_confidence"),
+            Self::Name => tr(lang, "privacy_domains.sort_name"),
+            Self::Kind => tr(lang, "gui.detail.kind"),
         }
     }
 }
@@ -79,10 +79,10 @@ impl UiModelLabelExt for OrphanSortBy {
 impl UiModelLabelExt for CargoSweepOption {
     fn label(self, lang: Language) -> &'static str {
         match self {
-            Self::Off => tr_pick(lang, "Off", "Tắt"),
-            Self::Days14 => tr_pick(lang, "14d", "14 ngày"),
-            Self::Days30 => tr_pick(lang, "30d", "30 ngày"),
-            Self::Days60 => tr_pick(lang, "60d", "60 ngày"),
+            Self::Off => tr(lang, "dev.cargo_sweep_off"),
+            Self::Days14 => tr(lang, "tui.state.14d"),
+            Self::Days30 => tr(lang, "gui.radar.window_30d"),
+            Self::Days60 => tr(lang, "tui.state.60d"),
         }
     }
 }
@@ -115,10 +115,10 @@ impl DomainSortBy {
 
     pub fn label(self, lang: Language) -> &'static str {
         match self {
-            Self::Size => tr_pick(lang, "Size", "Dung lượng"),
-            Self::Domain => tr_pick(lang, "Domain", "Tên miền"),
-            Self::Browser => tr_pick(lang, "Browser", "Trình duyệt"),
-            Self::Cookies => tr_pick(lang, "Cookies", "Cookie"),
+            Self::Size => tr(lang, "privacy_domains.sort_size"),
+            Self::Domain => tr(lang, "tui.state.domain"),
+            Self::Browser => tr(lang, "privacy_domains.sort_browser"),
+            Self::Cookies => tr(lang, "privacy_domains.sort_cookies"),
         }
     }
 }
@@ -232,15 +232,11 @@ pub(super) fn os_trace_kind_label(
 ) -> &'static str {
     use broomie_core::cleaners::privacy::OsTraceKind;
     match kind {
-        OsTraceKind::RecentFilesXbel => tr_pick(lang, "Recent Files (XBEL)", "Tệp gần đây (XBEL)"),
-        OsTraceKind::MacOsRecentItems => tr_pick(lang, "macOS Recent Items", "Mục gần đây macOS"),
-        OsTraceKind::WindowsJumpLists => {
-            tr_pick(lang, "Windows Jump Lists", "Danh sách Jump Windows")
-        }
-        OsTraceKind::WindowsRecentDocs => {
-            tr_pick(lang, "Windows Recent Docs", "Tài liệu gần đây Windows")
-        }
-        OsTraceKind::ShellHistoryAuditNote => tr_pick(lang, "Shell History", "Lịch sử Shell"),
+        OsTraceKind::RecentFilesXbel => tr(lang, "tui.cleaner.recent_files_xbel"),
+        OsTraceKind::MacOsRecentItems => tr(lang, "tui.cleaner.macos_recent_items"),
+        OsTraceKind::WindowsJumpLists => tr(lang, "tui.cleaner.windows_jump_lists"),
+        OsTraceKind::WindowsRecentDocs => tr(lang, "tui.cleaner.windows_recent_docs"),
+        OsTraceKind::ShellHistoryAuditNote => tr(lang, "tui.state.shell_history"),
     }
 }
 
@@ -892,18 +888,20 @@ impl AppState {
             return false;
         }
         let safe_count = report.safe_clean_items.len();
-        let size_str = crate::components::widgets::format_bytes(report.safe_reclaimable_bytes);
+        let size_str =
+            crate::components::widgets::format_bytes_for(lang, report.safe_reclaimable_bytes);
         let skipped = report.skipped_non_safe_count;
-        let message = tr_pick(
+        let safe_clause = tr_plural_fmt(lang, "tui_p.safe_non_elev_items", safe_count, &[]);
+        let skipped_clause = tr_plural_fmt(lang, "tui_p.non_safe_or_elev_untouched", skipped, &[]);
+        let message = tr_fmt(
             lang,
-            &format!(
-                "Safely move {safe_count} Safe non-elevated item(s) ({size_str}) to Trash?\n{skipped} non-safe or elevated item(s) will remain untouched."
-            ),
-            &format!(
-                "Chuyển an toàn {safe_count} mục An toàn không cần quyền quản trị ({size_str}) vào Thùng rác?\n{skipped} mục không an toàn hoặc cần quyền cao sẽ được giữ nguyên."
-            ),
-        )
-        .to_string();
+            "tui_m.smart_care_confirm_msg",
+            &[
+                ("safe_clause", &safe_clause),
+                ("size", &size_str),
+                ("skipped_clause", &skipped_clause),
+            ],
+        );
         self.confirm_modal = Some(ConfirmModal {
             title: tr(lang, "modal.confirm_smart_care_title").to_string(),
             message,
@@ -952,19 +950,13 @@ impl AppState {
         let total_bytes: u64 = items
             .iter()
             .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
-        let size_str = crate::components::widgets::format_bytes(total_bytes);
-        let message = tr_pick(
+        let size_str = crate::components::widgets::format_bytes_for(lang, total_bytes);
+        let safe_clause = tr_plural_fmt(lang, "tui_p.safe_non_elev_items", items.len(), &[]);
+        let message = tr_fmt(
             lang,
-            &format!(
-                "Move {} Safe non-elevated item(s) ({size_str}) to Trash?",
-                items.len()
-            ),
-            &format!(
-                "Chuyển {} mục An toàn không cần quyền quản trị ({size_str}) vào Thùng rác?",
-                items.len()
-            ),
-        )
-        .to_string();
+            "tui_m.clean_safe_confirm_msg",
+            &[("safe_clause", &safe_clause), ("size", &size_str)],
+        );
         self.confirm_modal = Some(ConfirmModal {
             title: tr(lang, "gui.cleaner.clean_safe").to_string(),
             message,

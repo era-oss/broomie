@@ -8,12 +8,12 @@ use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Sparkline, Wrap};
 
 use crate::app::AppState;
 use crate::components::widgets::{
-    LayoutTier, display_width, format_bytes, format_category_label, format_compact_bytes,
+    LayoutTier, display_width, format_bytes_for, format_category_label, format_compact_bytes,
     format_health_grade_label, format_mode_label, format_os_label, format_privilege_label,
-    format_profile_label, format_rate, fractional_bar, glyphs, health_grade_style,
+    format_profile_label, format_rate_for, fractional_bar, glyphs, health_grade_style,
     render_sparkline_card, truncate_display,
 };
-use crate::i18n::{tr, tr_fmt, tr_pick};
+use crate::i18n::{tr, tr_args, tr_fmt, tr_plural_fmt};
 use crate::theme::ThemePalette;
 
 /// Renders `[1] Dashboard`: responsive multi-tier overview with multi-disk bars,
@@ -68,22 +68,16 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                     Span::raw(" "),
                     Span::styled(
                         truncate_display(
-                            tr_pick(
+                            &tr_fmt(
                                 state.language,
-                                &format!(
-                                    "{} ({:.1}% free <= {}%, {} free){extra}",
-                                    alert.mount_point,
-                                    alert.free_percent,
-                                    alert.threshold_percent,
-                                    format_compact_bytes(alert.available_bytes)
-                                ),
-                                &format!(
-                                    "{} ({:.1}% trống <= {}%, còn {}){extra}",
-                                    alert.mount_point,
-                                    alert.free_percent,
-                                    alert.threshold_percent,
-                                    format_compact_bytes(alert.available_bytes)
-                                ),
+                                "tui_m.dash_low_disk_alert",
+                                &[
+                                    ("mount", &alert.mount_point),
+                                    ("free_pct", &format!("{:.1}", alert.free_percent)),
+                                    ("thresh", &alert.threshold_percent.to_string()),
+                                    ("avail", &format_compact_bytes(alert.available_bytes)),
+                                    ("extra", &extra),
+                                ],
                             ),
                             area.width.saturating_sub(26) as usize,
                         ),
@@ -193,10 +187,20 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         .resources
         .as_ref()
         .map(|r| {
+            let pct = format!("{:.1}", r.cpu_total_percent);
+            let load = format!("{:.2}", r.load_avg[0]);
             if mid_cols[0].width < 28 {
-                format!("{:.1}% (L {:.2})", r.cpu_total_percent, r.load_avg[0])
+                tr_fmt(
+                    state.language,
+                    "tui_m.dash_cpu_compact",
+                    &[("pct", &pct), ("load", &load)],
+                )
             } else {
-                format!("{:.1}%  (Load {:.2})", r.cpu_total_percent, r.load_avg[0])
+                tr_fmt(
+                    state.language,
+                    "tui_m.dash_cpu_full",
+                    &[("pct", &pct), ("load", &load)],
+                )
             }
         })
         .unwrap_or_else(|| tr(state.language, "dash.sampling").to_string());
@@ -227,8 +231,8 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         .map(|r| {
             format!(
                 "↓ {}  ↑ {}",
-                format_rate(r.net_rx_bytes_per_sec),
-                format_rate(r.net_tx_bytes_per_sec)
+                format_rate_for(state.language, r.net_rx_bytes_per_sec),
+                format_rate_for(state.language, r.net_tx_bytes_per_sec)
             )
         })
         .unwrap_or_else(|| "↓ —  ↑ —".to_string());
@@ -344,7 +348,7 @@ fn render_disk_overview(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             let mount = disk.mount_point.display().to_string();
             let mount_w = if inner.width >= 44 { 10 } else { 6 };
             let mount_trim = truncate_display(&mount, mount_w);
-            let free_word = tr_pick(state.language, "free", "trống");
+            let free_word = tr(state.language, "gui.dash.free_short");
             let size_info = if inner.width >= 48 {
                 format!(
                     "{} {free_word} / {}",
@@ -466,7 +470,7 @@ fn render_reclaimable_summary(frame: &mut Frame<'_>, area: Rect, state: &AppStat
             Span::styled(
                 format!(
                     "{} ({} {})",
-                    format_bytes(summary.total_bytes),
+                    format_bytes_for(state.language, summary.total_bytes),
                     summary.items.len(),
                     tr(state.language, "dash.items")
                 ),
@@ -481,7 +485,7 @@ fn render_reclaimable_summary(frame: &mut Frame<'_>, area: Rect, state: &AppStat
                 palette.muted_style(),
             ),
             Span::styled(
-                format_bytes(sel_bytes),
+                format_bytes_for(state.language, sel_bytes),
                 Style::default()
                     .fg(palette.success)
                     .add_modifier(Modifier::BOLD),
@@ -619,19 +623,15 @@ fn render_ram_card(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         } else {
             format!(
                 "{} / {}",
-                format_bytes(res.mem_used_bytes),
-                format_bytes(res.mem_total_bytes),
+                format_bytes_for(state.language, res.mem_used_bytes),
+                format_bytes_for(state.language, res.mem_total_bytes),
             )
         };
-        let s = tr_pick(
+        let s = tr_args(
             state.language,
-            &format!("Swap: {}", format_compact_bytes(res.swap_used_bytes)),
-            &format!(
-                "Bộ nhớ đệm Swap: {}",
-                format_compact_bytes(res.swap_used_bytes)
-            ),
-        )
-        .to_string();
+            "tui.dash.swap",
+            &[&format_compact_bytes(res.swap_used_bytes)],
+        );
         (t, r, s)
     } else {
         (
@@ -750,13 +750,19 @@ fn render_agent_health_card(frame: &mut Frame<'_>, area: Rect, state: &AppState)
     )));
 
     if let Some(clean) = &state.last_clean_summary {
-        let clean_line = format!(
-            "{} ({}): {} ({} ok, {} skip)",
-            tr(state.language, "dash.last_clean"),
-            format_mode_label(clean.mode, state.language),
-            format_bytes(clean.freed_bytes),
-            clean.succeeded_count,
-            clean.skipped_count
+        let clean_line = tr_fmt(
+            state.language,
+            "tui_m.dash_last_clean_line",
+            &[
+                ("label", tr(state.language, "dash.last_clean")),
+                ("mode", format_mode_label(clean.mode, state.language)),
+                (
+                    "bytes",
+                    &format_bytes_for(state.language, clean.freed_bytes),
+                ),
+                ("ok", &clean.succeeded_count.to_string()),
+                ("skip", &clean.skipped_count.to_string()),
+            ],
         );
         lines.push(Line::from(Span::styled(
             truncate_display(&clean_line, inner.width as usize),
@@ -788,11 +794,15 @@ fn render_agent_health_card(frame: &mut Frame<'_>, area: Rect, state: &AppState)
                 .first()
                 .map(|c| format!(" · {}: {}", c.cleaner_id, format_compact_bytes(c.bytes)))
                 .unwrap_or_default();
+            let days_lbl = tr_fmt(
+                state.language,
+                "tui_m.days_short",
+                &[("days", &analytics.days.to_string())],
+            );
             format!(
-                "{}: {} ({}d){top_cat}",
+                "{}: {} ({days_lbl}){top_cat}",
                 tr(state.language, "analytics.total_reclaimed"),
                 format_compact_bytes(analytics.total_bytes),
-                analytics.days
             )
         };
         lines.push(Line::from(Span::styled(
@@ -809,18 +819,29 @@ fn format_agent_cost_summary_line(state: &AppState, include_workbench_links: boo
         let bloat = if rep.mcp_bloat_alerts.is_empty() {
             tr(state.language, "agent_usage.widget_bloat_none").to_string()
         } else {
-            tr_fmt(
+            tr_plural_fmt(
                 state.language,
-                "agent_usage.widget_bloat_alert",
-                &[("count", &rep.mcp_bloat_alerts.len().to_string())],
+                "tui_p.mcp_bloat_alerts",
+                rep.mcp_bloat_alerts.len(),
+                &[],
             )
         };
-        let core = format!(
-            "{}: ${:.2} · {:.1}% · ${:.2}/h · {bloat}",
-            tr(state.language, "agent_usage.widget_title"),
-            rep.rolling_window.window_usd,
-            rep.totals.prompt_cache_hit_ratio_pct,
-            rep.rolling_window.burn_rate_usd_per_hour,
+        let core = tr_fmt(
+            state.language,
+            "tui_m.dash_agent_cost_core",
+            &[
+                ("title", tr(state.language, "agent_usage.widget_title")),
+                ("win", &format!("{:.2}", rep.rolling_window.window_usd)),
+                (
+                    "cache",
+                    &format!("{:.1}", rep.totals.prompt_cache_hit_ratio_pct),
+                ),
+                (
+                    "rate",
+                    &format!("{:.2}", rep.rolling_window.burn_rate_usd_per_hour),
+                ),
+                ("bloat", &bloat),
+            ],
         );
         if include_workbench_links {
             format!(
@@ -882,9 +903,15 @@ fn format_smart_care_defer_reason(
             current_hour,
             start_hour,
             end_hour,
-        } => format!(
-            "{} ({current_hour:02}h / {start_hour:02}–{end_hour:02})",
-            tr(lang, "smart_care.defer_quiet_hours")
+        } => tr_fmt(
+            lang,
+            "tui_m.dash_quiet_hours",
+            &[
+                ("label", tr(lang, "smart_care.defer_quiet_hours")),
+                ("cur", &format!("{current_hour:02}")),
+                ("start", &format!("{start_hour:02}")),
+                ("end", &format!("{end_hour:02}")),
+            ],
         ),
         SmartCareDeferReason::ActiveCodingAgents { count, harnesses } => {
             if harnesses.is_empty() {
@@ -952,9 +979,13 @@ fn render_analytics_card(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         ),
         Span::styled(
             format!(
-                "{} ({}d)",
+                "{} ({})",
                 format_compact_bytes(analytics.total_bytes),
-                analytics.days
+                tr_fmt(
+                    lang,
+                    "tui_m.days_short",
+                    &[("days", &analytics.days.to_string())],
+                ),
             ),
             Style::default()
                 .fg(palette.success)
@@ -1139,11 +1170,7 @@ fn render_quick_actions_card(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
     }
 
     if next_y < inner.bottom() {
-        let safe_fix_hint = tr_pick(
-            state.language,
-            "[F] Run Safe Fixes (instant safe cache & log clean)",
-            "[F] Dọn mục an toàn (dọn nhanh bộ nhớ đệm & nhật ký)",
-        );
+        let safe_fix_hint = tr(state.language, "tui.dash.f_run_safe_fixes_instant");
         let row_rect = Rect::new(inner.x, next_y, inner.width, 1);
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(

@@ -9,7 +9,7 @@ use broomie_core::{CoreCommand, CustomDiskActionHook};
 use chrono::Utc;
 use zeroize::Zeroizing;
 
-use crate::i18n::{tr, tr_fmt, tr_pick};
+use crate::i18n::{tr, tr_args, tr_fmt};
 
 use crate::app::state::{
     AppState, BusyOp, CleanerSubView, ConfirmAction, ConfirmModal, MonitorSubView, PromptAction,
@@ -151,25 +151,21 @@ impl AppState {
                             },
                         ));
                     }
-                    Err(_) => self.set_banner(StatusLevel::Warning, "Invalid hex/decimal offset"),
+                    Err(_) => self.set_banner(
+                        StatusLevel::Warning,
+                        tr(self.language, "tui_m.invalid_hex_decimal_offset"),
+                    ),
                 }
             }
             PromptAction::RecoveryExportDestPath => {
                 if !raw.is_empty() {
                     self.recovery_export_dest = PathBuf::from(&raw);
                     self.recovery_restore_dest = PathBuf::from(&raw);
-                    let msg = tr_pick(
+                    let msg = tr_args(
                         self.language,
-                        &format!(
-                            "Recovery destination: {}",
-                            self.recovery_export_dest.display()
-                        ),
-                        &format!(
-                            "Thư mục đích khôi phục: {}",
-                            self.recovery_export_dest.display()
-                        ),
-                    )
-                    .to_string();
+                        "tui.action.recovery_destination",
+                        &[&self.recovery_export_dest.display().to_string()],
+                    );
                     self.set_banner(StatusLevel::Info, msg);
                 }
             }
@@ -179,24 +175,16 @@ impl AppState {
             } => {
                 if !raw.is_empty() {
                     let mapfile_path = PathBuf::from(&raw);
-                    let message = tr_pick(
+                    let message = tr_args(
                         self.language,
-                        &format!(
-                            "Start ddrescue ({}x retries)?\nSource: {}\nImage: {}\nMap: {}",
-                            self.ddrescue_max_retries,
-                            source_path.display(),
-                            image_path.display(),
-                            mapfile_path.display()
-                        ),
-                        &format!(
-                            "Bắt đầu ddrescue (thử lại {}x)?\nNguồn: {}\nẢnh đĩa: {}\nBản đồ: {}",
-                            self.ddrescue_max_retries,
-                            source_path.display(),
-                            image_path.display(),
-                            mapfile_path.display()
-                        ),
-                    )
-                    .to_string();
+                        "tui.action.start_ddrescue_x_retries_nsource",
+                        &[
+                            &self.ddrescue_max_retries.to_string(),
+                            &source_path.display().to_string(),
+                            &image_path.display().to_string(),
+                            &mapfile_path.display().to_string(),
+                        ],
+                    );
                     self.confirm_modal = Some(ConfirmModal {
                         title: tr(self.language, "recovery.ddrescue.title").to_string(),
                         message,
@@ -225,16 +213,8 @@ impl AppState {
                     let broken = PathBuf::from(&raw);
                     let default_ref = broken.with_file_name("reference.mp4");
                     let (title, hint) = (
-                        tr_pick(
-                            self.language,
-                            "MP4 / MOV Header Repair — Reference File",
-                            "Sửa header MP4 / MOV — Tệp tham chiếu",
-                        ),
-                        tr_pick(
-                            self.language,
-                            "Step 2/3: Enter path to healthy reference MP4/MOV file:",
-                            "Bước 2/3: Nhập đường dẫn tới tệp MP4/MOV tham chiếu còn tốt:",
-                        ),
+                        tr(self.language, "tui.action.mp4_mov_header_repair_reference"),
+                        tr(self.language, "tui.action.step_2_3_enter_path"),
                     );
                     self.prompt_modal = Some(PromptModal::new(
                         title,
@@ -252,16 +232,8 @@ impl AppState {
                     let reference_path = PathBuf::from(&raw);
                     let default_out = broken_path.with_file_name("repaired.mp4");
                     let (title, hint) = (
-                        tr_pick(
-                            self.language,
-                            "MP4 / MOV Header Repair — Output Path",
-                            "Sửa header MP4 / MOV — Đường dẫn đầu ra",
-                        ),
-                        tr_pick(
-                            self.language,
-                            "Step 3/3: Enter output repaired file path:",
-                            "Bước 3/3: Nhập đường dẫn tệp đầu ra sau sửa:",
-                        ),
+                        tr(self.language, "tui.action.mp4_mov_header_repair_output"),
+                        tr(self.language, "tui.action.step_3_3_enter_output"),
                     );
                     self.prompt_modal = Some(PromptModal::new(
                         title,
@@ -281,24 +253,16 @@ impl AppState {
             } => {
                 if !raw.is_empty() {
                     let output_path = PathBuf::from(&raw);
-                    let message = tr_pick(
+                    let message = tr_args(
                         self.language,
-                        &format!(
-                            "Repair MP4/MOV header (dry_run={})?\nBroken: {}\nReference: {}\nOutput: {}",
-                            self.mp4_repair_dry_run,
-                            broken_path.display(),
-                            reference_path.display(),
-                            output_path.display()
-                        ),
-                        &format!(
-                            "Sửa header MP4/MOV (chạy thử={})?\nTệp hỏng: {}\nTệp tham chiếu: {}\nĐầu ra: {}",
-                            self.mp4_repair_dry_run,
-                            broken_path.display(),
-                            reference_path.display(),
-                            output_path.display()
-                        ),
-                    )
-                    .to_string();
+                        "tui.action.repair_mp4_mov_header_dry",
+                        &[
+                            &self.mp4_repair_dry_run.to_string(),
+                            &broken_path.display().to_string(),
+                            &reference_path.display().to_string(),
+                            &output_path.display().to_string(),
+                        ],
+                    );
                     self.confirm_modal = Some(ConfirmModal {
                         title: tr(self.language, "recovery.mp4_repair.title").to_string(),
                         message,
@@ -485,7 +449,10 @@ impl AppState {
                 if !raw.is_empty() {
                     let target_dir = PathBuf::from(&raw);
                     let max_bytes = Some(64 * 1024 * 1024);
-                    let bytes_label = crate::components::widgets::format_bytes(64 * 1024 * 1024);
+                    let bytes_label = crate::components::widgets::format_bytes_for(
+                        self.language,
+                        64 * 1024 * 1024,
+                    );
                     let warn = tr(self.language, "cleaner.wipe_free_ssd_warning");
                     let confirm = tr_fmt(
                         self.language,

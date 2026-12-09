@@ -15,7 +15,7 @@ use broomie_core::{
 use zeroize::Zeroize;
 
 use crate::action::Action;
-use crate::i18n::{tr, tr_fmt, tr_pick};
+use crate::i18n::{tr, tr_fmt, tr_plural_fmt};
 
 use crate::app::state::{
     AgentsSubView, AppState, BusyOp, ConfirmAction, ConfirmModal, DevSubView, ElevationModal,
@@ -368,12 +368,9 @@ impl AppState {
                                 self.set_banner_only(StatusLevel::Warning, msg.clone());
                                 self.push_toast(StatusLevel::Warning, "recovery", msg);
                             } else {
-                                let label = tr_pick(
-                                    self.language,
-                                    "Emptying OS Trash...",
-                                    "Đang dọn sạch Thùng rác...",
-                                )
-                                .to_string();
+                                let label =
+                                    tr(self.language, "recovery.trash.emptying_in_progress")
+                                        .to_string();
                                 self.start_busy(BusyOp::RecoveryEmptyTrash, Some(label));
                                 let cmd = CoreCommand::EmptyTrash { dry_run: false };
                                 self.pending_locksmith_command = Some(cmd.clone());
@@ -718,7 +715,12 @@ impl AppState {
                                 {
                                     let pwd_ok = self.profile.supports_password_elevation()
                                         && plan.sudo_stdin_command().is_some();
-                                    let modal = ElevationModal::for_touchid(enabled, plan, pwd_ok);
+                                    let modal = ElevationModal::for_touchid_for(
+                                        enabled,
+                                        plan,
+                                        pwd_ok,
+                                        self.language,
+                                    );
                                     effects.extend(self.resolve_elevated_confirm(modal));
                                 } else {
                                     self.start_busy(BusyOp::TouchId, None);
@@ -755,9 +757,11 @@ impl AppState {
                                     ),
                                     command: "broomie".to_string(),
                                     args: vec!["slim".to_string()],
-                                    description: format!(
-                                        "Slim {} Universal .app bundle(s)",
-                                        paths.len()
+                                    description: tr_plural_fmt(
+                                        self.language,
+                                        "tui_p.slim_universal_app_bundles",
+                                        paths.len(),
+                                        &[],
                                     ),
                                     requires_tty: false,
                                     target_program: "lipo".to_string(),
@@ -768,7 +772,12 @@ impl AppState {
                                 });
                                 let pwd_ok = self.profile.supports_password_elevation()
                                     && elev.sudo_stdin_command().is_some();
-                                let modal = ElevationModal::for_slim(paths, elev, pwd_ok);
+                                let modal = ElevationModal::for_slim_for(
+                                    paths,
+                                    elev,
+                                    pwd_ok,
+                                    self.language,
+                                );
                                 effects.extend(self.resolve_elevated_confirm(modal));
                             } else {
                                 self.start_busy(BusyOp::UniversalApps, None);
@@ -1707,23 +1716,23 @@ impl AppState {
         if !mode.is_power() {
             if !self.dev_subview.visible_in(mode) {
                 self.dev_subview = DevSubView::Caches;
-                bounced.push("Dev");
+                bounced.push(tr(self.language, "tui_m.bounce_dev"));
             }
             if !self.recovery_subview.visible_in(mode) {
                 self.recovery_subview = RecoverySubView::TrashUndo;
-                bounced.push("Recovery");
+                bounced.push(tr(self.language, "tui_m.bounce_recovery"));
             }
             if !self.monitor_subview.visible_in(mode) {
                 self.monitor_subview = MonitorSubView::Overview;
-                bounced.push("Monitor");
+                bounced.push(tr(self.language, "tui_m.bounce_monitor"));
             }
             if !self.agents_subview.visible_in(mode) {
                 self.agents_subview = AgentsSubView::Agents;
-                bounced.push("Agents");
+                bounced.push(tr(self.language, "tui_m.bounce_agents"));
             }
             if !self.disk_view_mode.visible_in(mode) {
                 self.disk_view_mode = SpaceLensViewMode::Tree;
-                bounced.push("Space Lens");
+                bounced.push(tr(self.language, "tui_m.bounce_space_lens"));
             }
             if self.disk_size_basis != DiskSizeBasis::Allocated {
                 self.disk_size_basis = DiskSizeBasis::Allocated;
@@ -1737,11 +1746,11 @@ impl AppState {
                     self.tools_subview = ToolsSubView::Update;
                     self.last_system_subview = ToolsSubView::Update;
                 }
-                bounced.push("Tools");
+                bounced.push(tr(self.language, "tui_m.bounce_tools"));
             }
             if self.cleaner_deletion_mode == DeletionMode::Shred {
                 self.cleaner_deletion_mode = DeletionMode::Trash;
-                bounced.push("Shred");
+                bounced.push(tr(self.language, "tui_m.mode_shred_short_plain"));
             }
             if self.dev_deletion_mode == DeletionMode::Shred {
                 self.dev_deletion_mode = DeletionMode::Permanent;

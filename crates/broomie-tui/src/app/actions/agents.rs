@@ -5,7 +5,7 @@ use broomie_core::monitor::{AgentState, ForensicsRemediationAction, ReapAction};
 use broomie_core::{CoreCommand, DeletionMode, ScanProfile, UiMode, clean_item_from_hygiene_path};
 
 use crate::action::Action;
-use crate::i18n::{tr, tr_fmt, tr_pick};
+use crate::i18n::{tr, tr_args, tr_fmt};
 
 use crate::app::state::{
     AgentsSubView, AppState, BusyOp, ConfirmAction, ConfirmModal, FocusPane, RadarSubView,
@@ -20,8 +20,8 @@ impl AppState {
         match action {
             Action::SelectAgentsSubView(sub) => {
                 if !sub.visible_in(self.ui_mode()) && !self.is_power_mode() {
-                    let sub_label = format!("{sub:?}");
-                    effects.extend(self.apply_ui_mode_change(UiMode::Power, Some(&sub_label)));
+                    let sub_label = sub.label(self.language);
+                    effects.extend(self.apply_ui_mode_change(UiMode::Power, Some(sub_label)));
                 }
                 self.active_tab = TabId::Agents;
                 self.agents_subview = sub;
@@ -38,18 +38,11 @@ impl AppState {
                     .map(|(d, n)| (*d, (*n).clone()))
                 {
                     let reap = ReapAction::GracefulKill { pid: node.pid };
-                    let message = tr_pick(
+                    let message = tr_args(
                         self.language,
-                        &format!(
-                            "Send SIGTERM -> SIGKILL to agent `{}` (PID {})?",
-                            node.name, node.pid
-                        ),
-                        &format!(
-                            "Gửi SIGTERM -> SIGKILL tới agent `{}` (PID {})?",
-                            node.name, node.pid
-                        ),
-                    )
-                    .to_string();
+                        "tui.action.send_sigterm_sigkill_to_agent",
+                        &[&node.name, &node.pid.to_string()],
+                    );
                     self.confirm_modal = Some(ConfirmModal {
                         title: tr(self.language, "modal.confirm_title").to_string(),
                         message,
@@ -64,18 +57,11 @@ impl AppState {
                     .map(|(d, n)| (*d, (*n).clone()))
                 {
                     let reap = ReapAction::ForceTreeKill { pid: node.pid };
-                    let message = tr_pick(
+                    let message = tr_args(
                         self.language,
-                        &format!(
-                            "Force tree-kill process group rooted at `{}` (PID {})?",
-                            node.name, node.pid
-                        ),
-                        &format!(
-                            "Buộc diệt toàn bộ cây tiến trình gốc `{}` (PID {})?",
-                            node.name, node.pid
-                        ),
-                    )
-                    .to_string();
+                        "tui.action.force_tree_kill_process_group",
+                        &[&node.name, &node.pid.to_string()],
+                    );
                     self.confirm_modal = Some(ConfirmModal {
                         title: tr(self.language, "modal.confirm_title").to_string(),
                         message,
@@ -97,40 +83,28 @@ impl AppState {
                             parent_pid,
                             force_parent_kill: false,
                         };
-                        let message = tr_pick(
+                        let message = tr_fmt(
                             self.language,
-                            &format!(
-                                "Send SIGCHLD / reap parent PID {parent_pid} for zombie PID {}?",
-                                node.pid
-                            ),
-                            &format!(
-                                "Gửi SIGCHLD / thu hồi tiến trình cha PID {parent_pid} cho zombie PID {}?",
-                                node.pid
-                            ),
-                        )
-                        .to_string();
+                            "tui_m.reap_zombie_parent_pid",
+                            &[
+                                ("parent_pid", &parent_pid.to_string()),
+                                ("zombie_pid", &node.pid.to_string()),
+                            ],
+                        );
                         self.confirm_modal = Some(ConfirmModal {
                             title: tr(self.language, "modal.confirm_title").to_string(),
                             message,
                             action: ConfirmAction::ReapAgent(reap),
                         });
                     } else {
-                        let msg = tr_pick(
-                            self.language,
-                            "Selected process is not a TrueZombie with known parent PID.",
-                            "Tiến trình đang chọn không phải TrueZombie có PID cha xác định.",
-                        );
+                        let msg = tr(self.language, "tui.action.selected_process_is_not_a");
                         self.set_banner(StatusLevel::Warning, msg);
                     }
                 }
             }
             Action::ReapAllOrphans => {
-                let message = tr_pick(
-                    self.language,
-                    "Reap all orphaned coding agent helpers and runaways?",
-                    "Dọn tất cả tiến trình phụ Agent mồ côi và quá tải?",
-                )
-                .to_string();
+                let message =
+                    tr(self.language, "tui.action.reap_all_orphaned_coding_agent").to_string();
                 self.confirm_modal = Some(ConfirmModal {
                     title: tr(self.language, "modal.confirm_title").to_string(),
                     message,
@@ -349,12 +323,7 @@ impl AppState {
                     CoreCommand::ProposeSignedCleanupPlan {
                         profile: ScanProfile::Quick,
                         deletion_mode: self.cleaner_deletion_mode,
-                        summary: tr_pick(
-                            self.language,
-                            "TUI quick cleanup proposal",
-                            "Đề xuất dọn dẹp nhanh từ TUI",
-                        )
-                        .to_string(),
+                        summary: tr(self.language, "tui_m.quick_cleanup_proposal").to_string(),
                         persist: true,
                     },
                 ));
@@ -791,7 +760,9 @@ impl AppState {
                     activity: None,
                     guard_process_names: Vec::new(),
                     guard_app_label: None,
-                    notes: Some("Causal Forensics worktree prune".to_string()),
+                    notes: Some(
+                        tr(self.language, "tui_m.causal_forensics_worktree_prune").to_string(),
+                    ),
                 };
                 self.confirm_modal = Some(ConfirmModal {
                     title: tr(self.language, "forensics.remediate_worktree_btn").to_string(),

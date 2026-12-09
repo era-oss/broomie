@@ -12,11 +12,11 @@ use ratatui::widgets::{Block, BorderType, Borders, Cell, ListItem, Paragraph, Ro
 
 use crate::app::{AppState, FocusPane, clamp_index};
 use crate::components::widgets::{
-    compute_viewport_window, display_width, format_bytes, format_optimization_category_label,
+    compute_viewport_window, display_width, format_bytes_for, format_optimization_category_label,
     format_optimization_risk_label, format_optimization_severity_tag, render_inline_search_bar,
     render_windowed_list, render_windowed_table, truncate_display,
 };
-use crate::i18n::{tr, tr_fmt, tr_pick};
+use crate::i18n::{tr, tr_args, tr_fmt, tr_plural_fmt};
 
 pub(super) fn render_optimize(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let show_split = state.last_layout_tier.shows_inspector();
@@ -723,21 +723,41 @@ pub(super) fn render_persistence_inspector(
         format_persistence_category(entry.category)
     )));
     if let Some(exe) = &entry.executable_path {
-        lines.push(Line::from(format!("Exe: {}", exe.display())));
+        lines.push(Line::from(tr_fmt(
+            state.language,
+            "tui_m.tools_pers_exe",
+            &[("path", &exe.display().to_string())],
+        )));
     }
     if let Some(def) = &entry.definition_path {
-        lines.push(Line::from(format!("Unit: {}", def.display())));
+        lines.push(Line::from(tr_fmt(
+            state.language,
+            "tui_m.tools_pers_unit",
+            &[("path", &def.display().to_string())],
+        )));
     }
     if let Some(cmd) = &entry.command_line {
-        lines.push(Line::from(format!("Cmd: {cmd}")));
+        lines.push(Line::from(tr_fmt(
+            state.language,
+            "tui_m.tools_pers_cmd",
+            &[("cmd", cmd)],
+        )));
     }
     if let Some(pub_name) = &entry.trust.publisher {
-        lines.push(Line::from(format!("Publisher: {pub_name}")));
+        lines.push(Line::from(tr_fmt(
+            state.language,
+            "tui_m.tools_pers_publisher",
+            &[("name", pub_name)],
+        )));
     }
     if let Some(sha) = &entry.trust.sha256 {
         lines.push(Line::from(format!("SHA-256: {sha}")));
     }
-    lines.push(Line::from(format!("Trust: {}", entry.trust.detail)));
+    lines.push(Line::from(tr_fmt(
+        state.language,
+        "tui_m.tools_pers_trust",
+        &[("detail", &entry.trust.detail)],
+    )));
     for note in &entry.risk_notes {
         lines.push(Line::from(Span::styled(
             format!("• {note}"),
@@ -1001,16 +1021,39 @@ pub(super) fn render_secrets_inspector(
         format!("{} [{}]", f.rule_id, format_secret_severity(f.severity)),
         palette.title_style(),
     )));
-    lines.push(Line::from(format!(
-        "Kind: {}",
-        format_secret_kind(f.kind, state.language)
+    lines.push(Line::from(tr_fmt(
+        state.language,
+        "tui_m.tools_field_line",
+        &[
+            ("lbl", tr(state.language, "tui_m.col_kind")),
+            ("val", format_secret_kind(f.kind, state.language)),
+        ],
     )));
-    lines.push(Line::from(format!("Path: {}", f.path.display())));
+    lines.push(Line::from(tr_fmt(
+        state.language,
+        "tui_m.tools_field_line",
+        &[
+            ("lbl", tr(state.language, "cleaner.path")),
+            ("val", &f.path.display().to_string()),
+        ],
+    )));
     if let Some(ln) = f.line_number {
-        lines.push(Line::from(format!("Line: {ln}")));
+        lines.push(Line::from(tr_fmt(
+            state.language,
+            "tui_m.tools_secret_line",
+            &[("ln", &ln.to_string())],
+        )));
     }
-    lines.push(Line::from(format!("Preview: {}", f.redacted_preview)));
-    lines.push(Line::from(format!("Remediation: {}", f.remediation)));
+    lines.push(Line::from(tr_fmt(
+        state.language,
+        "tui_m.tools_secret_preview",
+        &[("preview", &f.redacted_preview)],
+    )));
+    lines.push(Line::from(tr_fmt(
+        state.language,
+        "tui_m.tools_secret_remediation",
+        &[("rem", &f.remediation)],
+    )));
     if f.can_fix_permissions {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
@@ -1023,7 +1066,14 @@ pub(super) fn render_secrets_inspector(
     if let Some(fix) = &state.last_ssh_perm_fix {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            format!("SSH Fix ({}): {}", fix.path.display(), fix.detail),
+            tr_fmt(
+                state.language,
+                "tui_m.tools_ssh_fix_line",
+                &[
+                    ("path", &fix.path.display().to_string()),
+                    ("detail", &fix.detail),
+                ],
+            ),
             Style::default().fg(palette.success),
         )));
     }
@@ -1146,13 +1196,16 @@ pub(super) fn render_privacy_master(frame: &mut Frame<'_>, area: Rect, state: &m
         .map(|e| {
             let status_span = if e.granted {
                 Span::styled(
-                    "Granted",
+                    tr(state.language, "gui.modal.granted"),
                     Style::default()
                         .fg(palette.warning)
                         .add_modifier(Modifier::BOLD),
                 )
             } else {
-                Span::styled("Denied", Style::default().fg(palette.success))
+                Span::styled(
+                    tr(state.language, "gui.cleaner.denied"),
+                    Style::default().fg(palette.success),
+                )
             };
             Row::new(vec![
                 Cell::from(e.app_name.clone()),
@@ -1242,13 +1295,32 @@ pub(super) fn render_privacy_inspector(
             e.app_name.clone(),
             palette.title_style(),
         )));
-        lines.push(Line::from(format!("App ID: {}", e.app_id)));
-        lines.push(Line::from(format!(
-            "Category: {}",
-            format_permission_category(e.category)
+        lines.push(Line::from(tr_fmt(
+            state.language,
+            "tui_m.tools_perm_app_id",
+            &[("id", &e.app_id)],
         )));
-        lines.push(Line::from(format!("Source: {}", e.source)));
-        lines.push(Line::from(format!("Detail: {}", e.detail)));
+        lines.push(Line::from(tr_fmt(
+            state.language,
+            "tui_m.tools_field_line",
+            &[
+                ("lbl", tr(state.language, "opt.category")),
+                ("val", format_permission_category(e.category)),
+            ],
+        )));
+        lines.push(Line::from(tr_fmt(
+            state.language,
+            "tui_m.tools_field_line",
+            &[
+                ("lbl", tr(state.language, "gui.filter.source")),
+                ("val", &e.source),
+            ],
+        )));
+        lines.push(Line::from(tr_fmt(
+            state.language,
+            "tui_m.tools_perm_detail",
+            &[("detail", &e.detail)],
+        )));
     }
     if let Some(rep) = &state.privacy_permissions
         && !rep.source_notes.is_empty()
@@ -1272,7 +1344,7 @@ pub(super) fn render_privacy_inspector(
             "{} ({}) · {}",
             meta.path.display(),
             format_metadata_format(meta.format),
-            format_bytes(meta.removable_bytes)
+            format_bytes_for(state.language, meta.removable_bytes)
         )));
         if meta.has_gps {
             lines.push(Line::from(Span::styled(
@@ -1307,14 +1379,21 @@ pub(super) fn render_privacy_inspector(
         palette.title_style(),
     )));
     if let Some(san) = &state.filename_sanitize_report {
-        lines.push(Line::from(format!(
-            "  {} (collisions: {})",
-            tr_fmt(
-                state.language,
-                "hygiene.sanitizer_candidates",
-                &[("count", &san.candidates.len().to_string())],
-            ),
-            san.collision_count,
+        lines.push(Line::from(tr_fmt(
+            state.language,
+            "tui_m.tools_sanitizer_row",
+            &[
+                (
+                    "candidates",
+                    &tr_plural_fmt(
+                        state.language,
+                        "tui_p.sanitizer_candidates",
+                        san.candidates.len(),
+                        &[],
+                    ),
+                ),
+                ("collisions", &san.collision_count.to_string()),
+            ],
         )));
         for c in san.candidates.iter().take(4) {
             lines.push(Line::from(format!(
@@ -1335,22 +1414,29 @@ pub(super) fn render_privacy_inspector(
 
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "[V] Corrupted Video & ELF Strip Probe",
+        tr(state.language, "tui_m.tools_video_elf_probe"),
         palette.title_style(),
     )));
     if let Some(hyg) = &state.media_elf_hygiene {
-        lines.push(Line::from(format!(
-            "  Videos: {} corrupted / {} scanned · {}",
-            hyg.videos.corrupted_videos.len(),
-            hyg.videos.scanned_videos,
-            tr_fmt(
-                state.language,
-                "hygiene.elf_savings_fmt",
-                &[
-                    ("count", &hyg.elf.non_stripped_binaries.len().to_string()),
-                    ("bytes", &format_bytes(hyg.elf.total_strippable_bytes)),
-                ],
-            ),
+        lines.push(Line::from(tr_fmt(
+            state.language,
+            "tui_m.tools_video_scan_summary",
+            &[
+                ("corrupt", &hyg.videos.corrupted_videos.len().to_string()),
+                ("scanned", &hyg.videos.scanned_videos.to_string()),
+                (
+                    "elf",
+                    &tr_plural_fmt(
+                        state.language,
+                        "tui_p.hygiene_elf_savings",
+                        hyg.elf.non_stripped_binaries.len(),
+                        &[(
+                            "bytes",
+                            &format_bytes_for(state.language, hyg.elf.total_strippable_bytes),
+                        )],
+                    ),
+                ),
+            ],
         )));
     }
 
@@ -1372,7 +1458,11 @@ pub(super) fn hygiene_cadence_label(lang: Language, interval_hours: u64) -> Stri
         24 => tr(lang, "hygiene.cadence_daily").to_string(),
         72 => tr(lang, "hygiene.cadence_every_3d").to_string(),
         168 => tr(lang, "hygiene.cadence_weekly").to_string(),
-        other => format!("{other}h"),
+        other => tr_fmt(
+            lang,
+            "tui_m.tools_hours_short",
+            &[("hours", &other.to_string())],
+        ),
     }
 }
 
@@ -1413,11 +1503,7 @@ pub(super) fn append_optimize_extra_sections(
 
     lines.push(Line::from(vec![
         Span::styled(
-            tr_pick(
-                lang,
-                "Auto-Hygiene Profiles & Scheduled Timers",
-                "Hồ sơ Tự động dọn & Hẹn giờ nền",
-            ),
+            tr(lang, "tui.tools.auto_hygiene_profiles_scheduled_time"),
             palette.title_style(),
         ),
         Span::styled(
@@ -1458,16 +1544,11 @@ pub(super) fn append_optimize_extra_sections(
                 Style::default().fg(palette.success),
             ),
             Some(t) if t.installed => (
-                tr_pick(
-                    lang,
-                    &format!("Timer ON ({})", t.backend),
-                    &format!("Hẹn giờ BẬT ({})", t.backend),
-                )
-                .to_string(),
+                tr_args(lang, "tui.tools.timer_on", &[&t.backend]),
                 Style::default().fg(palette.success),
             ),
             _ => (
-                tr_pick(lang, "Timer OFF", "Hẹn giờ TẮT").to_string(),
+                tr(lang, "tui.tools.timer_off").to_string(),
                 palette.muted_style(),
             ),
         };
@@ -1560,29 +1641,20 @@ pub(super) fn append_optimize_extra_sections(
         }
     }
     lines.push(Line::from(Span::styled(
-        tr_pick(
-            lang,
-            "[g] Cycle Profile · [G] Cadence · [p] Run Live · [P] Dry-Run · [n] Toggle Timer",
-            "[g] Đổi hồ sơ · [G] Chu kỳ · [p] Chạy thật · [P] Chạy thử · [n] Bật/tắt hẹn giờ",
-        ),
+        tr(lang, "tui.tools.g_cycle_profile_g_cadence"),
         Style::default().fg(palette.info),
     )));
     if let Some((prof_name, summary)) = &state.last_hygiene_summary {
         lines.push(Line::from(Span::styled(
-            tr_pick(
+            tr_plural_fmt(
                 lang,
-                &format!(
-                    "  Last ({prof_name}): {} item(s) · {}",
-                    summary.succeeded_count,
-                    format_bytes(summary.freed_bytes)
-                ),
-                &format!(
-                    "  Gần nhất ({prof_name}): {} mục · {}",
-                    summary.succeeded_count,
-                    format_bytes(summary.freed_bytes)
-                ),
-            )
-            .to_string(),
+                "tui_p.tools_hygiene_last",
+                summary.succeeded_count,
+                &[
+                    ("prof", prof_name),
+                    ("bytes", &format_bytes_for(lang, summary.freed_bytes)),
+                ],
+            ),
             Style::default().fg(palette.success),
         )));
     }
@@ -1590,29 +1662,13 @@ pub(super) fn append_optimize_extra_sections(
     if matches!(state.profile.os, OsKind::MacOs { .. }) {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            tr_pick(
-                lang,
-                "macOS Touch ID sudo (pam_tid.so)",
-                "macOS Touch ID cho sudo (pam_tid.so)",
-            ),
+            tr(lang, "tui.tools.macos_touch_id_sudo_pam"),
             palette.title_style(),
         )));
         let tid_line = match &state.touchid_status {
-            Some(st) if st.enabled => tr_pick(
-                lang,
-                "  Enabled in /etc/pam.d/sudo_local",
-                "  Đã bật trong /etc/pam.d/sudo_local",
-            ),
-            Some(_) => tr_pick(
-                lang,
-                "  Disabled (press [u] to enable / [U] dry-run)",
-                "  Đang tắt (nhấn [u] để bật / [U] chạy thử)",
-            ),
-            None => tr_pick(
-                lang,
-                "  Press [u] Toggle Touch ID · [U] Dry-Run",
-                "  Nhấn [u] Bật/tắt Touch ID · [U] Chạy thử",
-            ),
+            Some(st) if st.enabled => tr(lang, "tui.tools.enabled_in_etc_pam_d"),
+            Some(_) => tr(lang, "tui.tools.disabled_press_u_to_enable"),
+            None => tr(lang, "tui.tools.press_u_toggle_touch_id"),
         };
         lines.push(Line::from(Span::styled(
             tid_line,
@@ -1627,19 +1683,11 @@ pub(super) fn append_optimize_extra_sections(
 
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            tr_pick(
-                lang,
-                "macOS Universal App Slimmer (arm64-only lipo strip)",
-                "macOS Thu gọn Universal App (lọc kiến trúc x86_64)",
-            ),
+            tr(lang, "tui.tools.macos_universal_app_slimmer_arm64"),
             palette.title_style(),
         )));
         lines.push(Line::from(Span::styled(
-            tr_pick(
-                lang,
-                "[z] Scan .app Bundles · [o] Set Root · [Z] Slim Selected",
-                "[z] Quét gói .app · [o] Đổi thư mục · [Z] Thu gọn",
-            ),
+            tr(lang, "tui.tools.z_scan_app_bundles_o"),
             Style::default().fg(palette.info),
         )));
         if !state.slim_candidates.is_empty() {
@@ -1649,27 +1697,19 @@ pub(super) fn append_optimize_extra_sections(
                 .filter(|c| c.skipped_reason.is_none())
                 .fold(0u64, |acc, c| acc.saturating_add(c.reclaimable_bytes));
             lines.push(Line::from(Span::styled(
-                tr_pick(
+                tr_plural_fmt(
                     lang,
-                    &format!(
-                        "  {} candidate(s) · ~{} reclaimable",
-                        state.slim_candidates.len(),
-                        format_bytes(total_reclaim)
-                    ),
-                    &format!(
-                        "  {} ứng dụng · có thể thu hồi ~{}",
-                        state.slim_candidates.len(),
-                        format_bytes(total_reclaim)
-                    ),
-                )
-                .to_string(),
+                    "tui_p.tools_slim_candidates",
+                    state.slim_candidates.len(),
+                    &[("bytes", &format_bytes_for(lang, total_reclaim))],
+                ),
                 Style::default().fg(palette.warning),
             )));
             for cand in state.slim_candidates.iter().take(4) {
                 lines.push(Line::from(format!(
                     "  • {} ({})",
                     cand.app_name,
-                    format_bytes(cand.reclaimable_bytes)
+                    format_bytes_for(lang, cand.reclaimable_bytes)
                 )));
             }
         }
@@ -1685,12 +1725,15 @@ pub(super) fn append_optimize_extra_sections(
                 .map(|o| o.binaries_slimmed)
                 .sum();
             lines.push(Line::from(Span::styled(
-                tr_pick(
+                tr_plural_fmt(
                     lang,
-                    &format!("  Slimmed {ok} app(s) ({bins} binaries)"),
-                    &format!("  Đã thu gọn {ok} app ({bins} tệp nhị phân)"),
-                )
-                .to_string(),
+                    "tui_p.tools_slimmed_apps",
+                    ok,
+                    &[(
+                        "bins",
+                        &tr_plural_fmt(lang, "tui_p.count_binaries", bins, &[]),
+                    )],
+                ),
                 Style::default().fg(palette.success),
             )));
         }

@@ -6,9 +6,9 @@ use ratatui::widgets::{Block, BorderType, Borders, ListItem, Paragraph, Wrap};
 
 use crate::app::{AppState, clamp_index};
 use crate::components::widgets::{
-    compute_viewport_window, format_bytes, format_compact_bytes, render_windowed_list,
+    compute_viewport_window, format_bytes_for, format_compact_bytes, render_windowed_list,
 };
-use crate::i18n::{tr, tr_fmt};
+use crate::i18n::{tr, tr_fmt, tr_plural_fmt};
 use crate::theme::ThemePalette;
 
 /// Renders `[5] Monitor -> Network Intel` (timeline buckets + anomaly alerts).
@@ -68,8 +68,8 @@ pub(super) fn render_network_intel_view(frame: &mut Frame<'_>, area: Rect, state
                     lang,
                     "net_tm.total_traffic",
                     &[
-                        ("rx", &format_bytes(tm.total_rx_bytes)),
-                        ("tx", &format_bytes(tm.total_tx_bytes)),
+                        ("rx", &format_bytes_for(lang, tm.total_rx_bytes)),
+                        ("tx", &format_bytes_for(lang, tm.total_tx_bytes)),
                     ],
                 ),
                 Style::default()
@@ -115,8 +115,8 @@ pub(super) fn render_network_intel_view(frame: &mut Frame<'_>, area: Rect, state
                         "  {} ({}) — ↓{} ↑{}",
                         app.app_group,
                         app.process_name,
-                        format_bytes(app.rx_bytes),
-                        format_bytes(app.tx_bytes)
+                        format_bytes_for(lang, app.rx_bytes),
+                        format_bytes_for(lang, app.tx_bytes)
                     )));
                 }
             }
@@ -130,7 +130,7 @@ pub(super) fn render_network_intel_view(frame: &mut Frame<'_>, area: Rect, state
                     footer_lines.push(Line::from(format!(
                         "  {} — {}",
                         c.country_code,
-                        format_bytes(c.total_bytes)
+                        format_bytes_for(lang, c.total_bytes)
                     )));
                 }
             }
@@ -147,7 +147,7 @@ pub(super) fn render_network_intel_view(frame: &mut Frame<'_>, area: Rect, state
                             .map(|v| v.to_string())
                             .unwrap_or_else(|| "?".to_string()),
                         a.asn_org,
-                        format_bytes(a.total_bytes)
+                        format_bytes_for(lang, a.total_bytes)
                     )));
                 }
             }
@@ -179,10 +179,11 @@ pub(super) fn render_network_intel_view(frame: &mut Frame<'_>, area: Rect, state
                 footer_lines.push(Line::from(Span::styled(
                     format!(
                         "  {}",
-                        tr_fmt(
+                        tr_plural_fmt(
                             lang,
-                            "ecmp.divergent_paths",
-                            &[("paths", &ecmp.distinct_path_count.to_string())],
+                            "tui_p.ecmp_divergent_paths",
+                            ecmp.distinct_path_count,
+                            &[],
                         )
                     ),
                     Style::default().fg(palette.warning),
@@ -382,21 +383,27 @@ pub(super) fn render_network_intel_view(frame: &mut Frame<'_>, area: Rect, state
             tr(lang, "pcap.inspect_btn")
         ))];
         if let Some((path, count, bytes)) = &state.last_pcap_export {
-            lines.push(Line::from(tr_fmt(
+            lines.push(Line::from(tr_plural_fmt(
                 lang,
-                "pcap.exported_status",
+                "tui_p.pcap_exported_status",
+                *count,
                 &[
-                    ("count", &count.to_string()),
-                    ("bytes", &format_bytes(*bytes)),
+                    ("bytes", &format_bytes_for(lang, *bytes)),
                     ("path", &path.display().to_string()),
                 ],
             )));
         } else if let Some(rep) = &state.last_pcap_inspect {
-            lines.push(Line::from(format!(
-                "{} · {} pkts · {}",
-                rep.magic,
-                rep.packet_count,
-                format_bytes(rep.total_bytes)
+            lines.push(Line::from(tr_fmt(
+                lang,
+                "tui_m.monitor_pcap_inspect_summary",
+                &[
+                    ("magic", &rep.magic),
+                    (
+                        "pkts",
+                        &tr_plural_fmt(lang, "tui_p.count_packets", rep.packet_count, &[]),
+                    ),
+                    ("bytes", &format_bytes_for(lang, rep.total_bytes)),
+                ],
             )));
         } else {
             lines.push(Line::from(Span::styled(
@@ -552,11 +559,7 @@ pub(super) fn render_triggers_locks_view(frame: &mut Frame<'_>, area: Rect, stat
                 .last_probalance_report
                 .as_ref()
                 .map_or(0, |r| r.outcomes.len());
-            tr_fmt(
-                lang,
-                "probalance.status_active",
-                &[("count", &cnt.to_string())],
-            )
+            tr_plural_fmt(lang, "tui_p.probalance_status_active", cnt, &[])
         } else {
             tr(lang, "probalance.status_off").to_string()
         };
@@ -577,9 +580,15 @@ pub(super) fn render_triggers_locks_view(frame: &mut Frame<'_>, area: Rect, stat
                     .applied_nice
                     .map(|n| n.to_string())
                     .unwrap_or_else(|| "—".to_string());
-                lines.push(Line::from(format!(
-                    "  PID {} {} -> nice {nice_str} ({})",
-                    out.pid, out.process_name, out.note
+                lines.push(Line::from(tr_fmt(
+                    lang,
+                    "tui_m.monitor_probalance_nice_row",
+                    &[
+                        ("pid", &out.pid.to_string()),
+                        ("name", &out.process_name),
+                        ("nice", &nice_str),
+                        ("note", &out.note),
+                    ],
                 )));
             }
         }
@@ -661,7 +670,7 @@ pub(super) fn render_triggers_locks_view(frame: &mut Frame<'_>, area: Rect, stat
                         tr_fmt(
                             lang,
                             "sleep.ram_reclaimed",
-                            &[("bytes", &format_bytes(s.estimated_ram_bytes))],
+                            &[("bytes", &format_bytes_for(lang, s.estimated_ram_bytes))],
                         )
                     )))
                 })
@@ -925,10 +934,16 @@ pub(super) fn append_smart_story_and_homelab_lines(
         }
     }
     if let Some(plan) = &state.remote_upgrade_plan {
-        lines.push(Line::from(format!(
-            "  {}: {} hosts",
-            tr(lang, "homelab.remote_upgrade_title"),
-            plan.hosts.len()
+        lines.push(Line::from(tr_fmt(
+            lang,
+            "tui_m.monitor_remote_upgrade_hosts",
+            &[
+                ("title", tr(lang, "homelab.remote_upgrade_title")),
+                (
+                    "hosts",
+                    &tr_plural_fmt(lang, "tui_p.count_hosts", plan.hosts.len(), &[]),
+                ),
+            ],
         )));
     } else if let Some(rep) = &state.remote_upgrade_report {
         lines.push(Line::from(format!(

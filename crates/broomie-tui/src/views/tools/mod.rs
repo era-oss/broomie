@@ -1,5 +1,7 @@
 use broomie_core::Language;
-use broomie_core::analyzer::{RemnantConfidence, official_uninstaller_warning};
+use broomie_core::analyzer::{
+    BatchUninstallStatus, RemnantConfidence, official_uninstaller_warning,
+};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -12,11 +14,11 @@ use crate::app::{
     ToolsSubView,
 };
 use crate::components::widgets::{
-    compute_viewport_window, format_app_source_label, format_bytes, format_remnant_kind_label,
+    compute_viewport_window, format_app_source_label, format_bytes_for, format_remnant_kind_label,
     format_startup_backend_label, glyphs, render_inline_search_bar, render_subview_strip,
     render_windowed_table,
 };
-use crate::i18n::{tr, tr_pick};
+use crate::i18n::{format_date, tr, tr_fmt, tr_plural_fmt};
 
 mod optimize_security;
 mod settings;
@@ -40,26 +42,24 @@ pub(super) fn tools_subview_label(
         ToolsSubView::Apps => tr(state.language, "tools.sub_apps").to_string(),
         ToolsSubView::Startup => tr(state.language, "tools.sub_startup").to_string(),
         ToolsSubView::Optimize => opt_label.to_string(),
-        ToolsSubView::Persistence => {
-            tr_pick(state.language, "Persistence", "Tiến trình nền").to_string()
-        }
-        ToolsSubView::Secrets => tr_pick(state.language, "Secrets", "Bí mật").to_string(),
-        ToolsSubView::Privacy => tr_pick(state.language, "Privacy", "Riêng tư").to_string(),
+        ToolsSubView::Persistence => tr(state.language, "tui.tools.persistence").to_string(),
+        ToolsSubView::Secrets => tr(state.language, "tui.tools.secrets").to_string(),
+        ToolsSubView::Privacy => tr(state.language, "tui_m.subview_privacy").to_string(),
         ToolsSubView::Settings => tr(state.language, "tools.sub_settings").to_string(),
         ToolsSubView::Upgrades => upgrades_lbl.to_string(),
-        ToolsSubView::Orphans => tr_pick(state.language, "Orphans", "Mồ côi").to_string(),
+        ToolsSubView::Orphans => tr(state.language, "tui_m.subview_orphans").to_string(),
         ToolsSubView::Extensions => {
             if wide {
-                tr_pick(state.language, "Extensions", "Tiện ích").to_string()
+                tr(state.language, "tui.tools.extensions").to_string()
             } else {
-                tr_pick(state.language, "Ext", "Tiện ích").to_string()
+                tr(state.language, "tui.tools.ext").to_string()
             }
         }
         ToolsSubView::Permissions => {
             if wide {
-                tr_pick(state.language, "Permissions", "Quyền hạn").to_string()
+                tr(state.language, "tui_m.subview_permissions").to_string()
             } else {
-                tr_pick(state.language, "Perms", "Quyền").to_string()
+                tr(state.language, "tui.tools.perms").to_string()
             }
         }
         ToolsSubView::Update => tr(state.language, "tab.update").to_string(),
@@ -90,7 +90,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let upgrades_lbl = if area.width >= 135 {
         tr(state.language, "upgrade.title")
     } else {
-        tr_pick(state.language, "Upgrades", "Nâng cấp")
+        tr(state.language, "tui.tools.upgrades")
     };
     let wide = area.width >= 135;
     let mode = state.ui_mode();
@@ -150,7 +150,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     } else if state.tools_subview == ToolsSubView::Upgrades {
         if state.upgrade_dry_run {
             Some(Span::styled(
-                tr_pick(state.language, " [D] DRY-RUN ", " [D] CHẠY THỬ "),
+                tr(state.language, "tui.tools.d_dry_run"),
                 palette.pill_warning_style(),
             ))
         } else {
@@ -171,17 +171,16 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             .count();
         if missing > 0 {
             Some(Span::styled(
-                tr_pick(
+                tr_fmt(
                     state.language,
-                    &format!(" {missing} needs action "),
-                    &format!(" {missing} cần cấp "),
-                )
-                .to_string(),
+                    "tui.tools.needs_action",
+                    &[("missing", &missing.to_string())],
+                ),
                 palette.pill_warning_style(),
             ))
         } else {
             Some(Span::styled(
-                tr_pick(state.language, " Permissions OK ", " Quyền ổn định "),
+                tr(state.language, "tui.tools.permissions_ok"),
                 palette.pill_success_style(),
             ))
         }
@@ -245,10 +244,20 @@ pub(super) fn render_apps_and_remnants(frame: &mut Frame<'_>, area: Rect, state:
 
 pub(super) fn format_app_sort_label(sort_by: AppSortBy, lang: Language) -> &'static str {
     match sort_by {
-        AppSortBy::Name => tr_pick(lang, "Name", "Tên"),
-        AppSortBy::Size => tr_pick(lang, "Size", "Kích thước"),
-        AppSortBy::InstallDate => tr_pick(lang, "Install Date", "Ngày cài"),
-        AppSortBy::Source => tr_pick(lang, "Source", "Nguồn"),
+        AppSortBy::Name => tr(lang, "disk.name_label"),
+        AppSortBy::Size => tr(lang, "cleaner.size"),
+        AppSortBy::InstallDate => tr(lang, "tui.tools.install_date"),
+        AppSortBy::Source => tr(lang, "gui.filter.source"),
+    }
+}
+
+fn format_batch_uninstall_status(status: BatchUninstallStatus, lang: Language) -> &'static str {
+    match status {
+        BatchUninstallStatus::Pending => tr(lang, "uninstaller.batch_status_pending"),
+        BatchUninstallStatus::Running => tr(lang, "uninstaller.batch_status_running"),
+        BatchUninstallStatus::Succeeded => tr(lang, "uninstaller.batch_status_succeeded"),
+        BatchUninstallStatus::Failed => tr(lang, "uninstaller.batch_status_failed"),
+        BatchUninstallStatus::ManualRequired => tr(lang, "uninstaller.batch_status_manual"),
     }
 }
 
@@ -263,7 +272,7 @@ pub(super) fn render_apps_pane(frame: &mut Frame<'_>, area: Rect, state: &mut Ap
 
     let sort_lbl = format_app_sort_label(state.apps_sort_by, state.language);
     let sort_dir = if state.apps_sort_desc { "↓" } else { "↑" };
-    let search_hint = tr_pick(state.language, "[/] Search", "[/] Tìm");
+    let search_hint = tr(state.language, "tui.tools.search");
 
     let border_style = if state.focus_pane == FocusPane::Master {
         palette.focused_border_style()
@@ -353,7 +362,7 @@ pub(super) fn render_apps_pane(frame: &mut Frame<'_>, area: Rect, state: &mut Ap
         table_area.height.saturating_sub(1),
     );
     let selected_idx = state.tools_selected.min(row_count - 1);
-    let installed_hdr = tr_pick(state.language, "Installed", "Ngày cài");
+    let installed_hdr = tr(state.language, "gui.apps.col_installed");
     let show_version_col = table_area.width >= 66;
     let (start, end) = compute_viewport_window(
         Some(selected_idx),
@@ -367,11 +376,11 @@ pub(super) fn render_apps_pane(frame: &mut Frame<'_>, area: Rect, state: &mut Ap
         .map(|app| {
             let installed_str = app
                 .installed_at
-                .map(|dt| dt.format("%Y-%m-%d").to_string())
+                .map(|dt| format_date(state.language, dt))
                 .unwrap_or_else(|| "—".to_string());
             let size_str = app
                 .estimated_size_bytes
-                .map(format_bytes)
+                .map(|b| format_bytes_for(state.language, b))
                 .unwrap_or_else(|| "—".to_string());
             if show_version_col {
                 Row::new(vec![
@@ -455,12 +464,16 @@ pub(super) fn render_apps_pane(frame: &mut Frame<'_>, area: Rect, state: &mut Ap
             .min(row_count.saturating_sub(1));
         let first_row = offset + 1;
         let last_row = (offset + body_h).min(row_count);
-        let window_text = tr_pick(
+        let window_text = tr_fmt(
             state.language,
-            &format!(" Rows {first_row}–{last_row} of {row_count}  ·  {search_hint}"),
-            &format!(" Hàng {first_row}–{last_row} / {row_count}  ·  {search_hint}"),
-        )
-        .to_string();
+            "tui.tools.rows_of",
+            &[
+                ("first_row", &first_row.to_string()),
+                ("last_row", &last_row.to_string()),
+                ("row_count", &row_count.to_string()),
+                ("search_hint", search_hint),
+            ],
+        );
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(window_text, palette.muted_style()))),
             window_area,
@@ -500,7 +513,7 @@ pub(super) fn render_remnants_pane(
                 " {} ({} · {}) ",
                 tr(state.language, "tools.remnants_title"),
                 state.app_remnants.len(),
-                format_bytes(matched_bytes.saturating_add(other_bytes))
+                format_bytes_for(state.language, matched_bytes.saturating_add(other_bytes))
             ),
             palette.title_style(),
         )));
@@ -550,23 +563,24 @@ pub(super) fn render_remnants_pane(
         }
         let app_size_str = app
             .estimated_size_bytes
-            .map(format_bytes)
+            .map(|b| format_bytes_for(state.language, b))
             .unwrap_or_else(|| "—".to_string());
-        let remnants_size_str = format_bytes(matched_bytes);
-        let total_footprint_str = format_bytes(
+        let remnants_size_str = format_bytes_for(state.language, matched_bytes);
+        let total_footprint_str = format_bytes_for(
+            state.language,
             app.estimated_size_bytes
                 .unwrap_or(0)
                 .saturating_add(matched_bytes),
         );
         let installed_date_str = app
             .installed_at
-            .map(|dt| dt.format("%Y-%m-%d").to_string())
+            .map(|dt| format_date(state.language, dt))
             .unwrap_or_else(|| "—".to_string());
         let (lbl_app_sz, lbl_rem_sz, lbl_total_fp, lbl_inst_dt) = (
-            tr_pick(state.language, "App Size", "Kích thước ứng dụng"),
-            tr_pick(state.language, "Remnants Size", "Dữ liệu thừa"),
-            tr_pick(state.language, "Total Footprint", "Tổng dung lượng"),
-            tr_pick(state.language, "Installed Date", "Ngày cài đặt"),
+            tr(state.language, "tui.tools.app_size"),
+            tr(state.language, "tui.tools.remnants_size"),
+            tr(state.language, "tui.tools.total_footprint"),
+            tr(state.language, "tui.tools.installed_date"),
         );
         lines.push(Line::from(vec![
             Span::styled(format!("{lbl_app_sz}: "), palette.muted_style()),
@@ -623,7 +637,7 @@ pub(super) fn render_remnants_pane(
                 "{} ({} · {})",
                 tr(state.language, "tools.remnants_for_app"),
                 matched.len(),
-                format_bytes(matched_bytes)
+                format_bytes_for(state.language, matched_bytes)
             ),
             Style::default()
                 .fg(palette.warning)
@@ -645,7 +659,7 @@ pub(super) fn render_remnants_pane(
                             .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
-                        format!("{} ", format_bytes(r.size_bytes)),
+                        format!("{} ", format_bytes_for(state.language, r.size_bytes)),
                         Style::default().fg(palette.info),
                     ),
                     Span::raw(r.path.display().to_string()),
@@ -708,7 +722,7 @@ pub(super) fn render_remnants_pane(
                     diff.app_name,
                     diff.added_paths.len(),
                     diff.modified_paths.len(),
-                    format_bytes(diff.total_added_bytes)
+                    format_bytes_for(state.language, diff.total_added_bytes)
                 ),
                 Style::default().fg(palette.warning),
             ),
@@ -740,8 +754,8 @@ pub(super) fn render_remnants_pane(
                     format!(
                         "(+{} paths · {} · {})",
                         trace.added_paths.len(),
-                        format_bytes(trace.total_added_bytes),
-                        trace.created_at.format("%Y-%m-%d")
+                        format_bytes_for(state.language, trace.total_added_bytes),
+                        format_date(state.language, trace.created_at)
                     ),
                     palette.muted_style(),
                 ),
@@ -802,7 +816,7 @@ pub(super) fn render_remnants_pane(
                 "{} ({} · {})",
                 tr(state.language, "tools.orphaned_title"),
                 state.orphaned_app_data.len(),
-                format_bytes(orphan_bytes)
+                format_bytes_for(state.language, orphan_bytes)
             ),
             palette.title_style(),
         )));
@@ -840,7 +854,7 @@ pub(super) fn render_remnants_pane(
                 Span::styled(
                     format!(
                         "({}) — {}",
-                        format_bytes(entry.size_bytes),
+                        format_bytes_for(state.language, entry.size_bytes),
                         entry.path.display()
                     ),
                     palette.muted_style(),
@@ -899,8 +913,10 @@ pub(super) fn render_remnants_pane(
     if let Some(batch) = &state.last_batch_uninstall {
         for item in batch.results.iter().take(4) {
             lines.push(Line::from(format!(
-                "  {} [{:?}] — {}",
-                item.app_name, item.status, item.message
+                "  {} [{}] — {}",
+                item.app_name,
+                format_batch_uninstall_status(item.status, state.language),
+                item.message
             )));
         }
     }
@@ -1068,7 +1084,7 @@ pub(super) fn render_remnants_pane(
                         format!(
                             "— {} {unit} ({})",
                             ev.remnant_count,
-                            format_bytes(ev.remnant_bytes)
+                            format_bytes_for(state.language, ev.remnant_bytes)
                         ),
                         Style::default().fg(palette.warning),
                     ),
@@ -1121,7 +1137,7 @@ pub(super) fn render_remnants_pane(
                     format!(
                         "v{} · {} · {state_tag}",
                         ext.version,
-                        format_bytes(ext.size_bytes)
+                        format_bytes_for(state.language, ext.size_bytes)
                     ),
                     palette.muted_style(),
                 ),
@@ -1173,9 +1189,14 @@ pub(super) fn render_remnants_pane(
                 ),
                 Span::styled(
                     format!(
-                        "{} ({} cookies)",
-                        format_bytes(entry.total_bytes),
-                        entry.cookie_count
+                        "{} ({})",
+                        format_bytes_for(state.language, entry.total_bytes),
+                        tr_plural_fmt(
+                            state.language,
+                            "tui_p.count_cookies",
+                            usize::try_from(entry.cookie_count).unwrap_or(usize::MAX),
+                            &[],
+                        )
                     ),
                     Style::default().fg(palette.info),
                 ),
@@ -1221,7 +1242,7 @@ pub(super) fn render_remnants_pane(
                 "{} ({} · {})",
                 tr(state.language, "tools.other_remnants"),
                 others.len(),
-                format_bytes(other_bytes)
+                format_bytes_for(state.language, other_bytes)
             ),
             palette.title_style(),
         )));
@@ -1234,7 +1255,11 @@ pub(super) fn render_remnants_pane(
                 ),
                 Span::styled(format!("{} ", r.app_name), Style::default().fg(palette.fg)),
                 Span::styled(
-                    format!("({}) — {}", format_bytes(r.size_bytes), r.path.display()),
+                    format!(
+                        "({}) — {}",
+                        format_bytes_for(state.language, r.size_bytes),
+                        r.path.display()
+                    ),
                     palette.muted_style(),
                 ),
             ]));
@@ -1322,13 +1347,16 @@ pub(super) fn render_startup(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
         .map(|entry| {
             let status = if entry.enabled {
                 Span::styled(
-                    format!("{} ON", g.ok),
+                    format!("{} {}", g.ok, tr(state.language, "tui.agents.on")),
                     Style::default()
                         .fg(palette.success)
                         .add_modifier(Modifier::BOLD),
                 )
             } else {
-                Span::styled(format!("{} OFF", g.unchecked), palette.muted_style())
+                Span::styled(
+                    format!("{} {}", g.unchecked, tr(state.language, "tui.agents.off")),
+                    palette.muted_style(),
+                )
             };
             Row::new(vec![
                 Cell::from(Line::from(status)),
