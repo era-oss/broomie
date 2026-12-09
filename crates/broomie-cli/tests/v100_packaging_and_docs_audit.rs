@@ -106,7 +106,9 @@ fn v100_packaging_manifests_exist_parse_and_match_metadata() {
     assert!(metainfo.contains("</component>"));
     assert!(metainfo.contains("<id>dev.broomie.app</id>"));
     assert!(metainfo.contains("<project_license>GPL-3.0-only</project_license>"));
-    assert!(metainfo.contains("<launchable type=\"desktop-id\">broomie.desktop</launchable>"));
+    assert!(
+        metainfo.contains("<launchable type=\"desktop-id\">dev.broomie.app.desktop</launchable>")
+    );
     assert!(metainfo.contains(&format!("<release version=\"{expected_ver}\"")));
 
     let service = read_non_empty(&root, "packaging/linux/broomie.service");

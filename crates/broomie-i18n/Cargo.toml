@@ -2,6 +2,7 @@
 name = "broomie-i18n"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
@@ -12,4 +13,3 @@ workspace = true
 
 [dependencies]
 broomie-platform = { workspace = true, default-features = false }
-serde = { workspace = true }
