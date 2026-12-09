@@ -1,6 +1,7 @@
 //! Real-time resource telemetry, coding agent zombie reaper, and Junk Radar.
 
 pub mod agents;
+pub mod alert_sinks;
 pub mod app_groups;
 pub mod boot_profile;
 pub mod causal_forensics;
@@ -38,6 +39,11 @@ pub use agents::{
     collect_flight_checkpoint_candidates, compute_flight_blast_radius, detect_high_autonomy_agents,
     detect_high_autonomy_flags, evaluate_mcp_firewall, format_statusline_compact,
     sample_mcp_firewall, scan_agent_tree, scan_agent_usage, scan_agent_usage_at,
+};
+pub use alert_sinks::{
+    AlertDeliveryPolicy, AlertDeliveryReceipt, AlertNotification, AlertSinkBatchOutcome,
+    AlertSinkConfig, AlertSinkError, NtfyAuth, build_sink_http_request, dispatch_alert,
+    dispatch_alert_to_sinks,
 };
 pub use app_groups::{
     AggregatedAppGroup, aggregate_processes_by_app, aggregate_processes_with_classifier,
@@ -83,9 +89,9 @@ pub use health::{
     compute_health_score_with_smart_reports,
 };
 pub use junk_radar::{
-    IoTracker, JunkReport, OsTimerCommandRunner, TimerCommandRunner, TimerStatus,
-    build_junk_report, capture_hot_dir_snapshots, install_radar_timer, radar_timer_status,
-    uninstall_radar_timer,
+    IoTracker, JunkReport, OsTimerCommandRunner, SnapshotOptions, TimerCommandRunner, TimerStatus,
+    build_junk_report, capture_hot_dir_snapshots, capture_hot_dir_snapshots_with_options,
+    collect_watch_candidates, install_radar_timer, radar_timer_status, uninstall_radar_timer,
 };
 pub use mmdb::{
     GeoIpAsnInfo, MmdbMetadata, MmdbReader, discover_local_mmdb_paths, is_local_or_private_ip,
@@ -129,8 +135,8 @@ pub use prometheus::{
 };
 pub use resources::{
     DiskStats, EnergyImpactTier, ProcessEnergyImpact, ProcessEnergyInput, ResourceMonitor,
-    ResourceSnapshot, TopProcessEntry, compute_process_energy_impacts,
-    compute_process_energy_score,
+    ResourceRefreshStats, ResourceSampleCadence, ResourceSnapshot, TopProcessEntry,
+    compute_process_energy_impacts, compute_process_energy_score,
 };
 pub use sensors::{
     AppleSiliconSensors, DeepSensorsSnapshot, GpuDeviceTelemetry, LinuxPsiMetrics, NpuTelemetry,
