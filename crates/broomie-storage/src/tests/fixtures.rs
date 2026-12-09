@@ -648,7 +648,7 @@ pub(super) fn assert_squashed_v1_reconciled(db: &StorageDb) {
         .expect("rw handle must hold writer")
         .lock()
         .expect("lock db");
-    assert_eq!(LATEST_SCHEMA_VERSION, 12);
+    assert_eq!(LATEST_SCHEMA_VERSION, 13);
     assert_eq!(
         read_user_version(&guard).expect("read user_version"),
         LATEST_SCHEMA_VERSION

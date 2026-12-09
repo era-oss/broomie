@@ -49,7 +49,10 @@ pub use agent_flights::AgentFlightSessionRecord;
 pub use agent_usage::AgentUsageOffsetRecord;
 pub use analytics::{CleanerReclaimedBucket, DailyReclaimedBucket, SpaceReclaimedAnalytics};
 pub use app_sleep::AppSleepStateRecord;
-pub use audit::{AuditLogFilter, AuditRecord};
+pub use audit::{
+    AUDIT_CHAIN_GENESIS_HASH, AuditChainVerificationReport, AuditLedgerEntry, AuditLogFilter,
+    AuditRecord, compute_audit_entry_hash,
+};
 /// Alias for [`AuditRecord`].
 pub type AuditEntry = AuditRecord;
 pub use cleanup_proposals::SignedCleanupProposalRecord;
@@ -164,14 +167,46 @@ impl StorageDb {
         self.with_writer_mut(|conn| retention::prune_retention_with_policy_conn(conn, now, policy))
     }
 
-    /// Inserts an [`AuditRecord`] and returns its assigned row ID.
+    /// Inserts an [`AuditRecord`] inside an atomic `IMMEDIATE` transaction, chaining its BLAKE3
+    /// digest from the preceding ledger entry, and returns its assigned row ID.
     pub fn record_audit(&self, record: &AuditRecord) -> Result<i64, StorageError> {
-        self.with_writer(|conn| audit::insert_audit(conn, record))
+        self.with_writer_mut(|conn| audit::insert_audit(conn, record, None))
     }
 
-    /// Inserts a batch of [`AuditRecord`] entries in a single transaction and returns their row IDs.
+    /// Inserts an [`AuditRecord`] with an optional JSON-serialized `snapshot_ref` inside an
+    /// atomic `IMMEDIATE` transaction, chaining its BLAKE3 digest, and returns its row ID.
+    pub fn record_audit_with_snapshot(
+        &self,
+        record: &AuditRecord,
+        snapshot_ref: Option<&str>,
+    ) -> Result<i64, StorageError> {
+        self.with_writer_mut(|conn| audit::insert_audit(conn, record, snapshot_ref))
+    }
+
+    /// Inserts a batch of [`AuditRecord`] entries in a single transaction, chaining their BLAKE3
+    /// digests deterministically, and returns their row IDs.
     pub fn record_audits_batch(&self, entries: &[AuditRecord]) -> Result<Vec<i64>, StorageError> {
         self.with_writer_mut(|conn| audit::insert_audits_batch(conn, entries))
+    }
+
+    /// Inserts a batch of `(AuditRecord, Option<&str>)` `(record, snapshot_ref)` pairs in a
+    /// single transaction, chaining their BLAKE3 digests, and returns their row IDs.
+    pub fn record_audits_batch_with_snapshots(
+        &self,
+        entries: &[(&AuditRecord, Option<&str>)],
+    ) -> Result<Vec<i64>, StorageError> {
+        self.with_writer_mut(|conn| audit::insert_audits_batch_with_snapshots(conn, entries))
+    }
+
+    /// Verifies the BLAKE3 hash chain of `audit_logs` from the genesis/retention checkpoint
+    /// anchor through the tail entry, returning a detailed [`AuditChainVerificationReport`].
+    pub fn verify_audit_log_chain(&self) -> Result<AuditChainVerificationReport, StorageError> {
+        self.with_reader(audit::verify_audit_log_chain)
+    }
+
+    /// Fetches the stored `snapshot_ref` JSON string for `audit_logs.id`, if present.
+    pub fn get_audit_snapshot_ref(&self, id: i64) -> Result<Option<String>, StorageError> {
+        self.with_reader(|conn| audit::get_audit_snapshot_ref(conn, id))
     }
 
     /// Returns up to `limit` most recent [`AuditRecord`] entries.
@@ -179,6 +214,15 @@ impl StorageDb {
     /// Returns `Ok(Vec::new())` if `audit_logs` is absent in a legacy read-only DB.
     pub fn list_audit_logs(&self, limit: usize) -> Result<Vec<AuditRecord>, StorageError> {
         self.with_reader(|conn| audit::query_audit_logs(conn, limit))
+    }
+
+    /// Returns up to `limit` most recent [`AuditLedgerEntry`] rows including hash-chain and
+    /// `snapshot_ref` fields.
+    pub fn list_audit_ledger_entries(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<AuditLedgerEntry>, StorageError> {
+        self.with_reader(|conn| audit::query_audit_ledger_entries(conn, limit))
     }
 
     /// Returns paginated [`AuditRecord`] entries matching `filter`, ordered newest first.
@@ -191,6 +235,18 @@ impl StorageDb {
         offset: usize,
     ) -> Result<Vec<AuditRecord>, StorageError> {
         self.with_reader(|conn| audit::query_audit_logs_filtered(conn, filter, limit, offset))
+    }
+
+    /// Returns paginated [`AuditLedgerEntry`] rows matching `filter`, ordered newest first.
+    pub fn list_audit_ledger_entries_filtered(
+        &self,
+        filter: &AuditLogFilter,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<AuditLedgerEntry>, StorageError> {
+        self.with_reader(|conn| {
+            audit::query_audit_ledger_entries_filtered(conn, filter, limit, offset)
+        })
     }
 
     /// Counts total [`AuditRecord`] entries matching `filter`.

@@ -88,9 +88,20 @@ pub use safety::{
     lexical_normalize, portable_name, validate_safe_restore_target, write_atomic_noclobber,
 };
 pub use snapshots::{
-    browse_snapshot_dir, diff_snapper_snapshots, diff_snapshot_trees_pure,
-    discover_snapshots_in_roots, list_snapshots, parse_snapper_status_output, parse_tmutil_output,
-    parse_vssadmin_output, restore_snapshot_items, rollback_snapper_snapshot,
+    DetectedTargetFs, PreMutationCommandRunner, PreMutationRollbackResult,
+    PreMutationSnapshotProvider, PreMutationSnapshotRequest, SnapperCsvListRow,
+    SnapshotCommandOutput, SnapshotPruneReport, SnapshotRef, SnapshotRetentionPolicy,
+    SystemPreMutationRunner, WindowsCimShadowInfo, browse_snapshot_dir,
+    create_pre_mutation_snapshot, create_pre_mutation_snapshot_with_runner, diff_snapper_snapshots,
+    diff_snapshot_trees_pure, discover_snapshots_in_roots, is_valid_windows_guid, list_snapshots,
+    parse_linux_mountinfo_fs_for_path, parse_mount_output_fs_for_path, parse_snapper_csv_configs,
+    parse_snapper_csv_list, parse_snapper_status_output, parse_tmutil_localsnapshot_output,
+    parse_tmutil_output, parse_vssadmin_output, parse_windows_cim_shadow_create_json,
+    parse_windows_cim_shadow_list_json, parse_zfs_list_snapshots, prune_broomie_snapshots,
+    prune_broomie_snapshots_with_runner, restore_snapshot_items, rollback_pre_mutation_snapshot,
+    rollback_pre_mutation_snapshot_with_runner, rollback_snapper_snapshot,
+    validate_tmutil_date_stem, validate_tmutil_snapshot_name, validate_windows_drive_root,
+    validate_zfs_dataset_name, validate_zfs_snapshot_name, validate_zfs_snapshot_spec,
 };
 pub use trash_undo::{
     DsStorePutBack, MACOS_TRASH_FDA_HINT, correlate_audit_undo_sessions, empty_linux_trash_roots,
@@ -100,9 +111,11 @@ pub use trash_undo::{
     scan_macos_trash_roots, scan_trash_items,
 };
 pub use vault::{
-    VaultConfig, VaultProtectOutcome, VaultProtectWithEvictions, VaultPruneSummary,
-    VaultRestoreOutcome, VaultSnapshotItem, try_cow_clone_file, vault_protect_file,
-    vault_protect_file_with_total, vault_prune_entries, vault_restore_entry,
+    PreMutationVaultIndex, PreMutationVaultManifest, VaultConfig, VaultProtectOutcome,
+    VaultProtectWithEvictions, VaultPruneSummary, VaultRestoreOutcome, VaultSnapshotItem,
+    try_cow_clone_file, vault_protect_file, vault_protect_file_with_total,
+    vault_protect_paths_with_quota, vault_prune_entries, vault_prune_root, vault_restore_batch,
+    vault_restore_entry,
 };
 pub use virtual_raid::{
     MDADM_V12_MAGIC, MDADM_V12_OFFSET, MdadmV12Superblock, ShrSliceBand, SynologyShrLayer,

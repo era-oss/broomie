@@ -409,7 +409,7 @@ fn v11_to_v12_migration_creates_indexes_enables_incremental_vacuum_and_preserves
 
     // RW open upgrades V11 -> V12, creates missing indexes, and enables auto_vacuum=INCREMENTAL.
     let rw = StorageDb::open(&v11_path).expect("upgrade v11 -> v12");
-    assert_eq!(LATEST_SCHEMA_VERSION, 12);
+    assert_eq!(LATEST_SCHEMA_VERSION, 13);
     assert_squashed_v1_reconciled(&rw);
     {
         let guard = rw.writer.as_ref().expect("writer").lock().expect("lock");
