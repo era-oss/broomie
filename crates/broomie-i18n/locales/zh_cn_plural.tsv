@@ -1,2 +1,491 @@
 # Broomie plural localization table — Simplified Chinese (zh-CN)
 # Format: key<TAB>one<TAB>other (escape literal newlines as \n)
+tui_p.sqlite_domain_prune_tables	SQLite 域裁剪（{count} 张表）	SQLite 域裁剪（{count} 张表）
+tui_p.daemon_badge_jobs	 守护进程 #{pid} • {count} 个任务 	 守护进程 #{pid} • {count} 个任务 
+tui_p.running_app_pids	{name}（{count} 个 PID · {bytes}）{note}	{name}（{count} 个 PID · {bytes}）{note}
+tui_p.cloud_placeholder_title	已选中仅云端占位符（本地 0 B）	已选中仅云端占位符（本地 0 B）
+tui_p.cloud_placeholder_note	暂存的仅云端项目在本磁盘上占用 0 B，且不会被下载。删除它将移除云服务提供商中的同步副本（使用回收站模式时可通过回收站 / 云服务提供商回收站恢复）。	暂存的仅云端项目在本磁盘上占用 0 B，且不会被下载。删除它们将移除云服务提供商中的同步副本（使用回收站模式时可通过回收站 / 云服务提供商回收站恢复）。
+tui_p.elev_trash_only_warning	{count} 个管理员/系统项目无法移至回收站，将通过提权永久删除。	{count} 个管理员/系统项目无法移至回收站，将通过提权永久删除。
+tui_p.elev_trash_mixed_elev_clause	{count} 个管理员/系统项目无法移至回收站，将通过提权永久删除	{count} 个管理员/系统项目无法移至回收站，将通过提权永久删除
+tui_p.elev_trash_mixed_user_clause	{count} 个用户项目仍将移至回收站。	{count} 个用户项目仍将移至回收站。
+tui_p.verified_cleanup_plan	已验证 CleanupPlan（{sha}，{count} 项）	已验证 CleanupPlan（{sha}，{count} 项）
+tui_p.safe_non_elev_items	{count} 个安全非提权项目	{count} 个安全非提权项目
+tui_p.non_safe_or_elev_untouched	{count} 个非安全或需提权项目将保持不变。	{count} 个非安全或需提权项目将保持不变。
+tui_p.slim_universal_app_bundles	精简 {count} 个通用 .app 应用程序包	精简 {count} 个通用 .app 应用程序包
+tui_p.update_bg_local_tasks	{count} 个应用内任务	{count} 个应用内任务
+tui_p.update_bg_daemon_jobs	{count} 个守护进程任务	{count} 个守护进程任务
+tui_p.update_bg_daemon_jobs_preview	{count} 个守护进程任务（{preview}{suffix}）	{count} 个守护进程任务（{preview}{suffix}）
+tui_p.count_jobs	{count} 个任务	{count} 个任务
+tui_p.count_items	{count} 项	{count} 项
+tui_p.export_recovered_files_to	将 {count} 个已恢复文件导出至：\n{dest}	将 {count} 个已恢复文件导出至：\n{dest}
+tui_p.elev_require_admin_note	（{count} 项需要管理员提权）	（{count} 项需要管理员提权）
+tui_p.elev_prompt_user_trash	{count} 个用户项目	{count} 个用户项目
+tui_p.elev_prompt_admin_system	{count} 个管理员/系统项目	{count} 个管理员/系统项目
+tui_p.subj_large_files	{count} 个已选大文件	{count} 个已选大文件
+tui_p.subj_dupes_hygiene	{count} 个已选重复/清理项	{count} 个已选重复/清理项
+tui_p.subj_selected_items	{count} 个已选项目	{count} 个已选项目
+tui_p.subj_broken_bad_ext	{count} 个损坏 / 扩展名不匹配的文件	{count} 个损坏 / 扩展名不匹配的文件
+tui_p.subj_selected_broken_bad_ext	{count} 个已选损坏/扩展名不匹配的文件	{count} 个已选损坏/扩展名不匹配的文件
+tui_p.subj_ai_orphans	{count} 个孤立 AI 模型数据块	{count} 个孤立 AI 模型数据块
+tui_p.subj_agent_storage	{count} 个编码 Agent 存储项	{count} 个编码 Agent 存储项
+tui_p.subj_git_worktrees	{count} 个已选 Git worktree	{count} 个已选 Git worktree
+tui_p.subj_external_volume	{count} 个外部卷项目	{count} 个外部卷项目
+tui_p.subj_browser_privacy_db	{count} 个浏览器隐私数据库	{count} 个浏览器隐私数据库
+tui_p.subj_cloud_cache	{count} 个云端缓存项	{count} 个云端缓存项
+tui_p.subj_os_trace_files	{count} 个系统痕迹文件	{count} 个系统痕迹文件
+tui_p.subj_staged_basket_items	{count} 个已暂存的收集篮项目	{count} 个已暂存的收集篮项目
+tui_p.subj_orphaned_app_data	{count} 个孤立应用数据项	{count} 个孤立应用数据项
+tui_p.subj_traced_items_by	{count} 个由“{app}”安装的已追踪项目	{count} 个由“{app}”安装的已追踪项目
+tui_p.restore_selected_trash_items	还原 {count} 个已选回收站项目？	还原 {count} 个已选回收站项目？
+tui_p.restore_snapshot_items_to	将 {count} 个快照项目恢复至：\n{dest}	将 {count} 个快照项目恢复至：\n{dest}
+tui_p.dryrun_dehydrate_cloud_files	[试运行] 模拟释放 {count} 个本地云端文件（{size}）？不会驱逐任何数据块。	[试运行] 模拟释放 {count} 个本地云端文件（{size}）？不会驱逐任何数据块。
+tui_p.confirm_dehydrate_cloud_files	释放 {count} 个本地云端文件（{size}）的本地副本？\n本地 SSD 数据块将被驱逐，云端副本将保持完整。	释放 {count} 个本地云端文件（{size}）的本地副本？\n本地 SSD 数据块将被驱逐，云端副本将保持完整。
+tui_p.git_confirm_dirty_warn	警告：所选包含未提交更改的 worktree 将被 `git worktree remove --force` 永久丢弃未提交内容：	警告：所选包含未提交更改的 worktree 将被 `git worktree remove --force` 永久丢弃未提交内容：
+tui_p.git_confirm_unmerged_warn	提示：所选 worktree 包含尚未合并到 HEAD/main/master 的提交：	提示：所选 worktree 包含尚未合并到 HEAD/main/master 的提交：
+tui_p.allowlisted_domains_preserved	{count} 个白名单域名将被保留。	{count} 个白名单域名将被保留。
+tui_p.local_hydrated_files_intact	（{count} 个已水合本地文件将保留其云端副本完整无损。）	（{count} 个已水合本地文件将保留其云端副本完整无损。）
+tui_p.dryrun_dehydrate_cloud_cache	[试运行] 模拟释放 / 清理 {count} 个云端缓存项（{size}）？不会移除任何数据块或文件。\n{note}	[试运行] 模拟释放 / 清理 {count} 个云端缓存项（{size}）？不会移除任何数据块或文件。\n{note}
+tui_p.confirm_dehydrate_cloud_cache	释放 / 清理 {count} 个云端缓存项（{size}）？\n{note}	释放 / 清理 {count} 个云端缓存项（{size}）？\n{note}
+tui_p.sanitizer_candidates	{count} 个候选项	{count} 个候选项
+tui_p.media_similars_selected_notice	已按 {strategy} 策略选中 {count} 个相似媒体项（保留项已保留）	已按 {strategy} 策略选中 {count} 个相似媒体项（保留项已保留）
+tui_p.dedupe_confirm_desc	{desc}\n\n保留：{keep}\n目标：{count} 个文件（{size}）	{desc}\n\n保留：{keep}\n目标：{count} 个文件（{size}）
+tui_p.dedupe_confirm_hardlink_warn	警告：{warn}\n\n保留：{keep}\n目标：{count} 个文件（{size}）	警告：{warn}\n\n保留：{keep}\n目标：{count} 个文件（{size}）
+tui_p.dedupe_move_files_trash	将 {count} 个文件（{size}）移至回收站？	将 {count} 个文件（{size}）移至回收站？
+tui_p.basket_replaced_children	{action}：{path}（已替换 {count} 个子条目）	{action}：{path}（已替换 {count} 个子条目）
+tui_p.copied_diag_logs_saved	已复制 {count} 条诊断日志并保存：{path_disp}	已复制 {count} 条诊断日志并保存：{path_disp}
+tui_p.copied_diag_logs_clipboard	已将 {count} 条诊断日志复制到剪贴板。	已将 {count} 条诊断日志复制到剪贴板。
+tui_p.undo_clean_session_confirm	一键撤销清理会话 `{id}`（{count} 项，{size}）？	一键撤销清理会话 `{id}`（{count} 项，{size}）？
+tui_p.empty_trash_confirm_count	确定永久清空系统回收站（{count} 项，{size}）？\n\n回收站中的所有文件和文件夹将被永久删除且无法撤销。	确定永久清空系统回收站（{count} 项，{size}）？\n\n回收站中的所有文件和文件夹将被永久删除且无法撤销。
+tui_p.evac_confirm	将 {count} 个高优先级资产（{bytes}）复制到 `{dest}`？源驱动器将严格保持只读。	将 {count} 个高优先级资产（{bytes}）复制到 `{dest}`？源驱动器将严格保持只读。
+tui_p.selected_safe_os_traces	已选中 {count} 个安全系统痕迹。	已选中 {count} 个安全系统痕迹。
+tui_p.selected_safe_git_worktrees	已选中 {count} 个安全 Git worktree。	已选中 {count} 个安全 Git worktree。
+tui_p.selected_unprotected_domains	已选中 {count} 个未受保护的域名。	已选中 {count} 个未受保护的域名。
+tui_p.selected_dehydrate_safe_cloud	已选中 {count} 个可安全释放的云端缓存项。	已选中 {count} 个可安全释放的云端缓存项。
+tui_p.selected_safe_external_items	已选中 {count} 个安全外部卷项目。	已选中 {count} 个安全外部卷项目。
+tui_p.selected_high_conf_orphans	已选中 {count} 个高置信度孤立项。	已选中 {count} 个高置信度孤立项。
+tui_p.selected_safe_agent_storage	已选中 {count} 个安全陈旧 Agent 存储项。	已选中 {count} 个安全陈旧 Agent 存储项。
+tui_p.selected_safe_stale_items	已选中 {count} 个安全/陈旧项目。	已选中 {count} 个安全/陈旧项目。
+tui_p.plan_verified_simulating	计划已验证（{sha}，{count} 项）— 正在模拟试运行	计划已验证（{sha}，{count} 项）— 正在模拟试运行
+tui_p.apply_ready_upgrades_head	应用 {count} 个就绪更新	应用 {count} 个就绪更新
+tui_p.confirm_strip_universal_x86	从 {count} 个通用 .app 应用程序包中剥离 x86_64 架构切片？（执行 lipo 前已克隆备份）	从 {count} 个通用 .app 应用程序包中剥离 x86_64 架构切片？（执行 lipo 前已克隆备份）
+tui_p.dedupe_reflink_reclaimable	{desc}\n\n保留：{keep}\n目标：{count} 个文件（可回收 {size}）	{desc}\n\n保留：{keep}\n目标：{count} 个文件（可回收 {size}）
+tui_p.delete_saved_install_trace	删除“{app}”已保存的安装追踪记录（{count} 个新增路径）？	删除“{app}”已保存的安装追踪记录（{count} 个新增路径）？
+tui_p.scan_complete_items_found_ms	扫描完成：发现 {count} 项（{ms} ms）	扫描完成：发现 {count} 项（{ms} ms）
+tui_p.cleaned_items_prefix	已清理 {count} 项	已清理 {count} 项
+tui_p.smart_care_ready_items	Smart Care 就绪：{count} 个安全项（{bytes}），{skipped} 项保持不变	Smart Care 就绪：{count} 个安全项（{bytes}），{skipped} 项保持不变
+tui_p.smart_care_cleaned_head	Smart Care 已清理 {count} 项	Smart Care 已清理 {count} 项
+tui_p.cleaner_rules_count	{count} 条规则	{count} 条规则
+tui_p.warning_count	{count} 条警告	{count} 条警告
+tui_p.wsl_compact_done	WSL VHDX 压缩完成：{count} 个磁盘，约回收 {bytes}	WSL VHDX 压缩完成：{count} 个磁盘，约回收 {bytes}
+tui_p.winapp2_linter_rejected	安全检查器已拒绝 {count} 个范围过宽或不安全的匹配模式。	安全检查器已拒绝 {count} 个范围过宽或不安全的匹配模式。
+tui_p.winapp2_installed_status	已安装 {count} 条安全 Winapp2 规则（SHA-256 {sha256}）。	已安装 {count} 条安全 Winapp2 规则（SHA-256 {sha256}）。
+tui_p.captured_dir_snapshots	已捕获 {count} 个目录快照。	已捕获 {count} 个目录快照。
+tui_p.dryrun_trash_empty_items	试运行：将永久删除 {count} 个回收站项目（{freed}）	试运行：将永久删除 {count} 个回收站项目（{freed}）
+tui_p.emptied_trash_failed	已清空系统回收站：移除 {count} 项（{freed}），{failed} 项失败{err_detail}	已清空系统回收站：移除 {count} 项（{freed}），{failed} 项失败{err_detail}
+tui_p.emptied_trash_done	已清空系统回收站：永久删除 {count} 项（已释放 {freed}）	已清空系统回收站：永久删除 {count} 项（已释放 {freed}）
+tui_p.recovery_scan_finished	恢复扫描完成：发现 {count} 个候选项。	恢复扫描完成：发现 {count} 个候选项。
+tui_p.disk_image_bad_sectors	磁盘镜像完成（{count} 个坏道区间）。	磁盘镜像完成（{count} 个坏道区间）。
+tui_p.recovery_export_dryrun_summary	试运行已验证 {count} 项（{failed} 项失败）。	试运行已验证 {count} 项（{failed} 项失败）。
+tui_p.recovery_export_done_summary	已恢复 {count} 项（{failed} 项失败）。	已恢复 {count} 项（{failed} 项失败）。
+tui_p.loaded_session_candidates	已加载会话 {id}（{count} 个候选项）。	已加载会话 {id}（{count} 个候选项）。
+tui_p.move_sentinel_leftover_files	将 {count} 个 Sentinel 残留文件（{size}）移至回收站？\n{preview}{extra}	将 {count} 个 Sentinel 残留文件（{size}）移至回收站？\n{preview}{extra}
+tui_p.count_partitions	{count} 个分区	{count} 个分区
+tui_p.count_ranges	{count} 个区间	{count} 个区间
+tui_p.count_files	{count} 个文件	{count} 个文件
+tui_p.count_servers	{count} 个服务器	{count} 个服务器
+tui_p.count_findings	{count} 条发现	{count} 条发现
+tui_p.count_nodes	{count} 个节点	{count} 个节点
+tui_p.count_spikes	{count} 次峰值	{count} 次峰值
+tui_p.agent_usage_updated	Agent 用量已更新（{count} 个文件，约 ${usd}）。	Agent 用量已更新（{count} 个文件，约 ${usd}）。
+tui_p.mcp_firewall_sampled	MCP 行为防火墙采样：{count} 条告警。	MCP 行为防火墙采样：{count} 条告警。
+tui_p.loaded_flight_sessions	已加载 {count} 个 Agent 飞行记录器会话。	已加载 {count} 个 Agent 飞行记录器会话。
+tui_p.flight_rewind_done	已回滚会话 {id}：恢复 {count} 个文件。	已回滚会话 {id}：恢复 {count} 个文件。
+tui_p.worktree_dedupe_done	已跨 worktree 对 {count} 个文件去重，节省 {bytes}。	已跨 worktree 对 {count} 个文件去重，节省 {bytes}。
+tui_p.applied_signed_proposal	已应用签名提案：{count} 项，回收 {freed}。	已应用签名提案：{count} 项，回收 {freed}。
+tui_p.locks_holders	{count} 个持有进程	{count} 个持有进程
+tui_p.locks_target_paths	目标路径	目标路径
+tui_p.probalance_status_active	已激活 · {count} 项限流约束	已激活 · {count} 项限流约束
+tui_p.pcap_exported_status	已将 {count} 个数据包（{bytes}）导出至 {path}	已将 {count} 个数据包（{bytes}）导出至 {path}
+tui_p.pcap_inspected_status	已从 {path} 解析 {count} 个数据包	已从 {path} 解析 {count} 个数据包
+tui_p.ddrescue_fill_mode_done	已在目标镜像中填充 {count} 个坏道区间	已在目标镜像中填充 {count} 个坏道区间
+tui_p.forensics_keyword_hits	在已搜索的 {bytes} 中命中 {count} 次	在已搜索的 {bytes} 中命中 {count} 次
+tui_p.carver_rules_custom_count	{count} 条自定义规则生效中	{count} 条自定义规则生效中
+tui_p.evac_done	已将 {count} 个资产（{bytes}）撤离至 {dest}	已将 {count} 个资产（{bytes}）撤离至 {dest}
+tui_p.acr_gop_clusters	{count} 个 GOP 簇	{count} 个 GOP 簇
+tui_p.acr_output_files	{count} 个输出文件	{count} 个输出文件
+tui_p.ecmp_divergent_paths	检测到 {count} 条不同路径	检测到 {count} 条不同路径
+tui_p.nsrl_skipped_count	已跳过 {count} 个已知正常的 NSRL 文件	已跳过 {count} 个已知正常的 NSRL 文件
+tui_p.leftover_config_refs	发现 {app} 的 {count} 处残留 Shell/AI 配置引用：{preview}{extra}	发现 {app} 的 {count} 处残留 Shell/AI 配置引用：{preview}{extra}
+tui_p.count_apps	{count} 个应用	{count} 个应用
+tui_p.slimmed_bundles	已精简 {count} 个应用程序包（{failed} 个失败）	已精简 {count} 个应用程序包（{failed} 个失败）
+tui_p.factory_reset_moves_items	将 `{app}` 恢复出厂设置？这会将 {count} 个配置/缓存/状态项（{bytes}）移至回收站，同时保留应用主程序：\n{preview}{extra}	将 `{app}` 恢复出厂设置？这会将 {count} 个配置/缓存/状态项（{bytes}）移至回收站，同时保留应用主程序：\n{preview}{extra}
+tui_p.forced_uninstall_remnants	将 `{target}` 的 {count} 个强制卸载残留项（{bytes}）移至回收站？\n{preview}{extra}	将 `{target}` 的 {count} 个强制卸载残留项（{bytes}）移至回收站？\n{preview}{extra}
+tui_p.count_models	{count} 个模型	{count} 个模型
+tui_p.count_orphans	{count} 个孤立项	{count} 个孤立项
+tui_p.count_dup_clusters	{count} 个重复簇	{count} 个重复簇
+tui_p.count_repos	{count} 个仓库	{count} 个仓库
+tui_p.count_orphaned_worktrees	{count} 个孤立 worktree	{count} 个孤立 worktree
+tui_p.metadata_scrub_chunks	{count} 个分块	{count} 个分块
+tui_p.count_entries	{count} 条记录	{count} 条记录
+tui_p.count_pkgs	{count} 个包	{count} 个包
+tui_p.count_managers	{count} 个管理器	{count} 个管理器
+tui_p.pup_findings_clause	{count} 条潜在 PUP/广告软件发现	{count} 条潜在 PUP/广告软件发现
+tui_p.mcp_bloat_alerts	{count} 条 MCP 膨胀告警	{count} 条 MCP 膨胀告警
+tui_p.unpriced_models_count	{count} 个未定价模型	{count} 个未定价模型
+tui_p.count_edges	{count} 条边	{count} 条边
+tui_p.count_tools	{count} 个工具	{count} 个工具
+tui_p.cloud_placeholders	{count} 个占位符	{count} 个占位符
+tui_p.count_rules	{count} 条规则	{count} 条规则
+tui_p.count_cookies	{count} 个 Cookie	{count} 个 Cookie
+tui_p.count_packets	{count} 个包	{count} 个包
+tui_p.count_hosts	{count} 台主机	{count} 台主机
+tui_p.sleep_confirm	暂停 `{name}`（{count} 个进程）以释放活跃 CPU 与交换内存压力？可随时唤醒。	暂停 `{name}`（{count} 个进程）以释放活跃 CPU 与交换内存压力？可随时唤醒。
+tui_p.locks_modal_title_multi	被 {count} 个进程锁定 — 关闭并重试	被 {count} 个进程锁定 — 关闭并重试
+tui_p.hygiene_elf_savings	{count} 个二进制文件 · 约 {bytes} 可剥离调试符号	{count} 个二进制文件 · 约 {bytes} 可剥离调试符号
+tui_p.tools_hygiene_last	  上次（{prof}）：{count} 项 · {bytes}	  上次（{prof}）：{count} 项 · {bytes}
+tui_p.tools_slim_candidates	  {count} 个候选项 · 约可回收 {bytes}	  {count} 个候选项 · 约可回收 {bytes}
+tui_p.count_binaries	{count} 个二进制文件	{count} 个二进制文件
+tui_p.tools_slimmed_apps	  已精简 {count} 个应用（{bins}）	  已精简 {count} 个应用（{bins}）
+tui_p.tools_rules_hint	{count} 条规则（[Enter] 添加 / CLEAR）	{count} 条规则（[Enter] 添加 / CLEAR）
+tui_p.tools_domains_hint	{count} 个域名（[Enter] 添加 / CLEAR）	{count} 个域名（[Enter] 添加 / CLEAR）
+tui_p.tools_jobs_hint	{count} 个任务 · [Enter] 刷新 · [x] 取消 · [X] 停止	{count} 个任务 · [Enter] 刷新 · [x] 取消 · [X] 停止
+tui_p.tools_custom_hooks_count	{count} 个钩子	{count} 个钩子
+tui_p.quota.violations	{count} 项违规	{count} 项违规
+gui_p.runtime_daemon_jobs	守护进程 • PID {pid} • {count} 个任务	守护进程 • PID {pid} • {count} 个任务
+gui_p.items	{count} 项	{count} 项
+gui_p.selected_items	{count} 个已选项目	{count} 个已选项目
+gui_p.user_items	{count} 个用户项目	{count} 个用户项目
+gui_p.admin_items	{count} 个管理员/系统项目	{count} 个管理员/系统项目
+gui_p.git_repo_markers	{count} 个嵌套 Git 仓库标记	{count} 个嵌套 Git 仓库标记
+gui_p.env_files	{count} 个 .env 密钥文件	{count} 个 .env 密钥文件
+gui_p.paths	{count} 条路径	{count} 条路径
+gui_p.items_bytes	{count} 项 · {bytes}	{count} 项 · {bytes}
+gui_p.title_remnants	{title}（{count} 个残留项）	{title}（{count} 个残留项）
+gui_p.offset_extents	0x{0} · {1} 个区段	0x{0} · {1} 个区段
+gui_p.locked_active_pids	被活跃 PID 锁定：{pids}	被活跃 PID 锁定：{pids}
+gui_p.day_age	{count} 天	{count} 天
+gui_p.more_items	……以及另外 {count} 项	……以及另外 {count} 项
+gui_p.modal_item_pid_summary	{count} 项（{bytes}）· PID {pid_suffix}	{count} 项（{bytes}）· PID {pid_suffix}
+gui_p.slimmer_bundles_target	{title}（{count} 个应用程序包{dry_suffix}）	{title}（{count} 个应用程序包{dry_suffix}）
+gui_p.countdown_banner	{label}：将在 {secs} 秒后永久删除 {count} 项（{bytes}）…	{label}：将在 {secs} 秒后永久删除 {count} 项（{bytes}）…
+gui_p.allowlist_protected	已在登录 Cookie 白名单中保护 {count} 个域名	已在登录 Cookie 白名单中保护 {count} 个域名
+gui_p.allowlist_removed	已从登录 Cookie 白名单中移除 {count} 个域名	已从登录 Cookie 白名单中移除 {count} 个域名
+gui_p.slimming_apps	正在精简 {count} 个通用应用...	正在精简 {count} 个通用应用...
+gui_p.git_worktrees_remove	通过 `git worktree` 命令移除 {count} 个已选 Git worktree（{bytes}）？	通过 `git worktree` 命令移除 {count} 个已选 Git worktree（{bytes}）？
+gui_p.git_repos_preview	预览对 {count} 个仓库（{bytes}）执行无损 Git 优化（`git gc` / `repack` / `commit-graph`）？	预览对 {count} 个仓库（{bytes}）执行无损 Git 优化（`git gc` / `repack` / `commit-graph`）？
+gui_p.git_repos_optimize	使用安全的 `git gc` / `repack` / `commit-graph` 维护任务（14 天对象宽限期）优化 {count} 个 Git 仓库（{bytes}）？	使用安全的 `git gc` / `repack` / `commit-graph` 维护任务（14 天对象宽限期）优化 {count} 个 Git 仓库（{bytes}）？
+gui_p.scrub_metadata_prompt	从 {count} 个文件中无损剥离 EXIF、XMP 和 PDF 元数据标签？	从 {count} 个文件中无损剥离 EXIF、XMP 和 PDF 元数据标签？
+gui_p.scrub_metadata_dry_run	正在对 {count} 个文件试运行元数据擦除...	正在对 {count} 个文件试运行元数据擦除...
+gui_p.scrub_metadata_running	正在擦除 {count} 个文件的元数据{dry}...	正在擦除 {count} 个文件的元数据{dry}...
+gui_p.upgrade_pkg	{count} 个就绪包更新	{count} 个就绪包更新
+gui_p.upgrade_managers	{count} 个已检查管理器	{count} 个已检查管理器
+gui_p.upgrade_dry_run_status	试运行通用升级（{count} 个就绪项）...	试运行通用升级（{count} 个就绪项）...
+gui_p.upgrade_applying_status	正在应用 {count} 项通用升级{dry}...	正在应用 {count} 项通用升级{dry}...
+gui_p.slimmer_confirm	从 {count} 个 .app 应用程序包中剥离未使用的 x86_64 架构切片？	从 {count} 个 .app 应用程序包中剥离未使用的 x86_64 架构切片？
+gui_p.confirm_uninstall_status	已确认卸载 {app}（{count} 个残留项）...	已确认卸载 {app}（{count} 个残留项）...
+gui_p.cleaning_basket_status	正在清理 {count} 个收集篮项目（{mode}）...	正在清理 {count} 个收集篮项目（{mode}）...
+gui_p.basket_confirm	对 {count} 个已暂存的收集篮项目（{bytes}）执行 {mode}？	对 {count} 个已暂存的收集篮项目（{bytes}）执行 {mode}？
+gui_p.exec_selected_items	对 {count} 个已选项目（{bytes}）执行 {mode}？	对 {count} 个已选项目（{bytes}）执行 {mode}？
+gui_p.files_count	{count} 个文件	{count} 个文件
+gui_p.move_dupes_trash	将 {count} 个重复文件（{bytes}）移至回收站{dry}？	将 {count} 个重复文件（{bytes}）移至回收站{dry}？
+gui_p.media_clean_dry_run_ready	已就绪试运行 {count} 个重复媒体文件	已就绪试运行 {count} 个重复媒体文件
+gui_p.media_clean_trash_ready	已就绪将 {count} 个重复媒体文件移至回收站	已就绪将 {count} 个重复媒体文件移至回收站
+gui_p.media_clean_danger_ready	已就绪（{mode}）处理 {count} 个重复媒体文件	已就绪（{mode}）处理 {count} 个重复媒体文件
+gui_p.recovery_undo_audit	一键撤销会话 {id}：将 {count} 项（{bytes}）恢复至原始路径{dry}？	一键撤销会话 {id}：将 {count} 项（{bytes}）恢复至原始路径{dry}？
+gui_p.recovery_restore_trash	将 {count} 个已选回收站项目（{bytes}）还原至 {dest}{dry}？	将 {count} 个已选回收站项目（{bytes}）还原至 {dest}{dry}？
+gui_p.recovery_copy_snapshot	将 {count} 个快照项目从 {snapshot} 复制到 {dest}{dry}？	将 {count} 个快照项目从 {snapshot} 复制到 {dest}{dry}？
+gui_p.recovery_export_files	将 {count} 个已恢复文件（{bytes}）导出至 {dest}{dry}？	将 {count} 个已恢复文件（{bytes}）导出至 {dest}{dry}？
+gui_p.selected_safe_items	已选中 {count} 个安全项目。	已选中 {count} 个安全项目。
+gui_p.clean_review_smart_care	Smart Care：审核 {count} 个安全项目（{bytes}）	Smart Care：审核 {count} 个安全项目（{bytes}）
+gui_p.clean_review_safe_before	清理前请审核 {count} 个安全项目（{bytes}）。	清理前请审核 {count} 个安全项目（{bytes}）。
+gui_p.clean_failures	清理完成，其中 {count} 项失败	清理完成，其中 {count} 项失败
+gui_p.clean_failed_summary	清理完成，其中 {count} 项失败（{succeeded} 项成功）	清理完成，其中 {count} 项失败（{succeeded} 项成功）
+gui_p.cleaned_freed_skipped	已清理 {count} 项（已释放 {bytes}，已跳过 {skipped} 项）	已清理 {count} 项（已释放 {bytes}，已跳过 {skipped} 项）
+gui_p.cleaned_freed	已清理 {count} 项（已释放 {bytes}）	已清理 {count} 项（已释放 {bytes}）
+gui_p.sentinel_notif_body	{path} • {count} 个文件（{bytes}）	{path} • {count} 个文件（{bytes}）
+gui_p.basket_replaced_children	已在收集篮中暂存 `{path}`（已替换 {count} 个子条目）	已在收集篮中暂存 `{path}`（已替换 {count} 个子条目）
+gui_p.media_selected_similars	已选中 {count} 个符合策略的重复项	已选中 {count} 个符合策略的重复项
+gui_p.media_selected_non_keep	已选中 {count} 个非保留重复项	已选中 {count} 个非保留重复项
+gui_p.dev_permanent_clean	确定永久删除 {count} 个可重新生成的开发者缓存项（{bytes}）？	确定永久删除 {count} 个可重新生成的开发者缓存项（{bytes}）？
+gui_p.smart_care_move_trash	将 {count} 个安全项目（{bytes}）移至回收站？	将 {count} 个安全项目（{bytes}）移至回收站？
+gui_p.empty_trash_confirm	确定永久删除当前回收站中的 {count} 项（{bytes}）？此操作无法撤销。	确定永久删除当前回收站中的 {count} 项（{bytes}）？此操作无法撤销。
+gui_p.locks_modal_body	{op} 被 `{name}`（PID {pid}，共 {count} 个锁定进程）阻塞。是否允许 Broomie 发送温和退出信号（`SIGTERM`）并自动重试？	{op} 被 `{name}`（PID {pid}，共 {count} 个锁定进程）阻塞。是否允许 Broomie 发送温和退出信号（`SIGTERM`）并自动重试？
+gui_p.prioritized_assets	{count} 个高优先级资产	{count} 个高优先级资产
+gui_p.core.scanning_module	正在扫描 {module}：{count} 个文件（{bytes}）	正在扫描 {module}：{count} 个文件（{bytes}）
+gui_p.core.saved_hot_snapshots	已保存 {count} 个热点目录快照	已保存 {count} 个热点目录快照
+gui_p.core.top_writers	{count} 个高写入进程	{count} 个高写入进程
+gui_p.core.tracked_dirs	{count} 个已追踪目录	{count} 个已追踪目录
+gui_p.core.hidden_insights	发现 {count} 条隐藏空间洞察	发现 {count} 条隐藏空间洞察
+gui_p.core.large_old_files	发现 {count} 个大文件/陈旧文件	发现 {count} 个大文件/陈旧文件
+gui_p.core.empty_dirs	{count} 个空目录	{count} 个空目录
+gui_p.core.broken_symlinks	{count} 个失效符号链接	{count} 个失效符号链接
+gui_p.core.dup_groups	{count} 组	{count} 组
+gui_p.core.audit_records	已加载 {count} 条审计记录	已加载 {count} 条审计记录
+gui_p.core.diag_entries	已加载 {count} 条诊断条目	已加载 {count} 条诊断条目
+gui_p.core.startup_entries	已加载 {count} 个启动项	已加载 {count} 个启动项
+gui_p.core.apps_count	{count} 个应用	{count} 个应用
+gui_p.core.remnants_count	{count} 个残留项	{count} 个残留项
+gui_p.core.found_config_refs	发现 {app} 的 {count} 处配置引用	发现 {app} 的 {count} 处配置引用
+gui_p.core.recommendations	{count} 条建议	{count} 条建议
+gui_p.core.rules_scanned	已扫描 {count} 条规则	已扫描 {count} 条规则
+gui_p.core.safe_items	{count} 个安全项目	{count} 个安全项目
+gui_p.core.optimizations	{count} 项优化	{count} 项优化
+gui_p.core.orphaned_app_data	孤立应用数据：{count} 条记录（{bytes}）	孤立应用数据：{count} 条记录（{bytes}）
+gui_p.core.updates_count	{count} 个更新	{count} 个更新
+gui_p.core.managers_count	{count} 个管理器	{count} 个管理器
+gui_p.core.smart_disks	{count} 块 SMART 磁盘	{count} 块 SMART 磁盘
+gui_p.core.active_processes	进程网络：{count} 个活跃进程	进程网络：{count} 个活跃进程
+gui_p.core.images_count	{count} 张图片	{count} 张图片
+gui_p.core.broken_files	{count} 个损坏文件	{count} 个损坏文件
+gui_p.core.mismatched_exts	{count} 个扩展名不匹配项	{count} 个扩展名不匹配项
+gui_p.core.sentinel_events	Sentinel：{count} 条近期事件	Sentinel：{count} 条近期事件
+gui_p.core.candidates_count	{count} 个候选项	{count} 个候选项
+gui_p.core.bundles_count	{count} 个应用程序包	{count} 个应用程序包
+gui_p.core.audit_sessions	{count} 个审计会话	{count} 个审计会话
+gui_p.core.trash_items	{count} 个回收站项目	{count} 个回收站项目
+gui_p.core.snapshots_detected	恢复：检测到 {count} 个快照	恢复：检测到 {count} 个快照
+gui_p.core.recovery_scan_prog	恢复扫描（{phase}）：{count} 个候选项	恢复扫描（{phase}）：{count} 个候选项
+gui_p.core.loaded_rec_session	已加载恢复会话 {id}：{count} 个候选项	已加载恢复会话 {id}：{count} 个候选项
+gui_p.core.placeholders	{count} 个占位符	{count} 个占位符
+gui_p.core.disk_snapshots_loaded	已加载 {count} 个磁盘快照	已加载 {count} 个磁盘快照
+gui_p.core.factory_reset_ready	{app} 恢复出厂设置：{count} 个残留项（{bytes}）	{app} 恢复出厂设置：{count} 个残留项（{bytes}）
+gui_p.core.forced_uninstall_ready	针对 {target} 的强制卸载扫描：{count} 个残留项（{bytes}）	针对 {target} 的强制卸载扫描：{count} 个残留项（{bytes}）
+gui_p.core.sentinel_leftovers_status	Sentinel 事件 #{id}：{count} 个残留项（{bytes}）	Sentinel 事件 #{id}：{count} 个残留项（{bytes}）
+gui_p.core.sentinel_move_leftovers	将 Sentinel 事件 #{id} 中的 {count} 个残留项（{bytes}）移至回收站？	将 Sentinel 事件 #{id} 中的 {count} 个残留项（{bytes}）移至回收站？
+gui_p.core.browser_domains	浏览器域名存储：{count} 个域名	浏览器域名存储：{count} 个域名
+gui_p.core.drives_count	{count} 个驱动器	{count} 个驱动器
+gui_p.core.cleanup_plan_ready	清理计划就绪：{count} 项（{bytes}）• sha256:{sha}...	清理计划就绪：{count} 项（{bytes}）• sha256:{sha}...
+gui_p.core.ai_models_count	{count} 个模型	{count} 个模型
+gui_p.core.ai_orphans_count	{count} 个孤立项	{count} 个孤立项
+gui_p.core.dup_clusters	{count} 个重复簇	{count} 个重复簇
+gui_p.core.agent_stores	Agent 存储：{count} 个存储目录（{bytes}）	Agent 存储：{count} 个存储目录（{bytes}）
+gui_p.core.git_repos	{count} 个仓库	{count} 个仓库
+gui_p.core.orphaned_worktrees	{count} 个孤立 worktree	{count} 个孤立 worktree
+gui_p.core.git_opt_dry	Git 优化试运行：已预览 {count} 个仓库（预计可回收 ~{bytes}）	Git 优化试运行：已预览 {count} 个仓库（预计可回收 ~{bytes}）
+gui_p.core.entries_count	{count} 条记录	{count} 条记录
+gui_p.core.findings_count	{count} 条发现	{count} 条发现
+gui_p.core.scanned_files	{count} 个已扫描文件	{count} 个已扫描文件
+gui_p.core.os_traces	系统活动痕迹：{count} 条记录	系统活动痕迹：{count} 条记录
+gui_p.core.privacy_perms	隐私权限：{count} 条记录	隐私权限：{count} 条记录
+gui_p.core.packages_count	{count} 个软件包	{count} 个软件包
+gui_p.core.sparkle_apps	{count} 个 Sparkle 应用	{count} 个 Sparkle 应用
+gui_p.core.lost_partitions	丢失分区搜索：在 {source} 上发现 {count} 个分区	丢失分区搜索：在 {source} 上发现 {count} 个分区
+gui_p.core.processes_count	{count} 个进程	{count} 个进程
+gui_p.core.gpus_count	{count} 个 GPU	{count} 个 GPU
+gui_p.core.gpu_processes	{count} 个 GPU 进程	{count} 个 GPU 进程
+gui_p.core.boot_phases	{count} 个阶段	{count} 个阶段
+gui_p.core.install_baseline	已捕获安装基线“{label}”（{count} 条记录）	已捕获安装基线“{label}”（{count} 条记录）
+gui_p.core.install_traces_loaded	已加载 {count} 条安装追踪记录	已加载 {count} 条安装追踪记录
+gui_p.core.vault_entries_loaded	已加载 {count} 条恢复保险库记录	已加载 {count} 条恢复保险库记录
+gui_p.core.vault_pruned	已清理 {count} 条过期保险库记录（已释放 {bytes}）	已清理 {count} 条过期保险库记录（已释放 {bytes}）
+gui_p.core.analytics_reclaimed	空间回收分析（{days} 天）：共 {count} 项，回收 {bytes}	空间回收分析（{days} 天）：共 {count} 项，回收 {bytes}
+gui_p.core.low_disk_alerts	{count} 条低磁盘空间告警	{count} 条低磁盘空间告警
+gui_p.core.smart_care_ctx_ready	Smart Care 上下文就绪（{count} 条低磁盘空间告警）	Smart Care 上下文就绪（{count} 条低磁盘空间告警）
+gui_p.core.defer_reasons	{count} 条原因	{count} 条原因
+gui_p.core.rules_imported	{count} 条规则	{count} 条规则
+gui_p.core.warnings_count	{count} 条警告	{count} 条警告
+gui_p.core.servers_count	{count} 个服务器	{count} 个服务器
+gui_p.core.proposal_applied	{title}：{bytes}（{count} 项）	{title}：{bytes}（{count} 项）
+gui_p.core.causal_spikes	{title}：{count} 次峰值	{title}：{count} 次峰值
+gui_p.core.lock_holders	{title}：{count} 个持有进程	{title}：{count} 个持有进程
+gui_p.core.title_candidates	{title}：{count} 个候选项	{title}：{count} 个候选项
+gui_p.core.title_files	{title}：{count} 个文件	{title}：{count} 个文件
+gui_p.core.title_drives	{title}：{count} 个驱动器	{title}：{count} 个驱动器
+gui_p.core.title_items_bytes	{title}：{count} 项（{bytes}）	{title}：{count} 项（{bytes}）
+gui_p.core.title_hosts	{title}：{count} 台主机	{title}：{count} 台主机
+gui_p.radar.active_writers	正在追踪 {count} 个活跃写入进程	正在追踪 {count} 个活跃写入进程
+gui_p.forensics.nodes	{count} 个节点	{count} 个节点
+gui_p.forensics.edges	{count} 条边	{count} 条边
+gui_p.dash.factor_agent_anomalies	{count} 个 Agent 异常，{rest}	{count} 个 Agent 异常，{rest}
+gui_p.dash.safe_items_ready	{count} 个安全项目就绪	{count} 个安全项目就绪
+gui_p.dash.scanned_items	{count} 个已扫描项目	{count} 个已扫描项目
+gui_p.dash.items_size	{bytes}（{count} 项）	{bytes}（{count} 项）
+gui_p.dash.items_selected	已选 {count} 项 · {bytes}	已选 {count} 项 · {bytes}
+gui_p.dash.recs	{count} 条建议	{count} 条建议
+gui_p.dash.items_over_days	{count} 项超过 {days} 天	{count} 项超过 {days} 天
+gui_p.agents.storms	{count} 次风暴	{count} 次风暴
+gui_p.agents.procs_short	{count} 个进程	{count} 个进程
+gui_p.agents.instances	{count} 个实例	{count} 个实例
+gui_p.cleaner.all_cleaned_body	已清理 {count} 项（已释放 {bytes}）。点击刷新可重新扫描。	已清理 {count} 项（已释放 {bytes}）。点击刷新可重新扫描。
+gui_p.cleaner.dry_run_preview	试运行预览：{count} 项（预计可释放 {freed}），已跳过 {skipped} 项，失败 {failed} 项 — 未删除任何文件。	试运行预览：{count} 项（预计可释放 {freed}），已跳过 {skipped} 项，失败 {failed} 项 — 未删除任何文件。
+gui_p.cleaner.cleaned_failed_summary	已清理 {count} 项（已释放 {freed}），已跳过 {skipped} 项，失败 {failed} 项。下方其余标记项目未被删除。	已清理 {count} 项（已释放 {freed}），已跳过 {skipped} 项，失败 {failed} 项。下方其余标记项目未被删除。
+gui_p.cleaner.cleaned_skipped_summary	已清理 {count} 项（已释放 {freed}），已跳过 {skipped} 项。标为“已跳过”的其余项目未被删除。	已清理 {count} 项（已释放 {freed}），已跳过 {skipped} 项。标为“已跳过”的其余项目未被删除。
+gui_p.cleaner.cleaned_ok_summary	已清理 {count} 项（已释放 {freed}）。	已清理 {count} 项（已释放 {freed}）。
+gui_p.cleaner.no_secrets_files	未发现明文密钥（已扫描 {count} 个文件）。	未发现明文密钥（已扫描 {count} 个文件）。
+gui_p.storage.providers	{count} 个提供商	{count} 个提供商
+gui_p.storage.ratio_items	{sel} / {count} 项	{sel} / {count} 项
+gui_p.storage.domains	{count} 个域名	{count} 个域名
+gui_p.storage.cookies	{count} 个 Cookie	{count} 个 Cookie
+gui_p.storage.domains_allowlisted	{count} 个域名已加入白名单	{count} 个域名已加入白名单
+gui_p.storage.domains_prunable	{count} 个域名可裁剪	{count} 个域名可裁剪
+gui_p.storage.file_path	{count} 个文件 · {path}	{count} 个文件 · {path}
+gui_p.opt.rules_count	{count} 条规则	{count} 条规则
+gui_p.opt.bins_count	{count} 个二进制文件	{count} 个二进制文件
+gui_p.opt.binaries_slimmed	已精简 {count} 个二进制文件	已精简 {count} 个二进制文件
+gui_p.dev.items_scanned	已扫描 {count} 项	已扫描 {count} 项
+gui_p.dev.reflink_savings_detail	本地 AI 运行时中的 {count} 个重复模型权重簇可通过 CoW/APFS Reflink 零数据损失去重。	本地 AI 运行时中的 {count} 个重复模型权重簇可通过 CoW/APFS Reflink 零数据损失去重。
+gui_p.dev.clusters_reflink	{count} 个簇 • 可通过 Reflink 回收 {bytes}	{count} 个簇 • 可通过 Reflink 回收 {bytes}
+gui_p.dev.models_count	{count} 个模型	{count} 个模型
+gui_p.dev.items_bytes_parens	{count} 项（{bytes}）	{count} 项（{bytes}）
+gui_p.dev.worktrees_count	{count} 个 worktree	{count} 个 worktree
+gui_p.dev.repos_count	{count} 个仓库	{count} 个仓库
+gui_p.apps.tracked_entries	{count} 条已追踪记录	{count} 条已追踪记录
+gui_p.apps.roots_count	{count} 个根目录	{count} 个根目录
+gui_p.apps.traces_count	{count} 条追踪记录	{count} 条追踪记录
+gui_p.apps.former_apps	{count} 个曾安装应用	{count} 个曾安装应用
+gui_p.apps.safest_items	{count} 个最安全项目	{count} 个最安全项目
+gui_p.apps.managers_checked	已检查 {count} 个管理器	已检查 {count} 个管理器
+gui_p.apps.outdated_packages	{count} 个可更新包	{count} 个可更新包
+gui_p.apps.packages_selected	已选 {count} 个软件包	已选 {count} 个软件包
+gui_p.apps.ext_flags_a11y	{name}（{browser} {profile}）— {count} 个标志	{name}（{browser} {profile}）— {count} 个标志
+gui_p.monitor.sockets	{count} 个套接字	{count} 个套接字
+gui_p.monitor.procs_count	{count} 个进程	{count} 个进程
+gui_p.monitor.pcap_exported	已将 {count} 个数据包（{bytes}）导出至 {path}	已将 {count} 个数据包（{bytes}）导出至 {path}
+gui_p.monitor.ecmp_paths	检测到 {count} 条不同路径	检测到 {count} 条不同路径
+gui_p.monitor.tool_flows	{tool} • {count} 条流	{tool} • {count} 条流
+gui_p.disk.drives_parens	{rma}（{count} 个驱动器）	{rma}（{count} 个驱动器）
+gui_p.disk.snapshots_paren	{bytes}（{count} 个快照）	{bytes}（{count} 个快照）
+gui_p.disk.dirs_paren	{bytes}（{count} 个目录）	{bytes}（{count} 个目录）
+gui_p.disk.items_staged	已暂存 {count} 项	已暂存 {count} 项
+gui_p.disk.items_staged_bytes	已暂存 {count} 项 • {bytes}	已暂存 {count} 项 • {bytes}
+gui_p.disk.days	{count} 天	{count} 天
+gui_p.disk.files	{count} 个文件	{count} 个文件
+gui_p.disk.fda_unreadable	{count} 个文件夹无法读取（权限不足）。请授予完全磁盘访问权限以获取完整视图。	{count} 个文件夹无法读取（权限不足）。请授予完全磁盘访问权限以获取完整视图。
+gui_p.rec.undo_tracked	{id} · {count} 个已追踪项目（{fda}）	{id} · {count} 个已追踪项目（{fda}）
+gui_p.rec.undo_matched	{id} · {count} 个匹配项目（{bytes}）	{id} · {count} 个匹配项目（{bytes}）
+gui_p.rec.domain_map_ranges	{path} • {count} 个区间（{domain} / {total}）	{path} • {count} 个区间（{domain} / {total}）
+gui_p.rec.ddrescue_fill_done	已在目标镜像中填充 {count} 个坏道区间	已在目标镜像中填充 {count} 个坏道区间
+gui_p.rec.session_row_status	状态：{status} • {count} 个候选项 • {bad} 个坏道区间	状态：{status} • {count} 个候选项 • {bad} 个坏道区间
+gui_p.rec.evac_items	{count} 项 • {bytes}	{count} 项 • {bytes}
+gui_p.rec.evac_done	已将 {count} 个资产（{bytes}）撤离至 {dest}	已将 {count} 个资产（{bytes}）撤离至 {dest}
+gui_p.rec.scan_progress	{phase}：{done} / {total} • {count} 个候选项 • {bad} 个坏道区间	{phase}：{done} / {total} • {count} 个候选项 • {bad} 个坏道区间
+gui_p.rec.mp4_reconstructed	{count} 条轨道 • {streams} • {dur}s • {bytes} • {strategy}	{count} 条轨道 • {streams} • {dur}s • {bytes} • {strategy}
+gui_p.rec.acr_gops_stitched	已将 {count} 个 GOP 簇拼接到 {streams}	已将 {count} 个 GOP 簇拼接到 {streams}
+gui_p.rec.acr_output_files	{count} 个输出文件	{count} 个输出文件
+gui_p.rec.macb_events	{start}（{count} 个事件）：{summary}	{start}（{count} 个事件）：{summary}
+gui_p.rec.raid_inspection	{level} • {present}/{count} 块磁盘 • {bytes}	{level} • {present}/{count} 块磁盘 • {bytes}
+gui_p.failures	{count} 项失败	{count} 项失败
+gui_p.rec.trash_emptied_toast	已从系统回收站清空 {count} 项（已释放 {size}）。	已从系统回收站清空 {count} 项（已释放 {size}）。
+gui_p.rec.trash_dry_run_toast	试运行：将从系统回收站永久删除 {count} 项（{size}）。	试运行：将从系统回收站永久删除 {count} 项（{size}）。
+gui_p.rec.trash_failed_toast	清空系统回收站失败（{count} 个错误）。请检查权限或完全磁盘访问权限。	清空系统回收站失败（{count} 个错误）。请检查权限或完全磁盘访问权限。
+gui_p.rec.trash_partial_toast	已清空 {count} 项（已释放 {size}），另有 {failures}。	已清空 {count} 项（已释放 {size}），另有 {failures}。
+gui_p.agents.flight_rewind_done	已回滚会话 {id}：恢复 {count} 个文件。	已回滚会话 {id}：恢复 {count} 个文件。
+gui_p.dev.worktree_dedupe_done	已跨 worktree 对 {count} 个文件去重，节省 {bytes}。	已跨 worktree 对 {count} 个文件去重，节省 {bytes}。
+gui_p.opt.probalance_active	已激活 · {count} 项限流约束	已激活 · {count} 项限流约束
+gui_p.monitor.pcap_inspected	已从 {path} 解析 {count} 个数据包	已从 {path} 解析 {count} 个数据包
+gui_p.cleaner.winapp2_installed	已安装 {count} 条安全 Winapp2 规则（SHA-256 {sha256}）。	已安装 {count} 条安全 Winapp2 规则（SHA-256 {sha256}）。
+gui_p.cleaner.winapp2_rejected	安全检查器已拒绝 {count} 个范围过宽或不安全的匹配模式。	安全检查器已拒绝 {count} 个范围过宽或不安全的匹配模式。
+gui_p.cleaner.winapp2_regkey_skipped	已跳过 {count} 条 RegKey 记录 — Broomie 从不导入 Windows 注册表清理规则。	已跳过 {count} 条 RegKey 记录 — Broomie 从不导入 Windows 注册表清理规则。
+gui_p.cleaner.elf_savings	{count} 个二进制文件 · 约 {bytes} 可剥离调试符号	{count} 个二进制文件 · 约 {bytes} 可剥离调试符号
+gui_p.cleaner.sanitizer_candidates	{count} 个候选项	{count} 个候选项
+gui_p.cleaner.pup_results	在 {scanned} 中发现 {count} 条潜在 PUP/广告软件发现。	在 {scanned} 中发现 {count} 条潜在 PUP/广告软件发现。
+gui_p.cleaner.plan_verified	CleanupPlan SHA-256 已验证（{short}… · {count} 项）	CleanupPlan SHA-256 已验证（{short}… · {count} 项）
+gui_p.rec.keyword_hits	在已搜索的 {bytes} 中命中 {count} 次	在已搜索的 {bytes} 中命中 {count} 次
+gui_p.rec.macb_exported	已将 {count} 条 MACB 事件导出至 {path}	已将 {count} 条 MACB 事件导出至 {path}
+gui_p.rec.custom_rules	{count} 条自定义规则生效中	{count} 条自定义规则生效中
+gui_p.rec.nsrl_skipped	已跳过 {count} 个已知正常的 NSRL 文件	已跳过 {count} 个已知正常的 NSRL 文件
+gui_p.toast.agents_reap_failed	Agent 回收有 {count} 项失败（已回收 {reaped} 个）	Agent 回收有 {count} 项失败（已回收 {reaped} 个）
+gui_p.toast.agents_reap_ok	已回收 {count} 个 Agent{tag}	已回收 {count} 个 Agent{tag}
+gui_p.toast.radar_saved_snapshots	已保存 {count} 个目录快照	已保存 {count} 个目录快照
+gui_p.core.wsl_compacted	已压缩 {count} 个 VHDX 文件（约回收 {bytes}）	已压缩 {count} 个 VHDX 文件（约回收 {bytes}）
+gui_p.toast.uninstaller_config_refs	{app}：仍有 {count} 处配置引用残留（例如 {file}:{line}）	{app}：仍有 {count} 处配置引用残留（例如 {file}:{line}）
+gui_p.toast.smart_care_failed	Smart Care 完成，其中 {count} 项失败（{succeeded} 项成功，已释放 {bytes}）	Smart Care 完成，其中 {count} 项失败（{succeeded} 项成功，已释放 {bytes}）
+gui_p.toast.smart_care_done	Smart Care{tag}：已释放 {bytes}（{count} 项，已跳过 {skipped} 项）• {health}	Smart Care{tag}：已释放 {bytes}（{count} 项，已跳过 {skipped} 项）• {health}
+gui_p.toast.hygiene_failed	配置文件“{profile}”有 {count} 项失败（{succeeded} 项成功，已释放 {bytes}）	配置文件“{profile}”有 {count} 项失败（{succeeded} 项成功，已释放 {bytes}）
+gui_p.toast.hygiene_done	配置文件“{profile}”：已清理 {count} 项（已释放 {bytes}）	配置文件“{profile}”：已清理 {count} 项（已释放 {bytes}）
+gui_p.monitor.locks_modal_title	被 {count} 个进程锁定 — 关闭并重试	被 {count} 个进程锁定 — 关闭并重试
+gui_p.opt.sleep_confirm	暂停 `{name}`（{count} 个进程）以释放活跃 CPU 与交换内存压力？可随时唤醒。	暂停 `{name}`（{count} 个进程）以释放活跃 CPU 与交换内存压力？可随时唤醒。
+gui_p.update.bg_local_tasks	应用内后台任务	应用内后台任务
+gui_p.update.bg_daemon_jobs	守护进程后台任务	守护进程后台任务
+gui_p.disk.cloud_placeholder_note	暂存的仅云端项目在本磁盘上占用 0 B，且不会被下载。删除它将移除云服务提供商中的同步副本（使用回收站模式时可通过回收站 / 云服务提供商回收站恢复）。	暂存的仅云端项目在本磁盘上占用 0 B，且不会被下载。删除它们将移除云服务提供商中的同步副本（使用回收站模式时可通过回收站 / 云服务提供商回收站恢复）。
+gui_p.disk.cloud_placeholder_title	已选中仅云端占位符（本地 0 B）	已选中仅云端占位符（本地 0 B）
+gui_p.git.confirm_dirty_warn	警告：所选包含未提交更改的 worktree 将被 `git worktree remove --force` 永久丢弃未提交内容：	警告：所选包含未提交更改的 worktree 将被 `git worktree remove --force` 永久丢弃未提交内容：
+gui_p.git.confirm_untracked_warn	警告：所选 worktree 包含无法从 Git 历史中恢复的未跟踪文件：	警告：所选 worktree 包含无法从 Git 历史中恢复的未跟踪文件：
+gui_p.git.confirm_unmerged_warn	提示：所选 worktree 包含尚未合并到 HEAD/main/master 的提交：	提示：所选 worktree 包含尚未合并到 HEAD/main/master 的提交：
+gui_p.agents.unpriced_models	未定价模型：{count}	未定价模型：{count}
+gui_p.dash.dup_mcp_groups	检测到 {count} 组重复的 MCP 服务器。	检测到 {count} 组重复的 MCP 服务器。
+gui_p.agents.bloat_alert	{count} 条 MCP 膨胀告警	{count} 条 MCP 膨胀告警
+gui_p.dev.stores_bytes	{count} 个存储目录 • {bytes}	{count} 个存储目录 • {bytes}
+gui_p.disk.lifetime_days	预计剩余约 {count} 天	预计剩余约 {count} 天
+gui_p.monitor.logical_cores	{count} 个逻辑核心	{count} 个逻辑核心
+gui_p.settings.rules_import_summary	已导入 {imported} 条 · {count} 条警告 · 已拒绝 {rejected} 条	已导入 {imported} 条 · {count} 条警告 · 已拒绝 {rejected} 条
+gui_p.settings.rule_targets	✓ {id}（{name}）— {count} 个目标	✓ {id}（{name}）— {count} 个目标
+gui_p.settings.clients	{count} 个客户端	{count} 个客户端
+gui_p.settings.total_jobs	共 {count} 个任务	共 {count} 个任务
+gui_p.backup.stale_locks	{count} 个陈旧锁	{count} 个陈旧锁
+gui_p.backup.oversized_caches	{count} 个超大缓存	{count} 个超大缓存
+gui_p.quota.violations_count	{count} 项配额违规	{count} 项配额违规
+gui_p.quota.protected_count	{count} 个受保护工作区	{count} 个受保护工作区
+gui_p.pools.inspected_count	已检查 {count} 个存储池	已检查 {count} 个存储池
+gui_p.fleet.proposals_count	{count} 个待处理集群提案	{count} 个待处理集群提案
+cli.unit.days	{count} 天	{count} 天
+cli.unit.items	{count} 项	{count} 项
+cli.unit.files	{count} 个文件	{count} 个文件
+cli.unit.entries	{count} 条记录	{count} 条记录
+cli.unit.bytes	{count} 字节	{count} 字节
+cli.history.title	审计历史（{count} 条记录，上限：{limit}）	审计历史（{count} 条记录，上限：{limit}）
+cli.cloud.dehydrate_prompt	释放 {count} 个本地云端文件（{bytes}）以驱逐本地 SSD 数据块并保持云端副本完整？	释放 {count} 个本地云端文件（{bytes}）以驱逐本地 SSD 数据块并保持云端副本完整？
+cli.radar.snapshots_captured	已捕获 {count} 个热点目录快照。	已捕获 {count} 个热点目录快照。
+cli.vault.quota_eviction	  配额驱逐：{count} 条记录（{bytes}）	  配额驱逐：{count} 条记录（{bytes}）
+cli.vault.pruned	保险库已裁剪：移除 {count} 个快照，释放 {bytes}	保险库已裁剪：移除 {count} 个快照，释放 {bytes}
+cli.hygiene.rename_prompt	重命名 `{path}` 下的 {count} 个无冲突文件？	重命名 `{path}` 下的 {count} 个无冲突文件？
+cli.sentinel.clean_prompt	将事件 #{id} 的 {count} 个 Sentinel 残留项（{bytes}）移至回收站？	将事件 #{id} 的 {count} 个 Sentinel 残留项（{bytes}）移至回收站？
+cli.sentinel.remnants	{count} 个残留项	{count} 个残留项
+cli.sentinel.events_title	Sentinel 事件（{count} 条记录，上限：{limit}）	Sentinel 事件（{count} 条记录，上限：{limit}）
+cli.unit.drives	{count} 个驱动器	{count} 个驱动器
+cli.unit.candidates	{count} 个候选项	{count} 个候选项
+cli.unit.recommendations	{count} 条建议	{count} 条建议
+cli.unit.rules	{count} 条规则	{count} 条规则
+cli.unit.findings	{count} 条发现	{count} 条发现
+cli.unit.toxic_flows	{count} 条风险流	{count} 条风险流
+cli.unit.granted_perms	{count} 项已授予权限	{count} 项已授予权限
+cli.unit.hosts	{count} 台主机	{count} 台主机
+cli.unit.ready_upgrades_cap	{count} 个就绪更新	{count} 个就绪更新
+cli.unit.attempted_items	{count} 个尝试项	{count} 个尝试项
+cli.unit.active_agents	    - {count} 个活跃编码 Agent：{list}	    - {count} 个活跃编码 Agent：{list}
+cli.unit.binaries	{count} 个二进制文件	{count} 个二进制文件
+cli.upgrade.confirm_prompt	应用 {count} 个就绪更新（已检查管理器：{managers}）？	应用 {count} 个就绪更新（已检查管理器：{managers}）？
+cli.upgrade.remote_confirm_prompt	对 {count} 台主机应用级联远程更新？	对 {count} 台主机应用级联远程更新？
+cli.slim.elev_note	 （其中 {count} 个 root 所属应用程序包需要管理员权限）	 （其中 {count} 个 root 所属应用程序包需要管理员权限）
+cli.slim.confirm_prompt	继续将 {count} 个通用应用程序包精简为 arm64（约可回收 {bytes}）{elev}？	继续将 {count} 个通用应用程序包精简为 arm64（约可回收 {bytes}）{elev}？
+cli.slim.failed_all	所有 {count} 个尝试精简的应用程序包均失败	所有 {count} 个尝试精简的应用程序包均失败
+cli.slim.native_notice	正在通过系统弹窗为 {count} 个 root 所属应用程序包请求管理员权限...	正在通过系统弹窗为 {count} 个 root 所属应用程序包请求管理员权限...
+cli.audit.invalid_sig_entries	{count} 条无效签名记录	{count} 条无效签名记录
+cli.slim.sudo_prompt	[sudo] 请输入管理员密码以精简 {count} 个 root 所属应用程序包： 	[sudo] 请输入管理员密码以精简 {count} 个 root 所属应用程序包： 
+cli.slim.requires_admin	对 {count} 个 root 所属应用程序包执行 slim --apply 需要管理员权限；请在交互式终端中运行或使用 --password-stdin -y	对 {count} 个 root 所属应用程序包执行 slim --apply 需要管理员权限；请在交互式终端中运行或使用 --password-stdin -y
+cli.unit.attempted_pids	{count} 个尝试的 PID	{count} 个尝试的 PID
+cli.unit.events	{count} 条事件	{count} 条事件
+cli.unit.matches	{count} 个匹配项	{count} 个匹配项
+cli.unit.groups	{count} 组	{count} 组
+cli.unit.dirs	{count} 个目录	{count} 个目录
+cli.unit.empty_dirs	{count} 个空目录	{count} 个空目录
+cli.unit.broken_symlinks	{count} 个失效符号链接	{count} 个失效符号链接
+cli.unit.commands	{count} 条命令	{count} 条命令
+cli.unit.jobs	{count} 个任务	{count} 个任务
+cli.unit.models	{count} 个模型	{count} 个模型
+cli.unit.repos	{count} 个 Git 仓库	{count} 个 Git 仓库
+cli.unit.paths	{count} 条路径	{count} 条路径
+cli.unit.domains	{count} 个域名	{count} 个域名
+cli.unit.excludes	{count} 条配置排除项	{count} 条配置排除项
+cli.unit.errors	{count} 个错误	{count} 个错误
+cli.unit.worktrees	{count} 个陈旧/孤立 Git worktree	{count} 个陈旧/孤立 Git worktree
+cli.unit.copies	{count} 个副本	{count} 个副本
+cli.unit.instances	{count} 个实例	{count} 个实例
+cli.unit.actions	{count} 项操作	{count} 项操作
+cli.unit.admin_items	{count} 个需要管理员权限的项目	{count} 个需要管理员权限的项目
+cli.unit.elevated_items	{count} 个提权项目	{count} 个提权项目
+cli.unit.outdated_packages	{count} 个可更新包	{count} 个可更新包
+cli.unit.remnants	{count} 个残留项	{count} 个残留项
+cli.unit.extensions	{count} 个扩展	{count} 个扩展
+cli.unit.packages_dev	{count} 个安装包	{count} 个安装包
+cli.unit.file_noun	文件	文件
+cli.unit.snapshots	{count} 个快照	{count} 个快照
+cli.unit.ranges	{count} 个区间	{count} 个区间
+cli.unit.bins	{count} 个二进制文件	{count} 个二进制文件
+cli.unit.tracks	{count} 条轨道	{count} 条轨道
+cli.unit.attempted_targets	{count} 个尝试目标	{count} 个尝试目标
+cli.unit.external_rules	{count} 条外部数据雕刻规则	{count} 条外部数据雕刻规则
+cli.unit.clusters	{count} 个簇	{count} 个簇
+cli.policy.diff_header	策略差异 [{scope}]（{path}）：{count} 项有效变更	策略差异 [{scope}]（{path}）：{count} 项有效变更
+cli.fleet.proposals_header	集群清理提案：来自 {reachable}/{total} 台主机的 {count} 项提案	集群清理提案：来自 {reachable}/{total} 台主机的 {count} 项提案
+cli.fleet.import_header	集群清单导入：已导入 {count} 台主机（总计={total}）-> {path}	集群清单导入：已导入 {count} 台主机（总计={total}）-> {path}
