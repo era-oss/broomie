@@ -153,8 +153,15 @@ fn v100_prometheus_http_metrics_methods_and_clean_cancellation_shutdown() -> Tes
             send_http_request(addr, b"GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await?;
         assert!(ok_resp.starts_with("HTTP/1.1 200 OK\r\n"), "{ok_resp}");
 
-        let not_found_resp =
+        let healthz_resp =
             send_http_request(addr, b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await?;
+        assert!(
+            healthz_resp.starts_with("HTTP/1.1 200 OK\r\n"),
+            "{healthz_resp}"
+        );
+
+        let not_found_resp =
+            send_http_request(addr, b"GET /unknown HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await?;
         assert!(
             not_found_resp.starts_with("HTTP/1.1 404 Not Found\r\n"),
             "{not_found_resp}"

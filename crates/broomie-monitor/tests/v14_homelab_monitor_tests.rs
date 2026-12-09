@@ -245,10 +245,28 @@ fn live_localhost_prometheus_server_serves_metrics_404_405_and_shuts_down() {
         let (_, head_body) = head_resp.split_once("\r\n\r\n").expect("http separator");
         assert!(head_body.is_empty(), "HEAD must not emit body");
 
-        // 3. GET /other -> 404 Not Found
-        let not_found_resp = send_raw_http(
+        // 3. GET /healthz & /readyz -> 200 OK; GET /other -> 404 Not Found
+        let healthz_resp = send_raw_http(
             addr,
             b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            healthz_resp.starts_with("HTTP/1.1 200 OK\r\n"),
+            "{healthz_resp}"
+        );
+        let readyz_resp = send_raw_http(
+            addr,
+            b"GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            readyz_resp.starts_with("HTTP/1.1 200 OK\r\n"),
+            "{readyz_resp}"
+        );
+        let not_found_resp = send_raw_http(
+            addr,
+            b"GET /unknown HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
         )
         .await;
         assert!(
