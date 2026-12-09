@@ -676,8 +676,17 @@ pub fn tui_ui_tick_interval(state: &AppState) -> Duration {
 
 /// Runs the interactive 9-tab Ratatui TUI until the user exits (`q` / `Ctrl+C`).
 pub async fn run_tui(
+    backend: Arc<dyn CoreBackend>,
+    initial_tab: Option<TabId>,
+) -> Result<(), TuiError> {
+    run_tui_with_language(backend, initial_tab, None).await
+}
+
+/// Runs the interactive Ratatui TUI with an optional initial language override (`--lang` / env).
+pub async fn run_tui_with_language(
     mut backend: Arc<dyn CoreBackend>,
     initial_tab: Option<TabId>,
+    lang_override: Option<broomie_core::Language>,
 ) -> Result<(), TuiError> {
     let mut guard = TerminalGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
@@ -692,14 +701,13 @@ pub async fn run_tui(
     #[cfg(not(unix))]
     let mut sigint = ();
 
-    let mut state = AppState::new(
-        backend.profile(),
-        backend.config(),
-        backend.paths(),
-        initial_tab,
-    )
-    .with_runtime_info(backend.runtime_info())
-    .with_read_only(backend.is_read_only());
+    let mut cfg = backend.config();
+    if let Some(lang) = lang_override {
+        cfg.lang = lang;
+    }
+    let mut state = AppState::new(backend.profile(), cfg, backend.paths(), initial_tab)
+        .with_runtime_info(backend.runtime_info())
+        .with_read_only(backend.is_read_only());
     record_breadcrumb(BreadcrumbKind::Lifecycle, "tui.startup");
 
     let (core_tx, mut core_rx) = mpsc::channel::<TaggedCoreMsg>(128);

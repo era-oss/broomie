@@ -1,9 +1,123 @@
 use std::io::Write;
 
 use broomie_core::BroomieError;
+use broomie_i18n::{Language, detect_system_language, tr, tr_fmt, tr_plural, tr_plural_fmt};
 use miette::IntoDiagnostic;
 use serde::Serialize;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+tokio::task_local! {
+    /// Active UI/CLI output language for the current CLI command invocation.
+    pub static CLI_LANG: Language;
+}
+
+/// Returns the active [`Language`] for the current CLI task (defaults to [`Language::En`]).
+#[must_use]
+pub fn current_cli_lang() -> Language {
+    CLI_LANG.try_with(|l| *l).unwrap_or(Language::En)
+}
+
+/// Looks up a localized CLI string for [`current_cli_lang`].
+#[allow(dead_code)]
+#[must_use]
+pub fn cli_tr(key: &str) -> &'static str {
+    tr(current_cli_lang(), key)
+}
+
+/// Formats a localized CLI template for [`current_cli_lang`].
+#[allow(dead_code)]
+#[must_use]
+pub fn cli_tr_fmt(key: &str, args: &[(&str, &str)]) -> String {
+    tr_fmt(current_cli_lang(), key, args)
+}
+
+/// Looks up a pluralized localized CLI string for [`current_cli_lang`].
+#[allow(dead_code)]
+#[must_use]
+pub fn cli_tr_plural(key: &str, count: usize) -> &'static str {
+    tr_plural(current_cli_lang(), key, count)
+}
+
+/// Formats a pluralized localized CLI template for [`current_cli_lang`].
+#[allow(dead_code)]
+#[must_use]
+pub fn cli_tr_plural_fmt(key: &str, count: usize, args: &[(&str, &str)]) -> String {
+    tr_plural_fmt(current_cli_lang(), key, count, args)
+}
+
+fn is_c_or_posix_locale(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let first = trimmed.split(':').next().unwrap_or("").trim();
+    let base = first.split(['.', '@']).next().unwrap_or("").trim();
+    base.eq_ignore_ascii_case("c") || base.eq_ignore_ascii_case("posix")
+}
+
+/// Resolves the effective CLI output language from `--lang`, `BROOMIE_LANG`, `LC_ALL`,
+/// optional loaded config language, `LC_MESSAGES` / `LANG`, and OS locale detection.
+///
+/// `LC_ALL=C` / `POSIX` (including `C.UTF-8`) enforces a script-safe [`Language::En`] default.
+#[must_use]
+pub fn resolve_cli_language_from_env<F>(
+    cli_lang: Option<Language>,
+    config_lang: Option<Language>,
+    mut get_var: F,
+    os_fallback: Language,
+) -> Language
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    if let Some(lang) = cli_lang {
+        return lang;
+    }
+    if let Some(raw) = get_var("BROOMIE_LANG") {
+        if is_c_or_posix_locale(&raw) {
+            return Language::En;
+        }
+        if let Some(lang) = Language::from_code(&raw) {
+            return lang;
+        }
+    }
+    if let Some(raw) = get_var("LC_ALL")
+        && !raw.trim().is_empty()
+    {
+        if is_c_or_posix_locale(&raw) {
+            return Language::En;
+        }
+        if let Some(lang) = Language::from_code(&raw) {
+            return lang;
+        }
+    }
+    if let Some(lang) = config_lang {
+        return lang;
+    }
+    for key in ["LC_MESSAGES", "LANG"] {
+        if let Some(raw) = get_var(key)
+            && !raw.trim().is_empty()
+        {
+            if is_c_or_posix_locale(&raw) {
+                return Language::En;
+            }
+            if let Some(lang) = Language::from_code(&raw) {
+                return lang;
+            }
+        }
+    }
+    os_fallback
+}
+
+/// Resolves the effective CLI output language using the process environment and OS locale.
+#[must_use]
+pub fn resolve_cli_language(cli_lang: Option<Language>, config_lang: Option<Language>) -> Language {
+    resolve_cli_language_from_env(
+        cli_lang,
+        config_lang,
+        |k| std::env::var(k).ok(),
+        detect_system_language(),
+    )
+}
 
 /// Semantic CLI process exit codes aligned with machine-readable automation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +210,7 @@ pub struct CliRuntimeOptions {
     pub quiet: bool,
     pub verbose: u8,
     pub no_color: bool,
+    pub lang: Language,
 }
 
 /// Returns `true` when ANSI color output should be suppressed via `--no-color` or `NO_COLOR`.
@@ -167,19 +282,18 @@ pub fn write_json_error_envelope(
     out.flush()
 }
 
-/// Formats a byte count into human-readable binary units (`B`, `KiB`, `MiB`, `GiB`, `TiB`).
+/// Formats a byte count into human-readable binary units (`B`, `KiB`, `MiB`, `GiB`, `TiB`, `PiB`)
+/// using [`broomie_i18n::format_bytes`] for the active CLI language.
+#[must_use]
 pub fn format_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    if bytes < 1024 {
-        return format!("{bytes} B");
-    }
-    let mut val = bytes as f64;
-    let mut idx = 0;
-    while val >= 1024.0 && idx < UNITS.len() - 1 {
-        val /= 1024.0;
-        idx += 1;
-    }
-    format!("{val:.1} {}", UNITS[idx])
+    broomie_i18n::format_bytes(current_cli_lang(), bytes)
+}
+
+/// Formats an integer with locale-appropriate grouping for the active CLI language.
+#[allow(dead_code)]
+#[must_use]
+pub fn format_number<N: broomie_i18n::LocaleInteger>(n: N) -> String {
+    broomie_i18n::format_number(current_cli_lang(), n)
 }
 
 /// Formats a duration in seconds as a concise human-readable string.
@@ -279,5 +393,95 @@ mod tests {
         assert_eq!(trunc_emoji, "🧹b…");
         assert!(trunc_emoji.width() <= 4);
         assert_eq!(pad_display("🧹", 5).width(), 5);
+    }
+
+    #[test]
+    fn resolve_cli_language_respects_precedence_and_c_locale_safety() {
+        use super::{Language, resolve_cli_language_from_env};
+
+        // Explicit --lang flag overrides everything
+        assert_eq!(
+            resolve_cli_language_from_env(
+                Some(Language::Vi),
+                Some(Language::En),
+                |k| match k {
+                    "BROOMIE_LANG" => Some("en".to_string()),
+                    "LC_ALL" => Some("C".to_string()),
+                    _ => None,
+                },
+                Language::En,
+            ),
+            Language::Vi
+        );
+
+        // BROOMIE_LANG overrides LC_ALL and config_lang
+        assert_eq!(
+            resolve_cli_language_from_env(
+                None,
+                Some(Language::En),
+                |k| match k {
+                    "BROOMIE_LANG" => Some("vi".to_string()),
+                    "LC_ALL" => Some("C".to_string()),
+                    _ => None,
+                },
+                Language::En,
+            ),
+            Language::Vi
+        );
+
+        // LC_ALL=C forces English even when config.toml or LANG is Vietnamese
+        assert_eq!(
+            resolve_cli_language_from_env(
+                None,
+                Some(Language::Vi),
+                |k| match k {
+                    "LC_ALL" => Some("C".to_string()),
+                    "LANG" => Some("vi_VN.UTF-8".to_string()),
+                    _ => None,
+                },
+                Language::Vi,
+            ),
+            Language::En
+        );
+        assert_eq!(
+            resolve_cli_language_from_env(
+                None,
+                Some(Language::Vi),
+                |k| match k {
+                    "LC_ALL" => Some("C.UTF-8".to_string()),
+                    _ => None,
+                },
+                Language::Vi,
+            ),
+            Language::En
+        );
+
+        // Explicit config_lang wins over host LANG when BROOMIE_LANG/LC_ALL unset
+        assert_eq!(
+            resolve_cli_language_from_env(
+                None,
+                Some(Language::Vi),
+                |k| match k {
+                    "LANG" => Some("en_US.UTF-8".to_string()),
+                    _ => None,
+                },
+                Language::En,
+            ),
+            Language::Vi
+        );
+
+        // When config_lang is None, LC_MESSAGES/LANG and OS fallback apply
+        assert_eq!(
+            resolve_cli_language_from_env(
+                None,
+                None,
+                |k| match k {
+                    "LANG" => Some("vi_VN.UTF-8".to_string()),
+                    _ => None,
+                },
+                Language::En,
+            ),
+            Language::Vi
+        );
     }
 }

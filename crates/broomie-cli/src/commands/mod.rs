@@ -63,7 +63,9 @@ use tokio_util::sync::CancellationToken;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::cli::{Cli, Commands, DaemonSubcommand, ReportFormatArg};
-use crate::output::{CliExitError, CliRuntimeOptions, effective_no_color};
+use crate::output::{
+    CLI_LANG, CliExitError, CliRuntimeOptions, effective_no_color, resolve_cli_language,
+};
 
 /// Policy governing interactive confirmation prompts for destructive operations.
 #[derive(Debug, Clone)]
@@ -544,10 +546,15 @@ pub async fn execute_cli_with_policies(
     password: &PasswordPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
-    Box::pin(execute_cli_with_policies_inner(
-        cli, backend, confirm, password, out,
-    ))
-    .await
+    let lang = resolve_cli_language(cli.lang.map(Into::into), Some(backend.config().lang));
+    CLI_LANG
+        .scope(
+            lang,
+            Box::pin(execute_cli_with_policies_inner(
+                cli, backend, confirm, password, out,
+            )),
+        )
+        .await
 }
 
 async fn execute_cli_with_policies_inner(
@@ -559,11 +566,13 @@ async fn execute_cli_with_policies_inner(
 ) -> miette::Result<()> {
     let standalone = cli.standalone;
     let json = cli.json;
+    let lang = resolve_cli_language(cli.lang.map(Into::into), Some(backend.config().lang));
     let runtime_opts = CliRuntimeOptions {
         json: cli.json,
         quiet: cli.quiet,
         verbose: cli.verbose,
         no_color: effective_no_color(cli.no_color),
+        lang,
     };
     match cli.command {
         None => {
@@ -574,7 +583,7 @@ async fn execute_cli_with_policies_inner(
                 )
                 .into());
             }
-            broomie_tui::run_tui(backend, None)
+            broomie_tui::run_tui_with_language(backend, None, Some(lang))
                 .await
                 .map_err(|e| miette!("{e}"))
         }
@@ -587,7 +596,7 @@ async fn execute_cli_with_policies_inner(
                     )
                     .into());
                 }
-                broomie_tui::run_tui(backend, Some(TabId::Monitor))
+                broomie_tui::run_tui_with_language(backend, Some(TabId::Monitor), Some(lang))
                     .await
                     .map_err(|e| miette!("{e}"))
             } else {

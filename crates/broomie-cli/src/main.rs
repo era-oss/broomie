@@ -21,8 +21,8 @@ use tracing_subscriber::prelude::*;
 use crate::cli::{Cli, Commands, DaemonSubcommand, RecoverSubcommand};
 use crate::commands::{command_supports_update_notice, execute_cli, execute_detached_scan};
 use crate::output::{
-    CliExitCode, CliRuntimeOptions, classify_error_report, effective_no_color,
-    write_json_error_envelope,
+    CLI_LANG, CliExitCode, CliRuntimeOptions, classify_error_report, effective_no_color,
+    resolve_cli_language, write_json_error_envelope,
 };
 
 fn init_tracing(paths: Option<&StandardPaths>, stderr_only: bool, opts: CliRuntimeOptions) {
@@ -106,10 +106,12 @@ fn try_open_log_file(log_path: &Path) -> Option<std::fs::File> {
         .ok()
 }
 
-fn raw_args_flags() -> (bool, bool) {
+fn raw_args_flags() -> (bool, bool, Option<broomie_i18n::Language>) {
     let mut json = false;
     let mut no_color = false;
-    for arg in std::env::args_os().skip(1) {
+    let mut lang = None;
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
         if arg == "--" {
             break;
         }
@@ -117,12 +119,22 @@ fn raw_args_flags() -> (bool, bool) {
             json = true;
         } else if arg == "--no-color" {
             no_color = true;
+        } else if arg == "--lang" {
+            if let Some(next_val) = args.next()
+                && let Some(s) = next_val.to_str()
+            {
+                lang = broomie_i18n::Language::from_code(s);
+            }
+        } else if let Some(s) = arg.to_str()
+            && let Some(raw_lang) = s.strip_prefix("--lang=")
+        {
+            lang = broomie_i18n::Language::from_code(raw_lang);
         }
     }
-    (json, effective_no_color(no_color))
+    (json, effective_no_color(no_color), lang)
 }
 
-fn exit_with_report(report: miette::Report, json: bool) -> ! {
+fn exit_with_report(report: miette::Report, json: bool, lang: broomie_i18n::Language) -> ! {
     let (code, err_code, message) = classify_error_report(&report);
     let mut stderr = std::io::stderr();
     if json {
@@ -133,7 +145,11 @@ fn exit_with_report(report: miette::Report, json: bool) -> ! {
             &message,
         ));
     } else {
-        drop(writeln!(stderr, "Error: {report:?}"));
+        let prefix = match lang {
+            broomie_i18n::Language::En => "Error",
+            broomie_i18n::Language::Vi => "Lỗi",
+        };
+        drop(writeln!(stderr, "{prefix}: {report:?}"));
     }
     drop(stderr.flush());
     std::process::exit(code.as_i32());
@@ -141,7 +157,8 @@ fn exit_with_report(report: miette::Report, json: bool) -> ! {
 
 fn main() {
     init_startup_exe();
-    let (pre_json, pre_no_color) = raw_args_flags();
+    let (pre_json, pre_no_color, pre_lang) = raw_args_flags();
+    let fallback_lang = resolve_cli_language(pre_lang, None);
 
     let mut cmd = Cli::command();
     if pre_no_color {
@@ -186,11 +203,13 @@ fn main() {
     };
 
     let json = cli.json;
+    let resolved_lang = resolve_cli_language(cli.lang.map(Into::into), None);
     let runtime_opts = CliRuntimeOptions {
         json: cli.json,
         quiet: cli.quiet,
         verbose: cli.verbose,
         no_color: effective_no_color(cli.no_color),
+        lang: resolved_lang,
     };
 
     if let Some(Commands::Completions(args)) = cli.command {
@@ -203,15 +222,17 @@ fn main() {
     if let Some(Commands::Manpage) = cli.command {
         let mut stdout = std::io::stdout();
         if let Err(err) = commands::manpage::write_manpage(&mut stdout) {
-            exit_with_report(err, json);
+            exit_with_report(err, json, resolved_lang);
         }
         return;
     }
 
     if let Some(Commands::SecretRun(args)) = cli.command {
-        let status = match commands::secret_run::run_secret_run(args) {
+        let status = match CLI_LANG
+            .sync_scope(resolved_lang, || commands::secret_run::run_secret_run(args))
+        {
             Ok(status) => status,
-            Err(err) => exit_with_report(err, json),
+            Err(err) => exit_with_report(err, json, resolved_lang),
         };
         if status.success() {
             return;
@@ -238,7 +259,7 @@ fn main() {
         .into_diagnostic()
     {
         Ok(rt) => rt,
-        Err(err) => exit_with_report(err, json),
+        Err(err) => exit_with_report(err, json, fallback_lang),
     };
     let res = rt.block_on(async_main(cli, runtime_opts));
     if is_tui {
@@ -247,7 +268,7 @@ fn main() {
         rt.shutdown_timeout(std::time::Duration::from_millis(200));
     }
     if let Err(err) = res {
-        exit_with_report(err, json);
+        exit_with_report(err, json, resolved_lang);
     }
 }
 
@@ -318,11 +339,26 @@ async fn async_main(cli: Cli, opts: CliRuntimeOptions) -> miette::Result<()> {
     }
 
     if let Some(Commands::Daemon(daemon_args)) = cli.command {
-        commands::daemon::run_daemon_command(daemon_args, opts.json, &mut stdout).await?;
-        if notify_eligible && let Some(ref p) = paths {
-            commands::status::maybe_emit_cli_update_notice(true, p, &PlatformProfile::detect())
-                .await;
-        }
+        let config_lang = paths.as_ref().and_then(|p| {
+            broomie_core::BroomieConfig::load_or_default_read_only(p)
+                .ok()
+                .map(|c| c.lang)
+        });
+        let lang = resolve_cli_language(cli.lang.map(Into::into), config_lang);
+        CLI_LANG
+            .scope(lang, async {
+                commands::daemon::run_daemon_command(daemon_args, opts.json, &mut stdout).await?;
+                if notify_eligible && let Some(ref p) = paths {
+                    commands::status::maybe_emit_cli_update_notice(
+                        true,
+                        p,
+                        &PlatformProfile::detect(),
+                    )
+                    .await;
+                }
+                Ok::<(), miette::Report>(())
+            })
+            .await?;
         return Ok(());
     }
 
@@ -337,11 +373,26 @@ async fn async_main(cli: Cli, opts: CliRuntimeOptions) -> miette::Result<()> {
                     || matches!(&r.command, RecoverSubcommand::Ddrescue(i) if i.detach)
         );
     if is_detached_scan {
-        execute_detached_scan(cli, &mut stdout).await?;
-        if notify_eligible && let Some(ref p) = paths {
-            commands::status::maybe_emit_cli_update_notice(true, p, &PlatformProfile::detect())
-                .await;
-        }
+        let config_lang = paths.as_ref().and_then(|p| {
+            broomie_core::BroomieConfig::load_or_default_read_only(p)
+                .ok()
+                .map(|c| c.lang)
+        });
+        let lang = resolve_cli_language(cli.lang.map(Into::into), config_lang);
+        CLI_LANG
+            .scope(lang, async {
+                execute_detached_scan(cli, &mut stdout).await?;
+                if notify_eligible && let Some(ref p) = paths {
+                    commands::status::maybe_emit_cli_update_notice(
+                        true,
+                        p,
+                        &PlatformProfile::detect(),
+                    )
+                    .await;
+                }
+                Ok::<(), miette::Report>(())
+            })
+            .await?;
         return Ok(());
     }
 
@@ -361,11 +412,21 @@ async fn async_main(cli: Cli, opts: CliRuntimeOptions) -> miette::Result<()> {
     let backend = connect_or_fallback(force_standalone, client_kind)
         .await
         .into_diagnostic()?;
+    let cli_lang_override = cli.lang.map(Into::into);
+    let effective_lang = resolve_cli_language(cli_lang_override, Some(backend.config().lang));
     execute_cli(cli, backend.clone(), &mut stdout).await?;
     if notify_eligible {
         let backend_paths = backend.paths();
         let backend_profile = backend.profile();
-        commands::status::maybe_emit_cli_update_notice(true, &backend_paths, &backend_profile)
+        CLI_LANG
+            .scope(
+                effective_lang,
+                commands::status::maybe_emit_cli_update_notice(
+                    true,
+                    &backend_paths,
+                    &backend_profile,
+                ),
+            )
             .await;
     }
     Ok(())

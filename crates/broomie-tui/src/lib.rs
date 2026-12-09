@@ -28,8 +28,8 @@ pub use app::{
     UninstallLeftoverChoice, UninstallReviewState, UpgradeManagerFilter, classify_cloud_provider,
     classify_dev_ecosystem, cleaner_category_rank, copy_to_clipboard, copy_to_clipboard_with,
     format_elapsed_compact, format_filtered_diagnostic_report, format_selected_diagnostic_report,
-    is_user_cache_clean_item, redact_diagnostic_text, render_app, run_tui, suspend_for_elevation,
-    suspend_for_elevation_with_runner, take_post_event_commands,
+    is_user_cache_clean_item, redact_diagnostic_text, render_app, run_tui, run_tui_with_language,
+    suspend_for_elevation, suspend_for_elevation_with_runner, take_post_event_commands,
 };
 pub use components::toasts::ToastNotification;
 pub use components::widgets::{
