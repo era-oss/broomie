@@ -7,7 +7,9 @@ use miette::{IntoDiagnostic, miette};
 
 use crate::cli::{SleepArgs, SleepSubcommand};
 use crate::commands::{ConfirmPolicy, run_command};
-use crate::output::{format_bytes, pad_display, write_json};
+use crate::output::{
+    CliExitError, cli_tr, cli_tr_fmt, format_bytes, format_number, pad_display, write_json,
+};
 
 /// Dispatches `broomie sleep <list|sleep|wake>`.
 pub async fn run_sleep(
@@ -51,7 +53,15 @@ async fn run_sleep_list(
             CoreEvent::AppSleepStatesReady(list) => Some(list),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit AppSleepStatesReady event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "AppSleepStatesReady")],
+                )
+            )
+        })?;
 
     if json {
         return write_json(out, &states);
@@ -114,11 +124,17 @@ async fn run_sleep_app(
     }
 
     if !dry_run && !yes {
-        let prompt = format!(
-            "Pause application `{display_name}` (app_id: `{app_id}`, pids: {pids:?}) using reversible sleep?"
+        let pids_str = format!("{pids:?}");
+        let prompt = cli_tr_fmt(
+            "cli.sleep.sleep_prompt",
+            &[
+                ("name", &display_name),
+                ("id", &app_id),
+                ("pids", &pids_str),
+            ],
         );
-        if !confirm.confirm_action(&prompt, "app sleep")? {
-            return Err(miette!("app sleep aborted by user"));
+        if !confirm.confirm_action(&prompt, cli_tr("cli.sleep.sleep_action"))? {
+            return Err(CliExitError::cancelled(cli_tr("cli.sleep.sleep_aborted")).into());
         }
     }
 
@@ -139,7 +155,15 @@ async fn run_sleep_app(
             CoreEvent::AppSleepUpdated(r) => Some(*r),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit AppSleepUpdated event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "AppSleepUpdated")],
+                )
+            )
+        })?;
 
     if json {
         return write_json(out, &record);
@@ -158,9 +182,9 @@ async fn run_wake_app(
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     if !dry_run && !yes {
-        let prompt = format!("Resume sleeping application `{app_id}`?");
-        if !confirm.confirm_action(&prompt, "app wake")? {
-            return Err(miette!("app wake aborted by user"));
+        let prompt = cli_tr_fmt("cli.sleep.wake_prompt", &[("id", &app_id)]);
+        if !confirm.confirm_action(&prompt, cli_tr("cli.sleep.wake_action"))? {
+            return Err(CliExitError::cancelled(cli_tr("cli.sleep.wake_aborted")).into());
         }
     }
 
@@ -171,7 +195,15 @@ async fn run_wake_app(
             CoreEvent::AppSleepUpdated(r) => Some(*r),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit AppSleepUpdated event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "AppSleepUpdated")],
+                )
+            )
+        })?;
 
     if json {
         return write_json(out, &record);
@@ -183,13 +215,18 @@ async fn run_wake_app(
 fn write_sleep_record_human(out: &mut dyn Write, rec: &AppSleepStateRecord) -> miette::Result<()> {
     writeln!(
         out,
-        "App Sleep: {} ({}) | state={} | platform={} | est_ram={} | pids={}",
-        rec.display_name,
-        rec.app_id,
-        rec.state,
-        rec.platform,
-        format_bytes(rec.estimated_ram_bytes),
-        rec.suspended_pids_json
+        "{}",
+        cli_tr_fmt(
+            "cli.sleep.record_line",
+            &[
+                ("name", &rec.display_name),
+                ("id", &rec.app_id),
+                ("state", &rec.state),
+                ("platform", &rec.platform),
+                ("ram", &format_bytes(rec.estimated_ram_bytes)),
+                ("pids", &rec.suspended_pids_json),
+            ],
+        )
     )
     .into_diagnostic()?;
     Ok(())
@@ -199,16 +236,28 @@ fn write_sleep_states_human(
     out: &mut dyn Write,
     states: &[AppSleepStateRecord],
 ) -> miette::Result<()> {
-    writeln!(out, "Application Sleep States ({})", states.len()).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.sleep.list_title",
+            &[("count", &format_number(states.len()))],
+        )
+    )
+    .into_diagnostic()?;
     if states.is_empty() {
-        writeln!(out, "(no sleeping or woken application records)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.sleep.list_empty")).into_diagnostic()?;
         return Ok(());
     }
 
     writeln!(
         out,
-        "{:<24} {:<20} {:<12} {:>10}  PIDS",
-        "APP ID", "DISPLAY NAME", "STATE", "EST RAM"
+        "{} {} {} {:>10}  {}",
+        pad_display(cli_tr("cli.sleep.col_app_id"), 24),
+        pad_display(cli_tr("cli.sleep.col_display_name"), 20),
+        pad_display(cli_tr("cli.sleep.col_state"), 12),
+        cli_tr("cli.sleep.col_est_ram"),
+        cli_tr("cli.sleep.col_pids"),
     )
     .into_diagnostic()?;
     for rec in states {

@@ -8,21 +8,24 @@ use miette::{IntoDiagnostic, miette};
 use zeroize::Zeroizing;
 
 use crate::cli::SecretRunArgs;
+use crate::output::{cli_tr, cli_tr_fmt};
 
 /// Validates an environment variable name against `^[A-Za-z_][A-Za-z0-9_]*$`.
 pub fn validate_env_var_name(name: &str) -> miette::Result<()> {
     let mut bytes = name.bytes();
     let Some(first) = bytes.next() else {
-        return Err(miette!("environment variable name cannot be empty"));
+        return Err(miette!("{}", cli_tr("cli.secret_run.empty_env_name")));
     };
     if !(first.is_ascii_alphabetic() || first == b'_') {
         return Err(miette!(
-            "invalid environment variable name '{name}': must match [A-Za-z_][A-Za-z0-9_]*"
+            "{}",
+            cli_tr_fmt("cli.secret_run.invalid_env_name", &[("name", name)])
         ));
     }
     if !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_') {
         return Err(miette!(
-            "invalid environment variable name '{name}': must match [A-Za-z_][A-Za-z0-9_]*"
+            "{}",
+            cli_tr_fmt("cli.secret_run.invalid_env_name", &[("name", name)])
         ));
     }
     Ok(())
@@ -72,7 +75,15 @@ pub fn run_secret_run_with_backend(
                 tokio::select! {
                     join_res = &mut wait_handle => {
                         return join_res
-                            .map_err(|e| miette!("secret-run wait task panicked: {e}"))?
+                            .map_err(|e| {
+                                miette!(
+                                    "{}",
+                                    cli_tr_fmt(
+                                        "cli.secret_run.wait_panicked",
+                                        &[("error", &e.to_string())],
+                                    )
+                                )
+                            })?
                             .into_diagnostic();
                     }
                     _ = sigterm.recv() => {
@@ -101,7 +112,15 @@ pub fn run_secret_run_with_backend(
                 tokio::select! {
                     join_res = &mut wait_handle => {
                         return join_res
-                            .map_err(|e| miette!("secret-run wait task panicked: {e}"))?
+                            .map_err(|e| {
+                                miette!(
+                                    "{}",
+                                    cli_tr_fmt(
+                                        "cli.secret_run.wait_panicked",
+                                        &[("error", &e.to_string())],
+                                    )
+                                )
+                            })?
                             .into_diagnostic();
                     }
                     _ = tokio::signal::ctrl_c() => {
@@ -120,16 +139,27 @@ fn prepare_secret_run_command(
     stdout_cfg: Stdio,
     stderr_cfg: Stdio,
 ) -> miette::Result<Command> {
-    validate_keychain_identifier(&args.service)
-        .map_err(|e| miette!("invalid --service identifier: {e}"))?;
-    validate_keychain_identifier(&args.key)
-        .map_err(|e| miette!("invalid --key identifier: {e}"))?;
+    validate_keychain_identifier(&args.service).map_err(|e| {
+        miette!(
+            "{}",
+            cli_tr_fmt(
+                "cli.secret_run.invalid_service",
+                &[("error", &e.to_string())]
+            )
+        )
+    })?;
+    validate_keychain_identifier(&args.key).map_err(|e| {
+        miette!(
+            "{}",
+            cli_tr_fmt("cli.secret_run.invalid_key", &[("error", &e.to_string())])
+        )
+    })?;
 
     let env_var = args.env_var.as_deref().unwrap_or(&args.key);
     validate_env_var_name(env_var)?;
 
     let Some(program) = args.command.first().filter(|p| !p.is_empty()) else {
-        return Err(miette!("secret-run requires a target command after `--`"));
+        return Err(miette!("{}", cli_tr("cli.secret_run.missing_command")));
     };
     let cmd_args = &args.command[1..];
 
@@ -137,24 +167,34 @@ fn prepare_secret_run_command(
         .get_secret(&args.service, &args.key)
         .map_err(|e| {
             miette!(
-                "keychain lookup failed for service '{}' key '{}': {e}",
-                args.service,
-                args.key
+                "{}",
+                cli_tr_fmt(
+                    "cli.secret_run.lookup_failed",
+                    &[
+                        ("service", &args.service),
+                        ("key", &args.key),
+                        ("error", &e.to_string()),
+                    ],
+                )
             )
         })?
         .ok_or_else(|| {
             miette!(
-                "no secret found in keychain for service '{}' key '{}'",
-                args.service,
-                args.key
+                "{}",
+                cli_tr_fmt(
+                    "cli.secret_run.not_found",
+                    &[("service", &args.service), ("key", &args.key)],
+                )
             )
         })?;
 
     if secret.contains('\0') {
         return Err(miette!(
-            "keychain secret for service '{}' key '{}' contains an invalid NUL byte",
-            args.service,
-            args.key
+            "{}",
+            cli_tr_fmt(
+                "cli.secret_run.invalid_nul_byte",
+                &[("service", &args.service), ("key", &args.key)],
+            )
         ));
     }
 
@@ -183,5 +223,13 @@ pub(crate) fn spawn_secret_run_with_stdio(
     let child_res = cmd.spawn();
     drop(cmd);
 
-    child_res.map_err(|e| miette!("failed to spawn wrapped command '{program}': {e}"))
+    child_res.map_err(|e| {
+        miette!(
+            "{}",
+            cli_tr_fmt(
+                "cli.secret_run.spawn_failed",
+                &[("program", &program), ("error", &e.to_string())],
+            )
+        )
+    })
 }

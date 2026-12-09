@@ -8,12 +8,16 @@ use broomie_core::{
     diagnostic_reports_dir, format_bundle_report, global_breadcrumbs, redact_diagnostic_text,
     save_diagnostic_report_to_dir,
 };
+use broomie_i18n::format_datetime_secs;
 use miette::{IntoDiagnostic, miette};
 use serde::Serialize;
 
 use crate::cli::{DiagnosticsArgs, DiagnosticsSubcommand};
 use crate::commands::{ConfirmPolicy, resolve_cwd_path, run_command};
-use crate::output::{CliExitError, pad_display, write_json};
+use crate::output::{
+    CliExitError, cli_tr, cli_tr_fmt, cli_tr_plural_fmt, current_cli_lang, format_number,
+    pad_display, write_json,
+};
 
 #[derive(Debug, Clone, Serialize)]
 struct DiagnosticsClearOutput {
@@ -58,7 +62,7 @@ fn parse_level_filter(raw: &str) -> miette::Result<DiagnosticLevel> {
         "info" => Ok(DiagnosticLevel::Info),
         other => Err(CliExitError::usage(
             "invalid_diagnostic_level",
-            format!("unknown diagnostic level '{other}'; expected error, warn, or info"),
+            cli_tr_fmt("cli.diagnostics.invalid_level", &[("value", other)]),
         )
         .into()),
     }
@@ -75,7 +79,15 @@ async fn fetch_diagnostic_logs(
             CoreEvent::DiagnosticLogsReady(list) => Some(list),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit DiagnosticLogsReady event"))
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "DiagnosticLogsReady")],
+                )
+            )
+        })
 }
 
 async fn run_diagnostics_list(
@@ -95,23 +107,35 @@ async fn run_diagnostics_list(
         return write_json(out, &entries);
     }
 
-    writeln!(out, "Diagnostic Log Entries ({})", entries.len()).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.diagnostics.list_title",
+            &[("count", &format_number(entries.len()))],
+        )
+    )
+    .into_diagnostic()?;
     if entries.is_empty() {
-        writeln!(out, "(no diagnostic entries recorded)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.diagnostics.empty")).into_diagnostic()?;
         return Ok(());
     }
 
     writeln!(
         out,
-        "{:<20} {:<7} {:<24} MESSAGE",
-        "TIMESTAMP", "LEVEL", "SOURCE"
+        "{} {} {} {}",
+        pad_display(cli_tr("cli.diagnostics.col_timestamp"), 24),
+        pad_display(cli_tr("cli.diagnostics.col_level"), 7),
+        pad_display(cli_tr("cli.diagnostics.col_source"), 24),
+        cli_tr("cli.diagnostics.col_message"),
     )
     .into_diagnostic()?;
+    let lang = current_cli_lang();
     for entry in &entries {
         writeln!(
             out,
             "{} {:<7} {} {}",
-            entry.timestamp.format("%Y-%m-%d %H:%M:%S"),
+            pad_display(&format_datetime_secs(lang, entry.timestamp), 24),
             entry.level,
             pad_display(&entry.source, 24),
             entry.message
@@ -130,9 +154,9 @@ async fn run_diagnostics_clear(
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     if !dry_run && !yes {
-        let prompt = "Clear persisted and in-memory diagnostic logs?";
-        if !confirm.confirm_action(prompt, "diagnostics clear")? {
-            return Err(CliExitError::cancelled("diagnostics clear aborted by user").into());
+        let prompt = cli_tr("cli.diagnostics.clear_prompt");
+        if !confirm.confirm_action(prompt, cli_tr("cli.diagnostics.clear_action"))? {
+            return Err(CliExitError::cancelled(cli_tr("cli.diagnostics.clear_aborted")).into());
         }
     }
 
@@ -154,9 +178,9 @@ async fn run_diagnostics_clear(
         return write_json(out, &payload);
     }
     if dry_run {
-        writeln!(out, "[DRY-RUN] Would clear diagnostic logs.").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.diagnostics.clear_dry_run")).into_diagnostic()?;
     } else {
-        writeln!(out, "Diagnostic logs cleared.").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.diagnostics.cleared")).into_diagnostic()?;
     }
     Ok(())
 }
@@ -166,8 +190,11 @@ fn write_bundle_file_atomic(dest: &Path, report: &str) -> miette::Result<()> {
         && meta.file_type().is_symlink()
     {
         return Err(miette!(
-            "refusing to overwrite symlinked diagnostic bundle path '{}'",
-            dest.display()
+            "{}",
+            cli_tr_fmt(
+                "cli.diagnostics.refuse_symlink",
+                &[("path", &dest.display().to_string())],
+            )
         ));
     }
     if let Some(parent) = dest.parent()
@@ -274,12 +301,19 @@ async fn run_diagnostics_bundle(
         return write_json(out, &payload);
     }
 
+    let entries_str = cli_tr_plural_fmt("cli.unit.entries", payload.entry_count, &[]);
+    let bytes_str = cli_tr_plural_fmt("cli.unit.bytes", payload.bytes_written, &[]);
     writeln!(
         out,
-        "Saved redacted diagnostic bundle ({} entry/entries, {} byte(s)) to {}",
-        payload.entry_count,
-        payload.bytes_written,
-        payload.saved_path.display()
+        "{}",
+        cli_tr_fmt(
+            "cli.diagnostics.bundle_saved",
+            &[
+                ("entries", &entries_str),
+                ("bytes", &bytes_str),
+                ("path", &payload.saved_path.display().to_string()),
+            ],
+        )
     )
     .into_diagnostic()?;
     Ok(())

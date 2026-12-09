@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cli::{RadarArgs, RadarSubcommand, ReportArgs, ReportFormatArg};
 use crate::commands::{ConfirmPolicy, run_command};
-use crate::output::{CliExitError, write_json};
+use crate::output::{CliExitError, cli_tr, cli_tr_fmt, cli_tr_plural_fmt, write_json};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotSavedOutput {
@@ -35,7 +35,15 @@ pub async fn run_report(
             CoreEvent::JunkReportReady(r) => Some(r),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit JunkReportReady event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "JunkReportReady")],
+                )
+            )
+        })?;
 
     let effective_format = if json {
         ReportFormatArg::Json
@@ -75,7 +83,15 @@ pub async fn run_radar(
                     CoreEvent::JunkSnapshotSaved { count } => Some(count),
                     _ => None,
                 })
-                .ok_or_else(|| miette!("backend did not emit JunkSnapshotSaved event"))?;
+                .ok_or_else(|| {
+                    miette!(
+                        "{}",
+                        cli_tr_fmt(
+                            "cli.common.missing_backend_event",
+                            &[("event", "JunkSnapshotSaved")],
+                        )
+                    )
+                })?;
 
             if json {
                 return write_json(
@@ -86,7 +102,12 @@ pub async fn run_radar(
                 );
             }
 
-            writeln!(out, "Captured {count} hot-directory snapshot(s).").into_diagnostic()?;
+            writeln!(
+                out,
+                "{}",
+                cli_tr_plural_fmt("cli.radar.snapshots_captured", count, &[])
+            )
+            .into_diagnostic()?;
             Ok(())
         }
         RadarSubcommand::Status => {
@@ -109,16 +130,17 @@ pub async fn run_radar(
                 if uninstall {
                     status.installed = false;
                     status.active = Some(false);
-                    status.detail = format!(
-                        "Dry-run preview: would uninstall Junk Radar timer — {}",
-                        status.detail
-                    );
+                    status.detail =
+                        cli_tr_fmt("cli.radar.dry_run_uninstall", &[("detail", &status.detail)]);
                 } else {
                     status.installed = true;
                     status.interval_minutes = Some(interval.clamp(1, 24 * 60));
-                    status.detail = format!(
-                        "Dry-run preview: would install {}m Junk Radar timer — {}",
-                        interval, status.detail
+                    status.detail = cli_tr_fmt(
+                        "cli.radar.dry_run_install",
+                        &[
+                            ("interval", &interval.to_string()),
+                            ("detail", &status.detail),
+                        ],
                     );
                 }
                 if json {
@@ -130,17 +152,24 @@ pub async fn run_radar(
             if !yes {
                 let (prompt, scope) = if uninstall {
                     (
-                        "Uninstall the Junk Radar background timer?".to_string(),
-                        "radar timer uninstall",
+                        cli_tr("cli.radar.uninstall_prompt").to_string(),
+                        cli_tr("cli.radar.uninstall_action"),
                     )
                 } else {
                     (
-                        format!("Install the Junk Radar background timer ({interval}m)?"),
-                        "radar timer install",
+                        cli_tr_fmt(
+                            "cli.radar.install_prompt",
+                            &[("interval", &interval.to_string())],
+                        ),
+                        cli_tr("cli.radar.install_action"),
                     )
                 };
                 if !confirm.confirm_optional_non_tty(&prompt, scope)? {
-                    return Err(CliExitError::cancelled(format!("{scope} aborted by user")).into());
+                    return Err(CliExitError::cancelled(cli_tr_fmt(
+                        "cli.radar.timer_aborted",
+                        &[("scope", scope)],
+                    ))
+                    .into());
                 }
             }
 
@@ -169,28 +198,82 @@ fn extract_radar_timer_status(events: Vec<CoreEvent>) -> miette::Result<TimerSta
             CoreEvent::RadarTimerUpdated(s) => Some(s),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit RadarTimerUpdated event"))
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "RadarTimerUpdated")],
+                )
+            )
+        })
 }
 
 fn write_radar_timer_human(out: &mut dyn Write, status: &TimerStatus) -> miette::Result<()> {
-    writeln!(out, "Junk Radar Timer Status").into_diagnostic()?;
-    writeln!(out, "  Installed: {}", status.installed).into_diagnostic()?;
+    writeln!(out, "{}", cli_tr("cli.radar.timer_title")).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.radar.field_installed",
+            &[("value", &status.installed.to_string())],
+        )
+    )
+    .into_diagnostic()?;
     if let Some(active) = status.active {
-        writeln!(out, "  Active:    {active}").into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.radar.field_active", &[("value", &active.to_string())])
+        )
+        .into_diagnostic()?;
     }
-    writeln!(out, "  Backend:   {}", status.backend).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt("cli.radar.field_backend", &[("value", &status.backend)])
+    )
+    .into_diagnostic()?;
     if let Some(mins) = status.interval_minutes {
-        writeln!(out, "  Interval:  {mins}m").into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.radar.field_interval", &[("mins", &mins.to_string())])
+        )
+        .into_diagnostic()?;
     }
     if let Some(last) = &status.last_run_at {
-        writeln!(out, "  Last Run:  {last}").into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.radar.field_last_run", &[("value", last)])
+        )
+        .into_diagnostic()?;
     }
     if let Some(next) = &status.next_run_at {
-        writeln!(out, "  Next Run:  {next}").into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.radar.field_next_run", &[("value", next)])
+        )
+        .into_diagnostic()?;
     }
     if let Some(unit) = &status.unit_path {
-        writeln!(out, "  Unit Path: {}", unit.display()).into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt(
+                "cli.radar.field_unit_path",
+                &[("value", &unit.display().to_string())],
+            )
+        )
+        .into_diagnostic()?;
     }
-    writeln!(out, "  Detail:    {}", status.detail).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt("cli.radar.field_detail", &[("value", &status.detail)])
+    )
+    .into_diagnostic()?;
     Ok(())
 }

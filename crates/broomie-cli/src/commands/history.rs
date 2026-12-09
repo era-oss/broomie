@@ -5,9 +5,14 @@ use broomie_core::storage::AuditRecord;
 use broomie_core::{CoreBackend, CoreCommand, CoreEvent};
 use miette::{IntoDiagnostic, miette};
 
+use broomie_i18n::format_datetime_secs;
+
 use crate::cli::HistoryArgs;
 use crate::commands::run_command;
-use crate::output::{format_bytes, pad_display, write_json};
+use crate::output::{
+    cli_tr, cli_tr_fmt, cli_tr_plural_fmt, current_cli_lang, format_bytes, format_number,
+    pad_display, write_json,
+};
 
 /// Runs `broomie history` to display recent cleaning and optimization audit logs.
 pub async fn run(
@@ -24,7 +29,15 @@ pub async fn run(
             CoreEvent::AuditLogsReady(records) => Some(records),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit AuditLogsReady event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "AuditLogsReady")],
+                )
+            )
+        })?;
 
     if json {
         return write_json(out, &logs);
@@ -40,25 +53,34 @@ fn write_history_human(
 ) -> miette::Result<()> {
     writeln!(
         out,
-        "Audit History ({} record(s), limit: {limit})",
-        logs.len()
+        "{}",
+        cli_tr_plural_fmt(
+            "cli.history.title",
+            logs.len(),
+            &[("limit", &format_number(limit))],
+        )
     )
     .into_diagnostic()?;
 
     if logs.is_empty() {
-        writeln!(out, "(no audit records found)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.history.empty")).into_diagnostic()?;
         return Ok(());
     }
 
     writeln!(
         out,
-        "{:<20} {:<10} {:<9} {:>10}  {:<28}  PATH",
-        "TIMESTAMP", "MODE", "OUTCOME", "SIZE", "CLEANER/RULE"
+        "{} {} {} {:>10}  {}  {}",
+        pad_display(cli_tr("cli.history.col_timestamp"), 24),
+        pad_display(cli_tr("cli.history.col_mode"), 10),
+        pad_display(cli_tr("cli.history.col_outcome"), 9),
+        cli_tr("cli.history.col_size"),
+        pad_display(cli_tr("cli.history.col_cleaner"), 28),
+        cli_tr("cli.history.col_path"),
     )
     .into_diagnostic()?;
 
     for record in logs {
-        let ts = record.timestamp.format("%Y-%m-%d %H:%M:%S").to_string();
+        let ts = format_datetime_secs(current_cli_lang(), record.timestamp);
         let err_suffix = record
             .error_msg
             .as_deref()
@@ -66,8 +88,8 @@ fn write_history_human(
             .unwrap_or_default();
         writeln!(
             out,
-            "{:<20} {} {} {:>10}  {}  {}{}",
-            ts,
+            "{} {} {} {:>10}  {}  {}{}",
+            pad_display(&ts, 24),
             pad_display(&record.deletion_mode, 10),
             pad_display(&record.outcome, 9),
             format_bytes(record.size_bytes),

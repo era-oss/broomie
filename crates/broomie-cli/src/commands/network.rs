@@ -3,16 +3,19 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use broomie_core::monitor::{
-    AlertSeverity, EcmpProbeConfig, EcmpTracerouteReport, NetworkAnomalyAlert,
+    AlertSeverity, EcmpProbeConfig, EcmpTracerouteReport, NetworkAnomalyAlert, NetworkAnomalyKind,
     NetworkTimelineReport, PcapInspectReport,
 };
 use broomie_core::{CoreBackend, CoreCommand, CoreEvent};
+use broomie_i18n::format_datetime;
 use miette::{IntoDiagnostic, miette};
 use serde::Serialize;
 
 use crate::cli::{NetworkArgs, NetworkSubcommand};
 use crate::commands::{resolve_cwd_path, run_command};
-use crate::output::{format_bytes, pad_display, write_json};
+use crate::output::{
+    cli_tr, cli_tr_fmt, current_cli_lang, format_bytes, format_number, pad_display, write_json,
+};
 
 #[derive(Debug, Clone, Serialize)]
 struct PcapExportOutput {
@@ -77,7 +80,15 @@ async fn run_timeline(
             CoreEvent::NetworkTimelineReady(r) => Some(*r),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit NetworkTimelineReady event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "NetworkTimelineReady")],
+                )
+            )
+        })?;
 
     if json {
         return write_json(out, &report);
@@ -98,7 +109,15 @@ async fn run_anomalies(
             CoreEvent::NetworkAnomaliesReady(list) => Some(list),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit NetworkAnomaliesReady event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "NetworkAnomaliesReady")],
+                )
+            )
+        })?;
 
     if json {
         return write_json(out, &alerts);
@@ -137,7 +156,15 @@ async fn run_pcap_export(
             }),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit NetworkPcapExported event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "NetworkPcapExported")],
+                )
+            )
+        })?;
 
     if json {
         return write_json(out, &payload);
@@ -145,10 +172,15 @@ async fn run_pcap_export(
 
     writeln!(
         out,
-        "Exported PCAP: {} (packets: {}, bytes: {})",
-        payload.out_path.display(),
-        payload.packet_count,
-        format_bytes(payload.bytes_written)
+        "{}",
+        cli_tr_fmt(
+            "cli.network.pcap_exported",
+            &[
+                ("path", &payload.out_path.display().to_string()),
+                ("packets", &format_number(payload.packet_count)),
+                ("bytes", &format_bytes(payload.bytes_written)),
+            ],
+        )
     )
     .into_diagnostic()?;
     Ok(())
@@ -169,7 +201,15 @@ async fn run_pcap_inspect(
             CoreEvent::NetworkPcapInspected(r) => Some(*r),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit NetworkPcapInspected event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "NetworkPcapInspected")],
+                )
+            )
+        })?;
 
     if json {
         return write_json(out, &report);
@@ -201,7 +241,15 @@ async fn run_ecmp(
             CoreEvent::EcmpTracerouteReady(r) => Some(*r),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit EcmpTracerouteReady event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "EcmpTracerouteReady")],
+                )
+            )
+        })?;
 
     if json {
         return write_json(out, &report);
@@ -212,27 +260,45 @@ async fn run_ecmp(
 fn write_ecmp_human(out: &mut dyn Write, report: &EcmpTracerouteReport) -> miette::Result<()> {
     writeln!(
         out,
-        "ECMP Multi-Path Traceroute: {} (tool: {}, flows: {}, distinct paths: {}, ECMP detected: {})",
-        report.target,
-        report.tool_used,
-        report.flows_probed,
-        report.distinct_path_count,
-        report.ecmp_detected
+        "{}",
+        cli_tr_fmt(
+            "cli.network.ecmp_header",
+            &[
+                ("target", &report.target),
+                ("tool", &report.tool_used),
+                ("flows", &report.flows_probed.to_string()),
+                ("paths", &format_number(report.distinct_path_count)),
+                ("detected", &report.ecmp_detected.to_string()),
+            ],
+        )
     )
     .into_diagnostic()?;
 
     if !report.divergent_hops.is_empty() {
         let hops_list: Vec<String> = report.divergent_hops.iter().map(u8::to_string).collect();
-        writeln!(out, "Divergent Hops (TTL): {}", hops_list.join(", ")).into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt(
+                "cli.network.divergent_hops",
+                &[("hops", &hops_list.join(", "))]
+            )
+        )
+        .into_diagnostic()?;
     }
 
     if report.hops.is_empty() {
-        writeln!(out, "(no hop responses recorded)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.network.no_hops")).into_diagnostic()?;
     } else {
         writeln!(
             out,
-            "\n{:<4} {:<6} {:<8} {:>9} {:>6}  RESPONDERS",
-            "TTL", "ECMP", "AVG_RTT", "MIN/MAX", "LOSS"
+            "\n{:<4} {} {:<8} {:>9} {:>6}  {}",
+            cli_tr("cli.network.col_ttl"),
+            pad_display(cli_tr("cli.network.col_ecmp"), 6),
+            cli_tr("cli.network.col_avg_rtt"),
+            cli_tr("cli.network.col_minmax"),
+            cli_tr("cli.network.col_loss"),
+            cli_tr("cli.network.col_responders"),
         )
         .into_diagnostic()?;
         for hop in &report.hops {
@@ -243,7 +309,11 @@ fn write_ecmp_human(out: &mut dyn Write, report: &EcmpTracerouteReport) -> miett
                 (Some(mn), Some(mx)) => format!("{mn:.1}/{mx:.1}"),
                 _ => "-".to_string(),
             };
-            let ecmp_flag = if hop.is_divergent { "YES" } else { "no" };
+            let ecmp_flag = if hop.is_divergent {
+                cli_tr("cli.network.ecmp_yes")
+            } else {
+                cli_tr("cli.common.no")
+            };
             let resp = if hop.responders.is_empty() {
                 "*".to_string()
             } else {
@@ -256,8 +326,14 @@ fn write_ecmp_human(out: &mut dyn Write, report: &EcmpTracerouteReport) -> miett
             };
             writeln!(
                 out,
-                "{:<4} {:<6} {:<8} {:>9} {:>6}  {}{}",
-                hop.hop_ttl, ecmp_flag, avg, minmax, hop.lost_flows, resp, asn_suffix
+                "{:<4} {} {:<8} {:>9} {:>6}  {}{}",
+                hop.hop_ttl,
+                pad_display(ecmp_flag, 6),
+                avg,
+                minmax,
+                hop.lost_flows,
+                resp,
+                asn_suffix
             )
             .into_diagnostic()?;
         }
@@ -266,17 +342,33 @@ fn write_ecmp_human(out: &mut dyn Write, report: &EcmpTracerouteReport) -> miett
     if !report.flow_paths.is_empty() {
         writeln!(
             out,
-            "\n== Flow Path Signatures ({}) ==",
-            report.flow_paths.len()
+            "{}",
+            cli_tr_fmt(
+                "cli.network.flow_paths_heading",
+                &[("count", &format_number(report.flow_paths.len()))],
+            )
         )
         .into_diagnostic()?;
         for fp in &report.flow_paths {
-            writeln!(out, "  flow #{}: {}", fp.flow_id, fp.path_signature).into_diagnostic()?;
+            writeln!(
+                out,
+                "{}",
+                cli_tr_fmt(
+                    "cli.network.flow_path_line",
+                    &[("id", &fp.flow_id.to_string()), ("sig", &fp.path_signature)],
+                )
+            )
+            .into_diagnostic()?;
         }
     }
 
     for note in &report.notes {
-        writeln!(out, "Note: {note}").into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.telemetry.note_line", &[("note", note)])
+        )
+        .into_diagnostic()?;
     }
 
     Ok(())
@@ -285,45 +377,74 @@ fn write_ecmp_human(out: &mut dyn Write, report: &EcmpTracerouteReport) -> miett
 fn write_timeline_human(out: &mut dyn Write, report: &NetworkTimelineReport) -> miette::Result<()> {
     writeln!(
         out,
-        "Network Time Machine (window: {}h, bucket: {}s, records: {}, RX: {}, TX: {})",
-        report.since_hours,
-        report.bucket_secs,
-        report.record_count,
-        format_bytes(report.total_rx_bytes),
-        format_bytes(report.total_tx_bytes)
+        "{}",
+        cli_tr_fmt(
+            "cli.network.timeline_header",
+            &[
+                ("window", &report.since_hours.to_string()),
+                ("bucket", &report.bucket_secs.to_string()),
+                ("records", &format_number(report.record_count)),
+                ("rx", &format_bytes(report.total_rx_bytes)),
+                ("tx", &format_bytes(report.total_tx_bytes)),
+            ],
+        )
     )
     .into_diagnostic()?;
 
     if report.buckets.is_empty() {
-        writeln!(out, "(no recorded network flow rollups in window)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.network.timeline_empty")).into_diagnostic()?;
     } else {
-        writeln!(out, "\n== Timeline Buckets ({}) ==", report.buckets.len()).into_diagnostic()?;
         writeln!(
             out,
-            "{:<22} {:>12} {:>12} {:>12} {:>7}",
-            "BUCKET START", "RX", "TX", "TOTAL", "FLOWS"
+            "{}",
+            cli_tr_fmt(
+                "cli.network.buckets_heading",
+                &[("count", &format_number(report.buckets.len()))],
+            )
         )
         .into_diagnostic()?;
+        writeln!(
+            out,
+            "{} {:>12} {:>12} {:>12} {:>7}",
+            pad_display(cli_tr("cli.network.col_bucket_start"), 22),
+            cli_tr("cli.network.col_rx"),
+            cli_tr("cli.network.col_tx"),
+            cli_tr("cli.network.col_total"),
+            cli_tr("cli.network.col_flows"),
+        )
+        .into_diagnostic()?;
+        let lang = current_cli_lang();
         for b in &report.buckets {
             writeln!(
                 out,
                 "{:<22} {:>12} {:>12} {:>12} {:>7}",
-                b.bucket_start.format("%Y-%m-%d %H:%M UTC"),
+                format_datetime(lang, b.bucket_start),
                 format_bytes(b.rx_bytes),
                 format_bytes(b.tx_bytes),
                 format_bytes(b.total_bytes),
-                b.flow_count
+                format_number(b.flow_count)
             )
             .into_diagnostic()?;
         }
     }
 
     if !report.top_apps.is_empty() {
-        writeln!(out, "\n== Top Apps ({}) ==", report.top_apps.len()).into_diagnostic()?;
         writeln!(
             out,
-            "{:<24} {:<18} {:>12} {:>12}",
-            "APP GROUP", "PROCESS", "RX", "TX"
+            "{}",
+            cli_tr_fmt(
+                "cli.network.top_apps_heading",
+                &[("count", &format_number(report.top_apps.len()))],
+            )
+        )
+        .into_diagnostic()?;
+        writeln!(
+            out,
+            "{} {} {:>12} {:>12}",
+            pad_display(cli_tr("cli.network.col_app_group"), 24),
+            pad_display(cli_tr("cli.network.col_process"), 18),
+            cli_tr("cli.network.col_rx"),
+            cli_tr("cli.network.col_tx"),
         )
         .into_diagnostic()?;
         for app in &report.top_apps {
@@ -342,25 +463,41 @@ fn write_timeline_human(out: &mut dyn Write, report: &NetworkTimelineReport) -> 
     if !report.top_countries.is_empty() {
         writeln!(
             out,
-            "\n== Top Countries ({}) ==",
-            report.top_countries.len()
+            "{}",
+            cli_tr_fmt(
+                "cli.network.top_countries_heading",
+                &[("count", &format_number(report.top_countries.len()))],
+            )
         )
         .into_diagnostic()?;
         for cc in &report.top_countries {
             writeln!(
                 out,
-                "  {:<8} RX {:>12} | TX {:>12} | Total {:>12}",
-                cc.country_code,
-                format_bytes(cc.rx_bytes),
-                format_bytes(cc.tx_bytes),
-                format_bytes(cc.total_bytes)
+                "{}",
+                cli_tr_fmt(
+                    "cli.network.country_line",
+                    &[
+                        ("code", &format!("{:<8}", cc.country_code)),
+                        ("rx", &format!("{:>12}", format_bytes(cc.rx_bytes))),
+                        ("tx", &format!("{:>12}", format_bytes(cc.tx_bytes))),
+                        ("total", &format!("{:>12}", format_bytes(cc.total_bytes))),
+                    ],
+                )
             )
             .into_diagnostic()?;
         }
     }
 
     if !report.top_asns.is_empty() {
-        writeln!(out, "\n== Top ASNs ({}) ==", report.top_asns.len()).into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt(
+                "cli.network.top_asns_heading",
+                &[("count", &format_number(report.top_asns.len()))],
+            )
+        )
+        .into_diagnostic()?;
         for asn in &report.top_asns {
             let asn_label = asn
                 .asn
@@ -368,10 +505,15 @@ fn write_timeline_human(out: &mut dyn Write, report: &NetworkTimelineReport) -> 
                 .unwrap_or_else(|| "AS?".to_string());
             writeln!(
                 out,
-                "  {:<10} {:<28} Total {:>12}",
-                asn_label,
-                pad_display(&asn.asn_org, 28),
-                format_bytes(asn.total_bytes)
+                "{}",
+                cli_tr_fmt(
+                    "cli.network.asn_line",
+                    &[
+                        ("asn", &format!("{asn_label:<10}")),
+                        ("org", &pad_display(&asn.asn_org, 28)),
+                        ("total", &format!("{:>12}", format_bytes(asn.total_bytes))),
+                    ],
+                )
             )
             .into_diagnostic()?;
         }
@@ -382,9 +524,17 @@ fn write_timeline_human(out: &mut dyn Write, report: &NetworkTimelineReport) -> 
 
 fn format_severity(sev: AlertSeverity) -> &'static str {
     match sev {
-        AlertSeverity::Info => "Info",
-        AlertSeverity::Warning => "Warning",
-        AlertSeverity::Critical => "Critical",
+        AlertSeverity::Info => cli_tr("cli.common.sev_info"),
+        AlertSeverity::Warning => cli_tr("cli.common.sev_warning"),
+        AlertSeverity::Critical => cli_tr("cli.common.sev_critical"),
+    }
+}
+
+fn format_anomaly_kind(kind: NetworkAnomalyKind) -> &'static str {
+    match kind {
+        NetworkAnomalyKind::FirstSeenBinaryOutbound => cli_tr("cli.network.kind_first_seen_binary"),
+        NetworkAnomalyKind::WifiEvilTwinOrDowngrade => cli_tr("cli.network.kind_wifi_evil_twin"),
+        NetworkAnomalyKind::NewLanDevice => cli_tr("cli.network.kind_new_lan_device"),
     }
 }
 
@@ -392,24 +542,32 @@ fn write_anomalies_human(
     out: &mut dyn Write,
     alerts: &[NetworkAnomalyAlert],
 ) -> miette::Result<()> {
-    writeln!(out, "Network Anomaly Alerts ({})", alerts.len()).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.network.anomalies_header",
+            &[("count", &format_number(alerts.len()))],
+        )
+    )
+    .into_diagnostic()?;
     if alerts.is_empty() {
-        writeln!(out, "(no network anomalies detected)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.network.anomalies_empty")).into_diagnostic()?;
         return Ok(());
     }
 
     for alert in alerts {
         let silent_tag = if alert.suppressed_by_silent_mode {
-            " [SilentSuppressed]"
+            cli_tr("cli.network.silent_suppressed")
         } else {
             ""
         };
         writeln!(
             out,
-            "  [{}]{} {:?}: {} — {}",
+            "  [{}]{} {}: {} — {}",
             format_severity(alert.severity),
             silent_tag,
-            alert.kind,
+            format_anomaly_kind(alert.kind),
             alert.title,
             alert.detail
         )
@@ -422,27 +580,36 @@ fn write_anomalies_human(
 fn write_pcap_inspect_human(out: &mut dyn Write, report: &PcapInspectReport) -> miette::Result<()> {
     writeln!(
         out,
-        "PCAP Inspect: magic={} v{}.{} snaplen={} linktype={} packets={} size={} truncated={}",
-        report.magic,
-        report.version_major,
-        report.version_minor,
-        report.snaplen,
-        report.linktype,
-        report.packet_count,
-        format_bytes(report.total_bytes),
-        report.truncated
+        "{}",
+        cli_tr_fmt(
+            "cli.network.pcap_inspect_header",
+            &[
+                ("magic", &report.magic),
+                ("maj", &report.version_major.to_string()),
+                ("min", &report.version_minor.to_string()),
+                ("snap", &report.snaplen.to_string()),
+                ("link", &report.linktype.to_string()),
+                ("packets", &format_number(report.packet_count)),
+                ("size", &format_bytes(report.total_bytes)),
+                ("truncated", &report.truncated.to_string()),
+            ],
+        )
     )
     .into_diagnostic()?;
 
     if report.packets.is_empty() {
-        writeln!(out, "(no packet records)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.network.pcap_empty")).into_diagnostic()?;
         return Ok(());
     }
 
     writeln!(
         out,
-        "{:<14} {:>8} {:<8} {:<22} {:<22}",
-        "TIMESTAMP", "LEN", "PROTO", "SRC", "DST"
+        "{} {:>8} {:<8} {:<22} {:<22}",
+        pad_display(cli_tr("cli.network.col_timestamp"), 14),
+        cli_tr("cli.network.col_len"),
+        cli_tr("cli.network.col_proto"),
+        cli_tr("cli.network.col_src"),
+        cli_tr("cli.network.col_dst"),
     )
     .into_diagnostic()?;
     for pkt in &report.packets {

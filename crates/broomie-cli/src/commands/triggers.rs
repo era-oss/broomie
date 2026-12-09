@@ -12,7 +12,18 @@ use serde::Serialize;
 
 use crate::cli::{TriggersArgs, TriggersSubcommand};
 use crate::commands::{ConfirmPolicy, run_command};
-use crate::output::{CliExitError, pad_display, write_json};
+use crate::output::{CliExitError, cli_tr, cli_tr_fmt, format_number, pad_display, write_json};
+
+fn trigger_action_kind_label(kind: TriggerActionKind) -> &'static str {
+    match kind {
+        TriggerActionKind::OsNotification => cli_tr("cli.triggers.action_os_notification"),
+        TriggerActionKind::DryRunCleanPreview => cli_tr("cli.triggers.action_dry_run_preview"),
+        TriggerActionKind::SuggestAppSleep => cli_tr("cli.triggers.action_suggest_sleep"),
+        TriggerActionKind::ProBalanceRestrain => cli_tr("cli.triggers.action_probalance"),
+        TriggerActionKind::Hook => cli_tr("cli.triggers.action_hook"),
+        TriggerActionKind::Webhook => cli_tr("cli.triggers.action_webhook"),
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 struct TriggersDryRunOutput {
@@ -87,13 +98,21 @@ async fn run_triggers_list(
             CoreEvent::TriggerRulesReady(list) => Some(list),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit TriggerRulesReady event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "TriggerRulesReady")],
+                )
+            )
+        })?;
 
     if json {
         return write_json(out, &rules);
     }
 
-    write_trigger_rules_human(out, &rules, "Trigger Rules")
+    write_trigger_rules_human(out, &rules, cli_tr("cli.triggers.list_heading"))
 }
 
 async fn run_triggers_evaluate(
@@ -108,7 +127,15 @@ async fn run_triggers_evaluate(
             CoreEvent::TriggersEvaluated(list) => Some(list),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit TriggersEvaluated event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "TriggersEvaluated")],
+                )
+            )
+        })?;
 
     if json {
         return write_json(out, &alerts);
@@ -137,17 +164,32 @@ async fn run_triggers_add(
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     if name.trim().is_empty() {
-        return Err(miette!("trigger rule --name must not be empty"));
+        return Err(miette!("{}", cli_tr("cli.triggers.empty_name")));
     }
     if !threshold_value.is_finite() {
-        return Err(miette!("trigger rule --threshold must be a finite number"));
+        return Err(miette!("{}", cli_tr("cli.triggers.invalid_threshold")));
     }
-    let metric = TriggerMetric::from_str_id(&raw_metric)
-        .ok_or_else(|| miette!("unknown trigger metric '{raw_metric}'"))?;
-    let comparator = TriggerComparator::from_str_id(&raw_comparator)
-        .ok_or_else(|| miette!("unknown trigger comparator '{raw_comparator}'"))?;
-    let action_kind = TriggerActionKind::from_str_id(&raw_action)
-        .ok_or_else(|| miette!("unknown trigger action '{raw_action}'"))?;
+    let metric = TriggerMetric::from_str_id(&raw_metric).ok_or_else(|| {
+        miette!(
+            "{}",
+            cli_tr_fmt("cli.triggers.unknown_metric", &[("value", &raw_metric)])
+        )
+    })?;
+    let comparator = TriggerComparator::from_str_id(&raw_comparator).ok_or_else(|| {
+        miette!(
+            "{}",
+            cli_tr_fmt(
+                "cli.triggers.unknown_comparator",
+                &[("value", &raw_comparator)],
+            )
+        )
+    })?;
+    let action_kind = TriggerActionKind::from_str_id(&raw_action).ok_or_else(|| {
+        miette!(
+            "{}",
+            cli_tr_fmt("cli.triggers.unknown_action", &[("value", &raw_action)])
+        )
+    })?;
 
     let now_ms = i64::try_from(
         SystemTime::now()
@@ -161,7 +203,7 @@ async fn run_triggers_add(
         Some(custom) => {
             let trimmed = custom.trim().to_string();
             if trimmed.is_empty() {
-                return Err(miette!("trigger rule --id must not be empty"));
+                return Err(miette!("{}", cli_tr("cli.triggers.empty_id")));
             }
             trimmed
         }
@@ -198,13 +240,18 @@ async fn run_triggers_add(
         }
         writeln!(
             out,
-            "Dry-run preview: would save trigger rule '{}' ({} {} {} for {}s -> {})",
-            rule.id,
-            rule.metric,
-            rule.comparator,
-            rule.threshold_value,
-            rule.sustained_secs,
-            rule.action_kind
+            "{}",
+            cli_tr_fmt(
+                "cli.triggers.dry_run_add",
+                &[
+                    ("id", &rule.id),
+                    ("metric", &rule.metric),
+                    ("cmp", &rule.comparator),
+                    ("thresh", &rule.threshold_value.to_string()),
+                    ("sust", &rule.sustained_secs.to_string()),
+                    ("action", &rule.action_kind),
+                ],
+            )
         )
         .into_diagnostic()?;
         return Ok(());
@@ -212,11 +259,14 @@ async fn run_triggers_add(
 
     if !yes
         && !confirm.confirm_optional_non_tty(
-            &format!("Save telemetry trigger rule '{}' ({})?", rule.name, rule.id),
-            "triggers add",
+            &cli_tr_fmt(
+                "cli.triggers.add_prompt",
+                &[("name", &rule.name), ("id", &rule.id)],
+            ),
+            cli_tr("cli.triggers.add_action"),
         )?
     {
-        return Err(CliExitError::cancelled("triggers add aborted by user").into());
+        return Err(CliExitError::cancelled(cli_tr("cli.triggers.add_aborted")).into());
     }
 
     let events = run_command(backend, CoreCommand::UpsertTriggerRule { rule }).await?;
@@ -226,13 +276,21 @@ async fn run_triggers_add(
             CoreEvent::TriggerRulesReady(list) => Some(list),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit TriggerRulesReady event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "TriggerRulesReady")],
+                )
+            )
+        })?;
 
     if json {
         return write_json(out, &rules);
     }
 
-    write_trigger_rules_human(out, &rules, "Updated Trigger Rules")
+    write_trigger_rules_human(out, &rules, cli_tr("cli.triggers.updated_heading"))
 }
 
 async fn run_triggers_remove(
@@ -256,17 +314,22 @@ async fn run_triggers_remove(
                 },
             );
         }
-        writeln!(out, "Dry-run preview: would remove trigger rule '{id}'.").into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.triggers.dry_run_remove", &[("id", &id)])
+        )
+        .into_diagnostic()?;
         return Ok(());
     }
 
     if !yes
         && !confirm.confirm_optional_non_tty(
-            &format!("Remove telemetry trigger rule '{id}'?"),
-            "triggers remove",
+            &cli_tr_fmt("cli.triggers.remove_prompt", &[("id", &id)]),
+            cli_tr("cli.triggers.remove_action"),
         )?
     {
-        return Err(CliExitError::cancelled("triggers remove aborted by user").into());
+        return Err(CliExitError::cancelled(cli_tr("cli.triggers.remove_aborted")).into());
     }
 
     let events = run_command(backend, CoreCommand::DeleteTriggerRule { id }).await?;
@@ -276,13 +339,21 @@ async fn run_triggers_remove(
             CoreEvent::TriggerRulesReady(list) => Some(list),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit TriggerRulesReady event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "TriggerRulesReady")],
+                )
+            )
+        })?;
 
     if json {
         return write_json(out, &rules);
     }
 
-    write_trigger_rules_human(out, &rules, "Remaining Trigger Rules")
+    write_trigger_rules_human(out, &rules, cli_tr("cli.triggers.remaining_heading"))
 }
 
 fn write_trigger_rules_human(
@@ -290,16 +361,31 @@ fn write_trigger_rules_human(
     rules: &[TriggerRuleRecord],
     heading: &str,
 ) -> miette::Result<()> {
-    writeln!(out, "{heading} ({})", rules.len()).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.triggers.heading_count",
+            &[("heading", heading), ("count", &format_number(rules.len())),],
+        )
+    )
+    .into_diagnostic()?;
     if rules.is_empty() {
-        writeln!(out, "(no trigger rules configured)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.triggers.empty")).into_diagnostic()?;
         return Ok(());
     }
 
     writeln!(
         out,
-        "{:<22} {:<20} {:<8} {:<18} {:<6} {:>9} {:>7}  ACTION",
-        "ID", "NAME", "STATE", "METRIC", "CMP", "THRESH", "SUST_S"
+        "{} {} {} {} {} {:>9} {:>7}  {}",
+        pad_display(cli_tr("cli.triggers.col_id"), 22),
+        pad_display(cli_tr("cli.triggers.col_name"), 20),
+        pad_display(cli_tr("cli.triggers.col_state"), 10),
+        pad_display(cli_tr("cli.triggers.col_metric"), 18),
+        pad_display(cli_tr("cli.triggers.col_cmp"), 7),
+        cli_tr("cli.triggers.col_thresh"),
+        cli_tr("cli.triggers.col_sust"),
+        cli_tr("cli.triggers.col_action"),
     )
     .into_diagnostic()?;
     for r in rules {
@@ -310,12 +396,19 @@ fn write_trigger_rules_human(
             .unwrap_or_default();
         writeln!(
             out,
-            "{} {} {:<8} {} {:<6} {:>9.2} {:>7}  {}{}",
+            "{} {} {} {} {} {:>9.2} {:>7}  {}{}",
             pad_display(&r.id, 22),
             pad_display(&r.name, 20),
-            if r.enabled { "enabled" } else { "disabled" },
+            pad_display(
+                if r.enabled {
+                    cli_tr("cli.common.enabled")
+                } else {
+                    cli_tr("cli.common.disabled")
+                },
+                10,
+            ),
             pad_display(&r.metric, 18),
-            r.comparator,
+            pad_display(&r.comparator, 7),
             r.threshold_value,
             r.sustained_secs,
             r.action_kind,
@@ -330,23 +423,31 @@ fn write_trigger_alerts_human(
     out: &mut dyn Write,
     alerts: &[TriggerAlertEvent],
 ) -> miette::Result<()> {
-    writeln!(out, "Evaluated Trigger Alerts ({})", alerts.len()).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.triggers.alerts_header",
+            &[("count", &format_number(alerts.len()))],
+        )
+    )
+    .into_diagnostic()?;
     if alerts.is_empty() {
-        writeln!(out, "(no trigger rules fired)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.triggers.alerts_empty")).into_diagnostic()?;
         return Ok(());
     }
 
     for alert in alerts {
         writeln!(
             out,
-            "  [{}] {} ({} {} {:.2}, observed {:.2}) -> {:?}: {}",
+            "  [{}] {} ({} {} {:.2}, observed {:.2}) -> {}: {}",
             alert.rule_id,
             alert.rule_name,
             alert.metric,
             alert.comparator,
             alert.threshold_value,
             alert.observed_value,
-            alert.action_kind,
+            trigger_action_kind_label(alert.action_kind),
             alert.detail
         )
         .into_diagnostic()?;

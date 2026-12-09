@@ -30,7 +30,33 @@ use crate::commands::scan_clean::{
     script_format_for_path, write_clean_human, write_file_atomic,
 };
 use crate::commands::{ConfirmPolicy, resolve_cwd_path, run_command};
-use crate::output::{CliExitError, format_bytes, pad_display, write_json};
+use crate::output::{
+    CliExitError, cli_tr, cli_tr_fmt, cli_tr_plural, cli_tr_plural_fmt, format_bytes,
+    format_number, pad_display, write_json,
+};
+
+fn dedupe_action_label(action: DedupeAction) -> &'static str {
+    match action {
+        DedupeAction::Trash => cli_tr("cli.analyze.action_trash"),
+        DedupeAction::Reflink => cli_tr("cli.analyze.action_reflink"),
+        DedupeAction::Hardlink => cli_tr("cli.analyze.action_hardlink"),
+        DedupeAction::ExtentDedupe => cli_tr("cli.analyze.action_extent"),
+    }
+}
+
+fn translate_colored_tag(tag: &str) -> &str {
+    match tag {
+        "Media" => cli_tr("cli.analyze.vis_media"),
+        "Archive" => cli_tr("cli.analyze.vis_archive"),
+        "Code" => cli_tr("cli.analyze.vis_code"),
+        "Document" => cli_tr("cli.analyze.vis_document"),
+        "App/Bin" => cli_tr("cli.analyze.vis_app_bin"),
+        "System/Cache" => cli_tr("cli.analyze.vis_sys_cache"),
+        "Other" => cli_tr("cli.analyze.vis_other"),
+        "Unknown" => cli_tr("monitor.smart_unknown"),
+        other => other,
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ColoredDiskEntry {
@@ -200,9 +226,11 @@ pub async fn run_analyze_detached(
         || args.breakdown
         || args.color_by.is_some()
     {
-        return Err(miette!(
-            "--detach cannot be combined with snapshot, --export-ncdu, --export-ncdu2, --import-ncdu2, --packages, --btrfs-*, or view/filter flags (--top, --large, --age-days, --basis, --flat, --extensions, --age-matrix, --breakdown, --color-by)"
-        ));
+        return Err(CliExitError::usage(
+            "invalid_analyze_flags",
+            cli_tr("cli.analyze.detach_conflict"),
+        )
+        .into());
     }
     if let Some(target_uri) = extract_ssh_target_uri(&args.path) {
         let target = RemoteSshTarget::parse(target_uri).into_diagnostic()?;
@@ -238,9 +266,11 @@ pub async fn run_analyze(
         + usize::from(args.packages);
 
     if snapshot_mode_count > 1 {
-        return Err(miette!(
-            "use only one mode at a time (--save-snapshot, --list-snapshots, --diff, --delete-snapshot, --export-ncdu, --export-ncdu2, --import-ncdu2, or --packages)"
-        ));
+        return Err(CliExitError::usage(
+            "invalid_analyze_flags",
+            cli_tr("cli.analyze.multi_snapshot_mode"),
+        )
+        .into());
     }
 
     if args.detach {
@@ -249,9 +279,11 @@ pub async fn run_analyze(
 
     if let Some(target_uri) = extract_ssh_target_uri(&args.path).map(ToString::to_string) {
         if snapshot_mode_count > 0 || args.breakdown || args.btrfs_compsize || args.btrfs_qgroups {
-            return Err(miette!(
-                "remote ssh:// analysis cannot be combined with local snapshot, --packages, --breakdown, or --btrfs-* flags"
-            ));
+            return Err(CliExitError::usage(
+                "invalid_analyze_flags",
+                cli_tr("cli.analyze.ssh_conflict"),
+            )
+            .into());
         }
         let _validated = RemoteSshTarget::parse(&target_uri).into_diagnostic()?;
         let events = run_command(backend, CoreCommand::ScanRemoteDiskSsh { target_uri }).await?;
@@ -261,7 +293,15 @@ pub async fn run_analyze(
                 CoreEvent::RemoteDiskSshReady(r) => Some(*r),
                 _ => None,
             })
-            .ok_or_else(|| miette!("backend did not emit RemoteDiskSshReady event"))?;
+            .ok_or_else(|| {
+                miette!(
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.common.missing_backend_event",
+                        &[("event", "RemoteDiskSshReady")],
+                    )
+                )
+            })?;
         let basis: DiskSizeBasis = args.basis.into();
         let view_flags = TreeViewFlags::from(&args);
         let views =
@@ -297,7 +337,15 @@ pub async fn run_analyze(
                 CoreEvent::PackageOwnershipReady(r) => Some(*r),
                 _ => None,
             })
-            .ok_or_else(|| miette!("backend did not emit PackageOwnershipReady event"))?;
+            .ok_or_else(|| {
+                miette!(
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.common.missing_backend_event",
+                        &[("event", "PackageOwnershipReady")],
+                    )
+                )
+            })?;
         if json {
             return write_json(out, &report);
         }
@@ -323,7 +371,15 @@ pub async fn run_analyze(
                 CoreEvent::DiskSnapshotSaved(s) => Some(s),
                 _ => None,
             })
-            .ok_or_else(|| miette!("backend did not emit DiskSnapshotSaved event"))?;
+            .ok_or_else(|| {
+                miette!(
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.common.missing_backend_event",
+                        &[("event", "DiskSnapshotSaved")],
+                    )
+                )
+            })?;
         if json {
             return write_json(out, &summary);
         }
@@ -346,7 +402,15 @@ pub async fn run_analyze(
                 CoreEvent::DiskSnapshotsReady(list) => Some(list),
                 _ => None,
             })
-            .ok_or_else(|| miette!("backend did not emit DiskSnapshotsReady event"))?;
+            .ok_or_else(|| {
+                miette!(
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.common.missing_backend_event",
+                        &[("event", "DiskSnapshotsReady")],
+                    )
+                )
+            })?;
         if json {
             return write_json(out, &snapshots);
         }
@@ -371,7 +435,15 @@ pub async fn run_analyze(
                 CoreEvent::DiskSnapshotDiffReady(d) => Some(*d),
                 _ => None,
             })
-            .ok_or_else(|| miette!("backend did not emit DiskSnapshotDiffReady event"))?;
+            .ok_or_else(|| {
+                miette!(
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.common.missing_backend_event",
+                        &[("event", "DiskSnapshotDiffReady")],
+                    )
+                )
+            })?;
         if json {
             return write_json(out, &diff);
         }
@@ -386,22 +458,40 @@ pub async fn run_analyze(
                 CoreEvent::DiskSnapshotDeleted { id, deleted } => Some((id, deleted)),
                 _ => None,
             })
-            .ok_or_else(|| miette!("backend did not emit DiskSnapshotDeleted event"))?;
+            .ok_or_else(|| {
+                miette!(
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.common.missing_backend_event",
+                        &[("event", "DiskSnapshotDeleted")],
+                    )
+                )
+            })?;
         let payload = DiskSnapshotDeletedOutput { id, deleted };
         if !payload.deleted {
             if !json {
-                writeln!(out, "Disk snapshot '{}' was not found.", payload.id).into_diagnostic()?;
+                writeln!(
+                    out,
+                    "{}",
+                    cli_tr_fmt("cli.analyze.snapshot_not_found", &[("id", &payload.id)])
+                )
+                .into_diagnostic()?;
             }
             return Err(CliExitError::not_found(
                 "snapshot_not_found",
-                format!("disk snapshot '{}' was not found", payload.id),
+                cli_tr_fmt("cli.analyze.snapshot_not_found_err", &[("id", &payload.id)]),
             )
             .into());
         }
         if json {
             return write_json(out, &payload);
         }
-        writeln!(out, "Deleted disk snapshot '{}'.", payload.id).into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.analyze.snapshot_deleted", &[("id", &payload.id)])
+        )
+        .into_diagnostic()?;
         return Ok(());
     }
 
@@ -430,7 +520,15 @@ pub async fn run_analyze(
                 } => Some((out_path, bytes_written)),
                 _ => None,
             })
-            .ok_or_else(|| miette!("backend did not emit DiskSnapshotExported event"))?;
+            .ok_or_else(|| {
+                miette!(
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.common.missing_backend_event",
+                        &[("event", "DiskSnapshotExported")],
+                    )
+                )
+            })?;
         let payload = DiskSnapshotExportedOutput {
             out_path,
             bytes_written,
@@ -440,9 +538,14 @@ pub async fn run_analyze(
         }
         writeln!(
             out,
-            "Exported ncdu JSON to {} ({})",
-            payload.out_path.display(),
-            format_bytes(payload.bytes_written)
+            "{}",
+            cli_tr_fmt(
+                "cli.analyze.exported_ncdu",
+                &[
+                    ("path", &payload.out_path.display().to_string()),
+                    ("bytes", &format_bytes(payload.bytes_written)),
+                ],
+            )
         )
         .into_diagnostic()?;
         return Ok(());
@@ -465,7 +568,15 @@ pub async fn run_analyze(
                 } => Some((out_path, bytes_written)),
                 _ => None,
             })
-            .ok_or_else(|| miette!("backend did not emit DiskSnapshotExported event"))?;
+            .ok_or_else(|| {
+                miette!(
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.common.missing_backend_event",
+                        &[("event", "DiskSnapshotExported")],
+                    )
+                )
+            })?;
         let payload = DiskSnapshotExportedOutput {
             out_path,
             bytes_written,
@@ -475,9 +586,14 @@ pub async fn run_analyze(
         }
         writeln!(
             out,
-            "Exported ncdu 2.6+ Zstd snapshot to {} ({})",
-            payload.out_path.display(),
-            format_bytes(payload.bytes_written)
+            "{}",
+            cli_tr_fmt(
+                "cli.analyze.exported_ncdu2",
+                &[
+                    ("path", &payload.out_path.display().to_string()),
+                    ("bytes", &format_bytes(payload.bytes_written)),
+                ],
+            )
         )
         .into_diagnostic()?;
         return Ok(());
@@ -491,8 +607,14 @@ pub async fn run_analyze(
             let mut file = std::fs::File::open(&import_path).into_diagnostic()?;
             let tree = import_ncdu_binary(&mut file).map_err(|e| {
                 miette!(
-                    "failed to import ncdu2 snapshot {}: {e}",
-                    import_path.display()
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.analyze.import_ncdu2_err",
+                        &[
+                            ("path", &import_path.display().to_string()),
+                            ("err", &e.to_string()),
+                        ],
+                    )
                 )
             })?;
             let root = tree.path.clone();
@@ -517,8 +639,15 @@ pub async fn run_analyze(
                     _ => {}
                 }
             }
-            let disk_tree =
-                disk_tree.ok_or_else(|| miette!("backend did not emit DiskTreeReady event"))?;
+            let disk_tree = disk_tree.ok_or_else(|| {
+                miette!(
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.common.missing_backend_event",
+                        &[("event", "DiskTreeReady")],
+                    )
+                )
+            })?;
 
             let large_events = run_command(
                 backend,
@@ -539,7 +668,15 @@ pub async fn run_analyze(
                     CoreEvent::LargeOldReady(entries) => Some(entries),
                     _ => None,
                 })
-                .ok_or_else(|| miette!("backend did not emit LargeOldReady event"))?;
+                .ok_or_else(|| {
+                    miette!(
+                        "{}",
+                        cli_tr_fmt(
+                            "cli.common.missing_backend_event",
+                            &[("event", "LargeOldReady")],
+                        )
+                    )
+                })?;
 
             let insights_events =
                 run_command(backend, CoreCommand::ListHiddenSpaceInsights).await?;
@@ -549,7 +686,15 @@ pub async fn run_analyze(
                     CoreEvent::HiddenSpaceInsightsReady(insights) => Some(insights),
                     _ => None,
                 })
-                .ok_or_else(|| miette!("backend did not emit HiddenSpaceInsightsReady event"))?;
+                .ok_or_else(|| {
+                    miette!(
+                        "{}",
+                        cli_tr_fmt(
+                            "cli.common.missing_backend_event",
+                            &[("event", "HiddenSpaceInsightsReady")],
+                        )
+                    )
+                })?;
 
             (
                 root,
@@ -578,7 +723,15 @@ pub async fn run_analyze(
                 CoreEvent::VolumeSpaceBreakdownReady(b) => Some(*b),
                 _ => None,
             })
-            .ok_or_else(|| miette!("backend did not emit VolumeSpaceBreakdownReady event"))?;
+            .ok_or_else(|| {
+                miette!(
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.common.missing_backend_event",
+                        &[("event", "VolumeSpaceBreakdownReady")],
+                    )
+                )
+            })?;
         Some(breakdown)
     } else {
         None
@@ -759,10 +912,10 @@ fn write_remote_ssh_human(
     basis: DiskSizeBasis,
 ) -> miette::Result<()> {
     let report = &output.report;
-    let basis_label = match basis {
-        DiskSizeBasis::Allocated => "allocated",
-        DiskSizeBasis::Apparent => "apparent",
-    };
+    let basis_label = cli_tr(match basis {
+        DiskSizeBasis::Allocated => "cli.analyze.basis_allocated",
+        DiskSizeBasis::Apparent => "cli.analyze.basis_apparent",
+    });
     let port_suffix = report
         .target
         .port
@@ -779,16 +932,35 @@ fn write_remote_ssh_human(
         .as_deref()
         .map(|u| format!("{u}@"))
         .unwrap_or_default();
+    let uri = format!(
+        "ssh://{user_prefix}{host_disp}{port_suffix}{}",
+        report.target.remote_path
+    );
+    let files_str = cli_tr_plural_fmt(
+        "cli.unit.files",
+        usize::try_from(report.tree.file_count).unwrap_or(usize::MAX),
+        &[("count", &format_number(report.tree.file_count))],
+    );
+    let dirs_str = cli_tr_plural_fmt(
+        "cli.unit.dirs",
+        usize::try_from(report.tree.dir_count).unwrap_or(usize::MAX),
+        &[("count", &format_number(report.tree.dir_count))],
+    );
     writeln!(
         out,
-        "Remote SSH Analysis: ssh://{user_prefix}{host_disp}{port_suffix}{} (entries: {}, total: {}, apparent: {}, basis: {}, files: {}, dirs: {})",
-        report.target.remote_path,
-        report.entry_count,
-        format_bytes(report.tree.size_bytes),
-        format_bytes(report.tree.apparent_bytes),
-        basis_label,
-        report.tree.file_count,
-        report.tree.dir_count,
+        "{}",
+        cli_tr_fmt(
+            "cli.analyze.remote_ssh_header",
+            &[
+                ("uri", &uri),
+                ("entries", &format_number(report.entry_count)),
+                ("total", &format_bytes(report.tree.size_bytes)),
+                ("apparent", &format_bytes(report.tree.apparent_bytes)),
+                ("basis", basis_label),
+                ("files", &files_str),
+                ("dirs", &dirs_str),
+            ],
+        )
     )
     .into_diagnostic()?;
 
@@ -811,6 +983,18 @@ fn write_remote_ssh_human(
 }
 
 fn format_visual_category(category: FileVisualCategory) -> &'static str {
+    match category {
+        FileVisualCategory::Media => cli_tr("cli.analyze.vis_media"),
+        FileVisualCategory::Archive => cli_tr("cli.analyze.vis_archive"),
+        FileVisualCategory::Code => cli_tr("cli.analyze.vis_code"),
+        FileVisualCategory::Document => cli_tr("cli.analyze.vis_document"),
+        FileVisualCategory::AppOrBinary => cli_tr("cli.analyze.vis_app_bin"),
+        FileVisualCategory::SystemOrCache => cli_tr("cli.analyze.vis_sys_cache"),
+        FileVisualCategory::Other => cli_tr("cli.analyze.vis_other"),
+    }
+}
+
+fn format_visual_category_canonical(category: FileVisualCategory) -> &'static str {
     match category {
         FileVisualCategory::Media => "Media",
         FileVisualCategory::Archive => "Archive",
@@ -868,7 +1052,7 @@ fn build_colored_entries(
                     if child.is_dir && category == FileVisualCategory::Other {
                         "Directory".to_string()
                     } else {
-                        format_visual_category(category).to_string()
+                        format_visual_category_canonical(category).to_string()
                     }
                 }
                 DiskColorMode::ByAge => format_age_bucket(age_bucket).to_string(),
@@ -894,9 +1078,11 @@ pub async fn run_dupes_detached(
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     if args.clean || args.action.is_some() {
-        return Err(miette!(
-            "--detach cannot be combined with --clean or --action"
-        ));
+        return Err(CliExitError::usage(
+            "invalid_dupes_flags",
+            cli_tr("cli.analyze.dupes_detach_conflict"),
+        )
+        .into());
     }
     let root = resolve_target_path(args.path)?;
     let run_media = args.media;
@@ -905,9 +1091,11 @@ pub async fn run_dupes_detached(
 
     let mode_count = usize::from(run_exact) + usize::from(run_media) + usize::from(run_broken);
     if mode_count > 1 {
-        return Err(miette!(
-            "--detach supports one scan mode per job (use exact/hygiene, --media, or --broken-files/--bad-extensions separately)"
-        ));
+        return Err(CliExitError::usage(
+            "invalid_dupes_flags",
+            cli_tr("cli.analyze.dupes_detach_multi_mode"),
+        )
+        .into());
     }
 
     let (label, cmd) = if run_media {
@@ -967,7 +1155,7 @@ pub async fn run_dupes(
     if args.emit_script.is_some() && !run_exact {
         return Err(CliExitError::usage(
             "invalid_dupes_flags",
-            "--emit-script only applies to exact duplicate groups (omit --media/--broken-files/--bad-extensions)",
+            cli_tr("cli.analyze.dupes_emit_script_exact"),
         )
         .into());
     }
@@ -980,7 +1168,7 @@ pub async fn run_dupes(
         } else {
             return Err(CliExitError::usage(
                 "invalid_dupes_flags",
-                "--clean/--action only applies to exact duplicate groups or `--media --clean` (Trash mode)",
+                cli_tr("cli.analyze.dupes_action_invalid"),
             )
             .into());
         }
@@ -1007,7 +1195,15 @@ pub async fn run_dupes(
                 } => Some((duplicates, hygiene)),
                 _ => None,
             })
-            .ok_or_else(|| miette!("backend did not emit DuplicatesReady event"))?;
+            .ok_or_else(|| {
+                miette!(
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.common.missing_backend_event",
+                        &[("event", "DuplicatesReady")],
+                    )
+                )
+            })?;
 
         if !args.empty {
             hygiene.empty_dirs.clear();
@@ -1038,7 +1234,15 @@ pub async fn run_dupes(
                 CoreEvent::MediaDuplicatesReady(report) => Some(report),
                 _ => None,
             })
-            .ok_or_else(|| miette!("backend did not emit MediaDuplicatesReady event"))?;
+            .ok_or_else(|| {
+                miette!(
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.common.missing_backend_event",
+                        &[("event", "MediaDuplicatesReady")],
+                    )
+                )
+            })?;
         Some(report)
     } else {
         None
@@ -1060,7 +1264,15 @@ pub async fn run_dupes(
                 CoreEvent::BrokenFilesReady(report) => Some(report),
                 _ => None,
             })
-            .ok_or_else(|| miette!("backend did not emit BrokenFilesReady event"))?;
+            .ok_or_else(|| {
+                miette!(
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.common.missing_backend_event",
+                        &[("event", "BrokenFilesReady")],
+                    )
+                )
+            })?;
         Some(report)
     } else {
         None
@@ -1090,28 +1302,31 @@ pub async fn run_dupes(
         let total_targets: usize = eligible_groups.iter().map(|(_, t)| t.len()).sum();
 
         if !args.dry_run && !args.yes && total_targets > 0 {
-            let prompt = match action {
-                DedupeAction::Hardlink => format!(
-                    "WARNING: Hardlinking merges duplicate files onto a single shared inode (editing one path mutates all hardlinked copies). Replace {total_targets} duplicate file(s) ({}) across {} group(s) with hardlinks?",
-                    format_bytes(dup_report.total_wasted_bytes),
-                    eligible_groups.len()
-                ),
-                DedupeAction::Reflink => format!(
-                    "Replace {total_targets} duplicate file(s) ({}) across {} group(s) with copy-on-write reflinks?",
-                    format_bytes(dup_report.total_wasted_bytes),
-                    eligible_groups.len()
-                ),
-                DedupeAction::Trash => format!(
-                    "Move {total_targets} duplicate file(s) ({}) across {} group(s) to Trash?",
-                    format_bytes(dup_report.total_wasted_bytes),
-                    eligible_groups.len()
-                ),
-                DedupeAction::ExtentDedupe => format!(
-                    "Run Linux FIDEDUPERANGE in-place extent deduplication across {total_targets} duplicate file(s) ({}) in {} group(s)?",
-                    format_bytes(dup_report.total_wasted_bytes),
-                    eligible_groups.len()
-                ),
+            let files_str = cli_tr_plural_fmt(
+                "cli.unit.files",
+                total_targets,
+                &[("count", &format_number(total_targets))],
+            );
+            let groups_str = cli_tr_plural_fmt(
+                "cli.unit.groups",
+                eligible_groups.len(),
+                &[("count", &format_number(eligible_groups.len()))],
+            );
+            let wasted_str = format_bytes(dup_report.total_wasted_bytes);
+            let prompt_key = match action {
+                DedupeAction::Hardlink => "cli.analyze.prompt_hardlink",
+                DedupeAction::Reflink => "cli.analyze.prompt_reflink",
+                DedupeAction::Trash => "cli.analyze.prompt_trash_dupes",
+                DedupeAction::ExtentDedupe => "cli.analyze.prompt_extent_dedupe",
             };
+            let prompt = cli_tr_fmt(
+                prompt_key,
+                &[
+                    ("files", &files_str),
+                    ("bytes", &wasted_str),
+                    ("groups", &groups_str),
+                ],
+            );
             let action_label = match action {
                 DedupeAction::Trash => "duplicate trash",
                 DedupeAction::Reflink => "zero-loss reflink dedupe",
@@ -1119,7 +1334,7 @@ pub async fn run_dupes(
                 DedupeAction::ExtentDedupe => "zero-loss extent dedupe",
             };
             if !confirm.confirm_action(&prompt, action_label)? {
-                return Err(CliExitError::cancelled("duplicate cleanup aborted by user").into());
+                return Err(CliExitError::cancelled(cli_tr("cli.analyze.dupes_aborted")).into());
             }
         }
 
@@ -1147,7 +1362,15 @@ pub async fn run_dupes(
                     CoreEvent::ZeroLossDedupeCompleted(r) => Some(*r),
                     _ => None,
                 })
-                .ok_or_else(|| miette!("backend did not emit ZeroLossDedupeCompleted event"))?;
+                .ok_or_else(|| {
+                    miette!(
+                        "{}",
+                        cli_tr_fmt(
+                            "cli.common.missing_backend_event",
+                            &[("event", "ZeroLossDedupeCompleted")],
+                        )
+                    )
+                })?;
 
             total_attempted += rep.results.len();
             succeeded_count += rep.succeeded_count;
@@ -1230,16 +1453,21 @@ pub async fn run_dupes(
             let total_bytes: u64 = media_items
                 .iter()
                 .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
-            let prompt = format!(
-                "Move {} selected similar media file(s) ({}) to Trash (strategy: {:?})?",
+            let files_str = cli_tr_plural_fmt(
+                "cli.unit.files",
                 media_items.len(),
-                format_bytes(total_bytes),
-                strategy
+                &[("count", &format_number(media_items.len()))],
+            );
+            let prompt = cli_tr_fmt(
+                "cli.analyze.media_clean_prompt",
+                &[
+                    ("files", &files_str),
+                    ("bytes", &format_bytes(total_bytes)),
+                    ("strategy", &format!("{strategy:?}")),
+                ],
             );
             if !confirm.confirm_destructive(&prompt, DeletionMode::Trash)? {
-                return Err(
-                    CliExitError::cancelled("media duplicate cleanup aborted by user").into(),
-                );
+                return Err(CliExitError::cancelled(cli_tr("cli.analyze.media_aborted")).into());
             }
         }
 
@@ -1292,12 +1520,25 @@ pub async fn run_dupes(
         && batch.total_attempted > 0
         && batch.succeeded_count == 0
     {
-        return Err(miette!(
-            "deduplication ({:?}) failed for all {} attempted target(s) (skipped unsupported: {}, failed: {})",
-            batch.action,
+        let targets_str = cli_tr_plural_fmt(
+            "cli.unit.attempted_targets",
             batch.total_attempted,
-            batch.skipped_unsupported_count,
-            batch.failed_count
+            &[("count", &format_number(batch.total_attempted))],
+        );
+        return Err(miette!(
+            "{}",
+            cli_tr_fmt(
+                "cli.analyze.dedupe_failed_all",
+                &[
+                    ("action", dedupe_action_label(batch.action)),
+                    ("targets", &targets_str),
+                    (
+                        "unsupported",
+                        &format_number(batch.skipped_unsupported_count)
+                    ),
+                    ("failed", &format_number(batch.failed_count)),
+                ],
+            )
         ));
     }
 
@@ -1315,19 +1556,34 @@ pub(crate) fn write_analyze_human(
     large_threshold: u64,
 ) -> miette::Result<()> {
     let tree = &output.disk_tree;
-    let basis_label = match output.basis {
-        DiskSizeBasis::Allocated => "allocated",
-        DiskSizeBasis::Apparent => "apparent",
-    };
+    let basis_label = cli_tr(match output.basis {
+        DiskSizeBasis::Allocated => "cli.analyze.basis_allocated",
+        DiskSizeBasis::Apparent => "cli.analyze.basis_apparent",
+    });
+    let files_str = cli_tr_plural_fmt(
+        "cli.unit.files",
+        usize::try_from(tree.file_count).unwrap_or(usize::MAX),
+        &[("count", &format_number(tree.file_count))],
+    );
+    let dirs_str = cli_tr_plural_fmt(
+        "cli.unit.dirs",
+        usize::try_from(tree.dir_count).unwrap_or(usize::MAX),
+        &[("count", &format_number(tree.dir_count))],
+    );
     writeln!(
         out,
-        "Disk Analysis: {} (total: {}, apparent: {}, basis: {}, files: {}, dirs: {})",
-        output.root.display(),
-        format_bytes(tree.size_bytes),
-        format_bytes(tree.apparent_bytes),
-        basis_label,
-        tree.file_count,
-        tree.dir_count
+        "{}",
+        cli_tr_fmt(
+            "cli.analyze.disk_header",
+            &[
+                ("root", &output.root.display().to_string()),
+                ("total", &format_bytes(tree.size_bytes)),
+                ("apparent", &format_bytes(tree.apparent_bytes)),
+                ("basis", basis_label),
+                ("files", &files_str),
+                ("dirs", &dirs_str),
+            ],
+        )
     )
     .into_diagnostic()?;
 
@@ -1342,38 +1598,61 @@ pub(crate) fn write_analyze_human(
 
     if let Some(vb) = &output.volume_breakdown {
         writeln!(out).into_diagnostic()?;
-        writeln!(out, "== Volume Space Breakdown ==").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.analyze.vol_breakdown_header")).into_diagnostic()?;
         writeln!(
             out,
-            "Mount: {} (filesystem: {})",
-            vb.mount_point.display(),
-            vb.filesystem
+            "{}",
+            cli_tr_fmt(
+                "cli.analyze.vol_mount",
+                &[
+                    ("mount", &vb.mount_point.display().to_string()),
+                    ("fs", &vb.filesystem),
+                ],
+            )
         )
         .into_diagnostic()?;
         writeln!(
             out,
-            "Capacity: total={} | used={} | available={}",
-            format_bytes(vb.total_bytes),
-            format_bytes(vb.used_bytes),
-            format_bytes(vb.available_bytes)
+            "{}",
+            cli_tr_fmt(
+                "cli.analyze.vol_capacity",
+                &[
+                    ("total", &format_bytes(vb.total_bytes)),
+                    ("used", &format_bytes(vb.used_bytes)),
+                    ("avail", &format_bytes(vb.available_bytes)),
+                ],
+            )
         )
         .into_diagnostic()?;
-        writeln!(
-            out,
-            "Accounting: scanned={} | purgeable={} | apfs-local-snapshots={} ({} snapshot(s)) | other-container-volumes={} | unreadable-or-hidden={}",
-            format_bytes(vb.scanned_bytes),
-            format_bytes(vb.purgeable_bytes),
-            format_bytes(vb.apfs_local_snapshots_bytes),
+        let snaps_str = cli_tr_plural_fmt(
+            "cli.unit.snapshots",
             vb.apfs_snapshots.len(),
-            format_bytes(vb.container_other_volumes_bytes),
-            format_bytes(vb.unreadable_or_hidden_bytes),
+            &[("count", &format_number(vb.apfs_snapshots.len()))],
+        );
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt(
+                "cli.analyze.vol_accounting",
+                &[
+                    ("scanned", &format_bytes(vb.scanned_bytes)),
+                    ("purgeable", &format_bytes(vb.purgeable_bytes)),
+                    ("apfs", &format_bytes(vb.apfs_local_snapshots_bytes)),
+                    ("snaps", &snaps_str),
+                    ("other", &format_bytes(vb.container_other_volumes_bytes)),
+                    ("hidden", &format_bytes(vb.unreadable_or_hidden_bytes)),
+                ],
+            )
         )
         .into_diagnostic()?;
         if vb.cloud_placeholder_apparent_bytes > 0 {
             writeln!(
                 out,
-                "Cloud Placeholders (apparent): {}",
-                format_bytes(vb.cloud_placeholder_apparent_bytes)
+                "{}",
+                cli_tr_fmt(
+                    "cli.analyze.cloud_placeholders",
+                    &[("bytes", &format_bytes(vb.cloud_placeholder_apparent_bytes))],
+                )
             )
             .into_diagnostic()?;
         }
@@ -1382,53 +1661,90 @@ pub(crate) fn write_analyze_human(
                 .estimated_bytes
                 .map(|b| format!(" ({})", format_bytes(b)))
                 .unwrap_or_default();
-            writeln!(out, "  Snapshot: {}{}", snap.name, size_note).into_diagnostic()?;
+            writeln!(
+                out,
+                "{}",
+                cli_tr_fmt(
+                    "cli.analyze.snapshot_line",
+                    &[("name", &snap.name), ("size", &size_note)],
+                )
+            )
+            .into_diagnostic()?;
         }
         if let Some(ref rec) = vb.reconciliation {
             writeln!(
                 out,
-                "Reconciliation: {:.1}% reconciled | volume-used={} | scanned-alloc={} | scanned-apparent={} | os-snapshots={} | purgeable={} | other-vols={} | perm-denied={} ({}) | sparse/clone-delta={} | unexplained={}",
-                rec.reconciled_percent,
-                format_bytes(rec.volume_used_bytes),
-                format_bytes(rec.scanned_allocated_bytes),
-                format_bytes(rec.scanned_apparent_bytes),
-                format_bytes(rec.os_snapshots_bytes),
-                format_bytes(rec.purgeable_bytes),
-                format_bytes(rec.other_volumes_bytes),
-                rec.permission_denied_count,
-                format_bytes(rec.permission_denied_estimated_bytes),
-                format_signed_bytes(rec.sparse_clone_hardlink_delta_bytes),
-                format_bytes(rec.unexplained_residual_bytes),
+                "{}",
+                cli_tr_fmt(
+                    "cli.analyze.reconciliation",
+                    &[
+                        ("pct", &format!("{:.1}", rec.reconciled_percent)),
+                        ("used", &format_bytes(rec.volume_used_bytes)),
+                        ("alloc", &format_bytes(rec.scanned_allocated_bytes)),
+                        ("app", &format_bytes(rec.scanned_apparent_bytes)),
+                        ("snaps", &format_bytes(rec.os_snapshots_bytes)),
+                        ("purge", &format_bytes(rec.purgeable_bytes)),
+                        ("other", &format_bytes(rec.other_volumes_bytes)),
+                        ("denied", &format_number(rec.permission_denied_count)),
+                        (
+                            "denied_bytes",
+                            &format_bytes(rec.permission_denied_estimated_bytes),
+                        ),
+                        (
+                            "delta",
+                            &format_signed_bytes(rec.sparse_clone_hardlink_delta_bytes),
+                        ),
+                        ("unexp", &format_bytes(rec.unexplained_residual_bytes)),
+                    ],
+                )
             )
             .into_diagnostic()?;
         }
         if let Some(ref btrfs) = vb.btrfs_audit {
-            writeln!(out, "  Btrfs & Snapper Audit:").into_diagnostic()?;
+            writeln!(out, "{}", cli_tr("cli.analyze.btrfs_audit_header")).into_diagnostic()?;
             if let Some(ref meta) = btrfs.metadata {
                 writeln!(
                     out,
-                    "    Metadata ({}): {} used / {} allocated ({:.1}%, {} sparse)",
-                    meta.profile_label,
-                    format_btrfs_binary_bytes(meta.bytes_used),
-                    format_btrfs_binary_bytes(meta.total_bytes),
-                    meta.usage_percent(),
-                    format_btrfs_binary_bytes(meta.sparse_bytes),
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.analyze.btrfs_meta",
+                        &[
+                            ("label", &meta.profile_label),
+                            ("used", &format_btrfs_binary_bytes(meta.bytes_used)),
+                            ("total", &format_btrfs_binary_bytes(meta.total_bytes)),
+                            ("pct", &format!("{:.1}", meta.usage_percent())),
+                            ("sparse", &format_btrfs_binary_bytes(meta.sparse_bytes)),
+                        ],
+                    )
                 )
                 .into_diagnostic()?;
                 if meta.is_dup {
                     writeln!(
                         out,
-                        "    Physical Impact ({} {}x): {} used / {} allocated ({} sparse physical)",
-                        meta.profile_label,
-                        meta.dup_multiplier,
-                        format_btrfs_binary_bytes(meta.disk_used),
-                        format_btrfs_binary_bytes(meta.disk_total),
-                        format_btrfs_binary_bytes(meta.physical_sparse_bytes),
+                        "{}",
+                        cli_tr_fmt(
+                            "cli.analyze.btrfs_phys",
+                            &[
+                                ("label", &meta.profile_label),
+                                ("mult", &meta.dup_multiplier.to_string()),
+                                ("used", &format_btrfs_binary_bytes(meta.disk_used)),
+                                ("total", &format_btrfs_binary_bytes(meta.disk_total)),
+                                (
+                                    "sparse",
+                                    &format_btrfs_binary_bytes(meta.physical_sparse_bytes),
+                                ),
+                            ],
+                        )
                     )
                     .into_diagnostic()?;
                 }
                 if let Some(ref ex) = meta.exclusive_operation {
-                    writeln!(out, "    Exclusive Operation / Balance: {ex}").into_diagnostic()?;
+                    writeln!(
+                        out,
+                        "{}",
+                        cli_tr_fmt("cli.analyze.btrfs_exclusive", &[("op", ex)])
+                    )
+                    .into_diagnostic()?;
                 }
             }
             if !btrfs.snapper_configs.is_empty() {
@@ -1437,24 +1753,39 @@ pub(crate) fn write_analyze_human(
                     .iter()
                     .map(|c| format!("{} ({})", c.name, c.subvolume.display()))
                     .collect();
-                writeln!(out, "    Snapper Configs: {}", cfgs.join(", ")).into_diagnostic()?;
+                writeln!(
+                    out,
+                    "{}",
+                    cli_tr_fmt("cli.analyze.btrfs_snapper", &[("cfgs", &cfgs.join(", "))])
+                )
+                .into_diagnostic()?;
             }
             if let Some(cnt) = btrfs.accessible_snapshot_count {
                 writeln!(
                     out,
-                    "    Snapshots Visible: {cnt} (subvolumes: {})",
-                    btrfs.btrfs_subvolumes.len()
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.analyze.btrfs_snaps_visible",
+                        &[
+                            ("cnt", &format_number(cnt)),
+                            ("subvols", &format_number(btrfs.btrfs_subvolumes.len())),
+                        ],
+                    )
                 )
                 .into_diagnostic()?;
             } else if btrfs.root_required_for_snapshots {
-                writeln!(
-                    out,
-                    "    Snapshots: Root privileges required to enumerate subvolumes/snapshots"
-                )
-                .into_diagnostic()?;
+                writeln!(out, "{}", cli_tr("cli.analyze.btrfs_snaps_root")).into_diagnostic()?;
             }
             if !btrfs.qgroups.is_empty() {
-                writeln!(out, "    Qgroups ({}):", btrfs.qgroups.len()).into_diagnostic()?;
+                writeln!(
+                    out,
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.analyze.btrfs_qgroups_hdr",
+                        &[("count", &format_number(btrfs.qgroups.len()))],
+                    )
+                )
+                .into_diagnostic()?;
                 for qg in &btrfs.qgroups {
                     let sub = qg.subvolume_path.as_deref().unwrap_or("-");
                     writeln!(
@@ -1469,11 +1800,21 @@ pub(crate) fn write_analyze_human(
                 }
             }
             for hint in &btrfs.cli_hints {
-                writeln!(out, "    Hint: {hint}").into_diagnostic()?;
+                writeln!(
+                    out,
+                    "{}",
+                    cli_tr_fmt("cli.analyze.btrfs_hint", &[("hint", hint)])
+                )
+                .into_diagnostic()?;
             }
         }
         for note in &vb.notes {
-            writeln!(out, "  Note: {note}").into_diagnostic()?;
+            writeln!(
+                out,
+                "{}",
+                cli_tr_fmt("cli.analyze.note_indent", &[("note", note)])
+            )
+            .into_diagnostic()?;
         }
     }
 
@@ -1481,28 +1822,43 @@ pub(crate) fn write_analyze_human(
         writeln!(out).into_diagnostic()?;
         writeln!(
             out,
-            "== Btrfs Compression (compsize: {}, source: {}) ==",
-            cs.target_path.display(),
-            cs.source
+            "{}",
+            cli_tr_fmt(
+                "cli.analyze.btrfs_compsize_header",
+                &[
+                    ("path", &cs.target_path.display().to_string()),
+                    ("source", &cs.source),
+                ],
+            )
         )
         .into_diagnostic()?;
         writeln!(
             out,
-            "  Uncompressed: {} | Disk Compressed: {} | Referenced: {} | Ratio: {:.1}%",
-            format_bytes(cs.uncompressed_bytes),
-            format_bytes(cs.disk_compressed_bytes),
-            format_bytes(cs.referenced_bytes),
-            cs.compression_ratio * 100.0
+            "{}",
+            cli_tr_fmt(
+                "cli.analyze.btrfs_compsize_summary",
+                &[
+                    ("uncomp", &format_bytes(cs.uncompressed_bytes)),
+                    ("comp", &format_bytes(cs.disk_compressed_bytes)),
+                    ("refr", &format_bytes(cs.referenced_bytes)),
+                    ("ratio", &format!("{:.1}", cs.compression_ratio * 100.0)),
+                ],
+            )
         )
         .into_diagnostic()?;
         for codec in &cs.codec_breakdown {
             writeln!(
                 out,
-                "    - {:<8} disk={}  uncompressed={}  referenced={}",
-                codec.codec,
-                format_bytes(codec.disk_compressed_bytes),
-                format_bytes(codec.uncompressed_bytes),
-                format_bytes(codec.referenced_bytes),
+                "{}",
+                cli_tr_fmt(
+                    "cli.analyze.btrfs_codec_line",
+                    &[
+                        ("codec", &pad_display(&codec.codec, 8)),
+                        ("comp", &format_bytes(codec.disk_compressed_bytes)),
+                        ("uncomp", &format_bytes(codec.uncompressed_bytes)),
+                        ("refr", &format_bytes(codec.referenced_bytes)),
+                    ],
+                )
             )
             .into_diagnostic()?;
         }
@@ -1510,11 +1866,24 @@ pub(crate) fn write_analyze_human(
 
     if !output.btrfs_qgroups.is_empty() {
         writeln!(out).into_diagnostic()?;
-        writeln!(out, "== Btrfs Qgroups ({}) ==", output.btrfs_qgroups.len()).into_diagnostic()?;
         writeln!(
             out,
-            "{:<12} {:>12} {:>12} {:>12} {:>12}  SUBVOLUME",
-            "QGROUP", "RFER", "EXCL", "MAX_RFER", "MAX_EXCL"
+            "{}",
+            cli_tr_fmt(
+                "cli.analyze.btrfs_qgroups_section",
+                &[("count", &format_number(output.btrfs_qgroups.len()))],
+            )
+        )
+        .into_diagnostic()?;
+        writeln!(
+            out,
+            "{:<12} {:>12} {:>12} {:>12} {:>12}  {}",
+            "QGROUP",
+            "RFER",
+            "EXCL",
+            "MAX_RFER",
+            "MAX_EXCL",
+            cli_tr("cli.analyze.col_subvol"),
         )
         .into_diagnostic()?;
         for qg in &output.btrfs_qgroups {
@@ -1546,14 +1915,24 @@ pub(crate) fn write_analyze_human(
     writeln!(out).into_diagnostic()?;
     writeln!(
         out,
-        "== Large Files (>= {}) ==",
-        format_bytes(large_threshold)
+        "{}",
+        cli_tr_fmt(
+            "cli.analyze.large_header",
+            &[("size", &format_bytes(large_threshold))],
+        )
     )
     .into_diagnostic()?;
     if output.large_files.is_empty() {
-        writeln!(out, "(no matching large files found)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.analyze.large_empty")).into_diagnostic()?;
     } else {
-        writeln!(out, "{:>12}  {:>8}  PATH", "SIZE", "AGE").into_diagnostic()?;
+        writeln!(
+            out,
+            "{:>12}  {:>8}  {}",
+            cli_tr("cli.analyze.col_size"),
+            cli_tr("cli.analyze.col_age"),
+            cli_tr("cli.analyze.col_path"),
+        )
+        .into_diagnostic()?;
         for entry in &output.large_files {
             writeln!(
                 out,
@@ -1568,8 +1947,15 @@ pub(crate) fn write_analyze_human(
 
     if !output.hidden_space_insights.is_empty() {
         writeln!(out).into_diagnostic()?;
-        writeln!(out, "== Hidden Space Insights ==").into_diagnostic()?;
-        writeln!(out, "{:>12}  {:<24}  PATH", "SIZE", "INSIGHT").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.analyze.hidden_insights_header")).into_diagnostic()?;
+        writeln!(
+            out,
+            "{:>12}  {}  {}",
+            cli_tr("cli.analyze.col_size"),
+            pad_display(cli_tr("cli.analyze.col_insight"), 24),
+            cli_tr("cli.analyze.col_path"),
+        )
+        .into_diagnostic()?;
         for insight in &output.hidden_space_insights {
             writeln!(
                 out,
@@ -1579,7 +1965,12 @@ pub(crate) fn write_analyze_human(
                 insight.path.display()
             )
             .into_diagnostic()?;
-            writeln!(out, "              Hint: {}", insight.hint).into_diagnostic()?;
+            writeln!(
+                out,
+                "{}",
+                cli_tr_fmt("cli.analyze.hidden_hint", &[("hint", &insight.hint)])
+            )
+            .into_diagnostic()?;
         }
     }
 
@@ -1590,44 +1981,83 @@ pub(crate) fn write_package_ownership_human(
     out: &mut dyn Write,
     report: &PackageOwnershipReport,
 ) -> miette::Result<()> {
-    let manager = report.package_manager.as_deref().unwrap_or("unavailable");
+    let manager = report
+        .package_manager
+        .as_deref()
+        .unwrap_or_else(|| cli_tr("cli.common.unavailable"));
+    let total_files_str = cli_tr_plural_fmt(
+        "cli.unit.files",
+        usize::try_from(report.total_files).unwrap_or(usize::MAX),
+        &[("count", &format_number(report.total_files))],
+    );
+    let pkg_files_str = cli_tr_plural_fmt(
+        "cli.unit.files",
+        usize::try_from(report.pkg_owned_files).unwrap_or(usize::MAX),
+        &[("count", &format_number(report.pkg_owned_files))],
+    );
+    let unpkg_files_str = cli_tr_plural_fmt(
+        "cli.unit.files",
+        usize::try_from(report.unpackaged_files).unwrap_or(usize::MAX),
+        &[("count", &format_number(report.unpackaged_files))],
+    );
     writeln!(
         out,
-        "Package Disk Ownership Lens: {} (manager: {}, files: {})",
-        report.root.display(),
-        manager,
-        report.total_files
+        "{}",
+        cli_tr_fmt(
+            "cli.analyze.pkg_header",
+            &[
+                ("root", &report.root.display().to_string()),
+                ("mgr", manager),
+                ("files", &total_files_str),
+            ],
+        )
     )
     .into_diagnostic()?;
     writeln!(
         out,
-        "  Packaged:   {} file(s) ({})",
-        report.pkg_owned_files,
-        format_bytes(report.pkg_owned_bytes)
+        "{}",
+        cli_tr_fmt(
+            "cli.analyze.pkg_packaged",
+            &[
+                ("files", &pkg_files_str),
+                ("bytes", &format_bytes(report.pkg_owned_bytes)),
+            ],
+        )
     )
     .into_diagnostic()?;
     writeln!(
         out,
-        "  Unpackaged: {} file(s) ({})",
-        report.unpackaged_files,
-        format_bytes(report.unpackaged_bytes)
+        "{}",
+        cli_tr_fmt(
+            "cli.analyze.pkg_unpackaged",
+            &[
+                ("files", &unpkg_files_str),
+                ("bytes", &format_bytes(report.unpackaged_bytes)),
+            ],
+        )
     )
     .into_diagnostic()?;
 
     writeln!(out).into_diagnostic()?;
     writeln!(
         out,
-        "== Top Package-Owned Buckets ({}) ==",
-        report.top_packages.len()
+        "{}",
+        cli_tr_fmt(
+            "cli.analyze.pkg_buckets_header",
+            &[("count", &format_number(report.top_packages.len()))],
+        )
     )
     .into_diagnostic()?;
     if report.top_packages.is_empty() {
-        writeln!(out, "(no package-owned buckets)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.analyze.pkg_buckets_empty")).into_diagnostic()?;
     } else {
         writeln!(
             out,
-            "{:<28} {:<10} {:>8} {:>12}",
-            "PACKAGE", "MANAGER", "FILES", "SIZE"
+            "{} {} {:>8} {:>12}",
+            pad_display(cli_tr("cli.analyze.col_package"), 28),
+            pad_display(cli_tr("cli.analyze.col_manager"), 10),
+            cli_tr("cli.analyze.col_files"),
+            cli_tr("cli.analyze.col_size"),
         )
         .into_diagnostic()?;
         for pkg in &report.top_packages {
@@ -1636,7 +2066,7 @@ pub(crate) fn write_package_ownership_human(
                 "{} {} {:>8} {:>12}",
                 pad_display(&pkg.package_name, 28),
                 pad_display(&pkg.manager, 10),
-                pkg.file_count,
+                format_number(pkg.file_count),
                 format_bytes(pkg.total_bytes)
             )
             .into_diagnostic()?;
@@ -1646,14 +2076,23 @@ pub(crate) fn write_package_ownership_human(
     writeln!(out).into_diagnostic()?;
     writeln!(
         out,
-        "== Top Unpackaged Files ({}) ==",
-        report.top_unpackaged.len()
+        "{}",
+        cli_tr_fmt(
+            "cli.analyze.pkg_unpackaged_header",
+            &[("count", &format_number(report.top_unpackaged.len()))],
+        )
     )
     .into_diagnostic()?;
     if report.top_unpackaged.is_empty() {
-        writeln!(out, "(no unpackaged files)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.analyze.pkg_unpackaged_empty")).into_diagnostic()?;
     } else {
-        writeln!(out, "{:>12}  PATH", "SIZE").into_diagnostic()?;
+        writeln!(
+            out,
+            "{:>12}  {}",
+            cli_tr("cli.analyze.col_size"),
+            cli_tr("cli.analyze.col_path"),
+        )
+        .into_diagnostic()?;
         for entry in &report.top_unpackaged {
             writeln!(
                 out,
@@ -1666,7 +2105,12 @@ pub(crate) fn write_package_ownership_human(
     }
 
     for note in &report.notes {
-        writeln!(out, "Note: {note}").into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.analyze.note_plain", &[("note", note)])
+        )
+        .into_diagnostic()?;
     }
 
     Ok(())
@@ -1686,28 +2130,55 @@ fn write_dupes_human(
         (&output.duplicates, &output.hygiene, output.min_size_bytes)
     {
         wrote_section = true;
+        let scanned_str = cli_tr_plural_fmt(
+            "cli.unit.files",
+            usize::try_from(dup.scanned_files).unwrap_or(usize::MAX),
+            &[("count", &format_number(dup.scanned_files))],
+        );
+        let groups_str = cli_tr_plural_fmt(
+            "cli.unit.groups",
+            dup.groups.len(),
+            &[("count", &format_number(dup.groups.len()))],
+        );
         writeln!(
             out,
-            "Duplicate Scan: {} (min-size: {}, scanned: {} files, groups: {}, wasted: {})",
-            output.root.display(),
-            format_bytes(min_size_bytes),
-            dup.scanned_files,
-            dup.groups.len(),
-            format_bytes(dup.total_wasted_bytes)
+            "{}",
+            cli_tr_fmt(
+                "cli.analyze.dupes_header",
+                &[
+                    ("root", &output.root.display().to_string()),
+                    ("min", &format_bytes(min_size_bytes)),
+                    ("files", &scanned_str),
+                    ("groups", &groups_str),
+                    ("wasted", &format_bytes(dup.total_wasted_bytes)),
+                ],
+            )
         )
         .into_diagnostic()?;
 
         if dup.groups.is_empty() {
-            writeln!(out, "(no duplicate files found)").into_diagnostic()?;
+            writeln!(out, "{}", cli_tr("cli.analyze.dupes_empty")).into_diagnostic()?;
         } else {
             for (idx, group) in dup.groups.iter().enumerate() {
                 let short_hash: String = group.hash_hex.chars().take(12).collect();
+                let group_files_str = cli_tr_plural_fmt(
+                    "cli.unit.files",
+                    group.paths.len(),
+                    &[("count", &format_number(group.paths.len()))],
+                );
                 writeln!(
                     out,
-                    "\nGroup #{idx} [blake3:{short_hash}] size={} wasted={} ({} files):",
-                    format_bytes(group.file_size),
-                    format_bytes(group.wasted_bytes),
-                    group.paths.len()
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.analyze.dupes_group_line",
+                        &[
+                            ("idx", &idx.to_string()),
+                            ("hash", &short_hash),
+                            ("size", &format_bytes(group.file_size)),
+                            ("wasted", &format_bytes(group.wasted_bytes)),
+                            ("files", &group_files_str),
+                        ],
+                    )
                 )
                 .into_diagnostic()?;
                 for p in &group.paths {
@@ -1719,12 +2190,15 @@ fn write_dupes_human(
         if show_empty {
             writeln!(
                 out,
-                "\n== Empty Directories ({}) ==",
-                hygiene.empty_dirs.len()
+                "{}",
+                cli_tr_fmt(
+                    "cli.analyze.empty_dirs_header",
+                    &[("count", &format_number(hygiene.empty_dirs.len()))],
+                )
             )
             .into_diagnostic()?;
             if hygiene.empty_dirs.is_empty() {
-                writeln!(out, "(none)").into_diagnostic()?;
+                writeln!(out, "({})", cli_tr("cli.common.none")).into_diagnostic()?;
             } else {
                 for dir in &hygiene.empty_dirs {
                     writeln!(out, "  - {}", dir.display()).into_diagnostic()?;
@@ -1735,12 +2209,15 @@ fn write_dupes_human(
         if show_broken_symlinks {
             writeln!(
                 out,
-                "\n== Broken Symlinks ({}) ==",
-                hygiene.broken_symlinks.len()
+                "{}",
+                cli_tr_fmt(
+                    "cli.analyze.broken_symlinks_header",
+                    &[("count", &format_number(hygiene.broken_symlinks.len()))],
+                )
             )
             .into_diagnostic()?;
             if hygiene.broken_symlinks.is_empty() {
-                writeln!(out, "(none)").into_diagnostic()?;
+                writeln!(out, "({})", cli_tr("cli.common.none")).into_diagnostic()?;
             } else {
                 for link in &hygiene.broken_symlinks {
                     writeln!(out, "  - {}", link.display()).into_diagnostic()?;
@@ -1784,7 +2261,7 @@ fn write_dupes_human(
             writeln!(out).into_diagnostic()?;
         }
         wrote_section = true;
-        writeln!(out, "== Media Duplicate Cleanup ==").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.analyze.media_cleanup_header")).into_diagnostic()?;
         write_clean_human(out, summary)?;
     }
 
@@ -1794,8 +2271,11 @@ fn write_dupes_human(
         }
         writeln!(
             out,
-            "Emitted auditable deduplication script (no deletions executed): {}",
-            script_path.display()
+            "{}",
+            cli_tr_fmt(
+                "cli.analyze.emitted_dupes_script",
+                &[("path", &script_path.display().to_string())],
+            )
         )
         .into_diagnostic()?;
     }
@@ -1809,35 +2289,58 @@ fn write_dedupe_batch_human(
 ) -> miette::Result<()> {
     writeln!(
         out,
-        "== Deduplication Summary (action: {:?}, dry_run: {}, groups: {}, attempted: {}, succeeded: {}, skipped_unsupported: {}, failed: {}, reclaimed: {}) ==",
-        batch.action,
-        batch.dry_run,
-        batch.groups_processed,
-        batch.total_attempted,
-        batch.succeeded_count,
-        batch.skipped_unsupported_count,
-        batch.failed_count,
-        format_bytes(batch.total_reclaimed_bytes)
+        "{}",
+        cli_tr_fmt(
+            "cli.analyze.dedupe_summary_header",
+            &[
+                ("action", dedupe_action_label(batch.action)),
+                (
+                    "dry_run",
+                    cli_tr(if batch.dry_run {
+                        "cli.common.yes"
+                    } else {
+                        "cli.common.no"
+                    }),
+                ),
+                ("groups", &format_number(batch.groups_processed)),
+                ("attempted", &format_number(batch.total_attempted)),
+                ("succeeded", &format_number(batch.succeeded_count)),
+                (
+                    "unsupported",
+                    &format_number(batch.skipped_unsupported_count)
+                ),
+                ("failed", &format_number(batch.failed_count)),
+                ("reclaimed", &format_bytes(batch.total_reclaimed_bytes)),
+            ],
+        )
     )
     .into_diagnostic()?;
 
     if batch.reports.is_empty() {
-        writeln!(out, "(no duplicate groups to process)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.analyze.dedupe_empty")).into_diagnostic()?;
         return Ok(());
     }
 
     for rep in &batch.reports {
-        writeln!(out, "  Keep: {}", rep.keep.display()).into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt(
+                "cli.analyze.dedupe_keep",
+                &[("path", &rep.keep.display().to_string())],
+            )
+        )
+        .into_diagnostic()?;
         for res in &rep.results {
-            let status = if res.dry_run && res.succeeded {
-                "DryRun"
+            let status = cli_tr(if res.dry_run && res.succeeded {
+                "cli.analyze.status_dry_run"
             } else if res.succeeded {
-                "OK"
+                "cli.analyze.status_ok"
             } else if res.skipped_unsupported {
-                "Skipped"
+                "cli.analyze.status_skipped"
             } else {
-                "Failed"
-            };
+                "cli.analyze.status_failed"
+            });
             let err_note = res
                 .error
                 .as_deref()
@@ -1845,8 +2348,8 @@ fn write_dedupe_batch_human(
                 .unwrap_or_default();
             writeln!(
                 out,
-                "    [{:<7}] {:>10}  {}{}",
-                status,
+                "    [{}] {:>10}  {}{}",
+                pad_display(status, 7),
                 format_bytes(res.reclaimed_bytes),
                 res.target.display(),
                 err_note
@@ -1862,15 +2365,30 @@ fn write_snapshot_saved_human(
     out: &mut dyn Write,
     summary: &DiskSnapshotSummary,
 ) -> miette::Result<()> {
+    let files_str = cli_tr_plural_fmt(
+        "cli.unit.files",
+        usize::try_from(summary.file_count).unwrap_or(usize::MAX),
+        &[("count", &format_number(summary.file_count))],
+    );
+    let dirs_str = cli_tr_plural_fmt(
+        "cli.unit.dirs",
+        usize::try_from(summary.dir_count).unwrap_or(usize::MAX),
+        &[("count", &format_number(summary.dir_count))],
+    );
     writeln!(
         out,
-        "Saved Disk Snapshot: {} (root: {}, label: {}, size: {}, files: {}, dirs: {})",
-        summary.id,
-        summary.root_path,
-        summary.label.as_deref().unwrap_or("-"),
-        format_bytes(summary.total_bytes),
-        summary.file_count,
-        summary.dir_count
+        "{}",
+        cli_tr_fmt(
+            "cli.analyze.snap_saved",
+            &[
+                ("id", &summary.id),
+                ("root", &summary.root_path),
+                ("label", summary.label.as_deref().unwrap_or("-")),
+                ("size", &format_bytes(summary.total_bytes)),
+                ("files", &files_str),
+                ("dirs", &dirs_str),
+            ],
+        )
     )
     .into_diagnostic()?;
     Ok(())
@@ -1880,16 +2398,29 @@ fn write_snapshots_list_human(
     out: &mut dyn Write,
     snapshots: &[DiskSnapshotSummary],
 ) -> miette::Result<()> {
-    writeln!(out, "Saved Disk Snapshots ({})", snapshots.len()).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.analyze.snaps_list_header",
+            &[("count", &format_number(snapshots.len()))],
+        )
+    )
+    .into_diagnostic()?;
     if snapshots.is_empty() {
-        writeln!(out, "(no saved disk snapshots)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.analyze.snaps_empty")).into_diagnostic()?;
         return Ok(());
     }
 
     writeln!(
         out,
-        "{:<24} {:>10} {:>8} {:>8} {:<16} ROOT",
-        "SNAPSHOT ID", "SIZE", "FILES", "DIRS", "LABEL"
+        "{} {:>10} {:>8} {:>8} {} {}",
+        pad_display(cli_tr("cli.analyze.col_snap_id"), 24),
+        cli_tr("cli.analyze.col_size"),
+        cli_tr("cli.analyze.col_files"),
+        cli_tr("cli.analyze.col_dirs"),
+        pad_display(cli_tr("cli.analyze.col_label"), 16),
+        cli_tr("cli.analyze.col_root"),
     )
     .into_diagnostic()?;
     for s in snapshots {
@@ -1898,8 +2429,8 @@ fn write_snapshots_list_human(
             "{} {:>10} {:>8} {:>8} {} {}",
             pad_display(&s.id, 24),
             format_bytes(s.total_bytes),
-            s.file_count,
-            s.dir_count,
+            format_number(s.file_count),
+            format_number(s.dir_count),
             pad_display(s.label.as_deref().unwrap_or("-"), 16),
             s.root_path
         )
@@ -1924,25 +2455,31 @@ fn write_diff_section_human(
     title: &str,
     entries: &[DiskPathDelta],
 ) -> miette::Result<()> {
-    writeln!(out, "\n== {title} ({}) ==", entries.len()).into_diagnostic()?;
+    writeln!(out, "\n== {title} ({}) ==", format_number(entries.len())).into_diagnostic()?;
     if entries.is_empty() {
-        writeln!(out, "(none)").into_diagnostic()?;
+        writeln!(out, "({})", cli_tr("cli.common.none")).into_diagnostic()?;
         return Ok(());
     }
     writeln!(
         out,
-        "{:>12} {:>12} {:>12} {:<4} PATH",
-        "DELTA", "BEFORE", "AFTER", "TYPE"
+        "{:>12} {:>12} {:>12} {} {}",
+        cli_tr("cli.analyze.col_delta"),
+        cli_tr("cli.analyze.col_before"),
+        cli_tr("cli.analyze.col_after"),
+        pad_display(cli_tr("cli.analyze.col_type"), 4),
+        cli_tr("cli.analyze.col_path"),
     )
     .into_diagnostic()?;
+    let dir_str = cli_tr("cli.analyze.type_dir");
+    let file_str = cli_tr("cli.analyze.type_file");
     for e in entries {
         writeln!(
             out,
-            "{:>12} {:>12} {:>12} {:<4} {}",
+            "{:>12} {:>12} {:>12} {} {}",
             format_signed_bytes(e.delta_bytes),
             format_bytes(e.before_bytes),
             format_bytes(e.after_bytes),
-            if e.is_dir { "dir" } else { "file" },
+            pad_display(if e.is_dir { dir_str } else { file_str }, 4),
             e.relative_path
         )
         .into_diagnostic()?;
@@ -1953,25 +2490,30 @@ fn write_diff_section_human(
 fn write_snapshot_diff_human(out: &mut dyn Write, diff: &DiskSnapshotDiff) -> miette::Result<()> {
     writeln!(
         out,
-        "Disk Snapshot Diff (before: {}, after: {}, net delta: {})",
-        format_bytes(diff.before_total_bytes),
-        format_bytes(diff.after_total_bytes),
-        format_signed_bytes(diff.net_delta_bytes)
+        "{}",
+        cli_tr_fmt(
+            "cli.analyze.snap_diff_header",
+            &[
+                ("before", &format_bytes(diff.before_total_bytes)),
+                ("after", &format_bytes(diff.after_total_bytes)),
+                ("delta", &format_signed_bytes(diff.net_delta_bytes)),
+            ],
+        )
     )
     .into_diagnostic()?;
 
-    write_diff_section_human(out, "Top Growing Paths", &diff.top_grew)?;
-    write_diff_section_human(out, "Top Shrinking Paths", &diff.top_shrunk)?;
-    write_diff_section_human(out, "Added Paths", &diff.added_paths)?;
-    write_diff_section_human(out, "Removed Paths", &diff.removed_paths)?;
+    write_diff_section_human(out, cli_tr("cli.analyze.diff_grew"), &diff.top_grew)?;
+    write_diff_section_human(out, cli_tr("cli.analyze.diff_shrunk"), &diff.top_shrunk)?;
+    write_diff_section_human(out, cli_tr("cli.analyze.diff_added"), &diff.added_paths)?;
+    write_diff_section_human(out, cli_tr("cli.analyze.diff_removed"), &diff.removed_paths)?;
     Ok(())
 }
 
 fn media_kind_label(kind: MediaKind) -> &'static str {
     match kind {
-        MediaKind::Image => "image",
-        MediaKind::Audio => "audio",
-        MediaKind::Video => "video",
+        MediaKind::Image => cli_tr("cli.analyze.kind_image"),
+        MediaKind::Audio => cli_tr("cli.analyze.kind_audio"),
+        MediaKind::Video => cli_tr("cli.analyze.kind_video"),
     }
 }
 
@@ -1981,7 +2523,7 @@ fn format_media_item_meta(item: &MediaItem) -> String {
         parts.push(format!("{w}x{h}"));
     }
     if item.is_lossless {
-        parts.push("lossless".to_string());
+        parts.push(cli_tr("cli.analyze.lossless").to_string());
     }
     if let Some(kbps) = item.bitrate {
         parts.push(format!("{kbps} kbps"));
@@ -1997,47 +2539,64 @@ pub(crate) fn write_media_dupes_human(
     root: &std::path::Path,
     report: &MediaDuplicateReport,
 ) -> miette::Result<()> {
+    let groups_str = cli_tr_plural_fmt(
+        "cli.unit.groups",
+        report.groups.len(),
+        &[("count", &format_number(report.groups.len()))],
+    );
     writeln!(
         out,
-        "Media Duplicate Scan: {} (images: {}, audio: {}, video: {}, cache_hits: {}, groups: {}, wasted: {})",
-        root.display(),
-        report.scanned_images,
-        report.scanned_audio,
-        report.scanned_video,
-        report.cache_hits,
-        report.groups.len(),
-        format_bytes(report.total_wasted_bytes)
+        "{}",
+        cli_tr_fmt(
+            "cli.analyze.media_dupes_header",
+            &[
+                ("root", &root.display().to_string()),
+                ("images", &format_number(report.scanned_images)),
+                ("audio", &format_number(report.scanned_audio)),
+                ("video", &format_number(report.scanned_video)),
+                ("hits", &format_number(report.cache_hits)),
+                ("groups", &groups_str),
+                ("wasted", &format_bytes(report.total_wasted_bytes)),
+            ],
+        )
     )
     .into_diagnostic()?;
 
     if report.video_skipped_no_ffmpeg {
-        writeln!(
-            out,
-            "  Hint: video scanning was skipped because `ffmpeg` was not found in PATH."
-        )
-        .into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.analyze.media_no_ffmpeg")).into_diagnostic()?;
     }
 
     if report.groups.is_empty() {
-        writeln!(out, "(no media duplicate groups found)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.analyze.media_empty")).into_diagnostic()?;
         return Ok(());
     }
 
     for (idx, group) in report.groups.iter().enumerate() {
+        let items_str = cli_tr_plural_fmt(
+            "cli.unit.items",
+            group.items.len(),
+            &[("count", &format_number(group.items.len()))],
+        );
         writeln!(
             out,
-            "\nGroup #{idx} [{}] key={} distance={} wasted={} ({} items):",
-            media_kind_label(group.kind),
-            group.group_key,
-            group.max_hamming_distance,
-            format_bytes(group.wasted_bytes),
-            group.items.len()
+            "{}",
+            cli_tr_fmt(
+                "cli.analyze.media_group_line",
+                &[
+                    ("idx", &idx.to_string()),
+                    ("kind", media_kind_label(group.kind)),
+                    ("key", &group.group_key),
+                    ("dist", &group.max_hamming_distance.to_string()),
+                    ("wasted", &format_bytes(group.wasted_bytes)),
+                    ("items", &items_str),
+                ],
+            )
         )
         .into_diagnostic()?;
         let badges = compute_group_media_diff_badges(group);
         for (item_idx, item) in group.items.iter().enumerate() {
             let badge = if item.is_recommended_keep {
-                "[Keep] "
+                cli_tr("cli.analyze.media_keep_badge")
             } else {
                 ""
             };
@@ -2070,20 +2629,38 @@ pub(crate) fn write_broken_files_human(
     show_broken_files: bool,
     show_bad_extensions: bool,
 ) -> miette::Result<()> {
+    let files_str = cli_tr_plural_fmt(
+        "cli.unit.files",
+        usize::try_from(report.scanned_files).unwrap_or(usize::MAX),
+        &[("count", &format_number(report.scanned_files))],
+    );
     writeln!(
         out,
-        "Broken & Mismatched Files Scan: {} (scanned: {} files, broken: {}, mismatched: {})",
-        root.display(),
-        report.scanned_files,
-        report.broken_files.len(),
-        report.bad_extensions.len()
+        "{}",
+        cli_tr_fmt(
+            "cli.analyze.broken_header",
+            &[
+                ("root", &root.display().to_string()),
+                ("files", &files_str),
+                ("broken", &format_number(report.broken_files.len())),
+                ("mismatched", &format_number(report.bad_extensions.len())),
+            ],
+        )
     )
     .into_diagnostic()?;
 
     if show_broken_files || !report.broken_files.is_empty() {
-        writeln!(out, "\n== Broken Files ({}) ==", report.broken_files.len()).into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt(
+                "cli.analyze.broken_section",
+                &[("count", &format_number(report.broken_files.len()))],
+            )
+        )
+        .into_diagnostic()?;
         if report.broken_files.is_empty() {
-            writeln!(out, "(none)").into_diagnostic()?;
+            writeln!(out, "({})", cli_tr("cli.common.none")).into_diagnostic()?;
         } else {
             for entry in &report.broken_files {
                 writeln!(
@@ -2102,12 +2679,15 @@ pub(crate) fn write_broken_files_human(
     if show_bad_extensions || !report.bad_extensions.is_empty() {
         writeln!(
             out,
-            "\n== Mismatched Extensions ({}) ==",
-            report.bad_extensions.len()
+            "{}",
+            cli_tr_fmt(
+                "cli.analyze.mismatched_section",
+                &[("count", &format_number(report.bad_extensions.len()))],
+            )
         )
         .into_diagnostic()?;
         if report.bad_extensions.is_empty() {
-            writeln!(out, "(none)").into_diagnostic()?;
+            writeln!(out, "({})", cli_tr("cli.common.none")).into_diagnostic()?;
         } else {
             for entry in &report.bad_extensions {
                 writeln!(
@@ -2150,14 +2730,18 @@ fn emit_dupes_dedupe_script(
     guard: &SafetyGuard,
 ) -> miette::Result<String> {
     if action == DedupeAction::ExtentDedupe {
-        return Err(miette!(
-            "--emit-script is not supported with --action extent-dedupe (Linux FIDEDUPERANGE ioctl has no portable shell command); run `broomie dupes --action extent-dedupe` directly (add `--dry-run` to preview)"
-        ));
+        return Err(CliExitError::usage(
+            "invalid_dupes_flags",
+            cli_tr("cli.analyze.emit_script_extent_err"),
+        )
+        .into());
     }
     if action == DedupeAction::Reflink && format == ScriptFormat::Ps1 {
-        return Err(miette!(
-            "--emit-script .ps1 is not supported with --action reflink; emit a .sh script on Linux/macOS or use `--action hardlink`"
-        ));
+        return Err(CliExitError::usage(
+            "invalid_dupes_flags",
+            cli_tr("cli.analyze.emit_script_reflink_ps1_err"),
+        )
+        .into());
     }
 
     let mut pairs: Vec<(&std::path::Path, &std::path::Path, u64)> = Vec::new();
@@ -2337,45 +2921,67 @@ fn write_top_entries_section(
 ) -> miette::Result<()> {
     writeln!(out).into_diagnostic()?;
     let color_suffix = match color_by {
-        Some(DiskColorMode::ByType) => ", color-by: type",
-        Some(DiskColorMode::ByAge) => ", color-by: age",
-        Some(DiskColorMode::BySize) => ", color-by: size",
+        Some(DiskColorMode::ByType) => cli_tr("cli.analyze.color_by_type"),
+        Some(DiskColorMode::ByAge) => cli_tr("cli.analyze.color_by_age"),
+        Some(DiskColorMode::BySize) => cli_tr("cli.analyze.color_by_size"),
         None => "",
     };
-    writeln!(out, "== Top Entries (limit {top}{color_suffix}) ==").into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.analyze.top_entries_header",
+            &[("top", &format_number(top)), ("color", color_suffix)],
+        )
+    )
+    .into_diagnostic()?;
+    let dir_str = cli_tr("cli.analyze.type_dir");
+    let file_str = cli_tr("cli.analyze.type_file");
     if tree.children.is_empty() {
-        writeln!(out, "(no child entries)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.analyze.no_children")).into_diagnostic()?;
     } else if !colored_entries.is_empty() {
         writeln!(
             out,
-            "{:>12}  {:<5}  {:>8}  {:<14}  PATH",
-            "SIZE", "TYPE", "FILES", "TAG"
+            "{:>12}  {}  {:>8}  {}  {}",
+            cli_tr("cli.analyze.col_size"),
+            pad_display(cli_tr("cli.analyze.col_type"), 5),
+            cli_tr("cli.analyze.col_files"),
+            pad_display(cli_tr("cli.analyze.col_tag"), 14),
+            cli_tr("cli.analyze.col_path"),
         )
         .into_diagnostic()?;
         for (child, colored) in tree.children.iter().take(top).zip(colored_entries) {
-            let kind = if child.is_dir { "dir" } else { "file" };
-            let tag = format!("[{}]", colored.tag);
+            let kind = if child.is_dir { dir_str } else { file_str };
+            let tag = format!("[{}]", translate_colored_tag(&colored.tag));
             writeln!(
                 out,
-                "{:>12}  {:<5}  {:>8}  {}  {}",
+                "{:>12}  {}  {:>8}  {}  {}",
                 format_bytes(basis.node_bytes(child)),
-                kind,
-                child.file_count,
+                pad_display(kind, 5),
+                format_number(child.file_count),
                 pad_display(&tag, 14),
                 child.path.display()
             )
             .into_diagnostic()?;
         }
     } else {
-        writeln!(out, "{:>12}  {:<5}  {:>8}  PATH", "SIZE", "TYPE", "FILES").into_diagnostic()?;
+        writeln!(
+            out,
+            "{:>12}  {}  {:>8}  {}",
+            cli_tr("cli.analyze.col_size"),
+            pad_display(cli_tr("cli.analyze.col_type"), 5),
+            cli_tr("cli.analyze.col_files"),
+            cli_tr("cli.analyze.col_path"),
+        )
+        .into_diagnostic()?;
         for child in tree.children.iter().take(top) {
-            let kind = if child.is_dir { "dir" } else { "file" };
+            let kind = if child.is_dir { dir_str } else { file_str };
             writeln!(
                 out,
-                "{:>12}  {:<5}  {:>8}  {}",
+                "{:>12}  {}  {:>8}  {}",
                 format_bytes(basis.node_bytes(child)),
-                kind,
-                child.file_count,
+                pad_display(kind, 5),
+                format_number(child.file_count),
                 child.path.display()
             )
             .into_diagnostic()?;
@@ -2396,24 +3002,32 @@ fn write_tree_views_sections(
         writeln!(out).into_diagnostic()?;
         writeln!(
             out,
-            "== Global Flat Top Files ({}, basis: {}) ==",
-            flat_files.len(),
-            basis_label
+            "{}",
+            cli_tr_fmt(
+                "cli.analyze.flat_header",
+                &[
+                    ("count", &format_number(flat_files.len())),
+                    ("basis", basis_label),
+                ],
+            )
         )
         .into_diagnostic()?;
         writeln!(
             out,
-            "{:>12}  {:>12}  {:<10}  PATH",
-            "ALLOCATED", "APPARENT", "EXT"
+            "{:>12}  {:>12}  {}  {}",
+            cli_tr("cli.analyze.col_allocated"),
+            cli_tr("cli.analyze.col_apparent"),
+            pad_display(cli_tr("cli.analyze.col_ext"), 10),
+            cli_tr("cli.analyze.col_path"),
         )
         .into_diagnostic()?;
         for f in flat_files {
             writeln!(
                 out,
-                "{:>12}  {:>12}  {:<10}  {}",
+                "{:>12}  {:>12}  {}  {}",
                 format_bytes(f.size_bytes),
                 format_bytes(f.apparent_bytes),
-                f.extension,
+                pad_display(&f.extension, 10),
                 f.path.display()
             )
             .into_diagnostic()?;
@@ -2424,15 +3038,24 @@ fn write_tree_views_sections(
         writeln!(out).into_diagnostic()?;
         writeln!(
             out,
-            "== Extension Breakdown ({}, basis: {}) ==",
-            extensions.len(),
-            basis_label
+            "{}",
+            cli_tr_fmt(
+                "cli.analyze.ext_header",
+                &[
+                    ("count", &format_number(extensions.len())),
+                    ("basis", basis_label),
+                ],
+            )
         )
         .into_diagnostic()?;
         writeln!(
             out,
-            "{:<12} {:>10} {:>12} {:>7}  CATEGORY",
-            "EXT", "FILES", "SIZE", "SHARE"
+            "{} {:>10} {:>12} {:>7}  {}",
+            pad_display(cli_tr("cli.analyze.col_ext"), 12),
+            cli_tr("cli.analyze.col_files"),
+            cli_tr("cli.analyze.col_size"),
+            cli_tr("cli.analyze.col_share"),
+            cli_tr("cli.analyze.col_category"),
         )
         .into_diagnostic()?;
         for ext in extensions {
@@ -2440,7 +3063,7 @@ fn write_tree_views_sections(
                 out,
                 "{:<12} {:>10} {:>12} {:>6.1}%  {}",
                 ext.extension,
-                ext.file_count,
+                format_number(ext.file_count),
                 format_bytes(ext.total_bytes),
                 ext.ratio * 100.0,
                 format_visual_category(ext.category)
@@ -2453,27 +3076,35 @@ fn write_tree_views_sections(
         writeln!(out).into_diagnostic()?;
         writeln!(
             out,
-            "== Age Matrix & MIME Histogram (basis: {}) ==",
-            basis_label
+            "{}",
+            cli_tr_fmt("cli.analyze.age_mime_header", &[("basis", basis_label)])
         )
         .into_diagnostic()?;
         for cell in age_matrix.iter().take(24) {
+            let noun = cli_tr_plural(
+                "cli.unit.file_noun",
+                usize::try_from(cell.file_count).unwrap_or(usize::MAX),
+            );
             writeln!(
                 out,
-                "  {:04}-{:02}: {:>8} file(s)  {:>12}",
+                "  {:04}-{:02}: {:>8} {noun}  {:>12}",
                 cell.year,
                 cell.month,
-                cell.file_count,
+                format_number(cell.file_count),
                 format_bytes(cell.bytes)
             )
             .into_diagnostic()?;
         }
         for mime in mime_histogram {
+            let noun = cli_tr_plural(
+                "cli.unit.file_noun",
+                usize::try_from(mime.file_count).unwrap_or(usize::MAX),
+            );
             writeln!(
                 out,
-                "  [{:<10}] {:>8} file(s)  {:>12} ({:.1}%)",
+                "  [{:<10}] {:>8} {noun}  {:>12} ({:.1}%)",
                 mime.mime_group,
-                mime.file_count,
+                format_number(mime.file_count),
                 format_bytes(mime.bytes),
                 mime.ratio * 100.0
             )

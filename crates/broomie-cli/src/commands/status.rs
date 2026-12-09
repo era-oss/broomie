@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use broomie_core::analyzer::OutdatedReport;
 use broomie_core::monitor::{
-    AgentTreeSnapshot, BootProfileReport, DeepSensorsSnapshot, HardwareHealthSnapshot,
+    AgentTreeSnapshot, BootProfileReport, DeepSensorsSnapshot, HardwareHealthSnapshot, HealthGrade,
     ProcessBandwidthSnapshot, ProcessSocketSummary, PrometheusMetricsSnapshot, ResourceSnapshot,
     SystemHealthScore, compute_health_score_with_hardware, compute_health_score_with_smart_reports,
     normalize_prometheus_bind, serve_prometheus_metrics_on_listener,
@@ -19,6 +19,7 @@ use broomie_core::{
     ensure_daemon_pid_stopped, host_dist_target_triple, prepare_daemon_for_self_update,
     resolve_daemon_endpoint, run_self_update_with_pre_swap,
 };
+use broomie_i18n::format_datetime;
 use miette::{IntoDiagnostic, miette};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -28,7 +29,19 @@ use crate::commands::telemetry::{
     write_bandwidth_human, write_boot_profile_human, write_deep_sensors_human,
 };
 use crate::commands::{ConfirmPolicy, CtrlCGuard, run_command, run_command_core_with_cancel};
-use crate::output::{format_bytes, pad_display, write_json};
+use crate::output::{
+    CliExitError, cli_tr, cli_tr_fmt, cli_tr_plural_fmt, current_cli_lang, format_bytes,
+    format_number, pad_display, write_json,
+};
+
+fn health_grade_label(grade: HealthGrade) -> &'static str {
+    match grade {
+        HealthGrade::Healthy => cli_tr("cli.care.grade_healthy"),
+        HealthGrade::Fair => cli_tr("cli.care.grade_fair"),
+        HealthGrade::Warning => cli_tr("cli.care.grade_warning"),
+        HealthGrade::Critical => cli_tr("cli.care.grade_critical"),
+    }
+}
 
 const MIN_WATCH_INTERVAL_SECS: u64 = 1;
 const MAX_WATCH_INTERVAL_SECS: u64 = 3600;
@@ -79,9 +92,9 @@ pub async fn run_status(
             || args.sensors
             || args.boot
         {
-            return Err(crate::output::CliExitError::usage(
+            return Err(CliExitError::usage(
                 "conflicting_flags",
-                "--prometheus cannot be combined with --json, --watch, --count, --bandwidth, --packet-probe, --sensors, or --boot",
+                cli_tr("cli.status.prometheus_conflict"),
             )
             .into());
         }
@@ -236,7 +249,15 @@ async fn sample_status_once_with_cancel(
             CoreEvent::ResourceTick(snap) => Some(*snap),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit ResourceTick event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "ResourceTick")],
+                )
+            )
+        })?;
 
     let hardware = match hw_events {
         Ok(events) => events
@@ -272,7 +293,15 @@ async fn sample_status_once_with_cancel(
             CoreEvent::AgentTick(snap) => Some(snap),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit AgentTick event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "AgentTick")]
+                )
+            )
+        })?;
 
     let network = match net_events {
         Ok(events) => events
@@ -302,7 +331,15 @@ async fn sample_status_once_with_cancel(
                     CoreEvent::ProcessBandwidthReady(s) => Some(*s),
                     _ => None,
                 })
-                .ok_or_else(|| miette!("backend did not emit ProcessBandwidthReady event"))?;
+                .ok_or_else(|| {
+                    miette!(
+                        "{}",
+                        cli_tr_fmt(
+                            "cli.common.missing_backend_event",
+                            &[("event", "ProcessBandwidthReady")],
+                        )
+                    )
+                })?;
             Some(snap)
         }
         None => None,
@@ -317,7 +354,15 @@ async fn sample_status_once_with_cancel(
                     CoreEvent::DeepSensorsReady(s) => Some(*s),
                     _ => None,
                 })
-                .ok_or_else(|| miette!("backend did not emit DeepSensorsReady event"))?;
+                .ok_or_else(|| {
+                    miette!(
+                        "{}",
+                        cli_tr_fmt(
+                            "cli.common.missing_backend_event",
+                            &[("event", "DeepSensorsReady")],
+                        )
+                    )
+                })?;
             Some(snap)
         }
         None => None,
@@ -332,7 +377,15 @@ async fn sample_status_once_with_cancel(
                     CoreEvent::BootProfileReady(r) => Some(*r),
                     _ => None,
                 })
-                .ok_or_else(|| miette!("backend did not emit BootProfileReady event"))?;
+                .ok_or_else(|| {
+                    miette!(
+                        "{}",
+                        cli_tr_fmt(
+                            "cli.common.missing_backend_event",
+                            &[("event", "BootProfileReady")],
+                        )
+                    )
+                })?;
             Some(report)
         }
         None => None,
@@ -360,19 +413,33 @@ fn write_status_human(
     watch_tick: Option<usize>,
 ) -> miette::Result<()> {
     let tick_suffix = watch_tick
-        .map(|t| format!(" [tick #{t}]"))
+        .map(|t| cli_tr_fmt("cli.status.tick_suffix", &[("tick", &t.to_string())]))
         .unwrap_or_default();
-    let ts = status.resources.captured_at.format("%Y-%m-%d %H:%M:%S UTC");
-    writeln!(out, "broomie status{tick_suffix}  ({ts})").into_diagnostic()?;
+    let ts = format_datetime(current_cli_lang(), status.resources.captured_at);
     writeln!(
         out,
-        "Health Score:  {}/100 ({:?})",
-        status.health.score, status.health.grade
+        "{}",
+        cli_tr_fmt(
+            "cli.status.header_line",
+            &[("tick", &tick_suffix), ("ts", &ts)],
+        )
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.status.health_score",
+            &[
+                ("score", &status.health.score.to_string()),
+                ("grade", health_grade_label(status.health.grade)),
+            ],
+        )
     )
     .into_diagnostic()?;
 
     if !status.health.warnings.is_empty() {
-        writeln!(out, "Warnings:").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.status.warnings_heading")).into_diagnostic()?;
         for warning in &status.health.warnings {
             writeln!(out, "  - {warning}").into_diagnostic()?;
         }
@@ -380,15 +447,27 @@ fn write_status_human(
 
     let r = &status.resources;
     let temp_suffix = match (r.cpu_temp_celsius, r.gpu_temp_celsius) {
-        (Some(c), Some(g)) => format!(", CPU {c:.1}°C, GPU {g:.1}°C"),
-        (Some(c), None) => format!(", CPU {c:.1}°C"),
-        (None, Some(g)) => format!(", GPU {g:.1}°C"),
+        (Some(c), Some(g)) => cli_tr_fmt(
+            "cli.status.cpu_temp_both",
+            &[("cpu", &format!("{c:.1}")), ("gpu", &format!("{g:.1}"))],
+        ),
+        (Some(c), None) => cli_tr_fmt("cli.status.cpu_temp_cpu", &[("cpu", &format!("{c:.1}"))]),
+        (None, Some(g)) => cli_tr_fmt("cli.status.cpu_temp_gpu", &[("gpu", &format!("{g:.1}"))]),
         (None, None) => String::new(),
     };
     writeln!(
         out,
-        "CPU:           {:.1}% (load: {:.2}, {:.2}, {:.2}{})",
-        r.cpu_total_percent, r.load_avg[0], r.load_avg[1], r.load_avg[2], temp_suffix
+        "{}",
+        cli_tr_fmt(
+            "cli.status.cpu_line",
+            &[
+                ("pct", &format!("{:.1}", r.cpu_total_percent)),
+                ("l1", &format!("{:.2}", r.load_avg[0])),
+                ("l2", &format!("{:.2}", r.load_avg[1])),
+                ("l3", &format!("{:.2}", r.load_avg[2])),
+                ("temp", &temp_suffix),
+            ],
+        )
     )
     .into_diagnostic()?;
 
@@ -399,9 +478,15 @@ fn write_status_human(
     };
     writeln!(
         out,
-        "RAM:           {} / {} ({mem_pct:.1}%)",
-        format_bytes(r.mem_used_bytes),
-        format_bytes(r.mem_total_bytes)
+        "{}",
+        cli_tr_fmt(
+            "cli.status.ram_line",
+            &[
+                ("used", &format_bytes(r.mem_used_bytes)),
+                ("total", &format_bytes(r.mem_total_bytes)),
+                ("pct", &format!("{mem_pct:.1}")),
+            ],
+        )
     )
     .into_diagnostic()?;
 
@@ -409,31 +494,55 @@ fn write_status_human(
         let swap_pct = (r.swap_used_bytes as f64 / r.swap_total_bytes as f64) * 100.0;
         writeln!(
             out,
-            "Swap:          {} / {} ({swap_pct:.1}%)",
-            format_bytes(r.swap_used_bytes),
-            format_bytes(r.swap_total_bytes)
+            "{}",
+            cli_tr_fmt(
+                "cli.status.swap_line",
+                &[
+                    ("used", &format_bytes(r.swap_used_bytes)),
+                    ("total", &format_bytes(r.swap_total_bytes)),
+                    ("pct", &format!("{swap_pct:.1}")),
+                ],
+            )
         )
         .into_diagnostic()?;
     } else {
-        writeln!(out, "Swap:          none").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.status.swap_none")).into_diagnostic()?;
     }
 
     writeln!(
         out,
-        "Net I/O:       rx {}/s, tx {}/s",
-        format_bytes(r.net_rx_bytes_per_sec.max(0.0) as u64),
-        format_bytes(r.net_tx_bytes_per_sec.max(0.0) as u64)
+        "{}",
+        cli_tr_fmt(
+            "cli.status.net_io_line",
+            &[
+                ("rx", &format_bytes(r.net_rx_bytes_per_sec.max(0.0) as u64)),
+                ("tx", &format_bytes(r.net_tx_bytes_per_sec.max(0.0) as u64)),
+            ],
+        )
     )
     .into_diagnostic()?;
 
     if let Some(bat) = &status.hardware.battery
         && bat.present
     {
-        writeln!(out, "Battery:       {}", bat.detail).into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.status.battery_line", &[("detail", &bat.detail)])
+        )
+        .into_diagnostic()?;
     }
 
     if !status.hardware.smart_disks.is_empty() {
-        writeln!(out, "SMART Disks ({}):", status.hardware.smart_disks.len()).into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt(
+                "cli.status.smart_disks_header",
+                &[("count", &format_number(status.hardware.smart_disks.len()))],
+            )
+        )
+        .into_diagnostic()?;
         for disk in &status.hardware.smart_disks {
             let model_suffix = disk
                 .model
@@ -447,25 +556,43 @@ fn write_status_human(
 
     writeln!(
         out,
-        "Agents:        total={}, active={}, anomalies={} (zombie={}, orphan={}, runaway={})",
-        status.agents.total_agents,
-        status.agents.active_count,
-        status.agent_anomalies,
-        status.agents.zombie_count,
-        status.agents.orphan_count,
-        status.agents.runaway_count
+        "{}",
+        cli_tr_fmt(
+            "cli.status.agents_line",
+            &[
+                ("total", &format_number(status.agents.total_agents)),
+                ("active", &format_number(status.agents.active_count)),
+                ("anomalies", &format_number(status.agent_anomalies)),
+                ("zombie", &format_number(status.agents.zombie_count)),
+                ("orphan", &format_number(status.agents.orphan_count)),
+                ("runaway", &format_number(status.agents.runaway_count)),
+            ],
+        )
     )
     .into_diagnostic()?;
 
     writeln!(out).into_diagnostic()?;
-    writeln!(out, "Top Networked Processes ({}):", status.network.len()).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.status.top_net_header",
+            &[("count", &format_number(status.network.len()))],
+        )
+    )
+    .into_diagnostic()?;
     if status.network.is_empty() {
-        writeln!(out, "  (no active process sockets detected)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.status.top_net_empty")).into_diagnostic()?;
     } else {
         writeln!(
             out,
-            "  {:<8} {:<22} {:>6} {:>6} {:>5}  PORTS / REMOTES",
-            "PID", "PROCESS", "ESTAB", "LISTEN", "UDP"
+            "  {} {} {:>6} {:>6} {:>5}  {}",
+            pad_display(cli_tr("cli.status.col_pid"), 8),
+            pad_display(cli_tr("cli.status.col_process"), 22),
+            cli_tr("cli.status.col_estab"),
+            cli_tr("cli.status.col_listen"),
+            cli_tr("cli.status.col_udp"),
+            cli_tr("cli.status.col_ports_remotes"),
         )
         .into_diagnostic()?;
         for proc_net in &status.network {
@@ -497,9 +624,9 @@ fn write_status_human(
                 "  {:<8} {} {:>6} {:>6} {:>5}  {}{}",
                 proc_net.pid,
                 pad_display(&proc_net.process_name, 22),
-                proc_net.tcp_established,
-                proc_net.tcp_listen,
-                proc_net.udp_sockets,
+                format_number(proc_net.tcp_established),
+                format_number(proc_net.tcp_listen),
+                format_number(proc_net.udp_sockets),
                 ports,
                 remotes
             )
@@ -688,7 +815,11 @@ pub(crate) async fn run_status_prometheus_with_cancel(
     let local_addr = listener.local_addr().into_diagnostic()?;
     writeln!(
         out,
-        "Serving Prometheus /metrics on http://{local_addr}/metrics (Ctrl+C to stop)"
+        "{}",
+        cli_tr_fmt(
+            "cli.status.prometheus_serving",
+            &[("addr", &local_addr.to_string())],
+        )
     )
     .into_diagnostic()?;
     out.flush().into_diagnostic()?;
@@ -748,9 +879,9 @@ where
 {
     let target = detect_update_install_target(exe, profile);
     let triple = host_dist_target_triple(profile).ok_or_else(|| {
-        BroomieError::Other(format!(
-            "unsupported CPU architecture `{}` for self-update",
-            profile.arch
+        BroomieError::Other(cli_tr_fmt(
+            "cli.status.unsupported_arch",
+            &[("arch", &profile.arch)],
         ))
     })?;
     let mut last: Option<(UpdateStage, u32)> = None;
@@ -783,8 +914,9 @@ where
 
 fn format_daemon_busy_hint(err: BroomieError) -> BroomieError {
     match err {
-        BroomieError::DaemonBusy { .. } => BroomieError::Other(format!(
-            "{err} (re-run `broomie update --apply --force` to stop background daemon jobs and apply update)"
+        BroomieError::DaemonBusy { .. } => BroomieError::Other(cli_tr_fmt(
+            "cli.status.daemon_busy_hint",
+            &[("err", &err.to_string())],
         )),
         other => other,
     }
@@ -815,8 +947,9 @@ async fn pre_check_daemon_busy_before_update(
                 Err(_) => {
                     let (accepted, reason) = ctrl.request_shutdown(true, false).await?;
                     if !accepted {
-                        return Err(BroomieError::Other(format!(
-                            "{reason} (re-run `broomie update --apply --force` to stop background daemon jobs and apply update)"
+                        return Err(BroomieError::Other(cli_tr_fmt(
+                            "cli.status.daemon_busy_hint",
+                            &[("err", &reason)],
                         )));
                     }
                 }
@@ -864,8 +997,9 @@ async fn stop_daemon_for_update_pre_swap(
         } else {
             let (accepted, reason) = ctrl.request_shutdown(true, force).await?;
             if !accepted {
-                return Err(BroomieError::Other(format!(
-                    "{reason} (re-run `broomie update --apply --force` to stop background daemon jobs and apply update)"
+                return Err(BroomieError::Other(cli_tr_fmt(
+                    "cli.status.daemon_busy_hint",
+                    &[("err", &reason)],
                 )));
             }
             if let Some(pid) = pid_opt {
@@ -950,7 +1084,11 @@ where
         + 'static,
 {
     if args.check && args.apply {
-        return Err(miette!("--check and --apply cannot be used together"));
+        return Err(CliExitError::usage(
+            "conflicting_flags",
+            cli_tr("cli.status.update_check_apply_conflict"),
+        )
+        .into());
     }
 
     let repo = args.repo;
@@ -958,7 +1096,15 @@ where
     let info =
         tokio::task::spawn_blocking(move || check_fn(&repo, env!("CARGO_PKG_VERSION"), &profile))
             .await
-            .map_err(|e| miette!("update check task failed: {e}"))?
+            .map_err(|e| {
+                miette!(
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.status.update_check_task_failed",
+                        &[("err", &e.to_string())],
+                    )
+                )
+            })?
             .map_err(miette::Report::new)?;
 
     if args.check || !args.apply {
@@ -981,14 +1127,16 @@ where
     }
 
     if !args.yes {
-        let prompt = format!(
-            "Upgrade broomie {} -> {} with SHA-256 verification at {}?",
-            info.current_version,
-            info.latest_version,
-            current_exe.display()
+        let prompt = cli_tr_fmt(
+            "cli.status.update_prompt",
+            &[
+                ("cur", &info.current_version),
+                ("latest", &info.latest_version),
+                ("exe", &current_exe.display().to_string()),
+            ],
         );
         if !confirm.confirm_action(&prompt, "self-update")? {
-            return Err(crate::output::CliExitError::cancelled("update aborted by user").into());
+            return Err(CliExitError::cancelled(cli_tr("cli.status.update_aborted")).into());
         }
     }
 
@@ -1012,7 +1160,15 @@ where
     let applied =
         tokio::task::spawn_blocking(move || apply_fn(&info_for_apply, &exe_for_apply, pre_swap))
             .await
-            .map_err(|e| miette!("update apply task failed: {e}"))?
+            .map_err(|e| {
+                miette!(
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.status.update_apply_task_failed",
+                        &[("err", &e.to_string())],
+                    )
+                )
+            })?
             .map_err(miette::Report::new)?;
 
     write_update_apply_result(out, &applied, json)
@@ -1025,21 +1181,53 @@ fn write_update_apply_plan(
 ) -> miette::Result<()> {
     writeln!(
         out,
-        "broomie update plan: {} -> {}",
-        info.current_version, info.latest_version
+        "{}",
+        cli_tr_fmt(
+            "cli.status.update_plan_header",
+            &[
+                ("cur", &info.current_version),
+                ("latest", &info.latest_version),
+            ],
+        )
     )
     .into_diagnostic()?;
-    writeln!(out, "  Target binary: {}", current_exe.display()).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.status.update_target_bin",
+            &[("path", &current_exe.display().to_string())],
+        )
+    )
+    .into_diagnostic()?;
     if let Some(asset_name) = &info.asset_name {
-        writeln!(out, "  Release asset: {asset_name}").into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.status.update_release_asset", &[("name", asset_name)])
+        )
+        .into_diagnostic()?;
     }
     if let Some(asset_url) = &info.asset_url {
-        writeln!(out, "  Download URL:  {asset_url}").into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.status.update_download_url", &[("url", asset_url)])
+        )
+        .into_diagnostic()?;
     }
     writeln!(
         out,
-        "  SHA-256 plan:  Verify digest from {} before atomic swap",
-        info.sha256_url.as_deref().unwrap_or("(unavailable)")
+        "{}",
+        cli_tr_fmt(
+            "cli.status.update_sha_plan",
+            &[(
+                "url",
+                info.sha256_url
+                    .as_deref()
+                    .unwrap_or_else(|| cli_tr("cli.status.update_sha_unavailable")),
+            )],
+        )
     )
     .into_diagnostic()?;
     Ok(())
@@ -1055,13 +1243,50 @@ pub fn write_update_apply_result(
         return write_json(out, result);
     }
 
-    writeln!(out, "broomie update applied").into_diagnostic()?;
-    writeln!(out, "Previous version: {}", result.previous_version).into_diagnostic()?;
-    writeln!(out, "New version:      {}", result.new_version).into_diagnostic()?;
-    writeln!(out, "Binary path:      {}", result.binary_path.display()).into_diagnostic()?;
-    writeln!(out, "SHA-256 verified: {}", result.sha256_verified).into_diagnostic()?;
+    writeln!(out, "{}", cli_tr("cli.status.update_applied_header")).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.status.update_prev_ver",
+            &[("ver", &result.previous_version)],
+        )
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt("cli.status.update_new_ver", &[("ver", &result.new_version)])
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.status.update_bin_path",
+            &[("path", &result.binary_path.display().to_string())],
+        )
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.status.update_sha_verified",
+            &[("verified", &result.sha256_verified)],
+        )
+    )
+    .into_diagnostic()?;
     if let Some(backup) = &result.backup_path {
-        writeln!(out, "Backup path:      {}", backup.display()).into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt(
+                "cli.status.update_backup_path",
+                &[("path", &backup.display().to_string())],
+            )
+        )
+        .into_diagnostic()?;
     }
     Ok(())
 }
@@ -1076,31 +1301,67 @@ pub fn write_update_result(
         return write_json(out, result);
     }
 
-    writeln!(out, "broomie update check").into_diagnostic()?;
-    writeln!(out, "Current version: {}", result.current_version).into_diagnostic()?;
-    writeln!(out, "Latest version:  {}", result.latest_version).into_diagnostic()?;
+    writeln!(out, "{}", cli_tr("cli.status.update_check_header")).into_diagnostic()?;
     writeln!(
         out,
-        "Status:          {}",
-        if result.update_available {
-            "Update available"
-        } else {
-            "Up to date"
-        }
+        "{}",
+        cli_tr_fmt(
+            "cli.status.update_cur_ver",
+            &[("ver", &result.current_version)],
+        )
     )
     .into_diagnostic()?;
-    writeln!(out, "Release URL:     {}", result.release_url).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.status.update_latest_ver",
+            &[("ver", &result.latest_version)],
+        )
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.status.update_status_line",
+            &[(
+                "status",
+                cli_tr(if result.update_available {
+                    "cli.status.update_status_avail"
+                } else {
+                    "cli.status.update_status_uptodate"
+                }),
+            )],
+        )
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.status.update_release_url",
+            &[("url", &result.release_url)],
+        )
+    )
+    .into_diagnostic()?;
 
     if let Some(checked_at) = result.checked_at {
-        let source_label = if result.from_cache {
-            "Cached (12h limit)"
+        let source_label = cli_tr(if result.from_cache {
+            "cli.status.update_src_cached"
         } else {
-            "Checked live"
-        };
+            "cli.status.update_src_live"
+        });
         writeln!(
             out,
-            "Last checked:    {} ({source_label})",
-            checked_at.format("%Y-%m-%d %H:%M:%S UTC")
+            "{}",
+            cli_tr_fmt(
+                "cli.status.update_last_checked",
+                &[
+                    ("ts", &format_datetime(current_cli_lang(), checked_at)),
+                    ("source", source_label),
+                ],
+            )
         )
         .into_diagnostic()?;
     }
@@ -1108,42 +1369,67 @@ pub fn write_update_result(
     if let Some(next_check_at) = result.next_check_at {
         writeln!(
             out,
-            "Next auto-check: {}",
-            format_duration_until_timestamp(next_check_at.timestamp())
+            "{}",
+            cli_tr_fmt(
+                "cli.status.update_next_check",
+                &[(
+                    "when",
+                    &format_duration_until_timestamp(next_check_at.timestamp())
+                )],
+            )
         )
         .into_diagnostic()?;
     }
 
     if result.from_cache && !result.update_available {
-        writeln!(
-            out,
-            "Tip:             Run `broomie update --force` to query GitHub Releases live now."
-        )
-        .into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.status.update_force_tip")).into_diagnostic()?;
     }
 
     match (&result.asset_name, &result.asset_url) {
         (Some(name), Some(url)) => {
-            writeln!(out, "Matching asset:  {name} ({url})").into_diagnostic()?;
+            writeln!(
+                out,
+                "{}",
+                cli_tr_fmt(
+                    "cli.status.update_match_both",
+                    &[("name", name), ("url", url)]
+                )
+            )
+            .into_diagnostic()?;
         }
         (Some(name), None) => {
-            writeln!(out, "Matching asset:  {name}").into_diagnostic()?;
+            writeln!(
+                out,
+                "{}",
+                cli_tr_fmt("cli.status.update_match_one", &[("val", name)])
+            )
+            .into_diagnostic()?;
         }
         (None, Some(url)) => {
-            writeln!(out, "Matching asset:  {url}").into_diagnostic()?;
+            writeln!(
+                out,
+                "{}",
+                cli_tr_fmt("cli.status.update_match_one", &[("val", url)])
+            )
+            .into_diagnostic()?;
         }
         (None, None) => {}
     }
 
     if let Some(sha_url) = &result.sha256_url {
-        writeln!(out, "SHA-256 URL:     {sha_url}").into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.status.update_sha_url", &[("url", sha_url)])
+        )
+        .into_diagnostic()?;
     }
 
     if let Some(notes) = &result.notes_excerpt
         && !notes.trim().is_empty()
     {
         writeln!(out).into_diagnostic()?;
-        writeln!(out, "Release notes:").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.status.update_release_notes")).into_diagnostic()?;
         writeln!(out, "{notes}").into_diagnostic()?;
     }
 
@@ -1157,17 +1443,20 @@ fn format_duration_until_timestamp(target_unix_secs: i64) -> String {
         .unwrap_or(0);
     let secs = target_unix_secs.saturating_sub(now_secs);
     if secs <= 0 {
-        return "now".to_string();
+        return cli_tr("cli.status.eta_now").to_string();
     }
     let total_mins = secs / 60;
     let hours = total_mins / 60;
     let mins = total_mins % 60;
     if hours > 0 {
-        format!("in {hours}h {mins}m")
+        cli_tr_fmt(
+            "cli.status.eta_hm",
+            &[("hours", &hours.to_string()), ("mins", &mins.to_string())],
+        )
     } else if mins > 0 {
-        format!("in {mins}m")
+        cli_tr_fmt("cli.status.eta_m", &[("mins", &mins.to_string())])
     } else {
-        format!("in {secs}s")
+        cli_tr_fmt("cli.status.eta_s", &[("secs", &secs.to_string())])
     }
 }
 
@@ -1175,8 +1464,9 @@ fn format_duration_until_timestamp(target_unix_secs: i64) -> String {
 pub fn format_cli_update_notice(result: &UpdateCheckResult) -> String {
     let latest = result.latest_version.trim_start_matches(['v', 'V']);
     let current = result.current_version.trim_start_matches(['v', 'V']);
-    format!(
-        "Update available: broomie v{latest} (current v{current}) — run `broomie update --apply` or open Settings -> Updates."
+    cli_tr_fmt(
+        "cli.status.update_notice",
+        &[("latest", latest), ("current", current)],
     )
 }
 
@@ -1279,7 +1569,15 @@ pub async fn run_outdated(
             CoreEvent::OutdatedPackagesReady(report) => Some(report),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit OutdatedPackagesReady event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "OutdatedPackagesReady")],
+                )
+            )
+        })?;
 
     if json {
         write_json(out, &report)?;
@@ -1288,9 +1586,14 @@ pub async fn run_outdated(
     }
 
     if args.exit_code && !report.packages.is_empty() {
-        return Err(crate::output::CliExitError::findings(
+        let pkgs_str = cli_tr_plural_fmt(
+            "cli.unit.outdated_packages",
+            report.packages.len(),
+            &[("count", &format_number(report.packages.len()))],
+        );
+        return Err(CliExitError::findings(
             "outdated_packages",
-            format!("{} outdated package(s) detected", report.packages.len()),
+            cli_tr_fmt("cli.status.outdated_detected", &[("packages", &pkgs_str)]),
         )
         .into());
     }
@@ -1299,28 +1602,37 @@ pub async fn run_outdated(
 
 fn write_outdated_human(out: &mut dyn Write, report: &OutdatedReport) -> miette::Result<()> {
     let managers = if report.checked_managers.is_empty() {
-        "none".to_string()
+        cli_tr("cli.common.none").to_string()
     } else {
         report.checked_managers.join(", ")
     };
     writeln!(
         out,
-        "Outdated Packages ({} across [{}], {}ms)",
-        report.packages.len(),
-        managers,
-        report.duration_ms
+        "{}",
+        cli_tr_fmt(
+            "cli.status.outdated_header",
+            &[
+                ("count", &format_number(report.packages.len())),
+                ("managers", &managers),
+                ("ms", &report.duration_ms.to_string()),
+            ],
+        )
     )
     .into_diagnostic()?;
 
     if report.packages.is_empty() {
-        writeln!(out, "(no outdated packages detected)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.status.outdated_empty")).into_diagnostic()?;
         return Ok(());
     }
 
     writeln!(
         out,
-        "{:<10} {:<24} {:<16} {:<16} UPDATE CMD",
-        "MANAGER", "PACKAGE", "CURRENT", "LATEST"
+        "{} {} {} {} {}",
+        pad_display(cli_tr("cli.status.outdated_col_manager"), 10),
+        pad_display(cli_tr("cli.status.outdated_col_package"), 24),
+        pad_display(cli_tr("cli.status.outdated_col_current"), 16),
+        pad_display(cli_tr("cli.status.outdated_col_latest"), 16),
+        cli_tr("cli.status.outdated_col_cmd"),
     )
     .into_diagnostic()?;
 

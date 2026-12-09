@@ -145,10 +145,7 @@ fn exit_with_report(report: miette::Report, json: bool, lang: broomie_i18n::Lang
             &message,
         ));
     } else {
-        let prefix = match lang {
-            broomie_i18n::Language::En => "Error",
-            broomie_i18n::Language::Vi => "Lỗi",
-        };
+        let prefix = broomie_i18n::tr(lang, "cli.common.error_prefix");
         drop(writeln!(stderr, "{prefix}: {report:?}"));
     }
     drop(stderr.flush());
@@ -267,12 +264,15 @@ fn main() {
         // cancelled background `spawn_blocking` scans or HTTP update checks.
         rt.shutdown_timeout(std::time::Duration::from_millis(200));
     }
-    if let Err(err) = res {
-        exit_with_report(err, json, resolved_lang);
+    if let Err((err, active_lang)) = res {
+        exit_with_report(err, json, active_lang);
     }
 }
 
-async fn async_main(cli: Cli, opts: CliRuntimeOptions) -> miette::Result<()> {
+async fn async_main(
+    cli: Cli,
+    opts: CliRuntimeOptions,
+) -> Result<(), (miette::Report, broomie_i18n::Language)> {
     let is_mcp = matches!(cli.command, Some(Commands::Mcp));
     let is_tui = cli.command.is_none()
         || matches!(&cli.command, Some(Commands::Monitor(m)) if m.locks.is_empty());
@@ -333,20 +333,26 @@ async fn async_main(cli: Cli, opts: CliRuntimeOptions) -> miette::Result<()> {
     let notify_eligible = command_supports_update_notice(&cli);
 
     if is_mcp {
-        let backend: Arc<dyn broomie_core::CoreBackend> =
-            Arc::new(RealCoreBackend::new_read_only().into_diagnostic()?);
-        return execute_cli(cli, backend, &mut stdout).await;
+        let backend: Arc<dyn broomie_core::CoreBackend> = Arc::new(
+            RealCoreBackend::new_read_only()
+                .into_diagnostic()
+                .map_err(|e| (e, opts.lang))?,
+        );
+        return execute_cli(cli, backend, &mut stdout)
+            .await
+            .map_err(|e| (e, opts.lang));
     }
 
+    let config_lang = paths.as_ref().and_then(|p| {
+        broomie_core::BroomieConfig::load_or_default_read_only(p)
+            .ok()
+            .map(|c| c.lang)
+    });
+    let mut active_lang = resolve_cli_language(cli.lang.map(Into::into), config_lang);
+
     if let Some(Commands::Daemon(daemon_args)) = cli.command {
-        let config_lang = paths.as_ref().and_then(|p| {
-            broomie_core::BroomieConfig::load_or_default_read_only(p)
-                .ok()
-                .map(|c| c.lang)
-        });
-        let lang = resolve_cli_language(cli.lang.map(Into::into), config_lang);
         CLI_LANG
-            .scope(lang, async {
+            .scope(active_lang, async {
                 commands::daemon::run_daemon_command(daemon_args, opts.json, &mut stdout).await?;
                 if notify_eligible && let Some(ref p) = paths {
                     commands::status::maybe_emit_cli_update_notice(
@@ -358,7 +364,8 @@ async fn async_main(cli: Cli, opts: CliRuntimeOptions) -> miette::Result<()> {
                 }
                 Ok::<(), miette::Report>(())
             })
-            .await?;
+            .await
+            .map_err(|e| (e, active_lang))?;
         return Ok(());
     }
 
@@ -373,14 +380,8 @@ async fn async_main(cli: Cli, opts: CliRuntimeOptions) -> miette::Result<()> {
                     || matches!(&r.command, RecoverSubcommand::Ddrescue(i) if i.detach)
         );
     if is_detached_scan {
-        let config_lang = paths.as_ref().and_then(|p| {
-            broomie_core::BroomieConfig::load_or_default_read_only(p)
-                .ok()
-                .map(|c| c.lang)
-        });
-        let lang = resolve_cli_language(cli.lang.map(Into::into), config_lang);
         CLI_LANG
-            .scope(lang, async {
+            .scope(active_lang, async {
                 execute_detached_scan(cli, &mut stdout).await?;
                 if notify_eligible && let Some(ref p) = paths {
                     commands::status::maybe_emit_cli_update_notice(
@@ -392,7 +393,8 @@ async fn async_main(cli: Cli, opts: CliRuntimeOptions) -> miette::Result<()> {
                 }
                 Ok::<(), miette::Report>(())
             })
-            .await?;
+            .await
+            .map_err(|e| (e, active_lang))?;
         return Ok(());
     }
 
@@ -411,16 +413,19 @@ async fn async_main(cli: Cli, opts: CliRuntimeOptions) -> miette::Result<()> {
         );
     let backend = connect_or_fallback(force_standalone, client_kind)
         .await
-        .into_diagnostic()?;
+        .into_diagnostic()
+        .map_err(|e| (e, active_lang))?;
     let cli_lang_override = cli.lang.map(Into::into);
-    let effective_lang = resolve_cli_language(cli_lang_override, Some(backend.config().lang));
-    execute_cli(cli, backend.clone(), &mut stdout).await?;
+    active_lang = resolve_cli_language(cli_lang_override, Some(backend.config().lang));
+    execute_cli(cli, backend.clone(), &mut stdout)
+        .await
+        .map_err(|e| (e, active_lang))?;
     if notify_eligible {
         let backend_paths = backend.paths();
         let backend_profile = backend.profile();
         CLI_LANG
             .scope(
-                effective_lang,
+                active_lang,
                 commands::status::maybe_emit_cli_update_notice(
                     true,
                     &backend_paths,

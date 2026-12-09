@@ -4,7 +4,8 @@ use std::sync::Arc;
 use broomie_core::platform::{ElevationCredential, PlatformProfile, PrivilegeLevel};
 use broomie_core::{
     CoreBackend, CoreCommand, CoreEvent, OptimizationAction, OptimizationApplyResult,
-    OptimizationOutcome, OptimizationRecommendation, OptimizationReport, WslVhdxCompactReport,
+    OptimizationCategory, OptimizationOutcome, OptimizationRecommendation, OptimizationReport,
+    OptimizationRisk, OptimizationSeverity, WslVhdxCompactReport,
 };
 use miette::{IntoDiagnostic, miette};
 
@@ -13,7 +14,9 @@ use crate::commands::{
     ConfirmPolicy, ElevationAttempt, ElevationRetryConfig, ElevationRetryOutcome, PasswordPolicy,
     execute_with_elevation_retries, run_command, run_command_core,
 };
-use crate::output::{CliExitError, format_bytes, write_json};
+use crate::output::{
+    CliExitError, cli_tr, cli_tr_fmt, cli_tr_plural_fmt, format_bytes, format_number, write_json,
+};
 
 /// Builds a human- and JSON-friendly dry-run detail string, enriching Arch Pacman cache rules
 /// with live read-only (`paccache -dk1` / `-duk0`, sudo-free) counts when available.
@@ -30,47 +33,58 @@ pub(crate) fn format_optimize_dry_run_detail(
             "-dk1"
         };
         if let Some(p) = preview {
-            return format!(
-                "Dry-run (`paccache {flag}`, no sudo): {} candidate(s), {} reclaimable; live command: `{cmd_display}`",
-                p.candidate_count, p.size_display
+            let cands = cli_tr_plural_fmt("cli.unit.candidates", p.candidate_count, &[]);
+            return cli_tr_fmt(
+                "cli.optimize.paccache_dry_run_preview",
+                &[
+                    ("flag", flag),
+                    ("candidates", &cands),
+                    ("size", &p.size_display),
+                    ("cmd", cmd_display),
+                ],
             );
         }
         if let Some(line) = evidence.iter().find(|item| {
             item.contains("candidate") || item.contains("Dry-run") || item.contains("dry-run")
         }) {
-            return format!(
-                "Dry-run (`paccache {flag}`, no sudo): {line}; live command: `{cmd_display}`"
+            return cli_tr_fmt(
+                "cli.optimize.paccache_dry_run_line",
+                &[("flag", flag), ("line", line), ("cmd", cmd_display)],
             );
         }
-        return format!(
-            "Dry-run: would execute `{cmd_display}` (`paccache {flag}` runs without sudo)"
+        return cli_tr_fmt(
+            "cli.optimize.paccache_dry_run_would",
+            &[("cmd", cmd_display), ("flag", flag)],
         );
     }
     if let Some(rest) = rec_id.strip_prefix("opt.storage.btrfs_metadata_balance")
         && (rest.is_empty() || rest.starts_with(':'))
     {
         let mp = rest.strip_prefix(':').unwrap_or("/");
-        return format!(
-            "Dry-run (manual-only light metadata balance): would execute `{cmd_display}` after `btrfs balance status {mp}` pre-flight check"
+        return cli_tr_fmt(
+            "cli.optimize.btrfs_meta_balance_dry",
+            &[("cmd", cmd_display), ("mp", mp)],
         );
     }
     if let Some(rest) = rec_id.strip_prefix("opt.storage.btrfs_health")
         && (rest.is_empty() || rest.starts_with(':'))
     {
         let mp = rest.strip_prefix(':').unwrap_or("/");
-        return format!(
-            "Dry-run (heavy-I/O filtered data+metadata balance): would execute `{cmd_display}` after `btrfs balance status {mp}` pre-flight check"
+        return cli_tr_fmt(
+            "cli.optimize.btrfs_health_dry",
+            &[("cmd", cmd_display), ("mp", mp)],
         );
     }
     if let Some(rest) = rec_id.strip_prefix("opt.storage.btrfs_resize_max")
         && (rest.is_empty() || rest.starts_with(':'))
     {
         let mp = rest.strip_prefix(':').unwrap_or("/");
-        return format!(
-            "Dry-run (online Btrfs resize max): would check `btrfs balance status {mp}`, execute `{cmd_display}`, and follow with discrete `fstrim -v {mp}` if discard is supported"
+        return cli_tr_fmt(
+            "cli.optimize.btrfs_resize_dry",
+            &[("cmd", cmd_display), ("mp", mp)],
         );
     }
-    format!("Dry-run: would execute `{cmd_display}`")
+    cli_tr_fmt("cli.optimize.generic_dry", &[("cmd", cmd_display)])
 }
 
 /// Runs `broomie optimize` (scan) or `broomie optimize apply <ID>`.
@@ -102,15 +116,13 @@ async fn run_wsl_compact(
 ) -> miette::Result<()> {
     if !args.yes {
         let prune_note = if args.prune_docker {
-            " (after `docker system prune -f`)"
+            cli_tr("cli.optimize.wsl_prune_note")
         } else {
             ""
         };
-        let prompt = format!(
-            "Shut down WSL2 (`wsl --shutdown`) and compact WSL/Docker `.vhdx` virtual disks{prune_note}?"
-        );
-        if !confirm.confirm_action(&prompt, "wsl vhdx compact")? {
-            return Err(CliExitError::cancelled("WSL VHDX compaction aborted by user").into());
+        let prompt = cli_tr_fmt("cli.optimize.wsl_prompt", &[("note", prune_note)]);
+        if !confirm.confirm_action(&prompt, cli_tr("cli.optimize.wsl_action"))? {
+            return Err(CliExitError::cancelled(cli_tr("cli.optimize.wsl_aborted")).into());
         }
     }
 
@@ -129,53 +141,98 @@ async fn run_wsl_compact(
             CoreEvent::WslVhdxCompacted(rep) => Some(rep),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit WslVhdxCompacted event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "WslVhdxCompacted")],
+                )
+            )
+        })?;
 
     if json {
         return write_json(out, &report);
     }
 
-    writeln!(out, "WSL2 / Docker VHDX Compaction").into_diagnostic()?;
+    writeln!(out, "{}", cli_tr("cli.optimize.wsl_title")).into_diagnostic()?;
     writeln!(out, "-----------------------------").into_diagnostic()?;
     writeln!(
         out,
-        "Docker Pruned:      {}",
-        if report.pruned_docker { "yes" } else { "no" }
+        "{}",
+        cli_tr_fmt(
+            "cli.optimize.wsl_docker_pruned",
+            &[(
+                "value",
+                if report.pruned_docker {
+                    cli_tr("cli.common.yes")
+                } else {
+                    cli_tr("cli.common.no")
+                },
+            )],
+        )
     )
     .into_diagnostic()?;
     writeln!(
         out,
-        "WSL Shutdown:       {}",
-        if report.wsl_shutdown { "yes" } else { "no" }
+        "{}",
+        cli_tr_fmt(
+            "cli.optimize.wsl_shutdown",
+            &[(
+                "value",
+                if report.wsl_shutdown {
+                    cli_tr("cli.common.yes")
+                } else {
+                    cli_tr("cli.common.no")
+                },
+            )],
+        )
     )
     .into_diagnostic()?;
     writeln!(
         out,
-        "Sparse VHD Config:  {}",
-        if report.sparse_vhd_enabled {
-            "enabled"
-        } else {
-            "unchanged"
-        }
+        "{}",
+        cli_tr_fmt(
+            "cli.optimize.wsl_sparse",
+            &[(
+                "value",
+                if report.sparse_vhd_enabled {
+                    cli_tr("cli.common.enabled")
+                } else {
+                    cli_tr("cli.optimize.unchanged")
+                },
+            )],
+        )
     )
     .into_diagnostic()?;
     writeln!(
         out,
-        "Estimated Savings:  {}",
-        format_bytes(report.bytes_reclaimed_estimate)
+        "{}",
+        cli_tr_fmt(
+            "cli.optimize.wsl_est_savings",
+            &[("value", &format_bytes(report.bytes_reclaimed_estimate))],
+        )
     )
     .into_diagnostic()?;
     writeln!(
         out,
-        "Compacted VHDXs:    {}",
-        report.compacted_vhdx_paths.len()
+        "{}",
+        cli_tr_fmt(
+            "cli.optimize.wsl_compacted",
+            &[("value", &format_number(report.compacted_vhdx_paths.len()))],
+        )
     )
     .into_diagnostic()?;
     for path in &report.compacted_vhdx_paths {
         writeln!(out, "  - {}", path.display()).into_diagnostic()?;
     }
     for note in &report.notes {
-        writeln!(out, "Note: {note}").into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.telemetry.note_line", &[("note", note)])
+        )
+        .into_diagnostic()?;
     }
     Ok(())
 }
@@ -203,9 +260,9 @@ async fn run_apply(
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     if args.password_stdin && !args.yes && !args.dry_run {
-        return Err(miette!(
-            "--password-stdin requires -y/--yes because stdin is consumed for the password"
-        ));
+        return Err(
+            CliExitError::usage("usage_error", cli_tr("cli.common.pass_stdin_requires_y")).into(),
+        );
     }
 
     let scan_events = run_command(backend, CoreCommand::ScanOptimizations).await?;
@@ -224,18 +281,14 @@ async fn run_apply(
             if available_ids.is_empty() {
                 CliExitError::not_found(
                     "optimization_not_found",
-                    format!(
-                        "optimization '{}' not found (no actionable recommendations detected)",
-                        args.id
-                    ),
+                    cli_tr_fmt("cli.optimize.not_found_empty", &[("id", &args.id)]),
                 )
             } else {
                 CliExitError::not_found(
                     "optimization_not_found",
-                    format!(
-                        "optimization '{}' not found; available IDs: {}",
-                        args.id,
-                        available_ids.join(", ")
+                    cli_tr_fmt(
+                        "cli.optimize.not_found_avail",
+                        &[("id", &args.id), ("ids", &available_ids.join(", "))],
                     ),
                 )
             }
@@ -251,9 +304,7 @@ async fn run_apply(
                     id: rec.id.clone(),
                     title: rec.title.clone(),
                     outcome: OptimizationOutcome::Attention,
-                    detail:
-                        "Advisory optimization requires manual steps; not executed automatically."
-                            .to_string(),
+                    detail: cli_tr("cli.optimize.advisory_detail").to_string(),
                     dry_run: true,
                 }
             } else {
@@ -310,13 +361,17 @@ async fn run_apply(
 
             if !args.yes {
                 write_pre_apply_summary(&mut std::io::stderr(), &rec, &cmd_display, is_elevated)?;
-                let elev_note = if is_elevated { " [Admin Required]" } else { "" };
-                let prompt = format!(
-                    "Proceed to apply optimization '{}' (`{}`){}?",
-                    rec.id, cmd_display, elev_note
+                let elev_note = if is_elevated {
+                    cli_tr("cli.optimize.admin_tag")
+                } else {
+                    ""
+                };
+                let prompt = cli_tr_fmt(
+                    "cli.optimize.apply_prompt",
+                    &[("id", &rec.id), ("cmd", &cmd_display), ("elev", elev_note)],
                 );
-                if !confirm.confirm_action(&prompt, "optimization apply")? {
-                    return Err(CliExitError::cancelled("optimization aborted by user").into());
+                if !confirm.confirm_action(&prompt, cli_tr("cli.optimize.apply_action"))? {
+                    return Err(CliExitError::cancelled(cli_tr("cli.optimize.aborted")).into());
                 }
             }
 
@@ -352,9 +407,11 @@ async fn run_apply(
 
             if result.outcome == OptimizationOutcome::Failed {
                 return Err(miette!(
-                    "optimization '{}' failed: {}",
-                    result.id,
-                    result.detail
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.optimize.failed",
+                        &[("id", &result.id), ("detail", &result.detail)],
+                    )
                 ));
             }
             Ok(())
@@ -370,14 +427,8 @@ async fn execute_elevated_optimization(
     password_stdin_flag: bool,
     profile: &PlatformProfile,
 ) -> miette::Result<Vec<CoreEvent>> {
-    let native_notice = format!(
-        "Requesting administrator privileges via system prompt for optimization '{}'...",
-        recommendation.id
-    );
-    let interactive_prompt = format!(
-        "[sudo] Admin password for optimization '{}': ",
-        recommendation.id
-    );
+    let native_notice = cli_tr_fmt("cli.optimize.native_notice", &[("id", &recommendation.id)]);
+    let interactive_prompt = cli_tr_fmt("cli.optimize.sudo_prompt", &[("id", &recommendation.id)]);
     let rec_id = recommendation.id.clone();
     let outcome = execute_with_elevation_retries(
         ElevationRetryConfig {
@@ -411,13 +462,17 @@ async fn execute_elevated_optimization(
         ElevationRetryOutcome::Completed(events) => Ok(events),
         ElevationRetryOutcome::NonInteractive => {
             if elevate_flag {
-                Err(miette!(
-                    "--elevate requires an interactive terminal or --password-stdin"
-                ))
+                Err(CliExitError::usage(
+                    "usage_error",
+                    cli_tr("cli.mod.elevate_requires_tty_or_stdin"),
+                )
+                .into())
             } else {
-                Err(miette!(
-                    "optimization '{rec_id}' requires administrator privileges; run in an interactive terminal or use --password-stdin -y"
-                ))
+                Err(CliExitError::usage(
+                    "usage_error",
+                    cli_tr_fmt("cli.optimize.requires_admin", &[("id", &rec_id)]),
+                )
+                .into())
             }
         }
     }
@@ -430,7 +485,15 @@ fn extract_optimization_report(events: Vec<CoreEvent>) -> miette::Result<Optimiz
             CoreEvent::OptimizationsReady(report) => Some(report),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit OptimizationsReady event"))
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "OptimizationsReady")],
+                )
+            )
+        })
 }
 
 fn extract_apply_result(events: Vec<CoreEvent>) -> miette::Result<OptimizationApplyResult> {
@@ -440,7 +503,15 @@ fn extract_apply_result(events: Vec<CoreEvent>) -> miette::Result<OptimizationAp
             CoreEvent::OptimizationApplied(result) => Some(result),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit OptimizationApplied event"))
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "OptimizationApplied")],
+                )
+            )
+        })
 }
 
 fn format_command(program: &str, args: &[String]) -> String {
@@ -451,52 +522,149 @@ fn format_command(program: &str, args: &[String]) -> String {
     }
 }
 
+fn opt_severity_label(sev: OptimizationSeverity) -> &'static str {
+    match sev {
+        OptimizationSeverity::Info => cli_tr("cli.common.sev_info"),
+        OptimizationSeverity::Warning => cli_tr("cli.common.sev_warning"),
+        OptimizationSeverity::Critical => cli_tr("cli.common.sev_critical"),
+    }
+}
+
+fn opt_category_label(cat: OptimizationCategory) -> &'static str {
+    match cat {
+        OptimizationCategory::Storage => cli_tr("cli.optimize.cat_storage"),
+        OptimizationCategory::Filesystem => cli_tr("cli.optimize.cat_filesystem"),
+        OptimizationCategory::Virtualization => cli_tr("cli.optimize.cat_virtualization"),
+        OptimizationCategory::System => cli_tr("cli.optimize.cat_system"),
+        OptimizationCategory::Memory => cli_tr("cli.optimize.cat_memory"),
+        OptimizationCategory::Container => cli_tr("cli.optimize.cat_container"),
+        OptimizationCategory::Developer => cli_tr("cli.optimize.cat_developer"),
+    }
+}
+
+fn opt_risk_label(risk: OptimizationRisk) -> &'static str {
+    match risk {
+        OptimizationRisk::Safe => cli_tr("cli.common.risk_safe"),
+        OptimizationRisk::Moderate => cli_tr("cli.common.risk_moderate"),
+        OptimizationRisk::Caution => cli_tr("cli.common.risk_caution"),
+    }
+}
+
+fn opt_outcome_label(outcome: OptimizationOutcome) -> &'static str {
+    match outcome {
+        OptimizationOutcome::Applied => cli_tr("cli.optimize.outcome_applied"),
+        OptimizationOutcome::DryRun => cli_tr("cli.optimize.outcome_dry_run"),
+        OptimizationOutcome::Unchanged => cli_tr("cli.optimize.outcome_unchanged"),
+        OptimizationOutcome::Skipped => cli_tr("cli.optimize.outcome_skipped"),
+        OptimizationOutcome::Unavailable => cli_tr("cli.optimize.outcome_unavailable"),
+        OptimizationOutcome::Attention => cli_tr("cli.optimize.outcome_attention"),
+        OptimizationOutcome::Failed => cli_tr("cli.optimize.outcome_failed"),
+    }
+}
+
 fn write_four_part_summary(
     out: &mut dyn Write,
     rec: &OptimizationRecommendation,
 ) -> miette::Result<()> {
-    writeln!(out, "  Root Cause:       {}", rec.summary.root_cause).into_diagnostic()?;
-    writeln!(out, "  Evidence:").into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.optimize.root_cause",
+            &[("value", &rec.summary.root_cause)]
+        )
+    )
+    .into_diagnostic()?;
+    writeln!(out, "{}", cli_tr("cli.optimize.evidence")).into_diagnostic()?;
     if rec.summary.evidence.is_empty() {
-        writeln!(out, "    - (none)").into_diagnostic()?;
+        writeln!(out, "    - {}", cli_tr("cli.bundle.none_paren")).into_diagnostic()?;
     } else {
         for item in &rec.summary.evidence {
             writeln!(out, "    - {item}").into_diagnostic()?;
         }
     }
-    writeln!(out, "  Why It Matters:   {}", rec.summary.why_it_matters).into_diagnostic()?;
-    writeln!(out, "  Expected Outcome: {}", rec.summary.expected_outcome).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.optimize.why_matters",
+            &[("value", &rec.summary.why_it_matters)],
+        )
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.optimize.expected_outcome",
+            &[("value", &rec.summary.expected_outcome)],
+        )
+    )
+    .into_diagnostic()?;
     if let Some(rollback) = &rec.summary.rollback_note {
-        writeln!(out, "  Rollback Note:    {rollback}").into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.optimize.rollback_note", &[("value", rollback)])
+        )
+        .into_diagnostic()?;
     }
     Ok(())
 }
 
 fn write_scan_human(out: &mut dyn Write, report: &OptimizationReport) -> miette::Result<()> {
+    let recs_str = cli_tr_plural_fmt(
+        "cli.unit.recommendations",
+        report.recommendations.len(),
+        &[],
+    );
+    let rules_str = cli_tr_plural_fmt("cli.unit.rules", report.scanned_rules, &[]);
     writeln!(
         out,
-        "System Optimizations ({} recommendation(s), {} rules scanned in {}ms)",
-        report.recommendations.len(),
-        report.scanned_rules,
-        report.duration_ms
+        "{}",
+        cli_tr_fmt(
+            "cli.optimize.scan_header",
+            &[
+                ("recs", &recs_str),
+                ("rules", &rules_str),
+                ("ms", &report.duration_ms.to_string()),
+            ],
+        )
     )
     .into_diagnostic()?;
 
     if report.recommendations.is_empty() {
-        writeln!(out, "(no actionable optimizations detected)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.optimize.scan_empty")).into_diagnostic()?;
         return Ok(());
     }
 
     for rec in &report.recommendations {
         writeln!(out).into_diagnostic()?;
-        writeln!(out, "[{:?}] {}", rec.severity, rec.title).into_diagnostic()?;
-        writeln!(out, "  ID:               {}", rec.id).into_diagnostic()?;
+        writeln!(out, "[{}] {}", opt_severity_label(rec.severity), rec.title).into_diagnostic()?;
         writeln!(
             out,
-            "  Category / Risk:  {:?} / {:?} (reversible: {})",
-            rec.category,
-            rec.risk,
-            if rec.reversible { "yes" } else { "no" }
+            "{}",
+            cli_tr_fmt("cli.optimize.field_id", &[("value", &rec.id)])
+        )
+        .into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt(
+                "cli.optimize.field_cat_risk",
+                &[
+                    ("cat", opt_category_label(rec.category)),
+                    ("risk", opt_risk_label(rec.risk)),
+                    (
+                        "rev",
+                        if rec.reversible {
+                            cli_tr("cli.common.yes")
+                        } else {
+                            cli_tr("cli.common.no")
+                        },
+                    ),
+                ],
+            )
         )
         .into_diagnostic()?;
         write_four_part_summary(out, rec)?;
@@ -509,29 +677,42 @@ fn write_scan_human(out: &mut dyn Write, report: &OptimizationReport) -> miette:
             } => {
                 let cmd = format_command(program, args);
                 let admin_tag = if requires_elevation.is_some() {
-                    " [Admin Required]"
+                    cli_tr("cli.optimize.admin_tag")
                 } else {
                     ""
                 };
-                writeln!(out, "  Action:           Command: {cmd}{admin_tag}").into_diagnostic()?;
+                writeln!(
+                    out,
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.optimize.action_cmd",
+                        &[("cmd", &cmd), ("admin", admin_tag)],
+                    )
+                )
+                .into_diagnostic()?;
             }
             OptimizationAction::Advisory {
                 manual_steps,
                 docs_hint,
             } => {
-                writeln!(out, "  Action:           Advisory — Manual Steps:").into_diagnostic()?;
+                writeln!(out, "{}", cli_tr("cli.optimize.action_advisory")).into_diagnostic()?;
                 for (idx, step) in manual_steps.iter().enumerate() {
                     writeln!(out, "    {}. {step}", idx + 1).into_diagnostic()?;
                 }
                 if let Some(hint) = docs_hint {
-                    writeln!(out, "  Docs Hint:        {hint}").into_diagnostic()?;
+                    writeln!(
+                        out,
+                        "{}",
+                        cli_tr_fmt("cli.optimize.docs_hint", &[("value", hint)])
+                    )
+                    .into_diagnostic()?;
                 }
             }
         }
         writeln!(
             out,
-            "  Apply Hint:       Run: broomie optimize apply {}",
-            rec.id
+            "{}",
+            cli_tr_fmt("cli.optimize.apply_hint", &[("id", &rec.id)])
         )
         .into_diagnostic()?;
     }
@@ -545,10 +726,29 @@ fn write_pre_apply_summary(
     cmd_display: &str,
     is_elevated: bool,
 ) -> miette::Result<()> {
-    writeln!(err, "[{:?}] {} ({})", rec.severity, rec.title, rec.id).into_diagnostic()?;
+    writeln!(
+        err,
+        "[{}] {} ({})",
+        opt_severity_label(rec.severity),
+        rec.title,
+        rec.id
+    )
+    .into_diagnostic()?;
     write_four_part_summary(err, rec)?;
-    let admin_tag = if is_elevated { " [Admin Required]" } else { "" };
-    writeln!(err, "  Exact Command:    {cmd_display}{admin_tag}").into_diagnostic()?;
+    let admin_tag = if is_elevated {
+        cli_tr("cli.optimize.admin_tag")
+    } else {
+        ""
+    };
+    writeln!(
+        err,
+        "{}",
+        cli_tr_fmt(
+            "cli.optimize.exact_cmd",
+            &[("cmd", cmd_display), ("admin", admin_tag)],
+        )
+    )
+    .into_diagnostic()?;
     err.flush().into_diagnostic()?;
     Ok(())
 }
@@ -560,17 +760,42 @@ fn write_advisory_human(
     docs_hint: Option<&str>,
     result: &OptimizationApplyResult,
 ) -> miette::Result<()> {
-    writeln!(out, "[{:?}] {} ({})", rec.severity, rec.title, rec.id).into_diagnostic()?;
+    writeln!(
+        out,
+        "[{}] {} ({})",
+        opt_severity_label(rec.severity),
+        rec.title,
+        rec.id
+    )
+    .into_diagnostic()?;
     write_four_part_summary(out, rec)?;
-    writeln!(out, "  Manual Steps:").into_diagnostic()?;
+    writeln!(out, "{}", cli_tr("cli.optimize.manual_steps")).into_diagnostic()?;
     for (idx, step) in manual_steps.iter().enumerate() {
         writeln!(out, "    {}. {step}", idx + 1).into_diagnostic()?;
     }
     if let Some(hint) = docs_hint {
-        writeln!(out, "  Docs Hint:        {hint}").into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.optimize.docs_hint", &[("value", hint)])
+        )
+        .into_diagnostic()?;
     }
-    writeln!(out, "  Outcome:          {:?}", result.outcome).into_diagnostic()?;
-    writeln!(out, "  Detail:           {}", result.detail).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.optimize.field_outcome",
+            &[("value", opt_outcome_label(result.outcome))],
+        )
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt("cli.optimize.field_detail", &[("value", &result.detail)])
+    )
+    .into_diagnostic()?;
     Ok(())
 }
 
@@ -579,13 +804,51 @@ fn write_apply_result_human(
     rec: &OptimizationRecommendation,
     result: &OptimizationApplyResult,
 ) -> miette::Result<()> {
-    let mode_tag = if result.dry_run { " (dry-run)" } else { "" };
-    writeln!(out, "Optimization Result").into_diagnostic()?;
+    let mode_tag = if result.dry_run {
+        cli_tr("cli.optimize.result_dry_tag")
+    } else {
+        ""
+    };
+    writeln!(out, "{}", cli_tr("cli.optimize.result_title")).into_diagnostic()?;
     writeln!(out, "-------------------").into_diagnostic()?;
-    writeln!(out, "ID:               {}", result.id).into_diagnostic()?;
-    writeln!(out, "Title:            {}", result.title).into_diagnostic()?;
-    writeln!(out, "Outcome:          {:?}{mode_tag}", result.outcome).into_diagnostic()?;
-    writeln!(out, "Detail:           {}", result.detail).into_diagnostic()?;
-    writeln!(out, "Expected Outcome: {}", rec.summary.expected_outcome).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt("cli.optimize.res_id", &[("value", &result.id)])
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt("cli.optimize.res_title", &[("value", &result.title)])
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.optimize.res_outcome",
+            &[
+                ("outcome", opt_outcome_label(result.outcome)),
+                ("mode_tag", mode_tag),
+            ],
+        )
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt("cli.optimize.res_detail", &[("value", &result.detail)])
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.optimize.res_expected",
+            &[("value", &rec.summary.expected_outcome)],
+        )
+    )
+    .into_diagnostic()?;
     Ok(())
 }

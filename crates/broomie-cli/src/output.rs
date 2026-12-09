@@ -18,28 +18,24 @@ pub fn current_cli_lang() -> Language {
 }
 
 /// Looks up a localized CLI string for [`current_cli_lang`].
-#[allow(dead_code)]
 #[must_use]
 pub fn cli_tr(key: &str) -> &'static str {
     tr(current_cli_lang(), key)
 }
 
 /// Formats a localized CLI template for [`current_cli_lang`].
-#[allow(dead_code)]
 #[must_use]
 pub fn cli_tr_fmt(key: &str, args: &[(&str, &str)]) -> String {
     tr_fmt(current_cli_lang(), key, args)
 }
 
 /// Looks up a pluralized localized CLI string for [`current_cli_lang`].
-#[allow(dead_code)]
 #[must_use]
 pub fn cli_tr_plural(key: &str, count: usize) -> &'static str {
     tr_plural(current_cli_lang(), key, count)
 }
 
 /// Formats a pluralized localized CLI template for [`current_cli_lang`].
-#[allow(dead_code)]
 #[must_use]
 pub fn cli_tr_plural_fmt(key: &str, count: usize, args: &[(&str, &str)]) -> String {
     tr_plural_fmt(current_cli_lang(), key, count, args)
@@ -245,16 +241,24 @@ pub fn classify_error_report(report: &miette::Report) -> (CliExitCode, &'static 
     if lower.contains("aborted by user")
         || lower.contains("authentication cancelled")
         || lower == "operation cancelled"
+        || lower.contains("đã bị người dùng hủy")
+        || lower.contains("đã hủy xác thực")
+        || lower == "đã hủy thao tác"
     {
         return (CliExitCode::Cancelled, "cancelled", msg);
     }
     if lower.contains("requires -y or --dry-run")
         || lower.contains("requires `--locks")
         || lower.contains("--password-stdin requires -y/--yes")
+        || lower.contains("khi thiếu -y hoặc --dry-run")
+        || lower.contains("khi dùng `broomie monitor`")
+        || lower.contains("--password-stdin cần -y/--yes")
     {
         return (CliExitCode::Usage, "usage_error", msg);
     }
-    if lower.contains("not found") && !lower.contains("ffmpeg") {
+    if (lower.contains("not found") || lower.contains("không tìm thấy"))
+        && !lower.contains("ffmpeg")
+    {
         return (CliExitCode::NotFound, "not_found", msg);
     }
     (CliExitCode::Runtime, "runtime_error", msg)
@@ -290,7 +294,6 @@ pub fn format_bytes(bytes: u64) -> String {
 }
 
 /// Formats an integer with locale-appropriate grouping for the active CLI language.
-#[allow(dead_code)]
 #[must_use]
 pub fn format_number<N: broomie_i18n::LocaleInteger>(n: N) -> String {
     broomie_i18n::format_number(current_cli_lang(), n)
@@ -299,13 +302,31 @@ pub fn format_number<N: broomie_i18n::LocaleInteger>(n: N) -> String {
 /// Formats a duration in seconds as a concise human-readable string.
 pub fn format_age_secs(secs: u64) -> String {
     if secs < 60 {
-        format!("{secs}s")
+        cli_tr_fmt("cli.common.age_secs", &[("secs", &secs.to_string())])
     } else if secs < 3600 {
-        format!("{}m{}s", secs / 60, secs % 60)
+        cli_tr_fmt(
+            "cli.common.age_mins",
+            &[
+                ("mins", &(secs / 60).to_string()),
+                ("secs", &(secs % 60).to_string()),
+            ],
+        )
     } else if secs < 86_400 {
-        format!("{}h{}m", secs / 3600, (secs % 3600) / 60)
+        cli_tr_fmt(
+            "cli.common.age_hours",
+            &[
+                ("hours", &(secs / 3600).to_string()),
+                ("mins", &((secs % 3600) / 60).to_string()),
+            ],
+        )
     } else {
-        format!("{}d{}h", secs / 86_400, (secs % 86_400) / 3600)
+        cli_tr_fmt(
+            "cli.common.age_days",
+            &[
+                ("days", &(secs / 86_400).to_string()),
+                ("hours", &((secs % 86_400) / 3600).to_string()),
+            ],
+        )
     }
 }
 

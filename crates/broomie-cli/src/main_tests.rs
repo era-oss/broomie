@@ -958,7 +958,7 @@ async fn clean_elevate_confirmation_mentions_admin_items_and_passwordless_fallba
     let prompts = captured.lock().expect("lock").clone();
     assert_eq!(prompts.len(), 1);
     assert!(
-        prompts[0].contains("(includes 1 admin-required item(s))"),
+        prompts[0].contains("(includes 1 admin-required item)"),
         "confirmation prompt missing admin item note: {}",
         prompts[0]
     );
@@ -1075,7 +1075,7 @@ async fn clean_elevate_yes_fails_closed_in_trash_mode_and_interactive_confirm_al
     assert!(
         err_elev_only
             .to_string()
-            .contains("clean failed for all 1 attempted item(s)"),
+            .contains("clean failed for all 1 attempted item"),
         "unexpected error: {err_elev_only}"
     );
     let elev_only_val: serde_json::Value =
@@ -5113,7 +5113,7 @@ async fn recover_mock_execution_all_subcommands_json_and_human() {
     .await
     .unwrap_or_else(|e| panic!("trash empty yes: {e}"));
     let te_human_txt = String::from_utf8(out_te_human).unwrap_or_else(|e| panic!("utf8: {e}"));
-    assert!(te_human_txt.contains("Emptied OS Trash: 1 item(s) permanently deleted"));
+    assert!(te_human_txt.contains("Emptied OS Trash: 1 item permanently deleted"));
 
     // 3. snapshots list / browse / restore
     let cli_snaps = Cli::try_parse_from(["broomie", "recover", "snapshots", "list", "--json"])
@@ -8631,7 +8631,7 @@ async fn v0_6_0_analytics_and_care_check_context() {
         .await
         .expect("analytics human");
     let ana_text = String::from_utf8(ana_human).expect("utf8");
-    assert!(ana_text.contains("Space Reclaimed Analytics (window: 30 day(s)"));
+    assert!(ana_text.contains("Space Reclaimed Analytics (window: 30 days"));
     assert!(ana_text.contains("Daily Reclaimed Breakdown"));
     assert!(ana_text.contains("Per-Cleaner Breakdown"));
 
@@ -9280,7 +9280,7 @@ fn cli_analyze_btrfs_audit_and_optimize_paccache_dry_run_helpers() {
     );
     assert!(keep1_detail.contains("paccache -dk1"));
     assert!(keep1_detail.contains("no sudo"));
-    assert!(keep1_detail.contains("124 candidate(s), 2.15 GiB reclaimable"));
+    assert!(keep1_detail.contains("124 candidates, 2.15 GiB reclaimable"));
 
     let fallback_detail = crate::commands::optimize::format_optimize_dry_run_detail(
         "opt.system.paccache_uninstalled",
@@ -12062,7 +12062,7 @@ async fn cli_uninstall_total_failure_exits_nonzero_human_and_json() {
     assert!(
         err_json
             .to_string()
-            .contains("clean failed for all 1 attempted item(s)")
+            .contains("clean failed for all 1 attempted item")
     );
     let val: serde_json::Value = serde_json::from_slice(&out_json).expect("valid json output");
     assert_eq!(val["failed_count"], 1);
@@ -12082,7 +12082,7 @@ async fn cli_uninstall_total_failure_exits_nonzero_human_and_json() {
     assert!(
         err_human
             .to_string()
-            .contains("clean failed for all 1 attempted item(s)")
+            .contains("clean failed for all 1 attempted item")
     );
     let human = String::from_utf8(out_human).expect("utf8");
     assert!(human.contains("Uninstall Summary"));

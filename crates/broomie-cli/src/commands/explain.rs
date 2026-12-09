@@ -6,7 +6,7 @@ use miette::{IntoDiagnostic, miette};
 
 use crate::cli::{ExplainArgs, ExplainerKindArg};
 use crate::commands::run_command;
-use crate::output::write_json;
+use crate::output::{cli_tr, cli_tr_fmt, write_json};
 
 impl From<ExplainerKindArg> for ExplainerKind {
     fn from(value: ExplainerKindArg) -> Self {
@@ -43,7 +43,15 @@ pub async fn run_explain(
             CoreEvent::EntityExplained(exp) => Some(*exp),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit EntityExplained event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "EntityExplained")],
+                )
+            )
+        })?;
 
     if json {
         return write_json(out, &explanation);
@@ -57,31 +65,66 @@ pub async fn run_explain(
         explanation.identifier
     )
     .into_diagnostic()?;
-    writeln!(out, "  Category:     {}", explanation.category).into_diagnostic()?;
     writeln!(
         out,
-        "  Safe Action:  {}",
-        if explanation.safe_to_disable_or_clean {
-            "yes (safe to disable or clean)"
-        } else {
-            "caution (review safety notes)"
-        }
+        "{}",
+        cli_tr_fmt("cli.explain.category", &[("value", &explanation.category)])
     )
     .into_diagnostic()?;
     writeln!(
         out,
-        "  Source:       {} (network={})",
-        explanation.source, explanation.used_network
+        "{}",
+        cli_tr_fmt(
+            "cli.explain.safe_action",
+            &[(
+                "value",
+                if explanation.safe_to_disable_or_clean {
+                    cli_tr("cli.explain.safe_yes")
+                } else {
+                    cli_tr("cli.explain.safe_caution")
+                }
+            )],
+        )
     )
     .into_diagnostic()?;
-    writeln!(out, "  Summary:      {}", explanation.summary).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.explain.source",
+            &[
+                ("source", &explanation.source),
+                ("network", &explanation.used_network.to_string()),
+            ],
+        )
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt("cli.explain.summary", &[("value", &explanation.summary)])
+    )
+    .into_diagnostic()?;
     if !explanation.safety_notes.trim().is_empty() {
-        writeln!(out, "  Safety Notes: {}", explanation.safety_notes).into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt(
+                "cli.explain.safety_notes",
+                &[("value", &explanation.safety_notes)],
+            )
+        )
+        .into_diagnostic()?;
     }
     if let Some(ref note) = explanation.ai_note
         && !note.trim().is_empty()
     {
-        writeln!(out, "  AI Note:      {note}").into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.explain.ai_note", &[("value", note)])
+        )
+        .into_diagnostic()?;
     }
     Ok(())
 }
