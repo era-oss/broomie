@@ -146,7 +146,7 @@ pub const MEDIA_DUPE_GROUPS_PER_PAGE: usize = 20;
 pub(in crate::app) const MAX_DIAGNOSTIC_LOGS: usize = 500;
 
 /// Number of settings entries in `0: Settings`.
-pub const SETTINGS_COUNT: usize = 47;
+pub const SETTINGS_COUNT: usize = 48;
 
 /// Number of interactive Quick Actions on `1: Dashboard`.
 pub const DASHBOARD_ACTIONS_COUNT: usize = 5;
@@ -620,6 +620,10 @@ pub struct AppState {
     pub llm_fetched_models: Vec<LlmModelDescriptor>,
     pub llm_last_probe: Option<(String, LlmProbeResult)>,
     pub llm_keychain_presence: BTreeMap<String, bool>,
+    pub show_policy_envelope_overlay: bool,
+    pub policy_envelopes: Option<broomie_core::PolicyEnvelopeListReport>,
+    pub last_policy_envelope_eval: Option<broomie_core::PolicyEnvelopeEvalReport>,
+    pub policy_envelope_selected: usize,
     pub audit_snapshot_refs: BTreeMap<i64, SnapshotRef>,
     pub audit_chain_verification: Option<AuditChainVerificationReport>,
     pub backup_health: Option<Box<BackupHealthReport>>,
@@ -1307,6 +1311,10 @@ impl AppState {
             llm_fetched_models: Vec::new(),
             llm_last_probe: None,
             llm_keychain_presence: BTreeMap::new(),
+            show_policy_envelope_overlay: false,
+            policy_envelopes: None,
+            last_policy_envelope_eval: None,
+            policy_envelope_selected: 0,
             audit_snapshot_refs: BTreeMap::new(),
             audit_chain_verification: None,
             backup_health: None,

@@ -315,6 +315,34 @@ impl AppState {
             Action::EvaluateAgentQuotas => {
                 effects.push(TuiEffect::DispatchCore(CoreCommand::EvaluateAgentQuotas));
             }
+            Action::OpenPolicyEnvelopeOverlay => {
+                self.show_policy_envelope_overlay = true;
+                self.policy_envelope_selected = 0;
+                effects.push(TuiEffect::DispatchCore(CoreCommand::InspectPolicyEnvelopes));
+            }
+            Action::ClosePolicyEnvelopeOverlay => {
+                self.show_policy_envelope_overlay = false;
+            }
+            Action::PolicyEnvelopeRefresh => {
+                effects.push(TuiEffect::DispatchCore(CoreCommand::InspectPolicyEnvelopes));
+            }
+            Action::PolicyEnvelopeDryRunSelected => {
+                if let Some(env_id) = self.selected_policy_envelope_id() {
+                    effects.push(TuiEffect::DispatchCore(
+                        CoreCommand::EvaluatePolicyEnvelopeDryRun {
+                            envelope_id: env_id,
+                        },
+                    ));
+                }
+            }
+            Action::PolicyEnvelopeRevokeSelected => {
+                if let Some(env_id) = self.selected_policy_envelope_id() {
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::RevokePolicyEnvelope {
+                        envelope_id: env_id,
+                    }));
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::InspectPolicyEnvelopes));
+                }
+            }
             other => return ActionDispatch::Unhandled(other),
         }
         ActionDispatch::Handled(effects)
@@ -352,6 +380,37 @@ impl AppState {
                     (self.llm_overlay_selected + step).min(len - 1)
                 };
             }
+        }
+        true
+    }
+
+    pub(super) fn selected_policy_envelope_id(&self) -> Option<String> {
+        let envs = self
+            .policy_envelopes
+            .as_ref()
+            .map(|r| r.envelopes.as_slice())?;
+        envs.get(
+            self.policy_envelope_selected
+                .min(envs.len().saturating_sub(1)),
+        )
+        .map(|e| e.envelope_id.clone())
+    }
+
+    pub(super) fn move_policy_envelope_overlay_selection(&mut self, delta: isize) -> bool {
+        if !self.show_policy_envelope_overlay {
+            return false;
+        }
+        let len = self
+            .policy_envelopes
+            .as_ref()
+            .map_or(0, |r| r.envelopes.len());
+        if len > 0 {
+            let step = delta.unsigned_abs();
+            self.policy_envelope_selected = if delta < 0 {
+                self.policy_envelope_selected.saturating_sub(step)
+            } else {
+                (self.policy_envelope_selected + step).min(len - 1)
+            };
         }
         true
     }

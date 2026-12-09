@@ -26,6 +26,11 @@ pub fn render_active_overlays(frame: &mut Frame<'_>, area: Rect, state: &mut App
     if state.show_llm_overlay {
         crate::views::tools::llm_overlay::render_llm_profiles_overlay(frame, area, state);
     }
+    if state.show_policy_envelope_overlay {
+        crate::views::tools::policy_envelope_overlay::render_policy_envelopes_overlay(
+            frame, area, state,
+        );
+    }
     if state.show_help {
         render_help_overlay(frame, area, state);
         return;

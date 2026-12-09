@@ -1887,10 +1887,12 @@ fn elevation_detail(profile: &PlatformProfile, has_passwordless: bool, lang: Lan
             PrivilegeLevel::Administrator => "Administrator",
             PrivilegeLevel::User => "User",
         };
-        return match lang {
-            Language::En => format!("Running with {level} privileges"),
-            Language::Vi => format!("Đang chạy với quyền {level}"),
-        };
+        return lang
+            .pick(
+                &format!("Running with {level} privileges"),
+                &format!("Đang chạy với quyền {level}"),
+            )
+            .to_string();
     }
     if has_passwordless {
         return lang
@@ -1914,10 +1916,11 @@ fn elevation_detail(profile: &PlatformProfile, has_passwordless: bool, lang: Lan
         .map(|&t| format_elevation_tool(t))
         .collect();
     let joined = tools.join(", ");
-    match lang {
-        Language::En => format!("On-demand elevation ready via {joined}"),
-        Language::Vi => format!("Sẵn sàng nâng quyền khi cần qua {joined}"),
-    }
+    lang.pick(
+        &format!("On-demand elevation ready via {joined}"),
+        &format!("Sẵn sàng nâng quyền khi cần qua {joined}"),
+    )
+    .to_string()
 }
 
 fn format_utc_hms(epoch_secs: u64) -> String {

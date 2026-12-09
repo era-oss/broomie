@@ -11,8 +11,8 @@
 
 use broomie_core::platform::OsKind;
 use broomie_core::{
-    AutoStartMode, BackendMode, DatasetPackKind, ElevationPreference, Language, ScanProfile,
-    ThemeKind,
+    AutoStartMode, BackendMode, DatasetPackKind, ElevationPreference, Language,
+    PolicyEnvelopeStatus, ScanProfile, ThemeKind,
 };
 use broomie_i18n::{tr, tr_fmt, tr_plural_fmt};
 use rune::{Cx, El, Transition, Tx, col, el, icon, row, spacer, text};
@@ -416,8 +416,29 @@ fn render_appearance_tab<S: GuiHost>(
         theme_cards_row,
     );
 
-    let lang_labels = ["English (EN)", "Tiếng Việt (VI)"];
-    let lang_idx = Some(usize::from(draft.lang != Language::En));
+    let mut lang_btns = row()
+        .key("settings-language-picker")
+        .gap(6.0)
+        .center_y()
+        .flex_wrap();
+    for option_lang in Language::ALL {
+        let active = draft.lang == option_lang;
+        lang_btns = lang_btns.child(
+            Button::new(option_lang.display_name())
+                .variant(if active {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetLanguagePreview(option_lang));
+                })
+                .build(k)
+                .label(option_lang.display_name())
+                .key(format!("settings-lang-{}", option_lang.code())),
+        );
+    }
     let ui_mode_labels = [tr(lang, "ui_mode.standard"), tr(lang, "ui_mode.power")];
     let ui_mode_idx = Some(match state.ui_mode {
         crate::state::GuiUiMode::Standard => 0,
@@ -434,14 +455,7 @@ fn render_appearance_tab<S: GuiHost>(
                 "settings-row-language",
                 tr(lang, "gui.settings.display_language"),
                 Some(tr(lang, "settings.lang_desc").to_string()),
-                SegmentedControl::new(&lang_labels, lang_idx)
-                    .fit()
-                    .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
-                        let next = if idx == 1 { Language::Vi } else { Language::En };
-                        dispatch(s, tx, GuiAction::SetLanguagePreview(next));
-                    })
-                    .build(k)
-                    .key("settings-language-picker"),
+                lang_btns,
             ),
             setting_row(
                 theme,
@@ -1621,16 +1635,271 @@ fn render_smart_care_rules_tab<S: GuiHost>(
         rules_body,
     );
 
+    let policy_envelopes_card = render_policy_envelopes_card(state, theme, dispatch);
+
     let mut rules_tab = col()
         .w_full()
         .min_w(0.0)
         .gap(16.0)
         .child(smart_care_group)
+        .child(policy_envelopes_card)
         .child(agents_upgrade_group);
     if state.ui_mode == crate::state::GuiUiMode::Power {
         rules_tab = rules_tab.child(security_card).child(rules_linter_card);
     }
     rules_tab
+}
+
+fn envelope_status_label(lang: Language, status: PolicyEnvelopeStatus) -> &'static str {
+    match status {
+        PolicyEnvelopeStatus::Active => tr(lang, "gui_m.envelope.status_active"),
+        PolicyEnvelopeStatus::Disabled => tr(lang, "gui_m.envelope.status_disabled"),
+        PolicyEnvelopeStatus::Expired => tr(lang, "gui_m.envelope.status_expired"),
+        PolicyEnvelopeStatus::Revoked => tr(lang, "gui_m.envelope.status_revoked"),
+        PolicyEnvelopeStatus::SignatureInvalid => tr(lang, "gui_m.envelope.sig_invalid"),
+        PolicyEnvelopeStatus::PolicyViolation => tr(lang, "gui_m.envelope.status_policy_violation"),
+    }
+}
+
+fn render_policy_envelopes_card<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let lang = state.active_lang();
+    let autonomous_active = state
+        .policy_envelopes
+        .as_ref()
+        .is_some_and(|r| r.active_autonomous_enabled);
+
+    let mode_badge = if autonomous_active {
+        status_pill(
+            theme,
+            tr(lang, "gui_m.envelope.mode_autonomous"),
+            k.c.success.fg,
+            k.c.success.bg,
+            k.c.success.border,
+        )
+        .key("settings-envelope-mode-pill")
+    } else {
+        neutral_badge(theme, tr(lang, "gui_m.envelope.mode_propose_only"))
+            .key("settings-envelope-mode-pill")
+    };
+
+    let mut body = col().w_full().min_w(0.0).gap(10.0).child(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .child(
+                Button::new(tr(lang, "gui_m.envelope.inspect_btn"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::InspectPolicyEnvelopes);
+                    })
+                    .build(k)
+                    .label(tr(lang, "gui_m.envelope.inspect_btn"))
+                    .key("settings-envelope-inspect-btn"),
+            ),
+    );
+
+    if let Some(report) = &state.policy_envelopes {
+        let reclaimed = broomie_i18n::format_bytes(lang, report.reclaimed_today_bytes);
+        body = body.child(
+            text(tr_fmt(
+                lang,
+                "gui_m.envelope.reclaimed_today",
+                &[("bytes", &reclaimed)],
+            ))
+            .font(k.ty.small)
+            .color(k.c.text_muted),
+        );
+
+        if report.envelopes.is_empty() {
+            body = body.child(
+                text(tr(lang, "gui_m.envelope.empty"))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap(),
+            );
+        } else {
+            for env in &report.envelopes {
+                let env_id = env.envelope_id.clone();
+                let env_id_dry = env_id.clone();
+                let env_id_rev = env_id.clone();
+                let sig_lbl = tr(
+                    lang,
+                    if env.signature_valid {
+                        "gui_m.envelope.sig_valid"
+                    } else {
+                        "gui_m.envelope.sig_invalid"
+                    },
+                );
+                let status_lbl = envelope_status_label(lang, env.status);
+                let cats = if env.allowed_categories.is_empty() {
+                    "—".to_string()
+                } else {
+                    env.allowed_categories.join(", ")
+                };
+                let cap_str = broomie_i18n::format_bytes(lang, env.max_bytes_per_day);
+                let dry_label = tr(lang, "gui_m.envelope.dry_run_btn");
+                let rev_label = tr(lang, "gui_m.envelope.revoke_btn");
+
+                let status_badge = match env.status {
+                    PolicyEnvelopeStatus::Active => status_pill(
+                        theme,
+                        status_lbl,
+                        k.c.success.fg,
+                        k.c.success.bg,
+                        k.c.success.border,
+                    ),
+                    PolicyEnvelopeStatus::SignatureInvalid
+                    | PolicyEnvelopeStatus::PolicyViolation
+                    | PolicyEnvelopeStatus::Revoked => status_pill(
+                        theme,
+                        status_lbl,
+                        k.c.danger.fg,
+                        k.c.danger.bg,
+                        k.c.danger.border,
+                    ),
+                    PolicyEnvelopeStatus::Disabled | PolicyEnvelopeStatus::Expired => {
+                        neutral_badge(theme, status_lbl)
+                    }
+                };
+
+                let row_card = col()
+                    .key(format!("settings-envelope-row-{env_id}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .padding(10.0)
+                    .gap(6.0)
+                    .radius(k.radius.sm)
+                    .fill(k.c.layer_02)
+                    .border(1.0, k.c.border_weak)
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(8.0)
+                            .center_y()
+                            .flex_wrap()
+                            .child(
+                                text(env.envelope_id.clone())
+                                    .font(k.ty.small_medium)
+                                    .color(k.c.text_base),
+                            )
+                            .child(status_badge)
+                            .child(neutral_badge(theme, sig_lbl))
+                            .child(spacer())
+                            .child(
+                                Button::new(dry_label)
+                                    .variant(ButtonVariant::Outline)
+                                    .control_size(ControlSize::Mini)
+                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        dispatch(
+                                            s,
+                                            tx,
+                                            GuiAction::EvaluatePolicyEnvelopeDryRun {
+                                                envelope_id: env_id_dry.clone(),
+                                            },
+                                        );
+                                    })
+                                    .build(k)
+                                    .label(format!("{dry_label}: {env_id}"))
+                                    .key(format!("settings-envelope-dryrun-{env_id}")),
+                            )
+                            .child(
+                                Button::new(rev_label)
+                                    .variant(ButtonVariant::Ghost)
+                                    .control_size(ControlSize::Mini)
+                                    .disabled(env.revoked)
+                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        dispatch(
+                                            s,
+                                            tx,
+                                            GuiAction::RevokePolicyEnvelope {
+                                                envelope_id: env_id_rev.clone(),
+                                            },
+                                        );
+                                    })
+                                    .build(k)
+                                    .label(format!("{rev_label}: {env_id}"))
+                                    .key(format!("settings-envelope-revoke-{env_id}")),
+                            ),
+                    )
+                    .child(
+                        text(tr_fmt(
+                            lang,
+                            "gui_m.envelope.categories",
+                            &[("cats", &cats)],
+                        ))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap(),
+                    )
+                    .child(
+                        text(tr_fmt(
+                            lang,
+                            "gui_m.envelope.daily_cap",
+                            &[("cap", &cap_str)],
+                        ))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted),
+                    );
+                body = body.child(row_card);
+            }
+        }
+    } else {
+        body = body.child(
+            text(tr(lang, "gui_m.envelope.empty"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap(),
+        );
+    }
+
+    if let Some(eval) = &state.last_policy_envelope_eval {
+        let remaining = broomie_i18n::format_bytes(lang, eval.remaining_budget_bytes);
+        body = body.child(
+            el().key("settings-envelope-dryrun-summary")
+                .w_full()
+                .min_w(0.0)
+                .padding(8.0)
+                .radius(k.radius.sm)
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_weak)
+                .child(
+                    text(tr_fmt(
+                        lang,
+                        "gui_m.envelope.dry_run_status",
+                        &[
+                            ("id", &eval.envelope_id),
+                            ("eligible", &eval.eligible_count.to_string()),
+                            ("candidates", &eval.candidate_count.to_string()),
+                            ("remaining", &remaining),
+                        ],
+                    ))
+                    .font(k.ty.small)
+                    .color(k.c.text_base)
+                    .wrap(),
+                ),
+        );
+    }
+
+    bento_card(
+        theme,
+        "settings-policy-envelopes-card",
+        tr(lang, "gui_m.envelope.title"),
+        Some(tr(lang, "gui_m.envelope.desc").to_string()),
+        Some(k.c.info.fg),
+        Some(&glyphs::LOCK),
+        vec![mode_badge],
+        body,
+    )
 }
 
 fn render_daemon_startup_tab<S: GuiHost>(

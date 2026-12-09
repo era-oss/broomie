@@ -182,6 +182,80 @@ impl AppState {
                 self.fleet_proposals = Some(*report);
                 EventOutcome::Handled
             }
+            CoreEvent::PolicyEnvelopesListed(report) => {
+                let mode_str = tr(
+                    self.language,
+                    if report.active_autonomous_enabled {
+                        "tui_m.envelope.mode_autonomous"
+                    } else {
+                        "tui_m.envelope.mode_propose_only"
+                    },
+                );
+                self.set_banner_only(
+                    StatusLevel::Info,
+                    tr_fmt(
+                        self.language,
+                        "tui_m.envelope.listed_status",
+                        &[
+                            ("count", &report.envelopes.len().to_string()),
+                            ("mode", mode_str),
+                        ],
+                    ),
+                );
+                if self.policy_envelope_selected >= report.envelopes.len() {
+                    self.policy_envelope_selected = report.envelopes.len().saturating_sub(1);
+                }
+                self.policy_envelopes = Some(*report);
+                EventOutcome::Handled
+            }
+            CoreEvent::PolicyEnvelopeDryRunReady(report) => {
+                let rem = crate::components::widgets::format_bytes_for(
+                    self.language,
+                    report.remaining_budget_bytes,
+                );
+                self.set_banner(
+                    if report.all_invariants_passed {
+                        StatusLevel::Success
+                    } else {
+                        StatusLevel::Warning
+                    },
+                    tr_fmt(
+                        self.language,
+                        "tui_m.envelope.dry_run_status",
+                        &[
+                            ("id", &report.envelope_id),
+                            ("eligible", &report.eligible_count.to_string()),
+                            ("candidates", &report.candidate_count.to_string()),
+                            ("remaining", &rem),
+                        ],
+                    ),
+                );
+                self.last_policy_envelope_eval = Some(*report);
+                EventOutcome::Handled
+            }
+            CoreEvent::PolicyEnvelopeRevoked { envelope_id } => {
+                if let Some(list) = &mut self.policy_envelopes {
+                    for env in &mut list.envelopes {
+                        if env.envelope_id == envelope_id {
+                            env.revoked = true;
+                            env.status = broomie_core::PolicyEnvelopeStatus::Revoked;
+                        }
+                    }
+                    list.active_autonomous_enabled = list
+                        .envelopes
+                        .iter()
+                        .any(|e| e.status == broomie_core::PolicyEnvelopeStatus::Active);
+                }
+                self.set_banner(
+                    StatusLevel::Info,
+                    tr_fmt(
+                        self.language,
+                        "tui_m.envelope.revoked_status",
+                        &[("id", &envelope_id)],
+                    ),
+                );
+                EventOutcome::Handled
+            }
             other => EventOutcome::Unhandled(Box::new(other)),
         }
     }

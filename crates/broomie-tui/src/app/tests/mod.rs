@@ -1499,7 +1499,7 @@ fn part2_tools_apps_review_orphans_extensions_upgrades_hygiene_settings_and_perm
     }
 
     // Expanded Settings (47 across 4 collapsible groups) + Permissions subview
-    assert_eq!(SETTINGS_COUNT, 47);
+    assert_eq!(SETTINGS_COUNT, 48);
     state.config.ui_mode = broomie_core::UiMode::Power;
     state.active_tab = TabId::SystemSettings;
     state.tools_subview = ToolsSubView::Settings;

@@ -345,3 +345,121 @@ async fn snapshot_export_generates_valid_svg_and_png_and_wires_view_buttons() {
         format: SnapshotExportFormat::Svg,
     };
 }
+
+#[test]
+fn settings_7_languages_and_policy_envelopes_card_with_a11y_labels() {
+    use broomie_core::cleaners::RiskLevel;
+    use broomie_core::{
+        CoreEvent, PolicyEnvelopeEvalReport, PolicyEnvelopeListReport, PolicyEnvelopeStatus,
+        PolicyEnvelopeSummary,
+    };
+    use chrono::Utc;
+
+    let backend = MockCoreBackend::new();
+    let mut state = GuiState::new(backend.profile(), backend.config());
+    state.section = GuiSection::Settings;
+    state.settings_tab = SettingsTab::Appearance;
+
+    // Appearance tab renders all 7 language buttons with accessibility labels.
+    let mut rt_app = Runtime::new(
+        state.clone(),
+        view_gui,
+        (1240.0, 820.0),
+        Env::new(true, 1.0),
+    );
+    rt_app.frame(0.0);
+    assert!(rt_app.find("settings-language-picker").is_some());
+    for lang in Language::ALL {
+        let key = format!("settings-lang-{}", lang.code());
+        assert!(rt_app.find(&key).is_some(), "missing {key}");
+    }
+    let tree_app = rt_app.accessibility_tree();
+    let labels_app: Vec<String> = tree_app
+        .nodes
+        .iter()
+        .filter_map(|(_, node)| node.label().map(str::to_owned))
+        .collect();
+    for lang in Language::ALL {
+        assert!(
+            labels_app.iter().any(|l| l == lang.display_name()),
+            "missing a11y label for {}",
+            lang.display_name()
+        );
+    }
+
+    // Smart Care & Rules renders Policy Envelopes card with Inspect, Dry-Run, Revoke buttons.
+    state.settings_tab = SettingsTab::SmartCareRules;
+    let now = Utc::now();
+    state.apply_event(CoreEvent::PolicyEnvelopesListed(Box::new(
+        PolicyEnvelopeListReport {
+            generated_at_utc: now,
+            default_mode: "propose_and_notify".to_string(),
+            active_autonomous_enabled: true,
+            trusted_pubkey_hex: Some("abcd".to_string()),
+            reclaimed_today_bytes: 512 * 1024 * 1024,
+            envelopes: vec![PolicyEnvelopeSummary {
+                envelope_id: "dev-caches".to_string(),
+                enabled: true,
+                status: PolicyEnvelopeStatus::Active,
+                signature_valid: true,
+                expired: false,
+                revoked: false,
+                risk_ceiling: RiskLevel::Safe,
+                allowed_categories: vec!["dev_caches".to_string()],
+                max_bytes_per_day: 2 * 1024 * 1024 * 1024,
+                require_snapshot: false,
+                reversible_only: true,
+                created_at_utc: now,
+                expires_at_utc: now,
+                signer_public_key_hex: "abcd".to_string(),
+                payload_blake3_hex: "ef01".to_string(),
+                file_path: None,
+                validation_errors: Vec::new(),
+            }],
+        },
+    )));
+    state.apply_event(CoreEvent::PolicyEnvelopeDryRunReady(Box::new(
+        PolicyEnvelopeEvalReport {
+            evaluated_at_utc: now,
+            envelope_id: "dev-caches".to_string(),
+            dry_run: true,
+            envelope_status: PolicyEnvelopeStatus::Active,
+            all_invariants_passed: true,
+            invariant_failures: Vec::new(),
+            daily_budget_bytes: 2 * 1024 * 1024 * 1024,
+            reclaimed_today_before_bytes: 512 * 1024 * 1024,
+            reclaimed_this_run_bytes: 0,
+            remaining_budget_bytes: 1536 * 1024 * 1024,
+            candidate_count: 3,
+            eligible_count: 2,
+            applied_count: 0,
+            rejected_count: 1,
+            snapshot_ref_json: None,
+            audit_session_id: None,
+            notification_sent: false,
+            items: Vec::new(),
+        },
+    )));
+
+    let mut rt_env = Runtime::new(state, view_gui, (1240.0, 820.0), Env::new(true, 1.0));
+    rt_env.frame(0.0);
+    assert!(rt_env.find("settings-policy-envelopes-card").is_some());
+    assert!(rt_env.find("settings-envelope-inspect-btn").is_some());
+    assert!(rt_env.find("settings-envelope-dryrun-dev-caches").is_some());
+    assert!(rt_env.find("settings-envelope-revoke-dev-caches").is_some());
+    assert!(rt_env.find("settings-envelope-dryrun-summary").is_some());
+
+    let tree_env = rt_env.accessibility_tree();
+    let labels_env: Vec<String> = tree_env
+        .nodes
+        .iter()
+        .filter_map(|(_, node)| node.label().map(str::to_owned))
+        .collect();
+    assert!(labels_env.iter().any(|l| l.contains("Inspect / Refresh")));
+    assert!(
+        labels_env
+            .iter()
+            .any(|l| l.contains("Dry-Run Evaluate: dev-caches"))
+    );
+    assert!(labels_env.iter().any(|l| l.contains("Revoke: dev-caches")));
+}

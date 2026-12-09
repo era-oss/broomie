@@ -180,3 +180,22 @@ fn mcp_streamable_http_refuses_startup_when_bearer_token_env_is_unset() {
         "{stderr}"
     );
 }
+
+#[test]
+fn cli_lang_accepts_all_seven_languages() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+
+    for code in ["en", "vi", "ja", "zh-CN", "de", "fr", "es"] {
+        let out = broomie_cmd(&home)
+            .args(["--lang", code, "--json", "envelope", "list"])
+            .output()
+            .unwrap_or_else(|e| panic!("run --lang {code}: {e}"));
+        assert!(
+            out.status.success(),
+            "--lang {code} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

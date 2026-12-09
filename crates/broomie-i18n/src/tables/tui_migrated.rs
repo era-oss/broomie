@@ -456,6 +456,18 @@ crate::i18n_table! {
     "tui_m.export.svg_saved" => { en: "SVG snapshot saved: {path}", vi: "Đã lưu ảnh chụp SVG: {path}" },
     "tui_m.export.svg_failed" => { en: "SVG export failed: {err}", vi: "Xuất SVG thất bại: {err}" },
     "tui_m.key.export_svg" => { en: "Export SVG", vi: "Xuất SVG" },
+    "tui_m.envelope.setting_label" => { en: "Policy Envelopes", vi: "Policy Envelopes" },
+    "tui_m.envelope.overlay_title" => { en: "Policy Envelopes (Ed25519 Guard)", vi: "Policy Envelopes (Bảo vệ Ed25519)" },
+    "tui_m.envelope.mode_autonomous" => { en: "Autonomous Active", vi: "Tự động đang bật" },
+    "tui_m.envelope.mode_propose_only" => { en: "Propose & Notify Only", vi: "Chỉ Đề xuất & Thông báo" },
+    "tui_m.envelope.empty" => { en: "No signed policy envelopes. Press [r] to inspect or use `broomie envelope sign`.", vi: "Chưa có phong bì chính sách. Nhấn [r] để kiểm tra hoặc dùng `broomie envelope sign`." },
+    "tui_m.envelope.footer_hint" => { en: "[r] Inspect · [d/Enter] Dry-Run · [x] Revoke · [↑/↓] Select · [Esc] Close", vi: "[r] Kiểm tra · [d/Enter] Chạy thử · [x] Thu hồi · [↑/↓] Chọn · [Esc] Đóng" },
+    "tui_m.envelope.sig_valid" => { en: "Ed25519 OK", vi: "Ed25519 OK" },
+    "tui_m.envelope.sig_invalid" => { en: "Sig Invalid", vi: "Chữ ký lỗi" },
+    "tui_m.envelope.listed_status" => { en: "Policy envelopes: {count} ({mode})", vi: "Policy envelopes: {count} ({mode})" },
+    "tui_m.envelope.dry_run_status" => { en: "Envelope '{id}' dry-run: {eligible}/{candidates} eligible ({remaining} left)", vi: "Chạy thử '{id}': {eligible}/{candidates} hợp lệ (còn {remaining})" },
+    "tui_m.envelope.revoked_status" => { en: "Revoked policy envelope '{id}'", vi: "Đã thu hồi phong bì '{id}'" },
+    "tui_m.envelope.reclaimed_today" => { en: "Reclaimed today: {bytes}", vi: "Đã thu hồi hôm nay: {bytes}" },
 }
 
 crate::i18n_plural_table! {

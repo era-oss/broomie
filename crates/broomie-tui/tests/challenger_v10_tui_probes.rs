@@ -158,7 +158,7 @@ fn logs_and_jobs_overlay_toggles_switches_tabs_and_renders_cleanly() {
 
 #[test]
 fn four_settings_groups_partition_all_38_settings_and_render_in_en_and_vi() {
-    assert_eq!(SETTINGS_COUNT, 47);
+    assert_eq!(SETTINGS_COUNT, 48);
     assert_eq!(SettingsGroup::ALL.len(), 4);
 
     let mut seen = Vec::new();

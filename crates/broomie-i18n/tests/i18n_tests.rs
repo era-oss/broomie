@@ -52,14 +52,29 @@ fn all_keys_are_unique_and_have_non_empty_en_and_vi_translations() {
 #[test]
 fn language_helpers_and_unknown_fallback_work() {
     assert_eq!(next_language(Language::En), Language::Vi);
-    assert_eq!(next_language(Language::Vi), Language::En);
+    assert_eq!(next_language(Language::Vi), Language::Ja);
+    assert_eq!(next_language(Language::Ja), Language::ZhCn);
+    assert_eq!(next_language(Language::ZhCn), Language::De);
+    assert_eq!(next_language(Language::De), Language::Fr);
+    assert_eq!(next_language(Language::Fr), Language::Es);
+    assert_eq!(next_language(Language::Es), Language::En);
 
-    assert_eq!(language_name(Language::En), "English (EN)");
-    assert_eq!(language_name(Language::Vi), "Tiếng Việt (VI)");
+    assert_eq!(language_name(Language::En), "English");
+    assert_eq!(language_name(Language::Vi), "Tiếng Việt");
+    assert_eq!(language_name(Language::Ja), "日本語");
+    assert_eq!(language_name(Language::ZhCn), "简体中文");
+    assert_eq!(language_name(Language::De), "Deutsch");
+    assert_eq!(language_name(Language::Fr), "Français");
+    assert_eq!(language_name(Language::Es), "Español");
 
     // Completely unregistered keys return their language-specific unknown sentinel.
     assert_eq!(tr(Language::En, "__nonexistent_key__"), "Unknown");
     assert_eq!(tr(Language::Vi, "__nonexistent_key__"), "Không rõ");
+    assert_eq!(tr(Language::Ja, "__nonexistent_key__"), "不明");
+    assert_eq!(tr(Language::ZhCn, "__nonexistent_key__"), "未知");
+    assert_eq!(tr(Language::De, "__nonexistent_key__"), "Unbekannt");
+    assert_eq!(tr(Language::Fr, "__nonexistent_key__"), "Inconnu");
+    assert_eq!(tr(Language::Es, "__nonexistent_key__"), "Desconocido");
 
     // Registered EN keys with missing or blank VI fall back cleanly to EN (never "Không rõ" / "Unknown").
     assert_eq!(
@@ -2271,4 +2286,59 @@ fn m2_tr_plural_and_unified_locale_formatters() {
         "09/12/2026 14:30:05 UTC"
     );
     assert_eq!(format_time(dt), "14:30:05");
+}
+
+#[test]
+fn m5b_seven_language_plural_rules_formatters_and_fallbacks() {
+    use broomie_i18n::{PluralCategory, plural_category};
+
+    // CLDR plural rules across all 7 languages
+    assert_eq!(plural_category(Language::Fr, 0), PluralCategory::One);
+    assert_eq!(plural_category(Language::Fr, 1), PluralCategory::One);
+    assert_eq!(plural_category(Language::Fr, 2), PluralCategory::Other);
+    for lang in [Language::En, Language::De, Language::Es] {
+        assert_eq!(plural_category(lang, 0), PluralCategory::Other);
+        assert_eq!(plural_category(lang, 1), PluralCategory::One);
+        assert_eq!(plural_category(lang, 2), PluralCategory::Other);
+    }
+    for lang in [Language::Vi, Language::Ja, Language::ZhCn] {
+        assert_eq!(plural_category(lang, 0), PluralCategory::Other);
+        assert_eq!(plural_category(lang, 1), PluralCategory::Other);
+        assert_eq!(plural_category(lang, 2), PluralCategory::Other);
+    }
+
+    // Formatters for all 7 languages
+    assert_eq!(format_number(Language::Ja, 1_234_567u64), "1,234,567");
+    assert_eq!(format_number(Language::ZhCn, 1_234_567u64), "1,234,567");
+    assert_eq!(format_number(Language::De, 1_234_567u64), "1.234.567");
+    assert_eq!(format_number(Language::Fr, 1_234_567u64), "1 234 567");
+    assert_eq!(format_number(Language::Es, 1_234_567u64), "1.234.567");
+
+    assert_eq!(format_decimal(Language::De, 1234.56, 2), "1.234,56");
+    assert_eq!(format_decimal(Language::Fr, 1234.56, 2), "1 234,56");
+    assert_eq!(format_decimal(Language::Ja, 1234.56, 2), "1,234.56");
+
+    let dt = chrono::Utc
+        .with_ymd_and_hms(2026, 12, 9, 14, 30, 5)
+        .single()
+        .expect("valid UTC timestamp");
+    assert_eq!(format_date(Language::Ja, dt), "2026-12-09");
+    assert_eq!(format_date(Language::ZhCn, dt), "2026-12-09");
+    assert_eq!(format_date(Language::De, dt), "09.12.2026");
+    assert_eq!(format_date(Language::Fr, dt), "09/12/2026");
+    assert_eq!(format_date(Language::Es, dt), "09/12/2026");
+
+    // Unpopulated keys fall back cleanly to En without returning Unknown sentinel
+    for lang in [
+        Language::Ja,
+        Language::ZhCn,
+        Language::De,
+        Language::Fr,
+        Language::Es,
+    ] {
+        assert_eq!(
+            tr(lang, "nav.hub.overview"),
+            tr(Language::En, "nav.hub.overview")
+        );
+    }
 }

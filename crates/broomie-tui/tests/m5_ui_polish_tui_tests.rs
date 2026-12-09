@@ -202,3 +202,102 @@ async fn tui_x_shortcut_exports_svg_on_dashboard_monitor_and_space_lens_and_keep
         );
     }
 }
+
+#[test]
+fn tui_policy_envelopes_overlay_and_seven_language_cycle() {
+    use broomie_core::cleaners::RiskLevel;
+    use broomie_core::{
+        CoreEvent, Language, PolicyEnvelopeListReport, PolicyEnvelopeStatus, PolicyEnvelopeSummary,
+    };
+    use chrono::Utc;
+
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let backend = MockCoreBackend::new();
+    let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+    let mut state = AppState::new(backend.profile(), backend.config(), paths, None);
+
+    // Cycle language across all 7 languages in Settings (#1).
+    state.apply_action(Action::SelectTab(TabId::SystemSettings));
+    state.apply_action(Action::SelectToolsSubView(ToolsSubView::Settings));
+    state.expand_and_select_setting(1);
+    for expected in [
+        Language::Vi,
+        Language::Ja,
+        Language::ZhCn,
+        Language::De,
+        Language::Fr,
+        Language::Es,
+        Language::En,
+    ] {
+        let _ = state.apply_action(Action::EnterItem);
+        assert_eq!(state.language, expected);
+    }
+
+    // Activate setting #47 (Policy Envelopes) opens overlay & dispatches InspectPolicyEnvelopes.
+    state.expand_and_select_setting(47);
+    let eff = state.apply_action(Action::EnterItem);
+    assert!(state.show_policy_envelope_overlay);
+    assert!(eff.iter().any(|e| matches!(
+        e,
+        broomie_tui::TuiEffect::DispatchCore(CoreCommand::InspectPolicyEnvelopes)
+    )));
+
+    let now = Utc::now();
+    state.apply_event(CoreEvent::PolicyEnvelopesListed(Box::new(
+        PolicyEnvelopeListReport {
+            generated_at_utc: now,
+            default_mode: "propose_and_notify".to_string(),
+            active_autonomous_enabled: false,
+            trusted_pubkey_hex: None,
+            reclaimed_today_bytes: 0,
+            envelopes: vec![PolicyEnvelopeSummary {
+                envelope_id: "safe-tmp".to_string(),
+                enabled: true,
+                status: PolicyEnvelopeStatus::Disabled,
+                signature_valid: true,
+                expired: false,
+                revoked: false,
+                risk_ceiling: RiskLevel::Safe,
+                allowed_categories: vec!["temp".to_string()],
+                max_bytes_per_day: 1024 * 1024 * 1024,
+                require_snapshot: false,
+                reversible_only: true,
+                created_at_utc: now,
+                expires_at_utc: now,
+                signer_public_key_hex: "00".to_string(),
+                payload_blake3_hex: "11".to_string(),
+                file_path: None,
+                validation_errors: Vec::new(),
+            }],
+        },
+    )));
+    let overlay_txt = draw_to_string(&mut state, 120, 36);
+    assert!(overlay_txt.contains("Policy Envelopes"));
+    assert!(overlay_txt.contains("safe-tmp"));
+
+    let dry_eff = state.apply_action(map_key_event(
+        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+        &state,
+    ));
+    assert!(dry_eff.iter().any(|e| matches!(
+        e,
+        broomie_tui::TuiEffect::DispatchCore(CoreCommand::EvaluatePolicyEnvelopeDryRun { envelope_id })
+            if envelope_id == "safe-tmp"
+    )));
+
+    let rev_eff = state.apply_action(map_key_event(
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+        &state,
+    ));
+    assert!(rev_eff.iter().any(|e| matches!(
+        e,
+        broomie_tui::TuiEffect::DispatchCore(CoreCommand::RevokePolicyEnvelope { envelope_id })
+            if envelope_id == "safe-tmp"
+    )));
+
+    state.apply_action(map_key_event(
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &state,
+    ));
+    assert!(!state.show_policy_envelope_overlay);
+}

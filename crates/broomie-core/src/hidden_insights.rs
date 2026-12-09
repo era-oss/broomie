@@ -128,41 +128,41 @@ impl HiddenSpaceInsightAction {
     /// Localized explanation of what will be cleaned or affected when executed.
     pub const fn impact_summary(self, lang: Language) -> &'static str {
         match (self, lang) {
-            (Self::PruneUnavailableSimulators, Language::En) => {
-                "Deletes unavailable/obsolete iOS, tvOS, and watchOS simulator devices using `xcrun simctl`."
-            }
             (Self::PruneUnavailableSimulators, Language::Vi) => {
                 "Xóa các trình giả lập iOS, tvOS, watchOS không còn khả dụng bằng `xcrun simctl`."
             }
-            (Self::TrashXcodeDerivedData, Language::En) => {
-                "Moves Xcode DerivedData build caches and indexes to Trash (recoverable). Close Xcode before running."
+            (Self::PruneUnavailableSimulators, _) => {
+                "Deletes unavailable/obsolete iOS, tvOS, and watchOS simulator devices using `xcrun simctl`."
             }
             (Self::TrashXcodeDerivedData, Language::Vi) => {
                 "Chuyển bộ nhớ đệm build và chỉ mục Xcode DerivedData vào Thùng rác (có thể khôi phục). Hãy đóng Xcode trước khi chạy."
             }
-            (Self::TrashXcodeSimulatorCaches, Language::En) => {
-                "Moves CoreSimulator dyld and runtime caches to Trash (recoverable). Stop active simulators before running."
+            (Self::TrashXcodeDerivedData, _) => {
+                "Moves Xcode DerivedData build caches and indexes to Trash (recoverable). Close Xcode before running."
             }
             (Self::TrashXcodeSimulatorCaches, Language::Vi) => {
                 "Chuyển bộ nhớ đệm dyld và runtime của CoreSimulator vào Thùng rác (có thể khôi phục). Hãy dừng trình giả lập trước khi chạy."
             }
-            (Self::DockerSystemPrune, Language::En) => {
-                "Removes stopped containers, unused networks, dangling images, and build cache (volumes are preserved)."
+            (Self::TrashXcodeSimulatorCaches, _) => {
+                "Moves CoreSimulator dyld and runtime caches to Trash (recoverable). Stop active simulators before running."
             }
             (Self::DockerSystemPrune, Language::Vi) => {
                 "Dọn container đã dừng, network không dùng, image treo và bộ nhớ đệm build (vẫn giữ lại volume)."
             }
-            (Self::OrbStackDockerPrune, Language::En) => {
-                "Prunes unused OrbStack / Docker containers, networks, dangling images, and build cache (volumes are preserved)."
+            (Self::DockerSystemPrune, _) => {
+                "Removes stopped containers, unused networks, dangling images, and build cache (volumes are preserved)."
             }
             (Self::OrbStackDockerPrune, Language::Vi) => {
                 "Dọn container, network, image treo và bộ nhớ đệm build không dùng trong OrbStack / Docker (vẫn giữ lại volume)."
             }
-            (Self::MisePrune, Language::En) => {
-                "Removes unreferenced mise toolchain installations while keeping active versions."
+            (Self::OrbStackDockerPrune, _) => {
+                "Prunes unused OrbStack / Docker containers, networks, dangling images, and build cache (volumes are preserved)."
             }
             (Self::MisePrune, Language::Vi) => {
                 "Gỡ các phiên bản toolchain mise không còn được tham chiếu và vẫn giữ các bản đang dùng."
+            }
+            (Self::MisePrune, _) => {
+                "Removes unreferenced mise toolchain installations while keeping active versions."
             }
         }
     }

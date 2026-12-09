@@ -10,22 +10,46 @@ pub enum Language {
     #[default]
     En,
     Vi,
+    Ja,
+    ZhCn,
+    De,
+    Fr,
+    Es,
 }
 
 impl Language {
     /// All supported UI languages in canonical toggle order.
-    pub const ALL: [Self; 2] = [Self::En, Self::Vi];
+    pub const ALL: [Self; 7] = [
+        Self::En,
+        Self::Vi,
+        Self::Ja,
+        Self::ZhCn,
+        Self::De,
+        Self::Fr,
+        Self::Es,
+    ];
 
-    /// Short ISO 639-1 language code (`"en"` or `"vi"`).
+    /// Short BCP-47 / ISO 639-1 language code (`"en"`, `"vi"`, `"ja"`, `"zh-CN"`, `"de"`, `"fr"`, `"es"`).
     #[must_use]
     pub const fn code(self) -> &'static str {
         match self {
             Self::En => "en",
             Self::Vi => "vi",
+            Self::Ja => "ja",
+            Self::ZhCn => "zh-CN",
+            Self::De => "de",
+            Self::Fr => "fr",
+            Self::Es => "es",
         }
     }
 
-    /// Parses a locale/language tag (e.g., `"en"`, `"vi"`, `"vi_VN.UTF-8"`, `"en-US"`) into a [`Language`].
+    /// Alias for [`Language::code`].
+    #[must_use]
+    pub const fn as_code(self) -> &'static str {
+        self.code()
+    }
+
+    /// Parses a locale/language tag (e.g., `"en"`, `"vi"`, `"ja_JP.UTF-8"`, `"zh-CN"`, `"de"`, `"fr"`, `"es"`) into a [`Language`].
     #[must_use]
     pub fn from_code(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
@@ -43,14 +67,20 @@ impl Language {
             if base.is_empty() {
                 continue;
             }
-            let primary = base
-                .split(['-', '_'])
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            match primary.as_str() {
+            let normalized = base.to_ascii_lowercase();
+            let primary = normalized.split(['-', '_']).next().unwrap_or("");
+            match normalized.as_str() {
+                "zh-cn" | "zh_cn" | "zh-hans" | "zh_hans" => return Some(Self::ZhCn),
+                _ => {}
+            }
+            match primary {
                 "en" | "english" => return Some(Self::En),
                 "vi" | "vie" | "vietnamese" => return Some(Self::Vi),
+                "ja" | "jpn" | "japanese" => return Some(Self::Ja),
+                "zh" | "zho" | "chi" | "chinese" => return Some(Self::ZhCn),
+                "de" | "deu" | "ger" | "german" => return Some(Self::De),
+                "fr" | "fra" | "fre" | "french" => return Some(Self::Fr),
+                "es" | "spa" | "spanish" => return Some(Self::Es),
                 "c" | "posix" => continue,
                 _ => return None,
             }
@@ -63,24 +93,33 @@ impl Language {
     pub const fn next(self) -> Self {
         match self {
             Self::En => Self::Vi,
-            Self::Vi => Self::En,
+            Self::Vi => Self::Ja,
+            Self::Ja => Self::ZhCn,
+            Self::ZhCn => Self::De,
+            Self::De => Self::Fr,
+            Self::Fr => Self::Es,
+            Self::Es => Self::En,
         }
     }
 
-    /// Human-readable display label for this [`Language`].
+    /// Human-readable native display label for this [`Language`].
     #[must_use]
     pub const fn display_name(self) -> &'static str {
         match self {
-            Self::En => "English (EN)",
-            Self::Vi => "Tiếng Việt (VI)",
+            Self::En => "English",
+            Self::Vi => "Tiếng Việt",
+            Self::Ja => "日本語",
+            Self::ZhCn => "简体中文",
+            Self::De => "Deutsch",
+            Self::Fr => "Français",
+            Self::Es => "Español",
         }
     }
 
-    /// Selects `en` or `vi`, falling back to `en` when `vi` is blank.
+    /// Selects `en` or `vi`, falling back to `en` for other languages or when `vi` is blank.
     #[must_use]
     pub fn pick<'a>(self, en: &'a str, vi: &'a str) -> &'a str {
         match self {
-            Self::En => en,
             Self::Vi => {
                 if vi.trim().is_empty() {
                     en
@@ -88,6 +127,7 @@ impl Language {
                     vi
                 }
             }
+            Self::En | Self::Ja | Self::ZhCn | Self::De | Self::Fr | Self::Es => en,
         }
     }
 }
@@ -312,15 +352,43 @@ mod tests {
     #[test]
     fn language_code_roundtrip_next_and_display_name() {
         assert_eq!(Language::default(), Language::En);
-        assert_eq!(Language::ALL, [Language::En, Language::Vi]);
+        assert_eq!(
+            Language::ALL,
+            [
+                Language::En,
+                Language::Vi,
+                Language::Ja,
+                Language::ZhCn,
+                Language::De,
+                Language::Fr,
+                Language::Es,
+            ]
+        );
         assert_eq!(Language::En.code(), "en");
         assert_eq!(Language::Vi.code(), "vi");
+        assert_eq!(Language::Ja.code(), "ja");
+        assert_eq!(Language::ZhCn.code(), "zh-CN");
+        assert_eq!(Language::ZhCn.as_code(), "zh-CN");
+        assert_eq!(Language::De.code(), "de");
+        assert_eq!(Language::Fr.code(), "fr");
+        assert_eq!(Language::Es.code(), "es");
         assert_eq!(Language::En.next(), Language::Vi);
-        assert_eq!(Language::Vi.next(), Language::En);
-        assert_eq!(Language::En.display_name(), "English (EN)");
-        assert_eq!(Language::Vi.display_name(), "Tiếng Việt (VI)");
+        assert_eq!(Language::Vi.next(), Language::Ja);
+        assert_eq!(Language::Ja.next(), Language::ZhCn);
+        assert_eq!(Language::ZhCn.next(), Language::De);
+        assert_eq!(Language::De.next(), Language::Fr);
+        assert_eq!(Language::Fr.next(), Language::Es);
+        assert_eq!(Language::Es.next(), Language::En);
+        assert_eq!(Language::En.display_name(), "English");
+        assert_eq!(Language::Vi.display_name(), "Tiếng Việt");
+        assert_eq!(Language::Ja.display_name(), "日本語");
+        assert_eq!(Language::ZhCn.display_name(), "简体中文");
+        assert_eq!(Language::De.display_name(), "Deutsch");
+        assert_eq!(Language::Fr.display_name(), "Français");
+        assert_eq!(Language::Es.display_name(), "Español");
         assert_eq!(Language::En.to_string(), "en");
         assert_eq!(Language::Vi.to_string(), "vi");
+        assert_eq!(Language::ZhCn.to_string(), "zh-CN");
         assert_eq!(Language::En.pick("Hello", "Xin chào"), "Hello");
         assert_eq!(Language::Vi.pick("Hello", ""), "Hello");
         assert_eq!(Language::Vi.pick("Hello", "Xin chào"), "Xin chào");
@@ -334,9 +402,21 @@ mod tests {
             ("vi_VN.UTF-8", Some(Language::Vi)),
             ("vi_VN@euro", Some(Language::Vi)),
             ("C.UTF-8:vi_VN", Some(Language::Vi)),
+            ("ja", Some(Language::Ja)),
+            ("ja_JP.UTF-8", Some(Language::Ja)),
+            ("zh", Some(Language::ZhCn)),
+            ("zh-cn", Some(Language::ZhCn)),
+            ("zh_CN", Some(Language::ZhCn)),
+            ("zh_CN.UTF-8", Some(Language::ZhCn)),
+            ("de", Some(Language::De)),
+            ("de_DE.UTF-8", Some(Language::De)),
+            ("fr", Some(Language::Fr)),
+            ("fr_FR", Some(Language::Fr)),
+            ("es", Some(Language::Es)),
+            ("es_ES.UTF-8", Some(Language::Es)),
             ("C", None),
             ("POSIX", None),
-            ("fr_FR", None),
+            ("ko_KR", None),
             ("", None),
         ] {
             assert_eq!(Language::from_code(raw), expected, "from_code({raw:?})");
@@ -354,12 +434,20 @@ mod tests {
             "\"Vi\""
         );
         assert_eq!(
+            serde_json::to_string(&Language::ZhCn).expect("ser zh-cn"),
+            "\"ZhCn\""
+        );
+        assert_eq!(
             serde_json::from_str::<Language>("\"En\"").expect("de en"),
             Language::En
         );
         assert_eq!(
             serde_json::from_str::<Language>("\"Vi\"").expect("de vi"),
             Language::Vi
+        );
+        assert_eq!(
+            serde_json::from_str::<Language>("\"Ja\"").expect("de ja"),
+            Language::Ja
         );
     }
 
@@ -379,8 +467,14 @@ mod tests {
         });
         assert_eq!(c_falls_through, Some(Language::Vi));
 
-        let unsupported_returns_none = detect_language_from_env(|k| match k {
+        let ja_detected = detect_language_from_env(|k| match k {
             "LANG" => Some("ja_JP.UTF-8".to_string()),
+            _ => None,
+        });
+        assert_eq!(ja_detected, Some(Language::Ja));
+
+        let unsupported_returns_none = detect_language_from_env(|k| match k {
+            "LANG" => Some("ko_KR.UTF-8".to_string()),
             _ => None,
         });
         assert_eq!(unsupported_returns_none, None);

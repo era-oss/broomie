@@ -493,7 +493,7 @@ pub const SYSTEM_SETTINGS_SUBVIEWS: [ToolsSubView; 7] = [
     ToolsSubView::Update,
 ];
 
-/// Collapsible groups in `[0] System & Settings -> Settings` covering all 46 setting IDs.
+/// Collapsible groups in `[0] System & Settings -> Settings` covering all 48 setting IDs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsGroup {
     GeneralAppearance = 0,
@@ -527,7 +527,7 @@ impl SettingsGroup {
         match self {
             Self::GeneralAppearance => &[38, 0, 1, 3, 29, 46],
             Self::CleaningVault => &[2, 4, 11, 12, 26, 27, 30, 31, 14, 15, 16, 39, 40],
-            Self::SmartCareAutomation => &[17, 18, 19, 20, 21, 5, 6, 7, 24, 25, 41, 42, 43],
+            Self::SmartCareAutomation => &[17, 18, 19, 20, 21, 5, 6, 7, 24, 25, 41, 42, 43, 47],
             Self::DaemonElevationUpdates => {
                 &[8, 13, 9, 10, 28, 32, 33, 34, 22, 23, 35, 36, 37, 44, 45]
             }

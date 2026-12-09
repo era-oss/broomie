@@ -3,8 +3,8 @@
 use broomie_platform::Language;
 
 use crate::format::format_number;
-use crate::tables;
-use crate::{substitute_args, substitute_fmt};
+use crate::{locales, tables};
+use crate::{substitute_args, substitute_fmt, unknown_sentinel};
 
 /// CLDR-aligned plural category for countable UI messages.
 ///
@@ -20,18 +20,25 @@ pub enum PluralCategory {
     Other,
 }
 
-/// Classifies `count` into its [`PluralCategory`] for `lang`.
+/// Classifies `count` into its [`PluralCategory`] for `lang` (CLDR rules).
 #[must_use]
 pub const fn plural_category(lang: Language, count: u64) -> PluralCategory {
     match lang {
-        Language::En => {
+        Language::En | Language::De | Language::Es => {
             if count == 1 {
                 PluralCategory::One
             } else {
                 PluralCategory::Other
             }
         }
-        Language::Vi => PluralCategory::Other,
+        Language::Fr => {
+            if count <= 1 {
+                PluralCategory::One
+            } else {
+                PluralCategory::Other
+            }
+        }
+        Language::Vi | Language::Ja | Language::ZhCn => PluralCategory::Other,
     }
 }
 
@@ -45,8 +52,8 @@ pub struct PluralEntry {
 
 /// Resolves a pluralized translation given English singular/plural candidates and optional Vietnamese.
 ///
-/// Missing or blank Vietnamese falls back to the appropriate English singular/plural form,
-/// never returning `"Không rõ"` unless no English text exists at all.
+/// Missing or blank localized strings fall back to the appropriate English singular/plural form,
+/// never returning an unknown sentinel unless no English text exists at all.
 #[must_use]
 pub fn resolve_plural_translation(
     lang: Language,
@@ -65,19 +72,36 @@ pub fn resolve_plural_translation(
             .or_else(|| en_one.filter(|s| !s.trim().is_empty())),
     };
     match lang {
-        Language::En => en_pick.unwrap_or("Unknown"),
+        Language::En => en_pick.unwrap_or(unknown_sentinel(lang)),
         Language::Vi => vi
             .filter(|s| !s.trim().is_empty())
             .or(en_pick)
-            .unwrap_or("Không rõ"),
+            .unwrap_or(unknown_sentinel(lang)),
+        Language::Ja | Language::ZhCn | Language::De | Language::Fr | Language::Es => {
+            en_pick.unwrap_or(unknown_sentinel(lang))
+        }
     }
 }
 
 /// Looks up a pluralized static localization string for `key` and `count`.
 ///
-/// Unregistered keys return `"Unknown"` (EN) or `"Không rõ"` (VI).
+/// Unregistered keys return the language-specific unknown sentinel.
 #[must_use]
 pub fn tr_plural(lang: Language, key: &str, count: usize) -> &'static str {
+    if let Some((one, other)) = locales::lookup_plural(lang, key) {
+        let cat = plural_category(lang, count as u64);
+        let picked = match cat {
+            PluralCategory::One => (!one.trim().is_empty())
+                .then_some(one)
+                .or_else(|| (!other.trim().is_empty()).then_some(other)),
+            _ => (!other.trim().is_empty())
+                .then_some(other)
+                .or_else(|| (!one.trim().is_empty()).then_some(one)),
+        };
+        if let Some(text) = picked {
+            return text;
+        }
+    }
     match tables::lookup_plural(key) {
         Some(entry) => resolve_plural_translation(
             lang,

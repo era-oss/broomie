@@ -2403,6 +2403,82 @@ impl GuiState {
                 );
                 self.recovery.nsrl_filter_report = Some(report);
             }
+            CoreEvent::PolicyEnvelopesListed(report) => {
+                let lang = self.active_lang();
+                let mode_str = tr(
+                    lang,
+                    if report.active_autonomous_enabled {
+                        "gui_m.envelope.mode_autonomous"
+                    } else {
+                        "gui_m.envelope.mode_propose_only"
+                    },
+                );
+                self.status_message = tr_fmt(
+                    lang,
+                    "gui_m.envelope.listed_status",
+                    &[
+                        ("count", &report.envelopes.len().to_string()),
+                        ("mode", mode_str),
+                    ],
+                );
+                self.policy_envelopes = Some(report);
+                self.busy = false;
+            }
+            CoreEvent::PolicyEnvelopeDryRunReady(report) => {
+                let lang = self.active_lang();
+                let remaining = format_bytes_localized(lang, report.remaining_budget_bytes);
+                let msg = tr_fmt(
+                    lang,
+                    "gui_m.envelope.dry_run_status",
+                    &[
+                        ("id", &report.envelope_id),
+                        ("eligible", &report.eligible_count.to_string()),
+                        ("candidates", &report.candidate_count.to_string()),
+                        ("remaining", &remaining),
+                    ],
+                );
+                self.status_message = msg.clone();
+                self.push_toast(
+                    if report.all_invariants_passed {
+                        GuiToastLevel::Success
+                    } else {
+                        GuiToastLevel::Warn
+                    },
+                    tr(lang, "gui_m.envelope.title"),
+                    msg,
+                    None,
+                );
+                self.last_policy_envelope_eval = Some(report);
+                self.busy = false;
+            }
+            CoreEvent::PolicyEnvelopeRevoked { envelope_id } => {
+                let lang = self.active_lang();
+                let msg = tr_fmt(
+                    lang,
+                    "gui_m.envelope.revoked_status",
+                    &[("id", &envelope_id)],
+                );
+                self.status_message = msg.clone();
+                if let Some(list) = &mut self.policy_envelopes {
+                    for env in &mut list.envelopes {
+                        if env.envelope_id == envelope_id {
+                            env.revoked = true;
+                            env.status = broomie_core::PolicyEnvelopeStatus::Revoked;
+                        }
+                    }
+                    list.active_autonomous_enabled = list
+                        .envelopes
+                        .iter()
+                        .any(|e| e.status == broomie_core::PolicyEnvelopeStatus::Active);
+                }
+                self.push_toast(
+                    GuiToastLevel::Info,
+                    tr(lang, "gui_m.envelope.title"),
+                    msg,
+                    None,
+                );
+                self.busy = false;
+            }
             _ => {
                 self.handle_m3_event(&event);
             }

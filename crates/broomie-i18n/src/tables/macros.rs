@@ -29,6 +29,13 @@ macro_rules! i18n_table {
             match lang {
                 broomie_platform::Language::En => lookup_en(key),
                 broomie_platform::Language::Vi => lookup_vi(key),
+                broomie_platform::Language::Ja
+                | broomie_platform::Language::ZhCn
+                | broomie_platform::Language::De
+                | broomie_platform::Language::Fr
+                | broomie_platform::Language::Es => {
+                    lookup_en(key).and_then(|_| $crate::locales::lookup(lang, key))
+                }
             }
         }
 

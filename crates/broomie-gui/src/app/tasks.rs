@@ -1550,6 +1550,7 @@ pub(super) fn build_section_commands(
                 CoreCommand::GetTouchIdStatus,
                 CoreCommand::GetHelperStatus,
                 CoreCommand::ListDatasetStatuses,
+                CoreCommand::InspectPolicyEnvelopes,
             ];
             if gui.settings_tab == crate::state::SettingsTab::UpdatesAbout
                 && gui.config.auto_check_updates

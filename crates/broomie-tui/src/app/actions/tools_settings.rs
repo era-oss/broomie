@@ -425,6 +425,11 @@ impl AppState {
                     PromptAction::InstallDatasetPackSource { kind },
                 ));
             }
+            47 => {
+                self.show_policy_envelope_overlay = true;
+                self.policy_envelope_selected = 0;
+                return vec![TuiEffect::DispatchCore(CoreCommand::InspectPolicyEnvelopes)];
+            }
             _ => {}
         }
         Vec::new()

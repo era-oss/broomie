@@ -3583,6 +3583,7 @@ async fn m2_monitor_hardware_network_and_tools_orphans_outdated_wiring() {
                 assert!(txt.contains("[Cao]") && txt.contains("[TB]") && txt.contains("[Thấp]"));
                 assert!(txt.contains("Gói cần cập nhật (2 bản cập nhật)"));
             }
+            _ => unreachable!(),
         }
         assert!(txt.contains("RetiredApp"));
         assert!(txt.contains("ripgrep") && txt.contains("14.1.0 -> 14.1.1"));
@@ -4077,6 +4078,7 @@ async fn m3_tools_sentinel_status_and_events_wiring() {
                     assert!(txt.contains("Đã bật (Tùy chọn)"));
                     assert!(txt.contains("2 đường dẫn theo dõi"));
                 }
+                _ => unreachable!(),
             }
             assert!(txt.contains("systemd-user"));
             assert!(txt.contains("Slack"));
@@ -4486,6 +4488,7 @@ async fn tools_settings_start_with_system_render_and_toggle() {
                         "missing VI Đang tắt badge at {w}x{h}:\n{txt}"
                     );
                 }
+                _ => unreachable!(),
             }
             assert!(
                 txt.contains("Linux XDG Autostart"),
@@ -4590,6 +4593,7 @@ async fn runtime_mode_badge_renders_daemon_and_standalone_across_viewports() {
             let expected = match lang {
                 Language::En => "Standalone",
                 Language::Vi => "Độc lập",
+                _ => unreachable!(),
             };
             assert!(
                 txt.contains(expected),
@@ -4653,6 +4657,7 @@ async fn runtime_mode_badge_renders_daemon_and_standalone_across_viewports() {
             let expected_jobs = match lang {
                 Language::En => "• 3 jobs",
                 Language::Vi => "• 3 tác vụ",
+                _ => unreachable!(),
             };
             assert!(
                 txt.contains(expected_jobs),
@@ -5808,6 +5813,7 @@ async fn v0_3_0_recovery_smart_gate_and_predictive_smart_monitor() {
                 assert!(txt_scroll.contains("Tốt"));
                 assert!(txt_scroll.contains("Tạo ảnh đĩa trước"));
             }
+            _ => unreachable!(),
         }
         assert!(!txt_scroll.contains("SmartPredictiveReport"));
         assert!(!txt_scroll.contains("SmartHealthGrade::"));
@@ -6133,6 +6139,7 @@ async fn v0_3_0_disk_snapshots_temporal_diff_and_ncdu_export() {
                 assert!(txt.contains("Tăng"));
                 assert!(txt.contains("Giảm"));
             }
+            _ => unreachable!(),
         }
     }
 
@@ -6279,6 +6286,7 @@ async fn v0_3_0_tools_factory_reset_forced_uninstall_and_sentinel_leftovers() {
         match lang {
             Language::En => assert!(txt.contains("Clean Leftover Files")),
             Language::Vi => assert!(txt.contains("Dọn dẹp tệp còn sót lại")),
+            _ => unreachable!(),
         }
     }
 }
@@ -6335,6 +6343,7 @@ async fn v0_3_0_browser_domain_storage_and_extensions_rendering() {
                 assert!(txt.contains("Kiểm tra lưu trữ theo tên miền"));
                 assert!(txt.contains("Danh sách giữ lại cookie đăng nhập"));
             }
+            _ => unreachable!(),
         }
         assert!(!txt.contains("DomainStorageEntry"));
     }
@@ -6362,6 +6371,7 @@ async fn v0_3_0_browser_domain_storage_and_extensions_rendering() {
                 assert!(txt.contains("Tiện ích trình duyệt"));
                 assert!(txt.contains("Quyền rủi ro cao"));
             }
+            _ => unreachable!(),
         }
         assert!(!txt.contains("BrowserExtensionInfo"));
     }
@@ -9664,10 +9674,12 @@ async fn cleanup_sort_across_cleaner_dev_and_orphans_with_selection_and_inspecto
         let expected_sort_word = match lang {
             Language::En => "Sort:",
             Language::Vi => "Sắp xếp:",
+            _ => unreachable!(),
         };
         let expected_footer = match lang {
             Language::En => "[o/O] Sort",
             Language::Vi => "[o/O] Sắp xếp",
+            _ => unreachable!(),
         };
 
         state.active_tab = TabId::Cleaner;
@@ -9688,6 +9700,7 @@ async fn cleanup_sort_across_cleaner_dev_and_orphans_with_selection_and_inspecto
                 let ext_footer = match lang {
                     Language::En => "[v/O] Sort",
                     Language::Vi => "[v/O] Sắp xếp",
+                    _ => unreachable!(),
                 };
                 assert!(
                     txt.contains(ext_footer),
@@ -11785,7 +11798,7 @@ async fn wave3_datasets_git_opt_wsl_sanitize_media_elf_secret_adv_bundle_verify_
     state.config.ui_mode = broomie_core::UiMode::Power;
 
     // 1. Settings 47 coverage + DatasetPacks auto-dispatch
-    assert_eq!(broomie_tui::app::SETTINGS_COUNT, 47);
+    assert_eq!(broomie_tui::app::SETTINGS_COUNT, 48);
     state.apply_action(Action::SelectTab(TabId::SystemSettings));
     let set_eff = state.apply_action(Action::SelectToolsSubView(ToolsSubView::Settings));
     assert!(

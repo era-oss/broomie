@@ -22,6 +22,7 @@ use crate::i18n::{format_date, tr, tr_fmt, tr_plural_fmt};
 
 pub mod llm_overlay;
 mod optimize_security;
+pub mod policy_envelope_overlay;
 mod settings;
 mod upgrades_orphans_perms;
 

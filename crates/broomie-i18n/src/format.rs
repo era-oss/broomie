@@ -59,15 +59,16 @@ impl LocaleInteger for isize {
 
 const fn thousands_separator(lang: Language) -> char {
     match lang {
-        Language::En => ',',
-        Language::Vi => '.',
+        Language::En | Language::Ja | Language::ZhCn => ',',
+        Language::Vi | Language::De | Language::Es => '.',
+        Language::Fr => ' ',
     }
 }
 
 const fn decimal_separator(lang: Language) -> char {
     match lang {
-        Language::En => '.',
-        Language::Vi => ',',
+        Language::En | Language::Ja | Language::ZhCn => '.',
+        Language::Vi | Language::De | Language::Fr | Language::Es => ',',
     }
 }
 
@@ -214,33 +215,40 @@ pub fn format_compact_bytes(bytes: u64) -> String {
     }
 }
 
-/// Formats a UTC timestamp with locale-aware date ordering (`YYYY-MM-DD HH:MM UTC` for EN,
-/// `DD/MM/YYYY HH:MM UTC` for VI).
+/// Formats a UTC timestamp with locale-aware date ordering (`YYYY-MM-DD HH:MM UTC` for EN/JA/ZH-CN,
+/// `DD/MM/YYYY HH:MM UTC` for VI/FR/ES, `DD.MM.YYYY HH:MM UTC` for DE).
 #[must_use]
 pub fn format_datetime(lang: Language, dt: DateTime<Utc>) -> String {
     match lang {
-        Language::En => dt.format("%Y-%m-%d %H:%M UTC").to_string(),
-        Language::Vi => dt.format("%d/%m/%Y %H:%M UTC").to_string(),
+        Language::En | Language::Ja | Language::ZhCn => dt.format("%Y-%m-%d %H:%M UTC").to_string(),
+        Language::Vi | Language::Fr | Language::Es => dt.format("%d/%m/%Y %H:%M UTC").to_string(),
+        Language::De => dt.format("%d.%m.%Y %H:%M UTC").to_string(),
     }
 }
 
-/// Formats a UTC timestamp including seconds (`YYYY-MM-DD HH:MM:SS UTC` for EN,
-/// `DD/MM/YYYY HH:MM:SS UTC` for VI).
+/// Formats a UTC timestamp including seconds (`YYYY-MM-DD HH:MM:SS UTC` for EN/JA/ZH-CN,
+/// `DD/MM/YYYY HH:MM:SS UTC` for VI/FR/ES, `DD.MM.YYYY HH:MM:SS UTC` for DE).
 #[must_use]
 pub fn format_datetime_secs(lang: Language, dt: DateTime<Utc>) -> String {
     match lang {
-        Language::En => dt.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
-        Language::Vi => dt.format("%d/%m/%Y %H:%M:%S UTC").to_string(),
+        Language::En | Language::Ja | Language::ZhCn => {
+            dt.format("%Y-%m-%d %H:%M:%S UTC").to_string()
+        }
+        Language::Vi | Language::Fr | Language::Es => {
+            dt.format("%d/%m/%Y %H:%M:%S UTC").to_string()
+        }
+        Language::De => dt.format("%d.%m.%Y %H:%M:%S UTC").to_string(),
     }
 }
 
-/// Formats a UTC timestamp as a locale-aware calendar date (`YYYY-MM-DD` for EN,
-/// `DD/MM/YYYY` for VI).
+/// Formats a UTC timestamp as a locale-aware calendar date (`YYYY-MM-DD` for EN/JA/ZH-CN,
+/// `DD/MM/YYYY` for VI/FR/ES, `DD.MM.YYYY` for DE).
 #[must_use]
 pub fn format_date(lang: Language, dt: DateTime<Utc>) -> String {
     match lang {
-        Language::En => dt.format("%Y-%m-%d").to_string(),
-        Language::Vi => dt.format("%d/%m/%Y").to_string(),
+        Language::En | Language::Ja | Language::ZhCn => dt.format("%Y-%m-%d").to_string(),
+        Language::Vi | Language::Fr | Language::Es => dt.format("%d/%m/%Y").to_string(),
+        Language::De => dt.format("%d.%m.%Y").to_string(),
     }
 }
 

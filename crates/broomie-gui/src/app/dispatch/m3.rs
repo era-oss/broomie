@@ -336,7 +336,10 @@ pub(super) fn try_dispatch_headless(
         | GuiAction::InspectStoragePools
         | GuiAction::InspectNixGcRoots
         | GuiAction::RunFleetStatus
-        | GuiAction::RunFleetProposals => DispatchOutcome::Handled,
+        | GuiAction::RunFleetProposals
+        | GuiAction::InspectPolicyEnvelopes
+        | GuiAction::EvaluatePolicyEnvelopeDryRun { .. }
+        | GuiAction::RevokePolicyEnvelope { .. } => DispatchOutcome::Handled,
         other => DispatchOutcome::Unhandled(other),
     }
 }
@@ -617,6 +620,29 @@ pub(super) fn try_dispatch_live(
                     tag,
                 },
                 true,
+            );
+            DispatchOutcome::Handled
+        }
+        GuiAction::InspectPolicyEnvelopes => {
+            let _ = s.try_spawn_scan_cmd(TaskSlot::Plan, CoreCommand::InspectPolicyEnvelopes, true);
+            DispatchOutcome::Handled
+        }
+        GuiAction::EvaluatePolicyEnvelopeDryRun { envelope_id } => {
+            let _ = s.try_spawn_scan_cmd(
+                TaskSlot::Plan,
+                CoreCommand::EvaluatePolicyEnvelopeDryRun { envelope_id },
+                true,
+            );
+            DispatchOutcome::Handled
+        }
+        GuiAction::RevokePolicyEnvelope { envelope_id } => {
+            s.gui.busy = true;
+            s.spawn_commands(
+                TaskSlot::Mutation,
+                vec![
+                    CoreCommand::RevokePolicyEnvelope { envelope_id },
+                    CoreCommand::InspectPolicyEnvelopes,
+                ],
             );
             DispatchOutcome::Handled
         }

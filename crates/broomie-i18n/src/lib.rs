@@ -1,7 +1,8 @@
-//! Shared English (`En`) and Vietnamese (`Vi`) localization strings, pluralization,
-//! and locale-aware formatters for `broomie` CLI, TUI, and GUI.
+//! Shared localization strings across 7 languages (`en`, `vi`, `ja`, `zh-CN`, `de`, `fr`, `es`),
+//! CLDR pluralization, and locale-aware formatters for `broomie` CLI, TUI, and GUI.
 
 pub mod format;
+pub mod locales;
 pub mod plural;
 pub mod tables;
 
@@ -17,37 +18,60 @@ pub use plural::{
 };
 pub use tables::{ALL_KEYS, ALL_PLURAL_KEYS};
 
-/// Resolves a localized string given optional English and Vietnamese candidates.
+pub(crate) const fn unknown_sentinel(lang: Language) -> &'static str {
+    match lang {
+        Language::En => "Unknown",
+        Language::Vi => "Không rõ",
+        Language::Ja => "不明",
+        Language::ZhCn => "未知",
+        Language::De => "Unbekannt",
+        Language::Fr => "Inconnu",
+        Language::Es => "Desconocido",
+    }
+}
+
+/// Resolves a localized string given optional English and target-language candidates.
 ///
-/// When `lang` is [`Language::Vi`] and the Vietnamese candidate is absent or blank,
-/// this falls back to the English candidate rather than returning `"Không rõ"` or `"Unknown"`.
-/// `"Unknown"` / `"Không rõ"` are only returned when no translation exists at all.
+/// When `lang` is not [`Language::En`] and the localized candidate is absent or blank,
+/// this falls back to the English candidate rather than returning an unknown sentinel.
+/// The localized unknown sentinel is only returned when no translation exists at all.
 #[must_use]
 pub fn resolve_translation(
     lang: Language,
     en: Option<&'static str>,
-    vi: Option<&'static str>,
+    localized: Option<&'static str>,
 ) -> &'static str {
     match lang {
-        Language::En => en.filter(|s| !s.trim().is_empty()).unwrap_or("Unknown"),
-        Language::Vi => vi
+        Language::En => en
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(unknown_sentinel(lang)),
+        Language::Vi
+        | Language::Ja
+        | Language::ZhCn
+        | Language::De
+        | Language::Fr
+        | Language::Es => localized
             .filter(|s| !s.trim().is_empty())
             .or_else(|| en.filter(|s| !s.trim().is_empty()))
-            .unwrap_or("Không rõ"),
+            .unwrap_or(unknown_sentinel(lang)),
     }
 }
 
-/// Lightweight key-based localization lookup supporting English (`En`) and Vietnamese (`Vi`).
+/// Lightweight key-based localization lookup across all 7 supported languages.
 ///
-/// Registered keys with a missing Vietnamese translation fall back to their English string.
-/// Completely unregistered keys return `"Unknown"` (EN) or `"Không rõ"` (VI).
+/// Registered keys without a localized entry in `lang` fall back to their English string.
+/// Completely unregistered keys return the language-specific unknown sentinel.
 #[must_use]
 pub fn tr(lang: Language, key: &str) -> &'static str {
-    resolve_translation(
-        lang,
-        tables::lookup(Language::En, key),
-        tables::lookup(lang, key),
-    )
+    let en = tables::lookup(Language::En, key);
+    let localized = match lang {
+        Language::En => en,
+        Language::Vi => tables::lookup(Language::Vi, key),
+        Language::Ja | Language::ZhCn | Language::De | Language::Fr | Language::Es => {
+            locales::lookup(lang, key)
+        }
+    };
+    resolve_translation(lang, en, localized)
 }
 
 /// Returns `true` if `key` is registered in `broomie-i18n` (either standard or plural tables).
@@ -126,19 +150,10 @@ pub fn tr_args(lang: Language, key: &str, args: &[&str]) -> String {
     substitute_args(tr(lang, key), args)
 }
 
-/// Selects between runtime English and Vietnamese strings, falling back to `en` if `vi` is blank.
+/// Selects between runtime English and Vietnamese strings, falling back to `en` if blank or another language.
 #[must_use]
 pub fn tr_pick<'a>(lang: Language, en: &'a str, vi: &'a str) -> &'a str {
-    match lang {
-        Language::En => en,
-        Language::Vi => {
-            if vi.trim().is_empty() {
-                en
-            } else {
-                vi
-            }
-        }
-    }
+    lang.pick(en, vi)
 }
 
 /// Cycles to the next UI [`Language`].

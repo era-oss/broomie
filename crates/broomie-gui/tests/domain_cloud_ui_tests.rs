@@ -510,6 +510,7 @@ fn populated_domain_and_cloud_cards_have_zero_overflows_across_viewports_themes_
                 );
                 assert!(dom_texts.iter().any(|t| t.contains("Đã bảo vệ")));
             }
+            _ => unreachable!(),
         }
     }
 

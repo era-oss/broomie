@@ -69,10 +69,11 @@ use broomie_core::{
     DevInfraInventory, DiagnosticEntry, FlightRewindReport, HelperServiceStatus,
     HiddenSpaceInsightCleanResult, InstallPackaging, LlmModelDescriptor, LlmProbeResult,
     OptimizationApplyResult, OptimizationCategory, OptimizationRecommendation, OptimizationReport,
-    OptimizationSeverity, PlainEnglishExplanation, PreMutationRollbackResult, RemoteUpgradePlan,
-    RemoteUpgradeReport, ScanSummary, SignedCleanupProposal, SlimCandidate, SlimExecutionOutcome,
-    SmartCareApplyResult, SmartCareReport, SnapshotRef, TouchIdStatus, UniversalUpgradeApplyResult,
-    UpdateApplyResult, UpdateCheckResult, UpdateInstallTarget, UpdateMethod, UpdateProgress,
+    OptimizationSeverity, PlainEnglishExplanation, PolicyEnvelopeEvalReport,
+    PolicyEnvelopeListReport, PreMutationRollbackResult, RemoteUpgradePlan, RemoteUpgradeReport,
+    ScanSummary, SignedCleanupProposal, SlimCandidate, SlimExecutionOutcome, SmartCareApplyResult,
+    SmartCareReport, SnapshotRef, TouchIdStatus, UniversalUpgradeApplyResult, UpdateApplyResult,
+    UpdateCheckResult, UpdateInstallTarget, UpdateMethod, UpdateProgress,
     VerifiedProposalInspection, VirusTotalHashVerdict, WslVhdxCompactReport,
     detect_install_packaging, detect_update_install_target,
 };
@@ -722,6 +723,10 @@ pub struct GuiState {
     pub fleet_proposals: Option<Box<FleetProposalsReport>>,
     pub fleet_tag_filter: String,
 
+    // M5 Wave 5B: Policy Envelopes
+    pub policy_envelopes: Option<Box<PolicyEnvelopeListReport>>,
+    pub last_policy_envelope_eval: Option<Box<PolicyEnvelopeEvalReport>>,
+
     // Diagnostics & Toasts
     pub diagnostic_logs: Vec<DiagnosticEntry>,
     pub log_filter: GuiLogFilter,
@@ -1295,6 +1300,8 @@ impl GuiState {
             fleet_status: None,
             fleet_proposals: None,
             fleet_tag_filter: String::new(),
+            policy_envelopes: None,
+            last_policy_envelope_eval: None,
             diagnostic_logs: Vec::new(),
             log_filter: GuiLogFilter::default(),
             log_session_filter: GuiLogSessionFilter::default(),

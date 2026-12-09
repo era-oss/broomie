@@ -1086,6 +1086,15 @@ pub enum GuiAction {
         view: SnapshotViewKind,
         format: SnapshotExportFormat,
     },
+
+    // Policy Envelopes (M5 Wave 5B)
+    InspectPolicyEnvelopes,
+    EvaluatePolicyEnvelopeDryRun {
+        envelope_id: String,
+    },
+    RevokePolicyEnvelope {
+        envelope_id: String,
+    },
 }
 
 /// View surface supported by SVG & PNG snapshot export.

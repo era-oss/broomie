@@ -18,6 +18,12 @@ use clap_complete::Shell;
 pub enum CliLanguageArg {
     En,
     Vi,
+    Ja,
+    #[value(name = "zh-CN", alias = "zh-cn", alias = "zh_CN", alias = "zh")]
+    ZhCn,
+    De,
+    Fr,
+    Es,
 }
 
 impl From<CliLanguageArg> for Language {
@@ -25,6 +31,11 @@ impl From<CliLanguageArg> for Language {
         match value {
             CliLanguageArg::En => Language::En,
             CliLanguageArg::Vi => Language::Vi,
+            CliLanguageArg::Ja => Language::Ja,
+            CliLanguageArg::ZhCn => Language::ZhCn,
+            CliLanguageArg::De => Language::De,
+            CliLanguageArg::Fr => Language::Fr,
+            CliLanguageArg::Es => Language::Es,
         }
     }
 }
@@ -65,8 +76,14 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub no_color: bool,
 
-    /// Output language for human-readable output (`en` or `vi`; overrides BROOMIE_LANG / locale)
-    #[arg(long, global = true, value_enum, value_name = "LANG")]
+    /// Output language for human-readable output (`en`, `vi`, `ja`, `zh-CN`, `de`, `fr`, `es`; overrides BROOMIE_LANG / locale)
+    #[arg(
+        long,
+        global = true,
+        value_enum,
+        ignore_case = true,
+        value_name = "LANG"
+    )]
     pub lang: Option<CliLanguageArg>,
 
     #[command(subcommand)]

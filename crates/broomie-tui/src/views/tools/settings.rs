@@ -872,6 +872,22 @@ pub(super) fn render_setting_item_by_id(
             tr(lang, "tui_m.settings.reduced_motion"),
             on_off(state.effective_reduced_motion()),
         ),
+        47 => {
+            let summary = if let Some(rep) = &state.policy_envelopes {
+                let mode_str = tr(
+                    lang,
+                    if rep.active_autonomous_enabled {
+                        "tui_m.envelope.mode_autonomous"
+                    } else {
+                        "tui_m.envelope.mode_propose_only"
+                    },
+                );
+                format!("{} · {mode_str} · [Enter]", rep.envelopes.len())
+            } else {
+                format!("{} · [Enter]", tr(lang, "tui_m.envelope.mode_propose_only"))
+            };
+            simple_row(tr(lang, "tui_m.envelope.setting_label"), summary)
+        }
         _ => simple_row("?", String::new()),
     }
 }

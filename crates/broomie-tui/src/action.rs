@@ -352,6 +352,11 @@ pub enum Action {
     RefreshBackupAudit,
     DedupeAiWeightsCow,
     EvaluateAgentQuotas,
+    OpenPolicyEnvelopeOverlay,
+    ClosePolicyEnvelopeOverlay,
+    PolicyEnvelopeRefresh,
+    PolicyEnvelopeDryRunSelected,
+    PolicyEnvelopeRevokeSelected,
     ExportViewSvg,
     MouseClick(u16, u16),
     MouseScroll(i16),
@@ -602,6 +607,19 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
             KeyCode::Char('X') if state.logs_jobs_tab == LogsJobsOverlayTab::Jobs => {
                 Action::RequestDaemonShutdown
             }
+            KeyCode::Char('?') => Action::ToggleHelp,
+            _ => Action::Noop,
+        };
+    }
+
+    if state.show_policy_envelope_overlay {
+        return match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => Action::ClosePolicyEnvelopeOverlay,
+            KeyCode::Up | KeyCode::Char('k') => Action::MoveUp,
+            KeyCode::Down | KeyCode::Char('j') => Action::MoveDown,
+            KeyCode::Char('r') | KeyCode::Char('i') => Action::PolicyEnvelopeRefresh,
+            KeyCode::Char('d') | KeyCode::Enter => Action::PolicyEnvelopeDryRunSelected,
+            KeyCode::Char('x') | KeyCode::Char('R') => Action::PolicyEnvelopeRevokeSelected,
             KeyCode::Char('?') => Action::ToggleHelp,
             _ => Action::Noop,
         };
