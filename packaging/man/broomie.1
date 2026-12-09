@@ -13,6 +13,12 @@ Invoking \fBbroomie\fR with no subcommand launches the interactive terminal user
 .TP
 \fB\-\-standalone\fR
 Bypass the background daemon and run directly in\-process
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+\fB\-V\fR, \fB\-\-version\fR
+Print version
 .SH COMMANDS
 .TP
 \fBbroomie care\fR
@@ -39,7 +45,7 @@ Output machine\-readable JSON
 View trailing space\-reclaimed analytics across cleaning sessions
 .RS
 .TP
-\fB\-\-days\fR
+\fB\-\-days\fR \fIDAYS\fR
 Trailing lookback window in days
 .TP
 \fB\-\-json\fR
@@ -65,7 +71,7 @@ Run an auto\-hygiene profile (safe, non\-elevated, non\-active items only)
 \fIPROFILE\fR
 Optional positional hygiene profile name (used by OS background timers)
 .TP
-\fB\-\-profile\fR
+\fB\-\-profile\fR \fIPROFILE\fR
 Hygiene profile name to run (defaults to "daily\-safe")
 .TP
 \fB\-\-dry\-run\fR
@@ -79,13 +85,13 @@ Output machine\-readable JSON
 Install an OS background timer and enable the schedule for an auto\-hygiene profile
 .RS
 .TP
-\fB\-\-profile\fR
+\fB\-\-profile\fR \fIPROFILE\fR
 Hygiene profile name (defaults to "daily\-safe")
 .TP
-\fB\-\-interval\-hours\fR
+\fB\-\-interval\-hours\fR \fIINTERVAL_HOURS\fR
 Timer interval in hours (defaults to the profile's configured interval_hours)
 .TP
-\fB\-\-stale\-days\fR
+\fB\-\-stale\-days\fR \fISTALE_DAYS\fR
 Optional staleness threshold (days) for dev\-cache\-sweep project caches
 .TP
 \fB\-\-json\fR
@@ -96,7 +102,7 @@ Output machine\-readable JSON
 Uninstall the OS background timer and disable the schedule for an auto\-hygiene profile
 .RS
 .TP
-\fB\-\-profile\fR
+\fB\-\-profile\fR \fIPROFILE\fR
 Hygiene profile name (defaults to "daily\-safe")
 .TP
 \fB\-\-json\fR
@@ -107,7 +113,7 @@ Output machine\-readable JSON
 Inspect configured schedule, OS timer state, and included steps for a hygiene profile
 .RS
 .TP
-\fB\-\-profile\fR
+\fB\-\-profile\fR \fIPROFILE\fR
 Hygiene profile name (defaults to "dev\-cache\-sweep")
 .TP
 \fB\-\-json\fR
@@ -154,7 +160,7 @@ Transpile, strictly lint, and optionally install a Winapp2.ini pack (with option
 \fIINI_FILE\fR
 Path to Winapp2.ini file
 .TP
-\fB\-\-sha256\fR
+\fB\-\-sha256\fR \fIHEX\fR
 Optional expected 64\-hex SHA\-256 digest to pin and verify
 .TP
 \fB\-\-dry\-run\fR
@@ -180,7 +186,7 @@ Output machine\-readable JSON
 Scan for reclaimable caches and junk files without deleting anything
 .RS
 .TP
-\fB\-\-profile\fR
+\fB\-\-profile\fR \fIPROFILE\fR
 Scan profile scope
 .TP
 \fB\-\-detach\fR
@@ -203,10 +209,10 @@ Permanently delete files instead of moving them to Trash
 \fB\-\-shred\fR
 Overwrite regular files before permanently deleting them
 .TP
-\fB\-\-only\fR
+\fB\-\-only\fR \fIONLY\fR
 Clean only items matching these item or cleaner IDs (comma\-separated or repeated)
 .TP
-\fB\-\-profile\fR
+\fB\-\-profile\fR \fIPROFILE\fR
 Scan profile to use when \-\-only is not specified
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
@@ -221,19 +227,19 @@ Read the admin password from stdin (requires \-y/\-\-yes unless \-\-dry\-run)
 \fB\-\-json\fR
 Output machine\-readable JSON
 .TP
-\fB\-\-external\fR
+\fB\-\-external\fR \fIEXTERNAL\fR
 Scan and clean OS metadata debris on an explicit external volume or directory
 .TP
-\fB\-\-report\-file\fR
+\fB\-\-report\-file\fR \fIREPORT_FILE\fR
 Write a deduplicated human\-readable clean/dry\-run preview ledger to PATH
 .TP
-\fB\-\-apply\-plan\fR
+\fB\-\-apply\-plan\fR \fIFILE\fR
 Load and verify a signed CleanupPlan JSON file instead of running a fresh scan
 .TP
-\fB\-\-verify\-sha256\fR
+\fB\-\-verify\-sha256\fR \fIHEX\fR
 Expected 64\-hex SHA\-256 digest to verify against the loaded CleanupPlan
 .TP
-\fB\-\-emit\-script\fR
+\fB\-\-emit\-script\fR \fIPATH\fR
 Emit an auditable .sh or .ps1 cleanup script to PATH without executing any deletion
 .RE
 .TP
@@ -241,10 +247,10 @@ Emit an auditable .sh or .ps1 cleanup script to PATH without executing any delet
 Scan and optionally clean developer toolchains and $HOME project build artifacts
 .RS
 .TP
-\fB\-\-idle\-days\fR
+\fB\-\-idle\-days\fR \fIIDLE_DAYS\fR
 Idle days threshold before a project artifact is marked [Stale]
 .TP
-\fB\-\-sweep\-days\fR
+\fB\-\-sweep\-days\fR \fIDAYS\fR
 Also inspect detected Rust project target/ directories for stale incremental artifacts older than DAYS
 .TP
 \fB\-\-all\fR
@@ -293,7 +299,7 @@ Output machine\-readable JSON
 Inspect Git repositories for .git/objects bloat and orphaned worktrees
 .RS
 .TP
-\fB\-\-root\fR
+\fB\-\-root\fR \fIDIR\fR
 Root directory(ies) to scan for Git repositories (defaults to $HOME)
 .TP
 \fB\-\-json\fR
@@ -312,7 +318,7 @@ Output machine\-readable JSON
 CoW\-reflink deduplicate identical dependency files (node_modules, .venv, target) across sibling Git worktrees
 .RS
 .TP
-\fB\-\-repo\fR
+\fB\-\-repo\fR \fIPATH\fR
 Optional Git repository root path (defaults to scanning under $HOME)
 .TP
 \fB\-\-dry\-run\fR
@@ -335,10 +341,10 @@ Path to the primary Git repository
 \fIBRANCH\fR
 Branch name for the new worktree
 .TP
-\fB\-\-path\fR
+\fB\-\-path\fR \fIDIR\fR
 Optional target directory for the new worktree (defaults to <REPO>/.worktrees/<BRANCH>)
 .TP
-\fB\-\-base\fR
+\fB\-\-base\fR \fIREF\fR
 Optional base ref/commit when creating a new branch
 .TP
 \fB\-\-existing\-branch\fR
@@ -380,7 +386,7 @@ Audit OS persistence mechanisms and verify local code signatures / package owner
 \fB\-\-all\fR
 Include VerifiedOs system binaries in the output (hidden by default)
 .TP
-\fB\-\-vt\-lookup\fR
+\fB\-\-vt\-lookup\fR \fISHA256\fR
 Opt\-in VirusTotal v3 SHA\-256 reputation lookup (requires virustotal_api_key in config)
 .TP
 \fB\-\-json\fR
@@ -391,13 +397,13 @@ Output machine\-readable JSON
 Audit developer secret and credential hygiene (strictly redacted; never prints raw secrets)
 .RS
 .TP
-\fB\-\-max\-files\fR
+\fB\-\-max\-files\fR \fIN\fR
 Maximum number of files to inspect
 .TP
-\fB\-\-fix\-ssh\fR
+\fB\-\-fix\-ssh\fR \fIPATH\fR
 Remediate weak private SSH key permissions to 0600 inside ~/.ssh
 .TP
-\fB\-\-filter\fR
+\fB\-\-filter\fR \fICEL_EXPR\fR
 Filter findings using a CEL\-style expression (e.g., "severity == 'High' && path.contains('cursor')")
 .TP
 \fB\-\-verify\-live\fR
@@ -420,10 +426,10 @@ Audit MCP supply\-chain security (BLAKE3 schema pinning, poisoning, toxic data\-
 \fB\-\-probe\-live\fR
 Probe live MCP stdio servers (tools/list, resources/list, prompts/list) with bounded 2s timeout
 .TP
-\fB\-\-pin\fR
+\fB\-\-pin\fR \fISERVER_ID\fR
 Approve and pin the current manifest/entrypoint BLAKE3 baseline for SERVER_ID
 .TP
-\fB\-\-project\-root\fR
+\fB\-\-project\-root\fR \fIDIR\fR
 Optional project root directory(ies) to scan for .mcp.json and skill files
 .TP
 \fB\-\-json\fR
@@ -479,13 +485,13 @@ Output machine\-readable JSON
 Generate a deterministic SHA\-256\-verified cleanup plan
 .RS
 .TP
-\fB\-\-profile\fR
+\fB\-\-profile\fR \fIPROFILE\fR
 Scan profile scope for the generated plan
 .TP
-\fB\-\-mode\fR
+\fB\-\-mode\fR \fIMODE\fR
 Intended deletion mode recorded in the signed cleanup plan
 .TP
-\fB\-\-out\fR
+\fB\-\-out\fR \fIFILE\fR
 Atomically write the verified CleanupPlan JSON to FILE
 .TP
 \fB\-\-json\fR
@@ -500,7 +506,7 @@ Verify a signed cleanup proposal (`broomie://plan/<hash>`, hash, or proposal JSO
 \fITARGET\fR
 Proposal URI (`broomie://plan/<hash>`), BLAKE3 hash, or path to a proposal JSON file
 .TP
-\fB\-\-file\fR
+\fB\-\-file\fR \fIFILE\fR
 Optional explicit proposal JSON file when verifying a `broomie://plan/<hash>` URI
 .TP
 \fB\-\-json\fR
@@ -546,6 +552,23 @@ Output machine\-readable JSON
 Inspect or configure macOS Touch ID (pam_tid.so) support for sudo
 .RS
 .TP
+\fB\-\-dry\-run\fR
+Preview exact PAM file diff and elevation command without modifying system files
+.TP
+\fB\-\-elevate\fR
+Authenticate for elevated administrator actions when required
+.TP
+\fB\-\-password\-stdin\fR
+Read the admin password from stdin (requires \-y/\-\-yes unless \-\-dry\-run)
+.TP
+\fB\-y\fR, \fB\-\-yes\fR
+Skip interactive confirmation prompt
+.TP
+\fB\-\-json\fR
+Output machine\-readable JSON
+.RE
+.RS
+.TP
 \fBbroomie touchid status\fR
 Inspect current macOS Touch ID sudo configuration
 .TP
@@ -587,7 +610,7 @@ Manage macOS TCC permissions and persistent code\-signing stabilization
 Inspect current macOS code\-signing identity and TCC update\-persistence status
 .RS
 .TP
-\fB\-\-path\fR
+\fB\-\-path\fR \fIPATH\fR
 Optional path to a .app bundle or executable (defaults to active Broomie.app or executable)
 .TP
 \fB\-\-json\fR
@@ -598,7 +621,7 @@ Output machine\-readable JSON
 Re\-sign an ad\-hoc Broomie.app bundle or binary with a persistent local code\-signing certificate
 .RS
 .TP
-\fB\-\-path\fR
+\fB\-\-path\fR \fIPATH\fR
 Path to the .app bundle or executable to stabilize (defaults to active Broomie.app or /Applications/Broomie.app)
 .TP
 \fB\-\-trust\-codesign\fR
@@ -622,16 +645,16 @@ Analyze disk usage tree and find large/old files
 \fIPATH\fR
 Target directory, file path, or remote `ssh://[user@]host[:port]/path` URI to analyze (defaults to current working directory)
 .TP
-\fB\-\-top\fR
+\fB\-\-top\fR \fITOP\fR
 Maximum number of top entries and large files to display
 .TP
-\fB\-\-large\fR
+\fB\-\-large\fR \fILARGE\fR
 Minimum size threshold for large files (e.g., 100M, 1G, 512K)
 .TP
-\fB\-\-age\-days\fR
+\fB\-\-age\-days\fR \fIAGE_DAYS\fR
 Optional minimum file age in days
 .TP
-\fB\-\-basis\fR
+\fB\-\-basis\fR \fIBASIS\fR
 Byte accounting basis (`allocated` physical blocks on disk vs `apparent` logical file size)
 .TP
 \fB\-\-flat\fR
@@ -646,34 +669,34 @@ Display Year\(muMonth file modification age matrix and MIME/category histogram
 \fB\-\-breakdown\fR
 Inspect OS/APFS volume space breakdown (purgeable, local snapshots, container siblings, hidden)
 .TP
-\fB\-\-color\-by\fR
+\fB\-\-color\-by\fR \fICOLOR_BY\fR
 Display visual category, age bucket, or relative size tags alongside top entries
 .TP
-\fB\-\-save\-snapshot\fR \fILABEL\fR
+\fB\-\-save\-snapshot\fR [\fILABEL\fR]
 Save a persistent disk tree snapshot with an optional label
 .TP
 \fB\-\-list\-snapshots\fR
 List saved disk tree snapshots
 .TP
-\fB\-\-diff\fR
+\fB\-\-diff\fR \fIBEFORE_ID\fR
 Diff a saved snapshot ID against the live directory (or \-\-after snapshot)
 .TP
-\fB\-\-after\fR
+\fB\-\-after\fR \fIAFTER_ID\fR
 Optional second snapshot ID when running \-\-diff
 .TP
-\fB\-\-delete\-snapshot\fR
+\fB\-\-delete\-snapshot\fR \fIID\fR
 Delete a saved disk tree snapshot by ID
 .TP
-\fB\-\-export\-ncdu\fR
+\fB\-\-export\-ncdu\fR \fIPATH\fR
 Export a disk tree (live target or \-\-snapshot ID) to ncdu JSON format at PATH
 .TP
-\fB\-\-export\-ncdu2\fR
+\fB\-\-export\-ncdu2\fR \fIPATH\fR
 Export a disk tree to ncdu 2.6+ Zstd block\-indexed binary snapshot at PATH
 .TP
-\fB\-\-import\-ncdu2\fR
+\fB\-\-import\-ncdu2\fR \fIPATH\fR
 Import and analyze an ncdu 2.6+ Zstd binary snapshot from PATH instead of live scanning
 .TP
-\fB\-\-snapshot\fR
+\fB\-\-snapshot\fR \fIID\fR
 Specific saved snapshot ID to export with \-\-export\-ncdu
 .TP
 \fB\-\-btrfs\-compsize\fR
@@ -685,7 +708,7 @@ Inspect Linux Btrfs quota groups (`qgroup`) accounting
 \fB\-\-packages\fR
 Inspect Linux package\-manager disk ownership (packaged vs unpackaged buckets)
 .TP
-\fB\-\-max\-files\fR
+\fB\-\-max\-files\fR \fIN\fR
 Maximum number of files to inspect when \-\-packages is set
 .TP
 \fB\-\-detach\fR
@@ -702,7 +725,7 @@ Find duplicate files (BLAKE3), media dupes (\-\-media), broken files (\-\-broken
 \fIPATH\fR
 Root path to scan for duplicate files (defaults to current working directory)
 .TP
-\fB\-\-min\-size\fR
+\fB\-\-min\-size\fR \fIMIN_SIZE\fR
 Minimum file size to consider for duplicate hashing (e.g., 1M, 512K)
 .TP
 \fB\-\-empty\fR
@@ -714,7 +737,7 @@ Also report broken symbolic links
 \fB\-\-media\fR
 Run perceptual image/audio/video media deduplication
 .TP
-\fB\-\-max\-distance\fR
+\fB\-\-max\-distance\fR \fIMAX_DISTANCE\fR
 Maximum perceptual dHash Hamming distance when \-\-media is set (default: 6)
 .TP
 \fB\-\-include\-video\fR
@@ -729,7 +752,7 @@ Scan for files whose extension disagrees with their magic\-byte signature
 \fB\-\-clean\fR
 Clean discovered duplicate groups (defaults to \-\-action trash unless \-\-action is set)
 .TP
-\fB\-\-action\fR
+\fB\-\-action\fR \fIACTION\fR
 Deduplication strategy for exact duplicate groups (trash, reflink, hardlink, or extent\-dedupe; implies \-\-clean)
 .TP
 \fB\-\-dry\-run\fR
@@ -741,7 +764,7 @@ Skip interactive confirmation prompt when deduplicating
 \fB\-\-detach\fR
 Submit the scan to the background daemon as a detached job and return immediately
 .TP
-\fB\-\-emit\-script\fR
+\fB\-\-emit\-script\fR \fIPATH\fR
 Emit an auditable .sh or .ps1 deduplication script to PATH without executing any deletion
 .TP
 \fB\-\-json\fR
@@ -763,20 +786,25 @@ Output machine\-readable JSON (applies when \-\-locks is used)
 Network Time Machine timeline, anomaly alerts, and bounded PCAP capture/inspection
 .RS
 .TP
+\fB\-\-json\fR
+Output machine\-readable JSON
+.RE
+.RS
+.TP
 \fBbroomie network timeline\fR
 Query Network Time Machine historical traffic rollups (24h, 7d, 30d)
 .RS
 .TP
-\fB\-\-since\fR
+\fB\-\-since\fR \fISINCE\fR
 Lookback window (e.g., 24h, 7d, 30d)
 .TP
-\fB\-\-country\fR
+\fB\-\-country\fR \fICC\fR
 Filter rollups by ISO\-3166\-1 alpha\-2 country code (e.g., US, DE)
 .TP
-\fB\-\-process\fR
+\fB\-\-process\fR \fINAME\fR
 Filter rollups by process or app group substring
 .TP
-\fB\-\-bucket\-secs\fR
+\fB\-\-bucket\-secs\fR \fIBUCKET_SECS\fR
 Time bucket width in seconds (minimum 60)
 .RE
 .TP
@@ -790,7 +818,7 @@ Export a bounded libpcap (.pcap) snapshot of active flows without raw sockets
 \fIOUT_PATH\fR
 Destination .pcap file path
 .TP
-\fB\-\-max\-packets\fR
+\fB\-\-max\-packets\fR \fIN\fR
 Maximum number of packet records to write
 .RE
 .TP
@@ -801,7 +829,7 @@ Inspect headers and decoded packet summaries inside a .pcap file
 \fIPATH\fR
 Path to .pcap file to inspect
 .TP
-\fB\-\-limit\fR
+\fB\-\-limit\fR \fIN\fR
 Maximum number of packet records to decode
 .RE
 .TP
@@ -812,13 +840,13 @@ Run an ECMP multi\-flow traceroute to detect divergent network paths
 \fITARGET\fR
 Target hostname or IPv4/IPv6 address
 .TP
-\fB\-\-max\-hops\fR
+\fB\-\-max\-hops\fR \fIN\fR
 Maximum hop TTL (1..=64)
 .TP
-\fB\-\-flows\fR
+\fB\-\-flows\fR \fIN\fR
 Number of distinct 5\-tuple flows to probe (1..=16)
 .TP
-\fB\-\-timeout\-ms\fR
+\fB\-\-timeout\-ms\fR \fIMS\fR
 Per\-probe timeout in milliseconds (50..=30000)
 .RE
 .RE
@@ -827,14 +855,19 @@ Per\-probe timeout in milliseconds (50..=30000)
 Local PUP/adware hotspot scanner and encrypted ChaCha20\-Poly1305 quarantine vault
 .RS
 .TP
+\fB\-\-json\fR
+Output machine\-readable JSON
+.RE
+.RS
+.TP
 \fBbroomie quarantine list\fR
 List entries stored in the encrypted ChaCha20\-Poly1305 quarantine vault
 .RS
 .TP
-\fB\-\-status\fR
+\fB\-\-status\fR \fISTATUS\fR
 Optional status filter (quarantined, restored, purged)
 .TP
-\fB\-\-limit\fR
+\fB\-\-limit\fR \fILIMIT\fR
 Maximum number of entries to display
 .RE
 .TP
@@ -853,10 +886,10 @@ Authenticate, decrypt, and restore a quarantined entry back to its original path
 \fIID\fR
 Quarantine entry ID
 .TP
-\fB\-\-dest\fR
+\fB\-\-dest\fR \fIDIR\fR
 Optional destination directory or file path override
 .TP
-\fB\-\-conflict\fR
+\fB\-\-conflict\fR \fICONFLICT\fR
 File collision policy when destination already exists
 .TP
 \fB\-\-dry\-run\fR
@@ -882,6 +915,17 @@ Skip interactive confirmation prompt
 Reversible application sleep/wake controls for pausing heavy background apps
 .RS
 .TP
+\fB\-\-dry\-run\fR
+Simulate app sleep/wake without sending OS pause/resume signals
+.TP
+\fB\-y\fR, \fB\-\-yes\fR
+Skip interactive confirmation prompt
+.TP
+\fB\-\-json\fR
+Output machine\-readable JSON
+.RE
+.RS
+.TP
 \fBbroomie sleep list\fR
 List persisted application sleep/wake states
 .TP
@@ -892,13 +936,13 @@ Put an application's processes into reversible sleep (SIGSTOP / NtSuspendProcess
 \fIAPP_ID\fR
 Application group ID or name
 .TP
-\fB\-\-pid\fR
+\fB\-\-pid\fR \fIPID\fR
 Target PID(s) to pause (repeatable; auto\-resolved from running app groups when omitted)
 .TP
-\fB\-\-name\fR
+\fB\-\-name\fR \fINAME\fR
 Optional human\-readable display name override
 .TP
-\fB\-\-unit\fR
+\fB\-\-unit\fR \fIUNIT\fR
 Optional background unit/service name(s) associated with the application
 .RE
 .TP
@@ -915,6 +959,11 @@ Application group ID
 Declarative telemetry trigger rules (list, evaluate, add, remove)
 .RS
 .TP
+\fB\-\-json\fR
+Output machine\-readable JSON
+.RE
+.RS
+.TP
 \fBbroomie triggers list\fR
 List configured declarative telemetry trigger rules
 .TP
@@ -925,31 +974,31 @@ Evaluate trigger rules immediately against current resource telemetry
 Add or update a declarative non\-destructive trigger rule
 .RS
 .TP
-\fB\-\-id\fR
+\fB\-\-id\fR \fIID\fR
 Rule ID (auto\-generated when omitted)
 .TP
-\fB\-\-name\fR
+\fB\-\-name\fR \fINAME\fR
 Human\-readable rule name
 .TP
-\fB\-\-metric\fR
+\fB\-\-metric\fR \fIMETRIC\fR
 Monitored metric (cpu_percent, ram_percent, swap_percent, disk_free_gib, nvme_temp_celsius, cpu_temp_celsius, battery_percent, smart_degraded, public_ip_changed)
 .TP
-\fB\-\-comparator\fR
+\fB\-\-comparator\fR \fICOMPARATOR\fR
 Comparison operator (gt, gte, lt, lte, changed)
 .TP
-\fB\-\-threshold\fR
+\fB\-\-threshold\fR \fITHRESHOLD\fR
 Numeric threshold value
 .TP
-\fB\-\-sustained\-secs\fR
+\fB\-\-sustained\-secs\fR \fISUSTAINED_SECS\fR
 Required sustained breach window in seconds
 .TP
-\fB\-\-action\fR
+\fB\-\-action\fR \fIACTION\fR
 Non\-destructive action kind (os_notification, dry_run_clean_preview, suggest_app_sleep, probalance_restrain, hook, webhook)
 .TP
-\fB\-\-target\fR
+\fB\-\-target\fR \fITARGET\fR
 Optional action target (allowlisted hook preset, canonical binary, webhook URL, or app ID)
 .TP
-\fB\-\-cooldown\-secs\fR
+\fB\-\-cooldown\-secs\fR \fICOOLDOWN_SECS\fR
 Minimum cooldown window in seconds between trigger firings
 .TP
 \fB\-\-disabled\fR
@@ -967,6 +1016,11 @@ Trigger rule ID
 .TP
 \fBbroomie hygiene\-deep\fR
 Deep dev & media hygiene pack (filename sanitization, corrupted video/ELF scan, free\-space wipe)
+.RS
+.TP
+\fB\-\-json\fR
+Output machine\-readable JSON
+.RE
 .RS
 .TP
 \fBbroomie hygiene\-deep sanitize\-names\fR
@@ -993,7 +1047,7 @@ Scan for corrupted videos (via ffprobe if available) and non\-stripped ELF binar
 \fIPATH\fR
 Target directory path to scan
 .TP
-\fB\-\-min\-elf\-bytes\fR
+\fB\-\-min\-elf\-bytes\fR \fIMIN_ELF_BYTES\fR
 Minimum ELF binary size in bytes to flag
 .RE
 .TP
@@ -1004,7 +1058,7 @@ Bounded, cancellable free\-space wipe with mandatory SSD/NVMe TRIM & wear warnin
 \fIDIR\fR
 Target directory on the filesystem whose free space should be wiped
 .TP
-\fB\-\-max\-mb\fR
+\fB\-\-max\-mb\fR \fIN\fR
 Maximum MiB to write (bounded cap)
 .TP
 \fB\-\-zero\-fill\fR
@@ -1069,7 +1123,7 @@ Show local AI coding\-agent token, prompt\-cache, and USD cost telemetry (`ccusa
 \fB\-\-statusline\fR
 Output only the compact single\-line status summary
 .TP
-\fB\-\-harness\fR
+\fB\-\-harness\fR \fIID\fR
 Filter usage report to a single coding\-agent harness ID (e.g. claude, codex)
 .TP
 \fB\-\-json\fR
@@ -1080,11 +1134,16 @@ Output machine\-readable JSON
 Inspect or rewind high\-autonomy Agent Flight Recorder sessions
 .RS
 .TP
+\fB\-\-json\fR
+Output machine\-readable JSON
+.RE
+.RS
+.TP
 \fBbroomie agents flight list\fR
 List recorded high\-autonomy Agent Flight Recorder sessions (default)
 .RS
 .TP
-\fB\-\-limit\fR
+\fB\-\-limit\fR \fILIMIT\fR
 Maximum number of flight sessions to display
 .RE
 .TP
@@ -1111,10 +1170,10 @@ Skip interactive confirmation prompt
 Generate a Junk Radar report from recorded telemetry
 .RS
 .TP
-\fB\-\-since\fR
+\fB\-\-since\fR \fISINCE\fR
 Lookback window (e.g., 24h, 7d, 30d)
 .TP
-\fB\-\-format\fR
+\fB\-\-format\fR \fIFORMAT\fR
 Output format
 .RE
 .TP
@@ -1134,7 +1193,7 @@ Output machine\-readable JSON
 Install or uninstall the OS background Junk Radar snapshot timer
 .RS
 .TP
-\fB\-\-interval\fR
+\fB\-\-interval\fR \fIINTERVAL\fR
 Snapshot interval in minutes
 .TP
 \fB\-\-uninstall\fR
@@ -1172,7 +1231,7 @@ Output machine\-readable JSON
 List recently recorded Sentinel uninstalled\-app remnant events
 .RS
 .TP
-\fB\-\-limit\fR
+\fB\-\-limit\fR \fILIMIT\fR
 Maximum number of recent events to display
 .TP
 \fB\-\-json\fR
@@ -1264,7 +1323,7 @@ Output machine\-readable JSON
 Enable Broomie to start automatically on OS login
 .RS
 .TP
-\fB\-\-mode\fR
+\fB\-\-mode\fR \fIMODE\fR
 Launch target mode
 .TP
 \fB\-\-json\fR
@@ -1299,7 +1358,7 @@ Scan and display confidence\-tagged orphaned application data leftovers
 \fB\-\-reset\fR
 Factory\-reset an installed app by trashing caches/preferences while preserving user data and the app binary
 .TP
-\fB\-\-force\fR
+\fB\-\-force\fR \fIPATH\fR
 Force\-uninstall an app or bundle by target path (scans related remnants and trashes target + leftovers)
 .TP
 \fB\-\-dry\-run\fR
@@ -1324,10 +1383,10 @@ Capture a pre\-install filesystem baseline snapshot
 \fILABEL\fR
 Human\-readable label for this baseline snapshot
 .TP
-\fB\-\-root\fR
+\fB\-\-root\fR \fIDIR\fR
 Optional root directory(ies) to trace (repeatable; defaults to OS app/config roots)
 .TP
-\fB\-\-out\fR
+\fB\-\-out\fR \fIBASELINE_JSON\fR
 Write the captured InstallSnapshot JSON to a file for later `diff \-\-baseline`
 .TP
 \fB\-\-json\fR
@@ -1341,7 +1400,7 @@ Diff the live filesystem against a baseline snapshot and save the install trace
 \fIAPP_NAME\fR
 Application name to associate with the install trace
 .TP
-\fB\-\-baseline\fR
+\fB\-\-baseline\fR \fIFILE\fR
 Path to baseline InstallSnapshot JSON file created by `uninstall trace start \-\-out`
 .TP
 \fB\-\-json\fR
@@ -1352,7 +1411,7 @@ Output machine\-readable JSON
 List saved install traces
 .RS
 .TP
-\fB\-\-limit\fR
+\fB\-\-limit\fR \fILIMIT\fR
 Maximum number of install traces to display
 .TP
 \fB\-\-json\fR
@@ -1382,10 +1441,10 @@ Output machine\-readable JSON (or NDJSON stream when combined with \-\-watch)
 \fB\-\-watch\fR
 Continuously sample and stream telemetry at a fixed interval
 .TP
-\fB\-\-interval\fR
-Sampling interval in seconds when \-\-watch is enabled (clamped to 1..=3600)
+\fB\-\-interval\fR \fIINTERVAL\fR
+Sampling interval in seconds when \-\-watch or \-\-prometheus is enabled (clamped to 1..=3600)
 .TP
-\fB\-\-count\fR
+\fB\-\-count\fR \fICOUNT\fR
 Optional maximum number of ticks to emit in \-\-watch mode
 .TP
 \fB\-\-bandwidth\fR
@@ -1400,7 +1459,7 @@ Include deep platform sensors (Apple Silicon power/thermals, Linux PSI, GPU/VRAM
 \fB\-\-boot\fR
 Include OS boot\-time Gantt profiler breakdown
 .TP
-\fB\-\-prometheus\fR \fIADDR\fR
+\fB\-\-prometheus\fR [\fIADDR\fR]
 Run a foreground read\-only OpenMetrics / Prometheus `/metrics` HTTP server (e.g. `:9100` or `127.0.0.1:9100`)
 .RE
 .TP
@@ -1440,11 +1499,16 @@ Output machine\-readable JSON
 Sample predictive S.M.A.R.T. drive health, Backblaze counters, and longitudinal trends
 .RS
 .TP
+\fB\-\-json\fR
+Output machine\-readable JSON
+.RE
+.RS
+.TP
 \fBbroomie smart story\fR
 Plain\-English DriveDx S.M.A.R.T. narrative and estimated remaining SSD lifetime
 .RS
 .TP
-\fB\-\-device\fR
+\fB\-\-device\fR \fIDEVICE\fR
 Optional device ID to inspect (e.g. /dev/nvme0n1)
 .RE
 .TP
@@ -1452,10 +1516,10 @@ Optional device ID to inspect (e.g. /dev/nvme0n1)
 Probe SSD TRIM/discard capability and optionally run a non\-destructive healthy\-drive benchmark
 .RS
 .TP
-\fB\-\-device\fR
+\fB\-\-device\fR \fIDEVICE\fR
 Optional device ID to probe
 .TP
-\fB\-\-benchmark\-dir\fR
+\fB\-\-benchmark\-dir\fR \fIDIR\fR
 Optional directory on a Healthy drive for a bounded sequential read/write benchmark
 .RE
 .TP
@@ -1466,7 +1530,7 @@ Export an RMA diagnostic bundle (.zip with PDF 1.4/MD/JSON, or standalone .pdf/.
 \fIOUT_PATH\fR
 Destination file path (.zip, .pdf, .md, or .json)
 .TP
-\fB\-\-device\fR
+\fB\-\-device\fR \fIDEVICE\fR
 Optional device ID filter
 .RE
 .TP
@@ -1474,13 +1538,13 @@ Optional device ID filter
 Emergency pre\-failure evacuation wizard (strictly read\-only on source, atomic copy to separate drive)
 .RS
 .TP
-\fB\-\-source\fR
+\fB\-\-source\fR \fIDIR\fR
 Source mountpoint or directory on the degrading drive (read\-only)
 .TP
-\fB\-\-dest\fR
+\fB\-\-dest\fR \fIDIR\fR
 Destination directory on a separate physical drive
 .TP
-\fB\-\-device\fR
+\fB\-\-device\fR \fIDEVICE\fR
 Optional device ID associated with the failing drive
 .TP
 \fB\-\-allow\-unknown\-dest\fR
@@ -1583,7 +1647,7 @@ Download, SHA\-256 verify, extract, and atomically install the latest GitHub rel
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt when \-\-apply is used
 .TP
-\fB\-\-repo\fR
+\fB\-\-repo\fR \fIREPO\fR
 GitHub repository slug (`owner/repo`) to check for releases
 .TP
 \fB\-\-json\fR
@@ -1611,16 +1675,16 @@ Simulate upgrade execution without spawning package managers
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt when \-\-apply is used
 .TP
-\fB\-\-manager\fR
+\fB\-\-manager\fR \fIM\fR
 Include only these package manager IDs (repeatable)
 .TP
-\fB\-\-exclude\-manager\fR
+\fB\-\-exclude\-manager\fR \fIM\fR
 Exclude these package manager IDs (repeatable)
 .TP
-\fB\-\-pin\fR
+\fB\-\-pin\fR \fIPKG\fR
 Pin packages (name or manager:name) so they are skipped during upgrade (repeatable)
 .TP
-\fB\-\-min\-age\-days\fR
+\fB\-\-min\-age\-days\fR \fIN\fR
 Minimum release age in days required before upgrading (supply\-chain cooldown)
 .TP
 \fB\-\-snapshot\fR
@@ -1629,10 +1693,10 @@ Opt\-in pre\-upgrade CoW/Time Machine snapshot hook before applying upgrades
 \fB\-\-remote\fR \fIHOST_SPEC\fR
 Remote SSH host specification(s) (`[user@]host[:port]` or `ssh://[user@]host[:port]`) for cascading upgrade
 .TP
-\fB\-\-pre\-hook\fR
+\fB\-\-pre\-hook\fR \fIHOOK\fR
 Optional non\-shell pre\-upgrade hook command to run on each remote host before upgrading
 .TP
-\fB\-\-post\-hook\fR
+\fB\-\-post\-hook\fR \fIHOOK\fR
 Optional non\-shell post\-upgrade hook command to run on each remote host after upgrading
 .TP
 \fB\-\-json\fR
@@ -1647,7 +1711,7 @@ Export or diff declarative machine package & Sparkle app bundles
 Export installed package managers and Sparkle apps into a declarative MachineBundle JSON
 .RS
 .TP
-\fB\-\-out\fR
+\fB\-\-out\fR \fIFILE\fR
 Optional output file path for the MachineBundle JSON
 .TP
 \fB\-\-json\fR
@@ -1716,7 +1780,7 @@ Compact WSL2 / Docker Desktop `.vhdx` virtual disks on Windows (with optional Do
 \fB\-\-prune\-docker\fR
 Prune unused Docker objects (`docker system prune \-f`) before shutting down WSL
 .TP
-\fB\-\-distro\fR
+\fB\-\-distro\fR \fINAME\fR
 Target specific WSL distro names (repeatable; compacts all detected distros when omitted)
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
@@ -1731,7 +1795,7 @@ Output machine\-readable JSON
 Show recent cleaning and optimization audit history
 .RS
 .TP
-\fB\-\-limit\fR
+\fB\-\-limit\fR \fILIMIT\fR
 Maximum number of audit log entries to display (clamped to 1..=500)
 .TP
 \fB\-\-json\fR
@@ -1749,7 +1813,7 @@ Protect a file in the zero\-copy CoW Recovery Vault
 \fIPATH\fR
 File path to snapshot into the vault
 .TP
-\fB\-\-watched\-root\fR
+\fB\-\-watched\-root\fR \fIDIR\fR
 Optional watched root directory containing PATH
 .TP
 \fB\-\-json\fR
@@ -1760,7 +1824,7 @@ Output machine\-readable JSON
 List protected recovery vault entries
 .RS
 .TP
-\fB\-\-limit\fR
+\fB\-\-limit\fR \fILIMIT\fR
 Maximum number of vault entries to display
 .TP
 \fB\-\-json\fR
@@ -1774,10 +1838,10 @@ Restore a protected vault entry back to its original path or \-\-dest
 \fIENTRY_ID\fR
 Vault entry ID
 .TP
-\fB\-\-dest\fR
+\fB\-\-dest\fR \fIPATH\fR
 Optional destination file path override
 .TP
-\fB\-\-conflict\fR
+\fB\-\-conflict\fR \fICONFLICT\fR
 File collision policy when destination already exists
 .TP
 \fB\-\-dry\-run\fR
@@ -1810,7 +1874,7 @@ Data recovery: 1\-click Undo, OS Trash, Snapshots, Deep Scan, Disk Imaging, and 
 1\-click undo of a Broomie Trash audit session
 .RS
 .TP
-\fB\-\-session\fR
+\fB\-\-session\fR \fISESSION\fR
 Specific Broomie clean session ID to undo (defaults to most recent)
 .TP
 \fB\-\-dry\-run\fR
@@ -1827,7 +1891,7 @@ Output machine\-readable JSON
 Search or restore items in the OS Trash / Recycle Bin
 .RS
 .TP
-\fB\-\-search\fR
+\fB\-\-search\fR \fISEARCH\fR
 Filter listed Trash items by name or path substring
 .TP
 \fB\-\-empty\fR
@@ -1836,10 +1900,10 @@ Permanently empty all accessible OS Trash / Recycle Bin entries
 \fB\-\-restore\fR \fIRESTORE\fR
 Trash item ID(s) to restore
 .TP
-\fB\-\-dest\fR
+\fB\-\-dest\fR \fIDEST\fR
 Optional destination directory (defaults to original path when known)
 .TP
-\fB\-\-conflict\fR
+\fB\-\-conflict\fR \fICONFLICT\fR
 File collision policy when destination already exists
 .TP
 \fB\-\-dry\-run\fR
@@ -1888,10 +1952,10 @@ Snapshot identifier
 \fIREL_PATHS\fR
 Relative paths inside the snapshot to restore
 .TP
-\fB\-\-dest\fR
+\fB\-\-dest\fR \fIDEST\fR
 Destination directory
 .TP
-\fB\-\-conflict\fR
+\fB\-\-conflict\fR \fICONFLICT\fR
 File collision policy when destination already exists
 .TP
 \fB\-\-dry\-run\fR
@@ -1909,10 +1973,10 @@ Output machine\-readable JSON
 List recovery drives/volumes or inspect a block device or disk image
 .RS
 .TP
-\fB\-\-inspect\fR
+\fB\-\-inspect\fR \fIINSPECT\fR
 Inspect a specific block device or .img file (partitions, encryption, sector\-0 hex)
 .TP
-\fB\-\-unlocked\-session\fR
+\fB\-\-unlocked\-session\fR \fISESSION_ID\fR
 Optional in\-RAM unlocked/RAID session ID when inspecting an unlocked volume
 .TP
 \fB\-\-json\fR
@@ -1926,19 +1990,19 @@ Deep\-scan a volume or disk image for deleted/carved files
 \fISOURCE\fR
 Block device, volume, .img file, or unlocked:// / raid:// URI to scan (read\-only)
 .TP
-\fB\-\-mode\fR
+\fB\-\-mode\fR \fIMODE\fR
 Scan mode: unused\-space/metadata (default) or full raw sector scan
 .TP
-\fB\-\-types\fR
+\fB\-\-types\fR \fITYPES\fR
 Comma\-separated media categories to include
 .TP
-\fB\-\-resume\fR
+\fB\-\-resume\fR \fIRESUME\fR
 Resume an existing recovery session ID
 .TP
 \fB\-\-allow\-failing\-drive\fR
 Explicitly allow scanning a drive whose S.M.A.R.T. health is Failing (recommended: image drive first)
 .TP
-\fB\-\-unlocked\-session\fR
+\fB\-\-unlocked\-session\fR \fISESSION_ID\fR
 Optional in\-RAM unlocked/RAID session ID
 .TP
 \fB\-\-detach\fR
@@ -1955,19 +2019,19 @@ Safely export recovered candidates from a scan session to another drive
 \fISESSION_ID\fR
 Recovery scan session ID
 .TP
-\fB\-\-dest\fR
+\fB\-\-dest\fR \fIDEST\fR
 Destination directory on a separate physical drive
 .TP
 \fB\-\-ids\fR \fIIDS\fR
 Candidate IDs to export (exports all session candidates if omitted)
 .TP
-\fB\-\-conflict\fR
+\fB\-\-conflict\fR \fICONFLICT\fR
 File collision policy when destination already exists
 .TP
 \fB\-\-allow\-unknown\-dest\fR
 Explicitly allow export when backing physical drive relationship is Unknown (SameDrive remains blocked)
 .TP
-\fB\-\-unlocked\-session\fR
+\fB\-\-unlocked\-session\fR \fISESSION_ID\fR
 Optional in\-RAM unlocked/RAID session ID
 .TP
 \fB\-\-dry\-run\fR
@@ -1987,37 +2051,37 @@ Create or resume a byte\-to\-byte disk image (.img + .map)
 \fISOURCE\fR
 Source block device or disk image to copy (read\-only)
 .TP
-\fB\-\-out\fR
+\fB\-\-out\fR \fIOUT\fR
 Destination .img output file (must be on a separate drive)
 .TP
-\fB\-\-map\fR
+\fB\-\-map\fR \fIMAP\fR
 Optional .map / GNU .mapfile resume file path
 .TP
 \fB\-\-ddrescue\fR
 Use the 4\-phase GNU ddrescue\-style engine (Copy \-> Trim \-> Scrape \-> Retry) with bad\-sector heatmap
 .TP
-\fB\-\-domain\-map\fR
+\fB\-\-domain\-map\fR \fIMAPFILE\fR
 Optional GNU ddrescue `\-m` domain mapfile restricting rescued byte ranges
 .TP
 \fB\-\-allocated\-only\fR
 Automatically derive a `\-m` domain mapfile from filesystem allocation bitmaps (allocated clusters only)
 .TP
-\fB\-\-fill\-mode\fR
+\fB\-\-fill\-mode\fR \fIMARKER\fR
 Post\-rescue `\-\-fill\-mode` ASCII marker written exclusively to bad\-sector offsets in the destination .img
 .TP
-\fB\-\-thermal\-pause\fR
+\fB\-\-thermal\-pause\fR \fICELSIUS\fR
 Drive temperature threshold (\[u00B0]C) above which ddrescue pauses and checkpoints (default: 55)
 .TP
-\fB\-\-thermal\-resume\fR
+\fB\-\-thermal\-resume\fR \fICELSIUS\fR
 Drive temperature threshold (\[u00B0]C) at or below which ddrescue resumes (default: 48)
 .TP
-\fB\-\-retries\fR
+\fB\-\-retries\fR \fIN\fR
 Maximum retry passes over bad sectors in \-\-ddrescue Phase 4 (default: 2)
 .TP
-\fB\-\-skip\-size\fR
+\fB\-\-skip\-size\fR \fIBYTES\fR
 Skip distance in bytes on read error during \-\-ddrescue Phase 1 (default: 65536)
 .TP
-\fB\-\-block\-size\fR
+\fB\-\-block\-size\fR \fIBYTES\fR
 Cluster/block read size in bytes during \-\-ddrescue Phase 1 (default: 65536)
 .TP
 \fB\-\-allow\-unknown\-dest\fR
@@ -2046,13 +2110,13 @@ Search for existing, backup\-GPT, or lost/deleted partitions (strictly read\-onl
 \fISOURCE\fR
 Source block device or disk image to inspect (strictly read\-only)
 .TP
-\fB\-\-scan\-partition\fR
+\fB\-\-scan\-partition\fR \fIINDEX\fR
 Virtually scan a discovered partition by 1\-based index (read\-only SliceReadAt; never modifies MBR/GPT)
 .TP
-\fB\-\-mode\fR
+\fB\-\-mode\fR \fIMODE\fR
 Scan mode when \-\-scan\-partition is specified
 .TP
-\fB\-\-unlocked\-session\fR
+\fB\-\-unlocked\-session\fR \fISESSION_ID\fR
 Optional in\-RAM unlocked/RAID session ID
 .TP
 \fB\-\-json\fR
@@ -2067,7 +2131,7 @@ List, inspect, or delete saved recovery scan sessions
 List saved recovery sessions
 .RS
 .TP
-\fB\-\-limit\fR
+\fB\-\-limit\fR \fILIMIT\fR
 Maximum number of sessions to display
 .TP
 \fB\-\-json\fR
@@ -2081,10 +2145,10 @@ Show details and candidates for a saved recovery session
 \fISESSION_ID\fR
 Recovery session ID
 .TP
-\fB\-\-category\fR
+\fB\-\-category\fR \fICATEGORY\fR
 Filter candidates by media category
 .TP
-\fB\-\-limit\fR
+\fB\-\-limit\fR \fILIMIT\fR
 Maximum number of candidates to display
 .TP
 \fB\-\-json\fR
@@ -2113,16 +2177,16 @@ Output machine\-readable JSON
 Repair a truncated/broken MP4 or MOV recording using a healthy reference file
 .RS
 .TP
-\fB\-\-broken\fR
+\fB\-\-broken\fR \fIFILE\fR
 Broken or truncated MP4/MOV file path
 .TP
-\fB\-\-reference\fR
+\fB\-\-reference\fR \fIFILE\fR
 Healthy reference MP4/MOV file path with matching codec parameters
 .TP
-\fB\-\-out\fR
+\fB\-\-out\fR \fIFILE\fR
 Destination path for the repaired MP4/MOV file
 .TP
-\fB\-\-strategy\fR
+\fB\-\-strategy\fR \fISTRATEGY\fR
 Scanning strategy for broken MP4/MOV `mdat` payload
 .TP
 \fB\-\-dry\-run\fR
@@ -2142,37 +2206,37 @@ Create or resume a 4\-phase GNU ddrescue disk image (.img + .mapfile)
 \fISOURCE\fR
 Source block device or disk image to copy (read\-only)
 .TP
-\fB\-\-out\fR
+\fB\-\-out\fR \fIOUT\fR
 Destination .img output file (must be on a separate drive)
 .TP
-\fB\-\-map\fR
+\fB\-\-map\fR \fIMAP\fR
 Optional .map / GNU .mapfile resume file path
 .TP
 \fB\-\-ddrescue\fR
 Use the 4\-phase GNU ddrescue\-style engine (Copy \-> Trim \-> Scrape \-> Retry) with bad\-sector heatmap
 .TP
-\fB\-\-domain\-map\fR
+\fB\-\-domain\-map\fR \fIMAPFILE\fR
 Optional GNU ddrescue `\-m` domain mapfile restricting rescued byte ranges
 .TP
 \fB\-\-allocated\-only\fR
 Automatically derive a `\-m` domain mapfile from filesystem allocation bitmaps (allocated clusters only)
 .TP
-\fB\-\-fill\-mode\fR
+\fB\-\-fill\-mode\fR \fIMARKER\fR
 Post\-rescue `\-\-fill\-mode` ASCII marker written exclusively to bad\-sector offsets in the destination .img
 .TP
-\fB\-\-thermal\-pause\fR
+\fB\-\-thermal\-pause\fR \fICELSIUS\fR
 Drive temperature threshold (\[u00B0]C) above which ddrescue pauses and checkpoints (default: 55)
 .TP
-\fB\-\-thermal\-resume\fR
+\fB\-\-thermal\-resume\fR \fICELSIUS\fR
 Drive temperature threshold (\[u00B0]C) at or below which ddrescue resumes (default: 48)
 .TP
-\fB\-\-retries\fR
+\fB\-\-retries\fR \fIN\fR
 Maximum retry passes over bad sectors in \-\-ddrescue Phase 4 (default: 2)
 .TP
-\fB\-\-skip\-size\fR
+\fB\-\-skip\-size\fR \fIBYTES\fR
 Skip distance in bytes on read error during \-\-ddrescue Phase 1 (default: 65536)
 .TP
-\fB\-\-block\-size\fR
+\fB\-\-block\-size\fR \fIBYTES\fR
 Cluster/block read size in bytes during \-\-ddrescue Phase 1 (default: 65536)
 .TP
 \fB\-\-allow\-unknown\-dest\fR
@@ -2201,13 +2265,13 @@ Build a SleuthKit mactime\-compatible MACB forensic timeline from a recovery ses
 \fISOURCE\fR
 Recovery session ID or source block device / disk image path
 .TP
-\fB\-\-cluster\-window\-secs\fR
+\fB\-\-cluster\-window\-secs\fR \fISECS\fR
 Clustering window in seconds for grouping nearby MACB events
 .TP
 \fB\-\-csv\fR
 Output SleuthKit mactime\-compatible CSV instead of a table
 .TP
-\fB\-\-unlocked\-session\fR
+\fB\-\-unlocked\-session\fR \fISESSION_ID\fR
 Optional in\-RAM unlocked/RAID session ID when SOURCE is an encrypted/RAID volume
 .TP
 \fB\-\-allow\-failing\-drive\fR
@@ -2233,16 +2297,16 @@ Interpret \-\-pattern values as regular expressions
 \fB\-i\fR, \fB\-\-ignore\-case\fR
 Perform case\-insensitive matching
 .TP
-\fB\-\-context\-bytes\fR
+\fB\-\-context\-bytes\fR \fIBYTES\fR
 Surrounding context bytes captured before/after each hit (max 256)
 .TP
-\fB\-\-max\-hits\fR
+\fB\-\-max\-hits\fR \fIN\fR
 Maximum hits to return (max 5000)
 .TP
 \fB\-\-raw\fR
 Search the entire raw source instead of restricting to unallocated extents
 .TP
-\fB\-\-unlocked\-session\fR
+\fB\-\-unlocked\-session\fR \fISESSION_ID\fR
 Optional in\-RAM unlocked/RAID session ID
 .TP
 \fB\-\-json\fR
@@ -2257,7 +2321,7 @@ Diff or roll back Linux Btrfs Snapper snapshots
 Diff two Snapper snapshots (`snapper \-c <CONFIG> status <PRE>..<POST>`)
 .RS
 .TP
-\fB\-\-config\fR
+\fB\-\-config\fR \fICONFIG\fR
 Snapper configuration name (e.g., root, home)
 .TP
 \fIPRE_ID\fR
@@ -2274,7 +2338,7 @@ Output machine\-readable JSON
 Roll back a Snapper configuration to a previous snapshot ID
 .RS
 .TP
-\fB\-\-config\fR
+\fB\-\-config\fR \fICONFIG\fR
 Snapper configuration name (e.g., root, home)
 .TP
 \fISNAPSHOT_ID\fR
@@ -2298,7 +2362,7 @@ Unlock an encrypted volume (LUKS2, BitLocker, FileVault) strictly in RAM (stdin 
 \fISOURCE\fR
 Encrypted block device or disk image path (strictly read\-only, unlocked in RAM)
 .TP
-\fB\-\-kind\fR
+\fB\-\-kind\fR \fIKIND\fR
 Encrypted container format (luks2, bitlocker, or filevault)
 .TP
 \fB\-\-passphrase\-stdin\fR
@@ -2307,16 +2371,16 @@ Read passphrase from stdin (never passed via CLI arguments)
 \fB\-\-recovery\-key\-stdin\fR
 Read recovery password/key from stdin (never passed via CLI arguments)
 .TP
-\fB\-\-offset\fR
+\fB\-\-offset\fR \fIBYTES\fR
 Optional byte offset of the encrypted partition within SOURCE
 .TP
-\fB\-\-length\fR
+\fB\-\-length\fR \fIBYTES\fR
 Optional byte length of the encrypted partition within SOURCE
 .TP
 \fB\-\-scan\fR
 Immediately run a read\-only recovery scan on the in\-RAM unlocked volume and close it
 .TP
-\fB\-\-mode\fR
+\fB\-\-mode\fR \fIMODE\fR
 Scan mode when \-\-scan is enabled
 .TP
 \fB\-\-json\fR
@@ -2330,7 +2394,7 @@ Reference\-free ACR camera video stitcher (GoPro/DJI/Sony/Insta360)
 \fISOURCE\fR
 Read\-only source block device, disk image, or unlocked:// / raid:// URI
 .TP
-\fB\-\-out\fR
+\fB\-\-out\fR \fIDIR\fR
 Destination directory for stitched .mp4 files (must be on a separate drive)
 .TP
 \fB\-\-include\-lrv\fR
@@ -2339,13 +2403,13 @@ Include low\-resolution video (LRV) proxy streams alongside primary high\-res st
 \fB\-\-allow\-unknown\-dest\fR
 Explicitly allow writing when backing physical drive relationship is Unknown (SameDrive remains blocked)
 .TP
-\fB\-\-max\-gap\-bytes\fR
+\fB\-\-max\-gap\-bytes\fR \fIBYTES\fR
 Maximum byte gap allowed when chaining non\-contiguous GOP clusters
 .TP
-\fB\-\-fps\fR
+\fB\-\-fps\fR \fIFPS\fR
 Fallback frame rate (FPS) when bitstream VUI timing parameters are absent
 .TP
-\fB\-\-unlocked\-session\fR
+\fB\-\-unlocked\-session\fR \fISESSION_ID\fR
 Optional in\-RAM unlocked/RAID session ID
 .TP
 \fB\-\-dry\-run\fR
@@ -2362,37 +2426,37 @@ Output machine\-readable JSON
 Assemble and scan a strictly read\-only Virtual Software RAID / NAS array
 .RS
 .TP
-\fB\-\-level\fR
+\fB\-\-level\fR \fILEVEL\fR
 Virtual RAID level (raid0, raid1, raid5, raid6, raid10)
 .TP
 \fB\-\-disk\fR \fIPATH_OR_MISSING\fR
 Ordered member disk/image paths (pass `missing` for a failed/absent slot; repeatable)
 .TP
-\fB\-\-layout\fR
+\fB\-\-layout\fR \fILAYOUT\fR
 Parity / copy rotation layout
 .TP
-\fB\-\-chunk\-size\fR
+\fB\-\-chunk\-size\fR \fIBYTES\fR
 Stripe chunk size in bytes (e.g., 64K, 512K)
 .TP
-\fB\-\-sector\-size\fR
+\fB\-\-sector\-size\fR \fIBYTES\fR
 Logical sector size in bytes
 .TP
-\fB\-\-data\-offset\fR
+\fB\-\-data\-offset\fR \fIBYTES\fR
 Byte offset where array data begins on each member disk (e.g., mdadm data_offset)
 .TP
-\fB\-\-raid10\-copies\fR
+\fB\-\-raid10\-copies\fR \fIN\fR
 Number of copies per stripe for RAID\-10
 .TP
-\fB\-\-mode\fR
+\fB\-\-mode\fR \fIMODE\fR
 Scan mode when scanning the assembled virtual RAID
 .TP
-\fB\-\-types\fR
+\fB\-\-types\fR \fITYPES\fR
 Comma\-separated media categories to include
 .TP
 \fB\-\-inspect\-only\fR
 Inspect RAID geometry and parity health only without scanning filesystems
 .TP
-\fB\-\-unlocked\-session\fR
+\fB\-\-unlocked\-session\fR \fISESSION_ID\fR
 Optional explicit in\-RAM RAID session ID
 .TP
 \fB\-\-json\fR
@@ -2407,13 +2471,13 @@ Run the read\-only MCP server over stdio (JSON\-RPC 2.0)
 Execute a command with an OS Keychain secret injected into its environment
 .RS
 .TP
-\fB\-\-service\fR
+\fB\-\-service\fR \fISERVICE\fR
 Keychain service identifier (1..=128 ASCII [A\-Za\-z0\-9._:/\-])
 .TP
-\fB\-\-key\fR
+\fB\-\-key\fR \fIKEY\fR
 Keychain key identifier (1..=128 ASCII [A\-Za\-z0\-9._:/\-])
 .TP
-\fB\-\-env\fR
+\fB\-\-env\fR \fIVAR\fR
 Environment variable name to inject (must match [A\-Za\-z_][A\-Za\-z0\-9_]*; defaults to \-\-key)
 .TP
 \fICOMMAND\fR
@@ -2469,7 +2533,7 @@ Manage or run the Broomie background daemon and detached jobs
 Run the Broomie IPC daemon in the foreground
 .RS
 .TP
-\fB\-\-idle\-timeout\fR
+\fB\-\-idle\-timeout\fR \fISECS\fR
 Idle auto\-exit timeout in seconds (defaults to config daemon_idle_timeout_secs)
 .TP
 \fB\-\-no\-idle\-exit\fR
@@ -2483,7 +2547,7 @@ Embed the Sentinel Trash\-Watcher loop inside the daemon (implies persistent)
 Spawn the detached background daemon if not already running
 .RS
 .TP
-\fB\-\-idle\-timeout\fR
+\fB\-\-idle\-timeout\fR \fISECS\fR
 Idle auto\-exit timeout in seconds (defaults to config daemon_idle_timeout_secs)
 .TP
 \fB\-\-no\-idle\-exit\fR

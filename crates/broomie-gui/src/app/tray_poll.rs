@@ -1421,60 +1421,84 @@ pub(super) fn handle_pick_file(s: &mut RuneAppState, tx: &mut Tx, target: FilePi
                 FilePickTarget::Mp4ReferenceFile => {
                     dispatch_live(app, inner_tx, GuiAction::SetMp4ReferencePath(path));
                 }
-                FilePickTarget::CleanerMlXmlFile => match std::fs::read_to_string(&path) {
-                    Ok(xml) => {
+                FilePickTarget::CleanerMlXmlFile => {
+                    let handle = app.app_handle.clone();
+                    app.rt_handle.spawn_blocking(move || {
                         let label = path
                             .file_name()
                             .and_then(|n| n.to_str())
                             .unwrap_or("cleanerml.xml")
                             .to_string();
-                        dispatch_live(app, inner_tx, GuiAction::SetCleanerMlXml(xml.clone()));
-                        dispatch_live(
-                            app,
-                            inner_tx,
-                            GuiAction::ImportCleanerMlXml {
-                                source_label: label,
-                                xml,
-                            },
-                        );
-                    }
-                    Err(err) => {
-                        surface_file_dialog_error(
-                            app,
-                            "CleanerML read failed",
-                            &err.to_string(),
-                            inner_tx,
-                        );
-                    }
-                },
-                FilePickTarget::Winapp2IniFile => match std::fs::read_to_string(&path) {
-                    Ok(ini) => {
+                        let read_res = std::fs::read_to_string(&path).map_err(|e| e.to_string());
+                        handle.update(move |state: &mut RuneAppState, tx_upd: &mut Tx| {
+                            match read_res {
+                                Ok(xml) => {
+                                    dispatch_live(
+                                        state,
+                                        tx_upd,
+                                        GuiAction::SetCleanerMlXml(xml.clone()),
+                                    );
+                                    dispatch_live(
+                                        state,
+                                        tx_upd,
+                                        GuiAction::ImportCleanerMlXml {
+                                            source_label: label,
+                                            xml,
+                                        },
+                                    );
+                                }
+                                Err(err) => {
+                                    surface_file_dialog_error(
+                                        state,
+                                        "CleanerML read failed",
+                                        &err,
+                                        tx_upd,
+                                    );
+                                }
+                            }
+                        });
+                    });
+                }
+                FilePickTarget::Winapp2IniFile => {
+                    let handle = app.app_handle.clone();
+                    app.rt_handle.spawn_blocking(move || {
                         let label = path
                             .file_name()
                             .and_then(|n| n.to_str())
                             .unwrap_or("Winapp2.ini")
                             .to_string();
-                        dispatch_live(app, inner_tx, GuiAction::SetWinapp2IniDraft(ini.clone()));
-                        dispatch_live(
-                            app,
-                            inner_tx,
-                            GuiAction::ImportWinapp2Ini {
-                                source_label: label,
-                                ini_content: ini,
-                                expected_sha256: None,
-                                dry_run: true,
-                            },
-                        );
-                    }
-                    Err(err) => {
-                        surface_file_dialog_error(
-                            app,
-                            "Winapp2.ini read failed",
-                            &err.to_string(),
-                            inner_tx,
-                        );
-                    }
-                },
+                        let read_res = std::fs::read_to_string(&path).map_err(|e| e.to_string());
+                        handle.update(move |state: &mut RuneAppState, tx_upd: &mut Tx| {
+                            match read_res {
+                                Ok(ini) => {
+                                    dispatch_live(
+                                        state,
+                                        tx_upd,
+                                        GuiAction::SetWinapp2IniDraft(ini.clone()),
+                                    );
+                                    dispatch_live(
+                                        state,
+                                        tx_upd,
+                                        GuiAction::ImportWinapp2Ini {
+                                            source_label: label,
+                                            ini_content: ini,
+                                            expected_sha256: None,
+                                            dry_run: true,
+                                        },
+                                    );
+                                }
+                                Err(err) => {
+                                    surface_file_dialog_error(
+                                        state,
+                                        "Winapp2.ini read failed",
+                                        &err,
+                                        tx_upd,
+                                    );
+                                }
+                            }
+                        });
+                    });
+                }
                 FilePickTarget::DatasetLocalPackFile => {
                     dispatch_live(
                         app,

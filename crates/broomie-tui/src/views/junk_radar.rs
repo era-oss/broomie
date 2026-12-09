@@ -7,8 +7,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Cell, Paragraph, Row, Table, 
 use crate::app::{AppState, FocusPane, RadarSubView};
 use crate::components::widgets::{
     compute_viewport_window, format_bytes, format_rate, format_signed_bytes, fractional_bar,
-    render_inline_search_bar, render_scrollable_paragraph, render_subview_strip,
-    render_windowed_table,
+    render_inline_search_bar, render_subview_strip, render_windowed_table,
 };
 use crate::i18n::{tr, tr_pick};
 use crate::theme::ThemePalette;
@@ -591,9 +590,7 @@ fn render_writers_inspector(
     }
     append_causal_forensics_lines(&mut lines, state, &palette);
 
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn render_growth(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -871,9 +868,7 @@ fn render_growth_inspector(
     }
     append_causal_forensics_lines(&mut lines, state, &palette);
 
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn render_audit(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -1153,9 +1148,7 @@ fn render_audit_inspector(
         )));
     }
 
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn render_sentinel(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -1452,9 +1445,7 @@ fn render_sentinel_inspector(
         )));
     }
 
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn growth_delta_style(delta_bytes: i64, palette: &ThemePalette) -> Style {

@@ -11928,3 +11928,278 @@ async fn permissions_status_and_stabilize_signing_cli_and_formatting() {
         assert!(doc_text.contains("tcc_persists_across_updates:"));
     }
 }
+
+#[tokio::test]
+async fn cli_clean_only_elevated_dry_run_previews_instead_of_skipping() {
+    let backend = mock_backend();
+
+    let cli_json = Cli::try_parse_from([
+        "broomie",
+        "clean",
+        "--only",
+        "system.linux:journalctl",
+        "--dry-run",
+        "--json",
+    ])
+    .expect("parse clean --only --dry-run --json");
+    let mut out_json = Vec::new();
+    execute_cli(cli_json, backend.clone(), &mut out_json)
+        .await
+        .expect("clean --only elevated --dry-run --json should succeed");
+    let val: serde_json::Value = serde_json::from_slice(&out_json).expect("valid json");
+    let outcomes = val["outcomes"].as_array().expect("outcomes array");
+    let journal = outcomes
+        .iter()
+        .find(|o| o["item_id"] == "system.linux:journalctl")
+        .expect("journalctl outcome present");
+    assert_eq!(journal["outcome"], "DryRun");
+    assert_eq!(val["skipped_count"], 0);
+
+    let cli_human = Cli::try_parse_from([
+        "broomie",
+        "clean",
+        "--only",
+        "system.linux:journalctl",
+        "--dry-run",
+    ])
+    .expect("parse clean --only --dry-run human");
+    let mut out_human = Vec::new();
+    execute_cli(cli_human, backend, &mut out_human)
+        .await
+        .expect("clean --only elevated --dry-run human should succeed");
+    let human = String::from_utf8(out_human).expect("utf8");
+    assert!(human.contains("system.linux:journalctl"));
+    assert!(human.contains("DryRun"));
+    assert!(human.contains("succeeded: 1, skipped: 0, failed: 0"));
+}
+
+#[tokio::test]
+async fn cli_uninstall_total_failure_exits_nonzero_human_and_json() {
+    use broomie_core::{CleanItemOutcome, CleanSummary, DeletionMode};
+    use std::future::Future;
+    use std::pin::Pin;
+
+    struct FailUninstallBackend {
+        inner: Arc<dyn CoreBackend>,
+    }
+
+    impl CoreBackend for FailUninstallBackend {
+        fn execute<'life0, 'async_trait>(
+            &'life0 self,
+            cmd: CoreCommand,
+            events: mpsc::Sender<CoreEvent>,
+            cancel: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<(), BroomieError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            match cmd {
+                CoreCommand::UninstallApp { .. } => Box::pin(async move {
+                    events
+                        .send(CoreEvent::CleanCompleted(CleanSummary {
+                            session_id: "fail-uninstall-session".to_string(),
+                            mode: DeletionMode::Trash,
+                            freed_bytes: 0,
+                            succeeded_count: 0,
+                            failed_count: 1,
+                            skipped_count: 0,
+                            outcomes: vec![CleanItemOutcome {
+                                item_id: "uninstall.old-editor".to_string(),
+                                path: PathBuf::from("/opt/old-editor"),
+                                size_bytes: 4096,
+                                outcome: "Failed".to_string(),
+                                error: Some("simulated uninstall permission denied".to_string()),
+                            }],
+                        }))
+                        .await
+                        .expect("send CleanCompleted");
+                    Ok(())
+                }),
+                other => self.inner.execute(other, events, cancel),
+            }
+        }
+
+        fn profile(&self) -> PlatformProfile {
+            self.inner.profile()
+        }
+
+        fn config(&self) -> BroomieConfig {
+            self.inner.config()
+        }
+
+        fn paths(&self) -> StandardPaths {
+            self.inner.paths()
+        }
+    }
+
+    let backend: Arc<dyn CoreBackend> = Arc::new(FailUninstallBackend {
+        inner: mock_backend(),
+    });
+
+    let cli_json =
+        Cli::try_parse_from(["broomie", "uninstall", "old-editor", "-y", "--json"]).expect("parse");
+    let mut out_json = Vec::new();
+    let err_json = execute_cli_with_confirm(
+        cli_json,
+        backend.clone(),
+        &ConfirmPolicy::RefuseNonInteractive,
+        &mut out_json,
+    )
+    .await
+    .expect_err("uninstall total failure --json must return error");
+    assert!(
+        err_json
+            .to_string()
+            .contains("clean failed for all 1 attempted item(s)")
+    );
+    let val: serde_json::Value = serde_json::from_slice(&out_json).expect("valid json output");
+    assert_eq!(val["failed_count"], 1);
+    assert_eq!(val["succeeded_count"], 0);
+
+    let cli_human =
+        Cli::try_parse_from(["broomie", "uninstall", "old-editor", "-y"]).expect("parse");
+    let mut out_human = Vec::new();
+    let err_human = execute_cli_with_confirm(
+        cli_human,
+        backend,
+        &ConfirmPolicy::RefuseNonInteractive,
+        &mut out_human,
+    )
+    .await
+    .expect_err("uninstall total failure human must return error");
+    assert!(
+        err_human
+            .to_string()
+            .contains("clean failed for all 1 attempted item(s)")
+    );
+    let human = String::from_utf8(out_human).expect("utf8");
+    assert!(human.contains("Uninstall Summary"));
+}
+
+#[tokio::test]
+async fn cli_conflicting_flags_rejected_on_analyze_status_and_audit() {
+    assert!(Cli::try_parse_from(["broomie", "analyze", "--detach"]).is_ok());
+    for bad in [
+        vec!["broomie", "analyze", "--detach", "--top", "5"],
+        vec!["broomie", "analyze", "--detach", "--large"],
+        vec!["broomie", "analyze", "--detach", "--age-days", "7"],
+        vec!["broomie", "analyze", "--detach", "--basis", "logical"],
+        vec!["broomie", "analyze", "--detach", "--flat"],
+        vec!["broomie", "analyze", "--detach", "--extensions"],
+        vec!["broomie", "analyze", "--detach", "--age-matrix"],
+        vec!["broomie", "analyze", "--detach", "--breakdown"],
+        vec!["broomie", "analyze", "--detach", "--color-by", "mime"],
+    ] {
+        assert!(
+            Cli::try_parse_from(&bad).is_err(),
+            "expected clap conflict for {bad:?}"
+        );
+    }
+
+    let backend = mock_backend();
+    for bad_runtime in [
+        vec!["broomie", "analyze", "--packages", "--detach"],
+        vec!["broomie", "analyze", "--save-snapshot", "s1", "--detach"],
+        vec![
+            "broomie",
+            "analyze",
+            "--export-ncdu",
+            "/tmp/s.json",
+            "--detach",
+        ],
+    ] {
+        let cli = Cli::try_parse_from(&bad_runtime).expect("parse runtime conflict case");
+        let mut out = Vec::new();
+        assert!(
+            execute_cli(cli, backend.clone(), &mut out).await.is_err(),
+            "expected runtime conflict rejection for {bad_runtime:?}"
+        );
+    }
+
+    assert!(Cli::try_parse_from(["broomie", "status", "--prometheus"]).is_ok());
+    assert!(Cli::try_parse_from(["broomie", "status", "--prometheus", "--interval", "2"]).is_ok());
+    for bad in [
+        vec!["broomie", "status", "--prometheus", "--json"],
+        vec!["broomie", "status", "--prometheus", "--watch"],
+        vec!["broomie", "status", "--prometheus", "--count", "3"],
+        vec!["broomie", "status", "--prometheus", "--bandwidth"],
+        vec!["broomie", "status", "--prometheus", "--packet-probe"],
+        vec!["broomie", "status", "--prometheus", "--sensors"],
+        vec!["broomie", "status", "--prometheus", "--boot"],
+    ] {
+        assert!(
+            Cli::try_parse_from(&bad).is_err(),
+            "expected clap conflict for {bad:?}"
+        );
+    }
+
+    assert!(
+        Cli::try_parse_from([
+            "broomie",
+            "audit",
+            "secrets",
+            "--fix-ssh",
+            "/tmp/id_ed25519"
+        ])
+        .is_ok()
+    );
+    for bad in [
+        vec![
+            "broomie",
+            "audit",
+            "secrets",
+            "--fix-ssh",
+            "/tmp/id_ed25519",
+            "--max-files",
+            "10",
+        ],
+        vec![
+            "broomie",
+            "audit",
+            "secrets",
+            "--fix-ssh",
+            "/tmp/id_ed25519",
+            "--filter",
+            "aws",
+        ],
+        vec![
+            "broomie",
+            "audit",
+            "secrets",
+            "--fix-ssh",
+            "/tmp/id_ed25519",
+            "--verify-live",
+        ],
+    ] {
+        assert!(
+            Cli::try_parse_from(&bad).is_err(),
+            "expected clap conflict for {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn cli_manpage_renders_value_placeholders_and_subcommand_globals() {
+    let man = crate::commands::manpage::render_manpage_roff();
+    assert!(
+        man.contains(r"\fB\-\-days\fR \fIDAYS\fR"),
+        "value-taking option must include placeholder"
+    );
+    assert!(
+        man.contains(r"\fBbroomie touchid\fR"),
+        "touchid section missing"
+    );
+    assert!(
+        man.contains(r"\fB\-\-dry\-run\fR"),
+        "subcommand-scoped global flag missing"
+    );
+    assert!(
+        !man.contains(r"\fBbroomie touchid help"),
+        "synthetic clap help subcommand should not pollute manpage"
+    );
+    assert!(
+        !man.contains(r"\fBbroomie help\fR"),
+        "synthetic clap help subcommand should not pollute manpage"
+    );
+}

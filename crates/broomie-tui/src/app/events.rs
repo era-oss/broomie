@@ -18,6 +18,7 @@ use crate::components::widgets::{
 };
 use crate::i18n::{tr, tr_fmt, tr_pick};
 
+use super::TaskKind;
 use super::state::{
     AppState, BasketRiskReviewState, BusyOp, ConfirmAction, ConfirmModal, RecoverySubView,
     RunningAppsBlockerModal, SshPermFixSummary, StatusLevel, TabId, ToolsSubView, TrashUndoBanner,
@@ -1114,7 +1115,7 @@ impl AppState {
                 self.icon_set = cfg.icon_set;
                 self.config = cfg;
                 self.config_dirty = false;
-                self.refresh_dev_sweep_steps();
+                self.dev_sweep_refresh_needed = Some(self.effective_dev_sweep_stale_days());
                 self.set_banner(
                     StatusLevel::Success,
                     tr(self.language, "status.config_saved"),
@@ -3876,66 +3877,7 @@ impl AppState {
                 }
             }
             CoreEvent::Error(msg) => {
-                self.clear_busy();
-                self.clear_pending_passwordless_fallback();
-                self.clear_pending_elevation_auth();
-                self.update_force_after_check = false;
-                self.sentinel_toggle_pending = false;
-                self.auto_start_toggle_pending = false;
-                self.recovery_pending_export = false;
-                self.pending_quick_undo = false;
-                self.pending_quick_undo_restore_ids = None;
-                self.pending_verify_bundle_path = None;
-                self.recovery_scan_progress = None;
-                self.recovery_image_progress = None;
-                self.handle_elevation_submit_error(&msg);
-                if broomie_core::is_daemon_busy_error_message(&msg) {
-                    self.open_force_update_confirm_from_error(&msg);
-                    self.set_banner(
-                        StatusLevel::Warning,
-                        tr(self.language, "update.daemon_busy_redirect"),
-                    );
-                    return;
-                }
-                let is_smart_gate = (msg.contains("allow_failing_drive")
-                    || msg.contains("FailingDriveBlocked")
-                    || msg.contains("failing drive"))
-                    && (msg.contains("S.M.A.R.T.")
-                        || msg.contains("CreateDiskImage")
-                        || msg.contains("disk image"));
-                if is_smart_gate {
-                    let source_path = self
-                        .recovery_scan_source_path
-                        .clone()
-                        .or_else(|| {
-                            self.recovery_drives
-                                .get(clamp_index(
-                                    self.recovery_drive_selected,
-                                    self.recovery_drives.len(),
-                                ))
-                                .map(|d| d.device_path.clone())
-                        })
-                        .unwrap_or_default();
-                    self.recovery_blocked_drive_reason = Some((source_path.clone(), msg.clone()));
-                    if self.active_tab == TabId::Recovery
-                        && self.recovery_subview == RecoverySubView::DeepScan
-                        && !self.recovery_allow_failing_drive
-                        && !source_path.as_os_str().is_empty()
-                    {
-                        self.confirm_modal = Some(ConfirmModal {
-                            title: tr(self.language, "smart.failing").to_string(),
-                            message: format!(
-                                "{}\n\n{}\n\n{} / {}",
-                                tr(self.language, "smart.gate_blocked"),
-                                msg,
-                                tr(self.language, "smart.image_first_cta"),
-                                tr(self.language, "smart.override_failing"),
-                            ),
-                            action: ConfirmAction::RecoveryOverrideFailingDrive { source_path },
-                        });
-                    }
-                }
-                self.record_core_error(msg);
+                self.apply_scoped_core_error(None, None, None, msg);
             }
         }
         self.maybe_flush_pending_update_popup();
@@ -3988,6 +3930,210 @@ impl AppState {
                 },
                 false,
             );
+        }
+    }
+
+    pub(crate) fn clear_pending_flags_for_task(&mut self, kind: TaskKind) {
+        match kind {
+            TaskKind::CleanerScan => {
+                self.pending_clean_safe_after_scan = false;
+            }
+            TaskKind::SmartCareScan => {
+                self.pending_smart_care_after_scan = false;
+            }
+            TaskKind::Clean => {
+                self.pending_large_files_clean = false;
+                self.pending_basket_clean_refresh = false;
+            }
+            TaskKind::ImportWinapp2Ini => {
+                self.pending_winapp2_import_path = None;
+            }
+            TaskKind::DiskTree => {
+                self.disk_drill_scanning_path = None;
+            }
+            TaskKind::ToolsApps => {
+                if let Some(review) = &mut self.uninstall_review {
+                    review.scanning = false;
+                }
+            }
+            TaskKind::SentinelStatus | TaskKind::SentinelService => {
+                self.sentinel_toggle_pending = false;
+            }
+            TaskKind::AutoStartStatus | TaskKind::AutoStartSet => {
+                self.auto_start_toggle_pending = false;
+            }
+            TaskKind::RecoveryDestCheck => {
+                self.recovery_pending_export = false;
+            }
+            TaskKind::RecoveryScan | TaskKind::ScanLostPartition => {
+                self.recovery_scan_progress = None;
+            }
+            TaskKind::RecoveryImage => {
+                self.recovery_image_progress = None;
+            }
+            TaskKind::CreateDdrescueImage => {
+                self.ddrescue_progress = None;
+            }
+            TaskKind::RecoveryTrash => {
+                self.pending_quick_undo = false;
+                self.pending_quick_undo_restore_ids = None;
+            }
+            TaskKind::VerifyMachineBundle => {
+                self.pending_verify_bundle_path = None;
+            }
+            TaskKind::UpdateCheck => {
+                self.update_force_after_check = false;
+                self.update_silent_auto_check = false;
+            }
+            _ => {}
+        }
+    }
+
+    fn clear_unscoped_idle_pending_flags(&mut self) {
+        self.clear_pending_passwordless_fallback();
+        self.clear_pending_elevation_auth();
+        self.pending_clean_safe_after_scan = false;
+        self.pending_smart_care_after_scan = false;
+        self.pending_large_files_clean = false;
+        self.pending_basket_clean_refresh = false;
+        self.pending_winapp2_import_path = None;
+        self.disk_drill_scanning_path = None;
+        if let Some(review) = &mut self.uninstall_review {
+            review.scanning = false;
+        }
+        self.update_force_after_check = false;
+        self.sentinel_toggle_pending = false;
+        self.auto_start_toggle_pending = false;
+        self.recovery_pending_export = false;
+        self.pending_quick_undo = false;
+        self.pending_quick_undo_restore_ids = None;
+        self.pending_verify_bundle_path = None;
+        self.recovery_scan_progress = None;
+        self.recovery_image_progress = None;
+    }
+
+    fn maybe_open_smart_failing_drive_gate(&mut self, msg: &str) {
+        let is_smart_gate = (msg.contains("allow_failing_drive")
+            || msg.contains("FailingDriveBlocked")
+            || msg.contains("failing drive"))
+            && (msg.contains("S.M.A.R.T.")
+                || msg.contains("CreateDiskImage")
+                || msg.contains("disk image"));
+        if !is_smart_gate {
+            return;
+        }
+        let source_path = self
+            .recovery_scan_source_path
+            .clone()
+            .or_else(|| {
+                self.recovery_drives
+                    .get(clamp_index(
+                        self.recovery_drive_selected,
+                        self.recovery_drives.len(),
+                    ))
+                    .map(|d| d.device_path.clone())
+            })
+            .unwrap_or_default();
+        self.recovery_blocked_drive_reason = Some((source_path.clone(), msg.to_string()));
+        if self.active_tab == TabId::Recovery
+            && self.recovery_subview == RecoverySubView::DeepScan
+            && !self.recovery_allow_failing_drive
+            && !source_path.as_os_str().is_empty()
+        {
+            self.confirm_modal = Some(ConfirmModal {
+                title: tr(self.language, "smart.failing").to_string(),
+                message: format!(
+                    "{}\n\n{}\n\n{} / {}",
+                    tr(self.language, "smart.gate_blocked"),
+                    msg,
+                    tr(self.language, "smart.image_first_cta"),
+                    tr(self.language, "smart.override_failing"),
+                ),
+                action: ConfirmAction::RecoveryOverrideFailingDrive { source_path },
+            });
+        }
+    }
+
+    /// Applies `CoreEvent::Error` scoped to `(task_kind, finish_op)` when known so failing one
+    /// background task never wipes concurrent busy tasks or unrelated pending flags.
+    pub(crate) fn apply_scoped_core_error(
+        &mut self,
+        task_kind: Option<TaskKind>,
+        finish_op: Option<BusyOp>,
+        context_override: Option<(&'static str, &'static str, &str)>,
+        msg: String,
+    ) {
+        let mut silent_update_err = false;
+        if let Some(kind) = task_kind {
+            if let Some(op) = finish_op {
+                self.finish_busy_with_outcome(op, false, true);
+            }
+            silent_update_err = kind == TaskKind::UpdateCheck && self.update_silent_auto_check;
+            self.clear_pending_flags_for_task(kind);
+            if kind == TaskKind::InspectCollectorBasketRisks
+                && let Some(review) = &mut self.basket_risk_review
+            {
+                review.scanning = false;
+                review.error = Some(msg.clone());
+            }
+            if matches!(
+                kind,
+                TaskKind::Clean
+                    | TaskKind::ApplyOptimization
+                    | TaskKind::TouchIdSet
+                    | TaskKind::UniversalAppsSlim
+            ) {
+                self.clear_pending_passwordless_fallback();
+                self.clear_pending_elevation_auth();
+                self.handle_elevation_submit_error(&msg);
+            }
+        } else {
+            if self.busy_ops.is_empty() && self.active_tasks.is_empty() {
+                self.clear_busy();
+                self.clear_unscoped_idle_pending_flags();
+            } else if self.busy_ops.len() == 1
+                && self.active_tasks.len() <= 1
+                && let Some(&only_op) = self.busy_ops.iter().next()
+            {
+                self.finish_busy_with_outcome(only_op, false, true);
+                self.clear_pending_flags_for_task(only_op.default_task_kind());
+                if matches!(
+                    only_op,
+                    BusyOp::Clean
+                        | BusyOp::ApplyOptimization
+                        | BusyOp::TouchId
+                        | BusyOp::UniversalApps
+                ) {
+                    self.clear_pending_passwordless_fallback();
+                    self.clear_pending_elevation_auth();
+                }
+            }
+            self.handle_elevation_submit_error(&msg);
+        }
+
+        if broomie_core::is_daemon_busy_error_message(&msg) {
+            self.open_force_update_confirm_from_error(&msg);
+            self.set_banner(
+                StatusLevel::Warning,
+                tr(self.language, "update.daemon_busy_redirect"),
+            );
+            return;
+        }
+        if silent_update_err {
+            tracing::debug!(%msg, "silent TUI startup update check failed");
+            return;
+        }
+        self.maybe_open_smart_failing_drive_gate(&msg);
+        if let Some((cmd_module, cmd_feature, kind_label)) = context_override {
+            let prefix = format!("[{cmd_module} / {cmd_feature}]");
+            let enriched_msg = if msg.starts_with(&prefix) {
+                msg
+            } else {
+                format!("{prefix} {msg}")
+            };
+            self.record_structured_core_error(cmd_module, cmd_feature, kind_label, enriched_msg);
+        } else {
+            self.record_core_error(msg);
         }
     }
 }

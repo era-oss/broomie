@@ -1,5 +1,6 @@
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use broomie_core::analyzer::{
     BrokenFilesReport, BrowserExtensionInfo, BtrfsQgroupEntry, DiskSnapshotDiff,
@@ -28,7 +29,8 @@ use broomie_core::storage::{
 };
 use broomie_core::{
     AutoStartStatus, BroomieError, CleanupPlan, CoreBackend, CoreCommand, CoreEvent, DeletionMode,
-    OptimizationReport, ScanProfile, ScanSummary, SignedCleanupProposal, SmartCareReport,
+    OptimizationReport, PROPOSAL_DEFAULT_TTL_SECS, ScanProfile, ScanSummary, SignedCleanupProposal,
+    SmartCareReport, build_signed_cleanup_proposal,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -44,6 +46,85 @@ pub const MAX_ROOT_LIST_ITEMS: usize = 64;
 /// Maximum number of entries accepted by MCP package-list parameters
 /// (`managers`, `pinned_packages`).
 pub const MAX_PACKAGE_LIST_ITEMS: usize = 128;
+/// Default per-tool MCP execution timeout when `BROOMIE_MCP_TOOL_TIMEOUT_SECS` is unset.
+pub const DEFAULT_MCP_TOOL_TIMEOUT_SECS: u64 = 60;
+/// Environment variable overriding per-tool MCP execution timeout in seconds (`0` disables timeout).
+pub const ENV_MCP_TOOL_TIMEOUT_SECS: &str = "BROOMIE_MCP_TOOL_TIMEOUT_SECS";
+/// Environment variable allowing sensitive roots (`/`, `/etc`, `/proc`, etc.) in read-only MCP path validation.
+pub const ENV_MCP_ALLOW_SENSITIVE_PATHS: &str = "BROOMIE_MCP_ALLOW_SENSITIVE_PATHS";
+/// Environment variable specifying OS-delimited allowed directory roots for read-only MCP path validation.
+pub const ENV_MCP_ALLOWED_ROOTS: &str = "BROOMIE_MCP_ALLOWED_ROOTS";
+
+/// Configuration governing read-only path-jail validation across path-accepting MCP tools.
+#[derive(Debug, Clone, Default)]
+pub struct McpPathJailConfig {
+    /// When `true`, skips default sensitive-root blocking (`BROOMIE_MCP_ALLOW_SENSITIVE_PATHS=1|true`).
+    pub allow_sensitive_paths: bool,
+    /// Optional allowlist of allowed root directories (`BROOMIE_MCP_ALLOWED_ROOTS`).
+    /// When non-empty and `allow_sensitive_paths` is `false`, all target paths must resolve under one of these roots.
+    pub allowed_roots: Vec<PathBuf>,
+}
+
+impl McpPathJailConfig {
+    /// Reads path-jail configuration from process environment variables.
+    pub fn from_env() -> Self {
+        let allow_sensitive_paths = std::env::var(ENV_MCP_ALLOW_SENSITIVE_PATHS)
+            .ok()
+            .is_some_and(|raw| {
+                matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes"
+                )
+            });
+        let allowed_roots = std::env::var_os(ENV_MCP_ALLOWED_ROOTS)
+            .map(|raw| {
+                std::env::split_paths(&raw)
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            allow_sensitive_paths,
+            allowed_roots,
+        }
+    }
+}
+
+/// Execution guardrails applied to every MCP tool invocation.
+#[derive(Debug, Clone)]
+pub struct McpExecutionOptions {
+    /// Optional per-tool wall-clock execution limit (`None` disables the timeout).
+    pub tool_timeout: Option<Duration>,
+    /// Read-only path-jail validation settings.
+    pub path_jail: McpPathJailConfig,
+}
+
+impl Default for McpExecutionOptions {
+    fn default() -> Self {
+        Self {
+            tool_timeout: Some(Duration::from_secs(DEFAULT_MCP_TOOL_TIMEOUT_SECS)),
+            path_jail: McpPathJailConfig::default(),
+        }
+    }
+}
+
+impl McpExecutionOptions {
+    /// Reads per-tool timeout and path-jail settings from process environment variables.
+    pub fn from_env() -> Self {
+        let tool_timeout = match std::env::var(ENV_MCP_TOOL_TIMEOUT_SECS) {
+            Ok(raw) => match raw.trim().parse::<u64>() {
+                Ok(0) => None,
+                Ok(secs) => Some(Duration::from_secs(secs)),
+                Err(_) => Some(Duration::from_secs(DEFAULT_MCP_TOOL_TIMEOUT_SECS)),
+            },
+            Err(_) => Some(Duration::from_secs(DEFAULT_MCP_TOOL_TIMEOUT_SECS)),
+        };
+        Self {
+            tool_timeout,
+            path_jail: McpPathJailConfig::from_env(),
+        }
+    }
+}
 
 pub const TOOL_SYSTEM_HEALTH: &str = "broomie_system_health";
 pub const TOOL_SCAN_JUNK: &str = "broomie_scan_junk";
@@ -143,14 +224,14 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 "properties": {
                     "profile": {
                         "type": "string",
-                        "enum": ["quick", "dev", "deep"],
-                        "description": "Scan profile scope: 'quick' (system/browser/app/privacy), 'dev' (toolchains/AI/stale projects), or 'deep' (all categories). Defaults to 'quick'."
+                        "enum": ["quick", "dev", "deep", "privacy"],
+                        "description": "Scan profile scope: 'quick' (system/browser/app/privacy), 'dev' (toolchains/AI/stale projects), 'deep' (all categories), or 'privacy' (privacy cleaners only). Defaults to 'quick'."
                     },
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 1000,
-                        "description": "Maximum number of items to return, clamped to 1..=1000 (default: 200)."
+                        "description": "Maximum number of items to return, accepted range 1..=1000 (default: 200)."
                     },
                     "offset": {
                         "type": "integer",
@@ -258,7 +339,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                         "type": "integer",
                         "minimum": 0,
                         "maximum": 16,
-                        "description": "Maximum perceptual dHash Hamming distance for image matching, clamped to 0..=16 (default: 6)"
+                        "description": "Maximum perceptual dHash Hamming distance for image matching, accepted range 0..=16 (default: 6)"
                     },
                     "include_video": {
                         "type": "boolean",
@@ -298,7 +379,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 1000,
-                        "description": "Maximum number of trash items to return, clamped to 1..=1000 (default: 200)."
+                        "description": "Maximum number of trash items to return, accepted range 1..=1000 (default: 200)."
                     },
                     "offset": {
                         "type": "integer",
@@ -379,7 +460,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 1000,
-                        "description": "Maximum number of extensions to return, clamped to 1..=1000 (default: 200)."
+                        "description": "Maximum number of extensions to return, accepted range 1..=1000 (default: 200)."
                     },
                     "offset": {
                         "type": "integer",
@@ -401,7 +482,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 1000,
-                        "description": "Maximum number of models to return, clamped to 1..=1000 (default: 200)."
+                        "description": "Maximum number of models to return, accepted range 1..=1000 (default: 200)."
                     },
                     "offset": {
                         "type": "integer",
@@ -592,7 +673,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 100,
-                        "description": "Maximum number of processes to return, clamped to 1..=100 (default: 15)."
+                        "description": "Maximum number of processes to return, accepted range 1..=100 (default: 15)."
                     }
                 },
                 "additionalProperties": false
@@ -629,7 +710,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 200,
-                        "description": "Maximum number of install trace records to return, clamped to 1..=200 (default: 50)."
+                        "description": "Maximum number of install trace records to return, accepted range 1..=200 (default: 50)."
                     }
                 },
                 "additionalProperties": false
@@ -646,7 +727,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 500,
-                        "description": "Maximum number of recovery vault entries to return, clamped to 1..=500 (default: 100)."
+                        "description": "Maximum number of recovery vault entries to return, accepted range 1..=500 (default: 100)."
                     }
                 },
                 "additionalProperties": false
@@ -663,7 +744,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 365,
-                        "description": "Trailing lookback window in days, clamped to 1..=365 (default: 30)."
+                        "description": "Trailing lookback window in days, accepted range 1..=365 (default: 30)."
                     }
                 },
                 "additionalProperties": false
@@ -730,7 +811,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 50000,
-                        "description": "Maximum number of regular files to inspect, clamped to 1..=50000 (default: 5000)."
+                        "description": "Maximum number of regular files to inspect, accepted range 1..=50000 (default: 5000)."
                     }
                 },
                 "additionalProperties": false
@@ -771,14 +852,14 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: TOOL_PROPOSE_CLEANUP_PLAN.to_string(),
-            description: "Strictly read-only cleanup proposal handoff returning a SignedCleanupProposal JSON and `broomie://plan/<hash>` URI without writing to disk, creating proposal.key, persisting to telemetry.db, or executing deletions. Only non-destructive 'trash' and 'dry_run' deletion_mode values are permitted; the proposal is not persisted, so save the returned JSON to a file and have a human verify it with `broomie plan verify <proposal.json>` and apply it with `broomie plan apply <proposal.json>`.".to_string(),
+            description: "Strictly read-only cleanup proposal handoff returning a SignedCleanupProposal JSON and an informational `broomie://plan/<hash>` URI (uri_resolvable: false, persisted: false, handoff_mode: \"file\") without writing to disk, creating proposal.key, persisting to telemetry.db, or executing deletions. Only non-destructive 'trash' and 'dry_run' deletion_mode values are permitted; save the returned JSON to a file and have a human verify it with `broomie plan verify <proposal.json>` and apply it with `broomie plan apply <proposal.json>`.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "profile": {
                         "type": "string",
-                        "enum": ["quick", "dev", "deep"],
-                        "description": "Scan profile scope: 'quick' (system/browser/app/privacy), 'dev' (toolchains/AI/stale projects), or 'deep' (all categories). Defaults to 'quick'."
+                        "enum": ["quick", "dev", "deep", "privacy"],
+                        "description": "Scan profile scope: 'quick' (system/browser/app/privacy), 'dev' (toolchains/AI/stale projects), 'deep' (all categories), or 'privacy' (privacy cleaners only). Defaults to 'quick'."
                     },
                     "deletion_mode": {
                         "type": "string",
@@ -823,13 +904,13 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 720,
-                        "description": "Trailing lookback window in hours, clamped to 1..=720 (default: 24)."
+                        "description": "Trailing lookback window in hours, accepted range 1..=720 (default: 24)."
                     },
                     "bucket_secs": {
                         "type": "integer",
                         "minimum": 60,
                         "maximum": 86400,
-                        "description": "Time-bucket width in seconds, clamped to 60..=86400 (default: 3600)."
+                        "description": "Time-bucket width in seconds, accepted range 60..=86400 (default: 3600)."
                     },
                     "process_filter": {
                         "type": "string",
@@ -859,7 +940,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 500,
-                        "description": "Maximum number of quarantine metadata records to return, clamped to 1..=500 (default: 100)."
+                        "description": "Maximum number of quarantine metadata records to return, accepted range 1..=500 (default: 100)."
                     }
                 },
                 "additionalProperties": false
@@ -898,41 +979,128 @@ pub(crate) async fn call_tool_rpc_cancellable(
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
 ) -> Result<CallToolResult, McpError> {
+    let options = McpExecutionOptions::from_env();
+    call_tool_rpc_cancellable_with_options(name, arguments, backend, cancel, &options).await
+}
+
+/// Executes a read-only MCP tool with explicit timeout and read-only path-jail options.
+pub async fn call_tool_rpc_cancellable_with_options(
+    name: &str,
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+    options: &McpExecutionOptions,
+) -> Result<CallToolResult, McpError> {
+    let started = Instant::now();
     if cancel.is_cancelled() {
+        tracing::info!(
+            target: "broomie_mcp::audit",
+            tool = %name,
+            read_only_backend = backend.is_read_only(),
+            status = "cancelled",
+            error_kind = "Cancelled",
+            is_error = true,
+            duration_ms = started.elapsed().as_millis() as u64,
+            "mcp_tool_invocation"
+        );
         return Ok(CallToolResult::err_message("Request cancelled"));
     }
 
+    let exec_cancel = cancel.child_token();
+    let dispatch_fut = dispatch_tool(
+        name,
+        arguments,
+        backend,
+        exec_cancel.clone(),
+        &options.path_jail,
+    );
+    let outcome = match options.tool_timeout {
+        Some(limit) => match tokio::time::timeout(limit, dispatch_fut).await {
+            Ok(res) => res,
+            Err(_) => {
+                exec_cancel.cancel();
+                Err(McpError::Timeout {
+                    tool: name.to_string(),
+                    timeout_secs: limit.as_secs().max(1),
+                })
+            }
+        },
+        None => dispatch_fut.await,
+    };
+
+    let (status, error_kind, is_error) = match &outcome {
+        Ok(res) => (
+            if res.is_error { "tool_error" } else { "ok" },
+            "none",
+            res.is_error,
+        ),
+        Err(McpError::InvalidParams(_)) => ("invalid_params", "InvalidParams", true),
+        Err(McpError::Timeout { .. }) => ("timeout", "Timeout", true),
+        Err(McpError::Core(_)) => ("core_error", "Core", true),
+        Err(McpError::MissingEvent(_)) => ("missing_event", "MissingEvent", true),
+        Err(McpError::Io(_)) => ("io_error", "Io", true),
+        Err(McpError::Json(_)) => ("json_error", "Json", true),
+    };
+    tracing::info!(
+        target: "broomie_mcp::audit",
+        tool = %name,
+        read_only_backend = backend.is_read_only(),
+        status = status,
+        error_kind = error_kind,
+        is_error = is_error,
+        duration_ms = started.elapsed().as_millis() as u64,
+        "mcp_tool_invocation"
+    );
+
+    outcome
+}
+
+async fn dispatch_tool(
+    name: &str,
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+    path_jail: &McpPathJailConfig,
+) -> Result<CallToolResult, McpError> {
     match name {
         TOOL_SYSTEM_HEALTH => handle_system_health(arguments, backend, cancel).await,
         TOOL_SCAN_JUNK => handle_scan_junk(arguments, backend, cancel).await,
         TOOL_LIST_AGENTS => handle_list_agents(arguments, backend, cancel).await,
         TOOL_JUNK_REPORT => handle_junk_report(arguments, backend, cancel).await,
-        TOOL_FIND_LARGE_FILES => handle_find_large_files(arguments, backend, cancel).await,
+        TOOL_FIND_LARGE_FILES => {
+            handle_find_large_files(arguments, backend, cancel, path_jail).await
+        }
         TOOL_SCAN_OPTIMIZATIONS => handle_scan_optimizations(arguments, backend, cancel).await,
         TOOL_SMART_CARE => handle_smart_care(arguments, backend, cancel).await,
         TOOL_SCAN_MEDIA_DUPLICATES => {
-            handle_scan_media_duplicates(arguments, backend, cancel).await
+            handle_scan_media_duplicates(arguments, backend, cancel, path_jail).await
         }
-        TOOL_SCAN_BROKEN_FILES => handle_scan_broken_files(arguments, backend, cancel).await,
+        TOOL_SCAN_BROKEN_FILES => {
+            handle_scan_broken_files(arguments, backend, cancel, path_jail).await
+        }
         TOOL_LIST_TRASH => handle_list_trash(arguments, backend, cancel).await,
         TOOL_LIST_SNAPSHOTS => handle_list_snapshots(arguments, backend, cancel).await,
         TOOL_CLOUD_STORAGE_SUMMARY => {
             handle_cloud_storage_summary(arguments, backend, cancel).await
         }
-        TOOL_DIFF_DISK_SNAPSHOTS => handle_diff_disk_snapshots(arguments, backend, cancel).await,
+        TOOL_DIFF_DISK_SNAPSHOTS => {
+            handle_diff_disk_snapshots(arguments, backend, cancel, path_jail).await
+        }
         TOOL_LIST_BROWSER_EXTENSIONS => {
             handle_list_browser_extensions(arguments, backend, cancel).await
         }
         TOOL_LIST_AI_MODELS => handle_list_ai_models(arguments, backend, cancel).await,
         TOOL_SCAN_AGENT_STORAGE => handle_scan_agent_storage(arguments, backend, cancel).await,
-        TOOL_LIST_GIT_WORKTREES => handle_list_git_worktrees(arguments, backend, cancel).await,
+        TOOL_LIST_GIT_WORKTREES => {
+            handle_list_git_worktrees(arguments, backend, cancel, path_jail).await
+        }
         TOOL_DEV_INFRA_SUMMARY => handle_dev_infra_summary(arguments, backend, cancel).await,
         TOOL_AUDIT_PERSISTENCE => handle_audit_persistence(arguments, backend, cancel).await,
         TOOL_AUDIT_SECRET_HYGIENE => handle_audit_secret_hygiene(arguments, backend, cancel).await,
         TOOL_AUDIT_PERMISSIONS => handle_audit_permissions(arguments, backend, cancel).await,
         TOOL_PLAN_CLEANUP => handle_plan_cleanup(arguments, backend, cancel).await,
         TOOL_VOLUME_SPACE_BREAKDOWN => {
-            handle_volume_space_breakdown(arguments, backend, cancel).await
+            handle_volume_space_breakdown(arguments, backend, cancel, path_jail).await
         }
         TOOL_PLAN_UNIVERSAL_UPGRADE => {
             handle_plan_universal_upgrade(arguments, backend, cancel).await
@@ -941,7 +1109,7 @@ pub(crate) async fn call_tool_rpc_cancellable(
             handle_export_machine_bundle(arguments, backend, cancel).await
         }
         TOOL_SEARCH_LOST_PARTITIONS => {
-            handle_search_lost_partitions(arguments, backend, cancel).await
+            handle_search_lost_partitions(arguments, backend, cancel, path_jail).await
         }
         TOOL_SAMPLE_PROCESS_BANDWIDTH => {
             handle_sample_process_bandwidth(arguments, backend, cancel).await
@@ -956,12 +1124,14 @@ pub(crate) async fn call_tool_rpc_cancellable(
         TOOL_SMART_CARE_CONTEXT => handle_smart_care_context(arguments, backend, cancel).await,
         TOOL_LINT_CLEANERML => handle_lint_cleanerml(arguments, backend, cancel).await,
         TOOL_PACKAGE_DISK_OWNERSHIP => {
-            handle_package_disk_ownership(arguments, backend, cancel).await
+            handle_package_disk_ownership(arguments, backend, cancel, path_jail).await
         }
         TOOL_AGENT_USAGE_SUMMARY => handle_agent_usage_summary(arguments, backend, cancel).await,
-        TOOL_MCP_SECURITY_AUDIT => handle_mcp_security_audit(arguments, backend, cancel).await,
+        TOOL_MCP_SECURITY_AUDIT => {
+            handle_mcp_security_audit(arguments, backend, cancel, path_jail).await
+        }
         TOOL_PROPOSE_CLEANUP_PLAN => handle_propose_cleanup_plan(arguments, backend, cancel).await,
-        TOOL_FILE_LOCKS => handle_file_locks(arguments, backend, cancel).await,
+        TOOL_FILE_LOCKS => handle_file_locks(arguments, backend, cancel, path_jail).await,
         TOOL_NETWORK_TIMELINE_SUMMARY => {
             handle_network_timeline_summary(arguments, backend, cancel).await
         }
@@ -1311,6 +1481,28 @@ struct ScanJunkOutput {
     items: Vec<CleanItem>,
 }
 
+fn parse_scan_profile_and_filter(
+    raw: Option<&str>,
+    tool_name: &str,
+) -> Result<(ScanProfile, Option<ScanFilter>), McpError> {
+    match raw {
+        None | Some("quick") => Ok((ScanProfile::Quick, None)),
+        Some("dev") => Ok((ScanProfile::Dev, None)),
+        Some("deep") => Ok((ScanProfile::Deep, None)),
+        Some("privacy") => Ok((
+            ScanProfile::Quick,
+            Some(ScanFilter {
+                categories: Some(vec![CleanerCategory::Privacy]),
+                only_ids: None,
+                include_elevation_locked: true,
+            }),
+        )),
+        Some(other) => Err(McpError::InvalidParams(format!(
+            "Invalid arguments for {tool_name}: invalid profile '{other}'; expected 'quick', 'deep', 'dev', or 'privacy'"
+        ))),
+    }
+}
+
 async fn handle_scan_junk(
     arguments: Map<String, Value>,
     backend: &Arc<dyn CoreBackend>,
@@ -1318,23 +1510,14 @@ async fn handle_scan_junk(
 ) -> Result<CallToolResult, McpError> {
     let args: ScanJunkArgs = parse_args(arguments, TOOL_SCAN_JUNK)?;
 
-    let profile = match args.profile.as_deref() {
-        None | Some("quick") => ScanProfile::Quick,
-        Some("dev") => ScanProfile::Dev,
-        Some("deep") => ScanProfile::Deep,
-        Some(other) => {
-            return Err(McpError::InvalidParams(format!(
-                "Invalid arguments for {TOOL_SCAN_JUNK}: invalid profile '{other}'; expected 'quick', 'dev', or 'deep'"
-            )));
-        }
-    };
+    let (profile, filter) = parse_scan_profile_and_filter(args.profile.as_deref(), TOOL_SCAN_JUNK)?;
     let (limit, offset) = parse_pagination_args(args.limit, args.offset, TOOL_SCAN_JUNK)?;
 
     let events = run_command(
         backend,
         CoreCommand::ScanCleaners {
             profile,
-            filter: None,
+            filter,
             idle_days_override: None,
             include_recent_projects: false,
             sweep_days: None,
@@ -1501,11 +1684,160 @@ async fn handle_junk_report(
     Ok(CallToolResult::ok_json(&output)?)
 }
 
+#[cfg(unix)]
+const SENSITIVE_UNIX_ROOTS: &[&str] = &[
+    "/proc",
+    "/sys",
+    "/dev",
+    "/etc",
+    "/boot",
+    "/root",
+    "/run",
+    "/var/run",
+    "/var/db",
+    "/private/etc",
+    "/private/var/run",
+    "/private/var/db",
+    "/System",
+    "/Library/Keychains",
+];
+
+fn resolve_with_symlink_depth(raw: &Path, depth: u8) -> Result<PathBuf, McpError> {
+    if depth > 16 {
+        return Err(McpError::InvalidParams(
+            "Path exceeds maximum symlink indirection depth (16)".to_string(),
+        ));
+    }
+    let abs = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(raw)
+    };
+
+    let mut current = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(prefix) => current.push(prefix.as_os_str()),
+            Component::RootDir => current.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if current.parent().is_some() {
+                    current.pop();
+                }
+            }
+            Component::Normal(seg) => {
+                current.push(seg);
+                if let Ok(canon) = std::fs::canonicalize(&current) {
+                    current = canon;
+                } else if let Ok(target) = std::fs::read_link(&current) {
+                    let next_raw = if target.is_absolute() {
+                        target
+                    } else {
+                        let mut parent = current.clone();
+                        parent.pop();
+                        parent.join(target)
+                    };
+                    current = resolve_with_symlink_depth(&next_raw, depth + 1)?;
+                }
+            }
+        }
+    }
+    Ok(current)
+}
+
+fn is_sensitive_resolved_path(resolved: &Path, home_path: &Path, is_explicit: bool) -> bool {
+    if resolved.parent().is_none() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        for root in SENSITIVE_UNIX_ROOTS {
+            if *root == "/root"
+                && !is_explicit
+                && let Ok(canon_home) = resolve_with_symlink_depth(home_path, 0)
+                && canon_home == resolved
+            {
+                continue;
+            }
+            if resolved.starts_with(root) {
+                return true;
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        drop((home_path, is_explicit));
+        let lower = resolved.to_string_lossy().to_ascii_lowercase();
+        if lower.starts_with("\\\\.\\") || lower.starts_with("\\\\?\\globalroot") {
+            return true;
+        }
+        if lower.contains("\\windows\\system32\\config")
+            || lower.contains("\\windows\\system32\\drivers\\etc")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn validate_read_only_path_with_config(
+    raw: &Path,
+    is_explicit: bool,
+    home_path: &Path,
+    field: &str,
+    tool_name: &str,
+    config: &McpPathJailConfig,
+) -> Result<PathBuf, McpError> {
+    if raw.to_string_lossy().contains('\0') {
+        return Err(McpError::InvalidParams(format!(
+            "Invalid arguments for {tool_name}: '{field}' contains invalid NUL byte"
+        )));
+    }
+    let resolved = resolve_with_symlink_depth(raw, 0)?;
+
+    if !config.allow_sensitive_paths {
+        let mut normalized_allowed = Vec::new();
+        for allowed in &config.allowed_roots {
+            normalized_allowed.push(resolve_with_symlink_depth(allowed, 0)?);
+        }
+        if !normalized_allowed.is_empty() {
+            let matching_root = normalized_allowed
+                .iter()
+                .find(|allowed| resolved.starts_with(allowed));
+            let Some(allowed_root) = matching_root else {
+                return Err(McpError::InvalidParams(format!(
+                    "Invalid arguments for {tool_name}: '{field}' path '{}' is outside configured BROOMIE_MCP_ALLOWED_ROOTS",
+                    raw.display()
+                )));
+            };
+            if allowed_root.parent().is_none()
+                && is_sensitive_resolved_path(&resolved, home_path, is_explicit)
+            {
+                return Err(McpError::InvalidParams(format!(
+                    "Invalid arguments for {tool_name}: '{field}' path '{}' resolves to a restricted sensitive location",
+                    raw.display()
+                )));
+            }
+        } else if is_sensitive_resolved_path(&resolved, home_path, is_explicit) {
+            return Err(McpError::InvalidParams(format!(
+                "Invalid arguments for {tool_name}: '{field}' path '{}' resolves to a restricted sensitive location (set BROOMIE_MCP_ALLOW_SENSITIVE_PATHS=1 to override)",
+                raw.display()
+            )));
+        }
+    }
+
+    Ok(raw.to_path_buf())
+}
+
 fn resolve_scan_root(
     path: Option<String>,
     backend: &Arc<dyn CoreBackend>,
     tool_name: &str,
+    path_jail: &McpPathJailConfig,
 ) -> Result<PathBuf, McpError> {
+    let home = backend.paths().home;
     match path {
         Some(p) => {
             if p.trim().is_empty() {
@@ -1513,9 +1845,18 @@ fn resolve_scan_root(
                     "Invalid arguments for {tool_name}: 'path' must not be empty"
                 )));
             }
-            Ok(PathBuf::from(p))
+            validate_read_only_path_with_config(
+                Path::new(&p),
+                true,
+                &home,
+                "path",
+                tool_name,
+                path_jail,
+            )
         }
-        None => Ok(backend.paths().home),
+        None => {
+            validate_read_only_path_with_config(&home, false, &home, "path", tool_name, path_jail)
+        }
     }
 }
 
@@ -1546,6 +1887,7 @@ async fn handle_find_large_files(
     arguments: Map<String, Value>,
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
+    path_jail: &McpPathJailConfig,
 ) -> Result<CallToolResult, McpError> {
     let args: FindLargeFilesArgs =
         serde_json::from_value(Value::Object(arguments)).map_err(|err| {
@@ -1554,7 +1896,7 @@ async fn handle_find_large_files(
             ))
         })?;
 
-    let root = resolve_scan_root(args.path, backend, TOOL_FIND_LARGE_FILES)?;
+    let root = resolve_scan_root(args.path, backend, TOOL_FIND_LARGE_FILES, path_jail)?;
 
     let min_size_mb = match args.min_size_mb {
         None => DEFAULT_MIN_SIZE_MB,
@@ -1581,15 +1923,8 @@ async fn handle_find_large_files(
         }
     };
 
-    let top = match args.top {
-        None => DEFAULT_TOP_FILES,
-        Some(v) if v >= 1 => (v as u64).clamp(1, MAX_TOP_FILES) as usize,
-        Some(_) => {
-            return Err(McpError::InvalidParams(format!(
-                "Invalid arguments for {TOOL_FIND_LARGE_FILES}: 'top' must be at least 1"
-            )));
-        }
-    };
+    let top = parse_positive_bounded_usize(args.top, "top", TOOL_FIND_LARGE_FILES, MAX_TOP_FILES)?
+        .unwrap_or(DEFAULT_TOP_FILES);
 
     let events = run_command(
         backend,
@@ -1678,6 +2013,7 @@ async fn handle_scan_media_duplicates(
     arguments: Map<String, Value>,
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
+    path_jail: &McpPathJailConfig,
 ) -> Result<CallToolResult, McpError> {
     let args: ScanMediaDuplicatesArgs =
         serde_json::from_value(Value::Object(arguments)).map_err(|err| {
@@ -1686,12 +2022,15 @@ async fn handle_scan_media_duplicates(
             ))
         })?;
 
-    let root = resolve_scan_root(args.path, backend, TOOL_SCAN_MEDIA_DUPLICATES)?;
-    let max_hamming_distance = args
-        .max_hamming_distance
-        .map_or(DEFAULT_MAX_HAMMING_DISTANCE, |v| {
-            v.clamp(0, MAX_HAMMING_DISTANCE) as u32
-        });
+    let root = resolve_scan_root(args.path, backend, TOOL_SCAN_MEDIA_DUPLICATES, path_jail)?;
+    let max_hamming_distance = parse_bounded_i64(
+        args.max_hamming_distance,
+        "max_hamming_distance",
+        TOOL_SCAN_MEDIA_DUPLICATES,
+        0,
+        MAX_HAMMING_DISTANCE,
+    )?
+    .map_or(DEFAULT_MAX_HAMMING_DISTANCE, |v| v as u32);
     let include_video = args.include_video.unwrap_or(false);
 
     let events = run_command(
@@ -1728,6 +2067,7 @@ async fn handle_scan_broken_files(
     arguments: Map<String, Value>,
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
+    path_jail: &McpPathJailConfig,
 ) -> Result<CallToolResult, McpError> {
     let args: ScanBrokenFilesArgs =
         serde_json::from_value(Value::Object(arguments)).map_err(|err| {
@@ -1736,7 +2076,7 @@ async fn handle_scan_broken_files(
             ))
         })?;
 
-    let root = resolve_scan_root(args.path, backend, TOOL_SCAN_BROKEN_FILES)?;
+    let root = resolve_scan_root(args.path, backend, TOOL_SCAN_BROKEN_FILES, path_jail)?;
     let check_bad_extensions = args.check_bad_extensions.unwrap_or(true);
 
     let events = run_command(
@@ -1961,18 +2301,36 @@ fn paginate_vec<T>(mut items: Vec<T>, offset: usize, limit: usize) -> (Vec<T>, u
     (page, total_count, truncated)
 }
 
+fn parse_bounded_i64(
+    value: Option<i64>,
+    field: &str,
+    tool_name: &str,
+    min: i64,
+    max: i64,
+) -> Result<Option<i64>, McpError> {
+    match value {
+        None => Ok(None),
+        Some(v) if (min..=max).contains(&v) => Ok(Some(v)),
+        Some(v) => Err(McpError::InvalidParams(format!(
+            "Invalid arguments for {tool_name}: '{field}' must be between {min} and {max} (got {v})"
+        ))),
+    }
+}
+
 fn parse_positive_bounded_usize(
     value: Option<i64>,
     field: &str,
     tool_name: &str,
     max: u64,
 ) -> Result<Option<usize>, McpError> {
-    match value {
+    let max_i64 = i64::try_from(max).unwrap_or(i64::MAX);
+    match parse_bounded_i64(value, field, tool_name, 1, max_i64)? {
         None => Ok(None),
-        Some(v) if v >= 1 => Ok(Some((v as u64).clamp(1, max) as usize)),
-        Some(_) => Err(McpError::InvalidParams(format!(
-            "Invalid arguments for {tool_name}: '{field}' must be at least 1"
-        ))),
+        Some(v) => usize::try_from(v).map(Some).map_err(|_| {
+            McpError::InvalidParams(format!(
+                "Invalid arguments for {tool_name}: '{field}' must be between 1 and {max} (got {v})"
+            ))
+        }),
     }
 }
 
@@ -1980,6 +2338,7 @@ async fn handle_diff_disk_snapshots(
     arguments: Map<String, Value>,
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
+    path_jail: &McpPathJailConfig,
 ) -> Result<CallToolResult, McpError> {
     let args: DiffDiskSnapshotsArgs =
         serde_json::from_value(Value::Object(arguments)).map_err(|err| {
@@ -1991,8 +2350,18 @@ async fn handle_diff_disk_snapshots(
     let before_id =
         parse_optional_non_empty(args.before_id, "before_id", TOOL_DIFF_DISK_SNAPSHOTS)?;
     let after_id = parse_optional_non_empty(args.after_id, "after_id", TOOL_DIFF_DISK_SNAPSHOTS)?;
-    let root =
-        parse_optional_non_empty(args.root, "root", TOOL_DIFF_DISK_SNAPSHOTS)?.map(PathBuf::from);
+    let home = backend.paths().home;
+    let root = match parse_optional_non_empty(args.root, "root", TOOL_DIFF_DISK_SNAPSHOTS)? {
+        Some(raw_root) => Some(validate_read_only_path_with_config(
+            Path::new(&raw_root),
+            true,
+            &home,
+            "root",
+            TOOL_DIFF_DISK_SNAPSHOTS,
+            path_jail,
+        )?),
+        None => None,
+    };
     let parsed_limit = parse_positive_bounded_usize(
         args.limit,
         "limit",
@@ -2290,17 +2659,27 @@ async fn handle_list_git_worktrees(
     arguments: Map<String, Value>,
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
+    path_jail: &McpPathJailConfig,
 ) -> Result<CallToolResult, McpError> {
     let args: ListGitWorktreesArgs = parse_args(arguments, TOOL_LIST_GIT_WORKTREES)?;
-    let roots: Vec<PathBuf> = validate_non_empty_string_list(
+    let home = backend.paths().home;
+    let raw_roots = validate_non_empty_string_list(
         args.roots,
         "roots",
         TOOL_LIST_GIT_WORKTREES,
         MAX_ROOT_LIST_ITEMS,
-    )?
-    .into_iter()
-    .map(PathBuf::from)
-    .collect();
+    )?;
+    let mut roots = Vec::with_capacity(raw_roots.len());
+    for raw in raw_roots {
+        roots.push(validate_read_only_path_with_config(
+            Path::new(&raw),
+            true,
+            &home,
+            "roots",
+            TOOL_LIST_GIT_WORKTREES,
+            path_jail,
+        )?);
+    }
 
     let events = run_command(backend, CoreCommand::ScanGitHygiene { roots }, cancel).await?;
     let report: GitHygieneReport = events
@@ -2448,24 +2827,8 @@ async fn handle_plan_cleanup(
 ) -> Result<CallToolResult, McpError> {
     let args: PlanCleanupArgs = parse_args(arguments, TOOL_PLAN_CLEANUP)?;
 
-    let (profile, filter) = match args.profile.as_deref() {
-        None | Some("quick") => (ScanProfile::Quick, None),
-        Some("dev") => (ScanProfile::Dev, None),
-        Some("deep") => (ScanProfile::Deep, None),
-        Some("privacy") => (
-            ScanProfile::Quick,
-            Some(ScanFilter {
-                categories: Some(vec![CleanerCategory::Privacy]),
-                only_ids: None,
-                include_elevation_locked: true,
-            }),
-        ),
-        Some(other) => {
-            return Err(McpError::InvalidParams(format!(
-                "Invalid arguments for {TOOL_PLAN_CLEANUP}: invalid profile '{other}'; expected 'quick', 'deep', 'dev', or 'privacy'"
-            )));
-        }
-    };
+    let (profile, filter) =
+        parse_scan_profile_and_filter(args.profile.as_deref(), TOOL_PLAN_CLEANUP)?;
 
     let deletion_mode = match args.deletion_mode.as_deref() {
         None | Some("trash") => DeletionMode::Trash,
@@ -2524,9 +2887,10 @@ async fn handle_volume_space_breakdown(
     arguments: Map<String, Value>,
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
+    path_jail: &McpPathJailConfig,
 ) -> Result<CallToolResult, McpError> {
     let args: VolumeSpaceBreakdownArgs = parse_args(arguments, TOOL_VOLUME_SPACE_BREAKDOWN)?;
-    let root = resolve_scan_root(args.path, backend, TOOL_VOLUME_SPACE_BREAKDOWN)?;
+    let root = resolve_scan_root(args.path, backend, TOOL_VOLUME_SPACE_BREAKDOWN, path_jail)?;
 
     let events = run_command(
         backend,
@@ -2703,6 +3067,7 @@ async fn handle_search_lost_partitions(
     arguments: Map<String, Value>,
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
+    path_jail: &McpPathJailConfig,
 ) -> Result<CallToolResult, McpError> {
     let args: SearchLostPartitionsArgs = parse_args(arguments, TOOL_SEARCH_LOST_PARTITIONS)?;
     if args.source_path.trim().is_empty() {
@@ -2710,7 +3075,15 @@ async fn handle_search_lost_partitions(
             "Invalid arguments for {TOOL_SEARCH_LOST_PARTITIONS}: 'source_path' must not be empty"
         )));
     }
-    let source_path = PathBuf::from(args.source_path);
+    let home = backend.paths().home;
+    let source_path = validate_read_only_path_with_config(
+        Path::new(&args.source_path),
+        true,
+        &home,
+        "source_path",
+        TOOL_SEARCH_LOST_PARTITIONS,
+        path_jail,
+    )?;
     if !source_path.exists() {
         return Err(McpError::InvalidParams(format!(
             "Invalid arguments for {TOOL_SEARCH_LOST_PARTITIONS}: 'source_path' does not exist: {}",
@@ -2915,15 +3288,14 @@ async fn handle_space_reclaimed_analytics(
     cancel: CancellationToken,
 ) -> Result<CallToolResult, McpError> {
     let args: SpaceReclaimedAnalyticsArgs = parse_args(arguments, TOOL_SPACE_RECLAIMED_ANALYTICS)?;
-    let days = match args.days {
-        None => DEFAULT_ANALYTICS_DAYS,
-        Some(v) if v >= 1 => v.clamp(1, MAX_ANALYTICS_DAYS),
-        Some(_) => {
-            return Err(McpError::InvalidParams(format!(
-                "Invalid arguments for {TOOL_SPACE_RECLAIMED_ANALYTICS}: 'days' must be at least 1"
-            )));
-        }
-    };
+    let days = parse_bounded_i64(
+        args.days,
+        "days",
+        TOOL_SPACE_RECLAIMED_ANALYTICS,
+        1,
+        MAX_ANALYTICS_DAYS,
+    )?
+    .unwrap_or(DEFAULT_ANALYTICS_DAYS);
 
     let events = run_command(
         backend,
@@ -3095,10 +3467,28 @@ async fn handle_package_disk_ownership(
     arguments: Map<String, Value>,
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
+    path_jail: &McpPathJailConfig,
 ) -> Result<CallToolResult, McpError> {
     let args: PackageDiskOwnershipArgs = parse_args(arguments, TOOL_PACKAGE_DISK_OWNERSHIP)?;
-    let root = parse_optional_non_empty(args.root, "root", TOOL_PACKAGE_DISK_OWNERSHIP)?
-        .map_or_else(|| backend.paths().home, PathBuf::from);
+    let home = backend.paths().home;
+    let root = match parse_optional_non_empty(args.root, "root", TOOL_PACKAGE_DISK_OWNERSHIP)? {
+        Some(raw_root) => validate_read_only_path_with_config(
+            Path::new(&raw_root),
+            true,
+            &home,
+            "root",
+            TOOL_PACKAGE_DISK_OWNERSHIP,
+            path_jail,
+        )?,
+        None => validate_read_only_path_with_config(
+            &home,
+            false,
+            &home,
+            "root",
+            TOOL_PACKAGE_DISK_OWNERSHIP,
+            path_jail,
+        )?,
+    };
     let max_files = parse_positive_bounded_usize(
         args.max_files,
         "max_files",
@@ -3275,17 +3665,27 @@ async fn handle_mcp_security_audit(
     arguments: Map<String, Value>,
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
+    path_jail: &McpPathJailConfig,
 ) -> Result<CallToolResult, McpError> {
     let args: McpSecurityAuditArgs = parse_args(arguments, TOOL_MCP_SECURITY_AUDIT)?;
-    let project_roots: Vec<PathBuf> = validate_non_empty_string_list(
+    let home = backend.paths().home;
+    let raw_roots = validate_non_empty_string_list(
         args.project_roots,
         "project_roots",
         TOOL_MCP_SECURITY_AUDIT,
         MAX_ROOT_LIST_ITEMS,
-    )?
-    .into_iter()
-    .map(PathBuf::from)
-    .collect();
+    )?;
+    let mut project_roots = Vec::with_capacity(raw_roots.len());
+    for raw in raw_roots {
+        project_roots.push(validate_read_only_path_with_config(
+            Path::new(&raw),
+            true,
+            &home,
+            "project_roots",
+            TOOL_MCP_SECURITY_AUDIT,
+            path_jail,
+        )?);
+    }
 
     // Strictly offline/read-only: NEVER sets probe_live_schemas: true and NEVER exposes verify_live.
     let events = run_command(
@@ -3325,6 +3725,10 @@ struct ProposeCleanupPlanOutput {
     proposal: SignedCleanupProposal,
     /// Always `false`: MCP is strictly read-only and never writes the proposal to telemetry.db.
     persisted: bool,
+    /// Always `false` while `persisted == false`: `broomie://plan/<hash>` is informational only.
+    uri_resolvable: bool,
+    /// Explicit handoff transport contract: callers save the JSON to a file for `broomie plan verify/apply`.
+    handoff_mode: &'static str,
     apply_command_hint: String,
     verify_command_hint: String,
     handoff_note: String,
@@ -3340,16 +3744,8 @@ async fn handle_propose_cleanup_plan(
 ) -> Result<CallToolResult, McpError> {
     let args: ProposeCleanupPlanArgs = parse_args(arguments, TOOL_PROPOSE_CLEANUP_PLAN)?;
 
-    let profile = match args.profile.as_deref() {
-        None | Some("quick") => ScanProfile::Quick,
-        Some("dev") => ScanProfile::Dev,
-        Some("deep") => ScanProfile::Deep,
-        Some(other) => {
-            return Err(McpError::InvalidParams(format!(
-                "Invalid arguments for {TOOL_PROPOSE_CLEANUP_PLAN}: invalid profile '{other}'; expected 'quick', 'dev', or 'deep'"
-            )));
-        }
-    };
+    let (profile, filter) =
+        parse_scan_profile_and_filter(args.profile.as_deref(), TOOL_PROPOSE_CLEANUP_PLAN)?;
 
     let deletion_mode = match args.deletion_mode.as_deref() {
         None | Some("trash") => DeletionMode::Trash,
@@ -3364,25 +3760,65 @@ async fn handle_propose_cleanup_plan(
     let summary = parse_optional_non_empty(args.summary, "summary", TOOL_PROPOSE_CLEANUP_PLAN)?
         .unwrap_or_default();
 
-    // Strictly read-only proposal handoff: persist MUST stay false, never writes disk or telemetry.db.
-    let events = run_command(
-        backend,
-        CoreCommand::ProposeSignedCleanupPlan {
-            profile,
+    // Strictly read-only proposal handoff: never writes disk, proposal.key, or telemetry.db.
+    // Standard profiles invoke ProposeSignedCleanupPlan(persist: false); filtered profiles (e.g. "privacy")
+    // compose GenerateCleanupPlan(filter) + build_signed_cleanup_proposal in memory without disk mutation.
+    let proposal: SignedCleanupProposal = if filter.is_some() {
+        let events = run_command(
+            backend,
+            CoreCommand::GenerateCleanupPlan {
+                profile,
+                deletion_mode,
+                filter,
+            },
+            cancel,
+        )
+        .await?;
+        let plan: CleanupPlan = events
+            .into_iter()
+            .find_map(|ev| match ev {
+                CoreEvent::CleanupPlanReady(plan) => Some(*plan),
+                _ => None,
+            })
+            .ok_or(McpError::MissingEvent("CleanupPlanReady"))?;
+        let summary_text = if summary.trim().is_empty() {
+            format!(
+                "Proposed {:?} privacy cleanup of {} item(s) ({} bytes)",
+                deletion_mode,
+                plan.items.len(),
+                plan.selected_bytes
+            )
+        } else {
+            summary
+        };
+        build_signed_cleanup_proposal(
+            &backend.paths(),
+            plan,
             deletion_mode,
-            summary,
-            persist: false,
-        },
-        cancel,
-    )
-    .await?;
-    let proposal: SignedCleanupProposal = events
-        .into_iter()
-        .find_map(|ev| match ev {
-            CoreEvent::SignedCleanupProposalReady(proposal) => Some(*proposal),
-            _ => None,
-        })
-        .ok_or(McpError::MissingEvent("SignedCleanupProposalReady"))?;
+            "broomie_mcp",
+            summary_text,
+            PROPOSAL_DEFAULT_TTL_SECS,
+        )?
+    } else {
+        let events = run_command(
+            backend,
+            CoreCommand::ProposeSignedCleanupPlan {
+                profile,
+                deletion_mode,
+                summary,
+                persist: false,
+            },
+            cancel,
+        )
+        .await?;
+        events
+            .into_iter()
+            .find_map(|ev| match ev {
+                CoreEvent::SignedCleanupProposalReady(proposal) => Some(*proposal),
+                _ => None,
+            })
+            .ok_or(McpError::MissingEvent("SignedCleanupProposalReady"))?
+    };
 
     // The proposal is NOT persisted (persist: false), so `broomie plan apply <uri>` can never
     // resolve it. Hand off via the file-based flow: the CLI accepts the serialized
@@ -3391,7 +3827,7 @@ async fn handle_propose_cleanup_plan(
     let apply_command_hint = format!("broomie plan apply {PROPOSAL_FILE_PLACEHOLDER}");
     let verify_command_hint = format!("broomie plan verify {PROPOSAL_FILE_PLACEHOLDER}");
     let handoff_note = format!(
-        "Proposal {uri} was not persisted (MCP is strictly read-only), so it cannot be applied by URI. \
+        "Proposal {uri} was not persisted (MCP is strictly read-only; uri_resolvable: false, handoff_mode: \"file\") and cannot be resolved or applied by URI. \
          Save this JSON object verbatim to a file (e.g. {PROPOSAL_FILE_PLACEHOLDER}), review and verify it with \
          `{verify_command_hint}`, then a human may apply it with `{apply_command_hint}` \
          (add `--dry-run` to preview). Apply refuses proposals that do not verify.",
@@ -3400,6 +3836,8 @@ async fn handle_propose_cleanup_plan(
     let output = ProposeCleanupPlanOutput {
         proposal,
         persisted: false,
+        uri_resolvable: false,
+        handoff_mode: "file",
         apply_command_hint,
         verify_command_hint,
         handoff_note,
@@ -3417,6 +3855,7 @@ async fn handle_file_locks(
     arguments: Map<String, Value>,
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
+    path_jail: &McpPathJailConfig,
 ) -> Result<CallToolResult, McpError> {
     let args: FileLocksArgs = parse_args(arguments, TOOL_FILE_LOCKS)?;
     if args.target_paths.is_empty() {
@@ -3430,6 +3869,7 @@ async fn handle_file_locks(
         )));
     }
 
+    let home = backend.paths().home;
     let mut target_paths = Vec::with_capacity(args.target_paths.len());
     for raw in args.target_paths {
         if raw.trim().is_empty() {
@@ -3437,7 +3877,14 @@ async fn handle_file_locks(
                 "Invalid arguments for {TOOL_FILE_LOCKS}: 'target_paths' entries must not be empty"
             )));
         }
-        target_paths.push(PathBuf::from(raw));
+        target_paths.push(validate_read_only_path_with_config(
+            Path::new(&raw),
+            true,
+            &home,
+            "target_paths",
+            TOOL_FILE_LOCKS,
+            path_jail,
+        )?);
     }
 
     // Strictly read-only user-space lock inspection (RealCoreBackend skips helper IPC when read_only == true).
@@ -3485,26 +3932,22 @@ async fn handle_network_timeline_summary(
     cancel: CancellationToken,
 ) -> Result<CallToolResult, McpError> {
     let args: NetworkTimelineSummaryArgs = parse_args(arguments, TOOL_NETWORK_TIMELINE_SUMMARY)?;
-    let since_hours = match args.since_hours {
-        None => DEFAULT_NETWORK_TIMELINE_HOURS,
-        Some(v) if v >= 1 => v.clamp(1, MAX_NETWORK_TIMELINE_HOURS),
-        Some(_) => {
-            return Err(McpError::InvalidParams(format!(
-                "Invalid arguments for {TOOL_NETWORK_TIMELINE_SUMMARY}: 'since_hours' must be at least 1"
-            )));
-        }
-    };
-    let bucket_secs = match args.bucket_secs {
-        None => DEFAULT_NETWORK_BUCKET_SECS,
-        Some(v) if v >= MIN_NETWORK_BUCKET_SECS => {
-            v.clamp(MIN_NETWORK_BUCKET_SECS, MAX_NETWORK_BUCKET_SECS) as u32
-        }
-        Some(_) => {
-            return Err(McpError::InvalidParams(format!(
-                "Invalid arguments for {TOOL_NETWORK_TIMELINE_SUMMARY}: 'bucket_secs' must be at least {MIN_NETWORK_BUCKET_SECS}"
-            )));
-        }
-    };
+    let since_hours = parse_bounded_i64(
+        args.since_hours,
+        "since_hours",
+        TOOL_NETWORK_TIMELINE_SUMMARY,
+        1,
+        MAX_NETWORK_TIMELINE_HOURS,
+    )?
+    .unwrap_or(DEFAULT_NETWORK_TIMELINE_HOURS);
+    let bucket_secs = parse_bounded_i64(
+        args.bucket_secs,
+        "bucket_secs",
+        TOOL_NETWORK_TIMELINE_SUMMARY,
+        MIN_NETWORK_BUCKET_SECS,
+        MAX_NETWORK_BUCKET_SECS,
+    )?
+    .map_or(DEFAULT_NETWORK_BUCKET_SECS, |v| v as u32);
     let process_filter = parse_optional_non_empty(
         args.process_filter,
         "process_filter",

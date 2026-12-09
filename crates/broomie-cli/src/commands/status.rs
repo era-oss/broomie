@@ -70,6 +70,18 @@ pub async fn run_status(
         .clamp(MIN_WATCH_INTERVAL_SECS, MAX_WATCH_INTERVAL_SECS);
 
     if let Some(cli_bind) = args.prometheus {
+        if args.json
+            || args.watch
+            || args.count.is_some()
+            || args.bandwidth
+            || args.packet_probe
+            || args.sensors
+            || args.boot
+        {
+            return Err(miette!(
+                "--prometheus cannot be combined with --json, --watch, --count, --bandwidth, --packet-probe, --sensors, or --boot"
+            ));
+        }
         let bind_spec = resolve_prometheus_bind_spec(cli_bind, backend.config().prometheus_bind);
         let cancel = CancellationToken::new();
         let _ctrl_c = CtrlCGuard::spawn(&cancel);

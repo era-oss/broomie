@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::Write;
 
 use clap::{Arg, Command, CommandFactory};
@@ -55,17 +56,26 @@ fn format_arg_spec(arg: &Arg) -> String {
     }
 
     let mut spec = parts.join(", ");
-    if arg.get_num_args().is_some_and(|range| range.takes_values())
-        && let Some(vals) = arg.get_value_names()
-        && !vals.is_empty()
-    {
-        let joined = vals
+    if arg.get_action().takes_values() {
+        let value_names: Vec<String> = arg
+            .get_value_names()
+            .filter(|vals| !vals.is_empty())
+            .map(|vals| vals.iter().map(|v| v.as_str().to_string()).collect())
+            .unwrap_or_else(|| vec![arg.get_id().as_str().to_ascii_uppercase()]);
+        let joined = value_names
             .iter()
-            .map(|v| format!(r"\fI{}\fR", escape_roff(v.as_str())))
+            .map(|v| format!(r"\fI{}\fR", escape_roff(v)))
             .collect::<Vec<_>>()
             .join(" ");
+        let is_optional = arg
+            .get_num_args()
+            .is_some_and(|range| range.min_values() == 0 && range.takes_values());
         spec.push(' ');
-        spec.push_str(&joined);
+        if is_optional {
+            spec.push_str(&format!("[{joined}]"));
+        } else {
+            spec.push_str(&joined);
+        }
     }
     spec
 }
@@ -90,8 +100,13 @@ fn render_options_section(cmd: &Command, out: &mut String) {
     }
 }
 
-fn render_subcommand_recursive(prefix: &str, sub: &Command, out: &mut String) {
-    if sub.is_hide_set() {
+fn render_subcommand_recursive(
+    prefix: &str,
+    sub: &Command,
+    inherited_globals: &HashSet<String>,
+    out: &mut String,
+) {
+    if sub.is_hide_set() || sub.get_name() == "help" {
         return;
     }
     let full_name = format!("{prefix} {}", sub.get_name());
@@ -112,7 +127,7 @@ fn render_subcommand_recursive(prefix: &str, sub: &Command, out: &mut String) {
         .get_arguments()
         .filter(|arg| {
             !arg.is_hide_set()
-                && !arg.is_global_set()
+                && !inherited_globals.contains(arg.get_id().as_str())
                 && !matches!(arg.get_id().as_str(), "help" | "version")
         })
         .collect();
@@ -136,28 +151,40 @@ fn render_subcommand_recursive(prefix: &str, sub: &Command, out: &mut String) {
 
     let nested: Vec<&Command> = sub
         .get_subcommands()
-        .filter(|child| !child.is_hide_set())
+        .filter(|child| !child.is_hide_set() && child.get_name() != "help")
         .collect();
     if !nested.is_empty() {
+        let mut child_inherited = inherited_globals.clone();
+        for arg in sub.get_arguments() {
+            if arg.is_global_set() {
+                child_inherited.insert(arg.get_id().as_str().to_string());
+            }
+        }
         push_line(out, ".RS");
         for child in nested {
-            render_subcommand_recursive(&full_name, child, out);
+            render_subcommand_recursive(&full_name, child, &child_inherited, out);
         }
         push_line(out, ".RE");
     }
 }
 
 fn render_commands_section(cmd: &Command, out: &mut String) {
+    let top_level_globals: HashSet<String> = cmd
+        .get_arguments()
+        .filter(|arg| arg.is_global_set())
+        .map(|arg| arg.get_id().as_str().to_string())
+        .collect();
     push_line(out, ".SH COMMANDS");
     for sub in cmd.get_subcommands() {
-        render_subcommand_recursive("broomie", sub, out);
+        render_subcommand_recursive("broomie", sub, &top_level_globals, out);
     }
 }
 
 /// Renders the deterministic `man(1)` roff document for `broomie`.
 pub fn render_manpage_roff() -> String {
     let version = env!("CARGO_PKG_VERSION");
-    let cmd = Cli::command();
+    let mut cmd = Cli::command();
+    cmd.build();
     let about = cmd.get_about().map(|a| a.to_string()).unwrap_or_else(|| {
         "Cross-platform system/dev cleaner, resource monitor, agent reaper, and junk radar"
             .to_string()

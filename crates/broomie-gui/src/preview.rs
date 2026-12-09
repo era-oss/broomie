@@ -129,8 +129,8 @@ pub fn apply_scene_preset(state: &mut GuiState, scene_id: &str) {
         }
         "dashboard-light" => {
             state.section = GuiSection::Dashboard;
-            state.config.theme = ThemeKind::Adaptive;
-            state.settings_draft.theme = ThemeKind::Adaptive;
+            state.config.theme = ThemeKind::StudioLight;
+            state.settings_draft.theme = ThemeKind::StudioLight;
         }
         "dashboard-vi" => {
             state.section = GuiSection::Dashboard;
@@ -350,4 +350,17 @@ pub fn render_runtime_png_cpu(
         .ok_or_else(|| "CpuPainter returned empty Pixels buffer".to_string())??;
 
     Ok(dims)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dashboard_light_preview_preset_uses_studio_light_theme() {
+        let state = build_standalone_preview_state("dashboard-light");
+        assert_eq!(state.section, GuiSection::Dashboard);
+        assert_eq!(state.config.theme, ThemeKind::StudioLight);
+        assert_eq!(state.settings_draft.theme, ThemeKind::StudioLight);
+    }
 }

@@ -17,8 +17,8 @@ use crate::components::widgets::{
     FilterPillSpec, SortBarSpec, checkbox_span_with, compute_viewport_window, display_width,
     format_bytes, format_category_label, format_elevation_tool_label, format_method_label,
     fractional_bar, glyphs, render_filter_and_sort_strip, render_inline_search_bar,
-    render_scrollable_paragraph, render_sort_options_strip, render_subview_strip,
-    render_windowed_list, risk_badge, truncate_display,
+    render_sort_options_strip, render_subview_strip, render_windowed_list, risk_badge,
+    truncate_display,
 };
 use crate::i18n::{tr, tr_pick};
 use crate::theme::ThemePalette;
@@ -845,14 +845,7 @@ fn render_inspector_pane(
     append_cloud_storage_inspector(&mut lines, state, &palette);
     append_browser_domains_inspector(&mut lines, state, &palette);
 
-    let max_scroll = render_scrollable_paragraph(
-        frame,
-        preview_inner,
-        lines,
-        &mut state.inspector_scroll,
-        None,
-    );
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, preview_inner, lines, state, None);
 }
 
 fn append_shred_sanitization_inspector(
@@ -1432,9 +1425,7 @@ fn render_domains_inspector(
             palette.muted_style(),
         )));
     }
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn render_cloud_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -1716,9 +1707,7 @@ fn render_cloud_inspector(
         )));
     }
     append_cloud_storage_inspector(&mut lines, state, &palette);
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn render_os_traces_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -1939,9 +1928,7 @@ fn render_os_traces_inspector(
         Line::from(format!("{lbl_note}: {}", t.note)),
     ];
 
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn append_cloud_storage_inspector(
@@ -2320,7 +2307,5 @@ fn render_external_inspector(
             .to_string(),
         ));
     }
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }

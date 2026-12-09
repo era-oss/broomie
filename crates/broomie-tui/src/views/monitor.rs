@@ -15,8 +15,7 @@ use crate::app::{AppState, FocusPane, MonitorSubView, ProcessSort, clamp_index};
 use crate::components::widgets::{
     LayoutTier, compute_viewport_window, format_bytes, format_compact_bytes,
     format_health_grade_label, format_rate, fractional_bar, glyphs, health_grade_style,
-    render_inline_search_bar, render_scrollable_paragraph, render_subview_strip,
-    render_windowed_table, truncate_display,
+    render_inline_search_bar, render_subview_strip, render_windowed_table, truncate_display,
 };
 use crate::i18n::{tr, tr_fmt, tr_pick};
 use crate::theme::ThemePalette;
@@ -1539,9 +1538,7 @@ fn render_compact_hw_net_detail(frame: &mut Frame<'_>, area: Rect, state: &mut A
     append_energy_impact_lines(&mut lines, state, &palette);
     append_smart_story_and_homelab_lines(&mut lines, state, &palette);
 
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn render_top_processes(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -2018,11 +2015,7 @@ fn render_bandwidth_hosts_panel(
         )));
     }
 
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    if focused {
-        state.inspector_max_scroll = Some(max_scroll);
-    }
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn format_psi_line(label: &str, psi: &PsiResourceMetrics, palette: &ThemePalette) -> Line<'static> {
@@ -2250,9 +2243,7 @@ fn render_sensors_view(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
     append_energy_impact_lines(&mut lines, state, &palette);
     append_smart_story_and_homelab_lines(&mut lines, state, &palette);
 
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn format_boot_phase_kind(kind: BootPhaseKind) -> &'static str {
@@ -2299,7 +2290,7 @@ fn render_boot_view(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             tr(lang, "telemetry.boot.empty"),
             palette.muted_style(),
         )));
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
+        super::render_inspector_paragraph(frame, inner, lines, state, None);
         return;
     };
 
@@ -2314,7 +2305,7 @@ fn render_boot_view(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 palette.muted_style(),
             )));
         }
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
+        super::render_inspector_paragraph(frame, inner, lines, state, None);
         return;
     }
 
@@ -2396,9 +2387,7 @@ fn render_boot_view(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         }
     }
 
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn render_braille_canvas(

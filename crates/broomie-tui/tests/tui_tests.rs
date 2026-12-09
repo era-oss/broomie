@@ -12565,3 +12565,158 @@ async fn tui_cloud_dehydrate_plus_elevated_trash_confirm_uses_user_trash_count()
         "expected VI matching warning below: {vi_msg}"
     );
 }
+
+#[tokio::test]
+async fn mouse_click_and_scroll_respect_modals_and_pane_hit_testing() {
+    use broomie_core::ActiveCleanBlockersReport;
+    use broomie_core::analyzer::{DuplicateGroup, DuplicateReport, HygieneScanReport};
+    use broomie_tui::{
+        CommandPaletteState, FocusPane, PromptAction, PromptModal, RunningAppsBlockerModal,
+    };
+
+    let (_backend, mut state) = populated_mock_state().await;
+    state.apply_action(Action::SelectTab(TabId::Cleaner));
+    let (_buf, _txt) = draw_to_string(&mut state, 142, 38);
+    assert!(state.list_body_area.height > 0);
+    assert!(state.inspector_area.height > 0);
+    assert!(state.cleaner_items().len() >= 2);
+    let body = state.list_body_area;
+    let insp = state.inspector_area;
+
+    // 1. RunningAppsBlockerModal blocks both MouseClick and MouseScroll/MouseScrollAt
+    state.cleaner_selected = 0;
+    state.running_apps_modal = Some(RunningAppsBlockerModal {
+        report: ActiveCleanBlockersReport {
+            groups: Vec::new(),
+            affected_item_ids: Vec::new(),
+            probe_error: None,
+        },
+        pending_items: Vec::new(),
+        mode: DeletionMode::Trash,
+        selected_group: 0,
+    });
+    let click_tab_bar = state.tab_bar_areas[1].1;
+    state.apply_action(Action::MouseClick(click_tab_bar.x, click_tab_bar.y));
+    assert_eq!(
+        state.active_tab,
+        TabId::Cleaner,
+        "MouseClick must be blocked while running_apps_modal is open"
+    );
+    state.apply_action(Action::MouseScroll(1));
+    state.apply_action(map_mouse_event(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: body.x + 1,
+        row: body.y + 1,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(state.cleaner_selected, 0);
+    state.running_apps_modal = None;
+
+    // 2. CommandPalette and PromptModal block MouseScroll/MouseScrollAt
+    state.command_palette = Some(CommandPaletteState::default());
+    state.apply_action(Action::MouseScroll(1));
+    state.apply_action(map_mouse_event(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: body.x + 1,
+        row: body.y + 1,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(state.cleaner_selected, 0);
+    assert_eq!(state.command_palette.as_ref().unwrap().selected, 0);
+    state.command_palette = None;
+
+    state.prompt_modal = Some(PromptModal::new(
+        "Title",
+        "Hint",
+        "",
+        false,
+        PromptAction::VerifyMachineBundlePath,
+    ));
+    state.apply_action(map_mouse_event(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: body.x + 1,
+        row: body.y + 1,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(state.cleaner_selected, 0);
+    state.prompt_modal = None;
+
+    // 3. Pane hit-testing: Inspector vs Master vs outside panes
+    state.inspector_max_scroll = Some(10);
+    state.inspector_scroll = 0;
+    state.focus_pane = FocusPane::Master;
+    state.apply_action(map_mouse_event(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: insp.x + 1,
+        row: insp.y + 1,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(
+        state.inspector_scroll, 1,
+        "scrolling over inspector_area must scroll inspector"
+    );
+    assert_eq!(state.cleaner_selected, 0);
+
+    // Master list hit-testing still works even when keyboard focus is on Inspector
+    state.focus_pane = FocusPane::Inspector;
+    state.apply_action(map_mouse_event(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: body.x + 1,
+        row: body.y + 1,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(
+        state.cleaner_selected, 1,
+        "scrolling over list_body_area must move master selection even when Inspector is focused"
+    );
+
+    // Stray scroll on header/tab bar outside scrollable panes is ignored
+    state.apply_action(map_mouse_event(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: 0,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(state.cleaner_selected, 1);
+
+    // 4. Hygiene pane hit-testing in Disk -> Duplicates
+    state.apply_action(Action::SelectTab(TabId::Disk));
+    state.disk_subview = DiskSubView::Duplicates;
+    let home = state.paths.home.clone();
+    state.duplicates = Some(DuplicateReport {
+        scanned_files: 10,
+        groups: vec![
+            DuplicateGroup {
+                hash_hex: "11".repeat(32),
+                file_size: 1024,
+                paths: vec![home.join("d/a1"), home.join("d/a2")],
+                wasted_bytes: 1024,
+            },
+            DuplicateGroup {
+                hash_hex: "22".repeat(32),
+                file_size: 2048,
+                paths: vec![home.join("d/b1"), home.join("d/b2")],
+                wasted_bytes: 2048,
+            },
+        ],
+        total_wasted_bytes: 3072,
+    });
+    state.hygiene = Some(HygieneScanReport {
+        empty_dirs: vec![home.join("empty1"), home.join("empty2")],
+        broken_symlinks: vec![home.join("broken1")],
+    });
+    let (_buf_dup, _txt_dup) = draw_to_string(&mut state, 142, 42);
+    assert!(state.hygiene_body_area.height > 0);
+    assert!(state.hygiene_display_len() >= 2);
+    state.hygiene_selected = 0;
+    state.disk_selected = 0;
+    let hy_area = state.hygiene_body_area;
+    state.apply_action(map_mouse_event(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: hy_area.x + 1,
+        row: hy_area.y + 1,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(state.hygiene_selected, 1);
+    assert_eq!(state.disk_selected, 0);
+}

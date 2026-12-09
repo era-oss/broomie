@@ -324,23 +324,7 @@ pub(crate) async fn run_daemon_command_with_io(
                 .request_shutdown(true, force)
                 .await
                 .into_diagnostic()?;
-            let output = DaemonStopOutput {
-                running: true,
-                stopped: accepted,
-                accepted,
-                reason: reason.clone(),
-            };
-            if json {
-                return write_json(out, &output);
-            }
-            if accepted {
-                writeln!(out, "Broomie daemon stopped ({reason}).").into_diagnostic()?;
-                Ok(())
-            } else {
-                Err(miette!(
-                    "daemon refused shutdown: {reason} (use --force to stop anyway)"
-                ))
-            }
+            finish_daemon_stop(accepted, &reason, json, out)
         }
         DaemonSubcommand::Status { json } => {
             let (_paths, _config, endpoint) = resolve_endpoint_and_config()?;
@@ -733,6 +717,32 @@ fn write_jobs_human(out: &mut dyn Write, jobs: &[BackgroundJobInfo]) -> miette::
     Ok(())
 }
 
+fn finish_daemon_stop(
+    accepted: bool,
+    reason: &str,
+    json: bool,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let output = DaemonStopOutput {
+        running: true,
+        stopped: accepted,
+        accepted,
+        reason: reason.to_string(),
+    };
+    if json {
+        write_json(out, &output)?;
+    } else if accepted {
+        writeln!(out, "Broomie daemon stopped ({reason}).").into_diagnostic()?;
+    }
+    if accepted {
+        Ok(())
+    } else {
+        Err(miette!(
+            "daemon refused shutdown: {reason} (use --force to stop anyway)"
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -916,5 +926,31 @@ mod tests {
             daemon_start_flag_mismatch_warnings(Some(60), false, false, &persistent_with_sentinel);
         assert_eq!(w3.len(), 1);
         assert!(w3[0].contains("--idle-timeout 60"));
+    }
+
+    #[test]
+    fn finish_daemon_stop_exits_nonzero_when_refused_in_human_and_json_modes() {
+        let mut out_json = Vec::new();
+        let err = super::finish_daemon_stop(false, "active background jobs", true, &mut out_json)
+            .expect_err("refused stop in json mode must error");
+        assert!(err.to_string().contains("active background jobs"));
+        let val: serde_json::Value = serde_json::from_slice(&out_json).expect("valid json");
+        assert_eq!(val["stopped"], false);
+        assert_eq!(val["accepted"], false);
+        assert_eq!(val["running"], true);
+        assert_eq!(val["reason"], "active background jobs");
+
+        let mut out_human = Vec::new();
+        let err_human =
+            super::finish_daemon_stop(false, "active background jobs", false, &mut out_human)
+                .expect_err("refused stop in human mode must error");
+        assert!(err_human.to_string().contains("active background jobs"));
+        assert!(out_human.is_empty());
+
+        let mut out_ok = Vec::new();
+        super::finish_daemon_stop(true, "daemon shutting down", true, &mut out_ok)
+            .expect("accepted stop should succeed");
+        let val_ok: serde_json::Value = serde_json::from_slice(&out_ok).expect("valid json");
+        assert_eq!(val_ok["stopped"], true);
     }
 }

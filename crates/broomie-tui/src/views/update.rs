@@ -10,9 +10,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
 
 use crate::app::{AppState, FocusPane};
-use crate::components::widgets::{
-    format_install_packaging_label, glyphs, render_scrollable_paragraph, wrapped_line_count,
-};
+use crate::components::widgets::{format_install_packaging_label, glyphs, wrapped_line_count};
 use crate::i18n::tr;
 
 /// Renders `[0] Update`: version banner with 12h cache status, packaging & SHA-256 card,
@@ -465,12 +463,5 @@ fn render_release_notes_box(frame: &mut Frame<'_>, area: Rect, state: &mut AppSt
         }
     };
 
-    let max_scroll = render_scrollable_paragraph(
-        frame,
-        inner,
-        lines,
-        &mut state.inspector_scroll,
-        Some(palette.base_style()),
-    );
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, Some(palette.base_style()));
 }

@@ -79,7 +79,7 @@ pub fn run_secret_run_with_backend(
                         drop(signaler.send_signal(child_pid, SignalKind::SigTerm));
                     }
                     _ = sigint.recv() => {
-                        drop(signaler.send_signal(child_pid, SignalKind::SigTerm));
+                        send_sigint_to_child(child_pid);
                     }
                 }
             }
@@ -111,6 +111,29 @@ pub fn run_secret_run_with_backend(
             }
         }
     })
+}
+
+#[cfg(unix)]
+fn send_sigint_to_child(pid: u32) {
+    if pid <= 1 {
+        return;
+    }
+    let Ok(raw_pid) = i32::try_from(pid) else {
+        return;
+    };
+    const SIGINT_NUM: i32 = 2;
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    // SAFETY: `raw_pid` is strictly validated `> 1` and fits in `i32` (`pid_t`), and `SIGINT`
+    // (`2` on POSIX/Linux/macOS/BSD) is delivered only to that specific child PID.
+    // Once `broomie_platform::SignalKind::SigInt` is available across workspaces, this can
+    // delegate directly to `SysProcessBackend::new().send_signal(pid, SignalKind::SigInt)`.
+    let rc = unsafe { kill(raw_pid, SIGINT_NUM) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        tracing::debug!(pid = raw_pid, %err, "failed to forward SIGINT to secret-run child");
+    }
 }
 
 fn prepare_secret_run_command(

@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write as _;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
@@ -7,15 +8,16 @@ use std::time::{Duration, Instant};
 use broomie_core::cleaners::{CleanItem, CleanMethod, ProjectActivityStatus};
 use broomie_core::events::BackendMode;
 use broomie_core::platform::{
-    ElevationPlan, PrivilegeLevel, SysProcessBackend, is_cloud_placeholder,
+    ElevationPlan, PlatformProfile, PrivilegeLevel, StandardPaths, SysProcessBackend,
+    is_cloud_placeholder,
 };
 use broomie_core::{
     BackgroundJobInfo, BreadcrumbKind, BroomieError, CleanupPlan, CoreBackend, CoreCommand,
     CoreEvent, DEFAULT_UPDATE_REPO, DaemonControl, DaemonStatusInfo, DaemonUpdatePrepOutcome,
     RealCoreBackend, SafetyError, SafetyGuard, ScriptFormat, UpdatePackage,
     clean_items_to_script_actions, emit_script, ensure_daemon_pid_stopped,
-    force_stop_running_daemon, global_diagnostics, is_daemon_busy_error_message, record_breadcrumb,
-    resolve_daemon_endpoint, verify_cleanup_plan,
+    force_stop_running_daemon, global_diagnostics, record_breadcrumb, resolve_daemon_endpoint,
+    verify_cleanup_plan,
 };
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture, Event as CrosstermEvent};
@@ -72,6 +74,7 @@ pub fn render_app(frame: &mut Frame<'_>, state: &mut AppState) {
 
     state.tab_bar_areas.clear();
     state.list_body_area = Rect::default();
+    state.inspector_area = Rect::default();
     state.hygiene_body_area = Rect::default();
     state.hygiene_row_map.clear();
     state.subview_bar_areas.clear();
@@ -1447,6 +1450,12 @@ impl TaskTracker {
         self.in_flight.iter().any(|(k, _)| k.busy_op() == Some(op))
     }
 
+    fn has_other_in_flight_busy_op(&self, kind: TaskKind, generation: u64, op: BusyOp) -> bool {
+        self.in_flight
+            .iter()
+            .any(|&(k, g)| !(k == kind && g == generation) && k.busy_op() == Some(op))
+    }
+
     pub(super) fn active_busy_count(&self) -> usize {
         self.in_flight
             .iter()
@@ -1553,38 +1562,7 @@ async fn wait_for_sigterm(_: &mut ()) {
 }
 
 fn clear_task_pending_flags(state: &mut AppState, kind: TaskKind) {
-    match kind {
-        TaskKind::SentinelStatus | TaskKind::SentinelService => {
-            state.sentinel_toggle_pending = false;
-        }
-        TaskKind::AutoStartStatus | TaskKind::AutoStartSet => {
-            state.auto_start_toggle_pending = false;
-        }
-        TaskKind::RecoveryDestCheck => {
-            state.recovery_pending_export = false;
-        }
-        TaskKind::RecoveryScan | TaskKind::ScanLostPartition => {
-            state.recovery_scan_progress = None;
-        }
-        TaskKind::RecoveryImage => {
-            state.recovery_image_progress = None;
-        }
-        TaskKind::CreateDdrescueImage => {
-            state.ddrescue_progress = None;
-        }
-        TaskKind::RecoveryTrash => {
-            state.pending_quick_undo = false;
-            state.pending_quick_undo_restore_ids = None;
-        }
-        TaskKind::VerifyMachineBundle => {
-            state.pending_verify_bundle_path = None;
-        }
-        TaskKind::UpdateCheck => {
-            state.update_force_after_check = false;
-            state.update_silent_auto_check = false;
-        }
-        _ => {}
-    }
+    state.clear_pending_flags_for_task(kind);
 }
 
 pub(super) fn apply_tagged_core_msg(
@@ -1610,50 +1588,17 @@ pub(super) fn apply_tagged_core_msg(
                 | CoreEvent::SlimCandidatesReady(_)
                 | CoreEvent::SlimApplied(_) => {}
                 CoreEvent::Error(msg) => {
-                    if let Some(op) = kind.busy_op() {
-                        state.finish_busy_with_outcome(op, false, true);
-                    }
-                    clear_task_pending_flags(state, kind);
-                    if kind == TaskKind::InspectCollectorBasketRisks
-                        && let Some(review) = &mut state.basket_risk_review
-                    {
-                        review.scanning = false;
-                        review.error = Some(msg.clone());
-                    }
-                    if matches!(
-                        kind,
-                        TaskKind::Clean
-                            | TaskKind::ApplyOptimization
-                            | TaskKind::TouchIdSet
-                            | TaskKind::UniversalAppsSlim
-                    ) {
-                        state.handle_elevation_submit_error(&msg);
-                    }
-                    if is_daemon_busy_error_message(&msg) {
-                        state.open_force_update_confirm_from_error(&msg);
-                        state.set_banner(
-                            StatusLevel::Warning,
-                            crate::i18n::tr(state.language, "update.daemon_busy_redirect"),
-                        );
-                    } else if kind == TaskKind::UpdateCheck
-                        && std::mem::take(&mut state.update_silent_auto_check)
-                    {
-                        tracing::debug!(%msg, "silent TUI startup update check failed");
-                    } else {
-                        let (cmd_module, cmd_feature) = tracker.context(kind, generation);
-                        let prefix = format!("[{cmd_module} / {cmd_feature}]");
-                        let enriched_msg = if msg.starts_with(&prefix) {
-                            msg
-                        } else {
-                            format!("{prefix} {msg}")
-                        };
-                        state.record_structured_core_error(
-                            cmd_module,
-                            cmd_feature,
-                            &format!("{kind:?}"),
-                            enriched_msg,
-                        );
-                    }
+                    let finish_op = kind
+                        .busy_op()
+                        .filter(|&op| !tracker.has_other_in_flight_busy_op(kind, generation, op));
+                    let (cmd_module, cmd_feature) = tracker.context(kind, generation);
+                    let kind_label = format!("{kind:?}");
+                    state.apply_scoped_core_error(
+                        Some(kind),
+                        finish_op,
+                        Some((cmd_module, cmd_feature, &kind_label)),
+                        msg,
+                    );
                 }
                 CoreEvent::UpdateCheckReady(mut res) => {
                     let local_ver = env!("CARGO_PKG_VERSION");
@@ -1836,6 +1781,62 @@ enum AsyncElevationProbeMsg {
     SigningStabilized(Result<broomie_core::macos_signing::StabilizeSigningReport, String>),
 }
 
+enum DaemonJobsRefreshError {
+    TimedOut,
+    Failed(String),
+}
+
+enum AsyncUiMsg {
+    CleanerMlFileRead {
+        path: PathBuf,
+        result: Result<String, String>,
+    },
+    RulePackFileRead {
+        path: PathBuf,
+        dry_run: bool,
+        result: Result<String, String>,
+    },
+    MarkdownReportWritten {
+        path: PathBuf,
+        result: Result<(), String>,
+    },
+    CleanupPlanWritten {
+        path: PathBuf,
+        result: Result<(), String>,
+    },
+    CleanupPlanVerified {
+        result: Result<(CleanupPlan, Result<(), String>), String>,
+    },
+    CleanupScriptEmitted {
+        path: PathBuf,
+        result: Result<Option<usize>, String>,
+    },
+    Winapp2FileRead {
+        path: PathBuf,
+        expected_sha256: Option<String>,
+        dry_run: bool,
+        result: Result<String, String>,
+    },
+    DevSweepStepsInspected(Vec<broomie_core::DevCacheSweepStepInfo>),
+    DaemonJobsRefreshed {
+        status: Option<DaemonStatusInfo>,
+        jobs: Result<Vec<BackgroundJobInfo>, DaemonJobsRefreshError>,
+    },
+    DaemonJobCancelled {
+        job_id: String,
+        result: Result<(bool, Option<Vec<BackgroundJobInfo>>), String>,
+    },
+    DaemonShutdownFinished(DaemonShutdownOutcome),
+    ForceUpdateBackendPrepared {
+        repo: String,
+        target_package: UpdatePackage,
+        local_backend: Option<Arc<dyn CoreBackend>>,
+    },
+    DaemonBackendDetached {
+        local_backend: Option<Arc<dyn CoreBackend>>,
+    },
+}
+
 /// Returns the UI tick interval for [`run_tui`]: fast (`150ms`) while busy, detached daemon
 /// jobs, or toast/completion animations are active, and relaxed (`750ms`) when completely idle.
 pub fn tui_ui_tick_interval(state: &AppState) -> Duration {
@@ -1885,6 +1886,7 @@ pub async fn run_tui(
     let (clip_tx, mut clip_rx) = mpsc::channel::<ClipboardResult>(16);
     let (elev_probe_tx, mut elev_probe_rx) = mpsc::channel::<AsyncElevationProbeMsg>(16);
     let (daemon_poll_tx, mut daemon_poll_rx) = mpsc::channel::<DaemonJobsPollResult>(4);
+    let (async_ui_tx, mut async_ui_rx) = mpsc::channel::<AsyncUiMsg>(32);
     let cancel = CancellationToken::new();
     let mut tracker = TaskTracker::new(cancel.clone());
     let clipboard_worker = PersistentClipboard::spawn(clip_tx)?;
@@ -1926,8 +1928,13 @@ pub async fn run_tui(
                 dispatch_core_command_in_tui(&mut tracker, &mut state, &backend, cmd, &core_tx);
             }
             TuiEffect::SilentRefreshDaemonJobs => {
-                refresh_daemon_jobs_silently(&backend, &mut state).await;
-                startup_daemon_refreshed = true;
+                if spawn_daemon_jobs_poll_unconditional(
+                    &backend,
+                    &mut daemon_jobs_in_flight,
+                    &daemon_poll_tx,
+                ) {
+                    startup_daemon_refreshed = true;
+                }
             }
             other => pending_effects.push_back(other),
         }
@@ -1957,122 +1964,93 @@ pub async fn run_tui(
                 TuiEffect::CopyClipboard(cmd_str) => {
                     clipboard_worker.copy_async(cmd_str);
                 }
-                TuiEffect::ImportCleanerMlFile(path) => match std::fs::read_to_string(&path) {
-                    Ok(xml) => {
-                        let source_label = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("cleanerml.xml")
-                            .to_string();
-                        state.start_busy(BusyOp::CleanerMlImport, None);
-                        tracker.spawn(
-                            backend.clone(),
-                            CoreCommand::ImportCleanerMlXml { source_label, xml },
-                            core_tx.clone(),
+                TuiEffect::ImportCleanerMlFile(path) => {
+                    let tx = async_ui_tx.clone();
+                    tokio::spawn(async move {
+                        let read_path = path.clone();
+                        let res = tokio::task::spawn_blocking(move || {
+                            std::fs::read_to_string(&read_path).map_err(|e| e.to_string())
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("read task panicked: {e}")));
+                        drop(
+                            tx.send(AsyncUiMsg::CleanerMlFileRead { path, result: res })
+                                .await,
                         );
-                    }
-                    Err(err) => {
-                        state.set_banner(
-                            StatusLevel::Error,
-                            format!("Failed to read {}: {err}", path.display()),
-                        );
-                    }
-                },
+                    });
+                }
                 TuiEffect::InstallRulePackFile { path, dry_run } => {
-                    match std::fs::read_to_string(&path) {
-                        Ok(raw_toml) => {
-                            let filename = path
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("rule_pack.toml")
-                                .to_string();
-                            state.start_busy(BusyOp::CommunityRuleInstall, None);
-                            tracker.spawn(
-                                backend.clone(),
-                                CoreCommand::InstallCommunityRulePack {
-                                    filename,
-                                    raw_toml,
-                                    dry_run,
-                                },
-                                core_tx.clone(),
-                            );
-                        }
-                        Err(err) => {
-                            state.set_banner(
-                                StatusLevel::Error,
-                                format!("Failed to read {}: {err}", path.display()),
-                            );
-                        }
-                    }
+                    let tx = async_ui_tx.clone();
+                    tokio::spawn(async move {
+                        let read_path = path.clone();
+                        let res = tokio::task::spawn_blocking(move || {
+                            std::fs::read_to_string(&read_path).map_err(|e| e.to_string())
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("read task panicked: {e}")));
+                        drop(
+                            tx.send(AsyncUiMsg::RulePackFileRead {
+                                path,
+                                dry_run,
+                                result: res,
+                            })
+                            .await,
+                        );
+                    });
                 }
                 TuiEffect::ExportCleanReportMarkdown(path) => {
                     let report = render_clean_report_markdown(&state);
-                    match std::fs::write(&path, report) {
-                        Ok(()) => {
-                            state.last_clean_report_path = Some(path.clone());
-                            let msg = tr_pick(
-                                state.language,
-                                &format!("Exported clean report to {}", path.display()),
-                                &format!("Đã xuất báo cáo dọn dẹp tới {}", path.display()),
-                            )
-                            .to_string();
-                            state.set_banner(StatusLevel::Success, msg);
-                        }
-                        Err(err) => {
-                            state.set_banner(StatusLevel::Error, format!("Export failed: {err}"));
-                        }
-                    }
+                    let tx = async_ui_tx.clone();
+                    tokio::spawn(async move {
+                        let write_path = path.clone();
+                        let res = tokio::task::spawn_blocking(move || {
+                            std::fs::write(&write_path, report).map_err(|e| e.to_string())
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("write task panicked: {e}")));
+                        drop(
+                            tx.send(AsyncUiMsg::MarkdownReportWritten { path, result: res })
+                                .await,
+                        );
+                    });
                 }
                 TuiEffect::ExportCleanupPlanJson(path) => {
-                    if let Some(plan) = &state.last_cleanup_plan {
-                        match serde_json::to_string_pretty(plan) {
-                            Ok(json) => match std::fs::write(&path, json) {
-                                Ok(()) => {
-                                    state.last_cleanup_plan_path = Some(path.clone());
-                                    let msg =
-                                        format!("Saved Cleanup Plan JSON to {}", path.display());
-                                    state.set_banner(StatusLevel::Success, msg);
-                                }
-                                Err(err) => state
-                                    .set_banner(StatusLevel::Error, format!("Write failed: {err}")),
-                            },
-                            Err(err) => state
-                                .set_banner(StatusLevel::Error, format!("Serialize failed: {err}")),
-                        }
+                    if let Some(plan) = state.last_cleanup_plan.clone() {
+                        let tx = async_ui_tx.clone();
+                        tokio::spawn(async move {
+                            let write_path = path.clone();
+                            let res = tokio::task::spawn_blocking(move || {
+                                let json = serde_json::to_string_pretty(&plan)
+                                    .map_err(|e| format!("Serialize failed: {e}"))?;
+                                std::fs::write(&write_path, json)
+                                    .map_err(|e| format!("Write failed: {e}"))
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(format!("write task panicked: {e}")));
+                            drop(
+                                tx.send(AsyncUiMsg::CleanupPlanWritten { path, result: res })
+                                    .await,
+                            );
+                        });
                     }
                 }
                 TuiEffect::VerifyCleanupPlanJson(path) => {
-                    match std::fs::read_to_string(&path)
-                        .map_err(|e| e.to_string())
-                        .and_then(|raw| {
-                            serde_json::from_str::<CleanupPlan>(&raw).map_err(|e| e.to_string())
-                        }) {
-                        Ok(plan) => {
-                            let (level, msg) = match verify_cleanup_plan(&plan, None) {
-                                Ok(()) => (
-                                    StatusLevel::Success,
-                                    format!(
-                                        "Verified CleanupPlan ({}, {} items)",
-                                        plan.plan_sha256,
-                                        plan.items.len()
-                                    ),
-                                ),
-                                Err(err) => (
-                                    StatusLevel::Warning,
-                                    format!("Plan verification failed: {err}"),
-                                ),
-                            };
-                            state.last_plan_verification = Some(msg.clone());
-                            state.last_cleanup_plan = Some(plan);
-                            state.set_banner(level, msg);
-                        }
-                        Err(err) => {
-                            state.set_banner(
-                                StatusLevel::Error,
-                                format!("Invalid plan JSON: {err}"),
-                            );
-                        }
-                    }
+                    let tx = async_ui_tx.clone();
+                    tokio::spawn(async move {
+                        let res = tokio::task::spawn_blocking(move || {
+                            let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+                            let plan = serde_json::from_str::<CleanupPlan>(&raw)
+                                .map_err(|e| e.to_string())?;
+                            let ver = verify_cleanup_plan(&plan, None).map_err(|e| e.to_string());
+                            Ok((plan, ver))
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("verify task panicked: {e}")));
+                        drop(
+                            tx.send(AsyncUiMsg::CleanupPlanVerified { result: res })
+                                .await,
+                        );
+                    });
                 }
                 TuiEffect::EmitCleanupScript { path, items, mode } => {
                     let format = if path
@@ -2084,121 +2062,97 @@ pub async fn run_tui(
                     } else {
                         ScriptFormat::Sh
                     };
-                    match filter_cleanup_script_items(&state, items) {
-                        Ok((safe_items, _skipped)) if safe_items.is_empty() => {
-                            state.set_banner(
-                                StatusLevel::Warning,
-                                tr(state.language, "running_apps.all_skipped_notice"),
-                            );
-                        }
-                        Ok((safe_items, skipped)) => {
+                    let paths = state.paths.clone();
+                    let profile = state.profile.clone();
+                    let tx = async_ui_tx.clone();
+                    tokio::spawn(async move {
+                        let out_path = path.clone();
+                        let res = tokio::task::spawn_blocking(move || {
+                            let (safe_items, skipped) =
+                                filter_cleanup_script_items_with(&paths, &profile, items)?;
+                            if safe_items.is_empty() {
+                                return Ok(None);
+                            }
                             let actions = clean_items_to_script_actions(&safe_items, mode);
-                            match emit_script(format, &format!("Cleaner ({mode:?})"), &actions)
+                            emit_script(format, &format!("Cleaner ({mode:?})"), &actions)
                                 .and_then(|script| {
-                                    if let Some(parent) = path.parent()
+                                    if let Some(parent) = out_path.parent()
                                         && !parent.as_os_str().is_empty()
                                     {
                                         std::fs::create_dir_all(parent)
                                             .map_err(BroomieError::Io)?;
                                     }
-                                    std::fs::write(&path, script).map_err(BroomieError::Io)
-                                }) {
-                                Ok(()) => {
-                                    state.last_emitted_script_path = Some(path.clone());
-                                    let mut msg = tr_fmt(
-                                        state.language,
-                                        "cleaner.emit_script_done",
-                                        &[("path", &path.display().to_string())],
-                                    );
-                                    if skipped > 0 {
-                                        msg.push_str(&format!(" ({skipped} skipped)"));
-                                    }
-                                    state.set_banner(StatusLevel::Success, msg);
-                                }
-                                Err(err) => {
-                                    state.set_banner(StatusLevel::Error, format!("{err}"));
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            state.set_banner(StatusLevel::Error, err);
-                        }
-                    }
+                                    std::fs::write(&out_path, script).map_err(BroomieError::Io)
+                                })
+                                .map(|()| Some(skipped))
+                                .map_err(|e| e.to_string())
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("script emit task panicked: {e}")));
+                        drop(
+                            tx.send(AsyncUiMsg::CleanupScriptEmitted { path, result: res })
+                                .await,
+                        );
+                    });
                 }
                 TuiEffect::ImportWinapp2File {
                     path,
                     expected_sha256,
                     dry_run,
-                } => match std::fs::read_to_string(&path) {
-                    Ok(ini_content) => {
-                        let source_label = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("Winapp2.ini")
-                            .to_string();
-                        state.start_busy(
-                            BusyOp::Winapp2Import,
-                            Some(tr(state.language, "winapp2.title").to_string()),
-                        );
-                        tracker.spawn(
-                            backend.clone(),
-                            CoreCommand::ImportWinapp2Ini {
-                                source_label,
-                                ini_content,
+                } => {
+                    let tx = async_ui_tx.clone();
+                    tokio::spawn(async move {
+                        let read_path = path.clone();
+                        let res = tokio::task::spawn_blocking(move || {
+                            std::fs::read_to_string(&read_path).map_err(|e| e.to_string())
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("read task panicked: {e}")));
+                        drop(
+                            tx.send(AsyncUiMsg::Winapp2FileRead {
+                                path,
                                 expected_sha256,
                                 dry_run,
-                            },
-                            core_tx.clone(),
+                                result: res,
+                            })
+                            .await,
                         );
-                    }
-                    Err(err) => {
-                        state.set_banner(
-                            StatusLevel::Error,
-                            format!("Failed to read {}: {err}", path.display()),
-                        );
-                    }
-                },
+                    });
+                }
+                TuiEffect::InspectDevCacheSweepSteps { stale_days } => {
+                    let tx = async_ui_tx.clone();
+                    tokio::spawn(async move {
+                        let steps = tokio::task::spawn_blocking(move || {
+                            broomie_core::inspect_dev_cache_sweep_steps(stale_days)
+                        })
+                        .await
+                        .unwrap_or_default();
+                        drop(tx.send(AsyncUiMsg::DevSweepStepsInspected(steps)).await);
+                    });
+                }
                 TuiEffect::RefreshDaemonJobs => {
                     if let Some(dc) = backend.daemon_control() {
                         state.start_busy(BusyOp::DaemonControl, None);
-                        let status_res =
-                            tokio::time::timeout(Duration::from_secs(2), dc.daemon_status()).await;
-                        let jobs_res =
-                            tokio::time::timeout(Duration::from_secs(2), dc.list_background_jobs())
-                                .await;
-                        state.finish_busy(BusyOp::DaemonControl);
-                        if let Ok(Ok(info)) = status_res {
-                            state.daemon_status_info = Some(info);
-                        }
-                        match jobs_res {
-                            Ok(Ok(jobs)) => {
-                                state.apply_daemon_jobs_snapshot(jobs);
-                                next_daemon_poll =
-                                    tokio::time::Instant::now() + DAEMON_JOBS_POLL_INTERVAL;
-                                let msg = tr_pick(
-                                    state.language,
-                                    &format!(
-                                        "Daemon jobs refreshed ({} total)",
-                                        state.daemon_background_jobs.len()
-                                    ),
-                                    &format!(
-                                        "Đã làm mới tác vụ daemon ({} tác vụ)",
-                                        state.daemon_background_jobs.len()
-                                    ),
-                                )
-                                .to_string();
-                                state.set_banner(StatusLevel::Info, msg);
-                            }
-                            Ok(Err(err)) => {
-                                state.set_banner(StatusLevel::Error, err.to_string());
-                            }
-                            Err(_) => {
-                                state.set_banner(
-                                    StatusLevel::Warning,
-                                    "Timed out querying daemon background jobs",
-                                );
-                            }
-                        }
+                        let tx = async_ui_tx.clone();
+                        tokio::spawn(async move {
+                            let (status_res, jobs_res) = tokio::join!(
+                                tokio::time::timeout(Duration::from_secs(2), dc.daemon_status()),
+                                tokio::time::timeout(
+                                    Duration::from_secs(2),
+                                    dc.list_background_jobs()
+                                ),
+                            );
+                            let status = status_res.ok().and_then(Result::ok);
+                            let jobs = match jobs_res {
+                                Ok(Ok(j)) => Ok(j),
+                                Ok(Err(e)) => Err(DaemonJobsRefreshError::Failed(e.to_string())),
+                                Err(_) => Err(DaemonJobsRefreshError::TimedOut),
+                            };
+                            drop(
+                                tx.send(AsyncUiMsg::DaemonJobsRefreshed { status, jobs })
+                                    .await,
+                            );
+                        });
                     } else {
                         let msg = tr_pick(
                             state.language,
@@ -2223,39 +2177,36 @@ pub async fn run_tui(
                 } => {
                     tracker.cancel_all_except_update_apply();
                     state.clear_non_update_busy();
-                    prepare_force_update_backend(&mut backend, &mut state).await;
-                    tracker.spawn(
-                        backend.clone(),
-                        CoreCommand::ApplyUpdate {
-                            repo,
-                            target_package,
-                            force: true,
-                        },
-                        core_tx.clone(),
-                    );
+                    let cur_backend = backend.clone();
+                    let tx = async_ui_tx.clone();
+                    tokio::spawn(async move {
+                        let local_backend = prepare_force_update_backend_only(cur_backend).await;
+                        drop(
+                            tx.send(AsyncUiMsg::ForceUpdateBackendPrepared {
+                                repo,
+                                target_package,
+                                local_backend,
+                            })
+                            .await,
+                        );
+                    });
                 }
                 TuiEffect::CancelDaemonJob(job_id) => {
                     if let Some(dc) = backend.daemon_control() {
-                        match dc.cancel_background_job(job_id.clone()).await {
-                            Ok(cancelled) => {
-                                if let Ok(jobs) = dc.list_background_jobs().await
-                                    && state.apply_daemon_jobs_snapshot(jobs)
-                                {
-                                    needs_redraw = true;
+                        let tx = async_ui_tx.clone();
+                        tokio::spawn(async move {
+                            let result = match dc.cancel_background_job(job_id.clone()).await {
+                                Ok(cancelled) => {
+                                    let jobs = dc.list_background_jobs().await.ok();
+                                    Ok((cancelled, jobs))
                                 }
-                                next_daemon_poll =
-                                    tokio::time::Instant::now() + DAEMON_JOBS_POLL_INTERVAL;
-                                let msg = if cancelled {
-                                    format!("Cancelled daemon job {job_id}")
-                                } else {
-                                    format!("Job {job_id} already finished or missing")
-                                };
-                                state.set_banner(StatusLevel::Info, msg);
-                            }
-                            Err(err) => {
-                                state.set_banner(StatusLevel::Error, err.to_string());
-                            }
-                        }
+                                Err(err) => Err(err.to_string()),
+                            };
+                            drop(
+                                tx.send(AsyncUiMsg::DaemonJobCancelled { job_id, result })
+                                    .await,
+                            );
+                        });
                     }
                 }
                 TuiEffect::CancelActiveTask(kind) => {
@@ -2267,8 +2218,20 @@ pub async fn run_tui(
                     }
                 }
                 TuiEffect::ShutdownDaemon { graceful } => {
-                    if handle_shutdown_daemon_effect(&mut state, backend.as_ref(), graceful).await {
-                        needs_redraw = true;
+                    if let Some(dc) = backend.daemon_control() {
+                        let cur_backend = backend.clone();
+                        let tx = async_ui_tx.clone();
+                        tokio::spawn(async move {
+                            if let Some(outcome) = perform_daemon_shutdown_rpc(
+                                dc.as_ref(),
+                                cur_backend.as_ref(),
+                                graceful,
+                            )
+                            .await
+                            {
+                                drop(tx.send(AsyncUiMsg::DaemonShutdownFinished(outcome)).await);
+                            }
+                        });
                     }
                 }
                 TuiEffect::ProbeSystemPermissions { probe_user_folders } => {
@@ -2427,8 +2390,22 @@ pub async fn run_tui(
                             None
                         }
                     };
+                    let kind_label = format!("{kind:?}");
                     while let Ok(evt) = local_rx.try_recv() {
-                        state.apply_event(evt);
+                        match evt {
+                            CoreEvent::Error(msg) => {
+                                let finish_op = kind
+                                    .busy_op()
+                                    .filter(|&op| !tracker.has_in_flight_busy_op(op));
+                                state.apply_scoped_core_error(
+                                    Some(kind),
+                                    finish_op,
+                                    Some((cmd_module, cmd_feature, &kind_label)),
+                                    msg,
+                                );
+                            }
+                            other => state.apply_event(other),
+                        }
                     }
                     if let Some(Err(err)) = exec_res {
                         let msg = err.to_string();
@@ -2440,7 +2417,7 @@ pub async fn run_tui(
                             state.record_structured_core_error(
                                 cmd_module,
                                 cmd_feature,
-                                &format!("{kind:?}"),
+                                &kind_label,
                                 enriched,
                             );
                         }
@@ -2459,6 +2436,7 @@ pub async fn run_tui(
                     {
                         state.finish_busy(op);
                     }
+                    clear_task_pending_flags(&mut state, kind);
                     if matches!(
                         kind,
                         TaskKind::Clean
@@ -2594,11 +2572,261 @@ pub async fn run_tui(
                     needs_redraw = true;
                 }
                 if applied_update {
-                    detach_stopped_daemon_backend(&mut backend, &mut state).await;
-                    needs_redraw = true;
+                    spawn_detach_stopped_daemon_backend(backend.clone(), &async_ui_tx);
                 }
                 for cmd in crate::app::take_post_event_commands(&mut state) {
                     dispatch_core_command_in_tui(&mut tracker, &mut state, &backend, cmd, &core_tx);
+                }
+                if let Some(stale_days) = crate::app::state::take_post_event_dev_sweep_refresh(&mut state) {
+                    pending_effects.push_back(TuiEffect::InspectDevCacheSweepSteps { stale_days });
+                }
+            }
+            Some(ui_msg) = async_ui_rx.recv() => {
+                needs_redraw = true;
+                match ui_msg {
+                    AsyncUiMsg::CleanerMlFileRead { path, result } => match result {
+                        Ok(xml) => {
+                            let source_label = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("cleanerml.xml")
+                                .to_string();
+                            state.start_busy(BusyOp::CleanerMlImport, None);
+                            tracker.spawn(
+                                backend.clone(),
+                                CoreCommand::ImportCleanerMlXml { source_label, xml },
+                                core_tx.clone(),
+                            );
+                        }
+                        Err(err) => {
+                            state.set_banner(
+                                StatusLevel::Error,
+                                format!("Failed to read {}: {err}", path.display()),
+                            );
+                        }
+                    },
+                    AsyncUiMsg::RulePackFileRead {
+                        path,
+                        dry_run,
+                        result,
+                    } => match result {
+                        Ok(raw_toml) => {
+                            let filename = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("rule_pack.toml")
+                                .to_string();
+                            state.start_busy(BusyOp::CommunityRuleInstall, None);
+                            tracker.spawn(
+                                backend.clone(),
+                                CoreCommand::InstallCommunityRulePack {
+                                    filename,
+                                    raw_toml,
+                                    dry_run,
+                                },
+                                core_tx.clone(),
+                            );
+                        }
+                        Err(err) => {
+                            state.set_banner(
+                                StatusLevel::Error,
+                                format!("Failed to read {}: {err}", path.display()),
+                            );
+                        }
+                    },
+                    AsyncUiMsg::MarkdownReportWritten { path, result } => match result {
+                        Ok(()) => {
+                            state.last_clean_report_path = Some(path.clone());
+                            let msg = tr_pick(
+                                state.language,
+                                &format!("Exported clean report to {}", path.display()),
+                                &format!("Đã xuất báo cáo dọn dẹp tới {}", path.display()),
+                            )
+                            .to_string();
+                            state.set_banner(StatusLevel::Success, msg);
+                        }
+                        Err(err) => {
+                            state.set_banner(StatusLevel::Error, format!("Export failed: {err}"));
+                        }
+                    },
+                    AsyncUiMsg::CleanupPlanWritten { path, result } => match result {
+                        Ok(()) => {
+                            state.last_cleanup_plan_path = Some(path.clone());
+                            let msg = format!("Saved Cleanup Plan JSON to {}", path.display());
+                            state.set_banner(StatusLevel::Success, msg);
+                        }
+                        Err(err) => {
+                            state.set_banner(StatusLevel::Error, err);
+                        }
+                    },
+                    AsyncUiMsg::CleanupPlanVerified { result } => match result {
+                        Ok((plan, ver_res)) => {
+                            let (level, msg) = match ver_res {
+                                Ok(()) => (
+                                    StatusLevel::Success,
+                                    format!(
+                                        "Verified CleanupPlan ({}, {} items)",
+                                        plan.plan_sha256,
+                                        plan.items.len()
+                                    ),
+                                ),
+                                Err(err) => (
+                                    StatusLevel::Warning,
+                                    format!("Plan verification failed: {err}"),
+                                ),
+                            };
+                            state.last_plan_verification = Some(msg.clone());
+                            state.last_cleanup_plan = Some(plan);
+                            state.set_banner(level, msg);
+                        }
+                        Err(err) => {
+                            state.set_banner(
+                                StatusLevel::Error,
+                                format!("Invalid plan JSON: {err}"),
+                            );
+                        }
+                    },
+                    AsyncUiMsg::CleanupScriptEmitted { path, result } => match result {
+                        Ok(None) => {
+                            state.set_banner(
+                                StatusLevel::Warning,
+                                tr(state.language, "running_apps.all_skipped_notice"),
+                            );
+                        }
+                        Ok(Some(skipped)) => {
+                            state.last_emitted_script_path = Some(path.clone());
+                            let mut msg = tr_fmt(
+                                state.language,
+                                "cleaner.emit_script_done",
+                                &[("path", &path.display().to_string())],
+                            );
+                            if skipped > 0 {
+                                msg.push_str(&format!(" ({skipped} skipped)"));
+                            }
+                            state.set_banner(StatusLevel::Success, msg);
+                        }
+                        Err(err) => {
+                            state.set_banner(StatusLevel::Error, err);
+                        }
+                    },
+                    AsyncUiMsg::Winapp2FileRead {
+                        path,
+                        expected_sha256,
+                        dry_run,
+                        result,
+                    } => match result {
+                        Ok(ini_content) => {
+                            let source_label = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("Winapp2.ini")
+                                .to_string();
+                            state.start_busy(
+                                BusyOp::Winapp2Import,
+                                Some(tr(state.language, "winapp2.title").to_string()),
+                            );
+                            tracker.spawn(
+                                backend.clone(),
+                                CoreCommand::ImportWinapp2Ini {
+                                    source_label,
+                                    ini_content,
+                                    expected_sha256,
+                                    dry_run,
+                                },
+                                core_tx.clone(),
+                            );
+                        }
+                        Err(err) => {
+                            state.pending_winapp2_import_path = None;
+                            state.set_banner(
+                                StatusLevel::Error,
+                                format!("Failed to read {}: {err}", path.display()),
+                            );
+                        }
+                    },
+                    AsyncUiMsg::DevSweepStepsInspected(steps) => {
+                        state.dev_sweep_steps = steps;
+                    }
+                    AsyncUiMsg::DaemonJobsRefreshed { status, jobs } => {
+                        state.finish_busy(BusyOp::DaemonControl);
+                        if let Some(info) = status {
+                            state.daemon_status_info = Some(info);
+                        }
+                        match jobs {
+                            Ok(job_list) => {
+                                state.apply_daemon_jobs_snapshot(job_list);
+                                next_daemon_poll =
+                                    tokio::time::Instant::now() + DAEMON_JOBS_POLL_INTERVAL;
+                                let msg = tr_pick(
+                                    state.language,
+                                    &format!(
+                                        "Daemon jobs refreshed ({} total)",
+                                        state.daemon_background_jobs.len()
+                                    ),
+                                    &format!(
+                                        "Đã làm mới tác vụ daemon ({} tác vụ)",
+                                        state.daemon_background_jobs.len()
+                                    ),
+                                )
+                                .to_string();
+                                state.set_banner(StatusLevel::Info, msg);
+                            }
+                            Err(DaemonJobsRefreshError::Failed(err)) => {
+                                state.set_banner(StatusLevel::Error, err);
+                            }
+                            Err(DaemonJobsRefreshError::TimedOut) => {
+                                state.set_banner(
+                                    StatusLevel::Warning,
+                                    "Timed out querying daemon background jobs",
+                                );
+                            }
+                        }
+                    }
+                    AsyncUiMsg::DaemonJobCancelled { job_id, result } => match result {
+                        Ok((cancelled, jobs_opt)) => {
+                            if let Some(jobs) = jobs_opt {
+                                state.apply_daemon_jobs_snapshot(jobs);
+                            }
+                            next_daemon_poll =
+                                tokio::time::Instant::now() + DAEMON_JOBS_POLL_INTERVAL;
+                            let msg = if cancelled {
+                                format!("Cancelled daemon job {job_id}")
+                            } else {
+                                format!("Job {job_id} already finished or missing")
+                            };
+                            state.set_banner(StatusLevel::Info, msg);
+                        }
+                        Err(err) => {
+                            state.set_banner(StatusLevel::Error, err);
+                        }
+                    },
+                    AsyncUiMsg::DaemonShutdownFinished(outcome) => {
+                        apply_daemon_shutdown_outcome(&mut state, outcome);
+                    }
+                    AsyncUiMsg::ForceUpdateBackendPrepared {
+                        repo,
+                        target_package,
+                        local_backend,
+                    } => {
+                        apply_force_update_backend_result(&mut backend, &mut state, local_backend);
+                        tracker.spawn(
+                            backend.clone(),
+                            CoreCommand::ApplyUpdate {
+                                repo,
+                                target_package,
+                                force: true,
+                            },
+                            core_tx.clone(),
+                        );
+                    }
+                    AsyncUiMsg::DaemonBackendDetached { local_backend } => {
+                        if let Some(local) = local_backend {
+                            backend = local;
+                            state.runtime_info = backend.runtime_info();
+                        }
+                        state.daemon_status_info = None;
+                        state.daemon_background_jobs.clear();
+                    }
                 }
             }
             Some(poll_res) = daemon_poll_rx.recv() => {
@@ -2664,6 +2892,56 @@ pub async fn run_tui(
     Ok(())
 }
 
+struct DaemonShutdownOutcome {
+    accepted: bool,
+    detail: Result<String, String>,
+    runtime_info: broomie_core::BackendRuntimeInfo,
+}
+
+async fn perform_daemon_shutdown_rpc(
+    dc: &dyn DaemonControl,
+    backend: &dyn CoreBackend,
+    graceful: bool,
+) -> Option<DaemonShutdownOutcome> {
+    let res = dc.request_shutdown(graceful, !graceful).await;
+    let runtime_info = backend.runtime_info();
+    Some(match res {
+        Ok((accepted, detail)) => DaemonShutdownOutcome {
+            accepted,
+            detail: Ok(detail),
+            runtime_info,
+        },
+        Err(err) => DaemonShutdownOutcome {
+            accepted: false,
+            detail: Err(err.to_string()),
+            runtime_info,
+        },
+    })
+}
+
+fn apply_daemon_shutdown_outcome(state: &mut AppState, outcome: DaemonShutdownOutcome) {
+    state.runtime_info = outcome.runtime_info;
+    match outcome.detail {
+        Ok(detail) => {
+            if outcome.accepted {
+                state.daemon_status_info = None;
+                state.daemon_background_jobs.clear();
+                state.set_banner(StatusLevel::Success, detail);
+            } else {
+                state.set_banner(StatusLevel::Warning, detail);
+            }
+        }
+        Err(err) => {
+            if !matches!(state.runtime_info.mode, BackendMode::Daemon { .. }) {
+                state.daemon_status_info = None;
+                state.daemon_background_jobs.clear();
+            }
+            state.set_banner(StatusLevel::Error, err);
+        }
+    }
+}
+
+#[cfg(test)]
 pub(super) async fn handle_shutdown_daemon_effect(
     state: &mut AppState,
     backend: &dyn CoreBackend,
@@ -2672,27 +2950,11 @@ pub(super) async fn handle_shutdown_daemon_effect(
     let Some(dc) = backend.daemon_control() else {
         return false;
     };
-    match dc.request_shutdown(graceful, !graceful).await {
-        Ok((accepted, detail)) => {
-            state.runtime_info = backend.runtime_info();
-            if accepted {
-                state.daemon_status_info = None;
-                state.daemon_background_jobs.clear();
-                state.set_banner(StatusLevel::Success, detail);
-            } else {
-                state.set_banner(StatusLevel::Warning, detail);
-            }
-            true
-        }
-        Err(err) => {
-            state.runtime_info = backend.runtime_info();
-            if !matches!(state.runtime_info.mode, BackendMode::Daemon { .. }) {
-                state.daemon_status_info = None;
-                state.daemon_background_jobs.clear();
-            }
-            state.set_banner(StatusLevel::Error, err.to_string());
-            true
-        }
+    if let Some(outcome) = perform_daemon_shutdown_rpc(dc.as_ref(), backend, graceful).await {
+        apply_daemon_shutdown_outcome(state, outcome);
+        true
+    } else {
+        false
     }
 }
 
@@ -2734,25 +2996,19 @@ fn render_clean_report_markdown(state: &AppState) -> String {
     lines.join("\n")
 }
 
-async fn refresh_daemon_jobs_silently(
-    backend: &Arc<dyn CoreBackend>,
-    state: &mut AppState,
-) -> bool {
-    let Some(dc) = backend.daemon_control() else {
-        return false;
-    };
-    let result = poll_daemon_jobs_once(dc.as_ref()).await;
-    apply_daemon_jobs_poll_result(state, result)
-}
-
-pub(super) async fn prepare_force_update_backend(
-    backend: &mut Arc<dyn CoreBackend>,
-    state: &mut AppState,
-) {
-    let Some(dc) = backend.daemon_control() else {
-        return;
-    };
-    let proc_backend = SysProcessBackend::new();
+async fn prepare_force_update_backend_only(
+    backend: Arc<dyn CoreBackend>,
+) -> Option<Arc<dyn CoreBackend>> {
+    let dc = backend.daemon_control()?;
+    let proc_backend = tokio::task::spawn_blocking(SysProcessBackend::new)
+        .await
+        .ok();
+    let proc_signaler = proc_backend
+        .as_ref()
+        .map(|p| p as &dyn broomie_core::platform::ProcessSignaler);
+    let proc_inspector = proc_backend
+        .as_ref()
+        .map(|p| p as &dyn broomie_core::platform::ProcessInspector);
     let ep_opt = dc.daemon_endpoint().or_else(|| {
         if matches!(backend.runtime_info().mode, BackendMode::Daemon { .. }) {
             resolve_daemon_endpoint(&backend.paths()).ok()
@@ -2767,7 +3023,7 @@ pub(super) async fn prepare_force_update_backend(
             BackendMode::Standalone => None,
         });
     let prepped = if let Some(ep) = ep_opt.as_ref() {
-        match force_stop_running_daemon(ep, Some(&proc_backend), Some(&proc_backend)).await {
+        match force_stop_running_daemon(ep, proc_signaler, proc_inspector).await {
             Ok(DaemonUpdatePrepOutcome::NotRunning) => false,
             Ok(_) => true,
             Err(err) => {
@@ -2788,14 +3044,9 @@ pub(super) async fn prepare_force_update_backend(
         );
     }
     if let Some(pid) = pid_opt
-        && let Err(err) = ensure_daemon_pid_stopped(
-            ep_opt.as_ref(),
-            pid,
-            true,
-            Some(&proc_backend),
-            Some(&proc_backend),
-        )
-        .await
+        && let Err(err) =
+            ensure_daemon_pid_stopped(ep_opt.as_ref(), pid, true, proc_signaler, proc_inspector)
+                .await
     {
         tracing::debug!(
             %err,
@@ -2803,30 +3054,65 @@ pub(super) async fn prepare_force_update_backend(
             "daemon pid cleanup after force shutdown returned error"
         );
     }
-    if let Ok(local) = RealCoreBackend::new_with_paths(backend.paths()) {
-        *backend = Arc::new(local);
+    let paths = backend.paths();
+    let local: Arc<dyn CoreBackend> =
+        tokio::task::spawn_blocking(move || RealCoreBackend::new_with_paths(paths))
+            .await
+            .ok()?
+            .ok()
+            .map(|l| Arc::new(l) as Arc<dyn CoreBackend>)?;
+    Some(local)
+}
+
+fn apply_force_update_backend_result(
+    backend: &mut Arc<dyn CoreBackend>,
+    state: &mut AppState,
+    local_backend: Option<Arc<dyn CoreBackend>>,
+) {
+    if let Some(local) = local_backend {
+        *backend = local;
         state.runtime_info = backend.runtime_info();
     }
     state.daemon_status_info = None;
     state.daemon_background_jobs.clear();
 }
 
+#[cfg(test)]
+pub(super) async fn prepare_force_update_backend(
+    backend: &mut Arc<dyn CoreBackend>,
+    state: &mut AppState,
+) {
+    if backend.daemon_control().is_none() {
+        return;
+    }
+    let local = prepare_force_update_backend_only(backend.clone()).await;
+    apply_force_update_backend_result(backend, state, local);
+}
+
 /// Validates cleanup items against active-process checks and [`SafetyGuard`] before emitting
 /// an offline cleanup script, matching live cleaner safety semantics.
+#[cfg(test)]
 pub(crate) fn filter_cleanup_script_items(
     state: &AppState,
     items: Vec<CleanItem>,
 ) -> Result<(Vec<CleanItem>, usize), String> {
-    let guard = SafetyGuard::new(&state.paths, state.profile.privilege);
+    filter_cleanup_script_items_with(&state.paths, &state.profile, items)
+}
+
+pub(crate) fn filter_cleanup_script_items_with(
+    paths: &StandardPaths,
+    profile: &PlatformProfile,
+    items: Vec<CleanItem>,
+) -> Result<(Vec<CleanItem>, usize), String> {
+    let guard = SafetyGuard::new(paths, profile.privilege);
     let inspector = SysProcessBackend::new();
-    let is_synthetic_mock_env =
-        state.profile.hostname == "broomie-mock" && !state.paths.home.exists();
+    let is_synthetic_mock_env = profile.hostname == "broomie-mock" && !paths.home.exists();
 
     let mut safe_items = Vec::with_capacity(items.len());
     let mut skipped = 0usize;
 
     for item in items {
-        if item.requires_elevation.is_some() && state.profile.privilege == PrivilegeLevel::User {
+        if item.requires_elevation.is_some() && profile.privilege == PrivilegeLevel::User {
             skipped += 1;
             continue;
         }
@@ -2898,17 +3184,29 @@ pub(crate) fn filter_cleanup_script_items(
     Ok((safe_items, skipped))
 }
 
-async fn detach_stopped_daemon_backend(backend: &mut Arc<dyn CoreBackend>, state: &mut AppState) {
+fn spawn_detach_stopped_daemon_backend(
+    backend: Arc<dyn CoreBackend>,
+    async_ui_tx: &mpsc::Sender<AsyncUiMsg>,
+) {
     let Some(dc) = backend.daemon_control() else {
         return;
     };
-    if dc.daemon_status().await.is_ok() {
-        return;
-    }
-    if let Ok(local) = RealCoreBackend::new_with_paths(backend.paths()) {
-        *backend = Arc::new(local);
-        state.runtime_info = backend.runtime_info();
-    }
-    state.daemon_status_info = None;
-    state.daemon_background_jobs.clear();
+    let tx = async_ui_tx.clone();
+    tokio::spawn(async move {
+        if dc.daemon_status().await.is_ok() {
+            return;
+        }
+        let paths = backend.paths();
+        let local = tokio::task::spawn_blocking(move || RealCoreBackend::new_with_paths(paths))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .map(|l| Arc::new(l) as Arc<dyn CoreBackend>);
+        drop(
+            tx.send(AsyncUiMsg::DaemonBackendDetached {
+                local_backend: local,
+            })
+            .await,
+        );
+    });
 }

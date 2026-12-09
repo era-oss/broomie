@@ -156,9 +156,15 @@ pub async fn run_analyze_detached(
         || args.packages
         || args.btrfs_compsize
         || args.btrfs_qgroups
+        || args.age_days.is_some()
+        || args.flat
+        || args.extensions
+        || args.age_matrix
+        || args.breakdown
+        || args.color_by.is_some()
     {
         return Err(miette!(
-            "--detach cannot be combined with snapshot, --export-ncdu, --export-ncdu2, --import-ncdu2, --packages, or --btrfs-* flags"
+            "--detach cannot be combined with snapshot, --export-ncdu, --export-ncdu2, --import-ncdu2, --packages, --btrfs-*, or view/filter flags (--top, --large, --age-days, --basis, --flat, --extensions, --age-matrix, --breakdown, --color-by)"
         ));
     }
     if let Some(target_uri) = extract_ssh_target_uri(&args.path) {
