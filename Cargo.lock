@@ -771,6 +771,7 @@ dependencies = [
 name = "broomie-i18n"
 version = "1.1.0"
 dependencies = [
+ "broomie-platform",
  "serde",
 ]
 
