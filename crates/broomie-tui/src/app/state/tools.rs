@@ -425,6 +425,7 @@ pub enum DevInfraRow {
     ContainerImage(usize),
     ContainerVolume(usize),
     VmDisk(usize),
+    NixGcRoot(usize),
 }
 
 /// Active subview within Tab `[9] Apps & Upgrades` or `[0] System & Settings`.
@@ -1095,208 +1096,248 @@ impl AppState {
 
     /// Returns flattened selectable rows for `DevSubView::DevInfra` matching search query and sorted by `dev_sort_by`.
     pub fn dev_infra_rows(&self) -> Vec<DevInfraRow> {
-        let Some(inv) = &self.dev_infra else {
-            return Vec::new();
-        };
         let needle = self.search_input.value().trim().to_ascii_lowercase();
         let desc = self.dev_sort_desc;
         let sort_by = self.dev_sort_by;
         let mut rows = Vec::new();
 
-        let mut xcode_indices: Vec<usize> = inv
-            .xcode
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| {
-                needle.is_empty()
-                    || e.name.to_ascii_lowercase().contains(&needle)
-                    || e.path
-                        .to_string_lossy()
-                        .to_ascii_lowercase()
-                        .contains(&needle)
-            })
-            .map(|(idx, _)| idx)
-            .collect();
-        xcode_indices.sort_by(|&ia, &ib| {
-            let a = &inv.xcode.entries[ia];
-            let b = &inv.xcode.entries[ib];
-            let primary = match sort_by {
-                DevSortBy::Size => cmp_dir(a.size_bytes.cmp(&b.size_bytes), desc),
-                DevSortBy::Name | DevSortBy::Risk | DevSortBy::Ecosystem => cmp_dir(
-                    a.name
-                        .to_ascii_lowercase()
-                        .cmp(&b.name.to_ascii_lowercase()),
-                    desc,
-                ),
-            };
-            primary
-                .then_with(|| b.size_bytes.cmp(&a.size_bytes))
-                .then_with(|| ia.cmp(&ib))
-        });
-        rows.extend(xcode_indices.into_iter().map(DevInfraRow::Xcode));
+        if let Some(inv) = &self.dev_infra {
+            let mut xcode_indices: Vec<usize> = inv
+                .xcode
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| {
+                    needle.is_empty()
+                        || e.name.to_ascii_lowercase().contains(&needle)
+                        || e.path
+                            .to_string_lossy()
+                            .to_ascii_lowercase()
+                            .contains(&needle)
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+            xcode_indices.sort_by(|&ia, &ib| {
+                let a = &inv.xcode.entries[ia];
+                let b = &inv.xcode.entries[ib];
+                let primary = match sort_by {
+                    DevSortBy::Size => cmp_dir(a.size_bytes.cmp(&b.size_bytes), desc),
+                    DevSortBy::Name | DevSortBy::Risk | DevSortBy::Ecosystem => cmp_dir(
+                        a.name
+                            .to_ascii_lowercase()
+                            .cmp(&b.name.to_ascii_lowercase()),
+                        desc,
+                    ),
+                };
+                primary
+                    .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+                    .then_with(|| ia.cmp(&ib))
+            });
+            rows.extend(xcode_indices.into_iter().map(DevInfraRow::Xcode));
 
-        let mut android_indices: Vec<usize> = inv
-            .android_gradle
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| {
-                needle.is_empty()
-                    || e.name.to_ascii_lowercase().contains(&needle)
-                    || e.path
-                        .to_string_lossy()
-                        .to_ascii_lowercase()
-                        .contains(&needle)
-            })
-            .map(|(idx, _)| idx)
-            .collect();
-        android_indices.sort_by(|&ia, &ib| {
-            let a = &inv.android_gradle.entries[ia];
-            let b = &inv.android_gradle.entries[ib];
-            let primary = match sort_by {
-                DevSortBy::Size => cmp_dir(a.size_bytes.cmp(&b.size_bytes), desc),
-                DevSortBy::Name | DevSortBy::Risk | DevSortBy::Ecosystem => cmp_dir(
-                    a.name
-                        .to_ascii_lowercase()
-                        .cmp(&b.name.to_ascii_lowercase()),
-                    desc,
-                ),
-            };
-            primary
-                .then_with(|| b.size_bytes.cmp(&a.size_bytes))
-                .then_with(|| ia.cmp(&ib))
-        });
-        rows.extend(android_indices.into_iter().map(DevInfraRow::AndroidGradle));
+            let mut android_indices: Vec<usize> = inv
+                .android_gradle
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| {
+                    needle.is_empty()
+                        || e.name.to_ascii_lowercase().contains(&needle)
+                        || e.path
+                            .to_string_lossy()
+                            .to_ascii_lowercase()
+                            .contains(&needle)
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+            android_indices.sort_by(|&ia, &ib| {
+                let a = &inv.android_gradle.entries[ia];
+                let b = &inv.android_gradle.entries[ib];
+                let primary = match sort_by {
+                    DevSortBy::Size => cmp_dir(a.size_bytes.cmp(&b.size_bytes), desc),
+                    DevSortBy::Name | DevSortBy::Risk | DevSortBy::Ecosystem => cmp_dir(
+                        a.name
+                            .to_ascii_lowercase()
+                            .cmp(&b.name.to_ascii_lowercase()),
+                        desc,
+                    ),
+                };
+                primary
+                    .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+                    .then_with(|| ia.cmp(&ib))
+            });
+            rows.extend(android_indices.into_iter().map(DevInfraRow::AndroidGradle));
 
-        let mut tool_indices: Vec<usize> = inv
-            .toolchains
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| {
-                needle.is_empty()
-                    || e.name.to_ascii_lowercase().contains(&needle)
-                    || e.path
-                        .to_string_lossy()
-                        .to_ascii_lowercase()
-                        .contains(&needle)
-            })
-            .map(|(idx, _)| idx)
-            .collect();
-        tool_indices.sort_by(|&ia, &ib| {
-            let a = &inv.toolchains.entries[ia];
-            let b = &inv.toolchains.entries[ib];
-            let primary = match sort_by {
-                DevSortBy::Size => cmp_dir(a.dedup_bytes.cmp(&b.dedup_bytes), desc),
-                DevSortBy::Name | DevSortBy::Risk | DevSortBy::Ecosystem => cmp_dir(
-                    a.name
-                        .to_ascii_lowercase()
-                        .cmp(&b.name.to_ascii_lowercase()),
-                    desc,
-                ),
-            };
-            primary
-                .then_with(|| b.dedup_bytes.cmp(&a.dedup_bytes))
-                .then_with(|| ia.cmp(&ib))
-        });
-        rows.extend(tool_indices.into_iter().map(DevInfraRow::Toolchain));
+            let mut tool_indices: Vec<usize> = inv
+                .toolchains
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| {
+                    needle.is_empty()
+                        || e.name.to_ascii_lowercase().contains(&needle)
+                        || e.path
+                            .to_string_lossy()
+                            .to_ascii_lowercase()
+                            .contains(&needle)
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+            tool_indices.sort_by(|&ia, &ib| {
+                let a = &inv.toolchains.entries[ia];
+                let b = &inv.toolchains.entries[ib];
+                let primary = match sort_by {
+                    DevSortBy::Size => cmp_dir(a.dedup_bytes.cmp(&b.dedup_bytes), desc),
+                    DevSortBy::Name | DevSortBy::Risk | DevSortBy::Ecosystem => cmp_dir(
+                        a.name
+                            .to_ascii_lowercase()
+                            .cmp(&b.name.to_ascii_lowercase()),
+                        desc,
+                    ),
+                };
+                primary
+                    .then_with(|| b.dedup_bytes.cmp(&a.dedup_bytes))
+                    .then_with(|| ia.cmp(&ib))
+            });
+            rows.extend(tool_indices.into_iter().map(DevInfraRow::Toolchain));
 
-        if inv.containers.runtime.is_some()
-            && (needle.is_empty() || "docker podman container".contains(&needle))
-        {
-            rows.push(DevInfraRow::ContainerSummary);
+            if inv.containers.runtime.is_some()
+                && (needle.is_empty() || "docker podman container".contains(&needle))
+            {
+                rows.push(DevInfraRow::ContainerSummary);
+            }
+
+            let mut img_indices: Vec<usize> = inv
+                .containers
+                .images
+                .iter()
+                .enumerate()
+                .filter(|(_, img)| {
+                    needle.is_empty()
+                        || img.repository.to_ascii_lowercase().contains(&needle)
+                        || img.tag.to_ascii_lowercase().contains(&needle)
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+            img_indices.sort_by(|&ia, &ib| {
+                let a = &inv.containers.images[ia];
+                let b = &inv.containers.images[ib];
+                let primary = match sort_by {
+                    DevSortBy::Size => cmp_dir(a.size_bytes.cmp(&b.size_bytes), desc),
+                    DevSortBy::Name | DevSortBy::Risk | DevSortBy::Ecosystem => cmp_dir(
+                        a.repository
+                            .to_ascii_lowercase()
+                            .cmp(&b.repository.to_ascii_lowercase()),
+                        desc,
+                    ),
+                };
+                primary
+                    .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+                    .then_with(|| ia.cmp(&ib))
+            });
+            rows.extend(img_indices.into_iter().map(DevInfraRow::ContainerImage));
+
+            let mut vol_indices: Vec<usize> = inv
+                .containers
+                .volumes
+                .iter()
+                .enumerate()
+                .filter(|(_, vol)| {
+                    needle.is_empty() || vol.name.to_ascii_lowercase().contains(&needle)
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+            vol_indices.sort_by(|&ia, &ib| {
+                let a = &inv.containers.volumes[ia];
+                let b = &inv.containers.volumes[ib];
+                let primary = match sort_by {
+                    DevSortBy::Size => cmp_dir(a.size_bytes.cmp(&b.size_bytes), desc),
+                    DevSortBy::Name | DevSortBy::Risk | DevSortBy::Ecosystem => cmp_dir(
+                        a.name
+                            .to_ascii_lowercase()
+                            .cmp(&b.name.to_ascii_lowercase()),
+                        desc,
+                    ),
+                };
+                primary
+                    .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+                    .then_with(|| ia.cmp(&ib))
+            });
+            rows.extend(vol_indices.into_iter().map(DevInfraRow::ContainerVolume));
+
+            let mut vm_indices: Vec<usize> = inv
+                .vm_disks
+                .disks
+                .iter()
+                .enumerate()
+                .filter(|(_, disk)| {
+                    needle.is_empty()
+                        || disk.label.to_ascii_lowercase().contains(&needle)
+                        || disk
+                            .path
+                            .to_string_lossy()
+                            .to_ascii_lowercase()
+                            .contains(&needle)
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+            vm_indices.sort_by(|&ia, &ib| {
+                let a = &inv.vm_disks.disks[ia];
+                let b = &inv.vm_disks.disks[ib];
+                let primary = match sort_by {
+                    DevSortBy::Size => cmp_dir(a.physical_bytes.cmp(&b.physical_bytes), desc),
+                    DevSortBy::Name | DevSortBy::Risk | DevSortBy::Ecosystem => cmp_dir(
+                        a.label
+                            .to_ascii_lowercase()
+                            .cmp(&b.label.to_ascii_lowercase()),
+                        desc,
+                    ),
+                };
+                primary
+                    .then_with(|| b.physical_bytes.cmp(&a.physical_bytes))
+                    .then_with(|| ia.cmp(&ib))
+            });
+            rows.extend(vm_indices.into_iter().map(DevInfraRow::VmDisk));
         }
 
-        let mut img_indices: Vec<usize> = inv
-            .containers
-            .images
-            .iter()
-            .enumerate()
-            .filter(|(_, img)| {
-                needle.is_empty()
-                    || img.repository.to_ascii_lowercase().contains(&needle)
-                    || img.tag.to_ascii_lowercase().contains(&needle)
-            })
-            .map(|(idx, _)| idx)
-            .collect();
-        img_indices.sort_by(|&ia, &ib| {
-            let a = &inv.containers.images[ia];
-            let b = &inv.containers.images[ib];
-            let primary = match sort_by {
-                DevSortBy::Size => cmp_dir(a.size_bytes.cmp(&b.size_bytes), desc),
-                DevSortBy::Name | DevSortBy::Risk | DevSortBy::Ecosystem => cmp_dir(
-                    a.repository
-                        .to_ascii_lowercase()
-                        .cmp(&b.repository.to_ascii_lowercase()),
-                    desc,
-                ),
-            };
-            primary
-                .then_with(|| b.size_bytes.cmp(&a.size_bytes))
-                .then_with(|| ia.cmp(&ib))
-        });
-        rows.extend(img_indices.into_iter().map(DevInfraRow::ContainerImage));
-
-        let mut vol_indices: Vec<usize> = inv
-            .containers
-            .volumes
-            .iter()
-            .enumerate()
-            .filter(|(_, vol)| needle.is_empty() || vol.name.to_ascii_lowercase().contains(&needle))
-            .map(|(idx, _)| idx)
-            .collect();
-        vol_indices.sort_by(|&ia, &ib| {
-            let a = &inv.containers.volumes[ia];
-            let b = &inv.containers.volumes[ib];
-            let primary = match sort_by {
-                DevSortBy::Size => cmp_dir(a.size_bytes.cmp(&b.size_bytes), desc),
-                DevSortBy::Name | DevSortBy::Risk | DevSortBy::Ecosystem => cmp_dir(
-                    a.name
-                        .to_ascii_lowercase()
-                        .cmp(&b.name.to_ascii_lowercase()),
-                    desc,
-                ),
-            };
-            primary
-                .then_with(|| b.size_bytes.cmp(&a.size_bytes))
-                .then_with(|| ia.cmp(&ib))
-        });
-        rows.extend(vol_indices.into_iter().map(DevInfraRow::ContainerVolume));
-
-        let mut vm_indices: Vec<usize> = inv
-            .vm_disks
-            .disks
-            .iter()
-            .enumerate()
-            .filter(|(_, disk)| {
-                needle.is_empty()
-                    || disk.label.to_ascii_lowercase().contains(&needle)
-                    || disk
-                        .path
-                        .to_string_lossy()
-                        .to_ascii_lowercase()
-                        .contains(&needle)
-            })
-            .map(|(idx, _)| idx)
-            .collect();
-        vm_indices.sort_by(|&ia, &ib| {
-            let a = &inv.vm_disks.disks[ia];
-            let b = &inv.vm_disks.disks[ib];
-            let primary = match sort_by {
-                DevSortBy::Size => cmp_dir(a.physical_bytes.cmp(&b.physical_bytes), desc),
-                DevSortBy::Name | DevSortBy::Risk | DevSortBy::Ecosystem => cmp_dir(
-                    a.label
-                        .to_ascii_lowercase()
-                        .cmp(&b.label.to_ascii_lowercase()),
-                    desc,
-                ),
-            };
-            primary
-                .then_with(|| b.physical_bytes.cmp(&a.physical_bytes))
-                .then_with(|| ia.cmp(&ib))
-        });
-        rows.extend(vm_indices.into_iter().map(DevInfraRow::VmDisk));
+        if let Some(nix) = &self.nix_gc_roots {
+            let mut nix_indices: Vec<usize> = nix
+                .pins
+                .iter()
+                .enumerate()
+                .filter(|(_, pin)| {
+                    needle.is_empty()
+                        || pin.explanation.to_ascii_lowercase().contains(&needle)
+                        || pin
+                            .target_path
+                            .to_string_lossy()
+                            .to_ascii_lowercase()
+                            .contains(&needle)
+                        || pin.project_dir.as_ref().is_some_and(|p| {
+                            p.to_string_lossy().to_ascii_lowercase().contains(&needle)
+                        })
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+            nix_indices.sort_by(|&ia, &ib| {
+                let a = &nix.pins[ia];
+                let b = &nix.pins[ib];
+                let primary = match sort_by {
+                    DevSortBy::Size => cmp_dir(a.store_bytes.cmp(&b.store_bytes), desc),
+                    DevSortBy::Name | DevSortBy::Risk | DevSortBy::Ecosystem => cmp_dir(
+                        a.target_path
+                            .to_string_lossy()
+                            .to_ascii_lowercase()
+                            .cmp(&b.target_path.to_string_lossy().to_ascii_lowercase()),
+                        desc,
+                    ),
+                };
+                primary
+                    .then_with(|| b.store_bytes.cmp(&a.store_bytes))
+                    .then_with(|| ia.cmp(&ib))
+            });
+            rows.extend(nix_indices.into_iter().map(DevInfraRow::NixGcRoot));
+        }
         rows
     }
 

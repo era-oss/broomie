@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use broomie_core::cleaners::CleanerCategory;
 use broomie_core::monitor::{HealthGrade, SmartCareDeferReason, SystemHealthScore};
 use broomie_core::{DeletionMode, Language};
-use broomie_i18n::{tr, tr_args, tr_fmt, tr_plural_fmt};
+use broomie_i18n::{format_decimal, tr, tr_args, tr_fmt, tr_plural_fmt};
 use rune::{Color, Cx, El, Icon, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
     Button, ButtonSkin, ButtonVariant, ControlSize, Progress, ProgressMetrics, RollingText, State,
@@ -691,6 +691,46 @@ fn render_smart_care_card<S: GuiHost>(
                     ("3", &res.clean_summary.failed_count.to_string()),
                 ],
             ),
+            true,
+        ));
+    }
+
+    if let Some(fc) = &state.disk_forecast
+        && let (Some(mount), Some(days)) = (&fc.soonest_exhaustion_mount, fc.min_days_remaining)
+    {
+        let mut fc_summary = tr_fmt(
+            lang,
+            "gui_m.forecast.soonest",
+            &[("mount", mount), ("days", &format_decimal(lang, days, 1))],
+        );
+        if hero_bytes > 0
+            && let Some(vol) = fc.volumes.iter().find(|v| v.mount_point == *mount)
+        {
+            let est = vol
+                .buy_days_reclaim_estimate
+                .clone()
+                .unwrap_or_else(|| vol.estimate_buy_days(hero_bytes));
+            if let Some(extra) = est.extra_days_gained
+                && extra > 0.0
+            {
+                let buy_txt = tr_fmt(
+                    lang,
+                    "gui_m.forecast.buy_days",
+                    &[
+                        ("days", &format_decimal(lang, extra, 1)),
+                        (
+                            "bytes",
+                            &format_bytes_localized(lang, est.candidate_reclaim_bytes),
+                        ),
+                    ],
+                );
+                fc_summary = format!("{fc_summary} • {buy_txt}");
+            }
+        }
+        smart_body = smart_body.child(kv_row(
+            theme,
+            tr(lang, "gui_m.forecast.title"),
+            fc_summary,
             true,
         ));
     }

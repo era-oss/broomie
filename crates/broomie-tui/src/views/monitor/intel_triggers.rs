@@ -1,3 +1,6 @@
+use broomie_core::Language;
+use broomie_core::analyzer::FleetTransportMode;
+use broomie_core::monitor::{ForecastConfidence, PoolStatus, TriggerMetric};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -507,9 +510,10 @@ pub(super) fn render_triggers_locks_view(frame: &mut Frame<'_>, area: Rect, stat
             let items: Vec<ListItem<'_>> = (start..end)
                 .filter_map(|i| state.trigger_rules.get(i))
                 .map(|r| {
+                    let metric_lbl = format_trigger_metric_label(lang, &r.metric);
                     ListItem::new(Line::from(format!(
-                        "• {} ({} {} {}) -> {}",
-                        r.name, r.metric, r.comparator, r.threshold_value, r.action_kind
+                        "• {} ({metric_lbl} {} {}) -> {}",
+                        r.name, r.comparator, r.threshold_value, r.action_kind
                     )))
                 })
                 .collect();
@@ -527,9 +531,10 @@ pub(super) fn render_triggers_locks_view(frame: &mut Frame<'_>, area: Rect, stat
         if alert_rows > 0 {
             let mut alert_lines = vec![Line::from("")];
             for alert in state.trigger_alerts.iter().rev().take(3) {
+                let metric_lbl = format_trigger_metric_label(lang, alert.metric.as_str());
                 alert_lines.push(Line::from(Span::styled(
                     format!(
-                        "! {} ({:.1} / {:.1}) · {}",
+                        "! {} [{metric_lbl}] ({:.1} / {:.1}) · {}",
                         alert.rule_name,
                         alert.observed_value,
                         alert.threshold_value,
@@ -957,5 +962,362 @@ pub(super) fn append_smart_story_and_homelab_lines(
             format!("  {}", tr(lang, "homelab.remote_empty")),
             palette.muted_style(),
         )));
+    }
+
+    append_disk_forecast_lines(lines, state, palette);
+    append_storage_pools_lines(lines, state, palette);
+    append_fleet_overview_lines(lines, state, palette);
+}
+
+fn format_trigger_metric_label(lang: Language, raw: &str) -> String {
+    match TriggerMetric::from_str_id(raw) {
+        Some(TriggerMetric::DiskDaysRemaining) => {
+            tr(lang, "tui_m.triggers.disk_days_remaining").to_string()
+        }
+        Some(TriggerMetric::CpuPercent) => tr(lang, "triggers.metric_cpu_percent").to_string(),
+        Some(TriggerMetric::RamPercent) => tr(lang, "triggers.metric_ram_percent").to_string(),
+        Some(TriggerMetric::SwapPercent) => tr(lang, "triggers.metric_swap_percent").to_string(),
+        Some(TriggerMetric::DiskFreeGib) => tr(lang, "triggers.metric_disk_free_gib").to_string(),
+        Some(TriggerMetric::NvmeTempCelsius) => tr(lang, "triggers.metric_nvme_temp_c").to_string(),
+        _ => raw.to_string(),
+    }
+}
+
+pub(crate) fn append_disk_forecast_lines(
+    lines: &mut Vec<Line<'static>>,
+    state: &AppState,
+    palette: &ThemePalette,
+) {
+    let lang = state.language;
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        format!("[D] {}", tr(lang, "tui_m.forecast.title")),
+        palette.title_style(),
+    )));
+    let Some(report) = &state.disk_forecast else {
+        lines.push(Line::from(Span::styled(
+            format!("  {}", tr(lang, "tui_m.forecast.empty")),
+            palette.muted_style(),
+        )));
+        return;
+    };
+    if let (Some(mount), Some(days)) = (&report.soonest_exhaustion_mount, report.min_days_remaining)
+    {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  {}",
+                tr_fmt(
+                    lang,
+                    "tui_m.forecast.soonest",
+                    &[("mount", mount), ("days", &format!("{days:.1}"))],
+                )
+            ),
+            Style::default().fg(if days <= 7.0 {
+                palette.danger
+            } else {
+                palette.warning
+            }),
+        )));
+    }
+    let fallback_reclaim_bytes = state
+        .smart_care_report
+        .as_ref()
+        .map(|r| r.safe_reclaimable_bytes)
+        .or_else(|| state.scan_summary.as_ref().map(|s| s.total_bytes))
+        .unwrap_or(0);
+    for vol in report.volumes.iter().take(4) {
+        let conf_lbl = match vol.confidence {
+            ForecastConfidence::High => tr(lang, "tui_m.forecast.conf_high"),
+            ForecastConfidence::Medium => tr(lang, "tui_m.forecast.conf_medium"),
+            ForecastConfidence::Low => tr(lang, "tui_m.forecast.conf_low"),
+        };
+        let eta_lbl = vol
+            .days_remaining
+            .filter(|d| d.is_finite())
+            .map(|d| {
+                tr_fmt(
+                    lang,
+                    "tui_m.forecast.eta_days",
+                    &[("days", &format!("{d:.1}"))],
+                )
+            })
+            .unwrap_or_else(|| tr(lang, "tui_m.forecast.stable").to_string());
+        let rate_str = if vol.daily_growth_bytes >= 0.0 {
+            format!(
+                "+{}/d",
+                format_bytes_for(lang, vol.daily_growth_bytes.round() as u64)
+            )
+        } else {
+            format!(
+                "-{}/d",
+                format_bytes_for(lang, (-vol.daily_growth_bytes).round() as u64)
+            )
+        };
+        lines.push(Line::from(format!(
+            "  {} [{conf_lbl}] · {eta_lbl} ({rate_str}, {} free)",
+            vol.mount_point,
+            format_bytes_for(lang, vol.free_bytes),
+        )));
+        let buy_est = vol.buy_days_reclaim_estimate.clone().or_else(|| {
+            (fallback_reclaim_bytes > 0).then(|| vol.estimate_buy_days(fallback_reclaim_bytes))
+        });
+        if let Some(est) = buy_est
+            && let Some(extra) = est.extra_days_gained
+            && extra > 0.0
+        {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "    ↳ {}",
+                    tr_fmt(
+                        lang,
+                        "tui_m.forecast.buy_days",
+                        &[
+                            ("days", &format!("{extra:.1}")),
+                            (
+                                "bytes",
+                                &format_bytes_for(lang, est.candidate_reclaim_bytes)
+                            ),
+                        ],
+                    )
+                ),
+                Style::default().fg(palette.success),
+            )));
+        }
+        if !vol.top_culprits.is_empty() {
+            lines.push(Line::from(Span::styled(
+                format!("    {}:", tr(lang, "tui_m.forecast.culprits")),
+                palette.muted_style(),
+            )));
+            for culprit in vol.top_culprits.iter().take(3) {
+                let share = culprit
+                    .share_of_growth_percent
+                    .map(|s| format!(" ({s:.0}%)"))
+                    .unwrap_or_default();
+                lines.push(Line::from(format!(
+                    "      • {} [{}] +{}/d{share}",
+                    culprit.dir_path,
+                    culprit.category,
+                    format_bytes_for(lang, culprit.daily_growth_bytes.max(0.0).round() as u64),
+                )));
+            }
+        }
+    }
+}
+
+pub(crate) fn append_storage_pools_lines(
+    lines: &mut Vec<Line<'static>>,
+    state: &AppState,
+    palette: &ThemePalette,
+) {
+    let lang = state.language;
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        format!("[Z] {}", tr(lang, "tui_m.pools.title")),
+        palette.title_style(),
+    )));
+    let Some(report) = &state.pool_health else {
+        lines.push(Line::from(Span::styled(
+            format!("  {}", tr(lang, "tui_m.pools.empty")),
+            palette.muted_style(),
+        )));
+        return;
+    };
+    if report.pools.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!("  {}", tr(lang, "tui_m.pools.empty")),
+            palette.muted_style(),
+        )));
+    }
+    for pool in &report.pools {
+        let cap_pct = if pool.total_bytes > 0 {
+            (pool.used_bytes as f64 / pool.total_bytes as f64) * 100.0
+        } else {
+            0.0
+        };
+        let status_color = match pool.status {
+            PoolStatus::Online => palette.success,
+            PoolStatus::Degraded | PoolStatus::Unknown => palette.warning,
+            PoolStatus::Faulted | PoolStatus::Offline | PoolStatus::Unavailable => palette.danger,
+        };
+        let scrub_str = if pool.scrub_in_progress {
+            tr(lang, "tui_m.pools.scrub_active").to_string()
+        } else if let Some(days) = pool.scrub_age_days {
+            tr_fmt(
+                lang,
+                "tui_m.pools.scrub_days",
+                &[("days", &format!("{days:.0}"))],
+            )
+        } else {
+            "—".to_string()
+        };
+        lines.push(Line::from(vec![
+            Span::raw(format!("  {} [{}] ", pool.name, pool.kind.as_str())),
+            Span::styled(
+                format!("[{}]", pool.status.as_str()),
+                Style::default()
+                    .fg(status_color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(format!(
+                " · {cap_pct:.1}% ({} / {}) · {scrub_str}",
+                format_bytes_for(lang, pool.used_bytes),
+                format_bytes_for(lang, pool.total_bytes),
+            )),
+        ]));
+        if pool.total_errors() > 0 {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "    ! R:{} W:{} C:{}",
+                    pool.read_errors, pool.write_errors, pool.checksum_errors
+                ),
+                Style::default().fg(palette.warning),
+            )));
+        }
+        for warn in &pool.warnings {
+            lines.push(Line::from(Span::styled(
+                format!("    ! {warn}"),
+                Style::default().fg(palette.warning),
+            )));
+        }
+    }
+    if let Some(arc) = &report.zfs_arc {
+        lines.push(Line::from(format!(
+            "  {}",
+            tr_fmt(
+                lang,
+                "tui_m.pools.arc_stats",
+                &[
+                    ("hit", &format!("{:.1}", arc.hit_ratio_percent)),
+                    ("size", &format_bytes_for(lang, arc.size_bytes)),
+                ],
+            )
+        )));
+    }
+    if !report.retention_advisories.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!("  {}:", tr(lang, "tui_m.pools.advisories")),
+            palette.muted_style(),
+        )));
+        for adv in &report.retention_advisories {
+            lines.push(Line::from(format!(
+                "    • {} ({} snaps · {}): {}",
+                adv.pool_name, adv.snapshot_count, adv.recommended_policy, adv.summary
+            )));
+        }
+    }
+    for note in report.notes.iter().take(3) {
+        lines.push(Line::from(Span::styled(
+            format!("  • {note}"),
+            palette.muted_style(),
+        )));
+    }
+}
+
+pub(crate) fn append_fleet_overview_lines(
+    lines: &mut Vec<Line<'static>>,
+    state: &AppState,
+    palette: &ThemePalette,
+) {
+    let lang = state.language;
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        format!("[Y/Q] {}", tr(lang, "tui_m.fleet.title")),
+        palette.title_style(),
+    )));
+    if let Some(report) = &state.fleet_status {
+        lines.push(Line::from(format!(
+            "  {}",
+            tr_fmt(
+                lang,
+                "tui_m.fleet.summary",
+                &[
+                    ("reachable", &report.reachable_hosts.to_string()),
+                    ("total", &report.total_hosts.to_string()),
+                    ("json", &report.structured_json_hosts.to_string()),
+                    ("agentless", &report.agentless_fallback_hosts.to_string()),
+                ],
+            )
+        )));
+        for node in &report.nodes {
+            let mode_lbl = match node.transport_mode {
+                FleetTransportMode::StructuredJson => tr(lang, "tui_m.fleet.mode_json"),
+                FleetTransportMode::AgentlessFallback => tr(lang, "tui_m.fleet.mode_agentless"),
+            };
+            let health_str = node
+                .health_score
+                .map(|s| format!(" · {s}/100"))
+                .unwrap_or_default();
+            let eta_str = node
+                .disk_etas
+                .iter()
+                .filter_map(|e| e.days_remaining.map(|d| (e.mount_point.as_str(), d)))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(m, d)| format!(" · {m} ~{d:.1}d"))
+                .unwrap_or_default();
+            let smart_zfs_str = node
+                .smart_zfs
+                .as_ref()
+                .map(|sz| {
+                    format!(
+                        " · SMART {}/{} ZFS {}/{}",
+                        sz.smart_healthy_disks,
+                        sz.smart_healthy_disks + sz.smart_failing_disks,
+                        sz.zfs_pools_online,
+                        sz.zfs_pools_online + sz.zfs_pools_degraded
+                    )
+                })
+                .unwrap_or_default();
+            let backup_str = node
+                .backup_freshness
+                .as_ref()
+                .map(|bk| {
+                    let lbl = if bk.is_stale {
+                        tr(lang, "tui_m.fleet.backup_stale")
+                    } else {
+                        tr(lang, "tui_m.fleet.backup_fresh")
+                    };
+                    format!(" · {lbl}")
+                })
+                .unwrap_or_default();
+            let prop_cnt = if node.proposals.is_empty() {
+                String::new()
+            } else {
+                format!(" · {} proposals", node.proposals.len())
+            };
+            lines.push(Line::from(format!(
+                "  • {} [{mode_lbl}]{health_str}{eta_str}{smart_zfs_str}{backup_str}{prop_cnt}",
+                node.host_id,
+            )));
+            if let Some(err) = &node.error {
+                lines.push(Line::from(Span::styled(
+                    format!("    ! {err}"),
+                    Style::default().fg(palette.warning),
+                )));
+            }
+        }
+    } else if state.fleet_proposals.is_none() {
+        lines.push(Line::from(Span::styled(
+            format!("  {}", tr(lang, "tui_m.fleet.empty")),
+            palette.muted_style(),
+        )));
+    }
+    if let Some(props) = &state.fleet_proposals {
+        lines.push(Line::from(format!(
+            "  {}",
+            tr_fmt(
+                lang,
+                "tui_m.fleet.proposals_title",
+                &[("count", &props.proposals.len().to_string())],
+            )
+        )));
+        for p in props.proposals.iter().take(5) {
+            lines.push(Line::from(format!(
+                "    • [{}] {} ({}) · {}",
+                p.host_id,
+                p.proposal.summary,
+                format_bytes_for(lang, p.proposal.total_reclaim_bytes),
+                p.proposal.uri
+            )));
+        }
     }
 }

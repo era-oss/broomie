@@ -1067,6 +1067,14 @@ pub enum GuiAction {
     AssessAiModelsVramFit,
     DedupeAllAiModelWeights,
     EvaluateAgentQuotas,
+
+    // Track C & D Smart Surface-Fit (M4 Wave 4C)
+    ForecastDiskExhaustion,
+    InspectStoragePools,
+    InspectNixGcRoots,
+    RunFleetStatus,
+    RunFleetProposals,
+    SetFleetTagFilter(String),
 }
 
 /// Target slot for a native folder-picker dialog.

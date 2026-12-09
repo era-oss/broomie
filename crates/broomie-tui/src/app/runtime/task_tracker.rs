@@ -804,13 +804,13 @@ impl TaskKind {
             | Self::AuditBackups
             | Self::AssessAiModelsVramFit
             | Self::DedupeAiModelWeights
-            | Self::EvaluateAgentQuotas
-            | Self::ForecastDiskExhaustion
-            | Self::InspectStoragePools
-            | Self::InspectNixGcRoots
-            | Self::RunFleetStatus
-            | Self::RunFleetProposals
-            | Self::ImportFleetTargets
+            | Self::EvaluateAgentQuotas => None,
+            Self::ForecastDiskExhaustion => Some(BusyOp::DiskForecast),
+            Self::InspectStoragePools => Some(BusyOp::StoragePools),
+            Self::InspectNixGcRoots => Some(BusyOp::NixGcRoots),
+            Self::RunFleetStatus => Some(BusyOp::FleetStatus),
+            Self::RunFleetProposals => Some(BusyOp::FleetProposals),
+            Self::ImportFleetTargets
             | Self::SyncCommunityRulePack
             | Self::ValidatePolicyCode
             | Self::DiffPolicyCode

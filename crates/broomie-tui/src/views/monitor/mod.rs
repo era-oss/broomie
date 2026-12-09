@@ -19,7 +19,7 @@ use crate::theme::ThemePalette;
 
 /// Renders `[5] Monitor`: `80×24`-safe vertical layout with multi-column CPU core meters,
 mod details;
-mod intel_triggers;
+pub(crate) mod intel_triggers;
 
 use details::{
     render_aggregated_apps, render_bandwidth_view, render_boot_view, render_braille_canvas,
@@ -1187,6 +1187,39 @@ pub(super) fn render_disk_io_panel(frame: &mut Frame<'_>, area: Rect, state: &Ap
             &palette,
         ));
         remaining_smart -= 1;
+    }
+
+    if lines.len() < avail_h
+        && let Some(fc) = &state.disk_forecast
+    {
+        if let (Some(mount), Some(days)) = (&fc.soonest_exhaustion_mount, fc.min_days_remaining) {
+            lines.push(Line::from(Span::styled(
+                truncate_display(
+                    &format!(
+                        "[D] {}",
+                        tr_fmt(
+                            state.language,
+                            "tui_m.forecast.soonest",
+                            &[("mount", mount), ("days", &format!("{days:.1}"))],
+                        )
+                    ),
+                    inner.width as usize,
+                ),
+                Style::default().fg(if days <= 7.0 {
+                    palette.danger
+                } else {
+                    palette.warning
+                }),
+            )));
+        } else if !fc.volumes.is_empty() {
+            lines.push(Line::from(Span::styled(
+                truncate_display(
+                    &format!("[D] {}", tr(state.language, "tui_m.forecast.stable")),
+                    inner.width as usize,
+                ),
+                palette.muted_style(),
+            )));
+        }
     }
 
     if !lines.is_empty() {

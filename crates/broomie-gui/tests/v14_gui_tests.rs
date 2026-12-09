@@ -1258,4 +1258,414 @@ mod rune_ui_tests {
             audit.overflow_elements
         );
     }
+
+    #[test]
+    fn m4_wave4c_surfaces_render_cleanly_en_and_vi_with_zero_overflow() {
+        use broomie_core::analyzer::{
+            FleetBackupFreshnessSummary, FleetCleanupProposalSummary, FleetDiskEtaSummary,
+            FleetNodeProposal, FleetNodeStatus, FleetProposalsReport, FleetSmartZfsSummary,
+            FleetStatusReport, FleetTransportMode, LvmThinVolumeAudit, VolumeSpaceBreakdown,
+            WindowsVolumeAccounting, ZfsArcStats as LensZfsArcStats, ZfsDatasetAccounting,
+            ZfsPoolAccounting, ZfsVolumeAudit,
+        };
+        use broomie_core::cleaners::{NixGcRootPin, NixGcRootPinKind, NixGcRootPinReport};
+        use broomie_core::monitor::{
+            BuyDaysReclaimEstimate, DirGrowthCulprit, DiskForecastReport, ForecastConfidence,
+            PoolHealthReport, PoolKind, PoolStatus, SnapshotRetentionAdvisory, StoragePoolInfo,
+            TriggerActionKind, TriggerComparator, TriggerMetric, VolumeForecast, ZfsArcStats,
+        };
+        use broomie_core::storage::TriggerRuleRecord;
+        use broomie_gui::preview::audit_runtime_layout;
+        use broomie_gui::state::GuiUiMode;
+
+        for lang in [Language::En, Language::Vi] {
+            let mut st = rich_v14_state(lang);
+            st.ui_mode = GuiUiMode::Power;
+            st.apply_event(CoreEvent::DiskForecastReady(Box::new(DiskForecastReport {
+                generated_at: Utc::now(),
+                volumes: vec![VolumeForecast {
+                    mount_point: "/".to_string(),
+                    used_bytes: 180 * 1024 * 1024 * 1024,
+                    total_bytes: 200 * 1024 * 1024 * 1024,
+                    free_bytes: 20 * 1024 * 1024 * 1024,
+                    daily_growth_bytes: 4.0 * 1024.0 * 1024.0 * 1024.0,
+                    theil_sen_daily_bytes: 4.0 * 1024.0 * 1024.0 * 1024.0,
+                    ewma_daily_bytes: 4.0 * 1024.0 * 1024.0 * 1024.0,
+                    days_remaining: Some(5.0),
+                    confidence: ForecastConfidence::High,
+                    sample_count: 14,
+                    span_days: 7.0,
+                    top_culprits: vec![DirGrowthCulprit {
+                        dir_path: "/var/log/journal".to_string(),
+                        category: "Logs".to_string(),
+                        current_bytes: 16 * 1024 * 1024 * 1024,
+                        delta_bytes: 8 * 1024 * 1024 * 1024,
+                        daily_growth_bytes: 2.0 * 1024.0 * 1024.0 * 1024.0,
+                        share_of_growth_percent: Some(50.0),
+                    }],
+                    buy_days_reclaim_estimate: Some(BuyDaysReclaimEstimate {
+                        candidate_reclaim_bytes: 12 * 1024 * 1024 * 1024,
+                        extra_days_gained: Some(3.0),
+                        projected_days_remaining: Some(8.0),
+                    }),
+                }],
+                soonest_exhaustion_mount: Some("/".to_string()),
+                min_days_remaining: Some(5.0),
+            })));
+            st.apply_event(CoreEvent::StoragePoolsInspected(Box::new(
+                PoolHealthReport {
+                    generated_at: Utc::now(),
+                    pools: vec![StoragePoolInfo {
+                        name: "tank".to_string(),
+                        kind: PoolKind::Zfs,
+                        status: PoolStatus::Online,
+                        raw_status: "ONLINE".to_string(),
+                        mount_point: Some("/tank".to_string()),
+                        total_bytes: 4 * 1024 * 1024 * 1024 * 1024,
+                        used_bytes: 2 * 1024 * 1024 * 1024 * 1024,
+                        free_bytes: 2 * 1024 * 1024 * 1024 * 1024,
+                        unallocated_bytes: None,
+                        unallocated_percent: None,
+                        unallocated_space_warning: false,
+                        fragmentation_percent: Some(12.0),
+                        dedup_ratio: Some(1.0),
+                        data_ratio: None,
+                        metadata_ratio: None,
+                        metadata_data_ratio: None,
+                        read_errors: 0,
+                        write_errors: 0,
+                        checksum_errors: 0,
+                        flush_errors: 0,
+                        generation_errors: 0,
+                        scrub_age_days: Some(9.0),
+                        scrub_in_progress: false,
+                        scrub_errors: Some(0),
+                        snapshot_count: Some(24),
+                        warnings: Vec::new(),
+                    }],
+                    zfs_arc: Some(ZfsArcStats {
+                        hits: 900,
+                        misses: 100,
+                        hit_ratio_percent: 90.0,
+                        size_bytes: 4 * 1024 * 1024 * 1024,
+                        max_bytes: Some(8 * 1024 * 1024 * 1024),
+                    }),
+                    retention_advisories: vec![SnapshotRetentionAdvisory {
+                        pool_name: "tank".to_string(),
+                        snapshot_count: 24,
+                        oldest_snapshot_age_days: Some(60.0),
+                        newest_snapshot_age_days: Some(0.5),
+                        total_snapshot_bytes: Some(50 * 1024 * 1024 * 1024),
+                        excess_snapshot_count: 0,
+                        recommended_policy: "frequently=0,hourly=24,daily=14,monthly=3".to_string(),
+                        summary: "Healthy retention profile".to_string(),
+                    }],
+                    notes: Vec::new(),
+                },
+            )));
+            st.apply_event(CoreEvent::NixGcRootsInspected(Box::new(
+                NixGcRootPinReport {
+                    gcroots_dir: PathBuf::from("/nix/var/nix/gcroots/auto"),
+                    pins: vec![NixGcRootPin {
+                        gcroot_link: PathBuf::from("/nix/var/nix/gcroots/auto/abc123"),
+                        target_path: PathBuf::from("/home/dev/proj/.direnv/flake-profile"),
+                        project_dir: Some(PathBuf::from("/home/dev/proj")),
+                        pin_kind: NixGcRootPinKind::Direnv,
+                        store_path: Some(PathBuf::from("/nix/store/000-devshell")),
+                        store_bytes: 1_500_000_000,
+                        target_exists: true,
+                        explanation: "Pinned by .direnv in /home/dev/proj".to_string(),
+                    }],
+                    total_pinned_store_bytes: 1_500_000_000,
+                    dangling_pins: 0,
+                },
+            )));
+            st.apply_event(CoreEvent::FleetStatusReady(Box::new(FleetStatusReport {
+                generated_at: Utc::now(),
+                total_hosts: 2,
+                reachable_hosts: 2,
+                structured_json_hosts: 1,
+                agentless_fallback_hosts: 1,
+                unreachable_hosts: 0,
+                nodes: vec![
+                    FleetNodeStatus {
+                        host_id: "nas-01".to_string(),
+                        ssh_target: "ops@nas-01".to_string(),
+                        tags: vec!["homelab".to_string()],
+                        reachable: true,
+                        transport_mode: FleetTransportMode::StructuredJson,
+                        health_score: Some(92),
+                        smart_zfs: Some(FleetSmartZfsSummary {
+                            smart_healthy_disks: 4,
+                            smart_failing_disks: 0,
+                            zfs_pools_online: 1,
+                            zfs_pools_degraded: 0,
+                            summary_text: None,
+                        }),
+                        backup_freshness: Some(FleetBackupFreshnessSummary {
+                            last_backup_age_hours: Some(3.0),
+                            is_stale: false,
+                            provider: Some("restic".to_string()),
+                        }),
+                        disk_etas: vec![FleetDiskEtaSummary {
+                            mount_point: "/tank".to_string(),
+                            used_bytes: 500,
+                            total_bytes: 1000,
+                            days_remaining: Some(14.0),
+                        }],
+                        proposals: Vec::new(),
+                        remote_scan: None,
+                        error: None,
+                        duration_ms: 120,
+                    },
+                    FleetNodeStatus {
+                        host_id: "edge-02".to_string(),
+                        ssh_target: "ops@edge-02".to_string(),
+                        tags: vec!["edge".to_string()],
+                        reachable: true,
+                        transport_mode: FleetTransportMode::AgentlessFallback,
+                        health_score: None,
+                        smart_zfs: None,
+                        backup_freshness: None,
+                        disk_etas: Vec::new(),
+                        proposals: Vec::new(),
+                        remote_scan: None,
+                        error: None,
+                        duration_ms: 180,
+                    },
+                ],
+                proposals: Vec::new(),
+            })));
+            st.apply_event(CoreEvent::FleetProposalsReady(Box::new(
+                FleetProposalsReport {
+                    generated_at: Utc::now(),
+                    total_hosts: 1,
+                    reachable_hosts: 1,
+                    proposals: vec![FleetNodeProposal {
+                        host_id: "nas-01".to_string(),
+                        proposal: FleetCleanupProposalSummary {
+                            proposal_hash: "deadbeef".to_string(),
+                            uri: "broomie://plan/deadbeef".to_string(),
+                            summary: "Prune old build caches".to_string(),
+                            source_tool: "clean".to_string(),
+                            signature_kind: "blake3_keyed_device".to_string(),
+                            total_reclaim_bytes: 2 * 1024 * 1024 * 1024,
+                            item_count: 5,
+                            expires_at: None,
+                        },
+                    }],
+                    node_errors: Vec::new(),
+                },
+            )));
+            st.volume_space_breakdown = Some(VolumeSpaceBreakdown {
+                mount_point: PathBuf::from("/"),
+                filesystem: "zfs".to_string(),
+                total_bytes: 500_000_000_000,
+                used_bytes: 250_000_000_000,
+                available_bytes: 250_000_000_000,
+                scanned_bytes: 200_000_000_000,
+                zfs_audit: Some(ZfsVolumeAudit {
+                    dataset: ZfsDatasetAccounting {
+                        name: "tank/root".to_string(),
+                        pool: "tank".to_string(),
+                        mountpoint: Some(PathBuf::from("/")),
+                        used_bytes: 250_000_000_000,
+                        referenced_bytes: 220_000_000_000,
+                        used_by_snapshots_bytes: 30_000_000_000,
+                        used_by_dataset_bytes: 210_000_000_000,
+                        used_by_children_bytes: 10_000_000_000,
+                        used_by_refreservation_bytes: 0,
+                        available_bytes: 250_000_000_000,
+                        compressratio: Some(1.35),
+                        origin: None,
+                        is_clone: false,
+                    },
+                    pool: Some(ZfsPoolAccounting {
+                        name: "tank".to_string(),
+                        size_bytes: 500_000_000_000,
+                        alloc_bytes: 250_000_000_000,
+                        free_bytes: 250_000_000_000,
+                        fragmentation_percent: Some(10),
+                        dedup_ratio: Some(1.0),
+                        health: "ONLINE".to_string(),
+                    }),
+                    arc: Some(LensZfsArcStats {
+                        size_bytes: 2_000_000_000,
+                        c_min_bytes: 500_000_000,
+                        c_max_bytes: 4_000_000_000,
+                        hits: 90,
+                        misses: 10,
+                        hit_ratio_percent: 90.0,
+                    }),
+                    sibling_datasets_used_bytes: 0,
+                    clone_shared_bytes: 0,
+                    snapshot_names: vec!["tank/root@daily-1".to_string()],
+                }),
+                lvm_thin_audit: Some(LvmThinVolumeAudit {
+                    vg_name: "vg0".to_string(),
+                    lv_name: "root_lv".to_string(),
+                    pool_name: "thinpool".to_string(),
+                    lv_virtual_bytes: 300_000_000_000,
+                    lv_data_percent: Some(50.0),
+                    lv_physical_allocated_bytes: 150_000_000_000,
+                    pool_physical_bytes: 250_000_000_000,
+                    pool_data_percent: Some(60.0),
+                    pool_data_allocated_bytes: 150_000_000_000,
+                    pool_metadata_bytes: Some(1_000_000_000),
+                    pool_metadata_percent: Some(25.0),
+                    pool_metadata_allocated_bytes: Some(250_000_000),
+                    pool_total_virtual_bytes: 300_000_000_000,
+                    overcommit_ratio: 1.2,
+                    is_overcommitted: true,
+                    sibling_thin_volumes_count: 1,
+                    unmapped_or_snapshot_delta_bytes: 5_000_000_000,
+                }),
+                windows_accounting: Some(WindowsVolumeAccounting {
+                    filesystem: "NTFS".to_string(),
+                    vss_used_bytes: 8_000_000_000,
+                    vss_allocated_bytes: 12_000_000_000,
+                    vss_max_bytes: Some(24_000_000_000),
+                    pagefile_bytes: 4_000_000_000,
+                    hiberfil_bytes: 8_000_000_000,
+                    swapfile_bytes: 512_000_000,
+                    system_paging_total_bytes: 12_512_000_000,
+                    system_paging_unaccounted_bytes: 0,
+                }),
+                ..VolumeSpaceBreakdown::default()
+            });
+            st.trigger_rules = vec![TriggerRuleRecord {
+                id: "r-eta".to_string(),
+                name: "Low ETA".to_string(),
+                enabled: true,
+                metric: TriggerMetric::DiskDaysRemaining.as_str().to_string(),
+                comparator: TriggerComparator::Lte.as_str().to_string(),
+                threshold_value: 7.0,
+                sustained_secs: 60,
+                action_kind: TriggerActionKind::OsNotification.as_str().to_string(),
+                action_target: None,
+                cooldown_secs: 300,
+                last_triggered_ms: None,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            }];
+            st.trigger_alerts = vec![broomie_core::monitor::TriggerAlertEvent {
+                id: "r-eta:1".to_string(),
+                rule_id: "r-eta".to_string(),
+                rule_name: "Low ETA".to_string(),
+                metric: TriggerMetric::DiskDaysRemaining,
+                comparator: TriggerComparator::Lte,
+                observed_value: 5.0,
+                threshold_value: 7.0,
+                action_kind: TriggerActionKind::OsNotification,
+                action_target: None,
+                triggered_at: Utc::now(),
+                title: "Low ETA".to_string(),
+                detail: "5.0 <= 7.0 days".to_string(),
+            }];
+            st.triggers_modal_open = true;
+
+            let mut rt = new_headless_runtime(st, (1320.0, 960.0));
+
+            // 1. Monitor Overview (Disk Forecast)
+            rt.update(|s, _tx| {
+                s.section = GuiSection::Monitor;
+                s.monitor_subview = MonitorSubView::Overview;
+            });
+            rt.frame(0.0);
+            assert!(rt.find("monitor-disk-forecast-card").is_some());
+            assert!(rt.find("monitor-forecast-vol-0").is_some());
+            let audit = audit_runtime_layout(&rt, (1320.0, 960.0));
+            assert!(
+                audit.overflow_elements.is_empty(),
+                "{:?}",
+                audit.overflow_elements
+            );
+            assert!(
+                audit.debug_leak_texts.is_empty(),
+                "{:?}",
+                audit.debug_leak_texts
+            );
+
+            // 2. Monitor Processes (DiskDaysRemaining Trigger selector)
+            rt.update(|s, _tx| s.monitor_subview = MonitorSubView::Processes);
+            rt.frame(0.0);
+            assert!(rt.find("monitor-triggers-card").is_some());
+            assert!(rt.find("trigger-draft-metric").is_some());
+
+            // 3. Monitor Hardware (Storage Pools)
+            rt.update(|s, _tx| s.monitor_subview = MonitorSubView::Hardware);
+            rt.frame(0.0);
+            assert!(rt.find("monitor-storage-pools-card").is_some());
+            assert!(rt.find("monitor-pool-0").is_some());
+            let audit = audit_runtime_layout(&rt, (1320.0, 960.0));
+            assert!(
+                audit.overflow_elements.is_empty(),
+                "{:?}",
+                audit.overflow_elements
+            );
+            assert!(
+                audit.debug_leak_texts.is_empty(),
+                "{:?}",
+                audit.debug_leak_texts
+            );
+
+            // 4. Monitor NetworkBoot (Fleet Overview)
+            rt.update(|s, _tx| s.monitor_subview = MonitorSubView::NetworkBoot);
+            rt.frame(0.0);
+            assert!(rt.find("disk-fleet-overview-card").is_some());
+            assert!(rt.find("fleet-node-0").is_some());
+            assert!(rt.find("fleet-node-1").is_some());
+            let audit = audit_runtime_layout(&rt, (1320.0, 960.0));
+            assert!(
+                audit.overflow_elements.is_empty(),
+                "{:?}",
+                audit.overflow_elements
+            );
+            assert!(
+                audit.debug_leak_texts.is_empty(),
+                "{:?}",
+                audit.debug_leak_texts
+            );
+
+            // 5. Disk Insights (3-OS Space Lens + Forecast + Pools + Fleet)
+            rt.update(|s, _tx| {
+                s.section = GuiSection::Disk;
+                s.disk_subview = broomie_gui::state::DiskSubView::Insights;
+            });
+            rt.frame(0.0);
+            assert!(rt.find("disk-volume-breakdown-card").is_some());
+            assert!(rt.find("fleet-proposal-0").is_some());
+            let audit = audit_runtime_layout(&rt, (1320.0, 960.0));
+            assert!(
+                audit.overflow_elements.is_empty(),
+                "{:?}",
+                audit.overflow_elements
+            );
+            assert!(
+                audit.debug_leak_texts.is_empty(),
+                "{:?}",
+                audit.debug_leak_texts
+            );
+
+            // 6. DevCaches DevInfra (Nix GC Roots)
+            rt.update(|s, _tx| {
+                s.section = GuiSection::DevCaches;
+                s.dev_caches_subview = broomie_gui::state::DevCachesSubView::DevInfra;
+            });
+            rt.frame(0.0);
+            assert!(rt.find("dev-infra-nix-gcroots-card").is_some());
+            assert!(rt.find("dev-infra-nix-pin-0").is_some());
+            let audit = audit_runtime_layout(&rt, (1320.0, 960.0));
+            assert!(
+                audit.overflow_elements.is_empty(),
+                "{:?}",
+                audit.overflow_elements
+            );
+            assert!(
+                audit.debug_leak_texts.is_empty(),
+                "{:?}",
+                audit.debug_leak_texts
+            );
+        }
+    }
 }

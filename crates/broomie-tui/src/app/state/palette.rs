@@ -404,6 +404,36 @@ fn localized_palette_commands(lang: Language) -> Vec<PaletteCommand> {
             action: Action::ScanDevInfra,
         },
         PaletteCommand {
+            id: "dev.nix_gcroots",
+            label: tr(lang, "tui_m.nix.title"),
+            hint: "N",
+            action: Action::InspectNixGcRoots,
+        },
+        PaletteCommand {
+            id: "monitor.disk_forecast",
+            label: tr(lang, "tui_m.forecast.title"),
+            hint: "D",
+            action: Action::ForecastDiskExhaustion,
+        },
+        PaletteCommand {
+            id: "monitor.storage_pools",
+            label: tr(lang, "tui_m.pools.title"),
+            hint: "Z",
+            action: Action::InspectStoragePools,
+        },
+        PaletteCommand {
+            id: "homelab.fleet_status",
+            label: tr(lang, "tui_m.fleet.title"),
+            hint: "Y",
+            action: Action::RunFleetStatus,
+        },
+        PaletteCommand {
+            id: "homelab.fleet_proposals",
+            label: tr(lang, "tui_m.fleet.proposals_action"),
+            hint: "Q",
+            action: Action::RunFleetProposals,
+        },
+        PaletteCommand {
             id: "tools.persistence",
             label: tr(lang, "persistence.title"),
             hint: "",

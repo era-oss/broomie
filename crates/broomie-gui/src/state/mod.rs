@@ -26,28 +26,29 @@ use broomie_core::analyzer::{
     AppRemnant, BatchUninstallItem, BatchUninstallReport, BrokenFilesReport, BrowserExtensionInfo,
     BtrfsCompsizeReport, CollectorBasket, ConfigReference, DiskColorMode, DiskSizeBasis,
     DiskSnapshotDiff, DiskTreeNode, DiskTreeScanExtras, DuplicateReport,
-    FilenameSanitizeApplyResult, FilenameSanitizeReport, HiddenSpaceInsight, HygieneScanReport,
-    InstallDiffReport, InstallSnapshot, InstalledApp, LargeFileEntry, MachineBundle,
-    MachineBundleDiff, McpSecretMigrationResult, McpSecurityReport, MediaDuplicateReport,
-    MediaElfHygieneReport, OrphanedAppEntry, OutdatedReport, PackageOwnershipReport,
-    PersistenceAuditReport, PrivacyPermissionsReport, PupScanReport, RemoteSshScanReport,
-    SecretHygieneReport, SmartSelectStrategy, StartupEntry, UpgradePlan, VolumeSpaceBreakdown,
-    WorktreeReflinkReport, ZeroLossDedupeReport,
+    FilenameSanitizeApplyResult, FilenameSanitizeReport, FleetProposalsReport, FleetStatusReport,
+    HiddenSpaceInsight, HygieneScanReport, InstallDiffReport, InstallSnapshot, InstalledApp,
+    LargeFileEntry, MachineBundle, MachineBundleDiff, McpSecretMigrationResult, McpSecurityReport,
+    MediaDuplicateReport, MediaElfHygieneReport, OrphanedAppEntry, OutdatedReport,
+    PackageOwnershipReport, PersistenceAuditReport, PrivacyPermissionsReport, PupScanReport,
+    RemoteSshScanReport, SecretHygieneReport, SmartSelectStrategy, StartupEntry, UpgradePlan,
+    VolumeSpaceBreakdown, WorktreeReflinkReport, ZeroLossDedupeReport,
 };
 use broomie_core::cleaners::privacy::{FileMetadataReport, MetadataScrubResult, OsTraceEntry};
 use broomie_core::cleaners::{
     AgentStorageReport, AiModelInventory, AiModelReflinkDedupeReport, CleanItem,
     CleanerMlImportReport, CloudStorageSummary, DomainStorageEntry, GitHygieneReport,
-    GitOptimizeSummary, GitRepoOptimizePreset, Winapp2ImportReport, WipeFreeSpaceReport,
+    GitOptimizeSummary, GitRepoOptimizePreset, NixGcRootPinReport, Winapp2ImportReport,
+    WipeFreeSpaceReport,
 };
 use broomie_core::monitor::{
     AgentQuotaReport, AgentTreeSnapshot, AgentUsageReport, AggregatedAppGroup, BackupHealthReport,
-    BootProfileReport, CausalForensicsGraph, DeepSensorsSnapshot, EcmpTracerouteReport,
-    HardwareHealthSnapshot, JunkReport, McpFirewallReport, NetworkAnomalyAlert,
-    NetworkTimelineReport, PcapInspectReport, ProBalancePassReport, ProcessBandwidthSnapshot,
-    ProcessSocketSummary, ReapReport, ResourceSnapshot, SentinelStatus, SmartCareContextEvaluation,
-    SmartPredictiveReport, SmartStoryReport, SmartTrendDelta, SsdTrimAndBenchmarkReport,
-    TimerStatus, TriggerAlertEvent,
+    BootProfileReport, CausalForensicsGraph, DeepSensorsSnapshot, DiskForecastReport,
+    EcmpTracerouteReport, HardwareHealthSnapshot, JunkReport, McpFirewallReport,
+    NetworkAnomalyAlert, NetworkTimelineReport, PcapInspectReport, PoolHealthReport,
+    ProBalancePassReport, ProcessBandwidthSnapshot, ProcessSocketSummary, ReapReport,
+    ResourceSnapshot, SentinelStatus, SmartCareContextEvaluation, SmartPredictiveReport,
+    SmartStoryReport, SmartTrendDelta, SsdTrimAndBenchmarkReport, TimerStatus, TriggerAlertEvent,
 };
 use broomie_core::platform::{
     CloudProvider, ElevationPassword, FileLockReport, MountedVolumeInfo, PickedWindowTarget,
@@ -700,6 +701,14 @@ pub struct GuiState {
     pub prometheus_bind_draft: String,
     pub prometheus_metrics_text: Option<String>,
 
+    // M4 Track C & D state
+    pub disk_forecast: Option<Box<DiskForecastReport>>,
+    pub pool_health: Option<Box<PoolHealthReport>>,
+    pub nix_gc_roots: Option<Box<NixGcRootPinReport>>,
+    pub fleet_status: Option<Box<FleetStatusReport>>,
+    pub fleet_proposals: Option<Box<FleetProposalsReport>>,
+    pub fleet_tag_filter: String,
+
     // Diagnostics & Toasts
     pub diagnostic_logs: Vec<DiagnosticEntry>,
     pub log_filter: GuiLogFilter,
@@ -1263,6 +1272,12 @@ impl GuiState {
             ecmp_report: None,
             prometheus_bind_draft,
             prometheus_metrics_text: None,
+            disk_forecast: None,
+            pool_health: None,
+            nix_gc_roots: None,
+            fleet_status: None,
+            fleet_proposals: None,
+            fleet_tag_filter: String::new(),
             diagnostic_logs: Vec::new(),
             log_filter: GuiLogFilter::default(),
             log_session_filter: GuiLogSessionFilter::default(),

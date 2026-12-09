@@ -9,10 +9,11 @@ use std::sync::OnceLock;
 
 use broomie_core::monitor::{
     AlertSeverity, BandwidthCaptureMode, BootPhaseKind, BootProfileReport, DeepSensorsSnapshot,
-    DiskSmartHealth, DiskStats, EnergyImpactTier, HardwareHealthSnapshot, HealthGrade,
-    NetworkAnomalyKind, ProcessBandwidthSnapshot, ProcessSocketSummary, PsiResourceMetrics,
-    ResourceSnapshot, ServicePortCatalog, SmartHealthGrade, SmartPredictiveReport, SmartProtocol,
-    SmartTrendDelta, SystemHealthScore, TriggerActionKind, TriggerComparator, TriggerMetric,
+    DiskSmartHealth, DiskStats, EnergyImpactTier, ForecastConfidence, HardwareHealthSnapshot,
+    HealthGrade, NetworkAnomalyKind, PoolStatus, ProcessBandwidthSnapshot, ProcessSocketSummary,
+    PsiResourceMetrics, ResourceSnapshot, ServicePortCatalog, SmartHealthGrade,
+    SmartPredictiveReport, SmartProtocol, SmartTrendDelta, SystemHealthScore, TriggerActionKind,
+    TriggerComparator, TriggerMetric,
 };
 use broomie_core::{ExplainerKind, Language};
 use broomie_i18n::{format_decimal, format_number, tr, tr_fmt, tr_plural_fmt};
@@ -162,7 +163,8 @@ pub fn render<S: GuiHost>(
                     .child(render_summary_strip(theme, lang, res, health.as_ref()))
                     .child(render_charts_row::<S>(state, theme, lang, res))
                     .child(render_compute_memory_thermals::<S>(state, theme, lang, res))
-                    .child(render_disks_section(theme, lang, &res.disks));
+                    .child(render_disks_section(theme, lang, &res.disks))
+                    .child(render_disk_forecast_section(state, theme, lang, dispatch));
             } else if is_initial_loading {
                 root_col = root_col
                     .child(skeleton_kpi_row(
@@ -275,12 +277,17 @@ pub fn render<S: GuiHost>(
                         dispatch,
                     ));
                 }
+                root_col =
+                    root_col.child(render_storage_pools_section(state, theme, lang, dispatch));
                 root_col = root_col.child(render_deep_sensors_section(
                     theme,
                     lang,
                     state.deep_sensors.as_ref(),
                     dispatch,
                 ));
+            } else {
+                root_col =
+                    root_col.child(render_storage_pools_section(state, theme, lang, dispatch));
             }
         }
         MonitorSubView::NetworkBoot => {
@@ -291,6 +298,9 @@ pub fn render<S: GuiHost>(
                 .child(render_ecmp_traceroute_section(state, theme, lang, dispatch))
                 .child(render_prometheus_metrics_section(
                     state, theme, lang, dispatch,
+                ))
+                .child(crate::views::disk::render_fleet_overview_card(
+                    state, theme, dispatch,
                 ))
                 .child(render_network_time_machine_section(
                     state, theme, lang, dispatch,
@@ -2921,6 +2931,7 @@ fn render_triggers_panel<S: GuiHost>(
 
     let mut body = col().w_full().gap(8.0);
     for (i, alert) in state.trigger_alerts.iter().rev().take(5).enumerate() {
+        let metric_lbl = format_trigger_metric_label(lang, alert.metric.as_str());
         body = body.child(callout_banner(
             theme,
             &format!("trigger-alert-{i}"),
@@ -2930,7 +2941,7 @@ fn render_triggers_panel<S: GuiHost>(
                 "triggers.alert_banner",
                 &[
                     ("name", &alert.rule_name),
-                    ("metric", alert.metric.as_str()),
+                    ("metric", &metric_lbl),
                     ("value", &format!("{:.1}", alert.observed_value)),
                 ],
             ),
@@ -2947,6 +2958,7 @@ fn render_triggers_panel<S: GuiHost>(
             tr(lang, "triggers.metric_ram_percent"),
             tr(lang, "triggers.metric_swap_percent"),
             tr(lang, "triggers.metric_disk_free_gib"),
+            tr(lang, "gui_m.triggers.metric_disk_days_remaining"),
             tr(lang, "triggers.metric_nvme_temp_c"),
         ];
         let metrics = [
@@ -2954,6 +2966,7 @@ fn render_triggers_panel<S: GuiHost>(
             TriggerMetric::RamPercent,
             TriggerMetric::SwapPercent,
             TriggerMetric::DiskFreeGib,
+            TriggerMetric::DiskDaysRemaining,
             TriggerMetric::NvmeTempCelsius,
         ];
         let metric_idx = metrics
@@ -3146,6 +3159,7 @@ fn render_triggers_panel<S: GuiHost>(
         } else {
             for (i, r) in state.trigger_rules.iter().enumerate() {
                 let id = r.id.clone();
+                let metric_lbl = format_trigger_metric_label(lang, &r.metric);
                 body = body.child(
                     row()
                         .key(format!("trigger-rule-{i}"))
@@ -3158,7 +3172,7 @@ fn render_triggers_panel<S: GuiHost>(
                         .child(text(&r.name).font(k.ty.small_medium).color(k.c.text_base))
                         .child(neutral_badge(
                             theme,
-                            format!("{} {} {}", r.metric, r.comparator, r.threshold_value),
+                            format!("{metric_lbl} {} {}", r.comparator, r.threshold_value),
                         ))
                         .child(neutral_badge(theme, &r.action_kind))
                         .child(spacer())
@@ -4021,6 +4035,403 @@ fn render_status_progress(
         .show_value()
         .build(&bar_kit)
         .key(key.to_string())
+}
+
+fn format_trigger_metric_label(lang: Language, raw: &str) -> String {
+    match TriggerMetric::from_str_id(raw) {
+        Some(TriggerMetric::DiskDaysRemaining) => {
+            tr(lang, "gui_m.triggers.metric_disk_days_remaining").to_string()
+        }
+        Some(TriggerMetric::CpuPercent) => tr(lang, "triggers.metric_cpu_percent").to_string(),
+        Some(TriggerMetric::RamPercent) => tr(lang, "triggers.metric_ram_percent").to_string(),
+        Some(TriggerMetric::SwapPercent) => tr(lang, "triggers.metric_swap_percent").to_string(),
+        Some(TriggerMetric::DiskFreeGib) => tr(lang, "triggers.metric_disk_free_gib").to_string(),
+        Some(TriggerMetric::NvmeTempCelsius) => tr(lang, "triggers.metric_nvme_temp_c").to_string(),
+        _ => raw.to_string(),
+    }
+}
+
+pub(crate) fn render_disk_forecast_section<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::ForecastDiskExhaustion);
+        })
+        .build(k)
+        .key("monitor-forecast-refresh-btn");
+
+    let mut body = col().w_full().min_w(0.0).gap(8.0);
+    let Some(report) = &state.disk_forecast else {
+        body = body.child(
+            text(tr(lang, "gui_m.forecast.empty"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap(),
+        );
+        return section_card(
+            theme,
+            "monitor-disk-forecast-card",
+            tr(lang, "gui_m.forecast.title"),
+            Some(tr(lang, "gui_m.forecast.subtitle").to_string()),
+            Some(k.c.info.fg),
+            None,
+            vec![refresh_btn],
+            body,
+        );
+    };
+
+    if let (Some(mount), Some(days)) = (&report.soonest_exhaustion_mount, report.min_days_remaining)
+    {
+        let tone = if days <= 7.0 { k.c.danger } else { k.c.warning };
+        body = body.child(callout_banner(
+            theme,
+            "monitor-forecast-soonest",
+            tr(lang, "gui_m.forecast.title"),
+            tr_fmt(
+                lang,
+                "gui_m.forecast.soonest",
+                &[("mount", mount), ("days", &format_decimal(lang, days, 1))],
+            ),
+            tone.fg,
+            tone.bg,
+            tone.border,
+            Vec::new(),
+        ));
+    }
+
+    let fallback_reclaim_bytes = state
+        .smart_care_report
+        .as_ref()
+        .map(|r| r.safe_reclaimable_bytes)
+        .or_else(|| state.scan_summary.as_ref().map(|s| s.total_bytes))
+        .unwrap_or(0);
+
+    for (vidx, vol) in report.volumes.iter().take(4).enumerate() {
+        let conf_lbl = match vol.confidence {
+            ForecastConfidence::High => tr(lang, "gui_m.forecast.conf_high"),
+            ForecastConfidence::Medium => tr(lang, "gui_m.forecast.conf_medium"),
+            ForecastConfidence::Low => tr(lang, "gui_m.forecast.conf_low"),
+        };
+        let conf_tone = match vol.confidence {
+            ForecastConfidence::High => k.c.success,
+            ForecastConfidence::Medium => k.c.info,
+            ForecastConfidence::Low => k.c.warning,
+        };
+        let eta_lbl = vol
+            .days_remaining
+            .filter(|d| d.is_finite())
+            .map(|d| {
+                tr_fmt(
+                    lang,
+                    "gui_m.forecast.eta_days",
+                    &[("days", &format_decimal(lang, d, 1))],
+                )
+            })
+            .unwrap_or_else(|| tr(lang, "gui_m.forecast.stable").to_string());
+        let rate_str = if vol.daily_growth_bytes >= 0.0 {
+            format!(
+                "+{}/d",
+                format_bytes_localized(lang, vol.daily_growth_bytes.round() as u64)
+            )
+        } else {
+            format!(
+                "-{}/d",
+                format_bytes_localized(lang, (-vol.daily_growth_bytes).round() as u64)
+            )
+        };
+
+        let mut vcol = col()
+            .key(format!("monitor-forecast-vol-{vidx}"))
+            .w_full()
+            .min_w(0.0)
+            .padding(8.0)
+            .gap(4.0)
+            .radius(k.radius.xs)
+            .fill(k.c.layer_02)
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .center_y()
+                    .child(
+                        text(&vol.mount_point)
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_base),
+                    )
+                    .child(status_pill(
+                        theme,
+                        conf_lbl,
+                        conf_tone.fg,
+                        conf_tone.bg,
+                        conf_tone.border,
+                    ))
+                    .child(neutral_badge(theme, eta_lbl))
+                    .child(spacer())
+                    .child(
+                        text(format!(
+                            "{rate_str} • {} {}",
+                            format_bytes_localized(lang, vol.free_bytes),
+                            tr(lang, "monitor.free_short"),
+                        ))
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_muted),
+                    ),
+            );
+
+        let buy_est = vol.buy_days_reclaim_estimate.clone().or_else(|| {
+            (fallback_reclaim_bytes > 0).then(|| vol.estimate_buy_days(fallback_reclaim_bytes))
+        });
+        if let Some(est) = buy_est
+            && let Some(extra) = est.extra_days_gained
+            && extra > 0.0
+        {
+            vcol = vcol.child(
+                text(tr_fmt(
+                    lang,
+                    "gui_m.forecast.buy_days",
+                    &[
+                        ("days", &format_decimal(lang, extra, 1)),
+                        (
+                            "bytes",
+                            &format_bytes_localized(lang, est.candidate_reclaim_bytes),
+                        ),
+                    ],
+                ))
+                .font(k.ty.small)
+                .color(k.c.success.fg)
+                .wrap(),
+            );
+        }
+
+        if !vol.top_culprits.is_empty() {
+            vcol = vcol.child(
+                text(tr(lang, "gui_m.forecast.culprits"))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted),
+            );
+            for (cidx, c) in vol.top_culprits.iter().take(3).enumerate() {
+                let share = c
+                    .share_of_growth_percent
+                    .map(|s| format!(" ({s:.0}%)"))
+                    .unwrap_or_default();
+                vcol = vcol.child(
+                    kv_row(
+                        theme,
+                        &c.dir_path,
+                        format!(
+                            "{} • +{}/d{share}",
+                            c.category,
+                            format_bytes_localized(
+                                lang,
+                                c.daily_growth_bytes.max(0.0).round() as u64,
+                            ),
+                        ),
+                        true,
+                    )
+                    .key(format!("forecast-culprit-{vidx}-{cidx}")),
+                );
+            }
+        }
+        body = body.child(vcol);
+    }
+
+    section_card(
+        theme,
+        "monitor-disk-forecast-card",
+        tr(lang, "gui_m.forecast.title"),
+        Some(tr(lang, "gui_m.forecast.subtitle").to_string()),
+        Some(k.c.info.fg),
+        None,
+        vec![refresh_btn],
+        body,
+    )
+}
+
+pub(crate) fn render_storage_pools_section<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::InspectStoragePools);
+        })
+        .build(k)
+        .key("monitor-pools-refresh-btn");
+
+    let mut body = col().w_full().min_w(0.0).gap(8.0);
+    let Some(report) = &state.pool_health else {
+        body = body.child(
+            text(tr(lang, "gui_m.pools.empty"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap(),
+        );
+        return section_card(
+            theme,
+            "monitor-storage-pools-card",
+            tr(lang, "gui_m.pools.title"),
+            Some(tr(lang, "gui_m.pools.subtitle").to_string()),
+            Some(k.c.info.fg),
+            None,
+            vec![refresh_btn],
+            body,
+        );
+    };
+
+    if report.pools.is_empty() {
+        body = body.child(
+            text(tr(lang, "gui_m.pools.empty"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap(),
+        );
+    }
+
+    for (pidx, pool) in report.pools.iter().enumerate() {
+        let cap_pct = if pool.total_bytes > 0 {
+            (pool.used_bytes as f64 / pool.total_bytes as f64) * 100.0
+        } else {
+            0.0
+        };
+        let status_tone = match pool.status {
+            PoolStatus::Online => k.c.success,
+            PoolStatus::Degraded | PoolStatus::Unknown => k.c.warning,
+            PoolStatus::Faulted | PoolStatus::Offline | PoolStatus::Unavailable => k.c.danger,
+        };
+        let scrub_lbl = if pool.scrub_in_progress {
+            tr(lang, "gui_m.pools.scrub_active").to_string()
+        } else if let Some(days) = pool.scrub_age_days {
+            tr_fmt(
+                lang,
+                "gui_m.pools.scrub_days",
+                &[("days", &format_decimal(lang, days, 0))],
+            )
+        } else {
+            "—".to_string()
+        };
+
+        let mut pcol = col()
+            .key(format!("monitor-pool-{pidx}"))
+            .w_full()
+            .min_w(0.0)
+            .padding(8.0)
+            .gap(4.0)
+            .radius(k.radius.xs)
+            .fill(k.c.layer_02)
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .center_y()
+                    .child(
+                        text(&pool.name)
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_base),
+                    )
+                    .child(neutral_badge(theme, pool.kind.as_str()))
+                    .child(status_pill(
+                        theme,
+                        pool.status.as_str(),
+                        status_tone.fg,
+                        status_tone.bg,
+                        status_tone.border,
+                    ))
+                    .child(spacer())
+                    .child(
+                        text(format!(
+                            "{:.1}% ({} / {}) • {scrub_lbl}",
+                            cap_pct,
+                            format_bytes_localized(lang, pool.used_bytes),
+                            format_bytes_localized(lang, pool.total_bytes),
+                        ))
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_muted),
+                    ),
+            );
+        if pool.total_errors() > 0 {
+            pcol = pcol.child(
+                text(format!(
+                    "R:{} W:{} C:{}",
+                    pool.read_errors, pool.write_errors, pool.checksum_errors
+                ))
+                .font(k.ty.small)
+                .color(k.c.warning.fg),
+            );
+        }
+        for warn in &pool.warnings {
+            pcol = pcol.child(text(warn).font(k.ty.small).color(k.c.warning.fg).wrap());
+        }
+        body = body.child(pcol);
+    }
+
+    if let Some(arc) = &report.zfs_arc {
+        body = body.child(kv_row(
+            theme,
+            tr(lang, "gui_m.pools.arc_label"),
+            tr_fmt(
+                lang,
+                "gui_m.pools.arc_stats",
+                &[
+                    ("hit", &format_decimal(lang, arc.hit_ratio_percent, 1)),
+                    ("size", &format_bytes_localized(lang, arc.size_bytes)),
+                ],
+            ),
+            true,
+        ));
+    }
+
+    if !report.retention_advisories.is_empty() {
+        body = body.child(
+            text(tr(lang, "gui_m.pools.advisories"))
+                .font(k.ty.small_medium)
+                .color(k.c.info.fg),
+        );
+        for (aidx, adv) in report.retention_advisories.iter().enumerate() {
+            body = body.child(
+                kv_row(
+                    theme,
+                    &adv.pool_name,
+                    format!(
+                        "{} snaps • {} — {}",
+                        adv.snapshot_count, adv.recommended_policy, adv.summary
+                    ),
+                    true,
+                )
+                .key(format!("pool-advisory-{aidx}")),
+            );
+        }
+    }
+
+    for note in report.notes.iter().take(3) {
+        body = body.child(text(note).font(k.ty.small).color(k.c.text_muted).wrap());
+    }
+
+    section_card(
+        theme,
+        "monitor-storage-pools-card",
+        tr(lang, "gui_m.pools.title"),
+        Some(tr(lang, "gui_m.pools.subtitle").to_string()),
+        Some(k.c.info.fg),
+        None,
+        vec![refresh_btn],
+        body,
+    )
 }
 
 #[cfg(test)]

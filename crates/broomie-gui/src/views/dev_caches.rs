@@ -11,7 +11,8 @@
 //!   `render_post_clean_impact_card` after live cleans.
 
 use broomie_core::cleaners::{
-    AgentStorageKind, CleanItem, CleanMethod, GitRepoOptimizePreset, ProjectActivityStatus,
+    AgentStorageKind, CleanItem, CleanMethod, GitRepoOptimizePreset, NixGcRootPinKind,
+    ProjectActivityStatus,
 };
 use broomie_core::{DeletionMode, Language};
 use broomie_i18n::{tr, tr_args, tr_fmt, tr_plural_fmt};
@@ -3497,6 +3498,16 @@ fn render_dev_infra_tab<S: GuiHost>(
                 })
                 .build(k)
                 .key("dev-infra-scan-btn"),
+        )
+        .child(
+            Button::new(tr(lang, "gui_m.nix.inspect_btn"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::InspectNixGcRoots);
+                })
+                .build(k)
+                .key("dev-infra-nix-btn"),
         );
 
     let mut out = col()
@@ -3508,6 +3519,9 @@ fn render_dev_infra_tab<S: GuiHost>(
         .child(toolbar);
 
     let Some(infra) = &state.dev_infra else {
+        if state.nix_gc_roots.is_some() {
+            return out.child(render_nix_gcroots_card(state, theme, lang));
+        }
         let scan_cta = Button::new(tr(lang, "jobs.refresh"))
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Small)
@@ -3866,7 +3880,7 @@ fn render_dev_infra_tab<S: GuiHost>(
         vm_col = vm_col.child(pager_el);
     }
 
-    out.child(section_card(
+    out = out.child(section_card(
         theme,
         "dev-infra-vm-card",
         tr(lang, "dev_infra.vm_disks"),
@@ -3875,7 +3889,134 @@ fn render_dev_infra_tab<S: GuiHost>(
         None,
         vec![],
         vm_col,
-    ))
+    ));
+
+    out.child(render_nix_gcroots_card(state, theme, lang))
+}
+
+fn format_nix_pin_kind_label(kind: NixGcRootPinKind) -> &'static str {
+    match kind {
+        NixGcRootPinKind::Direnv => ".direnv",
+        NixGcRootPinKind::Devenv => ".devenv",
+        NixGcRootPinKind::Devbox => ".devbox",
+        NixGcRootPinKind::Lorri => "lorri",
+        NixGcRootPinKind::ResultSymlink => "result",
+        NixGcRootPinKind::Other => "other",
+    }
+}
+
+fn render_nix_gcroots_card(state: &GuiState, theme: &BroomieTheme, lang: Language) -> El {
+    let k = &theme.kit;
+    let mut body = col().w_full().min_w(0.0).gap(6.0);
+    let Some(nix) = &state.nix_gc_roots else {
+        body = body.child(
+            text(tr(lang, "gui_m.nix.empty"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap(),
+        );
+        return section_card(
+            theme,
+            "dev-infra-nix-gcroots-card",
+            tr(lang, "gui_m.nix.title"),
+            None,
+            Some(theme.ecosystem_color_by_key("nix")),
+            None,
+            vec![],
+            body,
+        );
+    };
+
+    body = body.child(kv_row(
+        theme,
+        tr(lang, "gui_m.nix.title"),
+        tr_fmt(
+            lang,
+            "gui_m.nix.summary",
+            &[
+                ("count", &nix.pins.len().to_string()),
+                (
+                    "bytes",
+                    &format_bytes_localized(lang, nix.total_pinned_store_bytes),
+                ),
+                ("dangling", &nix.dangling_pins.to_string()),
+            ],
+        ),
+        true,
+    ));
+
+    if nix.pins.is_empty() {
+        body = body.child(
+            text(tr(lang, "gui_m.nix.none_found"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap(),
+        );
+    } else {
+        for (idx, pin) in nix.pins.iter().take(25).enumerate() {
+            let kind_lbl = format_nix_pin_kind_label(pin.pin_kind);
+            let proj_lbl = pin
+                .project_dir
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| pin.target_path.display().to_string());
+            let mut pin_row = row()
+                .key(format!("dev-infra-nix-pin-{idx}"))
+                .w_full()
+                .min_w(0.0)
+                .padding(6.0)
+                .gap(8.0)
+                .flex_wrap()
+                .center_y()
+                .radius(k.radius.xs)
+                .fill(k.c.layer_02)
+                .child(status_pill(
+                    theme,
+                    kind_lbl,
+                    k.c.info.fg,
+                    k.c.info.bg,
+                    k.c.info.border,
+                ))
+                .child(
+                    text(proj_lbl)
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base)
+                        .wrap(),
+                );
+            if !pin.target_exists {
+                pin_row = pin_row.child(status_pill(
+                    theme,
+                    tr(lang, "gui_m.nix.dangling"),
+                    k.c.warning.fg,
+                    k.c.warning.bg,
+                    k.c.warning.border,
+                ));
+            }
+            pin_row = pin_row.child(spacer()).child(
+                text(format_bytes_localized(lang, pin.store_bytes))
+                    .font(theme.ty_mono_num)
+                    .color(k.c.text_accent),
+            );
+            body = body.child(pin_row);
+            body = body.child(
+                text(&pin.explanation)
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap(),
+            );
+        }
+    }
+
+    section_card(
+        theme,
+        "dev-infra-nix-gcroots-card",
+        tr(lang, "gui_m.nix.title"),
+        None,
+        Some(theme.ecosystem_color_by_key("nix")),
+        None,
+        vec![],
+        body,
+    )
 }
 
 fn render_dev_group<S: GuiHost>(

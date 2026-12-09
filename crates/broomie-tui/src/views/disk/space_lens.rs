@@ -485,6 +485,137 @@ pub(super) fn append_volume_space_breakdown_lines(
             )));
         }
     }
+    if let Some(ref zfs) = bd.zfs_audit {
+        lines.push(Line::from(Span::styled(
+            format!("  ▸ {}", tr(lang, "tui_m.space_lens.zfs_title")),
+            Style::default().fg(palette.info),
+        )));
+        let comp = zfs
+            .dataset
+            .compressratio
+            .map(|r| format!(" · {r:.2}x"))
+            .unwrap_or_default();
+        lines.push(Line::from(format!(
+            "    • {} — used {} (data {}, snap {}, child {}){comp}",
+            zfs.dataset.name,
+            format_bytes_for(lang, zfs.dataset.used_bytes),
+            format_bytes_for(lang, zfs.dataset.used_by_dataset_bytes),
+            format_bytes_for(lang, zfs.dataset.used_by_snapshots_bytes),
+            format_bytes_for(lang, zfs.dataset.used_by_children_bytes),
+        )));
+        if zfs.dataset.is_clone || zfs.clone_shared_bytes > 0 {
+            lines.push(Line::from(format!(
+                "    • clone origin={} · shared {}",
+                zfs.dataset.origin.as_deref().unwrap_or("—"),
+                format_bytes_for(lang, zfs.clone_shared_bytes),
+            )));
+        }
+        if let Some(ref pool) = zfs.pool {
+            let frag = pool
+                .fragmentation_percent
+                .map(|f| format!(" · frag {f}%"))
+                .unwrap_or_default();
+            lines.push(Line::from(format!(
+                "    • pool {} [{}] alloc {} / {} (free {}){frag}",
+                pool.name,
+                pool.health,
+                format_bytes_for(lang, pool.alloc_bytes),
+                format_bytes_for(lang, pool.size_bytes),
+                format_bytes_for(lang, pool.free_bytes),
+            )));
+        }
+        if let Some(ref arc) = zfs.arc {
+            lines.push(Line::from(format!(
+                "    • {}",
+                tr_fmt(
+                    lang,
+                    "tui_m.pools.arc_stats",
+                    &[
+                        ("hit", &format!("{:.1}", arc.hit_ratio_percent)),
+                        ("size", &format_bytes_for(lang, arc.size_bytes)),
+                    ],
+                )
+            )));
+        }
+        if !zfs.snapshot_names.is_empty() {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "    • snapshots ({}): {}",
+                    zfs.snapshot_names.len(),
+                    zfs.snapshot_names
+                        .iter()
+                        .take(3)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                palette.muted_style(),
+            )));
+        }
+    }
+    if let Some(ref lvm) = bd.lvm_thin_audit {
+        lines.push(Line::from(Span::styled(
+            format!("  ▸ {}", tr(lang, "tui_m.space_lens.lvm_title")),
+            Style::default().fg(if lvm.is_overcommitted {
+                palette.warning
+            } else {
+                palette.info
+            }),
+        )));
+        let pool_pct = lvm
+            .pool_data_percent
+            .map(|p| format!("{p:.1}%"))
+            .unwrap_or_else(|| "—".to_string());
+        let meta_pct = lvm
+            .pool_metadata_percent
+            .map(|p| format!("{p:.1}%"))
+            .unwrap_or_else(|| "—".to_string());
+        lines.push(Line::from(format!(
+            "    • {}/{} (pool {}) — phys {} / virt {}",
+            lvm.vg_name,
+            lvm.lv_name,
+            lvm.pool_name,
+            format_bytes_for(lang, lvm.lv_physical_allocated_bytes),
+            format_bytes_for(lang, lvm.lv_virtual_bytes),
+        )));
+        lines.push(Line::from(format!(
+            "    • data {pool_pct} ({} / {}) · meta {meta_pct} · overcommit {:.2}x",
+            format_bytes_for(lang, lvm.pool_data_allocated_bytes),
+            format_bytes_for(lang, lvm.pool_physical_bytes),
+            lvm.overcommit_ratio,
+        )));
+        if lvm.unmapped_or_snapshot_delta_bytes > 0 {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "    • delta {}",
+                    format_bytes_for(lang, lvm.unmapped_or_snapshot_delta_bytes)
+                ),
+                palette.muted_style(),
+            )));
+        }
+    }
+    if let Some(ref win) = bd.windows_accounting {
+        lines.push(Line::from(Span::styled(
+            format!("  ▸ {}", tr(lang, "tui_m.space_lens.win_title")),
+            Style::default().fg(palette.info),
+        )));
+        let vss_max = win
+            .vss_max_bytes
+            .map(|b| format_bytes_for(lang, b))
+            .unwrap_or_else(|| "—".to_string());
+        lines.push(Line::from(format!(
+            "    • {} · VSS used {} / alloc {} (max {vss_max})",
+            win.filesystem,
+            format_bytes_for(lang, win.vss_used_bytes),
+            format_bytes_for(lang, win.vss_allocated_bytes),
+        )));
+        lines.push(Line::from(format!(
+            "    • pagefile {} · hiberfil {} · swapfile {}",
+            format_bytes_for(lang, win.pagefile_bytes),
+            format_bytes_for(lang, win.hiberfil_bytes),
+            format_bytes_for(lang, win.swapfile_bytes),
+        )));
+    }
 }
 
 pub(super) fn append_package_ownership_lines(

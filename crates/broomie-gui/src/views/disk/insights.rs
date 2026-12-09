@@ -1,3 +1,4 @@
+use broomie_core::analyzer::{FleetTransportMode, VolumeSpaceBreakdown};
 use broomie_core::storage::DiskSnapshotSummary;
 use broomie_core::{HiddenSpaceInsightGuidance, Language, classify_hidden_space_insight};
 use broomie_i18n::{format_decimal, tr, tr_args, tr_fmt, tr_plural_fmt};
@@ -56,6 +57,12 @@ pub(super) fn render_insights_and_snapshots<S: GuiHost>(
 
     let mut out = out
         .child(render_volume_breakdown_card(state, theme, dispatch))
+        .child(crate::views::monitor::render_disk_forecast_section(
+            state, theme, lang, dispatch,
+        ))
+        .child(crate::views::monitor::render_storage_pools_section(
+            state, theme, lang, dispatch,
+        ))
         .child(render_disk_snapshots_panel(state, theme, dispatch));
     if state.ui_mode == crate::state::GuiUiMode::Power {
         out = out
@@ -64,7 +71,8 @@ pub(super) fn render_insights_and_snapshots<S: GuiHost>(
                 state, theme, dispatch,
             ))
             .child(render_remote_ssh_card(state, theme, dispatch))
-            .child(render_remote_upgrade_card(state, theme, dispatch));
+            .child(render_remote_upgrade_card(state, theme, dispatch))
+            .child(render_fleet_overview_card(state, theme, dispatch));
     }
 
     out
@@ -524,6 +532,231 @@ fn render_remote_upgrade_card<S: GuiHost>(
         "disk-remote-upgrade-card",
         tr(lang, "homelab.remote_upgrade_title"),
         None,
+        Some(k.c.info.fg),
+        None,
+        Vec::new(),
+        body,
+    )
+}
+
+pub(crate) fn render_fleet_overview_card<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let lang = state.active_lang();
+
+    let status_btn = Button::new(tr(lang, "gui_m.fleet.status_btn"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::RunFleetStatus);
+        })
+        .build(k)
+        .key("fleet-status-btn");
+
+    let proposals_btn = Button::new(tr(lang, "gui_m.fleet.proposals_btn"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::RunFleetProposals);
+        })
+        .build(k)
+        .key("fleet-proposals-btn");
+
+    let tag_input = TextInput::new(&state.v14_edits.fleet_tag)
+        .placeholder(tr(lang, "gui_m.fleet.tag_placeholder"))
+        .label(tr(lang, "gui_m.fleet.tag_label"))
+        .width(Some(140.0))
+        .on_edit(|s: &mut S| &mut s.gui_mut().v14_edits.fleet_tag)
+        .on_change(move |s: &mut S, tx: &mut Tx| {
+            let val = s.gui().v14_edits.fleet_tag.text.clone();
+            dispatch(s, tx, GuiAction::SetFleetTagFilter(val));
+        })
+        .build(k)
+        .key("fleet-tag-input");
+
+    let mut body = col().w_full().min_w(0.0).gap(8.0).child(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .flex_wrap()
+            .center_y()
+            .child(tag_input)
+            .child(status_btn)
+            .child(proposals_btn),
+    );
+
+    if let Some(report) = &state.fleet_status {
+        body = body.child(kv_row(
+            theme,
+            tr(lang, "gui_m.fleet.title"),
+            tr_fmt(
+                lang,
+                "gui_m.fleet.summary",
+                &[
+                    ("reachable", &report.reachable_hosts.to_string()),
+                    ("total", &report.total_hosts.to_string()),
+                    ("json", &report.structured_json_hosts.to_string()),
+                    ("agentless", &report.agentless_fallback_hosts.to_string()),
+                ],
+            ),
+            true,
+        ));
+        for (idx, node) in report.nodes.iter().enumerate() {
+            let mode_lbl = match node.transport_mode {
+                FleetTransportMode::StructuredJson => tr(lang, "gui_m.fleet.mode_json"),
+                FleetTransportMode::AgentlessFallback => tr(lang, "gui_m.fleet.mode_agentless"),
+            };
+            let mode_color = match node.transport_mode {
+                FleetTransportMode::StructuredJson => k.c.success,
+                FleetTransportMode::AgentlessFallback => k.c.info,
+            };
+            let mut node_col = col()
+                .key(format!("fleet-node-{idx}"))
+                .w_full()
+                .min_w(0.0)
+                .padding(8.0)
+                .gap(4.0)
+                .radius(k.radius.xs)
+                .fill(k.c.layer_02);
+
+            let mut header_row = row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    text(&node.host_id)
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base),
+                )
+                .child(status_pill(
+                    theme,
+                    mode_lbl,
+                    mode_color.fg,
+                    mode_color.bg,
+                    mode_color.border,
+                ));
+            if let Some(score) = node.health_score {
+                header_row = header_row.child(neutral_badge(theme, format!("{score}/100")));
+            }
+            if !node.reachable {
+                header_row = header_row.child(status_pill(
+                    theme,
+                    tr(lang, "gui_m.fleet.unreachable"),
+                    k.c.danger.fg,
+                    k.c.danger.bg,
+                    k.c.danger.border,
+                ));
+            }
+            node_col = node_col.child(header_row);
+
+            if let Some(eta) = node
+                .disk_etas
+                .iter()
+                .filter_map(|e| e.days_remaining.map(|d| (e.mount_point.as_str(), d)))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+            {
+                node_col = node_col.child(kv_row(
+                    theme,
+                    tr(lang, "gui_m.fleet.disk_eta"),
+                    format!("{} · ~{:.1}d", eta.0, eta.1),
+                    true,
+                ));
+            }
+            if let Some(sz) = &node.smart_zfs {
+                node_col = node_col.child(kv_row(
+                    theme,
+                    tr(lang, "gui_m.fleet.smart_zfs"),
+                    format!(
+                        "SMART {}/{} · ZFS {}/{}",
+                        sz.smart_healthy_disks,
+                        sz.smart_healthy_disks + sz.smart_failing_disks,
+                        sz.zfs_pools_online,
+                        sz.zfs_pools_online + sz.zfs_pools_degraded,
+                    ),
+                    true,
+                ));
+            }
+            if let Some(bk) = &node.backup_freshness {
+                let age = bk
+                    .last_backup_age_hours
+                    .map(|h| format!(" ({h:.0}h)"))
+                    .unwrap_or_default();
+                let state_lbl = if bk.is_stale {
+                    tr(lang, "gui_m.fleet.backup_stale")
+                } else {
+                    tr(lang, "gui_m.fleet.backup_fresh")
+                };
+                node_col = node_col.child(kv_row(
+                    theme,
+                    tr(lang, "gui_m.fleet.backup"),
+                    format!("{state_lbl}{age}"),
+                    true,
+                ));
+            }
+            if !node.proposals.is_empty() {
+                node_col = node_col.child(kv_row(
+                    theme,
+                    tr(lang, "gui_m.fleet.pending_proposals"),
+                    node.proposals.len().to_string(),
+                    true,
+                ));
+            }
+            if let Some(err) = &node.error {
+                node_col = node_col.child(text(err).font(k.ty.small).color(k.c.warning.fg).wrap());
+            }
+            body = body.child(node_col);
+        }
+    } else if state.fleet_proposals.is_none() {
+        body = body.child(
+            text(tr(lang, "gui_m.fleet.empty"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap(),
+        );
+    }
+
+    if let Some(props) = &state.fleet_proposals
+        && !props.proposals.is_empty()
+    {
+        body = body.child(
+            text(tr_plural_fmt(
+                lang,
+                "gui_p.fleet.proposals_count",
+                props.proposals.len(),
+                &[],
+            ))
+            .font(k.ty.small_medium)
+            .color(k.c.info.fg),
+        );
+        for (pidx, p) in props.proposals.iter().take(6).enumerate() {
+            body = body.child(
+                kv_row(
+                    theme,
+                    &p.host_id,
+                    format!(
+                        "{} ({}) · {}",
+                        p.proposal.summary,
+                        format_bytes_localized(lang, p.proposal.total_reclaim_bytes),
+                        p.proposal.uri,
+                    ),
+                    true,
+                )
+                .key(format!("fleet-proposal-{pidx}")),
+            );
+        }
+    }
+
+    bento_card(
+        theme,
+        "disk-fleet-overview-card",
+        tr(lang, "gui_m.fleet.title"),
+        Some(tr(lang, "gui_m.fleet.subtitle").to_string()),
         Some(k.c.info.fg),
         None,
         Vec::new(),
@@ -1192,6 +1425,7 @@ fn render_volume_breakdown_card<S: GuiHost>(
                 }
             }
         }
+        body = append_three_os_reconciler_breakdown(theme, lang, bd, body);
         if let Some(ref rec) = bd.reconciliation {
             body = body
                 .child(
@@ -1297,6 +1531,164 @@ fn render_volume_breakdown_card<S: GuiHost>(
         actions,
         body,
     )
+}
+
+fn append_three_os_reconciler_breakdown(
+    theme: &BroomieTheme,
+    lang: Language,
+    bd: &VolumeSpaceBreakdown,
+    mut body: El,
+) -> El {
+    let k = &theme.kit;
+    if let Some(ref zfs) = bd.zfs_audit {
+        body = body
+            .child(
+                text(tr(lang, "gui_m.space_lens.zfs_title"))
+                    .font(k.ty.small_medium)
+                    .color(k.c.info.fg),
+            )
+            .child(kv_row(
+                theme,
+                &zfs.dataset.name,
+                format!(
+                    "{} (data {} • snap {} • child {})",
+                    format_bytes_localized(lang, zfs.dataset.used_bytes),
+                    format_bytes_localized(lang, zfs.dataset.used_by_dataset_bytes),
+                    format_bytes_localized(lang, zfs.dataset.used_by_snapshots_bytes),
+                    format_bytes_localized(lang, zfs.dataset.used_by_children_bytes),
+                ),
+                true,
+            ));
+        if zfs.dataset.is_clone || zfs.clone_shared_bytes > 0 {
+            body = body.child(kv_row(
+                theme,
+                tr(lang, "gui_m.space_lens.zfs_clone"),
+                format!(
+                    "{} ({})",
+                    zfs.dataset.origin.as_deref().unwrap_or("—"),
+                    format_bytes_localized(lang, zfs.clone_shared_bytes),
+                ),
+                true,
+            ));
+        }
+        if let Some(ref pool) = zfs.pool {
+            let frag = pool
+                .fragmentation_percent
+                .map(|f| format!(" • frag {f}%"))
+                .unwrap_or_default();
+            body = body.child(kv_row(
+                theme,
+                &pool.name,
+                format!(
+                    "{} • {} / {} ({} free){frag}",
+                    pool.health,
+                    format_bytes_localized(lang, pool.alloc_bytes),
+                    format_bytes_localized(lang, pool.size_bytes),
+                    format_bytes_localized(lang, pool.free_bytes),
+                ),
+                true,
+            ));
+        }
+        if let Some(ref arc) = zfs.arc {
+            body = body.child(kv_row(
+                theme,
+                tr(lang, "gui_m.pools.arc_label"),
+                tr_fmt(
+                    lang,
+                    "gui_m.pools.arc_stats",
+                    &[
+                        ("hit", &format_decimal(lang, arc.hit_ratio_percent, 1)),
+                        ("size", &format_bytes_localized(lang, arc.size_bytes)),
+                    ],
+                ),
+                true,
+            ));
+        }
+    }
+    if let Some(ref lvm) = bd.lvm_thin_audit {
+        let pool_pct = lvm
+            .pool_data_percent
+            .map(|p| format!("{:.1}%", p))
+            .unwrap_or_else(|| "—".to_string());
+        let meta_pct = lvm
+            .pool_metadata_percent
+            .map(|p| format!("{:.1}%", p))
+            .unwrap_or_else(|| "—".to_string());
+        body = body
+            .child(
+                text(tr(lang, "gui_m.space_lens.lvm_title"))
+                    .font(k.ty.small_medium)
+                    .color(if lvm.is_overcommitted {
+                        k.c.warning.fg
+                    } else {
+                        k.c.info.fg
+                    }),
+            )
+            .child(kv_row(
+                theme,
+                &format!("{}/{}", lvm.vg_name, lvm.lv_name),
+                format!(
+                    "pool {} • phys {} / virt {}",
+                    lvm.pool_name,
+                    format_bytes_localized(lang, lvm.lv_physical_allocated_bytes),
+                    format_bytes_localized(lang, lvm.lv_virtual_bytes),
+                ),
+                true,
+            ))
+            .child(kv_row(
+                theme,
+                tr(lang, "gui_m.space_lens.lvm_pool_usage"),
+                format!(
+                    "data {pool_pct} ({} / {}) • meta {meta_pct} • {:.2}x",
+                    format_bytes_localized(lang, lvm.pool_data_allocated_bytes),
+                    format_bytes_localized(lang, lvm.pool_physical_bytes),
+                    lvm.overcommit_ratio,
+                ),
+                true,
+            ));
+        if lvm.unmapped_or_snapshot_delta_bytes > 0 {
+            body = body.child(kv_row(
+                theme,
+                tr(lang, "gui_m.space_lens.lvm_delta"),
+                format_bytes_localized(lang, lvm.unmapped_or_snapshot_delta_bytes),
+                true,
+            ));
+        }
+    }
+    if let Some(ref win) = bd.windows_accounting {
+        let vss_max = win
+            .vss_max_bytes
+            .map(|b| format_bytes_localized(lang, b))
+            .unwrap_or_else(|| "—".to_string());
+        body = body
+            .child(
+                text(tr(lang, "gui_m.space_lens.win_title"))
+                    .font(k.ty.small_medium)
+                    .color(k.c.info.fg),
+            )
+            .child(kv_row(
+                theme,
+                &win.filesystem,
+                format!(
+                    "VSS {} / {} (max {vss_max})",
+                    format_bytes_localized(lang, win.vss_used_bytes),
+                    format_bytes_localized(lang, win.vss_allocated_bytes),
+                ),
+                true,
+            ))
+            .child(kv_row(
+                theme,
+                tr(lang, "gui_m.space_lens.win_paging"),
+                format!(
+                    "pagefile {} • hiberfil {} • swapfile {}",
+                    format_bytes_localized(lang, win.pagefile_bytes),
+                    format_bytes_localized(lang, win.hiberfil_bytes),
+                    format_bytes_localized(lang, win.swapfile_bytes),
+                ),
+                true,
+            ));
+    }
+    body
 }
 
 fn render_disk_snapshots_panel<S: GuiHost>(

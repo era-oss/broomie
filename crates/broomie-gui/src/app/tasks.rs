@@ -1364,6 +1364,10 @@ pub(super) fn build_section_commands(
                     policy_override: None,
                 },
                 CoreCommand::AuditBackups,
+                CoreCommand::ForecastDiskExhaustion {
+                    mount: None,
+                    lookback_days: None,
+                },
             ],
         ),
         GuiSection::Cleaner => (
@@ -1402,6 +1406,7 @@ pub(super) fn build_section_commands(
                 CoreCommand::ScanAgentStorage,
                 CoreCommand::ScanGitHygiene { roots: Vec::new() },
                 CoreCommand::ScanDevInfra,
+                CoreCommand::InspectNixGcRoots,
             ],
         ),
         GuiSection::Disk => {
@@ -1463,6 +1468,11 @@ pub(super) fn build_section_commands(
                         .then(|| gui.net_tm_country_filter.trim().to_string()),
                 },
                 CoreCommand::SampleNetworkAnomalies,
+                CoreCommand::ForecastDiskExhaustion {
+                    mount: None,
+                    lookback_days: None,
+                },
+                CoreCommand::InspectStoragePools,
             ],
         ),
         GuiSection::Agents => {
