@@ -675,6 +675,7 @@ name = "broomie-cli"
 version = "1.1.0"
 dependencies = [
  "broomie-core",
+ "broomie-i18n",
  "broomie-mcp",
  "broomie-tui",
  "clap",
@@ -773,6 +774,7 @@ name = "broomie-i18n"
 version = "1.1.0"
 dependencies = [
  "broomie-platform",
+ "chrono",
 ]
 
 [[package]]
