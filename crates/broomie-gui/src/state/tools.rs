@@ -85,40 +85,7 @@ impl OptimizeSubView {
 }
 
 /// Sort field for the installed applications list in the Uninstaller sub-view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum AppSortBy {
-    #[default]
-    Name,
-    Size,
-    InstallDate,
-    Source,
-}
-
-impl AppSortBy {
-    pub const ALL: [Self; 4] = [Self::Name, Self::Size, Self::InstallDate, Self::Source];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Name => "Name",
-            Self::Size => "Size",
-            Self::InstallDate => "Install Date",
-            Self::Source => "Source",
-        }
-    }
-
-    pub const fn key_slug(self) -> &'static str {
-        match self {
-            Self::Name => "name",
-            Self::Size => "size",
-            Self::InstallDate => "date",
-            Self::Source => "source",
-        }
-    }
-
-    pub const fn default_desc(self) -> bool {
-        matches!(self, Self::Size | Self::InstallDate)
-    }
-}
+pub use broomie_core::ui_model::AppSortBy;
 
 /// Sort field for the Orphaned App Data list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -551,6 +518,8 @@ impl GuiState {
             official_warning,
             scanning,
             scan_error: None,
+            selected_idx: 0,
+            scroll_offset: 0,
             leftovers,
         });
 

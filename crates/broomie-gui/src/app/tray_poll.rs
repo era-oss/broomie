@@ -670,6 +670,8 @@ impl RuneAppState {
             let jobs = ctrl.list_background_jobs().await.unwrap_or_default();
             handle.update(move |s: &mut RuneAppState, _tx: &mut Tx| {
                 s.gui.daemon_status = status;
+                let prev_jobs = std::mem::take(&mut s.gui.background_jobs);
+                super::notifications::notify_daemon_jobs_if_minimized(s, &prev_jobs, &jobs);
                 s.gui.background_jobs = jobs;
                 s.gui.runtime_info = s.tasks.backend.runtime_info();
                 s.sync_tray_menu();

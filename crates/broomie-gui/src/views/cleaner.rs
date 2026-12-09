@@ -2400,6 +2400,7 @@ fn render_winapp2_import_panel<S: GuiHost>(
                     el().w(240.0).child(
                         TextInput::new(&state.v13_edits.winapp2_sha256)
                             .placeholder(tr(lang, "winapp2.sha256_label"))
+                            .label(tr(lang, "winapp2.sha256_label"))
                             .width(None)
                             .on_edit(|s: &mut S| &mut s.gui_mut().v13_edits.winapp2_sha256)
                             .on_change(move |s: &mut S, tx: &mut Tx| {
@@ -2457,6 +2458,7 @@ fn render_winapp2_import_panel<S: GuiHost>(
         .child(
             TextInput::new(&state.v13_edits.winapp2_ini)
                 .placeholder("[App Name *]\nFileKey1=%LocalAppData%\\Temp|*.*")
+                .label(tr(lang, "winapp2.title"))
                 .width(None)
                 .on_edit(|s: &mut S| &mut s.gui_mut().v13_edits.winapp2_ini)
                 .on_change(move |s: &mut S, tx: &mut Tx| {

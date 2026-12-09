@@ -1,4 +1,4 @@
-//! Modular view renderers for all 13 Broomie GUI sections.
+//! Modular view renderers for all 12 Broomie GUI sections.
 //!
 //! Every section module exports:
 //! `pub fn render<S: GuiHost>(host: &S, state: &GuiState, theme: &BroomieTheme, cx: &mut Cx<S>, layer: &mut Vec<El>, dispatch: fn(&mut S, &mut Tx, GuiAction)) -> El`

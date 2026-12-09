@@ -1,9 +1,8 @@
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use broomie_core::analyzer::{
-    AppRemnant, BasketItem, BatchUninstallItem, DedupeAction, FilenameSanitizeReport, InstalledApp,
-    UpgradePlan,
+    BasketItem, BatchUninstallItem, DedupeAction, FilenameSanitizeReport, UpgradePlan,
 };
 use broomie_core::cleaners::{
     CleanItem, GitRepoOptimizeRequest, ProjectActivityStatus, WipeFreeSpaceOptions,
@@ -636,54 +635,7 @@ fn format_quit_failures(failed: &[(u32, String)]) -> Option<String> {
 }
 
 /// Preflight safety inspection state attached to [`GuiConfirmAction::CleanCollectorBasket`].
-#[derive(Debug, Clone, Default)]
-pub struct BasketRiskReviewState {
-    pub scanning: bool,
-    pub reports: Vec<broomie_core::BasketItemRiskReport>,
-    pub error: Option<String>,
-}
-
-impl BasketRiskReviewState {
-    /// Returns `true` when any staged item contains nested `.git`/`.env*` markers or hit scan truncation.
-    pub fn has_nested_project_markers_or_truncated(&self) -> bool {
-        self.reports
-            .iter()
-            .any(|r| r.has_nested_project_markers() || r.scan_truncated)
-    }
-
-    /// Returns `true` when at least one staged item is unconditionally hard-blocked.
-    pub fn any_hard_blocked(&self) -> bool {
-        self.reports.iter().any(|r| r.hard_blocked_reason.is_some())
-    }
-
-    /// Returns `true` when at least one staged item is a cloud-only dataless placeholder (`0 B` local).
-    pub fn any_cloud_placeholder(&self) -> bool {
-        self.reports.iter().any(|r| r.is_cloud_placeholder)
-    }
-
-    /// Returns `true` when every staged item in `items` is hard-blocked.
-    pub fn all_hard_blocked(&self, items: &[BasketItem]) -> bool {
-        !items.is_empty()
-            && self.reports.len() == items.len()
-            && self.reports.iter().all(|r| r.hard_blocked_reason.is_some())
-    }
-
-    /// Looks up the preflight risk report matching `path`.
-    pub fn report_for_path(&self, path: &Path) -> Option<&broomie_core::BasketItemRiskReport> {
-        self.reports.iter().find(|r| r.path == path)
-    }
-
-    /// Returns `true` when preflight inspection succeeded without error and covers every `item`.
-    pub fn is_ready_for(&self, items: &[BasketItem]) -> bool {
-        !self.scanning
-            && self.error.is_none()
-            && !items.is_empty()
-            && self.reports.len() == items.len()
-            && items
-                .iter()
-                .all(|i| self.report_for_path(&i.path).is_some())
-    }
-}
+pub use broomie_core::ui_model::BasketRiskReviewState;
 
 impl GuiConfirmAction {
     /// Returns mutable/non-dry-run [`CleanItem`] slice when this action runs cleanup on `CleanItem`s.
@@ -864,46 +816,8 @@ impl GuiConfirmAction {
     }
 }
 
-/// A single discovered leftover/remnant item inside the Uninstall Review modal.
-#[derive(Debug, Clone)]
-pub struct UninstallLeftoverChoice {
-    pub remnant: AppRemnant,
-    pub selected: bool,
-    pub is_personal_data: bool,
-}
-
 /// Interactive review state for the Uninstall Confirmation modal (system-app warning + leftover review).
-#[derive(Debug, Clone)]
-pub struct UninstallReviewState {
-    pub app: InstalledApp,
-    pub is_system_app: bool,
-    pub system_app_reason: Option<String>,
-    pub official_warning: Option<String>,
-    pub scanning: bool,
-    pub scan_error: Option<String>,
-    pub leftovers: Vec<UninstallLeftoverChoice>,
-}
-
-impl UninstallReviewState {
-    /// Returns the paths of all leftover items currently checked by the user.
-    pub fn selected_paths(&self) -> Vec<PathBuf> {
-        self.leftovers
-            .iter()
-            .filter(|item| item.selected)
-            .map(|item| item.remnant.path.clone())
-            .collect()
-    }
-
-    /// Returns `(selected_count, selected_bytes)` across all checked leftover items.
-    pub fn selected_leftover_totals(&self) -> (usize, u64) {
-        self.leftovers
-            .iter()
-            .filter(|item| item.selected)
-            .fold((0usize, 0u64), |(cnt, bytes), item| {
-                (cnt + 1, bytes.saturating_add(item.remnant.size_bytes))
-            })
-    }
-}
+pub use broomie_core::ui_model::{UninstallLeftoverChoice, UninstallReviewState};
 
 /// Builds the self-update confirmation dialog showing the `current -> latest` version
 /// transition, install method, and release asset. Any release changelog in `upd.notes_excerpt`
@@ -1014,24 +928,7 @@ pub fn build_daemon_busy_force_update_modal(
 }
 
 /// Target operation awaiting administrator elevation.
-#[derive(Debug, Clone)]
-pub enum ElevationTarget {
-    CleanBatch {
-        items: Vec<CleanItem>,
-        elevated_items: Vec<(CleanItem, ElevationPlan)>,
-        mode: DeletionMode,
-        allow_permanent_for_elevated: bool,
-    },
-    Optimize(Box<OptimizationRecommendation>),
-    TouchId {
-        enabled: bool,
-        dry_run: bool,
-    },
-    Slim {
-        paths: Vec<PathBuf>,
-        dry_run: bool,
-    },
-}
+pub use broomie_core::ui_model::ElevationTarget;
 
 /// State for the per-action administrator elevation prompt modal.
 ///

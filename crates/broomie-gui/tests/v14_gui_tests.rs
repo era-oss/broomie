@@ -319,7 +319,12 @@ fn v14_no_inline_language_branches_in_v14_views() {
         include_str!("../src/views/recovery/snapshots.rs"),
         include_str!("../src/views/recovery/drive_imaging.rs"),
         include_str!("../src/views/recovery/deep_scan.rs"),
-        include_str!("../src/views/disk.rs"),
+        include_str!("../src/views/disk/mod.rs"),
+        include_str!("../src/views/disk/space_lens.rs"),
+        include_str!("../src/views/disk/large_old.rs"),
+        include_str!("../src/views/disk/duplicates.rs"),
+        include_str!("../src/views/disk/basket.rs"),
+        include_str!("../src/views/disk/insights.rs"),
         include_str!("../src/state/modals.rs"),
         include_str!("../src/app/tray_overlay.rs"),
     ];
@@ -1108,12 +1113,10 @@ mod rune_ui_tests {
 
     #[test]
     fn gui_auto_update_persistent_banner_macos_signing_and_stale_tcc_ui() {
-        use broomie_core::{
-            MacosSignatureInfo, MacosSigningKind, UpdateApplyResult, UpdateMethod,
-            UpdateSigningOutcome,
-        };
+        use broomie_core::{UpdateApplyResult, UpdateMethod, UpdateSigningOutcome};
         use broomie_gui::preview::audit_runtime_layout;
         use broomie_gui::state::{
+            MACOS_SETTINGS_FULL_DISK_ACCESS, MacosSignatureProbeInfo, MacosSigningKindSummary,
             PermissionEntry, PermissionId, PermissionRequirement, PermissionStatus,
         };
 
@@ -1163,13 +1166,11 @@ mod rune_ui_tests {
                 requirement: PermissionRequirement::Required,
                 status: PermissionStatus::ActionRequired,
                 detail: "Denied".to_string(),
-                settings_url: Some(
-                    "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
-                ),
+                settings_url: Some(MACOS_SETTINGS_FULL_DISK_ACCESS.to_string()),
                 can_grant: true,
             }];
-            s.permissions_snapshot.macos_signing = Some(MacosSignatureInfo {
-                kind: MacosSigningKind::AdHoc {
+            s.permissions_snapshot.macos_signature = Some(MacosSignatureProbeInfo {
+                kind: MacosSigningKindSummary::AdHoc {
                     cdhash: Some("deadbeef".to_string()),
                 },
                 identifier: Some("dev.broomie.app".to_string()),

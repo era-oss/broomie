@@ -541,11 +541,30 @@ async fn settings_permissions_tab_grant_all_individual_grant_and_refresh() {
     );
     assert!(rt.find("settings-permissions-action-note").is_some());
 
+    let scroll_to_key = |rt: &mut Runtime<broomie_gui::GuiState>, key: &str| -> (f32, f32) {
+        for _ in 0..10 {
+            let Some((_, y)) = rt.find(key) else {
+                break;
+            };
+            if (40.0..=760.0).contains(&y) {
+                break;
+            }
+            if let Some((sx, sy)) = rt.find("main-scroll") {
+                let delta = if y > 760.0 { -240.0 } else { 240.0 };
+                rt.wheel(sx, sy, delta);
+                rt.settle_all();
+                rt.frame(0.0);
+            } else {
+                break;
+            }
+        }
+        rt.find(key)
+            .unwrap_or_else(|| panic!("missing key `{key}`"))
+    };
+
     // Individual Grant on Touch ID opens Confirm Modal first (matching live dispatch),
     // and confirming opens Broomie's Touch ID elevation prompt.
-    let (tidx, tidy) = rt
-        .find("settings-perm-grant-touchid-sudo")
-        .expect("Touch ID Grant button");
+    let (tidx, tidy) = scroll_to_key(&mut rt, "settings-perm-grant-touchid-sudo");
     rt.pointer_down(tidx, tidy);
     rt.pointer_up(tidx, tidy);
     rt.frame(0.0);
@@ -576,9 +595,7 @@ async fn settings_permissions_tab_grant_all_individual_grant_and_refresh() {
     assert!(rt.state.elevation_prompt.is_none());
 
     // Refresh updates readiness note cleanly.
-    let (rx, ry) = rt
-        .find("settings-permissions-refresh-btn")
-        .expect("Refresh Permissions button");
+    let (rx, ry) = scroll_to_key(&mut rt, "settings-permissions-refresh-btn");
     rt.pointer_down(rx, ry);
     rt.pointer_up(rx, ry);
     rt.frame(0.0);

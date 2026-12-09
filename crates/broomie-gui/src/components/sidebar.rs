@@ -1,4 +1,4 @@
-//! CleanMyMac-style 8-hub navigation sidebar with quick Command Palette trigger, live anomaly
+//! CleanMyMac-style 6-hub navigation sidebar with quick Command Palette trigger, live anomaly
 //! and update badges, pinned Activity/Error Logs & Daemon status footer, and opt-in native OS
 //! Sidebar vibrancy (`SystemMaterial::Sidebar`).
 

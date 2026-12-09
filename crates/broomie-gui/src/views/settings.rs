@@ -11,8 +11,8 @@
 
 use broomie_core::platform::OsKind;
 use broomie_core::{
-    AutoStartMode, BackendMode, DatasetPackKind, ElevationPreference, Language, MacosSigningKind,
-    ScanProfile, ThemeKind,
+    AutoStartMode, BackendMode, DatasetPackKind, ElevationPreference, Language, ScanProfile,
+    ThemeKind,
 };
 use broomie_i18n::{tr, tr_fmt};
 use rune::{Cx, El, Transition, Tx, col, el, icon, row, spacer, text};
@@ -24,9 +24,9 @@ use crate::components::inspector::{
 };
 use crate::components::sidebar::ICON_BRAND;
 use crate::state::{
-    FilePickTarget, FolderPickTarget, GuiAction, GuiState, PermissionEntry, PermissionId,
-    PermissionRequirement, PermissionStatus, SettingsTab, format_autostart_backend,
-    format_autostart_mode, format_deletion_mode_localized, format_os,
+    FilePickTarget, FolderPickTarget, GuiAction, GuiState, MacosSigningKindSummary,
+    PermissionEntry, PermissionId, PermissionRequirement, PermissionStatus, SettingsTab,
+    format_autostart_backend, format_autostart_mode, format_deletion_mode_localized, format_os,
     format_privilege_level_localized, format_runtime_mode_badge, format_scan_profile,
     theme_i18n_key,
 };
@@ -640,6 +640,7 @@ fn render_cleaning_vault_tab<S: GuiHost>(
                     el().grow(1.0).shrink().min_w(180.0).child(
                         TextInput::new(&state.widgets.exclude_edit)
                             .placeholder(tr(lang, "settings.add_exclude_placeholder"))
+                            .label(tr(lang, "settings.add_exclude_placeholder"))
                             .width(None)
                             .on_edit(|s: &mut S| &mut s.gui_mut().widgets.exclude_edit)
                             .on_submit(move |s: &mut S, tx: &mut Tx| {
@@ -733,6 +734,7 @@ fn render_cleaning_vault_tab<S: GuiHost>(
                     el().grow(1.0).shrink().min_w(180.0).child(
                         TextInput::new(&state.widgets.whitelist_edit)
                             .placeholder(tr(lang, "settings.add_domain_placeholder"))
+                            .label(tr(lang, "settings.add_domain_placeholder"))
                             .width(None)
                             .on_edit(|s: &mut S| &mut s.gui_mut().widgets.whitelist_edit)
                             .on_submit(move |s: &mut S, tx: &mut Tx| {
@@ -1219,6 +1221,7 @@ fn render_smart_care_rules_tab<S: GuiHost>(
                         el().grow(1.0).shrink().min_w(180.0).child(
                             TextInput::new(&state.widgets.vt_api_key_edit)
                                 .placeholder(tr(lang, "settings.vt.placeholder"))
+                                .label(tr(lang, "settings.vt.placeholder"))
                                 .secure()
                                 .width(None)
                                 .on_edit(|s: &mut S| &mut s.gui_mut().widgets.vt_api_key_edit)
@@ -1280,6 +1283,7 @@ fn render_smart_care_rules_tab<S: GuiHost>(
                             .placeholder(
                                 "<cleaner id=\"custom\"><label>Custom</label>...</cleaner>",
                             )
+                            .label(tr(lang, "rules.import_cleanerml"))
                             .width(None)
                             .on_edit(|s: &mut S| &mut s.gui_mut().widgets.cleanerml_xml_edit)
                             .on_change(move |s: &mut S, tx: &mut Tx| {
@@ -1409,6 +1413,7 @@ fn render_smart_care_rules_tab<S: GuiHost>(
                     el().w(170.0).shrink().min_w(120.0).child(
                         TextInput::new(&state.widgets.community_rule_filename_edit)
                             .placeholder("pack-name.toml")
+                            .label(tr(lang, "rules.community_packs"))
                             .width(None)
                             .on_edit(|s: &mut S| {
                                 &mut s.gui_mut().widgets.community_rule_filename_edit
@@ -1425,6 +1430,7 @@ fn render_smart_care_rules_tab<S: GuiHost>(
                     el().grow(1.0).shrink().min_w(180.0).child(
                         TextInput::new(&state.widgets.community_rule_toml_edit)
                             .placeholder(tr(lang, "settings.rules.toml_placeholder"))
+                            .label(tr(lang, "settings.rules.toml_placeholder"))
                             .width(None)
                             .on_edit(|s: &mut S| &mut s.gui_mut().widgets.community_rule_toml_edit)
                             .on_change(move |s: &mut S, tx: &mut Tx| {
@@ -1707,7 +1713,21 @@ fn render_daemon_startup_tab<S: GuiHost>(
                     dispatch(s, tx, GuiAction::ToggleTrayPopoverEnabled);
                 })
                 .build(k)
+                .label(tr(lang, "tray.popover.title"))
                 .key("settings-tray-popover-switch"),
+        ),
+        setting_row(
+            theme,
+            "settings-row-tray-notifications",
+            tr(lang, "triggers.action_os_notification"),
+            Some(tr(lang, "toast.notifications_label").to_string()),
+            Switch::new(state.tray_notifications_enabled)
+                .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleTrayNotifications);
+                })
+                .build(k)
+                .label(tr(lang, "triggers.action_os_notification"))
+                .key("settings-tray-notifications-switch"),
         ),
     ]);
     if is_power {
@@ -1722,6 +1742,7 @@ fn render_daemon_startup_tab<S: GuiHost>(
                         dispatch(s, tx, GuiAction::ToggleTrayFloatingWidget);
                     })
                     .build(k)
+                    .label(tr(lang, "tray.popover.floating_toggle"))
                     .key("settings-floating-widget-switch"),
             ),
             setting_row(
@@ -1734,6 +1755,7 @@ fn render_daemon_startup_tab<S: GuiHost>(
                         dispatch(s, tx, GuiAction::ToggleExplainerAiOptIn);
                     })
                     .build(k)
+                    .label(tr(lang, "explainer.ai_opt_in_badge"))
                     .key("settings-explainer-ai-switch"),
             ),
         ]);
@@ -2020,14 +2042,14 @@ fn render_permissions_tab<S: GuiHost>(
         ));
     }
 
-    if is_macos && let Some(sig) = &snap.macos_signing {
+    if is_macos && let Some(sig) = &snap.macos_signature {
         let (sig_msg, sig_role, show_stabilize) = match &sig.kind {
-            MacosSigningKind::AppleDeveloperId { .. } => (
+            MacosSigningKindSummary::AppleDeveloperId { .. } => (
                 tr(lang, "permissions.signing_stable_dev_id").to_string(),
                 k.c.success,
                 false,
             ),
-            MacosSigningKind::LocalCertificate { authority, .. } => (
+            MacosSigningKindSummary::LocalCertificate { authority, .. } => (
                 tr_fmt(
                     lang,
                     "permissions.signing_stable_local",
@@ -2036,7 +2058,7 @@ fn render_permissions_tab<S: GuiHost>(
                 k.c.success,
                 false,
             ),
-            MacosSigningKind::AdHoc { .. } | MacosSigningKind::Unsigned => (
+            MacosSigningKindSummary::AdHoc { .. } | MacosSigningKindSummary::Unsigned => (
                 tr(lang, "permissions.signing_adhoc_warn").to_string(),
                 k.c.warning,
                 true,
@@ -3020,6 +3042,7 @@ fn render_datasets_tab<S: GuiHost>(
                     el().w(220.0).child(
                         TextInput::new(&state.v13_edits.dataset_local_path)
                             .placeholder(tr(lang, "datasets.local_path_label"))
+                            .label(tr(lang, "datasets.local_path_label"))
                             .width(None)
                             .on_edit(|s: &mut S| &mut s.gui_mut().v13_edits.dataset_local_path)
                             .on_change(move |s: &mut S, tx: &mut Tx| {
@@ -3048,6 +3071,7 @@ fn render_datasets_tab<S: GuiHost>(
                     el().w(220.0).child(
                         TextInput::new(&state.v13_edits.dataset_url)
                             .placeholder(tr(lang, "datasets.download_url_label"))
+                            .label(tr(lang, "datasets.download_url_label"))
                             .width(None)
                             .on_edit(|s: &mut S| &mut s.gui_mut().v13_edits.dataset_url)
                             .on_change(move |s: &mut S, tx: &mut Tx| {
@@ -3062,6 +3086,7 @@ fn render_datasets_tab<S: GuiHost>(
                     el().w(180.0).child(
                         TextInput::new(&state.v13_edits.dataset_sha256)
                             .placeholder(tr(lang, "datasets.sha256_pin_label"))
+                            .label(tr(lang, "datasets.sha256_pin_label"))
                             .width(None)
                             .on_edit(|s: &mut S| &mut s.gui_mut().v13_edits.dataset_sha256)
                             .on_change(move |s: &mut S, tx: &mut Tx| {
@@ -3259,13 +3284,31 @@ mod tests {
         assert!(rt.find("settings-elevation-pref-in-app").is_some());
         assert!(rt.find("settings-elevation-pref-native").is_some());
 
-        let (nx, ny) = rt
-            .find("settings-elevation-pref-native")
-            .expect("native elevation pref button");
-        rt.pointer_down(nx, ny);
-        rt.pointer_up(nx, ny);
-        rt.frame(0.0);
-        rt.frame(0.05);
+        let scroll_click = |rt: &mut Runtime<crate::GuiState>, key: &str| {
+            for _ in 0..10 {
+                let Some((_, y)) = rt.find(key) else {
+                    break;
+                };
+                if (40.0..=1140.0).contains(&y) {
+                    break;
+                }
+                if let Some((sx, sy)) = rt.find("main-scroll") {
+                    let delta = if y > 1140.0 { -240.0 } else { 240.0 };
+                    rt.wheel(sx, sy, delta);
+                    rt.settle_all();
+                    rt.frame(0.0);
+                } else {
+                    break;
+                }
+            }
+            let (px, py) = rt.find(key).expect("target elevation button");
+            rt.pointer_down(px, py);
+            rt.pointer_up(px, py);
+            rt.frame(0.0);
+            rt.frame(0.05);
+        };
+
+        scroll_click(&mut rt, "settings-elevation-pref-native");
         assert_eq!(
             rt.state.settings_draft.elevation_preference,
             ElevationPreference::NativePrompt
@@ -3273,12 +3316,7 @@ mod tests {
         assert!(rt.state.settings_dirty);
         assert!(rt.find("settings-sticky-save-dock").is_some());
 
-        let (in_app_x, in_app_y) = rt
-            .find("settings-elevation-pref-in-app")
-            .expect("in-app elevation pref button");
-        rt.pointer_down(in_app_x, in_app_y);
-        rt.pointer_up(in_app_x, in_app_y);
-        rt.frame(0.0);
+        scroll_click(&mut rt, "settings-elevation-pref-in-app");
         assert_eq!(
             rt.state.settings_draft.elevation_preference,
             ElevationPreference::InAppPassword

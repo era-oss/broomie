@@ -2935,6 +2935,7 @@ fn render_triggers_panel<S: GuiHost>(
                             el().w(180.0).child(
                                 TextInput::new(&state.v13_edits.trigger_name)
                                     .placeholder(tr(lang, "triggers.rule_name"))
+                                    .label(tr(lang, "triggers.rule_name"))
                                     .width(None)
                                     .on_edit(|s: &mut S| &mut s.gui_mut().v13_edits.trigger_name)
                                     .on_change(move |s: &mut S, tx: &mut Tx| {
@@ -2949,6 +2950,7 @@ fn render_triggers_panel<S: GuiHost>(
                             el().w(90.0).child(
                                 TextInput::new(&state.v13_edits.trigger_threshold)
                                     .placeholder(tr(lang, "triggers.threshold_label"))
+                                    .label(tr(lang, "triggers.threshold_label"))
                                     .width(None)
                                     .on_edit(|s: &mut S| {
                                         &mut s.gui_mut().v13_edits.trigger_threshold
@@ -2965,6 +2967,7 @@ fn render_triggers_panel<S: GuiHost>(
                             el().w(90.0).child(
                                 TextInput::new(&state.v13_edits.trigger_sustained)
                                     .placeholder(tr(lang, "triggers.sustained_secs"))
+                                    .label(tr(lang, "triggers.sustained_secs"))
                                     .width(None)
                                     .on_edit(|s: &mut S| {
                                         &mut s.gui_mut().v13_edits.trigger_sustained
@@ -2981,6 +2984,7 @@ fn render_triggers_panel<S: GuiHost>(
                             el().w(95.0).child(
                                 TextInput::new(&state.v13_edits.trigger_cooldown)
                                     .placeholder(tr(lang, "triggers.cooldown_secs"))
+                                    .label(tr(lang, "triggers.cooldown_secs"))
                                     .width(None)
                                     .on_edit(|s: &mut S| {
                                         &mut s.gui_mut().v13_edits.trigger_cooldown
@@ -2997,6 +3001,7 @@ fn render_triggers_panel<S: GuiHost>(
                             el().w(180.0).child(
                                 TextInput::new(&state.v13_edits.trigger_target)
                                     .placeholder(tr(lang, "triggers.action_target"))
+                                    .label(tr(lang, "triggers.action_target"))
                                     .width(None)
                                     .on_edit(|s: &mut S| &mut s.gui_mut().v13_edits.trigger_target)
                                     .on_change(move |s: &mut S, tx: &mut Tx| {
@@ -3253,6 +3258,7 @@ fn render_network_time_machine_section<S: GuiHost>(
             el().w(180.0).child(
                 TextInput::new(&state.v13_edits.net_tm_process)
                     .placeholder(tr(lang, "net_tm.filter_process"))
+                    .label(tr(lang, "net_tm.filter_process"))
                     .width(None)
                     .on_edit(|s: &mut S| &mut s.gui_mut().v13_edits.net_tm_process)
                     .on_change(move |s: &mut S, tx: &mut Tx| {
@@ -3267,6 +3273,7 @@ fn render_network_time_machine_section<S: GuiHost>(
             el().w(140.0).child(
                 TextInput::new(&state.v13_edits.net_tm_country)
                     .placeholder(tr(lang, "net_tm.filter_country"))
+                    .label(tr(lang, "net_tm.filter_country"))
                     .width(None)
                     .on_edit(|s: &mut S| &mut s.gui_mut().v13_edits.net_tm_country)
                     .on_change(move |s: &mut S, tx: &mut Tx| {
@@ -3559,6 +3566,7 @@ fn render_ecmp_traceroute_section<S: GuiHost>(
                 el().w(200.0).child(
                     TextInput::new(&state.v14_edits.ecmp_target)
                         .placeholder("Target IP or host (e.g. 1.1.1.1)")
+                        .label("ECMP target IP or host")
                         .width(None)
                         .on_edit(|s: &mut S| &mut s.gui_mut().v14_edits.ecmp_target)
                         .on_change(move |s: &mut S, tx: &mut Tx| {
@@ -3668,6 +3676,7 @@ fn render_prometheus_metrics_section<S: GuiHost>(
                 el().w(180.0).child(
                     TextInput::new(&state.v14_edits.prometheus_bind)
                         .placeholder("127.0.0.1:9100")
+                        .label("Prometheus bind address")
                         .width(None)
                         .on_edit(|s: &mut S| &mut s.gui_mut().v14_edits.prometheus_bind)
                         .on_change(move |s: &mut S, tx: &mut Tx| {

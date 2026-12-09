@@ -803,6 +803,7 @@ pub enum GuiAction {
     HideTrayPopover,
     ToggleTrayPopoverEnabled,
     ToggleTrayFloatingWidget,
+    ToggleTrayNotifications,
     StartScreenCleanMode,
     StopScreenCleanMode {
         cancelled: bool,

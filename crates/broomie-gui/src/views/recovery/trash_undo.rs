@@ -586,6 +586,7 @@ pub(super) fn render_cow_vault<S: GuiHost>(
             el().grow(1.0).shrink().min_w(200.0).child(
                 TextInput::new(&state.widgets.vault_protect_path_edit)
                     .placeholder(tr(lang, "vault.protect_placeholder"))
+                    .label(tr(lang, "vault.protect_placeholder"))
                     .width(None)
                     .on_edit(|s: &mut S| &mut s.gui_mut().widgets.vault_protect_path_edit)
                     .on_change(move |s: &mut S, tx: &mut Tx| {
