@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use broomie_core::monitor::BackupHealthReport;
+use broomie_core::monitor::{BackupHealthReport, DiskForecastReport};
 use broomie_core::recovery::SnapshotInfo;
 use broomie_core::storage::DiskSnapshotSummary;
 use broomie_core::{
@@ -25,6 +25,7 @@ pub const RESOURCE_CONFIG: &str = "broomie://config";
 pub const RESOURCE_LOGS_RECENT: &str = "broomie://logs/recent";
 pub const RESOURCE_SNAPSHOTS: &str = "broomie://snapshots";
 pub const RESOURCE_BACKUPS_STATUS: &str = "broomie://backups/status";
+pub const RESOURCE_FORECAST: &str = "broomie://forecast";
 pub const RESOURCE_TEMPLATE_PLAN: &str = "broomie://plan/{hash}";
 
 const DEFAULT_RECENT_LOGS_LIMIT: usize = 100;
@@ -67,6 +68,13 @@ pub fn list_resources() -> Vec<ResourceDefinition> {
             name: "backups-status".to_string(),
             title: Some("Backup Readiness Report".to_string()),
             description: "BackupHealthReport JSON across detected backup providers, freshness age, stale locks, and readiness score.".to_string(),
+            mime_type: "application/json".to_string(),
+        },
+        ResourceDefinition {
+            uri: RESOURCE_FORECAST.to_string(),
+            name: "disk-forecast".to_string(),
+            title: Some("Disk Exhaustion Forecast".to_string()),
+            description: "Current predictive disk-exhaustion forecast (Theil-Sen + EWMA ETA, confidence, top Junk Radar culprits, and Buy +N Days reclaim impact; read-only).".to_string(),
             mime_type: "application/json".to_string(),
         },
     ]
@@ -134,6 +142,7 @@ async fn dispatch_resource_read(
         RESOURCE_LOGS_RECENT => Box::pin(read_recent_logs_resource(backend, cancel)).await?,
         RESOURCE_SNAPSHOTS => Box::pin(read_snapshots_resource(backend, cancel)).await?,
         RESOURCE_BACKUPS_STATUS => Box::pin(read_backups_status_resource(backend, cancel)).await?,
+        RESOURCE_FORECAST => Box::pin(read_forecast_resource(backend, cancel)).await?,
         _ if uri.starts_with(PROPOSAL_URI_PREFIX) => {
             Box::pin(read_plan_proposal_resource(uri, backend, cancel)).await?
         }
@@ -535,4 +544,27 @@ async fn read_plan_proposal_resource(
     };
 
     Ok(serde_json::to_string(&payload)?)
+}
+
+async fn read_forecast_resource(
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<String, McpError> {
+    let events = run_command(
+        backend,
+        CoreCommand::ForecastDiskExhaustion {
+            mount: None,
+            lookback_days: None,
+        },
+        cancel,
+    )
+    .await?;
+    let report: DiskForecastReport = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::DiskForecastReady(report) => Some(*report),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("DiskForecastReady"))?;
+    Ok(serde_json::to_string(&report)?)
 }

@@ -73,7 +73,7 @@ fn snapshot_tree_no_shm(root: &Path) -> Vec<(PathBuf, bool, Vec<u8>)> {
 #[tokio::test]
 async fn all_41_mcp_tools_are_strictly_read_only_and_non_destructive() {
     let tools = list_tools();
-    assert_eq!(tools.len(), 54, "expected exactly 54 canonical MCP tools");
+    assert_eq!(tools.len(), 59, "expected exactly 59 canonical MCP tools");
 
     for tool in &tools {
         assert!(
@@ -102,7 +102,7 @@ async fn all_41_mcp_tools_are_strictly_read_only_and_non_destructive() {
     let rpc_tools = resp["result"]["tools"]
         .as_array()
         .expect("tools array in tools/list");
-    assert_eq!(rpc_tools.len(), 54);
+    assert_eq!(rpc_tools.len(), 59);
 
     for tool in rpc_tools {
         let name = tool["name"].as_str().expect("tool name");

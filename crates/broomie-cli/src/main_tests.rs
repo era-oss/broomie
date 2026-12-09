@@ -13712,3 +13712,337 @@ async fn m3c_track_ab_commands_and_pre_mutation_snapshot_flags() {
     let rb_val: serde_json::Value = serde_json::from_slice(&out).expect("rb json");
     assert_eq!(rb_val["succeeded"], true);
 }
+
+#[tokio::test]
+async fn cli_m4_track_c_and_d_commands_json_human_and_vi_locale() {
+    use broomie_core::analyzer::{
+        LvmThinVolumeAudit, VolumeSpaceBreakdown, WindowsVolumeAccounting, ZfsArcStats,
+        ZfsDatasetAccounting, ZfsPoolAccounting, ZfsVolumeAudit,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let backend = mock_backend();
+
+    // 1. `broomie forecast --mount / --lookback-days 14` (JSON + EN + VI)
+    let cli_fc_json = Cli::try_parse_from([
+        "broomie",
+        "--json",
+        "forecast",
+        "--mount",
+        "/",
+        "--lookback-days",
+        "14",
+    ])
+    .expect("parse forecast json");
+    let mut out = Vec::new();
+    execute_cli(cli_fc_json, backend.clone(), &mut out)
+        .await
+        .expect("forecast json");
+    let fc_val: serde_json::Value = serde_json::from_slice(&out).expect("valid forecast json");
+    assert_eq!(fc_val["soonest_exhaustion_mount"], "/");
+    assert!(fc_val["volumes"].is_array());
+    assert!(fc_val["volumes"][0]["buy_days_reclaim_estimate"].is_object());
+
+    for (lang_flag, expected) in [
+        ("en", "Disk Exhaustion Forecast"),
+        ("vi", "Dự báo cạn dung lượng ổ đĩa"),
+    ] {
+        let cli_fc = Cli::try_parse_from(["broomie", "--lang", lang_flag, "forecast"])
+            .expect("parse forecast human");
+        out.clear();
+        execute_cli(cli_fc, backend.clone(), &mut out)
+            .await
+            .expect("forecast human");
+        let text = String::from_utf8(out.clone()).expect("utf8");
+        assert!(text.contains(expected), "lang={lang_flag}: {text}");
+    }
+
+    // 2. `broomie pools` & `broomie pools status` (JSON + EN + VI)
+    for args in [
+        vec!["broomie", "--json", "pools"],
+        vec!["broomie", "--json", "pools", "status"],
+    ] {
+        let cli_pools = Cli::try_parse_from(args).expect("parse pools json");
+        out.clear();
+        execute_cli(cli_pools, backend.clone(), &mut out)
+            .await
+            .expect("pools json");
+        let val: serde_json::Value = serde_json::from_slice(&out).expect("pools json");
+        assert!(val["pools"].is_array());
+        assert!(val["retention_advisories"].is_array());
+    }
+    for (lang_flag, expected) in [("en", "Storage Pools"), ("vi", "Nhóm lưu trữ")] {
+        let cli_pools = Cli::try_parse_from(["broomie", "--lang", lang_flag, "pools", "status"])
+            .expect("parse pools human");
+        out.clear();
+        execute_cli(cli_pools, backend.clone(), &mut out)
+            .await
+            .expect("pools human");
+        let text = String::from_utf8(out.clone()).expect("utf8");
+        assert!(text.contains(expected), "lang={lang_flag}: {text}");
+    }
+
+    // 3. `broomie rules repo sync <source> [--pubkey <hex>] [--dry-run]`
+    let cli_sync = Cli::try_parse_from([
+        "broomie",
+        "--json",
+        "rules",
+        "repo",
+        "sync",
+        "https://example.invalid/pack",
+        "--pubkey",
+        "deadbeef",
+        "--dry-run",
+    ])
+    .expect("parse rules repo sync");
+    out.clear();
+    execute_cli(cli_sync, backend.clone(), &mut out)
+        .await
+        .expect("rules repo sync");
+    let sync_val: serde_json::Value = serde_json::from_slice(&out).expect("sync json");
+    assert_eq!(sync_val["dry_run"], true);
+
+    let cli_sync_vi = Cli::try_parse_from([
+        "broomie",
+        "--lang",
+        "vi",
+        "rules",
+        "repo",
+        "sync",
+        "https://example.invalid/pack",
+        "--dry-run",
+    ])
+    .expect("parse rules repo sync vi");
+    out.clear();
+    execute_cli(cli_sync_vi, backend.clone(), &mut out)
+        .await
+        .expect("rules repo sync vi");
+    let sync_text = String::from_utf8(out.clone()).expect("utf8");
+    assert!(sync_text.contains("Đồng bộ gói quy tắc cộng đồng"));
+    assert!(sync_text.contains("Cẩn trọng"));
+
+    // 4. `broomie policy validate` & `broomie policy diff`
+    let valid_policy = tmp.path().join("policy.toml");
+    std::fs::write(
+        &valid_policy,
+        "version = 1\nrisk_ceiling = \"Moderate\"\nmin_age_days = 14\n",
+    )
+    .expect("write valid policy");
+    let invalid_policy = tmp.path().join("bad_policy.toml");
+    std::fs::write(&invalid_policy, "version = 99\napi_key = \"secret\"\n")
+        .expect("write invalid policy");
+
+    let cli_pv_ok = Cli::try_parse_from([
+        "broomie",
+        "--json",
+        "policy",
+        "validate",
+        valid_policy.to_str().expect("utf8"),
+    ])
+    .expect("parse policy validate ok");
+    out.clear();
+    execute_cli(cli_pv_ok, backend.clone(), &mut out)
+        .await
+        .expect("policy validate ok");
+    let pv_ok_val: serde_json::Value = serde_json::from_slice(&out).expect("pv ok json");
+    assert_eq!(pv_ok_val["valid"], true);
+
+    let cli_pv_bad = Cli::try_parse_from([
+        "broomie",
+        "--json",
+        "policy",
+        "validate",
+        invalid_policy.to_str().expect("utf8"),
+    ])
+    .expect("parse policy validate bad");
+    out.clear();
+    let err = execute_cli(cli_pv_bad, backend.clone(), &mut out)
+        .await
+        .expect_err("invalid policy must return findings error");
+    let (exit_code, code, _) = crate::output::classify_error_report(&err);
+    assert_eq!(exit_code, crate::output::CliExitCode::Findings);
+    assert_eq!(code, "policy_invalid");
+
+    let cli_pd = Cli::try_parse_from([
+        "broomie",
+        "--json",
+        "policy",
+        "diff",
+        valid_policy.to_str().expect("utf8"),
+    ])
+    .expect("parse policy diff");
+    out.clear();
+    execute_cli(cli_pd, backend.clone(), &mut out)
+        .await
+        .expect("policy diff");
+    let pd_val: serde_json::Value = serde_json::from_slice(&out).expect("pd json");
+    assert_eq!(pd_val["has_changes"], true);
+
+    // 5. `broomie ci-clean`
+    let cli_ci = Cli::try_parse_from([
+        "broomie",
+        "ci-clean",
+        "--target-free-gb",
+        "10",
+        "--dry-run",
+        "--github-summary",
+        "--category",
+        "DevGlobal",
+    ])
+    .expect("parse ci-clean");
+    out.clear();
+    execute_cli(cli_ci, backend.clone(), &mut out)
+        .await
+        .expect("ci-clean");
+    let ci_text = String::from_utf8(out.clone()).expect("utf8");
+    assert!(ci_text.contains("CI Runner Reclaim"));
+
+    // 6. `broomie fleet status|proposals|import-ssh|import-tailscale`
+    for sub in ["status", "proposals", "import-ssh", "import-tailscale"] {
+        let cli_fl = Cli::try_parse_from(["broomie", "--json", "fleet", sub])
+            .expect("parse fleet subcommand");
+        out.clear();
+        execute_cli(cli_fl, backend.clone(), &mut out)
+            .await
+            .expect("fleet subcommand");
+        let fl_val: serde_json::Value = serde_json::from_slice(&out).expect("fleet json");
+        assert!(fl_val.is_object());
+    }
+
+    // 7. `broomie dev nix-pins`
+    for (lang_flag, expected) in [("en", "Nix GC-Root Pins"), ("vi", "Chân giữ Nix GC-Root")] {
+        let cli_nix = Cli::try_parse_from(["broomie", "--lang", lang_flag, "dev", "nix-pins"])
+            .expect("parse dev nix-pins");
+        out.clear();
+        execute_cli(cli_nix, backend.clone(), &mut out)
+            .await
+            .expect("dev nix-pins");
+        let text = String::from_utf8(out.clone()).expect("utf8");
+        assert!(text.contains(expected), "lang={lang_flag}: {text}");
+    }
+
+    // 8. 3-OS Space Lens fields (`zfs_audit`, `lvm_thin_audit`, `windows_accounting`) in human + JSON
+    let sample_output = crate::commands::analyze::AnalyzeOutput {
+        root: PathBuf::from("/"),
+        basis: broomie_core::analyzer::DiskSizeBasis::Allocated,
+        disk_tree: broomie_core::analyzer::DiskTreeNode {
+            name: "/".to_string(),
+            path: PathBuf::from("/"),
+            size_bytes: 1024,
+            apparent_bytes: 1024,
+            is_dir: true,
+            file_count: 1,
+            dir_count: 1,
+            modified_at: None,
+            children: Vec::new(),
+        },
+        large_files: Vec::new(),
+        hidden_space_insights: Vec::new(),
+        volume_breakdown: Some(VolumeSpaceBreakdown {
+            mount_point: PathBuf::from("/"),
+            filesystem: "tank/root".to_string(),
+            total_bytes: 100_000,
+            used_bytes: 50_000,
+            available_bytes: 50_000,
+            scanned_bytes: 40_000,
+            zfs_audit: Some(ZfsVolumeAudit {
+                dataset: ZfsDatasetAccounting {
+                    name: "tank/root".to_string(),
+                    pool: "tank".to_string(),
+                    mountpoint: Some(PathBuf::from("/")),
+                    used_bytes: 45_000,
+                    referenced_bytes: 40_000,
+                    used_by_snapshots_bytes: 5_000,
+                    used_by_dataset_bytes: 38_000,
+                    used_by_children_bytes: 2_000,
+                    used_by_refreservation_bytes: 0,
+                    available_bytes: 50_000,
+                    compressratio: Some(1.4),
+                    origin: Some("tank/root@base".to_string()),
+                    is_clone: true,
+                },
+                pool: Some(ZfsPoolAccounting {
+                    name: "tank".to_string(),
+                    size_bytes: 100_000,
+                    alloc_bytes: 50_000,
+                    free_bytes: 50_000,
+                    fragmentation_percent: Some(12),
+                    dedup_ratio: Some(1.0),
+                    health: "ONLINE".to_string(),
+                }),
+                arc: Some(ZfsArcStats {
+                    size_bytes: 4_096,
+                    c_min_bytes: 1_024,
+                    c_max_bytes: 8_192,
+                    hits: 90,
+                    misses: 10,
+                    hit_ratio_percent: 90.0,
+                }),
+                sibling_datasets_used_bytes: 5_000,
+                clone_shared_bytes: 2_000,
+                snapshot_names: vec!["tank/root@base".to_string()],
+            }),
+            lvm_thin_audit: Some(LvmThinVolumeAudit {
+                vg_name: "vg0".to_string(),
+                lv_name: "root".to_string(),
+                pool_name: "thinpool".to_string(),
+                lv_virtual_bytes: 80_000,
+                lv_data_percent: Some(50.0),
+                lv_physical_allocated_bytes: 40_000,
+                pool_physical_bytes: 60_000,
+                pool_data_percent: Some(66.7),
+                pool_data_allocated_bytes: 40_000,
+                pool_metadata_bytes: None,
+                pool_metadata_percent: None,
+                pool_metadata_allocated_bytes: None,
+                pool_total_virtual_bytes: 80_000,
+                overcommit_ratio: 1.33,
+                is_overcommitted: true,
+                sibling_thin_volumes_count: 1,
+                unmapped_or_snapshot_delta_bytes: 1_024,
+            }),
+            windows_accounting: Some(WindowsVolumeAccounting {
+                filesystem: "NTFS".to_string(),
+                vss_used_bytes: 2_048,
+                vss_allocated_bytes: 4_096,
+                vss_max_bytes: Some(16_384),
+                pagefile_bytes: 4_096,
+                hiberfil_bytes: 2_048,
+                swapfile_bytes: 512,
+                system_paging_total_bytes: 6_656,
+                system_paging_unaccounted_bytes: 6_656,
+            }),
+            ..VolumeSpaceBreakdown::default()
+        }),
+        color_by: None,
+        colored_entries: Vec::new(),
+        flat_files: Vec::new(),
+        extensions: Vec::new(),
+        age_matrix: Vec::new(),
+        mime_histogram: Vec::new(),
+        btrfs_compsize: None,
+        btrfs_qgroups: Vec::new(),
+    };
+    let json_val = serde_json::to_value(&sample_output).expect("serialize AnalyzeOutput");
+    assert_eq!(
+        json_val["volume_breakdown"]["zfs_audit"]["dataset"]["name"],
+        "tank/root"
+    );
+    assert_eq!(
+        json_val["volume_breakdown"]["lvm_thin_audit"]["is_overcommitted"],
+        true
+    );
+    assert_eq!(
+        json_val["volume_breakdown"]["windows_accounting"]["filesystem"],
+        "NTFS"
+    );
+
+    let mut human_buf = Vec::new();
+    crate::commands::analyze::write_analyze_human(&mut human_buf, &sample_output, 10, 1024)
+        .expect("write_analyze_human");
+    let human_str = String::from_utf8(human_buf).expect("utf8");
+    assert!(human_str.contains("ZFS Audit (dataset=tank/root, pool=tank)"));
+    assert!(human_str.contains("LVM Thin Audit (vg=vg0, lv=root, pool=thinpool)"));
+    assert!(human_str.contains("[OVERCOMMITTED]"));
+    assert!(human_str.contains("Windows Volume Accounting (NTFS)"));
+}

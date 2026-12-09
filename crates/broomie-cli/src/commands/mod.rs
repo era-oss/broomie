@@ -5,6 +5,7 @@ pub mod audit;
 pub mod autostart;
 pub mod backups;
 pub mod care;
+pub mod ci_clean;
 pub mod cloud;
 pub mod config;
 pub mod config_llm;
@@ -15,6 +16,8 @@ pub mod diagnostics;
 pub mod disk;
 pub mod doctor;
 pub mod explain;
+pub mod fleet;
+pub mod forecast;
 pub mod forensics;
 pub mod helper;
 pub mod history;
@@ -25,6 +28,8 @@ pub mod network;
 pub mod optimize;
 pub mod permissions;
 pub mod plan;
+pub mod policy;
+pub mod pools;
 pub mod probalance;
 pub mod quarantine;
 pub mod radar;
@@ -732,6 +737,17 @@ async fn execute_cli_with_policies_inner(
         Some(Commands::Disk(args)) => {
             Box::pin(disk::run_disk(args, json, &backend, confirm, out)).await
         }
+        Some(Commands::Forecast(args)) => {
+            Box::pin(forecast::run_forecast(args, json, &backend, out)).await
+        }
+        Some(Commands::Pools(args)) => Box::pin(pools::run_pools(args, json, &backend, out)).await,
+        Some(Commands::Policy(args)) => {
+            Box::pin(policy::run_policy(args, json, &backend, out)).await
+        }
+        Some(Commands::CiClean(args)) => {
+            Box::pin(ci_clean::run_ci_clean(args, json, &backend, out)).await
+        }
+        Some(Commands::Fleet(args)) => Box::pin(fleet::run_fleet(args, json, &backend, out)).await,
         Some(Commands::Mcp) => broomie_mcp::run_stdio_server(backend)
             .await
             .map_err(|e| miette!("{e}")),

@@ -28,15 +28,16 @@ use broomie_mcp::{
     MCP_PROTOCOL_VERSION, MCP_PROTOCOL_VERSION_LEGACY, McpExecutionOptions, McpRateLimitConfig,
     McpServerOptions, PROMPT_AUDIT_AGENT_SECURITY, PROMPT_PREPARE_SAFE_CLEANUP,
     PROMPT_TRIAGE_DISK_BLOAT, PROMPT_VERIFY_BACKUP_READINESS, RESOURCE_BACKUPS_STATUS,
-    RESOURCE_CONFIG, RESOURCE_HEALTH, RESOURCE_LOGS_RECENT, RESOURCE_SNAPSHOTS,
+    RESOURCE_CONFIG, RESOURCE_FORECAST, RESOURCE_HEALTH, RESOURCE_LOGS_RECENT, RESOURCE_SNAPSHOTS,
     RESOURCE_TEMPLATE_PLAN, TOOL_AGENT_FLIGHT_SESSIONS, TOOL_AGENT_QUOTAS,
     TOOL_ALIAS_FIND_LARGE_FILES, TOOL_ALIAS_SCAN_BROKEN_FILES, TOOL_ALIAS_SCAN_MEDIA_DUPLICATES,
     TOOL_ALIAS_SCAN_OPTIMIZATIONS, TOOL_AUDIT_PERMISSIONS, TOOL_AUDIT_PERSISTENCE,
     TOOL_AUDIT_SECRET_HYGIENE, TOOL_BACKUP_HEALTH, TOOL_CAUSAL_FORENSICS,
-    TOOL_FIND_EXACT_DUPLICATES, TOOL_GGUF_VRAM_ADVISOR, TOOL_HELPER_STATUS, TOOL_LIST_APPS,
-    TOOL_LIST_AUDIT_LOGS, TOOL_LIST_BROWSER_EXTENSIONS, TOOL_LIST_GIT_WORKTREES, TOOL_MCP_FIREWALL,
-    TOOL_SCAN_BROKEN_FILES, TOOL_SCAN_DISK_TREE, TOOL_SCAN_MEDIA_DUPLICATES, TOOL_SMART_STORY,
-    TOOL_VERIFY_AUDIT_CHAIN, error_codes, handle_json_rpc_line, list_tools,
+    TOOL_FIND_EXACT_DUPLICATES, TOOL_FLEET_STATUS, TOOL_FORECAST_DISK, TOOL_GGUF_VRAM_ADVISOR,
+    TOOL_HELPER_STATUS, TOOL_LIST_APPS, TOOL_LIST_AUDIT_LOGS, TOOL_LIST_BROWSER_EXTENSIONS,
+    TOOL_LIST_GIT_WORKTREES, TOOL_MCP_FIREWALL, TOOL_NIX_GCROOTS, TOOL_POLICY_VALIDATE,
+    TOOL_POOL_HEALTH, TOOL_SCAN_BROKEN_FILES, TOOL_SCAN_DISK_TREE, TOOL_SCAN_MEDIA_DUPLICATES,
+    TOOL_SMART_STORY, TOOL_VERIFY_AUDIT_CHAIN, error_codes, handle_json_rpc_line, list_tools,
     run_reader_writer_with_options,
 };
 use serde_json::{Value, json};
@@ -133,11 +134,14 @@ async fn tools_emit_output_schema_structured_content_and_support_legacy_aliases(
     let tmp = TempDir::new().expect("tempdir");
     let img_path = tmp.path().join("disk.img");
     std::fs::write(&img_path, vec![0_u8; 4096]).expect("write img");
+    let policy_path = tmp.path().join("policy.toml");
+    std::fs::write(&policy_path, "version = 1\nrisk_ceiling = \"Safe\"\n")
+        .expect("write policy.toml");
 
     let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
 
     let tools = list_tools();
-    assert_eq!(tools.len(), 54);
+    assert_eq!(tools.len(), 59);
     for tool in &tools {
         assert_eq!(
             tool.output_schema["type"], "object",
@@ -169,6 +173,17 @@ async fn tools_emit_output_schema_structured_content_and_support_legacy_aliases(
         (TOOL_BACKUP_HEALTH, json!({})),
         (TOOL_GGUF_VRAM_ADVISOR, json!({})),
         (TOOL_AGENT_QUOTAS, json!({})),
+        (
+            TOOL_FORECAST_DISK,
+            json!({ "mount": "/", "lookback_days": 14 }),
+        ),
+        (TOOL_POOL_HEALTH, json!({})),
+        (TOOL_FLEET_STATUS, json!({})),
+        (
+            TOOL_POLICY_VALIDATE,
+            json!({ "path": policy_path.to_string_lossy() }),
+        ),
+        (TOOL_NIX_GCROOTS, json!({})),
         (TOOL_ALIAS_FIND_LARGE_FILES, json!({ "top": 5 })),
         (TOOL_ALIAS_SCAN_OPTIMIZATIONS, json!({})),
         (TOOL_ALIAS_SCAN_MEDIA_DUPLICATES, json!({})),
@@ -887,7 +902,7 @@ async fn resources_and_templates_read_safely_with_zero_secret_leaks() {
     let res_arr = rlist["result"]["resources"]
         .as_array()
         .expect("resources array");
-    assert_eq!(res_arr.len(), 5);
+    assert_eq!(res_arr.len(), 6);
 
     let tlist = rpc(
         &backend,
@@ -900,13 +915,14 @@ async fn resources_and_templates_read_safely_with_zero_secret_leaks() {
     assert_eq!(tmpl_arr.len(), 1);
     assert_eq!(tmpl_arr[0]["uriTemplate"], RESOURCE_TEMPLATE_PLAN);
 
-    // Read all 5 static resources
+    // Read all 6 static resources
     for uri in [
         RESOURCE_HEALTH,
         RESOURCE_CONFIG,
         RESOURCE_LOGS_RECENT,
         RESOURCE_SNAPSHOTS,
         RESOURCE_BACKUPS_STATUS,
+        RESOURCE_FORECAST,
     ] {
         let resp = rpc(
             &backend,
@@ -1022,6 +1038,12 @@ async fn real_read_only_backend_resolves_plan_resource_and_all_new_tools_with_ze
         .expect("insert audit");
     }
 
+    let fleet_inv = tmp.path().join("fleet.toml");
+    std::fs::write(&fleet_inv, "hosts = []\n").expect("write fleet.toml");
+    let ro_policy = tmp.path().join("ro_policy.toml");
+    std::fs::write(&ro_policy, "version = 1\nrisk_ceiling = \"Safe\"\n")
+        .expect("write policy.toml");
+
     let before = snapshot_tree_no_shm_wal(tmp.path());
     let ro_backend: Arc<dyn CoreBackend> =
         Arc::new(RealCoreBackend::new_read_only_with_paths(paths.clone()).expect("ro backend"));
@@ -1086,6 +1108,17 @@ async fn real_read_only_backend_resolves_plan_resource_and_all_new_tools_with_ze
         (TOOL_BACKUP_HEALTH, json!({})),
         (TOOL_GGUF_VRAM_ADVISOR, json!({})),
         (TOOL_AGENT_QUOTAS, json!({})),
+        (TOOL_FORECAST_DISK, json!({})),
+        (TOOL_POOL_HEALTH, json!({})),
+        (
+            TOOL_FLEET_STATUS,
+            json!({ "inventory_path": fleet_inv.to_string_lossy() }),
+        ),
+        (
+            TOOL_POLICY_VALIDATE,
+            json!({ "path": ro_policy.to_string_lossy() }),
+        ),
+        (TOOL_NIX_GCROOTS, json!({})),
     ]
     .into_iter()
     .enumerate()

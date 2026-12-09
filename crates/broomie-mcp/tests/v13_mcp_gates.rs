@@ -12,18 +12,20 @@ use broomie_mcp::{
     TOOL_AUDIT_PERMISSIONS, TOOL_AUDIT_PERSISTENCE, TOOL_AUDIT_SECRET_HYGIENE, TOOL_BACKUP_HEALTH,
     TOOL_CAUSAL_FORENSICS, TOOL_CLOUD_STORAGE_SUMMARY, TOOL_DEV_INFRA_SUMMARY,
     TOOL_DIFF_DISK_SNAPSHOTS, TOOL_EXPORT_MACHINE_BUNDLE, TOOL_FILE_LOCKS,
-    TOOL_FIND_EXACT_DUPLICATES, TOOL_FIND_LARGE_FILES, TOOL_GGUF_VRAM_ADVISOR, TOOL_HELPER_STATUS,
-    TOOL_JUNK_REPORT, TOOL_LINT_CLEANERML, TOOL_LIST_AGENTS, TOOL_LIST_AI_MODELS, TOOL_LIST_APPS,
-    TOOL_LIST_AUDIT_LOGS, TOOL_LIST_BROWSER_EXTENSIONS, TOOL_LIST_GIT_WORKTREES,
-    TOOL_LIST_INSTALL_TRACES, TOOL_LIST_SNAPSHOTS, TOOL_LIST_TRASH, TOOL_LIST_VAULT_ENTRIES,
-    TOOL_MCP_FIREWALL, TOOL_MCP_SECURITY_AUDIT, TOOL_NETWORK_TIMELINE_SUMMARY,
+    TOOL_FIND_EXACT_DUPLICATES, TOOL_FIND_LARGE_FILES, TOOL_FLEET_STATUS, TOOL_FORECAST_DISK,
+    TOOL_GGUF_VRAM_ADVISOR, TOOL_HELPER_STATUS, TOOL_JUNK_REPORT, TOOL_LINT_CLEANERML,
+    TOOL_LIST_AGENTS, TOOL_LIST_AI_MODELS, TOOL_LIST_APPS, TOOL_LIST_AUDIT_LOGS,
+    TOOL_LIST_BROWSER_EXTENSIONS, TOOL_LIST_GIT_WORKTREES, TOOL_LIST_INSTALL_TRACES,
+    TOOL_LIST_SNAPSHOTS, TOOL_LIST_TRASH, TOOL_LIST_VAULT_ENTRIES, TOOL_MCP_FIREWALL,
+    TOOL_MCP_SECURITY_AUDIT, TOOL_NETWORK_TIMELINE_SUMMARY, TOOL_NIX_GCROOTS,
     TOOL_PACKAGE_DISK_OWNERSHIP, TOOL_PLAN_CLEANUP, TOOL_PLAN_UNIVERSAL_UPGRADE,
-    TOOL_PROFILE_BOOT_TIME, TOOL_PROPOSE_CLEANUP_PLAN, TOOL_QUARANTINE_LIST,
-    TOOL_SAMPLE_DEEP_SENSORS, TOOL_SAMPLE_PROCESS_BANDWIDTH, TOOL_SCAN_AGENT_STORAGE,
-    TOOL_SCAN_BROKEN_FILES, TOOL_SCAN_DISK_TREE, TOOL_SCAN_JUNK, TOOL_SCAN_MEDIA_DUPLICATES,
-    TOOL_SCAN_OPTIMIZATIONS, TOOL_SEARCH_LOST_PARTITIONS, TOOL_SMART_CARE, TOOL_SMART_CARE_CONTEXT,
-    TOOL_SMART_STORY, TOOL_SPACE_RECLAIMED_ANALYTICS, TOOL_SYSTEM_HEALTH, TOOL_VERIFY_AUDIT_CHAIN,
-    TOOL_VOLUME_SPACE_BREAKDOWN, error_codes, handle_json_rpc_line, list_tools,
+    TOOL_POLICY_VALIDATE, TOOL_POOL_HEALTH, TOOL_PROFILE_BOOT_TIME, TOOL_PROPOSE_CLEANUP_PLAN,
+    TOOL_QUARANTINE_LIST, TOOL_SAMPLE_DEEP_SENSORS, TOOL_SAMPLE_PROCESS_BANDWIDTH,
+    TOOL_SCAN_AGENT_STORAGE, TOOL_SCAN_BROKEN_FILES, TOOL_SCAN_DISK_TREE, TOOL_SCAN_JUNK,
+    TOOL_SCAN_MEDIA_DUPLICATES, TOOL_SCAN_OPTIMIZATIONS, TOOL_SEARCH_LOST_PARTITIONS,
+    TOOL_SMART_CARE, TOOL_SMART_CARE_CONTEXT, TOOL_SMART_STORY, TOOL_SPACE_RECLAIMED_ANALYTICS,
+    TOOL_SYSTEM_HEALTH, TOOL_VERIFY_AUDIT_CHAIN, TOOL_VOLUME_SPACE_BREAKDOWN, error_codes,
+    handle_json_rpc_line, list_tools,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -70,7 +72,7 @@ fn snapshot_tree_no_shm_wal(root: &Path) -> Vec<(PathBuf, bool, Vec<u8>)> {
 #[tokio::test]
 async fn v13_all_41_tools_are_strictly_read_only_and_isolated_from_mutators() {
     let tools = list_tools();
-    assert_eq!(tools.len(), 54, "expected exactly 54 canonical MCP tools");
+    assert_eq!(tools.len(), 59, "expected exactly 59 canonical MCP tools");
 
     for tool in &tools {
         assert!(tool.annotations.read_only_hint, "{}", tool.name);
@@ -387,6 +389,10 @@ async fn v13_all_41_tools_round_trip_cleanly_on_mock_backend() {
     let img_path = tmp.path().join("disk.img");
     std::fs::write(&img_path, vec![0_u8; 4096]).expect("write img");
 
+    let policy_path = tmp.path().join("policy.toml");
+    std::fs::write(&policy_path, "version = 1\nrisk_ceiling = \"Safe\"\n")
+        .expect("write policy.toml");
+
     let backend: Arc<dyn CoreBackend> = Arc::new(broomie_core::MockCoreBackend::new());
     let all_41_calls = [
         (TOOL_SYSTEM_HEALTH, json!({})),
@@ -452,9 +458,17 @@ async fn v13_all_41_tools_round_trip_cleanly_on_mock_backend() {
         (TOOL_BACKUP_HEALTH, json!({})),
         (TOOL_GGUF_VRAM_ADVISOR, json!({})),
         (TOOL_AGENT_QUOTAS, json!({})),
+        (TOOL_FORECAST_DISK, json!({})),
+        (TOOL_POOL_HEALTH, json!({})),
+        (TOOL_FLEET_STATUS, json!({})),
+        (
+            TOOL_POLICY_VALIDATE,
+            json!({ "path": policy_path.to_string_lossy() }),
+        ),
+        (TOOL_NIX_GCROOTS, json!({})),
     ];
 
-    assert_eq!(all_41_calls.len(), 54);
+    assert_eq!(all_41_calls.len(), 59);
     for (idx, (name, args)) in all_41_calls.into_iter().enumerate() {
         let resp = rpc(
             &backend,

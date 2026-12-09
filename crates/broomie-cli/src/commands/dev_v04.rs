@@ -10,7 +10,8 @@ use broomie_core::cleaners::dev::git_hygiene::{
 };
 use broomie_core::cleaners::{
     AgentStorageKind, AgentStorageReport, AiModelInventory, AiModelReflinkDedupeReport,
-    AiModelReflinkStatus, CleanItem, GitHygieneReport, VramFitStatus, agent_storage_to_clean_items,
+    AiModelReflinkStatus, CleanItem, GitHygieneReport, NixGcRootPinKind, NixGcRootPinReport,
+    VramFitStatus, agent_storage_to_clean_items,
 };
 use broomie_core::platform::{ProcessInspector, SysProcessBackend};
 use broomie_core::{
@@ -79,6 +80,7 @@ pub async fn run_dev_subcommand(
         DevSubcommand::WorktreePrune { repo, dry_run, yes } => {
             run_dev_worktree_prune(repo, dry_run, yes, json, backend, confirm, out).await
         }
+        DevSubcommand::NixPins => run_dev_nix_pins(json, backend, out).await,
     }
 }
 
@@ -1617,6 +1619,111 @@ fn write_worktree_prune_human(
     {
         writeln!(out).into_diagnostic()?;
         write_clean_human(out, summary)?;
+    }
+
+    Ok(())
+}
+
+fn nix_pin_kind_label(kind: NixGcRootPinKind) -> &'static str {
+    match kind {
+        NixGcRootPinKind::Direnv => ".direnv",
+        NixGcRootPinKind::Devenv => ".devenv",
+        NixGcRootPinKind::Devbox => ".devbox",
+        NixGcRootPinKind::Lorri => "lorri",
+        NixGcRootPinKind::ResultSymlink => "result",
+        NixGcRootPinKind::Other => "other",
+    }
+}
+
+async fn run_dev_nix_pins(
+    json: bool,
+    backend: &Arc<dyn CoreBackend>,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let events = run_command(backend, CoreCommand::InspectNixGcRoots).await?;
+    let report: NixGcRootPinReport = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::NixGcRootsInspected(rep) => Some(*rep),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "NixGcRootsInspected")],
+                )
+            )
+        })?;
+
+    if json {
+        return write_json(out, &report);
+    }
+
+    write_dev_nix_pins_human(out, &report)
+}
+
+fn write_dev_nix_pins_human(
+    out: &mut dyn Write,
+    report: &NixGcRootPinReport,
+) -> miette::Result<()> {
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.dev.nix_pins_header",
+            &[
+                ("dir", &report.gcroots_dir.display().to_string()),
+                ("count", &format_number(report.pins.len())),
+                ("bytes", &format_bytes(report.total_pinned_store_bytes)),
+                ("dangling", &format_number(report.dangling_pins)),
+            ],
+        )
+    )
+    .into_diagnostic()?;
+
+    if report.pins.is_empty() {
+        writeln!(out, "{}", cli_tr("cli.dev.nix_pins_empty")).into_diagnostic()?;
+        return Ok(());
+    }
+
+    writeln!(
+        out,
+        "{} {:>10} {}  {}",
+        pad_display(cli_tr("cli.dev.nix_col_kind"), 10),
+        cli_tr("cli.dev.nix_col_size"),
+        pad_display(cli_tr("cli.dev.nix_col_project"), 32),
+        cli_tr("cli.dev.nix_col_store"),
+    )
+    .into_diagnostic()?;
+
+    for pin in &report.pins {
+        let project = pin
+            .project_dir
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| pin.target_path.display().to_string());
+        let store = pin
+            .store_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let dangling_tag = if pin.target_exists {
+            ""
+        } else {
+            cli_tr("cli.dev.nix_pin_dangling_tag")
+        };
+        writeln!(
+            out,
+            "{} {:>10} {}  {}{}",
+            pad_display(nix_pin_kind_label(pin.pin_kind), 10),
+            format_bytes(pin.store_bytes),
+            pad_display(&project, 32),
+            store,
+            dangling_tag,
+        )
+        .into_diagnostic()?;
     }
 
     Ok(())

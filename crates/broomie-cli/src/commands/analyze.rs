@@ -12,7 +12,7 @@ use broomie_core::analyzer::{
     VolumeSpaceBreakdown, ZeroLossDedupeReport, build_age_matrix_and_mime_histogram,
     build_flat_file_index, classify_file_age_bucket, classify_file_visual_category,
     compute_group_media_diff_badges, format_btrfs_binary_bytes, import_ncdu_binary,
-    probe_btrfs_qgroups, select_media_similars,
+    import_ncdu_json, probe_btrfs_qgroups, select_media_similars,
 };
 use broomie_core::cleaners::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
 use broomie_core::storage::DiskSnapshotSummary;
@@ -602,13 +602,37 @@ pub async fn run_analyze(
         return Ok(());
     }
 
+    let positional_ncdu = if args.import_ncdu2.is_none()
+        && let Some(ref p) = args.path
+        && p.is_file()
+        && p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("ncdu") || ext.eq_ignore_ascii_case("ncdu2")
+        }) {
+        Some(p.clone())
+    } else {
+        None
+    };
+
     let basis: DiskSizeBasis = args.basis.into();
     let view_flags = TreeViewFlags::from(&args);
     let (root, disk_tree, disk_extras, large_files, hidden_space_insights) =
-        if let Some(raw_import_path) = args.import_ncdu2 {
+        if let Some(raw_import_path) = args.import_ncdu2.or(positional_ncdu) {
+            use std::io::{Read, Seek, SeekFrom};
             let import_path = resolve_cwd_path(raw_import_path)?;
             let mut file = std::fs::File::open(&import_path).into_diagnostic()?;
-            let tree = import_ncdu_binary(&mut file).map_err(|e| {
+            let mut prefix = [0u8; 64];
+            let read_len = file.read(&mut prefix).into_diagnostic()?;
+            file.seek(SeekFrom::Start(0)).into_diagnostic()?;
+            let first_non_ws = prefix[..read_len]
+                .iter()
+                .copied()
+                .find(|b| !b.is_ascii_whitespace());
+            let tree = if first_non_ws == Some(b'[') {
+                import_ncdu_json(&mut file)
+            } else {
+                import_ncdu_binary(&mut file)
+            }
+            .map_err(|e| {
                 miette!(
                     "{}",
                     cli_tr_fmt(
@@ -1822,6 +1846,136 @@ pub(crate) fn write_analyze_human(
                 )
                 .into_diagnostic()?;
             }
+        }
+        if let Some(ref zfs) = vb.zfs_audit {
+            let pool_name = zfs
+                .pool
+                .as_ref()
+                .map(|p| p.name.as_str())
+                .unwrap_or(zfs.dataset.pool.as_str());
+            writeln!(
+                out,
+                "{}",
+                cli_tr_fmt(
+                    "cli.analyze.zfs_audit_header",
+                    &[("dataset", &zfs.dataset.name), ("pool", pool_name)],
+                )
+            )
+            .into_diagnostic()?;
+            writeln!(
+                out,
+                "{}",
+                cli_tr_fmt(
+                    "cli.analyze.zfs_audit_stats",
+                    &[
+                        ("used", &format_bytes(zfs.dataset.used_bytes)),
+                        ("ref", &format_bytes(zfs.dataset.referenced_bytes)),
+                        ("snaps", &format_bytes(zfs.dataset.used_by_snapshots_bytes)),
+                        (
+                            "children",
+                            &format_bytes(zfs.dataset.used_by_children_bytes)
+                        ),
+                        ("avail", &format_bytes(zfs.dataset.available_bytes)),
+                        ("siblings", &format_bytes(zfs.sibling_datasets_used_bytes)),
+                    ],
+                )
+            )
+            .into_diagnostic()?;
+            if zfs.dataset.is_clone
+                && let Some(ref origin) = zfs.dataset.origin
+            {
+                writeln!(
+                    out,
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.analyze.zfs_audit_clone",
+                        &[
+                            ("origin", origin),
+                            ("shared", &format_bytes(zfs.clone_shared_bytes)),
+                        ],
+                    )
+                )
+                .into_diagnostic()?;
+            }
+            if let Some(ref arc) = zfs.arc {
+                writeln!(
+                    out,
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.analyze.zfs_audit_arc",
+                        &[
+                            ("size", &format_bytes(arc.size_bytes)),
+                            ("max", &format_bytes(arc.c_max_bytes)),
+                            ("hit", &format!("{:.1}", arc.hit_ratio_percent)),
+                        ],
+                    )
+                )
+                .into_diagnostic()?;
+            }
+        }
+        if let Some(ref lvm) = vb.lvm_thin_audit {
+            writeln!(
+                out,
+                "{}",
+                cli_tr_fmt(
+                    "cli.analyze.lvm_audit_header",
+                    &[
+                        ("vg", &lvm.vg_name),
+                        ("lv", &lvm.lv_name),
+                        ("pool", &lvm.pool_name),
+                    ],
+                )
+            )
+            .into_diagnostic()?;
+            let overcommit_tag = if lvm.is_overcommitted {
+                cli_tr("cli.analyze.lvm_overcommitted_tag")
+            } else {
+                ""
+            };
+            writeln!(
+                out,
+                "{}{}",
+                cli_tr_fmt(
+                    "cli.analyze.lvm_audit_stats",
+                    &[
+                        ("virt", &format_bytes(lvm.lv_virtual_bytes)),
+                        ("lv_alloc", &format_bytes(lvm.lv_physical_allocated_bytes)),
+                        ("pool_alloc", &format_bytes(lvm.pool_data_allocated_bytes)),
+                        ("pool_cap", &format_bytes(lvm.pool_physical_bytes)),
+                        ("ratio", &format!("{:.2}", lvm.overcommit_ratio)),
+                        ("slack", &format_bytes(lvm.unmapped_or_snapshot_delta_bytes)),
+                    ],
+                ),
+                overcommit_tag,
+            )
+            .into_diagnostic()?;
+        }
+        if let Some(ref win) = vb.windows_accounting {
+            writeln!(
+                out,
+                "{}",
+                cli_tr_fmt("cli.analyze.win_audit_header", &[("fs", &win.filesystem)])
+            )
+            .into_diagnostic()?;
+            writeln!(
+                out,
+                "{}",
+                cli_tr_fmt(
+                    "cli.analyze.win_audit_stats",
+                    &[
+                        ("vss_used", &format_bytes(win.vss_used_bytes)),
+                        ("vss_alloc", &format_bytes(win.vss_allocated_bytes)),
+                        ("pagefile", &format_bytes(win.pagefile_bytes)),
+                        ("hiberfil", &format_bytes(win.hiberfil_bytes)),
+                        ("swapfile", &format_bytes(win.swapfile_bytes)),
+                        (
+                            "unaccounted",
+                            &format_bytes(win.system_paging_unaccounted_bytes)
+                        ),
+                    ],
+                )
+            )
+            .into_diagnostic()?;
         }
         for note in &vb.notes {
             writeln!(

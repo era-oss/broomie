@@ -13,7 +13,7 @@ Broomie separates **untrusted AI inspection**, **credential-isolated execution**
 - **MCP Spec `2025-06-18` Protocol Negotiation & Capabilities**:
   - `initialize` advertises `protocolVersion: "2025-06-18"` (echoing `"2024-11-05"` for backward-compatible clients) and `serverInfo: { "name": "broomie", "version": "1.1.0" }`.
   - Advertises `capabilities: { "tools": {}, "resources": { "subscribe": false, "listChanged": false }, "prompts": { "listChanged": false } }`.
-- **Strict Tool Annotations, `outputSchema` & `structuredContent`**: Every one of the **54 canonical tools** declares:
+- **Strict Tool Annotations, `outputSchema` & `structuredContent`**: Every one of the **59 canonical tools** declares:
   - `readOnlyHint: true`
   - `destructiveHint: false`
   - `idempotentHint: true`
@@ -42,7 +42,7 @@ Broomie separates **untrusted AI inspection**, **credential-isolated execution**
 }
 ```
 
-### Complete Catalog of All 54 Read-Only MCP Tools
+### Complete Catalog of All 59 Read-Only MCP Tools
 
 All 41 original tools remain 100% backward-compatible. The 4 legacy unprefixed tools (`find_large_files`, `scan_optimizations`, `scan_media_duplicates`, `scan_broken_files`) keep their canonical names in `tools/list` and also accept `broomie_`-prefixed aliases (`broomie_find_large_files`, `broomie_scan_optimizations`, `broomie_scan_media_duplicates`, `broomie_scan_broken_files`) in `tools/call`:
 
@@ -102,6 +102,11 @@ All 41 original tools remain 100% backward-compatible. The 4 legacy unprefixed t
 | 52 | `broomie_list_snapshots` | Recovery Discovery | Discovered CoW/shadow snapshots (Btrfs, ZFS, APFS, VSS, paginated). |
 | 53 | `broomie_list_vault_entries` | Recovery Discovery | CoW Recovery Vault entries & expiry metadata (`limit`: `1..=500`, `offset`, `total`/`has_more`). |
 | 54 | `broomie_search_lost_partitions` | Recovery Discovery | Read-only GPT, backup GPT, MBR & boot-sector signature discovery (`source_path` required). |
+| 55 | `broomie_forecast_disk` | Health & Telemetry | Predictive disk-exhaustion ETA (Theil-Sen + EWMA), confidence, top Junk Radar culprits & Buy +N Days impact (`mount`, `lookback_days`: `1..=365`). |
+| 56 | `broomie_pool_health` | Health & Telemetry | Read-only ZFS & Btrfs pool status, capacity, scrub age, error counters, ARC stats & snapshot retention advisories (`InspectStoragePools`). |
+| 57 | `broomie_fleet_status` | Homelab & Policy | Read-only zero-port SSH homelab fleet status across configured targets (`inventory_path`, `tag`). |
+| 58 | `broomie_policy_validate` | Homelab & Policy | Secret-free Policy-as-Code (`policy.toml` / `.broomie.toml`) validator (`path` required, `repo_root` optional). |
+| 59 | `broomie_nix_gcroots` | Coding Agents | Read-only Nix `/nix/var/nix/gcroots/auto` GC-root pin attribution (`.direnv`, `.devenv`, `.devbox`, `lorri`, `result`) & store sizes. |
 
 ### Read-Only MCP Resources & Resource Templates
 
@@ -114,6 +119,7 @@ All resource reads return `mimeType: "application/json"`, perform zero disk writ
 | `broomie://logs/recent` | `resources/list` | Up to 100 recent diagnostic log entries scrubbed via `redact_diagnostic_text`. |
 | `broomie://snapshots` | `resources/list` | Combined OS/CoW recovery snapshots (`ListSnapshots`) and saved disk snapshots (`ListDiskSnapshots`). |
 | `broomie://backups/status` | `resources/list` | Full `BackupHealthReport` JSON (`AuditBackups`). |
+| `broomie://forecast` | `resources/list` | Current predictive disk-exhaustion forecast JSON (`DiskForecastReport`, `ForecastDiskExhaustion`). |
 | `broomie://plan/{hash}` | `resources/templates/list` | Resolves an already-persisted signed cleanup proposal (`VerifySignedCleanupProposal`) by BLAKE3 hash without disk writes (`-32002` when missing, `-32602` on malformed/traversal URIs). |
 
 ### Structured Diagnostic Prompt Workflows (`prompts/list`, `prompts/get`)

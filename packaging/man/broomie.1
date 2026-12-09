@@ -170,6 +170,25 @@ Transpile and lint rules without installing to Broomie's data directory
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt when installing
 .RE
+.TP
+\fBbroomie rules repo\fR
+Sync and verify signed community rule pack repositories (manual opt\-in only)
+.RS
+.TP
+\fBbroomie rules repo sync\fR
+Verify Ed25519/Minisign signature and install a community rule pack (hard\-capped at Caution risk)
+.RS
+.TP
+\fISOURCE\fR
+Local bundle directory or HTTPS URL of the signed community rule pack
+.TP
+\fB\-\-pubkey\fR \fIHEX\fR
+Optional pinned Ed25519/Minisign public key (hex or Minisign format)
+.TP
+\fB\-\-dry\-run\fR
+Verify signature, checksum, and lint rules without installing to disk
+.RE
+.RE
 .RE
 .TP
 \fBbroomie doctor\fR
@@ -373,6 +392,9 @@ Simulate pruning without removing worktrees
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt
 .RE
+.TP
+\fBbroomie dev nix\-pins\fR
+Inspect Nix `/nix/var/nix/gcroots/auto` project pin attributions (`.direnv`, `.devenv`, `.devbox`, `lorri`, `result`)
 .RE
 .TP
 \fBbroomie audit\fR
@@ -661,7 +683,7 @@ Export a disk tree (live target or \-\-snapshot ID) to ncdu JSON format at PATH
 Export a disk tree to ncdu 2.6+ Zstd block\-indexed binary snapshot at PATH
 .TP
 \fB\-\-import\-ncdu2\fR \fIPATH\fR
-Import and analyze an ncdu 2.6+ Zstd binary snapshot from PATH instead of live scanning
+Import and analyze an ncdu 2.6+ CBOR/Zstd (`\\xbfncduEX1`), Broomie binary (`.ncdu2`), or ncdu JSON (`.ncdu`) snapshot from PATH instead of live scanning
 .TP
 \fB\-\-snapshot\fR \fIID\fR
 Specific saved snapshot ID to export with \-\-export\-ncdu
@@ -2954,6 +2976,112 @@ Preview the resolved argv without executing the hook command
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt
+.RE
+.RE
+.TP
+\fBbroomie forecast\fR
+Inspect predictive disk\-exhaustion ETA, growth culprits, and Buy +N Days reclaim impact
+.RS
+.TP
+\fB\-\-mount\fR \fIPATH\fR
+Optional mount point path to filter forecast (e.g. `/`, `/home`, `C:\\`)
+.TP
+\fB\-\-lookback\-days\fR \fIN\fR
+Lookback window in days for Junk Radar directory growth attribution (default: 30)
+.RE
+.TP
+\fBbroomie pools\fR
+Inspect local ZFS and Btrfs storage pool health, scrub age, ARC stats, and snapshot retention advisories
+.RS
+.TP
+\fBbroomie pools status\fR
+Display ZFS and Btrfs pool status, capacity, scrub age, ARC stats, and snapshot retention advisories
+.RE
+.TP
+\fBbroomie policy\fR
+Validate or diff secret\-free Policy\-as\-Code (`policy.toml` / `.broomie.toml`) files
+.RS
+.TP
+\fBbroomie policy validate\fR
+Validate a secret\-free `policy.toml` or sandboxed `.broomie.toml` policy file (exits 3 when invalid)
+.RS
+.TP
+\fIPATH\fR
+Path to `policy.toml` or `.broomie.toml`
+.TP
+\fB\-\-repo\-root\fR \fIDIR\fR
+Optional repository root directory for confining `.broomie.toml`
+.RE
+.TP
+\fBbroomie policy diff\fR
+Diff a validated policy file against the active Broomie configuration
+.RS
+.TP
+\fIPATH\fR
+Path to `policy.toml` or `.broomie.toml`
+.TP
+\fB\-\-repo\-root\fR \fIDIR\fR
+Optional repository root directory for confining `.broomie.toml`
+.RE
+.RE
+.TP
+\fBbroomie ci\-clean\fR
+Deterministically reclaim CI runner caches until free space reaches `\-\-target\-free\-gb`
+.RS
+.TP
+\fB\-\-target\-free\-gb\fR \fIN\fR
+Target free space watermark in GiB; cleanup stops once free space reaches this threshold
+.TP
+\fB\-\-dry\-run\fR
+Simulate CI reclaim without deleting any files
+.TP
+\fB\-\-github\-summary\fR
+Generate Markdown summary and append to `$GITHUB_STEP_SUMMARY` when set (or print Markdown cleanly)
+.TP
+\fB\-\-category\fR \fICAT\fR
+Restrict reclaim to specific cleaner categories (repeatable or comma\-separated)
+.RE
+.TP
+\fBbroomie fleet\fR
+Inspect zero\-port SSH homelab fleet status, cleanup proposals, and import targets
+.RS
+.TP
+\fBbroomie fleet status\fR
+Probe zero\-port SSH homelab fleet status across configured targets
+.RS
+.TP
+\fB\-\-inventory\fR \fIPATH\fR
+Path to `fleet.toml` inventory file (defaults to configured fleet inventory)
+.TP
+\fB\-\-tag\fR \fITAG\fR
+Filter targets by inventory tag
+.RE
+.TP
+\fBbroomie fleet proposals\fR
+Collect signed cleanup proposals from reachable homelab fleet targets
+.RS
+.TP
+\fB\-\-inventory\fR \fIPATH\fR
+Path to `fleet.toml` inventory file (defaults to configured fleet inventory)
+.TP
+\fB\-\-tag\fR \fITAG\fR
+Filter targets by inventory tag
+.RE
+.TP
+\fBbroomie fleet import\-ssh\fR
+Import SSH host targets from `~/.ssh/config` into `fleet.toml`
+.RS
+.TP
+\fB\-\-inventory\fR \fIPATH\fR
+Path to `fleet.toml` inventory file (defaults to configured fleet inventory)
+.RE
+.TP
+\fBbroomie fleet import\-tailscale\fR
+Import Tailscale peers from `tailscale status \-\-json` into `fleet.toml`
+.RS
+.TP
+\fB\-\-inventory\fR \fIPATH\fR
+Path to `fleet.toml` inventory file (defaults to configured fleet inventory)
 .RE
 .RE
 .TP

@@ -83,6 +83,12 @@ Import CleanerML XML definitions, community TOML packs, or `Winapp2.ini` packs.
 - `broomie rules import-cleanerml <XML_FILE>` — Static parse + safety lint preview only.
 - `broomie rules install <TOML_FILE> [--dry-run] [-y]` — Validate & install community TOML pack.
 - `broomie rules import-winapp2 <INI_FILE> [--sha256 <HEX>] [--dry-run] [-y]` — Transpile & strictly lint `Winapp2.ini` (blocks broad user-folder globs, UNC paths, `CurDir`, and `RegKey#` registry cleaners).
+- `broomie rules repo sync <SOURCE> [--pubkey <HEX>] [--dry-run]` — Manual opt-in sync of signed community rule pack repositories (verifies SHA-256 + Ed25519/Minisign signature fail-closed and hard-caps every imported rule at `Caution`).
+
+### `broomie policy` & `broomie ci-clean`
+- `broomie policy validate <PATH> [--repo-root <DIR>]` — Validate a secret-free `policy.toml` or sandboxed `.broomie.toml` file (exits `3` when invalid; rejects secrets, `HighRisk`, `..`, absolute/tilde/env paths, and symlink escapes).
+- `broomie policy diff <PATH> [--repo-root <DIR>]` — Diff a policy file against the active `BroomieConfig` (exits `3` when validation fails).
+- `broomie ci-clean --target-free-gb <N> [--dry-run] [--github-summary] [--category <CAT>...]` — Deterministic early-stop CI runner cache reclaim until free disk space reaches `--target-free-gb`; appends formatted Markdown to `$GITHUB_STEP_SUMMARY` when `--github-summary` and the env var are set (or prints Markdown cleanly).
 
 ### `broomie scan` & `broomie clean`
 - `broomie scan [--profile quick|dev|deep] [--detach]`
@@ -116,6 +122,7 @@ Scan and clean developer toolchains, `$HOME` project build artifacts, AI models,
 - `broomie dev worktree-dedupe [--repo <PATH>] [--dry-run] [-y]` — CoW-reflink deduplicate identical `node_modules`, `.venv`, and `target` files across sibling worktrees (never falls back to hardlinks).
 - `broomie dev worktree-create <REPO> <BRANCH> [--path <DIR>] [--base <REF>] [--existing-branch] [--no-cow]` — Create an isolated AI-agent Git worktree with CoW dependency seeding.
 - `broomie dev worktree-prune <REPO> [--dry-run] [-y]` — Safely prune stale/orphaned worktrees (protects primary, locked, dirty, unpushed, and active worktrees).
+- `broomie dev nix-pins` — Inspect `/nix/var/nix/gcroots/auto` GC-root pin attributions (`.direnv`, `.devenv`, `.devbox`, `lorri`, `result`) and `/nix/store` byte footprints.
 
 ### `broomie hygiene-deep`
 Deep developer and media hygiene pack.
@@ -131,9 +138,9 @@ Deep developer and media hygiene pack.
 Analyze disk usage trees, volume space breakdown, snapshots, `ncdu2`, Btrfs, Linux packages, or remote SSH targets.
 - `broomie analyze [PATH_OR_SSH_URI] [OPTIONS]`
   - Accepts local paths or `ssh://[user@]host[:port]/remote/path` (non-shell `ssh -o BatchMode=yes -o ConnectTimeout=10 -o ClearAllForwardings=yes`, strict host-key checking).
-  - `--top <N>` (default `20`), `--large <SIZE>` (default `100M`), `--age-days <DAYS>`, `--depth <N>` (`0` for unlimited; default `3`), `--basis <allocated|apparent>` (default `allocated`), `--flat`, `--extensions`, `--age-matrix`, `--breakdown`, `--color-by <type|age|size>` *(renders bracketed text tags)*.
+  - `--top <N>` (default `20`), `--large <SIZE>` (default `100M`), `--age-days <DAYS>`, `--depth <N>` (`0` for unlimited; default `3`), `--basis <allocated|apparent>` (default `allocated`), `--flat`, `--extensions`, `--age-matrix`, `--breakdown` *(includes 3-OS Space Lens audits: Btrfs, ZFS `zfs_audit`, LVM thin-pool `lvm_thin_audit`, and Windows `windows_accounting`)*, `--color-by <type|age|size>` *(renders bracketed text tags)*.
   - Snapshots: `--save-snapshot [LABEL]`, `--list-snapshots`, `--diff <BEFORE_ID> [--after <AFTER_ID>]`, `--delete-snapshot <ID>`.
-  - `ncdu` export/import: `--export-ncdu <PATH> [--snapshot <ID>]`, `--export-ncdu2 <PATH>`, `--import-ncdu2 <PATH>`.
+  - `ncdu` export/import: `--export-ncdu <PATH> [--snapshot <ID>]`, `--export-ncdu2 <PATH>`, `--import-ncdu2 <PATH>` *(alias `--import-ncdu`; auto-dispatches `ncdu 2.6+` `\xbfncduEX1` CBOR+Zstd, Broomie `.ncdu2`, and `.ncdu` JSON; positional `.ncdu`/`.ncdu2` files are also auto-detected)*.
   - Linux specifics: `--btrfs-compsize`, `--btrfs-qgroups`, `--packages [--max-files <N>]`.
   - Execution: `--detach` *(cannot be combined with snapshot, `ncdu`, `--packages`, `--btrfs-*`, or view/filter flags)*.
 
@@ -151,6 +158,15 @@ Find exact BLAKE3 duplicates, perceptual media duplicates, broken files, bad ext
 - `broomie telemetry bandwidth [--packet-probe]`
 - `broomie telemetry sensors` — Apple Silicon rootless sensors, Linux PSI, GPU/VRAM, NPU.
 - `broomie telemetry boot` — OS boot-time Gantt phases and critical path.
+- `broomie forecast [--mount <PATH>] [--lookback-days <N>]` — Predictive disk-exhaustion ETA (Theil-Sen + EWMA), confidence, top growing Junk Radar culprits, and *"Buy +N Days"* reclaim impact.
+- `broomie pools [status]` — Strictly read-only ZFS & Btrfs pool status, capacity, scrub age, error counters, ZFS ARC stats, and Sanoid-style snapshot retention advisories.
+
+### `broomie fleet`
+Zero-port SSH homelab fleet status, proposal collection, and inventory import (`fleet.toml`):
+- `broomie fleet status [--inventory <PATH>] [--tag <TAG>]` — Probe reachable hosts (`broomie --json` or agentless SSH fallback).
+- `broomie fleet proposals [--inventory <PATH>] [--tag <TAG>]` — Collect `SignedCleanupProposal` summaries across fleet targets.
+- `broomie fleet import-ssh [--inventory <PATH>]` — Import SSH hosts from `~/.ssh/config`.
+- `broomie fleet import-tailscale [--inventory <PATH>]` — Import Tailscale peers from `tailscale status --json`.
 
 ### `broomie monitor`
 Launch the TUI directly on `[7] Monitor`, or inspect open file handles/locks headlessly (`File Locksmith`):
@@ -297,7 +313,7 @@ All 22 recovery subcommands operate strictly `O_RDONLY` on source media (`unlock
 
 ## MCP, Secret Wrapper, Helper, Daemon & Shell Tooling
 
-- `broomie mcp` — Run the 41-tool strictly read-only MCP stdio JSON-RPC 2.0 server.
+- `broomie mcp` — Run the 59-tool strictly read-only MCP stdio JSON-RPC 2.0 server.
 - `broomie secret-run --service <S> --key <K> [--env <VAR>] -- <COMMAND> [ARGS...]` — Pre-runtime OS Keychain secret injection via child `Command::env`.
 - `broomie helper {status | install [--dry-run] [-y] | uninstall [--dry-run] [-y]}` — Manage the opt-in minimal-privilege `broomie-helper` service.
 - `broomie daemon {run [--idle-timeout <S> | --no-idle-exit] [--embed-sentinel] [--headless] | start [--idle-timeout <S> | --no-idle-exit] [--embed-sentinel] [--headless] | stop [--force] | status | jobs | attach <JOB_ID> | cancel <JOB_ID> | schema}` *(note: `daemon attach --json` streams NDJSON one event per line immediately)*

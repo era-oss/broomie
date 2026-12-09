@@ -5117,6 +5117,239 @@ crate::i18n_table! {
     "cli.recover.rollback_snapshot_header" => {
         en: "Pre-mutation snapshot rollback ({provider} id={id}): {status}",
         vi: "Khôi phục bản chụp trước đột biến ({provider} id={id}): {status}"
+    },
+
+    // ── M4 Track C & D: Forecast, Pools, Rules Repo Sync, Policy, CI Clean, Fleet, Nix Pins, 3-OS Space Lens ──
+    "cli.forecast.header" => {
+        en: "Disk Exhaustion Forecast (volumes: {count}, soonest: {soonest}, min ETA: {min_days})",
+        vi: "Dự báo cạn dung lượng ổ đĩa (phân vùng: {count}, sớm nhất: {soonest}, ETA nhỏ nhất: {min_days})"
+    },
+    "cli.forecast.empty" => {
+        en: "(no volume telemetry points recorded yet)",
+        vi: "(chưa có dữ liệu lịch sử phân vùng nào được ghi nhận)"
+    },
+    "cli.forecast.stable" => { en: "stable/shrinking", vi: "ổn định/đang giảm" },
+    "cli.forecast.conf_low" => { en: "low", vi: "thấp" },
+    "cli.forecast.conf_medium" => { en: "medium", vi: "trung bình" },
+    "cli.forecast.conf_high" => { en: "high", vi: "cao" },
+    "cli.forecast.vol_line" => {
+        en: "  {mount}: used={used}/{total} (free={free}) | rate={growth} | ETA={eta} | confidence={conf} ({samples} samples over {span}d)",
+        vi: "  {mount}: đã dùng={used}/{total} (trống={free}) | tốc độ={growth} | ETA={eta} | độ tin cậy={conf} ({samples} mẫu trong {span} ngày)"
+    },
+    "cli.forecast.slopes_line" => {
+        en: "    Theil-Sen={theil} | EWMA={ewma}",
+        vi: "    Theil-Sen={theil} | EWMA={ewma}"
+    },
+    "cli.forecast.culprits_header" => {
+        en: "    Top Growing Culprits:",
+        vi: "    Thư mục tăng trưởng nhanh nhất:"
+    },
+    "cli.forecast.culprit_line" => {
+        en: "      - {path} [{cat}] size={size} delta={delta} rate={rate} share={share}",
+        vi: "      - {path} [{cat}] kích thước={size} thay đổi={delta} tốc độ={rate} tỷ trọng={share}"
+    },
+    "cli.forecast.buy_days_line" => {
+        en: "    Buy +N Days: reclaiming {reclaim} buys +{extra}d (projected ETA: {projected}d)",
+        vi: "    Mua thêm ngày: dọn {reclaim} kéo dài thêm +{extra} ngày (ETA dự kiến: {projected} ngày)"
+    },
+    "cli.forecast.buy_days_stable" => {
+        en: "    Buy +N Days: {reclaim} candidate reclaimable (volume is stable/shrinking)",
+        vi: "    Mua thêm ngày: {reclaim} có thể thu hồi (phân vùng đang ổn định/giảm)"
+    },
+    "cli.pools.header" => {
+        en: "Storage Pools (pools: {count}, retention advisories: {advisories})",
+        vi: "Nhóm lưu trữ (nhóm: {count}, khuyến nghị lưu giữ: {advisories})"
+    },
+    "cli.pools.empty" => {
+        en: "(no ZFS or Btrfs storage pools detected)",
+        vi: "(không phát hiện nhóm lưu trữ ZFS hoặc Btrfs nào)"
+    },
+    "cli.pools.arc_line" => {
+        en: "  ZFS ARC: hit_ratio={hit_ratio}% (hits={hits}, misses={misses}) size={size} max={max}",
+        vi: "  ZFS ARC: tỷ_lệ_trúng={hit_ratio}% (trúng={hits}, trượt={misses}) kích_thước={size} tối_đa={max}"
+    },
+    "cli.pools.pool_line" => {
+        en: "  {name} [{kind}] status={status} used={used}/{total} free={free} errors={errors}",
+        vi: "  {name} [{kind}] trạng_thái={status} đã_dùng={used}/{total} trống={free} lỗi={errors}"
+    },
+    "cli.pools.scrub_line" => {
+        en: "    scrub: age={age}, state={state}, errors={errs}",
+        vi: "    scrub: tuổi={age}, trạng_thái={state}, lỗi={errs}"
+    },
+    "cli.pools.scrub_active" => { en: "in_progress", vi: "đang chạy" },
+    "cli.pools.scrub_idle" => { en: "idle", vi: "nhàn rỗi" },
+    "cli.pools.btrfs_unalloc_line" => {
+        en: "    btrfs unallocated: {bytes} ({pct}){warn}",
+        vi: "    btrfs chưa cấp phát: {bytes} ({pct}){warn}"
+    },
+    "cli.pools.unalloc_warn_tag" => { en: " [LOW UNALLOCATED SPACE]", vi: " [KHÔNG GIAN CHƯA CẤP PHÁT THẤP]" },
+    "cli.pools.zfs_metrics_line" => {
+        en: "    zfs metrics: frag={frag}, dedup={dedup}",
+        vi: "    chỉ số zfs: phân_mảnh={frag}, khử_trùng={dedup}"
+    },
+    "cli.pools.btrfs_ratios_line" => {
+        en: "    btrfs ratios: data={data}, metadata={meta}, meta/data={ratio}",
+        vi: "    tỷ lệ btrfs: dữ_liệu={data}, siêu_dữ_liệu={meta}, siêu/dữ={ratio}"
+    },
+    "cli.pools.advisories_header" => {
+        en: "Snapshot Retention Advisories:",
+        vi: "Khuyến nghị lưu giữ bản chụp:"
+    },
+    "cli.pools.advisory_line" => {
+        en: "  - {pool}: snapshots={count} (excess={excess}) policy=`{policy}` — {summary}",
+        vi: "  - {pool}: bản_chụp={count} (vượt={excess}) chính_sách=`{policy}` — {summary}"
+    },
+    "cli.pools.notes_header" => {
+        en: "Diagnostic Notes:",
+        vi: "Ghi chú chẩn đoán:"
+    },
+    "cli.rules.repo_sync_header" => {
+        en: "Community Rule Pack Sync{mode_tag}: {id} ({name} v{version}) — {rules} rules verified (Ed25519/Minisign verified, hard-capped at Caution risk)",
+        vi: "Đồng bộ gói quy tắc cộng đồng{mode_tag}: {id} ({name} v{version}) — đã xác minh {rules} quy tắc (đã xác thực Ed25519/Minisign, giới hạn tối đa ở mức Cẩn trọng)"
+    },
+    "cli.rules.repo_sync_verify" => {
+        en: "  author={author} | license={license} | sha256={sha256}",
+        vi: "  tác_giả={author} | giấy_phép={license} | sha256={sha256}"
+    },
+    "cli.rules.repo_sync_installed" => {
+        en: "  Installed to: {path}",
+        vi: "  Đã cài vào: {path}"
+    },
+    "cli.rules.repo_sync_dry_run" => {
+        en: "  [DRY-RUN] Verified signature and linted rules without writing to disk.",
+        vi: "  [CHẠY THỬ] Đã xác minh chữ ký và kiểm tra quy tắc mà không ghi xuống đĩa."
+    },
+    "cli.policy.scope_machine" => { en: "machine", vi: "máy" },
+    "cli.policy.scope_repo" => { en: "repo", vi: "kho mã" },
+    "cli.policy.validate_header" => {
+        en: "Policy Validation [{scope}] ({path}): {status}",
+        vi: "Xác thực chính sách [{scope}] ({path}): {status}"
+    },
+    "cli.policy.status_valid" => { en: "VALID", vi: "HỢP LỆ" },
+    "cli.policy.status_invalid" => { en: "INVALID", vi: "KHÔNG HỢP LỆ" },
+    "cli.policy.effective_summary" => {
+        en: "  version={version} | risk_ceiling={risk} | effective_categories=[{cats}]",
+        vi: "  phiên_bản={version} | trần_rủi_ro={risk} | danh_mục_hiệu_lực=[{cats}]"
+    },
+    "cli.policy.validate_failed" => {
+        en: "policy validation failed with {errors}",
+        vi: "xác thực chính sách thất bại với {errors}"
+    },
+    "cli.policy.diff_none" => {
+        en: "(no effective policy differences vs active configuration)",
+        vi: "(không có khác biệt hiệu lực so với cấu hình hiện hành)"
+    },
+    "cli.policy.col_field" => { en: "FIELD", vi: "TRƯỜNG" },
+    "cli.policy.col_current" => { en: "CURRENT", vi: "HIỆN TẠI" },
+    "cli.policy.col_proposed" => { en: "PROPOSED", vi: "ĐỀ XUẤT" },
+    "cli.policy.diff_invalid" => {
+        en: "policy diff found validation failure ({errors})",
+        vi: "so sánh chính sách phát hiện lỗi xác thực ({errors})"
+    },
+    "cli.ci_clean.invalid_target_gb" => {
+        en: "invalid --target-free-gb '{val}': must be finite and >= 0",
+        vi: "--target-free-gb '{val}' không hợp lệ: phải là số hữu hạn và >= 0"
+    },
+    "cli.ci_clean.header" => {
+        en: "CI Runner Reclaim{mode_tag}: target={target} | initial={initial} | final={final_free} | reclaimed={reclaimed} | target_met={met}",
+        vi: "Thu hồi dung lượng CI{mode_tag}: mục_tiêu={target} | ban_đầu={initial} | sau_cùng={final_free} | đã_thu_hồi={reclaimed} | đạt_mục_tiêu={met}"
+    },
+    "cli.ci_clean.counts_line" => {
+        en: "  scanned={scanned} | cleaned={cleaned} | skipped={skipped} | failed={failed} | max_risk={risk}",
+        vi: "  đã_quét={scanned} | đã_dọn={cleaned} | bỏ_qua={skipped} | thất_bại={failed} | rủi_ro_tối_đa={risk}"
+    },
+    "cli.ci_clean.empty" => {
+        en: "(no items cleaned)",
+        vi: "(không có mục nào được dọn)"
+    },
+    "cli.ci_clean.col_cleaner" => { en: "CLEANER", vi: "BỘ DỌN" },
+    "cli.ci_clean.col_category" => { en: "CATEGORY", vi: "DANH MỤC" },
+    "cli.ci_clean.col_reclaimed" => { en: "RECLAIMED", vi: "ĐÃ THU HỒI" },
+    "cli.ci_clean.col_path" => { en: "PATH", vi: "ĐƯỜNG DẪN" },
+    "cli.ci_clean.summary_written" => {
+        en: "Appended GitHub Step Summary Markdown to {path}",
+        vi: "Đã ghi nối Markdown tóm tắt bước GitHub vào {path}"
+    },
+    "cli.fleet.status_header" => {
+        en: "Homelab Fleet Status: total={total}, reachable={reachable} (json={json_hosts}, agentless={fallback}), unreachable={unreachable}",
+        vi: "Trạng thái đội máy Homelab: tổng={total}, kết_nối_được={reachable} (json={json_hosts}, không_cần_agent={fallback}), mất_kết_nối={unreachable}"
+    },
+    "cli.fleet.status_empty" => {
+        en: "(no matching fleet hosts in inventory)",
+        vi: "(không có máy chủ nào khớp trong danh mục đội máy)"
+    },
+    "cli.fleet.col_host" => { en: "HOST", vi: "MÁY CHỦ" },
+    "cli.fleet.col_target" => { en: "SSH TARGET", vi: "ĐÍCH SSH" },
+    "cli.fleet.col_state" => { en: "STATE", vi: "TRẠNG THÁI" },
+    "cli.fleet.col_transport" => { en: "TRANSPORT", vi: "GIAO THỨC" },
+    "cli.fleet.col_health" => { en: "HEALTH", vi: "SỨC KHỎE" },
+    "cli.fleet.col_etas" => { en: "ETAS", vi: "ETA" },
+    "cli.fleet.col_proposals" => { en: "PROPOSALS", vi: "ĐỀ XUẤT" },
+    "cli.fleet.state_reachable" => { en: "reachable", vi: "kết nối được" },
+    "cli.fleet.state_unreachable" => { en: "unreachable", vi: "không kết nối" },
+    "cli.fleet.transport_json" => { en: "json", vi: "json" },
+    "cli.fleet.transport_agentless" => { en: "agentless", vi: "không agent" },
+    "cli.fleet.proposals_empty" => {
+        en: "(no fleet cleanup proposals returned)",
+        vi: "(không có đề xuất dọn dẹp nào từ đội máy)"
+    },
+    "cli.fleet.proposal_line" => {
+        en: "  - [{host}] {reclaim} ({items} items, sig={sig}) {uri} — {summary}",
+        vi: "  - [{host}] {reclaim} ({items} mục, chữ_ký={sig}) {uri} — {summary}"
+    },
+    "cli.fleet.node_errors_header" => {
+        en: "Node Errors:",
+        vi: "Lỗi theo máy:"
+    },
+    "cli.fleet.import_empty" => {
+        en: "(no new hosts imported)",
+        vi: "(không có máy chủ mới nào được nhập)"
+    },
+    "cli.dev.nix_pins_header" => {
+        en: "Nix GC-Root Pins ({dir}): {count} pins, {bytes} pinned store total, {dangling} dangling",
+        vi: "Chân giữ Nix GC-Root ({dir}): {count} chân giữ, tổng store={bytes}, đứt_gãy={dangling}"
+    },
+    "cli.dev.nix_pins_empty" => {
+        en: "(no Nix auto GC-root pins found)",
+        vi: "(không tìm thấy chân giữ Nix GC-root tự động nào)"
+    },
+    "cli.dev.nix_pin_dangling_tag" => { en: " [DANGLING]", vi: " [ĐỨT GÃY]" },
+    "cli.dev.nix_col_kind" => { en: "KIND", vi: "LOẠI" },
+    "cli.dev.nix_col_size" => { en: "STORE SIZE", vi: "DUNG LƯỢNG" },
+    "cli.dev.nix_col_project" => { en: "PROJECT / TARGET", vi: "DỰ ÁN / ĐÍCH" },
+    "cli.dev.nix_col_store" => { en: "STORE PATH", vi: "ĐƯỜNG DẪN STORE" },
+    "cli.analyze.zfs_audit_header" => {
+        en: "  ZFS Audit (dataset={dataset}, pool={pool}):",
+        vi: "  Kiểm toán ZFS (dataset={dataset}, pool={pool}):"
+    },
+    "cli.analyze.zfs_audit_stats" => {
+        en: "    used={used} | referenced={ref} | snapshots={snaps} | children={children} | avail={avail} | siblings={siblings}",
+        vi: "    đã_dùng={used} | tham_chiếu={ref} | bản_chụp={snaps} | con={children} | khả_dụng={avail} | anh_em={siblings}"
+    },
+    "cli.analyze.zfs_audit_clone" => {
+        en: "    clone origin={origin} | shared={shared}",
+        vi: "    bản_nhân gốc={origin} | dùng_chung={shared}"
+    },
+    "cli.analyze.zfs_audit_arc" => {
+        en: "    ZFS ARC: size={size}/{max} (hit_ratio={hit}%)",
+        vi: "    ZFS ARC: kích_thước={size}/{max} (tỷ_lệ_trúng={hit}%)"
+    },
+    "cli.analyze.lvm_audit_header" => {
+        en: "  LVM Thin Audit (vg={vg}, lv={lv}, pool={pool}):",
+        vi: "  Kiểm toán LVM Thin (vg={vg}, lv={lv}, pool={pool}):"
+    },
+    "cli.analyze.lvm_audit_stats" => {
+        en: "    virtual={virt} | lv_alloc={lv_alloc} | pool_alloc={pool_alloc}/{pool_cap} | overcommit={ratio}x | unmapped_slack={slack}",
+        vi: "    ảo={virt} | cấp_lv={lv_alloc} | cấp_pool={pool_alloc}/{pool_cap} | cam_kết_vượt={ratio}x | dư_chưa_ánh_xạ={slack}"
+    },
+    "cli.analyze.lvm_overcommitted_tag" => { en: " [OVERCOMMITTED]", vi: " [CAM KẾT VƯỢT MỨC]" },
+    "cli.analyze.win_audit_header" => {
+        en: "  Windows Volume Accounting ({fs}):",
+        vi: "  Hạch toán phân vùng Windows ({fs}):"
+    },
+    "cli.analyze.win_audit_stats" => {
+        en: "    vss_used={vss_used} | vss_alloc={vss_alloc} | pagefile={pagefile} | hiberfil={hiberfil} | swapfile={swapfile} | unaccounted={unaccounted}",
+        vi: "    vss_dùng={vss_used} | vss_cấp={vss_alloc} | pagefile={pagefile} | hiberfil={hiberfil} | swapfile={swapfile} | chưa_hạch_toán={unaccounted}"
     }
 }
 
@@ -5460,5 +5693,20 @@ crate::i18n_plural_table! {
         one: "1 cluster",
         other: "{count} clusters",
         vi: "{count} cụm"
+    },
+    "cli.policy.diff_header" => {
+        one: "Policy Diff [{scope}] ({path}): 1 effective change",
+        other: "Policy Diff [{scope}] ({path}): {count} effective changes",
+        vi: "So sánh chính sách [{scope}] ({path}): {count} thay đổi hiệu lực"
+    },
+    "cli.fleet.proposals_header" => {
+        one: "Fleet Cleanup Proposals: 1 proposal from {reachable}/{total} hosts",
+        other: "Fleet Cleanup Proposals: {count} proposals from {reachable}/{total} hosts",
+        vi: "Đề xuất dọn dẹp đội máy: {count} đề xuất từ {reachable}/{total} máy chủ"
+    },
+    "cli.fleet.import_header" => {
+        one: "Fleet Inventory Import: imported 1 host (total={total}) -> {path}",
+        other: "Fleet Inventory Import: imported {count} hosts (total={total}) -> {path}",
+        vi: "Nhập danh mục đội máy: đã nhập {count} máy (tổng={total}) -> {path}"
     }
 }

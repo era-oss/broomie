@@ -6,22 +6,22 @@ use std::time::{Duration, Instant};
 
 use broomie_core::analyzer::{
     BrokenFilesReport, BrowserExtensionInfo, BtrfsQgroupEntry, DiskSnapshotDiff, DiskTreeNode,
-    DiskTreeScanExtras, DuplicateReport, HiddenSpaceInsight, HygieneScanReport, InstalledApp,
-    LargeFileEntry, LargeOldFilter, MachineBundle, McpSecurityReport, MediaDuplicateReport,
-    PackageOwnershipReport, PersistenceAuditReport, SecretHygieneReport, UpgradePlan,
-    UpgradePolicy, VolumeSpaceBreakdown, reconcile_volume_space,
+    DiskTreeScanExtras, DuplicateReport, FleetStatusReport, HiddenSpaceInsight, HygieneScanReport,
+    InstalledApp, LargeFileEntry, LargeOldFilter, MachineBundle, McpSecurityReport,
+    MediaDuplicateReport, PackageOwnershipReport, PersistenceAuditReport, SecretHygieneReport,
+    UpgradePlan, UpgradePolicy, VolumeSpaceBreakdown, reconcile_volume_space,
 };
 use broomie_core::cleaners::{
     CleanItem, CleanerCategory, CleanerMlImportReport, CloudStorageSummary, DomainStorageEntry,
-    GitHygieneReport, ScanFilter,
+    GitHygieneReport, NixGcRootPinReport, ScanFilter,
 };
 use broomie_core::monitor::{
     AgentNode, AgentQuotaReport, AgentState, AgentUsageReport, BackupHealthReport,
-    BootProfileReport, CausalForensicsGraph, DeepSensorsSnapshot, DuplicateMcpAlert,
-    HardwareHealthSnapshot, JunkReport, McpFirewallReport, NetworkAnomalyAlert,
-    NetworkTimelineReport, ProcessBandwidthSnapshot, ProcessSocketSummary, ResourceSnapshot,
-    SentinelStatus, SmartCareContextEvaluation, SmartCareSchedulePolicy, SmartPredictiveReport,
-    SmartStoryReport, SmartTrendDelta, SystemHealthScore, UsageTokenTotals,
+    BootProfileReport, CausalForensicsGraph, DeepSensorsSnapshot, DiskForecastReport,
+    DuplicateMcpAlert, HardwareHealthSnapshot, JunkReport, McpFirewallReport, NetworkAnomalyAlert,
+    NetworkTimelineReport, PoolHealthReport, ProcessBandwidthSnapshot, ProcessSocketSummary,
+    ResourceSnapshot, SentinelStatus, SmartCareContextEvaluation, SmartCareSchedulePolicy,
+    SmartPredictiveReport, SmartStoryReport, SmartTrendDelta, SystemHealthScore, UsageTokenTotals,
     compute_health_score_with_hardware,
 };
 use broomie_core::platform::{FileLockReport, PlatformProfile};
@@ -35,8 +35,8 @@ use broomie_core::storage::{
 use broomie_core::{
     AgentFlightSessionSummary, AiModelsVramReport, AutoStartStatus, BroomieError, CleanupPlan,
     CoreBackend, CoreCommand, CoreEvent, DeletionMode, OptimizationReport,
-    PROPOSAL_DEFAULT_TTL_SECS, ScanProfile, ScanSummary, SignedCleanupProposal, SmartCareReport,
-    build_signed_cleanup_proposal,
+    PROPOSAL_DEFAULT_TTL_SECS, PolicyValidationReport, ScanProfile, ScanSummary,
+    SignedCleanupProposal, SmartCareReport, build_signed_cleanup_proposal,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -189,6 +189,11 @@ pub const TOOL_VERIFY_AUDIT_CHAIN: &str = "broomie_verify_audit_chain";
 pub const TOOL_BACKUP_HEALTH: &str = "broomie_backup_health";
 pub const TOOL_GGUF_VRAM_ADVISOR: &str = "broomie_gguf_vram_advisor";
 pub const TOOL_AGENT_QUOTAS: &str = "broomie_agent_quotas";
+pub const TOOL_FORECAST_DISK: &str = "broomie_forecast_disk";
+pub const TOOL_POOL_HEALTH: &str = "broomie_pool_health";
+pub const TOOL_FLEET_STATUS: &str = "broomie_fleet_status";
+pub const TOOL_POLICY_VALIDATE: &str = "broomie_policy_validate";
+pub const TOOL_NIX_GCROOTS: &str = "broomie_nix_gcroots";
 
 // Optional `broomie_`-prefixed aliases accepted by `tools/call` for the 4 legacy unprefixed tools.
 pub const TOOL_ALIAS_FIND_LARGE_FILES: &str = "broomie_find_large_files";
@@ -315,7 +320,7 @@ fn paginated_output_schema(
     object_output_schema(Value::Object(extra_props), &required)
 }
 
-/// Returns the 54 strictly read-only canonical MCP tool descriptors for `tools/list`.
+/// Returns the 59 strictly read-only canonical MCP tool descriptors for `tools/list`.
 pub fn list_tools() -> Vec<ToolDefinition> {
     vec![
         ro_tool(
@@ -1675,6 +1680,136 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 ],
             ),
         ),
+        ro_tool(
+            TOOL_FORECAST_DISK,
+            "Strictly read-only predictive disk-exhaustion forecast (Theil-Sen median slope + EWMA trend, ETA days remaining, confidence, top Junk Radar culprits, and Buy +N Days reclaim impact). Never modifies files or telemetry.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "mount": {
+                        "type": "string",
+                        "description": "Optional mount point path to filter forecast (e.g. '/', '/home', 'C:\\')."
+                    },
+                    "lookback_days": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 365,
+                        "description": "Lookback window in days for Junk Radar directory growth attribution (accepted range 1..=365, default: 30)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            object_output_schema(
+                json!({
+                    "generated_at": { "type": "string" },
+                    "volumes": { "type": "array" },
+                    "soonest_exhaustion_mount": { "type": ["string", "null"] },
+                    "min_days_remaining": { "type": ["number", "null"] }
+                }),
+                &["generated_at", "volumes"],
+            ),
+        ),
+        ro_tool(
+            TOOL_POOL_HEALTH,
+            "Strictly read-only ZFS and Btrfs storage pool health inspection reporting pool status, capacity, unallocated space warnings, scrub age, error counters, ZFS ARC stats, and Sanoid-style snapshot retention advisories.",
+            empty_input_schema(),
+            object_output_schema(
+                json!({
+                    "generated_at": { "type": "string" },
+                    "pools": { "type": "array" },
+                    "zfs_arc": { "type": ["object", "null"] },
+                    "retention_advisories": { "type": "array" },
+                    "notes": { "type": "array", "items": { "type": "string" } }
+                }),
+                &["generated_at", "pools", "retention_advisories", "notes"],
+            ),
+        ),
+        ro_tool(
+            TOOL_FLEET_STATUS,
+            "Strictly read-only zero-port SSH homelab fleet status summary across configured inventory targets (reports reachable/unreachable counts, per-node health scores, SMART/ZFS summaries, disk ETAs, and collected proposal metadata).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "inventory_path": {
+                        "type": "string",
+                        "description": "Optional path to fleet.toml inventory file (defaults to configured fleet inventory)."
+                    },
+                    "tag": {
+                        "type": "string",
+                        "description": "Optional host tag filter."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            object_output_schema(
+                json!({
+                    "generated_at": { "type": "string" },
+                    "total_hosts": { "type": "integer", "minimum": 0 },
+                    "reachable_hosts": { "type": "integer", "minimum": 0 },
+                    "structured_json_hosts": { "type": "integer", "minimum": 0 },
+                    "agentless_fallback_hosts": { "type": "integer", "minimum": 0 },
+                    "unreachable_hosts": { "type": "integer", "minimum": 0 },
+                    "nodes": { "type": "array" },
+                    "proposals": { "type": "array" }
+                }),
+                &[
+                    "generated_at",
+                    "total_hosts",
+                    "reachable_hosts",
+                    "nodes",
+                    "proposals",
+                ],
+            ),
+        ),
+        ro_tool(
+            TOOL_POLICY_VALIDATE,
+            "Strictly read-only validator for secret-free Policy-as-Code (`policy.toml`) and sandboxed per-repo `.broomie.toml` files. Rejects secrets, HighRisk overrides, traversal, and symlink escapes.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Path to policy.toml or .broomie.toml file to validate."
+                    },
+                    "repo_root": {
+                        "type": "string",
+                        "description": "Optional repository root directory when validating a sandboxed .broomie.toml."
+                    }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }),
+            object_output_schema(
+                json!({
+                    "valid": { "type": "boolean" },
+                    "scope": { "type": "string" },
+                    "path": { "type": "string" },
+                    "errors": { "type": "array", "items": { "type": "string" } },
+                    "warnings": { "type": "array", "items": { "type": "string" } },
+                    "effective": { "type": ["object", "null"] }
+                }),
+                &["valid", "scope", "path", "errors", "warnings"],
+            ),
+        ),
+        ro_tool(
+            TOOL_NIX_GCROOTS,
+            "Strictly read-only attribution of Nix `/nix/var/nix/gcroots/auto` GC-root pins (`.direnv`, `.devenv`, `.devbox`, `lorri`, `result`) and pinned `/nix/store` byte footprints.",
+            empty_input_schema(),
+            object_output_schema(
+                json!({
+                    "gcroots_dir": { "type": "string" },
+                    "pins": { "type": "array" },
+                    "total_pinned_store_bytes": { "type": "integer", "minimum": 0 },
+                    "dangling_pins": { "type": "integer", "minimum": 0 }
+                }),
+                &[
+                    "gcroots_dir",
+                    "pins",
+                    "total_pinned_store_bytes",
+                    "dangling_pins",
+                ],
+            ),
+        ),
     ]
 }
 
@@ -1966,6 +2101,15 @@ async fn dispatch_tool(
                 Box::pin(handle_gguf_vram_advisor(arguments, backend, cancel))
             }
             TOOL_AGENT_QUOTAS => Box::pin(handle_agent_quotas(arguments, backend, cancel)),
+            TOOL_FORECAST_DISK => Box::pin(handle_forecast_disk(arguments, backend, cancel)),
+            TOOL_POOL_HEALTH => Box::pin(handle_pool_health(arguments, backend, cancel)),
+            TOOL_FLEET_STATUS => {
+                Box::pin(handle_fleet_status(arguments, backend, cancel, path_jail))
+            }
+            TOOL_POLICY_VALIDATE => Box::pin(handle_policy_validate(
+                arguments, backend, cancel, path_jail,
+            )),
+            TOOL_NIX_GCROOTS => Box::pin(handle_nix_gcroots(arguments, backend, cancel)),
             other => Box::pin(std::future::ready(Ok(CallToolResult::err_message(
                 format!("Unknown or disallowed tool '{other}'. Only read-only tools are exposed."),
             )))),
@@ -5731,6 +5875,205 @@ async fn handle_agent_quotas(
         "AgentQuotasEvaluated",
         |ev| match ev {
             CoreEvent::AgentQuotasEvaluated(report) => Some(*report),
+            _ => None,
+        },
+    )
+    .await
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForecastDiskArgs {
+    #[serde(default)]
+    mount: Option<String>,
+    #[serde(default)]
+    lookback_days: Option<i64>,
+}
+
+async fn handle_forecast_disk(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    let args: ForecastDiskArgs = parse_args(arguments, TOOL_FORECAST_DISK)?;
+    let mount = parse_optional_non_empty(args.mount, "mount", TOOL_FORECAST_DISK)?;
+    if let Some(ref m) = mount
+        && m.contains('\0')
+    {
+        return Err(McpError::InvalidParams(format!(
+            "Invalid arguments for {TOOL_FORECAST_DISK}: 'mount' contains invalid NUL byte"
+        )));
+    }
+    let lookback_days = parse_bounded_i64(
+        args.lookback_days,
+        "lookback_days",
+        TOOL_FORECAST_DISK,
+        1,
+        365,
+    )?
+    .map(|v| v as u32);
+
+    let events = run_command(
+        backend,
+        CoreCommand::ForecastDiskExhaustion {
+            mount,
+            lookback_days,
+        },
+        cancel,
+    )
+    .await?;
+    let report: DiskForecastReport = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::DiskForecastReady(report) => Some(*report),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("DiskForecastReady"))?;
+    Ok(CallToolResult::ok_json(&report)?)
+}
+
+async fn handle_pool_health(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    run_empty_command_json::<PoolHealthReport, _>(
+        arguments,
+        backend,
+        cancel,
+        TOOL_POOL_HEALTH,
+        CoreCommand::InspectStoragePools,
+        "StoragePoolsInspected",
+        |ev| match ev {
+            CoreEvent::StoragePoolsInspected(report) => Some(*report),
+            _ => None,
+        },
+    )
+    .await
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FleetStatusArgs {
+    #[serde(default)]
+    inventory_path: Option<String>,
+    #[serde(default)]
+    tag: Option<String>,
+}
+
+async fn handle_fleet_status(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+    path_jail: &McpPathJailConfig,
+) -> Result<CallToolResult, McpError> {
+    let args: FleetStatusArgs = parse_args(arguments, TOOL_FLEET_STATUS)?;
+    let home = backend.paths().home;
+    let inventory_path =
+        match parse_optional_non_empty(args.inventory_path, "inventory_path", TOOL_FLEET_STATUS)? {
+            Some(raw) => Some(validate_read_only_path_with_config(
+                Path::new(&raw),
+                true,
+                &home,
+                "inventory_path",
+                TOOL_FLEET_STATUS,
+                path_jail,
+            )?),
+            None => None,
+        };
+    let tag = parse_optional_non_empty(args.tag, "tag", TOOL_FLEET_STATUS)?;
+
+    let events = run_command(
+        backend,
+        CoreCommand::RunFleetStatus {
+            inventory_path,
+            tag,
+        },
+        cancel,
+    )
+    .await?;
+    let report: FleetStatusReport = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::FleetStatusReady(report) => Some(*report),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("FleetStatusReady"))?;
+    Ok(CallToolResult::ok_json(&report)?)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyValidateArgs {
+    path: String,
+    #[serde(default)]
+    repo_root: Option<String>,
+}
+
+async fn handle_policy_validate(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+    path_jail: &McpPathJailConfig,
+) -> Result<CallToolResult, McpError> {
+    let args: PolicyValidateArgs = parse_args(arguments, TOOL_POLICY_VALIDATE)?;
+    if args.path.trim().is_empty() {
+        return Err(McpError::InvalidParams(format!(
+            "Invalid arguments for {TOOL_POLICY_VALIDATE}: 'path' must not be empty"
+        )));
+    }
+    let home = backend.paths().home;
+    let path = validate_read_only_path_with_config(
+        Path::new(&args.path),
+        true,
+        &home,
+        "path",
+        TOOL_POLICY_VALIDATE,
+        path_jail,
+    )?;
+    let repo_root =
+        match parse_optional_non_empty(args.repo_root, "repo_root", TOOL_POLICY_VALIDATE)? {
+            Some(raw) => Some(validate_read_only_path_with_config(
+                Path::new(&raw),
+                true,
+                &home,
+                "repo_root",
+                TOOL_POLICY_VALIDATE,
+                path_jail,
+            )?),
+            None => None,
+        };
+
+    let events = run_command(
+        backend,
+        CoreCommand::ValidatePolicyCode { path, repo_root },
+        cancel,
+    )
+    .await?;
+    let report: PolicyValidationReport = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::PolicyCodeValidated(report) => Some(*report),
+            _ => None,
+        })
+        .ok_or(McpError::MissingEvent("PolicyCodeValidated"))?;
+    Ok(CallToolResult::ok_json(&report)?)
+}
+
+async fn handle_nix_gcroots(
+    arguments: Map<String, Value>,
+    backend: &Arc<dyn CoreBackend>,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    run_empty_command_json::<NixGcRootPinReport, _>(
+        arguments,
+        backend,
+        cancel,
+        TOOL_NIX_GCROOTS,
+        CoreCommand::InspectNixGcRoots,
+        "NixGcRootsInspected",
+        |ev| match ev {
+            CoreEvent::NixGcRootsInspected(report) => Some(*report),
             _ => None,
         },
     )

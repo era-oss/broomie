@@ -189,6 +189,17 @@ pub enum Commands {
     Explain(ExplainArgs),
     /// Space Lens disk utilities and registered custom action hooks
     Disk(DiskArgs),
+    /// Inspect predictive disk-exhaustion ETA, growth culprits, and Buy +N Days reclaim impact
+    Forecast(ForecastArgs),
+    /// Inspect local ZFS and Btrfs storage pool health, scrub age, ARC stats, and snapshot retention advisories
+    Pools(PoolsArgs),
+    /// Validate or diff secret-free Policy-as-Code (`policy.toml` / `.broomie.toml`) files
+    Policy(PolicyArgs),
+    /// Deterministically reclaim CI runner caches until free space reaches `--target-free-gb`
+    #[command(name = "ci-clean")]
+    CiClean(CiCleanArgs),
+    /// Inspect zero-port SSH homelab fleet status, cleanup proposals, and import targets
+    Fleet(FleetArgs),
     /// Inspect local backup freshness, stale locks, and restore readiness (read-only)
     Backups(BackupsArgs),
     /// Install Broomie's official cross-harness Agent Skill (`SKILL.md`)
@@ -263,6 +274,30 @@ pub enum RulesSubcommand {
         /// Skip interactive confirmation prompt when installing
         #[arg(short = 'y', long)]
         yes: bool,
+    },
+    /// Sync and verify signed community rule pack repositories (manual opt-in only)
+    Repo(RulesRepoArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct RulesRepoArgs {
+    #[command(subcommand)]
+    pub command: RulesRepoSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RulesRepoSubcommand {
+    /// Verify Ed25519/Minisign signature and install a community rule pack (hard-capped at Caution risk)
+    Sync {
+        /// Local bundle directory or HTTPS URL of the signed community rule pack
+        #[arg(value_name = "SOURCE")]
+        source: String,
+        /// Optional pinned Ed25519/Minisign public key (hex or Minisign format)
+        #[arg(long, value_name = "HEX")]
+        pubkey: Option<String>,
+        /// Verify signature, checksum, and lint rules without installing to disk
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -773,6 +808,9 @@ pub enum DevSubcommand {
         #[arg(short = 'y', long)]
         yes: bool,
     },
+    /// Inspect Nix `/nix/var/nix/gcroots/auto` project pin attributions (`.direnv`, `.devenv`, `.devbox`, `lorri`, `result`)
+    #[command(name = "nix-pins")]
+    NixPins,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -860,8 +898,8 @@ pub struct AnalyzeArgs {
     /// Export a disk tree to ncdu 2.6+ Zstd block-indexed binary snapshot at PATH
     #[arg(long, value_name = "PATH")]
     pub export_ncdu2: Option<PathBuf>,
-    /// Import and analyze an ncdu 2.6+ Zstd binary snapshot from PATH instead of live scanning
-    #[arg(long, value_name = "PATH")]
+    /// Import and analyze an ncdu 2.6+ CBOR/Zstd (`\xbfncduEX1`), Broomie binary (`.ncdu2`), or ncdu JSON (`.ncdu`) snapshot from PATH instead of live scanning
+    #[arg(long, alias = "import-ncdu", value_name = "PATH")]
     pub import_ncdu2: Option<PathBuf>,
     /// Specific saved snapshot ID to export with --export-ncdu
     #[arg(long, value_name = "ID", requires = "export_ncdu")]
@@ -3433,6 +3471,114 @@ pub enum HygieneDeepSubcommand {
         /// Skip interactive confirmation prompt
         #[arg(short = 'y', long)]
         yes: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct ForecastArgs {
+    /// Optional mount point path to filter forecast (e.g. `/`, `/home`, `C:\`)
+    #[arg(long, value_name = "PATH")]
+    pub mount: Option<String>,
+    /// Lookback window in days for Junk Radar directory growth attribution (default: 30)
+    #[arg(long, value_name = "N")]
+    pub lookback_days: Option<u32>,
+}
+
+#[derive(Debug, Args)]
+pub struct PoolsArgs {
+    #[command(subcommand)]
+    pub subcommand: Option<PoolsSubcommand>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PoolsSubcommand {
+    /// Display ZFS and Btrfs pool status, capacity, scrub age, ARC stats, and snapshot retention advisories
+    Status,
+}
+
+#[derive(Debug, Args)]
+pub struct PolicyArgs {
+    #[command(subcommand)]
+    pub command: PolicySubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PolicySubcommand {
+    /// Validate a secret-free `policy.toml` or sandboxed `.broomie.toml` policy file (exits 3 when invalid)
+    Validate {
+        /// Path to `policy.toml` or `.broomie.toml`
+        #[arg(value_name = "PATH")]
+        path: PathBuf,
+        /// Optional repository root directory for confining `.broomie.toml`
+        #[arg(long, value_name = "DIR")]
+        repo_root: Option<PathBuf>,
+    },
+    /// Diff a validated policy file against the active Broomie configuration
+    Diff {
+        /// Path to `policy.toml` or `.broomie.toml`
+        #[arg(value_name = "PATH")]
+        path: PathBuf,
+        /// Optional repository root directory for confining `.broomie.toml`
+        #[arg(long, value_name = "DIR")]
+        repo_root: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct CiCleanArgs {
+    /// Target free space watermark in GiB; cleanup stops once free space reaches this threshold
+    #[arg(long, value_name = "N")]
+    pub target_free_gb: f64,
+    /// Simulate CI reclaim without deleting any files
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Generate Markdown summary and append to `$GITHUB_STEP_SUMMARY` when set (or print Markdown cleanly)
+    #[arg(long)]
+    pub github_summary: bool,
+    /// Restrict reclaim to specific cleaner categories (repeatable or comma-separated)
+    #[arg(long = "category", value_name = "CAT", value_delimiter = ',')]
+    pub categories: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct FleetArgs {
+    #[command(subcommand)]
+    pub command: FleetSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum FleetSubcommand {
+    /// Probe zero-port SSH homelab fleet status across configured targets
+    Status {
+        /// Path to `fleet.toml` inventory file (defaults to configured fleet inventory)
+        #[arg(long, value_name = "PATH")]
+        inventory: Option<PathBuf>,
+        /// Filter targets by inventory tag
+        #[arg(long, value_name = "TAG")]
+        tag: Option<String>,
+    },
+    /// Collect signed cleanup proposals from reachable homelab fleet targets
+    Proposals {
+        /// Path to `fleet.toml` inventory file (defaults to configured fleet inventory)
+        #[arg(long, value_name = "PATH")]
+        inventory: Option<PathBuf>,
+        /// Filter targets by inventory tag
+        #[arg(long, value_name = "TAG")]
+        tag: Option<String>,
+    },
+    /// Import SSH host targets from `~/.ssh/config` into `fleet.toml`
+    #[command(name = "import-ssh")]
+    ImportSsh {
+        /// Path to `fleet.toml` inventory file (defaults to configured fleet inventory)
+        #[arg(long, value_name = "PATH")]
+        inventory: Option<PathBuf>,
+    },
+    /// Import Tailscale peers from `tailscale status --json` into `fleet.toml`
+    #[command(name = "import-tailscale")]
+    ImportTailscale {
+        /// Path to `fleet.toml` inventory file (defaults to configured fleet inventory)
+        #[arg(long, value_name = "PATH")]
+        inventory: Option<PathBuf>,
     },
 }
 
