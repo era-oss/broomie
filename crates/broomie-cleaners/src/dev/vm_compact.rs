@@ -22,6 +22,8 @@ pub enum VmDiskKind {
     DockerDesktopRaw,
     OrbStackDisk,
     LimaDisk,
+    AppleContainerDisk,
+    DockerSandboxDisk,
 }
 
 /// Extended VM / container disk runtime classification for [`VmDiskInventory`].
@@ -32,6 +34,8 @@ pub enum VmDiskRuntime {
     OrbStack,
     Colima,
     Lima,
+    AppleContainer,
+    DockerSandbox,
 }
 
 /// Guided, non-destructive disk compaction plan for a VM virtual disk image.
@@ -122,8 +126,9 @@ fn strip_ini_comment(line: &str) -> &str {
     &line[..cut]
 }
 
-/// Discovers WSL2, Docker Desktop, OrbStack, and Lima virtual disk images under `paths`
-/// without mutating filesystem state, reporting apparent vs physical disk usage.
+/// Discovers WSL2, Docker Desktop, OrbStack, Lima, Apple `container`, and Docker Sandboxes
+/// (`sbx`) virtual disk images under `paths` without mutating filesystem state, reporting
+/// apparent vs physical disk usage.
 pub fn discover_vm_disk_images(paths: &StandardPaths) -> Vec<VmDiskImage> {
     let wslconfig_path = paths.home.join(".wslconfig");
     let wsl_sparse_state = std::fs::read_to_string(&wslconfig_path)
@@ -168,36 +173,135 @@ pub fn discover_vm_disk_images(paths: &StandardPaths) -> Vec<VmDiskImage> {
             if !seen.insert(path.clone()) {
                 continue;
             }
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                continue;
-            }
-
-            let apparent_bytes = meta.len();
-            let physical_bytes = physical_file_bytes(&path, &meta);
-            let sparse_vhd_enabled = match kind {
-                VmDiskKind::Wsl2Vhdx | VmDiskKind::DockerDesktopVhdx => wsl_sparse_state,
-                VmDiskKind::DockerDesktopRaw | VmDiskKind::OrbStackDisk | VmDiskKind::LimaDisk => {
-                    None
-                }
-            };
-
-            images.push(VmDiskImage {
-                id: make_item_id("dev.vm_compact", &path.to_string_lossy()),
-                kind,
-                label: build_vm_disk_label(kind, &path),
-                path,
-                apparent_bytes,
-                physical_bytes,
-                sparse_vhd_enabled,
-            });
+            push_vm_disk_image(&path, kind, wsl_sparse_state, &mut images);
         }
+    }
+
+    let microvm_roots: &[(&str, VmDiskKind)] = &[
+        (
+            "~/Library/Application Support/com.apple.container",
+            VmDiskKind::AppleContainerDisk,
+        ),
+        (
+            "~/Library/Containers/com.apple.container/Data",
+            VmDiskKind::AppleContainerDisk,
+        ),
+        (
+            "~/.local/share/com.apple.container",
+            VmDiskKind::AppleContainerDisk,
+        ),
+        ("~/.docker/sandboxes", VmDiskKind::DockerSandboxDisk),
+        ("~/.sbx", VmDiskKind::DockerSandboxDisk),
+        ("$XDG_DATA_HOME/sbx", VmDiskKind::DockerSandboxDisk),
+        ("~/.local/share/sbx", VmDiskKind::DockerSandboxDisk),
+        (
+            "$XDG_DATA_HOME/docker-sandboxes",
+            VmDiskKind::DockerSandboxDisk,
+        ),
+        (
+            "~/.local/share/docker-sandboxes",
+            VmDiskKind::DockerSandboxDisk,
+        ),
+        (
+            "~/Library/Application Support/Docker/sandboxes",
+            VmDiskKind::DockerSandboxDisk,
+        ),
+        (
+            "%LOCALAPPDATA%/Docker/sandboxes",
+            VmDiskKind::DockerSandboxDisk,
+        ),
+    ];
+
+    for &(tmpl, kind) in microvm_roots {
+        let Some(root) = paths.expand_template(tmpl) else {
+            continue;
+        };
+        discover_microvm_disks_in_root(&root, kind, &mut seen, &mut images);
     }
 
     images.sort_by(|a, b| a.path.cmp(&b.path));
     images
+}
+
+fn push_vm_disk_image(
+    path: &Path,
+    kind: VmDiskKind,
+    wsl_sparse_state: Option<bool>,
+    images: &mut Vec<VmDiskImage>,
+) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return;
+    }
+
+    let apparent_bytes = meta.len();
+    let physical_bytes = physical_file_bytes(path, &meta);
+    let sparse_vhd_enabled = match kind {
+        VmDiskKind::Wsl2Vhdx | VmDiskKind::DockerDesktopVhdx => wsl_sparse_state,
+        VmDiskKind::DockerDesktopRaw
+        | VmDiskKind::OrbStackDisk
+        | VmDiskKind::LimaDisk
+        | VmDiskKind::AppleContainerDisk
+        | VmDiskKind::DockerSandboxDisk => None,
+    };
+
+    images.push(VmDiskImage {
+        id: make_item_id("dev.vm_compact", &path.to_string_lossy()),
+        kind,
+        label: build_vm_disk_label(kind, path),
+        path: path.to_path_buf(),
+        apparent_bytes,
+        physical_bytes,
+        sparse_vhd_enabled,
+    });
+}
+
+fn is_microvm_disk_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".img")
+        || lower.ends_with(".raw")
+        || lower.ends_with(".qcow2")
+        || lower.ends_with(".vhdx")
+        || lower.ends_with(".vmdk")
+        || lower.ends_with(".ext4")
+        || lower == "diffdisk"
+        || lower == "disk"
+}
+
+fn discover_microvm_disks_in_root(
+    root: &Path,
+    kind: VmDiskKind,
+    seen: &mut HashSet<PathBuf>,
+    images: &mut Vec<VmDiskImage>,
+) {
+    let Ok(root_meta) = std::fs::symlink_metadata(root) else {
+        return;
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return;
+    }
+
+    for entry_res in crate::fs_util::serial_walk_dir(root).max_depth(5) {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        if entry.file_type().is_symlink() || !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if !is_microvm_disk_filename(&file_name) {
+            continue;
+        }
+        if seen.insert(path.clone()) {
+            push_vm_disk_image(&path, kind, None, images);
+        }
+    }
 }
 
 fn physical_file_bytes(path: &Path, meta: &std::fs::Metadata) -> u64 {
@@ -270,6 +374,14 @@ fn build_vm_disk_label(kind: VmDiskKind, path: &Path) -> String {
         VmDiskKind::LimaDisk => {
             let instance = parent_name.unwrap_or_else(|| "default".to_string());
             format!("Lima VM Disk ({instance})")
+        }
+        VmDiskKind::AppleContainerDisk => {
+            let instance = parent_name.unwrap_or(file_name);
+            format!("Apple container MicroVM Disk ({instance})")
+        }
+        VmDiskKind::DockerSandboxDisk => {
+            let instance = parent_name.unwrap_or(file_name);
+            format!("Docker Sandbox (sbx) MicroVM Disk ({instance})")
         }
     }
 }
@@ -493,6 +605,8 @@ pub fn scan_vm_disk_inventory(paths: &StandardPaths) -> VmDiskInventory {
             }
             VmDiskKind::OrbStackDisk => VmDiskRuntime::OrbStack,
             VmDiskKind::LimaDisk => VmDiskRuntime::Lima,
+            VmDiskKind::AppleContainerDisk => VmDiskRuntime::AppleContainer,
+            VmDiskKind::DockerSandboxDisk => VmDiskRuntime::DockerSandbox,
         };
         let compaction_plan = build_compaction_plan(runtime, Some(img.kind), &img.path);
         let reclaimable_estimate_bytes = 0;
@@ -680,6 +794,44 @@ fn build_compaction_plan(
                 ],
                 requires_shutdown: true,
                 note: "Trim free blocks inside the Lima instance, stop it, and compact diffdisk with qemu-img using its detected container format.".to_string(),
+            }
+        }
+        (VmDiskRuntime::AppleContainer, _) => {
+            let instance = path
+                .parent()
+                .and_then(|d| d.file_name())
+                .and_then(|n| n.to_str())
+                .filter(|n| is_valid_vm_instance_name(n))
+                .unwrap_or("<container-id>")
+                .to_string();
+            VmCompactionPlan {
+                tool: "container".to_string(),
+                commands: vec![
+                    "container list --all".to_string(),
+                    format!("container stop {instance}"),
+                    "container image prune".to_string(),
+                ],
+                requires_shutdown: true,
+                note: "Stop idle Apple container MicroVM instances and prune unused container images so sparse APFS blocks are reclaimed.".to_string(),
+            }
+        }
+        (VmDiskRuntime::DockerSandbox, _) => {
+            let instance = path
+                .parent()
+                .and_then(|d| d.file_name())
+                .and_then(|n| n.to_str())
+                .filter(|n| is_valid_vm_instance_name(n))
+                .unwrap_or("<sandbox-name>")
+                .to_string();
+            VmCompactionPlan {
+                tool: "docker sandbox / sbx".to_string(),
+                commands: vec![
+                    "docker sandbox ls".to_string(),
+                    format!("docker sandbox rm {instance}"),
+                    "sbx ls".to_string(),
+                ],
+                requires_shutdown: true,
+                note: "Stop and remove unused Docker Sandboxes (sbx) MicroVMs via `docker sandbox` or `sbx` CLI to reclaim overlay/rootfs disk images.".to_string(),
             }
         }
     }

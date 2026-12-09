@@ -1,8 +1,10 @@
 //! Real-time resource telemetry, coding agent zombie reaper, and Junk Radar.
 
+pub mod agent_quota;
 pub mod agents;
 pub mod alert_sinks;
 pub mod app_groups;
+pub mod backups;
 pub mod boot_profile;
 pub mod causal_forensics;
 mod cmd;
@@ -24,6 +26,13 @@ pub mod sensors;
 pub mod sentinel;
 pub mod triggers;
 
+pub use agent_quota::{
+    AgentQuotaPolicy, AgentQuotaProtectedItem, AgentQuotaReclaimCandidate, AgentQuotaReport,
+    AgentQuotaResourceKind, AgentQuotaViolation, DEFAULT_MAX_AGENT_CACHE_BYTES,
+    DEFAULT_MAX_IDLE_WORKTREES, DEFAULT_MAX_STOPPED_SANDBOX_AGE_HOURS,
+    DEFAULT_MAX_TRANSCRIPT_BYTES, GuardExclusionReason, HarnessQuotaRule, HarnessQuotaUsage,
+    evaluate_agent_quotas, evaluate_agent_quotas_with_processes,
+};
 pub use agents::{
     AgentNode, AgentReaper, AgentRole, AgentSignatures, AgentState, AgentTreeSnapshot,
     AgentUsageReport, ClassifierThresholds, DailyUsageSummary, DuplicateMcpAlert,
@@ -48,6 +57,12 @@ pub use alert_sinks::{
 pub use alert_sinks::{build_sink_http_request, dispatch_alert, dispatch_alert_to_sinks};
 pub use app_groups::{
     AggregatedAppGroup, aggregate_processes_by_app, aggregate_processes_with_classifier,
+};
+pub use backups::{
+    BackupAuditPolicy, BackupAuditRoots, BackupHealthReport, BackupOversizedCache,
+    BackupProviderKind, BackupProviderStatus, BackupStaleLock,
+    DEFAULT_BACKUP_OVERSIZED_CACHE_BYTES, DEFAULT_BACKUP_STALE_HOURS,
+    DEFAULT_BACKUP_STALE_LOCK_HOURS, audit_backups, audit_backups_with, parse_tmutil_timestamps,
 };
 pub use boot_profile::{
     BootPhaseKind, BootPhaseSpan, BootProfileReport, parse_macos_boot_profile,
@@ -85,9 +100,9 @@ pub use hardware::{
     render_rma_pdf_bytes, sample_hardware_health, sample_smart_predictive_reports,
 };
 pub use health::{
-    HealthFactor, HealthGrade, SystemHealthScore, apply_smart_predictive_reports,
-    compute_health_score, compute_health_score_with_hardware,
-    compute_health_score_with_smart_reports,
+    BackupReadiness, HealthFactor, HealthGrade, SystemHealthScore, apply_backup_health_report,
+    apply_smart_predictive_reports, compute_health_score, compute_health_score_with_backups,
+    compute_health_score_with_hardware, compute_health_score_with_smart_reports,
 };
 pub use junk_radar::{
     IoTracker, JunkReport, OsTimerCommandRunner, SnapshotOptions, TimerCommandRunner, TimerStatus,

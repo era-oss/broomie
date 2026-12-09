@@ -15,6 +15,7 @@ use broomie_storage::TriggerRuleRecord;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::backups::BackupHealthReport;
 use crate::error::MonitorError;
 use crate::hardware::{HardwareHealthSnapshot, SmartHealthGrade, SmartPredictiveReport};
 use crate::resources::ResourceSnapshot;
@@ -120,11 +121,13 @@ pub enum TriggerMetric {
     SmartDegraded,
     /// Opt-in public IP change detector (`enabled: false` by default, zero automatic probes).
     PublicIpChanged,
+    /// Age in hours of the freshest detected local backup (`> threshold` indicates stale backups).
+    BackupStaleHours,
 }
 
 impl TriggerMetric {
-    /// All 9 supported trigger metric variants.
-    pub const ALL: [Self; 9] = [
+    /// All 10 supported trigger metric variants.
+    pub const ALL: [Self; 10] = [
         Self::CpuPercent,
         Self::RamPercent,
         Self::SwapPercent,
@@ -134,6 +137,7 @@ impl TriggerMetric {
         Self::BatteryPercent,
         Self::SmartDegraded,
         Self::PublicIpChanged,
+        Self::BackupStaleHours,
     ];
 
     /// Canonical snake_case identifier persisted in `trigger_rules.metric`.
@@ -148,6 +152,7 @@ impl TriggerMetric {
             Self::BatteryPercent => "battery_percent",
             Self::SmartDegraded => "smart_degraded",
             Self::PublicIpChanged => "public_ip_changed",
+            Self::BackupStaleHours => "backup_stale_hours",
         }
     }
 
@@ -163,6 +168,9 @@ impl TriggerMetric {
             "battery_percent" | "battery" => Some(Self::BatteryPercent),
             "smart_degraded" | "smart" => Some(Self::SmartDegraded),
             "public_ip_changed" | "public_ip" => Some(Self::PublicIpChanged),
+            "backup_stale_hours" | "backup_stale" | "backup_age_hours" => {
+                Some(Self::BackupStaleHours)
+            }
             _ => None,
         }
     }
@@ -536,6 +544,8 @@ pub struct TriggerEvaluationContext {
     pub public_ip: Option<String>,
     /// Explicit opt-in flag required before evaluating [`TriggerMetric::PublicIpChanged`].
     pub public_ip_opt_in: bool,
+    /// Age in hours of the freshest detected local backup (`TriggerMetric::BackupStaleHours`).
+    pub backup_stale_hours: Option<f64>,
 }
 
 impl TriggerEvaluationContext {
@@ -606,7 +616,15 @@ impl TriggerEvaluationContext {
             smart_degraded_count: Some(degraded as f64),
             public_ip: None,
             public_ip_opt_in: false,
+            backup_stale_hours: None,
         }
+    }
+
+    /// Populates `backup_stale_hours` from a read-only [`BackupHealthReport`].
+    #[must_use]
+    pub fn with_backup_report(mut self, report: &BackupHealthReport) -> Self {
+        self.backup_stale_hours = report.freshest_backup_age_hours;
+        self
     }
 }
 
@@ -824,6 +842,7 @@ fn extract_metric_value(metric: TriggerMetric, ctx: &TriggerEvaluationContext) -
         TriggerMetric::BatteryPercent => ctx.battery_percent,
         TriggerMetric::SmartDegraded => ctx.smart_degraded_count,
         TriggerMetric::PublicIpChanged => None,
+        TriggerMetric::BackupStaleHours => ctx.backup_stale_hours,
     }
 }
 

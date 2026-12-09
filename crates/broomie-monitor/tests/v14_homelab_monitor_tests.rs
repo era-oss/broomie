@@ -127,6 +127,7 @@ fn sample_prometheus_snapshot() -> PrometheusMetricsSnapshot {
             grade: HealthGrade::Healthy,
             factors: Vec::new(),
             warnings: Vec::new(),
+            backup_readiness: None,
         }),
     }
 }

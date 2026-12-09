@@ -34,9 +34,12 @@ pub use dev::agent_storage::{
     scan_agent_storage_with_inspector, scan_agent_storage_with_root,
 };
 pub use dev::ai_models::{
-    AiModelDuplicateCluster, AiModelEntry, AiModelInventory, AiModelRoots, AiModelRuntime,
-    AiModelsCleaner, extract_quant_hint, is_weight_filename, scan_ai_models,
-    scan_ai_models_with_roots,
+    AiModelDuplicateCluster, AiModelEntry, AiModelInventory, AiModelReflinkDedupeReport,
+    AiModelReflinkOutcome, AiModelReflinkStatus, AiModelRoots, AiModelRuntime, AiModelsCleaner,
+    VectorDbFootprint, VectorDbInventory, VectorDbKind, VectorDbRoots, blake3_bytes_hex,
+    blake3_file_hex, dedupe_ai_model_weights_reflink, extract_quant_hint, is_weight_filename,
+    scan_ai_models, scan_ai_models_with_roots, scan_vector_dbs, scan_vector_dbs_with_roots,
+    vector_db_safe_cache_clean_items,
 };
 pub use dev::android_gradle::{
     AndroidGradleEntry, AndroidGradleInventory, AndroidGradleKind, android_gradle_to_clean_items,
@@ -47,6 +50,13 @@ pub use dev::docker::{
     ContainerVolumeInfo, DockerDfBreakdown, build_container_inventory_from_outputs,
     classify_agent_sandbox_tag, parse_buildx_builders, parse_docker_images_json,
     parse_docker_volumes_json, probe_container_inventory,
+};
+pub use dev::gguf::{
+    GgufError, GgufMetadata, GgufVramAssessment, HostMemoryBudget, RedundantQuantEntry,
+    RedundantQuantGroup, VramFitStatus, VramFootprintEstimate, assess_gguf_file,
+    assess_gguf_inventory, classify_gguf_vram_fit, detect_redundant_quantizations,
+    estimate_gguf_vram_footprint, is_gguf_file, normalize_base_model_key, parse_gguf_bytes,
+    parse_gguf_header,
 };
 pub use dev::git_hygiene::{
     GitHygieneCleaner, GitHygieneReport, GitOptimizeSummary, GitRepoBloatInfo,
