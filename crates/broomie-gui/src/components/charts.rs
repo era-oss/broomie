@@ -2716,6 +2716,7 @@ mod tests {
             grade,
             factors: Vec::new(),
             warnings: Vec::new(),
+            backup_readiness: None,
         }
     }
 

@@ -1771,6 +1771,8 @@ fn format_vm_runtime(kind: VmDiskRuntime) -> &'static str {
         VmDiskRuntime::OrbStack => "OrbStack",
         VmDiskRuntime::Colima => "Colima",
         VmDiskRuntime::Lima => "Lima",
+        VmDiskRuntime::AppleContainer => "Apple Container",
+        VmDiskRuntime::DockerSandbox => "Docker Sandbox",
     }
 }
 
