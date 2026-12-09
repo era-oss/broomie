@@ -208,24 +208,27 @@ fn v100_static_antiscope_v1x_deferral_and_no_inline_lang_audit() {
         if !crate_path.is_dir() {
             continue;
         }
+        let crate_dir_name = crate_path.file_name().and_then(|n| n.to_str());
         let cargo_toml = crate_path.join("Cargo.toml");
         if cargo_toml.is_file() {
             let cargo_text = match fs::read_to_string(&cargo_toml) {
                 Ok(t) => t,
                 Err(err) => panic!("failed to read {}: {err}", cargo_toml.display()),
             };
-            // Anti-scope & offline dependency guard: no OAuth client crates, HTTP clients, or MTP/iOS crates.
-            for forbidden_dep in [
-                "oauth2",
-                "reqwest",
-                "ureq",
-                "libmtp",
-                "usbmuxd",
-                "libimobiledevice",
-            ] {
+            // Anti-scope & offline dependency guard: no OAuth client crates, heavy HTTP clients,
+            // or MTP/iOS crates anywhere; minimal pure-Rust `ureq` is strictly confined to
+            // `broomie-platform` (`http-client` feature replacing subprocess `curl`).
+            for forbidden_dep in ["oauth2", "reqwest", "libmtp", "usbmuxd", "libimobiledevice"] {
                 assert!(
                     !cargo_text.contains(forbidden_dep),
                     "{} must not depend on anti-scope crate `{forbidden_dep}`",
+                    cargo_toml.display()
+                );
+            }
+            if crate_dir_name != Some("broomie-platform") {
+                assert!(
+                    !cargo_text.contains("ureq"),
+                    "{} must not depend directly on anti-scope crate `ureq` (confined to broomie-platform)",
                     cargo_toml.display()
                 );
             }
