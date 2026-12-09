@@ -145,3 +145,21 @@ proptest! {
         prop_assert_eq!(ok_report.imported_rules.len(), 1);
     }
 }
+
+#[test]
+fn multibyte_utf8_at_prefix_boundaries_never_panics_rule_parsers() {
+    for sample in [
+        "a\u{feff}",
+        "~\u{feff}",
+        "a\u{ef1cf}",
+        "$HOME\u{feff}",
+        "${HOME}\u{feff}",
+        "%USERPROFILE%\u{feff}",
+    ] {
+        drop(import_cleanerml_xml("utf8.xml", sample));
+        drop(transpile_winapp2_ini("utf8.ini", sample));
+        drop(validate_winapp2_target_pattern(sample));
+        drop(RuleDefinition::from_toml_str(sample));
+        drop(validate_community_rule_toml(sample));
+    }
+}

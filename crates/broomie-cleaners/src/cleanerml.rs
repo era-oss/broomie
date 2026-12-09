@@ -807,9 +807,10 @@ fn has_anchored_root(norm: &str) -> bool {
         "%TMP%",
     ] {
         if norm == prefix
-            || (norm.len() > prefix.len()
-                && norm[..prefix.len()].eq_ignore_ascii_case(prefix)
-                && norm.as_bytes()[prefix.len()] == b'/')
+            || (norm
+                .get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+                && norm.as_bytes().get(prefix.len()) == Some(&b'/'))
         {
             return true;
         }
@@ -895,7 +896,10 @@ fn is_unbounded_root_glob(norm: &str) -> bool {
         "%PROGRAMDATA%",
     ] {
         let prefix = format!("{anchor}/");
-        if norm.len() >= prefix.len() && norm[..prefix.len()].eq_ignore_ascii_case(&prefix) {
+        if norm
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
+        {
             let rest = norm[prefix.len()..].trim_end_matches('/');
             let parts: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
             if parts.is_empty() || parts.iter().all(|p| has_glob_meta(p)) {
