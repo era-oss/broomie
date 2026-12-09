@@ -40,14 +40,15 @@ use crate::state::cleaner::format_selection_summary;
 use crate::state::{
     AgentStorageSortBy, AiModelSortBy, CargoSweepOption, DevCacheGroup, DevCachesSubView,
     DevEcosystem, DevEcosystemStat, DevGroupBy, DevSortBy, GitHygieneSortBy, GuiAction,
-    GuiListKind, GuiState, TaskSlot, classify_dev_ecosystem, format_activity, format_bytes,
+    GuiListKind, GuiState, TaskSlot, classify_dev_ecosystem, dev_ecosystem_i18n_key,
+    dev_ecosystem_slug, format_activity, format_bytes,
 };
 use crate::theme::BroomieTheme;
 use crate::views::cleaner::{
     empty_state_card, localized_cleaner_category, outcome_subtitle_color,
     render_clean_outcome_badge,
 };
-use crate::views::pagination_bar;
+use crate::views::{pagination_bar, pagination_bar_with_page_size};
 use crate::widgets::GuiHost;
 
 const IDLE_DAY_PRESETS: [u64; 5] = [7, 14, 30, 60, 90];
@@ -336,12 +337,12 @@ fn render_clickable_ecosystem_breakdown_bar<S: GuiHost>(
         };
         let label = format!(
             "{}: {} ({})",
-            tr(lang, eco.i18n_key()),
+            tr(lang, dev_ecosystem_i18n_key(eco)),
             format_bytes(stat.total_bytes),
             stat.count
         );
         seg_row = seg_row.child(
-            el().key(format!("dev-eco-bar-seg-{}", eco.slug()))
+            el().key(format!("dev-eco-bar-seg-{}", dev_ecosystem_slug(eco)))
                 .role("button")
                 .label(label)
                 .grow(weight)
@@ -820,8 +821,8 @@ fn render_dev_caches_tab<S: GuiHost>(
     for stat in &eco_stats {
         let eco = stat.ecosystem;
         eco_menu_opts.push(FilterMenuOption {
-            key: format!("dev-eco-chip-{}", eco.slug()),
-            label: tr(lang, eco.i18n_key()).to_string(),
+            key: format!("dev-eco-chip-{}", dev_ecosystem_slug(eco)),
+            label: tr(lang, dev_ecosystem_i18n_key(eco)).to_string(),
             badge: Some(format!(
                 "{} · {}",
                 stat.count,
@@ -841,7 +842,7 @@ fn render_dev_caches_tab<S: GuiHost>(
         format!(
             "{}: {}",
             tr(lang, "gui.filter.ecosystem"),
-            tr(lang, state.dev_ecosystem_filter.i18n_key())
+            tr(lang, dev_ecosystem_i18n_key(state.dev_ecosystem_filter))
         )
     };
     let eco_dropdown = filter_dropdown_menu(
@@ -968,7 +969,7 @@ fn render_dev_caches_tab<S: GuiHost>(
         active_chips.push(ActiveFilterChip {
             key: "dev-chip-ecosystem".to_string(),
             facet: tr(lang, "gui.filter.ecosystem").to_string(),
-            value: tr(lang, state.dev_ecosystem_filter.i18n_key()).to_string(),
+            value: tr(lang, dev_ecosystem_i18n_key(state.dev_ecosystem_filter)).to_string(),
             dot_color: Some(ecosystem_accent_color(theme, state.dev_ecosystem_filter)),
             remove_action: GuiAction::SetDevEcosystemFilter(DevEcosystem::All),
         });
@@ -1508,8 +1509,18 @@ fn render_ai_models_tab<S: GuiHost>(
     }
 
     if !inv.duplicate_clusters.is_empty() {
+        let (d_start, d_end, d_pager) = pagination_bar_with_page_size(
+            theme,
+            "ai-dup-clusters",
+            GuiListKind::DevAiDuplicates,
+            inv.duplicate_clusters.len(),
+            25,
+            state,
+            dispatch,
+        );
         let mut dup_col = col().w_full().min_w(0.0).gap(8.0);
-        for (idx, cluster) in inv.duplicate_clusters.iter().enumerate() {
+        for (local_idx, cluster) in inv.duplicate_clusters[d_start..d_end].iter().enumerate() {
+            let idx = d_start + local_idx;
             let keep = cluster
                 .entries
                 .first()
@@ -1604,6 +1615,9 @@ fn render_ai_models_tab<S: GuiHost>(
             }
             dup_col = dup_col.child(cluster_box);
         }
+        if let Some(pager_el) = d_pager {
+            dup_col = dup_col.child(pager_el);
+        }
         out = out.child(section_card(
             theme,
             "ai-duplicates-card",
@@ -1624,8 +1638,17 @@ fn render_ai_models_tab<S: GuiHost>(
     }
 
     let sorted_models = state.sorted_ai_models();
+    let (m_start, m_end, m_pager) = pagination_bar(
+        theme,
+        "ai-models",
+        GuiListKind::DevAiModels,
+        sorted_models.len(),
+        state,
+        dispatch,
+    );
     let mut models_col = col().w_full().min_w(0.0).gap(6.0);
-    for (idx, m) in sorted_models.iter().enumerate() {
+    for (local_idx, m) in sorted_models[m_start..m_end].iter().enumerate() {
+        let idx = m_start + local_idx;
         let rt_name = m.runtime.display_name();
         let rt_color = theme.ecosystem_color_by_key(rt_name);
         let id_inspect = m.id.clone();
@@ -1712,6 +1735,9 @@ fn render_ai_models_tab<S: GuiHost>(
                 ),
         );
     }
+    if let Some(pager_el) = m_pager {
+        models_col = models_col.child(pager_el);
+    }
     out = out.child(section_card(
         theme,
         "ai-models-card",
@@ -1729,8 +1755,17 @@ fn render_ai_models_tab<S: GuiHost>(
 
     let sorted_orphans = state.sorted_ai_orphan_blobs();
     if !sorted_orphans.is_empty() {
+        let (o_start, o_end, o_pager) = pagination_bar(
+            theme,
+            "ai-orphans",
+            GuiListKind::DevAiOrphans,
+            sorted_orphans.len(),
+            state,
+            dispatch,
+        );
         let mut orphan_col = col().w_full().min_w(0.0).gap(4.0);
-        for (idx, o) in sorted_orphans.iter().enumerate() {
+        for (local_idx, o) in sorted_orphans[o_start..o_end].iter().enumerate() {
+            let idx = o_start + local_idx;
             let id_inspect = o.id.clone();
             let inspected = state.selected_dev_item_id.as_deref() == Some(o.id.as_str());
             let body = col()
@@ -1790,6 +1825,9 @@ fn render_ai_models_tab<S: GuiHost>(
                         },
                     ),
             );
+        }
+        if let Some(pager_el) = o_pager {
+            orphan_col = orphan_col.child(pager_el);
         }
         out = out.child(section_card(
             theme,
@@ -2056,12 +2094,21 @@ fn render_agent_storage_tab<S: GuiHost>(
     );
 
     let sorted_entries = state.sorted_agent_storage_entries();
+    let (ag_start, ag_end, ag_pager) = pagination_bar(
+        theme,
+        "agent-storage",
+        GuiListKind::DevAgentStorage,
+        sorted_entries.len(),
+        state,
+        dispatch,
+    );
     let mut entries_col = col()
         .w_full()
         .min_w(0.0)
         .gap(6.0)
         .child(ag_selection_header);
-    for (idx, entry) in sorted_entries.iter().enumerate() {
+    for (local_idx, entry) in sorted_entries[ag_start..ag_end].iter().enumerate() {
+        let idx = ag_start + local_idx;
         let id = entry.id.clone();
         let id_inspect = entry.id.clone();
         let selected = state.selected_agent_storage_ids.contains(&id);
@@ -2214,6 +2261,9 @@ fn render_agent_storage_tab<S: GuiHost>(
             },
         );
         entries_col = entries_col.child(card);
+    }
+    if let Some(pager_el) = ag_pager {
+        entries_col = entries_col.child(pager_el);
     }
 
     out.child(section_card(
@@ -2533,8 +2583,17 @@ fn render_git_hygiene_tab<S: GuiHost>(
             )
             .child(refresh_cta)
     } else {
+        let (wt_start, wt_end, wt_pager) = pagination_bar(
+            theme,
+            "git-worktrees",
+            GuiListKind::DevGitWorktrees,
+            sorted_worktrees.len(),
+            state,
+            dispatch,
+        );
         let mut wt_col = col().w_full().min_w(0.0).gap(5.0);
-        for (idx, wt) in sorted_worktrees.iter().enumerate() {
+        for (local_idx, wt) in sorted_worktrees[wt_start..wt_end].iter().enumerate() {
+            let idx = wt_start + local_idx;
             let wt_id = wt.clean_item_id();
             let wt_id_inspect = wt_id.clone();
             let wt_id_remove = wt_id.clone();
@@ -2811,6 +2870,9 @@ fn render_git_hygiene_tab<S: GuiHost>(
             );
             wt_col = wt_col.child(card);
         }
+        if let Some(pager_el) = wt_pager {
+            wt_col = wt_col.child(pager_el);
+        }
         wt_col
     };
 
@@ -2835,8 +2897,17 @@ fn render_git_hygiene_tab<S: GuiHost>(
 
     let sorted_repos = state.sorted_git_repos();
     if !sorted_repos.is_empty() {
+        let (repo_start, repo_end, repo_pager) = pagination_bar(
+            theme,
+            "git-repos",
+            GuiListKind::DevGitRepos,
+            sorted_repos.len(),
+            state,
+            dispatch,
+        );
         let mut repo_col = col().w_full().min_w(0.0).gap(6.0);
-        for (idx, repo) in sorted_repos.iter().enumerate() {
+        for (local_idx, repo) in sorted_repos[repo_start..repo_end].iter().enumerate() {
+            let idx = repo_start + local_idx;
             let repo_path_check = repo.repo_root.clone();
             let repo_path_insp = repo.repo_root.clone();
             let repo_path_opt = repo.repo_root.clone();
@@ -3076,6 +3147,9 @@ fn render_git_hygiene_tab<S: GuiHost>(
                 },
             );
             repo_col = repo_col.child(card);
+        }
+        if let Some(pager_el) = repo_pager {
+            repo_col = repo_col.child(pager_el);
         }
 
         let select_bloated_btn = Button::new(if all_bloated_repos {
@@ -3446,7 +3520,20 @@ fn render_dev_infra_tab<S: GuiHost>(
             ),
             true,
         ));
-    for (idx, entry) in infra.xcode.entries.iter().enumerate() {
+    let (xcode_start, xcode_end, xcode_pager) = pagination_bar_with_page_size(
+        theme,
+        "dev-infra-xcode",
+        GuiListKind::DevInfraXcode,
+        infra.xcode.entries.len(),
+        25,
+        state,
+        dispatch,
+    );
+    for (local_idx, entry) in infra.xcode.entries[xcode_start..xcode_end]
+        .iter()
+        .enumerate()
+    {
+        let idx = xcode_start + local_idx;
         mobile_col = mobile_col.child(
             row()
                 .key(format!("dev-infra-xcode-{idx}"))
@@ -3472,7 +3559,23 @@ fn render_dev_infra_tab<S: GuiHost>(
                 ),
         );
     }
-    for (idx, entry) in infra.android_gradle.entries.iter().enumerate() {
+    if let Some(pager_el) = xcode_pager {
+        mobile_col = mobile_col.child(pager_el);
+    }
+    let (ag_start, ag_end, ag_pager) = pagination_bar_with_page_size(
+        theme,
+        "dev-infra-android",
+        GuiListKind::DevInfraAndroidGradle,
+        infra.android_gradle.entries.len(),
+        25,
+        state,
+        dispatch,
+    );
+    for (local_idx, entry) in infra.android_gradle.entries[ag_start..ag_end]
+        .iter()
+        .enumerate()
+    {
+        let idx = ag_start + local_idx;
         mobile_col = mobile_col.child(
             row()
                 .key(format!("dev-infra-android-{idx}"))
@@ -3497,6 +3600,9 @@ fn render_dev_infra_tab<S: GuiHost>(
                         .color(k.c.text_accent),
                 ),
         );
+    }
+    if let Some(pager_el) = ag_pager {
+        mobile_col = mobile_col.child(pager_el);
     }
     out = out.child(section_card(
         theme,
@@ -3524,7 +3630,20 @@ fn render_dev_infra_tab<S: GuiHost>(
         ),
         true,
     ));
-    for (idx, tc) in infra.toolchains.entries.iter().enumerate() {
+    let (tc_start, tc_end, tc_pager) = pagination_bar_with_page_size(
+        theme,
+        "dev-infra-toolchains",
+        GuiListKind::DevInfraToolchains,
+        infra.toolchains.entries.len(),
+        25,
+        state,
+        dispatch,
+    );
+    for (local_idx, tc) in infra.toolchains.entries[tc_start..tc_end]
+        .iter()
+        .enumerate()
+    {
+        let idx = tc_start + local_idx;
         tc_col = tc_col.child(
             row()
                 .key(format!("dev-infra-toolchain-{idx}"))
@@ -3549,6 +3668,9 @@ fn render_dev_infra_tab<S: GuiHost>(
                     .color(k.c.text_accent),
                 ),
         );
+    }
+    if let Some(pager_el) = tc_pager {
+        tc_col = tc_col.child(pager_el);
     }
     out = out.child(section_card(
         theme,
@@ -3620,7 +3742,17 @@ fn render_dev_infra_tab<S: GuiHost>(
         ),
         true,
     ));
-    for (idx, disk) in infra.vm_disks.disks.iter().enumerate() {
+    let (vm_start, vm_end, vm_pager) = pagination_bar_with_page_size(
+        theme,
+        "dev-infra-vms",
+        GuiListKind::DevInfraVmDisks,
+        infra.vm_disks.disks.len(),
+        25,
+        state,
+        dispatch,
+    );
+    for (local_idx, disk) in infra.vm_disks.disks[vm_start..vm_end].iter().enumerate() {
+        let idx = vm_start + local_idx;
         let mut dbox = col()
             .key(format!("dev-infra-vm-{idx}"))
             .w_full()
@@ -3689,6 +3821,9 @@ fn render_dev_infra_tab<S: GuiHost>(
             ));
         }
         vm_col = vm_col.child(dbox);
+    }
+    if let Some(pager_el) = vm_pager {
+        vm_col = vm_col.child(pager_el);
     }
 
     out.child(section_card(

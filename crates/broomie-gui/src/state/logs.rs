@@ -330,7 +330,7 @@ impl GuiState {
         };
         let macos_signing_mode = self
             .permissions_snapshot
-            .macos_signing
+            .macos_signature
             .as_ref()
             .map(|s| format!("{:?}", s.kind));
         let tcc_fda_status = self

@@ -10252,6 +10252,7 @@ async fn round1b_blocker_race_basket_cancel_failclose_and_external_pkg_dispatch(
         s.gui.basket_risk_review = Some(BasketRiskReviewState {
             scanning: true,
             reports: Vec::new(),
+            acknowledged: false,
             error: None,
         });
         s.spawn_command(
@@ -10283,6 +10284,7 @@ async fn round1b_blocker_race_basket_cancel_failclose_and_external_pkg_dispatch(
         s.gui.basket_risk_review = Some(BasketRiskReviewState {
             scanning: true,
             reports: Vec::new(),
+            acknowledged: false,
             error: None,
         });
         handle_slot_post_completion(s, TaskSlot::BasketRisk, false, false);
@@ -12080,11 +12082,8 @@ async fn regression_gui_p1_p2_i18n_and_wix_fixes() {
             media_category_label_localized(Language::Vi, MediaCategory::Image),
             "Images"
         );
-        let perm = crate::state::SystemPermissionsSnapshot::baseline_for_profile_localized(
-            &s.gui.profile,
-            None,
-            Language::Vi,
-        );
+        let perm =
+            crate::state::baseline_for_profile_with_touchid(&s.gui.profile, None, Language::Vi);
         assert!(
             perm.entry(crate::state::PermissionId::AdminElevation)
                 .is_some()

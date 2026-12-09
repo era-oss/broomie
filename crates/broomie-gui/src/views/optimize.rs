@@ -21,11 +21,12 @@ use crate::components::inspector::{
     section_card, status_pill, unified_empty_state,
 };
 use crate::state::{
-    FolderPickTarget, GuiAction, GuiState, OptimizeSubView, format_bytes, format_dev_toolchain,
-    format_optimization_category, format_optimization_outcome, format_optimization_risk, format_os,
-    format_package_manager, format_privilege_level_localized,
+    FolderPickTarget, GuiAction, GuiListKind, GuiState, OptimizeSubView, format_bytes,
+    format_dev_toolchain, format_optimization_category, format_optimization_outcome,
+    format_optimization_risk, format_os, format_package_manager, format_privilege_level_localized,
 };
 use crate::theme::BroomieTheme;
+use crate::views::pagination_bar;
 use crate::widgets::GuiHost;
 
 const ALL_OPT_CATEGORIES: [OptimizationCategory; 7] = [
@@ -475,6 +476,14 @@ fn render_rules<S: GuiHost>(
         );
     }
 
+    let (start, end, page_bar) = pagination_bar(
+        theme,
+        "opt-rules",
+        GuiListKind::OptimizeRules,
+        recs.len(),
+        state,
+        dispatch,
+    );
     let mut list_inner = col().w_full().min_w(0.0).gap(6.0);
     if recs.is_empty() {
         list_inner = list_inner.child(unified_empty_state(
@@ -487,7 +496,8 @@ fn render_rules<S: GuiHost>(
             None,
         ));
     } else {
-        for (idx, rec) in recs.iter().enumerate() {
+        for (local_idx, rec) in recs[start..end].iter().enumerate() {
+            let idx = start + local_idx;
             let id = rec.id.clone();
             let selected = state
                 .selected_optimization()
@@ -607,7 +617,11 @@ fn render_rules<S: GuiHost>(
         })
         .child(list_inner);
 
-    out.child(list_col)
+    let mut res_out = out.child(list_col);
+    if let Some(pager) = page_bar {
+        res_out = res_out.child(pager);
+    }
+    res_out
 }
 
 fn render_probalance_card<S: GuiHost>(

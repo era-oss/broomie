@@ -572,6 +572,7 @@ impl GuiTaskManager {
                                 if let CoreEvent::Error(ref msg) = ev {
                                     s.gui.apply_task_slot_error(slot, msg.clone());
                                 }
+                                crate::app::notifications::notify_core_event_if_minimized(s, &ev);
                                 s.gui.apply_event(reconcile_live_update_event(
                                     ev,
                                     env!("CARGO_PKG_VERSION"),

@@ -187,6 +187,7 @@ pub fn render_bottom_progress_bar<S: GuiHost>(
                     IconButton::new(&glyphs::CLOSE)
                         .variant(IconButtonVariant::GhostMuted)
                         .control_size(ControlSize::Mini)
+                        .label(tr(lang, "progress.bar.cancel_hint"))
                         .help(tr(lang, "progress.bar.cancel_hint"))
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                             if let Some(slot) = cancel_action_slot {

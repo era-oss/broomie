@@ -2,6 +2,7 @@
 //! dispatcher, system tray integration, and headless test runtime.
 
 mod dispatch;
+mod notifications;
 mod tasks;
 #[cfg(test)]
 mod tests;

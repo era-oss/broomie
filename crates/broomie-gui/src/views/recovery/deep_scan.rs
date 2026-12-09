@@ -831,6 +831,7 @@ fn render_export_and_repair<S: GuiHost>(
             .child(
                 TextInput::new(&state.widgets.recovery_export_dest_edit)
                     .placeholder(tr(lang, "recovery.dest.placeholder"))
+                    .label(tr(lang, "recovery.dest.placeholder"))
                     .width(Some(240.0))
                     .on_edit(|s: &mut S| &mut s.gui_mut().widgets.recovery_export_dest_edit)
                     .on_change(move |s: &mut S, tx: &mut Tx| {
@@ -1040,6 +1041,7 @@ fn render_mp4_repair_card<S: GuiHost>(
                 .child(
                     TextInput::new(&state.widgets.mp4_broken_path_edit)
                         .placeholder(tr(lang, "recovery.mp4_repair.broken"))
+                        .label(tr(lang, "recovery.mp4_repair.broken"))
                         .width(Some(240.0))
                         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.mp4_broken_path_edit)
                         .on_change(move |s: &mut S, tx: &mut Tx| {
@@ -1069,6 +1071,7 @@ fn render_mp4_repair_card<S: GuiHost>(
                 .child(
                     TextInput::new(&state.widgets.mp4_reference_path_edit)
                         .placeholder(tr(lang, "recovery.mp4_repair.reference"))
+                        .label(tr(lang, "recovery.mp4_repair.reference"))
                         .width(Some(240.0))
                         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.mp4_reference_path_edit)
                         .on_change(move |s: &mut S, tx: &mut Tx| {
@@ -1098,6 +1101,7 @@ fn render_mp4_repair_card<S: GuiHost>(
                 .child(
                     TextInput::new(&state.widgets.mp4_output_path_edit)
                         .placeholder(tr(lang, "recovery.mp4_repair.output_placeholder"))
+                        .label(tr(lang, "recovery.mp4_repair.output_placeholder"))
                         .width(Some(240.0))
                         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.mp4_output_path_edit)
                         .on_change(move |s: &mut S, tx: &mut Tx| {
@@ -1296,6 +1300,7 @@ fn render_encrypted_unlock_card<S: GuiHost>(
                     el().w(240.0).child(
                         TextInput::new(&state.v14_edits.unlock_passphrase)
                             .placeholder(secret_placeholder)
+                            .label(secret_placeholder)
                             .secure()
                             .width(None)
                             .on_edit(|s: &mut S| &mut s.gui_mut().v14_edits.unlock_passphrase)
@@ -1549,6 +1554,7 @@ fn render_forensics_tools_row<S: GuiHost>(
                 el().w(220.0).child(
                     TextInput::new(&state.v14_edits.keyword_query)
                         .placeholder(tr(lang, "forensics.keyword_placeholder"))
+                        .label(tr(lang, "forensics.keyword_placeholder"))
                         .width(None)
                         .on_edit(|s: &mut S| &mut s.gui_mut().v14_edits.keyword_query)
                         .on_change(move |s: &mut S, tx: &mut Tx| {
@@ -1759,6 +1765,7 @@ fn render_virtual_raid_builder_card<S: GuiHost>(
             el().w(220.0).child(
                 TextInput::new(&state.v14_edits.raid_new_member)
                     .placeholder("/path/to/member.img")
+                    .label(tr(lang, "raid.members"))
                     .width(None)
                     .on_edit(|s: &mut S| &mut s.gui_mut().v14_edits.raid_new_member)
                     .on_change(move |s: &mut S, tx: &mut Tx| {

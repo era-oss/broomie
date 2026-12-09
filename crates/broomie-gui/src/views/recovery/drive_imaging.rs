@@ -235,6 +235,7 @@ pub(super) fn render_imaging<S: GuiHost>(
             .child(
                 TextInput::new(&state.widgets.recovery_image_dest_edit)
                     .placeholder(tr(lang, "recovery.imaging.dest_placeholder"))
+                    .label(tr(lang, "recovery.imaging.dest_placeholder"))
                     .width(Some(300.0))
                     .on_edit(|s: &mut S| &mut s.gui_mut().widgets.recovery_image_dest_edit)
                     .on_change(move |s: &mut S, tx: &mut Tx| {
@@ -642,6 +643,7 @@ pub(super) fn render_imaging<S: GuiHost>(
             el().w(200.0).child(
                 TextInput::new(&state.v14_edits.ddrescue_domain_map_path)
                     .placeholder(tr(lang, "ddrescue.domain_map_path"))
+                    .label(tr(lang, "ddrescue.domain_map_path"))
                     .width(None)
                     .on_edit(|s: &mut S| &mut s.gui_mut().v14_edits.ddrescue_domain_map_path)
                     .on_change(move |s: &mut S, tx: &mut Tx| {
@@ -696,6 +698,7 @@ pub(super) fn render_imaging<S: GuiHost>(
             el().w(160.0).child(
                 TextInput::new(&state.v14_edits.ddrescue_fill_marker)
                     .placeholder(tr(lang, "ddrescue.fill_mode_label"))
+                    .label(tr(lang, "ddrescue.fill_mode_label"))
                     .width(None)
                     .on_edit(|s: &mut S| &mut s.gui_mut().v14_edits.ddrescue_fill_marker)
                     .on_change(move |s: &mut S, tx: &mut Tx| {
@@ -1097,6 +1100,7 @@ pub(super) fn render_imaging<S: GuiHost>(
                 .child(
                     TextInput::new(&state.widgets.recovery_hex_offset_edit)
                         .placeholder(tr(lang, "recovery.hex.placeholder"))
+                        .label(tr(lang, "recovery.hex.placeholder"))
                         .width(Some(190.0))
                         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.recovery_hex_offset_edit)
                         .on_submit(move |s: &mut S, tx: &mut Tx| {

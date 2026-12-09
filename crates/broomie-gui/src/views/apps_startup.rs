@@ -411,7 +411,7 @@ fn render_uninstaller<S: GuiHost>(
         match sort_by {
             AppSortBy::Name => tr(lang, "gui.sort.name").to_string(),
             AppSortBy::Size => tr(lang, "gui.sort.size").to_string(),
-            AppSortBy::InstallDate => tr_pick(lang, sort_by.label(), "Ngày cài").to_string(),
+            AppSortBy::InstallDate => tr_pick(lang, "Install Date", "Ngày cài").to_string(),
             AppSortBy::Source => tr(lang, "gui.apps.filter_source").to_string(),
         }
     };
@@ -1069,6 +1069,7 @@ fn render_install_trace_card<S: GuiHost>(
         .child(
             TextInput::new(&state.widgets.install_trace_app_edit)
                 .placeholder("Application name (e.g. MyApp)...")
+                .label(tr(lang, "install_trace.title"))
                 .width(Some(240.0))
                 .on_edit(|s: &mut S| &mut s.gui_mut().widgets.install_trace_app_edit)
                 .on_change(move |s: &mut S, tx: &mut Tx| {

@@ -372,6 +372,7 @@ fn render_snapper_diff_rollback_card<S: GuiHost>(
                 el().w(140.0).child(
                     TextInput::new(&state.v14_edits.snapper_config)
                         .placeholder(tr(lang, "recovery.snapper.config_placeholder"))
+                        .label(tr(lang, "recovery.snapper.config_placeholder"))
                         .width(None)
                         .on_edit(|s: &mut S| &mut s.gui_mut().v14_edits.snapper_config)
                         .on_change(move |s: &mut S, tx: &mut Tx| {
@@ -386,6 +387,7 @@ fn render_snapper_diff_rollback_card<S: GuiHost>(
                 el().w(90.0).child(
                     TextInput::new(&state.v14_edits.snapper_pre_id)
                         .placeholder(tr(lang, "recovery.snapper.pre_id_placeholder"))
+                        .label(tr(lang, "recovery.snapper.pre_id_placeholder"))
                         .width(None)
                         .on_edit(|s: &mut S| &mut s.gui_mut().v14_edits.snapper_pre_id)
                         .on_change(move |s: &mut S, tx: &mut Tx| {
@@ -400,6 +402,7 @@ fn render_snapper_diff_rollback_card<S: GuiHost>(
                 el().w(90.0).child(
                     TextInput::new(&state.v14_edits.snapper_post_id)
                         .placeholder(tr(lang, "recovery.snapper.post_id_placeholder"))
+                        .label(tr(lang, "recovery.snapper.post_id_placeholder"))
                         .width(None)
                         .on_edit(|s: &mut S| &mut s.gui_mut().v14_edits.snapper_post_id)
                         .on_change(move |s: &mut S, tx: &mut Tx| {

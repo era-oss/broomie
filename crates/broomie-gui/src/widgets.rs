@@ -1,7 +1,7 @@
 //! Stateful `rune` and `rune-kit` widget models hosted inside [`crate::GuiState`]
 //! when the `rune-ui` feature is enabled.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 
 use broomie_core::analyzer::DiskTreeNode;
@@ -110,6 +110,7 @@ pub struct GuiWidgets {
     pub recovery_tree_model: TreeModel<RecoveryTreeNodeData>,
     pub recovery_preview_pixels: Option<(u64, Pixels)>,
     pub media_thumbnail_pixels: HashMap<PathBuf, Pixels>,
+    pub media_thumbnail_pixels_lru: VecDeque<PathBuf>,
     pub app_icons: AppIconCache,
 
     // Sonner-style collapsible toast stack machine & measured toast heights
@@ -167,6 +168,7 @@ impl Default for GuiWidgets {
             recovery_tree_model: TreeModel::new().key("recovery-tree-model"),
             recovery_preview_pixels: None,
             media_thumbnail_pixels: HashMap::new(),
+            media_thumbnail_pixels_lru: VecDeque::new(),
             app_icons: AppIconCache::default(),
             toast_stack: ToastStack::default(),
             toast_heights: HashMap::new(),
@@ -224,6 +226,7 @@ impl Clone for GuiWidgets {
             recovery_tree_model: TreeModel::new().key("recovery-tree-model"),
             recovery_preview_pixels: self.recovery_preview_pixels.clone(),
             media_thumbnail_pixels: self.media_thumbnail_pixels.clone(),
+            media_thumbnail_pixels_lru: self.media_thumbnail_pixels_lru.clone(),
             app_icons: self.app_icons.clone(),
             toast_stack: self.toast_stack.clone(),
             toast_heights: self.toast_heights.clone(),
@@ -268,7 +271,23 @@ impl GuiWidgets {
         self.disk_tree_model.set_expanded(&root_id, true);
     }
 
-    /// Stores pre-decoded RGBA8 thumbnail pixels into [`Self::media_thumbnail_pixels`].
+    /// Promotes `path` to the most-recently-used position in the thumbnail pixel LRU queue.
+    pub fn touch_media_thumbnail(&mut self, path: &std::path::Path) {
+        if self.media_thumbnail_pixels.contains_key(path) {
+            self.media_thumbnail_pixels_lru.retain(|p| p != path);
+            self.media_thumbnail_pixels_lru
+                .push_back(path.to_path_buf());
+        }
+    }
+
+    /// Removes `path` from both [`Self::media_thumbnail_pixels`] and its LRU queue.
+    pub fn remove_media_thumbnail(&mut self, path: &std::path::Path) {
+        self.media_thumbnail_pixels.remove(path);
+        self.media_thumbnail_pixels_lru.retain(|p| p != path);
+    }
+
+    /// Stores pre-decoded RGBA8 thumbnail pixels into [`Self::media_thumbnail_pixels`]
+    /// using bounded 256-entry LRU eviction.
     pub fn insert_media_thumbnail_rgba(
         &mut self,
         path: &std::path::Path,
@@ -276,17 +295,22 @@ impl GuiWidgets {
         height: u32,
         rgba: Vec<u8>,
     ) {
+        const MAX_THUMBNAILS: usize = 256;
         if width == 0 || height == 0 || rgba.is_empty() {
             return;
         }
-        if !self.media_thumbnail_pixels.contains_key(path)
-            && self.media_thumbnail_pixels.len() >= 256
-            && let Some(evict_key) = self.media_thumbnail_pixels.keys().next().cloned()
-        {
-            self.media_thumbnail_pixels.remove(&evict_key);
-        }
+        self.media_thumbnail_pixels_lru.retain(|p| p != path);
+        self.media_thumbnail_pixels_lru
+            .push_back(path.to_path_buf());
         self.media_thumbnail_pixels
             .insert(path.to_path_buf(), Pixels::from_rgba(width, height, rgba));
+        while self.media_thumbnail_pixels.len() > MAX_THUMBNAILS {
+            if let Some(evict_key) = self.media_thumbnail_pixels_lru.pop_front() {
+                self.media_thumbnail_pixels.remove(&evict_key);
+            } else {
+                break;
+            }
+        }
     }
 
     /// Decodes a PNG media thumbnail payload into cached [`rune::Pixels`] (bounded cap 256).
@@ -380,5 +404,45 @@ fn insert_recovery_tree_node(
             let child_id = format!("{node_id}.{idx}");
             insert_recovery_tree_node(model, Some(node_id), &child_id, child, depth + 1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_thumbnail_pixels_evicts_true_lru_entry() {
+        let mut widgets = GuiWidgets::default();
+        for i in 0..256u32 {
+            widgets.insert_media_thumbnail_rgba(
+                &PathBuf::from(format!("/tmp/thumb_{i}.png")),
+                2,
+                2,
+                vec![255; 16],
+            );
+        }
+        // Touch /tmp/thumb_0.png so /tmp/thumb_1.png becomes the least recently used entry.
+        widgets.touch_media_thumbnail(std::path::Path::new("/tmp/thumb_0.png"));
+        widgets.insert_media_thumbnail_rgba(
+            std::path::Path::new("/tmp/thumb_256.png"),
+            2,
+            2,
+            vec![255; 16],
+        );
+        assert_eq!(widgets.media_thumbnail_pixels.len(), 256);
+        assert_eq!(widgets.media_thumbnail_pixels_lru.len(), 256);
+        assert!(
+            widgets
+                .media_thumbnail_pixels
+                .contains_key(std::path::Path::new("/tmp/thumb_0.png")),
+            "recently touched entry must stay cached"
+        );
+        assert!(
+            !widgets
+                .media_thumbnail_pixels
+                .contains_key(std::path::Path::new("/tmp/thumb_1.png")),
+            "least recently used entry must be evicted"
+        );
     }
 }

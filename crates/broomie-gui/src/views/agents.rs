@@ -1533,8 +1533,18 @@ fn render_mcp_security_subview<S: GuiHost>(
         ));
     };
 
+    let (srv_start, srv_end, srv_pager) = pagination_bar_with_page_size(
+        theme,
+        "agents-mcp-servers",
+        GuiListKind::AgentsMcpServers,
+        rep.servers.len(),
+        20,
+        state,
+        dispatch,
+    );
     let mut servers_col = col().w_full().min_w(0.0).gap(8.0);
-    for (idx, srv) in rep.servers.iter().enumerate() {
+    for (local_idx, srv) in rep.servers[srv_start..srv_end].iter().enumerate() {
+        let idx = srv_start + local_idx;
         let (status_lbl, status_role) = match srv.baseline_status {
             McpBaselineStatus::PinnedMatch => (tr(lang, "mcp_sec.baseline_pinned"), k.c.success),
             McpBaselineStatus::Drifted => (tr(lang, "mcp_sec.rug_pull_badge"), k.c.danger),
@@ -1638,6 +1648,9 @@ fn render_mcp_security_subview<S: GuiHost>(
                     true,
                 )),
         );
+    }
+    if let Some(pager_el) = srv_pager {
+        servers_col = servers_col.child(pager_el);
     }
     if rep.servers.is_empty() {
         servers_col = servers_col.child(
@@ -1753,8 +1766,18 @@ fn render_mcp_security_subview<S: GuiHost>(
     }
 
     if !rep.toxic_flows.is_empty() {
+        let (t_start, t_end, t_pager) = pagination_bar_with_page_size(
+            theme,
+            "agents-mcp-toxic",
+            GuiListKind::AgentsMcpToxicFlows,
+            rep.toxic_flows.len(),
+            20,
+            state,
+            dispatch,
+        );
         let mut t_col = col().w_full().min_w(0.0).gap(6.0);
-        for (idx, tf) in rep.toxic_flows.iter().enumerate() {
+        for (local_idx, tf) in rep.toxic_flows[t_start..t_end].iter().enumerate() {
+            let idx = t_start + local_idx;
             t_col = t_col.child(
                 col()
                     .key(format!("agents-mcp-toxic-{idx}"))
@@ -1811,6 +1834,9 @@ fn render_mcp_security_subview<S: GuiHost>(
                             .w_full(),
                     ),
             );
+        }
+        if let Some(pager_el) = t_pager {
+            t_col = t_col.child(pager_el);
         }
         out = out.child(bento_card(
             theme,
@@ -2253,6 +2279,7 @@ fn render_proposals_subview<S: GuiHost>(
                 el().grow(1.0).min_w(220.0).child(
                     TextInput::new(&state.v14_edits.proposal_uri)
                         .placeholder("broomie://proposal/<hash>")
+                        .label("Proposal URI")
                         .width(None)
                         .on_edit(|s: &mut S| &mut s.gui_mut().v14_edits.proposal_uri)
                         .on_change(move |s: &mut S, tx: &mut Tx| {
