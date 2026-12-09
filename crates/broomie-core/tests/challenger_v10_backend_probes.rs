@@ -1047,7 +1047,7 @@ fn storage_v5_v6_v7_v8_readonly_degradation_and_v8_to_v9_migration() -> TestResu
 
         // Upgrade V5..V8 -> V11 and verify data + zlib snapshot writes.
         let rw = StorageDb::open(&db_path)?;
-        assert_eq!(LATEST_SCHEMA_VERSION, 12);
+        assert_eq!(LATEST_SCHEMA_VERSION, 13);
         assert_eq!(
             rw.load_disk_snapshot("snap-leg")?
                 .ok_or("snap")?

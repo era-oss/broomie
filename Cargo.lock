@@ -872,6 +872,7 @@ dependencies = [
 name = "broomie-storage"
 version = "1.1.0"
 dependencies = [
+ "blake3",
  "broomie-platform",
  "chrono",
  "flate2",
