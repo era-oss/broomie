@@ -1,0 +1,121 @@
+name: "Broomie CI Runner Reclaim"
+description: "Deterministically reclaim safe CI runner disk space until a free-space watermark is met."
+author: "era-oss"
+
+inputs:
+  target-free-gb:
+    description: "Target free disk space on the runner in GiB (stops cleaning once reached)."
+    required: true
+  version:
+    description: "Broomie release tag to download and verify (e.g. v1.2.0 or latest)."
+    required: false
+    default: "latest"
+  dry-run:
+    description: "Estimate reclaimable bytes without deleting files."
+    required: false
+    default: "false"
+  github-summary:
+    description: "Write a Markdown reclaim table to $GITHUB_STEP_SUMMARY."
+    required: false
+    default: "true"
+
+outputs:
+  reclaimed-bytes:
+    description: "Total bytes reclaimed during the ci-clean pass."
+    value: ${{ steps.ci_clean.outputs.reclaimed-bytes }}
+  target-met:
+    description: "Whether the target-free-gb watermark was satisfied (true/false)."
+    value: ${{ steps.ci_clean.outputs.target-met }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Resolve, verify SHA-256, and install broomie
+      id: install_broomie
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        os="$(uname -s)"
+        arch="$(uname -m)"
+        case "${os}:${arch}" in
+          Linux:x86_64)   target="x86_64-unknown-linux-gnu"; ext="tar.gz" ;;
+          Linux:aarch64)  target="aarch64-unknown-linux-gnu"; ext="tar.gz" ;;
+          Darwin:arm64)   target="aarch64-apple-darwin"; ext="tar.gz" ;;
+          Darwin:x86_64)  target="x86_64-apple-darwin"; ext="tar.gz" ;;
+          MINGW*:x86_64|MSYS*:x86_64|CYGWIN*:x86_64)
+                          target="x86_64-pc-windows-msvc"; ext="zip" ;;
+          *)
+            echo "::error::Unsupported runner platform ${os}:${arch}" >&2
+            exit 1
+            ;;
+        esac
+
+        if [ "${INPUT_VERSION}" = "latest" ]; then
+          base_url="https://github.com/era-oss/broomie/releases/latest/download"
+        else
+          base_url="https://github.com/era-oss/broomie/releases/download/${INPUT_VERSION}"
+        fi
+
+        archive="broomie-${target}.${ext}"
+        tmpdir="$(mktemp -d)"
+        trap 'rm -rf "${tmpdir}"' EXIT
+
+        curl -fsSL --proto '=https' --tlsv1.2 "${base_url}/${archive}" -o "${tmpdir}/${archive}"
+        curl -fsSL --proto '=https' --tlsv1.2 "${base_url}/SHA256SUMS.txt" -o "${tmpdir}/SHA256SUMS.txt"
+
+        expected_sha="$(awk -v file="${archive}" '$2 == file || $2 == ("*" file) { print $1; exit }' "${tmpdir}/SHA256SUMS.txt")"
+        if [ -z "${expected_sha}" ]; then
+          echo "::error::SHA256SUMS.txt does not contain an entry for ${archive}" >&2
+          exit 1
+        fi
+
+        if command -v sha256sum >/dev/null 2>&1; then
+          actual_sha="$(sha256sum "${tmpdir}/${archive}" | awk '{print $1}')"
+        elif command -v shasum >/dev/null 2>&1; then
+          actual_sha="$(shasum -a 256 "${tmpdir}/${archive}" | awk '{print $1}')"
+        else
+          echo "::error::No SHA-256 verification tool (sha256sum/shasum) available" >&2
+          exit 1
+        fi
+
+        if [ "${actual_sha}" != "${expected_sha}" ]; then
+          echo "::error::SHA-256 checksum mismatch for ${archive}: expected ${expected_sha}, got ${actual_sha}" >&2
+          exit 1
+        fi
+
+        install_dir="${RUNNER_TEMP:-/tmp}/broomie-bin"
+        mkdir -p "${install_dir}"
+        if [ "${ext}" = "zip" ]; then
+          unzip -q -o "${tmpdir}/${archive}" -d "${install_dir}"
+        else
+          tar -xzf "${tmpdir}/${archive}" -C "${install_dir}"
+        fi
+        chmod +x "${install_dir}/broomie"* 2>/dev/null || true
+        echo "bin_dir=${install_dir}" >> "${GITHUB_OUTPUT}"
+
+    - name: Run broomie ci-clean
+      id: ci_clean
+      shell: bash
+      env:
+        TARGET_FREE_GB: ${{ inputs.target-free-gb }}
+        DRY_RUN: ${{ inputs.dry-run }}
+        GITHUB_SUMMARY: ${{ inputs.github-summary }}
+        BIN_DIR: ${{ steps.install_broomie.outputs.bin_dir }}
+      run: |
+        set -euo pipefail
+        args=("ci-clean" "--target-free-gb" "${TARGET_FREE_GB}" "--json")
+        if [ "${DRY_RUN}" = "true" ]; then
+          args+=("--dry-run")
+        fi
+        if [ "${GITHUB_SUMMARY}" = "true" ]; then
+          args+=("--github-summary")
+        fi
+        "${BIN_DIR}/broomie" "${args[@]}" > "${RUNNER_TEMP:-/tmp}/broomie-ci-clean.json"
+        if command -v python3 >/dev/null 2>&1; then
+          reclaimed="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("reclaimed_bytes", 0))' "${RUNNER_TEMP:-/tmp}/broomie-ci-clean.json")"
+          target_met="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("true" if d.get("target_met") else "false")' "${RUNNER_TEMP:-/tmp}/broomie-ci-clean.json")"
+          echo "reclaimed-bytes=${reclaimed}" >> "${GITHUB_OUTPUT}"
+          echo "target-met=${target_met}" >> "${GITHUB_OUTPUT}"
+        fi

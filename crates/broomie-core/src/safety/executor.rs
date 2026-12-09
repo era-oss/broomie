@@ -1,5 +1,13 @@
 use super::*;
 
+fn is_rule_truncate_item(item: &CleanItem) -> bool {
+    matches!(item.method, CleanMethod::FileDelete)
+        && item
+            .notes
+            .as_deref()
+            .is_some_and(|n| n.contains("Method: Truncate"))
+}
+
 impl SafetyGuard {
     /// Executes cleanup across `items`, enforcing all safety guards and logging every outcome to `storage`.
     pub fn execute_clean(
@@ -548,6 +556,23 @@ impl SafetyGuard {
                     continue;
                 }
 
+                if is_rule_truncate_item(item) {
+                    let err_msg =
+                        "Rule v2 Truncate items cannot execute via elevated destructive deletion"
+                            .to_string();
+                    batch.push_audit_with_mode_label(
+                        item,
+                        item.size_bytes,
+                        elev_mode_label,
+                        "Failed",
+                        Some(err_msg.clone()),
+                    );
+                    batch.push_failed(item, err_msg);
+                    if let Some(cb) = progress_cb {
+                        cb(idx + 1, total, batch.freed_bytes);
+                    }
+                    continue;
+                }
                 if let Err(err) = self.validate_elevated_plan(item, plan) {
                     if matches!(
                         err,
@@ -861,6 +886,30 @@ impl SafetyGuard {
         }
 
         let exec_result: Result<(String, u64), BroomieError> = match &item.method {
+            CleanMethod::FileDelete if is_rule_truncate_item(item) => {
+                match broomie_cleaners::execute_safe_truncate(&item.path) {
+                    Ok(reclaimed) => Ok(("Truncated".to_string(), reclaimed)),
+                    Err(broomie_cleaners::CleanerError::Io(ref io_err))
+                        if io_err.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        batch.push_audit(
+                            item,
+                            mode,
+                            "Skipped",
+                            Some(VANISHED_SKIP_REASON.to_string()),
+                        );
+                        batch.push_skipped(item, VANISHED_SKIP_REASON.to_string());
+                        return Ok(());
+                    }
+                    Err(err) => Err(BroomieError::Other(
+                        SafetyError::InvalidPath {
+                            path: item.path.clone(),
+                            reason: err.to_string(),
+                        }
+                        .to_string(),
+                    )),
+                }
+            }
             CleanMethod::FileDelete => {
                 let file_res = match mode {
                     DeletionMode::Trash => self
@@ -1021,7 +1070,9 @@ impl SafetyGuard {
             }
         };
 
-        let audit_mode_label = if matches!(item.method, CleanMethod::CloudDehydrate) {
+        let audit_mode_label = if is_rule_truncate_item(item) {
+            "truncate"
+        } else if matches!(item.method, CleanMethod::CloudDehydrate) {
             "cloud_dehydrate"
         } else if matches!(item.method, CleanMethod::NativeRecycleBin) {
             "native_recycle_bin"

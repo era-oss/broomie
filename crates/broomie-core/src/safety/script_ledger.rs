@@ -124,6 +124,25 @@ fn is_valid_msi_guid_arg(arg: &str) -> bool {
             .all(|p| p.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
+fn validate_crictl_cli_args(item: &CleanItem, arg_refs: &[&str]) -> Result<(), SafetyError> {
+    let valid = matches!(
+        arg_refs,
+        ["rmi", "--prune"]
+            | ["image", "prune"]
+            | ["image", "prune", "-f"]
+            | ["image", "prune", "--all"]
+            | ["image", "prune", "-a"]
+    ) || matches!(arg_refs, ["rmi", id] if is_safe_pkg_token(id));
+    if valid {
+        Ok(())
+    } else {
+        Err(SafetyError::InvalidPath {
+            path: item.path.clone(),
+            reason: format!("unsupported crictl args: {}", arg_refs.join(" ")),
+        })
+    }
+}
+
 pub(super) fn validate_find_cli_args(
     guard: &SafetyGuard,
     item: &CleanItem,
@@ -298,12 +317,27 @@ pub(super) fn validate_find_cli_args(
     }
 
     if saw_delete {
+        const HOMELAB_FIND_DELETE_ALLOWLIST: [&str; 8] = [
+            "/var/cache/libvirt",
+            "/var/cache/incus",
+            "/var/lib/rancher/k3s/agent/images",
+            "/var/lib/plexmediaserver/Library/Application Support/Plex Media Server/Cache/Transcode",
+            "/var/cache/jellyfin/transcodes",
+            "/var/lib/jellyfin/transcodes",
+            "/var/cache/immich",
+            "/var/lib/incus/images",
+        ];
+        let homelab_cache_allowed = item.cleaner_id == "system.k8s_homelab"
+            && leading_paths
+                .iter()
+                .all(|p| HOMELAB_FIND_DELETE_ALLOWLIST.contains(p));
         let delete_cleaner_allowed = (item.cleaner_id == "system.linux"
             && matches!(
                 item.id.as_str(),
                 "system.linux:coredump" | "system.linux:snap"
             ))
-            || is_empty_trash_cleaner;
+            || is_empty_trash_cleaner
+            || homelab_cache_allowed;
         if !delete_cleaner_allowed || !has_mindepth_ge_1 {
             return Err(SafetyError::InvalidPath {
                 path: item.path.clone(),
@@ -578,7 +612,7 @@ pub(super) fn validate_allowlisted_cli_command(
         "xcrun" => {
             if matches!(
                 arg_refs.as_slice(),
-                ["simctl", "runtime", "delete", rid] if is_safe_pkg_token(rid)
+                ["simctl", "runtime", "delete", rid] if is_safe_pkg_token(rid) && !rid.contains('/')
             ) {
                 Ok(())
             } else {
@@ -671,6 +705,30 @@ pub(super) fn validate_allowlisted_cli_command(
                 Err(SafetyError::InvalidPath {
                     path: item.path.clone(),
                     reason: format!("unsupported {stem} args: {}", args.join(" ")),
+                })
+            }
+        }
+        "crictl" => validate_crictl_cli_args(item, &arg_refs),
+        "k3s" => {
+            if arg_refs.first() == Some(&"crictl") {
+                validate_crictl_cli_args(item, &arg_refs[1..])
+            } else {
+                Err(SafetyError::InvalidPath {
+                    path: item.path.clone(),
+                    reason: format!("unsupported k3s args: {}", args.join(" ")),
+                })
+            }
+        }
+        "incus" => {
+            if matches!(
+                arg_refs.as_slice(),
+                ["image", "delete", id] if is_safe_pkg_token(id) && !id.contains('/')
+            ) {
+                Ok(())
+            } else {
+                Err(SafetyError::InvalidPath {
+                    path: item.path.clone(),
+                    reason: format!("unsupported incus args: {}", args.join(" ")),
                 })
             }
         }

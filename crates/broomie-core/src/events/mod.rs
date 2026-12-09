@@ -6,24 +6,26 @@ use broomie_analyzer::{
     AppRemnant, BasketItem, BatchUninstallItem, BatchUninstallReport, BrokenFilesReport,
     BrowserExtensionInfo, BtrfsCompsizeReport, ConfigReference, DedupeAction, DiskSnapshotDiff,
     DiskTreeNode, DiskTreeScanExtras, DuplicateReport, FilenameSanitizeApplyResult,
-    FilenameSanitizeReport, HiddenSpaceInsight, HygieneScanReport, InstalledApp, LargeFileEntry,
-    LargeOldFilter, MachineBundle, MachineBundleDiff, McpSecretMigrationResult, McpSecurityReport,
-    MediaDuplicateReport, MediaElfHygieneReport, OrphanedAppEntry, OutdatedReport, PupScanReport,
-    RemoteSshScanReport, StartupEntry, UpgradePlan, UpgradePolicy, VolumeSpaceBreakdown,
-    WorktreeReflinkReport, ZeroLossDedupeReport,
+    FilenameSanitizeReport, FleetProposalsReport, FleetStatusReport, HiddenSpaceInsight,
+    HygieneScanReport, InstalledApp, LargeFileEntry, LargeOldFilter, MachineBundle,
+    MachineBundleDiff, McpSecretMigrationResult, McpSecurityReport, MediaDuplicateReport,
+    MediaElfHygieneReport, OrphanedAppEntry, OutdatedReport, PupScanReport, RemoteSshScanReport,
+    StartupEntry, UpgradePlan, UpgradePolicy, VolumeSpaceBreakdown, WorktreeReflinkReport,
+    ZeroLossDedupeReport,
 };
 use broomie_cleaners::{
     AiModelDuplicateCluster, AiModelReflinkDedupeReport, CleanItem, CloudStorageSummary,
-    DomainStorageEntry, ScanFilter, Winapp2ImportReport, WipeFreeSpaceOptions, WipeFreeSpaceReport,
+    DomainStorageEntry, NixGcRootPinReport, ScanFilter, Winapp2ImportReport, WipeFreeSpaceOptions,
+    WipeFreeSpaceReport,
 };
 use broomie_monitor::{
     AgentQuotaReport, AgentTreeSnapshot, AgentUsageReport, AggregatedAppGroup, BackupHealthReport,
-    BootProfileReport, CausalForensicsGraph, DeepSensorsSnapshot, EcmpProbeConfig,
-    EcmpTracerouteReport, HardwareHealthSnapshot, JunkReport, McpFirewallReport,
-    NetworkAnomalyAlert, NetworkTimelineReport, PcapInspectReport, ProBalancePassReport,
-    ProcessBandwidthSnapshot, ProcessSocketSummary, ReapAction, ReapReport, ResourceSnapshot,
-    SentinelStatus, SmartHealthGrade, SmartPredictiveReport, SmartStoryReport, SmartTrendDelta,
-    SsdTrimAndBenchmarkReport, TimerStatus, TriggerAlertEvent,
+    BootProfileReport, CausalForensicsGraph, DeepSensorsSnapshot, DiskForecastReport,
+    EcmpProbeConfig, EcmpTracerouteReport, HardwareHealthSnapshot, JunkReport, McpFirewallReport,
+    NetworkAnomalyAlert, NetworkTimelineReport, PcapInspectReport, PoolHealthReport,
+    ProBalancePassReport, ProcessBandwidthSnapshot, ProcessSocketSummary, ReapAction, ReapReport,
+    ResourceSnapshot, SentinelStatus, SmartHealthGrade, SmartPredictiveReport, SmartStoryReport,
+    SmartTrendDelta, SsdTrimAndBenchmarkReport, TimerStatus, TriggerAlertEvent,
 };
 use broomie_platform::{
     ElevationCredential, FileLockReport, PickedWindowTarget, PlatformProfile, StandardPaths,
@@ -50,6 +52,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::autostart::{AutoStartMode, AutoStartStatus};
+use crate::ci_clean::{CiCleanReport, CiCleanRequest};
 use crate::config::{BroomieConfig, DeletionMode, ScanProfile};
 use crate::daemon::DaemonEndpoint;
 use crate::daemon::protocol::{BackgroundJobInfo, DaemonStatusInfo};
@@ -60,6 +63,7 @@ use crate::hidden_insights::{HiddenSpaceInsightAction, HiddenSpaceInsightCleanRe
 use crate::llm::{LlmModelDescriptor, LlmProbeResult};
 use crate::optimizer::{OptimizationApplyResult, OptimizationRecommendation, OptimizationReport};
 use crate::plan::CleanupPlan;
+use crate::policy_code::{PolicyDiffReport, PolicyValidationReport};
 use crate::proposal::{SignedCleanupProposal, VerifiedProposalInspection};
 use crate::remote_upgrade::{RemoteUpgradePlan, RemoteUpgradeReport};
 use crate::slim::{SlimCandidate, SlimExecutionOutcome};
@@ -86,7 +90,9 @@ pub use clean::{
     CleanCommand, CleanEvent, CleanItemOutcome, CleanSummary, ScanSummary, scan_dedup_key,
 };
 pub use disk::{AiModelsVramReport, DiskCommand, DiskEvent};
-pub use homelab::{HomelabCommand, HomelabEvent};
+pub use homelab::{
+    CommunityRulePackSyncReport, FleetImportReport, FleetImportSource, HomelabCommand, HomelabEvent,
+};
 pub use monitor::{MonitorCommand, MonitorEvent};
 pub use policy::{AccessClass, CommandDomain, CommandPolicy};
 pub use recovery::{RecoveryCommand, RecoveryEvent, RecoverySessionSummary};
@@ -934,6 +940,50 @@ pub enum CoreCommand {
         dry_run: bool,
     },
     EvaluateAgentQuotas,
+    // M4 Track C & D commands
+    ForecastDiskExhaustion {
+        #[serde(default)]
+        mount: Option<String>,
+        #[serde(default)]
+        lookback_days: Option<u32>,
+    },
+    InspectStoragePools,
+    InspectNixGcRoots,
+    RunFleetStatus {
+        #[serde(default)]
+        inventory_path: Option<PathBuf>,
+        #[serde(default)]
+        tag: Option<String>,
+    },
+    RunFleetProposals {
+        #[serde(default)]
+        inventory_path: Option<PathBuf>,
+        #[serde(default)]
+        tag: Option<String>,
+    },
+    ImportFleetTargets {
+        source: FleetImportSource,
+        #[serde(default)]
+        inventory_path: Option<PathBuf>,
+    },
+    SyncCommunityRulePack {
+        source: String,
+        #[serde(default)]
+        pinned_pubkey_hex: Option<String>,
+        #[serde(default)]
+        dry_run: bool,
+    },
+    ValidatePolicyCode {
+        path: PathBuf,
+        #[serde(default)]
+        repo_root: Option<PathBuf>,
+    },
+    DiffPolicyCode {
+        path: PathBuf,
+        #[serde(default)]
+        repo_root: Option<PathBuf>,
+    },
+    RunCiClean(CiCleanRequest),
 }
 
 /// Asynchronous events emitted by a [`CoreBackend`] in response to [`CoreCommand`].
@@ -1323,6 +1373,17 @@ pub enum CoreEvent {
     AiModelsVramAssessed(Box<AiModelsVramReport>),
     AiModelWeightsDeduped(Box<AiModelReflinkDedupeReport>),
     AgentQuotasEvaluated(Box<AgentQuotaReport>),
+    // M4 Track C & D events
+    DiskForecastReady(Box<DiskForecastReport>),
+    StoragePoolsInspected(Box<PoolHealthReport>),
+    NixGcRootsInspected(Box<NixGcRootPinReport>),
+    FleetStatusReady(Box<FleetStatusReport>),
+    FleetProposalsReady(Box<FleetProposalsReport>),
+    FleetTargetsImported(Box<FleetImportReport>),
+    CommunityRulePackSynced(Box<CommunityRulePackSyncReport>),
+    PolicyCodeValidated(Box<PolicyValidationReport>),
+    PolicyCodeDiffed(Box<PolicyDiffReport>),
+    CiCleanCompleted(Box<CiCleanReport>),
     Error(String),
     SystemPermissionsProbed(broomie_platform::permissions::SystemPermissionsSnapshot),
 }

@@ -2,6 +2,7 @@
 
 pub mod agents_catalog;
 pub mod autostart;
+pub mod ci_clean;
 pub mod config;
 pub mod daemon;
 pub mod diagnostics;
@@ -16,6 +17,7 @@ pub mod macos_signing;
 pub mod media_cache;
 pub mod optimizer;
 pub mod plan;
+pub mod policy_code;
 pub mod pre_mutation;
 pub mod process_quit;
 pub mod proposal;
@@ -54,6 +56,10 @@ pub use broomie_monitor as monitor;
 pub use broomie_platform as platform;
 pub use broomie_recovery as recovery;
 pub use broomie_storage as storage;
+pub use ci_clean::{
+    CiCleanReport, CiCleanRequest, CiCleanedItem, format_github_step_summary,
+    query_mount_free_bytes, resolve_ci_categories, run_ci_clean_with,
+};
 
 pub use broomie_platform::permissions::SystemPermissionsSnapshot;
 pub use broomie_recovery::{
@@ -62,9 +68,10 @@ pub use broomie_recovery::{
 pub use config::{
     BroomieConfig, CustomDiskActionHook, DEFAULT_DEV_CACHE_SWEEP_INTERVAL_HOURS,
     DEFAULT_DEV_CACHE_SWEEP_STALE_DAYS, DEV_CACHE_SWEEP_PROFILE_NAME, DeletionMode,
-    ElevationPreference, HYGIENE_CADENCE_HOURS, HygieneProfile, IconSet, Language,
-    MediaSelectionLearningConfig, ScanProfile, ThemeKind, UiMode, default_dev_cache_sweep_profile,
-    default_hygiene_profiles, detect_system_language,
+    ElevationPreference, HYGIENE_CADENCE_HOURS, HygieneProfile, IconSet,
+    KEYCHAIN_ACCOUNT_OTLP_AUTH_TOKEN, KEYCHAIN_ACCOUNT_PROMETHEUS_BEARER, Language,
+    MediaSelectionLearningConfig, OtlpDaemonConfig, PrometheusDaemonConfig, ScanProfile, ThemeKind,
+    UiMode, default_dev_cache_sweep_profile, default_hygiene_profiles, detect_system_language,
 };
 pub use daemon::{
     BROOMIE_DAEMON_CHILD_ENV, BROOMIE_DAEMON_SOCKET_ENV, BROOMIE_NO_DAEMON_ENV, BackgroundJobInfo,
@@ -100,11 +107,11 @@ pub use engine::{RealCoreBackend, parse_virustotal_file_json};
 pub use error::{BroomieError, SafetyError, is_daemon_busy_error_message};
 pub use events::{
     AccessClass, AgentFlightSessionSummary, AiModelsVramReport, BackendMode, BackendRuntimeInfo,
-    CleanItemOutcome, CleanSummary, CommandDomain, CommandPolicy, CoreBackend, CoreCommand,
-    CoreEvent, DaemonControl, DatasetPackKind, DatasetStatusEntry, DevInfraInventory,
-    FlightRewindReport, HelperEbpfMode, HelperServiceCapabilities, HelperServiceStatus,
-    RecoverySessionSummary, ScanSummary, VirusTotalHashVerdict, WslVhdxCompactReport,
-    scan_dedup_key,
+    CleanItemOutcome, CleanSummary, CommandDomain, CommandPolicy, CommunityRulePackSyncReport,
+    CoreBackend, CoreCommand, CoreEvent, DaemonControl, DatasetPackKind, DatasetStatusEntry,
+    DevInfraInventory, FleetImportReport, FleetImportSource, FlightRewindReport, HelperEbpfMode,
+    HelperServiceCapabilities, HelperServiceStatus, RecoverySessionSummary, ScanSummary,
+    VirusTotalHashVerdict, WslVhdxCompactReport, scan_dedup_key,
 };
 pub use explainer::{
     ExplainerKind, PlainEnglishExplanation, explain_entity, explain_entity_with_cancel,
@@ -157,6 +164,12 @@ pub use optimizer::{
     parse_wslconfig_sparse_vhd, probe_paccache_dry_run_preview,
 };
 pub use plan::{CLEANUP_PLAN_VERSION, CleanupPlan, build_cleanup_plan, verify_cleanup_plan};
+pub use policy_code::{
+    MAX_POLICY_FILE_BYTES, MachinePolicyFile, POLICY_SCHEMA_VERSION, PolicyDiffEntry,
+    PolicyDiffReport, PolicyEffectiveSummary, PolicyScope, PolicyValidationReport, RepoPolicyFile,
+    SandboxedRepoPolicy, diff_policy_against_active, load_repo_policy, load_repo_policy_from_file,
+    validate_policy_file,
+};
 pub use pre_mutation::{
     DEFAULT_PRE_MUTATION_MAX_AGE_SECS, DEFAULT_PRE_MUTATION_MAX_SNAPSHOTS,
     DEFAULT_PRE_MUTATION_SIZE_THRESHOLD_BYTES, DEFAULT_PRE_MUTATION_VAULT_MAX_BYTES,

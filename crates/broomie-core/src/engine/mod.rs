@@ -32,6 +32,7 @@ use crate::safety::SafetyGuard;
 pub mod disk;
 pub(crate) mod flight_recorder;
 pub mod m3;
+pub(crate) mod m4;
 #[cfg(any(test, feature = "test-support"))]
 pub mod mock;
 mod monitor_agents;
@@ -833,6 +834,16 @@ const fn real_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::AssessAiModelsVramFit
         | CoreCommand::DedupeAiModelWeights { .. }
         | CoreCommand::EvaluateAgentQuotas
+        | CoreCommand::ForecastDiskExhaustion { .. }
+        | CoreCommand::InspectStoragePools
+        | CoreCommand::InspectNixGcRoots
+        | CoreCommand::RunFleetStatus { .. }
+        | CoreCommand::RunFleetProposals { .. }
+        | CoreCommand::ImportFleetTargets { .. }
+        | CoreCommand::SyncCommunityRulePack { .. }
+        | CoreCommand::ValidatePolicyCode { .. }
+        | CoreCommand::DiffPolicyCode { .. }
+        | CoreCommand::RunCiClean(_)
         | CoreCommand::ScanTrashAndAuditUndo
         | CoreCommand::RestoreTrashItems { .. }
         | CoreCommand::EmptyTrash { .. }
@@ -1885,6 +1896,57 @@ impl RealCoreBackend {
                     .await
             }
             CoreCommand::EvaluateAgentQuotas => self.cmd_evaluate_agent_quotas(events).await,
+            CoreCommand::ForecastDiskExhaustion {
+                mount,
+                lookback_days,
+            } => {
+                self.cmd_forecast_disk_exhaustion(mount, lookback_days, events, cancel)
+                    .await
+            }
+            CoreCommand::InspectStoragePools => self.cmd_inspect_storage_pools(events).await,
+            CoreCommand::InspectNixGcRoots => self.cmd_inspect_nix_gc_roots(events, cancel).await,
+            CoreCommand::RunFleetStatus {
+                inventory_path,
+                tag,
+            } => {
+                self.cmd_run_fleet_status(inventory_path, tag, events, cancel)
+                    .await
+            }
+            CoreCommand::RunFleetProposals {
+                inventory_path,
+                tag,
+            } => {
+                self.cmd_run_fleet_proposals(inventory_path, tag, events, cancel)
+                    .await
+            }
+            CoreCommand::ImportFleetTargets {
+                source,
+                inventory_path,
+            } => {
+                self.cmd_import_fleet_targets(source, inventory_path, events)
+                    .await
+            }
+            CoreCommand::SyncCommunityRulePack {
+                source,
+                pinned_pubkey_hex,
+                dry_run,
+            } => {
+                self.cmd_sync_community_rule_pack(
+                    source,
+                    pinned_pubkey_hex,
+                    dry_run,
+                    events,
+                    cancel,
+                )
+                .await
+            }
+            CoreCommand::ValidatePolicyCode { path, repo_root } => {
+                self.cmd_validate_policy_code(path, repo_root, events).await
+            }
+            CoreCommand::DiffPolicyCode { path, repo_root } => {
+                self.cmd_diff_policy_code(path, repo_root, events).await
+            }
+            CoreCommand::RunCiClean(req) => self.cmd_run_ci_clean(req, events, cancel).await,
 
             cmd @ (CoreCommand::ScanTrashAndAuditUndo
             | CoreCommand::RestoreTrashItems { .. }

@@ -218,6 +218,16 @@ pub enum TaskKind {
     AssessAiModelsVramFit,
     DedupeAiModelWeights,
     EvaluateAgentQuotas,
+    ForecastDiskExhaustion,
+    InspectStoragePools,
+    InspectNixGcRoots,
+    RunFleetStatus,
+    RunFleetProposals,
+    ImportFleetTargets,
+    SyncCommunityRulePack,
+    ValidatePolicyCode,
+    DiffPolicyCode,
+    RunCiClean,
 }
 
 impl TaskKind {
@@ -445,6 +455,16 @@ impl TaskKind {
             CoreCommand::AssessAiModelsVramFit => Self::AssessAiModelsVramFit,
             CoreCommand::DedupeAiModelWeights { .. } => Self::DedupeAiModelWeights,
             CoreCommand::EvaluateAgentQuotas => Self::EvaluateAgentQuotas,
+            CoreCommand::ForecastDiskExhaustion { .. } => Self::ForecastDiskExhaustion,
+            CoreCommand::InspectStoragePools => Self::InspectStoragePools,
+            CoreCommand::InspectNixGcRoots => Self::InspectNixGcRoots,
+            CoreCommand::RunFleetStatus { .. } => Self::RunFleetStatus,
+            CoreCommand::RunFleetProposals { .. } => Self::RunFleetProposals,
+            CoreCommand::ImportFleetTargets { .. } => Self::ImportFleetTargets,
+            CoreCommand::SyncCommunityRulePack { .. } => Self::SyncCommunityRulePack,
+            CoreCommand::ValidatePolicyCode { .. } => Self::ValidatePolicyCode,
+            CoreCommand::DiffPolicyCode { .. } => Self::DiffPolicyCode,
+            CoreCommand::RunCiClean(_) => Self::RunCiClean,
         }
     }
 
@@ -575,6 +595,13 @@ impl TaskKind {
                 | Self::AuditBackups
                 | Self::AssessAiModelsVramFit
                 | Self::EvaluateAgentQuotas
+                | Self::ForecastDiskExhaustion
+                | Self::InspectStoragePools
+                | Self::InspectNixGcRoots
+                | Self::RunFleetStatus
+                | Self::RunFleetProposals
+                | Self::ValidatePolicyCode
+                | Self::DiffPolicyCode
         )
     }
 
@@ -777,7 +804,17 @@ impl TaskKind {
             | Self::AuditBackups
             | Self::AssessAiModelsVramFit
             | Self::DedupeAiModelWeights
-            | Self::EvaluateAgentQuotas => None,
+            | Self::EvaluateAgentQuotas
+            | Self::ForecastDiskExhaustion
+            | Self::InspectStoragePools
+            | Self::InspectNixGcRoots
+            | Self::RunFleetStatus
+            | Self::RunFleetProposals
+            | Self::ImportFleetTargets
+            | Self::SyncCommunityRulePack
+            | Self::ValidatePolicyCode
+            | Self::DiffPolicyCode
+            | Self::RunCiClean => None,
         }
     }
 }

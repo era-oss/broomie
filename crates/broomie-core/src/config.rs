@@ -12,6 +12,15 @@ pub const BROOMIE_KEYCHAIN_SERVICE: &str = "broomie";
 pub const KEYCHAIN_ACCOUNT_VIRUSTOTAL: &str = "virustotal_api_key";
 /// Keychain account identifier for the opt-in BYOK AI explainer API key.
 pub const KEYCHAIN_ACCOUNT_EXPLAINER_BYOK: &str = "explainer_byok_api_key";
+/// Keychain account identifier for the daemon-hosted Prometheus Bearer token.
+pub const KEYCHAIN_ACCOUNT_PROMETHEUS_BEARER: &str = "prometheus_bearer_token";
+/// Keychain account identifier for the opt-in OTLP/HTTP exporter auth header value.
+pub const KEYCHAIN_ACCOUNT_OTLP_AUTH_TOKEN: &str = "otlp_auth_token";
+
+/// Default environment variable consulted for the Prometheus Bearer token when unset in Keychain.
+pub const DEFAULT_PROMETHEUS_BEARER_ENV: &str = "BROOMIE_PROMETHEUS_BEARER_TOKEN";
+/// Default environment variable consulted for the OTLP/HTTP auth token when unset in Keychain.
+pub const DEFAULT_OTLP_AUTH_ENV: &str = "BROOMIE_OTLP_AUTH_TOKEN";
 
 use crate::error::BroomieError;
 
@@ -433,6 +442,180 @@ pub struct BroomieConfig {
     /// Enable background Agent Quota Guard checks during `--headless` daemon ticks (`true` by default).
     #[serde(default = "default_true")]
     pub agent_quota_guard_enabled: bool,
+    /// Daemon-hosted authenticated Prometheus `/metrics` configuration (`enabled: false` by default).
+    #[serde(default)]
+    pub prometheus: PrometheusDaemonConfig,
+    /// Opt-in OTLP/HTTP JSON metrics exporter configuration (`enabled: false` by default).
+    #[serde(default)]
+    pub otlp: OtlpDaemonConfig,
+    /// Optional explicit path to `fleet.toml` (defaults to `~/.config/broomie/fleet.toml`).
+    #[serde(default)]
+    pub fleet_inventory_path: Option<PathBuf>,
+}
+
+fn default_prometheus_daemon_bind() -> String {
+    "127.0.0.1:9464".to_string()
+}
+
+fn default_otlp_service_name() -> String {
+    "broomie-monitor".to_string()
+}
+
+fn default_otlp_push_interval_secs() -> u64 {
+    60
+}
+
+/// Configuration for the daemon-hosted read-only Prometheus `/metrics` server (`M4`).
+///
+/// Bearer tokens are NEVER stored in `config.toml` or logged; they are resolved strictly from
+/// environment variables or the OS keychain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrometheusDaemonConfig {
+    /// Master enable switch (`false` by default).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Bind address specification (default `"127.0.0.1:9464"`).
+    #[serde(default = "default_prometheus_daemon_bind")]
+    pub bind: String,
+    /// Rejects non-loopback binds unless a non-empty Bearer token is resolved (`true` by default).
+    #[serde(default = "default_true")]
+    pub require_auth_on_non_loopback: bool,
+    /// Optional environment variable name holding the Bearer token (defaults to `BROOMIE_PROMETHEUS_BEARER_TOKEN`).
+    #[serde(default)]
+    pub bearer_token_env: Option<String>,
+}
+
+impl Default for PrometheusDaemonConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind: default_prometheus_daemon_bind(),
+            require_auth_on_non_loopback: true,
+            bearer_token_env: None,
+        }
+    }
+}
+
+impl PrometheusDaemonConfig {
+    /// Resolves the Prometheus Bearer token from env var or OS keychain (never plaintext config).
+    #[must_use]
+    pub fn resolve_bearer_token(
+        &self,
+        keychain: &dyn KeychainBackend,
+    ) -> Option<broomie_monitor::ZeroizingString> {
+        let env_name = self
+            .bearer_token_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_PROMETHEUS_BEARER_ENV);
+        if let Ok(val) = std::env::var(env_name)
+            && !val.trim().is_empty()
+        {
+            return Some(broomie_monitor::ZeroizingString::new(
+                val.trim().to_string(),
+            ));
+        }
+        if keychain.is_available()
+            && let Ok(Some(secret)) =
+                keychain.get_secret(BROOMIE_KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT_PROMETHEUS_BEARER)
+            && !secret.trim().is_empty()
+        {
+            return Some(broomie_monitor::ZeroizingString::new(
+                secret.trim().to_string(),
+            ));
+        }
+        None
+    }
+}
+
+/// Configuration for the opt-in OTLP/HTTP JSON metrics pusher (`M4`).
+///
+/// Strictly disabled by default (`enabled: false`), performing zero network requests unless
+/// explicitly opted in. Auth tokens are read from env or OS keychain, never serialized to TOML.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OtlpDaemonConfig {
+    /// Master opt-in switch (`false` by default).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Full OTLP/HTTP metrics endpoint URL (e.g. `"https://otel.example.com/v1/metrics"`).
+    #[serde(default)]
+    pub endpoint: String,
+    /// `service.name` resource attribute (`"broomie-monitor"` by default).
+    #[serde(default = "default_otlp_service_name")]
+    pub service_name: String,
+    /// Require `https://` URLs (`true` by default).
+    #[serde(default = "default_true")]
+    pub https_only: bool,
+    /// Explicit private/loopback/Tailscale CIDRs allowed for homelab OTLP collectors.
+    #[serde(default)]
+    pub allowed_private_cidrs: Vec<String>,
+    /// Periodic push cadence in seconds when running in `--headless` daemon mode (default `60`).
+    #[serde(default = "default_otlp_push_interval_secs")]
+    pub push_interval_secs: u64,
+    /// Optional auth header name (e.g. `"Authorization"` or `"X-API-Key"`).
+    #[serde(default)]
+    pub auth_header_name: Option<String>,
+    /// Optional env var name holding the OTLP auth token (defaults to `BROOMIE_OTLP_AUTH_TOKEN`).
+    #[serde(default)]
+    pub auth_token_env: Option<String>,
+}
+
+impl Default for OtlpDaemonConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            endpoint: String::new(),
+            service_name: default_otlp_service_name(),
+            https_only: true,
+            allowed_private_cidrs: Vec::new(),
+            push_interval_secs: default_otlp_push_interval_secs(),
+            auth_header_name: None,
+            auth_token_env: None,
+        }
+    }
+}
+
+impl OtlpDaemonConfig {
+    /// Resolves the optional OTLP auth header from env var or OS keychain (never plaintext config).
+    #[cfg(feature = "http-client")]
+    #[must_use]
+    pub fn resolve_auth_header(
+        &self,
+        keychain: &dyn KeychainBackend,
+    ) -> Option<broomie_monitor::OtlpHeader> {
+        let header_name = self
+            .auth_header_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Authorization");
+        let env_name = self
+            .auth_token_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_OTLP_AUTH_ENV);
+        if let Ok(val) = std::env::var(env_name)
+            && !val.trim().is_empty()
+        {
+            return Some(broomie_monitor::OtlpHeader::new(
+                header_name,
+                val.trim().to_string(),
+            ));
+        }
+        if keychain.is_available()
+            && let Ok(Some(secret)) =
+                keychain.get_secret(BROOMIE_KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT_OTLP_AUTH_TOKEN)
+            && !secret.trim().is_empty()
+        {
+            return Some(broomie_monitor::OtlpHeader::new(
+                header_name,
+                secret.trim().to_string(),
+            ));
+        }
+        None
+    }
 }
 
 fn default_keep_latest_sdk_count() -> usize {
@@ -546,6 +729,9 @@ impl std::fmt::Debug for BroomieConfig {
             .field("update_channel", &self.update_channel)
             .field("agent_quota_policy", &self.agent_quota_policy)
             .field("agent_quota_guard_enabled", &self.agent_quota_guard_enabled)
+            .field("prometheus", &self.prometheus)
+            .field("otlp", &self.otlp)
+            .field("fleet_inventory_path", &self.fleet_inventory_path)
             .finish()
     }
 }
@@ -608,6 +794,9 @@ impl Default for BroomieConfig {
             update_channel: crate::update::UpdateChannel::default(),
             agent_quota_policy: broomie_monitor::AgentQuotaPolicy::default(),
             agent_quota_guard_enabled: true,
+            prometheus: PrometheusDaemonConfig::default(),
+            otlp: OtlpDaemonConfig::default(),
+            fleet_inventory_path: None,
         }
     }
 }

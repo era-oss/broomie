@@ -1997,3 +1997,139 @@ fn append_operations_log_creates_private_0600_file() {
         & 0o777;
     assert_eq!(mode, 0o600);
 }
+
+#[test]
+fn m4_cli_allowlist_validates_crictl_k3s_incus_xcrun_and_rejects_rm() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let item_k8s = CleanItem {
+        id: "system.k8s_homelab:cri".to_string(),
+        cleaner_id: "system.k8s_homelab".to_string(),
+        label: "CRI prune".to_string(),
+        path: PathBuf::from("/var/cache/incus"),
+        allowed_root: None,
+        size_bytes: 1024,
+        file_count: 1,
+        category: CleanerCategory::System,
+        risk: RiskLevel::Caution,
+        method: CleanMethod::CliCommand {
+            program: "crictl".to_string(),
+            args: vec!["rmi".to_string(), "--prune".to_string()],
+        },
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
+        notes: None,
+    };
+
+    assert!(
+        super::script_ledger::validate_cli_command(
+            &guard,
+            &item_k8s,
+            "crictl",
+            &["rmi".into(), "--prune".into()],
+        )
+        .is_ok()
+    );
+    assert!(
+        super::script_ledger::validate_cli_command(
+            &guard,
+            &item_k8s,
+            "crictl",
+            &["image".into(), "prune".into(), "-f".into()],
+        )
+        .is_ok()
+    );
+    assert!(
+        super::script_ledger::validate_cli_command(
+            &guard,
+            &item_k8s,
+            "k3s",
+            &["crictl".into(), "rmi".into(), "--prune".into()],
+        )
+        .is_ok()
+    );
+    assert!(
+        super::script_ledger::validate_cli_command(
+            &guard,
+            &item_k8s,
+            "incus",
+            &["image".into(), "delete".into(), "ubuntu-2404".into()],
+        )
+        .is_ok()
+    );
+    assert!(
+        super::script_ledger::validate_cli_command(
+            &guard,
+            &item_k8s,
+            "xcrun",
+            &[
+                "simctl".into(),
+                "runtime".into(),
+                "delete".into(),
+                "11111111-2222-3333-4444-555555555555".into(),
+            ],
+        )
+        .is_ok()
+    );
+    assert!(
+        super::script_ledger::validate_cli_command(
+            &guard,
+            &item_k8s,
+            "find",
+            &[
+                "/var/cache/incus".into(),
+                "-mindepth".into(),
+                "1".into(),
+                "-delete".into(),
+            ],
+        )
+        .is_ok()
+    );
+
+    // Reject arbitrary rm, unsafe subcommands, and shell injection
+    assert!(
+        super::script_ledger::validate_cli_command(
+            &guard,
+            &item_k8s,
+            "rm",
+            &["-rf".into(), "/var/cache/incus".into()],
+        )
+        .is_err()
+    );
+    assert!(
+        super::script_ledger::validate_cli_command(
+            &guard,
+            &item_k8s,
+            "crictl",
+            &["exec".into(), "id".into()],
+        )
+        .is_err()
+    );
+    assert!(
+        super::script_ledger::validate_cli_command(&guard, &item_k8s, "k3s", &["server".into()],)
+            .is_err()
+    );
+    assert!(
+        super::script_ledger::validate_cli_command(
+            &guard,
+            &item_k8s,
+            "incus",
+            &["exec".into(), "c1".into(), "--".into(), "sh".into()],
+        )
+        .is_err()
+    );
+    assert!(
+        super::script_ledger::validate_cli_command(
+            &guard,
+            &item_k8s,
+            "xcrun",
+            &["simctl".into(), "erase".into(), "all".into()],
+        )
+        .is_err()
+    );
+}

@@ -22,13 +22,14 @@ use broomie_cleaners::{
 #[cfg(feature = "mutating-engine")]
 use broomie_helper::{HelperClient, LockAccessMode, MAX_LOCK_TARGET_PATHS};
 use broomie_monitor::{
-    HardwareHealthSnapshot, MmdbReader, NetworkAnomalyAlert, NetworkTimelineReport,
-    PcapCaptureConfig, ProBalancePassReport, ResourceSnapshot, ServicePortCatalog,
-    SmartPredictiveReport, TriggerActionKind, TriggerAlertEvent, TriggerEvaluationContext,
-    TriggerMetric, aggregate_processes_by_app, build_flow_rollup_records_from_snapshot,
-    build_network_timeline_summary, detect_silent_focus_mode, discover_local_mmdb_paths,
-    execute_validated_trigger_hook, export_bandwidth_snapshot_to_pcap, inspect_pcap_file,
-    is_local_or_private_ip, run_probalance_pass, sample_hardware_health, sample_lan_neighbors,
+    DiskForecastReport, HardwareHealthSnapshot, MmdbReader, NetworkAnomalyAlert,
+    NetworkTimelineReport, PcapCaptureConfig, PoolHealthReport, ProBalancePassReport,
+    ResourceSnapshot, ServicePortCatalog, SmartPredictiveReport, TriggerActionKind,
+    TriggerAlertEvent, TriggerEvaluationContext, TriggerMetric, aggregate_processes_by_app,
+    build_flow_rollup_records_from_snapshot, build_network_timeline_summary,
+    detect_silent_focus_mode, discover_local_mmdb_paths, execute_validated_trigger_hook,
+    export_bandwidth_snapshot_to_pcap, inspect_pcap_file, is_local_or_private_ip,
+    run_probalance_pass, sample_hardware_health, sample_lan_neighbors,
     sample_process_network_connections, sample_smart_predictive_reports, sample_wifi_observations,
     validate_trigger_hook_target,
 };
@@ -67,6 +68,8 @@ pub(crate) struct TriggerTelemetryCache {
     hardware: Option<(Instant, HardwareHealthSnapshot)>,
     smart_reports: Option<(Instant, Vec<SmartPredictiveReport>)>,
     public_ip: Option<(Instant, Option<String>)>,
+    pub(super) disk_forecast: Option<(Instant, DiskForecastReport)>,
+    pub(super) pool_health: Option<(Instant, PoolHealthReport)>,
 }
 
 pub fn is_lock_related_error_message(msg: &str) -> bool {
@@ -602,7 +605,7 @@ fn probalance_foreground_pid(inspector: &dyn ProcessInspector) -> Option<u32> {
 }
 
 impl RealCoreBackend {
-    fn open_ro_storage(&self) -> Result<Option<Arc<StorageDb>>, BroomieError> {
+    pub(super) fn open_ro_storage(&self) -> Result<Option<Arc<StorageDb>>, BroomieError> {
         if let Some(ref db) = self.storage {
             return Ok(Some(Arc::clone(db)));
         }
@@ -830,6 +833,9 @@ impl RealCoreBackend {
             && enabled_metrics
                 .iter()
                 .any(|m| matches!(m, TriggerMetric::PublicIpChanged));
+        let needs_disk_forecast = enabled_metrics
+            .iter()
+            .any(|m| matches!(m, TriggerMetric::DiskDaysRemaining));
 
         let owned_hardware = if needs_hardware {
             self.cached_or_sample_hardware().await
@@ -847,12 +853,27 @@ impl RealCoreBackend {
         } else {
             None
         };
+        let disk_forecast = if needs_disk_forecast {
+            let storage_clone = storage.clone();
+            let cache_clone = Arc::clone(&self.trigger_telemetry_cache);
+            tokio::task::spawn_blocking(move || {
+                super::m4::cached_disk_forecast_from_parts(storage_clone.as_deref(), &cache_clone)
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+        } else {
+            None
+        };
 
         let now = Utc::now();
         let mut ctx =
             TriggerEvaluationContext::from_snapshots(resources, hw_ref, &smart_reports, now);
         ctx.public_ip_opt_in = cfg.public_ip_trigger_opt_in;
         ctx.public_ip = public_ip;
+        if let Some(ref forecast) = disk_forecast {
+            ctx = ctx.with_disk_forecast(forecast);
+        }
 
         let fired = {
             let mut eval = self

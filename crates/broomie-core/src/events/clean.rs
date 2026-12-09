@@ -862,6 +862,8 @@ pub fn scan_dedup_key(cmd: &CoreCommand) -> Option<&'static str> {
         CoreCommand::AssessAiModelsVramFit => Some("scan.ai_models_vram"),
         CoreCommand::VerifyAuditChain => Some("verify.audit_chain"),
         CoreCommand::EvaluateAgentQuotas => Some("scan.agent_quotas"),
+        CoreCommand::InspectStoragePools => Some("scan.storage_pools"),
+        CoreCommand::InspectNixGcRoots => Some("scan.nix_gcroots"),
         // Mutations, writes, and interactive point-queries are NEVER deduplicated.
         _ => None,
     }

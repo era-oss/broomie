@@ -1510,7 +1510,17 @@ const fn mock_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::AuditBackups
         | CoreCommand::AssessAiModelsVramFit
         | CoreCommand::DedupeAiModelWeights { .. }
-        | CoreCommand::EvaluateAgentQuotas => 8,
+        | CoreCommand::EvaluateAgentQuotas
+        | CoreCommand::ForecastDiskExhaustion { .. }
+        | CoreCommand::InspectStoragePools
+        | CoreCommand::InspectNixGcRoots
+        | CoreCommand::RunFleetStatus { .. }
+        | CoreCommand::RunFleetProposals { .. }
+        | CoreCommand::ImportFleetTargets { .. }
+        | CoreCommand::SyncCommunityRulePack { .. }
+        | CoreCommand::ValidatePolicyCode { .. }
+        | CoreCommand::DiffPolicyCode { .. }
+        | CoreCommand::RunCiClean(_) => 8,
     }
 }
 
@@ -6835,6 +6845,163 @@ impl MockCoreBackend {
                 };
                 RealCoreBackend::emit(&events, CoreEvent::AgentQuotasEvaluated(Box::new(report)))
                     .await;
+                Ok(())
+            }
+            CoreCommand::ForecastDiskExhaustion { mount, .. } => {
+                let target_mount = mount.unwrap_or_else(|| "/".to_string());
+                let vol = broomie_monitor::VolumeForecast {
+                    mount_point: target_mount.clone(),
+                    used_bytes: 250 * 1024 * 1024 * 1024,
+                    total_bytes: 500 * 1024 * 1024 * 1024,
+                    free_bytes: 250 * 1024 * 1024 * 1024,
+                    daily_growth_bytes: 2.0 * 1024.0 * 1024.0 * 1024.0,
+                    theil_sen_daily_bytes: 2.0 * 1024.0 * 1024.0 * 1024.0,
+                    ewma_daily_bytes: 2.0 * 1024.0 * 1024.0 * 1024.0,
+                    days_remaining: Some(125.0),
+                    confidence: broomie_monitor::ForecastConfidence::High,
+                    sample_count: 14,
+                    span_days: 14.0,
+                    top_culprits: Vec::new(),
+                    buy_days_reclaim_estimate: Some(broomie_monitor::BuyDaysReclaimEstimate {
+                        candidate_reclaim_bytes: 20 * 1024 * 1024 * 1024,
+                        extra_days_gained: Some(10.0),
+                        projected_days_remaining: Some(135.0),
+                    }),
+                };
+                let report = broomie_monitor::DiskForecastReport {
+                    generated_at: Utc::now(),
+                    volumes: vec![vol],
+                    soonest_exhaustion_mount: Some(target_mount),
+                    min_days_remaining: Some(125.0),
+                };
+                RealCoreBackend::emit(&events, CoreEvent::DiskForecastReady(Box::new(report)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::InspectStoragePools => {
+                let report = broomie_monitor::PoolHealthReport {
+                    generated_at: Utc::now(),
+                    pools: Vec::new(),
+                    zfs_arc: None,
+                    retention_advisories: Vec::new(),
+                    notes: vec!["Mock storage pool inspection".to_string()],
+                };
+                RealCoreBackend::emit(&events, CoreEvent::StoragePoolsInspected(Box::new(report)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::InspectNixGcRoots => {
+                let report = broomie_cleaners::NixGcRootPinReport {
+                    gcroots_dir: PathBuf::from("/nix/var/nix/gcroots/auto"),
+                    pins: Vec::new(),
+                    total_pinned_store_bytes: 0,
+                    dangling_pins: 0,
+                };
+                RealCoreBackend::emit(&events, CoreEvent::NixGcRootsInspected(Box::new(report)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::RunFleetStatus { .. } => {
+                let report = broomie_analyzer::FleetStatusReport {
+                    generated_at: Utc::now(),
+                    total_hosts: 0,
+                    reachable_hosts: 0,
+                    structured_json_hosts: 0,
+                    agentless_fallback_hosts: 0,
+                    unreachable_hosts: 0,
+                    nodes: Vec::new(),
+                    proposals: Vec::new(),
+                };
+                RealCoreBackend::emit(&events, CoreEvent::FleetStatusReady(Box::new(report))).await;
+                Ok(())
+            }
+            CoreCommand::RunFleetProposals { .. } => {
+                let report = broomie_analyzer::FleetProposalsReport {
+                    generated_at: Utc::now(),
+                    total_hosts: 0,
+                    reachable_hosts: 0,
+                    proposals: Vec::new(),
+                    node_errors: Vec::new(),
+                };
+                RealCoreBackend::emit(&events, CoreEvent::FleetProposalsReady(Box::new(report)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::ImportFleetTargets { inventory_path, .. } => {
+                if self.read_only {
+                    return Err(BroomieError::ReadOnly(
+                        "cannot import fleet targets in read-only mode".to_string(),
+                    ));
+                }
+                let report = crate::events::FleetImportReport {
+                    inventory_path: inventory_path
+                        .unwrap_or_else(|| self.paths.config_dir.join("fleet.toml")),
+                    imported_count: 0,
+                    total_hosts: 0,
+                    hosts: Vec::new(),
+                };
+                RealCoreBackend::emit(&events, CoreEvent::FleetTargetsImported(Box::new(report)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::SyncCommunityRulePack {
+                source, dry_run, ..
+            } => {
+                if self.read_only {
+                    return Err(BroomieError::ReadOnly(
+                        "cannot sync community rule pack in read-only mode".to_string(),
+                    ));
+                }
+                let report = crate::events::CommunityRulePackSyncReport {
+                    manifest: broomie_cleaners::CommunityRulePackManifest {
+                        id: format!("mock.{source}"),
+                        name: "Mock Community Pack".to_string(),
+                        version: "1.0.0".to_string(),
+                        author: "mock".to_string(),
+                        license: "GPL-3.0-only".to_string(),
+                        rules_count: 0,
+                        sha256: String::new(),
+                    },
+                    installed_path: None,
+                    rules_installed: 0,
+                    warnings: Vec::new(),
+                    dry_run,
+                };
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::CommunityRulePackSynced(Box::new(report)),
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::ValidatePolicyCode { path, repo_root } => {
+                let report = crate::policy_code::validate_policy_file(&path, repo_root.as_deref());
+                RealCoreBackend::emit(&events, CoreEvent::PolicyCodeValidated(Box::new(report)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::DiffPolicyCode { path, repo_root } => {
+                let report = crate::policy_code::diff_policy_against_active(
+                    &path,
+                    repo_root.as_deref(),
+                    &self.config(),
+                )?;
+                RealCoreBackend::emit(&events, CoreEvent::PolicyCodeDiffed(Box::new(report))).await;
+                Ok(())
+            }
+            CoreCommand::RunCiClean(req) => {
+                if !req.dry_run && self.read_only {
+                    return Err(BroomieError::ReadOnly(
+                        "cannot run live ci-clean in read-only mode".to_string(),
+                    ));
+                }
+                let report = crate::ci_clean::run_ci_clean_with(
+                    &req,
+                    &[],
+                    || 32 * 1024 * 1024 * 1024,
+                    |item, _dry| Ok(item.size_bytes),
+                )?;
+                RealCoreBackend::emit(&events, CoreEvent::CiCleanCompleted(Box::new(report))).await;
                 Ok(())
             }
             _ => unreachable!("mock slice 8 received unexpected command"),

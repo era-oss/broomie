@@ -276,8 +276,12 @@ impl CoreCommand {
             }
             | Self::TestLlmProfile { .. }
             | Self::ListLlmModels { .. } => CommandPolicy::credentialed(CommandDomain::System),
-            Self::AuditBackups => CommandPolicy::read_only(CommandDomain::Monitor),
-            Self::AssessAiModelsVramFit => CommandPolicy::read_only(CommandDomain::Disk),
+            Self::AuditBackups
+            | Self::ForecastDiskExhaustion { .. }
+            | Self::InspectStoragePools => CommandPolicy::read_only(CommandDomain::Monitor),
+            Self::AssessAiModelsVramFit | Self::InspectNixGcRoots => {
+                CommandPolicy::read_only(CommandDomain::Disk)
+            }
             Self::EvaluateAgentQuotas => CommandPolicy::read_only(CommandDomain::Agents),
             Self::DedupeAiModelWeights { .. } => CommandPolicy::mutating(CommandDomain::Disk),
             Self::RollbackPreMutationSnapshot { .. } => {
@@ -286,7 +290,16 @@ impl CoreCommand {
             Self::ScanRemoteDiskSsh { .. }
             | Self::PlanRemoteUpgrade { .. }
             | Self::RunEcmpTraceroute { .. }
-            | Self::RenderPrometheusMetrics => CommandPolicy::read_only(CommandDomain::Homelab),
+            | Self::RenderPrometheusMetrics
+            | Self::RunFleetStatus { .. }
+            | Self::RunFleetProposals { .. } => CommandPolicy::read_only(CommandDomain::Homelab),
+            Self::ImportFleetTargets { .. } => CommandPolicy::mutating(CommandDomain::Homelab),
+            Self::ValidatePolicyCode { .. } | Self::DiffPolicyCode { .. } => {
+                CommandPolicy::read_only(CommandDomain::System)
+            }
+            Self::SyncCommunityRulePack { .. } | Self::RunCiClean(_) => {
+                CommandPolicy::mutating(CommandDomain::System)
+            }
             Self::PickWindowTarget => CommandPolicy::read_only_interactive(CommandDomain::System),
             Self::StartRecoveryScan { .. } | Self::ScanLostPartition { .. } => {
                 CommandPolicy::read_only_non_retryable_bg(CommandDomain::Recovery)
@@ -1322,6 +1335,43 @@ impl CoreCommand {
                 "broomie_monitor::agent_quota",
                 "Agents / Quotas -> EvaluateAgentQuotas",
             ),
+            Self::ForecastDiskExhaustion { .. } => (
+                "broomie_monitor::forecast",
+                "Monitor / Forecast -> ForecastDiskExhaustion",
+            ),
+            Self::InspectStoragePools => (
+                "broomie_monitor::pool_care",
+                "Monitor / Pool Care -> InspectStoragePools",
+            ),
+            Self::InspectNixGcRoots => (
+                "broomie_cleaners::dev::toolchains",
+                "Dev / Nix -> InspectNixGcRoots",
+            ),
+            Self::RunFleetStatus { .. } => (
+                "broomie_analyzer::fleet",
+                "Homelab / Fleet -> RunFleetStatus",
+            ),
+            Self::RunFleetProposals { .. } => (
+                "broomie_analyzer::fleet",
+                "Homelab / Fleet -> RunFleetProposals",
+            ),
+            Self::ImportFleetTargets { .. } => (
+                "broomie_analyzer::fleet",
+                "Homelab / Fleet -> ImportFleetTargets",
+            ),
+            Self::SyncCommunityRulePack { .. } => (
+                "broomie_cleaners::cleanerml",
+                "Rules / Community -> SyncCommunityRulePack",
+            ),
+            Self::ValidatePolicyCode { .. } => (
+                "broomie_core::policy_code",
+                "System / Policy -> ValidatePolicyCode",
+            ),
+            Self::DiffPolicyCode { .. } => (
+                "broomie_core::policy_code",
+                "System / Policy -> DiffPolicyCode",
+            ),
+            Self::RunCiClean(_) => ("broomie_core::ci_clean", "System / CI Clean -> RunCiClean"),
         }
     }
 }

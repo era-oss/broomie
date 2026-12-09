@@ -50,6 +50,40 @@ use crate::update_install::UpdateProgress;
 #[allow(unused_imports)]
 use crate::upgrade::UniversalUpgradeApplyResult;
 
+/// Source for importing fleet inventory targets (`ImportFleetTargets`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FleetImportSource {
+    /// Import host definitions from `~/.ssh/config` (or explicit `path`).
+    SshConfig {
+        #[serde(default)]
+        path: Option<PathBuf>,
+    },
+    /// Import Tailscale peers from `tailscale status --json` (or explicit JSON file `json_path`).
+    TailscaleStatus {
+        #[serde(default)]
+        json_path: Option<PathBuf>,
+    },
+}
+
+/// Summary emitted after importing targets into `fleet.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetImportReport {
+    pub inventory_path: PathBuf,
+    pub imported_count: usize,
+    pub total_hosts: usize,
+    pub hosts: Vec<FleetHost>,
+}
+
+/// Summary emitted after verifying and installing (or dry-run checking) a signed community rule pack.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommunityRulePackSyncReport {
+    pub manifest: CommunityRulePackManifest,
+    pub installed_path: Option<PathBuf>,
+    pub rules_installed: usize,
+    pub warnings: Vec<String>,
+    pub dry_run: bool,
+}
+
 /// Homelab-scoped subset of [`CoreCommand`] variants.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)]
@@ -78,6 +112,23 @@ pub enum HomelabCommand {
         config: EcmpProbeConfig,
     },
     RenderPrometheusMetrics,
+    RunFleetStatus {
+        #[serde(default)]
+        inventory_path: Option<PathBuf>,
+        #[serde(default)]
+        tag: Option<String>,
+    },
+    RunFleetProposals {
+        #[serde(default)]
+        inventory_path: Option<PathBuf>,
+        #[serde(default)]
+        tag: Option<String>,
+    },
+    ImportFleetTargets {
+        source: FleetImportSource,
+        #[serde(default)]
+        inventory_path: Option<PathBuf>,
+    },
 }
 
 impl From<HomelabCommand> for CoreCommand {
@@ -110,6 +161,27 @@ impl From<HomelabCommand> for CoreCommand {
             },
             HomelabCommand::RunEcmpTraceroute { config } => Self::RunEcmpTraceroute { config },
             HomelabCommand::RenderPrometheusMetrics => Self::RenderPrometheusMetrics,
+            HomelabCommand::RunFleetStatus {
+                inventory_path,
+                tag,
+            } => Self::RunFleetStatus {
+                inventory_path,
+                tag,
+            },
+            HomelabCommand::RunFleetProposals {
+                inventory_path,
+                tag,
+            } => Self::RunFleetProposals {
+                inventory_path,
+                tag,
+            },
+            HomelabCommand::ImportFleetTargets {
+                source,
+                inventory_path,
+            } => Self::ImportFleetTargets {
+                source,
+                inventory_path,
+            },
         }
     }
 }
@@ -146,6 +218,27 @@ impl TryFrom<CoreCommand> for HomelabCommand {
             }),
             CoreCommand::RunEcmpTraceroute { config } => Ok(Self::RunEcmpTraceroute { config }),
             CoreCommand::RenderPrometheusMetrics => Ok(Self::RenderPrometheusMetrics),
+            CoreCommand::RunFleetStatus {
+                inventory_path,
+                tag,
+            } => Ok(Self::RunFleetStatus {
+                inventory_path,
+                tag,
+            }),
+            CoreCommand::RunFleetProposals {
+                inventory_path,
+                tag,
+            } => Ok(Self::RunFleetProposals {
+                inventory_path,
+                tag,
+            }),
+            CoreCommand::ImportFleetTargets {
+                source,
+                inventory_path,
+            } => Ok(Self::ImportFleetTargets {
+                source,
+                inventory_path,
+            }),
             other => Err(other),
         }
     }
@@ -160,6 +253,9 @@ pub enum HomelabEvent {
     RemoteUpgradeApplied(Box<RemoteUpgradeReport>),
     EcmpTracerouteReady(Box<EcmpTracerouteReport>),
     PrometheusMetricsReady { metrics_text: String },
+    FleetStatusReady(Box<FleetStatusReport>),
+    FleetProposalsReady(Box<FleetProposalsReport>),
+    FleetTargetsImported(Box<FleetImportReport>),
 }
 
 impl From<HomelabEvent> for CoreEvent {
@@ -172,6 +268,9 @@ impl From<HomelabEvent> for CoreEvent {
             HomelabEvent::PrometheusMetricsReady { metrics_text } => {
                 Self::PrometheusMetricsReady { metrics_text }
             }
+            HomelabEvent::FleetStatusReady(v0) => Self::FleetStatusReady(v0),
+            HomelabEvent::FleetProposalsReady(v0) => Self::FleetProposalsReady(v0),
+            HomelabEvent::FleetTargetsImported(v0) => Self::FleetTargetsImported(v0),
         }
     }
 }
@@ -188,6 +287,9 @@ impl TryFrom<CoreEvent> for HomelabEvent {
             CoreEvent::PrometheusMetricsReady { metrics_text } => {
                 Ok(Self::PrometheusMetricsReady { metrics_text })
             }
+            CoreEvent::FleetStatusReady(v0) => Ok(Self::FleetStatusReady(v0)),
+            CoreEvent::FleetProposalsReady(v0) => Ok(Self::FleetProposalsReady(v0)),
+            CoreEvent::FleetTargetsImported(v0) => Ok(Self::FleetTargetsImported(v0)),
             other => Err(other),
         }
     }

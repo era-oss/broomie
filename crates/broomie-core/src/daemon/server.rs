@@ -589,6 +589,8 @@ impl DaemonServer {
         let v13_fast_task = spawn_v13_fast_loop(Arc::clone(&state));
         let v13_rollup_task = spawn_v13_rollup_loop(Arc::clone(&state));
         let agent_quota_task = spawn_m3_agent_quota_loop(Arc::clone(&state));
+        let prometheus_task = spawn_m4_prometheus_server(&state);
+        let otlp_task = spawn_m4_otlp_loop(Arc::clone(&state));
 
         let signal_task = spawn_signal_handlers(state.shutdown.clone());
 
@@ -727,6 +729,10 @@ impl DaemonServer {
         v13_fast_task.abort();
         v13_rollup_task.abort();
         agent_quota_task.abort();
+        if let Some(handle) = prometheus_task {
+            handle.abort();
+        }
+        otlp_task.abort();
         signal_task.abort();
         if let Some(handle) = sentinel_task {
             drop(handle.await);
@@ -1071,6 +1077,162 @@ fn spawn_m3_agent_quota_loop(state: Arc<ServerState>) -> tokio::task::JoinHandle
             }
         }
     })
+}
+
+fn spawn_m4_prometheus_server(state: &Arc<ServerState>) -> Option<tokio::task::JoinHandle<()>> {
+    let cfg = state.backend.config();
+    if !cfg.prometheus.enabled {
+        return None;
+    }
+    let bind = match broomie_monitor::normalize_prometheus_bind(&cfg.prometheus.bind) {
+        Ok(addr) => addr,
+        Err(err) => {
+            tracing::warn!(%err, bind = %cfg.prometheus.bind, "invalid daemon prometheus bind address; skipping server startup");
+            return None;
+        }
+    };
+    let bearer_token = if state.backend.paths().is_real_home() {
+        cfg.prometheus
+            .resolve_bearer_token(&broomie_platform::OsKeychainBackend)
+    } else {
+        cfg.prometheus.resolve_bearer_token(&DaemonNoKeychain)
+    };
+    let server_cfg = broomie_monitor::PrometheusServerConfig {
+        bind,
+        bearer_token,
+        require_auth_on_non_loopback: cfg.prometheus.require_auth_on_non_loopback,
+        ready: true,
+    };
+    let cancel = state.shutdown.child_token();
+    let backend = Arc::clone(&state.backend);
+    Some(tokio::spawn(async move {
+        if let Err(err) = broomie_monitor::serve_prometheus_metrics_with_config(
+            server_cfg,
+            move || backend.build_prometheus_extended_snapshot_sync(),
+            cancel,
+        )
+        .await
+        {
+            tracing::warn!(%err, "daemon Prometheus /metrics exporter exited with error");
+        }
+    }))
+}
+
+fn spawn_m4_otlp_loop(state: Arc<ServerState>) -> tokio::task::JoinHandle<()> {
+    let cancel = state.shutdown.child_token();
+    tokio::spawn(async move {
+        loop {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let cfg = state.backend.config();
+            let active =
+                state.config.headless && cfg.otlp.enabled && !cfg.otlp.endpoint.trim().is_empty();
+            if !active {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    _ = state.state_notify.notified() => continue,
+                }
+            }
+            let interval_secs = cfg.otlp.push_interval_secs.clamp(5, 86_400);
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_secs(interval_secs)) => {
+                    run_m4_otlp_push_once(&state, &cancel).await;
+                }
+            }
+        }
+    })
+}
+
+#[cfg(feature = "http-client")]
+async fn run_m4_otlp_push_once(state: &Arc<ServerState>, cancel: &CancellationToken) {
+    let cfg = state.backend.config();
+    if !state.config.headless || !cfg.otlp.enabled || cfg.otlp.endpoint.trim().is_empty() {
+        return;
+    }
+    let auth_header = if state.backend.paths().is_real_home() {
+        cfg.otlp
+            .resolve_auth_header(&broomie_platform::OsKeychainBackend)
+    } else {
+        cfg.otlp.resolve_auth_header(&DaemonNoKeychain)
+    };
+    let otlp_cfg = broomie_monitor::OtlpConfig {
+        enabled: cfg.otlp.enabled,
+        endpoint: cfg.otlp.endpoint.clone(),
+        service_name: cfg.otlp.service_name.clone(),
+        host_name: None,
+        headers: auth_header.into_iter().collect(),
+        allowed_private_cidrs: cfg.otlp.allowed_private_cidrs.clone(),
+        https_only: cfg.otlp.https_only,
+        ..broomie_monitor::OtlpConfig::default()
+    };
+    let backend = Arc::clone(&state.backend);
+    let cancel_bg = cancel.clone();
+    match tokio::task::spawn_blocking(move || {
+        let snap = backend.build_prometheus_extended_snapshot_sync();
+        broomie_monitor::push_otlp_metrics(&snap, &otlp_cfg, Some(&cancel_bg))
+    })
+    .await
+    {
+        Ok(Ok(receipt)) => {
+            tracing::debug!(
+                status = receipt.status,
+                metrics_sent = receipt.metrics_sent,
+                "pushed OTLP metrics batch"
+            );
+        }
+        Ok(Err(err)) => {
+            tracing::debug!(%err, "OTLP metrics push failed");
+        }
+        Err(err) => {
+            tracing::debug!(%err, "OTLP metrics push join error");
+        }
+    }
+}
+
+#[cfg(not(feature = "http-client"))]
+async fn run_m4_otlp_push_once(_state: &Arc<ServerState>, _cancel: &CancellationToken) {}
+
+struct DaemonNoKeychain;
+
+impl broomie_platform::KeychainBackend for DaemonNoKeychain {
+    fn backend_name(&self) -> &'static str {
+        "disabled"
+    }
+
+    fn is_available(&self) -> bool {
+        false
+    }
+
+    fn get_secret(
+        &self,
+        _service: &str,
+        _key: &str,
+    ) -> Result<Option<zeroize::Zeroizing<String>>, broomie_platform::PlatformError> {
+        Ok(None)
+    }
+
+    fn set_secret(
+        &self,
+        _service: &str,
+        _key: &str,
+        _value: &str,
+    ) -> Result<(), broomie_platform::PlatformError> {
+        Err(broomie_platform::PlatformError::Unsupported(
+            "disabled".to_string(),
+        ))
+    }
+
+    fn delete_secret(
+        &self,
+        _service: &str,
+        _key: &str,
+    ) -> Result<bool, broomie_platform::PlatformError> {
+        Ok(false)
+    }
 }
 
 fn spawn_signal_handlers(shutdown: CancellationToken) -> tokio::task::JoinHandle<()> {
