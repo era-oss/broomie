@@ -16,6 +16,7 @@ taplo = "latest"
 just = "latest"
 git-cliff = "latest"
 lefthook = "latest"
+shellcheck = "latest"
 
 [env]
 RUST_BACKTRACE = "1"
@@ -46,11 +47,19 @@ run = "cargo run -p broomie-cli -- doctor"
 
 [tasks.fmt]
 description = "Format Rust and TOML sources in place"
-run = "cargo fmt --all && taplo fmt *.toml .config/*.toml crates/*/*.toml rules/*/*.toml"
+run = """
+cargo fmt --all
+cargo fmt --manifest-path fuzz/Cargo.toml
+git ls-files -z '*.toml' | xargs -0 taplo format
+"""
 
 [tasks.fmt-check]
-description = "Check Rust and TOML formatting without writing"
-run = "cargo fmt --all -- --check && taplo fmt --check *.toml .config/*.toml crates/*/*.toml rules/*/*.toml"
+description = "Check Rust and TOML formatting without writing (every tracked file)"
+run = """
+cargo fmt --all -- --check
+cargo fmt --manifest-path fuzz/Cargo.toml -- --check
+git ls-files -z '*.toml' | xargs -0 taplo format --check
+"""
 
 [tasks.build]
 description = "Build every workspace target and the headless GUI configuration"
@@ -60,10 +69,11 @@ cargo build -p broomie-gui --no-default-features --locked
 """
 
 [tasks.lint]
-description = "Run clippy (workspace + headless GUI) and typo linting"
+description = "Run clippy (workspace, headless GUI, fuzz) and typo linting"
 run = """
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy -p broomie-gui --no-default-features --all-targets -- -D warnings
+cargo clippy --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
 typos
 """
 
@@ -79,15 +89,50 @@ mise run lint
 """
 
 [tasks.test]
-description = "Run workspace test suite with cargo-nextest"
+description = "Run the CI test profile across the workspace and the headless GUI"
 run = """
-cargo nextest run --workspace --locked
-cargo nextest run -p broomie-gui --no-default-features --locked
+cargo nextest run --workspace --locked --profile ci
+cargo nextest run -p broomie-gui --no-default-features --locked --profile ci
+cargo nextest run -p broomie-cli -p broomie-core --locked --profile ci -E 'binary(/^v100_/)'
+cargo test --locked -p broomie-cli --test v100_packaging_and_docs_audit
+cargo test --locked -p broomie-core --test v100_supply_chain_audit
 """
 
 [tasks.audit]
-description = "Audit dependency licenses and security advisories"
-run = "cargo deny check"
+description = "Audit advisories, licenses, supply chain invariants and unused dependencies"
+run = """
+cargo deny check
+cargo audit --no-fetch || {
+  cargo audit update-db
+  cargo audit --no-fetch
+}
+bash scripts/audit/supply_chain_audit.sh
+cargo machete
+"""
+
+[tasks."audit:update-db"]
+description = "Refresh the RustSec advisory database before a full audit"
+run = "cargo audit update-db"
+
+[tasks.packaging]
+description = "Validate packaging manifests, release scripts, AppStream, desktop entry and YAML"
+run = "bash scripts/audit/packaging_check.sh"
+
+[tasks."dist-plan"]
+description = "Validate the cargo-dist release plan"
+run = "bash scripts/audit/dist_plan_check.sh"
+
+[tasks."gui-smoke"]
+description = "Run the headless broomie-gui scene/tree/snapshot smoke (Xvfb or live display)"
+run = "bash scripts/audit/gui_smoke.sh"
+
+[tasks.verify]
+description = "Full pre-commit/pre-push gate: every CI check (format, lint, build, test, audit, packaging, dist plan, GUI smoke)"
+run = "bash scripts/audit/verify.sh"
+
+[tasks."verify:fast"]
+description = "Same gate without the GUI smoke (CI still runs the smoke)"
+run = "bash scripts/audit/verify.sh --fast"
 
 [tasks.changelog]
 description = "Regenerate CHANGELOG.md from git history using git-cliff"

@@ -43,22 +43,43 @@ See [docs/writing-a-cleaner.md](docs/writing-a-cleaner.md) for declarative TOML 
 
 ## Pre-Submission Checklist
 
-Run all local verification gates before opening a pull request:
+One command runs every gate CI runs, on the code in the working tree:
 
 ```bash
-cargo fmt --all -- --check
-taplo fmt --check *.toml .config/*.toml crates/*/*.toml rules/*/*.toml
-typos
-cargo deny check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo clippy -p broomie-gui --no-default-features --all-targets -- -D warnings
-cargo nextest run --workspace --locked
-cargo nextest run -p broomie-gui --no-default-features --locked
-python3 scripts/release/update_packaging_manifests.py --check
+mise run verify        # or: bash scripts/audit/verify.sh
+mise run verify:fast   # same gate without the headless GUI smoke
 ```
+
+`scripts/audit/verify.sh` is the single source of truth; CI workflow steps call the same scripts
+(`scripts/audit/packaging_check.sh`, `gui_smoke.sh`, `dist_plan_check.sh`) and the same cargo
+commands, so a green local run and a green CI run mean the same thing.
+
+What it runs, in order:
+
+| Gate | Command |
+| :--- | :--- |
+| Rust/TOML format | `cargo fmt --all -- --check`, `cargo fmt --manifest-path fuzz/Cargo.toml -- --check`, `taplo format --check $(git ls-files '*.toml')` |
+| Typos | `typos` |
+| Lint | `cargo clippy --workspace --all-targets -- -D warnings`, `-p broomie-gui --no-default-features --all-targets`, `--manifest-path fuzz/Cargo.toml --all-targets` |
+| Build | `cargo build --workspace --locked`, `-p broomie-gui --no-default-features --locked` |
+| Test | `cargo nextest run --workspace --locked --profile ci`, `-p broomie-gui --no-default-features --profile ci`, the `v100_` audit suites |
+| Audit | `cargo deny check`, `cargo audit update-db` + `cargo audit --no-fetch`, `scripts/audit/supply_chain_audit.sh`, `cargo machete` |
+| Packaging | manifests `--check`, `shellcheck`, AppStream, desktop entry, YAML parse, `rpmspec -P` |
+| Release plan | `dist plan` (CLI+GUI apps, `aarch64-pc-windows-msvc` artifact) |
+| GUI smoke | real `broomie-gui` under Xvfb: `--list-scenes`, `--tree`/`--snap`, 4 s `--standalone` |
+
+Git hooks are installed by `mise run setup` (`lefthook install`) and run `mise run verify` on every
+commit and push, so a commit that lands is one CI accepts. A gate whose tool is absent on your host
+prints a `SKIP:` line and CI still enforces it; run `mise install` to get the full set
+(`taplo`, `typos`, `shellcheck`, `cargo-deny`, `cargo-audit`, `cargo-machete`, `cargo-dist`,
+`cargo-nextest`). The GUI smoke needs a display or `xvfb-run` plus a Vulkan driver; on a headless
+Linux host install `vulkan-swrast` (software Vulkan) and `xorg-server-xvfb`.
 
 ### Commit & PR Conventions
 
 - Use [Conventional Commits](https://www.conventionalcommits.org/) (`feat(cli): ...`, `fix(recovery): ...`, `docs(vi): ...`, `ci: ...`), as `git-cliff` derives release notes and SemVer bumps from commit history.
 - Keep pull requests focused, include regression tests for bug fixes, and update both English (`docs/`) and Vietnamese (`docs/vi/`) documentation when user-facing behavior changes.
 - Every contribution is licensed under the project license ([GNU GPL v3.0](LICENSE)).
+
+Commit through the hooks; do not pass `--no-verify`. When a hook skips a gate for a missing tool, install
+the tool and re-run `mise run verify` before pushing.

@@ -1,0 +1,52 @@
+# AGENTS.md
+
+Instructions for coding agents working in this repository. Human-facing setup lives in
+`CONTRIBUTING.md`; this file is the contract an agent must satisfy before it commits.
+
+## The one rule
+
+**A commit is only valid if `mise run verify` passes on the exact tree being committed.**
+
+`scripts/audit/verify.sh` is the single source of truth and is what CI runs, step for step:
+format, typos, clippy, build, tests, audit, packaging, cargo-dist plan and the headless GUI smoke.
+Never commit or push with `--no-verify`. If a gate skipped because a tool is missing, run
+`mise install` and re-run; a `SKIP:` line is not a pass.
+
+## Before you say a change is done
+
+```bash
+mise run verify:fast   # everything except the GUI smoke, for a fast loop
+mise run verify        # the full gate; required before the final commit
+```
+
+Then state, in your reply, which gate you ran and its result. "Tests pass" without the command is
+not evidence.
+
+## What each gate protects
+
+| Gate | Command | Fails CI when |
+| :--- | :--- | :--- |
+| Format | `cargo fmt --all -- --check`, `cargo fmt --manifest-path fuzz/Cargo.toml -- --check`, `taplo format --check $(git ls-files '*.toml')` | any unformatted Rust or TOML file |
+| Typos | `typos` | a misspelling outside `_typos.toml` allowlist |
+| Lint | `cargo clippy --workspace --all-targets -- -D warnings`, `-p broomie-gui --no-default-features --all-targets`, `--manifest-path fuzz/Cargo.toml --all-targets` | any clippy warning, including in tests and benches |
+| Build | `cargo build --workspace --locked`, `-p broomie-gui --no-default-features --locked` | the workspace or the headless GUI config does not build |
+| Test | `cargo nextest run --workspace --locked --profile ci`, `-p broomie-gui --no-default-features --profile ci`, `v100_` audit suites | any test fails; the `ci` profile is the one CI uses |
+| Audit | `cargo deny check`, `cargo audit update-db` + `cargo audit --no-fetch`, `scripts/audit/supply_chain_audit.sh`, `cargo machete` | an advisory, license, source, unused-dependency, crate-count or `< 2 MiB` rules-budget violation |
+| Packaging | `bash scripts/audit/packaging_check.sh` | version/checksum drift in packaging manifests, a bad script, AppStream/desktop/YAML error, missing cargo-dist include |
+| Release plan | `bash scripts/audit/dist_plan_check.sh` | `dist plan` drops `broomie-cli`/`broomie-gui` or the Windows ARM64 artifact |
+| GUI smoke | `bash scripts/audit/gui_smoke.sh` | the real GUI binary cannot list scenes, export tree/snapshot, or run 4 s standalone |
+
+## Editing these gates
+
+Change the gate in `scripts/audit/*.sh` (local and CI run that file) or in `mise.toml` tasks, never
+in two places. Keep `scripts/audit/verify.sh` and the corresponding `ci.yml` step in sync when you
+add a gate.
+
+## Commit and PR conventions
+
+- Conventional Commits; `git-cliff` derives release notes and SemVer bumps from them.
+- Update both `docs/` and `docs/vi/` when user-facing behavior changes.
+- Regenerate `packaging/man/broomie.1` (`broomie manpage` > that file) when CLI flags change;
+  `v100_packaging_and_docs_audit` compares it byte for byte.
+- Never weaken `SafetyGuard`, the `O_RDONLY` recovery guarantee, MCP read-only isolation, or the
+  crate DAG to make a gate pass.

@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# Single source of truth for the local pre-commit/pre-push gate, matching .github/workflows/ci.yml
+# step for step. `mise run verify` runs the same script, so hooks and CI cannot drift.
+#
+# Every failure is fatal: a gate that cannot run here is a loud SKIP line, never a silent pass.
+#
+# A developer shell that exports NO_COLOR (or FORCE_COLOR) would change theme palettes the
+# TUI tests assert on; CI never sets them, so neutralise them here for identical results.
+#
+# Git exports GIT_DIR/GIT_INDEX_FILE/GIT_PREFIX and friends into hook children. Tests that run
+# `git -C <tempdir> init` would then operate on this repository instead of their temp dir, so
+# scrub them: the gate must touch only the working tree it is verifying.
+#
+set -euo pipefail
+unset NO_COLOR FORCE_COLOR CLICOLOR CLICOLOR_FORCE
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_OBJECT_DIRECTORY \
+  GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE
+
+cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+
+full=1
+if [ "${1:-}" = "--fast" ]; then
+  full=0
+fi
+
+step() { printf '\n== %s ==\n' "$1"; }
+skipped=0
+have() { command -v "$1" >/dev/null 2>&1; }
+skip() {
+  echo "SKIP: $1 not installed on this host; CI enforces it" >&2
+  skipped=$((skipped + 1))
+}
+
+step 'format: rust (workspace + fuzz) and TOML'
+cargo fmt --all -- --check
+cargo fmt --manifest-path fuzz/Cargo.toml -- --check
+if have taplo; then
+  git ls-files -z '*.toml' | xargs -0 taplo format --check
+else
+  skip taplo
+fi
+
+step 'typos'
+if have typos; then
+  typos
+else
+  skip typos
+fi
+
+step 'clippy (workspace, headless GUI, fuzz)'
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p broomie-gui --no-default-features --all-targets -- -D warnings
+cargo clippy --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
+
+step 'build (workspace + headless GUI)'
+cargo build --workspace --locked
+cargo build -p broomie-gui --no-default-features --locked
+
+step 'test (workspace + headless GUI, CI profile)'
+cargo nextest run --workspace --locked --profile ci
+cargo nextest run -p broomie-gui --no-default-features --locked --profile ci
+
+step 'test (v1.0.0 GA audit suites, as the CI Linux job runs them)'
+cargo nextest run -p broomie-cli -p broomie-core --locked --profile ci -E 'binary(/^v100_/)'
+cargo test --locked -p broomie-cli --test v100_packaging_and_docs_audit
+cargo test --locked -p broomie-core --test v100_supply_chain_audit
+
+step 'audit (cargo deny)'
+if have cargo-deny; then
+  cargo deny check
+else
+  skip cargo-deny
+fi
+
+step 'audit (cargo audit against a fresh advisory DB)'
+if cargo audit --version >/dev/null 2>&1; then
+  cargo audit update-db
+  cargo audit --no-fetch
+else
+  skip cargo-audit
+fi
+
+step 'audit (supply chain script)'
+bash scripts/audit/supply_chain_audit.sh
+
+step 'audit (cargo machete)'
+if have cargo-machete; then
+  cargo machete
+else
+  skip cargo-machete
+fi
+
+step 'packaging (manifests, scripts, AppStream, desktop entry, YAML, dist assets)'
+bash scripts/audit/packaging_check.sh
+
+step 'packaging (.rpm spec macro expansion)'
+if have rpmspec; then
+  rpmspec -P packaging/linux/rpm/broomie.spec >/dev/null
+else
+  skip rpmspec
+fi
+
+step 'release plan (cargo-dist)'
+bash scripts/audit/dist_plan_check.sh
+
+if [ "$full" -eq 1 ]; then
+  step 'GUI smoke (headless scene, tree, snapshot, live window)'
+  bash scripts/audit/gui_smoke.sh
+fi
+
+if [ "$skipped" -gt 0 ]; then
+  echo
+  echo "verify passed with ${skipped} gate(s) skipped for missing tools; CI runs the full set." >&2
+else
+  echo
+  echo "verify passed: every CI gate ran locally."
+fi

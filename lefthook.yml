@@ -1,27 +1,23 @@
 min_version: 2.0.0
 
-# Commits run fast non-mutating formatting and typo checks on staged/changed files;
-# pushes run full lint and tests. Commands live in mise.toml so hooks, local runs and CI share one definition.
+# Local gates run exactly what CI runs. Both call scripts/audit/verify.sh (also
+# `mise run verify`), so a green hook and a green CI job mean the same thing.
+#
+# pre-commit: full gate; a commit that lands is one CI would accept.
+# pre-push:   the same gate after refreshing the RustSec advisory DB, so a stale local
+#             database cannot hide an advisory the CI audit job would fail on.
 
 pre-commit:
   jobs:
-    - name: format
-      run: mise run fmt-check
-    - name: typos
-      glob: "*.{rs,toml,md,yml,yaml,sh,ps1}"
-      run: typos --force-exclude {staged_files}
+    - name: verify
+      run: mise run verify
 
-# Pushes verify formatting, clippy/typos lint, dependency audit, and full workspace + headless GUI tests.
 pre-push:
   jobs:
-    - name: format
-      run: mise run fmt-check
-    - name: lint
-      run: mise run lint
-    - name: audit
-      run: mise run audit
-    - name: test
-      run: mise run test
+    - name: advisory-db
+      run: mise run audit:update-db
+    - name: verify
+      run: mise run verify
 
 # A pull or merge can change mise tools, Rust components or Cargo manifests.
 post-merge:

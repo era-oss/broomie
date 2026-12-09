@@ -59,17 +59,20 @@ jobs:
             libfontconfig1-dev \
             pkg-config
 
-      - name: Check Rust formatting
-        run: cargo fmt --all -- --check
+      - name: Check Rust formatting (workspace + fuzz)
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path fuzz/Cargo.toml -- --check
 
       - name: Install taplo
         uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: taplo
 
-      - name: Check TOML formatting
+      - name: Check TOML formatting (every tracked TOML file)
         shell: bash
-        run: taplo fmt --check *.toml .config/*.toml crates/*/*.toml rules/*/*.toml
+        run: |
+          git ls-files -z '*.toml' | xargs -0 taplo format --check
 
       - name: Install typos-cli
         uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
@@ -79,11 +82,16 @@ jobs:
       - name: Check typos
         run: typos
 
-      - name: Clippy (all targets)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy (workspace, headless GUI, fuzz)
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p broomie-gui --no-default-features --all-targets -- -D warnings
+          cargo clippy --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
 
-      - name: Clippy headless GUI (--no-default-features)
-        run: cargo clippy -p broomie-gui --no-default-features --all-targets -- -D warnings
+      - name: Build (workspace + headless GUI)
+        run: |
+          cargo build --workspace --locked
+          cargo build -p broomie-gui --no-default-features --locked
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
@@ -111,7 +119,7 @@ jobs:
 
       - name: Run cargo-audit (all OSes)
         run: |
-          cargo audit fetch
+          cargo audit update-db
           cargo audit --no-fetch
 
       - name: Run supply chain audit script (Linux)
@@ -167,40 +175,8 @@ jobs:
             mesa-vulkan-drivers \
             libgl1-mesa-dri
 
-      - name: Build broomie-gui binary
-        run: cargo build --locked -p broomie-gui
-
-      - name: Run broomie-gui smoke tests under xvfb-run
-        run: |
-          set -euo pipefail
-          SMOKE_DIR="$(mktemp -d)"
-          trap 'rm -rf "$SMOKE_DIR"' EXIT
-          export BROOMIE_HOME="$SMOKE_DIR/home"
-          export HOME="$SMOKE_DIR/home"
-          export XDG_CONFIG_HOME="$SMOKE_DIR/xdg-cfg"
-          export XDG_DATA_HOME="$SMOKE_DIR/xdg-data"
-          export XDG_CACHE_HOME="$SMOKE_DIR/xdg-cache"
-          export XDG_STATE_HOME="$SMOKE_DIR/xdg-state"
-          mkdir -p "$BROOMIE_HOME"
-
-          xvfb-run -a target/debug/broomie-gui --list-scenes | grep -q "dashboard-dark"
-
-          xvfb-run -a target/debug/broomie-gui \
-            --scene dashboard-dark \
-            --tree "$SMOKE_DIR/tree.json" \
-            --snap "$SMOKE_DIR/snap.png"
-          test -s "$SMOKE_DIR/tree.json"
-          test -s "$SMOKE_DIR/snap.png"
-          python3 -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$SMOKE_DIR/tree.json"
-
-          set +e
-          timeout 4s xvfb-run -a target/debug/broomie-gui --standalone >"$SMOKE_DIR/live.log" 2>&1
-          rc=$?
-          set -e
-          if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; then
-            cat "$SMOKE_DIR/live.log" >&2
-            exit "$rc"
-          fi
+      - name: Build broomie-gui binary and run the smoke
+        run: bash scripts/audit/gui_smoke.sh
 
   packaging-smoke:
     name: Packaging Manifests, Scripts & .deb/.rpm Smoke
@@ -238,26 +214,7 @@ jobs:
             pkg-config
 
       - name: Validate manifests, YAML, AppStream, desktop entry & scripts
-        run: |
-          set -euo pipefail
-          python3 scripts/release/update_packaging_manifests.py --check
-          bash -n scripts/audit/supply_chain_audit.sh scripts/bench/run_v100_benchmarks.sh scripts/release/package-linux-appimage.sh scripts/release/package-macos-dmg.sh scripts/release/sign-macos-standalone.sh
-          sh -n scripts/install.sh packaging/linux/deb/postinst
-          shellcheck scripts/install.sh scripts/release/*.sh scripts/audit/*.sh scripts/bench/*.sh
-          desktop-file-validate assets/linux/broomie.desktop
-          appstreamcli validate --pedantic --no-net packaging/linux/dev.broomie.app.metainfo.xml
-          python3 - <<'PY'
-          import pathlib, yaml
-          paths = [
-              *pathlib.Path(".github").rglob("*.yml"),
-              *pathlib.Path("packaging").rglob("*.yml"),
-              *pathlib.Path("packaging").rglob("*.yaml"),
-              pathlib.Path("snapcraft.yaml"),
-          ]
-          for p in sorted(paths):
-              yaml.safe_load(p.read_text(encoding="utf-8"))
-              print(f"YAML ok: {p}")
-          PY
+        run: bash scripts/audit/packaging_check.sh
 
       - name: Smoke test .deb and .rpm packaging builds
         run: |
@@ -315,21 +272,4 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Validate dual CLI+GUI & Windows ARM64 dist plan
-        run: |
-          set -euo pipefail
-          dist plan --tag=v0.0.0-ci --force-tag --output-format=json > dist-plan.json
-          jq -e '([.releases[].app_name] | contains(["broomie-cli", "broomie-gui"]))' dist-plan.json
-          jq -e '(.artifacts | keys | any(contains("aarch64-pc-windows-msvc")))' dist-plan.json
-          python3 - <<'PY'
-          import pathlib, tomllib
-          missing = []
-          for manifest in sorted(pathlib.Path("crates").glob("*/Cargo.toml")):
-              data = tomllib.loads(manifest.read_text(encoding="utf-8"))
-              includes = data.get("package", {}).get("metadata", {}).get("dist", {}).get("include", [])
-              for rel in includes:
-                  target = (manifest.parent / rel).resolve()
-                  if not target.exists():
-                      missing.append(f"{manifest}: {rel} -> {target}")
-          if missing:
-              raise SystemExit("Missing cargo-dist include assets:\n" + "\n".join(missing))
-          PY
+        run: bash scripts/audit/dist_plan_check.sh

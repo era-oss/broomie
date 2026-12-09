@@ -17,9 +17,4 @@
 
 ## Verification
 
-- [ ] `cargo fmt --all -- --check` & `taplo fmt --check`
-- [ ] `typos`
-- [ ] `cargo deny check` & `bash scripts/audit/supply_chain_audit.sh`
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings`
-- [ ] `cargo clippy -p broomie-gui --no-default-features --all-targets -- -D warnings`
-- [ ] `cargo nextest run --workspace --locked` & `cargo nextest run -p broomie-gui --no-default-features --locked`
+- [ ] `mise run verify` passed locally (every CI gate: format, typos, clippy, build, tests, audit, packaging, dist plan, GUI smoke)
