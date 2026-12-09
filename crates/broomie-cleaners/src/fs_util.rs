@@ -27,8 +27,6 @@ pub(crate) fn current_unix_uid() -> Option<u32> {
     Some(nix::unistd::geteuid().as_raw())
 }
 
-const JWALK_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
-
 static JWALK_POOL: OnceLock<Option<Arc<rayon::ThreadPool>>> = OnceLock::new();
 static ACTIVE_PARALLEL_JWALK: AtomicUsize = AtomicUsize::new(0);
 
@@ -134,7 +132,7 @@ where
     let parallel_walker = WalkDirGeneric::<C>::new(path)
         .parallelism(jwalk::Parallelism::RayonExistingPool {
             pool: Arc::clone(pool),
-            busy_timeout: Some(JWALK_BUSY_TIMEOUT),
+            busy_timeout: None,
         })
         .follow_links(false)
         .skip_hidden(false);
@@ -186,6 +184,106 @@ pub(crate) fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
         }
     }
     false
+}
+
+/// Returns allocated on-disk bytes for a non-symlink, non-reparse regular file.
+///
+/// - Unix: `st_blocks * 512` (handles sparse holes cleanly).
+/// - Windows: returns `0` for dehydrated cloud placeholders and uses NTFS
+///   `GetFileInformationByHandleEx(FileCompressionInfo)` for sparse/compressed files.
+pub(crate) fn allocated_regular_file_bytes(path: &Path, meta: &std::fs::Metadata) -> u64 {
+    if is_symlink_or_reparse_point(meta) || !meta.is_file() {
+        return 0;
+    }
+    #[cfg(unix)]
+    {
+        let _ = path;
+        use std::os::unix::fs::MetadataExt;
+        meta.blocks().saturating_mul(512)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_SPARSE_FILE,
+        };
+        const FILE_ATTRIBUTE_PINNED: u32 = 0x0008_0000;
+        const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+        const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+
+        let attrs = meta.file_attributes();
+        if (attrs & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN)) != 0
+            || ((attrs & FILE_ATTRIBUTE_OFFLINE) != 0 && (attrs & FILE_ATTRIBUTE_PINNED) == 0)
+        {
+            return 0;
+        }
+        if (attrs & (FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_COMPRESSED)) != 0
+            && let Some(actual) = query_windows_compressed_file_size(path)
+        {
+            return actual;
+        }
+        meta.len()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        meta.len()
+    }
+}
+
+#[cfg(windows)]
+fn query_windows_compressed_file_size(path: &Path) -> Option<u64> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_COMPRESSION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FileCompressionInfo, GetFileInformationByHandleEx, OPEN_EXISTING,
+    };
+
+    struct HandleGuard(HANDLE);
+
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if self.0 != INVALID_HANDLE_VALUE && !self.0.is_null() {
+                // SAFETY: `self.0` was returned by `CreateFileW` and has not yet been closed.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: `wide` is NUL-terminated UTF-16 and security/template pointers are null per `CreateFileW`.
+    let raw_handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if raw_handle == INVALID_HANDLE_VALUE || raw_handle.is_null() {
+        return None;
+    }
+    let _guard = HandleGuard(raw_handle);
+
+    let mut comp_info = FILE_COMPRESSION_INFO::default();
+    // SAFETY: `raw_handle` is a valid open file handle and `comp_info` holds `FILE_COMPRESSION_INFO`.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            raw_handle,
+            FileCompressionInfo,
+            (&raw mut comp_info).cast::<c_void>(),
+            std::mem::size_of::<FILE_COMPRESSION_INFO>() as u32,
+        )
+    };
+    (ok != 0 && comp_info.CompressedFileSize >= 0).then_some(comp_info.CompressedFileSize as u64)
 }
 
 /// Returns `true` if `path` exists as a non-symlink, non-reparse-point directory.
@@ -270,14 +368,17 @@ where
         return Ok((0, 0));
     };
 
-    if meta.file_type().is_symlink() {
+    if is_symlink_or_reparse_point(&meta) {
         return Ok((0, 0));
     }
 
     if !meta.is_dir() {
-        let len = meta.len();
-        on_chunk(1, len);
-        return Ok((len, 1));
+        if !meta.is_file() {
+            return Ok((0, 0));
+        }
+        let allocated = allocated_regular_file_bytes(path, &meta);
+        on_chunk(1, allocated);
+        return Ok((allocated, 1));
     }
 
     let mut reported_files: u64 = 0;
@@ -287,6 +388,9 @@ where
         let mut total_bytes: u64 = 0;
         let mut file_count: u64 = 0;
         let mut batch_files: u64 = 0;
+        #[cfg(unix)]
+        let mut seen_inodes: std::collections::HashSet<(u64, u64)> =
+            std::collections::HashSet::new();
 
         for entry_res in walker {
             if cancel.is_cancelled() {
@@ -317,12 +421,25 @@ where
                 }
             };
             let ft = entry.file_type();
-            if ft.is_file() || ft.is_symlink() {
+            if ft.is_symlink() || !ft.is_file() {
+                continue;
+            }
+            if let Ok(m) = entry.metadata()
+                && !is_symlink_or_reparse_point(&m)
+                && m.is_file()
+            {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if m.nlink() > 1 && !seen_inodes.insert((m.dev(), m.ino())) {
+                        continue;
+                    }
+                }
+                let entry_path = entry.path();
+                let bytes = allocated_regular_file_bytes(&entry_path, &m);
                 file_count += 1;
                 batch_files += 1;
-                if let Ok(m) = entry.metadata() {
-                    total_bytes = total_bytes.saturating_add(m.len());
-                }
+                total_bytes = total_bytes.saturating_add(bytes);
                 if batch_files >= PROGRESS_BATCH_FILES {
                     let df = file_count.saturating_sub(reported_files);
                     let db = total_bytes.saturating_sub(reported_bytes);
@@ -366,15 +483,17 @@ pub(crate) fn measure_path_hardlink_stats(
         return Ok(HardlinkPathStats::default());
     };
 
-    if meta.file_type().is_symlink() {
+    if is_symlink_or_reparse_point(&meta) {
         return Ok(HardlinkPathStats::default());
     }
 
     if !meta.is_dir() {
-        let len = meta.len();
+        if !meta.is_file() {
+            return Ok(HardlinkPathStats::default());
+        }
         return Ok(HardlinkPathStats {
-            apparent_bytes: len,
-            dedup_bytes: len,
+            apparent_bytes: meta.len(),
+            dedup_bytes: allocated_regular_file_bytes(path, &meta),
             file_count: 1,
         });
     }
@@ -418,27 +537,29 @@ pub(crate) fn measure_path_hardlink_stats(
                 }
             };
             let ft = entry.file_type();
-            if ft.is_symlink() {
+            if ft.is_symlink() || !ft.is_file() {
                 continue;
             }
-            if ft.is_file() {
-                let Ok(m) = entry.metadata() else {
-                    continue;
-                };
-                let len = m.len();
-                stats.apparent_bytes = stats.apparent_bytes.saturating_add(len);
-
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    if m.nlink() > 1 && !seen_inodes.insert((m.dev(), m.ino())) {
-                        continue;
-                    }
-                }
-
-                stats.file_count += 1;
-                stats.dedup_bytes = stats.dedup_bytes.saturating_add(len);
+            let Ok(m) = entry.metadata() else {
+                continue;
+            };
+            if is_symlink_or_reparse_point(&m) || !m.is_file() {
+                continue;
             }
+            let entry_path = entry.path();
+            stats.apparent_bytes = stats.apparent_bytes.saturating_add(m.len());
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if m.nlink() > 1 && !seen_inodes.insert((m.dev(), m.ino())) {
+                    continue;
+                }
+            }
+
+            let allocated = allocated_regular_file_bytes(&entry_path, &m);
+            stats.file_count += 1;
+            stats.dedup_bytes = stats.dedup_bytes.saturating_add(allocated);
         }
 
         Ok(stats)
@@ -2346,9 +2467,12 @@ where
         return Ok(None);
     }
     if !meta.is_dir() {
-        let len = meta.len();
-        on_chunk(1, len);
-        return Ok(Some((len, 1)));
+        if !meta.is_file() {
+            return Ok(Some((0, 0)));
+        }
+        let allocated = allocated_regular_file_bytes(path, &meta);
+        on_chunk(1, allocated);
+        return Ok(Some((allocated, 1)));
     }
 
     #[cfg(unix)]
@@ -2367,6 +2491,9 @@ where
         let mut total_bytes: u64 = 0;
         let mut file_count: u64 = 0;
         let mut batch_files: u64 = 0;
+        #[cfg(unix)]
+        let mut seen_inodes: std::collections::HashSet<(u64, u64)> =
+            std::collections::HashSet::new();
 
         for entry_res in walker {
             if cancel.is_cancelled() {
@@ -2477,12 +2604,23 @@ where
                 return Ok(None);
             }
 
-            if ft.is_file() || entry_is_reparse {
+            if !entry_is_reparse
+                && ft.is_file()
+                && let Some(ref m) = entry_meta
+                && !is_symlink_or_reparse_point(m)
+                && m.is_file()
+            {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if m.nlink() > 1 && !seen_inodes.insert((m.dev(), m.ino())) {
+                        continue;
+                    }
+                }
+                let bytes = allocated_regular_file_bytes(&entry_path, m);
                 file_count += 1;
                 batch_files += 1;
-                if let Some(m) = entry_meta {
-                    total_bytes = total_bytes.saturating_add(m.len());
-                }
+                total_bytes = total_bytes.saturating_add(bytes);
                 if batch_files >= PROGRESS_BATCH_FILES {
                     let df = file_count.saturating_sub(reported_files);
                     let db = total_bytes.saturating_sub(reported_bytes);
@@ -3924,99 +4062,235 @@ mod tests {
 
     #[test]
     #[allow(clippy::expect_used)]
+    fn allocated_measurement_dedups_hardlinks_excludes_symlinks_and_counts_sparse_blocks() {
+        let tmp = TempDir::new().expect("tempdir");
+        let root = tmp.path();
+        let cache = root.join("cache");
+        std::fs::create_dir_all(&cache).expect("mkdir cache");
+
+        let real_file = cache.join("payload.bin");
+        std::fs::write(&real_file, vec![0x5Au8; 8192]).expect("write payload");
+        let expected_alloc = allocated_regular_file_bytes(
+            &real_file,
+            &std::fs::symlink_metadata(&real_file).expect("meta"),
+        );
+
+        #[cfg(unix)]
+        {
+            std::fs::hard_link(&real_file, cache.join("payload_hardlink.bin")).expect("hardlink");
+            std::os::unix::fs::symlink(&real_file, cache.join("payload_symlink.bin"))
+                .expect("symlink");
+            nix::unistd::mkfifo(
+                &cache.join("pipe.fifo"),
+                nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+            )
+            .expect("mkfifo");
+        }
+
+        // Sparse-zeroed file: 1 MiB apparent size, 0 allocated blocks.
+        let sparse_path = cache.join("sparse.img");
+        let sparse_file = std::fs::File::create(&sparse_path).expect("create sparse");
+        sparse_file.set_len(1024 * 1024).expect("set_len sparse");
+        drop(sparse_file);
+        let sparse_alloc = allocated_regular_file_bytes(
+            &sparse_path,
+            &std::fs::symlink_metadata(&sparse_path).expect("sparse meta"),
+        );
+
+        let ctx = ProtectedScanContext::new_with_roots(Some(root), Vec::new());
+        let cancel = CancellationToken::new();
+
+        // Notice: `measure_path` skips Unix FIFOs while `measure_dir_if_safe_for_clean` rejects any
+        // directory containing special files, so verify `measure_path` with FIFO present first, then
+        // remove the FIFO and verify `measure_dir_if_safe_for_clean` excludes the symlink & hardlink.
+        let (m_bytes, m_files) = measure_path(&cache, &cancel).expect("measure_path");
+        assert_eq!(
+            m_files, 2,
+            "only regular file (deduped hardlink) + sparse file counted"
+        );
+        assert_eq!(m_bytes, expected_alloc.saturating_add(sparse_alloc));
+
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(cache.join("pipe.fifo")).expect("remove fifo");
+            assert_eq!(
+                measure_path(&cache.join("payload_symlink.bin"), &cancel).expect("symlink direct"),
+                (0, 0)
+            );
+            assert_eq!(
+                measure_dir_if_safe_for_clean(&cache.join("payload_symlink.bin"), &ctx, &cancel)
+                    .expect("symlink safe"),
+                None
+            );
+        }
+
+        let (safe_bytes, safe_files) = measure_dir_if_safe_for_clean(&cache, &ctx, &cancel)
+            .expect("safe dir")
+            .expect("some");
+        assert_eq!(safe_files, 2);
+        assert_eq!(safe_bytes, expected_alloc.saturating_add(sparse_alloc));
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
     fn nested_rayon_and_saturated_global_pool_jwalk_stress_never_times_out() {
         use rayon::prelude::*;
+        use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Barrier};
+
+        struct BusyTimeoutDetector(Arc<AtomicBool>);
+
+        impl tracing::Subscriber for BusyTimeoutDetector {
+            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+            fn event(&self, event: &tracing::Event<'_>) {
+                struct MsgVisitor(bool);
+                impl tracing::field::Visit for MsgVisitor {
+                    fn record_debug(
+                        &mut self,
+                        field: &tracing::field::Field,
+                        value: &dyn std::fmt::Debug,
+                    ) {
+                        if field.name() == "message"
+                            && format!("{value:?}")
+                                .to_ascii_lowercase()
+                                .contains("busy timeout")
+                        {
+                            self.0 = true;
+                        }
+                    }
+                }
+                let mut v = MsgVisitor(false);
+                event.record(&mut v);
+                if v.0 || *event.metadata().level() <= tracing::Level::WARN {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
 
         let tmp = TempDir::new().expect("tempdir");
         let root = tmp.path();
 
         let mut target_dirs = Vec::new();
+        let mut expected_bytes = 0u64;
         for dir_idx in 0..16 {
             let dir = root.join(format!("cache_{dir_idx:02}"));
             let sub = dir.join("nested/level1/level2");
             std::fs::create_dir_all(&sub).expect("mkdir nested cache");
-            std::fs::write(sub.join("blob.bin"), vec![0x5Au8; 1024]).expect("write blob");
-            std::fs::write(dir.join("index.dat"), vec![0xA5u8; 512]).expect("write index");
+            let blob = sub.join("blob.bin");
+            let index = dir.join("index.dat");
+            std::fs::write(&blob, vec![0x5Au8; 4096]).expect("write blob");
+            std::fs::write(&index, vec![0xA5u8; 4096]).expect("write index");
+            if dir_idx == 0 {
+                expected_bytes = allocated_regular_file_bytes(
+                    &blob,
+                    &std::fs::symlink_metadata(&blob).expect("blob meta"),
+                )
+                .saturating_add(allocated_regular_file_bytes(
+                    &index,
+                    &std::fs::symlink_metadata(&index).expect("index meta"),
+                ));
+            }
             target_dirs.push(dir);
         }
 
         let ctx = Arc::new(ProtectedScanContext::new_with_roots(Some(root), Vec::new()));
         let cancel = CancellationToken::new();
+        let saw_timeout_or_warn = Arc::new(AtomicBool::new(false));
+        let subscriber = BusyTimeoutDetector(Arc::clone(&saw_timeout_or_warn));
 
-        // 1. Nested inside Rayon (`par_iter`) calling all `fs_util` jwalk entrypoints concurrently.
-        let nested_results: Vec<(u64, u64)> = target_dirs
-            .par_iter()
-            .map(|dir| {
-                let (b1, f1) = measure_path(dir, &cancel).expect("measure_path inside rayon");
-                let (b2, f2) = measure_path_dedup_inodes(dir, &cancel)
-                    .expect("measure_path_dedup_inodes inside rayon");
-                let (b3, f3) = measure_dir_if_safe_for_clean(dir, &ctx, &cancel)
-                    .expect("measure_dir_if_safe_for_clean inside rayon")
-                    .expect("safe dir measurement");
-                let glob_matches = expand_glob_path_with_cancel(&dir.join("**/blob.bin"), &cancel)
-                    .expect("recursive glob inside rayon");
-                assert_eq!((b1, f1), (1536, 2));
-                assert_eq!((b2, f2), (1536, 2));
-                assert_eq!((b3, f3), (1536, 2));
-                assert_eq!(glob_matches.len(), 1);
-                (b1, f1)
-            })
-            .collect();
-        assert_eq!(nested_results.len(), 16);
-
-        // 2. Deliberately saturate 100% of the global Rayon thread pool while 16 external threads
-        //    concurrently invoke `fs_util` jwalk traversals (`16 * 4 = 64` walks). Because
-        //    `fs_util` uses an isolated bounded pool + serial fallback, ZERO busy timeouts or
-        //    deadlocks can occur even while global Rayon is completely blocked.
-        let global_threads = rayon::current_num_threads().max(1);
-        let pool_ready = Arc::new(Barrier::new(global_threads + 1));
-        let pool_release = Arc::new(Barrier::new(global_threads + 1));
-        let mut saturators = Vec::with_capacity(global_threads);
-        for _ in 0..global_threads {
-            let ready = Arc::clone(&pool_ready);
-            let release = Arc::clone(&pool_release);
-            let (tx, rx) = std::sync::mpsc::channel();
-            rayon::spawn(move || {
-                ready.wait();
-                release.wait();
-                tx.send(()).expect("send saturator done");
-            });
-            saturators.push(rx);
-        }
-        pool_ready.wait();
-
-        let worker_handles: Vec<_> = target_dirs
-            .iter()
-            .cloned()
-            .map(|dir| {
-                let ctx_c = Arc::clone(&ctx);
-                let cancel_c = cancel.clone();
-                std::thread::spawn(move || {
-                    for _ in 0..4 {
-                        let m1 = measure_path(&dir, &cancel_c).expect("measure_path under load");
-                        let m2 = measure_path_dedup_inodes(&dir, &cancel_c)
-                            .expect("measure_path_dedup_inodes under load");
-                        let m3 = measure_dir_if_safe_for_clean(&dir, &ctx_c, &cancel_c)
-                            .expect("measure_dir_if_safe_for_clean under load")
-                            .expect("safe dir under load");
-                        let g = expand_glob_path_with_cancel(&dir.join("**/blob.bin"), &cancel_c)
-                            .expect("recursive glob under load");
-                        assert_eq!(m1, (1536, 2));
-                        assert_eq!(m2, (1536, 2));
-                        assert_eq!(m3, (1536, 2));
-                        assert_eq!(g.len(), 1);
-                    }
+        tracing::subscriber::with_default(subscriber, || {
+            // 1. Nested inside Rayon (`par_iter`) calling all `fs_util` jwalk entrypoints concurrently.
+            let nested_results: Vec<(u64, u64)> = target_dirs
+                .par_iter()
+                .map(|dir| {
+                    let (b1, f1) = measure_path(dir, &cancel).expect("measure_path inside rayon");
+                    let (b2, f2) = measure_path_dedup_inodes(dir, &cancel)
+                        .expect("measure_path_dedup_inodes inside rayon");
+                    let (b3, f3) = measure_dir_if_safe_for_clean(dir, &ctx, &cancel)
+                        .expect("measure_dir_if_safe_for_clean inside rayon")
+                        .expect("safe dir under load");
+                    let glob_matches =
+                        expand_glob_path_with_cancel(&dir.join("**/blob.bin"), &cancel)
+                            .expect("recursive glob inside rayon");
+                    assert_eq!((b1, f1), (expected_bytes, 2));
+                    assert_eq!((b2, f2), (expected_bytes, 2));
+                    assert_eq!((b3, f3), (expected_bytes, 2));
+                    assert_eq!(glob_matches.len(), 1);
+                    (b1, f1)
                 })
-            })
-            .collect();
+                .collect();
+            assert_eq!(nested_results.len(), 16);
 
-        for h in worker_handles {
-            h.join().expect("worker thread join");
-        }
-        pool_release.wait();
-        for rx in saturators {
-            rx.recv().expect("global rayon saturator released");
-        }
+            // 2. Deliberately saturate 100% of the global Rayon thread pool while 16 external threads
+            //    concurrently invoke `fs_util` jwalk traversals (`16 * 4 = 64` walks). Because
+            //    `fs_util` uses an isolated bounded pool with `busy_timeout: None` + serial
+            //    fallback, ZERO busy timeouts or deadlocks occur even while global Rayon is blocked.
+            let global_threads = rayon::current_num_threads().max(1);
+            let pool_ready = Arc::new(Barrier::new(global_threads + 1));
+            let pool_release = Arc::new(Barrier::new(global_threads + 1));
+            let mut saturators = Vec::with_capacity(global_threads);
+            for _ in 0..global_threads {
+                let ready = Arc::clone(&pool_ready);
+                let release = Arc::clone(&pool_release);
+                let (tx, rx) = std::sync::mpsc::channel();
+                rayon::spawn(move || {
+                    ready.wait();
+                    release.wait();
+                    tx.send(()).expect("send saturator done");
+                });
+                saturators.push(rx);
+            }
+            pool_ready.wait();
+
+            let worker_handles: Vec<_> = target_dirs
+                .iter()
+                .cloned()
+                .map(|dir| {
+                    let ctx_c = Arc::clone(&ctx);
+                    let cancel_c = cancel.clone();
+                    std::thread::spawn(move || {
+                        for _ in 0..4 {
+                            let m1 =
+                                measure_path(&dir, &cancel_c).expect("measure_path under load");
+                            let m2 = measure_path_dedup_inodes(&dir, &cancel_c)
+                                .expect("measure_path_dedup_inodes under load");
+                            let m3 = measure_dir_if_safe_for_clean(&dir, &ctx_c, &cancel_c)
+                                .expect("measure_dir_if_safe_for_clean under load")
+                                .expect("safe dir under load");
+                            let g =
+                                expand_glob_path_with_cancel(&dir.join("**/blob.bin"), &cancel_c)
+                                    .expect("recursive glob under load");
+                            assert_eq!(m1, (expected_bytes, 2));
+                            assert_eq!(m2, (expected_bytes, 2));
+                            assert_eq!(m3, (expected_bytes, 2));
+                            assert_eq!(g.len(), 1);
+                        }
+                    })
+                })
+                .collect();
+
+            for h in worker_handles {
+                h.join().expect("worker thread join");
+            }
+            pool_release.wait();
+            for rx in saturators {
+                rx.recv().expect("global rayon saturator released");
+            }
+        });
+
+        assert!(
+            !saw_timeout_or_warn.load(Ordering::SeqCst),
+            "jwalk must never emit busy timeout or warn/error events under global rayon saturation"
+        );
     }
 }

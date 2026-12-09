@@ -561,66 +561,96 @@ pub fn collect_windows_candidates_with_roots(
         });
     }
 
-    // GPU Shader Caches (NVIDIA, AMD, Intel, DirectX)
-    let gpu_shader_specs: &[(&str, &str, &str)] = &[
+    // GPU Shader Caches (NVIDIA legacy + modern LocalLow, AMD, Intel, DirectX)
+    let gpu_shader_specs: &[(&str, &str, &[&str])] = &[
         (
             "gpu_shader:nvidia_dxcache",
             "NVIDIA DXCache Shader Cache",
-            "%LOCALAPPDATA%/NVIDIA/DXCache",
+            &["%LOCALAPPDATA%/NVIDIA/DXCache"],
         ),
         (
             "gpu_shader:nvidia_glcache",
             "NVIDIA GLCache Shader Cache",
-            "%LOCALAPPDATA%/NVIDIA/GLCache",
+            &["%LOCALAPPDATA%/NVIDIA/GLCache"],
         ),
         (
             "gpu_shader:nvidia_optixcache",
             "NVIDIA OptiX Shader Cache",
-            "%LOCALAPPDATA%/NVIDIA/OptixCache",
+            &["%LOCALAPPDATA%/NVIDIA/OptixCache"],
+        ),
+        (
+            "gpu_shader:nvidia_dxcache_locallow",
+            "NVIDIA DXCache Shader Cache (LocalLow)",
+            &[
+                "%LOCALAPPDATA%Low/NVIDIA/DXCache",
+                "%USERPROFILE%/AppData/LocalLow/NVIDIA/DXCache",
+            ],
+        ),
+        (
+            "gpu_shader:nvidia_glcache_locallow",
+            "NVIDIA GLCache Shader Cache (LocalLow)",
+            &[
+                "%LOCALAPPDATA%Low/NVIDIA/GLCache",
+                "%USERPROFILE%/AppData/LocalLow/NVIDIA/GLCache",
+            ],
+        ),
+        (
+            "gpu_shader:nvidia_optixcache_locallow",
+            "NVIDIA OptiX Shader Cache (LocalLow)",
+            &[
+                "%LOCALAPPDATA%Low/NVIDIA/OptixCache",
+                "%USERPROFILE%/AppData/LocalLow/NVIDIA/OptixCache",
+            ],
         ),
         (
             "gpu_shader:amd_dxcache",
             "AMD DxCache Shader Cache",
-            "%LOCALAPPDATA%/AMD/DxCache",
+            &["%LOCALAPPDATA%/AMD/DxCache"],
         ),
         (
             "gpu_shader:amd_glcache",
             "AMD GLCache Shader Cache",
-            "%LOCALAPPDATA%/AMD/GLCache",
+            &["%LOCALAPPDATA%/AMD/GLCache"],
         ),
         (
             "gpu_shader:intel_shadercache",
             "Intel Shader Cache",
-            "%LOCALAPPDATA%/Intel/ShaderCache",
+            &["%LOCALAPPDATA%/Intel/ShaderCache"],
         ),
         (
             "gpu_shader:directx_d3dscache",
             "DirectX Shader Cache (D3DSCache)",
-            "%LOCALAPPDATA%/D3DSCache",
+            &["%LOCALAPPDATA%/D3DSCache"],
         ),
     ];
 
-    for &(id_suffix, label, template) in gpu_shader_specs {
-        if let Some(shader_dir) = paths.expand_template(template)
-            && is_real_dir(&shader_dir)
-        {
-            let stale = std::fs::symlink_metadata(&shader_dir)
-                .is_ok_and(|m| is_temp_entry_aged_at_least(&shader_dir, &m, GPU_SHADER_STALE_AGE));
-            candidates.push(WindowsCandidate {
-                id_suffix: id_suffix.to_string(),
-                label: label.to_string(),
-                allowed_root: shader_dir.parent().map(Path::to_path_buf),
-                path: shader_dir,
-                risk: RiskLevel::Safe,
-                method: CleanMethod::FileDelete,
-                selected_by_default: stale,
-                requires_elevation: None,
-                guard_process_names: Vec::new(),
-                notes: Some(
-                    "Compiled GPU shaders regenerate automatically on launch; selected by default only when >= 14 days stale to avoid shader-compile stutter"
-                        .to_string(),
-                ),
-            });
+    let mut seen_shader_dirs = std::collections::HashSet::new();
+    for &(id_suffix, label, templates) in gpu_shader_specs {
+        for &template in templates {
+            if let Some(shader_dir) = paths.expand_template(template)
+                && is_real_dir(&shader_dir)
+                && seen_shader_dirs.insert(shader_dir.clone())
+            {
+                let stale = std::fs::symlink_metadata(&shader_dir).is_ok_and(|m| {
+                    is_temp_entry_aged_at_least(&shader_dir, &m, GPU_SHADER_STALE_AGE)
+                });
+                candidates.push(WindowsCandidate {
+                    id_suffix: id_suffix.to_string(),
+                    label: label.to_string(),
+                    allowed_root: shader_dir.parent().map(Path::to_path_buf),
+                    path: shader_dir,
+                    risk: RiskLevel::Safe,
+                    method: CleanMethod::FileDelete,
+                    selected_by_default: stale,
+                    requires_elevation: None,
+                    guard_process_names: Vec::new(),
+                    notes: Some(
+                        "Compiled GPU shaders regenerate automatically on launch; selected by default only when >= 14 days stale to avoid shader-compile stutter"
+                            .to_string(),
+                    ),
+                });
+                break;
+            }
         }
     }
 
@@ -849,23 +879,56 @@ pub fn collect_windows_candidates_with_roots(
         });
     }
 
-    // Chocolatey cache / logs
-    if profile.has_pkg_manager(PackageManager::Choco)
-        && let Some(choco_temp) = paths.expand_template("%TEMP%/chocolatey")
-        && is_real_dir(&choco_temp)
-    {
-        candidates.push(WindowsCandidate {
-            id_suffix: "choco".to_string(),
-            label: "Chocolatey Temp Cache".to_string(),
-            allowed_root: choco_temp.parent().map(Path::to_path_buf),
-            path: choco_temp,
-            risk: RiskLevel::Safe,
-            method: CleanMethod::FileDelete,
-            selected_by_default: true,
-            requires_elevation: None,
-            guard_process_names: Vec::new(),
-            notes: None,
-        });
+    // Chocolatey cache / logs (%TEMP%/chocolatey and C:\ProgramData\chocolatey\{logs,cache})
+    if profile.has_pkg_manager(PackageManager::Choco) {
+        if let Some(choco_temp) = paths.expand_template("%TEMP%/chocolatey")
+            && is_real_dir(&choco_temp)
+        {
+            candidates.push(WindowsCandidate {
+                id_suffix: "choco".to_string(),
+                label: "Chocolatey Temp Cache".to_string(),
+                allowed_root: choco_temp.parent().map(Path::to_path_buf),
+                path: choco_temp,
+                risk: RiskLevel::Safe,
+                method: CleanMethod::FileDelete,
+                selected_by_default: true,
+                requires_elevation: None,
+                guard_process_names: Vec::new(),
+                notes: None,
+            });
+        }
+
+        let choco_programdata = system_drive.join("ProgramData").join("chocolatey");
+        for (sub, suffix, label, notes) in [
+            (
+                "logs",
+                "choco_programdata_logs",
+                "Chocolatey ProgramData Logs",
+                "Chocolatey installation and upgrade logs under ProgramData (preserves bin/lib/tools)",
+            ),
+            (
+                "cache",
+                "choco_programdata_cache",
+                "Chocolatey ProgramData Cache",
+                "Chocolatey download cache under ProgramData (preserves bin/lib/tools)",
+            ),
+        ] {
+            let dir = choco_programdata.join(sub);
+            if is_real_dir(&dir) {
+                candidates.push(WindowsCandidate {
+                    id_suffix: suffix.to_string(),
+                    label: label.to_string(),
+                    allowed_root: Some(choco_programdata.clone()),
+                    path: dir,
+                    risk: RiskLevel::Safe,
+                    method: CleanMethod::FileDelete,
+                    selected_by_default: !needs_elev,
+                    requires_elevation: None,
+                    guard_process_names: Vec::new(),
+                    notes: Some(notes.to_string()),
+                });
+            }
+        }
     }
 
     candidates
@@ -1329,5 +1392,58 @@ Cache and Temporary Data : 234,50 MB
         let parsed_eu = parse_dism_component_store_output(eu).expect("parse European DISM");
         assert!(parsed_eu.explorer_reported_bytes.expect("eu") > 1_200_000_000);
         assert!(probe_winsxs_component_store(&profile).is_none());
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn nvidia_locallow_and_programdata_chocolatey_candidates_are_discovered() {
+        let tmp = TempDir::new().expect("tempdir");
+        let root = tmp.path();
+        let home = root.join("Users/Alice");
+        let windir = root.join("Windows");
+        let system_drive = root.join("CDrive");
+        let paths = StandardPaths::for_home(home.clone());
+
+        for rel in [
+            "AppData/Local/NVIDIA/DXCache/legacy.bin",
+            "AppData/LocalLow/NVIDIA/DXCache/modern.bin",
+            "AppData/LocalLow/NVIDIA/GLCache/modern.bin",
+            "AppData/LocalLow/NVIDIA/OptixCache/modern.db",
+        ] {
+            let p = home.join(rel);
+            std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+            std::fs::write(&p, b"shader").expect("write");
+        }
+        for rel in [
+            "ProgramData/chocolatey/logs/chocolatey.log",
+            "ProgramData/chocolatey/cache/pkg.nupkg",
+            "ProgramData/chocolatey/lib/installed/pkg.nupkg",
+        ] {
+            let p = system_drive.join(rel);
+            std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+            std::fs::write(&p, b"choco").expect("write");
+        }
+
+        let mut profile = win_profile(PrivilegeLevel::Administrator);
+        profile.package_managers.push(PackageManager::Choco);
+        let cands = collect_windows_candidates_with_roots(&profile, &paths, &windir, &system_drive);
+        let ids: Vec<&str> = cands.iter().map(|c| c.id_suffix.as_str()).collect();
+        for expected in [
+            "gpu_shader:nvidia_dxcache",
+            "gpu_shader:nvidia_dxcache_locallow",
+            "gpu_shader:nvidia_glcache_locallow",
+            "gpu_shader:nvidia_optixcache_locallow",
+            "choco_programdata_logs",
+            "choco_programdata_cache",
+        ] {
+            assert!(ids.contains(&expected), "missing {expected} in {ids:?}");
+        }
+        assert!(
+            !cands
+                .iter()
+                .any(|c| c.path.to_string_lossy().contains("chocolatey/lib")
+                    || c.path.to_string_lossy().contains(r"chocolatey\lib")),
+            "installed chocolatey/lib packages must never be targeted"
+        );
     }
 }

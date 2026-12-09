@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -173,6 +174,8 @@ pub fn load_rules(paths: &StandardPaths) -> Result<Vec<RuleDefinition>, CleanerE
         }
     }
 
+    load_installed_winapp2_rules(paths, &mut by_id);
+
     let user_dir = paths.broomie_user_rules_dir();
     if std::fs::symlink_metadata(&user_dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
     {
@@ -180,8 +183,28 @@ pub fn load_rules(paths: &StandardPaths) -> Result<Vec<RuleDefinition>, CleanerE
         user_files.sort();
 
         for path in user_files {
-            let content = std::fs::read_to_string(&path)?;
-            let mut rule = RuleDefinition::from_toml_str(&content)?;
+            let content = match std::fs::read_to_string(&path) {
+                Ok(c) => c,
+                Err(err) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "skipping unreadable user rule TOML file"
+                    );
+                    continue;
+                }
+            };
+            let mut rule = match RuleDefinition::from_toml_str(&content) {
+                Ok(r) => r,
+                Err(err) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "skipping malformed user rule TOML file"
+                    );
+                    continue;
+                }
+            };
             let is_empty_override = rule.targets.is_empty() && by_id.contains_key(&rule.id);
             if is_empty_override {
                 rule.disabled = true;
@@ -202,6 +225,73 @@ pub fn load_rules(paths: &StandardPaths) -> Result<Vec<RuleDefinition>, CleanerE
     }
 
     Ok(by_id.into_values().collect())
+}
+
+const MAX_WINAPP2_PACK_BYTES: u64 = 32 * 1024 * 1024;
+
+fn load_installed_winapp2_rules(
+    paths: &StandardPaths,
+    by_id: &mut BTreeMap<String, RuleDefinition>,
+) {
+    let winapp2_path = paths.data_dir.join("data").join("Winapp2.ini");
+    let Ok(meta) = std::fs::symlink_metadata(&winapp2_path) else {
+        return;
+    };
+    if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
+        tracing::warn!(
+            path = %winapp2_path.display(),
+            "skipping Winapp2.ini pack because path is a symlink, reparse point, or non-file"
+        );
+        return;
+    }
+    if meta.len() > MAX_WINAPP2_PACK_BYTES {
+        tracing::warn!(
+            path = %winapp2_path.display(),
+            size_bytes = meta.len(),
+            max_bytes = MAX_WINAPP2_PACK_BYTES,
+            "skipping oversized Winapp2.ini pack"
+        );
+        return;
+    }
+    let ini_content = match std::fs::read_to_string(&winapp2_path) {
+        Ok(c) => c,
+        Err(err) => {
+            tracing::warn!(
+                path = %winapp2_path.display(),
+                error = %err,
+                "skipping unreadable Winapp2.ini pack"
+            );
+            return;
+        }
+    };
+
+    let report = crate::winapp2::transpile_winapp2_ini("Winapp2.ini", &ini_content);
+    if report.skipped_regkeys_count > 0 {
+        tracing::debug!(
+            skipped_regkeys = report.skipped_regkeys_count,
+            "ignored Winapp2 RegKey# entries to preserve Broomie's zero-registry-key invariant"
+        );
+    }
+
+    for mut rule in report.imported_rules {
+        if by_id.contains_key(&rule.id) {
+            tracing::debug!(
+                rule_id = %rule.id,
+                "skipping Winapp2 rule that collides with a built-in rule id"
+            );
+            continue;
+        }
+        if let Err(reason) = crate::cleanerml::lint_rule_definition(&rule) {
+            tracing::warn!(
+                rule_id = %rule.id,
+                reason = %reason,
+                "skipping Winapp2 rule that failed static safety linting"
+            );
+            continue;
+        }
+        crate::cleanerml::apply_high_blast_radius_downgrade(&mut rule);
+        by_id.insert(rule.id.clone(), rule);
+    }
 }
 
 fn collect_user_rule_toml_files(root: &Path) -> Result<Vec<PathBuf>, CleanerError> {
@@ -655,37 +745,62 @@ pub(crate) fn check_chromium_singleton_lock(
     (matched_pids, opaque_lock)
 }
 
-fn expand_rule_template(paths: &StandardPaths, template: &str) -> Option<PathBuf> {
+const WINDOWS_SYSTEM_PREFIX_SPECS: &[(&str, &[&str], &str)] = &[
+    ("%PROGRAMDATA%", &["ProgramData"], "ProgramData"),
+    ("%PROGRAMFILES%", &["ProgramFiles"], "Program Files"),
+    (
+        "%PROGRAMFILES(X86)%",
+        &["ProgramFiles(x86)"],
+        "Program Files (x86)",
+    ),
+    ("%WINDIR%", &["WINDIR", "SystemRoot"], "Windows"),
+];
+
+fn expand_windows_system_rule_template_with_lookup(
+    paths: &StandardPaths,
+    template: &str,
+    windows_mode: bool,
+    env_lookup: &dyn Fn(&str) -> Option<OsString>,
+) -> Option<PathBuf> {
     let trimmed = template.trim();
     if trimmed.is_empty() {
         return None;
     }
     let norm = trimmed.replace('\\', "/");
     let upper = norm.to_ascii_uppercase();
-    if upper == "%PROGRAMDATA%" || upper.starts_with("%PROGRAMDATA%/") {
-        #[cfg(windows)]
-        {
-            let prog_data = std::env::var_os("ProgramData")
+
+    for &(token, env_keys, default_subdir) in WINDOWS_SYSTEM_PREFIX_SPECS {
+        let with_slash = format!("{token}/");
+        if upper == token || upper.starts_with(&with_slash) {
+            if !windows_mode {
+                return None;
+            }
+            let base = env_keys
+                .iter()
+                .find_map(|key| env_lookup(key).filter(|v| !v.is_empty()))
                 .map(PathBuf::from)
                 .unwrap_or_else(|| {
-                    let sys_drive = std::env::var_os("SystemDrive")
+                    let sys_drive = env_lookup("SystemDrive")
                         .map(|v| v.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "C:".to_string());
                     PathBuf::from(format!(
-                        "{}\\ProgramData",
+                        "{}\\{default_subdir}",
                         sys_drive.trim_end_matches(['\\', '/'])
                     ))
                 });
-            let rest = &norm["%PROGRAMDATA%".len()..];
-            let replaced = format!("{}{rest}", prog_data.to_string_lossy().replace('\\', "/"));
+            let rest = &norm[token.len()..];
+            let replaced = format!("{}{rest}", base.to_string_lossy().replace('\\', "/"));
             return paths.expand_template(&replaced);
         }
-        #[cfg(not(windows))]
-        {
-            return None;
-        }
     }
+
     paths.expand_template(trimmed)
+}
+
+fn expand_rule_template(paths: &StandardPaths, template: &str) -> Option<PathBuf> {
+    expand_windows_system_rule_template_with_lookup(paths, template, cfg!(windows), &|key| {
+        std::env::var_os(key)
+    })
 }
 
 fn dir_has_excluded_descendant(
@@ -953,5 +1068,194 @@ fn windows_registry_key_exists(raw_key: &str) -> bool {
         true
     } else {
         false
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::winapp2::verify_and_install_winapp2_pack;
+    use broomie_platform::sha256_hex;
+
+    #[test]
+    fn load_rules_skips_malformed_user_toml_without_aborting_valid_or_builtin_rules() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let user_dir = paths.broomie_user_rules_dir();
+        std::fs::create_dir_all(&user_dir).expect("mkdir user rules");
+
+        std::fs::write(user_dir.join("00_corrupt.toml"), "id = [not valid toml")
+            .expect("write corrupt rule");
+        std::fs::write(
+            user_dir.join("01_valid.toml"),
+            r#"
+id = "custom.valid_test"
+name = "Valid Custom Test"
+description = "Valid user rule alongside malformed TOML"
+category = "App"
+risk = "Safe"
+
+[[targets]]
+label = "Custom Cache"
+paths = ["~/.cache/custom-valid-test"]
+"#,
+        )
+        .expect("write valid rule");
+
+        let rules = load_rules(&paths).expect("load_rules must survive malformed user TOML");
+        assert!(rules.iter().any(|r| r.id == "custom.valid_test"));
+        assert!(rules.len() > 40, "built-in rules must still be loaded");
+    }
+
+    #[test]
+    fn load_rules_loads_installed_winapp2_pack_while_preserving_zero_regkeys_and_user_overrides() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let ini = r#"
+[SampleWinapp2App *]
+LangSecRef=3021
+FileKey1=%LocalAppData%\SampleWinapp2App\Cache|*.tmp
+RegKey1=HKCU\Software\SampleWinapp2App\Recent
+"#;
+        let sha = sha256_hex(ini.as_bytes());
+        let installed_report = verify_and_install_winapp2_pack(&paths, ini, Some(&sha), false)
+            .expect("install winapp2 pack");
+        assert_eq!(installed_report.skipped_regkeys_count, 1);
+
+        let rules = load_rules(&paths).expect("load_rules with Winapp2.ini");
+        let winapp_rule = rules
+            .iter()
+            .find(|r| r.name == "SampleWinapp2App")
+            .expect("installed Winapp2 rule must be returned by load_rules");
+        assert!(
+            winapp_rule.targets.iter().all(|t| !t
+                .paths
+                .iter()
+                .any(|p| p.contains("HKCU") || p.contains("Software"))),
+            "Winapp2 RegKey# entries must never be materialized into rule targets"
+        );
+
+        // User TOML override with empty targets disables the Winapp2 rule cleanly.
+        let user_dir = paths.broomie_user_rules_dir();
+        std::fs::create_dir_all(&user_dir).expect("mkdir user rules");
+        std::fs::write(
+            user_dir.join("disable_winapp.toml"),
+            format!(
+                "id = \"{}\"\nname = \"SampleWinapp2App\"\ndescription = \"Disable sample rule\"\ncategory = \"App\"\nrisk = \"Safe\"\n",
+                winapp_rule.id
+            ),
+        )
+        .expect("write override");
+        let overridden = load_rules(&paths).expect("load_rules with override");
+        let disabled_rule = overridden
+            .iter()
+            .find(|r| r.id == winapp_rule.id)
+            .expect("overridden winapp2 rule present");
+        assert!(disabled_rule.disabled);
+    }
+
+    #[test]
+    fn expand_rule_template_handles_programfiles_x86_and_windir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+
+        let env_lookup = |key: &str| -> Option<OsString> {
+            match key {
+                "ProgramFiles" => Some(OsString::from(r"D:\Apps")),
+                "ProgramFiles(x86)" => Some(OsString::from(r"D:\Apps32")),
+                "WINDIR" => Some(OsString::from(r"D:\WinOS")),
+                _ => None,
+            }
+        };
+
+        assert_eq!(
+            expand_windows_system_rule_template_with_lookup(
+                &paths,
+                r"%PROGRAMFILES%\Vendor\Cache",
+                true,
+                &env_lookup
+            ),
+            Some(PathBuf::from("D:/Apps/Vendor/Cache"))
+        );
+        assert_eq!(
+            expand_windows_system_rule_template_with_lookup(
+                &paths,
+                r"%ProgramFiles(x86)%\Legacy\logs",
+                true,
+                &env_lookup
+            ),
+            Some(PathBuf::from("D:/Apps32/Legacy/logs"))
+        );
+        assert_eq!(
+            expand_windows_system_rule_template_with_lookup(
+                &paths,
+                r"%WinDir%\Temp",
+                true,
+                &env_lookup
+            ),
+            Some(PathBuf::from("D:/WinOS/Temp"))
+        );
+
+        // Fallback via SystemDrive when ProgramFiles/WINDIR env vars are absent.
+        let fallback_env = |key: &str| -> Option<OsString> {
+            (key == "SystemDrive").then(|| OsString::from("E:"))
+        };
+        assert_eq!(
+            expand_windows_system_rule_template_with_lookup(
+                &paths,
+                r"%PROGRAMFILES%\Foo",
+                true,
+                &fallback_env
+            ),
+            Some(PathBuf::from("E:/Program Files/Foo"))
+        );
+        assert_eq!(
+            expand_windows_system_rule_template_with_lookup(
+                &paths,
+                r"%PROGRAMFILES(X86)%\Bar",
+                true,
+                &fallback_env
+            ),
+            Some(PathBuf::from("E:/Program Files (x86)/Bar"))
+        );
+        assert_eq!(
+            expand_windows_system_rule_template_with_lookup(
+                &paths,
+                r"%WINDIR%\Logs",
+                true,
+                &fallback_env
+            ),
+            Some(PathBuf::from("E:/Windows/Logs"))
+        );
+
+        // Non-Windows platforms refuse Windows-only system environment prefixes.
+        assert_eq!(
+            expand_windows_system_rule_template_with_lookup(
+                &paths,
+                r"%PROGRAMFILES%\Vendor\Cache",
+                false,
+                &env_lookup
+            ),
+            None
+        );
+        assert_eq!(
+            expand_windows_system_rule_template_with_lookup(
+                &paths,
+                r"%PROGRAMFILES(X86)%\Legacy\logs",
+                false,
+                &env_lookup
+            ),
+            None
+        );
+        assert_eq!(
+            expand_windows_system_rule_template_with_lookup(
+                &paths,
+                r"%WINDIR%\Temp",
+                false,
+                &env_lookup
+            ),
+            None
+        );
     }
 }

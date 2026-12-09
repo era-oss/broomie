@@ -11,10 +11,11 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use broomie_platform::{
-    ProcessInfo, collect_mount_points_under, is_container_or_vm_storage_path,
-    is_read_only_filesystem, path_device_id, run_command_bounded, run_command_bounded_in_dir,
-    try_cow_clone_file,
+    PlatformProfile, ProcessInfo, SupportStatus, collect_mount_points_under,
+    is_container_or_vm_storage_path, is_read_only_filesystem, path_device_id, run_command_bounded,
+    run_command_bounded_in_dir, try_cow_clone_file,
 };
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -22,10 +23,13 @@ use tokio_util::sync::CancellationToken;
 use crate::dev::rust::is_cargo_lock_actively_locked;
 use crate::error::CleanerError;
 use crate::fs_util::{
-    is_protected_cleaner_target, is_real_dir, jwalk_busy_to_timed_out, make_item_id, measure_path,
-    normalize_lexical_path, normalize_proc_token, run_walk_with_serial_fallback,
+    emit_progress, is_excluded, is_protected_cleaner_target, is_real_dir, jwalk_busy_to_timed_out,
+    list_processes_blocking_safe, make_item_id, measure_path, normalize_lexical_path,
+    normalize_proc_token, run_blocking_scan, run_walk_with_serial_fallback,
 };
-use crate::traits::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
+use crate::traits::{
+    CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
+};
 
 const GIT_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 const BLOAT_GIT_DIR_THRESHOLD_BYTES: u64 = 100 * 1024 * 1024;
@@ -2450,6 +2454,77 @@ pub fn prune_stale_agent_worktrees_plan_for_infos(
     }
 }
 
+/// Built-in cleaner module exposing orphaned and stale Git worktree cleanup via
+/// `git worktree prune` / `git worktree remove` when home project scanning is enabled.
+pub struct GitHygieneCleaner;
+
+#[async_trait]
+impl CleanerModule for GitHygieneCleaner {
+    fn meta(&self) -> CleanerMeta {
+        CleanerMeta {
+            id: "dev.git_hygiene".to_string(),
+            name: "Orphaned Git Worktrees & Repo Bloat".to_string(),
+            description: "Finds orphaned and stale agent Git worktrees for safe git worktree prune/remove cleanup".to_string(),
+            category: CleanerCategory::DevProject,
+            risk: RiskLevel::Moderate,
+        }
+    }
+
+    fn support_status(&self, _profile: &PlatformProfile) -> SupportStatus {
+        SupportStatus::Supported
+    }
+
+    async fn scan(
+        &self,
+        ctx: &ScanContext<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<CleanItem>, CleanerError> {
+        if cancel.is_cancelled() {
+            return Err(CleanerError::Cancelled);
+        }
+        if !ctx.scan_home_projects {
+            return Ok(Vec::new());
+        }
+
+        let scan_root = ctx.paths.home.clone();
+        if !is_real_dir(&scan_root) || is_read_only_filesystem(&scan_root) {
+            return Ok(Vec::new());
+        }
+
+        let processes = list_processes_blocking_safe(ctx.inspector)?;
+        let excludes = ctx.excludes.to_vec();
+        let cancel_bg = cancel.clone();
+
+        let (items, total_files, total_bytes) = run_blocking_scan(move || {
+            let report = scan_git_hygiene_with_processes(
+                std::slice::from_ref(&scan_root),
+                Some(&scan_root),
+                &processes,
+                &cancel_bg,
+            );
+            if cancel_bg.is_cancelled() {
+                return Err(CleanerError::Cancelled);
+            }
+            let mut items = git_worktrees_to_clean_items(&report);
+            items.retain(|item| !is_excluded(&item.path, &excludes));
+            let total_files = items
+                .iter()
+                .fold(0u64, |acc, item| acc.saturating_add(item.file_count));
+            let total_bytes = items
+                .iter()
+                .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+            Ok((items, total_files, total_bytes))
+        })
+        .await?;
+
+        if total_files > 0 || total_bytes > 0 {
+            emit_progress(ctx, "dev.git_hygiene", total_files, total_bytes);
+        }
+
+        Ok(items)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2694,5 +2769,70 @@ mod tests {
         assert!(is_agent_worktree_path(Path::new(
             "/home/u/.cursor/worktrees/proj/w1"
         )));
+    }
+
+    #[tokio::test]
+    async fn git_hygiene_cleaner_respects_scan_home_projects_and_finds_orphans() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = broomie_platform::StandardPaths::for_home(tmp.path().to_path_buf());
+        let repo_root = tmp.path().join("proj");
+        let admin_dir = repo_root.join(".git/worktrees/wt-orphan");
+        std::fs::create_dir_all(&admin_dir).expect("mkdir admin");
+        let missing_checkout = tmp.path().join("deleted-checkout");
+        std::fs::write(
+            admin_dir.join("gitdir"),
+            format!("{}/.git\n", missing_checkout.display()),
+        )
+        .expect("write gitdir");
+        std::fs::write(admin_dir.join("HEAD"), "ref: refs/heads/feature/test\n")
+            .expect("write HEAD");
+
+        let profile = broomie_platform::PlatformProfile {
+            os: broomie_platform::OsKind::MacOs {
+                version: "15.2".to_string(),
+            },
+            arch: "x86_64".to_string(),
+            hostname: "test".to_string(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: None,
+            privilege: broomie_platform::PrivilegeLevel::User,
+            package_managers: Vec::new(),
+            toolchains: Vec::new(),
+            elevation_tools: Vec::new(),
+        };
+        let inspector = broomie_platform::MockProcessBackend::default();
+        let cancel = CancellationToken::new();
+
+        let ctx_disabled = ScanContext {
+            profile: &profile,
+            paths: &paths,
+            inspector: &inspector,
+            idle_days_threshold: 14,
+            excludes: &[],
+            whitelist_domains: &[],
+            scan_home_projects: false,
+            include_recent_projects: false,
+            progress_tx: None,
+        };
+        assert!(
+            GitHygieneCleaner
+                .scan(&ctx_disabled, &cancel)
+                .await
+                .expect("scan disabled")
+                .is_empty()
+        );
+
+        let ctx_enabled = ScanContext {
+            scan_home_projects: true,
+            ..ctx_disabled
+        };
+        let items = GitHygieneCleaner
+            .scan(&ctx_enabled, &cancel)
+            .await
+            .expect("scan enabled");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].cleaner_id, "dev.git_hygiene");
+        assert_eq!(items[0].path, admin_dir);
     }
 }

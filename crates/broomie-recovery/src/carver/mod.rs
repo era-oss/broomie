@@ -40,7 +40,8 @@ use crate::model::{
     ValidationLevel,
 };
 use crate::safety::{
-    available_space_bytes, portable_name, validate_safe_restore_target, write_atomic_noclobber,
+    available_space_bytes, canonicalize_safe_restore_prefix, create_dir_all_nofollow,
+    portable_name, validate_safe_restore_target, write_atomic_noclobber,
 };
 
 pub const CARVE_WINDOW_BYTES: usize = 8 * 1024 * 1024;
@@ -1582,6 +1583,8 @@ pub fn export_candidates(
     forbidden_prefixes: &[std::path::PathBuf],
 ) -> Result<RecoveryExportSummary, RecoveryError> {
     let safe_dest = validate_safe_restore_target(dest_dir, forbidden_prefixes)?;
+    let safe_dest = canonicalize_safe_restore_prefix(&safe_dest)?;
+    let safe_dest = validate_safe_restore_target(&safe_dest, forbidden_prefixes)?;
 
     match check_destination(source_path, &safe_dest) {
         DestinationCheck::Separate => {}
@@ -1608,7 +1611,7 @@ pub fn export_candidates(
         .try_fold(0u64, |acc, c| acc.checked_add(c.size_bytes))
         .unwrap_or(u64::MAX);
     if !dry_run {
-        std::fs::create_dir_all(&safe_dest)?;
+        create_dir_all_nofollow(&safe_dest)?;
         if let Ok(avail) = available_space_bytes(&safe_dest)
             && avail < total_needed
         {
@@ -1812,6 +1815,83 @@ mod tests {
             "external rule sharing %PDF- prefix must NOT be dropped when built-in PDF fails: {:?}",
             out.candidates
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_candidates_uses_nofollow_and_blocks_symlink_destinations() -> Result<(), RecoveryError>
+    {
+        use crate::model::{
+            ConflictPolicy, Extent, MediaCategory, Recoverability, RecoveryCandidate, RecoveryTier,
+            RecoveryTimestamps, ValidationLevel,
+        };
+
+        let tmp = tempfile::tempdir()?;
+        let real_target = tmp.path().join("real_target");
+        let forbidden_dir = tmp.path().join("forbidden");
+        std::fs::create_dir_all(&real_target)?;
+        std::fs::create_dir_all(&forbidden_dir)?;
+
+        let img = MemorySource::new(b"hello-recovery".to_vec());
+        let cand = RecoveryCandidate {
+            id: 1,
+            tier: RecoveryTier::RawCarving,
+            kind: "BIN".to_string(),
+            category: MediaCategory::Other,
+            extension: "bin".to_string(),
+            original_name: Some("test.bin".to_string()),
+            virtual_path: None,
+            offset: 0,
+            extents: vec![Extent {
+                offset: 0,
+                length: 14,
+            }],
+            size_bytes: 14,
+            validation: ValidationLevel::Validated,
+            recoverability: Recoverability::High,
+            timestamps: RecoveryTimestamps::default(),
+            resident_data: None,
+        };
+
+        // 1. Symlink pointing into a forbidden prefix is rejected before any dir creation.
+        let link_to_forbidden = tmp.path().join("link_forbidden");
+        std::os::unix::fs::symlink(&forbidden_dir, &link_to_forbidden)?;
+        let res_forbidden = export_candidates(
+            &img,
+            Path::new("/nonexistent/src.img"),
+            std::slice::from_ref(&cand),
+            &link_to_forbidden.join("subdir"),
+            ConflictPolicy::Rename,
+            true,
+            false,
+            std::slice::from_ref(&forbidden_dir),
+        );
+        assert!(matches!(
+            res_forbidden,
+            Err(RecoveryError::UnsafeTargetPath { .. })
+        ));
+        assert!(!forbidden_dir.join("subdir").exists());
+
+        // 2. Dangling symlink intermediate directory is rejected by `create_dir_all_nofollow`.
+        let dangling_link = tmp.path().join("dangling_dest");
+        std::os::unix::fs::symlink(tmp.path().join("nonexistent_target"), &dangling_link)?;
+        let res_dangling = export_candidates(
+            &img,
+            Path::new("/nonexistent/src.img"),
+            std::slice::from_ref(&cand),
+            &dangling_link.join("nested"),
+            ConflictPolicy::Rename,
+            true,
+            false,
+            &[],
+        );
+        assert!(matches!(
+            res_dangling,
+            Err(RecoveryError::UnsafeTargetPath { .. })
+        ));
+        assert!(!tmp.path().join("nonexistent_target").exists());
+
         Ok(())
     }
 }

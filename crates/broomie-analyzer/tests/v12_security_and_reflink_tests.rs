@@ -716,13 +716,10 @@ fn worktree_cow_reflink_skips_active_locks_never_hardlinks_and_annotates_space_l
     }
 
     // 3. Space Lens `scan_disk_tree_full` populates `REFLINK_RECLAIMABLE` + `reflink_reclaimable_bytes`
-    //    without spawning `git` subprocesses.
+    //    only on CoW-reflink-capable filesystems (APFS/Btrfs/XFS/ReFS), and suppresses it on
+    //    unsupported filesystems (e.g. ext4/tmpfs).
     let cancel = CancellationToken::new();
     let (_tree, extras) = scan_disk_tree_full(ws, None, &cancel, None).unwrap();
-    assert!(
-        extras.reflink_reclaimable_bytes > 0,
-        "expected non-zero reflink_reclaimable_bytes in {extras:?}"
-    );
     let wt_idle_canon = fs::canonicalize(&wt_idle).unwrap_or(wt_idle);
     let flagged_target = wt_idle_canon.join("target");
     let flagged_target_raw = ws.join("repo-wt-idle/target");
@@ -731,9 +728,22 @@ fn worktree_cow_reflink_skips_active_locks_never_hardlinks_and_annotates_space_l
         .get(&flagged_target)
         .or_else(|| extras.provenance_by_path.get(&flagged_target_raw))
         .is_some_and(|f| f.contains(NodeProvenanceFlags::REFLINK_RECLAIMABLE));
-    assert!(
-        has_flag,
-        "expected REFLINK_RECLAIMABLE provenance on worktree target dir: {:?}",
-        extras.provenance_by_path
-    );
+    if broomie_analyzer::path_supports_cow_reflinks(ws) {
+        assert!(
+            extras.reflink_reclaimable_bytes > 0,
+            "expected non-zero reflink_reclaimable_bytes in {extras:?}"
+        );
+        assert!(
+            has_flag,
+            "expected REFLINK_RECLAIMABLE provenance on worktree target dir: {:?}",
+            extras.provenance_by_path
+        );
+    } else {
+        assert_eq!(extras.reflink_reclaimable_bytes, 0);
+        assert!(
+            !has_flag,
+            "REFLINK_RECLAIMABLE must be gated off on non-CoW filesystems: {:?}",
+            extras.provenance_by_path
+        );
+    }
 }
