@@ -7,6 +7,7 @@
 pub mod cloud;
 pub mod cmd;
 pub mod cow;
+pub mod crypto_sign;
 pub mod detect;
 pub mod elevation;
 pub mod error;
@@ -39,6 +40,13 @@ pub use cmd::{
     run_command_bounded_os, run_command_bounded_os_in_dir, run_command_bounded_os_with_cancel,
 };
 pub use cow::try_cow_clone_file;
+pub use crypto_sign::{
+    CryptoSignError, ED25519_PUBLIC_KEY_LEN, ED25519_SEED_LEN, ED25519_SIGNATURE_LEN,
+    Ed25519Keypair, Ed25519PublicKey, Ed25519Signature, MINISIGN_KEY_ID_LEN, MinisignAlgorithm,
+    MinisignPublicKey, MinisignSignature, MinisignVerified, blake2b512, decode_base64, decode_hex,
+    decode_hex_zeroizing, encode_base64, encode_hex, generate_keypair, sign_bytes, verify_bytes,
+    verify_minisign_signature,
+};
 pub use detect::{
     DevToolchain, ElevationTool, LinuxDistro, OsKind, PackageManager, PlatformProfile,
     PrivilegeLevel,
@@ -59,7 +67,7 @@ pub use fs_probe::{
 #[cfg(feature = "http-client")]
 pub use http::{
     DEFAULT_USER_AGENT, HttpClientError, HttpMethod, HttpRequestOptions, HttpResponse,
-    HttpStreamSummary, IpCidr, SsrfPolicy, execute as execute_http,
+    HttpStreamSummary, IpCidr, SsrfPolicy, execute as execute_http, is_redirect_host_allowed,
     stream_to_writer as stream_http_to_writer,
 };
 pub use i18n::{Language, detect_language_from_env, detect_system_language};

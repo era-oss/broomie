@@ -17,6 +17,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -329,6 +330,11 @@ pub struct HttpRequestOptions {
     pub https_only: bool,
     pub ssrf_policy: SsrfPolicy,
     pub user_agent: Option<String>,
+    /// Optional allowlist of hosts permitted on HTTP redirect hops (`None` permits any host that
+    /// passes `https_only` and `ssrf_policy`). Entries without a leading dot match exact hosts
+    /// case-insensitively; entries with a leading dot (e.g. `.example.com`) match subdomains
+    /// case-insensitively.
+    pub allowed_redirect_hosts: Option<Vec<String>>,
 }
 
 impl HttpRequestOptions {
@@ -346,6 +352,7 @@ impl HttpRequestOptions {
             https_only: true,
             ssrf_policy: SsrfPolicy::public_only(),
             user_agent: None,
+            allowed_redirect_hosts: None,
         }
     }
 
@@ -363,6 +370,7 @@ impl HttpRequestOptions {
             https_only: true,
             ssrf_policy: SsrfPolicy::public_only(),
             user_agent: None,
+            allowed_redirect_hosts: None,
         }
     }
 }
@@ -423,6 +431,8 @@ pub enum HttpClientError {
         ip: IpAddr,
         reason: String,
     },
+    #[error("HTTP redirect target host `{host}` is not allowed by redirect host policy")]
+    RedirectHostNotAllowed { host: String },
     #[error("DNS resolution failed: {0}")]
     DnsResolutionFailed(String),
     #[error("HTTP request cancelled")]
@@ -444,10 +454,15 @@ pub enum HttpClientError {
 }
 
 #[derive(Debug, Clone)]
-struct SsrfRejection {
-    host: String,
-    ip: IpAddr,
-    reason: String,
+enum ResolverRejection {
+    Ssrf {
+        host: String,
+        ip: IpAddr,
+        reason: String,
+    },
+    RedirectHostNotAllowed {
+        host: String,
+    },
 }
 
 #[derive(Debug)]
@@ -461,17 +476,84 @@ impl fmt::Display for SsrfBlockedMarker {
 
 impl std::error::Error for SsrfBlockedMarker {}
 
+fn normalize_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let without_trailing_dot = unbracketed.strip_suffix('.').unwrap_or(unbracketed);
+    if without_trailing_dot.is_empty()
+        || without_trailing_dot.starts_with('.')
+        || without_trailing_dot.ends_with('.')
+        || without_trailing_dot.contains("..")
+    {
+        return None;
+    }
+    Some(without_trailing_dot.to_ascii_lowercase())
+}
+
+fn match_allowlist_pattern(host_lower: &str, pattern: &str) -> bool {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if let Some(domain_tail) = trimmed.strip_prefix('.') {
+        let domain_tail = domain_tail.strip_suffix('.').unwrap_or(domain_tail);
+        if domain_tail.is_empty()
+            || domain_tail.starts_with('.')
+            || domain_tail.ends_with('.')
+            || domain_tail.contains("..")
+        {
+            return false;
+        }
+        let suffix = format!(".{}", domain_tail.to_ascii_lowercase());
+        host_lower.len() > suffix.len() && host_lower.ends_with(&suffix)
+    } else {
+        let Some(pat_norm) = normalize_host(trimmed) else {
+            return false;
+        };
+        host_lower == pat_norm
+    }
+}
+
+/// Checks whether a redirect target `host` matches at least one entry in `allowed_hosts`.
+///
+/// Entries without a leading dot match exact hosts case-insensitively; entries with a leading
+/// dot (for example `.githubusercontent.com`) match any subdomain case-insensitively without
+/// matching the bare apex domain.
+#[must_use]
+pub fn is_redirect_host_allowed(host: &str, allowed_hosts: &[String]) -> bool {
+    let Some(host_lower) = normalize_host(host) else {
+        return false;
+    };
+    allowed_hosts
+        .iter()
+        .any(|pattern| match_allowlist_pattern(&host_lower, pattern))
+}
+
 #[derive(Debug)]
 struct SsrfSafeResolver {
     policy: SsrfPolicy,
+    allowed_redirect_hosts: Option<Vec<String>>,
+    resolve_count: AtomicUsize,
     inner: DefaultResolver,
-    rejection: Arc<Mutex<Option<SsrfRejection>>>,
+    rejection: Arc<Mutex<Option<ResolverRejection>>>,
 }
 
 impl SsrfSafeResolver {
-    fn new(policy: SsrfPolicy, rejection: Arc<Mutex<Option<SsrfRejection>>>) -> Self {
+    fn new(
+        policy: SsrfPolicy,
+        allowed_redirect_hosts: Option<Vec<String>>,
+        rejection: Arc<Mutex<Option<ResolverRejection>>>,
+    ) -> Self {
         Self {
             policy,
+            allowed_redirect_hosts,
+            resolve_count: AtomicUsize::new(0),
             inner: DefaultResolver::default(),
             rejection,
         }
@@ -485,13 +567,25 @@ impl Resolver for SsrfSafeResolver {
         config: &Config,
         timeout: NextTimeout,
     ) -> Result<ResolvedSocketAddrs, ureq::Error> {
-        let resolved = self.inner.resolve(uri, config, timeout)?;
+        let hop_index = self.resolve_count.fetch_add(1, Ordering::SeqCst);
         let host = uri.host().unwrap_or_default().to_string();
+        if hop_index > 0
+            && let Some(allowed_hosts) = &self.allowed_redirect_hosts
+            && !is_redirect_host_allowed(&host, allowed_hosts)
+        {
+            let msg = format!("redirect host `{host}` is not allowed by redirect host policy");
+            if let Ok(mut guard) = self.rejection.lock() {
+                *guard = Some(ResolverRejection::RedirectHostNotAllowed { host });
+            }
+            return Err(ureq::Error::Other(Box::new(SsrfBlockedMarker(msg))));
+        }
+
+        let resolved = self.inner.resolve(uri, config, timeout)?;
         for addr in &resolved {
             if let Err(reason) = self.policy.check_ip(addr.ip()) {
                 let msg = format!("SSRF blocked `{host}` ({}): {reason}", addr.ip());
                 if let Ok(mut guard) = self.rejection.lock() {
-                    *guard = Some(SsrfRejection {
+                    *guard = Some(ResolverRejection::Ssrf {
                         host,
                         ip: addr.ip(),
                         reason: reason.to_string(),
@@ -542,7 +636,7 @@ fn validate_request_url(url: &str, https_only: bool) -> Result<Uri, HttpClientEr
 type BuiltHttpCall = (
     Agent,
     ureq::http::Request<Vec<u8>>,
-    Arc<Mutex<Option<SsrfRejection>>>,
+    Arc<Mutex<Option<ResolverRejection>>>,
 );
 
 fn build_agent_and_request(opts: &HttpRequestOptions) -> Result<BuiltHttpCall, HttpClientError> {
@@ -583,7 +677,11 @@ fn build_agent_and_request(opts: &HttpRequestOptions) -> Result<BuiltHttpCall, H
     cfg_builder = cfg_builder.user_agent(ua);
 
     let rejection = Arc::new(Mutex::new(None));
-    let resolver = SsrfSafeResolver::new(opts.ssrf_policy.clone(), Arc::clone(&rejection));
+    let resolver = SsrfSafeResolver::new(
+        opts.ssrf_policy.clone(),
+        opts.allowed_redirect_hosts.clone(),
+        Arc::clone(&rejection),
+    );
     let agent = Agent::with_parts(cfg_builder.build(), DefaultConnector::default(), resolver);
 
     let mut req_builder = ureq::http::Request::builder()
@@ -673,7 +771,7 @@ fn collect_headers(response: &ureq::http::Response<ureq::Body>) -> Vec<(String, 
 
 fn map_ureq_error(
     err: ureq::Error,
-    rejection: &Arc<Mutex<Option<SsrfRejection>>>,
+    rejection: &Arc<Mutex<Option<ResolverRejection>>>,
     cancel: &CancellationToken,
 ) -> HttpClientError {
     if cancel.is_cancelled() {
@@ -682,10 +780,13 @@ fn map_ureq_error(
     if let Ok(mut guard) = rejection.lock()
         && let Some(rej) = guard.take()
     {
-        return HttpClientError::SsrfBlocked {
-            host: rej.host,
-            ip: rej.ip,
-            reason: rej.reason,
+        return match rej {
+            ResolverRejection::Ssrf { host, ip, reason } => {
+                HttpClientError::SsrfBlocked { host, ip, reason }
+            }
+            ResolverRejection::RedirectHostNotAllowed { host } => {
+                HttpClientError::RedirectHostNotAllowed { host }
+            }
         };
     }
     match err {
@@ -1132,5 +1233,285 @@ mod tests {
             "expected Cancelled, got {err:?}"
         );
         drop(handle.join());
+    }
+
+    #[test]
+    fn redirect_host_allowlist_matching_rules() {
+        let exact_and_sub = vec![
+            "Objects.GitHubUserContent.COM".to_string(),
+            ".github.com".to_string(),
+            "::1".to_string(),
+        ];
+
+        assert!(is_redirect_host_allowed(
+            "objects.githubusercontent.com",
+            &exact_and_sub
+        ));
+        assert!(is_redirect_host_allowed(
+            "OBJECTS.GITHUBUSERCONTENT.COM.",
+            &exact_and_sub
+        ));
+        assert!(!is_redirect_host_allowed(
+            "sub.objects.githubusercontent.com",
+            &exact_and_sub
+        ));
+
+        assert!(is_redirect_host_allowed(
+            "release.github.com",
+            &exact_and_sub
+        ));
+        assert!(is_redirect_host_allowed(
+            "api.v2.GITHUB.com",
+            &exact_and_sub
+        ));
+        // Leading-dot entry must NOT match the bare apex domain or a suffix-spoofed domain.
+        assert!(!is_redirect_host_allowed("github.com", &exact_and_sub));
+        assert!(!is_redirect_host_allowed("evilgithub.com", &exact_and_sub));
+
+        assert!(is_redirect_host_allowed("[::1]", &exact_and_sub));
+        assert!(is_redirect_host_allowed("::1", &exact_and_sub));
+
+        // Malformed / empty / wildcard-dot entries never match.
+        let invalid = vec![
+            String::new(),
+            ".".to_string(),
+            "..".to_string(),
+            "   ".to_string(),
+            "bad host.com".to_string(),
+        ];
+        assert!(!is_redirect_host_allowed("github.com", &invalid));
+        assert!(!is_redirect_host_allowed("", &exact_and_sub));
+        assert!(!is_redirect_host_allowed(".github.com", &exact_and_sub));
+    }
+
+    #[test]
+    fn redirect_host_allowlist_enforced_across_hops_with_ssrf_preserved() {
+        let Ok(target_listener) = TcpListener::bind("127.0.0.1:0") else {
+            panic!("bind target loopback");
+        };
+        let Ok(target_addr) = target_listener.local_addr() else {
+            panic!("target local_addr");
+        };
+
+        let Ok(hop1_listener) = TcpListener::bind("localhost:0") else {
+            panic!("bind hop1 localhost");
+        };
+        let Ok(hop1_addr) = hop1_listener.local_addr() else {
+            panic!("hop1 local_addr");
+        };
+
+        let Ok(start_listener) = TcpListener::bind("localhost:0") else {
+            panic!("bind start localhost");
+        };
+        let Ok(start_addr) = start_listener.local_addr() else {
+            panic!("start local_addr");
+        };
+
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_srv = Arc::clone(&target_hits);
+
+        // Start server: serves 302 -> `http://127.0.0.1:<target_port>/final` (4 requests).
+        let start_handle = thread::spawn(move || {
+            for _ in 0..4 {
+                if let Ok((mut stream, _)) = start_listener.accept() {
+                    let mut reader = BufReader::new(match stream.try_clone() {
+                        Ok(s) => s,
+                        Err(_) => break,
+                    });
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        if line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        line.clear();
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    drop(stream.write_all(resp.as_bytes()));
+                }
+            }
+        });
+
+        // Target server: returns 200 OK `"redirected-ok"` (2 requests expected: allowed + None).
+        let target_handle = thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = target_listener.accept() {
+                    target_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let mut reader = BufReader::new(match stream.try_clone() {
+                        Ok(s) => s,
+                        Err(_) => break,
+                    });
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        if line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        line.clear();
+                    }
+                    let body = b"redirected-ok";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    drop(stream.write_all(resp.as_bytes()));
+                    drop(stream.write_all(body));
+                }
+            }
+        });
+
+        // 1. Backward compatibility: `allowed_redirect_hosts: None` follows redirect cleanly.
+        let mut default_opts =
+            HttpRequestOptions::get(format!("http://localhost:{}/start", start_addr.port()));
+        default_opts.https_only = false;
+        default_opts.ssrf_policy = SsrfPolicy::allow_local_and_private_lan();
+        let ok_default = execute(&default_opts, &CancellationToken::new())
+            .expect("default None allowlist should follow redirect");
+        assert_eq!(ok_default.status, 200);
+        assert_eq!(ok_default.body, b"redirected-ok");
+        assert_eq!(target_hits.load(Ordering::SeqCst), 1);
+
+        // 2. Approved redirect host (`127.0.0.1`) succeeds even though initial host (`localhost`)
+        //    is not listed in `allowed_redirect_hosts`.
+        let mut allowed_opts =
+            HttpRequestOptions::get(format!("http://localhost:{}/start", start_addr.port()));
+        allowed_opts.https_only = false;
+        allowed_opts.ssrf_policy = SsrfPolicy::allow_local_and_private_lan();
+        allowed_opts.allowed_redirect_hosts = Some(vec!["127.0.0.1".to_string()]);
+        let ok_allowed = execute(&allowed_opts, &CancellationToken::new())
+            .expect("allowlisted redirect target should succeed");
+        assert_eq!(ok_allowed.status, 200);
+        assert_eq!(ok_allowed.body, b"redirected-ok");
+        assert_eq!(target_hits.load(Ordering::SeqCst), 2);
+
+        // 3. Unapproved redirect host fails closed before connecting (`execute`).
+        let mut blocked_opts =
+            HttpRequestOptions::get(format!("http://localhost:{}/start", start_addr.port()));
+        blocked_opts.https_only = false;
+        blocked_opts.ssrf_policy = SsrfPolicy::allow_local_and_private_lan();
+        blocked_opts.allowed_redirect_hosts = Some(vec!["cdn.example.com".to_string()]);
+        let err = execute(&blocked_opts, &CancellationToken::new())
+            .expect_err("unapproved redirect target must fail");
+        assert!(
+            matches!(err, HttpClientError::RedirectHostNotAllowed { ref host } if host == "127.0.0.1"),
+            "expected RedirectHostNotAllowed(127.0.0.1), got {err:?}"
+        );
+        assert_eq!(target_hits.load(Ordering::SeqCst), 2);
+
+        // 4. Empty allowlist blocks all redirect hops in `stream_to_writer` as well.
+        let mut stream_blocked_opts =
+            HttpRequestOptions::get(format!("http://localhost:{}/start", start_addr.port()));
+        stream_blocked_opts.https_only = false;
+        stream_blocked_opts.ssrf_policy = SsrfPolicy::allow_local_and_private_lan();
+        stream_blocked_opts.allowed_redirect_hosts = Some(Vec::new());
+        let mut sink = Vec::new();
+        let err = stream_to_writer(&stream_blocked_opts, &mut sink, &CancellationToken::new())
+            .expect_err("empty redirect allowlist must reject redirect");
+        assert!(
+            matches!(err, HttpClientError::RedirectHostNotAllowed { ref host } if host == "127.0.0.1"),
+            "expected RedirectHostNotAllowed(127.0.0.1), got {err:?}"
+        );
+        assert!(sink.is_empty());
+        assert_eq!(target_hits.load(Ordering::SeqCst), 2);
+
+        // 5. Multi-hop chain: hop 0 (`127.0.0.1`) -> hop 1 (`localhost`, allowed) -> hop 2 (`127.0.0.1`, blocked).
+        let Ok(hop0_listener) = TcpListener::bind("127.0.0.1:0") else {
+            panic!("bind hop0 loopback");
+        };
+        let Ok(hop0_addr) = hop0_listener.local_addr() else {
+            panic!("hop0 local_addr");
+        };
+        let hop0_handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = hop0_listener.accept() {
+                let mut reader = BufReader::new(match stream.try_clone() {
+                    Ok(s) => s,
+                    Err(_) => return,
+                });
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://localhost:{}/hop1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    hop1_addr.port()
+                );
+                drop(stream.write_all(resp.as_bytes()));
+            }
+        });
+        let hop1_handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = hop1_listener.accept() {
+                let mut reader = BufReader::new(match stream.try_clone() {
+                    Ok(s) => s,
+                    Err(_) => return,
+                });
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/hop2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                drop(stream.write_all(resp.as_bytes()));
+            }
+        });
+        let mut chain_opts = HttpRequestOptions::get(format!("http://{hop0_addr}/hop0"));
+        chain_opts.https_only = false;
+        chain_opts.ssrf_policy = SsrfPolicy::allow_local_and_private_lan();
+        chain_opts.allowed_redirect_hosts = Some(vec!["LOCALHOST".to_string()]);
+        let err = execute(&chain_opts, &CancellationToken::new())
+            .expect_err("second redirect hop to non-allowlisted host must fail");
+        assert!(
+            matches!(err, HttpClientError::RedirectHostNotAllowed { ref host } if host == "127.0.0.1"),
+            "expected RedirectHostNotAllowed on hop 2, got {err:?}"
+        );
+        assert_eq!(target_hits.load(Ordering::SeqCst), 2);
+
+        // 6. SsrfPolicy remains enforced even when redirect host IS in `allowed_redirect_hosts`.
+        let Ok(ssrf_hop_listener) = TcpListener::bind("127.0.0.1:0") else {
+            panic!("bind ssrf_hop_listener");
+        };
+        let Ok(ssrf_hop_addr) = ssrf_hop_listener.local_addr() else {
+            panic!("ssrf_hop_addr");
+        };
+        let ssrf_handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = ssrf_hop_listener.accept() {
+                let mut reader = BufReader::new(match stream.try_clone() {
+                    Ok(s) => s,
+                    Err(_) => return,
+                });
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                drop(stream.write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: http://[::1]:1/blocked\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                ));
+            }
+        });
+        let mut ssrf_redirect_opts = HttpRequestOptions::get(format!("http://{ssrf_hop_addr}/go"));
+        ssrf_redirect_opts.https_only = false;
+        ssrf_redirect_opts.ssrf_policy = loopback_cidr_policy(ssrf_hop_addr);
+        ssrf_redirect_opts.allowed_redirect_hosts = Some(vec!["::1".to_string()]);
+        let err = execute(&ssrf_redirect_opts, &CancellationToken::new())
+            .expect_err("SSRF must still block IPv6 loopback on allowlisted redirect host");
+        assert!(
+            matches!(err, HttpClientError::SsrfBlocked { .. }),
+            "expected SsrfBlocked, got {err:?}"
+        );
+
+        drop(start_handle.join());
+        drop(target_handle.join());
+        drop(hop0_handle.join());
+        drop(hop1_handle.join());
+        drop(ssrf_handle.join());
     }
 }

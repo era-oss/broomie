@@ -17,6 +17,7 @@ http-client = ["dep:tokio-util", "dep:ureq"]
 
 [dependencies]
 directories = { workspace = true }
+ed25519-dalek = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sysinfo = { workspace = true }

@@ -125,6 +125,11 @@ thiserror = "2.0.21"
 miette = "7.6.0"
 
 # Security & pure-Rust HTTP/TLS
+ed25519-dalek = { version = "3.0.0", default-features = false, features = [
+  "alloc",
+  "rand_core",
+  "zeroize",
+] }
 ureq = { version = "3.6.0", default-features = false, features = [
   "rustls",
   "platform-verifier",
