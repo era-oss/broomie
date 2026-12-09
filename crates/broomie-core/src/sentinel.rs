@@ -1,7 +1,6 @@
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use broomie_analyzer::uninstaller::parse_macos_info_plist;
 use broomie_analyzer::{
     AppRemnant, AppSource, InstalledApp, RemnantKind, find_app_remnants, list_installed_apps,
 };
@@ -211,9 +210,9 @@ fn synthesize_installed_app(candidate: &SentinelCandidate) -> InstalledApp {
 
     let plist_bundle_id = if is_app_bundle {
         let plist_path = candidate.trigger_path.join("Contents/Info.plist");
-        std::fs::read_to_string(&plist_path)
+        broomie_platform::parse_plist_file(&plist_path)
             .ok()
-            .and_then(|content| parse_cf_bundle_identifier(&content, &candidate.trigger_path))
+            .and_then(|plist| extract_cf_bundle_identifier(&plist))
     } else {
         None
     };
@@ -247,30 +246,12 @@ fn synthesize_installed_app(candidate: &SentinelCandidate) -> InstalledApp {
     }
 }
 
-fn parse_cf_bundle_identifier(plist_content: &str, bundle_path: &Path) -> Option<String> {
-    if let Some(parsed) = parse_macos_info_plist(plist_content, bundle_path) {
-        let stem = bundle_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default();
-        if parsed.identifier != parsed.name && parsed.identifier != stem {
-            return Some(parsed.identifier);
-        }
-        if plist_content.contains("<key>CFBundleIdentifier</key>") {
-            return Some(parsed.identifier);
-        }
-    }
-    let key_tag = "<key>CFBundleIdentifier</key>";
-    let idx = plist_content.find(key_tag)?;
-    let rest = plist_content[idx + key_tag.len()..].trim_start();
-    let after_open = rest.strip_prefix("<string>")?;
-    let end = after_open.find("</string>")?;
-    let val = after_open[..end].trim();
-    if val.is_empty() {
-        None
-    } else {
-        Some(val.to_string())
-    }
+fn extract_cf_bundle_identifier(plist: &broomie_platform::PlistValue) -> Option<String> {
+    plist
+        .get_str("CFBundleIdentifier")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
 }
 
 fn trigger_kind_tag(kind: SentinelTriggerKind) -> &'static str {
@@ -301,6 +282,7 @@ fn format_human_bytes(bytes: u64) -> String {
 #[allow(clippy::expect_used)]
 mod tests {
     use broomie_platform::{OsKind, PrivilegeLevel};
+    use std::path::Path;
     use tempfile::TempDir;
 
     use super::*;

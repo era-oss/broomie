@@ -528,20 +528,11 @@ pub fn verify_signed_cleanup_proposal_at(
     now: DateTime<Utc>,
     cancel: &CancellationToken,
 ) -> Result<VerifiedProposalInspection, BroomieError> {
-    let item_risks = inspect_proposal_safety_risks(guard, &proposal.plan, cancel)?;
-    let hard_blocked_count = item_risks
-        .iter()
-        .filter(|r| r.hard_blocked_reason.is_some())
-        .count();
-    let nested_marker_count = item_risks
-        .iter()
-        .filter(|r| r.has_nested_project_markers())
-        .count();
-
     let mut warnings = Vec::new();
     let expired = now >= proposal.expires_at;
 
-    // 1. Canonical CleanupPlan SHA-256 + proposal BLAKE3 hash + URI validation.
+    // 1. Canonical CleanupPlan SHA-256 + proposal BLAKE3 hash + URI validation
+    //    MUST precede any filesystem walk in `inspect_proposal_safety_risks`.
     let canonical_bytes = canonical_payload_bytes(proposal)?;
     let computed_hash = blake3::hash(&canonical_bytes).to_hex().to_string();
     let expected_uri = format!("{PROPOSAL_URI_PREFIX}{computed_hash}");
@@ -573,15 +564,15 @@ pub fn verify_signed_cleanup_proposal_at(
             status: ProposalVerifyStatus::HashMismatch,
             mac_verified: false,
             expired,
-            hard_blocked_count,
-            nested_marker_count,
-            item_risks,
+            hard_blocked_count: 0,
+            nested_marker_count: 0,
+            item_risks: Vec::new(),
             warnings,
             can_apply: false,
         });
     }
 
-    // 2. Keyed BLAKE3 MAC authentication (fails closed on any invalid or non-empty wrong MAC).
+    // 2. Keyed BLAKE3 MAC authentication (fails closed BEFORE disk inspection).
     let device_key = load_proposal_device_key(paths)?;
     let provided_mac_norm = proposal.signature_mac_hex.trim().to_ascii_lowercase();
     let mut mac_verified = false;
@@ -643,6 +634,31 @@ pub fn verify_signed_cleanup_proposal_at(
         ProposalVerifyStatus::SignatureMismatch
     };
 
+    if matches!(status, ProposalVerifyStatus::SignatureMismatch) {
+        return Ok(VerifiedProposalInspection {
+            proposal: proposal.clone(),
+            status,
+            mac_verified: false,
+            expired,
+            hard_blocked_count: 0,
+            nested_marker_count: 0,
+            item_risks: Vec::new(),
+            warnings,
+            can_apply: false,
+        });
+    }
+
+    // 3. Only cryptographically intact proposals trigger SafetyGuard disk risk walks.
+    let item_risks = inspect_proposal_safety_risks(guard, &proposal.plan, cancel)?;
+    let hard_blocked_count = item_risks
+        .iter()
+        .filter(|r| r.hard_blocked_reason.is_some())
+        .count();
+    let nested_marker_count = item_risks
+        .iter()
+        .filter(|r| r.has_nested_project_markers())
+        .count();
+
     if hard_blocked_count > 0 {
         warnings.push(format!(
             "{hard_blocked_count} proposal item(s) blocked by SafetyGuard hard floor."
@@ -696,6 +712,7 @@ mod tests {
     use crate::plan::build_cleanup_plan;
     #[cfg(unix)]
     use crate::safety::clean_item_from_hygiene_path;
+    use broomie_platform::PrivilegeLevel;
     use tempfile::TempDir;
 
     #[test]
@@ -725,5 +742,61 @@ mod tests {
             );
             assert!(basket[1].is_dir, "real directory must have is_dir == true");
         }
+    }
+
+    #[test]
+    fn tampered_proposal_skips_safety_disk_inspection() {
+        let tmp = TempDir::new().expect("tempdir");
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).expect("mkdir home");
+        let paths = StandardPaths::for_home(home.clone());
+        ensure_proposal_device_key(&paths).expect("device key");
+        let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+
+        // Create a directory containing a nested `.git` marker that `inspect_proposal_safety_risks`
+        // would record in `nested_marker_count` if disk walking were reached.
+        let project_dir = home.join("project_with_git");
+        fs::create_dir_all(project_dir.join(".git")).expect("mkdir .git");
+        let mut item = clean_item_from_hygiene_path(&project_dir, false);
+        item.selected_by_default = true;
+        let plan = build_cleanup_plan(ScanProfile::Quick, DeletionMode::Trash, vec![item])
+            .expect("build plan");
+        let mut proposal = build_signed_cleanup_proposal(
+            &paths,
+            plan,
+            DeletionMode::Trash,
+            "test",
+            "Verify order test",
+            PROPOSAL_DEFAULT_TTL_SECS,
+        )
+        .expect("build signed proposal");
+
+        // Case 1: Bad signature MAC -> SignatureMismatch with zero disk risk inspection.
+        proposal.signature_mac_hex = "00".repeat(32);
+        let mac_fail = verify_signed_cleanup_proposal(
+            &paths,
+            &guard,
+            &proposal,
+            None,
+            &CancellationToken::new(),
+        )
+        .expect("verify mac mismatch");
+        assert_eq!(mac_fail.status, ProposalVerifyStatus::SignatureMismatch);
+        assert!(mac_fail.item_risks.is_empty());
+        assert_eq!(mac_fail.nested_marker_count, 0);
+
+        // Case 2: Tampered plan_sha256 -> HashMismatch with zero disk risk inspection.
+        proposal.plan.plan_sha256 = "ff".repeat(32);
+        let hash_fail = verify_signed_cleanup_proposal(
+            &paths,
+            &guard,
+            &proposal,
+            None,
+            &CancellationToken::new(),
+        )
+        .expect("verify hash mismatch");
+        assert_eq!(hash_fail.status, ProposalVerifyStatus::HashMismatch);
+        assert!(hash_fail.item_risks.is_empty());
+        assert_eq!(hash_fail.nested_marker_count, 0);
     }
 }

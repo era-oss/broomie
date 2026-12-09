@@ -1,9 +1,11 @@
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, ToSocketAddrs};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+#[cfg(test)]
+use std::process::{Command, Stdio};
 
 use broomie_analyzer::{
     BatchUninstallItem, FilenameSanitizeOptions, FilenameSanitizeReport, MachineBundle,
@@ -29,7 +31,7 @@ use broomie_monitor::{
 };
 use broomie_platform::{
     FileLockHolder, FileLockReport, ProcessInspector, StandardPaths, compute_protected_ancestors,
-    inspect_file_locks_userspace, pick_window_target, sha256_hex,
+    inspect_file_locks_userspace, pick_window_target,
 };
 use broomie_recovery::{
     ConflictPolicy, QUARANTINE_CIPHER_SUITE, QuarantineMetadata, QuarantineRestoreRequest,
@@ -45,7 +47,7 @@ use crate::error::BroomieError;
 use crate::events::{CoreEvent, DatasetPackKind, DatasetStatusEntry};
 use crate::explainer::{ExplainerKind, explain_entity};
 use crate::sleep_mode::{list_app_sleep_states, sleep_app, wake_app};
-use crate::update::validate_https_url;
+use crate::update::{Sha256Hasher, validate_https_url};
 
 use super::{RealCoreBackend, open_storage_ro_graceful};
 
@@ -317,46 +319,110 @@ fn ensure_safe_data_subdir(paths: &StandardPaths) -> Result<PathBuf, BroomieErro
     Ok(data_subdir)
 }
 
-fn write_atomic_dataset_bytes(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<(), BroomieError> {
-    if let Ok(meta) = std::fs::symlink_metadata(dest)
-        && meta.file_type().is_symlink()
-    {
+fn build_dataset_http_options(url: &str) -> broomie_platform::http::HttpRequestOptions {
+    let mut opts = broomie_platform::http::HttpRequestOptions::get(url.trim());
+    opts.timeout = Duration::from_secs(60);
+    opts.connect_timeout = Some(Duration::from_secs(10));
+    opts.max_response_bytes = MAX_DATASET_PACK_BYTES;
+    opts.max_redirects = 5;
+    opts.https_only = true;
+    opts.ssrf_policy = broomie_platform::http::SsrfPolicy::public_only();
+    opts
+}
+
+struct DatasetHashingWriter<'a, W: std::io::Write> {
+    inner: &'a mut W,
+    hasher: Sha256Hasher,
+    bytes: u64,
+}
+
+impl<W: std::io::Write> std::io::Write for DatasetHashingWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.write_all(buf)?;
+        self.hasher.update(buf);
+        self.bytes = self.bytes.saturating_add(buf.len() as u64);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn stream_local_dataset_hashing<W: std::io::Write>(
+    src_path: &Path,
+    dest: &mut W,
+) -> Result<(u64, String), BroomieError> {
+    use std::io::Read;
+
+    let meta = std::fs::symlink_metadata(src_path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_DATASET_PACK_BYTES {
         return Err(BroomieError::Other(format!(
-            "refusing to overwrite symlinked dataset '{}'",
-            dest.display()
+            "invalid local dataset file '{}'",
+            src_path.display()
         )));
     }
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".dataset-staging-")
-        .tempfile_in(dir)?;
-    std::io::Write::write_all(&mut tmp, bytes)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(dest).map_err(|e| BroomieError::Io(e.error))?;
-    Ok(())
+    let mut file = std::fs::File::open(src_path)?;
+    let mut writer = DatasetHashingWriter {
+        inner: dest,
+        hasher: Sha256Hasher::new(),
+        bytes: 0,
+    };
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if writer.bytes.saturating_add(n as u64) > MAX_DATASET_PACK_BYTES {
+                    return Err(BroomieError::Other(format!(
+                        "local dataset exceeds {} MiB safety limit",
+                        MAX_DATASET_PACK_BYTES / (1024 * 1024)
+                    )));
+                }
+                std::io::Write::write_all(&mut writer, &buf[..n])?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(BroomieError::Io(err)),
+        }
+    }
+    std::io::Write::flush(&mut writer)?;
+    if writer.bytes == 0 {
+        return Err(BroomieError::Other(
+            "local dataset file returned empty body".to_string(),
+        ));
+    }
+    Ok((writer.bytes, writer.hasher.finalize_hex()))
 }
 
-fn build_dataset_curl_args(url: &str) -> Vec<String> {
-    vec![
-        "--silent".to_string(),
-        "--show-error".to_string(),
-        "--fail".to_string(),
-        "--location".to_string(),
-        "--proto".to_string(),
-        "=https".to_string(),
-        "--proto-redir".to_string(),
-        "=https".to_string(),
-        "--globoff".to_string(),
-        "--max-redirs".to_string(),
-        "5".to_string(),
-        "--max-time".to_string(),
-        "60".to_string(),
-        "--max-filesize".to_string(),
-        MAX_DATASET_PACK_BYTES.to_string(),
-        "--".to_string(),
-        url.trim().to_string(),
-    ]
+fn stream_dataset_http_hashing<W: std::io::Write>(
+    url: &str,
+    dest: &mut W,
+    cancel: &CancellationToken,
+) -> Result<(u64, String), BroomieError> {
+    validate_https_url(url, "dataset pack")?;
+    let opts = build_dataset_http_options(url);
+    let mut writer = DatasetHashingWriter {
+        inner: dest,
+        hasher: Sha256Hasher::new(),
+        bytes: 0,
+    };
+    let summary =
+        broomie_platform::http::stream_to_writer(&opts, &mut writer, cancel).map_err(|err| {
+            match err {
+                broomie_platform::http::HttpClientError::Cancelled => BroomieError::Cancelled,
+                broomie_platform::http::HttpClientError::Io(io_err) => BroomieError::Io(io_err),
+                other => BroomieError::Other(format!("dataset download failed: {other}")),
+            }
+        })?;
+    if summary.bytes_written == 0 {
+        return Err(BroomieError::Other(
+            "dataset download returned empty body".to_string(),
+        ));
+    }
+    Ok((summary.bytes_written, writer.hasher.finalize_hex()))
 }
 
+#[cfg(test)]
 pub(crate) fn read_bounded_child_stdout(
     mut child: std::process::Child,
     max_bytes: u64,
@@ -433,22 +499,6 @@ pub(crate) fn read_bounded_child_stdout(
         return Err(BroomieError::Other(format!("{label} returned empty body")));
     }
     Ok(out)
-}
-
-fn download_dataset_curl_sync(url: &str) -> Result<Vec<u8>, BroomieError> {
-    validate_https_url(url, "dataset pack")?;
-    let args = build_dataset_curl_args(url);
-    let child = Command::new("curl")
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            BroomieError::Other(format!("failed to invoke curl for dataset download: {e}"))
-        })?;
-
-    read_bounded_child_stdout(child, MAX_DATASET_PACK_BYTES, "dataset download")
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -1639,16 +1689,15 @@ impl RealCoreBackend {
                 None => None,
             };
 
-            let bytes = match (local_path, url) {
+            let data_dir = ensure_safe_data_subdir(&paths)?;
+            let mut staged = tempfile::Builder::new()
+                .prefix(".dataset-staging-")
+                .tempfile_in(&data_dir)?;
+            let cancel = CancellationToken::new();
+
+            let (byte_len, actual_sha256) = match (local_path, url) {
                 (Some(src_path), _) => {
-                    let meta = std::fs::symlink_metadata(&src_path)?;
-                    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_DATASET_PACK_BYTES {
-                        return Err(BroomieError::Other(format!(
-                            "invalid local dataset file '{}'",
-                            src_path.display()
-                        )));
-                    }
-                    std::fs::read(&src_path)?
+                    stream_local_dataset_hashing(&src_path, staged.as_file_mut())?
                 }
                 (None, Some(remote_url)) => {
                     if expected_norm.is_none() {
@@ -1657,7 +1706,7 @@ impl RealCoreBackend {
                                 .to_string(),
                         ));
                     }
-                    download_dataset_curl_sync(&remote_url)?
+                    stream_dataset_http_hashing(&remote_url, staged.as_file_mut(), &cancel)?
                 }
                 (None, None) => {
                     return Err(BroomieError::Other(
@@ -1666,26 +1715,42 @@ impl RealCoreBackend {
                 }
             };
 
-            if let Some(ref exp) = expected_norm {
-                let actual = sha256_hex(&bytes);
-                if actual != *exp {
-                    return Err(BroomieError::Other(format!(
-                        "dataset SHA-256 verification failed: expected {exp}, got {actual}"
-                    )));
-                }
+            if let Some(ref exp) = expected_norm
+                && actual_sha256 != *exp
+            {
+                return Err(BroomieError::Other(format!(
+                    "dataset SHA-256 verification failed: expected {exp}, got {actual_sha256}"
+                )));
             }
 
             match kind {
                 DatasetPackKind::Winapp2Ini => {
-                    let text = String::from_utf8(bytes).map_err(|e| {
+                    const MAX_WINAPP2_INI_BYTES: u64 = 16 * 1024 * 1024;
+                    if byte_len > MAX_WINAPP2_INI_BYTES {
+                        return Err(BroomieError::Other(format!(
+                            "Winapp2.ini exceeds {} MiB limit",
+                            MAX_WINAPP2_INI_BYTES / (1024 * 1024)
+                        )));
+                    }
+                    let text = std::fs::read_to_string(staged.path()).map_err(|e| {
                         BroomieError::Other(format!("Winapp2.ini must be valid UTF-8: {e}"))
                     })?;
                     verify_and_install_winapp2_pack(&paths, &text, expected_norm.as_deref(), false)?;
                 }
                 DatasetPackKind::GeoIpCountryMmdb | DatasetPackKind::GeoIpAsnMmdb => {
-                    let data_dir = ensure_safe_data_subdir(&paths)?;
                     let dest = data_dir.join(dataset_filename(kind));
-                    write_atomic_dataset_bytes(&data_dir, &dest, &bytes)?;
+                    if let Ok(meta) = std::fs::symlink_metadata(&dest)
+                        && meta.file_type().is_symlink()
+                    {
+                        return Err(BroomieError::Other(format!(
+                            "refusing to overwrite symlinked dataset '{}'",
+                            dest.display()
+                        )));
+                    }
+                    staged.as_file().sync_all()?;
+                    staged
+                        .persist(&dest)
+                        .map_err(|e| BroomieError::Io(e.error))?;
                     if let Err(err) = MmdbReader::open(&dest) {
                         drop(std::fs::remove_file(&dest));
                         return Err(BroomieError::Other(format!(
@@ -1694,10 +1759,20 @@ impl RealCoreBackend {
                     }
                 }
                 DatasetPackKind::NsrlBloomFilter => {
-                    let data_dir = ensure_safe_data_subdir(&paths)?;
                     let dest = data_dir.join(dataset_filename(kind));
-                    write_atomic_dataset_bytes(&data_dir, &dest, &bytes)?;
-                    if let Err(err) = broomie_recovery::NsrlBloomFilter::from_bytes(&bytes) {
+                    if let Ok(meta) = std::fs::symlink_metadata(&dest)
+                        && meta.file_type().is_symlink()
+                    {
+                        return Err(BroomieError::Other(format!(
+                            "refusing to overwrite symlinked dataset '{}'",
+                            dest.display()
+                        )));
+                    }
+                    staged.as_file().sync_all()?;
+                    staged
+                        .persist(&dest)
+                        .map_err(|e| BroomieError::Io(e.error))?;
+                    if let Err(err) = broomie_recovery::NsrlBloomFilter::load_from_path(&dest) {
                         drop(std::fs::remove_file(&dest));
                         return Err(BroomieError::Other(format!(
                             "installed NSRL Bloom filter failed validation and was removed: {err}"
@@ -1813,48 +1888,8 @@ pub(crate) fn validate_trigger_webhook_url(
     Ok((trimmed.to_string(), host, port))
 }
 
-fn resolve_verified_webhook_ip(host: &str, port: u16) -> Result<IpAddr, BroomieError> {
-    if let Ok(ip) = host.trim_end_matches('.').parse::<IpAddr>() {
-        if is_local_or_private_ip(ip) {
-            return Err(BroomieError::Other(format!(
-                "refusing SSRF-blocked webhook IP `{ip}`"
-            )));
-        }
-        return Ok(ip);
-    }
-    let mut addrs = (host, port).to_socket_addrs().map_err(|err| {
-        BroomieError::Other(format!(
-            "failed resolving trigger webhook host `{host}`: {err}"
-        ))
-    })?;
-    let mut first_ip: Option<IpAddr> = None;
-    for sock in addrs.by_ref() {
-        let ip = sock.ip();
-        if is_local_or_private_ip(ip) {
-            return Err(BroomieError::Other(format!(
-                "refusing DNS-resolved SSRF-blocked IP `{ip}` for webhook host `{host}`"
-            )));
-        }
-        if first_ip.is_none() {
-            first_ip = Some(ip);
-        }
-    }
-    first_ip.ok_or_else(|| {
-        BroomieError::Other(format!(
-            "trigger webhook host `{host}` resolved to zero addresses"
-        ))
-    })
-}
-
 fn dispatch_trigger_webhook_sync(url: &str, alert: &TriggerAlertEvent) -> Result<(), BroomieError> {
-    use std::io::Write;
-
-    let (norm_url, host, port) = validate_trigger_webhook_url(url)?;
-    let verified_ip = resolve_verified_webhook_ip(&host, port)?;
-    let resolve_pin = match verified_ip {
-        IpAddr::V6(v6) => format!("{host}:{port}:[{v6}]"),
-        IpAddr::V4(v4) => format!("{host}:{port}:{v4}"),
-    };
+    let (norm_url, _host, _port) = validate_trigger_webhook_url(url)?;
     let payload = serde_json::json!({
         "event": "broomie_trigger",
         "id": alert.id,
@@ -1870,43 +1905,24 @@ fn dispatch_trigger_webhook_sync(url: &str, alert: &TriggerAlertEvent) -> Result
     let body = serde_json::to_vec(&payload)
         .map_err(|e| BroomieError::Other(format!("failed serializing webhook payload: {e}")))?;
 
-    let mut child = Command::new("curl")
-        .args([
-            "--silent",
-            "--show-error",
-            "--fail",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--max-redirs",
-            "0",
-            "--globoff",
-            "--connect-timeout",
-            "3",
-            "--max-time",
-            "5",
-            "--resolve",
-            &resolve_pin,
-            "-H",
-            "Content-Type: application/json",
-            "--data-binary",
-            "@-",
-            "--",
-            &norm_url,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|err| BroomieError::Other(format!("failed spawning curl for webhook: {err}")))?;
+    let mut opts = broomie_platform::http::HttpRequestOptions::post(norm_url, body);
+    opts.headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+    opts.timeout = Duration::from_secs(5);
+    opts.connect_timeout = Some(Duration::from_secs(3));
+    opts.max_redirects = 0;
+    opts.https_only = true;
+    opts.ssrf_policy = broomie_platform::http::SsrfPolicy::public_only();
+    opts.max_response_bytes = 4096;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        drop(stdin.write_all(&body));
+    let resp = broomie_platform::http::execute(&opts, &CancellationToken::new())
+        .map_err(|err| BroomieError::Other(format!("trigger webhook dispatch failed: {err}")))?;
+    if !(200..300).contains(&resp.status) {
+        return Err(BroomieError::Other(format!(
+            "trigger webhook returned HTTP {}",
+            resp.status
+        )));
     }
-    let out = read_bounded_child_stdout(child, 4096, "trigger webhook")
-        .map_err(|_| BroomieError::Other("trigger webhook dispatch failed".to_string()));
-    out.map(|_| ())
+    Ok(())
 }
 
 async fn dispatch_fired_trigger_alerts(alerts: &[TriggerAlertEvent]) {
@@ -1963,31 +1979,19 @@ async fn dispatch_fired_trigger_alerts(alerts: &[TriggerAlertEvent]) {
 }
 
 fn fetch_public_ip_https_sync() -> Option<String> {
-    let child = Command::new("curl")
-        .args([
-            "--silent",
-            "--fail",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--max-redirs",
-            "2",
-            "--globoff",
-            "--connect-timeout",
-            "2",
-            "--max-time",
-            "3",
-            "--",
-            "https://api.ipify.org",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let bytes = read_bounded_child_stdout(child, 64, "public_ip probe").ok()?;
-    let ip_str = String::from_utf8(bytes).ok()?;
+    let mut opts = broomie_platform::http::HttpRequestOptions::get("https://api.ipify.org");
+    opts.timeout = Duration::from_secs(3);
+    opts.connect_timeout = Some(Duration::from_secs(2));
+    opts.max_redirects = 2;
+    opts.https_only = true;
+    opts.ssrf_policy = broomie_platform::http::SsrfPolicy::public_only();
+    opts.max_response_bytes = 64;
+
+    let resp = broomie_platform::http::execute(&opts, &CancellationToken::new()).ok()?;
+    if !(200..300).contains(&resp.status) {
+        return None;
+    }
+    let ip_str = String::from_utf8(resp.body).ok()?;
     let trimmed = ip_str.trim();
     let parsed = trimmed.parse::<IpAddr>().ok()?;
     if is_local_or_private_ip(parsed) {
@@ -2002,19 +2006,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dataset_curl_args_enforce_https_redirects_and_globoff() {
-        let args = build_dataset_curl_args("https://example.com/pack.bin?a=1");
-        assert!(args.windows(2).any(|w| w == ["--proto", "=https"]));
-        assert!(args.windows(2).any(|w| w == ["--proto-redir", "=https"]));
-        assert!(args.iter().any(|a| a == "--globoff"));
-        assert!(args.windows(2).any(|w| w == ["--max-redirs", "5"]));
+    fn dataset_http_options_enforce_https_ssrf_and_byte_cap() {
+        let opts = build_dataset_http_options("https://example.com/pack.bin?a=1");
+        assert!(opts.https_only);
+        assert_eq!(opts.max_redirects, 5);
+        assert_eq!(opts.max_response_bytes, MAX_DATASET_PACK_BYTES);
         assert_eq!(
-            args.iter().rev().take(2).collect::<Vec<_>>(),
-            vec![
-                &"https://example.com/pack.bin?a=1".to_string(),
-                &"--".to_string()
-            ]
+            opts.ssrf_policy,
+            broomie_platform::http::SsrfPolicy::public_only()
         );
+        assert_eq!(opts.url, "https://example.com/pack.bin?a=1");
     }
 
     #[cfg(unix)]

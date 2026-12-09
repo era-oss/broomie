@@ -3,8 +3,8 @@
 //! Covers:
 //! 1. `cargo metadata --offline --locked --no-deps --format-version 1` + direct root `Cargo.toml`
 //!    and `Cargo.lock` parsing: 13 workspace crates at `version = "1.0.0"` and
-//!    `license = "GPL-3.0-only"`, 0 HTTP/TLS client crates (`reqwest`, `hyper`, `ureq`, `rustls`,
-//!    `native-tls`), 0 unapproved git deps (only `https://github.com/anomalyco/rune` pinned to
+//!    `license = "GPL-3.0-only"`, only the approved pure-Rust `ureq` + `rustls` HTTP/TLS stack
+//!    (no `reqwest`, `hyper`, `native-tls`, `tokio-rustls`, or `curl`), 0 unapproved git deps (only `https://github.com/anomalyco/rune` pinned to
 //!    `rev = "18266e2165cdf532dfdec35de9068624e33abec4"`), and 0 unexpected path deps.
 //! 2. `rules/` and `rules/data/` size bounds (`< 2 * 1024 * 1024` bytes each), parsing every
 //!    `.toml` under `rules/`, validating `rules/data/services_ports.tsv` (`>= 6000` rows),
@@ -55,13 +55,11 @@ const EXPECTED_WORKSPACE_CRATES: [&str; 13] = [
     "broomie-tui",
 ];
 
-const FORBIDDEN_HTTP_TLS_CRATES: [&str; 13] = [
+const FORBIDDEN_HTTP_TLS_CRATES: [&str; 11] = [
     "reqwest",
     "hyper",
     "hyper-util",
     "hyper-tls",
-    "ureq",
-    "rustls",
     "native-tls",
     "tokio-rustls",
     "tokio-native-tls",

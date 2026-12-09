@@ -22,7 +22,6 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use broomie_platform::{OsKind, PlatformProfile, StandardPaths};
@@ -33,12 +32,13 @@ use crate::error::BroomieError;
 use crate::macos_signing::UpdateSigningOutcome;
 #[cfg(target_os = "macos")]
 use crate::macos_signing::{MacosSigningKind, UpdateSigningPlan};
+#[cfg(target_os = "macos")]
+use crate::update::run_bounded_binary_command;
 use crate::update::{
     InstallPackaging, ReleaseAsset, Sha256Hasher, UpdateApplyResult, UpdateCheckResult,
     UpdatePackage, atomic_swap_binary_with_rollback, atomic_swap_file_from_path,
     detect_install_packaging_with, extract_binary_from_archive_bytes, is_newer_version,
-    parse_sha256_checksum, read_bounded_bytes, run_bounded_binary_command, sha256_hex_matches,
-    strip_v_prefix, validate_https_url,
+    parse_sha256_checksum, sha256_hex_matches, strip_v_prefix, validate_https_url,
 };
 
 /// Default `CFBundleIdentifier` of `Broomie.app` (see `scripts/release/package-macos-dmg.sh`).
@@ -1055,47 +1055,71 @@ pub fn verify_download(
     Ok(())
 }
 
-fn curl_args(url: &str, max_time_secs: u64, max_bytes: u64) -> Vec<String> {
-    vec![
-        "-fsSL".to_string(),
-        "--proto".to_string(),
-        "=https".to_string(),
-        "--proto-redir".to_string(),
-        "=https".to_string(),
-        "--tlsv1.2".to_string(),
-        "--connect-timeout".to_string(),
-        "15".to_string(),
-        "--retry".to_string(),
-        "3".to_string(),
-        "--retry-delay".to_string(),
-        "2".to_string(),
-        "--globoff".to_string(),
-        "--max-time".to_string(),
-        max_time_secs.to_string(),
-        "--speed-limit".to_string(),
-        "1024".to_string(),
-        "--speed-time".to_string(),
-        "60".to_string(),
-        "--max-filesize".to_string(),
-        max_bytes.to_string(),
-        "-H".to_string(),
-        "User-Agent: broomie-self-update".to_string(),
-        "--".to_string(),
-        url.to_string(),
-    ]
+struct HashingProgressWriter<'a, W: Write> {
+    inner: &'a mut W,
+    hasher: Sha256Hasher,
+    total_bytes: u64,
+    expected_size: Option<u64>,
+    last_emit: Option<Instant>,
+    on_progress: &'a mut dyn FnMut(UpdateProgress),
+}
+
+impl<W: Write> Write for HashingProgressWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.write_all(buf)?;
+        self.hasher.update(buf);
+        self.total_bytes = self.total_bytes.saturating_add(buf.len() as u64);
+        if self
+            .last_emit
+            .is_none_or(|t| t.elapsed() >= PROGRESS_EMIT_INTERVAL)
+        {
+            self.last_emit = Some(Instant::now());
+            (self.on_progress)(UpdateProgress {
+                stage: UpdateStage::Downloading,
+                downloaded_bytes: self.total_bytes,
+                total_bytes: self.expected_size,
+                detail: String::new(),
+            });
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn map_update_http_err(err: broomie_platform::http::HttpClientError) -> BroomieError {
+    match err {
+        broomie_platform::http::HttpClientError::Cancelled => BroomieError::Cancelled,
+        broomie_platform::http::HttpClientError::Io(io_err) => BroomieError::Io(io_err),
+        other => BroomieError::CommandFailed {
+            program: "http".to_string(),
+            reason: other.to_string(),
+        },
+    }
 }
 
 fn fetch_expected_sha256(sha256_url: &str, asset_name: &str) -> Result<String, BroomieError> {
     validate_https_url(sha256_url, "sha256")?;
-    let args = curl_args(sha256_url, 30, CHECKSUM_DOC_MAX_BYTES as u64);
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let bytes = run_bounded_binary_command(
-        "curl",
-        &arg_refs,
-        Duration::from_secs(35),
-        CHECKSUM_DOC_MAX_BYTES,
-    )?;
-    let text = String::from_utf8_lossy(&bytes);
+    let mut opts = broomie_platform::http::HttpRequestOptions::get(sha256_url);
+    opts.timeout = Duration::from_secs(30);
+    opts.connect_timeout = Some(Duration::from_secs(15));
+    opts.max_response_bytes = CHECKSUM_DOC_MAX_BYTES as u64;
+    opts.max_redirects = 5;
+    opts.https_only = true;
+    opts.ssrf_policy = broomie_platform::http::SsrfPolicy::public_only();
+    opts.user_agent = Some("broomie-self-update".to_string());
+
+    let cancel = CancellationToken::new();
+    let resp = broomie_platform::http::execute(&opts, &cancel).map_err(map_update_http_err)?;
+    if !(200..300).contains(&resp.status) {
+        return Err(BroomieError::CommandFailed {
+            program: "http".to_string(),
+            reason: format!("checksum fetch returned HTTP {}", resp.status),
+        });
+    }
+    let text = String::from_utf8_lossy(&resp.body);
     parse_sha256_checksum(&text, asset_name).ok_or_else(|| {
         BroomieError::Other(format!(
             "checksum document at `{sha256_url}` has no valid SHA-256 digest for `{asset_name}`; refusing unverified update"
@@ -1103,7 +1127,7 @@ fn fetch_expected_sha256(sha256_url: &str, asset_name: &str) -> Result<String, B
     })
 }
 
-/// Streams `url` into `dest` via `curl` (HTTPS-only, allowlisted host), reporting progress and
+/// Streams `url` into `dest` via pure-Rust HTTPS (`broomie_platform::http`), reporting progress and
 /// honoring `cancel`. Returns `(bytes, sha256_hex)` of what was written.
 fn stream_download(
     url: &str,
@@ -1113,122 +1137,33 @@ fn stream_download(
     on_progress: &mut dyn FnMut(UpdateProgress),
 ) -> Result<(u64, String), BroomieError> {
     validate_https_url(url, "asset")?;
-    let args = curl_args(url, DOWNLOAD_MAX_TIME_SECS, MAX_SELF_UPDATE_DOWNLOAD_BYTES);
-    let mut child = Command::new("curl")
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| BroomieError::CommandFailed {
-            program: "curl".to_string(),
-            reason: e.to_string(),
-        })?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| BroomieError::CommandFailed {
-            program: "curl".to_string(),
-            reason: "missing stdout pipe".to_string(),
-        })?;
-    let stderr = child.stderr.take();
+    let mut opts = broomie_platform::http::HttpRequestOptions::get(url);
+    opts.timeout = Duration::from_secs(DOWNLOAD_MAX_TIME_SECS);
+    opts.connect_timeout = Some(Duration::from_secs(15));
+    opts.max_response_bytes = MAX_SELF_UPDATE_DOWNLOAD_BYTES;
+    opts.max_redirects = 5;
+    opts.https_only = true;
+    opts.ssrf_policy = broomie_platform::http::SsrfPolicy::public_only();
+    opts.user_agent = Some("broomie-self-update".to_string());
+
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(dest)?;
 
-    let done = AtomicBool::new(false);
-    let abort = AtomicBool::new(false);
-    let started = Instant::now();
-    let hard_timeout = Duration::from_secs(DOWNLOAD_MAX_TIME_SECS + 30);
-
-    let (copy_res, wait_res, stderr_bytes) = std::thread::scope(|scope| {
-        let err_handle = scope.spawn(move || read_bounded_bytes(stderr, 64 * 1024));
-        let done_ref = &done;
-        let abort_ref = &abort;
-        let child_ref = &mut child;
-        let watch_handle = scope.spawn(move || {
-            loop {
-                if cancel.is_cancelled()
-                    || abort_ref.load(Ordering::Acquire)
-                    || started.elapsed() >= hard_timeout
-                {
-                    if let Err(err) = child_ref.kill() {
-                        tracing::debug!(%err, "failed killing cancelled update download");
-                    }
-                    return child_ref.wait();
-                }
-                match child_ref.try_wait() {
-                    Ok(Some(status)) => return Ok(status),
-                    Ok(None) => {}
-                    Err(err) => return Err(err),
-                }
-                if done_ref.load(Ordering::Acquire) {
-                    if abort_ref.load(Ordering::Acquire)
-                        && let Err(err) = child_ref.kill()
-                    {
-                        tracing::debug!(%err, "failed killing aborted update download");
-                    }
-                    return child_ref.wait();
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        });
-
-        let mut last_emit: Option<Instant> = None;
-        let mut on_bytes = |bytes: u64| {
-            let due = last_emit.is_none_or(|t| t.elapsed() >= PROGRESS_EMIT_INTERVAL);
-            if due {
-                last_emit = Some(Instant::now());
-                on_progress(UpdateProgress {
-                    stage: UpdateStage::Downloading,
-                    downloaded_bytes: bytes,
-                    total_bytes: expected_size,
-                    detail: String::new(),
-                });
-            }
-        };
-        let copy_res = copy_hashing(
-            stdout,
-            &mut file,
-            MAX_SELF_UPDATE_DOWNLOAD_BYTES,
-            cancel,
-            &mut on_bytes,
-        );
-        if copy_res.is_err() {
-            // Abort reading (limit exceeded / cancelled / I/O error): have the watcher kill curl.
-            abort.store(true, Ordering::Release);
-        }
-        done.store(true, Ordering::Release);
-        let wait_res = watch_handle.join();
-        let (err_bytes, _) = err_handle.join().unwrap_or_default();
-        (copy_res, wait_res, err_bytes)
-    });
-
-    if cancel.is_cancelled() {
-        return Err(BroomieError::Cancelled);
-    }
-    let (bytes, digest) = copy_res?;
-    let status = match wait_res {
-        Ok(Ok(status)) => status,
-        Ok(Err(err)) => return Err(BroomieError::Io(err)),
-        Err(_) => {
-            return Err(BroomieError::Other(
-                "update download watcher thread panicked".to_string(),
-            ));
-        }
+    let mut writer = HashingProgressWriter {
+        inner: &mut file,
+        hasher: Sha256Hasher::new(),
+        total_bytes: 0,
+        expected_size,
+        last_emit: None,
+        on_progress,
     };
-    if !status.success() {
-        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
-        return Err(BroomieError::CommandFailed {
-            program: "curl".to_string(),
-            reason: if stderr.is_empty() {
-                format!("download failed with status {status}")
-            } else {
-                stderr
-            },
-        });
-    }
+
+    let summary = broomie_platform::http::stream_to_writer(&opts, &mut writer, cancel)
+        .map_err(map_update_http_err)?;
+    let bytes = summary.bytes_written;
+    let digest = writer.hasher.finalize_hex();
     file.sync_all()?;
     on_progress(UpdateProgress {
         stage: UpdateStage::Downloading,
@@ -1705,38 +1640,31 @@ fn run_homebrew_upgrade(formula: &str, cancel: &CancellationToken) -> Result<(),
 // macOS `.app` bundle helpers (pure helpers are cross-platform so they stay unit-testable).
 // ---------------------------------------------------------------------------------------------
 
-fn xml_unescape(raw: &str) -> String {
-    raw.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
+/// Returns every string value associated with `key` in a binary or XML plist.
+pub fn plist_string_values_bytes(plist_bytes: &[u8], key: &str) -> Vec<String> {
+    let Ok(val) = broomie_platform::parse_plist_bytes(plist_bytes) else {
+        return Vec::new();
+    };
+    val.find_all_strings_for_key(key)
 }
 
 /// Returns every `<string>` value that directly follows `<key>{key}</key>` in an XML plist.
 pub fn plist_string_values(plist_xml: &str, key: &str) -> Vec<String> {
-    let needle = format!("<key>{key}</key>");
-    let mut out = Vec::new();
-    let mut rest = plist_xml;
-    while let Some(idx) = rest.find(&needle) {
-        rest = &rest[idx + needle.len()..];
-        let trimmed = rest.trim_start();
-        if let Some(after_open) = trimmed.strip_prefix("<string>")
-            && let Some(end) = after_open.find("</string>")
-        {
-            out.push(xml_unescape(&after_open[..end]));
-        }
-    }
-    out
+    plist_string_values_bytes(plist_xml.as_bytes(), key)
 }
 
-/// Parses the mount point from `hdiutil attach -plist` output (first `mount-point` entry).
-pub fn parse_hdiutil_mount_point(plist_xml: &str) -> Option<PathBuf> {
-    plist_string_values(plist_xml, "mount-point")
+/// Parses the mount point from `hdiutil attach -plist` bytes (first valid `mount-point` entry).
+pub fn parse_hdiutil_mount_point_bytes(plist_bytes: &[u8]) -> Option<PathBuf> {
+    plist_string_values_bytes(plist_bytes, "mount-point")
         .into_iter()
         .map(|s| s.trim().to_string())
         .find(|s| s.starts_with('/'))
         .map(PathBuf::from)
+}
+
+/// Parses the mount point from `hdiutil attach -plist` output (first `mount-point` entry).
+pub fn parse_hdiutil_mount_point(plist_xml: &str) -> Option<PathBuf> {
+    parse_hdiutil_mount_point_bytes(plist_xml.as_bytes())
 }
 
 /// Extracts `CFBundleIdentifier` from an XML `Info.plist`.
@@ -1747,15 +1675,19 @@ pub fn parse_bundle_identifier(info_plist_xml: &str) -> Option<String> {
         .find(|s| !s.is_empty())
 }
 
-/// Reads `CFBundleIdentifier` from `<bundle>/Contents/Info.plist` (XML plists only).
+/// Reads `CFBundleIdentifier` from `<bundle>/Contents/Info.plist` (binary `bplist00` or XML).
 pub fn read_bundle_identifier(bundle: &Path) -> Option<String> {
-    let plist = bundle.join("Contents").join("Info.plist");
-    let meta = std::fs::symlink_metadata(&plist).ok()?;
-    if !meta.file_type().is_file() || meta.len() > 1024 * 1024 {
+    let plist_path = bundle.join("Contents").join("Info.plist");
+    let meta = std::fs::symlink_metadata(&plist_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > 1024 * 1024 {
         return None;
     }
-    let raw = std::fs::read_to_string(plist).ok()?;
-    parse_bundle_identifier(&raw)
+    let parsed = broomie_platform::parse_plist_file(&plist_path).ok()?;
+    parsed
+        .get_str("CFBundleIdentifier")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
 }
 
 /// Locates the `*.app` bundle at the top level of `dir` (a mounted DMG), preferring
@@ -2094,7 +2026,7 @@ where
         Duration::from_secs(180),
         4 * 1024 * 1024,
     )?;
-    let mount_point = parse_hdiutil_mount_point(&String::from_utf8_lossy(&plist))
+    let mount_point = parse_hdiutil_mount_point_bytes(&plist)
         .ok_or_else(|| BroomieError::Other("hdiutil attach returned no mount point".into()))?;
     let mount = DmgMount { mount_point };
     if cancel.is_cancelled() {

@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use broomie_platform::http::{HttpRequestOptions, SsrfPolicy, execute as execute_http};
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 
 use broomie_platform::StandardPaths;
 
@@ -14,7 +14,7 @@ const EMBEDDED_EXPLAINER_TOML: &str = include_str!("../../../rules/data/explaine
 const MAX_OVERRIDE_EXPLAINER_BYTES: u64 = 2 * 1024 * 1024;
 const BYOK_OPENAI_CHAT_URL: &str = "https://api.openai.com/v1/chat/completions";
 const MAX_AI_RESPONSE_BYTES: usize = 512 * 1024;
-const AI_CURL_TIMEOUT: Duration = Duration::from_secs(10);
+const AI_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Domain category for plain-English entity explanations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -285,7 +285,7 @@ fn heuristic_explanation(
                     .unwrap_or_default();
                 (
                     "process",
-                    true,
+                    false,
                     format!("Unlisted application or background process '{clean_id}'.{extra}"),
                     "Verify the executable path and command line before pausing or terminating.",
                 )
@@ -298,7 +298,7 @@ fn heuristic_explanation(
                 .unwrap_or_default();
             (
                 "persistence",
-                true,
+                false,
                 format!("Startup or scheduled persistence entry '{clean_id}'.{extra}"),
                 "Confirm the publisher and binary path are expected before disabling.",
             )
@@ -310,7 +310,7 @@ fn heuristic_explanation(
                 .unwrap_or_default();
             (
                 "cleaner",
-                true,
+                false,
                 format!("Disk hygiene / cleanup rule '{clean_id}'.{extra}"),
                 "Run a read-only preview first to inspect matching paths before cleaning.",
             )
@@ -381,7 +381,7 @@ fn try_ai_fallback(
             "prompt": prompt,
             "stream": false,
         });
-        if let Some(reply) = post_json_curl(&url, &body.to_string(), None)
+        if let Some(reply) = post_json_http(&url, &body.to_string(), None)
             && let Ok(val) = serde_json::from_str::<serde_json::Value>(&reply)
             && let Some(text) = val.get("response").and_then(|v| v.as_str())
         {
@@ -418,7 +418,7 @@ fn try_ai_fallback(
             ],
             "max_tokens": 180
         });
-        if let Some(reply) = post_json_curl(BYOK_OPENAI_CHAT_URL, &body.to_string(), Some(api_key))
+        if let Some(reply) = post_json_http(BYOK_OPENAI_CHAT_URL, &body.to_string(), Some(api_key))
             && let Ok(val) = serde_json::from_str::<serde_json::Value>(&reply)
             && let Some(text) = val["choices"][0]["message"]["content"].as_str()
         {
@@ -450,112 +450,53 @@ fn is_valid_byok_api_key(key: &str) -> bool {
     !key.is_empty() && !key.chars().any(|c| c.is_control() || c == '"' || c == '\\')
 }
 
-fn build_curl_args(url: &str, json_body: &str, use_stdin_config: bool) -> Option<Vec<String>> {
-    let (proto, proto_redir) = if url.starts_with("https://") {
-        ("=https", "=https")
-    } else if url.starts_with("http://") {
-        ("=http,https", "=http,https")
-    } else {
+fn build_explainer_http_options(
+    url: &str,
+    json_body: &str,
+    bearer_key: Option<&str>,
+) -> Option<HttpRequestOptions> {
+    if !url.starts_with("https://") && !url.starts_with("http://") {
         return None;
-    };
-    let mut args = vec![
-        "--silent".to_string(),
-        "--show-error".to_string(),
-        "--fail".to_string(),
-        "--proto".to_string(),
-        proto.to_string(),
-        "--proto-redir".to_string(),
-        proto_redir.to_string(),
-        "--max-redirs".to_string(),
-        "3".to_string(),
-        "--max-time".to_string(),
-        "5".to_string(),
-        "--max-filesize".to_string(),
-        MAX_AI_RESPONSE_BYTES.to_string(),
-        "--header".to_string(),
-        "Content-Type: application/json".to_string(),
-        "--data-raw".to_string(),
-        json_body.to_string(),
-    ];
-    if use_stdin_config {
-        args.push("--config".to_string());
-        args.push("-".to_string());
     }
-    args.push(url.to_string());
-    Some(args)
-}
-
-fn read_capped_stream<R: Read>(mut reader: R, cap: usize) -> Option<Vec<u8>> {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 8192];
-    loop {
-        match reader.read(&mut chunk) {
-            Ok(0) => return Some(buf),
-            Ok(n) => {
-                if buf.len().saturating_add(n) > cap {
-                    return None;
-                }
-                buf.extend_from_slice(&chunk[..n]);
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
-        }
-    }
-}
-
-fn post_json_curl(url: &str, json_body: &str, bearer_key: Option<&str>) -> Option<String> {
-    let mut cfg = String::new();
-    if let Some(key) = bearer_key {
+    let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+    let is_byok = if let Some(key) = bearer_key {
         if !is_valid_byok_api_key(key) {
             return None;
         }
-        cfg.push_str(&format!("header = \"Authorization: Bearer {key}\"\n"));
-    }
-    let args = build_curl_args(url, json_body, bearer_key.is_some())?;
-    let mut cmd = Command::new("curl");
-    cmd.args(&args)
-        .stdin(if bearer_key.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-
-    let mut child = cmd.spawn().ok()?;
-    if bearer_key.is_some()
-        && let Some(mut stdin) = child.stdin.take()
-    {
-        drop(stdin.write_all(cfg.as_bytes()));
-    }
-    let stdout = child.stdout.take()?;
-    let reader_handle =
-        std::thread::spawn(move || read_capped_stream(stdout, MAX_AI_RESPONSE_BYTES));
-
-    let deadline = Instant::now() + AI_CURL_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    drop(child.kill());
-                    drop(child.wait());
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => {
-                drop(child.kill());
-                drop(child.wait());
-                return None;
-            }
-        }
+        headers.push(("Authorization".to_string(), format!("Bearer {key}")));
+        true
+    } else {
+        false
     };
-    let bytes = reader_handle.join().ok().flatten()?;
-    if !status.success() {
+
+    let mut opts = HttpRequestOptions::post(url, json_body.as_bytes().to_vec());
+    opts.headers = headers;
+    opts.timeout = AI_HTTP_TIMEOUT.min(Duration::from_secs(5));
+    opts.connect_timeout = Some(Duration::from_secs(3));
+    opts.max_response_bytes = MAX_AI_RESPONSE_BYTES as u64;
+    opts.max_redirects = 3;
+    opts.https_only = if is_byok {
+        true
+    } else {
+        url.starts_with("https://")
+    };
+    // Public-only SSRF enforcement for remote BYOK APIs; Ollama endpoints intentionally run
+    // on localhost or a user-configured homelab LAN server (cloud metadata stays blocked).
+    opts.ssrf_policy = if is_byok {
+        SsrfPolicy::public_only()
+    } else {
+        SsrfPolicy::allow_local_and_private_lan()
+    };
+    Some(opts)
+}
+
+fn post_json_http(url: &str, json_body: &str, bearer_key: Option<&str>) -> Option<String> {
+    let opts = build_explainer_http_options(url, json_body, bearer_key)?;
+    let resp = execute_http(&opts, &CancellationToken::new()).ok()?;
+    if !(200..300).contains(&resp.status) {
         return None;
     }
-    String::from_utf8(bytes).ok()
+    String::from_utf8(resp.body).ok()
 }
 
 #[cfg(test)]
@@ -572,36 +513,48 @@ mod tests {
     }
 
     #[test]
-    fn curl_args_enforce_proto_redir_and_max_filesize() {
-        let https_args = build_curl_args("https://api.openai.com/v1/chat/completions", "{}", true)
-            .expect("https args");
-        assert!(https_args.windows(2).any(|w| w == ["--proto", "=https"]));
-        assert!(
-            https_args
-                .windows(2)
-                .any(|w| w == ["--proto-redir", "=https"])
-        );
-        assert!(
-            https_args
-                .windows(2)
-                .any(|w| { w[0] == "--max-filesize" && w[1] == MAX_AI_RESPONSE_BYTES.to_string() })
-        );
+    fn http_options_enforce_https_ssrf_and_max_response_bytes() {
+        let byok = build_explainer_http_options(
+            "https://api.openai.com/v1/chat/completions",
+            "{}",
+            Some("sk-valid"),
+        )
+        .expect("byok options");
+        assert!(byok.https_only);
+        assert_eq!(byok.ssrf_policy, SsrfPolicy::public_only());
+        assert_eq!(byok.max_response_bytes, MAX_AI_RESPONSE_BYTES as u64);
+        assert_eq!(byok.max_redirects, 3);
 
-        let http_args =
-            build_curl_args("http://127.0.0.1:11434/api/generate", "{}", false).expect("http args");
-        assert!(
-            http_args
-                .windows(2)
-                .any(|w| w == ["--proto-redir", "=http,https"])
+        let ollama =
+            build_explainer_http_options("http://127.0.0.1:11434/api/generate", "{}", None)
+                .expect("ollama options");
+        assert!(!ollama.https_only);
+        assert_eq!(
+            ollama.ssrf_policy,
+            SsrfPolicy::allow_local_and_private_lan()
         );
-        assert!(build_curl_args("file:///etc/passwd", "{}", false).is_none());
+        assert!(
+            ollama
+                .ssrf_policy
+                .check_ip("169.254.169.254".parse().expect("ip"))
+                .is_err()
+        );
+        assert!(build_explainer_http_options("file:///etc/passwd", "{}", None).is_none());
     }
 
     #[test]
-    fn read_capped_stream_enforces_hard_cap() {
-        let ok_data = [b'a'; 128];
-        assert_eq!(read_capped_stream(&ok_data[..], 128).unwrap().len(), 128);
-        let too_big = [b'a'; 129];
-        assert!(read_capped_stream(&too_big[..], 128).is_none());
+    fn unlisted_heuristic_explanations_fail_safe_false() {
+        for kind in [
+            ExplainerKind::Process,
+            ExplainerKind::Persistence,
+            ExplainerKind::Cleaner,
+        ] {
+            let exp =
+                heuristic_explanation(kind, "unlisted-unknown-item-xyz", Some("detail"), false);
+            assert!(
+                !exp.safe_to_disable_or_clean,
+                "unlisted {kind:?} heuristic fallback must default safe_to_disable_or_clean=false"
+            );
+        }
     }
 }

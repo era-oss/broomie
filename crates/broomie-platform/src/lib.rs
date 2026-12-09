@@ -11,9 +11,12 @@ pub mod detect;
 pub mod elevation;
 pub mod error;
 pub mod fs_probe;
+#[cfg(feature = "http-client")]
+pub mod http;
 pub mod keychain;
 pub mod locks;
 pub mod paths;
+pub mod plist;
 pub mod process;
 pub mod trust;
 pub mod window_pick;
@@ -49,6 +52,12 @@ pub use fs_probe::{
     firmlink_twin_exclusions, is_container_or_vm_storage_path, is_read_only_filesystem,
     list_mounted_volumes, parse_apfs_firmlinks, path_device_id,
 };
+#[cfg(feature = "http-client")]
+pub use http::{
+    DEFAULT_USER_AGENT, HttpClientError, HttpMethod, HttpRequestOptions, HttpResponse,
+    HttpStreamSummary, IpCidr, SsrfPolicy, execute as execute_http,
+    stream_to_writer as stream_http_to_writer,
+};
 pub use keychain::{
     KeychainBackend, MAX_KEYCHAIN_IDENTIFIER_LEN, MockKeychainBackend, OsKeychainBackend,
     validate_keychain_identifier,
@@ -58,6 +67,10 @@ pub use locks::{
     parse_lsof_lock_output, parse_proc_locks, parse_proc_locks_and_fds,
 };
 pub use paths::{StandardPaths, is_real_home_dir};
+pub use plist::{
+    MAX_PLIST_FILE_BYTES, PlistError, PlistValue, encode_bplist00, parse_plist_bytes,
+    parse_plist_file, parse_plist_str,
+};
 pub use process::mock::{MockProcessBackend, RecordedSignal};
 pub use process::{
     AppGroupKind, AppGroupSource, ProcessAppGroupMetadata, ProcessGroupKey, ProcessInfo,

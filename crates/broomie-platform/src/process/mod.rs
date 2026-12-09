@@ -72,6 +72,8 @@ pub struct ProcessInfo {
 pub enum SignalKind {
     /// Graceful termination (`SIGTERM` on Unix, terminate request on Windows).
     SigTerm,
+    /// Interrupt signal (`SIGINT` on Unix, console break / graceful close fallback on Windows).
+    SigInt,
     /// Forced termination (`SIGKILL` on Unix, `TerminateProcess` on Windows).
     SigKill,
     /// Notify parent to reap zombie child (`SIGCHLD` on Unix).
@@ -1329,26 +1331,34 @@ fn read_macos_bundle_plist_metadata(exe: &Path) -> Option<(Option<String>, Optio
         return None;
     }
     let plist_path = bundle_root.join("Contents").join("Info.plist");
-    let bytes = std::fs::read(plist_path).ok()?;
-    if bytes.starts_with(b"bplist") {
-        return None;
-    }
-    let xml = String::from_utf8_lossy(&bytes);
-    let bid = extract_xml_plist_string(&xml, "CFBundleIdentifier");
-    let bname = extract_xml_plist_string(&xml, "CFBundleDisplayName")
-        .or_else(|| extract_xml_plist_string(&xml, "CFBundleName"));
-    Some((bid, bname))
+    let plist = crate::plist::parse_plist_file(&plist_path).ok()?;
+    Some(extract_macos_bundle_plist_metadata(&plist))
 }
 
-#[cfg(target_os = "macos")]
-fn extract_xml_plist_string(xml: &str, key: &str) -> Option<String> {
-    let needle = format!("<key>{key}</key>");
-    let idx = xml.find(&needle)?;
-    let after = &xml[idx + needle.len()..];
-    let start = after.find("<string>")? + "<string>".len();
-    let end = after[start..].find("</string>")?;
-    let val = after[start..start + end].trim();
-    (!val.is_empty()).then(|| val.to_string())
+#[cfg(any(target_os = "macos", test))]
+fn extract_macos_bundle_plist_metadata(
+    plist: &crate::plist::PlistValue,
+) -> (Option<String>, Option<String>) {
+    let bid = plist
+        .get_str("CFBundleIdentifier")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let bname = plist
+        .get_str("CFBundleDisplayName")
+        .or_else(|| plist.get_str("CFBundleName"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    (bid, bname)
+}
+
+#[cfg(test)]
+fn parse_macos_bundle_plist_metadata_bytes(
+    bytes: &[u8],
+) -> Option<(Option<String>, Option<String>)> {
+    let plist = crate::plist::parse_plist_bytes(bytes).ok()?;
+    Some(extract_macos_bundle_plist_metadata(&plist))
 }
 
 pub(crate) fn map_sysinfo_status(status: sysinfo::ProcessStatus) -> ProcessStatus {
@@ -1667,5 +1677,28 @@ mod tests {
         assert!(live_process_name_matches("CoreAudioD", "coreaudiod"));
         assert!(!live_process_name_matches("background-indexer", "launchd"));
         assert!(!live_process_name_matches("worker", ""));
+    }
+
+    #[test]
+    fn binary_bplist_bundle_metadata_extracts_id_and_name() {
+        let mut dict = std::collections::BTreeMap::new();
+        dict.insert(
+            "CFBundleIdentifier".to_string(),
+            crate::plist::PlistValue::String("com.example.App".to_string()),
+        );
+        dict.insert(
+            "CFBundleDisplayName".to_string(),
+            crate::plist::PlistValue::String("Example App".to_string()),
+        );
+        let bytes = crate::plist::encode_bplist00(&crate::plist::PlistValue::Dict(dict))
+            .expect("encode bplist00");
+        assert!(bytes.starts_with(b"bplist00"));
+        assert_eq!(
+            parse_macos_bundle_plist_metadata_bytes(&bytes),
+            Some((
+                Some("com.example.App".to_string()),
+                Some("Example App".to_string()),
+            ))
+        );
     }
 }

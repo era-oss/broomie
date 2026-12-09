@@ -10,13 +10,19 @@ description = "OS/distro/toolchain detection, standard paths, elevation plans, a
 [lints]
 workspace = true
 
+[features]
+default = ["http-client"]
+http-client = ["dep:tokio-util", "dep:ureq"]
+
 [dependencies]
 directories = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sysinfo = { workspace = true }
 thiserror = { workspace = true }
+tokio-util = { workspace = true, optional = true }
 tracing = { workspace = true }
+ureq = { workspace = true, optional = true }
 zeroize = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]

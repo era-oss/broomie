@@ -395,7 +395,8 @@ fn windows_sddl_and_os_service_templates_are_hardened() {
     let win_plan = render_windows_service_install_plan(
         std::path::Path::new(r"C:\Program Files\Broomie\broomie-helper.exe"),
         "S-1-5-21-100-200-300-1001",
-    );
+    )
+    .expect("valid windows service plan");
     assert_eq!(win_plan.service_name, "BroomieHelper");
     assert!(win_plan.pipe_sddl.contains("S-1-5-21-100-200-300-1001"));
     assert!(win_plan.pipe_sddl.contains("(A;;GA;;;LS)"));

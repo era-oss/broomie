@@ -517,14 +517,11 @@ fn parse_systemd_hygiene_interval_minutes(content: &str) -> Option<u64> {
     None
 }
 
-fn parse_launchd_hygiene_interval_minutes(content: &str) -> Option<u64> {
-    let idx = content.find("<key>StartInterval</key>")?;
-    let rest = &content[idx + "<key>StartInterval</key>".len()..];
-    let open = rest.find("<integer>")?;
-    let after_open = &rest[open + "<integer>".len()..];
-    let close = after_open.find("</integer>")?;
-    let secs = after_open[..close].trim().parse::<u64>().ok()?;
-    Some((secs / 60).max(1))
+fn parse_launchd_hygiene_interval_minutes_bytes(bytes: &[u8]) -> Option<u64> {
+    let parsed = broomie_platform::parse_plist_bytes(bytes).ok()?;
+    let secs = parsed.get_int("StartInterval")?;
+    let secs_u64 = u64::try_from(secs).ok()?;
+    Some((secs_u64 / 60).max(1))
 }
 
 /// Persisted execution summary for a completed live auto-hygiene run.
@@ -782,9 +779,9 @@ fn hygiene_timer_status_inner(
             let plist_path = launchd_plist_path(paths, profile_name);
             let label = launchd_label(profile_name);
             if plist_path.is_file() {
-                let interval = std::fs::read_to_string(&plist_path)
+                let interval = std::fs::read(&plist_path)
                     .ok()
-                    .and_then(|c| parse_launchd_hygiene_interval_minutes(&c));
+                    .and_then(|c| parse_launchd_hygiene_interval_minutes_bytes(&c));
                 let active = if query_live_scheduler {
                     Some(runner.run("launchctl", &["list", &label]).is_ok())
                 } else {
