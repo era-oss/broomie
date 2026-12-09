@@ -3213,13 +3213,37 @@ fn render_outdated<S: GuiHost>(
                 .child(
                     text(tr_fmt(
                         lang,
-                        "upgrade.bundle_summary",
+                        "gui_m.apps.bundle_summary",
                         &[
                             ("os", &bundle.os),
                             ("arch", &bundle.arch),
-                            ("pkgs", &bundle.packages.len().to_string()),
-                            ("mgrs", &bundle.managers.len().to_string()),
-                            ("sparkle", &bundle.sparkle_apps.len().to_string()),
+                            (
+                                "pkgs",
+                                &tr_plural_fmt(
+                                    lang,
+                                    "gui_p.core.packages_count",
+                                    bundle.packages.len(),
+                                    &[],
+                                ),
+                            ),
+                            (
+                                "mgrs",
+                                &tr_plural_fmt(
+                                    lang,
+                                    "gui_p.core.managers_count",
+                                    bundle.managers.len(),
+                                    &[],
+                                ),
+                            ),
+                            (
+                                "sparkle",
+                                &tr_plural_fmt(
+                                    lang,
+                                    "gui_p.core.sparkle_apps",
+                                    bundle.sparkle_apps.len(),
+                                    &[],
+                                ),
+                            ),
                         ],
                     ))
                     .font(k.ty.small_medium)

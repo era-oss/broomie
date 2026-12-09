@@ -292,11 +292,7 @@ fn render_context_banners<S: GuiHost>(
             theme,
             "dashboard-mcp-storm-banner",
             tr(lang, "agents.duplicate_mcp_storm"),
-            tr_fmt(
-                lang,
-                "gui.dash.duplicate_mcp_server_group_s",
-                &[("count", &count.to_string())],
-            ),
+            tr_plural_fmt(lang, "gui_p.dash.dup_mcp_groups", count, &[]),
             k.c.danger.fg,
             k.c.danger.bg,
             k.c.danger.border,
@@ -2033,7 +2029,7 @@ fn render_power_workbench_ribbon<S: GuiHost>(
         theme,
         format!(
             "{} · PID {}",
-            crate::state::format_runtime_mode_badge(&state.runtime_info.mode),
+            crate::state::format_runtime_mode_badge_localized(lang, &state.runtime_info.mode),
             std::process::id()
         ),
     );
@@ -2140,11 +2136,11 @@ fn render_agent_cost_mini_widget<S: GuiHost>(
         let cache_pct = format!("{:.1}%", rep.totals.prompt_cache_hit_ratio_pct);
         let bloat_count = rep.mcp_bloat_alerts.len();
         let bloat_pill = if bloat_count > 0 {
-            let count_str = bloat_count.to_string();
-            Button::new(tr_fmt(
+            Button::new(tr_plural_fmt(
                 lang,
-                "agent_usage.widget_bloat_alert",
-                &[("count", &count_str)],
+                "gui_p.agents.bloat_alert",
+                bloat_count,
+                &[],
             ))
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Mini)

@@ -1151,13 +1151,11 @@ fn render_cleaner_items_card<S: GuiHost>(
             )
         } else {
             (
-                tr_args(
+                tr_plural_fmt(
                     lang,
-                    "gui.cleaner.file_s",
-                    &[
-                        &item.file_count.to_string(),
-                        &item.path.display().to_string(),
-                    ],
+                    "gui_p.storage.file_path",
+                    usize::try_from(item.file_count).unwrap_or(usize::MAX),
+                    &[("path", &item.path.display().to_string())],
                 ),
                 k.c.text_faint,
             )
@@ -1572,10 +1570,11 @@ fn render_cleanup_plan_card<S: GuiHost>(
                         match verify_cleanup_plan(&p, Some(&p.plan_sha256)) {
                             Ok(()) => {
                                 let short: String = p.plan_sha256.chars().take(12).collect();
-                                let msg = tr_fmt(
+                                let msg = tr_plural_fmt(
                                     cur_lang,
-                                    "gui.cleaner.cleanupplan_sha_256_verified_item",
-                                    &[("short", &short), ("0", &p.items.len().to_string())],
+                                    "gui_p.cleaner.plan_verified",
+                                    p.items.len(),
+                                    &[("short", &short)],
                                 );
                                 s.gui_mut().status_message = msg.clone();
                                 s.gui_mut().push_toast(
@@ -2460,20 +2459,22 @@ fn render_winapp2_import_panel<S: GuiHost>(
                 .color(k.c.success.fg),
             )
             .child(
-                text(tr_fmt(
+                text(tr_plural_fmt(
                     lang,
-                    "winapp2.regkey_skipped_notice",
-                    &[("count", &rep.skipped_regkeys_count.to_string())],
+                    "gui_p.cleaner.winapp2_regkey_skipped",
+                    rep.skipped_regkeys_count,
+                    &[],
                 ))
                 .font(k.ty.small)
                 .color(k.c.info.fg)
                 .wrap(),
             )
             .child(
-                text(tr_fmt(
+                text(tr_plural_fmt(
                     lang,
-                    "winapp2.linter_rejected_notice",
-                    &[("count", &rep.rejected_entries.len().to_string())],
+                    "gui_p.cleaner.winapp2_rejected",
+                    rep.rejected_entries.len(),
+                    &[],
                 ))
                 .font(k.ty.small)
                 .color(k.c.warning.fg)
@@ -2517,14 +2518,18 @@ fn render_pup_scanner_card<S: GuiHost>(
     );
 
     if let Some(rep) = &state.pup_scan_report {
+        let scanned = tr_plural_fmt(
+            lang,
+            "gui_p.items",
+            usize::try_from(rep.scanned_files).unwrap_or(usize::MAX),
+            &[],
+        );
         body = body.child(
-            text(tr_fmt(
+            text(tr_plural_fmt(
                 lang,
-                "pup.results_summary",
-                &[
-                    ("count", &rep.findings.len().to_string()),
-                    ("scanned", &rep.scanned_files.to_string()),
-                ],
+                "gui_p.cleaner.pup_results",
+                rep.findings.len(),
+                &[("scanned", &scanned)],
             ))
             .font(k.ty.small_medium)
             .color(k.c.text_base),
@@ -2667,10 +2672,11 @@ fn render_deep_hygiene_tools_card<S: GuiHost>(
                     .center_y()
                     .child(neutral_badge(
                         theme,
-                        tr_fmt(
+                        tr_plural_fmt(
                             lang,
-                            "hygiene.sanitizer_candidates",
-                            &[("count", &rep.candidates.len().to_string())],
+                            "gui_p.cleaner.sanitizer_candidates",
+                            rep.candidates.len(),
+                            &[],
                         ),
                     ))
                     .child(
@@ -2713,16 +2719,14 @@ fn render_deep_hygiene_tools_card<S: GuiHost>(
             );
         } else {
             body = body.child(
-                text(tr_fmt(
+                text(tr_plural_fmt(
                     lang,
-                    "hygiene.elf_savings_fmt",
-                    &[
-                        ("count", &me.elf.non_stripped_binaries.len().to_string()),
-                        (
-                            "bytes",
-                            &format_bytes_localized(lang, me.elf.total_strippable_bytes),
-                        ),
-                    ],
+                    "gui_p.cleaner.elf_savings",
+                    me.elf.non_stripped_binaries.len(),
+                    &[(
+                        "bytes",
+                        &format_bytes_localized(lang, me.elf.total_strippable_bytes),
+                    )],
                 ))
                 .font(k.ty.small_medium)
                 .color(k.c.warning.fg),
@@ -3074,13 +3078,11 @@ fn render_external_volume<S: GuiHost>(
                 )
             } else {
                 (
-                    tr_args(
+                    tr_plural_fmt(
                         lang,
-                        "gui.cleaner.file_s",
-                        &[
-                            &item.file_count.to_string(),
-                            &item.path.display().to_string(),
-                        ],
+                        "gui_p.storage.file_path",
+                        usize::try_from(item.file_count).unwrap_or(usize::MAX),
+                        &[("path", &item.path.display().to_string())],
                     ),
                     k.c.text_muted,
                 )

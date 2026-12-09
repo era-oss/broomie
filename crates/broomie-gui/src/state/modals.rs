@@ -1539,11 +1539,7 @@ pub fn build_auto_locksmith_confirm_modal(
             &[("pid", &first_pid.to_string())],
         )
     } else {
-        tr_fmt(
-            lang,
-            "locks.modal_title_multi",
-            &[("count", &holder_count.to_string())],
-        )
+        tr_plural_fmt(lang, "gui_p.monitor.locks_modal_title", holder_count, &[])
     };
     let message = tr_plural_fmt(
         lang,
@@ -1698,13 +1694,14 @@ pub fn build_sleep_app_confirm_modal(
     pids: Vec<u32>,
     unit_names: Vec<String>,
 ) -> GuiConfirmModal {
-    let count_s = pids.len().max(1).to_string();
+    let count = pids.len().max(1);
     GuiConfirmModal {
         title: tr(lang, "sleep.sleep_btn").to_string(),
-        message: tr_fmt(
+        message: tr_plural_fmt(
             lang,
-            "sleep.confirm_sleep",
-            &[("name", &display_name), ("count", &count_s)],
+            "gui_p.opt.sleep_confirm",
+            count,
+            &[("name", &display_name)],
         ),
         is_danger: false,
         requires_checkbox: false,

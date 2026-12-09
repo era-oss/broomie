@@ -7,11 +7,8 @@ crate::i18n_table! {
     "cli.common.enabled" => { en: "enabled", vi: "bật" },
     "cli.common.disabled" => { en: "disabled", vi: "tắt" },
     "cli.common.none" => { en: "none", vi: "không có" },
-    "cli.common.never" => { en: "never", vi: "chưa từng" },
-    "cli.common.total" => { en: "Total", vi: "Tổng" },
     "cli.common.available" => { en: "available", vi: "khả dụng" },
     "cli.common.unavailable" => { en: "unavailable", vi: "không khả dụng" },
-    "cli.common.missing" => { en: "missing", vi: "thiếu" },
     "cli.common.missing_backend_event" => {
         en: "backend did not emit {event} event",
         vi: "backend không phát sự kiện {event}"
@@ -4971,11 +4968,6 @@ crate::i18n_plural_table! {
         one: "1 host",
         other: "{count} hosts",
         vi: "{count} máy chủ"
-    },
-    "cli.unit.ready_upgrades" => {
-        one: "1 ready upgrade",
-        other: "{count} ready upgrades",
-        vi: "{count} bản nâng cấp sẵn sàng"
     },
     "cli.unit.ready_upgrades_cap" => {
         one: "1 Ready upgrade",

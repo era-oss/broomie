@@ -409,24 +409,22 @@ pub(super) fn render_deep_scan<S: GuiHost>(
                 )
                 .child(neutral_badge(
                     theme,
-                    tr_fmt(
+                    tr_plural_fmt(
                         lang,
-                        "nsrl.skipped_count",
-                        &[(
-                            "count",
-                            &rec.nsrl_filter_report
-                                .as_ref()
-                                .map_or(0, |r| r.skipped_known_good)
-                                .to_string(),
-                        )],
+                        "gui_p.rec.nsrl_skipped",
+                        rec.nsrl_filter_report
+                            .as_ref()
+                            .map_or(0, |r| r.skipped_known_good),
+                        &[],
                     ),
                 ))
                 .child(neutral_badge(
                     theme,
-                    tr_fmt(
+                    tr_plural_fmt(
                         lang,
-                        "carver_rules.custom_rule_count",
-                        &[("count", &rec.external_carving_rule_count.to_string())],
+                        "gui_p.rec.custom_rules",
+                        rec.external_carving_rule_count,
+                        &[],
                     ),
                 ))
                 .child(
@@ -1619,13 +1617,11 @@ fn render_forensics_tools_row<S: GuiHost>(
     if let Some(kw) = &rec.keyword_search_report {
         kw_body = kw_body.child(neutral_badge(
             theme,
-            tr_fmt(
+            tr_plural_fmt(
                 lang,
-                "forensics.keyword_hits",
-                &[
-                    ("count", &kw.hits.len().to_string()),
-                    ("bytes", &format_bytes_localized(lang, kw.bytes_searched)),
-                ],
+                "gui_p.rec.keyword_hits",
+                kw.hits.len(),
+                &[("bytes", &format_bytes_localized(lang, kw.bytes_searched))],
             ),
         ));
         for (idx, hit) in kw.hits.iter().take(8).enumerate() {

@@ -1508,10 +1508,11 @@ fn render_usage_cost_subview<S: GuiHost>(
     if rep.unpriced_model_count > 0 {
         out = out.child(neutral_badge(
             theme,
-            format!(
-                "{}: {}",
-                tr(lang, "agent_usage.unpriced_models"),
-                rep.unpriced_model_count
+            tr_plural_fmt(
+                lang,
+                "gui_p.agents.unpriced_models",
+                usize::try_from(rep.unpriced_model_count).unwrap_or(usize::MAX),
+                &[],
             ),
         ));
     }

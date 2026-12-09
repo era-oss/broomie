@@ -192,13 +192,11 @@ impl GuiState {
                     self.push_toast(
                         GuiToastLevel::Error,
                         tr(lang, "nav.section.agents"),
-                        tr_fmt(
+                        tr_plural_fmt(
                             lang,
-                            "toast.agents.reap_failed",
-                            &[
-                                ("failed", &report.failed.len().to_string()),
-                                ("reaped", &report.reaped_pids.len().to_string()),
-                            ],
+                            "gui_p.toast.agents_reap_failed",
+                            report.failed.len(),
+                            &[("reaped", &report.reaped_pids.len().to_string())],
                         ),
                         None,
                     );
@@ -211,13 +209,11 @@ impl GuiState {
                     self.push_toast(
                         GuiToastLevel::Success,
                         tr(lang, "nav.section.agents"),
-                        tr_fmt(
+                        tr_plural_fmt(
                             lang,
-                            "toast.agents.reap_ok",
-                            &[
-                                ("reaped", &report.reaped_pids.len().to_string()),
-                                ("tag", tag),
-                            ],
+                            "gui_p.toast.agents_reap_ok",
+                            report.reaped_pids.len(),
+                            &[("tag", tag)],
                         ),
                         None,
                     );
@@ -247,11 +243,7 @@ impl GuiState {
                 self.push_toast(
                     GuiToastLevel::Success,
                     tr(lang, "nav.section.radar"),
-                    tr_fmt(
-                        lang,
-                        "toast.radar.saved_snapshots",
-                        &[("count", &count.to_string())],
-                    ),
+                    tr_plural_fmt(lang, "gui_p.toast.radar_saved_snapshots", count, &[]),
                     None,
                 );
                 self.busy = false;
@@ -563,16 +555,14 @@ impl GuiState {
                 self.wsl_compacting = false;
                 self.busy = false;
                 let lang = self.active_lang();
-                self.status_message = tr_fmt(
+                self.status_message = tr_plural_fmt(
                     lang,
-                    "wsl_compact.completed_status",
-                    &[
-                        ("count", &report.compacted_vhdx_paths.len().to_string()),
-                        (
-                            "bytes",
-                            &format_bytes_localized(lang, report.bytes_reclaimed_estimate),
-                        ),
-                    ],
+                    "gui_p.core.wsl_compacted",
+                    report.compacted_vhdx_paths.len(),
+                    &[(
+                        "bytes",
+                        &format_bytes_localized(lang, report.bytes_reclaimed_estimate),
+                    )],
                 );
                 self.push_toast(
                     GuiToastLevel::Success,
@@ -926,12 +916,12 @@ impl GuiState {
                     self.push_toast(
                         GuiToastLevel::Info,
                         tr(lang, "toast.source.uninstaller"),
-                        tr_fmt(
+                        tr_plural_fmt(
                             lang,
-                            "toast.uninstaller.config_refs",
+                            "gui_p.toast.uninstaller_config_refs",
+                            refs.len(),
                             &[
                                 ("app", &app_identifier),
-                                ("count", &refs.len().to_string()),
                                 ("file", &first.file.display().to_string()),
                                 ("line", &first.line.to_string()),
                             ],
@@ -1180,11 +1170,11 @@ impl GuiState {
                         tr(lang, "dash.smart_care_label"),
                         format!(
                             "{} • {health_label}",
-                            tr_fmt(
+                            tr_plural_fmt(
                                 lang,
-                                "toast.smart_care.failed_summary",
+                                "gui_p.toast.smart_care_failed",
+                                res.clean_summary.failed_count,
                                 &[
-                                    ("failed", &res.clean_summary.failed_count.to_string()),
                                     ("succeeded", &res.clean_summary.succeeded_count.to_string()),
                                     (
                                         "bytes",
@@ -1216,16 +1206,16 @@ impl GuiState {
                     self.push_toast_with_undo(
                         GuiToastLevel::Success,
                         tr(lang, "dash.smart_care_label"),
-                        tr_fmt(
+                        tr_plural_fmt(
                             lang,
-                            "toast.smart_care.done_summary",
+                            "gui_p.toast.smart_care_done",
+                            res.clean_summary.succeeded_count,
                             &[
                                 ("tag", dry_tag),
                                 (
                                     "bytes",
                                     &format_bytes_localized(lang, res.clean_summary.freed_bytes),
                                 ),
-                                ("count", &res.clean_summary.succeeded_count.to_string()),
                                 ("skipped", &res.skipped_non_safe_or_elevated.to_string()),
                                 ("health", &health_label),
                             ],
@@ -1280,12 +1270,12 @@ impl GuiState {
                     self.push_toast(
                         GuiToastLevel::Error,
                         tr(lang, "toast.source.hygiene"),
-                        tr_fmt(
+                        tr_plural_fmt(
                             lang,
-                            "toast.hygiene.failed_summary",
+                            "gui_p.toast.hygiene_failed",
+                            summary.failed_count,
                             &[
                                 ("profile", &profile_name),
-                                ("failed", &summary.failed_count.to_string()),
                                 ("succeeded", &summary.succeeded_count.to_string()),
                                 ("bytes", &format_bytes_localized(lang, summary.freed_bytes)),
                             ],
@@ -1296,12 +1286,12 @@ impl GuiState {
                     self.push_toast(
                         GuiToastLevel::Success,
                         tr(lang, "toast.source.hygiene"),
-                        tr_fmt(
+                        tr_plural_fmt(
                             lang,
-                            "toast.hygiene.done_summary",
+                            "gui_p.toast.hygiene_done",
+                            summary.succeeded_count,
                             &[
                                 ("profile", &profile_name),
-                                ("succeeded", &summary.succeeded_count.to_string()),
                                 ("bytes", &format_bytes_localized(lang, summary.freed_bytes)),
                             ],
                         ),

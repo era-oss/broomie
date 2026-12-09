@@ -16,7 +16,6 @@ crate::i18n_table! {
     "tui_m.opt_cat_storage" => { en: "Storage", vi: "Lưu trữ" },
     "tui_m.risk_moderate" => { en: "Moderate", vi: "Trung bình" },
     "tui_m.risk_caution" => { en: "Caution", vi: "Thận trọng" },
-    "tui_m.app_source_other" => { en: "Desktop / Other", vi: "Desktop / Khác" },
     "tui_m.pb_on" => { en: "PB:ON", vi: "PB:BẬT" },
     "tui_m.pb_off" => { en: "PB:OFF", vi: "PB:TẮT" },
     "tui_m.probalance_on" => { en: "ProBalance:ON", vi: "ProBalance:BẬT" },

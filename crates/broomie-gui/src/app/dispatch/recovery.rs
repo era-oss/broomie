@@ -1623,10 +1623,11 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                         let lang = st.gui.active_lang();
                         match write_res {
                             Ok(()) => {
-                                let msg = tr_fmt(
+                                let msg = tr_plural_fmt(
                                     lang,
-                                    "forensics.macb_exported",
-                                    &[("count", &count_s), ("path", &path_s)],
+                                    "gui_p.rec.macb_exported",
+                                    count_s.parse::<usize>().unwrap_or(0),
+                                    &[("path", &path_s)],
                                 );
                                 st.gui.status_message = msg.clone();
                                 st.gui.push_toast(

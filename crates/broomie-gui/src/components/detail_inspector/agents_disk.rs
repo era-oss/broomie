@@ -1,6 +1,6 @@
 use broomie_core::Language;
 use broomie_core::monitor::{AgentRole, AgentState, ReapAction};
-use broomie_i18n::{tr, tr_args, tr_fmt, tr_plural_fmt};
+use broomie_i18n::{tr, tr_args, tr_fmt, tr_plural, tr_plural_fmt};
 use rune::{El, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, glyphs};
 
@@ -369,7 +369,7 @@ pub(super) fn render_large_file_inspector<S: GuiHost>(
         content = content.child(callout_banner(
             theme,
             "inspector-large-cloud-note",
-            tr(lang, "space_lens.basket_risk_cloud_title"),
+            tr_plural(lang, "gui_p.disk.cloud_placeholder_title", 1),
             tr(lang, "gui.disk.quick_look_cloud_disabled"),
             k.c.info.fg,
             k.c.info.bg,

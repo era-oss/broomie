@@ -649,11 +649,7 @@ fn render_probalance_card<S: GuiHost>(
             .probalance_last_report
             .as_ref()
             .map_or(0, |r| r.outcomes.len());
-        tr_fmt(
-            lang,
-            "probalance.status_active",
-            &[("count", &cnt.to_string())],
-        )
+        tr_plural_fmt(lang, "gui_p.opt.probalance_active", cnt, &[])
     } else {
         tr(lang, "probalance.status_off").to_string()
     };

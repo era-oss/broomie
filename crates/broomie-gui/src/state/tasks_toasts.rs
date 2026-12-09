@@ -9,7 +9,7 @@ use broomie_core::{
     BackendMode, BackgroundJobInfo, BackgroundJobState, DeletionMode, Language, UpdateCheckResult,
     UpdateMethod,
 };
-use broomie_i18n::{tr, tr_fmt};
+use broomie_i18n::{tr, tr_fmt, tr_plural};
 
 use super::formatting::{format_bytes_localized, now_epoch_ms};
 use super::modals::{GuiToast, GuiToastLevel, build_daemon_busy_force_update_modal};
@@ -1214,7 +1214,7 @@ impl GuiState {
             };
             items.push(format!(
                 "{} ({}: {}{})",
-                tr(lang, "update.bg_local_tasks"),
+                tr_plural(lang, "gui_p.update.bg_local_tasks", local_tasks.len()),
                 local_tasks.len(),
                 preview.join(", "),
                 suffix,
@@ -1239,7 +1239,7 @@ impl GuiState {
             };
             items.push(format!(
                 "{} ({}: {}{})",
-                tr(lang, "update.bg_daemon_jobs"),
+                tr_plural(lang, "gui_p.update.bg_daemon_jobs", running_jobs.len()),
                 running_jobs.len(),
                 preview.join(", "),
                 suffix,
@@ -1253,7 +1253,7 @@ impl GuiState {
             if daemon_active_jobs > 0 {
                 items.push(format!(
                     "{} ({daemon_active_jobs})",
-                    tr(lang, "update.bg_daemon_jobs")
+                    tr_plural(lang, "gui_p.update.bg_daemon_jobs", daemon_active_jobs)
                 ));
             }
         }

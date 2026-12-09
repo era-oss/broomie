@@ -14,7 +14,7 @@ use broomie_core::{
     AutoStartMode, BackendMode, DatasetPackKind, ElevationPreference, Language, ScanProfile,
     ThemeKind,
 };
-use broomie_i18n::{tr, tr_fmt};
+use broomie_i18n::{tr, tr_fmt, tr_plural_fmt};
 use rune::{Cx, El, Transition, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, SegmentedControl, Switch, TextInput, glyphs};
 
@@ -1338,12 +1338,12 @@ fn render_smart_care_rules_tab<S: GuiHost>(
             .child(kv_row(
                 theme,
                 &rep.source_label,
-                tr_fmt(
+                tr_plural_fmt(
                     lang,
-                    "settings.rules.import_summary",
+                    "gui_p.settings.rules_import_summary",
+                    rep.warnings.len(),
                     &[
                         ("imported", &rep.imported_rules.len().to_string()),
-                        ("warnings", &rep.warnings.len().to_string()),
                         ("rejected", &rep.rejected_entries.len().to_string()),
                     ],
                 ),
@@ -1351,14 +1351,11 @@ fn render_smart_care_rules_tab<S: GuiHost>(
             ));
         for rule in &rep.imported_rules {
             rep_col = rep_col.child(
-                text(tr_fmt(
+                text(tr_plural_fmt(
                     lang,
-                    "settings.rules.rule_targets",
-                    &[
-                        ("id", &rule.id),
-                        ("name", &rule.name),
-                        ("count", &rule.targets.len().to_string()),
-                    ],
+                    "gui_p.settings.rule_targets",
+                    rule.targets.len(),
+                    &[("id", &rule.id), ("name", &rule.name)],
                 ))
                 .font(k.ty.mono)
                 .color(k.c.success.fg)
@@ -1793,13 +1790,11 @@ fn render_daemon_startup_tab<S: GuiHost>(
                 theme,
                 tr(lang, "settings.daemon_clients_jobs"),
                 format!(
-                    "{} {} · {} {} / {} {}",
-                    info.connected_clients,
-                    tr(lang, "settings.clients_unit"),
+                    "{} · {} {} / {}",
+                    tr_plural_fmt(lang, "gui_p.settings.clients", info.connected_clients, &[]),
                     info.active_jobs,
                     tr(lang, "settings.active_unit"),
-                    info.total_jobs,
-                    tr(lang, "settings.total_jobs_unit")
+                    tr_plural_fmt(lang, "gui_p.settings.total_jobs", info.total_jobs, &[]),
                 ),
                 true,
             ))

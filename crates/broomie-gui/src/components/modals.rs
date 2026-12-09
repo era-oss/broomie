@@ -4,7 +4,7 @@
 use broomie_core::cleaners::{GitRepoOptimizePreset, plan_git_repo_optimize_commands};
 use broomie_core::platform::{OsKind, PrivilegeLevel};
 use broomie_core::{BackgroundJobState, BlockingProcessKind, DeletionMode, Language, ThemeKind};
-use broomie_i18n::{format_number, tr, tr_fmt, tr_plural_fmt};
+use broomie_i18n::{format_number, tr, tr_fmt, tr_plural, tr_plural_fmt};
 use rune::{
     El, FieldMenuRequest, PopupEntry, PopupMenuRequest, ScrollSpec, Tx, col, el, row, spacer, text,
 };
@@ -955,14 +955,21 @@ fn mount_confirm_modal<S: GuiHost>(
                         providers.push(p);
                     }
                 }
-                let mut note = tr(lang, "space_lens.basket_risk_cloud_note").to_string();
+                let cloud_count = review
+                    .reports
+                    .iter()
+                    .filter(|r| r.is_cloud_placeholder)
+                    .count()
+                    .max(1);
+                let mut note =
+                    tr_plural(lang, "gui_p.disk.cloud_placeholder_note", cloud_count).to_string();
                 if !providers.is_empty() {
                     note = format!("{note} ({})", providers.join(", "));
                 }
                 content = content.child(callout_banner(
                     theme,
                     "confirm-basket-cloud-placeholder-warning",
-                    tr(lang, "space_lens.basket_risk_cloud_title"),
+                    tr_plural(lang, "gui_p.disk.cloud_placeholder_title", cloud_count),
                     note,
                     k.c.info.fg,
                     k.c.info.bg,
@@ -997,7 +1004,7 @@ fn mount_confirm_modal<S: GuiHost>(
                 tr(lang, "git_hygiene.badge_dirty"),
                 format!(
                     "{} {}",
-                    tr(lang, "git_hygiene.confirm_dirty_warn"),
+                    tr_plural(lang, "gui_p.git.confirm_dirty_warn", dirty_names.len()),
                     dirty_names.join(", ")
                 ),
                 k.c.danger.fg,
@@ -1013,7 +1020,11 @@ fn mount_confirm_modal<S: GuiHost>(
                 tr(lang, "git_hygiene.badge_dirty"),
                 format!(
                     "{} {}",
-                    tr(lang, "git_hygiene.confirm_untracked_warn"),
+                    tr_plural(
+                        lang,
+                        "gui_p.git.confirm_untracked_warn",
+                        untracked_names.len()
+                    ),
                     untracked_names.join(", ")
                 ),
                 k.c.danger.fg,
@@ -1029,7 +1040,11 @@ fn mount_confirm_modal<S: GuiHost>(
                 tr(lang, "git_hygiene.badge_unmerged"),
                 format!(
                     "{} {}",
-                    tr(lang, "git_hygiene.confirm_unmerged_warn"),
+                    tr_plural(
+                        lang,
+                        "gui_p.git.confirm_unmerged_warn",
+                        unmerged_names.len()
+                    ),
                     unmerged_names.join(", ")
                 ),
                 k.c.warning.fg,

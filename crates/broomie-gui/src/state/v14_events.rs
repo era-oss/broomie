@@ -1270,17 +1270,16 @@ impl GuiState {
             CoreEvent::TrashEmptied(summary) => {
                 self.busy = false;
                 let lang = self.active_lang();
-                let count_str = summary.items_removed.to_string();
                 let size_str = format_bytes_localized(lang, summary.bytes_freed);
-                let failed_str = summary.failed_count.to_string();
 
                 let (level, toast_msg) = if summary.dry_run {
                     (
                         GuiToastLevel::Info,
-                        tr_fmt(
+                        tr_plural_fmt(
                             lang,
-                            "recovery.trash.empty_dry_run_toast",
-                            &[("count", &count_str), ("size", &size_str)],
+                            "gui_p.rec.trash_dry_run_toast",
+                            summary.items_removed,
+                            &[("size", &size_str)],
                         ),
                     )
                 } else {
@@ -1304,10 +1303,11 @@ impl GuiState {
                         } else {
                             (
                                 GuiToastLevel::Success,
-                                tr_fmt(
+                                tr_plural_fmt(
                                     lang,
-                                    "recovery.trash.emptied_toast",
-                                    &[("count", &count_str), ("size", &size_str)],
+                                    "gui_p.rec.trash_emptied_toast",
+                                    summary.items_removed,
+                                    &[("size", &size_str)],
                                 ),
                             )
                         }
@@ -1315,25 +1315,25 @@ impl GuiState {
                         self.post_clean_trash_pending_bytes = self
                             .post_clean_trash_pending_bytes
                             .saturating_sub(summary.bytes_freed);
+                        let failures =
+                            tr_plural_fmt(lang, "gui_p.failures", summary.failed_count, &[]);
                         (
                             GuiToastLevel::Warn,
-                            tr_fmt(
+                            tr_plural_fmt(
                                 lang,
-                                "recovery.trash.empty_partial_toast",
-                                &[
-                                    ("count", &count_str),
-                                    ("size", &size_str),
-                                    ("failed", &failed_str),
-                                ],
+                                "gui_p.rec.trash_partial_toast",
+                                summary.items_removed,
+                                &[("size", &size_str), ("failures", &failures)],
                             ),
                         )
                     } else {
                         (
                             GuiToastLevel::Error,
-                            tr_fmt(
+                            tr_plural_fmt(
                                 lang,
-                                "recovery.trash.empty_failed_toast",
-                                &[("failed", &failed_str)],
+                                "gui_p.rec.trash_failed_toast",
+                                summary.failed_count,
+                                &[],
                             ),
                         )
                     }
@@ -1470,11 +1470,11 @@ impl GuiState {
             }
             CoreEvent::AgentFlightRewound(report) => {
                 let lang = self.active_lang();
-                let restored_str = report.restored_count.to_string();
-                self.status_message = tr_fmt(
+                self.status_message = tr_plural_fmt(
                     lang,
-                    "flight.rewind_done",
-                    &[("id", &report.session_id), ("restored", &restored_str)],
+                    "gui_p.agents.flight_rewind_done",
+                    report.restored_count,
+                    &[("id", &report.session_id)],
                 );
                 self.push_toast(
                     if report.dry_run {
@@ -1491,12 +1491,12 @@ impl GuiState {
             }
             CoreEvent::WorktreeReflinkDedupeCompleted(report) => {
                 let lang = self.active_lang();
-                let files_str = report.files_deduplicated.to_string();
                 let bytes_str = format_bytes_localized(lang, report.total_reclaimed_bytes);
-                self.status_message = tr_fmt(
+                self.status_message = tr_plural_fmt(
                     lang,
-                    "worktree.dedupe_done",
-                    &[("files", &files_str), ("bytes", &bytes_str)],
+                    "gui_p.dev.worktree_dedupe_done",
+                    report.files_deduplicated,
+                    &[("bytes", &bytes_str)],
                 );
                 self.push_toast(
                     if report.dry_run {
@@ -1667,9 +1667,12 @@ impl GuiState {
             }
             CoreEvent::ProBalancePassReady(report) => {
                 let lang = self.active_lang();
-                let count_s = report.outcomes.len().to_string();
-                self.status_message =
-                    tr_fmt(lang, "probalance.status_active", &[("count", &count_s)]);
+                self.status_message = tr_plural_fmt(
+                    lang,
+                    "gui_p.opt.probalance_active",
+                    report.outcomes.len(),
+                    &[],
+                );
                 self.probalance_last_report = Some(report);
                 self.busy = false;
             }
@@ -1688,11 +1691,11 @@ impl GuiState {
                 bytes_written,
             } => {
                 let lang = self.active_lang();
-                self.status_message = tr_fmt(
+                self.status_message = tr_plural_fmt(
                     lang,
-                    "pcap.exported_status",
+                    "gui_p.monitor.pcap_exported",
+                    packet_count,
                     &[
-                        ("count", &packet_count.to_string()),
                         ("bytes", &format_bytes_localized(lang, bytes_written)),
                         ("path", &out_path.display().to_string()),
                     ],
@@ -1708,26 +1711,22 @@ impl GuiState {
             }
             CoreEvent::NetworkPcapInspected(report) => {
                 let lang = self.active_lang();
-                self.status_message = tr_fmt(
+                self.status_message = tr_plural_fmt(
                     lang,
-                    "pcap.inspected_status",
-                    &[
-                        ("count", &report.packet_count.to_string()),
-                        ("path", &report.magic),
-                    ],
+                    "gui_p.monitor.pcap_inspected",
+                    report.packet_count,
+                    &[("path", &report.magic)],
                 );
                 self.last_pcap_inspect = Some(report);
                 self.busy = false;
             }
             CoreEvent::Winapp2ImportReady(report) => {
                 let lang = self.active_lang();
-                self.status_message = tr_fmt(
+                self.status_message = tr_plural_fmt(
                     lang,
-                    "winapp2.installed_status",
-                    &[
-                        ("count", &report.imported_rules.len().to_string()),
-                        ("sha256", &report.sha256),
-                    ],
+                    "gui_p.cleaner.winapp2_installed",
+                    report.imported_rules.len(),
+                    &[("sha256", &report.sha256)],
                 );
                 self.push_toast(
                     GuiToastLevel::Success,
@@ -1843,16 +1842,14 @@ impl GuiState {
             }
             CoreEvent::MediaElfHygieneReady(report) => {
                 let lang = self.active_lang();
-                self.status_message = tr_fmt(
+                self.status_message = tr_plural_fmt(
                     lang,
-                    "hygiene.elf_savings_fmt",
-                    &[
-                        ("count", &report.elf.non_stripped_binaries.len().to_string()),
-                        (
-                            "bytes",
-                            &format_bytes_localized(lang, report.elf.total_strippable_bytes),
-                        ),
-                    ],
+                    "gui_p.cleaner.elf_savings",
+                    report.elf.non_stripped_binaries.len(),
+                    &[(
+                        "bytes",
+                        &format_bytes_localized(lang, report.elf.total_strippable_bytes),
+                    )],
                 );
                 self.media_elf_hygiene = Some(report);
                 self.busy = false;
@@ -1884,13 +1881,17 @@ impl GuiState {
             }
             CoreEvent::PupScanReady(report) => {
                 let lang = self.active_lang();
-                self.status_message = tr_fmt(
+                let scanned = tr_plural_fmt(
                     lang,
-                    "pup.results_summary",
-                    &[
-                        ("count", &report.findings.len().to_string()),
-                        ("scanned", &report.scanned_files.to_string()),
-                    ],
+                    "gui_p.items",
+                    usize::try_from(report.scanned_files).unwrap_or(usize::MAX),
+                    &[],
+                );
+                self.status_message = tr_plural_fmt(
+                    lang,
+                    "gui_p.cleaner.pup_results",
+                    report.findings.len(),
+                    &[("scanned", &scanned)],
                 );
                 self.pup_scan_report = Some(report);
                 self.busy = false;
@@ -2054,8 +2055,12 @@ impl GuiState {
             }
             CoreEvent::DdrescueFillModeCompleted(rep) => {
                 let lang = self.active_lang();
-                let count_s = rep.bad_ranges_filled.to_string();
-                let msg = tr_fmt(lang, "ddrescue.fill_mode_done", &[("sectors", &count_s)]);
+                let msg = tr_plural_fmt(
+                    lang,
+                    "gui_p.rec.ddrescue_fill_done",
+                    rep.bad_ranges_filled,
+                    &[],
+                );
                 self.status_message = msg.clone();
                 self.push_toast(
                     GuiToastLevel::Success,
@@ -2093,16 +2098,14 @@ impl GuiState {
             }
             CoreEvent::UnallocatedKeywordSearchReady(report) => {
                 let lang = self.active_lang();
-                self.status_message = tr_fmt(
+                self.status_message = tr_plural_fmt(
                     lang,
-                    "forensics.keyword_hits",
-                    &[
-                        ("count", &report.hits.len().to_string()),
-                        (
-                            "bytes",
-                            &format_bytes_localized(lang, report.bytes_searched),
-                        ),
-                    ],
+                    "gui_p.rec.keyword_hits",
+                    report.hits.len(),
+                    &[(
+                        "bytes",
+                        &format_bytes_localized(lang, report.bytes_searched),
+                    )],
                 );
                 self.recovery.keyword_search_report = Some(report);
                 self.busy = false;
@@ -2151,11 +2154,7 @@ impl GuiState {
             CoreEvent::ExternalCarvingRulesReloaded { count } => {
                 let lang = self.active_lang();
                 self.recovery.external_carving_rule_count = count;
-                self.status_message = tr_fmt(
-                    lang,
-                    "carver_rules.custom_rule_count",
-                    &[("count", &count.to_string())],
-                );
+                self.status_message = tr_plural_fmt(lang, "gui_p.rec.custom_rules", count, &[]);
                 self.push_toast(
                     GuiToastLevel::Info,
                     tr(lang, "carver_rules.external_rules_loaded"),
@@ -2243,11 +2242,11 @@ impl GuiState {
             }
             CoreEvent::EmergencyEvacuationCompleted(summary) => {
                 let lang = self.active_lang();
-                let msg = tr_fmt(
+                let msg = tr_plural_fmt(
                     lang,
-                    "evac.done",
+                    "gui_p.rec.evac_done",
+                    summary.files_copied,
                     &[
-                        ("count", &summary.files_copied.to_string()),
                         ("bytes", &format_bytes_localized(lang, summary.bytes_copied)),
                         ("dest", &summary.dest_dir.display().to_string()),
                     ],
@@ -2268,13 +2267,17 @@ impl GuiState {
             }
             CoreEvent::AcrVideoStitchCompleted(report) => {
                 let lang = self.active_lang();
-                let msg = tr_fmt(
+                let streams = tr_plural_fmt(
                     lang,
-                    "acr.gops_stitched",
-                    &[
-                        ("gops", &report.gop_clusters_linked.to_string()),
-                        ("streams", &report.output_files.len().to_string()),
-                    ],
+                    "gui_p.rec.acr_output_files",
+                    report.output_files.len(),
+                    &[],
+                );
+                let msg = tr_plural_fmt(
+                    lang,
+                    "gui_p.rec.acr_gops_stitched",
+                    report.gop_clusters_linked,
+                    &[("streams", &streams)],
                 );
                 self.status_message = msg.clone();
                 self.push_toast(GuiToastLevel::Success, tr(lang, "acr.title"), msg, None);
@@ -2374,10 +2377,11 @@ impl GuiState {
             }
             CoreEvent::EcmpTracerouteReady(report) => {
                 let lang = self.active_lang();
-                let msg = tr_fmt(
+                let msg = tr_plural_fmt(
                     lang,
-                    "ecmp.divergent_paths",
-                    &[("paths", &report.distinct_path_count.to_string())],
+                    "gui_p.monitor.ecmp_paths",
+                    report.distinct_path_count,
+                    &[],
                 );
                 self.status_message = msg;
                 self.ecmp_report = Some(report);
@@ -2391,10 +2395,11 @@ impl GuiState {
             }
             CoreEvent::NsrlKnownGoodFiltered(report) => {
                 let lang = self.active_lang();
-                self.status_message = tr_fmt(
+                self.status_message = tr_plural_fmt(
                     lang,
-                    "nsrl.skipped_count",
-                    &[("count", &report.skipped_known_good.to_string())],
+                    "gui_p.rec.nsrl_skipped",
+                    report.skipped_known_good,
+                    &[],
                 );
                 self.recovery.nsrl_filter_report = Some(report);
             }

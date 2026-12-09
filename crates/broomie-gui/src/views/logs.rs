@@ -426,7 +426,7 @@ fn mount_log_detail_modal<S: GuiHost>(
         .child(kv_row(
             theme,
             tr(lang, "logs.field_category"),
-            tr(lang, &format!("logs.cat.{}", entry.category.as_str())),
+            diagnostic_category_label(lang, entry.category),
             false,
         ))
         .child(kv_row(

@@ -2259,13 +2259,11 @@ fn render_agent_storage_tab<S: GuiHost>(
         theme,
         "agent-storage-card",
         tr(lang, "agent_storage.title"),
-        Some(tr_args(
+        Some(tr_plural_fmt(
             lang,
-            "gui.dev.store_s",
-            &[
-                &report.entries.len().to_string(),
-                &format_bytes_localized(lang, report.total_bytes),
-            ],
+            "gui_p.dev.stores_bytes",
+            report.entries.len(),
+            &[("bytes", &format_bytes_localized(lang, report.total_bytes))],
         )),
         Some(theme.ecosystem_color_by_key("ai")),
         Some(&glyphs::SPARKLE),

@@ -163,10 +163,11 @@ fn render_smart_story_benchmark_rma_card<S: GuiHost>(
         let lifetime_badge = story
             .estimated_lifetime_left_days
             .map(|days| {
-                tr_fmt(
+                tr_plural_fmt(
                     lang,
-                    "smart_story.lifetime_days",
-                    &[("days", &days.to_string())],
+                    "gui_p.disk.lifetime_days",
+                    usize::try_from(days).unwrap_or(usize::MAX),
+                    &[],
                 )
             })
             .unwrap_or_else(|| story.estimated_lifetime_label.clone());

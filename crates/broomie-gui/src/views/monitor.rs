@@ -749,9 +749,13 @@ fn render_compute_memory_thermals<S: GuiHost>(
         "monitor-per-core-card",
         tr(lang, "gui.monitor.per_core"),
         Some(format!(
-            "{} {} • {}: {:.2}, {:.2}, {:.2}",
-            res.cpu_per_core.len(),
-            tr(lang, "gui.monitor.logical_cores"),
+            "{} • {}: {:.2}, {:.2}, {:.2}",
+            tr_plural_fmt(
+                lang,
+                "gui_p.monitor.logical_cores",
+                res.cpu_per_core.len(),
+                &[]
+            ),
             tr(lang, "monitor.load_label"),
             res.load_avg[0],
             res.load_avg[1],
