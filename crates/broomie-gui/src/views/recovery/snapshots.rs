@@ -322,6 +322,12 @@ pub(super) fn render_snapshots<S: GuiHost>(
         .key("recovery-tab-snapshots")
         .w_full()
         .gap(12.0)
+        .child(super::backup_audit::render_backup_readiness_card(
+            state, theme, dispatch,
+        ))
+        .child(super::backup_audit::render_audit_chain_bar(
+            state, theme, dispatch,
+        ))
         .child(readonly_banner)
         .child(
             col()
@@ -333,6 +339,11 @@ pub(super) fn render_snapshots<S: GuiHost>(
                 .child(left_col),
         )
         .child(insp_card);
+    for snap_ref in state.audit_snapshot_refs.values().take(8) {
+        root_col = root_col.child(super::backup_audit::render_snapshot_ref_rollback_row(
+            theme, lang, snap_ref, dispatch,
+        ));
+    }
     if state.ui_mode.is_power() {
         root_col = root_col.child(render_snapper_diff_rollback_card(
             state, theme, lang, dispatch,

@@ -43,8 +43,9 @@ mod task_tracker;
 use effects::{
     DAEMON_JOBS_POLL_INTERVAL, DaemonShutdownOutcome, apply_daemon_shutdown_outcome,
     apply_force_update_backend_result, clear_task_pending_flags, perform_daemon_shutdown_rpc,
-    prepare_force_update_backend_only, render_clean_report_markdown,
-    spawn_daemon_jobs_poll_unconditional, spawn_detach_stopped_daemon_backend,
+    prepare_force_update_backend_only, prepare_normal_update_backend_only,
+    render_clean_report_markdown, spawn_daemon_jobs_poll_unconditional,
+    spawn_detach_stopped_daemon_backend,
 };
 pub(in crate::app) use effects::{
     DaemonJobsPollResult, FAST_UI_TICK, IDLE_UI_TICK, apply_daemon_jobs_poll_result,
@@ -678,6 +679,11 @@ pub(in crate::app::runtime) enum AsyncUiMsg {
         target_package: UpdatePackage,
         local_backend: Option<Arc<dyn CoreBackend>>,
     },
+    NormalUpdateBackendPrepared {
+        repo: String,
+        target_package: UpdatePackage,
+        local_backend: Option<Arc<dyn CoreBackend>>,
+    },
     DaemonBackendDetached {
         local_backend: Option<Arc<dyn CoreBackend>>,
     },
@@ -733,6 +739,7 @@ pub async fn run_tui_with_language(
     let mut state = AppState::new(backend.profile(), cfg, backend.paths(), initial_tab)
         .with_runtime_info(backend.runtime_info())
         .with_read_only(backend.is_read_only());
+    apply_tui_post_update_boot_outcome(&mut state, &backend.paths());
     record_breadcrumb(BreadcrumbKind::Lifecycle, "tui.startup");
 
     let (core_tx, mut core_rx) = mpsc::channel::<TaggedCoreMsg>(128);
@@ -1097,6 +1104,24 @@ pub async fn run_tui_with_language(
                         let local_backend = prepare_force_update_backend_only(cur_backend).await;
                         drop(
                             tx.send(AsyncUiMsg::ForceUpdateBackendPrepared {
+                                repo,
+                                target_package,
+                                local_backend,
+                            })
+                            .await,
+                        );
+                    });
+                }
+                TuiEffect::PrepareAndApplyNormalUpdate {
+                    repo,
+                    target_package,
+                } => {
+                    let cur_backend = backend.clone();
+                    let tx = async_ui_tx.clone();
+                    tokio::spawn(async move {
+                        let local_backend = prepare_normal_update_backend_only(cur_backend).await;
+                        drop(
+                            tx.send(AsyncUiMsg::NormalUpdateBackendPrepared {
                                 repo,
                                 target_package,
                                 local_backend,
@@ -1487,6 +1512,9 @@ pub async fn run_tui_with_language(
                 if apply_tagged_core_msg(msg, &mut tracker, &mut state) {
                     needs_redraw = true;
                 }
+                if state.pending_restart_after_update.is_some() {
+                    break;
+                }
                 if applied_update {
                     spawn_detach_stopped_daemon_backend(backend.clone(), &async_ui_tx);
                 }
@@ -1766,6 +1794,22 @@ pub async fn run_tui_with_language(
                             core_tx.clone(),
                         );
                     }
+                    AsyncUiMsg::NormalUpdateBackendPrepared {
+                        repo,
+                        target_package,
+                        local_backend,
+                    } => {
+                        let exec_backend = local_backend.unwrap_or_else(|| backend.clone());
+                        tracker.spawn(
+                            exec_backend,
+                            CoreCommand::ApplyUpdate {
+                                repo,
+                                target_package,
+                                force: false,
+                            },
+                            core_tx.clone(),
+                        );
+                    }
                     AsyncUiMsg::DaemonBackendDetached { local_backend } => {
                         if let Some(local) = local_backend {
                             backend = local;
@@ -1836,5 +1880,272 @@ pub async fn run_tui_with_language(
     }
     guard.restore();
     drop(clipboard_worker);
+    if let Some(applied) = state.pending_restart_after_update.take() {
+        execute_tui_post_quit_restart(&backend, &applied).await?;
+    }
     Ok(())
+}
+
+/// Checks `update_handoff.json` on TUI startup and displays a post-update confirmation toast or
+/// rollback alert banner.
+pub(crate) fn apply_tui_post_update_boot_outcome(
+    state: &mut AppState,
+    paths: &broomie_core::platform::StandardPaths,
+) {
+    use broomie_core::update_handoff::{
+        HandoffState, confirm_post_update_boot, handoff_manifest_path, read_handoff_manifest,
+    };
+
+    let mpath = handoff_manifest_path(&paths.state_dir);
+    let Ok(Some(manifest)) = read_handoff_manifest(&mpath) else {
+        return;
+    };
+    let current_ver = env!("CARGO_PKG_VERSION").trim_start_matches(['v', 'V']);
+    match manifest.state {
+        HandoffState::AppliedUnverified => {
+            if confirm_post_update_boot(&paths.state_dir).is_ok() {
+                let ver = manifest.target_version.clone();
+                state.set_banner(
+                    StatusLevel::Success,
+                    tr_fmt(
+                        state.language,
+                        "tui_m.update.updated_toast",
+                        &[("ver", &ver)],
+                    ),
+                );
+            }
+        }
+        HandoffState::PendingSwap
+            if manifest.already_swapped
+                && manifest.target_version.trim_start_matches(['v', 'V']) == current_ver =>
+        {
+            if let Err(err) = std::fs::remove_file(&mpath) {
+                tracing::debug!(%err, "failed removing consumed TUI handoff manifest");
+            }
+            let ver = manifest.target_version.clone();
+            state.set_banner(
+                StatusLevel::Success,
+                tr_fmt(
+                    state.language,
+                    "tui_m.update.updated_toast",
+                    &[("ver", &ver)],
+                ),
+            );
+        }
+        HandoffState::RolledBack => {
+            let ack_path = paths.state_dir.join("tui_update_rollback_ack.txt");
+            let stamp = manifest.updated_at_ms.to_string();
+            let already_acked = std::fs::read_to_string(&ack_path)
+                .map(|raw| raw.trim() == stamp)
+                .unwrap_or(false);
+            if !already_acked {
+                drop(std::fs::create_dir_all(&paths.state_dir));
+                drop(std::fs::write(&ack_path, stamp));
+                let reason = manifest
+                    .failure_reason
+                    .clone()
+                    .unwrap_or_else(|| "post-launch health check failed".to_string());
+                state.set_banner(
+                    StatusLevel::Warning,
+                    tr_fmt(
+                        state.language,
+                        "tui_m.update.rollback_banner",
+                        &[("ver", &manifest.target_version), ("reason", &reason)],
+                    ),
+                );
+            }
+        }
+        HandoffState::PendingSwap | HandoffState::Confirmed => {}
+    }
+}
+
+async fn execute_tui_post_quit_restart(
+    backend: &Arc<dyn CoreBackend>,
+    applied: &broomie_core::UpdateApplyResult,
+) -> Result<(), TuiError> {
+    use broomie_core::update_handoff::{
+        StageUpdateRequest, handoff_manifest_path, spawn_staged_update_trampoline,
+        stage_and_verify_update,
+    };
+
+    let paths = backend.paths();
+    if let Some(ctrl) = backend.daemon_control() {
+        drop(tokio::time::timeout(Duration::from_secs(3), ctrl.request_shutdown(true, true)).await);
+    } else if let Ok(ep) = broomie_core::resolve_daemon_endpoint(&paths) {
+        let sys = broomie_core::platform::SysProcessBackend::new();
+        drop(
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                broomie_core::force_stop_running_daemon(&ep, Some(&sys), Some(&sys)),
+            )
+            .await,
+        );
+    }
+
+    let current_exe = std::env::current_exe().ok();
+    let trampoline_bin = [Some(applied.binary_path.clone()), current_exe]
+        .into_iter()
+        .flatten()
+        .find(|p| p.is_file() && !p.is_symlink())
+        .unwrap_or_else(|| applied.binary_path.clone());
+    let relaunch_target = applied
+        .relaunch_path
+        .clone()
+        .filter(|p| p.is_file() && !p.is_symlink())
+        .or_else(|| {
+            (applied.binary_path.is_file() && !applied.binary_path.is_symlink())
+                .then(|| applied.binary_path.clone())
+        });
+
+    drop(stage_and_verify_update(&StageUpdateRequest {
+        state_dir: paths.state_dir.clone(),
+        previous_version: applied.previous_version.clone(),
+        target_version: applied.new_version.clone(),
+        sha256_verified: applied.sha256_verified.clone(),
+        method: applied.method,
+        staged_binary: trampoline_bin.clone(),
+        target_binary: applied.binary_path.clone(),
+        relaunch_target: relaunch_target.clone(),
+        relaunch_args: Vec::new(),
+        sibling_cli_staged: None,
+        sibling_cli_target: None,
+        pending_msi: applied.pending_installer.clone(),
+        helper_binary_staged: None,
+        helper_binary_target: None,
+        macos_app_bundle: None,
+        macos_launchctl_label: None,
+        run_smoke_probe: false,
+        already_swapped: true,
+    }));
+
+    #[cfg(unix)]
+    if applied.pending_installer.is_none()
+        && let Some(exe) = relaunch_target.as_ref().filter(|p| p.is_file())
+    {
+        use std::os::unix::process::CommandExt as _;
+        let err = std::process::Command::new(exe).exec();
+        return Err(TuiError::Core(broomie_core::BroomieError::CommandFailed {
+            program: exe.display().to_string(),
+            reason: format!("exec relaunch failed: {err}"),
+        }));
+    }
+
+    let mpath = handoff_manifest_path(&paths.state_dir);
+    spawn_staged_update_trampoline(&mpath, &trampoline_bin).map_err(TuiError::Core)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod m3_runtime_tests {
+    use super::*;
+    use broomie_core::platform::StandardPaths;
+    use broomie_core::update_handoff::{
+        HandoffState, UpdateHandoffManifest, handoff_manifest_path, read_handoff_manifest,
+    };
+    use broomie_core::{MockCoreBackend, UpdateMethod};
+
+    fn test_manifest(state: HandoffState, failure_reason: Option<&str>) -> UpdateHandoffManifest {
+        UpdateHandoffManifest {
+            schema_version: 1,
+            state,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_009_000,
+            parent_pid: 42_000,
+            previous_version: "1.1.0".to_string(),
+            target_version: "1.2.0".to_string(),
+            sha256_verified: "abc123".to_string(),
+            method: UpdateMethod::BinarySwap,
+            staged_binary: PathBuf::from("/tmp/staged"),
+            target_binary: PathBuf::from("/tmp/target"),
+            backup_binary: None,
+            relaunch_target: None,
+            relaunch_args: Vec::new(),
+            sibling_cli_staged: None,
+            sibling_cli_target: None,
+            sibling_cli_backup: None,
+            pending_msi: None,
+            helper_binary_staged: None,
+            helper_binary_target: None,
+            macos_app_bundle: None,
+            macos_launchctl_label: None,
+            already_swapped: true,
+            failure_reason: failure_reason.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn tui_boot_outcome_confirms_applied_and_alerts_rollback_once() {
+        let Ok(tmp) = tempfile::tempdir() else {
+            panic!("tempdir");
+        };
+        let mut paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        paths.state_dir = tmp.path().to_path_buf();
+        let mpath = handoff_manifest_path(&paths.state_dir);
+        let Ok(json) =
+            serde_json::to_string_pretty(&test_manifest(HandoffState::AppliedUnverified, None))
+        else {
+            panic!("serialize");
+        };
+        assert!(std::fs::write(&mpath, json).is_ok());
+
+        let backend = MockCoreBackend::new();
+        let mut state = AppState::new(
+            backend.profile(),
+            backend.config(),
+            paths.clone(),
+            Some(TabId::Dashboard),
+        );
+        apply_tui_post_update_boot_outcome(&mut state, &paths);
+        let msg = state
+            .status_banner
+            .as_ref()
+            .map(|b| b.message.clone())
+            .unwrap_or_default();
+        assert!(msg.contains("1.2.0"));
+
+        let Ok(Some(after)) = read_handoff_manifest(&mpath) else {
+            panic!("read");
+        };
+        assert_eq!(after.state, HandoffState::Confirmed);
+
+        // Rollback banner displays once for a RolledBack stamp.
+        let Ok(rb_json) = serde_json::to_string_pretty(&test_manifest(
+            HandoffState::RolledBack,
+            Some("crashed after launch"),
+        )) else {
+            panic!("serialize rollback");
+        };
+        assert!(std::fs::write(&mpath, rb_json).is_ok());
+
+        let mut rb_state = AppState::new(
+            backend.profile(),
+            backend.config(),
+            paths.clone(),
+            Some(TabId::Dashboard),
+        );
+        apply_tui_post_update_boot_outcome(&mut rb_state, &paths);
+        let rb_msg = rb_state
+            .status_banner
+            .as_ref()
+            .map(|b| b.message.clone())
+            .unwrap_or_default();
+        assert!(rb_msg.contains("1.2.0"));
+        assert!(rb_msg.contains("crashed after launch"));
+
+        let mut rb_state_again = AppState::new(
+            backend.profile(),
+            backend.config(),
+            paths.clone(),
+            Some(TabId::Dashboard),
+        );
+        apply_tui_post_update_boot_outcome(&mut rb_state_again, &paths);
+        assert!(rb_state_again.status_banner.is_none());
+    }
+
+    #[tokio::test]
+    async fn normal_update_backend_prep_keeps_standalone_and_mock_unchanged() {
+        let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+        let prep = prepare_normal_update_backend_only(backend).await;
+        assert!(prep.is_none());
+    }
 }

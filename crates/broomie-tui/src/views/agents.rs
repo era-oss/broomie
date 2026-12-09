@@ -238,7 +238,7 @@ fn render_tree_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Min(1)])
             .split(body_area);
-        let supported_line = Line::from(vec![
+        let summary_spans = vec![
             Span::styled(
                 format!("{}: ", tr(state.language, "agents.supported.title")),
                 palette.muted_style(),
@@ -271,8 +271,44 @@ fn render_tree_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 ),
                 Style::default().fg(palette.info),
             ),
-        ]);
+        ];
+        let supported_line = Line::from(summary_spans);
         frame.render_widget(Paragraph::new(supported_line), chunks[0]);
+        chunks[1]
+    } else {
+        body_area
+    };
+
+    let body_area = if let Some(q) = &state.agent_quotas
+        && body_area.height >= 4
+    {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(body_area);
+        let v_str = crate::i18n::tr_plural_fmt(
+            state.language,
+            "tui_p.quota.violations",
+            q.violations.len(),
+            &[],
+        );
+        let p_cnt = q.protected_items.len();
+        let style = if q.violations.is_empty() {
+            palette.pill_success_style()
+        } else {
+            palette.pill_warning_style()
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!(
+                    " {}: {v_str} · {p_cnt} {} · [Q] ",
+                    tr(state.language, "tui_m.quota.title"),
+                    tr(state.language, "tui_m.quota.protected_label"),
+                ),
+                style,
+            ))),
+            chunks[0],
+        );
         chunks[1]
     } else {
         body_area

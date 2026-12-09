@@ -978,6 +978,52 @@ impl AppState {
                 }
                 self.config_dirty = true;
             }
+            PromptAction::SetLlmProfileApiKey { profile_id } => {
+                use broomie_core::platform::OsKeychainBackend;
+                use broomie_core::{delete_profile_api_key, store_profile_api_key};
+                use zeroize::Zeroize;
+
+                let mut secret_val = if !raw_secret.is_empty() {
+                    raw_secret.to_string()
+                } else {
+                    raw.clone()
+                };
+                let mut trimmed = secret_val.trim().to_string();
+                secret_val.zeroize();
+                let keychain = OsKeychainBackend::new();
+                if trimmed.is_empty() {
+                    match delete_profile_api_key(&keychain, &profile_id) {
+                        Ok(()) => {
+                            self.llm_keychain_presence.insert(profile_id.clone(), false);
+                            self.set_banner(
+                                StatusLevel::Info,
+                                tr_fmt(
+                                    self.language,
+                                    "tui_m.llm.key_cleared",
+                                    &[("id", &profile_id)],
+                                ),
+                            );
+                        }
+                        Err(err) => self.set_banner(StatusLevel::Error, err.to_string()),
+                    }
+                } else {
+                    match store_profile_api_key(&keychain, &profile_id, &trimmed) {
+                        Ok(()) => {
+                            self.llm_keychain_presence.insert(profile_id.clone(), true);
+                            self.set_banner(
+                                StatusLevel::Success,
+                                tr_fmt(
+                                    self.language,
+                                    "tui_m.llm.key_saved",
+                                    &[("id", &profile_id)],
+                                ),
+                            );
+                        }
+                        Err(err) => self.set_banner(StatusLevel::Error, err.to_string()),
+                    }
+                }
+                trimmed.zeroize();
+            }
         }
         effects
     }

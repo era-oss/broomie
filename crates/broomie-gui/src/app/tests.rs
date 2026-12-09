@@ -3364,6 +3364,7 @@ async fn hidden_space_insight_live_dispatch_guards_busy_slot_and_refreshes_on_su
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -3909,6 +3910,7 @@ async fn live_clear_logs_persists_watermark_across_reload_and_restart() {
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -4096,6 +4098,7 @@ async fn live_clean_collector_basket_dispatches_command_and_prunes_only_on_compl
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -4448,6 +4451,7 @@ async fn apps_uninstaller_auto_reloads_after_live_cleanup_and_skips_reload_on_dr
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -4740,6 +4744,7 @@ async fn live_run_safe_fixes_and_clean_safe_items_dispatch_end_to_end() {
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -5078,6 +5083,7 @@ async fn live_read_only_mode_blocks_safe_fixes_and_clean_safe_with_toast() {
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -5206,6 +5212,7 @@ async fn disk_navigation_reuses_cached_tree_defers_large_files_and_invalidates_o
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -5860,6 +5867,7 @@ async fn onboarding_steps_skip_persistence_and_drop_files_routing() {
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -6168,6 +6176,7 @@ async fn shared_state_hooks_and_live_dispatch() {
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -6487,6 +6496,7 @@ async fn pass1_gui_core_regressions_verified() {
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -6832,6 +6842,7 @@ async fn empty_trash_command_palette_modal_dispatch_and_auto_reload() {
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -7220,6 +7231,7 @@ async fn live_elevation_always_confirms_then_auto_skips_toctou_fallback_and_nati
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -7717,6 +7729,7 @@ async fn gui_session_elevation_password_caching_and_lock() {
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -8219,6 +8232,7 @@ async fn clean_completed_never_promotes_password_in_trash_or_dry_run_and_mutatio
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -8436,6 +8450,7 @@ async fn request_elevate_item_in_dev_caches_uses_active_deletion_mode_and_headle
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -8945,6 +8960,7 @@ async fn dev_caches_scan_skeleton_tracks_dev_scan_and_empty_trash_post_completio
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -9280,6 +9296,7 @@ async fn live_preclean_running_apps_modal_quit_force_quit_skip_and_active_badges
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -9769,6 +9786,7 @@ async fn live_update_popup_queue_persistence_and_silent_startup_failure() {
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -10132,6 +10150,7 @@ async fn round1b_blocker_race_basket_cancel_failclose_and_external_pkg_dispatch(
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -10459,6 +10478,7 @@ async fn navigate_to_fresh_section_issues_zero_rescan_commands_while_refresh_and
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -10696,6 +10716,7 @@ async fn gate2_locksmith_auto_retry_safe_renice_readonly_and_tray_kill_focus() {
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -10978,6 +10999,7 @@ async fn v14_gate2_unlock_deep_scan_nsrl_and_confirm_gates() {
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -11180,6 +11202,7 @@ fn new_capturing_live_app_with_handle_and_paths(
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -13075,6 +13098,7 @@ async fn gui_mixed_trash_and_coredump_confirm_warning_and_explicit_consent() {
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -13353,6 +13377,7 @@ async fn export_macb_timeline_csv_offloads_write_via_spawn_blocking() {
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };

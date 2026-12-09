@@ -364,6 +364,20 @@ pub(super) fn render_clean_report_markdown(state: &AppState) -> String {
     lines.join("\n")
 }
 
+/// Builds an in-process [`RealCoreBackend`] for normal `ApplyUpdate { force: false }` when the
+/// TUI is connected to a daemon, preventing daemon IPC from trying to shut itself down mid-update.
+pub(super) async fn prepare_normal_update_backend_only(
+    backend: Arc<dyn CoreBackend>,
+) -> Option<Arc<dyn CoreBackend>> {
+    backend.daemon_control()?;
+    let paths = backend.paths();
+    tokio::task::spawn_blocking(move || RealCoreBackend::new_with_paths(paths))
+        .await
+        .ok()
+        .and_then(|res| res.ok())
+        .map(|local| Arc::new(local) as Arc<dyn CoreBackend>)
+}
+
 pub(super) async fn prepare_force_update_backend_only(
     backend: Arc<dyn CoreBackend>,
 ) -> Option<Arc<dyn CoreBackend>> {

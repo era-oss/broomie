@@ -658,6 +658,9 @@ pub struct V14TextEdits {
     pub prometheus_bind: rune::TextEdit,
     pub remote_upgrade_hosts: rune::TextEdit,
     pub proposal_uri: rune::TextEdit,
+    pub llm_endpoint: rune::TextEdit,
+    pub llm_model: rune::TextEdit,
+    pub llm_api_key: rune::TextEdit,
 }
 
 #[cfg(feature = "rune-ui")]
@@ -677,6 +680,9 @@ impl Default for V14TextEdits {
             prometheus_bind: rune::TextEdit::new("127.0.0.1:9100"),
             remote_upgrade_hosts: rune::TextEdit::new(""),
             proposal_uri: rune::TextEdit::new(""),
+            llm_endpoint: rune::TextEdit::new(""),
+            llm_model: rune::TextEdit::new(""),
+            llm_api_key: rune::TextEdit::new(""),
         }
     }
 }
@@ -686,5 +692,6 @@ impl Drop for V14TextEdits {
     fn drop(&mut self) {
         use zeroize::Zeroize;
         self.unlock_passphrase.text.zeroize();
+        self.llm_api_key.text.zeroize();
     }
 }

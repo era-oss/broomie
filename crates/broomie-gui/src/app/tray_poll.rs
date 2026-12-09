@@ -203,6 +203,7 @@ pub struct RuneAppState {
     pub(super) last_auto_fetched_source: Option<PathBuf>,
     pub(super) force_update_detaching_gen: Option<u64>,
     pub(super) force_update_prep_gen: u64,
+    pub(super) quitting_for_update: bool,
     pub(super) tray_overlays: super::tray_overlay::TrayOverlays,
     pub(super) app_handle: AppHandle<RuneAppState>,
 }

@@ -924,6 +924,9 @@ pub enum PromptAction {
     },
     AddCustomDiskHookSpec,
     SetPrometheusBindAddr,
+    SetLlmProfileApiKey {
+        profile_id: String,
+    },
 }
 
 /// Single-line text prompt overlay state.

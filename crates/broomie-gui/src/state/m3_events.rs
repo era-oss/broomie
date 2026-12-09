@@ -1,0 +1,169 @@
+//! M3 Wave 3C core event handling for GUI state (updater, BYOK LLM, Track A/B surfaces).
+
+use broomie_core::storage::AuditLedgerEntry;
+use broomie_core::{CoreEvent, SnapshotRef};
+use broomie_i18n::{tr, tr_fmt, tr_plural_fmt};
+
+use super::formatting::format_bytes;
+use super::{GuiSection, GuiState, GuiToastLevel};
+
+impl GuiState {
+    /// Applies M3 Wave 3C core events (rollback, LLM probe/models, audit chain, backups, VRAM, quotas).
+    pub(super) fn handle_m3_event(&mut self, event: &CoreEvent) {
+        let lang = self.active_lang();
+        match event {
+            CoreEvent::PreMutationSnapshotRolledBack(outcome) => {
+                let id = outcome.snapshot_ref.id.clone();
+                let provider = format!("{:?}", outcome.snapshot_ref.provider);
+                let message = tr_fmt(
+                    lang,
+                    "gui_m.pm.rollback_done",
+                    &[("id", &id), ("provider", &provider)],
+                );
+                self.status_message = message.clone();
+                self.push_toast(
+                    GuiToastLevel::Success,
+                    tr(lang, "gui_m.pm.snapshot_badge").to_string(),
+                    message,
+                    None,
+                );
+                self.last_pre_mutation_rollback = Some((**outcome).clone());
+                self.busy = false;
+            }
+            CoreEvent::LlmProfileTested(result) => {
+                self.llm_testing = false;
+                let profile_id = result.profile_id.clone();
+                self.status_message = if result.ok {
+                    let mode_str = if result.structured_supported {
+                        "JSON"
+                    } else {
+                        "Prompt"
+                    };
+                    tr_fmt(
+                        lang,
+                        "gui_m.llm.probe_ok",
+                        &[("ms", &result.latency_ms.to_string()), ("mode", mode_str)],
+                    )
+                } else {
+                    tr_fmt(
+                        lang,
+                        "gui_m.llm.probe_fail",
+                        &[
+                            ("ms", &result.latency_ms.to_string()),
+                            ("detail", &result.detail),
+                        ],
+                    )
+                };
+                self.llm_last_probe = Some((profile_id, (**result).clone()));
+            }
+            CoreEvent::LlmModelsListed { profile_id, models } => {
+                self.llm_testing = false;
+                self.llm_models_profile_id = Some(profile_id.clone());
+                self.llm_fetched_models = models.clone();
+                self.llm_models_error = None;
+            }
+            CoreEvent::AuditChainVerified(report) => {
+                self.status_message = if report.valid {
+                    tr_fmt(
+                        lang,
+                        "gui_m.audit.chain_valid",
+                        &[("count", &report.verified_entries.to_string())],
+                    )
+                } else {
+                    let id = report
+                        .first_broken_id
+                        .map_or_else(|| "?".to_string(), |v| v.to_string());
+                    let reason = report.reason.as_deref().unwrap_or("mismatch");
+                    tr_fmt(
+                        lang,
+                        "gui_m.audit.chain_broken",
+                        &[("id", &id), ("reason", reason)],
+                    )
+                };
+                self.audit_chain_verification = Some(report.clone());
+                self.busy = false;
+            }
+            CoreEvent::BackupsAudited(report) => {
+                self.backup_health = Some(report.clone());
+                self.busy = false;
+            }
+            CoreEvent::AiModelsVramAssessed(report) => {
+                self.ai_models_vram = Some(report.clone());
+                self.mark_section_loaded(GuiSection::DevCaches);
+                self.busy = false;
+            }
+            CoreEvent::AiModelWeightsDeduped(report) => {
+                let cloned = report.cloned_files.to_string();
+                let saved = format_bytes(report.reclaimed_bytes);
+                let message = tr_fmt(
+                    lang,
+                    "gui_m.ai.dedupe_weights_done",
+                    &[("cloned", &cloned), ("saved", &saved)],
+                );
+                self.last_ai_dedupe_report = Some((**report).clone());
+                self.status_message = message.clone();
+                self.push_toast(
+                    GuiToastLevel::Success,
+                    tr(lang, "gui_m.ai.dedupe_weights_btn").to_string(),
+                    message,
+                    None,
+                );
+                self.busy = false;
+            }
+            CoreEvent::AgentQuotasEvaluated(report) => {
+                self.status_message = tr_plural_fmt(
+                    lang,
+                    "gui_p.quota.violations_count",
+                    report.violations.len(),
+                    &[],
+                );
+                self.agent_quotas = Some(report.clone());
+                self.mark_section_loaded(GuiSection::Agents);
+                self.busy = false;
+            }
+            _ => {}
+        }
+    }
+
+    /// Populates `audit_snapshot_refs` from decoded audit ledger entries returned by `StorageDb`.
+    pub fn apply_m3_audit_ledger_entries(&mut self, entries: &[AuditLedgerEntry]) {
+        self.audit_snapshot_refs.clear();
+        for entry in entries {
+            if let Some(id) = entry.record.id
+                && let Some(raw) = entry.snapshot_ref.as_deref()
+                && let Ok(snap) = serde_json::from_str::<SnapshotRef>(raw)
+            {
+                self.audit_snapshot_refs.insert(id, snap);
+            }
+        }
+    }
+
+    /// Syncs inline draft strings (`llm_selected_profile_id`, `llm_base_url_draft`, `llm_model_draft`)
+    /// from the currently active `LlmConfig` in `settings_draft`.
+    pub fn sync_llm_drafts_from_active(&mut self) {
+        let active_id = self
+            .settings_draft
+            .llm
+            .active_profile_id
+            .clone()
+            .or_else(|| {
+                self.settings_draft
+                    .llm
+                    .profiles
+                    .first()
+                    .map(|p| p.id.clone())
+            });
+        self.llm_selected_profile_id = active_id.clone();
+        if let Some(profile) = active_id
+            .as_deref()
+            .and_then(|id| self.settings_draft.llm.profile(id))
+            .or_else(|| self.settings_draft.llm.profiles.first())
+        {
+            self.llm_base_url_draft = profile.endpoint.clone();
+            self.llm_model_draft = profile.model.clone();
+        } else {
+            self.llm_base_url_draft.clear();
+            self.llm_model_draft.clear();
+        }
+    }
+}

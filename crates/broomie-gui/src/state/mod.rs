@@ -14,6 +14,7 @@ pub mod tools;
 mod core_events;
 pub mod elevation;
 pub mod formatting;
+mod m3_events;
 pub mod palette;
 pub mod tasks_toasts;
 mod v14_events;
@@ -35,17 +36,18 @@ use broomie_core::analyzer::{
 };
 use broomie_core::cleaners::privacy::{FileMetadataReport, MetadataScrubResult, OsTraceEntry};
 use broomie_core::cleaners::{
-    AgentStorageReport, AiModelInventory, CleanItem, CleanerMlImportReport, CloudStorageSummary,
-    DomainStorageEntry, GitHygieneReport, GitOptimizeSummary, GitRepoOptimizePreset,
-    Winapp2ImportReport, WipeFreeSpaceReport,
+    AgentStorageReport, AiModelInventory, AiModelReflinkDedupeReport, CleanItem,
+    CleanerMlImportReport, CloudStorageSummary, DomainStorageEntry, GitHygieneReport,
+    GitOptimizeSummary, GitRepoOptimizePreset, Winapp2ImportReport, WipeFreeSpaceReport,
 };
 use broomie_core::monitor::{
-    AgentTreeSnapshot, AgentUsageReport, AggregatedAppGroup, BootProfileReport,
-    CausalForensicsGraph, DeepSensorsSnapshot, EcmpTracerouteReport, HardwareHealthSnapshot,
-    JunkReport, McpFirewallReport, NetworkAnomalyAlert, NetworkTimelineReport, PcapInspectReport,
-    ProBalancePassReport, ProcessBandwidthSnapshot, ProcessSocketSummary, ReapReport,
-    ResourceSnapshot, SentinelStatus, SmartCareContextEvaluation, SmartPredictiveReport,
-    SmartStoryReport, SmartTrendDelta, SsdTrimAndBenchmarkReport, TimerStatus, TriggerAlertEvent,
+    AgentQuotaReport, AgentTreeSnapshot, AgentUsageReport, AggregatedAppGroup, BackupHealthReport,
+    BootProfileReport, CausalForensicsGraph, DeepSensorsSnapshot, EcmpTracerouteReport,
+    HardwareHealthSnapshot, JunkReport, McpFirewallReport, NetworkAnomalyAlert,
+    NetworkTimelineReport, PcapInspectReport, ProBalancePassReport, ProcessBandwidthSnapshot,
+    ProcessSocketSummary, ReapReport, ResourceSnapshot, SentinelStatus, SmartCareContextEvaluation,
+    SmartPredictiveReport, SmartStoryReport, SmartTrendDelta, SsdTrimAndBenchmarkReport,
+    TimerStatus, TriggerAlertEvent,
 };
 use broomie_core::platform::{
     CloudProvider, ElevationPassword, FileLockReport, MountedVolumeInfo, PickedWindowTarget,
@@ -54,18 +56,20 @@ use broomie_core::platform::{
 use broomie_core::recovery::QuarantineRestoreOutcome;
 use broomie_core::script_emit::ScriptFormat;
 use broomie_core::storage::{
-    AppSleepStateRecord, AuditRecord, DiskSnapshotSummary, InstallTraceRecord,
-    QuarantineEntryRecord, SentinelEventRecord, SpaceReclaimedAnalytics, TriggerRuleRecord,
+    AppSleepStateRecord, AuditChainVerificationReport, AuditRecord, DiskSnapshotSummary,
+    InstallTraceRecord, QuarantineEntryRecord, SentinelEventRecord, SpaceReclaimedAnalytics,
+    TriggerRuleRecord,
 };
 use broomie_core::{
-    AgentFlightSessionSummary, AutoStartMode, AutoStartStatus, BackendMode, BackendRuntimeInfo,
-    BackgroundJobInfo, BroomieConfig, CleanItemOutcome, CleanSummary, CleanupPlan,
-    DaemonStatusInfo, DatasetPackKind, DatasetStatusEntry, DeletionMode, DevInfraInventory,
-    DiagnosticEntry, FlightRewindReport, HelperServiceStatus, HiddenSpaceInsightCleanResult,
-    InstallPackaging, OptimizationApplyResult, OptimizationCategory, OptimizationRecommendation,
-    OptimizationReport, OptimizationSeverity, PlainEnglishExplanation, RemoteUpgradePlan,
+    AgentFlightSessionSummary, AiModelsVramReport, AutoStartMode, AutoStartStatus, BackendMode,
+    BackendRuntimeInfo, BackgroundJobInfo, BroomieConfig, CleanItemOutcome, CleanSummary,
+    CleanupPlan, DaemonStatusInfo, DatasetPackKind, DatasetStatusEntry, DeletionMode,
+    DevInfraInventory, DiagnosticEntry, FlightRewindReport, HelperServiceStatus,
+    HiddenSpaceInsightCleanResult, InstallPackaging, LlmModelDescriptor, LlmProbeResult,
+    OptimizationApplyResult, OptimizationCategory, OptimizationRecommendation, OptimizationReport,
+    OptimizationSeverity, PlainEnglishExplanation, PreMutationRollbackResult, RemoteUpgradePlan,
     RemoteUpgradeReport, ScanSummary, SignedCleanupProposal, SlimCandidate, SlimExecutionOutcome,
-    SmartCareApplyResult, SmartCareReport, TouchIdStatus, UniversalUpgradeApplyResult,
+    SmartCareApplyResult, SmartCareReport, SnapshotRef, TouchIdStatus, UniversalUpgradeApplyResult,
     UpdateApplyResult, UpdateCheckResult, UpdateInstallTarget, UpdateMethod, UpdateProgress,
     VerifiedProposalInspection, VirusTotalHashVerdict, WslVhdxCompactReport,
     detect_install_packaging, detect_update_install_target,
@@ -582,6 +586,31 @@ pub struct GuiState {
     pub dismissed_update_version: Option<String>,
     /// True while an automatic background startup `CheckUpdate` is in flight so failures stay quiet.
     pub update_silent_auto_check: bool,
+    /// When true, `UpdateApplied` proceeds directly into `RestartAfterUpdate` trampoline teardown.
+    pub auto_restart_after_update: bool,
+    /// Pending post-update rollback alert banner `(previous_version, target_version, reason)`.
+    pub post_update_rollback_banner: Option<(String, String, String)>,
+
+    // External BYOK LLM Settings (M3 Wave 3C)
+    pub llm_selected_profile_id: Option<String>,
+    pub llm_base_url_draft: String,
+    pub llm_model_draft: String,
+    pub llm_api_key_draft: String,
+    pub llm_testing: bool,
+    pub llm_last_probe: Option<(String, LlmProbeResult)>,
+    pub llm_models_profile_id: Option<String>,
+    pub llm_fetched_models: Vec<LlmModelDescriptor>,
+    pub llm_models_error: Option<String>,
+    pub llm_keychain_presence: BTreeMap<String, bool>,
+
+    // Track A/B Smart Surface-Fit (M3 Wave 3C)
+    pub audit_snapshot_refs: BTreeMap<i64, SnapshotRef>,
+    pub audit_chain_verification: Option<AuditChainVerificationReport>,
+    pub last_pre_mutation_rollback: Option<PreMutationRollbackResult>,
+    pub backup_health: Option<Box<BackupHealthReport>>,
+    pub ai_models_vram: Option<Box<AiModelsVramReport>>,
+    pub last_ai_dedupe_report: Option<AiModelReflinkDedupeReport>,
+    pub agent_quotas: Option<Box<AgentQuotaReport>>,
 
     // Data Recovery & Disk Imaging
     pub recovery: Box<RecoveryState>,
@@ -733,6 +762,23 @@ impl GuiState {
             .and_then(disk::parse_smart_select_strategy)
             .unwrap_or(SmartSelectStrategy::LowestResolution);
         let permissions_snapshot = baseline_for_profile_with_touchid(&profile, None, init_lang);
+        let init_llm_selected = settings_draft
+            .llm
+            .active_profile_id
+            .clone()
+            .or_else(|| settings_draft.llm.profiles.first().map(|p| p.id.clone()));
+        let init_llm_base_url = settings_draft
+            .llm
+            .active_profile()
+            .or_else(|| settings_draft.llm.profiles.first())
+            .map(|p| p.endpoint.clone())
+            .unwrap_or_default();
+        let init_llm_model = settings_draft
+            .llm
+            .active_profile()
+            .or_else(|| settings_draft.llm.profiles.first())
+            .map(|p| p.model.clone())
+            .unwrap_or_default();
         Self {
             section: GuiSection::Dashboard,
             ui_mode: GuiUiMode::from(config.ui_mode),
@@ -1118,6 +1164,25 @@ impl GuiState {
             update_modal_pending: false,
             dismissed_update_version: None,
             update_silent_auto_check: false,
+            auto_restart_after_update: false,
+            post_update_rollback_banner: None,
+            llm_selected_profile_id: init_llm_selected,
+            llm_base_url_draft: init_llm_base_url,
+            llm_model_draft: init_llm_model,
+            llm_api_key_draft: String::new(),
+            llm_testing: false,
+            llm_last_probe: None,
+            llm_models_profile_id: None,
+            llm_fetched_models: Vec::new(),
+            llm_models_error: None,
+            llm_keychain_presence: BTreeMap::new(),
+            audit_snapshot_refs: BTreeMap::new(),
+            audit_chain_verification: None,
+            last_pre_mutation_rollback: None,
+            backup_health: None,
+            ai_models_vram: None,
+            last_ai_dedupe_report: None,
+            agent_quotas: None,
             recovery: Box::default(),
             install_baseline: None,
             install_diff_report: None,

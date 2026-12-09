@@ -625,6 +625,9 @@ impl AppState {
     }
 
     pub(super) fn move_selection(&mut self, delta: isize) {
+        if self.move_llm_overlay_selection(delta) {
+            return;
+        }
         if self.show_help {
             if delta < 0 {
                 self.help_scroll = self

@@ -330,6 +330,22 @@ pub enum Action {
     ApplyFilenameSanitize,
     AuditSecretHygieneAdvanced,
     PromptVerifyMachineBundle,
+    UpdateAndRestart,
+    CycleUpdateChannel,
+    CloseLlmOverlay,
+    LlmOverlayToggleOptIn,
+    LlmOverlayConfirm,
+    LlmOverlayOpenPresetPicker,
+    LlmOverlayPromptApiKey,
+    LlmOverlayFetchModels,
+    LlmOverlayTestConnection,
+    LlmOverlayDeleteProfile,
+    VerifyAuditChain,
+    RollbackAuditSnapshot,
+    CyclePreMutationMode,
+    RefreshBackupAudit,
+    DedupeAiWeightsCow,
+    EvaluateAgentQuotas,
     MouseClick(u16, u16),
     MouseScroll(i16),
     MouseScrollAt { delta: i16, col: u16, row: u16 },
@@ -584,6 +600,23 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         };
     }
 
+    if state.show_llm_overlay {
+        return match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => Action::CloseLlmOverlay,
+            KeyCode::Up | KeyCode::Char('k') => Action::MoveUp,
+            KeyCode::Down | KeyCode::Char('j') => Action::MoveDown,
+            KeyCode::Enter => Action::LlmOverlayConfirm,
+            KeyCode::Char('o') => Action::LlmOverlayToggleOptIn,
+            KeyCode::Char('a') => Action::LlmOverlayOpenPresetPicker,
+            KeyCode::Char('K') => Action::LlmOverlayPromptApiKey,
+            KeyCode::Char('m') => Action::LlmOverlayFetchModels,
+            KeyCode::Char('t') => Action::LlmOverlayTestConnection,
+            KeyCode::Char('d') => Action::LlmOverlayDeleteProfile,
+            KeyCode::Char('?') => Action::ToggleHelp,
+            _ => Action::Noop,
+        };
+    }
+
     let is_disk = matches!(state.active_tab, TabId::Disk | TabId::Dupes);
     let is_tools = matches!(
         state.active_tab,
@@ -632,6 +665,7 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         KeyCode::Char('8') => Action::SelectTab(TabId::Agents),
         KeyCode::Char('9') => Action::SelectTab(TabId::AppsUpgrades),
         KeyCode::Char('0') => Action::SelectTab(TabId::SystemSettings),
+        KeyCode::Char('R') if in_update => Action::UpdateAndRestart,
         KeyCode::Char('R') if state.active_tab != TabId::Agents => {
             Action::SelectTab(TabId::Recovery)
         }
@@ -685,6 +719,7 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
             }
         }
         KeyCode::Char('s') | KeyCode::Char('r') => Action::TriggerScan,
+        KeyCode::Char('c') if in_update => Action::CycleUpdateChannel,
         KeyCode::Char('c') => {
             if is_disk && state.disk_subview == DiskSubView::Tree {
                 Action::CycleDiskColorMode
@@ -1369,6 +1404,51 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         KeyCode::Char('u') if in_update => Action::ApplyUpdate,
         KeyCode::Char('F') if in_update => Action::ForceUpdate,
         KeyCode::Char('x') if in_update => Action::SkipUpdateVersion,
+        KeyCode::Char('V') if in_radar && state.radar_subview == RadarSubView::Audit => {
+            Action::VerifyAuditChain
+        }
+        KeyCode::Char('X') if in_radar && state.radar_subview == RadarSubView::Audit => {
+            Action::RollbackAuditSnapshot
+        }
+        KeyCode::Char('V')
+            if state.active_tab == TabId::Recovery
+                && state.recovery_subview == RecoverySubView::Snapshots =>
+        {
+            Action::VerifyAuditChain
+        }
+        KeyCode::Char('E')
+            if state.active_tab == TabId::Recovery
+                && state.recovery_subview == RecoverySubView::Snapshots =>
+        {
+            Action::RollbackAuditSnapshot
+        }
+        KeyCode::Char('G') if state.active_tab == TabId::Cleaner => Action::CyclePreMutationMode,
+        KeyCode::Char('g')
+            if state.active_tab == TabId::Recovery
+                && state.recovery_subview == RecoverySubView::Snapshots =>
+        {
+            Action::CyclePreMutationMode
+        }
+        KeyCode::Char('P') if is_tools && state.tools_subview == ToolsSubView::Settings => {
+            Action::CyclePreMutationMode
+        }
+        KeyCode::Char('B') if state.active_tab == TabId::Dashboard => Action::RefreshBackupAudit,
+        KeyCode::Char('F')
+            if state.active_tab == TabId::Recovery
+                && matches!(
+                    state.recovery_subview,
+                    RecoverySubView::TrashUndo | RecoverySubView::Snapshots
+                ) =>
+        {
+            Action::RefreshBackupAudit
+        }
+        KeyCode::Char('D')
+            if state.active_tab == TabId::DevCaches
+                && state.dev_subview == DevSubView::AiModels =>
+        {
+            Action::DedupeAiWeightsCow
+        }
+        KeyCode::Char('Q') if state.active_tab == TabId::Agents => Action::EvaluateAgentQuotas,
 
         // Recovery-specific keys
         KeyCode::Char('u')

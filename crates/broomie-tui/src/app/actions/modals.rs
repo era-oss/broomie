@@ -321,13 +321,10 @@ impl AppState {
                                         let label =
                                             tr(self.language, "update.applying").to_string();
                                         self.start_busy(BusyOp::UpdateApply, Some(label));
-                                        effects.push(TuiEffect::DispatchCore(
-                                            CoreCommand::ApplyUpdate {
-                                                repo: DEFAULT_UPDATE_REPO.to_string(),
-                                                target_package: UpdatePackage::Cli,
-                                                force: false,
-                                            },
-                                        ));
+                                        effects.push(TuiEffect::PrepareAndApplyNormalUpdate {
+                                            repo: DEFAULT_UPDATE_REPO.to_string(),
+                                            target_package: UpdatePackage::Cli,
+                                        });
                                     } else {
                                         self.confirm_modal = Some(
                                             self.build_update_confirm_modal(&check, false, None),
@@ -339,11 +336,10 @@ impl AppState {
                         ConfirmAction::ApplyUpdate => {
                             let label = tr(self.language, "update.applying").to_string();
                             self.start_busy(BusyOp::UpdateApply, Some(label));
-                            effects.push(TuiEffect::DispatchCore(CoreCommand::ApplyUpdate {
+                            effects.push(TuiEffect::PrepareAndApplyNormalUpdate {
                                 repo: DEFAULT_UPDATE_REPO.to_string(),
                                 target_package: UpdatePackage::Cli,
-                                force: false,
-                            }));
+                            });
                         }
                         ConfirmAction::ForceApplyUpdate => {
                             effects.extend(self.start_force_apply_update());

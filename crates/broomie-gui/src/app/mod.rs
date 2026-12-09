@@ -710,6 +710,89 @@ pub(crate) fn should_auto_open_onboarding(
     !config_exists_on_disk && !config.onboarding_completed
 }
 
+/// Returns `true` when window close should hide to the system tray rather than quit.
+/// Always returns `false` while `quitting_for_update` is set so self-update teardown exits cleanly.
+pub(crate) fn should_intercept_close_for_tray(
+    minimize_to_tray: bool,
+    has_tray: bool,
+    quitting_for_update: bool,
+) -> bool {
+    !quitting_for_update && should_hide_to_tray(minimize_to_tray, has_tray)
+}
+
+/// Inspects `update_handoff.json` on healthy GUI boot, transitions `AppliedUnverified -> Confirmed`
+/// once via [`broomie_core::update_handoff::confirm_post_update_boot`], and surfaces either the
+/// "Updated to vX.Y.Z — What's New" toast or a rollback alert banner on [`HandoffState::RolledBack`].
+pub(crate) fn apply_post_update_boot_outcome(
+    gui: &mut GuiState,
+    paths: &broomie_core::platform::StandardPaths,
+) {
+    use broomie_core::update_handoff::{
+        HandoffState, confirm_post_update_boot, handoff_manifest_path, read_handoff_manifest,
+    };
+
+    let manifest_path = handoff_manifest_path(&paths.state_dir);
+    let Ok(Some(manifest)) = read_handoff_manifest(&manifest_path) else {
+        return;
+    };
+    let lang = gui.active_lang();
+    match manifest.state {
+        HandoffState::AppliedUnverified => {
+            if let Err(err) = confirm_post_update_boot(&paths.state_dir) {
+                tracing::warn!(%err, "failed confirming post-update boot in handoff manifest");
+                return;
+            }
+            let ver = manifest.target_version.clone();
+            let title = tr_fmt(
+                lang,
+                "gui_m.update.updated_whats_new_toast",
+                &[("ver", &ver)],
+            );
+            gui.status_message = title.clone();
+            gui.push_toast(
+                crate::state::GuiToastLevel::Success,
+                tr(lang, "nav.section.update"),
+                title,
+                None,
+            );
+        }
+        HandoffState::RolledBack => {
+            let ack_path = paths.state_dir.join("update_rollback_ack.txt");
+            let stamp = manifest.updated_at_ms.to_string();
+            let already_acked = std::fs::read_to_string(&ack_path)
+                .map(|raw| raw.trim() == stamp)
+                .unwrap_or(false);
+            if already_acked {
+                return;
+            }
+            drop(std::fs::create_dir_all(&paths.state_dir));
+            drop(std::fs::write(&ack_path, stamp));
+            let reason = manifest
+                .failure_reason
+                .clone()
+                .unwrap_or_else(|| "post-launch health check failed".to_string());
+            let body = tr_fmt(
+                lang,
+                "gui_m.update.rollback_alert_body",
+                &[("ver", &manifest.target_version), ("reason", &reason)],
+            );
+            gui.post_update_rollback_banner = Some((
+                manifest.previous_version.clone(),
+                manifest.target_version.clone(),
+                reason,
+            ));
+            gui.status_message = body.clone();
+            gui.push_toast(
+                crate::state::GuiToastLevel::Warn,
+                tr(lang, "gui_m.update.rollback_alert_title"),
+                body,
+                None,
+            );
+        }
+        HandoffState::PendingSwap | HandoffState::Confirmed => {}
+    }
+}
+
 /// Launches the native GPU desktop UI wired to `backend` and an existing Tokio [`tokio::runtime::Handle`].
 pub fn run_gui_with_handle(backend: Arc<dyn CoreBackend>, rt_handle: tokio::runtime::Handle) -> ! {
     if let Err(err) = rune::set_app_icon(EMBEDDED_APP_PNG.to_vec()) {
@@ -804,9 +887,13 @@ pub fn run_gui_with_handle(backend: Arc<dyn CoreBackend>, rt_handle: tokio::runt
             }
         })
         .on_close_request(|s: &mut RuneAppState, tx: &mut Tx| {
-            if s.gui.active_minimize_to_tray() {
+            if !s.quitting_for_update && s.gui.active_minimize_to_tray() {
                 s.ensure_tray();
-                if should_hide_to_tray(s.gui.active_minimize_to_tray(), s.tray.is_some()) {
+                if should_intercept_close_for_tray(
+                    s.gui.active_minimize_to_tray(),
+                    s.tray.is_some(),
+                    s.quitting_for_update,
+                ) {
                     s.window_visible = false;
                     s.sync_tray_menu();
                     tx.wake_after(TRAY_POLL_INTERVAL);
@@ -858,6 +945,7 @@ pub fn run_gui_with_handle(backend: Arc<dyn CoreBackend>, rt_handle: tokio::runt
             last_auto_fetched_source: None,
             force_update_detaching_gen: None,
             force_update_prep_gen: 0,
+            quitting_for_update: false,
             tray_overlays: tray_overlay::TrayOverlays::default(),
             app_handle: init_handle,
         })
@@ -868,6 +956,8 @@ pub fn run_gui_with_handle(backend: Arc<dyn CoreBackend>, rt_handle: tokio::runt
                 state
                     .tray_overlays
                     .ensure_prewarmed(&state.app_handle, &state.gui);
+                let boot_paths = state.backend.paths();
+                apply_post_update_boot_outcome(&mut state.gui, &boot_paths);
                 let (slot, cmds) =
                     build_section_commands(&state.gui, &state.home_dir, GuiSection::Dashboard);
                 let _ = state.try_spawn_scan(slot, cmds, false);
@@ -901,4 +991,117 @@ pub fn run_gui_with_handle(backend: Arc<dyn CoreBackend>, rt_handle: tokio::runt
 
     app.run();
     std::process::exit(0);
+}
+
+#[cfg(test)]
+mod m3_tests {
+    use super::*;
+    use broomie_core::platform::StandardPaths;
+    use broomie_core::update_handoff::{
+        HandoffState, UpdateHandoffManifest, handoff_manifest_path, read_handoff_manifest,
+    };
+    use broomie_core::{MockCoreBackend, UpdateMethod};
+
+    fn test_manifest(state: HandoffState, failure_reason: Option<&str>) -> UpdateHandoffManifest {
+        UpdateHandoffManifest {
+            schema_version: 1,
+            state,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_005_000,
+            parent_pid: 42_000,
+            previous_version: "1.1.0".to_string(),
+            target_version: "1.2.0".to_string(),
+            sha256_verified: "abc123".to_string(),
+            method: UpdateMethod::BinarySwap,
+            staged_binary: std::path::PathBuf::from("/tmp/staged"),
+            target_binary: std::path::PathBuf::from("/tmp/target"),
+            backup_binary: None,
+            relaunch_target: None,
+            relaunch_args: vec!["--post-update-handoff".to_string()],
+            sibling_cli_staged: None,
+            sibling_cli_target: None,
+            sibling_cli_backup: None,
+            pending_msi: None,
+            helper_binary_staged: None,
+            helper_binary_target: None,
+            macos_app_bundle: None,
+            macos_launchctl_label: None,
+            already_swapped: true,
+            failure_reason: failure_reason.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn close_request_bypasses_hide_to_tray_when_quitting_for_update() {
+        assert!(should_intercept_close_for_tray(true, true, false));
+        assert!(!should_intercept_close_for_tray(true, true, true));
+        assert!(!should_intercept_close_for_tray(false, true, false));
+    }
+
+    #[test]
+    fn post_update_boot_confirms_once_and_displays_whats_new_toast() {
+        let Ok(tmp) = tempfile::tempdir() else {
+            panic!("tempdir");
+        };
+        let mut paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        paths.state_dir = tmp.path().to_path_buf();
+        let mpath = handoff_manifest_path(&paths.state_dir);
+        let Ok(json) =
+            serde_json::to_string_pretty(&test_manifest(HandoffState::AppliedUnverified, None))
+        else {
+            panic!("serialize");
+        };
+        assert!(std::fs::write(&mpath, json).is_ok());
+
+        let backend = MockCoreBackend::new();
+        let mut gui = GuiState::new(backend.profile(), backend.config());
+        apply_post_update_boot_outcome(&mut gui, &paths);
+        assert_eq!(gui.toasts.len(), 1);
+        assert!(gui.toasts[0].message.contains("1.2.0"));
+        assert!(gui.post_update_rollback_banner.is_none());
+
+        let Ok(Some(after)) = read_handoff_manifest(&mpath) else {
+            panic!("read manifest");
+        };
+        assert_eq!(after.state, HandoffState::Confirmed);
+
+        // Second boot on Confirmed manifest must NOT emit duplicate toast.
+        gui.toasts.clear();
+        apply_post_update_boot_outcome(&mut gui, &paths);
+        assert!(gui.toasts.is_empty());
+    }
+
+    #[test]
+    fn post_update_boot_surfaces_rollback_banner_once_per_stamp() {
+        let Ok(tmp) = tempfile::tempdir() else {
+            panic!("tempdir");
+        };
+        let mut paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        paths.state_dir = tmp.path().to_path_buf();
+        let mpath = handoff_manifest_path(&paths.state_dir);
+        let Ok(json) = serde_json::to_string_pretty(&test_manifest(
+            HandoffState::RolledBack,
+            Some("watchdog exit code 1"),
+        )) else {
+            panic!("serialize");
+        };
+        assert!(std::fs::write(&mpath, json).is_ok());
+
+        let backend = MockCoreBackend::new();
+        let mut gui = GuiState::new(backend.profile(), backend.config());
+        apply_post_update_boot_outcome(&mut gui, &paths);
+        assert_eq!(
+            gui.post_update_rollback_banner
+                .as_ref()
+                .map(|b| b.1.as_str()),
+            Some("1.2.0")
+        );
+        assert_eq!(gui.toasts.len(), 1);
+
+        // Subsequent boot with same rollback timestamp skips duplicate alert.
+        let mut gui2 = GuiState::new(backend.profile(), backend.config());
+        apply_post_update_boot_outcome(&mut gui2, &paths);
+        assert!(gui2.post_update_rollback_banner.is_none());
+        assert!(gui2.toasts.is_empty());
+    }
 }

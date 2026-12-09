@@ -4901,11 +4901,10 @@ async fn update_tab_navigation_cache_toast_minihud_badge_and_apply_confirm() {
     assert!(state.confirm_modal.is_none());
     assert!(confirm_eff.iter().any(|e| matches!(
         e,
-        TuiEffect::DispatchCore(CoreCommand::ApplyUpdate {
+        TuiEffect::PrepareAndApplyNormalUpdate {
             repo,
             target_package: UpdatePackage::Cli,
-            force: false,
-        }) if repo == DEFAULT_UPDATE_REPO
+        } if repo == DEFAULT_UPDATE_REPO
     )));
 
     state.apply_event(CoreEvent::UpdateApplied(UpdateApplyResult {
@@ -11413,10 +11412,11 @@ async fn update_direct_apply_no_double_modal_skip_key_and_restart_pill() {
         state.confirm_modal.is_none(),
         "0 background jobs must NOT open second confirmation modal"
     );
-    assert!(confirm_eff.iter().any(|e| matches!(
-        e,
-        TuiEffect::DispatchCore(CoreCommand::ApplyUpdate { force: false, .. })
-    )));
+    assert!(
+        confirm_eff
+            .iter()
+            .any(|e| matches!(e, TuiEffect::PrepareAndApplyNormalUpdate { .. }))
+    );
 
     // 2. External package manager suppresses SHA-256 verification line; `x` skips version.
     state.update_install_target = UpdateInstallTarget::ExternalPackageManager {

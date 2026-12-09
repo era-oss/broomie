@@ -9,6 +9,7 @@ use crate::app::state::{
 };
 
 mod clean_disk;
+mod m3;
 mod monitor_agents_recovery;
 mod system_tools;
 
@@ -30,6 +31,14 @@ impl AppState {
             EventOutcome::Unhandled(ev) => *ev,
         };
         let event = match self.apply_system_tools_event(event) {
+            EventOutcome::Handled => {
+                self.maybe_flush_pending_update_popup();
+                return;
+            }
+            EventOutcome::HandledSkipUpdateFlush => return,
+            EventOutcome::Unhandled(ev) => *ev,
+        };
+        let event = match self.apply_m3_event(event) {
             EventOutcome::Handled => {
                 self.maybe_flush_pending_update_popup();
                 return;

@@ -4,11 +4,13 @@
 //! `pub fn render<S: GuiHost>(host: &S, state: &GuiState, theme: &BroomieTheme, cx: &mut Cx<S>, layer: &mut Vec<El>, dispatch: fn(&mut S, &mut Tx, GuiAction)) -> El`
 
 pub mod agents;
+pub(crate) mod agents_quota;
 pub mod apps_startup;
 pub mod cleaner;
 pub(crate) mod cleaner_storage;
 pub mod dashboard;
 pub mod dev_caches;
+pub(crate) mod dev_caches_vram;
 pub mod disk;
 pub mod junk_radar;
 pub mod logs;
@@ -16,6 +18,7 @@ pub mod monitor;
 pub mod optimize;
 pub mod recovery;
 pub mod settings;
+pub(crate) mod settings_llm;
 pub mod update;
 
 use broomie_i18n::tr;

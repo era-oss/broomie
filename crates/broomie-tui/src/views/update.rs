@@ -33,7 +33,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     } else {
         6
     };
-    let max_banner_h = area.height.saturating_sub(9).max(area.height / 2);
+    let max_banner_h = area.height.saturating_sub(7).max(area.height / 2);
     let banner_h = wrapped_inner_h
         .saturating_add(2)
         .max(min_banner_h)
@@ -54,7 +54,13 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         render_packaging_card(frame, cols[0], state);
         render_release_notes_box(frame, cols[1], state);
     } else {
-        let pkg_h = if rows[1].height >= 13 { 6 } else { 5 };
+        let pkg_h = if rows[1].height >= 13 {
+            6
+        } else if rows[1].height >= 9 {
+            5
+        } else {
+            4
+        };
         let sub_rows = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(pkg_h), Constraint::Min(4)])
@@ -233,11 +239,7 @@ fn build_version_banner_lines(state: &AppState) -> Vec<Line<'static>> {
         } else {
             action_spans.push(Span::styled(
                 format!(" [Enter/u] {} ", tr(lang, "update.apply_btn")),
-                if has_bg {
-                    palette.elevated_surface_style()
-                } else {
-                    palette.pill_accent_style()
-                },
+                palette.pill_accent_style(),
             ));
             action_spans.push(Span::raw("  "));
             action_spans.push(Span::styled(
@@ -255,7 +257,37 @@ fn build_version_banner_lines(state: &AppState) -> Vec<Line<'static>> {
             palette.pill_secondary_style(),
         ));
         action_spans.push(Span::raw("  "));
+        if state
+            .update_install_target
+            .external_manager_info()
+            .is_none()
+        {
+            action_spans.push(Span::styled(
+                format!(" [R] {} ", tr(lang, "tui_m.update.update_and_restart")),
+                if has_bg {
+                    palette.elevated_surface_style()
+                } else {
+                    palette.pill_accent_style()
+                },
+            ));
+            action_spans.push(Span::raw("  "));
+        }
+    } else if state.last_update_apply.is_some() {
+        action_spans.push(Span::styled(
+            format!(" [R] {} ", tr(lang, "tui_m.update.restart_now")),
+            palette.pill_accent_style(),
+        ));
+        action_spans.push(Span::raw("  "));
     }
+    let ch_lbl = match state.config.update_channel {
+        broomie_core::UpdateChannel::Stable => tr(lang, "tui_m.update.channel_stable"),
+        broomie_core::UpdateChannel::Beta => tr(lang, "tui_m.update.channel_beta"),
+    };
+    action_spans.push(Span::styled(
+        format!(" [c] {}: {ch_lbl} ", tr(lang, "tui_m.update.channel_label")),
+        palette.elevated_surface_style(),
+    ));
+    action_spans.push(Span::raw("  "));
     action_spans.push(Span::styled(
         format!(" [r] {} ", tr(lang, "update.check_btn")),
         palette.elevated_surface_style(),

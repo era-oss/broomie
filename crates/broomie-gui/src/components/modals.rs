@@ -3,14 +3,18 @@
 
 use broomie_core::cleaners::{GitRepoOptimizePreset, plan_git_repo_optimize_commands};
 use broomie_core::platform::{OsKind, PrivilegeLevel};
-use broomie_core::{BackgroundJobState, BlockingProcessKind, DeletionMode, Language, ThemeKind};
+use broomie_core::{
+    BackgroundJobState, BlockingProcessKind, DeletionMode, Language, ThemeKind, UpdateChannel,
+    UpdateStage,
+};
 use broomie_i18n::{format_number, tr, tr_fmt, tr_plural, tr_plural_fmt};
 use rune::{
     El, FieldMenuRequest, PopupEntry, PopupMenuRequest, ScrollSpec, Tx, col, el, row, spacer, text,
 };
 use rune_kit::{
     Button, ButtonVariant, Checkbox, ControlSize, Dialog, IconButton, IconButtonVariant, Keybind,
-    Menu, MenuItem, Progress, RollingText, ScrollBar, ScrollBarStyle, TextInput, glyphs,
+    Menu, MenuItem, Progress, RollingText, ScrollBar, ScrollBarStyle, SegmentedControl, TextInput,
+    glyphs,
 };
 
 use crate::components::inspector::{
@@ -20,7 +24,7 @@ use crate::components::markdown::render_markdown_compact;
 use crate::state::{
     CommandPaletteAction, CommandPaletteDeepLink, CommandPaletteEntry, CommandPaletteV12DeepLink,
     CommandPaletteV13DeepLink, GuiAction, GuiConfirmAction, GuiHub, GuiSection, GuiState,
-    GuiToastLevel, PermissionId, PermissionStatus, format_app_source_localized,
+    GuiToastLevel, PermissionId, PermissionStatus, TaskSlot, format_app_source_localized,
     format_bytes_localized, format_deletion_mode_localized, format_elapsed_secs_localized,
     format_elevation_plan_command, format_remnant_kind_localized,
     format_runtime_mode_badge_localized, now_epoch_ms,
@@ -2147,6 +2151,96 @@ fn mount_update_available_modal<S: GuiHost>(
     }
     content = content.child(version_card);
 
+    let channel_labels = [
+        tr(lang, "gui_m.update.channel_stable"),
+        tr(lang, "gui_m.update.channel_beta"),
+    ];
+    let channel_idx = Some(match state.config.update_channel {
+        UpdateChannel::Stable => 0,
+        UpdateChannel::Beta => 1,
+    });
+    content = content.child(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .child(
+                text(tr(lang, "gui_m.update.channel_label"))
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_muted),
+            )
+            .child(
+                SegmentedControl::new(&channel_labels, channel_idx)
+                    .fit()
+                    .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
+                        let next = if idx == 1 {
+                            UpdateChannel::Beta
+                        } else {
+                            UpdateChannel::Stable
+                        };
+                        dispatch(s, tx, GuiAction::SetUpdateChannel(next));
+                    })
+                    .build(k)
+                    .key("update-popup-channel-seg"),
+            ),
+    );
+
+    if state.update_applying {
+        let prog = state.update_progress.as_ref();
+        let frac = prog.map_or(0.0, |p| p.overall_fraction().clamp(0.0, 1.0));
+        let stage_label = prog.map_or_else(
+            || tr(lang, "update.applying").to_string(),
+            |p| format!("{} ({:.0}%)", tr(lang, p.stage.i18n_key()), frac * 100.0),
+        );
+        content = content.child(
+            col()
+                .key("update-popup-progress-box")
+                .w_full()
+                .min_w(0.0)
+                .padding(10.0)
+                .gap(6.0)
+                .radius(k.radius.sm)
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_muted)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text(stage_label)
+                                .key("update-popup-progress-label")
+                                .font(k.ty.small_medium)
+                                .color(k.c.text_base),
+                        )
+                        .child(spacer())
+                        .child(
+                            Button::new(tr(lang, "update.cancel_btn"))
+                                .variant(ButtonVariant::Outline)
+                                .control_size(ControlSize::Mini)
+                                .disabled(prog.is_some_and(|p| {
+                                    !matches!(
+                                        p.stage,
+                                        UpdateStage::Checking | UpdateStage::Downloading
+                                    )
+                                }))
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::CancelRunningTask(TaskSlot::Update));
+                                })
+                                .build(k)
+                                .key("update-popup-cancel-btn"),
+                        ),
+                )
+                .child(
+                    Progress::new(Some(frac))
+                        .build(k)
+                        .key("update-popup-progress-bar"),
+                ),
+        );
+    }
+
     let notes_body = if let Some(notes) = upd
         .notes_excerpt
         .as_deref()
@@ -2248,12 +2342,12 @@ fn mount_update_available_modal<S: GuiHost>(
                     .key("update-popup-open-release-btn"),
             )
             .child(
-                Button::new(tr(lang, "update.apply_btn"))
+                Button::new(tr(lang, "gui_m.update.download_and_restart_btn"))
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
                     .disabled(state.update_applying)
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::ApplyVerifiedUpdateFromPopup);
+                        dispatch(s, tx, GuiAction::DownloadAndRestartUpdate);
                     })
                     .build(k)
                     .key("update-popup-update-btn"),
