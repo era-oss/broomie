@@ -1176,6 +1176,8 @@ fn render_audit<S: GuiHost>(
         ))
         .active_chips(active_chips_el)
         .build(theme);
+    let chain_bar_empty =
+        crate::views::recovery::backup_audit::render_audit_chain_bar(state, theme, dispatch);
     if records_len == 0 {
         let cta = Button::new(tr(lang, "gui.monitor.refresh_now"))
             .variant(ButtonVariant::Outline)
@@ -1189,6 +1191,7 @@ fn render_audit<S: GuiHost>(
             .min_w(0.0)
             .min_h(0.0)
             .gap(10.0)
+            .child(chain_bar_empty)
             .child(filter_card)
             .child(unified_empty_state(
                 theme,
@@ -1302,7 +1305,7 @@ fn render_audit<S: GuiHost>(
     );
 
     let detail_panel = match selected {
-        Some(rec) => render_audit_inspector(theme, lang, rec, dispatch),
+        Some(rec) => render_audit_inspector(state, theme, lang, rec, dispatch),
         None => unified_empty_state(
             theme,
             "audit-inspector-empty",
@@ -1320,12 +1323,14 @@ fn render_audit<S: GuiHost>(
         .min_w(0.0)
         .min_h(0.0)
         .gap(12.0)
+        .child(chain_bar_empty)
         .child(filter_card)
         .child(list)
         .child(detail_panel)
 }
 
 fn render_audit_inspector<S: GuiHost>(
+    state: &GuiState,
     theme: &BroomieTheme,
     lang: Language,
     rec: &AuditRecord,
@@ -1394,6 +1399,13 @@ fn render_audit_inspector<S: GuiHost>(
 
     if let Some(err) = &rec.error_msg {
         body = body.child(kv_row(theme, tr(lang, "radar.field_error"), err, false));
+    }
+    if let Some(snap) = rec.id.and_then(|id| state.audit_snapshot_refs.get(&id)) {
+        body = body.child(
+            crate::views::recovery::backup_audit::render_snapshot_ref_rollback_row(
+                theme, lang, snap, dispatch,
+            ),
+        );
     }
 
     bento_card(

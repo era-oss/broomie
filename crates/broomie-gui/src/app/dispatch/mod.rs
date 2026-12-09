@@ -21,6 +21,7 @@ mod agents;
 mod clean;
 mod confirm;
 mod disk;
+mod m3;
 mod monitor;
 mod recovery;
 mod sync;
@@ -50,8 +51,8 @@ pub(super) use disk::{effective_disk_root, now_ms_epoch, spawn_disk_section_task
 pub(super) use recovery::build_recovery_undo_audit_modal;
 pub(super) use system::{
     dispatch_or_resolve_elevated_prompt, execute_force_self_update, open_gui_elevation_prompt,
-    spawn_preview_file_safe, spawn_reveal_in_file_manager, start_local_normal_self_update,
-    submit_daemon_job_helper,
+    restart_after_update, spawn_preview_file_safe, spawn_reveal_in_file_manager,
+    start_local_normal_self_update, submit_daemon_job_helper,
 };
 
 pub(super) enum DispatchOutcome {
@@ -1395,6 +1396,9 @@ pub(crate) fn dispatch_headless(gui: &mut GuiState, tx: &mut Tx, action: GuiActi
         rem = route_step!(agents::try_dispatch_headless(gui, a));
     }
     if let Some(a) = rem.take() {
+        rem = route_step!(m3::try_dispatch_headless(gui, tx, a));
+    }
+    if let Some(a) = rem.take() {
         let _ = route_step!(system::try_dispatch_headless(gui, tx, a));
     }
     gui.maybe_flush_pending_update_popup();
@@ -1459,6 +1463,9 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
     }
     if let Some(a) = rem.take() {
         rem = route_step!(agents::try_dispatch_live(s, a));
+    }
+    if let Some(a) = rem.take() {
+        rem = route_step!(m3::try_dispatch_live(s, tx, a));
     }
     if let Some(a) = rem.take() {
         let _ = route_step!(system::try_dispatch_live(s, tx, a));

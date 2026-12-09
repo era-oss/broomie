@@ -20,6 +20,7 @@ use crate::components::widgets::{
 };
 use crate::i18n::{format_date, tr, tr_fmt, tr_plural_fmt};
 
+pub mod llm_overlay;
 mod optimize_security;
 mod settings;
 mod upgrades_orphans_perms;

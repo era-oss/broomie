@@ -23,6 +23,9 @@ pub fn render_active_overlays(frame: &mut Frame<'_>, area: Rect, state: &mut App
     if state.show_logs_jobs_overlay {
         render_logs_jobs_overlay(frame, area, state);
     }
+    if state.show_llm_overlay {
+        crate::views::tools::llm_overlay::render_llm_profiles_overlay(frame, area, state);
+    }
     if state.show_help {
         render_help_overlay(frame, area, state);
         return;

@@ -1,0 +1,143 @@
+use broomie_core::storage::{AuditLedgerEntry, StorageDb};
+use broomie_core::{CoreEvent, SnapshotRef};
+
+use crate::app::state::{AppState, StatusLevel, TabId};
+use crate::i18n::{tr, tr_fmt};
+
+use super::EventOutcome;
+
+impl AppState {
+    pub(super) fn apply_m3_event(&mut self, event: CoreEvent) -> EventOutcome {
+        match event {
+            CoreEvent::PreMutationSnapshotRolledBack(outcome) => {
+                let id = outcome.snapshot_ref.id.clone();
+                let provider = format!("{:?}", outcome.snapshot_ref.provider);
+                self.set_banner(
+                    StatusLevel::Success,
+                    tr_fmt(
+                        self.language,
+                        "tui_m.pm.rollback_done",
+                        &[("id", &id), ("provider", &provider)],
+                    ),
+                );
+                EventOutcome::Handled
+            }
+            CoreEvent::LlmProfileTested(result) => {
+                let msg = tr_fmt(
+                    self.language,
+                    "tui_m.llm.probe_result",
+                    &[
+                        ("id", &result.profile_id),
+                        ("ok", if result.ok { "true" } else { "false" }),
+                        ("ms", &result.latency_ms.to_string()),
+                        ("detail", &result.detail),
+                    ],
+                );
+                self.set_banner(
+                    if result.ok {
+                        StatusLevel::Success
+                    } else {
+                        StatusLevel::Error
+                    },
+                    msg,
+                );
+                self.llm_last_probe = Some((result.profile_id.clone(), *result));
+                EventOutcome::Handled
+            }
+            CoreEvent::LlmModelsListed {
+                profile_id: _,
+                models,
+            } => {
+                self.llm_fetched_models = models;
+                self.llm_overlay_model_selected = 0;
+                if !self.llm_fetched_models.is_empty() && self.show_llm_overlay {
+                    self.llm_overlay_models_picker = true;
+                    self.llm_overlay_preset_picker = false;
+                }
+                EventOutcome::Handled
+            }
+            CoreEvent::AuditChainVerified(report) => {
+                let msg = if report.valid {
+                    tr_fmt(
+                        self.language,
+                        "tui_m.audit.chain_valid",
+                        &[("count", &report.verified_entries.to_string())],
+                    )
+                } else {
+                    let id = report
+                        .first_broken_id
+                        .map_or_else(|| "?".to_string(), |v| v.to_string());
+                    tr_fmt(self.language, "tui_m.audit.chain_broken", &[("id", &id)])
+                };
+                self.set_banner(
+                    if report.valid {
+                        StatusLevel::Success
+                    } else {
+                        StatusLevel::Error
+                    },
+                    msg,
+                );
+                self.audit_chain_verification = Some(report);
+                EventOutcome::Handled
+            }
+            CoreEvent::BackupsAudited(report) => {
+                self.backup_health = Some(report);
+                EventOutcome::Handled
+            }
+            CoreEvent::AiModelsVramAssessed(report) => {
+                self.ai_models_vram = Some(report);
+                EventOutcome::Handled
+            }
+            CoreEvent::AiModelWeightsDeduped(report) => {
+                let cloned = report.cloned_files.to_string();
+                let saved = crate::components::widgets::format_bytes_for(
+                    self.language,
+                    report.reclaimed_bytes,
+                );
+                self.set_banner(
+                    StatusLevel::Success,
+                    tr_fmt(
+                        self.language,
+                        "tui_m.ai.dedupe_done",
+                        &[("cloned", &cloned), ("saved", &saved)],
+                    ),
+                );
+                self.last_ai_dedupe_report = Some(*report);
+                EventOutcome::Handled
+            }
+            CoreEvent::AgentQuotasEvaluated(report) => {
+                if report.violations.is_empty() && self.active_tab == TabId::Agents {
+                    self.set_banner_only(
+                        StatusLevel::Info,
+                        tr(self.language, "tui_m.quota.title").to_string(),
+                    );
+                }
+                self.agent_quotas = Some(report);
+                EventOutcome::Handled
+            }
+            other => EventOutcome::Unhandled(Box::new(other)),
+        }
+    }
+
+    /// Reads `snapshot_ref` links from `telemetry.db` for the latest audit ledger entries.
+    pub fn hydrate_audit_snapshot_refs_from_storage(&mut self) {
+        let db_path = self.paths.broomie_telemetry_db();
+        if let Ok(Some(db)) = StorageDb::open_read_only(&db_path)
+            && let Ok(entries) = db.list_audit_ledger_entries(100)
+        {
+            self.apply_m3_audit_ledger_entries(&entries);
+        }
+    }
+
+    pub fn apply_m3_audit_ledger_entries(&mut self, entries: &[AuditLedgerEntry]) {
+        self.audit_snapshot_refs.clear();
+        for entry in entries {
+            if let Some(id) = entry.record.id
+                && let Some(raw) = entry.snapshot_ref.as_deref()
+                && let Ok(snap) = serde_json::from_str::<SnapshotRef>(raw)
+            {
+                self.audit_snapshot_refs.insert(id, snap);
+            }
+        }
+    }
+}

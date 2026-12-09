@@ -2403,7 +2403,9 @@ impl GuiState {
                 );
                 self.recovery.nsrl_filter_report = Some(report);
             }
-            _ => {}
+            _ => {
+                self.handle_m3_event(&event);
+            }
         }
     }
 }

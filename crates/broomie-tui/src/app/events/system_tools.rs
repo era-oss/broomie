@@ -66,6 +66,7 @@ impl AppState {
             CoreEvent::AuditLogsReady(logs) => {
                 self.finish_busy(BusyOp::AuditLogs);
                 self.audit_logs = logs;
+                self.hydrate_audit_snapshot_refs_from_storage();
                 self.mark_dirty_and_clamp_selections();
             }
             CoreEvent::DiagnosticLogsReady(entries) => {
@@ -317,7 +318,11 @@ impl AppState {
                     check.current_version = res.new_version.clone();
                     check.update_available = false;
                 }
-                self.last_update_apply = Some(res);
+                self.last_update_apply = Some(res.clone());
+                if self.auto_restart_after_update {
+                    self.auto_restart_after_update = false;
+                    self.pending_restart_after_update = Some(res);
+                }
                 record_breadcrumb(BreadcrumbKind::Event, "update.applied");
             }
             CoreEvent::UpdateProgress(progress) => {

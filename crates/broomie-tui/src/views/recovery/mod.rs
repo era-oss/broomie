@@ -843,9 +843,51 @@ pub(super) fn render_snapshot_master(frame: &mut Frame<'_>, area: Rect, state: &
         .constraints([Constraint::Length(1), Constraint::Min(1)])
         .split(inner);
 
+    let backup_hint = state.backup_health.as_ref().map_or_else(
+        || format!(" · [F] {}", tr(state.language, "tui_m.backup.readiness")),
+        |b| {
+            let sc = tr_fmt(
+                state.language,
+                "tui_m.backup.score",
+                &[("score", &b.readiness_score.to_string())],
+            );
+            let warn_tag = if b.pre_clean_warning.is_some() {
+                format!(" · {}", tr(state.language, "tui_m.backup.warn_prefix"))
+            } else {
+                String::new()
+            };
+            format!(" · {sc}{warn_tag}")
+        },
+    );
+    let chain_tag = match &state.audit_chain_verification {
+        Some(rep) if rep.valid => tr_fmt(
+            state.language,
+            "tui_m.audit.chain_valid",
+            &[("count", &rep.verified_entries.to_string())],
+        ),
+        Some(rep) => tr_fmt(
+            state.language,
+            "tui_m.audit.chain_broken",
+            &[(
+                "id",
+                &rep.first_broken_id
+                    .map_or_else(|| "?".to_string(), |v| v.to_string()),
+            )],
+        ),
+        None => tr(state.language, "tui_m.audit.verify_chain").to_string(),
+    };
+    let pm_lbl = match state.config.pre_mutation_policy.mode {
+        broomie_core::PreMutationMode::SmartDefault => tr(state.language, "tui_m.pm.mode_smart"),
+        broomie_core::PreMutationMode::ForceSnapshot => tr(state.language, "tui_m.pm.mode_force"),
+        broomie_core::PreMutationMode::NoSnapshot => tr(state.language, "tui_m.pm.mode_none"),
+    };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            tr(state.language, "recovery.snapshots.read_only_note"),
+            format!(
+                "{} · [V] {chain_tag} · [E] {} · [g] {pm_lbl}{backup_hint}",
+                tr(state.language, "recovery.snapshots.read_only_note"),
+                tr(state.language, "tui_m.pm.rollback_btn"),
+            ),
             Style::default().fg(palette.info),
         ))),
         chunks[0],

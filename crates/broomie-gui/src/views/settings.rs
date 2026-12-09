@@ -897,7 +897,10 @@ fn render_cleaning_vault_tab<S: GuiHost>(
         .min_w(0.0)
         .gap(16.0)
         .child(defaults_group)
-        .child(protection_card);
+        .child(protection_card)
+        .child(crate::views::settings_llm::render_pre_mutation_policy_card(
+            state, theme, dispatch,
+        ));
     if state.ui_mode.is_power() {
         cleaning_col = cleaning_col.child(vault_group);
     }
@@ -1728,34 +1731,19 @@ fn render_daemon_startup_tab<S: GuiHost>(
         ),
     ]);
     if is_power {
-        daemon_tray_rows.extend([
-            setting_row(
-                theme,
-                "settings-row-floating-widget",
-                tr(lang, "tray.popover.floating_toggle"),
-                Some(tr(lang, "tray.floating.title").to_string()),
-                Switch::new(state.config.tray_floating_widget_enabled)
-                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::ToggleTrayFloatingWidget);
-                    })
-                    .build(k)
-                    .label(tr(lang, "tray.popover.floating_toggle"))
-                    .key("settings-floating-widget-switch"),
-            ),
-            setting_row(
-                theme,
-                "settings-row-explainer-ai",
-                tr(lang, "explainer.ai_opt_in_badge"),
-                Some(tr(lang, "explainer.ai_opt_in_notice").to_string()),
-                Switch::new(state.config.explainer_ai_opt_in)
-                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::ToggleExplainerAiOptIn);
-                    })
-                    .build(k)
-                    .label(tr(lang, "explainer.ai_opt_in_badge"))
-                    .key("settings-explainer-ai-switch"),
-            ),
-        ]);
+        daemon_tray_rows.extend([setting_row(
+            theme,
+            "settings-row-floating-widget",
+            tr(lang, "tray.popover.floating_toggle"),
+            Some(tr(lang, "tray.floating.title").to_string()),
+            Switch::new(state.config.tray_floating_widget_enabled)
+                .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleTrayFloatingWidget);
+                })
+                .build(k)
+                .label(tr(lang, "tray.popover.floating_toggle"))
+                .key("settings-floating-widget-switch"),
+        )]);
     }
 
     let daemon_tray_group = grouped_section(
@@ -1883,7 +1871,10 @@ fn render_daemon_startup_tab<S: GuiHost>(
         .min_w(0.0)
         .gap(16.0)
         .child(autostart_group)
-        .child(daemon_tray_group);
+        .child(daemon_tray_group)
+        .child(crate::views::settings_llm::render_llm_byok_section(
+            state, theme, dispatch,
+        ));
     if is_power {
         daemon_col = daemon_col.child(daemon_control_card);
     }

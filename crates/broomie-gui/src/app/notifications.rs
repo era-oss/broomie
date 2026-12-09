@@ -194,6 +194,7 @@ mod tests {
             last_auto_fetched_source: None,
             force_update_detaching_gen: None,
             force_update_prep_gen: 0,
+            quitting_for_update: false,
             tray_overlays: TrayOverlays::default(),
             app_handle,
         };

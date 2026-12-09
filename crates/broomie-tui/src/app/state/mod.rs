@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 use broomie_core::analyzer::{
@@ -15,18 +15,18 @@ use broomie_core::analyzer::{
 };
 use broomie_core::cleaners::privacy::{FileMetadataReport, MetadataScrubResult, OsTraceEntry};
 use broomie_core::cleaners::{
-    AgentStorageReport, AiModelInventory, CleanItem, CleanerCategory, CleanerMlImportReport,
-    CloudStorageSummary, DomainStorageEntry, GitHygieneReport, Winapp2ImportReport,
-    WipeFreeSpaceReport,
+    AgentStorageReport, AiModelInventory, AiModelReflinkDedupeReport, CleanItem, CleanerCategory,
+    CleanerMlImportReport, CloudStorageSummary, DomainStorageEntry, GitHygieneReport,
+    Winapp2ImportReport, WipeFreeSpaceReport,
 };
 use broomie_core::monitor::{
-    AgentTreeSnapshot, AgentUsageReport, AggregatedAppGroup, BootProfileReport,
-    CausalForensicsGraph, DeepSensorsSnapshot, EcmpTracerouteReport, HardwareHealthSnapshot,
-    JunkReport, McpFirewallReport, NetworkAnomalyAlert, NetworkTimelineReport, PcapInspectReport,
-    ProBalancePassReport, ProcessBandwidthSnapshot, ProcessSocketSummary, ReapReport,
-    ResourceSnapshot, SentinelStatus, SmartCareContextEvaluation, SmartHealthGrade,
-    SmartPredictiveReport, SmartStoryReport, SmartTrendDelta, SsdTrimAndBenchmarkReport,
-    TimerStatus, TriggerAlertEvent,
+    AgentQuotaReport, AgentTreeSnapshot, AgentUsageReport, AggregatedAppGroup, BackupHealthReport,
+    BootProfileReport, CausalForensicsGraph, DeepSensorsSnapshot, EcmpTracerouteReport,
+    HardwareHealthSnapshot, JunkReport, McpFirewallReport, NetworkAnomalyAlert,
+    NetworkTimelineReport, PcapInspectReport, ProBalancePassReport, ProcessBandwidthSnapshot,
+    ProcessSocketSummary, ReapReport, ResourceSnapshot, SentinelStatus, SmartCareContextEvaluation,
+    SmartHealthGrade, SmartPredictiveReport, SmartStoryReport, SmartTrendDelta,
+    SsdTrimAndBenchmarkReport, TimerStatus, TriggerAlertEvent,
 };
 use broomie_core::platform::{
     ElevationPassword, FileLockReport, MountedVolumeInfo, PickedWindowTarget, PlatformProfile,
@@ -45,9 +45,9 @@ use broomie_core::recovery::{
 };
 use broomie_core::remote_upgrade::{RemoteUpgradePlan, RemoteUpgradeReport};
 use broomie_core::storage::{
-    AppSleepStateRecord, AuditRecord, DiskSnapshotSummary, InstallTraceRecord,
-    QuarantineEntryRecord, SentinelEventRecord, SpaceReclaimedAnalytics, TriggerRuleRecord,
-    VaultEntryRecord,
+    AppSleepStateRecord, AuditChainVerificationReport, AuditRecord, DiskSnapshotSummary,
+    InstallTraceRecord, QuarantineEntryRecord, SentinelEventRecord, SpaceReclaimedAnalytics,
+    TriggerRuleRecord, VaultEntryRecord,
 };
 pub use broomie_core::ui_model::{
     AppSortBy, BasketPathStatus, BasketRiskReviewState, CargoSweepOption, CleanupSortBy,
@@ -65,6 +65,7 @@ use broomie_core::{
     UpdateInstallTarget, VerifiedProposalInspection, VirusTotalHashVerdict,
     detect_update_install_target, load_logs_cleared_after,
 };
+use broomie_core::{AiModelsVramReport, LlmModelDescriptor, LlmProbeResult, SnapshotRef};
 use chrono::{DateTime, Utc};
 use ratatui::layout::Rect;
 use ratatui::widgets::{ListState, TableState};
@@ -606,6 +607,23 @@ pub struct AppState {
     pub update_modal_pending: bool,
     pub dismissed_update_version: Option<String>,
     pub update_silent_auto_check: bool,
+    pub auto_restart_after_update: bool,
+    pub pending_restart_after_update: Option<UpdateApplyResult>,
+    pub show_llm_overlay: bool,
+    pub llm_overlay_selected: usize,
+    pub llm_overlay_preset_picker: bool,
+    pub llm_overlay_preset_selected: usize,
+    pub llm_overlay_models_picker: bool,
+    pub llm_overlay_model_selected: usize,
+    pub llm_fetched_models: Vec<LlmModelDescriptor>,
+    pub llm_last_probe: Option<(String, LlmProbeResult)>,
+    pub llm_keychain_presence: BTreeMap<String, bool>,
+    pub audit_snapshot_refs: BTreeMap<i64, SnapshotRef>,
+    pub audit_chain_verification: Option<AuditChainVerificationReport>,
+    pub backup_health: Option<Box<BackupHealthReport>>,
+    pub ai_models_vram: Option<Box<AiModelsVramReport>>,
+    pub last_ai_dedupe_report: Option<AiModelReflinkDedupeReport>,
+    pub agent_quotas: Option<Box<AgentQuotaReport>>,
     pub toasts: Vec<ToastNotification>,
     pub toast_areas: Vec<(u64, Rect)>,
 
@@ -1269,6 +1287,23 @@ impl AppState {
             update_modal_pending: false,
             dismissed_update_version: None,
             update_silent_auto_check: false,
+            auto_restart_after_update: false,
+            pending_restart_after_update: None,
+            show_llm_overlay: false,
+            llm_overlay_selected: 0,
+            llm_overlay_preset_picker: false,
+            llm_overlay_preset_selected: 0,
+            llm_overlay_models_picker: false,
+            llm_overlay_model_selected: 0,
+            llm_fetched_models: Vec::new(),
+            llm_last_probe: None,
+            llm_keychain_presence: BTreeMap::new(),
+            audit_snapshot_refs: BTreeMap::new(),
+            audit_chain_verification: None,
+            backup_health: None,
+            ai_models_vram: None,
+            last_ai_dedupe_report: None,
+            agent_quotas: None,
             toasts: Vec::new(),
             toast_areas: Vec::new(),
             active_tasks: Vec::new(),

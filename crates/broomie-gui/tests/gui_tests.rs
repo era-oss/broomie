@@ -10060,20 +10060,26 @@ fn headless_update_available_popup_lifecycle_external_pkg_and_settings_controls(
     assert!(rt.find("update-popup-open-release-btn").is_some());
     assert!(rt.find("update-popup-update-btn").is_some());
 
-    // 2. Clicking Update Now when idle closes update-available-modal and starts update immediately
-    //    (zero double-modal friction); when background work is active it opens the Force confirm modal.
+    // 2. Clicking Download & Restart when idle keeps update-available-modal open with inline progress bar
+    //    + Cancel + channel selector; when background work is active it opens the Force confirm modal.
+    assert!(rt.find("update-popup-channel-seg").is_some());
     let (ux, uy) = rt.find("update-popup-update-btn").expect("update btn");
     rt.pointer_down(ux, uy);
     rt.pointer_up(ux, uy);
     rt.frame(0.0);
-    assert!(rt.state.update_available_modal.is_none());
+    assert!(rt.state.update_available_modal.is_some());
+    assert!(rt.state.auto_restart_after_update);
     assert!(rt.find("confirm-modal").is_none());
     assert!(rt.state.update_applying);
+    assert!(rt.find("update-popup-progress-bar").is_some());
+    assert!(rt.find("update-popup-cancel-btn").is_some());
     assert!(rt.find("bottom-progress-bar").is_some());
     assert!(rt.find("update-applying-strip").is_none());
     rt.update(|s, _| {
         s.update_applying = false;
+        s.auto_restart_after_update = false;
         s.update_progress = None;
+        s.update_available_modal = None;
     });
     rt.frame(0.0);
 

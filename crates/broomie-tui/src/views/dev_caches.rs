@@ -839,11 +839,11 @@ fn render_ai_models_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
                     ),
                     Span::styled(
                         format!(
-                            "{} ({}) · {} · [f] {}",
+                            "{} ({}) · {} · [f/D] {}",
                             runtimes.join(" + "),
                             c.entries.len(),
                             format_bytes_for(state.language, c.reclaimable_bytes),
-                            tr(state.language, "ai_models.dedupe_reflink"),
+                            tr(state.language, "tui_m.ai.dedupe_weights"),
                         ),
                         Style::default().fg(palette.fg),
                     ),
@@ -876,7 +876,7 @@ fn render_ai_models_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
                     .as_deref()
                     .map(|q| format!(" [{q}]"))
                     .unwrap_or_default();
-                ListItem::new(Line::from(vec![
+                let mut row_spans = vec![
                     Span::styled(
                         format!("[{}] ", m.runtime.display_name()),
                         Style::default()
@@ -891,7 +891,31 @@ fn render_ai_models_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
                         format_bytes_for(state.language, m.size_bytes),
                         palette.muted_style(),
                     ),
-                ]))
+                ];
+                if let Some(vram) = &state.ai_models_vram
+                    && let Some(assess) = vram.assessments.iter().find(|a| a.path == m.path)
+                {
+                    let (v_key, v_style) = match assess.fit_status {
+                        broomie_core::cleaners::VramFitStatus::FitsInVram => {
+                            ("tui_m.ai.vram_fits", palette.pill_success_style())
+                        }
+                        broomie_core::cleaners::VramFitStatus::PartialCpuOffload => {
+                            ("tui_m.ai.vram_partial", palette.pill_warning_style())
+                        }
+                        broomie_core::cleaners::VramFitStatus::Oversized => {
+                            ("tui_m.ai.vram_oversized", palette.pill_danger_style())
+                        }
+                        broomie_core::cleaners::VramFitStatus::Unknown => {
+                            ("tui_m.ai.vram_unknown", palette.pill_secondary_style())
+                        }
+                    };
+                    row_spans.push(Span::raw(" "));
+                    row_spans.push(Span::styled(
+                        format!(" {} ", tr(state.language, v_key)),
+                        v_style,
+                    ));
+                }
+                ListItem::new(Line::from(row_spans))
             }
         })
         .collect();
@@ -954,6 +978,21 @@ fn render_ai_models_inspector(
     };
 
     let mut lines = Vec::new();
+    if let Some(vram) = &state.ai_models_vram
+        && !vram.redundant_groups.is_empty()
+    {
+        for group in vram.redundant_groups.iter().take(2) {
+            let saved = format_bytes_for(state.language, group.reclaimable_bytes);
+            lines.push(Line::from(Span::styled(
+                tr_fmt(
+                    state.language,
+                    "tui_m.ai.redundant_quant_warn",
+                    &[("key", &group.base_model_key), ("saved", &saved)],
+                ),
+                Style::default().fg(palette.warning),
+            )));
+        }
+    }
     match row {
         AiModelListRow::DuplicateCluster(idx) => {
             let c = &inv.duplicate_clusters[idx];

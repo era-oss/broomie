@@ -915,6 +915,23 @@ fn render_audit_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
     } else {
         palette.border_style()
     };
+    let chain_badge = match &state.audit_chain_verification {
+        Some(rep) if rep.valid => tr_fmt(
+            state.language,
+            "tui_m.audit.chain_valid",
+            &[("count", &rep.verified_entries.to_string())],
+        ),
+        Some(rep) => tr_fmt(
+            state.language,
+            "tui_m.audit.chain_broken",
+            &[(
+                "id",
+                &rep.first_broken_id
+                    .map_or_else(|| "?".to_string(), |v| v.to_string()),
+            )],
+        ),
+        None => tr(state.language, "tui_m.audit.verify_chain").to_string(),
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -922,10 +939,11 @@ fn render_audit_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
         .style(palette.base_style())
         .title(Line::from(Span::styled(
             format!(
-                " {} ({row_count}) · [f] {} · [o] {} ",
+                " {} ({row_count}) · [f] {} · [o] {} · [V] {chain_badge} · [X] {} ",
                 tr(state.language, "radar.audit"),
                 state.audit_mode_filter.label(state.language),
-                state.audit_outcome_filter.label(state.language)
+                state.audit_outcome_filter.label(state.language),
+                tr(state.language, "tui_m.pm.rollback_btn"),
             ),
             palette.title_style(),
         )));
@@ -1152,6 +1170,26 @@ fn render_audit_inspector(
                 err.clone(),
                 Style::default().fg(palette.danger),
             )));
+        }
+        if let Some(id) = log.id
+            && let Some(snap) = state.audit_snapshot_refs.get(&id)
+        {
+            lines.push(Line::from(""));
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!(
+                        " {}: {:?} ({}) ",
+                        tr(state.language, "tui_m.pm.policy_badge"),
+                        snap.provider,
+                        snap.id
+                    ),
+                    palette.pill_accent_style(),
+                ),
+                Span::styled(
+                    format!(" [X] {}", tr(state.language, "tui_m.pm.rollback_btn")),
+                    Style::default().fg(palette.info),
+                ),
+            ]));
         }
     } else {
         lines.push(Line::from(Span::styled(

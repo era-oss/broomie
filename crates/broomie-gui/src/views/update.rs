@@ -2,11 +2,13 @@
 //! progress -> SHA-256 verify -> atomic install -> Restart Now), 12-hour cached GitHub
 //! Releases check, install-method detection, and release notes.
 
-use broomie_core::{Language, UpdateCheckResult, UpdateMethod, UpdateSigningOutcome, UpdateStage};
+use broomie_core::{
+    Language, UpdateChannel, UpdateCheckResult, UpdateMethod, UpdateSigningOutcome, UpdateStage,
+};
 use broomie_i18n::tr;
 use chrono::Utc;
 use rune::{Cx, El, Tx, col, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Progress, glyphs};
+use rune_kit::{Button, ButtonVariant, ControlSize, Progress, SegmentedControl, glyphs};
 
 use crate::components::inspector::{
     callout_banner, copyable_command_box_localized, empty_state, kv_row, metric_tile,
@@ -87,12 +89,23 @@ pub fn render<S: GuiHost>(
             );
         } else {
             hero_actions.push(
-                Button::new(tr(lang, "update.apply_btn"))
+                Button::new(tr(lang, "gui_m.update.download_and_restart_btn"))
                     .variant(if has_bg {
                         ButtonVariant::Outline
                     } else {
                         ButtonVariant::Submit
                     })
+                    .control_size(ControlSize::Small)
+                    .disabled(busy)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::DownloadAndRestartUpdate);
+                    })
+                    .build(k)
+                    .key("update-download-restart-btn"),
+            );
+            hero_actions.push(
+                Button::new(tr(lang, "update.apply_btn"))
+                    .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .disabled(busy)
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -209,6 +222,14 @@ pub fn render<S: GuiHost>(
         .map(|u| u.current_version.as_str())
         .unwrap_or(env!("CARGO_PKG_VERSION"));
 
+    let channel_labels = [
+        tr(lang, "gui_m.update.channel_stable"),
+        tr(lang, "gui_m.update.channel_beta"),
+    ];
+    let channel_idx = Some(match state.config.update_channel {
+        UpdateChannel::Stable => 0,
+        UpdateChannel::Beta => 1,
+    });
     let hero_body = col()
         .w_full()
         .min_w(0.0)
@@ -221,6 +242,20 @@ pub fn render<S: GuiHost>(
                 .center_y()
                 .flex_wrap()
                 .child(status_pill_el.key("update-status-badge"))
+                .child(
+                    SegmentedControl::new(&channel_labels, channel_idx)
+                        .fit()
+                        .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
+                            let next = if idx == 1 {
+                                UpdateChannel::Beta
+                            } else {
+                                UpdateChannel::Stable
+                            };
+                            dispatch(s, tx, GuiAction::SetUpdateChannel(next));
+                        })
+                        .build(k)
+                        .key("update-channel-seg"),
+                )
                 .child(
                     text(tr(lang, "update.rate_limit_note"))
                         .font(k.ty.small)

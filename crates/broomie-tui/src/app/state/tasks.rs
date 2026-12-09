@@ -59,6 +59,10 @@ pub enum TuiEffect {
         repo: String,
         target_package: UpdatePackage,
     },
+    PrepareAndApplyNormalUpdate {
+        repo: String,
+        target_package: UpdatePackage,
+    },
     ProbeSystemPermissions {
         probe_user_folders: bool,
     },

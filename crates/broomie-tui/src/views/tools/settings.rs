@@ -197,6 +197,25 @@ pub(super) fn render_settings(frame: &mut Frame<'_>, area: Rect, state: &mut App
                 palette.muted_style(),
             )));
         }
+        let pm_mode_str = match state.config.pre_mutation_policy.mode {
+            broomie_core::PreMutationMode::SmartDefault => {
+                tr(state.language, "tui_m.pm.mode_smart")
+            }
+            broomie_core::PreMutationMode::ForceSnapshot => {
+                tr(state.language, "tui_m.pm.mode_force")
+            }
+            broomie_core::PreMutationMode::NoSnapshot => tr(state.language, "tui_m.pm.mode_none"),
+        };
+        detail_lines.push(Line::from(vec![
+            Span::styled(
+                format!("{}: ", tr(state.language, "tui_m.pm.policy_badge")),
+                palette.muted_style(),
+            ),
+            Span::styled(
+                format!(" {pm_mode_str} ([P]) "),
+                palette.pill_secondary_style(),
+            ),
+        ]));
         let runtime_line = match &state.runtime_info.mode {
             BackendMode::Daemon {
                 pid,
@@ -811,10 +830,20 @@ pub(super) fn render_setting_item_by_id(
             tr(lang, "tui.settings.mcp_firewall"),
             on_off(state.config.mcp_firewall_enabled),
         ),
-        43 => simple_row(
-            tr(lang, "tui.settings.explainer_ai"),
-            on_off(state.config.explainer_ai_opt_in),
-        ),
+        43 => {
+            let ai_on = state.config.llm.enabled || state.config.explainer_ai_opt_in;
+            let prof_cnt = state.config.llm.profiles.len();
+            let active_name = state
+                .config
+                .llm
+                .active_profile()
+                .map(|p| p.display_name.as_str())
+                .unwrap_or("—");
+            simple_row(
+                tr(lang, "tui.settings.explainer_ai"),
+                format!("{} · {active_name} ({prof_cnt}) · [Enter]", on_off(ai_on)),
+            )
+        }
         44 => simple_row(
             tr(lang, "tui.settings.prometheus_bind"),
             state

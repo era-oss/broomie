@@ -377,6 +377,47 @@ crate::i18n_table! {
     "tui_m.tools_ext_id_profile" => { en: "ID: {id} · Profile: {profile}", vi: "ID: {id} · Hồ sơ: {profile}" },
     "tui_m.tools_field_line" => { en: "{lbl}: {val}", vi: "{lbl}: {val}" },
     "tui_m.tools_verify_bundle_btn" => { en: "Verify Bundle", vi: "Kiểm tra Gói" },
+
+    // Milestone M3 Wave 3C: Updater Trampoline, BYOK LLM & Track A/B Surfaces
+    "tui_m.update.update_and_restart" => { en: "Update & Restart", vi: "Cập nhật & Khởi động lại" },
+    "tui_m.update.restart_now" => { en: "Restart Now", vi: "Khởi động lại ngay" },
+    "tui_m.update.channel_label" => { en: "Channel", vi: "Kênh" },
+    "tui_m.update.channel_stable" => { en: "Stable", vi: "Ổn định" },
+    "tui_m.update.channel_beta" => { en: "Beta", vi: "Beta" },
+    "tui_m.update.updated_toast" => { en: "Updated to v{ver} — ready", vi: "Đã cập nhật lên v{ver} — sẵn sàng" },
+    "tui_m.update.rollback_banner" => { en: "Update v{ver} rolled back safely: {reason}", vi: "Bản cập nhật v{ver} đã hoàn tác an toàn: {reason}" },
+    "tui_m.llm.overlay_title" => { en: "External AI / LLM Profiles (BYOK)", vi: "Hồ sơ AI / LLM bên ngoài (BYOK)" },
+    "tui_m.llm.preset_picker_title" => { en: "Select Provider Preset (15)", vi: "Chọn Mẫu nhà cung cấp (15)" },
+    "tui_m.llm.models_picker_title" => { en: "Fetched Models", vi: "Danh sách mô hình đã tải" },
+    "tui_m.llm.overlay_footer" => { en: " [o] Opt-in  [j/k] Select  [Enter] Default  [a] Add Preset  [K] Keychain Key  [m] Fetch Models  [t] Test  [d] Delete  [Esc] Close ", vi: " [o] Bật/Tắt  [j/k] Chọn  [Enter] Mặc định  [a] Thêm mẫu  [K] Khóa Keychain  [m] Tải mô hình  [t] Kiểm tra  [d] Xóa  [Esc] Đóng " },
+    "tui_m.llm.key_prompt_title" => { en: "LLM Profile API Key (OS Keychain)", vi: "Khóa API cho hồ sơ LLM (OS Keychain)" },
+    "tui_m.llm.key_prompt_hint" => { en: "Stored directly in OS Keychain; empty clears stored secret.", vi: "Lưu trực tiếp vào OS Keychain; để trống sẽ xóa khóa đã lưu." },
+    "tui_m.llm.no_profiles" => { en: "No BYOK LLM profiles configured. Press [a] to add a preset.", vi: "Chưa cấu hình hồ sơ LLM BYOK. Nhấn [a] để thêm từ mẫu." },
+    "tui_m.llm.default_badge" => { en: "DEFAULT", vi: "MẶC ĐỊNH" },
+    "tui_m.llm.key_saved" => { en: "Saved API key for '{id}' to OS Keychain.", vi: "Đã lưu khóa API cho '{id}' vào OS Keychain." },
+    "tui_m.llm.key_cleared" => { en: "Cleared API key for '{id}' from OS Keychain.", vi: "Đã xóa khóa API cho '{id}' khỏi OS Keychain." },
+    "tui_m.llm.probe_result" => { en: "LLM probe '{id}': ok={ok}, {ms}ms, {detail}", vi: "Kiểm tra LLM '{id}': ok={ok}, {ms}ms, {detail}" },
+    "tui_m.pm.policy_badge" => { en: "Snapshot Guard", vi: "Bảo vệ Snapshot" },
+    "tui_m.pm.mode_smart" => { en: "SmartDefault", vi: "Mặc định thông minh" },
+    "tui_m.pm.mode_force" => { en: "ForceSnapshot", vi: "Luôn chụp (--snapshot)" },
+    "tui_m.pm.mode_none" => { en: "NoSnapshot", vi: "Bỏ qua (--no-snapshot)" },
+    "tui_m.pm.rollback_btn" => { en: "Rollback Pre-Mutation Snapshot", vi: "Hoàn tác Snapshot trước thay đổi" },
+    "tui_m.pm.rollback_done" => { en: "Rolled back snapshot {id} ({provider})", vi: "Đã hoàn tác snapshot {id} ({provider})" },
+    "tui_m.audit.verify_chain" => { en: "Verify Chain", vi: "Xác minh chuỗi" },
+    "tui_m.audit.chain_valid" => { en: "BLAKE3 Valid ({count})", vi: "BLAKE3 Hợp lệ ({count})" },
+    "tui_m.audit.chain_broken" => { en: "Broken #{id}", vi: "Lỗi chuỗi #{id}" },
+    "tui_m.backup.readiness" => { en: "Backup Readiness", vi: "Sẵn sàng Sao lưu" },
+    "tui_m.backup.score" => { en: "Score {score}/100", vi: "Điểm {score}/100" },
+    "tui_m.backup.warn_prefix" => { en: "Stale Backup Warning", vi: "Cảnh báo Sao lưu cũ" },
+    "tui_m.ai.vram_fits" => { en: "VRAM:Fits", vi: "VRAM:Vừa" },
+    "tui_m.ai.vram_partial" => { en: "VRAM:CPU-Offload", vi: "VRAM:Chia CPU" },
+    "tui_m.ai.vram_oversized" => { en: "VRAM:Oversized", vi: "VRAM:Quá tải" },
+    "tui_m.ai.vram_unknown" => { en: "VRAM:Unknown", vi: "VRAM:Chưa rõ" },
+    "tui_m.ai.dedupe_weights" => { en: "CoW Reflink Dedupe", vi: "Gộp CoW Reflink" },
+    "tui_m.ai.dedupe_done" => { en: "CoW dedupe: {cloned} cloned, {saved} saved", vi: "Gộp CoW: {cloned} clone, tiết kiệm {saved}" },
+    "tui_m.ai.redundant_quant_warn" => { en: "Redundant quantizations: {key} ({saved} reclaimable)", vi: "Trùng lượng tử hóa: {key} (thu hồi {saved})" },
+    "tui_m.quota.title" => { en: "Agent Quota Guard", vi: "Giám sát Hạn mức Agent" },
+    "tui_m.quota.protected_label" => { en: "Protected", vi: "Được bảo vệ" },
 }
 
 crate::i18n_plural_table! {
@@ -1133,5 +1174,10 @@ crate::i18n_plural_table! {
         one: "{count} hook",
         other: "{count} hooks",
         vi: "{count} hook"
+    },
+    "tui_p.quota.violations" => {
+        one: "{count} violation",
+        other: "{count} violations",
+        vi: "{count} vi phạm"
     },
 }

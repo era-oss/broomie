@@ -30,6 +30,7 @@ use crate::app::state::{
 mod agents;
 mod clean;
 mod disk;
+mod m3;
 mod modals;
 mod monitor;
 mod navigation;
@@ -71,6 +72,7 @@ impl AppState {
             self,
             action,
             apply_core_ui_action,
+            apply_m3_action,
             apply_navigation_action,
             apply_selection_action,
             apply_modal_action,
@@ -444,7 +446,10 @@ impl AppState {
     pub(in crate::app) fn effects_for_tab_entry(&mut self) -> Vec<TuiEffect> {
         match self.active_tab {
             TabId::Dashboard => {
-                let mut eff = vec![TuiEffect::DispatchCore(CoreCommand::SampleResources)];
+                let mut eff = vec![
+                    TuiEffect::DispatchCore(CoreCommand::SampleResources),
+                    TuiEffect::DispatchCore(CoreCommand::AuditBackups),
+                ];
                 if self.optimizations.is_none()
                     && !self.is_scan_active(BusyOp::Optimizations, Some("scan.optimizations"))
                 {
@@ -506,11 +511,15 @@ impl AppState {
                 eff
             }
             TabId::DevCaches => {
-                if !self.dev_scanned {
+                let mut eff = if !self.dev_scanned {
                     self.trigger_tab_scan_inner(false)
                 } else {
                     Vec::new()
+                };
+                if self.ai_models_vram.is_none() {
+                    eff.push(TuiEffect::DispatchCore(CoreCommand::AssessAiModelsVramFit));
                 }
+                eff
             }
             TabId::Disk | TabId::Dupes => {
                 if self.mounted_volumes.is_empty() {
@@ -621,7 +630,13 @@ impl AppState {
                     self.trigger_tab_scan_inner(false)
                 }
             }
-            TabId::Agents => self.effects_for_agents_subview(),
+            TabId::Agents => {
+                let mut eff = self.effects_for_agents_subview();
+                if self.agent_quotas.is_none() {
+                    eff.push(TuiEffect::DispatchCore(CoreCommand::EvaluateAgentQuotas));
+                }
+                eff
+            }
             TabId::AppsUpgrades => {
                 if self.is_scan_active(BusyOp::ToolsApps, Some("scan.app_remnants")) {
                     return Vec::new();
@@ -678,7 +693,13 @@ impl AppState {
                     eff
                 }
             }
-            TabId::Recovery => self.effects_for_recovery_subview(),
+            TabId::Recovery => {
+                let mut eff = self.effects_for_recovery_subview();
+                if self.backup_health.is_none() {
+                    eff.push(TuiEffect::DispatchCore(CoreCommand::AuditBackups));
+                }
+                eff
+            }
         }
     }
 

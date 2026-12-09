@@ -193,6 +193,10 @@ fn render_live_tree_subview<S: GuiHost>(
         ));
     }
 
+    out = out.child(crate::views::agents_quota::render_agent_quota_guard_card(
+        state, theme, dispatch,
+    ));
+
     out = out.child(bento_card(
         theme,
         "agents-tree-card",

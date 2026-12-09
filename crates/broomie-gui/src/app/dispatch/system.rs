@@ -873,9 +873,78 @@ pub(in crate::app) fn execute_force_self_update(s: &mut RuneAppState) {
     }
 }
 
-/// Spawns the detached relaunch helper (waits for this PID, runs any pending verified
-/// installer, relaunches the upgraded Broomie), asks a stale daemon to shut down so the new
-/// build spawns a fresh one, then quits the GUI.
+/// Builds the [`StageUpdateRequest`] for pure-Rust self-update trampoline handoff and spawns
+/// the trampoline binary from `state_dir/update_handoff.json`.
+pub(crate) fn write_and_spawn_update_trampoline(
+    paths: &broomie_core::platform::StandardPaths,
+    applied: &broomie_core::UpdateApplyResult,
+) -> Result<(), broomie_core::BroomieError> {
+    use broomie_core::update_handoff::{
+        StageUpdateRequest, handoff_manifest_path, spawn_staged_update_trampoline,
+        stage_and_verify_update,
+    };
+
+    let current_exe = std::env::current_exe().ok();
+    let trampoline_bin = [Some(applied.binary_path.clone()), current_exe]
+        .into_iter()
+        .flatten()
+        .find(|p| p.is_file() && !p.is_symlink())
+        .unwrap_or_else(|| applied.binary_path.clone());
+    let relaunch_target = applied
+        .relaunch_path
+        .clone()
+        .filter(|p| p.is_file() && !p.is_symlink())
+        .or_else(|| {
+            (applied.binary_path.is_file() && !applied.binary_path.is_symlink())
+                .then(|| applied.binary_path.clone())
+        });
+    let macos_app_bundle = (applied.method == UpdateMethod::MacAppBundle)
+        .then(|| applied.relaunch_path.clone())
+        .flatten();
+
+    let req = StageUpdateRequest {
+        state_dir: paths.state_dir.clone(),
+        previous_version: applied.previous_version.clone(),
+        target_version: applied.new_version.clone(),
+        sha256_verified: applied.sha256_verified.clone(),
+        method: applied.method,
+        staged_binary: trampoline_bin.clone(),
+        target_binary: applied.binary_path.clone(),
+        relaunch_target,
+        relaunch_args: vec!["--post-update-handoff".to_string()],
+        sibling_cli_staged: None,
+        sibling_cli_target: None,
+        pending_msi: applied.pending_installer.clone(),
+        helper_binary_staged: None,
+        helper_binary_target: None,
+        macos_app_bundle,
+        macos_launchctl_label: None,
+        run_smoke_probe: false,
+        already_swapped: true,
+    };
+    let _manifest = stage_and_verify_update(&req)?;
+    let manifest_path = handoff_manifest_path(&paths.state_dir);
+    spawn_staged_update_trampoline(&manifest_path, &trampoline_bin)
+}
+
+fn spawn_update_exit_watchdog() {
+    drop(
+        std::thread::Builder::new()
+            .name("broomie-update-exit-watchdog".to_string())
+            .spawn(|| {
+                std::thread::sleep(Duration::from_millis(1500));
+                std::process::exit(0);
+            }),
+    );
+}
+
+/// Executes deterministic update relaunch choreography:
+/// 1. Marks `quitting_for_update = true` (bypassing hide-to-tray in `on_close_request`), closes
+///    modals/tray overlays, and drops the system tray handle.
+/// 2. Stops any active daemon cleanly BEFORE writing `update_handoff.json` and spawning the
+///    detached pure-Rust trampoline (`--apply-staged-update --manifest <PATH>`).
+/// 3. Requests `tx.quit()` alongside a 1.5s failsafe exit watchdog so the trampoline can hand off
+///    single-instance ownership immediately.
 pub(in crate::app) fn restart_after_update(s: &mut RuneAppState, tx: &mut Tx) {
     let lang = s.gui.active_lang();
     let Some(applied) = s.gui.last_update_apply.clone() else {
@@ -888,7 +957,108 @@ pub(in crate::app) fn restart_after_update(s: &mut RuneAppState, tx: &mut Tx) {
         schedule_toast_prune(&s.gui, tx);
         return;
     };
-    if let Err(err) = broomie_core::spawn_relaunch_after_exit(&applied) {
+    let has_target = !applied.binary_path.as_os_str().is_empty()
+        || applied.relaunch_path.is_some()
+        || applied.pending_installer.is_some();
+    if !has_target {
+        s.gui.push_toast(
+            GuiToastLevel::Warn,
+            tr(lang, "nav.section.update"),
+            tr(lang, "update.restart_unavailable"),
+            None,
+        );
+        schedule_toast_prune(&s.gui, tx);
+        return;
+    }
+
+    let cancelled_slots = s.tasks.cancel_all();
+    for slot in cancelled_slots {
+        on_slot_cancelled(&mut s.gui, slot);
+    }
+    s.sync_task_state();
+    s.quitting_for_update = true;
+    s.gui.confirm_modal = None;
+    s.gui.update_available_modal = None;
+    s.gui.update_modal_pending = false;
+    s.gui.running_apps_modal = None;
+    s.gui.shortcuts_modal_open = false;
+    s.gui.onboarding_open = false;
+    s.gui.tray_popover_open = false;
+    s.tray_overlays.close_all(&mut s.gui);
+    s.tray = None;
+    s.last_tray_fingerprint = None;
+    s.gui.clear_session_elevation_password();
+    s.gui.widgets.clear_password();
+    s.gui.status_message = tr(lang, "update.restarting").to_string();
+
+    let paths = s.backend.paths();
+    let ctrl = s.backend.daemon_control();
+    let detached_ep = if ctrl.is_none() {
+        resolve_daemon_endpoint(&paths).ok()
+    } else {
+        None
+    };
+
+    if ctrl.is_some() || detached_ep.is_some() {
+        let handle = s.app_handle.clone();
+        s.rt_handle.spawn(async move {
+            if let Some(ctrl) = ctrl {
+                match tokio::time::timeout(
+                    Duration::from_secs(3),
+                    ctrl.request_shutdown(true, true),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => {
+                        tracing::debug!(%err, "daemon shutdown before trampoline failed")
+                    }
+                    Err(_) => tracing::debug!("daemon shutdown before trampoline timed out"),
+                }
+            } else if let Some(ep) = detached_ep {
+                let sys = broomie_core::platform::SysProcessBackend::new();
+                match tokio::time::timeout(
+                    Duration::from_secs(3),
+                    broomie_core::force_stop_running_daemon(&ep, Some(&sys), Some(&sys)),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => {
+                        tracing::debug!(%err, "detached daemon stop before trampoline failed")
+                    }
+                    Err(_) => tracing::debug!("detached daemon stop before trampoline timed out"),
+                }
+            }
+
+            let spawn_res = tokio::task::spawn_blocking(move || {
+                write_and_spawn_update_trampoline(&paths, &applied)
+            })
+            .await
+            .map_err(|err| broomie_core::BroomieError::Other(err.to_string()))
+            .and_then(|inner| inner);
+
+            handle.update(move |app: &mut RuneAppState, tx: &mut Tx| match spawn_res {
+                Ok(()) => {
+                    app.quitting_for_update = true;
+                    spawn_update_exit_watchdog();
+                    tx.quit();
+                }
+                Err(err) => {
+                    app.quitting_for_update = false;
+                    let lang = app.gui.active_lang();
+                    app.gui.push_toast(
+                        GuiToastLevel::Error,
+                        tr(lang, "nav.section.update"),
+                        format!("{}: {err}", tr(lang, "update.restart_failed")),
+                        None,
+                    );
+                    schedule_toast_prune(&app.gui, tx);
+                }
+            });
+        });
+    } else if let Err(err) = write_and_spawn_update_trampoline(&paths, &applied) {
+        s.quitting_for_update = false;
         s.gui.push_toast(
             GuiToastLevel::Error,
             tr(lang, "nav.section.update"),
@@ -896,44 +1066,8 @@ pub(in crate::app) fn restart_after_update(s: &mut RuneAppState, tx: &mut Tx) {
             None,
         );
         schedule_toast_prune(&s.gui, tx);
-        return;
-    }
-    s.gui.clear_session_elevation_password();
-    s.gui.widgets.clear_password();
-    s.gui.status_message = tr(lang, "update.restarting").to_string();
-    if let Some(ctrl) = s.backend.daemon_control() {
-        let handle = s.app_handle.clone();
-        s.rt_handle.spawn(async move {
-            match tokio::time::timeout(Duration::from_secs(3), ctrl.request_shutdown(true, true))
-                .await
-            {
-                Ok(Ok(_)) => {}
-                Ok(Err(err)) => {
-                    tracing::debug!(%err, "stale daemon shutdown before relaunch failed")
-                }
-                Err(_) => tracing::debug!("stale daemon shutdown before relaunch timed out"),
-            }
-            handle.update(|_app: &mut RuneAppState, tx: &mut Tx| tx.quit());
-        });
-    } else if let Ok(ep) = resolve_daemon_endpoint(&s.backend.paths()) {
-        let handle = s.app_handle.clone();
-        s.rt_handle.spawn(async move {
-            let sys = broomie_core::platform::SysProcessBackend::new();
-            match tokio::time::timeout(
-                Duration::from_secs(3),
-                broomie_core::force_stop_running_daemon(&ep, Some(&sys), Some(&sys)),
-            )
-            .await
-            {
-                Ok(Ok(_)) => {}
-                Ok(Err(err)) => {
-                    tracing::debug!(%err, "detached daemon probe/stop before relaunch failed")
-                }
-                Err(_) => tracing::debug!("detached daemon probe/stop before relaunch timed out"),
-            }
-            handle.update(|_app: &mut RuneAppState, tx: &mut Tx| tx.quit());
-        });
     } else {
+        spawn_update_exit_watchdog();
         tx.quit();
     }
 }

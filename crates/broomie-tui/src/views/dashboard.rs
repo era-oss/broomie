@@ -38,8 +38,12 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         })
         .unwrap_or((false, false));
     let is_power = state.is_power_mode();
+    let has_backup_banner = state.backup_health.is_some();
     let banner_h: u16 = if area.height >= 18 {
-        u16::from(has_low_disk) + u16::from(has_defer) + u16::from(is_power)
+        u16::from(has_low_disk)
+            + u16::from(has_defer)
+            + u16::from(is_power)
+            + u16::from(has_backup_banner)
     } else {
         0
     };
@@ -117,6 +121,34 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             banner_lines.push(build_power_workbench_banner_line(
                 state, area.width, &palette,
             ));
+        }
+        if let Some(backup) = &state.backup_health {
+            let score_pill = tr_fmt(
+                state.language,
+                "tui_m.backup.score",
+                &[("score", &backup.readiness_score.to_string())],
+            );
+            let mut spans = vec![
+                Span::styled(
+                    format!(
+                        " {} {score_pill} ",
+                        tr(state.language, "tui_m.backup.readiness")
+                    ),
+                    if backup.pre_clean_warning.is_some() || backup.readiness_score < 50 {
+                        palette.pill_warning_style()
+                    } else {
+                        palette.pill_success_style()
+                    },
+                ),
+                Span::styled(" [B] ", palette.muted_style()),
+            ];
+            if let Some(warn) = backup.pre_clean_warning.as_deref() {
+                spans.push(Span::styled(
+                    format!("{}: {warn}", tr(state.language, "tui_m.backup.warn_prefix")),
+                    Style::default().fg(palette.warning),
+                ));
+            }
+            banner_lines.push(Line::from(spans));
         }
         if !banner_lines.is_empty() {
             frame.render_widget(Paragraph::new(banner_lines), banner_split[0]);

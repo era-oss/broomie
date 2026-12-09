@@ -378,8 +378,10 @@ impl AppState {
                 self.config_dirty = true;
             }
             43 => {
-                self.config.explainer_ai_opt_in = !self.config.explainer_ai_opt_in;
-                self.config_dirty = true;
+                crate::app::actions::m3::refresh_tui_llm_keychain_presence(self);
+                self.show_llm_overlay = true;
+                self.llm_overlay_preset_picker = false;
+                self.llm_overlay_models_picker = false;
             }
             44 => {
                 let cur = self

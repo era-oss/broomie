@@ -308,6 +308,27 @@ fn render_context_banners<S: GuiHost>(
         ));
     }
 
+    if let Some(banner) =
+        crate::views::recovery::backup_audit::render_rollback_alert_banner(state, theme, dispatch)
+    {
+        banners.push(banner);
+    }
+
+    if let Some(rep) = &state.backup_health
+        && let Some(warn) = rep.pre_clean_warning.as_deref()
+    {
+        banners.push(callout_banner(
+            theme,
+            "dashboard-backup-stale-warning",
+            tr(lang, "gui_m.backup.pre_clean_warn_title"),
+            warn.to_string(),
+            k.c.warning.fg,
+            k.c.warning.bg,
+            k.c.warning.border,
+            Vec::new(),
+        ));
+    }
+
     let hw_warnings = collect_hardware_warnings(state, lang);
     if !hw_warnings.is_empty() {
         banners.push(callout_banner(
@@ -2015,7 +2036,9 @@ pub fn render<S: GuiHost>(
     if state.ui_mode.is_power() {
         root = root.child(render_agent_cost_mini_widget(state, theme, lang, dispatch));
     }
-    root.child(bottom_row)
+    root.child(bottom_row).child(
+        crate::views::recovery::backup_audit::render_backup_readiness_card(state, theme, dispatch),
+    )
 }
 
 fn render_power_workbench_ribbon<S: GuiHost>(

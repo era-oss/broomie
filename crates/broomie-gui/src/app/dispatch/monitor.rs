@@ -304,6 +304,8 @@ pub(in crate::app) fn apply_v13_sync_action(gui: &mut GuiState, action: &GuiActi
             let next = !gui.config.explainer_ai_opt_in;
             gui.config.explainer_ai_opt_in = next;
             gui.settings_draft.explainer_ai_opt_in = next;
+            gui.config.llm.enabled = next;
+            gui.settings_draft.llm.enabled = next;
         }
         GuiAction::AddToBatchUninstallQueue(item) => {
             if !gui

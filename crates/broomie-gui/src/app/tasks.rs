@@ -579,7 +579,19 @@ impl GuiTaskManager {
                                     }
                                     _ => None,
                                 };
+                                let trigger_auto_restart =
+                                    matches!(ev, CoreEvent::UpdateApplied(_));
+                                let refresh_audit_snapshot_refs =
+                                    matches!(ev, CoreEvent::AuditLogsReady(_));
                                 if let CoreEvent::Error(ref msg) = ev {
+                                    if slot == TaskSlot::Update
+                                        && !broomie_core::is_daemon_busy_error_message(msg)
+                                    {
+                                        s.gui.auto_restart_after_update = false;
+                                    }
+                                    if slot == TaskSlot::Plan {
+                                        s.gui.llm_testing = false;
+                                    }
                                     s.gui.apply_task_slot_error(slot, msg.clone());
                                 }
                                 crate::app::notifications::notify_core_event_if_minimized(s, &ev);
@@ -587,6 +599,29 @@ impl GuiTaskManager {
                                     ev,
                                     env!("CARGO_PKG_VERSION"),
                                 ));
+                                if trigger_auto_restart && s.gui.auto_restart_after_update {
+                                    s.gui.auto_restart_after_update = false;
+                                    crate::app::dispatch::restart_after_update(s, tx);
+                                }
+                                if refresh_audit_snapshot_refs {
+                                    let telemetry_db =
+                                        s.backend.paths().broomie_telemetry_db();
+                                    let ledger_handle = s.app_handle.clone();
+                                    s.rt_handle.spawn_blocking(move || {
+                                        if let Ok(Some(db)) =
+                                            broomie_core::storage::StorageDb::open_read_only(
+                                                &telemetry_db,
+                                            )
+                                            && let Ok(entries) = db.list_audit_ledger_entries(100)
+                                        {
+                                            ledger_handle.update(
+                                                move |app: &mut RuneAppState, _tx: &mut Tx| {
+                                                    app.gui.apply_m3_audit_ledger_entries(&entries);
+                                                },
+                                            );
+                                        }
+                                    });
+                                }
                                 if let Some(alert_device_id) = smart_alert_device {
                                     s.gui.recovery.evacuation_wizard_open = true;
                                     s.gui.section = crate::state::GuiSection::Recovery;
@@ -696,8 +731,14 @@ impl GuiTaskManager {
                         }
                         let handle_ref = handle.clone();
                         handle_ref.update(move |s: &mut RuneAppState, tx: &mut Tx| {
+                            let preserve_auto_restart = slot == TaskSlot::Update
+                                && s.gui.auto_restart_after_update
+                                && broomie_core::is_daemon_busy_error_message(&msg);
                             if s.tasks.is_same_or_unreplaced(slot, gen_id) {
                                 on_slot_cancelled(&mut s.gui, slot);
+                            }
+                            if preserve_auto_restart {
+                                s.gui.auto_restart_after_update = true;
                             }
                             if is_disconnect {
                                 s.fallback_to_standalone(
@@ -1196,6 +1237,7 @@ pub(crate) fn on_slot_cancelled(gui: &mut GuiState, slot: TaskSlot) {
             gui.update_prompt_after_check = false;
             gui.update_force_after_check = false;
             gui.update_silent_auto_check = false;
+            gui.auto_restart_after_update = false;
             if gui
                 .update_progress
                 .as_ref()
@@ -1203,6 +1245,9 @@ pub(crate) fn on_slot_cancelled(gui: &mut GuiState, slot: TaskSlot) {
             {
                 gui.update_progress = None;
             }
+        }
+        TaskSlot::Plan => {
+            gui.llm_testing = false;
         }
         TaskSlot::RecoveryScan => {
             gui.recovery.scanning = false;
@@ -1318,6 +1363,7 @@ pub(super) fn build_section_commands(
                 CoreCommand::EvaluateSmartCareContext {
                     policy_override: None,
                 },
+                CoreCommand::AuditBackups,
             ],
         ),
         GuiSection::Cleaner => (
@@ -1352,6 +1398,7 @@ pub(super) fn build_section_commands(
                     sweep_days: gui.dev_sweep_days.days(),
                 },
                 CoreCommand::ScanAiModels,
+                CoreCommand::AssessAiModelsVramFit,
                 CoreCommand::ScanAgentStorage,
                 CoreCommand::ScanGitHygiene { roots: Vec::new() },
                 CoreCommand::ScanDevInfra,
@@ -1384,6 +1431,9 @@ pub(super) fn build_section_commands(
                 CoreCommand::ListRecoverySessions { limit: 30 },
                 CoreCommand::SamplePredictiveSmart,
                 CoreCommand::ListVaultEntries { limit: 100 },
+                CoreCommand::AuditBackups,
+                CoreCommand::ListAuditLogs { limit: 100 },
+                CoreCommand::VerifyAuditChain,
             ],
         ),
         GuiSection::Monitor => (
@@ -1427,6 +1477,7 @@ pub(super) fn build_section_commands(
                 },
                 CoreCommand::SampleMcpFirewall,
                 CoreCommand::ListAgentFlightSessions { limit: 30 },
+                CoreCommand::EvaluateAgentQuotas,
             ];
             if gui.agent_storage.is_none() {
                 cmds.push(CoreCommand::ScanAgentStorage);
@@ -1446,6 +1497,7 @@ pub(super) fn build_section_commands(
                 CoreCommand::SentinelStatus,
                 CoreCommand::ListSentinelEvents { limit: 50 },
                 CoreCommand::ListAuditLogs { limit: 100 },
+                CoreCommand::VerifyAuditChain,
             ],
         ),
         GuiSection::AppsStartup => (
@@ -2013,6 +2065,7 @@ mod tests {
             last_auto_fetched_source: None,
             force_update_detaching_gen: None,
             force_update_prep_gen: 0,
+            quitting_for_update: false,
             tray_overlays: Default::default(),
             app_handle,
         };
@@ -2404,6 +2457,7 @@ mod tests {
             last_auto_fetched_source: None,
             force_update_detaching_gen: None,
             force_update_prep_gen: 0,
+            quitting_for_update: false,
             tray_overlays: Default::default(),
             app_handle,
         };
@@ -2801,6 +2855,7 @@ mod tests {
             last_auto_fetched_source: None,
             force_update_detaching_gen: None,
             force_update_prep_gen: 0,
+            quitting_for_update: false,
             tray_overlays: Default::default(),
             app_handle,
         };

@@ -1418,6 +1418,17 @@ fn render_ai_models_tab<S: GuiHost>(
     if let Some(report_card) = render_dev_clean_report_card(state, theme, dispatch) {
         out = out.child(report_card);
     }
+    if state.ai_models_vram.is_some()
+        || state
+            .ai_models
+            .as_ref()
+            .is_some_and(|i| !i.duplicate_clusters.is_empty())
+        || state.last_ai_dedupe_report.is_some()
+    {
+        out = out.child(
+            crate::views::dev_caches_vram::render_ai_models_vram_section(state, theme, dispatch),
+        );
+    }
 
     let Some(inv) = &state.ai_models else {
         let scan_cta = Button::new(tr(lang, "jobs.refresh"))

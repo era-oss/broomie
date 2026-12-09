@@ -6,8 +6,10 @@
 use std::fs::OpenOptions;
 #[cfg(feature = "rune-ui")]
 use std::path::Path;
+use std::path::PathBuf;
 #[cfg(feature = "rune-ui")]
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "rune-ui")]
 use broomie_core::daemon::{ClientKind, connect_or_fallback, init_startup_exe};
@@ -31,6 +33,108 @@ where
     S: AsRef<str>,
 {
     args.into_iter().any(|arg| arg.as_ref() == "--standalone")
+}
+
+#[cfg_attr(not(feature = "rune-ui"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StartupDispatch {
+    Normal,
+    PostUpdateHandoff,
+    StagedUpdateTrampoline(Result<PathBuf, String>),
+}
+
+#[cfg_attr(not(feature = "rune-ui"), allow(dead_code))]
+const POST_UPDATE_LOCK_RETRY_MAX: Duration = Duration::from_secs(5);
+#[cfg_attr(not(feature = "rune-ui"), allow(dead_code))]
+const POST_UPDATE_LOCK_BACKOFF_INITIAL_MS: u64 = 50;
+#[cfg_attr(not(feature = "rune-ui"), allow(dead_code))]
+const POST_UPDATE_LOCK_BACKOFF_MAX_MS: u64 = 250;
+#[cfg_attr(not(feature = "rune-ui"), allow(dead_code))]
+const POST_UPDATE_LOCK_BACKOFF_STEP_MS: u64 = 50;
+
+#[cfg_attr(not(feature = "rune-ui"), allow(dead_code))]
+fn classify_startup_args<I, S>(args: I) -> StartupDispatch
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut apply_staged = false;
+    let mut post_update_handoff = false;
+    let mut manifest_path: Option<PathBuf> = None;
+    let mut iter = args.into_iter();
+    let _exe = iter.next();
+
+    while let Some(arg) = iter.next() {
+        let s = arg.as_ref();
+        if s == "--apply-staged-update" {
+            apply_staged = true;
+        } else if s == "--post-update-handoff" {
+            post_update_handoff = true;
+        } else if s == "--manifest" {
+            if let Some(val) = iter.next() {
+                let trimmed = val.as_ref().trim();
+                if !trimmed.is_empty() {
+                    manifest_path = Some(PathBuf::from(trimmed));
+                }
+            }
+        } else if let Some(val) = s.strip_prefix("--manifest=") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                manifest_path = Some(PathBuf::from(trimmed));
+            }
+        }
+    }
+
+    if apply_staged {
+        return StartupDispatch::StagedUpdateTrampoline(
+            manifest_path
+                .ok_or_else(|| "--apply-staged-update requires --manifest <PATH>".to_string()),
+        );
+    }
+    if post_update_handoff {
+        StartupDispatch::PostUpdateHandoff
+    } else {
+        StartupDispatch::Normal
+    }
+}
+
+#[cfg_attr(not(feature = "rune-ui"), allow(dead_code))]
+fn acquire_single_instance_with_retry<F, S>(
+    retry_handoff: bool,
+    max_wait: Duration,
+    mut try_acquire: F,
+    mut sleep_fn: S,
+) -> bool
+where
+    F: FnMut() -> bool,
+    S: FnMut(Duration),
+{
+    if try_acquire() {
+        return true;
+    }
+    if !retry_handoff || max_wait.is_zero() {
+        return false;
+    }
+
+    let start = Instant::now();
+    let mut delay_ms = POST_UPDATE_LOCK_BACKOFF_INITIAL_MS;
+    loop {
+        let elapsed = start.elapsed();
+        if elapsed >= max_wait {
+            return false;
+        }
+        let remaining = max_wait.saturating_sub(elapsed);
+        let sleep_dur = Duration::from_millis(delay_ms).min(remaining);
+        if sleep_dur.is_zero() {
+            return false;
+        }
+        sleep_fn(sleep_dur);
+        if try_acquire() {
+            return true;
+        }
+        delay_ms =
+            (delay_ms + POST_UPDATE_LOCK_BACKOFF_STEP_MS).min(POST_UPDATE_LOCK_BACKOFF_MAX_MS);
+    }
 }
 
 #[cfg(feature = "rune-ui")]
@@ -118,6 +222,29 @@ async fn connect_gui_backend(standalone: bool) -> Arc<dyn CoreBackend> {
 
 #[cfg(feature = "rune-ui")]
 fn main() {
+    let startup_dispatch = classify_startup_args(std::env::args());
+    match &startup_dispatch {
+        StartupDispatch::StagedUpdateTrampoline(Ok(manifest_path)) => {
+            match broomie_core::update_handoff::run_staged_update_trampoline(manifest_path) {
+                Ok(outcome) => {
+                    if outcome.state == broomie_core::HandoffState::RolledBack {
+                        eprintln!("broomie-gui update rolled back: {}", outcome.detail);
+                    }
+                    std::process::exit(0);
+                }
+                Err(err) => {
+                    eprintln!("broomie-gui staged update trampoline failed: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        StartupDispatch::StagedUpdateTrampoline(Err(msg)) => {
+            eprintln!("broomie-gui invalid trampoline arguments: {msg}");
+            std::process::exit(2);
+        }
+        StartupDispatch::PostUpdateHandoff | StartupDispatch::Normal => {}
+    }
+
     if rune::is_headless() {
         broomie_gui::run_gui_headless_preview();
     }
@@ -127,7 +254,13 @@ fn main() {
     let paths = StandardPaths::resolve().ok();
     init_tracing(paths.as_ref());
 
-    if !rune::single_instance("dev.broomie.app") {
+    let post_update_handoff = matches!(startup_dispatch, StartupDispatch::PostUpdateHandoff);
+    if !acquire_single_instance_with_retry(
+        post_update_handoff,
+        POST_UPDATE_LOCK_RETRY_MAX,
+        || rune::single_instance("dev.broomie.app"),
+        std::thread::sleep,
+    ) {
         tracing::info!(
             "another broomie-gui instance is already running; focusing primary instance"
         );
@@ -173,12 +306,92 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::is_standalone_requested;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use super::{
+        StartupDispatch, acquire_single_instance_with_retry, classify_startup_args,
+        is_standalone_requested,
+    };
 
     #[test]
     fn standalone_flag_detection() {
         assert!(!is_standalone_requested(["broomie-gui"]));
         assert!(is_standalone_requested(["broomie-gui", "--standalone"]));
         assert!(!is_standalone_requested(["broomie-gui", "--other"]));
+    }
+
+    #[test]
+    fn startup_args_classify_trampoline_and_handoff() {
+        assert_eq!(
+            classify_startup_args(["broomie-gui"]),
+            StartupDispatch::Normal
+        );
+        assert_eq!(
+            classify_startup_args(["broomie-gui", "--post-update-handoff"]),
+            StartupDispatch::PostUpdateHandoff
+        );
+        assert_eq!(
+            classify_startup_args([
+                "broomie-gui",
+                "--apply-staged-update",
+                "--manifest",
+                "/tmp/update_handoff.json"
+            ]),
+            StartupDispatch::StagedUpdateTrampoline(Ok(PathBuf::from("/tmp/update_handoff.json")))
+        );
+        assert_eq!(
+            classify_startup_args([
+                "broomie-gui",
+                "--apply-staged-update",
+                "--manifest=/tmp/handoff.json"
+            ]),
+            StartupDispatch::StagedUpdateTrampoline(Ok(PathBuf::from("/tmp/handoff.json")))
+        );
+        assert!(matches!(
+            classify_startup_args(["broomie-gui", "--apply-staged-update"]),
+            StartupDispatch::StagedUpdateTrampoline(Err(_))
+        ));
+    }
+
+    #[test]
+    fn single_instance_retries_with_50_to_250ms_backoff_only_on_post_update_handoff() {
+        let mut normal_attempts = 0usize;
+        let mut normal_sleeps = Vec::new();
+        assert!(!acquire_single_instance_with_retry(
+            false,
+            Duration::from_secs(5),
+            || {
+                normal_attempts += 1;
+                false
+            },
+            |d| normal_sleeps.push(d),
+        ));
+        assert_eq!(normal_attempts, 1);
+        assert!(normal_sleeps.is_empty());
+
+        let mut handoff_attempts = 0usize;
+        let mut handoff_sleeps = Vec::new();
+        assert!(acquire_single_instance_with_retry(
+            true,
+            Duration::from_secs(5),
+            || {
+                handoff_attempts += 1;
+                handoff_attempts >= 7
+            },
+            |d| handoff_sleeps.push(d),
+        ));
+        assert_eq!(handoff_attempts, 7);
+        assert_eq!(
+            handoff_sleeps,
+            vec![
+                Duration::from_millis(50),
+                Duration::from_millis(100),
+                Duration::from_millis(150),
+                Duration::from_millis(200),
+                Duration::from_millis(250),
+                Duration::from_millis(250),
+            ]
+        );
     }
 }
