@@ -18,12 +18,13 @@ use broomie_monitor::{
     McpDeclaredCapabilityProfile, McpRuntimeObservation, OsTimerCommandRunner,
     ProcessBandwidthSnapshot, ReapAction, ReapReport, ResourceMonitor, ResourceSnapshot,
     SentinelStatus, SmartHealthGrade, SmartPredictiveReport, SmartProtocol, SmartTrendDelta,
-    SystemHealthScore, TimerStatus, apply_smart_trend_to_report, build_causal_forensics_graph,
-    build_junk_report, capture_hot_dir_snapshots, compute_health_score_with_hardware,
-    compute_smart_trend, install_radar_timer, install_sentinel_service, profile_boot_time,
-    radar_timer_status, sample_deep_sensors, sample_hardware_health, sample_mcp_firewall,
-    sample_process_network_connections, sample_smart_predictive_reports, scan_agent_tree,
-    scan_agent_usage, sentinel_service_status, uninstall_radar_timer, uninstall_sentinel_service,
+    SystemHealthScore, TimerStatus, apply_smart_trend_to_report, audit_backups,
+    build_causal_forensics_graph, build_junk_report, capture_hot_dir_snapshots,
+    compute_health_score_with_backups, compute_smart_trend, install_radar_timer,
+    install_sentinel_service, profile_boot_time, radar_timer_status, sample_deep_sensors,
+    sample_hardware_health, sample_mcp_firewall, sample_process_network_connections,
+    sample_smart_predictive_reports, scan_agent_tree, scan_agent_usage, sentinel_service_status,
+    uninstall_radar_timer, uninstall_sentinel_service,
 };
 use broomie_storage::{AuditRecord, SentinelEventRecord, SmartSampleRecord, StorageDb};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -159,17 +160,22 @@ impl RealCoreBackend {
     }
 
     pub(super) async fn sample_health_and_anomalies(&self) -> (Option<SystemHealthScore>, usize) {
-        let (agent_anomalies, hw_res, snap_res) = tokio::join!(
+        let backup_paths = self.paths.clone();
+        let (agent_anomalies, hw_res, backup_res, snap_res) = tokio::join!(
             self.count_agent_anomalies(),
             tokio::task::spawn_blocking(sample_hardware_health),
+            tokio::task::spawn_blocking(move || audit_backups(&backup_paths)),
             self.sample_resources_snapshot(),
         );
         let hw = hw_res.ok();
+        let backup = backup_res.ok();
         let health = match snap_res {
-            Ok(snap) => Some(compute_health_score_with_hardware(
+            Ok(snap) => Some(compute_health_score_with_backups(
                 &snap,
                 agent_anomalies,
                 hw.as_ref(),
+                &[],
+                backup.as_ref(),
             )),
             Err(err) => {
                 tracing::debug!(%err, "resource monitor unavailable while sampling health score");

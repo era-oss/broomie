@@ -122,6 +122,7 @@ pub enum MonitorCommand {
         #[serde(default)]
         device_id: Option<String>,
     },
+    AuditBackups,
 }
 
 impl From<MonitorCommand> for CoreCommand {
@@ -199,6 +200,7 @@ impl From<MonitorCommand> for CoreCommand {
                 out_path,
                 device_id,
             },
+            MonitorCommand::AuditBackups => Self::AuditBackups,
         }
     }
 }
@@ -280,6 +282,7 @@ impl TryFrom<CoreCommand> for MonitorCommand {
                 out_path,
                 device_id,
             }),
+            CoreCommand::AuditBackups => Ok(Self::AuditBackups),
             other => Err(other),
         }
     }
@@ -334,6 +337,7 @@ pub enum MonitorEvent {
         out_path: PathBuf,
         device_count: usize,
     },
+    BackupsAudited(Box<BackupHealthReport>),
 }
 
 impl From<MonitorEvent> for CoreEvent {
@@ -392,6 +396,7 @@ impl From<MonitorEvent> for CoreEvent {
                 out_path,
                 device_count,
             },
+            MonitorEvent::BackupsAudited(v0) => Self::BackupsAudited(v0),
         }
     }
 }
@@ -454,6 +459,7 @@ impl TryFrom<CoreEvent> for MonitorEvent {
                 out_path,
                 device_count,
             }),
+            CoreEvent::BackupsAudited(v0) => Ok(Self::BackupsAudited(v0)),
             other => Err(other),
         }
     }

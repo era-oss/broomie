@@ -858,6 +858,10 @@ pub fn scan_dedup_key(cmd: &CoreCommand) -> Option<&'static str> {
         CoreCommand::ProfileBootTime => Some("scan.boot_profile"),
         CoreCommand::RunEcmpTraceroute { .. } => Some("scan.ecmp_traceroute"),
         CoreCommand::CheckUpdate { .. } => Some("scan.update_check"),
+        CoreCommand::AuditBackups => Some("audit.backups"),
+        CoreCommand::AssessAiModelsVramFit => Some("scan.ai_models_vram"),
+        CoreCommand::VerifyAuditChain => Some("verify.audit_chain"),
+        CoreCommand::EvaluateAgentQuotas => Some("scan.agent_quotas"),
         // Mutations, writes, and interactive point-queries are NEVER deduplicated.
         _ => None,
     }

@@ -13,16 +13,16 @@ use broomie_analyzer::{
     WorktreeReflinkReport, ZeroLossDedupeReport,
 };
 use broomie_cleaners::{
-    CleanItem, CloudStorageSummary, DomainStorageEntry, ScanFilter, Winapp2ImportReport,
-    WipeFreeSpaceOptions, WipeFreeSpaceReport,
+    AiModelDuplicateCluster, AiModelReflinkDedupeReport, CleanItem, CloudStorageSummary,
+    DomainStorageEntry, ScanFilter, Winapp2ImportReport, WipeFreeSpaceOptions, WipeFreeSpaceReport,
 };
 use broomie_monitor::{
-    AgentTreeSnapshot, AgentUsageReport, AggregatedAppGroup, BootProfileReport,
-    CausalForensicsGraph, DeepSensorsSnapshot, EcmpProbeConfig, EcmpTracerouteReport,
-    HardwareHealthSnapshot, JunkReport, McpFirewallReport, NetworkAnomalyAlert,
-    NetworkTimelineReport, PcapInspectReport, ProBalancePassReport, ProcessBandwidthSnapshot,
-    ProcessSocketSummary, ReapAction, ReapReport, ResourceSnapshot, SentinelStatus,
-    SmartHealthGrade, SmartPredictiveReport, SmartStoryReport, SmartTrendDelta,
+    AgentQuotaReport, AgentTreeSnapshot, AgentUsageReport, AggregatedAppGroup, BackupHealthReport,
+    BootProfileReport, CausalForensicsGraph, DeepSensorsSnapshot, EcmpProbeConfig,
+    EcmpTracerouteReport, HardwareHealthSnapshot, JunkReport, McpFirewallReport,
+    NetworkAnomalyAlert, NetworkTimelineReport, PcapInspectReport, ProBalancePassReport,
+    ProcessBandwidthSnapshot, ProcessSocketSummary, ReapAction, ReapReport, ResourceSnapshot,
+    SentinelStatus, SmartHealthGrade, SmartPredictiveReport, SmartStoryReport, SmartTrendDelta,
     SsdTrimAndBenchmarkReport, TimerStatus, TriggerAlertEvent,
 };
 use broomie_platform::{
@@ -34,15 +34,15 @@ use broomie_recovery::{
     DriveEntry, DriveInspection, EmergencyEvacuationPlan, EmergencyEvacuationSummary,
     EmptyTrashSummary, FileCorruptionReport, FillModeReport, KeywordSearchReport,
     KeywordSearchRequest, LostPartitionReport, MacbTimelineReport, MdatStrategy, MediaCategory,
-    NsrlFilterReport, PreviewPayload, QuarantineRestoreOutcome, RecoveryCandidate,
-    RecoveryExportSummary, RecoveryScanConfig, RecoveryScanProgress, RecoveryScanSummary, ScanMode,
-    SnapperDiffReport, SnapperRollbackResult, SnapshotEntry, SnapshotInfo, TrashItem,
-    TrashPermissionNotice, UnlockCredential, UnlockVolumeInfo, VirtualRaidConfig,
-    VirtualRaidInspection, VirtualTreeNode,
+    NsrlFilterReport, PreMutationRollbackResult, PreviewPayload, QuarantineRestoreOutcome,
+    RecoveryCandidate, RecoveryExportSummary, RecoveryScanConfig, RecoveryScanProgress,
+    RecoveryScanSummary, ScanMode, SnapperDiffReport, SnapperRollbackResult, SnapshotEntry,
+    SnapshotInfo, SnapshotRef, TrashItem, TrashPermissionNotice, UnlockCredential,
+    UnlockVolumeInfo, VirtualRaidConfig, VirtualRaidInspection, VirtualTreeNode,
 };
 use broomie_storage::{
-    AppSleepStateRecord, AuditRecord, DiskSnapshotSummary, QuarantineEntryRecord,
-    SentinelEventRecord, TriggerRuleRecord,
+    AppSleepStateRecord, AuditChainVerificationReport, AuditRecord, DiskSnapshotSummary,
+    QuarantineEntryRecord, SentinelEventRecord, TriggerRuleRecord,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -57,6 +57,7 @@ use crate::diagnostics::DiagnosticEntry;
 use crate::error::BroomieError;
 use crate::explainer::{ExplainerKind, PlainEnglishExplanation};
 use crate::hidden_insights::{HiddenSpaceInsightAction, HiddenSpaceInsightCleanResult};
+use crate::llm::{LlmModelDescriptor, LlmProbeResult};
 use crate::optimizer::{OptimizationApplyResult, OptimizationRecommendation, OptimizationReport};
 use crate::plan::CleanupPlan;
 use crate::proposal::{SignedCleanupProposal, VerifiedProposalInspection};
@@ -84,7 +85,7 @@ pub use agents::{
 pub use clean::{
     CleanCommand, CleanEvent, CleanItemOutcome, CleanSummary, ScanSummary, scan_dedup_key,
 };
-pub use disk::{DiskCommand, DiskEvent};
+pub use disk::{AiModelsVramReport, DiskCommand, DiskEvent};
 pub use homelab::{HomelabCommand, HomelabEvent};
 pub use monitor::{MonitorCommand, MonitorEvent};
 pub use policy::{AccessClass, CommandDomain, CommandPolicy};
@@ -915,6 +916,24 @@ pub enum CoreCommand {
     RenderPrometheusMetrics,
     /// Probes host system permissions, Full Disk Access, Touch ID, and folder access.
     ProbeSystemPermissions,
+    RollbackPreMutationSnapshot {
+        snapshot_ref: SnapshotRef,
+    },
+    TestLlmProfile {
+        profile_id: String,
+    },
+    ListLlmModels {
+        profile_id: String,
+    },
+    VerifyAuditChain,
+    AuditBackups,
+    AssessAiModelsVramFit,
+    DedupeAiModelWeights {
+        #[serde(default)]
+        clusters: Option<Vec<AiModelDuplicateCluster>>,
+        dry_run: bool,
+    },
+    EvaluateAgentQuotas,
 }
 
 /// Asynchronous events emitted by a [`CoreBackend`] in response to [`CoreCommand`].
@@ -1293,6 +1312,17 @@ pub enum CoreEvent {
         metrics_text: String,
     },
     NsrlKnownGoodFiltered(Box<NsrlFilterReport>),
+    PreMutationSnapshotRolledBack(Box<PreMutationRollbackResult>),
+    LlmProfileTested(Box<LlmProbeResult>),
+    LlmModelsListed {
+        profile_id: String,
+        models: Vec<LlmModelDescriptor>,
+    },
+    AuditChainVerified(AuditChainVerificationReport),
+    BackupsAudited(Box<BackupHealthReport>),
+    AiModelsVramAssessed(Box<AiModelsVramReport>),
+    AiModelWeightsDeduped(Box<AiModelReflinkDedupeReport>),
+    AgentQuotasEvaluated(Box<AgentQuotaReport>),
     Error(String),
     SystemPermissionsProbed(broomie_platform::permissions::SystemPermissionsSnapshot),
 }

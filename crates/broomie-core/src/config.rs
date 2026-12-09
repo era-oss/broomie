@@ -418,6 +418,21 @@ pub struct BroomieConfig {
     /// Explicit private/loopback/Tailscale CIDRs allowed for LAN homelab alert sinks (empty = strict public-only SSRF blocking).
     #[serde(default)]
     pub allowed_private_cidrs: Vec<String>,
+    /// Policy governing unified pre-mutation copy-on-write / volume snapshots before mutations.
+    #[serde(default)]
+    pub pre_mutation_policy: crate::pre_mutation::PreMutationSnapshotPolicy,
+    /// Multi-protocol BYOK and local LLM profile settings (API keys stored strictly in OS keychain).
+    #[serde(default)]
+    pub llm: crate::llm::LlmConfig,
+    /// Release stream checked by self-update discovery (`Stable` vs `Beta`).
+    #[serde(default)]
+    pub update_channel: crate::update::UpdateChannel,
+    /// Two-Tier coding agent workspace quota policy (default: generate signed proposal + alert, zero auto-delete).
+    #[serde(default)]
+    pub agent_quota_policy: broomie_monitor::AgentQuotaPolicy,
+    /// Enable background Agent Quota Guard checks during `--headless` daemon ticks (`true` by default).
+    #[serde(default = "default_true")]
+    pub agent_quota_guard_enabled: bool,
 }
 
 fn default_keep_latest_sdk_count() -> usize {
@@ -526,6 +541,11 @@ impl std::fmt::Debug for BroomieConfig {
                 &format!("[{} configured sink(s)]", self.alert_sinks.len()),
             )
             .field("allowed_private_cidrs", &self.allowed_private_cidrs)
+            .field("pre_mutation_policy", &self.pre_mutation_policy)
+            .field("llm", &self.llm)
+            .field("update_channel", &self.update_channel)
+            .field("agent_quota_policy", &self.agent_quota_policy)
+            .field("agent_quota_guard_enabled", &self.agent_quota_guard_enabled)
             .finish()
     }
 }
@@ -583,6 +603,11 @@ impl Default for BroomieConfig {
             prometheus_bind: None,
             alert_sinks: Vec::new(),
             allowed_private_cidrs: Vec::new(),
+            pre_mutation_policy: crate::pre_mutation::PreMutationSnapshotPolicy::default(),
+            llm: crate::llm::LlmConfig::default(),
+            update_channel: crate::update::UpdateChannel::default(),
+            agent_quota_policy: broomie_monitor::AgentQuotaPolicy::default(),
+            agent_quota_guard_enabled: true,
         }
     }
 }
@@ -731,6 +756,11 @@ impl BroomieConfig {
         cfg.virustotal_api_key = legacy_vt;
         cfg.explainer_byok_api_key = legacy_byok;
         hydrate_secrets_from_keychain(&mut cfg, keychain);
+        if let Err(err) =
+            crate::llm::migrate_legacy_explainer_to_llm(&mut cfg, keychain, allow_migration_write)
+        {
+            tracing::debug!(%err, "failed migrating legacy explainer configuration to llm profiles");
+        }
         Ok(cfg)
     }
 
@@ -913,6 +943,12 @@ fn sync_secrets_to_keychain(
             let _ = keychain
                 .delete_secret(BROOMIE_KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT_EXPLAINER_BYOK)?;
         }
+    }
+    if let Some(val) = normalized_secret_opt(cfg.explainer_byok_api_key.as_deref())
+        && let Ok(acct) =
+            crate::llm::llm_profile_keychain_account(crate::llm::LEGACY_OPENAI_PROFILE_ID)
+    {
+        keychain.set_secret(BROOMIE_KEYCHAIN_SERVICE, &acct, &val)?;
     }
     Ok(())
 }

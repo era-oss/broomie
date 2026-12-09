@@ -46,11 +46,12 @@ impl RealCoreBackend {
         let elevation_runner = self.elevation_runner.clone();
         let inspector = self.inspector.clone();
         let guard = self.guard.clone();
+        let pre_mutation_guard = self.pre_mutation_guard();
         let cancel_bg = cancel.clone();
 
         let res = tokio::task::spawn_blocking(
             move || -> Result<OptimizationApplyResult, BroomieError> {
-                execute_optimization_command_impl(
+                execute_optimization_command_impl_with_pre_mutation(
                     &recommendation,
                     dry_run,
                     &credential,
@@ -59,6 +60,7 @@ impl RealCoreBackend {
                     elevation_runner.as_ref(),
                     inspector.as_ref(),
                     &guard,
+                    Some(&pre_mutation_guard),
                     storage.as_deref(),
                     &cancel_bg,
                     None,
@@ -107,6 +109,26 @@ pub(super) fn record_real_optimization_audit(
     outcome: &str,
     error_msg: Option<String>,
 ) -> Result<(), BroomieError> {
+    record_real_optimization_audit_with_snapshot(
+        storage,
+        rule_id,
+        command_display,
+        risk,
+        outcome,
+        error_msg,
+        None,
+    )
+}
+
+pub(super) fn record_real_optimization_audit_with_snapshot(
+    storage: Option<&StorageDb>,
+    rule_id: &str,
+    command_display: &str,
+    risk: OptimizationRisk,
+    outcome: &str,
+    error_msg: Option<String>,
+    snapshot_ref_json: Option<&str>,
+) -> Result<(), BroomieError> {
     let Some(db) = storage else {
         return Ok(());
     };
@@ -122,7 +144,7 @@ pub(super) fn record_real_optimization_audit(
         outcome: outcome.to_string(),
         error_msg,
     };
-    db.record_audit(&record)?;
+    db.record_audit_with_snapshot(&record, snapshot_ref_json)?;
     Ok(())
 }
 
@@ -1152,6 +1174,7 @@ fn execute_btrfs_resize_max_steps(
     storage: Option<&StorageDb>,
     cancel: &CancellationToken,
     discard_supported: bool,
+    snapshot_ref_json: Option<&str>,
 ) -> Result<OptimizationApplyResult, BroomieError> {
     let mp_str = target_mount.to_string_lossy().into_owned();
     let elevated = requires_elevation.is_some() && privilege == PrivilegeLevel::User;
@@ -1202,13 +1225,14 @@ fn execute_btrfs_resize_max_steps(
         let detail = format!(
             "{step1_detail}; post-resize `fstrim` skipped (backing device discard unsupported)"
         );
-        record_real_optimization_audit(
+        record_real_optimization_audit_with_snapshot(
             storage,
             &recommendation.id,
             cmd_display,
             recommendation.risk,
             "Applied",
             None,
+            snapshot_ref_json,
         )?;
         return Ok(OptimizationApplyResult {
             id: recommendation.id.clone(),
@@ -1231,13 +1255,14 @@ fn execute_btrfs_resize_max_steps(
             let detail = format!(
                 "{step1_detail}; post-resize `{trim_cmd_display}` failed: could not build elevation plan"
             );
-            record_real_optimization_audit(
+            record_real_optimization_audit_with_snapshot(
                 storage,
                 &recommendation.id,
                 &format!("{cmd_display}; {trim_cmd_display}"),
                 recommendation.risk,
                 "Attention",
                 Some("could not build elevation plan for post-resize fstrim".to_string()),
+                snapshot_ref_json,
             )?;
             return Ok(OptimizationApplyResult {
                 id: recommendation.id.clone(),
@@ -1273,13 +1298,14 @@ fn execute_btrfs_resize_max_steps(
             } else {
                 format!("{step1_detail}; `{trim_cmd_display}` — {trim_summary}")
             };
-            record_real_optimization_audit(
+            record_real_optimization_audit_with_snapshot(
                 storage,
                 &recommendation.id,
                 &format!("{cmd_display}; {trim_cmd_display}"),
                 recommendation.risk,
                 "Applied",
                 None,
+                snapshot_ref_json,
             )?;
             Ok(OptimizationApplyResult {
                 id: recommendation.id.clone(),
@@ -1292,13 +1318,14 @@ fn execute_btrfs_resize_max_steps(
         Err((_, trim_err)) => {
             let detail =
                 format!("{step1_detail}; post-resize `{trim_cmd_display}` failed: {trim_err}");
-            record_real_optimization_audit(
+            record_real_optimization_audit_with_snapshot(
                 storage,
                 &recommendation.id,
                 &format!("{cmd_display}; {trim_cmd_display}"),
                 recommendation.risk,
                 "Attention",
                 Some(trim_err),
+                snapshot_ref_json,
             )?;
             Ok(OptimizationApplyResult {
                 id: recommendation.id.clone(),
@@ -1342,6 +1369,7 @@ pub(crate) fn execute_optimization_command_with_probes(
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute_optimization_command_impl(
     recommendation: &OptimizationRecommendation,
@@ -1352,6 +1380,100 @@ pub(super) fn execute_optimization_command_impl(
     elevation_runner: &dyn ElevationRunner,
     inspector: &dyn ProcessInspector,
     guard: &SafetyGuard,
+    storage: Option<&StorageDb>,
+    cancel: &CancellationToken,
+    writable_btrfs_mounts_override: Option<&[PathBuf]>,
+    resize_post_trim_override: Option<bool>,
+) -> Result<OptimizationApplyResult, BroomieError> {
+    execute_optimization_command_impl_with_pre_mutation(
+        recommendation,
+        dry_run,
+        credential,
+        profile_opt,
+        privilege,
+        elevation_runner,
+        inspector,
+        guard,
+        None,
+        storage,
+        cancel,
+        writable_btrfs_mounts_override,
+        resize_post_trim_override,
+    )
+}
+
+fn optimization_pre_mutation_plan(
+    recommendation: &OptimizationRecommendation,
+    spec: &ValidatedOptimizationSpec,
+    btrfs_target_mount: Option<&PathBuf>,
+    dry_run: bool,
+) -> crate::pre_mutation::PreMutationPlan {
+    if spec.family == OptimizationRuleFamily::MacosSqliteVacuum {
+        let targets = spec.args.first().map(PathBuf::from).into_iter().collect();
+        return crate::pre_mutation::PreMutationPlan::for_optimization(
+            recommendation,
+            targets,
+            true,
+            dry_run,
+        );
+    }
+    if let Some(mount) = btrfs_target_mount {
+        return crate::pre_mutation::PreMutationPlan::for_optimization(
+            recommendation,
+            vec![mount.clone()],
+            false,
+            dry_run,
+        );
+    }
+    let file_targets: Vec<PathBuf> = spec
+        .args
+        .iter()
+        .filter(|a| !a.starts_with('-'))
+        .map(PathBuf::from)
+        .filter(|p| {
+            std::fs::symlink_metadata(p)
+                .ok()
+                .is_some_and(|m| m.is_file() && !m.file_type().is_symlink())
+        })
+        .collect();
+    if !file_targets.is_empty() {
+        return crate::pre_mutation::PreMutationPlan::for_optimization(
+            recommendation,
+            file_targets,
+            true,
+            dry_run,
+        );
+    }
+    let dir_targets: Vec<PathBuf> = spec
+        .args
+        .iter()
+        .filter(|a| !a.starts_with('-'))
+        .map(PathBuf::from)
+        .filter(|p| {
+            std::fs::symlink_metadata(p)
+                .ok()
+                .is_some_and(|m| m.is_dir() && !m.file_type().is_symlink())
+        })
+        .collect();
+    crate::pre_mutation::PreMutationPlan::for_optimization(
+        recommendation,
+        dir_targets,
+        false,
+        dry_run,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn execute_optimization_command_impl_with_pre_mutation(
+    recommendation: &OptimizationRecommendation,
+    dry_run: bool,
+    credential: &ElevationCredential,
+    profile_opt: Option<&PlatformProfile>,
+    privilege: PrivilegeLevel,
+    elevation_runner: &dyn ElevationRunner,
+    inspector: &dyn ProcessInspector,
+    guard: &SafetyGuard,
+    pre_mutation_guard: Option<&crate::pre_mutation::PreMutationGuard>,
     storage: Option<&StorageDb>,
     cancel: &CancellationToken,
     writable_btrfs_mounts_override: Option<&[PathBuf]>,
@@ -1642,6 +1764,18 @@ pub(super) fn execute_optimization_command_impl(
         )?;
     }
 
+    let snapshot_ref_json = if let Some(pm_guard) = pre_mutation_guard {
+        let pm_plan = optimization_pre_mutation_plan(
+            recommendation,
+            &spec,
+            btrfs_target_mount.as_ref(),
+            dry_run,
+        );
+        pm_guard.protect(&pm_plan)?.snapshot_ref_json
+    } else {
+        None
+    };
+
     if btrfs_rule == Some(BtrfsManagedRule::ResizeMax)
         && let Some(ref target_mount) = btrfs_target_mount
     {
@@ -1662,6 +1796,7 @@ pub(super) fn execute_optimization_command_impl(
             storage,
             cancel,
             discard_supported,
+            snapshot_ref_json.as_deref(),
         );
     }
 
@@ -1692,13 +1827,14 @@ pub(super) fn execute_optimization_command_impl(
         );
         return match output.outcome {
             ElevationExecOutcome::Succeeded => {
-                record_real_optimization_audit(
+                record_real_optimization_audit_with_snapshot(
                     storage,
                     &recommendation.id,
                     &validated_cmd_display,
                     recommendation.risk,
                     "Applied",
                     None,
+                    snapshot_ref_json.as_deref(),
                 )?;
                 Ok(OptimizationApplyResult {
                     id: recommendation.id.clone(),
@@ -1714,13 +1850,14 @@ pub(super) fn execute_optimization_command_impl(
                 })
             }
             ElevationExecOutcome::AuthFailed(msg) => {
-                record_real_optimization_audit(
+                record_real_optimization_audit_with_snapshot(
                     storage,
                     &recommendation.id,
                     &validated_cmd_display,
                     recommendation.risk,
                     "Failed",
                     Some(msg.clone()),
+                    snapshot_ref_json.as_deref(),
                 )?;
                 Err(BroomieError::ElevationAuthFailed(msg))
             }
@@ -1744,13 +1881,14 @@ pub(super) fn execute_optimization_command_impl(
                         Some(note) => format!("{msg} ({note})"),
                         None => msg,
                     };
-                    record_real_optimization_audit(
+                    record_real_optimization_audit_with_snapshot(
                         storage,
                         &recommendation.id,
                         &validated_cmd_display,
                         recommendation.risk,
                         "Failed",
                         Some(full_msg.clone()),
+                        snapshot_ref_json.as_deref(),
                     )?;
                     return Ok(OptimizationApplyResult {
                         id: recommendation.id.clone(),
@@ -1763,13 +1901,14 @@ pub(super) fn execute_optimization_command_impl(
                 if cancel.is_cancelled() {
                     return Err(BroomieError::Cancelled);
                 }
-                record_real_optimization_audit(
+                record_real_optimization_audit_with_snapshot(
                     storage,
                     &recommendation.id,
                     &validated_cmd_display,
                     recommendation.risk,
                     "Failed",
                     Some(msg.clone()),
+                    snapshot_ref_json.as_deref(),
                 )?;
                 Ok(OptimizationApplyResult {
                     id: recommendation.id.clone(),
@@ -1784,13 +1923,14 @@ pub(super) fn execute_optimization_command_impl(
 
     match run_bounded_cli_command(&spec.program, &spec.args, cli_timeout, None, cancel) {
         Ok(stdout) => {
-            record_real_optimization_audit(
+            record_real_optimization_audit_with_snapshot(
                 storage,
                 &recommendation.id,
                 &validated_cmd_display,
                 recommendation.risk,
                 "Applied",
                 None,
+                snapshot_ref_json.as_deref(),
             )?;
             Ok(OptimizationApplyResult {
                 id: recommendation.id.clone(),
@@ -1836,13 +1976,14 @@ pub(super) fn execute_optimization_command_impl(
             } else {
                 msg
             };
-            record_real_optimization_audit(
+            record_real_optimization_audit_with_snapshot(
                 storage,
                 &recommendation.id,
                 &validated_cmd_display,
                 recommendation.risk,
                 "Failed",
                 Some(full_msg.clone()),
+                snapshot_ref_json.as_deref(),
             )?;
             Ok(OptimizationApplyResult {
                 id: recommendation.id.clone(),

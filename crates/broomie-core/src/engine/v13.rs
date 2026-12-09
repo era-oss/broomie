@@ -50,7 +50,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::BroomieConfig;
 use crate::error::BroomieError;
 use crate::events::{CoreEvent, DatasetPackKind, DatasetStatusEntry};
-use crate::explainer::{ExplainerKind, explain_entity};
+use crate::explainer::{ExplainerKind, explain_entity_with_cancel};
 use crate::sleep_mode::{list_app_sleep_states, sleep_app, wake_app};
 use crate::update::{Sha256Hasher, validate_https_url};
 
@@ -1294,17 +1294,20 @@ impl RealCoreBackend {
         detail: Option<String>,
         use_ai_fallback: bool,
         events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
     ) -> Result<(), BroomieError> {
         let cfg = self.read_config();
         let paths = self.paths.clone();
+        let cancel_bg = cancel.clone();
         let explanation = tokio::task::spawn_blocking(move || {
-            explain_entity(
+            explain_entity_with_cancel(
                 kind,
                 &identifier,
                 detail.as_deref(),
                 use_ai_fallback,
                 &cfg,
                 &paths,
+                &cancel_bg,
             )
         })
         .await

@@ -33,11 +33,36 @@ impl SafetyGuard {
         cancel: &CancellationToken,
         progress_cb: Option<&dyn Fn(usize, usize, u64)>,
     ) -> Result<CleanSummary, BroomieError> {
+        self.execute_clean_with_progress_and_snapshot(
+            items,
+            mode,
+            allow_active,
+            inspector,
+            storage,
+            cancel,
+            progress_cb,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_clean_with_progress_and_snapshot(
+        &self,
+        items: &[CleanItem],
+        mode: DeletionMode,
+        allow_active: bool,
+        inspector: &dyn ProcessInspector,
+        storage: Option<&StorageDb>,
+        cancel: &CancellationToken,
+        progress_cb: Option<&dyn Fn(usize, usize, u64)>,
+        snapshot_ref_json: Option<&str>,
+    ) -> Result<CleanSummary, BroomieError> {
         if cancel.is_cancelled() {
             return Err(BroomieError::Cancelled);
         }
 
         let mut batch = CleanBatchAcc::new(items.len(), mode, &self.paths.state_dir);
+        batch.set_snapshot_ref_json(snapshot_ref_json.map(str::to_string));
         let mut proc_snapshot = BatchProcessSnapshot::new();
         let active_swaps = load_active_linux_swapfiles();
         let mut first_safety_violation: Option<SafetyError> = None;
@@ -189,6 +214,37 @@ impl SafetyGuard {
         )
     }
 
+    /// Executes cleanup across a mixed batch of unprivileged and elevation-required items while
+    /// attaching an optional serialized pre-mutation `SnapshotRef` to every audit row.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_clean_elevated_with_progress_and_snapshot(
+        &self,
+        items: &[CleanItem],
+        mode: DeletionMode,
+        allow_active: bool,
+        credential: &ElevationCredential,
+        runner: &dyn ElevationRunner,
+        inspector: &dyn ProcessInspector,
+        storage: Option<&StorageDb>,
+        cancel: &CancellationToken,
+        progress_cb: Option<&dyn Fn(usize, usize, u64)>,
+        snapshot_ref_json: Option<&str>,
+    ) -> Result<CleanSummary, BroomieError> {
+        self.execute_clean_elevated_with_options_and_snapshot(
+            items,
+            mode,
+            allow_active,
+            false,
+            credential,
+            runner,
+            inspector,
+            storage,
+            cancel,
+            progress_cb,
+            snapshot_ref_json,
+        )
+    }
+
     /// Executes cleanup across a mixed batch of unprivileged and elevation-required items.
     ///
     /// When `allow_permanent_for_elevated` is `true`, items with `requires_elevation` are permitted
@@ -208,6 +264,70 @@ impl SafetyGuard {
         storage: Option<&StorageDb>,
         cancel: &CancellationToken,
         progress_cb: Option<&dyn Fn(usize, usize, u64)>,
+    ) -> Result<CleanSummary, BroomieError> {
+        self.execute_clean_elevated_with_options_and_snapshot(
+            items,
+            mode,
+            allow_active,
+            allow_permanent_for_elevated,
+            credential,
+            runner,
+            inspector,
+            storage,
+            cancel,
+            progress_cb,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::execute_clean_elevated_with_options`] that records an optional serialized
+    /// pre-mutation `SnapshotRef` alongside each emitted SQLite audit log row.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_clean_elevated_with_options_and_snapshot(
+        &self,
+        items: &[CleanItem],
+        mode: DeletionMode,
+        allow_active: bool,
+        allow_permanent_for_elevated: bool,
+        credential: &ElevationCredential,
+        runner: &dyn ElevationRunner,
+        inspector: &dyn ProcessInspector,
+        storage: Option<&StorageDb>,
+        cancel: &CancellationToken,
+        progress_cb: Option<&dyn Fn(usize, usize, u64)>,
+        snapshot_ref_json: Option<&str>,
+    ) -> Result<CleanSummary, BroomieError> {
+        self.execute_clean_elevated_with_guard(
+            items,
+            mode,
+            allow_active,
+            allow_permanent_for_elevated,
+            credential,
+            runner,
+            inspector,
+            storage,
+            cancel,
+            progress_cb,
+            snapshot_ref_json,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_clean_elevated_with_guard(
+        &self,
+        items: &[CleanItem],
+        mode: DeletionMode,
+        allow_active: bool,
+        allow_permanent_for_elevated: bool,
+        credential: &ElevationCredential,
+        runner: &dyn ElevationRunner,
+        inspector: &dyn ProcessInspector,
+        storage: Option<&StorageDb>,
+        cancel: &CancellationToken,
+        progress_cb: Option<&dyn Fn(usize, usize, u64)>,
+        snapshot_ref_json: Option<&str>,
+        pre_mutation_guard: Option<&crate::pre_mutation::PreMutationGuard>,
     ) -> Result<CleanSummary, BroomieError> {
         if cancel.is_cancelled() {
             return Err(BroomieError::Cancelled);
@@ -251,7 +371,18 @@ impl SafetyGuard {
             }
         }
 
+        let effective_snapshot_json: Option<String> = match (snapshot_ref_json, pre_mutation_guard)
+        {
+            (Some(s), _) => Some(s.to_string()),
+            (None, Some(pm_guard)) => {
+                let plan = crate::pre_mutation::PreMutationPlan::for_clean_items(items, mode);
+                pm_guard.protect(&plan)?.snapshot_ref_json
+            }
+            (None, None) => None,
+        };
+
         let mut batch = CleanBatchAcc::new(items.len(), mode, &self.paths.state_dir);
+        batch.set_snapshot_ref_json(effective_snapshot_json);
         let mut proc_snapshot = BatchProcessSnapshot::new();
         let mut first_safety_violation: Option<SafetyError> = None;
         let total = items.len();

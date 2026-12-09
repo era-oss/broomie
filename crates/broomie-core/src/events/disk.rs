@@ -50,6 +50,14 @@ use crate::update_install::UpdateProgress;
 #[allow(unused_imports)]
 use crate::upgrade::UniversalUpgradeApplyResult;
 
+/// Hardware-aware GGUF model VRAM/Unified Memory fit & redundant-quantization assessment report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiModelsVramReport {
+    pub budget: HostMemoryBudget,
+    pub assessments: Vec<GgufVramAssessment>,
+    pub redundant_groups: Vec<RedundantQuantGroup>,
+}
+
 /// Disk-scoped subset of [`CoreCommand`] variants.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)]
@@ -190,6 +198,12 @@ pub enum DiskCommand {
     },
     ScanPupThreats {
         custom_roots: Vec<PathBuf>,
+    },
+    AssessAiModelsVramFit,
+    DedupeAiModelWeights {
+        #[serde(default)]
+        clusters: Option<Vec<AiModelDuplicateCluster>>,
+        dry_run: bool,
     },
 }
 
@@ -347,6 +361,10 @@ impl From<DiskCommand> for CoreCommand {
             },
             DiskCommand::WipeFreeSpace { options } => Self::WipeFreeSpace { options },
             DiskCommand::ScanPupThreats { custom_roots } => Self::ScanPupThreats { custom_roots },
+            DiskCommand::AssessAiModelsVramFit => Self::AssessAiModelsVramFit,
+            DiskCommand::DedupeAiModelWeights { clusters, dry_run } => {
+                Self::DedupeAiModelWeights { clusters, dry_run }
+            }
         }
     }
 }
@@ -511,6 +529,10 @@ impl TryFrom<CoreCommand> for DiskCommand {
             CoreCommand::ScanPupThreats { custom_roots } => {
                 Ok(Self::ScanPupThreats { custom_roots })
             }
+            CoreCommand::AssessAiModelsVramFit => Ok(Self::AssessAiModelsVramFit),
+            CoreCommand::DedupeAiModelWeights { clusters, dry_run } => {
+                Ok(Self::DedupeAiModelWeights { clusters, dry_run })
+            }
             other => Err(other),
         }
     }
@@ -577,6 +599,8 @@ pub enum DiskEvent {
     MediaElfHygieneReady(Box<MediaElfHygieneReport>),
     WipeFreeSpaceCompleted(Box<WipeFreeSpaceReport>),
     PupScanReady(Box<PupScanReport>),
+    AiModelsVramAssessed(Box<AiModelsVramReport>),
+    AiModelWeightsDeduped(Box<AiModelReflinkDedupeReport>),
 }
 
 impl From<DiskEvent> for CoreEvent {
@@ -650,6 +674,8 @@ impl From<DiskEvent> for CoreEvent {
             DiskEvent::MediaElfHygieneReady(v0) => Self::MediaElfHygieneReady(v0),
             DiskEvent::WipeFreeSpaceCompleted(v0) => Self::WipeFreeSpaceCompleted(v0),
             DiskEvent::PupScanReady(v0) => Self::PupScanReady(v0),
+            DiskEvent::AiModelsVramAssessed(v0) => Self::AiModelsVramAssessed(v0),
+            DiskEvent::AiModelWeightsDeduped(v0) => Self::AiModelWeightsDeduped(v0),
         }
     }
 }
@@ -727,6 +753,8 @@ impl TryFrom<CoreEvent> for DiskEvent {
             CoreEvent::MediaElfHygieneReady(v0) => Ok(Self::MediaElfHygieneReady(v0)),
             CoreEvent::WipeFreeSpaceCompleted(v0) => Ok(Self::WipeFreeSpaceCompleted(v0)),
             CoreEvent::PupScanReady(v0) => Ok(Self::PupScanReady(v0)),
+            CoreEvent::AiModelsVramAssessed(v0) => Ok(Self::AiModelsVramAssessed(v0)),
+            CoreEvent::AiModelWeightsDeduped(v0) => Ok(Self::AiModelWeightsDeduped(v0)),
             other => Err(other),
         }
     }

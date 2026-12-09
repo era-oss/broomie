@@ -311,6 +311,9 @@ pub enum RecoveryCommand {
     PurgeQuarantinedFile {
         entry_id: String,
     },
+    RollbackPreMutationSnapshot {
+        snapshot_ref: SnapshotRef,
+    },
 }
 
 impl From<RecoveryCommand> for CoreCommand {
@@ -673,6 +676,9 @@ impl From<RecoveryCommand> for CoreCommand {
             },
             RecoveryCommand::PurgeQuarantinedFile { entry_id } => {
                 Self::PurgeQuarantinedFile { entry_id }
+            }
+            RecoveryCommand::RollbackPreMutationSnapshot { snapshot_ref } => {
+                Self::RollbackPreMutationSnapshot { snapshot_ref }
             }
         }
     }
@@ -1041,6 +1047,9 @@ impl TryFrom<CoreCommand> for RecoveryCommand {
             CoreCommand::PurgeQuarantinedFile { entry_id } => {
                 Ok(Self::PurgeQuarantinedFile { entry_id })
             }
+            CoreCommand::RollbackPreMutationSnapshot { snapshot_ref } => {
+                Ok(Self::RollbackPreMutationSnapshot { snapshot_ref })
+            }
             other => Err(other),
         }
     }
@@ -1153,6 +1162,7 @@ pub enum RecoveryEvent {
         inspection: Box<VirtualRaidInspection>,
     },
     NsrlKnownGoodFiltered(Box<NsrlFilterReport>),
+    PreMutationSnapshotRolledBack(Box<PreMutationRollbackResult>),
 }
 
 impl From<RecoveryEvent> for CoreEvent {
@@ -1313,6 +1323,9 @@ impl From<RecoveryEvent> for CoreEvent {
                 inspection,
             },
             RecoveryEvent::NsrlKnownGoodFiltered(v0) => Self::NsrlKnownGoodFiltered(v0),
+            RecoveryEvent::PreMutationSnapshotRolledBack(v0) => {
+                Self::PreMutationSnapshotRolledBack(v0)
+            }
         }
     }
 }
@@ -1477,6 +1490,9 @@ impl TryFrom<CoreEvent> for RecoveryEvent {
                 inspection,
             }),
             CoreEvent::NsrlKnownGoodFiltered(v0) => Ok(Self::NsrlKnownGoodFiltered(v0)),
+            CoreEvent::PreMutationSnapshotRolledBack(v0) => {
+                Ok(Self::PreMutationSnapshotRolledBack(v0))
+            }
             other => Err(other),
         }
     }

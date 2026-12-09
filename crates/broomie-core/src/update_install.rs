@@ -16,12 +16,11 @@
 //! - **Homebrew** (`.../Cellar/<formula>/...`): `brew upgrade <formula>` without a shell.
 //!
 //! No step ever interpolates untrusted data into a shell command line: every external program
-//! is invoked with an explicit argv, and the POSIX relaunch helper runs a constant script that
-//! receives its data as positional parameters.
+//! is invoked with an explicit argv, and post-exit replacement/relaunch uses the pure-Rust
+//! [`crate::update_handoff`] trampoline (`<staged> --apply-staged-update --manifest ...`).
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 #[cfg(feature = "self-update")]
 use std::time::Instant;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -715,6 +714,8 @@ pub struct UpdateInstallPlan {
     pub asset_name: String,
     pub asset_url: String,
     pub sha256_url: String,
+    #[serde(default)]
+    pub minisig_url: Option<String>,
     pub asset_size: Option<u64>,
 }
 
@@ -805,6 +806,7 @@ pub fn plan_update_install(
             asset_name: String::new(),
             asset_url: String::new(),
             sha256_url: String::new(),
+            minisig_url: None,
             asset_size: None,
         });
     }
@@ -893,11 +895,17 @@ pub fn plan_update_install(
         )));
     }
 
+    let minisig_url = crate::update_sig::select_minisig_url(&info.assets, &sha256_url, &asset_name);
+    if let Some(ref sig_u) = minisig_url {
+        validate_https_url(sig_u, "minisig")?;
+    }
+
     Ok(UpdateInstallPlan {
         method,
         asset_name,
         asset_url,
         sha256_url,
+        minisig_url,
         asset_size,
     })
 }
@@ -1110,17 +1118,43 @@ fn map_update_http_err(err: broomie_platform::http::HttpClientError) -> BroomieE
     }
 }
 
-#[cfg(feature = "self-update")]
-fn fetch_expected_sha256(sha256_url: &str, asset_name: &str) -> Result<String, BroomieError> {
-    validate_https_url(sha256_url, "sha256")?;
-    let mut opts = broomie_platform::http::HttpRequestOptions::get(sha256_url);
+/// Builds hardened [`broomie_platform::http::HttpRequestOptions`] for self-update hops,
+/// pinning HTTPS, public-only SSRF, and explicit [`crate::update::ALLOWED_UPDATE_HOSTS`] redirects.
+#[cfg(feature = "http-client")]
+pub fn build_update_http_options(
+    url: &str,
+    max_response_bytes: u64,
+    user_agent: &str,
+) -> Result<broomie_platform::http::HttpRequestOptions, BroomieError> {
+    validate_https_url(url, "update")?;
+    let mut opts = broomie_platform::http::HttpRequestOptions::get(url);
     opts.timeout = Duration::from_secs(30);
     opts.connect_timeout = Some(Duration::from_secs(15));
-    opts.max_response_bytes = CHECKSUM_DOC_MAX_BYTES as u64;
+    opts.max_response_bytes = max_response_bytes;
     opts.max_redirects = 5;
     opts.https_only = true;
     opts.ssrf_policy = broomie_platform::http::SsrfPolicy::public_only();
-    opts.user_agent = Some("broomie-self-update".to_string());
+    opts.allowed_redirect_hosts = Some(
+        crate::update::ALLOWED_UPDATE_HOSTS
+            .iter()
+            .map(|h| (*h).to_string())
+            .collect(),
+    );
+    opts.user_agent = Some(user_agent.to_string());
+    Ok(opts)
+}
+
+#[cfg(feature = "self-update")]
+fn fetch_expected_sha256_with_bytes(
+    sha256_url: &str,
+    asset_name: &str,
+) -> Result<(Vec<u8>, String), BroomieError> {
+    validate_https_url(sha256_url, "sha256")?;
+    let opts = build_update_http_options(
+        sha256_url,
+        CHECKSUM_DOC_MAX_BYTES as u64,
+        "broomie-self-update",
+    )?;
 
     let cancel = CancellationToken::new();
     let resp = broomie_platform::http::execute(&opts, &cancel).map_err(map_update_http_err)?;
@@ -1131,15 +1165,45 @@ fn fetch_expected_sha256(sha256_url: &str, asset_name: &str) -> Result<String, B
         });
     }
     let text = String::from_utf8_lossy(&resp.body);
-    parse_sha256_checksum(&text, asset_name).ok_or_else(|| {
+    let sha = parse_sha256_checksum(&text, asset_name).ok_or_else(|| {
         BroomieError::Other(format!(
             "checksum document at `{sha256_url}` has no valid SHA-256 digest for `{asset_name}`; refusing unverified update"
+        ))
+    })?;
+    Ok((resp.body, sha))
+}
+
+#[cfg(not(feature = "self-update"))]
+fn fetch_expected_sha256_with_bytes(
+    _sha256_url: &str,
+    _asset_name: &str,
+) -> Result<(Vec<u8>, String), BroomieError> {
+    Err(BroomieError::Other(
+        "self-update feature is disabled in read-only build".to_string(),
+    ))
+}
+
+#[cfg(feature = "self-update")]
+fn fetch_minisig_document(minisig_url: &str) -> Result<String, BroomieError> {
+    validate_https_url(minisig_url, "minisig")?;
+    let opts = build_update_http_options(minisig_url, 64 * 1024, "broomie-self-update")?;
+    let cancel = CancellationToken::new();
+    let resp = broomie_platform::http::execute(&opts, &cancel).map_err(map_update_http_err)?;
+    if !(200..300).contains(&resp.status) {
+        return Err(BroomieError::CommandFailed {
+            program: "http".to_string(),
+            reason: format!("Minisign signature fetch returned HTTP {}", resp.status),
+        });
+    }
+    String::from_utf8(resp.body).map_err(|err| {
+        BroomieError::Other(format!(
+            "Minisign signature document is not valid UTF-8: {err}"
         ))
     })
 }
 
 #[cfg(not(feature = "self-update"))]
-fn fetch_expected_sha256(_sha256_url: &str, _asset_name: &str) -> Result<String, BroomieError> {
+fn fetch_minisig_document(_minisig_url: &str) -> Result<String, BroomieError> {
     Err(BroomieError::Other(
         "self-update feature is disabled in read-only build".to_string(),
     ))
@@ -1156,14 +1220,9 @@ fn stream_download(
     on_progress: &mut dyn FnMut(UpdateProgress),
 ) -> Result<(u64, String), BroomieError> {
     validate_https_url(url, "asset")?;
-    let mut opts = broomie_platform::http::HttpRequestOptions::get(url);
+    let mut opts =
+        build_update_http_options(url, MAX_SELF_UPDATE_DOWNLOAD_BYTES, "broomie-self-update")?;
     opts.timeout = Duration::from_secs(DOWNLOAD_MAX_TIME_SECS);
-    opts.connect_timeout = Some(Duration::from_secs(15));
-    opts.max_response_bytes = MAX_SELF_UPDATE_DOWNLOAD_BYTES;
-    opts.max_redirects = 5;
-    opts.https_only = true;
-    opts.ssrf_policy = broomie_platform::http::SsrfPolicy::public_only();
-    opts.user_agent = Some("broomie-self-update".to_string());
 
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -1261,12 +1320,27 @@ fn extract_update_io_details(err: &BroomieError) -> (Option<std::io::ErrorKind>,
 }
 
 /// Same as [`run_self_update`], invoking `pre_swap_hook` strictly **after** download,
-/// SHA-256 verification, and staging/signing succeed, immediately before modifying the live
-/// installed binary or `.app` bundle.
+/// Minisign signature + SHA-256 verification, and staging/signing succeed, immediately before
+/// modifying the live installed binary or `.app` bundle.
 pub fn run_self_update_with_pre_swap<F>(
     req: &SelfUpdateRequest<'_>,
     on_progress: &mut dyn FnMut(UpdateProgress),
     cancel: &CancellationToken,
+    pre_swap_hook: F,
+) -> Result<UpdateApplyResult, BroomieError>
+where
+    F: FnMut() -> Result<(), BroomieError>,
+{
+    run_self_update_with_options(req, on_progress, cancel, None, pre_swap_hook)
+}
+
+/// Full configurable variant of [`run_self_update_with_pre_swap`], accepting an explicit
+/// `minisig_pubkey_override` for local/offline signature verification E2E tests.
+pub fn run_self_update_with_options<F>(
+    req: &SelfUpdateRequest<'_>,
+    on_progress: &mut dyn FnMut(UpdateProgress),
+    cancel: &CancellationToken,
+    minisig_pubkey_override: Option<&broomie_platform::crypto_sign::MinisignPublicKey>,
     mut pre_swap_hook: F,
 ) -> Result<UpdateApplyResult, BroomieError>
 where
@@ -1327,26 +1401,55 @@ where
         return Ok(result);
     }
 
+    let minisig_url = plan.minisig_url.as_deref().ok_or_else(|| {
+        BroomieError::Other(format!(
+            "release v{} publishes no `SHA256SUMS.minisig` signature for `{}`; refusing unverified update",
+            req.info.latest_version, plan.asset_name
+        ))
+    })?;
+
     on_progress(UpdateProgress::stage(
         UpdateStage::Verifying,
-        format!("Fetching SHA-256 checksum for {}", plan.asset_name),
+        format!(
+            "Fetching SHA-256 checksum and Minisign signature for {}",
+            plan.asset_name
+        ),
     ));
-    let expected_sha = match fetch_expected_sha256(&plan.sha256_url, &plan.asset_name) {
-        Ok(sha) => sha,
+    let (checksum_doc_bytes, expected_sha) =
+        match fetch_expected_sha256_with_bytes(&plan.sha256_url, &plan.asset_name) {
+            Ok(res) => res,
+            Err(err) => {
+                let (io_kind, os_errno) = extract_update_io_details(&err);
+                tracing::warn!(
+                    target_triple = req.target_triple,
+                    method = ?plan.method,
+                    ?io_kind,
+                    os_errno,
+                    error_code = "UPDATE_VERIFY",
+                    %err,
+                    "failed fetching update SHA-256 checksum"
+                );
+                return Err(err);
+            }
+        };
+    let minisig_text = match fetch_minisig_document(minisig_url) {
+        Ok(sig) => sig,
         Err(err) => {
-            let (io_kind, os_errno) = extract_update_io_details(&err);
             tracing::warn!(
                 target_triple = req.target_triple,
                 method = ?plan.method,
-                ?io_kind,
-                os_errno,
-                error_code = "UPDATE_VERIFY",
+                error_code = "UPDATE_SIG",
                 %err,
-                "failed fetching update SHA-256 checksum"
+                "failed fetching update SHA256SUMS.minisig signature"
             );
             return Err(err);
         }
     };
+    crate::update_sig::verify_sha256sums_minisig(
+        &checksum_doc_bytes,
+        &minisig_text,
+        minisig_pubkey_override,
+    )?;
     if cancel.is_cancelled() {
         return Err(BroomieError::Cancelled);
     }
@@ -2431,11 +2534,8 @@ fn swap_standalone_binary_privileged(staged_bin: &Path, target: &Path) -> Result
 }
 
 // ---------------------------------------------------------------------------------------------
-// Relaunch helper
+// Pure-Rust Relaunch Handoff
 // ---------------------------------------------------------------------------------------------
-
-/// Constant POSIX script: waits (max ~60s) for PID `$1` to exit, then `exec`s the remaining argv.
-pub const POSIX_RELAUNCH_SCRIPT: &str = "pid=\"$1\"; shift; n=0; while kill -0 \"$pid\" 2>/dev/null; do n=$((n+1)); [ \"$n\" -gt 600 ] && break; sleep 0.1; done; exec \"$@\"";
 
 /// Builds the program + argv that relaunches Broomie after `result` (pure, testable).
 /// Returns `None` when there is nothing to relaunch.
@@ -2458,106 +2558,11 @@ pub fn relaunch_command_argv(result: &UpdateApplyResult, is_macos: bool) -> Opti
     }
 }
 
-/// Spawns a detached helper that waits for the current process to exit, then (Windows) runs
-/// any pending verified installer and relaunches the updated Broomie. The caller should quit
-/// right after this returns `Ok`.
+/// Spawns the detached pure-Rust trampoline (`<staged> --apply-staged-update --manifest ...`)
+/// that waits for the current process to exit, performs any OS-specific swap/MSI step, and
+/// launches the updated binary with a 3-second crash-rollback watchdog.
 pub fn spawn_relaunch_after_exit(result: &UpdateApplyResult) -> Result<(), BroomieError> {
-    let pid = std::process::id();
-    spawn_relaunch_impl(result, pid)
-}
-
-#[cfg(unix)]
-fn spawn_relaunch_impl(result: &UpdateApplyResult, pid: u32) -> Result<(), BroomieError> {
-    use std::os::unix::process::CommandExt;
-
-    let argv = relaunch_command_argv(result, cfg!(target_os = "macos"))
-        .ok_or_else(|| BroomieError::Other("no relaunch target recorded for update".into()))?;
-    let mut cmd = Command::new("/bin/sh");
-    cmd.arg("-c")
-        .arg(POSIX_RELAUNCH_SCRIPT)
-        .arg("broomie-relaunch")
-        .arg(pid.to_string())
-        .args(&argv)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0);
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|e| BroomieError::CommandFailed {
-            program: "/bin/sh".to_string(),
-            reason: e.to_string(),
-        })
-}
-
-/// PowerShell relaunch helper (parameters are bound by `-File`, never evaluated as code).
-#[cfg(windows)]
-const WINDOWS_RELAUNCH_PS1: &str = r#"param([int]$WaitPid, [string]$Exe, [string]$Msi = '')
-try { Wait-Process -Id $WaitPid -Timeout 60 -ErrorAction SilentlyContinue } catch {}
-if ($Msi -ne '') {
-  $p = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', ('"' + $Msi + '"'), '/passive', '/norestart') -Wait -PassThru
-  if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { exit $p.ExitCode }
-}
-if ($Exe -ne '' -and (Test-Path -LiteralPath $Exe)) { Start-Process -FilePath $Exe }
-"#;
-
-#[cfg(windows)]
-fn spawn_relaunch_impl(result: &UpdateApplyResult, pid: u32) -> Result<(), BroomieError> {
-    use std::os::windows::process::CommandExt;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    let exe = result
-        .relaunch_path
-        .as_ref()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let msi = result
-        .pending_installer
-        .as_ref()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    if exe.is_empty() && msi.is_empty() {
-        return Err(BroomieError::Other(
-            "no relaunch target recorded for update".into(),
-        ));
-    }
-    let mut script = tempfile::Builder::new()
-        .prefix("broomie-relaunch-")
-        .suffix(".ps1")
-        .tempfile()?;
-    script.write_all(WINDOWS_RELAUNCH_PS1.as_bytes())?;
-    script.as_file().sync_all()?;
-    let (_file, script_path) = script.keep().map_err(|e| BroomieError::Io(e.error))?;
-
-    let mut cmd = Command::new("powershell.exe");
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-WindowStyle",
-        "Hidden",
-        "-File",
-    ])
-    .arg(&script_path)
-    .arg("-WaitPid")
-    .arg(pid.to_string())
-    .arg("-Exe")
-    .arg(&exe)
-    .arg("-Msi")
-    .arg(&msi)
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null())
-    .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|e| BroomieError::CommandFailed {
-            program: "powershell.exe".to_string(),
-            reason: e.to_string(),
-        })
+    crate::update_handoff::spawn_pure_rust_relaunch_handoff(result)
 }
 
 #[cfg(test)]
@@ -3249,9 +3254,6 @@ mod tests {
         );
         res.relaunch_path = None;
         assert_eq!(relaunch_command_argv(&res, true), None);
-        // The POSIX helper script is constant: data only ever arrives as positional params.
-        assert!(!POSIX_RELAUNCH_SCRIPT.contains("eval"));
-        assert!(POSIX_RELAUNCH_SCRIPT.contains("exec \"$@\""));
     }
 
     #[test]

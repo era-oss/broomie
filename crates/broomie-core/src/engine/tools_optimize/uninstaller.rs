@@ -1,5 +1,6 @@
 use super::updates::is_safe_linux_pkg_identifier;
 use super::*;
+use crate::pre_mutation::{PreMutationGuard, PreMutationPlan};
 
 pub(in crate::engine) fn resolve_uninstall_refusal(
     matched_app: Option<&InstalledApp>,
@@ -32,11 +33,49 @@ pub(in crate::engine) fn resolve_uninstall_refusal(
     (official_warning, system_app_warning, refusal)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute_uninstall_against_apps(
     profile: &PlatformProfile,
     paths: &StandardPaths,
     guard: &SafetyGuard,
+    elevation_runner: &Arc<dyn ElevationRunner>,
+    inspector: &Arc<dyn ProcessInspector>,
+    storage: Option<&Arc<StorageDb>>,
+    events_bg: &mpsc::Sender<CoreEvent>,
+    cancel_bg: &CancellationToken,
+    apps: &[InstalledApp],
+    app_id_for_task: &str,
+    remnants_only: bool,
+    mode: DeletionMode,
+    keep_data: bool,
+    selected_remnant_paths: Option<&[PathBuf]>,
+) -> Result<(CleanSummary, Vec<ConfigReference>, Option<String>), BroomieError> {
+    execute_uninstall_against_apps_with_pre_mutation(
+        profile,
+        paths,
+        guard,
+        None,
+        elevation_runner,
+        inspector,
+        storage,
+        events_bg,
+        cancel_bg,
+        apps,
+        app_id_for_task,
+        remnants_only,
+        mode,
+        keep_data,
+        selected_remnant_paths,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn execute_uninstall_against_apps_with_pre_mutation(
+    profile: &PlatformProfile,
+    paths: &StandardPaths,
+    guard: &SafetyGuard,
+    pre_mutation_guard: Option<&PreMutationGuard>,
     elevation_runner: &Arc<dyn ElevationRunner>,
     inspector: &Arc<dyn ProcessInspector>,
     storage: Option<&Arc<StorageDb>>,
@@ -182,8 +221,18 @@ pub(super) fn execute_uninstall_against_apps(
         }
     };
 
+    let snapshot_ref_json = if let Some(pm_guard) = pre_mutation_guard {
+        let snap_label = matched_app
+            .map(|a| a.name.as_str())
+            .unwrap_or(app_id_for_task);
+        let plan = PreMutationPlan::for_uninstall(snap_label, &items, mode);
+        pm_guard.protect(&plan)?.snapshot_ref_json
+    } else {
+        None
+    };
+
     let summary = if use_elevated {
-        guard.execute_clean_elevated_with_progress(
+        guard.execute_clean_elevated_with_progress_and_snapshot(
             &items,
             mode,
             false,
@@ -193,9 +242,10 @@ pub(super) fn execute_uninstall_against_apps(
             storage.map(Arc::as_ref),
             cancel_bg,
             Some(&progress_cb),
+            snapshot_ref_json.as_deref(),
         )?
     } else {
-        guard.execute_clean_with_progress(
+        guard.execute_clean_with_progress_and_snapshot(
             &items,
             mode,
             false,
@@ -203,6 +253,7 @@ pub(super) fn execute_uninstall_against_apps(
             storage.map(Arc::as_ref),
             cancel_bg,
             Some(&progress_cb),
+            snapshot_ref_json.as_deref(),
         )?
     };
     let refs = scan_config_references(&paths.home, &tokens);
@@ -308,6 +359,7 @@ impl RealCoreBackend {
         let profile = self.profile.clone();
         let paths = self.paths.clone();
         let guard = self.guard.clone();
+        let pre_mutation_guard = self.pre_mutation_guard();
         let elevation_runner = self.elevation_runner.clone();
         let inspector = self.inspector.clone();
         let storage = self.storage.clone();
@@ -318,10 +370,11 @@ impl RealCoreBackend {
         let uninstall_res = tokio::task::spawn_blocking(
             move || -> Result<(CleanSummary, Vec<ConfigReference>, Option<String>), BroomieError> {
                 let apps = list_installed_apps(&profile, &paths)?;
-                execute_uninstall_against_apps(
+                execute_uninstall_against_apps_with_pre_mutation(
                     &profile,
                     &paths,
                     &guard,
+                    Some(&pre_mutation_guard),
                     &elevation_runner,
                     &inspector,
                     storage.as_ref(),

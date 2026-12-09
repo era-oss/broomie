@@ -2180,7 +2180,7 @@ fn normalize_workspace_file(file: &str, line: Option<u32>) -> Option<String> {
     })
 }
 
-const TOKEN_PREFIX_MIN_LEN: [(&str, usize); 11] = [
+const TOKEN_PREFIX_MIN_LEN: [(&str, usize); 15] = [
     ("ghp_", 6),
     ("gho_", 6),
     ("ghu_", 6),
@@ -2188,14 +2188,19 @@ const TOKEN_PREFIX_MIN_LEN: [(&str, usize); 11] = [
     ("ghr_", 6),
     ("github_pat_", 6),
     ("sk-", 16),
+    ("gsk_", 6),
+    ("xai-", 6),
+    ("ABSK", 6),
+    ("hf_", 6),
     ("xoxb-", 6),
     ("xoxp-", 6),
     ("xoxa-", 6),
     ("AIza", 6),
 ];
 
-const SECRET_KV_KEYS: [&str; 25] = [
+const SECRET_KV_KEYS: [&str; 27] = [
     "virustotal_api_key",
+    "explainer_byok_api_key",
     "aws_secret_access_key",
     "aws_session_token",
     "access_token",
@@ -2212,6 +2217,7 @@ const SECRET_KV_KEYS: [&str; 25] = [
     "api_key",
     "api-key",
     "apikey",
+    "x-goog-api-key",
     "x-apikey",
     "x-api-key",
     "authorization",
@@ -2222,7 +2228,7 @@ const SECRET_KV_KEYS: [&str; 25] = [
     "secret",
 ];
 
-const QUERY_SECRET_KEYS: [&str; 14] = [
+const QUERY_SECRET_KEYS: [&str; 15] = [
     "x-amz-signature",
     "x-amz-security-token",
     "x-amz-credential",
@@ -2237,6 +2243,7 @@ const QUERY_SECRET_KEYS: [&str; 14] = [
     "secret",
     "token",
     "sig",
+    "key",
 ];
 
 fn find_token_prefix_span(
@@ -4465,5 +4472,48 @@ rel=\\Users\\frank\\Docs";
             ),
             DiagnosticCategory::Cleaner
         );
+    }
+
+    #[test]
+    fn redacts_byok_llm_tokens_headers_and_gemini_query_keys() {
+        for (label, sample, secret) in [
+            ("groq", "token gsk_abc123456789 ok", "gsk_abc123456789"),
+            ("xai", "token xai-secret998877 ok", "xai-secret998877"),
+            (
+                "aws_bedrock",
+                "token ABSKbedrockToken123 ok",
+                "ABSKbedrockToken123",
+            ),
+            (
+                "huggingface",
+                "token hf_huggingFaceSecret99 ok",
+                "hf_huggingFaceSecret99",
+            ),
+            (
+                "gemini_hdr",
+                "x-goog-api-key: gemini-header-secret-42",
+                "gemini-header-secret-42",
+            ),
+            (
+                "byok_cfg",
+                "explainer_byok_api_key = \"byok-legacy-secret-77\"",
+                "byok-legacy-secret-77",
+            ),
+            (
+                "gemini_query",
+                "GET https://generativelanguage.googleapis.com/v1beta/models?key=AIzaSyTestQueryKey123&alt=json",
+                "AIzaSyTestQueryKey123",
+            ),
+        ] {
+            let redacted = redact_diagnostic_text(sample, false);
+            assert!(
+                !redacted.contains(secret),
+                "{label}: secret leaked in redacted output `{redacted}`"
+            );
+            assert!(
+                redacted.contains("[REDACTED SECRET LINE]"),
+                "{label}: expected redacted marker, got `{redacted}`"
+            );
+        }
     }
 }

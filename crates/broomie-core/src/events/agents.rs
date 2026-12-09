@@ -206,6 +206,7 @@ pub enum AgentsCommand {
     SampleAggregatedApps {
         include_background_services: bool,
     },
+    EvaluateAgentQuotas,
 }
 
 impl From<AgentsCommand> for CoreCommand {
@@ -285,6 +286,7 @@ impl From<AgentsCommand> for CoreCommand {
             } => Self::SampleAggregatedApps {
                 include_background_services,
             },
+            AgentsCommand::EvaluateAgentQuotas => Self::EvaluateAgentQuotas,
         }
     }
 }
@@ -368,6 +370,7 @@ impl TryFrom<CoreCommand> for AgentsCommand {
             } => Ok(Self::SampleAggregatedApps {
                 include_background_services,
             }),
+            CoreCommand::EvaluateAgentQuotas => Ok(Self::EvaluateAgentQuotas),
             other => Err(other),
         }
     }
@@ -394,6 +397,7 @@ pub enum AgentsEvent {
     AppSleepUpdated(Box<AppSleepStateRecord>),
     AppSleepStatesReady(Vec<AppSleepStateRecord>),
     ProBalancePassReady(Box<ProBalancePassReport>),
+    AgentQuotasEvaluated(Box<AgentQuotaReport>),
 }
 
 impl From<AgentsEvent> for CoreEvent {
@@ -420,6 +424,7 @@ impl From<AgentsEvent> for CoreEvent {
             AgentsEvent::AppSleepUpdated(v0) => Self::AppSleepUpdated(v0),
             AgentsEvent::AppSleepStatesReady(v0) => Self::AppSleepStatesReady(v0),
             AgentsEvent::ProBalancePassReady(v0) => Self::ProBalancePassReady(v0),
+            AgentsEvent::AgentQuotasEvaluated(v0) => Self::AgentQuotasEvaluated(v0),
         }
     }
 }
@@ -450,6 +455,7 @@ impl TryFrom<CoreEvent> for AgentsEvent {
             CoreEvent::AppSleepUpdated(v0) => Ok(Self::AppSleepUpdated(v0)),
             CoreEvent::AppSleepStatesReady(v0) => Ok(Self::AppSleepStatesReady(v0)),
             CoreEvent::ProBalancePassReady(v0) => Ok(Self::ProBalancePassReady(v0)),
+            CoreEvent::AgentQuotasEvaluated(v0) => Ok(Self::AgentQuotasEvaluated(v0)),
             other => Err(other),
         }
     }

@@ -32,21 +32,21 @@ use broomie_cleaners::privacy::{
 };
 use broomie_cleaners::{
     AgentStorageEntry, AgentStorageKind, AgentStorageReport, AiModelDuplicateCluster, AiModelEntry,
-    AiModelInventory, AiModelRuntime, AndroidGradleEntry, AndroidGradleInventory,
-    AndroidGradleKind, BuildxBuilderInfo, CleanItem, CleanMethod, CleanerCategory,
-    CloudProviderSummary, CloudStorageSummary, ContainerImageInfo, ContainerInventory,
-    ContainerRuntimeKind, ContainerVolumeInfo, DockerDfBreakdown, DomainStorageEntry,
-    GitHygieneReport, GitRepoBloatInfo, GitWorktreeInfo, ProjectActivityStatus, RiskLevel,
-    ScanFilter, ToolchainInventory, ToolchainStoreEntry, ToolchainStoreKind, VmCompactionPlan,
-    VmDiskEntry, VmDiskInventory, VmDiskKind, VmDiskRuntime, WipeFreeSpaceReport,
-    XcodeArtifactEntry, XcodeArtifactKind, XcodeInventory, import_cleanerml_xml,
-    transpile_winapp2_ini, validate_community_rule_toml,
+    AiModelInventory, AiModelReflinkDedupeReport, AiModelRuntime, AndroidGradleEntry,
+    AndroidGradleInventory, AndroidGradleKind, BuildxBuilderInfo, CleanItem, CleanMethod,
+    CleanerCategory, CloudProviderSummary, CloudStorageSummary, ContainerImageInfo,
+    ContainerInventory, ContainerRuntimeKind, ContainerVolumeInfo, DockerDfBreakdown,
+    DomainStorageEntry, GitHygieneReport, GitRepoBloatInfo, GitWorktreeInfo, HostMemoryBudget,
+    ProjectActivityStatus, RiskLevel, ScanFilter, ToolchainInventory, ToolchainStoreEntry,
+    ToolchainStoreKind, VmCompactionPlan, VmDiskEntry, VmDiskInventory, VmDiskKind, VmDiskRuntime,
+    WipeFreeSpaceReport, XcodeArtifactEntry, XcodeArtifactKind, XcodeInventory,
+    import_cleanerml_xml, transpile_winapp2_ini, validate_community_rule_toml,
 };
 use broomie_monitor::{
-    AgentNode, AgentRole, AgentState, AgentTreeSnapshot, AgentUsageReport, AggregatedAppGroup,
-    BandwidthCaptureMode, BatteryHealth, BootPhaseKind, BootPhaseSpan, BootProfileReport,
-    CausalEdge, CausalEdgeKind, CausalForensicsGraph, CausalNode, CausalNodeKind,
-    DeepSensorsSnapshot, DiskSmartHealth, DiskStats, EcmpFlowPath, EcmpHopSummary,
+    AgentNode, AgentQuotaReport, AgentRole, AgentState, AgentTreeSnapshot, AgentUsageReport,
+    AggregatedAppGroup, BackupHealthReport, BandwidthCaptureMode, BatteryHealth, BootPhaseKind,
+    BootPhaseSpan, BootProfileReport, CausalEdge, CausalEdgeKind, CausalForensicsGraph, CausalNode,
+    CausalNodeKind, DeepSensorsSnapshot, DiskSmartHealth, DiskStats, EcmpFlowPath, EcmpHopSummary,
     EcmpTracerouteReport, GpuDeviceTelemetry, HardwareHealthSnapshot, HarnessUsageSummary,
     JunkReport, LinuxPsiMetrics, LowDiskAlert, McpAlertSeverity, McpFirewallAlert,
     McpFirewallReport, McpViolationKind, NetworkTimelineReport, PcapInspectReport,
@@ -68,13 +68,15 @@ use broomie_platform::{
 use broomie_recovery::{
     DestinationCheck, EmergencyEvacuationItem, EmergencyEvacuationPlan,
     EmergencyEvacuationPriority, EmergencyEvacuationSummary, EncryptedContainerKind, MdatStrategy,
-    MemorySource, Mp4RepairReport, QuarantineRestoreOutcome, ReadAt, UnlockVolumeInfo,
-    VaultProtectOutcome, VaultPruneSummary, VaultRestoreOutcome, VaultSnapshotItem,
+    MemorySource, Mp4RepairReport, PreMutationRollbackResult, QuarantineRestoreOutcome, ReadAt,
+    UnlockVolumeInfo, VaultProtectOutcome, VaultPruneSummary, VaultRestoreOutcome,
+    VaultSnapshotItem,
 };
 use broomie_storage::{
-    AppSleepStateRecord, AuditRecord, CleanerReclaimedBucket, DailyReclaimedBucket,
-    DirGrowthRecord, DiskSnapshotSummary, InstallTraceRecord, ProcessWriteSummary,
-    QuarantineEntryRecord, SentinelEventRecord, SpaceReclaimedAnalytics, VaultEntryRecord,
+    AppSleepStateRecord, AuditChainVerificationReport, AuditRecord, CleanerReclaimedBucket,
+    DailyReclaimedBucket, DirGrowthRecord, DiskSnapshotSummary, InstallTraceRecord,
+    ProcessWriteSummary, QuarantineEntryRecord, SentinelEventRecord, SpaceReclaimedAnalytics,
+    VaultEntryRecord,
 };
 use chrono::{Duration as ChronoDuration, Utc};
 use tokio::sync::mpsc;
@@ -87,14 +89,15 @@ use crate::config::{BroomieConfig, DeletionMode, ScanProfile};
 use crate::diagnostics::{DiagnosticLevel, DiagnosticLogStore};
 use crate::error::{BroomieError, SafetyError};
 use crate::events::{
-    AccessClass, AgentFlightSessionSummary, CleanItemOutcome, CleanSummary, CoreBackend,
-    CoreCommand, CoreEvent, DatasetPackKind, DatasetStatusEntry, DevInfraInventory,
+    AccessClass, AgentFlightSessionSummary, AiModelsVramReport, CleanItemOutcome, CleanSummary,
+    CoreBackend, CoreCommand, CoreEvent, DatasetPackKind, DatasetStatusEntry, DevInfraInventory,
     FlightRewindReport, HelperServiceStatus, ScanSummary, VirusTotalHashVerdict,
     WslVhdxCompactReport,
 };
 use crate::explainer::explain_entity;
 use crate::hidden_insights::HiddenSpaceInsightCleanResult;
 use crate::hygiene::{select_hygiene_items, validate_hygiene_profile_name};
+use crate::llm::{LlmModelDescriptor, LlmProbeResult, LlmProtocol};
 use crate::optimizer::{
     OptimizationAction, OptimizationApplyResult, OptimizationCategory, OptimizationOutcome,
     OptimizationRecommendation, OptimizationReport, OptimizationRisk, OptimizationSeverity,
@@ -1250,6 +1253,275 @@ impl CoreBackend for MockCoreBackend {
             ));
         }
 
+        match mock_dispatch_bucket(&cmd) {
+            1 => Box::pin(self.exec_mock_slice_1(cmd, events, cancel)).await,
+            2 => Box::pin(self.exec_mock_slice_2(cmd, events, cancel)).await,
+            3 => Box::pin(self.exec_mock_slice_3(cmd, events, cancel)).await,
+            4 => Box::pin(self.exec_mock_slice_4(cmd, events, cancel)).await,
+            5 => Box::pin(self.exec_mock_slice_5(cmd, events, cancel)).await,
+            6 => Box::pin(self.exec_mock_slice_6(cmd, events, cancel)).await,
+            7 => Box::pin(self.exec_mock_slice_7(cmd, events, cancel)).await,
+            8 => Box::pin(self.exec_mock_slice_8(cmd, events, cancel)).await,
+            _ => unreachable!(),
+        }
+    }
+
+    fn profile(&self) -> PlatformProfile {
+        self.profile.clone()
+    }
+
+    fn config(&self) -> BroomieConfig {
+        self.config.read().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    fn paths(&self) -> StandardPaths {
+        self.paths.clone()
+    }
+
+    fn has_passwordless_elevation(&self) -> bool {
+        self.passwordless_elevation.load(Ordering::SeqCst)
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+}
+
+const fn mock_dispatch_bucket(cmd: &CoreCommand) -> u8 {
+    match cmd {
+        CoreCommand::DetectPlatform
+        | CoreCommand::ProbeSystemPermissions
+        | CoreCommand::ScanCleaners { .. }
+        | CoreCommand::CleanItems { .. }
+        | CoreCommand::CleanItemsElevated { .. }
+        | CoreCommand::RecordElevatedAudit { .. }
+        | CoreCommand::SampleResources
+        | CoreCommand::ScanAgents
+        | CoreCommand::ReapAgents { .. }
+        | CoreCommand::ScanDisk { .. }
+        | CoreCommand::ListHiddenSpaceInsights
+        | CoreCommand::RunHiddenSpaceInsightCleanup { .. }
+        | CoreCommand::FindLargeOld { .. }
+        | CoreCommand::FindDuplicates { .. }
+        | CoreCommand::FindMediaDuplicates { .. }
+        | CoreCommand::ScanBrokenFiles { .. }
+        | CoreCommand::ScanHygiene { .. }
+        | CoreCommand::ListSentinelEvents { .. }
+        | CoreCommand::SentinelStatus
+        | CoreCommand::InstallSentinelService
+        | CoreCommand::UninstallSentinelService
+        | CoreCommand::TakeJunkSnapshot
+        | CoreCommand::GenerateJunkReport { .. }
+        | CoreCommand::InstallRadarTimer { .. }
+        | CoreCommand::UninstallRadarTimer
+        | CoreCommand::ListAuditLogs { .. }
+        | CoreCommand::ListDiagnosticLogs { .. }
+        | CoreCommand::ClearDiagnosticLogs { .. } => 1,
+
+        CoreCommand::ListStartup
+        | CoreCommand::SetStartupEnabled { .. }
+        | CoreCommand::GetAutoStartStatus
+        | CoreCommand::SetAutoStart { .. }
+        | CoreCommand::ListInstalledApps
+        | CoreCommand::FindAppRemnants { .. }
+        | CoreCommand::ScanAppLeftovers { .. }
+        | CoreCommand::UninstallApp { .. }
+        | CoreCommand::ScanOrphanedAppData
+        | CoreCommand::ScanOutdatedPackages
+        | CoreCommand::SampleHardwareHealth
+        | CoreCommand::SampleProcessNetwork { .. }
+        | CoreCommand::ScanOptimizations
+        | CoreCommand::ApplyOptimization { .. }
+        | CoreCommand::RunSmartCareScan
+        | CoreCommand::ApplySmartCareSafe { .. }
+        | CoreCommand::RunHygieneProfile { .. }
+        | CoreCommand::RadarTimerStatus => 2,
+
+        CoreCommand::AcknowledgeSentinelEvent { .. }
+        | CoreCommand::HygieneTimerStatus { .. }
+        | CoreCommand::InstallHygieneTimer { .. }
+        | CoreCommand::UninstallHygieneTimer { .. }
+        | CoreCommand::SetHygieneSchedule { .. }
+        | CoreCommand::ScanExternalVolume { .. }
+        | CoreCommand::CheckUpdate { .. }
+        | CoreCommand::ApplyUpdate { .. }
+        | CoreCommand::GetTouchIdStatus
+        | CoreCommand::SetTouchId { .. }
+        | CoreCommand::ScanUniversalApps { .. }
+        | CoreCommand::SlimUniversalApps { .. }
+        | CoreCommand::SaveConfig(_)
+        | CoreCommand::ScanCloudStorage
+        | CoreCommand::DeduplicateGroupZeroLoss { .. }
+        | CoreCommand::SaveDiskSnapshot { .. }
+        | CoreCommand::ListDiskSnapshots { .. }
+        | CoreCommand::DiffDiskSnapshots { .. }
+        | CoreCommand::DeleteDiskSnapshot { .. }
+        | CoreCommand::ExportDiskSnapshotNcdu { .. }
+        | CoreCommand::ScanAppFactoryReset { .. }
+        | CoreCommand::ScanForcedUninstall { .. }
+        | CoreCommand::BuildSentinelLeftoverItems { .. } => 3,
+
+        CoreCommand::InspectBrowserDomainStorage
+        | CoreCommand::ListBrowserExtensions
+        | CoreCommand::SamplePredictiveSmart
+        | CoreCommand::GenerateCleanupPlan { .. }
+        | CoreCommand::ScanAiModels
+        | CoreCommand::ScanAgentStorage
+        | CoreCommand::ScanGitHygiene { .. }
+        | CoreCommand::OptimizeGitRepos { .. }
+        | CoreCommand::ScanDevInfra
+        | CoreCommand::AuditPersistence { .. }
+        | CoreCommand::LookupVirusTotalHash { .. }
+        | CoreCommand::InspectFileMetadata { .. }
+        | CoreCommand::ScrubFileMetadata { .. }
+        | CoreCommand::ScanOsTraces
+        | CoreCommand::AuditSecretHygiene { .. }
+        | CoreCommand::FixSshKeyPermissions { .. } => 4,
+
+        CoreCommand::AuditPrivacyPermissions
+        | CoreCommand::ProbeVolumeSanitization { .. }
+        | CoreCommand::InspectVolumeSpaceBreakdown { .. }
+        | CoreCommand::InspectCollectorBasketRisks { .. }
+        | CoreCommand::CleanCollectorBasket { .. }
+        | CoreCommand::PlanUniversalUpgrade { .. }
+        | CoreCommand::ApplyUniversalUpgrade { .. }
+        | CoreCommand::ExportMachineBundle { .. }
+        | CoreCommand::DiffMachineBundles { .. }
+        | CoreCommand::SampleProcessBandwidth { .. }
+        | CoreCommand::SampleDeepSensors
+        | CoreCommand::ProfileBootTime
+        | CoreCommand::CaptureInstallBaseline { .. }
+        | CoreCommand::DiffAndSaveInstallTrace { .. }
+        | CoreCommand::ListInstallTraces { .. }
+        | CoreCommand::DeleteInstallTrace { .. }
+        | CoreCommand::ProtectFileInVault { .. } => 5,
+
+        CoreCommand::ListVaultEntries { .. }
+        | CoreCommand::RestoreVaultEntry { .. }
+        | CoreCommand::PruneVaultExpired
+        | CoreCommand::RepairMp4WithReference { .. }
+        | CoreCommand::GetSpaceReclaimedAnalytics { .. }
+        | CoreCommand::EvaluateSmartCareContext { .. }
+        | CoreCommand::ImportCleanerMlXml { .. }
+        | CoreCommand::InstallCommunityRulePack { .. }
+        | CoreCommand::InspectPackageDiskOwnership { .. }
+        | CoreCommand::InspectActiveCleanBlockers { .. }
+        | CoreCommand::QuitBlockingProcesses { .. }
+        | CoreCommand::RunCustomDiskHook { .. }
+        | CoreCommand::LoadMediaThumbnail { .. }
+        | CoreCommand::CompactWslVhdx { .. }
+        | CoreCommand::ExportDiskSnapshotNcdu2 { .. }
+        | CoreCommand::InspectBtrfsCompsize { .. }
+        | CoreCommand::ScanAgentUsage { .. }
+        | CoreCommand::AuditMcpSecurity { .. }
+        | CoreCommand::AuditSecretHygieneAdvanced { .. }
+        | CoreCommand::PinMcpBaseline { .. }
+        | CoreCommand::MigrateMcpSecretToKeychain { .. }
+        | CoreCommand::SampleMcpFirewall
+        | CoreCommand::ListAgentFlightSessions { .. }
+        | CoreCommand::CaptureAgentFlightCheckpoint { .. }
+        | CoreCommand::RewindAgentFlightSession { .. }
+        | CoreCommand::DeduplicateWorktreeReflinks { .. } => 6,
+
+        CoreCommand::ProposeSignedCleanupPlan { .. }
+        | CoreCommand::VerifySignedCleanupProposal { .. }
+        | CoreCommand::ApplySignedCleanupProposal { .. }
+        | CoreCommand::BuildCausalForensicsGraph { .. }
+        | CoreCommand::GetHelperStatus
+        | CoreCommand::InstallHelperService { .. }
+        | CoreCommand::UninstallHelperService { .. }
+        | CoreCommand::ScanTrashAndAuditUndo
+        | CoreCommand::EmptyTrash { .. }
+        | CoreCommand::RestoreTrashItems { .. }
+        | CoreCommand::ListSnapshots
+        | CoreCommand::BrowseSnapshotDir { .. }
+        | CoreCommand::RestoreSnapshotItems { .. }
+        | CoreCommand::ListRecoveryDrives
+        | CoreCommand::InspectRecoverySource { .. }
+        | CoreCommand::ReadRecoverySourceHex { .. }
+        | CoreCommand::CheckRecoveryDestination { .. }
+        | CoreCommand::StartRecoveryScan { .. }
+        | CoreCommand::CreateDiskImage { .. }
+        | CoreCommand::CreateDdrescueImage { .. }
+        | CoreCommand::SearchLostPartitions { .. }
+        | CoreCommand::ScanLostPartition { .. }
+        | CoreCommand::PreviewRecoveryCandidate { .. }
+        | CoreCommand::ExportRecoveryCandidates { .. }
+        | CoreCommand::ListRecoverySessions { .. }
+        | CoreCommand::LoadRecoverySession { .. }
+        | CoreCommand::DeleteRecoverySession { .. }
+        | CoreCommand::GenerateDdrescueDomainMapfile { .. }
+        | CoreCommand::ApplyDdrescueFillMode { .. }
+        | CoreCommand::AnalyzeDdrescueBadSectorImpact { .. }
+        | CoreCommand::RepairMp4Streaming { .. }
+        | CoreCommand::BuildRecoveryMacbTimeline { .. }
+        | CoreCommand::SearchUnallocatedKeywords { .. }
+        | CoreCommand::DiffSnapperSnapshots { .. }
+        | CoreCommand::RollbackSnapperSnapshot { .. }
+        | CoreCommand::ReloadExternalCarvingRules { .. }
+        | CoreCommand::StitchCameraVideoAcr { .. }
+        | CoreCommand::ScanVirtualRaid { .. }
+        | CoreCommand::InspectFileLocks { .. }
+        | CoreCommand::SampleAggregatedApps { .. }
+        | CoreCommand::ListTriggerRules
+        | CoreCommand::UpsertTriggerRule { .. }
+        | CoreCommand::DeleteTriggerRule { .. }
+        | CoreCommand::EvaluateTriggersNow
+        | CoreCommand::SleepApp { .. }
+        | CoreCommand::WakeApp { .. }
+        | CoreCommand::ListAppSleepStates
+        | CoreCommand::RunProBalancePass { .. }
+        | CoreCommand::SampleNetworkTimeline { .. }
+        | CoreCommand::SampleNetworkAnomalies
+        | CoreCommand::ExportNetworkPcap { .. }
+        | CoreCommand::InspectNetworkPcap { .. }
+        | CoreCommand::ImportWinapp2Ini { .. }
+        | CoreCommand::ExplainEntity { .. }
+        | CoreCommand::PickWindowTarget
+        | CoreCommand::RunBatchSilentUninstall { .. }
+        | CoreCommand::ScanFilenameSanitize { .. }
+        | CoreCommand::ApplyFilenameSanitize { .. }
+        | CoreCommand::ScanCorruptedVideosAndElf { .. }
+        | CoreCommand::WipeFreeSpace { .. }
+        | CoreCommand::ScanPupThreats { .. } => 7,
+
+        CoreCommand::QuarantineFile { .. }
+        | CoreCommand::ListQuarantineEntries { .. }
+        | CoreCommand::RestoreQuarantinedFile { .. }
+        | CoreCommand::PurgeQuarantinedFile { .. }
+        | CoreCommand::VerifyMachineBundle { .. }
+        | CoreCommand::InstallDatasetPack { .. }
+        | CoreCommand::ListDatasetStatuses
+        | CoreCommand::UnlockEncryptedVolume { .. }
+        | CoreCommand::CloseUnlockedVolume { .. }
+        | CoreCommand::ProbeSmartStoryAndBenchmark { .. }
+        | CoreCommand::ExportRmaDiagnosticBundle { .. }
+        | CoreCommand::PlanEmergencyEvacuation { .. }
+        | CoreCommand::ExecuteEmergencyEvacuation { .. }
+        | CoreCommand::ScanRemoteDiskSsh { .. }
+        | CoreCommand::PlanRemoteUpgrade { .. }
+        | CoreCommand::ApplyRemoteUpgrade { .. }
+        | CoreCommand::RunEcmpTraceroute { .. }
+        | CoreCommand::RenderPrometheusMetrics
+        | CoreCommand::RollbackPreMutationSnapshot { .. }
+        | CoreCommand::TestLlmProfile { .. }
+        | CoreCommand::ListLlmModels { .. }
+        | CoreCommand::VerifyAuditChain
+        | CoreCommand::AuditBackups
+        | CoreCommand::AssessAiModelsVramFit
+        | CoreCommand::DedupeAiModelWeights { .. }
+        | CoreCommand::EvaluateAgentQuotas => 8,
+    }
+}
+
+impl MockCoreBackend {
+    #[inline(never)]
+    async fn exec_mock_slice_1(
+        &self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
         match cmd {
             CoreCommand::DetectPlatform => {
                 RealCoreBackend::emit(
@@ -1917,6 +2189,18 @@ impl CoreBackend for MockCoreBackend {
                 self.diagnostics.clear();
                 Ok(())
             }
+            _ => unreachable!("mock slice 1 received unexpected command"),
+        }
+    }
+
+    #[inline(never)]
+    async fn exec_mock_slice_2(
+        &self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        _cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        match cmd {
             CoreCommand::ListStartup => {
                 let entries = self.startup.read().map(|g| g.clone()).unwrap_or_default();
                 RealCoreBackend::emit(&events, CoreEvent::StartupListReady(entries)).await;
@@ -2540,6 +2824,18 @@ impl CoreBackend for MockCoreBackend {
                 RealCoreBackend::emit(&events, CoreEvent::RadarTimerUpdated(status)).await;
                 Ok(())
             }
+            _ => unreachable!("mock slice 2 received unexpected command"),
+        }
+    }
+
+    #[inline(never)]
+    async fn exec_mock_slice_3(
+        &self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        _cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        match cmd {
             CoreCommand::AcknowledgeSentinelEvent { id } => {
                 let mut found = false;
                 if let Ok(mut guard) = self.sentinel_events.write() {
@@ -3251,6 +3547,18 @@ impl CoreBackend for MockCoreBackend {
                 .await;
                 Ok(())
             }
+            _ => unreachable!("mock slice 3 received unexpected command"),
+        }
+    }
+
+    #[inline(never)]
+    async fn exec_mock_slice_4(
+        &self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        _cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        match cmd {
             CoreCommand::InspectBrowserDomainStorage => {
                 let entries = vec![
                     DomainStorageEntry {
@@ -3985,6 +4293,18 @@ impl CoreBackend for MockCoreBackend {
                 .await;
                 Ok(())
             }
+            _ => unreachable!("mock slice 4 received unexpected command"),
+        }
+    }
+
+    #[inline(never)]
+    async fn exec_mock_slice_5(
+        &self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        match cmd {
             CoreCommand::AuditPrivacyPermissions => {
                 let report = PrivacyPermissionsReport {
                     entries: vec![AppPermissionEntry {
@@ -4681,6 +5001,18 @@ impl CoreBackend for MockCoreBackend {
                 RealCoreBackend::emit(&events, CoreEvent::VaultProtected(Box::new(outcome))).await;
                 Ok(())
             }
+            _ => unreachable!("mock slice 5 received unexpected command"),
+        }
+    }
+
+    #[inline(never)]
+    async fn exec_mock_slice_6(
+        &self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        _cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        match cmd {
             CoreCommand::ListVaultEntries { limit } => {
                 let mut entries = self
                     .vault_entries
@@ -5313,6 +5645,18 @@ impl CoreBackend for MockCoreBackend {
                 .await;
                 Ok(())
             }
+            _ => unreachable!("mock slice 6 received unexpected command"),
+        }
+    }
+
+    #[inline(never)]
+    async fn exec_mock_slice_7(
+        &self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        match cmd {
             CoreCommand::ProposeSignedCleanupPlan {
                 profile,
                 deletion_mode,
@@ -5952,6 +6296,18 @@ impl CoreBackend for MockCoreBackend {
                 RealCoreBackend::emit(&events, CoreEvent::PupScanReady(Box::new(report))).await;
                 Ok(())
             }
+            _ => unreachable!("mock slice 7 received unexpected command"),
+        }
+    }
+
+    #[inline(never)]
+    async fn exec_mock_slice_8(
+        &self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        _cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        match cmd {
             CoreCommand::QuarantineFile {
                 path,
                 reason,
@@ -6336,27 +6692,152 @@ impl CoreBackend for MockCoreBackend {
                     .await;
                 Ok(())
             }
+            CoreCommand::RollbackPreMutationSnapshot { snapshot_ref } => {
+                if self.read_only {
+                    return Err(BroomieError::ReadOnly(
+                        "cannot rollback pre-mutation snapshot in read-only mode".to_string(),
+                    ));
+                }
+                let result = PreMutationRollbackResult {
+                    snapshot_ref,
+                    dry_run: false,
+                    succeeded: true,
+                    restored_paths: Vec::new(),
+                    detail: "mock pre-mutation snapshot rollback succeeded".to_string(),
+                };
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::PreMutationSnapshotRolledBack(Box::new(result)),
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::TestLlmProfile { profile_id } => {
+                let cfg = crate::engine::m3::resolve_runtime_llm_config(&self.config());
+                let resolved_id = if profile_id.trim().is_empty() {
+                    cfg.active_profile()
+                        .map(|p| p.id.clone())
+                        .unwrap_or_else(|| "mock-openai".to_string())
+                } else {
+                    profile_id.clone()
+                };
+                let (protocol, model) = if let Some(prof) = cfg.profile(&resolved_id) {
+                    (prof.protocol, prof.model.clone())
+                } else if !profile_id.trim().is_empty() && !cfg.profiles.is_empty() {
+                    return Err(BroomieError::NotFound(format!(
+                        "LLM profile '{resolved_id}' not found"
+                    )));
+                } else {
+                    (LlmProtocol::OpenAiChat, "gpt-4o-mini".to_string())
+                };
+                let probe = LlmProbeResult {
+                    profile_id: resolved_id,
+                    ok: true,
+                    protocol,
+                    model,
+                    latency_ms: 42,
+                    structured_supported: true,
+                    detail: "Mock LLM profile probe succeeded".to_string(),
+                };
+                RealCoreBackend::emit(&events, CoreEvent::LlmProfileTested(Box::new(probe))).await;
+                Ok(())
+            }
+            CoreCommand::ListLlmModels { profile_id } => {
+                let cfg = crate::engine::m3::resolve_runtime_llm_config(&self.config());
+                let resolved_id = if profile_id.trim().is_empty() {
+                    cfg.active_profile()
+                        .map(|p| p.id.clone())
+                        .unwrap_or_else(|| "mock-openai".to_string())
+                } else {
+                    profile_id
+                };
+                let (provider, default_model) = if let Some(prof) = cfg.profile(&resolved_id) {
+                    (prof.protocol.as_str().to_string(), prof.model.clone())
+                } else {
+                    ("openai_chat".to_string(), "gpt-4o-mini".to_string())
+                };
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::LlmModelsListed {
+                        profile_id: resolved_id,
+                        models: vec![LlmModelDescriptor {
+                            id: default_model.clone(),
+                            display_name: Some(default_model),
+                            provider,
+                        }],
+                    },
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::VerifyAuditChain => {
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::AuditChainVerified(AuditChainVerificationReport {
+                        valid: true,
+                        verified_entries: 12,
+                        legacy_unhashed_entries: 0,
+                        first_broken_id: None,
+                        reason: None,
+                    }),
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::AuditBackups => {
+                let report = BackupHealthReport {
+                    audited_at: Utc::now(),
+                    providers: Vec::new(),
+                    freshest_backup_age_hours: Some(2.5),
+                    stale_providers: Vec::new(),
+                    stale_locks: Vec::new(),
+                    oversized_caches: Vec::new(),
+                    readiness_score: 96,
+                    pre_clean_warning: None,
+                };
+                RealCoreBackend::emit(&events, CoreEvent::BackupsAudited(Box::new(report))).await;
+                Ok(())
+            }
+            CoreCommand::AssessAiModelsVramFit => {
+                let report = AiModelsVramReport {
+                    budget: HostMemoryBudget::from_telemetry(
+                        Some(24 * 1024 * 1024 * 1024),
+                        Some(64 * 1024 * 1024 * 1024),
+                        false,
+                    ),
+                    assessments: Vec::new(),
+                    redundant_groups: Vec::new(),
+                };
+                RealCoreBackend::emit(&events, CoreEvent::AiModelsVramAssessed(Box::new(report)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::DedupeAiModelWeights { clusters, dry_run } => {
+                if !dry_run && self.read_only {
+                    return Err(BroomieError::ReadOnly(
+                        "cannot deduplicate AI model weights in read-only mode".to_string(),
+                    ));
+                }
+                let report = AiModelReflinkDedupeReport {
+                    dry_run,
+                    clusters_inspected: clusters.as_ref().map_or(1, Vec::len),
+                    ..Default::default()
+                };
+                RealCoreBackend::emit(&events, CoreEvent::AiModelWeightsDeduped(Box::new(report)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::EvaluateAgentQuotas => {
+                let report = AgentQuotaReport {
+                    evaluated_at: Utc::now(),
+                    ..Default::default()
+                };
+                RealCoreBackend::emit(&events, CoreEvent::AgentQuotasEvaluated(Box::new(report)))
+                    .await;
+                Ok(())
+            }
+            _ => unreachable!("mock slice 8 received unexpected command"),
         }
-    }
-
-    fn profile(&self) -> PlatformProfile {
-        self.profile.clone()
-    }
-
-    fn config(&self) -> BroomieConfig {
-        self.config.read().map(|g| g.clone()).unwrap_or_default()
-    }
-
-    fn paths(&self) -> StandardPaths {
-        self.paths.clone()
-    }
-
-    fn has_passwordless_elevation(&self) -> bool {
-        self.passwordless_elevation.load(Ordering::SeqCst)
-    }
-
-    fn is_read_only(&self) -> bool {
-        self.read_only
     }
 }
 

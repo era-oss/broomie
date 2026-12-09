@@ -263,9 +263,26 @@ impl CoreCommand {
             | Self::CaptureInstallBaseline { .. }
             | Self::ListInstallTraces { .. }
             | Self::InspectFileLocks { .. }
-            | Self::ExplainEntity { .. }
+            | Self::ExplainEntity {
+                use_ai_fallback: false,
+                ..
+            }
             | Self::VerifyMachineBundle { .. }
+            | Self::VerifyAuditChain
             | Self::ListDatasetStatuses => CommandPolicy::read_only(CommandDomain::System),
+            Self::ExplainEntity {
+                use_ai_fallback: true,
+                ..
+            }
+            | Self::TestLlmProfile { .. }
+            | Self::ListLlmModels { .. } => CommandPolicy::credentialed(CommandDomain::System),
+            Self::AuditBackups => CommandPolicy::read_only(CommandDomain::Monitor),
+            Self::AssessAiModelsVramFit => CommandPolicy::read_only(CommandDomain::Disk),
+            Self::EvaluateAgentQuotas => CommandPolicy::read_only(CommandDomain::Agents),
+            Self::DedupeAiModelWeights { .. } => CommandPolicy::mutating(CommandDomain::Disk),
+            Self::RollbackPreMutationSnapshot { .. } => {
+                CommandPolicy::mutating(CommandDomain::Recovery)
+            }
             Self::ScanRemoteDiskSsh { .. }
             | Self::PlanRemoteUpgrade { .. }
             | Self::RunEcmpTraceroute { .. }
@@ -1276,6 +1293,34 @@ impl CoreCommand {
             Self::RenderPrometheusMetrics => (
                 "broomie_monitor::prometheus",
                 "Monitor / Prometheus -> RenderPrometheusMetrics",
+            ),
+            Self::RollbackPreMutationSnapshot { .. } => (
+                "broomie_core::pre_mutation",
+                "Recovery / Snapshots -> RollbackPreMutationSnapshot",
+            ),
+            Self::TestLlmProfile { .. } => {
+                ("broomie_core::llm", "Settings / LLM -> TestLlmProfile")
+            }
+            Self::ListLlmModels { .. } => ("broomie_core::llm", "Settings / LLM -> ListLlmModels"),
+            Self::AuditBackups => (
+                "broomie_monitor::backups",
+                "Monitor / Backups -> AuditBackups",
+            ),
+            Self::AssessAiModelsVramFit => (
+                "broomie_cleaners::dev::gguf",
+                "Dev / AI Models -> AssessAiModelsVramFit",
+            ),
+            Self::DedupeAiModelWeights { .. } => (
+                "broomie_cleaners::dev::ai_models",
+                "Dev / AI Models -> DedupeAiModelWeights",
+            ),
+            Self::VerifyAuditChain => (
+                "broomie_storage::audit",
+                "System / Audit -> VerifyAuditChain",
+            ),
+            Self::EvaluateAgentQuotas => (
+                "broomie_monitor::agent_quota",
+                "Agents / Quotas -> EvaluateAgentQuotas",
             ),
         }
     }

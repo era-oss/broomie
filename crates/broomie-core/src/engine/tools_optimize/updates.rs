@@ -34,16 +34,18 @@ impl RealCoreBackend {
     ) -> Result<(), BroomieError> {
         let paths = self.paths.clone();
         let profile = self.profile.clone();
+        let channel = self.read_config().update_channel;
         let effective_version = current_version
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
         let result = tokio::task::spawn_blocking(move || {
-            check_github_release_cached(
+            crate::update::check_github_release_cached_for_channel(
                 &paths,
                 &repo,
                 &effective_version,
                 &profile,
                 target_package,
+                channel,
                 force,
             )
         })
@@ -111,6 +113,7 @@ impl RealCoreBackend {
         }
         let profile = self.profile.clone();
         let paths = self.paths.clone();
+        let channel = self.read_config().update_channel;
         let staging_root = self.paths.cache_dir.join("updates");
         let daemon_endpoint_override = self.daemon_endpoint_override.clone();
         let probe_daemon_on_update = self.probe_daemon_on_update;
@@ -129,21 +132,23 @@ impl RealCoreBackend {
                     UpdateStage::Checking,
                     format!("Checking {repo} releases"),
                 ));
-                let mut check = check_github_release_cached(
+                let mut check = crate::update::check_github_release_cached_for_channel(
                     &paths,
                     &repo,
                     env!("CARGO_PKG_VERSION"),
                     &profile,
                     target_package,
+                    channel,
                     false,
                 )?;
                 if !check.update_available && force {
-                    check = check_github_release_cached(
+                    check = crate::update::check_github_release_cached_for_channel(
                         &paths,
                         &repo,
                         env!("CARGO_PKG_VERSION"),
                         &profile,
                         target_package,
+                        channel,
                         true,
                     )?;
                 }

@@ -24,6 +24,7 @@ use crate::error::{BroomieError, SafetyError};
 use crate::events::CoreEvent;
 use crate::hidden_insights::{HiddenSpaceInsightAction, execute_hidden_space_insight_action};
 use crate::media_cache::StorageMediaHashCache;
+use crate::pre_mutation::PreMutationPlan;
 use crate::safety::{SafetyGuard, clean_item_from_duplicate_path};
 
 use super::RealCoreBackend;
@@ -292,6 +293,7 @@ impl RealCoreBackend {
         }
 
         let guard = self.guard.clone();
+        let pre_mutation_guard = self.pre_mutation_guard();
         let inspector = self.inspector.clone();
         let storage = self.storage.clone();
         let cancel_bg = cancel.clone();
@@ -302,6 +304,10 @@ impl RealCoreBackend {
                 for target in &targets {
                     validate_zero_loss_target(&guard, target)?;
                 }
+
+                let snap_outcome = pre_mutation_guard
+                    .protect(&PreMutationPlan::for_deduplicate(&targets, action, dry_run))?;
+                let snapshot_ref_json = snap_outcome.snapshot_ref_json;
 
                 if action == DedupeAction::Trash && !dry_run {
                     let verified =
@@ -334,13 +340,15 @@ impl RealCoreBackend {
                             entry.reclaimed_bytes,
                             "zero-loss-verified",
                         );
-                        let summary = guard.execute_clean(
+                        let summary = guard.execute_clean_with_progress_and_snapshot(
                             &[clean_item],
                             DeletionMode::Trash,
                             false,
                             inspector.as_ref(),
                             storage.as_deref(),
                             &cancel_bg,
+                            None,
+                            snapshot_ref_json.as_deref(),
                         )?;
                         if summary.succeeded_count == 1 {
                             succeeded_count += 1;
@@ -420,7 +428,15 @@ impl RealCoreBackend {
                             error_msg: r.error.clone(),
                         })
                         .collect();
-                    db.record_audits_batch(&audits)?;
+                    if snapshot_ref_json.is_some() {
+                        let pairs: Vec<(&AuditRecord, Option<&str>)> = audits
+                            .iter()
+                            .map(|rec| (rec, snapshot_ref_json.as_deref()))
+                            .collect();
+                        db.record_audits_batch_with_snapshots(&pairs)?;
+                    } else {
+                        db.record_audits_batch(&audits)?;
+                    }
                 }
 
                 Ok(report)

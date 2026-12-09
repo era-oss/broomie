@@ -94,7 +94,7 @@ pub(in crate::engine::tools_optimize) use crate::touchid::{
     TouchIdStatus, build_touchid_elevation_plan, inspect_touchid_status, render_sudo_local_with_tid,
 };
 pub(in crate::engine::tools_optimize) use crate::update::{
-    UpdateApplyResult, UpdatePackage, check_github_release_cached, host_dist_target_triple,
+    UpdateApplyResult, UpdatePackage, host_dist_target_triple,
 };
 pub(in crate::engine::tools_optimize) use crate::update_install::{
     SelfUpdateRequest, UpdateProgress, UpdateStage, detect_update_install_target,

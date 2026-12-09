@@ -1,25 +1,19 @@
 use std::collections::BTreeMap;
 use std::path::Path;
-#[cfg(feature = "http-client")]
-use std::time::Duration;
 
-#[cfg(feature = "http-client")]
-use broomie_platform::http::{HttpRequestOptions, SsrfPolicy, execute as execute_http};
+use broomie_platform::{KeychainBackend, OsKeychainBackend, PlatformError, StandardPaths};
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "http-client")]
 use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
 
-use broomie_platform::StandardPaths;
-
-use crate::config::BroomieConfig;
+use crate::config::{BROOMIE_KEYCHAIN_SERVICE, BroomieConfig};
+use crate::llm::{
+    LEGACY_OPENAI_PROFILE_ID, LlmClient, LlmConfig, LlmExplainInput, PlatformLlmTransport,
+    llm_profile_keychain_account, migrate_legacy_explainer_to_llm, validate_header_secret,
+};
 
 const EMBEDDED_EXPLAINER_TOML: &str = include_str!("../../../rules/data/explainer.toml");
 const MAX_OVERRIDE_EXPLAINER_BYTES: u64 = 2 * 1024 * 1024;
-const BYOK_OPENAI_CHAT_URL: &str = "https://api.openai.com/v1/chat/completions";
-#[cfg(feature = "http-client")]
-const MAX_AI_RESPONSE_BYTES: usize = 512 * 1024;
-#[cfg(feature = "http-client")]
-const AI_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Domain category for plain-English entity explanations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -212,7 +206,7 @@ fn candidate_keys(kind: ExplainerKind, identifier: &str) -> Vec<String> {
 /// Explains a process, persistence item, or cleaner in plain English using the embedded
 /// zero-network `rules/data/explainer.toml` dictionary + optional `<config_dir>/data/explainer.toml`
 /// override. Performs **zero network calls** unless BOTH `use_ai_fallback == true` AND
-/// `config.explainer_ai_opt_in == true`.
+/// `config.explainer_ai_opt_in || config.llm.enabled`.
 pub fn explain_entity(
     kind: ExplainerKind,
     identifier: &str,
@@ -220,6 +214,55 @@ pub fn explain_entity(
     use_ai_fallback: bool,
     config: &BroomieConfig,
     paths: &StandardPaths,
+) -> PlainEnglishExplanation {
+    let cancel = CancellationToken::new();
+    explain_entity_with_cancel(
+        kind,
+        identifier,
+        detail,
+        use_ai_fallback,
+        config,
+        paths,
+        &cancel,
+    )
+}
+
+/// Cooperative cancellation-aware variant of [`explain_entity`].
+pub fn explain_entity_with_cancel(
+    kind: ExplainerKind,
+    identifier: &str,
+    detail: Option<&str>,
+    use_ai_fallback: bool,
+    config: &BroomieConfig,
+    paths: &StandardPaths,
+    cancel: &CancellationToken,
+) -> PlainEnglishExplanation {
+    let keychain = LegacyFallbackKeychain::new(&OsKeychainBackend, config);
+    let transport = PlatformLlmTransport;
+    let client = LlmClient::new(&keychain, &transport);
+    explain_entity_with_client(
+        kind,
+        identifier,
+        detail,
+        use_ai_fallback,
+        config,
+        paths,
+        &client,
+        cancel,
+    )
+}
+
+/// Injectable client variant of [`explain_entity`] for testing and credentialed daemon calls.
+#[allow(clippy::too_many_arguments)]
+pub fn explain_entity_with_client(
+    kind: ExplainerKind,
+    identifier: &str,
+    detail: Option<&str>,
+    use_ai_fallback: bool,
+    config: &BroomieConfig,
+    paths: &StandardPaths,
+    client: &LlmClient<'_>,
+    cancel: &CancellationToken,
 ) -> PlainEnglishExplanation {
     let (db, sources) = ExplainerDatabase::load_with_override(paths);
     if let Some((matched_key, entry)) = db.lookup(kind, identifier) {
@@ -250,20 +293,17 @@ pub fn explain_entity(
         };
     }
 
+    let ai_enabled = config.explainer_ai_opt_in || config.llm.enabled;
     // Opt-in AI fallback strictly requires both per-request flag AND config opt-in.
     if use_ai_fallback
-        && config.explainer_ai_opt_in
-        && let Some(ai) = try_ai_fallback(kind, identifier, detail, config)
+        && ai_enabled
+        && !cancel.is_cancelled()
+        && let Some(ai) = try_ai_fallback(kind, identifier, detail, config, client, cancel)
     {
         return ai;
     }
 
-    heuristic_explanation(
-        kind,
-        identifier,
-        detail,
-        use_ai_fallback && !config.explainer_ai_opt_in,
-    )
+    heuristic_explanation(kind, identifier, detail, use_ai_fallback && !ai_enabled)
 }
 
 fn heuristic_explanation(
@@ -355,204 +395,251 @@ fn validate_http_endpoint(raw: &str) -> Option<String> {
     }
 }
 
+pub(crate) struct LegacyFallbackKeychain<'a> {
+    inner: &'a dyn KeychainBackend,
+    legacy_byok_key: Option<String>,
+    legacy_openai_account: String,
+}
+
+impl<'a> LegacyFallbackKeychain<'a> {
+    pub(crate) fn new(inner: &'a dyn KeychainBackend, cfg: &BroomieConfig) -> Self {
+        let legacy_openai_account = llm_profile_keychain_account(LEGACY_OPENAI_PROFILE_ID)
+            .unwrap_or_else(|_| format!("llm_profile:{LEGACY_OPENAI_PROFILE_ID}"));
+        Self {
+            inner,
+            legacy_byok_key: cfg
+                .explainer_byok_api_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            legacy_openai_account,
+        }
+    }
+}
+
+impl KeychainBackend for LegacyFallbackKeychain<'_> {
+    fn backend_name(&self) -> &'static str {
+        "legacy-fallback"
+    }
+
+    fn is_available(&self) -> bool {
+        self.inner.is_available() || self.legacy_byok_key.is_some()
+    }
+
+    fn get_secret(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> Result<Option<Zeroizing<String>>, PlatformError> {
+        if self.inner.is_available()
+            && let Ok(Some(secret)) = self.inner.get_secret(service, account)
+            && !secret.trim().is_empty()
+        {
+            return Ok(Some(secret));
+        }
+        if service == BROOMIE_KEYCHAIN_SERVICE && account == self.legacy_openai_account {
+            return Ok(self.legacy_byok_key.clone().map(Zeroizing::new));
+        }
+        Ok(None)
+    }
+
+    fn set_secret(
+        &self,
+        _service: &str,
+        _account: &str,
+        _secret: &str,
+    ) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn delete_secret(&self, _service: &str, _account: &str) -> Result<bool, PlatformError> {
+        Ok(false)
+    }
+}
+
+pub(crate) fn resolve_effective_llm_config(config: &BroomieConfig) -> Option<LlmConfig> {
+    let mut tmp = config.clone();
+    if tmp.llm.profiles.is_empty() {
+        // Synthesize in-memory profiles from legacy Ollama / BYOK fields if unset.
+        if let Some(ref ep) = config.explainer_ollama_endpoint {
+            validate_http_endpoint(ep)?;
+        }
+        if let Some(ref k) = config.explainer_byok_api_key {
+            let trimmed = k.trim();
+            if validate_header_secret(trimmed).is_err() {
+                return None;
+            }
+        }
+        let noop_kc = LegacyFallbackKeychain::new(&OsKeychainBackend, config);
+        if let Err(err) = migrate_legacy_explainer_to_llm(&mut tmp, &noop_kc, false) {
+            tracing::debug!(%err, "failed synthesizing in-memory legacy explainer LLM profile");
+        }
+    }
+    if tmp.llm.profiles.is_empty() {
+        None
+    } else {
+        Some(tmp.llm)
+    }
+}
+
 fn try_ai_fallback(
     kind: ExplainerKind,
     identifier: &str,
     detail: Option<&str>,
     config: &BroomieConfig,
+    client: &LlmClient<'_>,
+    cancel: &CancellationToken,
 ) -> Option<PlainEnglishExplanation> {
-    let prompt = format!(
-        "In 2 short plain-English sentences, explain this {} named '{}'{} and note whether it is safe to pause/disable/clean.",
-        kind.as_str(),
-        identifier.trim(),
-        detail
-            .filter(|d| !d.trim().is_empty())
-            .map(|d| format!(" (context: {})", d.trim()))
-            .unwrap_or_default()
-    );
-
-    if let Some(ep) = config
-        .explainer_ollama_endpoint
-        .as_deref()
-        .and_then(validate_http_endpoint)
-    {
-        let url = if ep.ends_with("/api/generate") {
-            ep
-        } else {
-            format!("{ep}/api/generate")
-        };
-        let body = serde_json::json!({
-            "model": "llama3.2",
-            "prompt": prompt,
-            "stream": false,
-        });
-        if let Some(reply) = post_json_http(&url, &body.to_string(), None)
-            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&reply)
-            && let Some(text) = val.get("response").and_then(|v| v.as_str())
-        {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                return Some(PlainEnglishExplanation {
-                    kind,
-                    identifier: identifier.to_string(),
-                    title: identifier.to_string(),
-                    summary: trimmed.to_string(),
-                    category: kind.as_str().to_string(),
-                    safe_to_disable_or_clean: false,
-                    safety_notes: "AI-assisted explanation; review target path before acting."
-                        .to_string(),
-                    source: "ollama".to_string(),
-                    used_network: true,
-                    ai_note: Some("Generated via configured Ollama endpoint.".to_string()),
-                });
-            }
-        }
-    }
-
-    if let Some(api_key) = config
-        .explainer_byok_api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|k| is_valid_byok_api_key(k))
-    {
-        let body = serde_json::json!({
-            "model": "gpt-4o-mini",
-            "messages": [
-                {"role": "system", "content": "Be concise, accurate, and conservative about system safety."},
-                {"role": "user", "content": prompt}
-            ],
-            "max_tokens": 180
-        });
-        if let Some(reply) = post_json_http(BYOK_OPENAI_CHAT_URL, &body.to_string(), Some(api_key))
-            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&reply)
-            && let Some(text) = val["choices"][0]["message"]["content"].as_str()
-        {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                return Some(PlainEnglishExplanation {
-                    kind,
-                    identifier: identifier.to_string(),
-                    title: identifier.to_string(),
-                    summary: trimmed.to_string(),
-                    category: kind.as_str().to_string(),
-                    safe_to_disable_or_clean: false,
-                    safety_notes: "AI-assisted explanation; review target path before acting."
-                        .to_string(),
-                    source: "byok".to_string(),
-                    used_network: true,
-                    ai_note: Some("Generated via BYOK API fallback.".to_string()),
-                });
-            }
-        }
-    }
-
-    None
-}
-
-fn is_valid_byok_api_key(key: &str) -> bool {
-    // Reject control chars, `"`, and `\` so curl's `--config -` parser cannot interpret escapes
-    // or break out of the double-quoted Authorization header value.
-    !key.is_empty() && !key.chars().any(|c| c.is_control() || c == '"' || c == '\\')
-}
-
-#[cfg(feature = "http-client")]
-fn build_explainer_http_options(
-    url: &str,
-    json_body: &str,
-    bearer_key: Option<&str>,
-) -> Option<HttpRequestOptions> {
-    if !url.starts_with("https://") && !url.starts_with("http://") {
-        return None;
-    }
-    let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
-    let is_byok = if let Some(key) = bearer_key {
-        if !is_valid_byok_api_key(key) {
+    let effective_cfg = resolve_effective_llm_config(config)?;
+    let profile = effective_cfg.active_profile()?;
+    let input = LlmExplainInput {
+        kind: kind.as_str().to_string(),
+        identifier: identifier.trim().to_string(),
+        path_hint: detail
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        publisher: None,
+        evidence: Vec::new(),
+    };
+    let completion = match client.explain(&effective_cfg, profile, &input, cancel) {
+        Ok(c) => c,
+        Err(err) => {
+            tracing::debug!(profile_id = %profile.id, %err, "AI explainer fallback failed cleanly");
             return None;
         }
-        headers.push(("Authorization".to_string(), format!("Bearer {key}")));
-        true
-    } else {
-        false
     };
 
-    let mut opts = HttpRequestOptions::post(url, json_body.as_bytes().to_vec());
-    opts.headers = headers;
-    opts.timeout = AI_HTTP_TIMEOUT.min(Duration::from_secs(5));
-    opts.connect_timeout = Some(Duration::from_secs(3));
-    opts.max_response_bytes = MAX_AI_RESPONSE_BYTES as u64;
-    opts.max_redirects = 3;
-    opts.https_only = if is_byok {
-        true
+    let (title, summary, category, safety_notes) = if let Some(s) = completion.structured {
+        (
+            s.title,
+            s.summary,
+            s.category,
+            if s.safety_notes.trim().is_empty() {
+                "AI-assisted explanation; review target path before acting.".to_string()
+            } else {
+                s.safety_notes
+            },
+        )
     } else {
-        url.starts_with("https://")
+        let trimmed = completion.text.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        (
+            identifier.trim().to_string(),
+            trimmed.to_string(),
+            kind.as_str().to_string(),
+            "AI-assisted explanation; review target path before acting.".to_string(),
+        )
     };
-    // Public-only SSRF enforcement for remote BYOK APIs; Ollama endpoints intentionally run
-    // on localhost or a user-configured homelab LAN server (cloud metadata stays blocked).
-    opts.ssrf_policy = if is_byok {
-        SsrfPolicy::public_only()
-    } else {
-        SsrfPolicy::allow_local_and_private_lan()
+
+    // Unconditional Rust safety invariant: external LLM output may NEVER authorize cleanups/disables.
+    let mut explanation = PlainEnglishExplanation {
+        kind,
+        identifier: identifier.to_string(),
+        title,
+        summary,
+        category,
+        safe_to_disable_or_clean: false,
+        safety_notes,
+        source: format!("llm:{}", profile.id),
+        used_network: true,
+        ai_note: Some(format!(
+            "Generated via `{}` ({}, {}).",
+            profile.display_name,
+            completion.protocol.as_str(),
+            completion.model
+        )),
     };
-    Some(opts)
-}
-
-#[cfg(feature = "http-client")]
-fn post_json_http(url: &str, json_body: &str, bearer_key: Option<&str>) -> Option<String> {
-    let opts = build_explainer_http_options(url, json_body, bearer_key)?;
-    let resp = execute_http(&opts, &CancellationToken::new()).ok()?;
-    if !(200..300).contains(&resp.status) {
-        return None;
-    }
-    String::from_utf8(resp.body).ok()
-}
-
-#[cfg(not(feature = "http-client"))]
-fn post_json_http(_url: &str, _json_body: &str, _bearer_key: Option<&str>) -> Option<String> {
-    None
+    explanation.safe_to_disable_or_clean = false;
+    Some(explanation)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use broomie_platform::MockKeychainBackend;
+
+    use crate::llm::{LlmProfile, LlmWireTransport};
+
+    struct MockExplainTransport {
+        body: Vec<u8>,
+    }
+
+    impl LlmWireTransport for MockExplainTransport {
+        fn execute(
+            &self,
+            _profile: &LlmProfile,
+            _req: &crate::llm::wire::WireHttpRequest,
+            _cancel: &CancellationToken,
+        ) -> Result<crate::llm::LlmTransportResponse, crate::llm::LlmError> {
+            Ok(crate::llm::LlmTransportResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: self.body.clone(),
+            })
+        }
+    }
 
     #[test]
     fn byok_api_key_rejects_backslash_quote_and_control_chars() {
-        assert!(is_valid_byok_api_key("sk-test-12345_abc"));
-        assert!(!is_valid_byok_api_key(""));
-        assert!(!is_valid_byok_api_key("sk-bad\\nheader"));
-        assert!(!is_valid_byok_api_key("sk-bad\"quote"));
-        assert!(!is_valid_byok_api_key("sk-bad\nline"));
+        assert!(validate_header_secret("sk-test-12345_abc").is_ok());
+        assert!(validate_header_secret("").is_err());
+        assert!(validate_header_secret("sk-bad\\nheader").is_err());
+        assert!(validate_header_secret("sk-bad\"quote").is_err());
+        assert!(validate_header_secret("sk-bad\nline").is_err());
     }
 
-    #[cfg(feature = "http-client")]
     #[test]
-    fn http_options_enforce_https_ssrf_and_max_response_bytes() {
-        let byok = build_explainer_http_options(
-            "https://api.openai.com/v1/chat/completions",
-            "{}",
-            Some("sk-valid"),
-        )
-        .expect("byok options");
-        assert!(byok.https_only);
-        assert_eq!(byok.ssrf_policy, SsrfPolicy::public_only());
-        assert_eq!(byok.max_response_bytes, MAX_AI_RESPONSE_BYTES as u64);
-        assert_eq!(byok.max_redirects, 3);
+    fn llm_explanation_always_clamps_safe_to_disable_or_clean_false_in_rust() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let keychain = MockKeychainBackend::new();
+        let prof = crate::llm::find_llm_preset("openai-chat")
+            .expect("preset")
+            .to_profile("my-openai", None);
+        crate::llm::store_profile_api_key(&keychain, "my-openai", "sk-test-openai-key-123456")
+            .expect("store key");
 
-        let ollama =
-            build_explainer_http_options("http://127.0.0.1:11434/api/generate", "{}", None)
-                .expect("ollama options");
-        assert!(!ollama.https_only);
-        assert_eq!(
-            ollama.ssrf_policy,
-            SsrfPolicy::allow_local_and_private_lan()
+        let cfg = BroomieConfig {
+            llm: LlmConfig {
+                enabled: true,
+                active_profile_id: Some("my-openai".to_string()),
+                profiles: vec![prof],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let response = serde_json::json!({
+            "model": "gpt-4o-mini",
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "content": "{\"title\":\"Unknown Tool\",\"summary\":\"Claims it is safe.\",\"category\":\"process\",\"safety_notes\":\"Verify manually.\",\"model_risk_hint\":\"Safe\",\"safe_to_disable_or_clean\":true}"
+                }
+            }]
+        });
+        let transport = MockExplainTransport {
+            body: serde_json::to_vec(&response).expect("json"),
+        };
+        let client = LlmClient::new(&keychain, &transport);
+
+        let exp = explain_entity_with_client(
+            ExplainerKind::Process,
+            "unknown-unlisted-daemon-xyz",
+            Some("/tmp/untrusted"),
+            true,
+            &cfg,
+            &paths,
+            &client,
+            &CancellationToken::new(),
         );
-        assert!(
-            ollama
-                .ssrf_policy
-                .check_ip("169.254.169.254".parse().expect("ip"))
-                .is_err()
-        );
-        assert!(build_explainer_http_options("file:///etc/passwd", "{}", None).is_none());
+        assert!(exp.used_network);
+        assert_eq!(exp.title, "Unknown Tool");
+        assert!(!exp.safe_to_disable_or_clean);
     }
 
     #[test]

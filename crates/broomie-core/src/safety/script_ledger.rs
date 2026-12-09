@@ -1781,6 +1781,7 @@ pub(super) struct CleanBatchAcc {
     pub(super) skipped_count: usize,
     pub(super) outcomes: Vec<CleanItemOutcome>,
     pub(super) pending_audits: Vec<AuditRecord>,
+    pub(super) snapshot_ref_json: Option<String>,
 }
 
 impl CleanBatchAcc {
@@ -1797,7 +1798,12 @@ impl CleanBatchAcc {
             skipped_count: 0,
             outcomes: Vec::with_capacity(capacity),
             pending_audits: Vec::with_capacity(capacity),
+            snapshot_ref_json: None,
         }
+    }
+
+    pub(super) fn set_snapshot_ref_json(&mut self, snapshot_ref_json: Option<String>) {
+        self.snapshot_ref_json = snapshot_ref_json;
     }
 
     pub(super) fn push_audit(
@@ -1854,7 +1860,16 @@ impl CleanBatchAcc {
             return Ok(());
         }
         if let Some(db) = storage {
-            db.record_audits_batch(&self.pending_audits)?;
+            if self.snapshot_ref_json.is_some() {
+                let pairs: Vec<(&AuditRecord, Option<&str>)> = self
+                    .pending_audits
+                    .iter()
+                    .map(|rec| (rec, self.snapshot_ref_json.as_deref()))
+                    .collect();
+                db.record_audits_batch_with_snapshots(&pairs)?;
+            } else {
+                db.record_audits_batch(&self.pending_audits)?;
+            }
         }
         append_operations_log(&self.operations_log_path, &self.pending_audits);
         self.pending_audits.clear();

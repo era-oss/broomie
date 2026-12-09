@@ -36,6 +36,7 @@ use crate::hygiene::{
 };
 use crate::optimizer::{OptimizationRegistry, OptimizeContext};
 use crate::plan::build_cleanup_plan;
+use crate::pre_mutation::PreMutationPlan;
 use crate::smart_care::{SmartCareApplyResult, SmartCareReport, filter_smart_care_safe_items};
 
 use super::RealCoreBackend;
@@ -100,6 +101,7 @@ impl RealCoreBackend {
         cancel: &CancellationToken,
     ) -> Result<CleanSummary, BroomieError> {
         let guard = self.guard.clone();
+        let pre_mutation_guard = self.pre_mutation_guard();
         let inspector = self.inspector.clone();
         let storage = self.storage_arc();
         let cancel_bg = cancel.clone();
@@ -107,7 +109,9 @@ impl RealCoreBackend {
         let progress_handle = progress_tx.handle();
 
         let res = tokio::task::spawn_blocking(move || {
-            guard.execute_clean_with_progress(
+            let plan = PreMutationPlan::for_clean_items(&items, mode);
+            let snap_outcome = pre_mutation_guard.protect(&plan)?;
+            guard.execute_clean_with_progress_and_snapshot(
                 &items,
                 mode,
                 allow_active,
@@ -121,6 +125,7 @@ impl RealCoreBackend {
                         freed_bytes,
                     });
                 }),
+                snap_outcome.snapshot_ref_json.as_deref(),
             )
         })
         .await
@@ -382,6 +387,7 @@ impl RealCoreBackend {
         cancel: CancellationToken,
     ) -> Result<(), BroomieError> {
         let guard = self.guard.clone();
+        let pre_mutation_guard = self.pre_mutation_guard();
         let elevation_runner = self.elevation_runner.clone();
         let inspector = self.inspector.clone();
         let storage = self.storage.clone();
@@ -390,7 +396,7 @@ impl RealCoreBackend {
         let progress_tx = super::CoalescingProgressSender::spawn(events.clone());
         let progress_handle = progress_tx.handle();
         let res = tokio::task::spawn_blocking(move || {
-            guard.execute_clean_elevated_with_options(
+            guard.execute_clean_elevated_with_guard(
                 &items,
                 mode,
                 allow_active,
@@ -407,6 +413,8 @@ impl RealCoreBackend {
                         freed_bytes,
                     });
                 }),
+                None,
+                Some(&pre_mutation_guard),
             )
         })
         .await

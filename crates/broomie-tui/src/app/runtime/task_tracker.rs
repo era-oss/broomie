@@ -210,6 +210,14 @@ pub enum TaskKind {
     RunEcmpTraceroute,
     RenderPrometheusMetrics,
     ProbeSystemPermissions,
+    RollbackPreMutationSnapshot,
+    TestLlmProfile,
+    ListLlmModels,
+    VerifyAuditChain,
+    AuditBackups,
+    AssessAiModelsVramFit,
+    DedupeAiModelWeights,
+    EvaluateAgentQuotas,
 }
 
 impl TaskKind {
@@ -429,6 +437,14 @@ impl TaskKind {
             CoreCommand::RunEcmpTraceroute { .. } => Self::RunEcmpTraceroute,
             CoreCommand::RenderPrometheusMetrics => Self::RenderPrometheusMetrics,
             CoreCommand::ProbeSystemPermissions => Self::ProbeSystemPermissions,
+            CoreCommand::RollbackPreMutationSnapshot { .. } => Self::RollbackPreMutationSnapshot,
+            CoreCommand::TestLlmProfile { .. } => Self::TestLlmProfile,
+            CoreCommand::ListLlmModels { .. } => Self::ListLlmModels,
+            CoreCommand::VerifyAuditChain => Self::VerifyAuditChain,
+            CoreCommand::AuditBackups => Self::AuditBackups,
+            CoreCommand::AssessAiModelsVramFit => Self::AssessAiModelsVramFit,
+            CoreCommand::DedupeAiModelWeights { .. } => Self::DedupeAiModelWeights,
+            CoreCommand::EvaluateAgentQuotas => Self::EvaluateAgentQuotas,
         }
     }
 
@@ -553,6 +569,12 @@ impl TaskKind {
                 | Self::RunEcmpTraceroute
                 | Self::RenderPrometheusMetrics
                 | Self::ProbeSystemPermissions
+                | Self::TestLlmProfile
+                | Self::ListLlmModels
+                | Self::VerifyAuditChain
+                | Self::AuditBackups
+                | Self::AssessAiModelsVramFit
+                | Self::EvaluateAgentQuotas
         )
     }
 
@@ -747,7 +769,15 @@ impl TaskKind {
             Self::ApplyRemoteUpgrade => Some(BusyOp::RemoteUpgradeApply),
             Self::RunEcmpTraceroute => Some(BusyOp::EcmpTraceroute),
             Self::RenderPrometheusMetrics => Some(BusyOp::PrometheusMetrics),
-            Self::ProbeSystemPermissions => None,
+            Self::ProbeSystemPermissions
+            | Self::RollbackPreMutationSnapshot
+            | Self::TestLlmProfile
+            | Self::ListLlmModels
+            | Self::VerifyAuditChain
+            | Self::AuditBackups
+            | Self::AssessAiModelsVramFit
+            | Self::DedupeAiModelWeights
+            | Self::EvaluateAgentQuotas => None,
         }
     }
 }

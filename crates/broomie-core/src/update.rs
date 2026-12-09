@@ -38,13 +38,25 @@ const GITHUB_API_MAX_BYTES: usize = 4 * 1024 * 1024;
 #[cfg(feature = "self-update")]
 const UPDATE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_UPDATE_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
-const ALLOWED_UPDATE_HOSTS: &[&str] = &[
+
+/// Allowlisted GitHub Releases & CDN hostnames permitted on every update API or download hop.
+pub const ALLOWED_UPDATE_HOSTS: &[&str] = &[
     "api.github.com",
     "github.com",
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
     "codeload.github.com",
 ];
+
+/// Update stream selected by user configuration or CLI release discovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum UpdateChannel {
+    /// Official non-prerelease GitHub Releases (`/releases/latest`).
+    #[default]
+    Stable,
+    /// Pre-release and stable releases discovered via `/releases?per_page=10`.
+    Beta,
+}
 
 /// Release artifact package target for dual CLI + GUI self-update matching.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -481,6 +493,73 @@ fn excerpt_release_notes(body: Option<&str>) -> Option<String> {
     }
     let trimmed_end = prefix.trim_end();
     Some(format!("{trimmed_end}\n\n..."))
+}
+
+/// Parses GitHub Releases JSON (single release object or releases array) honoring `channel`
+/// (`Stable` filters out `draft`/`prerelease`; `Beta` picks the highest SemVer non-draft release).
+pub fn parse_github_releases_json_for_channel(
+    raw: &str,
+    current_version: &str,
+    target_triple: &str,
+    package: UpdatePackage,
+    channel: UpdateChannel,
+) -> Result<UpdateCheckResult, BroomieError> {
+    let val: serde_json::Value = serde_json::from_str(raw.trim())
+        .map_err(|e| BroomieError::Other(format!("failed to parse GitHub release JSON: {e}")))?;
+    match val {
+        serde_json::Value::Object(ref obj) => {
+            if obj.get("draft").and_then(serde_json::Value::as_bool) == Some(true) {
+                return Err(BroomieError::Other(
+                    "GitHub release is marked as draft".to_string(),
+                ));
+            }
+            if channel == UpdateChannel::Stable
+                && obj.get("prerelease").and_then(serde_json::Value::as_bool) == Some(true)
+            {
+                return Err(BroomieError::Other(
+                    "GitHub release is a prerelease and update_channel is Stable".to_string(),
+                ));
+            }
+            parse_github_release_json_for_package(raw, current_version, target_triple, package)
+        }
+        serde_json::Value::Array(items) => {
+            let mut best: Option<UpdateCheckResult> = None;
+            for item in items {
+                if item.get("draft").and_then(serde_json::Value::as_bool) == Some(true) {
+                    continue;
+                }
+                if channel == UpdateChannel::Stable
+                    && item.get("prerelease").and_then(serde_json::Value::as_bool) == Some(true)
+                {
+                    continue;
+                }
+                let entry_raw = item.to_string();
+                let Ok(parsed) = parse_github_release_json_for_package(
+                    &entry_raw,
+                    current_version,
+                    target_triple,
+                    package,
+                ) else {
+                    continue;
+                };
+                let replace = match &best {
+                    None => true,
+                    Some(prev) => is_newer_version(&prev.latest_version, &parsed.latest_version),
+                };
+                if replace {
+                    best = Some(parsed);
+                }
+            }
+            best.ok_or_else(|| {
+                BroomieError::Other(format!(
+                    "no matching non-draft GitHub releases found for {channel:?} channel"
+                ))
+            })
+        }
+        _ => Err(BroomieError::Other(
+            "expected JSON object or array from GitHub Releases API".to_string(),
+        )),
+    }
 }
 
 /// Parses a GitHub Releases API JSON payload (`/repos/{owner}/{repo}/releases/latest`)
@@ -978,7 +1057,8 @@ fn sanitize_etag_header(etag: Option<&str>) -> Option<String> {
         .map(ToString::to_string)
 }
 
-/// Parses HTTP status code, headers, and body returned by `curl` into [`ConditionalReleaseFetch`].
+/// Parses HTTP status code, headers, and body returned by the HTTP client into
+/// [`ConditionalReleaseFetch`].
 pub fn interpret_github_http_response(
     status_code: u16,
     raw_headers: &str,
@@ -989,17 +1069,43 @@ pub fn interpret_github_http_response(
     prior_etag: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<ConditionalReleaseFetch, BroomieError> {
+    interpret_github_http_response_for_channel(
+        status_code,
+        raw_headers,
+        body,
+        current_version,
+        target_triple,
+        package,
+        UpdateChannel::Stable,
+        prior_etag,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn interpret_github_http_response_for_channel(
+    status_code: u16,
+    raw_headers: &str,
+    body: &str,
+    current_version: &str,
+    target_triple: &str,
+    package: UpdatePackage,
+    channel: UpdateChannel,
+    prior_etag: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<ConditionalReleaseFetch, BroomieError> {
     let headers = parse_last_http_headers(raw_headers);
     match status_code {
         304 => Ok(ConditionalReleaseFetch::NotModified {
             etag: headers.etag.or_else(|| sanitize_etag_header(prior_etag)),
         }),
         200..=299 => {
-            let mut result = parse_github_release_json_for_package(
+            let mut result = parse_github_releases_json_for_channel(
                 body,
                 current_version,
                 target_triple,
                 package,
+                channel,
             )?;
             result.etag = headers.etag;
             Ok(ConditionalReleaseFetch::Fresh {
@@ -1038,7 +1144,7 @@ pub fn interpret_github_http_response(
                 "GitHub release check returned error HTTP status"
             );
             Err(BroomieError::CommandFailed {
-                program: "curl".to_string(),
+                program: "http".to_string(),
                 reason: format!("GitHub release check returned HTTP {status_code}"),
             })
         }
@@ -1052,7 +1158,7 @@ pub fn interpret_github_http_response(
                 "GitHub release check returned error HTTP status"
             );
             Err(BroomieError::CommandFailed {
-                program: "curl".to_string(),
+                program: "http".to_string(),
                 reason: format!("GitHub release check returned HTTP {other}"),
             })
         }
@@ -1110,6 +1216,12 @@ fn run_http_conditional_github_api(
     opts.max_redirects = 5;
     opts.https_only = true;
     opts.ssrf_policy = broomie_platform::http::SsrfPolicy::public_only();
+    opts.allowed_redirect_hosts = Some(
+        ALLOWED_UPDATE_HOSTS
+            .iter()
+            .map(|h| (*h).to_string())
+            .collect(),
+    );
     opts.user_agent = Some("broomie".to_string());
 
     let cancel = tokio_util::sync::CancellationToken::new();
@@ -1130,15 +1242,19 @@ fn run_http_conditional_github_api(
     ))
 }
 
-fn fetch_github_release_conditional(
+fn fetch_github_release_conditional_for_channel(
     repo: &str,
     current_version: &str,
     profile: &PlatformProfile,
     package: UpdatePackage,
+    channel: UpdateChannel,
     if_none_match: Option<&str>,
 ) -> Result<ConditionalReleaseFetch, BroomieError> {
     let slug = validate_github_repo_slug(repo)?;
-    let url = format!("https://api.github.com/repos/{slug}/releases/latest");
+    let url = match channel {
+        UpdateChannel::Stable => format!("https://api.github.com/repos/{slug}/releases/latest"),
+        UpdateChannel::Beta => format!("https://api.github.com/repos/{slug}/releases?per_page=10"),
+    };
     validate_https_url(&url, "release API")?;
     let triple = host_dist_target_triple(profile).ok_or_else(|| {
         BroomieError::Other(format!(
@@ -1170,20 +1286,21 @@ fn fetch_github_release_conditional(
     #[cfg(not(feature = "http-client"))]
     let (http_code, raw_headers, body) =
         run_http_conditional_github_api(&url, if_none_match, Duration::from_secs(20))?;
-    interpret_github_http_response(
+    interpret_github_http_response_for_channel(
         http_code,
         &raw_headers,
         &body,
         current_version,
         triple,
         package,
+        channel,
         if_none_match,
         Utc::now(),
     )
 }
 
-/// Strictly read-only GitHub Releases latest-version check using bounded `curl`
-/// (`--connect-timeout 10 --retry 2 --retry-delay 1`) targeting [`UpdatePackage::Cli`].
+/// Strictly read-only GitHub Releases latest-version check using pure-Rust `broomie_platform::http`
+/// targeting [`UpdatePackage::Cli`] on [`UpdateChannel::Stable`].
 pub fn check_github_release(
     repo: &str,
     current_version: &str,
@@ -1192,14 +1309,39 @@ pub fn check_github_release(
     check_github_release_for_package(repo, current_version, profile, UpdatePackage::Cli)
 }
 
-/// Strictly read-only GitHub Releases latest-version check for `package` (`Cli` or `Gui`).
+/// Strictly read-only GitHub Releases latest-version check for `package` (`Cli` or `Gui`)
+/// on [`UpdateChannel::Stable`].
 pub fn check_github_release_for_package(
     repo: &str,
     current_version: &str,
     profile: &PlatformProfile,
     package: UpdatePackage,
 ) -> Result<UpdateCheckResult, BroomieError> {
-    match fetch_github_release_conditional(repo, current_version, profile, package, None)? {
+    check_github_release_for_channel(
+        repo,
+        current_version,
+        profile,
+        package,
+        UpdateChannel::Stable,
+    )
+}
+
+/// Strictly read-only GitHub Releases check for `(package, channel)`.
+pub fn check_github_release_for_channel(
+    repo: &str,
+    current_version: &str,
+    profile: &PlatformProfile,
+    package: UpdatePackage,
+    channel: UpdateChannel,
+) -> Result<UpdateCheckResult, BroomieError> {
+    match fetch_github_release_conditional_for_channel(
+        repo,
+        current_version,
+        profile,
+        package,
+        channel,
+        None,
+    )? {
         ConditionalReleaseFetch::Fresh { result } => Ok(*result),
         ConditionalReleaseFetch::NotModified { .. } => Err(BroomieError::Other(
             "unexpected HTTP 304 without If-None-Match header".to_string(),
@@ -1213,12 +1355,19 @@ struct UpdateCheckCacheStore {
     entries: BTreeMap<String, UpdateCheckResult>,
 }
 
-fn cache_entry_key(package: UpdatePackage, repo: &str) -> String {
+fn cache_entry_key_for_channel(
+    package: UpdatePackage,
+    repo: &str,
+    channel: UpdateChannel,
+) -> String {
     let pkg = match package {
         UpdatePackage::Cli => "cli",
         UpdatePackage::Gui => "gui",
     };
-    format!("{pkg}:{}", repo.trim())
+    match channel {
+        UpdateChannel::Stable => format!("{pkg}:{}", repo.trim()),
+        UpdateChannel::Beta => format!("{pkg}:{}:beta", repo.trim()),
+    }
 }
 
 fn is_env_truthy(var_name: &str) -> bool {
@@ -1235,15 +1384,16 @@ pub fn update_check_cache_path(paths: &StandardPaths) -> PathBuf {
     paths.state_dir.join(UPDATE_CHECK_CACHE_FILENAME)
 }
 
-fn load_cached_update_entry_any_age(
+fn load_cached_update_entry_any_age_for_channel(
     paths: &StandardPaths,
     repo: &str,
     package: UpdatePackage,
+    channel: UpdateChannel,
 ) -> Option<UpdateCheckResult> {
     let cache_path = update_check_cache_path(paths);
     let raw = std::fs::read_to_string(&cache_path).ok()?;
     let store: UpdateCheckCacheStore = serde_json::from_str(&raw).ok()?;
-    let key = cache_entry_key(package, repo);
+    let key = cache_entry_key_for_channel(package, repo, channel);
     store.entries.get(&key).cloned()
 }
 
@@ -1256,7 +1406,25 @@ pub fn load_cached_update_check(
     package: UpdatePackage,
     now: DateTime<Utc>,
 ) -> Option<UpdateCheckResult> {
-    let mut entry = load_cached_update_entry_any_age(paths, repo, package)?;
+    load_cached_update_check_for_channel(
+        paths,
+        repo,
+        current_version,
+        package,
+        UpdateChannel::Stable,
+        now,
+    )
+}
+
+fn load_cached_update_check_for_channel(
+    paths: &StandardPaths,
+    repo: &str,
+    current_version: &str,
+    package: UpdatePackage,
+    channel: UpdateChannel,
+    now: DateTime<Utc>,
+) -> Option<UpdateCheckResult> {
+    let mut entry = load_cached_update_entry_any_age_for_channel(paths, repo, package, channel)?;
 
     if strip_v_prefix(&entry.current_version) != strip_v_prefix(current_version) {
         return None;
@@ -1282,6 +1450,16 @@ pub fn save_cached_update_check(
     package: UpdatePackage,
     result: &UpdateCheckResult,
 ) -> Result<(), BroomieError> {
+    save_cached_update_check_for_channel(paths, repo, package, UpdateChannel::Stable, result)
+}
+
+fn save_cached_update_check_for_channel(
+    paths: &StandardPaths,
+    repo: &str,
+    package: UpdatePackage,
+    channel: UpdateChannel,
+    result: &UpdateCheckResult,
+) -> Result<(), BroomieError> {
     let cache_path = update_check_cache_path(paths);
     let parent = cache_path
         .parent()
@@ -1294,7 +1472,7 @@ pub fn save_cached_update_check(
         Err(_) => UpdateCheckCacheStore::default(),
     };
 
-    let key = cache_entry_key(package, repo);
+    let key = cache_entry_key_for_channel(package, repo, channel);
     store.entries.insert(key, result.clone());
 
     let serialized = serde_json::to_vec_pretty(&store)
@@ -1317,17 +1495,46 @@ pub fn check_github_release_cached(
     package: UpdatePackage,
     force: bool,
 ) -> Result<UpdateCheckResult, BroomieError> {
+    check_github_release_cached_for_channel(
+        paths,
+        repo,
+        current_version,
+        profile,
+        package,
+        UpdateChannel::Stable,
+        force,
+    )
+}
+
+/// Channel-aware variant of [`check_github_release_cached`].
+pub fn check_github_release_cached_for_channel(
+    paths: &StandardPaths,
+    repo: &str,
+    current_version: &str,
+    profile: &PlatformProfile,
+    package: UpdatePackage,
+    channel: UpdateChannel,
+    force: bool,
+) -> Result<UpdateCheckResult, BroomieError> {
     let no_update_check = is_env_truthy(BROOMIE_NO_UPDATE_CHECK_ENV);
-    check_github_release_cached_conditional_with(
+    check_github_release_cached_conditional_with_channel(
         paths,
         repo,
         current_version,
         package,
+        channel,
         force,
         no_update_check,
         Utc::now(),
         |prior_etag| {
-            fetch_github_release_conditional(repo, current_version, profile, package, prior_etag)
+            fetch_github_release_conditional_for_channel(
+                repo,
+                current_version,
+                profile,
+                package,
+                channel,
+                prior_etag,
+            )
         },
     )
 }
@@ -1346,8 +1553,43 @@ fn check_github_release_cached_conditional_with<F>(
 where
     F: FnOnce(Option<&str>) -> Result<ConditionalReleaseFetch, BroomieError>,
 {
+    check_github_release_cached_conditional_with_channel(
+        paths,
+        repo,
+        current_version,
+        package,
+        UpdateChannel::Stable,
+        force,
+        no_update_check,
+        now,
+        fetch_fn,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_github_release_cached_conditional_with_channel<F>(
+    paths: &StandardPaths,
+    repo: &str,
+    current_version: &str,
+    package: UpdatePackage,
+    channel: UpdateChannel,
+    force: bool,
+    no_update_check: bool,
+    now: DateTime<Utc>,
+    fetch_fn: F,
+) -> Result<UpdateCheckResult, BroomieError>
+where
+    F: FnOnce(Option<&str>) -> Result<ConditionalReleaseFetch, BroomieError>,
+{
     if !force {
-        if let Some(cached) = load_cached_update_check(paths, repo, current_version, package, now) {
+        if let Some(cached) = load_cached_update_check_for_channel(
+            paths,
+            repo,
+            current_version,
+            package,
+            channel,
+            now,
+        ) {
             return Ok(cached);
         }
 
@@ -1371,7 +1613,7 @@ where
         }
     }
 
-    let prior_entry = load_cached_update_entry_any_age(paths, repo, package);
+    let prior_entry = load_cached_update_entry_any_age_for_channel(paths, repo, package, channel);
     let prior_etag = prior_entry
         .as_ref()
         .and_then(|e| sanitize_etag_header(e.etag.as_deref()));
@@ -1401,7 +1643,7 @@ where
     result.from_cache = false;
     result.next_check_at = Some(now + interval);
 
-    if let Err(err) = save_cached_update_check(paths, repo, package, &result) {
+    if let Err(err) = save_cached_update_check_for_channel(paths, repo, package, channel, &result) {
         let os_errno = if let BroomieError::Io(ref io_err) = err {
             io_err.raw_os_error()
         } else {

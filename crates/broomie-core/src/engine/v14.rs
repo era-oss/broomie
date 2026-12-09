@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use broomie_analyzer::{RemoteSshTarget, scan_remote_disk_ssh};
 use broomie_monitor::{
     DiskSmartHealth, EcmpProbeConfig, PrometheusMetricsSnapshot, SmartHealthGrade,
-    SmartPredictiveReport, SmartStoryReport, SsdTrimAndBenchmarkReport, build_smart_story_report,
-    compute_health_score_with_smart_reports, export_rma_diagnostic_bundle,
+    SmartPredictiveReport, SmartStoryReport, SsdTrimAndBenchmarkReport, audit_backups,
+    build_smart_story_report, compute_health_score_with_backups, export_rma_diagnostic_bundle,
     probe_ssd_trim_and_benchmark, render_prometheus_metrics, run_ecmp_traceroute,
     sample_deep_sensors, sample_hardware_health, sample_smart_predictive_reports, scan_agent_usage,
 };
@@ -1316,10 +1316,17 @@ impl RealCoreBackend {
         let metrics_text = tokio::task::spawn_blocking(move || {
             let hardware = Some(sample_hardware_health());
             let smart_reports = sample_smart_predictive_reports();
+            let backup_report = audit_backups(&paths);
             let sensors = Some(sample_deep_sensors(inspector.as_ref()));
             let agent_usage = scan_agent_usage(&paths, storage.as_deref(), false).ok();
             let health_score = resources.as_ref().map(|res| {
-                compute_health_score_with_smart_reports(res, 0, hardware.as_ref(), &smart_reports)
+                compute_health_score_with_backups(
+                    res,
+                    0,
+                    hardware.as_ref(),
+                    &smart_reports,
+                    Some(&backup_report),
+                )
             });
             let snap = PrometheusMetricsSnapshot {
                 resources,

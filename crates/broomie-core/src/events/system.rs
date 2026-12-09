@@ -30,6 +30,8 @@ use crate::explainer::{ExplainerKind, PlainEnglishExplanation};
 #[allow(unused_imports)]
 use crate::hidden_insights::{HiddenSpaceInsightAction, HiddenSpaceInsightCleanResult};
 #[allow(unused_imports)]
+use crate::llm::{LlmModelDescriptor, LlmProbeResult};
+#[allow(unused_imports)]
 use crate::optimizer::{OptimizationApplyResult, OptimizationRecommendation, OptimizationReport};
 #[allow(unused_imports)]
 use crate::plan::CleanupPlan;
@@ -282,6 +284,13 @@ pub enum SystemCommand {
         expected_sha256: Option<String>,
     },
     ListDatasetStatuses,
+    TestLlmProfile {
+        profile_id: String,
+    },
+    ListLlmModels {
+        profile_id: String,
+    },
+    VerifyAuditChain,
 }
 
 impl From<SystemCommand> for CoreCommand {
@@ -449,6 +458,9 @@ impl From<SystemCommand> for CoreCommand {
                 expected_sha256,
             },
             SystemCommand::ListDatasetStatuses => Self::ListDatasetStatuses,
+            SystemCommand::TestLlmProfile { profile_id } => Self::TestLlmProfile { profile_id },
+            SystemCommand::ListLlmModels { profile_id } => Self::ListLlmModels { profile_id },
+            SystemCommand::VerifyAuditChain => Self::VerifyAuditChain,
         }
     }
 }
@@ -622,6 +634,9 @@ impl TryFrom<CoreCommand> for SystemCommand {
                 expected_sha256,
             }),
             CoreCommand::ListDatasetStatuses => Ok(Self::ListDatasetStatuses),
+            CoreCommand::TestLlmProfile { profile_id } => Ok(Self::TestLlmProfile { profile_id }),
+            CoreCommand::ListLlmModels { profile_id } => Ok(Self::ListLlmModels { profile_id }),
+            CoreCommand::VerifyAuditChain => Ok(Self::VerifyAuditChain),
             other => Err(other),
         }
     }
@@ -718,6 +733,12 @@ pub enum SystemEvent {
     BatchUninstallCompleted(Box<BatchUninstallReport>),
     MachineBundleVerified(Box<MachineBundleDiff>),
     DatasetStatusReady(Vec<DatasetStatusEntry>),
+    LlmProfileTested(Box<LlmProbeResult>),
+    LlmModelsListed {
+        profile_id: String,
+        models: Vec<LlmModelDescriptor>,
+    },
+    AuditChainVerified(AuditChainVerificationReport),
     Error(String),
 }
 
@@ -823,6 +844,11 @@ impl From<SystemEvent> for CoreEvent {
             SystemEvent::BatchUninstallCompleted(v0) => Self::BatchUninstallCompleted(v0),
             SystemEvent::MachineBundleVerified(v0) => Self::MachineBundleVerified(v0),
             SystemEvent::DatasetStatusReady(v0) => Self::DatasetStatusReady(v0),
+            SystemEvent::LlmProfileTested(v0) => Self::LlmProfileTested(v0),
+            SystemEvent::LlmModelsListed { profile_id, models } => {
+                Self::LlmModelsListed { profile_id, models }
+            }
+            SystemEvent::AuditChainVerified(v0) => Self::AuditChainVerified(v0),
             SystemEvent::Error(v0) => Self::Error(v0),
         }
     }
@@ -932,6 +958,11 @@ impl TryFrom<CoreEvent> for SystemEvent {
             CoreEvent::BatchUninstallCompleted(v0) => Ok(Self::BatchUninstallCompleted(v0)),
             CoreEvent::MachineBundleVerified(v0) => Ok(Self::MachineBundleVerified(v0)),
             CoreEvent::DatasetStatusReady(v0) => Ok(Self::DatasetStatusReady(v0)),
+            CoreEvent::LlmProfileTested(v0) => Ok(Self::LlmProfileTested(v0)),
+            CoreEvent::LlmModelsListed { profile_id, models } => {
+                Ok(Self::LlmModelsListed { profile_id, models })
+            }
+            CoreEvent::AuditChainVerified(v0) => Ok(Self::AuditChainVerified(v0)),
             CoreEvent::Error(v0) => Ok(Self::Error(v0)),
             other => Err(other),
         }

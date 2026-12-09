@@ -588,6 +588,7 @@ impl DaemonServer {
         let flight_recorder_task = spawn_flight_recorder_loop(Arc::clone(&state));
         let v13_fast_task = spawn_v13_fast_loop(Arc::clone(&state));
         let v13_rollup_task = spawn_v13_rollup_loop(Arc::clone(&state));
+        let agent_quota_task = spawn_m3_agent_quota_loop(Arc::clone(&state));
 
         let signal_task = spawn_signal_handlers(state.shutdown.clone());
 
@@ -725,6 +726,7 @@ impl DaemonServer {
         flight_recorder_task.abort();
         v13_fast_task.abort();
         v13_rollup_task.abort();
+        agent_quota_task.abort();
         signal_task.abort();
         if let Some(handle) = sentinel_task {
             drop(handle.await);
@@ -1023,6 +1025,47 @@ fn spawn_v13_rollup_loop(state: Arc<ServerState>) -> tokio::task::JoinHandle<()>
                         && let Err(err) = state.backend.run_v13_network_rollup_tick().await
                     {
                         tracing::debug!(%err, "v0.13 network rollup tick failed");
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn spawn_m3_agent_quota_loop(state: Arc<ServerState>) -> tokio::task::JoinHandle<()> {
+    let cancel = state.shutdown.child_token();
+    tokio::spawn(async move {
+        loop {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let active = state.config.headless && state.backend.config().agent_quota_guard_enabled;
+            if !active {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    _ = state.state_notify.notified() => continue,
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_secs(300)) => {
+                    if state.config.headless
+                        && state.backend.config().agent_quota_guard_enabled
+                    {
+                        match state.backend.run_m3_agent_quota_tick().await {
+                            Ok(Some(prop)) => {
+                                tracing::info!(
+                                    uri = %prop.uri,
+                                    "headless agent quota guard emitted cleanup review proposal"
+                                );
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                tracing::debug!(%err, "m3 agent quota daemon tick failed");
+                            }
+                        }
                     }
                 }
             }
