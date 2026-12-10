@@ -3,13 +3,16 @@
 use std::fs;
 use std::path::Path;
 
+// Only the `#[cfg(unix)]` symlink test below uses the header parser.
+#[cfg(unix)]
+use broomie_cleaners::dev::gguf::parse_gguf_header;
 use broomie_cleaners::{
     AiModelDuplicateCluster, AiModelEntry, AiModelReflinkStatus, AiModelRoots, AiModelRuntime,
     AiModelsCleaner, CleanerModule, HostMemoryBudget, RiskLevel, ScanContext, VectorDbRoots,
     VmCompactCleaner, VmDiskKind, VmDiskRuntime, VramFitStatus, assess_gguf_file,
     assess_gguf_inventory, blake3_bytes_hex, blake3_file_hex, dedupe_ai_model_weights_reflink,
     detect_redundant_quantizations, discover_vm_disk_images, normalize_base_model_key,
-    parse_gguf_bytes, parse_gguf_header, scan_ai_models_with_roots, scan_vector_dbs_with_roots,
+    parse_gguf_bytes, scan_ai_models_with_roots, scan_vector_dbs_with_roots,
     scan_vm_disk_inventory, vector_db_safe_cache_clean_items,
 };
 use broomie_platform::{

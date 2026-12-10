@@ -1473,7 +1473,7 @@ impl SafetyGuard {
     /// symlinks pointing outside `allowed_root` (such as macOS Sparkle DMG symlinks to
     /// `/Applications`) are safe to remove as long as neither the link nor its resolved target
     /// chain touches a protected path.
-    fn validate_nested_symlink_with_raw(
+    pub(super) fn validate_nested_symlink_with_raw(
         &self,
         symlink_path: &Path,
         first_raw_target: Option<PathBuf>,
