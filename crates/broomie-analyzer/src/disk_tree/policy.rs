@@ -397,19 +397,17 @@ impl FirmlinkWalkPolicy {
                     .iter()
                     .any(|mount| entry_path == mount || entry_path.starts_with(mount))
         });
-        if under_firmlink {
-            return true;
-        }
         #[cfg(target_os = "linux")]
-        if self.btrfs.allows_subvol_with_probe(
+        let under_btrfs_subvol = self.btrfs.allows_subvol_with_probe(
             entry_path,
             actual_dev,
             probe_btrfs_fsid_nofollow(entry_path),
             true,
-        ) {
-            return true;
-        }
-        false
+        );
+        #[cfg(not(target_os = "linux"))]
+        let under_btrfs_subvol = false;
+
+        under_firmlink || under_btrfs_subvol
     }
 }
 

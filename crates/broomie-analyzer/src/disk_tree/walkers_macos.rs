@@ -13,9 +13,9 @@ pub(super) mod macos_bulk {
 
     use super::super::{
         BoundedLargeFile, DiskTreeNode, DiskTreeScanExtras, FirmlinkWalkPolicy, LargeFileEntry,
-        LargeOldAcc, LargeOldFilter, LargeOldHardlinkCandidate, MeasureSharedCandidate,
-        NodeProvenanceFlags, ScanProgressTracker, SharedFileCandidate, SubtreeAccumulator,
-        effective_large_file_rank_bytes, finalize_large_old_acc, finalize_measured_shared,
+        LargeOldAcc, LargeOldFilter, LargeOldHardlinkCandidate, NodeProvenanceFlags,
+        ScanProgressTracker, SharedFileCandidate, SubtreeAccumulator,
+        effective_large_file_rank_bytes, finalize_large_old_acc,
         finalize_shared_candidates_into_tree, is_sparse_file_entry, is_virtual_pseudo_fs_root,
         macos_apfs, merge_scan_extras, modified_utc, node_name, push_large_bounded,
         sort_disk_children,
