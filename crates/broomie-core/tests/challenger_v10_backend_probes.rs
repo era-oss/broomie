@@ -840,7 +840,7 @@ async fn recovery_bridge_resume_skips_prior_offset_and_scan_lost_partition_persi
             // Windows CI runs everything on `C:`, so source and destination really are on the same
             // volume and the guard is satisfied; only the destination-mismatch case is testable.
             #[cfg(windows)]
-            Ok(()) | Err(_) => {}
+            Ok(_) | Err(_) => {}
             #[cfg(not(windows))]
             other => panic!("expected SameDriveDestination on single-FS runner, got {other:?}"),
         }
