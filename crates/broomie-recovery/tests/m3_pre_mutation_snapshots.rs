@@ -129,8 +129,16 @@ fn linux_btrfs_snapper_create_rollback_and_targeted_prune() -> TestResult {
         mount_point: tmp.path().join("home"),
         source: "/dev/nvme0n1p2".to_string(),
     };
-    let home_str = tmp.path().join("home").to_string_lossy().into_owned();
-    let root_str = tmp.path().to_string_lossy().into_owned();
+    // `snapper --csvout list-configs` reports real subvolume paths; on macOS `TempDir` under
+    // `/var` firmlinks to `/private/var`, so report the canonical form the resolver will compare.
+    let home_str = fs::canonicalize(tmp.path().join("home"))
+        .unwrap_or_else(|_| tmp.path().join("home"))
+        .to_string_lossy()
+        .into_owned();
+    let root_str = fs::canonicalize(tmp.path())
+        .unwrap_or_else(|_| tmp.path().to_path_buf())
+        .to_string_lossy()
+        .into_owned();
 
     let runner = MockRunner::new("linux", detected, now).with_handler(move |prog, args| {
         if prog != "snapper" {
@@ -177,7 +185,11 @@ fn linux_btrfs_snapper_create_rollback_and_targeted_prune() -> TestResult {
         })
     });
 
-    let req = PreMutationSnapshotRequest::new(&target_dir, "pre-clean");
+    // `TempDir` lives under a firmlinked root on macOS (`/var` -> `/private/var`), while the
+    // runner's mount info reports the canonical path; probe the canonical form so the simulated
+    // snapper config actually covers the target on every OS.
+    let target_dir_canon = fs::canonicalize(&target_dir).unwrap_or_else(|_| target_dir.clone());
+    let req = PreMutationSnapshotRequest::new(&target_dir_canon, "pre-clean");
     let snap_ref = create_pre_mutation_snapshot_with_runner(&req, &runner)?;
     assert_eq!(snap_ref.provider, PreMutationSnapshotProvider::BtrfsSnapper);
     assert_eq!(snap_ref.id, "snapper:home:42");
@@ -277,7 +289,15 @@ fn linux_btrfs_direct_fallback_create_restore_and_prune() -> TestResult {
     // Roll back from the simulated read-only Btrfs snapshot back into `target_dir`.
     let rb = rollback_pre_mutation_snapshot_with_runner(&snap_ref, false, &runner)?;
     assert!(rb.succeeded);
-    assert_eq!(rb.restored_paths, vec![target_dir.join("important.txt")]);
+    // Compare canonical forms: macOS temp dirs resolve `/var/...` to `/private/var/...`.
+    let expect_restored = fs::canonicalize(target_dir.join("important.txt"))
+        .unwrap_or_else(|_| target_dir.join("important.txt"));
+    let restored: Vec<_> = rb
+        .restored_paths
+        .iter()
+        .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+        .collect();
+    assert_eq!(restored, vec![expect_restored]);
     assert_eq!(
         fs::read(target_dir.join("important.txt"))?,
         b"original-btrfs-data"

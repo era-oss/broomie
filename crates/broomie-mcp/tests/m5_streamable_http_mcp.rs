@@ -67,14 +67,17 @@ async fn send_raw_http(addr: SocketAddr, req_bytes: &[u8]) -> HttpRawResponse {
     let mut body_bytes = raw[header_end + 4..].to_vec();
     if let Some(len) = content_len {
         while body_bytes.len() < len {
-            let n = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut chunk))
+            let read = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut chunk))
                 .await
-                .expect("body timeout")
-                .expect("body read err");
-            if n == 0 {
-                break;
+                .expect("body timeout");
+            match read {
+                Ok(0) => break,
+                Ok(n) => body_bytes.extend_from_slice(&chunk[..n]),
+                // The server sends `Connection: close` and may reset the socket once the
+                // response is written; macOS surfaces that as ECONNRESET on the final read.
+                // Stop only when the declared body is still incomplete.
+                Err(_) => break,
             }
-            body_bytes.extend_from_slice(&chunk[..n]);
         }
         body_bytes.truncate(len);
     } else {
