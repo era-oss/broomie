@@ -8,7 +8,7 @@
 //! - Strict `Host` header validation (`403 Forbidden` on DNS-rebinding mismatch).
 //! - Bounded header/body size caps (`431`/`413`) and connection concurrency semaphore.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -156,15 +156,19 @@ struct SessionState {
 
 struct SessionStore {
     sessions: Mutex<HashMap<String, Arc<SessionState>>>,
-    order: Mutex<VecDeque<String>>,
+    max_active_sessions: usize,
     next_inv_id: AtomicU64,
 }
 
 impl SessionStore {
     fn new() -> Self {
+        Self::with_max_active_sessions(MAX_ACTIVE_MCP_SESSIONS)
+    }
+
+    fn with_max_active_sessions(max_active_sessions: usize) -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
-            order: Mutex::new(VecDeque::new()),
+            max_active_sessions,
             next_inv_id: AtomicU64::new(1),
         }
     }
@@ -188,9 +192,9 @@ impl SessionStore {
             last_seen: Mutex::new(Instant::now()),
         });
 
-        if let (Ok(mut map), Ok(mut order)) = (self.sessions.lock(), self.order.lock()) {
-            while map.len() >= MAX_ACTIVE_MCP_SESSIONS {
-                let Some(evict_id) = order.pop_front() else {
+        if let Ok(mut map) = self.sessions.lock() {
+            while map.len() >= self.max_active_sessions {
+                let Some(evict_id) = least_recently_seen_session_id(&map) else {
                     break;
                 };
                 if let Some(evicted) = map.remove(&evict_id) {
@@ -198,7 +202,6 @@ impl SessionStore {
                 }
             }
             map.insert(session_id.clone(), Arc::clone(&state));
-            order.push_back(session_id.clone());
         }
         Ok((session_id, state))
     }
@@ -220,9 +223,6 @@ impl SessionStore {
             .lock()
             .ok()
             .and_then(|mut map| map.remove(session_id));
-        if let Ok(mut order) = self.order.lock() {
-            order.retain(|id| id != session_id);
-        }
         if let Some(sess) = removed {
             sess.cancel.cancel();
             true
@@ -234,6 +234,20 @@ impl SessionStore {
     fn next_invocation_id(&self) -> u64 {
         self.next_inv_id.fetch_add(1, Ordering::Relaxed)
     }
+}
+
+/// Picks the session with the oldest `last_seen` timestamp (mutex poisoning is treated as
+/// "most recently used", so the caller keeps looking rather than evicting an untrusted entry).
+fn least_recently_seen_session_id(sessions: &HashMap<String, Arc<SessionState>>) -> Option<String> {
+    sessions
+        .iter()
+        .min_by_key(|(_, state)| {
+            state
+                .last_seen
+                .lock()
+                .map_or_else(|_| Instant::now(), |seen| *seen)
+        })
+        .map(|(session_id, _)| session_id.clone())
 }
 
 /// Binds the TCP listener for the Streamable HTTP MCP server after verifying configuration.
@@ -1490,5 +1504,58 @@ fn remove_session_in_flight(session: &SessionState, id_key: &RequestIdKey, inv_i
         if entries.is_empty() {
             guard.remove(id_key);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::{McpServerOptions, SessionStore};
+
+    fn backdate_session(store: &SessionStore, session_id: &str, age: Duration) {
+        let state = {
+            let guard = store.sessions.lock().expect("sessions mutex");
+            guard.get(session_id).cloned().expect("session present")
+        };
+        *state.last_seen.lock().expect("last_seen mutex") = Instant::now()
+            .checked_sub(age)
+            .expect("instant within representable range");
+    }
+
+    #[test]
+    fn evicts_least_recently_seen_session_not_oldest_created() {
+        let store = SessionStore::with_max_active_sessions(3);
+        let options = McpServerOptions::default();
+
+        let (oldest_id, oldest_state) = store.create_session(&options).expect("create session");
+        let (second_oldest_id, second_oldest_state) =
+            store.create_session(&options).expect("create session");
+        let (newest_id, newest_state) = store.create_session(&options).expect("create session");
+
+        backdate_session(&store, &oldest_id, Duration::from_secs(3 * 3600));
+        backdate_session(&store, &second_oldest_id, Duration::from_secs(2 * 3600));
+
+        // Touching the oldest-created session makes it the most recently seen.
+        assert!(store.get(&oldest_id).is_some());
+
+        let (fresh_id, fresh_state) = store.create_session(&options).expect("create session");
+
+        assert!(
+            store.get(&second_oldest_id).is_none(),
+            "least-recently-seen session must be evicted"
+        );
+        assert!(
+            store.get(&oldest_id).is_some(),
+            "recently touched session must survive eviction"
+        );
+        assert!(store.get(&newest_id).is_some());
+        assert!(store.get(&fresh_id).is_some());
+
+        assert!(second_oldest_state.cancel.is_cancelled());
+        assert!(!oldest_state.cancel.is_cancelled());
+        assert!(!newest_state.cancel.is_cancelled());
+        assert!(!fresh_state.cancel.is_cancelled());
+        assert_eq!(store.sessions.lock().expect("sessions mutex").len(), 3);
     }
 }

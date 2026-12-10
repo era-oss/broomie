@@ -611,7 +611,9 @@ async fn v100_mcp_read_only_tools_propose_cleanup_plan_and_mutator_denials_write
 fn v100_mcp_dependency_tree_excludes_mutating_and_http_crates() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let output = std::process::Command::new("cargo")
-        .args(["tree", "-p", "broomie-mcp", "--offline"])
+        // `-e normal` so the check covers what actually ships: dev-dependencies are not normal
+        // edges, and `broomie-core` legitimately carries a test-only `broomie-i18n` dev-dependency.
+        .args(["tree", "-p", "broomie-mcp", "--offline", "-e", "normal"])
         .current_dir(manifest_dir)
         .output()
         .expect("execute cargo tree -p broomie-mcp");
