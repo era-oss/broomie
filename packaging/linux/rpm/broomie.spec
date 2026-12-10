@@ -33,6 +33,10 @@ Requires:       %{name} = %{version}-%{release}
 %description gui
 Native GPU desktop application (dev.broomie.app) for Broomie.
 
+# These are prebuilt release binaries; a debuginfo subpackage would be empty and rpmbuild
+# aborts on the generated `debugfiles.list`.
+%global debug_package %{nil}
+
 %prep
 %autosetup -n %{name}-%{version}
 
