@@ -37,8 +37,9 @@ override_dh_auto_install:
 override_dh_installsystemd:
 	dh_installsystemd --no-enable --no-start
 
+# `dh_installsystemduser` has no `--no-start` (debhelper never starts user units).
 override_dh_installsystemduser:
-	dh_installsystemduser --no-enable --no-start
+	dh_installsystemduser --no-enable
 
 override_dh_dwz:
 	@true
