@@ -531,7 +531,7 @@ fn apply_3os_swap_and_helper_sync(
     ensure_regular_non_symlink(&manifest.staged_binary, "staged_binary")?;
 
     #[cfg(target_os = "macos")]
-    if let Some(ref bundle) = manifest.macos_app_bundle {
+    if let Some(bundle) = manifest.macos_app_bundle.clone() {
         let parent_writable = bundle
             .parent()
             .and_then(|p| {
@@ -541,7 +541,7 @@ fn apply_3os_swap_and_helper_sync(
             })
             .unwrap_or(false);
         if !parent_writable {
-            run_unified_macos_privileged_batch(manifest, bundle)?;
+            run_unified_macos_privileged_batch(manifest, &bundle)?;
             return Ok(());
         }
     }

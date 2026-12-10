@@ -619,7 +619,7 @@ mod platform_macos {
     use broomie_platform::StandardPaths;
 
     use super::*;
-    use crate::update::{atomic_swap_file_from_path, read_bounded_bytes};
+    use crate::update::read_bounded_bytes;
     use crate::update_install::{
         read_bundle_identifier, swap_staged_app_bundle,
         swap_standalone_binary_with_privileged_fallback, validate_app_bundle,
