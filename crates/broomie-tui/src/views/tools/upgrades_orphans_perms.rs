@@ -1344,7 +1344,10 @@ pub(super) fn render_permissions_master(frame: &mut Frame<'_>, area: Rect, state
             ListItem::new(Line::from(vec![
                 Span::styled(format!("[{}] ", entry.status.label(lang)), status_style),
                 Span::styled(format!("[{}] ", entry.requirement.label(lang)), req_style),
-                Span::styled(entry.id.title(lang), Style::default().fg(palette.fg)),
+                Span::styled(
+                    broomie_i18n::permission_title(lang, entry.id),
+                    Style::default().fg(palette.fg),
+                ),
             ]))
         })
         .collect();
@@ -1402,7 +1405,7 @@ pub(super) fn render_permissions_inspector(
     let entries = &state.system_permissions.entries;
     if let Some(entry) = entries.get(clamp_index(state.permissions_selected, entries.len())) {
         lines.push(Line::from(Span::styled(
-            entry.id.title(lang),
+            broomie_i18n::permission_title(lang, entry.id),
             palette.title_style(),
         )));
         lines.push(Line::from(format!(
@@ -1411,7 +1414,9 @@ pub(super) fn render_permissions_inspector(
             entry.requirement.label(lang)
         )));
         lines.push(Line::from(""));
-        lines.push(Line::from(entry.id.description(lang)));
+        lines.push(Line::from(broomie_i18n::permission_description(
+            lang, entry.id,
+        )));
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             entry.detail.clone(),

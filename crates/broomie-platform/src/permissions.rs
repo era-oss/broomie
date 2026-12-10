@@ -131,7 +131,10 @@ impl PermissionId {
         }
     }
 
-    /// Localized title for this permission row.
+    /// English/Vietnamese fallback title for platform-internal note strings.
+    ///
+    /// UI surfaces must use `broomie_i18n::permission_title`, which resolves all
+    /// 7 supported languages; this crate sits below `broomie-i18n` in the DAG.
     #[must_use]
     pub fn title(self, lang: Language) -> &'static str {
         match self {
@@ -167,61 +170,6 @@ impl PermissionId {
             Self::WindowsRawDiskAccess => lang.pick(
                 "Windows Raw Volume & VSS Access",
                 "Truy cập ổ đĩa thô & VSS trên Windows",
-            ),
-        }
-    }
-
-    /// Localized explanation of why Broomie needs this permission and which features rely on it.
-    #[must_use]
-    pub fn description(self, lang: Language) -> &'static str {
-        match self {
-            Self::FullDiskAccess => lang.pick(
-                "Needed on macOS to inspect/restore ~/.Trash, Safari caches, TCC audit, and protected containers.",
-                "Cần trên macOS để quét/khôi phục ~/.Trash, bộ nhớ đệm Safari, kiểm tra TCC và vùng chứa được bảo vệ.",
-            ),
-            Self::UserFolders => lang.pick(
-                "Allows Cleaner, Space Lens, Duplicate Finder, and Vault to access Desktop, Documents, and Downloads.",
-                "Cho phép Dọn dẹp, Space Lens, Tìm tệp trùng và Kho khôi phục truy cập Desktop, Documents và Downloads.",
-            ),
-            Self::AppManagement => lang.pick(
-                "Allows Uninstaller and Universal App Slimmer to update or trash bundles in /Applications (macOS).",
-                "Cho phép Trình gỡ cài đặt và Thu gọn ứng dụng cập nhật hoặc xóa gói ứng dụng trong /Applications (macOS).",
-            ),
-            Self::RemovableVolumes => lang.pick(
-                "Allows External Volume Cleaner, Space Lens, and Recovery to access removable drives.",
-                "Cho phép Dọn ổ ngoài, Space Lens và Khôi phục truy cập ổ đĩa gắn ngoài.",
-            ),
-            Self::Automation => lang.pick(
-                "Allows graceful quit requests for running macOS apps via System Events during cleanup.",
-                "Cho phép gửi yêu cầu thoát ứng dụng nhẹ nhàng qua System Events khi dọn dẹp trên macOS.",
-            ),
-            Self::Accessibility => lang.pick(
-                "Optional macOS assistive permission for advanced UI/window inspection.",
-                "Quyền Trợ năng tùy chọn trên macOS cho tính năng kiểm tra cửa sổ nâng cao.",
-            ),
-            Self::TouchIdSudo => lang.pick(
-                "Configures pam_tid.so in /etc/pam.d/sudo_local for Touch ID authentication on macOS sudo.",
-                "Cấu hình pam_tid.so trong /etc/pam.d/sudo_local để xác thực sudo bằng Touch ID trên macOS.",
-            ),
-            Self::CodeSigning => lang.pick(
-                "Persistent Developer ID or local keychain certificate keeps macOS TCC permissions intact across updates.",
-                "Chứng chỉ ký bền vững giúp giữ nguyên quyền TCC trên macOS sau khi cập nhật.",
-            ),
-            Self::HelperService => lang.pick(
-                "Optional opt-in broomie-helper daemon/service for system-wide file lock, safe nice, and sensor telemetry.",
-                "Dịch vụ broomie-helper tùy chọn để kiểm tra khóa tệp hệ thống, giảm ưu tiên tiến trình và đọc cảm biến.",
-            ),
-            Self::AdminElevation => lang.pick(
-                "Runs unprivileged by default; requests elevation on demand only for system caches, snapshots, or tuning.",
-                "Chạy quyền thường mặc định; chỉ xin nâng quyền theo yêu cầu cho bộ nhớ đệm hệ thống hoặc tối ưu OS.",
-            ),
-            Self::WindowsBackupPrivilege => lang.pick(
-                "Enables read-only traversal of protected system directories and NTFS recovery structures on Windows.",
-                "Cho phép duyệt chỉ-đọc các thư mục hệ thống được bảo vệ và cấu trúc khôi phục NTFS trên Windows.",
-            ),
-            Self::WindowsRawDiskAccess => lang.pick(
-                "Allows Windows Volume Shadow Copy (VSS) inspection and raw physical/volume reads during recovery.",
-                "Cho phép kiểm tra bản sao lưu VSS và đọc ổ đĩa thô khi khôi phục dữ liệu trên Windows.",
             ),
         }
     }

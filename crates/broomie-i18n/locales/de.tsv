@@ -453,6 +453,30 @@ permissions.signing_stabilize_btn	Signatur-Identität stabilisieren
 permissions.signing_stabilizing	Erstelle lokale Codesignatur-Identität & signiere Broomie.app neu...
 permissions.signing_stabilized_ok	Signatur-Identität stabilisiert! Starte Broomie neu und bestätige macOS-Berechtigungen einmalig — zukünftige In-App-Updates behalten sie bei.
 permissions.stale_tcc_hint	Falls Broomie bereits im Festplattenvollzugriff aktiviert erscheint, wähle es aus, klicke − zum Entfernen des veralteten Eintrags und füge /Applications/Broomie.app erneut hinzu (oder führe aus: tccutil reset All dev.broomie.app).
+permissions.full_disk_access.title	Festplattenvollzugriff
+permissions.full_disk_access.description	Unter macOS erforderlich, um ~/.Trash, Safari-Caches, die TCC-Prüfung und geschützte Container zu inspizieren und wiederherzustellen.
+permissions.user_folders.title	Dateien & Ordner (Schreibtisch/Dokumente/Downloads)
+permissions.user_folders.description	Erlaubt Bereinigung, Space Lens, Duplikatsuche und Vault den Zugriff auf Schreibtisch, Dokumente und Downloads.
+permissions.app_management.title	App-Verwaltung
+permissions.app_management.description	Erlaubt Deinstaller und Universal-App-Slimmer, Bundles in /Applications zu aktualisieren oder in den Papierkorb zu legen (macOS).
+permissions.removable_volumes.title	Wechselbare & externe Volumes
+permissions.removable_volumes.description	Erlaubt der Reinigung externer Volumes, Space Lens und der Wiederherstellung den Zugriff auf Wechseldatenträger.
+permissions.automation.title	Automatisierung (AppleEvents)
+permissions.automation.description	Erlaubt während der Bereinigung sanfte Beenden-Anfragen an laufende macOS-Apps über System Events.
+permissions.accessibility.title	Bedienungshilfen
+permissions.accessibility.description	Optionale macOS-Hilfsberechtigung für erweiterte UI- und Fensterinspektion.
+permissions.touchid_sudo.title	Touch ID für Administratoraktionen
+permissions.touchid_sudo.description	Konfiguriert pam_tid.so in /etc/pam.d/sudo_local für die Touch-ID-Authentifizierung bei macOS-sudo.
+permissions.code_signing.title	Codesignatur-Identität
+permissions.code_signing.description	Eine persistente Developer-ID- oder lokale Schlüsselbundsignatur hält macOS-TCC-Berechtigungen über Updates hinweg intakt.
+permissions.helper_service.title	Privilegierter Helper-Dienst
+permissions.helper_service.description	Optionaler Opt-in-Dienst broomie-helper für systemweite Dateisperren, sicheres nice und Sensor-Telemetrie.
+permissions.admin_elevation.title	Bedarfsgesteuerte Administrator-Elevation
+permissions.admin_elevation.description	Läuft standardmäßig unprivilegiert; fordert Elevation nur bei Bedarf für Systemcaches, Snapshots oder Tuning an.
+permissions.windows_backup_privilege.title	Windows-Sicherungsprivileg (SeBackupPrivilege)
+permissions.windows_backup_privilege.description	Ermöglicht den schreibgeschützten Durchlauf geschützter Systemverzeichnisse und NTFS-Wiederherstellungsstrukturen unter Windows.
+permissions.windows_raw_disk_access.title	Windows-Rohvolume- & VSS-Zugriff
+permissions.windows_raw_disk_access.description	Erlaubt die Inspektion von Windows-Volumeschattenkopien (VSS) und Rohlesezugriffe auf Datenträger während der Wiederherstellung.
 progress.bar.more_jobs	+{count}
 progress.bar.more_jobs_tooltip	+{count} weitere aktive Jobs — Hintergrundjobs öffnen
 progress.bar.done_fmt	Fertig · {label} · {elapsed}
@@ -6625,3 +6649,51 @@ cli.envelope.dry_run_empty	(keine Bereinigungskandidaten ausgewertet)
 cli.envelope.item_eligible	  [BERECHTIGT] {id} ({cat}, {size}) -> {path}
 cli.envelope.item_rejected	  [ABGELEHNT] {id} ({cat}, {size}) -> {path} ({reason})
 cli.envelope.revoked	Policy-Envelope '{id}' widerrufen.
+# === Supported coding agent hints ===
+agents.hint.claude	Prozesstabelle, ACP/Sandbox-Überwachung, Aufräumen veralteter Transkripte & Plugin-Caches, Prüfung von Einstellungen/Hooks
+agents.hint.codex	Prozess- & ACP-Überwachung, SQLite-VACUUM, Hinweis auf TRACE-Aufblähung, Prüfung von Konfiguration & Authentifizierung
+agents.hint.opencode	Prozess- & Worktree-Überwachung, SQLite-VACUUM, Aufräumen von Shadow-Git-Snapshots, Prüfung von Konfiguration/Authentifizierung
+agents.hint.gemini	Prozessüberwachung, Aufräumen temporärer Caches, Einstellungen, Prüfung von MCP & OAuth-Zugangsdaten
+agents.hint.antigravity	Überwachung von IDE/Agent-Prozessen, SQLite-VACUUM, Aufräumen verwaister Workspaces & Browseraufzeichnungen
+agents.hint.cursor	Überwachung von IDE/Agent & Worktrees, SQLite-VACUUM für status/chats, Caches & Prüfung von mcp.json
+agents.hint.windsurf	Überwachung von IDE & Language Server, SQLite-VACUUM, Cascade-Caches & Prüfung von mcp_config.json
+agents.hint.aider	Prozessüberwachung und Aufräumen von ctags/Repo-Map-Caches (Chatverlauf bleibt erhalten)
+agents.hint.goose	Überwachung von CLI & goosed-Daemon, sessions.db-VACUUM, Caches & Prüfung von secrets.yaml
+agents.hint.cline	Prozess- & Worktree-Überwachung, Shadow-Git-Task-Checkpoints & Aufräumen von Erweiterungs-Caches
+agents.hint.roo	Prozessüberwachung, Shadow-Git-Task-Checkpoints & Aufräumen von Erweiterungs-Caches
+agents.hint.amp	Prozessüberwachung, Aufräumen von Cache & Logs sowie Prüfung der secrets.json-Berechtigungen
+agents.hint.copilot	Prozessüberwachung, session-store.db-VACUUM, Aufräumen des CLI-Caches & Prüfung der MCP-Konfiguration
+agents.hint.orca	Prozessüberwachung und Aufräumen von AppImage-/Laufzeit-Caches
+agents.hint.droid	Prozessüberwachung, Aufräumen von Logs/Caches sowie Prüfung von Factory-MCP/Einstellungen/Authentifizierung
+agents.hint.kiro	Überwachung von IDE & CLI, SQLite-VACUUM, Aufräumen von Shadow-Git, Prüfung von MCP & Hooks
+agents.hint.crush	Prozessüberwachung und Aufräumen von Crush-Cache/Logs
+agents.hint.pi	Prozessüberwachung, Aufräumen von Logs/Caches sowie Prüfung von Agent-Authentifizierung/MCP-Konfiguration
+agents.hint.vibe	Überwachung von CLI & ACP-Adapter, Aufräumen von Cache/Logs sowie Hygiene-Prüfung von Konfiguration/.env
+agents.hint.qwen	Prozessüberwachung, Aufräumen von Logs/Caches sowie Prüfung von Einstellungen/OAuth-Zugangsdaten
+agents.hint.auggie	Prozessüberwachung, Aufräumen von Logs/Caches sowie Prüfung der session.json-Berechtigungen
+agents.hint.kilo	Prozessüberwachung, Shadow-Git-Task-Checkpoints & Aufräumen von Erweiterungs-Caches
+agents.hint.devin	Prozessüberwachung, sessions.db-SQLite-VACUUM & Aufräumen temporärer Logs
+agents.hint.forgecode	Live-Prozesstabelle, CPU/Speicher-Überwachung & Beenden von Anomalien
+agents.hint.continue	Überwachung von CLI/Erweiterung, index.sqlite-VACUUM & Aufräumen von Logs/Caches
+agents.hint.plandex	Überwachung von CLI & plandex-server-Daemon sowie Beenden von Anomalien
+agents.hint.zed	Überwachung von Editor/Agent-Prozess & ACP-Bridge sowie Aufräumen von Zed-Cache/Logs
+agents.hint.trae	Überwachung von IDE, SQLite-VACUUM, verwaisten Workspaces, Caches, MCP & Hooks
+agents.hint.void	Überwachung von IDE, state.vscdb-SQLite-VACUUM, verwaisten Workspaces & Aufräumen von Caches
+agents.hint.junie	Überwachung von Junie/Matterhorn-Prozess und Aufräumen von JetBrains-Junie-Cache/Logs
+agents.hint.warp	Überwachung von Terminal/Oz-Agent, warp.sqlite-VACUUM & Aufräumen von Cache/Logs
+agents.hint.claude-desktop	Überwachung von App & Cowork-VM, Aufräumen von Electron-Caches & Prüfung von claude_desktop_config.json
+agents.hint.conductor	Überwachung von Multi-Agent-Orchestrator & Workspace sowie Aufräumen von App-Cache/Logs
+agents.hint.superset	Überwachung von Orchestrator & Worktrees sowie Aufräumen von Superset-Cache/Logs
+agents.hint.claude-squad	Überwachung von Orchestrator & Worktrees sowie Aufräumen von Claude-Squad-Cache/Logs
+agents.hint.vibe-kanban	Überwachung von Orchestrator & Worktrees sowie Aufräumen von Vibe-Kanban-Cache/Logs
+agents.hint.gastown	Überwachung von Orchestrator & Worktrees sowie Aufräumen von Gastown-Caches
+agents.hint.openhands	Überwachung von Agent, Sandbox-Laufzeit & Containern sowie Aufräumen von Logs/Caches
+agents.hint.openclaw	Überwachung von Gateway-Daemon & NanoClaw/ZeroClaw, Aufräumen von Caches & Prüfung von openclaw.json
+agents.hint.vscode	state.vscdb-VACUUM, Aufräumen verwaister workspaceStorage & Prüfung des folderOpen-Task-Hooks
+agents.hint.live_process_tree	Live-Prozesstabelle, CPU/Speicher-Überwachung & Beenden von Anomalien
+# === Hidden Space Insight manual guidance ===
+insights.manual.ios_backups	iOS-Gerätesicherungen in Finder oder Apple Geräte verwalten, um den Verlust persönlicher Sicherungen zu vermeiden.
+insights.manual.steam_library	Nicht genutzte Spiele direkt im Steam-Client deinstallieren.
+insights.manual.orbstack_state	OrbStack-VMs, Images und Volumes in OrbStack prüfen, bevor der Festplattenzustand entfernt wird.
+insights.manual.btrfs_metadata_bloat	Spärliche Btrfs-Metadaten-Chunks sicher über Optimieren -> `opt.storage.btrfs_metadata_balance` (`sudo btrfs balance start -musage=50 /`) zurückgewinnen, nach Bestätigung und Prüfung des Balance-Status.
+insights.manual.generic	Dieses Verzeichnis vor dem Löschen von Dateien manuell prüfen.

@@ -3836,7 +3836,7 @@ fn mount_onboarding_modal<S: GuiHost>(
                             .fill(k.c.layer_02)
                             .border(1.0, k.c.border_muted)
                             .child(
-                                text(pid.title(lang))
+                                text(broomie_i18n::permission_title(lang, pid))
                                     .font(k.ty.small_medium)
                                     .color(k.c.text_base)
                                     .grow(1.0),

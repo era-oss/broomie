@@ -15,6 +15,7 @@ pub mod gui_migrated;
 pub mod gui_ui;
 pub mod gui_views;
 pub mod monitor;
+pub mod permissions;
 pub mod plural;
 pub mod recovery;
 pub mod tools_settings;
@@ -50,6 +51,7 @@ const STANDARD_SLICES: &[&[&str]] = &[
     gui_ui::KEYS,
     gui_migrated::KEYS,
     cli::KEYS,
+    permissions::KEYS,
 ];
 
 const TOTAL_STANDARD_KEYS: usize = concat_slices_len(STANDARD_SLICES);
@@ -116,6 +118,9 @@ pub fn lookup(lang: Language, key: &str) -> Option<&'static str> {
         return Some(v);
     }
     if let Some(v) = disk::lookup(lang, key) {
+        return Some(v);
+    }
+    if let Some(v) = permissions::lookup(lang, key) {
         return Some(v);
     }
     if let Some(v) = monitor::lookup(lang, key) {

@@ -454,6 +454,30 @@ permissions.signing_stabilize_btn	Estabilizar identidad de firma
 permissions.signing_stabilizing	Creando identidad de firma local y volviendo a firmar Broomie.app...
 permissions.signing_stabilized_ok	¡Identidad de firma estabilizada! Reinicia Broomie y vuelve a confirmar los permisos de macOS una vez — las futuras actualizaciones los conservarán.
 permissions.stale_tcc_hint	Si Broomie ya aparece activado en Acceso total al disco, selecciónalo, pulsa − para quitar la entrada obsoleta y vuelve a añadir /Applications/Broomie.app (o ejecuta: tccutil reset All dev.broomie.app).
+permissions.full_disk_access.title	Acceso total al disco
+permissions.full_disk_access.description	Necesario en macOS para inspeccionar y restaurar ~/.Trash, las cachés de Safari, la auditoría TCC y los contenedores protegidos.
+permissions.user_folders.title	Archivos y carpetas (Escritorio/Documentos/Descargas)
+permissions.user_folders.description	Permite que el Limpiador, Space Lens, el buscador de duplicados y la Bóveda accedan al Escritorio, Documentos y Descargas.
+permissions.app_management.title	Gestión de apps
+permissions.app_management.description	Permite que el Desinstalador y el Adelgazador universal de apps actualicen o muevan paquetes en /Applications (macOS).
+permissions.removable_volumes.title	Volúmenes extraíbles y externos
+permissions.removable_volumes.description	Permite que el limpiador de volúmenes externos, Space Lens y la Recuperación accedan a unidades extraíbles.
+permissions.automation.title	Automatización (AppleEvents)
+permissions.automation.description	Permite solicitudes de cierre elegante de apps de macOS en ejecución vía System Events durante la limpieza.
+permissions.accessibility.title	Accesibilidad
+permissions.accessibility.description	Permiso de asistencia opcional en macOS para inspección avanzada de interfaz y ventanas.
+permissions.touchid_sudo.title	Touch ID para acciones de administrador
+permissions.touchid_sudo.description	Configura pam_tid.so en /etc/pam.d/sudo_local para autenticar sudo con Touch ID en macOS.
+permissions.code_signing.title	Identidad de firma de código
+permissions.code_signing.description	Un Developer ID persistente o un certificado local en el llavero mantiene los permisos TCC de macOS entre actualizaciones.
+permissions.helper_service.title	Servicio auxiliar privilegiado
+permissions.helper_service.description	Demonio/servicio broomie-helper opcional (opt-in) para bloqueo de archivos en todo el sistema, nice seguro y telemetría de sensores.
+permissions.admin_elevation.title	Elevación de administrador bajo demanda
+permissions.admin_elevation.description	Se ejecuta sin privilegios por defecto; solo solicita elevación cuando hace falta para cachés del sistema, instantáneas o ajustes.
+permissions.windows_backup_privilege.title	Privilegio de copia de seguridad de Windows (SeBackupPrivilege)
+permissions.windows_backup_privilege.description	Permite recorrer en solo lectura directorios de sistema protegidos y estructuras de recuperación NTFS en Windows.
+permissions.windows_raw_disk_access.title	Acceso a volumen bruto y VSS de Windows
+permissions.windows_raw_disk_access.description	Permite inspeccionar instantáneas de volumen (VSS) de Windows y leer discos físicos/volúmenes en bruto durante la recuperación.
 progress.bar.more_jobs	+{count}
 progress.bar.more_jobs_tooltip	+{count} tareas activas más — abrir Tareas en segundo plano
 progress.bar.done_fmt	Hecho · {label} · {elapsed}
@@ -6626,3 +6650,51 @@ cli.envelope.dry_run_empty	(no se evaluaron candidatos de limpieza)
 cli.envelope.item_eligible	  [ELEGIBLE] {id} ({cat}, {size}) -> {path}
 cli.envelope.item_rejected	  [RECHAZADO] {id} ({cat}, {size}) -> {path} ({reason})
 cli.envelope.revoked	Sobre de política '{id}' revocado.
+# === Supported coding agent hints ===
+agents.hint.claude	Árbol de procesos, seguimiento ACP/sandbox, limpieza de transcripciones obsoletas y caché de plugins, auditoría de ajustes/hooks
+agents.hint.codex	Seguimiento de procesos y ACP, SQLite VACUUM, aviso de inflado de TRACE, auditoría de configuración y autenticación
+agents.hint.opencode	Seguimiento de procesos y worktrees, SQLite VACUUM, limpieza de instantáneas shadow-Git, auditoría de configuración/autenticación
+agents.hint.gemini	Seguimiento de procesos, limpieza de caché temporal, ajustes, auditoría de credenciales MCP y OAuth
+agents.hint.antigravity	Seguimiento de procesos IDE/agente, SQLite VACUUM, limpieza de workspaces huérfanos y grabaciones del navegador
+agents.hint.cursor	Seguimiento IDE/agente y worktrees, SQLite VACUUM de state/chats, cachés y auditoría de mcp.json
+agents.hint.windsurf	Seguimiento de IDE y servidor de lenguaje, SQLite VACUUM, cachés Cascade y auditoría de mcp_config.json
+agents.hint.aider	Seguimiento de procesos y limpieza de cachés de ctags/repo-map (conserva el historial de conversación)
+agents.hint.goose	Seguimiento de CLI y demonio goosed, sessions.db VACUUM, cachés y auditoría de secrets.yaml
+agents.hint.cline	Seguimiento de procesos y worktrees, puntos de control shadow-Git y limpieza de caché de extensiones
+agents.hint.roo	Seguimiento de procesos, puntos de control shadow-Git y limpieza de caché de extensiones
+agents.hint.amp	Seguimiento de procesos, limpieza de caché y registros, y auditoría de permisos de secrets.json
+agents.hint.copilot	Seguimiento de procesos, session-store.db VACUUM, limpieza de caché del CLI y auditoría de configuración MCP
+agents.hint.orca	Seguimiento de procesos y limpieza de caché AppImage/runtime
+agents.hint.droid	Seguimiento de procesos, limpieza de registros/cachés y auditoría de MCP/ajustes/autenticación de Factory
+agents.hint.kiro	Seguimiento de IDE y CLI, SQLite VACUUM, limpieza shadow-Git, auditoría de MCP y hooks
+agents.hint.crush	Seguimiento de procesos y limpieza de caché/registros de Crush
+agents.hint.pi	Seguimiento de procesos, limpieza de registros/cachés y auditoría de autenticación de agente/configuración MCP
+agents.hint.vibe	Seguimiento de CLI y adaptador ACP, limpieza de caché/registros y higiene de configuración/.env
+agents.hint.qwen	Seguimiento de procesos, limpieza de registros/cachés y auditoría de ajustes/credenciales OAuth
+agents.hint.auggie	Seguimiento de procesos, limpieza de registros/cachés y auditoría de permisos de session.json
+agents.hint.kilo	Seguimiento de procesos, puntos de control shadow-Git y limpieza de caché de extensiones
+agents.hint.devin	Seguimiento de procesos, sessions.db SQLite VACUUM y limpieza de registros temporales
+agents.hint.forgecode	Árbol de procesos en vivo, seguimiento de CPU/memoria y eliminación de anomalías
+agents.hint.continue	Seguimiento de CLI/extensión, index.sqlite VACUUM y limpieza de registros/cachés
+agents.hint.plandex	Seguimiento de CLI y demonio plandex-server y eliminación de anomalías
+agents.hint.zed	Seguimiento del proceso de editor/agente y puente ACP, y limpieza de caché/registros de Zed
+agents.hint.trae	Seguimiento de IDE, SQLite VACUUM, workspaces huérfanos, cachés, MCP y hooks
+agents.hint.void	Seguimiento de IDE, state.vscdb SQLite VACUUM, workspaces huérfanos y limpieza de cachés
+agents.hint.junie	Seguimiento del proceso Junie/Matterhorn y limpieza de caché/registros de JetBrains Junie
+agents.hint.warp	Seguimiento de terminal/agente Oz, warp.sqlite VACUUM y limpieza de caché/registros
+agents.hint.claude-desktop	Seguimiento de app y VM Cowork, limpieza de caché de Electron y auditoría de claude_desktop_config.json
+agents.hint.conductor	Seguimiento del orquestador multiagente y workspaces, y limpieza de caché/registros de la app
+agents.hint.superset	Seguimiento de orquestador y worktrees, y limpieza de caché/registros de Superset
+agents.hint.claude-squad	Seguimiento de orquestador y worktrees, y limpieza de caché/registros de Claude Squad
+agents.hint.vibe-kanban	Seguimiento de orquestador y worktrees, y limpieza de caché/registros de Vibe Kanban
+agents.hint.gastown	Seguimiento de orquestador y worktrees, y limpieza de caché de Gastown
+agents.hint.openhands	Seguimiento de agente, runtime sandbox y contenedores, además de limpieza de registros/cachés
+agents.hint.openclaw	Seguimiento del demonio de pasarela y NanoClaw/ZeroClaw, limpieza de cachés y auditoría de openclaw.json
+agents.hint.vscode	state.vscdb VACUUM, limpieza de workspaceStorage huérfanos y auditoría del hook de tarea folderOpen
+agents.hint.live_process_tree	Árbol de procesos en vivo, seguimiento de CPU/memoria y eliminación de anomalías
+# === Hidden Space Insight manual guidance ===
+insights.manual.ios_backups	Gestiona las copias de seguridad de dispositivos iOS en Finder o Apple Dispositivos para evitar perder copias personales.
+insights.manual.steam_library	Desinstala los juegos sin usar directamente desde el cliente de Steam.
+insights.manual.orbstack_state	Inspecciona las VM, imágenes y volúmenes de OrbStack dentro de OrbStack antes de eliminar el estado del disco.
+insights.manual.btrfs_metadata_bloat	Recupera de forma segura los chunks dispersos de metadatos Btrfs desde Optimizar -> `opt.storage.btrfs_metadata_balance` (`sudo btrfs balance start -musage=50 /`) tras confirmar y comprobar el estado del balance.
+insights.manual.generic	Revisa este directorio manualmente antes de eliminar archivos.

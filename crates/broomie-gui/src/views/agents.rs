@@ -2508,7 +2508,7 @@ fn matches_supported_agent_query(
     if query.is_empty() {
         return true;
     }
-    let hint = lang.pick(&entry.agent.hint_en, &entry.agent.hint_vi);
+    let hint = tr(lang, &entry.agent.hint_key);
     let category = tr(lang, entry.agent.category.i18n_key());
     let status = tr(lang, entry.status.i18n_key());
     let caps: String = entry
@@ -2579,7 +2579,7 @@ fn render_supported_agent_card(
         ),
     };
 
-    let hint = lang.pick(&agent.hint_en, &agent.hint_vi);
+    let hint = tr(lang, &agent.hint_key);
 
     let header = row()
         .w_full()

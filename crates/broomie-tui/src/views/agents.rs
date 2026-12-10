@@ -446,9 +446,7 @@ fn render_inspector_pane(
                 .iter()
                 .map(|c| tr(state.language, c.i18n_key()))
                 .collect();
-            let hint = state
-                .language
-                .pick(entry.agent.hint_en.as_str(), entry.agent.hint_vi.as_str());
+            let hint = tr(state.language, &entry.agent.hint_key);
             let stats_line = tr_args(
                 state.language,
                 "tui.agents.running_storage_entries",

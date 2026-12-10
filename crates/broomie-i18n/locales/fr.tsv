@@ -2815,6 +2815,30 @@ permissions.signing_stabilize_btn	Stabiliser l'identité de signature
 permissions.signing_stabilizing	Création de l'identité de signature locale et re-signature de Broomie.app...
 permissions.signing_stabilized_ok	Identité de signature stabilisée ! Redémarrez Broomie et reconfirmez les permissions macOS une fois — les futures mises à jour intégrées les conserveront.
 permissions.stale_tcc_hint	Si Broomie apparaît déjà activé dans Accès complet au disque, sélectionnez-le, cliquez sur − pour supprimer l'entrée obsolète, puis rajoutez /Applications/Broomie.app (ou exécutez : tccutil reset All dev.broomie.app).
+permissions.full_disk_access.title	Accès complet au disque
+permissions.full_disk_access.description	Requis sous macOS pour inspecter et restaurer ~/.Trash, les caches Safari, l'audit TCC et les conteneurs protégés.
+permissions.user_folders.title	Fichiers et dossiers (Bureau/Documents/Téléchargements)
+permissions.user_folders.description	Autorise le Nettoyeur, Space Lens, la recherche de doublons et le Coffre à accéder au Bureau, aux Documents et aux Téléchargements.
+permissions.app_management.title	Gestion des apps
+permissions.app_management.description	Autorise le Désinstalleur et l'Allègement universel d'apps à mettre à jour ou déplacer des bundles dans /Applications (macOS).
+permissions.removable_volumes.title	Volumes amovibles et externes
+permissions.removable_volumes.description	Autorise le nettoyage des volumes externes, Space Lens et la Récupération à accéder aux disques amovibles.
+permissions.automation.title	Automatisation (AppleEvents)
+permissions.automation.description	Autorise des demandes de fermeture en douceur des apps macOS en cours d'exécution via System Events pendant le nettoyage.
+permissions.accessibility.title	Accessibilité
+permissions.accessibility.description	Autorisation d'assistance macOS facultative pour l'inspection avancée de l'interface et des fenêtres.
+permissions.touchid_sudo.title	Touch ID pour les actions d'administrateur
+permissions.touchid_sudo.description	Configure pam_tid.so dans /etc/pam.d/sudo_local pour l'authentification par Touch ID sur sudo macOS.
+permissions.code_signing.title	Identité de signature de code
+permissions.code_signing.description	Un Developer ID persistant ou un certificat local dans le trousseau préserve les autorisations TCC macOS lors des mises à jour.
+permissions.helper_service.title	Service d'assistance privilégié
+permissions.helper_service.description	Démon/service broomie-helper facultatif (opt-in) pour le verrouillage de fichiers à l'échelle du système, un nice sûr et la télémétrie des capteurs.
+permissions.admin_elevation.title	Élévation administrateur à la demande
+permissions.admin_elevation.description	S'exécute sans privilèges par défaut ; ne demande une élévation qu'au besoin pour les caches système, les instantanés ou le réglage.
+permissions.windows_backup_privilege.title	Privilège de sauvegarde Windows (SeBackupPrivilege)
+permissions.windows_backup_privilege.description	Permet un parcours en lecture seule des répertoires système protégés et des structures de récupération NTFS sous Windows.
+permissions.windows_raw_disk_access.title	Accès volume brut et VSS Windows
+permissions.windows_raw_disk_access.description	Autorise l'inspection des clichés instantanés de volume Windows (VSS) et les lectures brutes de disque physique/volume pendant la récupération.
 progress.bar.more_jobs	+{count}
 progress.bar.more_jobs_tooltip	+{count} autres tâches actives — ouvrir les tâches d'arrière-plan
 progress.bar.done_fmt	Terminé · {label} · {elapsed}
@@ -6626,3 +6650,51 @@ tui_m.envelope.listed_status	Enveloppes de politique : {count} ({mode})
 tui_m.envelope.dry_run_status	Simulation enveloppe '{id}' : {eligible}/{candidates} éligibles ({remaining} restant)
 tui_m.envelope.revoked_status	Enveloppe de politique '{id}' révoquée
 tui_m.envelope.reclaimed_today	Récupéré aujourd'hui : {bytes}
+# === Supported coding agent hints ===
+agents.hint.claude	Arborescence des processus, suivi ACP/sandbox, nettoyage des transcriptions obsolètes et du cache des plugins, audit des réglages/hooks
+agents.hint.codex	Suivi des processus et ACP, SQLite VACUUM, alerte de gonflement TRACE, audit de la configuration et de l'authentification
+agents.hint.opencode	Suivi des processus et worktrees, SQLite VACUUM, nettoyage des instantanés shadow-Git, audit de la configuration/authentification
+agents.hint.gemini	Suivi des processus, nettoyage du cache temporaire, réglages, audit des identifiants MCP et OAuth
+agents.hint.antigravity	Suivi des processus IDE/agent, SQLite VACUUM, nettoyage des workspaces orphelins et des enregistrements de navigateur
+agents.hint.cursor	Suivi IDE/agent et worktrees, SQLite VACUUM state/chats, caches et audit de mcp.json
+agents.hint.windsurf	Suivi IDE et serveur de langage, SQLite VACUUM, caches Cascade et audit de mcp_config.json
+agents.hint.aider	Suivi des processus et nettoyage des caches ctags/repo-map (l'historique de conversation est préservé)
+agents.hint.goose	Suivi du CLI et du démon goosed, sessions.db VACUUM, caches et audit de secrets.yaml
+agents.hint.cline	Suivi des processus et worktrees, points de contrôle shadow-Git et nettoyage du cache des extensions
+agents.hint.roo	Suivi des processus, points de contrôle shadow-Git et nettoyage du cache des extensions
+agents.hint.amp	Suivi des processus, nettoyage du cache et des journaux, et audit des permissions de secrets.json
+agents.hint.copilot	Suivi des processus, session-store.db VACUUM, nettoyage du cache CLI et audit de la configuration MCP
+agents.hint.orca	Suivi des processus et nettoyage du cache AppImage/runtime
+agents.hint.droid	Suivi des processus, nettoyage des journaux/caches, et audit MCP/réglages/authentification Factory
+agents.hint.kiro	Suivi IDE et CLI, SQLite VACUUM, nettoyage shadow-Git, audit MCP et hooks
+agents.hint.crush	Suivi des processus et nettoyage du cache/journaux Crush
+agents.hint.pi	Suivi des processus, nettoyage des journaux/caches, et audit de l'authentification agent/configuration MCP
+agents.hint.vibe	Suivi du CLI et de l'adaptateur ACP, nettoyage cache/journaux, et hygiène de la configuration/.env
+agents.hint.qwen	Suivi des processus, nettoyage des journaux/caches, et audit des réglages/identifiants OAuth
+agents.hint.auggie	Suivi des processus, nettoyage des journaux/caches, et audit des permissions de session.json
+agents.hint.kilo	Suivi des processus, points de contrôle shadow-Git et nettoyage du cache des extensions
+agents.hint.devin	Suivi des processus, sessions.db SQLite VACUUM et nettoyage des journaux temporaires
+agents.hint.forgecode	Arborescence de processus en direct, suivi CPU/mémoire et élimination des anomalies
+agents.hint.continue	Suivi CLI/extension, index.sqlite VACUUM et nettoyage des journaux/caches
+agents.hint.plandex	Suivi du CLI et du démon plandex-server et élimination des anomalies
+agents.hint.zed	Suivi du processus éditeur/agent et du pont ACP, et nettoyage du cache/journaux Zed
+agents.hint.trae	Suivi IDE, SQLite VACUUM, workspaces orphelins, caches, MCP et hooks
+agents.hint.void	Suivi IDE, state.vscdb SQLite VACUUM, workspaces orphelins et nettoyage des caches
+agents.hint.junie	Suivi du processus Junie/Matterhorn et nettoyage du cache/journaux JetBrains Junie
+agents.hint.warp	Suivi du terminal/agent Oz, warp.sqlite VACUUM et nettoyage du cache/journaux
+agents.hint.claude-desktop	Suivi de l'application et de la VM Cowork, nettoyage du cache Electron et audit de claude_desktop_config.json
+agents.hint.conductor	Suivi de l'orchestrateur multi-agents et des workspaces, et nettoyage du cache/journaux de l'application
+agents.hint.superset	Suivi de l'orchestrateur et des worktrees, et nettoyage du cache/journaux Superset
+agents.hint.claude-squad	Suivi de l'orchestrateur et des worktrees, et nettoyage du cache/journaux Claude Squad
+agents.hint.vibe-kanban	Suivi de l'orchestrateur et des worktrees, et nettoyage du cache/journaux Vibe Kanban
+agents.hint.gastown	Suivi de l'orchestrateur et des worktrees, et nettoyage du cache Gastown
+agents.hint.openhands	Suivi de l'agent, du runtime sandbox et des conteneurs, plus nettoyage des journaux/caches
+agents.hint.openclaw	Suivi du démon passerelle et de NanoClaw/ZeroClaw, nettoyage des caches et audit de openclaw.json
+agents.hint.vscode	state.vscdb VACUUM, nettoyage des workspaceStorage orphelins et audit du hook de tâche folderOpen
+agents.hint.live_process_tree	Arborescence de processus en direct, suivi CPU/mémoire et élimination des anomalies
+# === Hidden Space Insight manual guidance ===
+insights.manual.ios_backups	Gérer les sauvegardes d'appareils iOS dans le Finder ou Apple Appareils afin d'éviter de perdre des sauvegardes personnelles.
+insights.manual.steam_library	Désinstaller les jeux inutilisés directement depuis le client Steam.
+insights.manual.orbstack_state	Inspecter les VM, images et volumes OrbStack dans OrbStack avant de supprimer l'état du disque.
+insights.manual.btrfs_metadata_bloat	Récupérer les chunks de métadonnées Btrfs clairsemés en toute sécurité via Optimiser -> `opt.storage.btrfs_metadata_balance` (`sudo btrfs balance start -musage=50 /`) après confirmation et vérification de l'état du balance.
+insights.manual.generic	Examiner ce répertoire manuellement avant de supprimer des fichiers.

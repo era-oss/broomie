@@ -454,6 +454,30 @@ permissions.signing_stabilize_btn	固定签名身份
 permissions.signing_stabilizing	正在创建本地代码签名身份并重新签名 Broomie.app...
 permissions.signing_stabilized_ok	签名身份已固定！请重启 Broomie 并重新确认一次 macOS 权限 — 后续应用内更新将保留这些权限。
 permissions.stale_tcc_hint	如果 Broomie 在“完全磁盘访问权限”中已显示为启用，请选中它，点击 − 移除失效条目，然后重新添加 /Applications/Broomie.app（或运行：tccutil reset All dev.broomie.app）。
+permissions.full_disk_access.title	完全磁盘访问权限
+permissions.full_disk_access.description	在 macOS 上需要此项权限来检查/恢复 ~/.Trash、Safari 缓存、TCC 审计以及受保护的容器。
+permissions.user_folders.title	文件与文件夹（桌面/文稿/下载）
+permissions.user_folders.description	允许清理器、Space Lens、重复文件查找和保管库访问桌面、文稿和下载。
+permissions.app_management.title	App 管理
+permissions.app_management.description	允许卸载器和通用 App 精简工具更新或移除 /Applications 中的应用程序包（macOS）。
+permissions.removable_volumes.title	可移动与外部卷
+permissions.removable_volumes.description	允许外置卷清理器、Space Lens 和恢复功能访问可移动驱动器。
+permissions.automation.title	自动化（AppleEvents）
+permissions.automation.description	允许清理期间通过 System Events 向正在运行的 macOS 应用发送温和的退出请求。
+permissions.accessibility.title	辅助功能
+permissions.accessibility.description	macOS 上用于高级界面/窗口检查的可选辅助权限。
+permissions.touchid_sudo.title	管理员操作使用 Touch ID
+permissions.touchid_sudo.description	在 /etc/pam.d/sudo_local 中配置 pam_tid.so，以便在 macOS 的 sudo 中使用 Touch ID 身份验证。
+permissions.code_signing.title	代码签名身份
+permissions.code_signing.description	持久的 Developer ID 或本地钥匙串证书可在更新后保持 macOS TCC 权限不变。
+permissions.helper_service.title	特权辅助服务
+permissions.helper_service.description	可选的 broomie-helper 守护进程/服务，用于全系统文件锁、安全 nice 和传感器遥测。
+permissions.admin_elevation.title	按需管理员提权
+permissions.admin_elevation.description	默认以非特权权限运行；仅在需要处理系统缓存、快照或调优时才请求提权。
+permissions.windows_backup_privilege.title	Windows 备份特权（SeBackupPrivilege）
+permissions.windows_backup_privilege.description	允许在 Windows 上以只读方式遍历受保护的系统目录和 NTFS 恢复结构。
+permissions.windows_raw_disk_access.title	Windows 原始卷与 VSS 访问
+permissions.windows_raw_disk_access.description	允许在恢复期间检查 Windows 卷影复制（VSS）并读取原始物理/卷数据。
 progress.bar.more_jobs	+{count}
 progress.bar.more_jobs_tooltip	还有 +{count} 个活动任务 — 打开后台任务面板
 progress.bar.done_fmt	已完成 · {label} · {elapsed}
@@ -6626,3 +6650,51 @@ cli.envelope.dry_run_empty	（未评估任何清理候选项目）
 cli.envelope.item_eligible	  [符合条件] {id} ({cat}, {size}) -> {path}
 cli.envelope.item_rejected	  [已拒绝] {id} ({cat}, {size}) -> {path} ({reason})
 cli.envelope.revoked	已吊销策略信封 '{id}'。
+# === Supported coding agent hints ===
+agents.hint.claude	进程树、ACP/沙箱跟踪、过期会话记录与插件缓存清理、设置/钩子审计
+agents.hint.codex	进程与 ACP 跟踪、SQLite VACUUM、TRACE 膨胀预警、配置与认证审计
+agents.hint.opencode	进程与 worktree 跟踪、SQLite VACUUM、shadow-Git 快照清理、配置/认证审计
+agents.hint.gemini	进程监控、临时缓存清理、设置、MCP 与 OAuth 凭据审计
+agents.hint.antigravity	IDE/Agent 进程监控、SQLite VACUUM、孤立工作区与浏览器录制清理
+agents.hint.cursor	IDE/Agent 与 worktree 监控、state/chats 的 SQLite VACUUM、缓存与 mcp.json 审计
+agents.hint.windsurf	IDE 与语言服务器监控、SQLite VACUUM、Cascade 缓存与 mcp_config.json 审计
+agents.hint.aider	进程监控与 ctags/仓库映射缓存清理（保留对话历史）
+agents.hint.goose	CLI 与 goosed 守护进程监控、sessions.db VACUUM、缓存与 secrets.yaml 审计
+agents.hint.cline	进程与 worktree 跟踪、shadow-Git 任务检查点与扩展缓存清理
+agents.hint.roo	进程监控、shadow-Git 任务检查点与扩展缓存清理
+agents.hint.amp	进程监控、缓存与日志清理、secrets.json 权限审计
+agents.hint.copilot	进程监控、session-store.db VACUUM、CLI 缓存清理与 MCP 配置审计
+agents.hint.orca	进程监控与 AppImage/运行时缓存清理
+agents.hint.droid	进程监控、日志/缓存清理、Factory MCP/设置/认证审计
+agents.hint.kiro	IDE 与 CLI 监控、SQLite VACUUM、shadow-Git 清理、MCP 与钩子审计
+agents.hint.crush	进程监控与 Crush 缓存/日志清理
+agents.hint.pi	进程监控、日志/缓存清理、Agent 认证/MCP 配置审计
+agents.hint.vibe	CLI 与 ACP 适配器监控、缓存/日志清理、配置/.env 卫生审计
+agents.hint.qwen	进程监控、日志/缓存清理、设置/OAuth 凭据审计
+agents.hint.auggie	进程监控、日志/缓存清理、session.json 权限审计
+agents.hint.kilo	进程监控、shadow-Git 任务检查点与扩展缓存清理
+agents.hint.devin	进程监控、sessions.db 的 SQLite VACUUM 与临时日志清理
+agents.hint.forgecode	实时进程树、CPU/内存跟踪与异常进程回收
+agents.hint.continue	CLI/扩展监控、index.sqlite VACUUM 与日志/缓存清理
+agents.hint.plandex	CLI 与 plandex-server 守护进程监控与异常进程回收
+agents.hint.zed	编辑器/Agent 进程与 ACP 桥接监控、Zed 缓存/日志清理
+agents.hint.trae	IDE 监控、SQLite VACUUM、孤立工作区、缓存、MCP 与钩子审计
+agents.hint.void	IDE 监控、state.vscdb 的 SQLite VACUUM、孤立工作区与缓存清理
+agents.hint.junie	Junie/Matterhorn 进程监控与 JetBrains Junie 缓存/日志清理
+agents.hint.warp	终端/Oz Agent 监控、warp.sqlite VACUUM 与缓存/日志清理
+agents.hint.claude-desktop	应用与 Cowork VM 监控、Electron 缓存清理与 claude_desktop_config.json 审计
+agents.hint.conductor	多 Agent 编排器与工作区监控、应用缓存/日志清理
+agents.hint.superset	编排器与 worktree 监控、Superset 缓存/日志清理
+agents.hint.claude-squad	编排器与 worktree 监控、Claude Squad 缓存/日志清理
+agents.hint.vibe-kanban	编排器与 worktree 监控、Vibe Kanban 缓存/日志清理
+agents.hint.gastown	编排器与 worktree 监控、Gastown 缓存清理
+agents.hint.openhands	Agent、沙箱运行时与容器监控，以及日志/缓存清理
+agents.hint.openclaw	网关守护进程与 NanoClaw/ZeroClaw 监控、缓存清理与 openclaw.json 审计
+agents.hint.vscode	state.vscdb VACUUM、孤立 workspaceStorage 清理与 folderOpen 任务钩子审计
+agents.hint.live_process_tree	实时进程树、CPU/内存跟踪与异常进程回收
+# === Hidden Space Insight manual guidance ===
+insights.manual.ios_backups	请在访达或 Apple 设备中管理 iOS 设备备份，以免丢失个人备份。
+insights.manual.steam_library	请直接在 Steam 客户端中卸载不再使用的游戏。
+insights.manual.orbstack_state	删除磁盘状态前，请先在 OrbStack 中检查其虚拟机、镜像和卷。
+insights.manual.btrfs_metadata_bloat	确认并检查平衡状态后，可通过优化 -> `opt.storage.btrfs_metadata_balance`（`sudo btrfs balance start -musage=50 /`）安全回收稀疏的 Btrfs 元数据块。
+insights.manual.generic	删除文件前请先手动检查此目录。

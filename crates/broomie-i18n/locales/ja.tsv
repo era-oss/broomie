@@ -453,6 +453,30 @@ permissions.signing_stabilize_btn	署名 ID を安定化
 permissions.signing_stabilizing	ローカルコード署名 ID を作成し Broomie.app を再署名中...
 permissions.signing_stabilized_ok	署名 ID が安定化されました！Broomie を再起動して macOS 権限を一度再確認すれば、今後のアプリ内アップデートでも権限が維持されます。
 permissions.stale_tcc_hint	フルディスクアクセスで Broomie がすでに有効になっている場合は、選択して「−」をクリックして古い項目を削除し、/Applications/Broomie.app を再追加してください（または `tccutil reset All dev.broomie.app` を実行）。
+permissions.full_disk_access.title	フルディスクアクセス
+permissions.full_disk_access.description	macOS で ~/.Trash、Safari のキャッシュ、TCC 監査、保護されたコンテナを検査・復元するために必要です。
+permissions.user_folders.title	ファイルとフォルダ (デスクトップ/書類/ダウンロード)
+permissions.user_folders.description	クリーナー、Space Lens、重複ファイル検索、Vault がデスクトップ、書類、ダウンロードにアクセスできるようにします。
+permissions.app_management.title	App 管理
+permissions.app_management.description	アンインストーラーとユニバーサル App スリマーが /Applications 内のバンドルを更新またはゴミ箱へ移動できるようにします (macOS)。
+permissions.removable_volumes.title	リムーバブル & 外付けボリューム
+permissions.removable_volumes.description	外付けボリュームクリーナー、Space Lens、リカバリーがリムーバブルドライブにアクセスできるようにします。
+permissions.automation.title	オートメーション (AppleEvents)
+permissions.automation.description	クリーンアップ時に System Events 経由で実行中の macOS アプリへ正常終了要求を送れるようにします。
+permissions.accessibility.title	アクセシビリティ
+permissions.accessibility.description	高度な UI/ウィンドウ検査のための任意の macOS 支援権限です。
+permissions.touchid_sudo.title	管理者操作のための Touch ID
+permissions.touchid_sudo.description	macOS の sudo で Touch ID 認証を使えるよう、/etc/pam.d/sudo_local に pam_tid.so を設定します。
+permissions.code_signing.title	コード署名 ID
+permissions.code_signing.description	永続的な Developer ID またはローカルキーチェーン証明書により、macOS の TCC 権限がアップデート後も維持されます。
+permissions.helper_service.title	特権ヘルパーサービス
+permissions.helper_service.description	システム全体のファイルロック、安全な nice 調整、センサーテレメトリのための任意のオプトイン broomie-helper デーモン/サービスです。
+permissions.admin_elevation.title	オンデマンドの管理者昇格
+permissions.admin_elevation.description	既定では非特権で動作し、システムキャッシュ、スナップショット、チューニングに限り必要時に昇格を要求します。
+permissions.windows_backup_privilege.title	Windows バックアップ特権 (SeBackupPrivilege)
+permissions.windows_backup_privilege.description	Windows で保護されたシステムディレクトリと NTFS 復元構造を読み取り専用で走査できるようにします。
+permissions.windows_raw_disk_access.title	Windows 生ボリューム & VSS アクセス
+permissions.windows_raw_disk_access.description	リカバリー時に Windows のボリュームシャドウコピー (VSS) 検査と物理/ボリュームの生読み取りを許可します。
 progress.bar.more_jobs	+{count}
 progress.bar.more_jobs_tooltip	+他 {count} 件のアクティブジョブ — バックグラウンドジョブを開く
 progress.bar.done_fmt	完了 · {label} · {elapsed}
@@ -6625,3 +6649,51 @@ cli.envelope.dry_run_empty	（評価されたクリーンアップ候補はあ�
 cli.envelope.item_eligible	  [適格] {id}（{cat}、{size}）-> {path}
 cli.envelope.item_rejected	  [拒否] {id}（{cat}、{size}）-> {path}（{reason}）
 cli.envelope.revoked	ポリシーエンベロープ '{id}' を失効させました。
+# === Supported coding agent hints ===
+agents.hint.claude	プロセスツリー、ACP/サンドボックス追跡、古いトランスクリプトとプラグインキャッシュの整理、設定/フックの監査
+agents.hint.codex	プロセスと ACP の追跡、SQLite VACUUM、TRACE 肥大化の警告、設定と認証の監査
+agents.hint.opencode	プロセスと worktree の追跡、SQLite VACUUM、shadow-Git スナップショットの整理、設定/認証の監査
+agents.hint.gemini	プロセス監視、一時キャッシュの整理、設定、MCP と OAuth 認証情報の監査
+agents.hint.antigravity	IDE/エージェントプロセスの監視、SQLite VACUUM、孤立したワークスペースとブラウザ記録の整理
+agents.hint.cursor	IDE/エージェントと worktree の監視、state/chats の SQLite VACUUM、キャッシュと mcp.json の監査
+agents.hint.windsurf	IDE と言語サーバーの監視、SQLite VACUUM、Cascade キャッシュと mcp_config.json の監査
+agents.hint.aider	プロセス監視と ctags/リポジトリマップキャッシュの整理（会話履歴は保持）
+agents.hint.goose	CLI と goosed デーモンの監視、sessions.db の VACUUM、キャッシュと secrets.yaml の監査
+agents.hint.cline	プロセスと worktree の追跡、shadow-Git タスクチェックポイントと拡張機能キャッシュの整理
+agents.hint.roo	プロセス監視、shadow-Git タスクチェックポイントと拡張機能キャッシュの整理
+agents.hint.amp	プロセス監視、キャッシュとログの整理、secrets.json 権限の監査
+agents.hint.copilot	プロセス監視、session-store.db の VACUUM、CLI キャッシュの整理と MCP 設定の監査
+agents.hint.orca	プロセス監視と AppImage/ランタイムキャッシュの整理
+agents.hint.droid	プロセス監視、ログ/キャッシュの整理、Factory の MCP/設定/認証の監査
+agents.hint.kiro	IDE と CLI の監視、SQLite VACUUM、shadow-Git の整理、MCP とフックの監査
+agents.hint.crush	プロセス監視と Crush のキャッシュ/ログ整理
+agents.hint.pi	プロセス監視、ログ/キャッシュの整理、エージェント認証/MCP 設定の監査
+agents.hint.vibe	CLI と ACP アダプターの監視、キャッシュ/ログの整理、設定/.env の衛生監査
+agents.hint.qwen	プロセス監視、ログ/キャッシュの整理、設定/OAuth 認証情報の監査
+agents.hint.auggie	プロセス監視、ログ/キャッシュの整理、session.json 権限の監査
+agents.hint.kilo	プロセス監視、shadow-Git タスクチェックポイントと拡張機能キャッシュの整理
+agents.hint.devin	プロセス監視、sessions.db の SQLite VACUUM と一時ログの整理
+agents.hint.forgecode	実行中のプロセスツリー、CPU/メモリ追跡、異常プロセスの終了
+agents.hint.continue	CLI/拡張機能の監視、index.sqlite の VACUUM、ログ/キャッシュの整理
+agents.hint.plandex	CLI と plandex-server デーモンの監視、異常プロセスの終了
+agents.hint.zed	エディター/エージェントプロセスと ACP ブリッジの監視、Zed のキャッシュ/ログ整理
+agents.hint.trae	IDE の監視、SQLite VACUUM、孤立ワークスペース、キャッシュ、MCP とフックの監査
+agents.hint.void	IDE の監視、state.vscdb の SQLite VACUUM、孤立ワークスペースとキャッシュの整理
+agents.hint.junie	Junie/Matterhorn プロセスの監視と JetBrains Junie のキャッシュ/ログ整理
+agents.hint.warp	ターミナル/Oz エージェントの監視、warp.sqlite の VACUUM、キャッシュ/ログの整理
+agents.hint.claude-desktop	アプリと Cowork VM の監視、Electron キャッシュの整理、claude_desktop_config.json の監査
+agents.hint.conductor	マルチエージェントオーケストレーターとワークスペースの監視、アプリのキャッシュ/ログ整理
+agents.hint.superset	オーケストレーターと worktree の監視、Superset のキャッシュ/ログ整理
+agents.hint.claude-squad	オーケストレーターと worktree の監視、Claude Squad のキャッシュ/ログ整理
+agents.hint.vibe-kanban	オーケストレーターと worktree の監視、Vibe Kanban のキャッシュ/ログ整理
+agents.hint.gastown	オーケストレーターと worktree の監視、Gastown のキャッシュ整理
+agents.hint.openhands	エージェント、サンドボックスランタイム、コンテナの監視とログ/キャッシュの整理
+agents.hint.openclaw	ゲートウェイデーモンと NanoClaw/ZeroClaw の監視、キャッシュ整理と openclaw.json の監査
+agents.hint.vscode	state.vscdb の VACUUM、孤立した workspaceStorage の整理、folderOpen タスクフックの監査
+agents.hint.live_process_tree	実行中のプロセスツリー、CPU/メモリ追跡、異常プロセスの終了
+# === Hidden Space Insight manual guidance ===
+insights.manual.ios_backups	個人用バックアップを失わないよう、iOS デバイスのバックアップは Finder または Apple デバイスで管理してください。
+insights.manual.steam_library	未使用のゲームは Steam クライアントから直接アンインストールしてください。
+insights.manual.orbstack_state	ディスク状態を削除する前に、OrbStack 内で VM、イメージ、ボリュームを確認してください。
+insights.manual.btrfs_metadata_bloat	確認と balance 状態のチェック後、最適化 -> `opt.storage.btrfs_metadata_balance`（`sudo btrfs balance start -musage=50 /`）から疎な Btrfs メタデータチャンクを安全に回収します。
+insights.manual.generic	ファイルを削除する前に、このディレクトリを手動で確認してください。

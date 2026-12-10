@@ -6,6 +6,7 @@ pub mod locales;
 pub mod plural;
 pub mod tables;
 
+use broomie_platform::permissions::PermissionId;
 pub use broomie_platform::{Language, detect_system_language};
 pub use format::{
     LocaleInteger, format_bytes, format_compact_bytes, format_date, format_datetime,
@@ -154,6 +155,56 @@ pub fn tr_args(lang: Language, key: &str, args: &[&str]) -> String {
 #[must_use]
 pub fn tr_pick<'a>(lang: Language, en: &'a str, vi: &'a str) -> &'a str {
     lang.pick(en, vi)
+}
+
+/// Standard-table key holding the localized title for a system permission.
+#[must_use]
+pub const fn permission_title_key(id: PermissionId) -> &'static str {
+    match id {
+        PermissionId::FullDiskAccess => "permissions.full_disk_access.title",
+        PermissionId::UserFolders => "permissions.user_folders.title",
+        PermissionId::AppManagement => "permissions.app_management.title",
+        PermissionId::RemovableVolumes => "permissions.removable_volumes.title",
+        PermissionId::Automation => "permissions.automation.title",
+        PermissionId::Accessibility => "permissions.accessibility.title",
+        PermissionId::TouchIdSudo => "permissions.touchid_sudo.title",
+        PermissionId::CodeSigning => "permissions.code_signing.title",
+        PermissionId::HelperService => "permissions.helper_service.title",
+        PermissionId::AdminElevation => "permissions.admin_elevation.title",
+        PermissionId::WindowsBackupPrivilege => "permissions.windows_backup_privilege.title",
+        PermissionId::WindowsRawDiskAccess => "permissions.windows_raw_disk_access.title",
+    }
+}
+
+/// Standard-table key holding the localized explanation for a system permission.
+#[must_use]
+pub const fn permission_description_key(id: PermissionId) -> &'static str {
+    match id {
+        PermissionId::FullDiskAccess => "permissions.full_disk_access.description",
+        PermissionId::UserFolders => "permissions.user_folders.description",
+        PermissionId::AppManagement => "permissions.app_management.description",
+        PermissionId::RemovableVolumes => "permissions.removable_volumes.description",
+        PermissionId::Automation => "permissions.automation.description",
+        PermissionId::Accessibility => "permissions.accessibility.description",
+        PermissionId::TouchIdSudo => "permissions.touchid_sudo.description",
+        PermissionId::CodeSigning => "permissions.code_signing.description",
+        PermissionId::HelperService => "permissions.helper_service.description",
+        PermissionId::AdminElevation => "permissions.admin_elevation.description",
+        PermissionId::WindowsBackupPrivilege => "permissions.windows_backup_privilege.description",
+        PermissionId::WindowsRawDiskAccess => "permissions.windows_raw_disk_access.description",
+    }
+}
+
+/// Localized display title for a system permission row in any supported language.
+#[must_use]
+pub fn permission_title(lang: Language, id: PermissionId) -> &'static str {
+    tr(lang, permission_title_key(id))
+}
+
+/// Localized explanation of why Broomie needs a system permission, in any supported language.
+#[must_use]
+pub fn permission_description(lang: Language, id: PermissionId) -> &'static str {
+    tr(lang, permission_description_key(id))
 }
 
 /// Cycles to the next UI [`Language`].

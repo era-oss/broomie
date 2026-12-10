@@ -41,8 +41,13 @@ fn catalog_is_strictly_synced_with_agent_signatures_and_cleaners() {
             entry.display_name
         );
         assert!(!entry.capabilities.is_empty(), "{}", entry.id);
-        assert!(!entry.hint_en.trim().is_empty(), "{}", entry.id);
-        assert!(!entry.hint_vi.trim().is_empty(), "{}", entry.id);
+        assert!(!entry.hint_key.trim().is_empty(), "{}", entry.id);
+        assert!(
+            entry.hint_key.starts_with("agents.hint."),
+            "{} hint_key must be an agents.hint.* i18n key, got {:?}",
+            entry.id,
+            entry.hint_key
+        );
     }
 
     let by_id: HashMap<&str, _> = catalog.iter().map(|c| (c.id.as_str(), c)).collect();

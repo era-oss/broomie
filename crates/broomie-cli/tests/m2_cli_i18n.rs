@@ -572,3 +572,79 @@ fn cli_pluralization_and_locale_formatting() {
     );
     assert!(!hex1024_vi_s.contains("(s)"));
 }
+
+/// `broomie-core` carries stable i18n keys instead of translated strings (it cannot depend on
+/// `broomie-i18n`), so every catalogued hint key must exist in every supported language or the
+/// GUI/TUI agent list silently renders a "Unknown" sentinel.
+#[test]
+fn supported_agent_hint_keys_resolve_in_all_seven_languages() {
+    use broomie_i18n::{Language, has_key, tr};
+
+    let catalog = broomie_core::supported_coding_agents_catalog();
+    assert!(!catalog.is_empty(), "agent catalog must not be empty");
+
+    for agent in &catalog {
+        assert!(
+            has_key(&agent.hint_key),
+            "agent {:?} hint_key {:?} is not registered in broomie-i18n",
+            agent.id,
+            agent.hint_key
+        );
+        for lang in Language::ALL {
+            let resolved = tr(lang, &agent.hint_key);
+            assert!(
+                !resolved.trim().is_empty(),
+                "agent {:?} hint_key {:?} resolved empty for {lang:?}",
+                agent.id,
+                agent.hint_key
+            );
+            assert_ne!(
+                resolved, "Unknown",
+                "agent {:?} hint_key {:?} is missing an {lang:?} translation",
+                agent.id, agent.hint_key
+            );
+        }
+    }
+}
+
+/// `hidden_insights` guidance carries stable keys for the same reason as the agent catalog, and a
+/// missing locale row would surface as the "Unknown" sentinel in Disk -> Hidden Space.
+#[test]
+fn hidden_space_insight_note_keys_resolve_in_all_seven_languages() {
+    use broomie_core::HiddenSpaceInsightGuidance;
+    use broomie_core::analyzer::HiddenSpaceInsight;
+    use broomie_i18n::{Language, has_key, tr};
+
+    let ids = [
+        "ios_backups",
+        "steam_library",
+        "orbstack_state",
+        "btrfs_metadata_bloat",
+        "an_unclassified_insight",
+    ];
+    for id in ids {
+        let insight = HiddenSpaceInsight {
+            id: id.to_string(),
+            label: "probe".to_string(),
+            path: std::path::PathBuf::from("/tmp/probe"),
+            size_bytes: 1024,
+            hint: "probe".to_string(),
+        };
+        let HiddenSpaceInsightGuidance::ManualOnly { note_key } =
+            broomie_core::classify_hidden_space_insight(&insight)
+        else {
+            panic!("{id} must classify as ManualOnly in this probe");
+        };
+        assert!(
+            has_key(note_key),
+            "insight {id:?} note_key {note_key:?} is not registered in broomie-i18n"
+        );
+        for lang in Language::ALL {
+            let resolved = tr(lang, note_key);
+            assert!(
+                !resolved.trim().is_empty() && resolved != "Unknown",
+                "insight {id:?} note_key {note_key:?} is missing an {lang:?} translation"
+            );
+        }
+    }
+}

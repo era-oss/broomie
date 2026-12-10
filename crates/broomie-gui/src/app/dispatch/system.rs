@@ -1376,8 +1376,11 @@ pub(super) fn try_dispatch_headless(
                 gui.permissions_snapshot.folders_probed = true;
             }
             let lang = gui.active_lang();
-            let note =
-                broomie_i18n::tr_args(lang, "gui.dispatch.requested_permission", &[id.title(lang)]);
+            let note = broomie_i18n::tr_args(
+                lang,
+                "gui.dispatch.requested_permission",
+                &[broomie_i18n::permission_title(lang, id)],
+            );
             if let Some(entry) = gui
                 .permissions_snapshot
                 .entries

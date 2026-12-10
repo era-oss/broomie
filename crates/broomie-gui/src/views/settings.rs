@@ -2701,7 +2701,7 @@ fn render_permission_row<S: GuiHost>(
                 .center_y()
                 .flex_wrap()
                 .child(
-                    text(entry.id.title(lang))
+                    text(broomie_i18n::permission_title(lang, entry.id))
                         .font(k.ty.ui_medium)
                         .color(k.c.text_base)
                         .wrap(),
@@ -2710,7 +2710,7 @@ fn render_permission_row<S: GuiHost>(
                 .child(status_badge),
         )
         .child(
-            text(entry.id.description(lang))
+            text(broomie_i18n::permission_description(lang, entry.id))
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .wrap()
