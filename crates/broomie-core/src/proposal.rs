@@ -1364,6 +1364,8 @@ mod tests {
         }
     }
 
+    // Uses `clean_item_from_hygiene_path`, which is Unix-only.
+    #[cfg(unix)]
     #[test]
     fn tampered_proposal_skips_safety_disk_inspection() {
         let tmp = TempDir::new().expect("tempdir");
