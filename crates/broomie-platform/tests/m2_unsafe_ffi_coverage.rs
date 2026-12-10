@@ -10,8 +10,12 @@ use broomie_platform::fs_probe::is_fd_read_only_filesystem;
 use broomie_platform::fs_probe::{
     collect_mount_points_under, dir_device_id, firmlink_twin_exclusions,
     is_container_or_vm_storage_path, is_read_only_filesystem, list_mounted_volumes,
-    parse_apfs_firmlinks, path_device_id, resolve_linux_base_block_device,
-    resolve_linux_base_block_device_in,
+    parse_apfs_firmlinks, path_device_id,
+};
+// Exercised only from a `#[cfg(unix)]` block below.
+#[cfg(unix)]
+use broomie_platform::fs_probe::{
+    resolve_linux_base_block_device, resolve_linux_base_block_device_in,
 };
 use broomie_platform::locks::{
     ProcFdInput, inspect_file_locks_userspace, parse_lsof_lock_output, parse_proc_locks,
@@ -248,6 +252,9 @@ fn fs_probe_mounted_volumes_firmlinks_sysfs_and_fd_ffi() -> Result<(), Box<dyn s
     let tmp = tempdir()?;
     let file_path = tmp.path().join("probe.dat");
     let f = std::fs::File::create(&file_path)?;
+    // Only the `#[cfg(unix)]` ff probe below reads the handle.
+    #[cfg(not(unix))]
+    let _ = &f;
 
     assert!(path_device_id(&file_path).is_some());
     assert!(dir_device_id(tmp.path()).is_some());
