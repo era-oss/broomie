@@ -225,15 +225,21 @@ jobs:
           VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')"
           rpmspec -P packaging/linux/rpm/broomie.spec >/dev/null
 
-          # Build .deb in an isolated copy of the repository so git working tree remains clean.
+          # Build the release binaries once and let both packagers reuse them. Each packaging
+          # route otherwise pays its own full release build (~17 min) and the job times out.
           STAGE="$(mktemp -d)"
           trap 'rm -rf "$STAGE"' EXIT
           mkdir -p "$STAGE/src" "$STAGE/rpm/BUILD" "$STAGE/rpm/RPMS" "$STAGE/rpm/SOURCES" "$STAGE/rpm/SPECS" "$STAGE/rpm/SRPMS"
+          cargo build --locked --release -p broomie-cli -p broomie-gui -p broomie-helper
+
+          # Build .deb in an isolated copy of the repository so git working tree remains clean.
           tar --exclude='./target' --exclude='./.git' -cf - . | tar -xf - -C "$STAGE/src"
           cp -a packaging/linux/deb "$STAGE/src/debian"
           (
             cd "$STAGE/src"
-            DEB_BUILD_OPTIONS=nocheck dpkg-buildpackage -us -uc -b
+            ln -s "$PWD/target" "$STAGE/shared-target"
+            CARGO_TARGET_DIR="$STAGE/shared-target" DEB_BUILD_OPTIONS=nocheck \
+              dpkg-buildpackage -us -uc -b
           )
           ls -la "$STAGE"/broomie*.deb
           for deb in "$STAGE"/broomie*.deb; do
@@ -241,8 +247,8 @@ jobs:
             dpkg-deb -c "$deb"
           done
 
-          # Reuse target/release compiled above for fast RPM smoke build.
-          ln -s "$STAGE/src/target" "$STAGE/shared-target"
+          # Reuse the shared release build for the RPM smoke build.
+          rm -f "$STAGE/shared-target" && ln -s "$PWD/target" "$STAGE/shared-target"
           tar --transform="s,^\.,broomie-${VERSION}," --exclude='./target' --exclude='./.git' -czf "$STAGE/rpm/SOURCES/v${VERSION}.tar.gz" .
           cp packaging/linux/rpm/broomie.spec "$STAGE/rpm/SPECS/broomie.spec"
           CARGO_TARGET_DIR="$STAGE/shared-target" rpmbuild -bb --nodeps \
