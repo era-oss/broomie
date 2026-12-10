@@ -590,8 +590,8 @@ mod native {
 pub use native::{
     inspect_process_light, inspect_process_light_with_system, is_process_alive,
     is_realtime_scheduled, list_processes, list_processes_light, list_processes_light_with_system,
-    list_processes_with_system, matches_live_process_identity, request_graceful_app_quit,
-    send_signal, send_signal_pgid,
+    list_processes_with_system, macos_pid_uid, matches_live_process_identity,
+    request_graceful_app_quit, send_signal, send_signal_pgid,
 };
 
 #[cfg(all(test, unix))]
