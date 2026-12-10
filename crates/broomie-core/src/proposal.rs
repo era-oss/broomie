@@ -1422,6 +1422,8 @@ mod tests {
         assert_eq!(hash_fail.nested_marker_count, 0);
     }
 
+    // Builds a plan via `clean_item_from_hygiene_path`/`build_cleanup_plan` (Unix-only).
+    #[cfg(unix)]
     #[test]
     fn ed25519_proposal_signs_verifies_cross_host_and_fails_closed() {
         let tmp = TempDir::new().expect("tempdir");
