@@ -2788,6 +2788,47 @@ const SENSITIVE_UNIX_ROOTS: &[&str] = &[
     "/Library/Keychains",
 ];
 
+/// Returns `true` when `resolved` matches `root` only through a macOS firmlink.
+///
+/// macOS exposes `/home`, `/tmp`, `/var`, `/Users` and `/Volumes` as firmlinks onto the data
+/// volume, so their canonical form starts with `/System/Volumes/Data`. Treating that prefix as
+/// the protected `/System` root would reject every legitimate user path.
+#[cfg(target_os = "macos")]
+fn is_macos_firmlink_target(resolved: &Path, root: &str) -> bool {
+    resolved.starts_with("/System/Volumes/Data") && root == "/System"
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_macos_firmlink_target(_resolved: &Path, _root: &str) -> bool {
+    false
+}
+
+/// Absolute, `.`/`..`-collapsed form of `raw` without touching the filesystem.
+fn lexical_absolute(raw: &Path) -> PathBuf {
+    let abs = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(raw)
+    };
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if out.parent().is_some() {
+                    out.pop();
+                }
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    out
+}
+
 fn resolve_with_symlink_depth(raw: &Path, depth: u8) -> Result<PathBuf, McpError> {
     if depth > 16 {
         return Err(McpError::InvalidParams(
@@ -2833,8 +2874,19 @@ fn resolve_with_symlink_depth(raw: &Path, depth: u8) -> Result<PathBuf, McpError
     Ok(current)
 }
 
-fn is_sensitive_resolved_path(resolved: &Path, home_path: &Path, is_explicit: bool) -> bool {
-    if resolved.parent().is_none() {
+/// Returns `true` when `requested` targets an OS-protected location.
+///
+/// The comparison runs on the *lexical* path the caller asked for, not on its canonical form:
+/// macOS exposes `/home`, `/tmp`, `/var` and `/Users` as firmlinks that resolve to
+/// `/System/Volumes/Data/...`, so canonicalizing first makes every user path look like it lives
+/// under the protected `/System` root. `resolved` is still used for the `/root` home exemption.
+fn is_sensitive_resolved_path(
+    requested: &Path,
+    resolved: &Path,
+    home_path: &Path,
+    is_explicit: bool,
+) -> bool {
+    if requested.parent().is_none() {
         return true;
     }
     #[cfg(unix)]
@@ -2847,7 +2899,13 @@ fn is_sensitive_resolved_path(resolved: &Path, home_path: &Path, is_explicit: bo
             {
                 continue;
             }
-            if resolved.starts_with(root) {
+            if requested.starts_with(root) {
+                return true;
+            }
+            // A symlink may resolve into a protected root even when the requested path looks
+            // benign (`sandbox/link_to_etc/...`), so the canonical form still counts — unless the
+            // only reason it matches is macOS's firmlink overlay (`/System/Volumes/Data/...`).
+            if resolved.starts_with(root) && !is_macos_firmlink_target(resolved, root) {
                 return true;
             }
         }
@@ -2855,7 +2913,7 @@ fn is_sensitive_resolved_path(resolved: &Path, home_path: &Path, is_explicit: bo
     #[cfg(windows)]
     {
         drop((home_path, is_explicit));
-        let lower = resolved.to_string_lossy().to_ascii_lowercase();
+        let lower = requested.to_string_lossy().to_ascii_lowercase();
         if lower.starts_with("\\\\.\\") || lower.starts_with("\\\\?\\globalroot") {
             return true;
         }
@@ -2882,6 +2940,7 @@ fn validate_read_only_path_with_config(
         )));
     }
     let resolved = resolve_with_symlink_depth(raw, 0)?;
+    let lexical = lexical_absolute(raw);
 
     if !config.allow_sensitive_paths {
         let mut normalized_allowed = Vec::new();
@@ -2899,14 +2958,14 @@ fn validate_read_only_path_with_config(
                 )));
             };
             if allowed_root.parent().is_none()
-                && is_sensitive_resolved_path(&resolved, home_path, is_explicit)
+                && is_sensitive_resolved_path(&lexical, &resolved, home_path, is_explicit)
             {
                 return Err(McpError::InvalidParams(format!(
                     "Invalid arguments for {tool_name}: '{field}' path '{}' resolves to a restricted sensitive location",
                     raw.display()
                 )));
             }
-        } else if is_sensitive_resolved_path(&resolved, home_path, is_explicit) {
+        } else if is_sensitive_resolved_path(&lexical, &resolved, home_path, is_explicit) {
             return Err(McpError::InvalidParams(format!(
                 "Invalid arguments for {tool_name}: '{field}' path '{}' resolves to a restricted sensitive location (set BROOMIE_MCP_ALLOW_SENSITIVE_PATHS=1 to override)",
                 raw.display()

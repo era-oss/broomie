@@ -174,11 +174,15 @@ fn challenger_worktree_reflink_1byte_diff_zero_hardlinks_cargo_lock_and_provenan
     // Verify Space Lens provenance flag `REFLINK_RECLAIMABLE` is gated by CoW reflink capability.
     let cancel = CancellationToken::new();
     let (_tree, extras) = scan_disk_tree_full(ws, None, &cancel, None).unwrap();
-    let wt_a_canon = fs::canonicalize(&wt_a).unwrap_or_else(|_| wt_a.clone());
     let reflink_supported = broomie_analyzer::path_supports_cow_reflinks(ws);
+    // `wt_a` was deduplicated above, so on a CoW filesystem its blocks are already shared and it
+    // rightly carries no `REFLINK_RECLAIMABLE` extents. Probe a worktree the overlay still sees as
+    // duplicate: `wt_nested_lock` is skipped by the dedupe pass (locked `.cargo-lock`).
+    let probe_wt = &wt_nested_lock;
+    let wt_a_canon = fs::canonicalize(probe_wt).unwrap_or_else(|_| probe_wt.clone());
     for dep in ["node_modules", ".venv", "target"] {
         let p_canon = wt_a_canon.join(dep);
-        let p_raw = wt_a.join(dep);
+        let p_raw = probe_wt.join(dep);
         let flagged = extras
             .provenance_by_path
             .get(&p_canon)
