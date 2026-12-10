@@ -67,3 +67,10 @@ windows-sys = { workspace = true }
 
 [dev-dependencies]
 image = { workspace = true }
+# Integration tests import `MockCoreBackend` / `sign_minisig_for_test`, which are gated behind
+# `test-support`. Cargo does not enable a crate's own feature for its test targets, and relying on
+# feature unification from sibling crates hides the breakage in single-crate `cargo test/clippy -p`.
+broomie-core = { path = ".", features = ["test-support"] }
+# Test-only: `optimizer_tests` asserts a hint key resolves to the expected text. The library must
+# stay free of `broomie-i18n` so `broomie-mcp` keeps its zero-i18n isolation.
+broomie-i18n = { workspace = true }
