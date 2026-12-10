@@ -390,13 +390,14 @@ impl FirmlinkWalkPolicy {
 
     #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn allows_jwalk_entry(&self, entry_path: &Path, actual_dev: u64) -> bool {
-        if self.companion_data_dev.is_some_and(|data_dev| {
+        let under_firmlink = self.companion_data_dev.is_some_and(|data_dev| {
             actual_dev == data_dev
                 && self
                     .firmlink_mounts
                     .iter()
                     .any(|mount| entry_path == mount || entry_path.starts_with(mount))
-        }) {
+        });
+        if under_firmlink {
             return true;
         }
         #[cfg(target_os = "linux")]

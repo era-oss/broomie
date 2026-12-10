@@ -8,7 +8,9 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::time::Duration;
+use std::time::SystemTime;
 
 use broomie_platform::StandardPaths;
 use chrono::{DateTime, NaiveDateTime, Utc};

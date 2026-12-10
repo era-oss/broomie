@@ -474,10 +474,14 @@ pub struct MftExtendedRecord {
     pub is_cloud_placeholder: bool,
     /// Last modification timestamp decoded from `$STANDARD_INFORMATION` or `$FILE_NAME`.
     pub modified_at: Option<DateTime<Utc>>,
-    base_frn: u64,
-    best_name_rank: u8,
-    file_attributes: u32,
-    extension_frns: Vec<u64>,
+    /// `$ATTRIBUTE_LIST`-resolved base FRN (0 when the record owns its name).
+    pub(super) base_frn: u64,
+    /// Lower rank wins when several `$FILE_NAME` attributes compete for the display name.
+    pub(super) best_name_rank: u8,
+    /// Raw NTFS `$STANDARD_INFORMATION` file attribute bits.
+    pub(super) file_attributes: u32,
+    /// FRNs discovered through an `$ATTRIBUTE_LIST` extension.
+    pub(super) extension_frns: Vec<u64>,
 }
 
 pub(super) fn windows_filetime_to_utc(filetime: u64) -> Option<DateTime<Utc>> {
