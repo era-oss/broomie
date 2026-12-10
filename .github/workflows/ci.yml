@@ -65,6 +65,19 @@ jobs:
           cargo fmt --all -- --check
           cargo fmt --manifest-path fuzz/Cargo.toml -- --check
 
+      # `install-action` unpacks a .zip on Windows and needs `unzip` on PATH; the hosted image
+      # intermittently ships without it, which fails the whole job at the tool-install step.
+      - name: Ensure unzip is available (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command unzip -ErrorAction SilentlyContinue)) {
+            $zip = Join-Path $env:RUNNER_TEMP 'unzip.zip'
+            Invoke-WebRequest -Uri 'https://github.com/StefanScherer/unzip/releases/download/v6.0/unzip-6.0-win32.zip' -OutFile $zip
+            Expand-Archive -Path $zip -DestinationPath (Split-Path $env:RUNNER_TEMP) -Force
+            Add-Content -Path $env:GITHUB_PATH -Value (Split-Path $env:RUNNER_TEMP)
+          }
+
       - name: Install taplo
         uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
