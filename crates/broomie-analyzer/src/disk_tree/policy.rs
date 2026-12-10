@@ -401,15 +401,13 @@ impl FirmlinkWalkPolicy {
             return true;
         }
         #[cfg(target_os = "linux")]
-        {
-            if self.btrfs.allows_subvol_with_probe(
-                entry_path,
-                actual_dev,
-                probe_btrfs_fsid_nofollow(entry_path),
-                true,
-            ) {
-                return true;
-            }
+        if self.btrfs.allows_subvol_with_probe(
+            entry_path,
+            actual_dev,
+            probe_btrfs_fsid_nofollow(entry_path),
+            true,
+        ) {
+            return true;
         }
         false
     }

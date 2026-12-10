@@ -653,7 +653,7 @@ impl SafetyGuard {
     }
 
     #[cfg(not(unix))]
-    fn validate_dir_descendants_safe_fallback_with_hint(
+    pub(super) fn validate_dir_descendants_safe_fallback_with_hint(
         &self,
         dir: &Path,
         policy: DescendantExemptionPolicy,
