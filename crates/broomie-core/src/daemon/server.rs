@@ -2965,6 +2965,8 @@ mod tests {
         assert!(!state.config.headless);
 
         let paths = crate::platform::StandardPaths::for_home(tmp.path().to_path_buf());
+        // Platform-correct endpoint: a Unix socket on POSIX, a named pipe on Windows.
+        let ep = crate::daemon::resolve_daemon_endpoint(&paths).expect("resolve endpoint");
         let backend = Arc::new(
             crate::engine::RealCoreBackend::with_context(
                 crate::platform::PlatformProfile::detect(),
@@ -2974,18 +2976,6 @@ mod tests {
             )
             .expect("backend"),
         );
-        let sock_dir = tmp.path().join("sock");
-        std::fs::create_dir_all(&sock_dir).expect("create sock dir");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700))
-                .expect("chmod sock dir 0700");
-        }
-        let ep = DaemonEndpoint {
-            socket_path: sock_dir.join("headless.sock"),
-            lock_path: sock_dir.join("headless.lock"),
-        };
         let srv = DaemonServer::bind_with_options(
             DaemonServerConfig {
                 endpoint: ep,

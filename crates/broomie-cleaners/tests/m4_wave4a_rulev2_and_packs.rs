@@ -66,11 +66,9 @@ fn make_ctx<'a>(
 
 fn set_mtime_days_ago(path: &std::path::Path, days_ago: u64) {
     let ts = SystemTime::now() - Duration::from_secs(days_ago * 86_400 + 60);
-    let f = if path.is_dir() {
-        fs::File::open(path).unwrap()
-    } else {
-        fs::File::options().write(true).open(path).unwrap()
-    };
+    // Read-only handles are enough to set timestamps, and `write(true)` is denied on Windows for
+    // files the test wrote without sharing write access.
+    let f = fs::File::open(path).unwrap();
     f.set_times(FileTimes::new().set_modified(ts)).unwrap();
 }
 

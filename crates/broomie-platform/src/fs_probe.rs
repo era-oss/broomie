@@ -1460,6 +1460,8 @@ Library/Application Support/Apple\tLibrary/Application Support/Apple
         }
     }
 
+    // Builds a synthetic Linux sysfs tree with `/dev/*` device names and Unix symlinks.
+    #[cfg(unix)]
     #[test]
     fn resolve_linux_base_block_device_handles_nvme_dm_mmc_and_partitions() {
         let tmp = TempDir::new().expect("tempdir");

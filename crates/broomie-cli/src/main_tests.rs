@@ -1723,14 +1723,18 @@ async fn clean_external_volume_dry_run_report_file_and_rejects_root() {
     .expect_err("non-interactive --external without -y must refuse");
     assert!(err_no_y.to_string().contains("refusing non-interactive"));
 
-    // Rejects `/`
-    let cli_root =
-        Cli::try_parse_from(["broomie", "clean", "--external", "/", "--dry-run"]).expect("parse");
-    let mut out_root = Vec::new();
-    let err_root = execute_cli(cli_root, backend, &mut out_root)
-        .await
-        .expect_err("must reject /");
-    assert!(err_root.to_string().contains("root"));
+    // Rejects the filesystem root. On Windows `/` is not an absolute root the CLI can parse, so
+    // the assertion is meaningful only where `/` is the real root.
+    #[cfg(unix)]
+    {
+        let cli_root = Cli::try_parse_from(["broomie", "clean", "--external", "/", "--dry-run"])
+            .expect("parse");
+        let mut out_root = Vec::new();
+        let err_root = execute_cli(cli_root, backend, &mut out_root)
+            .await
+            .expect_err("must reject /");
+        assert!(err_root.to_string().contains("root"));
+    }
 }
 
 #[tokio::test]

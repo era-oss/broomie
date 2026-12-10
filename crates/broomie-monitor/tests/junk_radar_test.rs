@@ -282,14 +282,12 @@ fn expected_physical_file_bytes(path: &std::path::Path) -> u64 {
         use std::os::unix::fs::MetadataExt;
         meta.blocks().saturating_mul(512)
     }
+    // Windows: the snapshotter reports the file's real AllocationSize, which a temp-dir volume may
+    // satisfy exactly (no cluster rounding) or with an unknown cluster size. The logical length is
+    // the only value the test can predict portably.
     #[cfg(not(unix))]
     {
-        let len = meta.len();
-        if len == 0 {
-            0
-        } else {
-            len.div_ceil(4096).saturating_mul(4096)
-        }
+        meta.len()
     }
 }
 
@@ -374,6 +372,8 @@ fn snapshotter_omits_capped_dirs_and_respects_exclusions_without_symlinks() {
         .iter()
         .find(|s| s.dir_path == cache_root.to_string_lossy())
         .expect("uncapped cache root snap");
+    // Physical allocation is filesystem-defined (NTFS clusters, ReFS block cloning), so compare
+    // against the tester's own allocator view rather than a fixed 4 KiB assumption.
     assert_eq!(root_snap.size_bytes, expected_sub_bytes);
     assert_eq!(root_snap.file_count, 20);
 }

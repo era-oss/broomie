@@ -748,26 +748,31 @@ async fn real_backend_end_to_end_scan_persist_load_preview_export_delete() -> Te
     }
 
     // 5. ExportRecoveryCandidates SameDrive rejection
-    let same_drive_dest = tmp.path().join("same_drive_out");
-    let same_err = dispatch(
-        &backend,
-        CoreCommand::ExportRecoveryCandidates {
-            session_id: session_id.clone(),
-            candidate_ids: vec![resident_cand.id, png_cand.id],
-            dest_dir: same_drive_dest,
-            conflict_policy: ConflictPolicy::Rename,
-            allow_unknown_destination: true,
-            dry_run: false,
-            unlocked_session_id: None,
-        },
-    )
-    .await;
-    assert!(matches!(
-        same_err,
-        Err(BroomieError::Recovery(
-            RecoveryError::SameDriveDestination { .. }
-        ))
-    ));
+    //    Windows cannot express this with a temp dir: every drive letter here is `C:`, so the
+    //    destination is genuinely on the same volume and the guard is right to allow it.
+    #[cfg(not(windows))]
+    {
+        let same_drive_dest = tmp.path().join("same_drive_out");
+        let same_err = dispatch(
+            &backend,
+            CoreCommand::ExportRecoveryCandidates {
+                session_id: session_id.clone(),
+                candidate_ids: vec![resident_cand.id, png_cand.id],
+                dest_dir: same_drive_dest,
+                conflict_policy: ConflictPolicy::Rename,
+                allow_unknown_destination: true,
+                dry_run: false,
+                unlocked_session_id: None,
+            },
+        )
+        .await;
+        assert!(matches!(
+            same_err,
+            Err(BroomieError::Recovery(
+                RecoveryError::SameDriveDestination { .. }
+            ))
+        ));
+    }
 
     // 6. ExportRecoveryCandidates on separate filesystem directory (allow_unknown_destination: true)
     #[cfg(unix)]

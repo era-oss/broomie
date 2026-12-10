@@ -43,8 +43,15 @@ async fn send_raw_http(addr: SocketAddr, req_bytes: &[u8]) -> HttpRawResponse {
         }
         let n = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut chunk))
             .await
-            .expect("read timeout")
-            .expect("read err");
+            .expect("read timeout");
+        // A reset after the server finished writing is indistinguishable from EOF here, so treat
+        // it as "headers ended": re-scan what we already have instead of unwrapping.
+        let Ok(n) = n else {
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            panic!("connection reset before HTTP headers completed");
+        };
         assert!(n > 0, "EOF before HTTP headers completed");
         raw.extend_from_slice(&chunk[..n]);
     };

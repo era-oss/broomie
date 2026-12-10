@@ -1316,6 +1316,9 @@ fn mac_app_bundle_in_applications_sets_elevation_while_user_applications_does_no
         &paths,
     )
     .expect("app item");
+    // Elevation is a POSIX concept here: macOS/Unix need `sudo`, while Windows CI has no
+    // `/Applications` path and no equivalent privilege split to assert.
+    #[cfg(unix)]
     assert!(
         sys_item.requires_elevation.is_some(),
         "/Applications/*.app must require elevation when not owned by current user"

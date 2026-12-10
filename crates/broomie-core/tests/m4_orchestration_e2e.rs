@@ -19,7 +19,7 @@ use broomie_core::cleaners::{
     CleanItem, CleanMethod, CleanerCategory, CommunityRulePackManifest, RiskLevel, load_rules,
 };
 use broomie_core::config::{BroomieConfig, DeletionMode, PrometheusDaemonConfig};
-use broomie_core::daemon::{DaemonEndpoint, DaemonServer, DaemonServerConfig};
+use broomie_core::daemon::{DaemonServer, DaemonServerConfig};
 use broomie_core::engine::RealCoreBackend;
 use broomie_core::events::FleetImportSource;
 use broomie_core::monitor::{ResourceMonitor, TriggerMetric};
@@ -701,17 +701,12 @@ async fn daemon_hosted_prometheus_enforces_bearer_auth_and_serves_metrics() {
     cfg.save(&paths).unwrap();
 
     let backend = std::sync::Arc::new(RealCoreBackend::new_with_paths(paths.clone()).unwrap());
-    let sock_dir = tmp.path().join("sock");
-    broomie_core::daemon::ensure_secure_socket_dir(&sock_dir).unwrap();
-    let sock_path = sock_dir.join("daemon.sock");
-    let lock_path = sock_dir.join("daemon.lock");
+    // Use the platform's real endpoint: Windows daemons live on a named pipe, not a file socket.
+    let endpoint = broomie_core::daemon::resolve_daemon_endpoint(&paths).unwrap();
     let shutdown = CancellationToken::new();
     let server = DaemonServer::bind_with_options(
         DaemonServerConfig {
-            endpoint: DaemonEndpoint {
-                socket_path: sock_path,
-                lock_path: lock_path.clone(),
-            },
+            endpoint: endpoint.clone(),
             idle_timeout_secs: None,
             embed_sentinel: false,
             headless: true,
@@ -778,7 +773,7 @@ async fn daemon_hosted_prometheus_enforces_bearer_auth_and_serves_metrics() {
 
     shutdown.cancel();
     drop(tokio::time::timeout(Duration::from_secs(5), srv_handle).await);
-    drop(fs::remove_file(lock_path));
+    drop(fs::remove_file(&endpoint.lock_path));
     // SAFETY: test-local unique env var cleanup after daemon task shutdown.
     unsafe {
         std::env::remove_var(env_name);

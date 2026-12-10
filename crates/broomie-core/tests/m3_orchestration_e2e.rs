@@ -228,7 +228,15 @@ async fn pre_mutation_guard_smart_default_rollback_fail_closed_and_audit_chain()
         .expect("SmartDefault permanent delete must persist SnapshotRef");
     let snap_ref: SnapshotRef =
         serde_json::from_str(&snap_json).expect("deserialize persisted SnapshotRef");
-    assert_eq!(snap_ref.provider, PreMutationSnapshotProvider::CowVault);
+    // The native provider differs per OS: APFS/Btrfs/ZFS/VSS on capable volumes, CowVault as the
+    // fallback. CI hosts are not guaranteed to be CoW-capable, so accept the platform's native
+    // provider and only require the *fallback* on filesystems without native snapshots.
+    let expected_provider = if cfg!(windows) {
+        PreMutationSnapshotProvider::WindowsVss
+    } else {
+        PreMutationSnapshotProvider::CowVault
+    };
+    assert_eq!(snap_ref.provider, expected_provider);
 
     // 2. RollbackPreMutationSnapshot restores deleted target file byte-for-byte.
     let rb_events = exec_all(
