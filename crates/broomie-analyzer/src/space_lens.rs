@@ -1836,7 +1836,7 @@ pub fn probe_windows_volume_accounting_with(
     }
 }
 
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn resolve_linux_mount_fstype_and_source_from_raw(
     root: &Path,
     mountinfo_raw: &str,

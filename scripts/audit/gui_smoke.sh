@@ -31,7 +31,9 @@ else
 fi
 
 SMOKE_DIR="$(mktemp -d)"
-trap 'rm -rf "$SMOKE_DIR"' EXIT
+# The GUI/container runtimes can leave `xdg-data/containers/...` entries owned by another
+# uid inside the sandbox; a failing cleanup must not turn a green smoke into a red gate.
+trap 'chmod -R u+rwX "$SMOKE_DIR" 2>/dev/null; rm -rf "$SMOKE_DIR" 2>/dev/null || true' EXIT
 export BROOMIE_HOME="$SMOKE_DIR/home"
 export HOME="$SMOKE_DIR/home"
 export XDG_CONFIG_HOME="$SMOKE_DIR/xdg-cfg"
