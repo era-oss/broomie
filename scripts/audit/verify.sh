@@ -2,7 +2,7 @@
 # Single source of truth for the local pre-commit/pre-push gate, matching .github/workflows/ci.yml
 # step for step. `mise run verify` runs the same script, so hooks and CI cannot drift.
 #
-# Every failure is fatal: a gate that cannot run here is a loud SKIP line, never a silent pass.
+# Every failure is fatal: a gate that cannot run here prints a loud SKIP line and exits 77.
 #
 # A developer shell that exports NO_COLOR (or FORCE_COLOR) would change theme palettes the
 # TUI tests assert on; CI never sets them, so neutralise them here for identical results.
@@ -29,6 +29,20 @@ have() { command -v "$1" >/dev/null 2>&1; }
 skip() {
   echo "SKIP: $1 not installed on this host; CI enforces it" >&2
   skipped=$((skipped + 1))
+}
+
+# Exit code a child gate uses when it could not run (missing host tool, no Vulkan adapter, no
+# display). That is not a pass: the child already printed its SKIP line, so count it and move on
+# here. In CI, where every tool is installed, the same 77 fails the job on purpose.
+gate_skip=77
+run_gate() {
+  local rc=0
+  bash "$@" || rc=$?
+  if [ "$rc" -eq "$gate_skip" ]; then
+    skipped=$((skipped + 1))
+    return 0
+  fi
+  return "$rc"
 }
 
 step 'format: rust (workspace + fuzz) and TOML'
@@ -81,7 +95,7 @@ else
 fi
 
 step 'audit (supply chain script)'
-bash scripts/audit/supply_chain_audit.sh
+run_gate scripts/audit/supply_chain_audit.sh
 
 step 'audit (cargo machete)'
 if have cargo-machete; then
@@ -91,26 +105,19 @@ else
 fi
 
 step 'packaging (manifests, scripts, AppStream, desktop entry, YAML, dist assets)'
-bash scripts/audit/packaging_check.sh
-
-step 'packaging (.rpm spec macro expansion)'
-if have rpmspec; then
-  rpmspec -P packaging/linux/rpm/broomie.spec >/dev/null
-else
-  skip rpmspec
-fi
+run_gate scripts/audit/packaging_check.sh
 
 step 'release plan (cargo-dist)'
-bash scripts/audit/dist_plan_check.sh
+run_gate scripts/audit/dist_plan_check.sh
 
 if [ "$full" -eq 1 ]; then
   step 'GUI smoke (headless scene, tree, snapshot, live window)'
-  bash scripts/audit/gui_smoke.sh
+  run_gate scripts/audit/gui_smoke.sh
 fi
 
 if [ "$skipped" -gt 0 ]; then
   echo
-  echo "verify passed with ${skipped} gate(s) skipped for missing tools; CI runs the full set." >&2
+  echo "verify passed with ${skipped} gate(s) skipped on this host; CI runs the full set." >&2
 else
   echo
   echo "verify passed: every CI gate ran locally."

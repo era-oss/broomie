@@ -3,16 +3,19 @@
 #
 # 1. Headless render (always): the real `broomie-gui` binary lists scenes, exports the
 #    dashboard-dark scene as an element tree and a PNG, and the export parses back. This needs
-#    a Vulkan adapter but no display server; a missing adapter is a loud SKIP.
-# 2. Live window (needs a display): a 4 s `--standalone` run under the host display or Xvfb,
-#    skipped loudly when neither exists.
+#    a Vulkan adapter but no display server.
+# 2. Live window (needs a display): a 4 s `--standalone` run under the host display or Xvfb.
+#
+# A stage that cannot run prints a loud SKIP line and exits 77: `verify.sh` counts that as a
+# skip, and CI (which installs xvfb and mesa-vulkan-drivers) fails on the same code rather than
+# reporting a pass for work it never did. The success line prints only when every stage ran.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
 if [ -n "${BROOMIE_GUI_SMOKE_SKIP:-}" ]; then
   echo "SKIP: BROOMIE_GUI_SMOKE_SKIP set" >&2
-  exit 0
+  exit 77
 fi
 
 cargo build --locked -p broomie-gui
@@ -40,7 +43,7 @@ mkdir -p "$BROOMIE_HOME"
 if ! run_gui "$GUI_BIN" --list-scenes >"$SMOKE_DIR/scenes.txt" 2>"$SMOKE_DIR/scenes.err"; then
   if grep -q 'no GPU adapter' "$SMOKE_DIR/scenes.err"; then
     echo "SKIP: no GPU/Vulkan adapter; install a software Vulkan driver (e.g. vulkan-swrast) for the full smoke" >&2
-    exit 0
+    exit 77
   fi
   cat "$SMOKE_DIR/scenes.err" >&2
   exit 1
@@ -53,7 +56,7 @@ if ! run_gui "$GUI_BIN" \
   --snap "$SMOKE_DIR/snap.png" >"$SMOKE_DIR/render.log" 2>&1; then
   if grep -q 'no GPU adapter' "$SMOKE_DIR/render.log"; then
     echo "SKIP: no GPU/Vulkan adapter; install a software Vulkan driver (e.g. vulkan-swrast) for the full smoke" >&2
-    exit 0
+    exit 77
   fi
   cat "$SMOKE_DIR/render.log" >&2
   exit 1
@@ -64,15 +67,16 @@ python3 -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$
 
 if [ -n "${no_display:-}" ]; then
   echo "SKIP: no DISPLAY/WAYLAND_DISPLAY and xvfb-run not installed; live --standalone window not started (CI runs it under xvfb)" >&2
-else
-  set +e
-  run_gui timeout 4s "$GUI_BIN" --standalone >"$SMOKE_DIR/live.log" 2>&1
-  live_rc=$?
-  set -e
-  if [ "$live_rc" -ne 0 ] && [ "$live_rc" -ne 124 ]; then
-    cat "$SMOKE_DIR/live.log" >&2
-    exit "$live_rc"
-  fi
+  exit 77
+fi
+
+set +e
+run_gui timeout 4s "$GUI_BIN" --standalone >"$SMOKE_DIR/live.log" 2>&1
+live_rc=$?
+set -e
+if [ "$live_rc" -ne 0 ] && [ "$live_rc" -ne 124 ]; then
+  cat "$SMOKE_DIR/live.log" >&2
+  exit "$live_rc"
 fi
 
 echo "gui smoke ok ($(wc -l <"$SMOKE_DIR/scenes.txt") scenes, $(wc -c <"$SMOKE_DIR/snap.png") B png, $(wc -c <"$SMOKE_DIR/tree.json") B tree)."

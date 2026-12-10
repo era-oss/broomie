@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # cargo-dist release plan gate mirroring CI's `dist-plan` job.
+#
+# Exit 77 means "could not run here" (dist absent). `scripts/audit/verify.sh` counts that as a
+# skip; CI installs dist, so the same code fails the CI step instead of passing silently.
 set -euo pipefail
 
 command -v dist >/dev/null 2>&1 || {
   echo "SKIP: cargo-dist (dist) not installed; run 'mise install' (CI enforces it)" >&2
-  exit 0
+  exit 77
 }
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Packaging gate mirroring the CI `packaging-smoke` job's manifest/script/YAML validation.
-# Tools missing on the host are skipped with a warning; CI runs every one of them.
+# Tools missing on the host print SKIP and make the script exit 77 ("could not run") after the
+# checks it could perform; `verify.sh` counts that as a skip and CI, which runs every tool, fails.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
@@ -53,7 +54,8 @@ import sys
 try:
     import yaml
 except ImportError:
-    sys.exit("SKIP: python3 yaml module missing on this host (CI enforces it)")
+    print("SKIP: python3 yaml module missing on this host (CI enforces it)", file=sys.stderr)
+    sys.exit(77)
 
 paths = [
     *pathlib.Path(".github").rglob("*.yml"),
@@ -80,14 +82,14 @@ if missing:
     raise SystemExit("Missing cargo-dist include assets:\n" + "\n".join(missing))
 PY
 
-if have rpmbuild; then
+if have rpmspec; then
   rpmspec -P packaging/linux/rpm/broomie.spec >/dev/null
 else
-  skip rpmbuild
+  skip rpmspec
 fi
 
 if [ "$skipped" -gt 0 ]; then
   echo "packaging check passed with ${skipped} skipped tool(s); CI runs the full set." >&2
-else
-  echo "packaging check passed."
+  exit 77
 fi
+echo "packaging check passed."

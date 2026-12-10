@@ -70,10 +70,11 @@ What it runs, in order:
 
 Git hooks are installed by `mise run setup` (`lefthook install`) and run `mise run verify` on every
 commit and push, so a commit that lands is one CI accepts. A gate whose tool is absent on your host
-prints a `SKIP:` line and CI still enforces it; run `mise install` to get the full set
-(`taplo`, `typos`, `shellcheck`, `cargo-deny`, `cargo-audit`, `cargo-machete`, `cargo-dist`,
-`cargo-nextest`). The GUI smoke needs a display or `xvfb-run` plus a Vulkan driver; on a headless
-Linux host install `vulkan-swrast` (software Vulkan) and `xorg-server-xvfb`.
+prints a `SKIP:` line and exits 77; `mise run verify` counts that as a skip, reports it in its final
+line, and CI still enforces it — the same 77 fails the CI step there. Run `mise install` to get the
+full set (`taplo`, `typos`, `shellcheck`, `cargo-deny`, `cargo-audit`, `cargo-machete`, `cargo-dist`,
+`cargo-nextest`, `rpm`). The GUI smoke needs a display or `xvfb-run` plus a Vulkan driver; on a
+headless Linux host install `vulkan-swrast` (software Vulkan) and `xorg-server-xvfb`.
 
 ### Commit & PR Conventions
 

@@ -10,7 +10,8 @@ Instructions for coding agents working in this repository. Human-facing setup li
 `scripts/audit/verify.sh` is the single source of truth and is what CI runs, step for step:
 format, typos, clippy, build, tests, audit, packaging, cargo-dist plan and the headless GUI smoke.
 Never commit or push with `--no-verify`. If a gate skipped because a tool is missing, run
-`mise install` and re-run; a `SKIP:` line is not a pass.
+`mise install` and re-run; a `SKIP:` line is not a pass. A gate that cannot run exits 77, so
+`mise run verify` reports the skip in its final line and never claims every gate ran.
 
 ## Before you say a change is done
 
@@ -32,7 +33,7 @@ not evidence.
 | Build | `cargo build --workspace --locked`, `-p broomie-gui --no-default-features --locked` | the workspace or the headless GUI config does not build |
 | Test | `cargo nextest run --workspace --locked --profile ci`, `-p broomie-gui --no-default-features --profile ci`, `v100_` audit suites | any test fails; the `ci` profile is the one CI uses |
 | Audit | `cargo deny check`, `cargo audit update-db` + `cargo audit --no-fetch`, `scripts/audit/supply_chain_audit.sh`, `cargo machete` | an advisory, license, source, unused-dependency, crate-count or `< 2 MiB` rules-budget violation |
-| Packaging | `bash scripts/audit/packaging_check.sh` | version/checksum drift in packaging manifests, a bad script, AppStream/desktop/YAML error, missing cargo-dist include |
+| Packaging | `bash scripts/audit/packaging_check.sh` | version/checksum drift in packaging manifests, a bad script, AppStream/desktop/YAML error, missing cargo-dist include, or a bad `rpmspec -P` spec expansion |
 | Release plan | `bash scripts/audit/dist_plan_check.sh` | `dist plan` drops `broomie-cli`/`broomie-gui` or the Windows ARM64 artifact |
 | GUI smoke | `bash scripts/audit/gui_smoke.sh` | the real GUI binary cannot list scenes, export tree/snapshot, or run 4 s standalone |
 
@@ -40,7 +41,9 @@ not evidence.
 
 Change the gate in `scripts/audit/*.sh` (local and CI run that file) or in `mise.toml` tasks, never
 in two places. Keep `scripts/audit/verify.sh` and the corresponding `ci.yml` step in sync when you
-add a gate.
+add a gate. A child gate exits 77 when it could not run (missing host tool, Vulkan adapter or
+display); `verify.sh` counts 77 as a skip, while CI installs every tool and therefore fails the
+step. Never exit 0 after a `SKIP:` line.
 
 ## Commit and PR conventions
 
