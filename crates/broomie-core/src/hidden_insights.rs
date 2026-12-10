@@ -196,8 +196,8 @@ pub enum HiddenSpaceInsightGuidance {
     ReviewInLargeOld { path: PathBuf, min_age_days: u64 },
     /// Destructive/personal data that must be managed manually in its native app.
     ManualOnly {
-        note_en: &'static str,
-        note_vi: &'static str,
+        /// Stable i18n key for operator guidance (`broomie-core` has no i18n dependency).
+        note_key: &'static str,
     },
 }
 
@@ -218,26 +218,22 @@ pub fn classify_hidden_space_insight(insight: &HiddenSpaceInsight) -> HiddenSpac
         }
         "ios_backups" => {
             return HiddenSpaceInsightGuidance::ManualOnly {
-                note_en: "Manage iOS device backups in Finder or Apple Devices to avoid losing personal backups.",
-                note_vi: "Quản lý bản sao lưu iPhone/iPad trong Finder hoặc Apple Devices để tránh mất dữ liệu sao lưu.",
+                note_key: "insights.manual.ios_backups",
             };
         }
         "steam_library" => {
             return HiddenSpaceInsightGuidance::ManualOnly {
-                note_en: "Uninstall unused games directly from the Steam client.",
-                note_vi: "Gỡ cài đặt các trò chơi không dùng trực tiếp trong ứng dụng Steam.",
+                note_key: "insights.manual.steam_library",
             };
         }
         "orbstack_state" => {
             return HiddenSpaceInsightGuidance::ManualOnly {
-                note_en: "Inspect OrbStack VMs, images, and volumes inside OrbStack before removing disk state.",
-                note_vi: "Kiểm tra máy ảo, image và volume trong OrbStack trước khi xóa trạng thái đĩa.",
+                note_key: "insights.manual.orbstack_state",
             };
         }
         "btrfs_metadata_bloat" => {
             return HiddenSpaceInsightGuidance::ManualOnly {
-                note_en: "Reclaim sparse Btrfs metadata chunks safely via Optimize -> `opt.storage.btrfs_metadata_balance` (`sudo btrfs balance start -musage=50 /`) after confirmation and balance status check.",
-                note_vi: "Thu hồi các chunk metadata Btrfs bị thưa an toàn qua Tối ưu -> `opt.storage.btrfs_metadata_balance` (`sudo btrfs balance start -musage=50 /`) sau khi xác nhận và kiểm tra trạng thái balance.",
+                note_key: "insights.manual.btrfs_metadata_bloat",
             };
         }
         _ => None,
@@ -254,8 +250,7 @@ pub fn classify_hidden_space_insight(insight: &HiddenSpaceInsight) -> HiddenSpac
             uses_trash: act.uses_trash(),
         }),
         None => HiddenSpaceInsightGuidance::ManualOnly {
-            note_en: "Review this directory manually before deleting files.",
-            note_vi: "Hãy kiểm tra thủ công thư mục này trước khi xóa tệp.",
+            note_key: "insights.manual.generic",
         },
     }
 }

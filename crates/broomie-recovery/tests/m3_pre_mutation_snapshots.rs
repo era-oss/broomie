@@ -727,6 +727,52 @@ fn fallback_cow_vault_protects_restores_rotates_quota_and_rejects_symlinks() -> 
     Ok(())
 }
 
+/// Regression: a clean target that vanished between scan and apply (benign race) must not abort
+/// the whole pre-mutation CoW-vault snapshot; surviving targets must still be protected.
+#[test]
+fn cow_vault_snapshot_skips_targets_that_vanished_after_scan() -> TestResult {
+    let tmp = TempDir::new()?;
+    let target_dir = tmp.path().join("target_work");
+    let vault_root = tmp.path().join("vault_store");
+    let reg_dir = tmp.path().join("reg");
+    fs::create_dir_all(&target_dir)?;
+
+    // `live.bin` exists now; `gone.bin` was collected at scan time but removed before apply.
+    let live = target_dir.join("live.bin");
+    let gone = target_dir.join("gone.bin");
+    fs::write(&live, vec![0x5Au8; 64])?;
+    fs::write(&gone, vec![0x77u8; 32])?;
+    fs::remove_file(&gone)?;
+
+    let detected = DetectedTargetFs {
+        fs_type: "ext4".to_string(),
+        mount_point: tmp.path().to_path_buf(),
+        source: "/dev/sda1".to_string(),
+    };
+    let now = Utc
+        .with_ymd_and_hms(2026, 12, 10, 9, 0, 0)
+        .single()
+        .ok_or("now")?;
+    let runner = MockRunner::new("linux", detected, now);
+
+    let mut req = PreMutationSnapshotRequest::new(&target_dir, "clean-23items");
+    req.target_paths = vec![live.clone(), gone];
+    req.vault_root = Some(vault_root.clone());
+    req.registry_dir = Some(reg_dir);
+
+    let snap = create_pre_mutation_snapshot_with_runner(&req, &runner)?;
+    assert_eq!(snap.provider, PreMutationSnapshotProvider::CowVault);
+    assert!(snap.rollback_supported);
+
+    // The surviving target is verified recoverable from the snapshot.
+    fs::remove_file(&live)?;
+    let rb = rollback_pre_mutation_snapshot(&snap)?;
+    assert!(rb.succeeded);
+    assert_eq!(rb.restored_paths, vec![live.clone()]);
+    assert_eq!(fs::read(&live)?, vec![0x5Au8; 64]);
+    Ok(())
+}
+
 #[test]
 fn mountinfo_and_unix_mount_parsers_handle_spaces_longest_prefix_and_overmounts() -> TestResult {
     let mountinfo = "\

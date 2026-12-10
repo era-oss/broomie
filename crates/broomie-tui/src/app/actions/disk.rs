@@ -1245,8 +1245,8 @@ impl AppState {
                     },
                 })]
             }
-            HiddenSpaceInsightGuidance::ManualOnly { note_en, note_vi } => {
-                let note = self.language.pick(note_en, note_vi);
+            HiddenSpaceInsightGuidance::ManualOnly { note_key } => {
+                let note = tr(self.language, note_key);
                 self.set_banner_only(StatusLevel::Info, note);
                 self.push_toast(StatusLevel::Info, "disk", note);
                 Vec::new()

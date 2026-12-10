@@ -2864,10 +2864,8 @@ mod hidden_insight_tests {
                 if (7..=10).contains(&non_exec_idx) {
                     assert!(matches!(
                         state.hidden_space_insight_guidance(non_exec_idx),
-                        Some(HiddenSpaceInsightGuidance::ManualOnly {
-                            note_en,
-                            note_vi,
-                        }) if !note_en.is_empty() && !note_vi.is_empty()
+                        Some(HiddenSpaceInsightGuidance::ManualOnly { note_key })
+                            if note_key.starts_with("insights.manual.")
                     ));
                 }
                 assert!(

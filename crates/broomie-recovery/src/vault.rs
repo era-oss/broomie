@@ -193,7 +193,12 @@ fn collect_regular_files_for_vault(
     vault_root: &Path,
     out: &mut Vec<PathBuf>,
 ) -> Result<(), RecoveryError> {
-    let meta = fs::symlink_metadata(path)?;
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        // The path vanished mid-walk (concurrent build/cache writer); nothing left to protect.
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
     if meta.file_type().is_symlink() {
         return Err(RecoveryError::UnsafeTargetPath {
             path: path.to_path_buf(),
@@ -208,10 +213,12 @@ fn collect_regular_files_for_vault(
         if paths_equivalent(path, vault_root) {
             return Ok(());
         }
-        let mut children: Vec<PathBuf> = fs::read_dir(path)?
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .collect();
+        let mut children: Vec<PathBuf> = match fs::read_dir(path) {
+            Ok(entries) => entries.filter_map(Result::ok).map(|e| e.path()).collect(),
+            // Directory removed between the metadata probe and `read_dir`.
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
         children.sort();
         for child in children {
             if paths_equivalent(&child, vault_root) {
@@ -251,7 +258,17 @@ pub fn vault_protect_paths_with_quota(
     dry_run: bool,
 ) -> Result<(PreMutationVaultManifest, Vec<String>), RecoveryError> {
     let norm_target_root = lexical_normalize(target_root)?;
-    let target_meta = fs::symlink_metadata(&norm_target_root)?;
+    let target_meta = match fs::symlink_metadata(&norm_target_root) {
+        Ok(meta) => meta,
+        // The whole root vanished after the plan was built; refuse with the path, never a bare errno.
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Err(RecoveryError::NotFound(format!(
+                "pre-mutation snapshot target root no longer exists: {}",
+                norm_target_root.display()
+            )));
+        }
+        Err(err) => return Err(err.into()),
+    };
     if target_meta.file_type().is_symlink() {
         return Err(RecoveryError::UnsafeTargetPath {
             path: norm_target_root,
@@ -282,7 +299,18 @@ pub fn vault_protect_paths_with_quota(
     } else {
         for raw_path in target_paths {
             let norm = lexical_normalize(raw_path)?;
-            let meta = fs::symlink_metadata(&norm)?;
+            let meta = match fs::symlink_metadata(&norm) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    // Benign scan/apply race: the target vanished after being collected.
+                    tracing::debug!(
+                        path = %norm.display(),
+                        "skipping vanished pre-mutation vault target"
+                    );
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            };
             if meta.file_type().is_symlink() {
                 return Err(RecoveryError::UnsafeTargetPath {
                     path: norm,
@@ -343,13 +371,30 @@ pub fn vault_protect_paths_with_quota(
             .items
             .iter()
             .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
-        let res = vault_protect_file_with_total(
+        let res = match vault_protect_file_with_total(
             file_path,
             &watched_root,
             &cfg,
             existing_total,
             &index.items,
-        )?;
+        ) {
+            Ok(res) => res,
+            Err(err) => {
+                // Same benign race one step later: the collected file vanished before the clone.
+                // Only skip when the *source* is gone; vault-side I/O failures stay fatal.
+                if matches!(
+                    fs::symlink_metadata(file_path),
+                    Err(io) if io.kind() == ErrorKind::NotFound
+                ) {
+                    tracing::debug!(
+                        path = %file_path.display(),
+                        "skipping pre-mutation vault target that vanished before copy"
+                    );
+                    continue;
+                }
+                return Err(err);
+            }
+        };
         if !res.evicted_ids.is_empty() {
             index
                 .items

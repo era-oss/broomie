@@ -1023,8 +1023,8 @@ fn render_hidden_space_insights_card<S: GuiHost>(
                     dispatch,
                 ));
             }
-            HiddenSpaceInsightGuidance::ManualOnly { note_en, note_vi } => {
-                let note = lang.pick(note_en, note_vi);
+            HiddenSpaceInsightGuidance::ManualOnly { note_key } => {
+                let note = tr(lang, note_key);
                 item_col = item_col.child(
                     text(note)
                         .font(k.ty.small)

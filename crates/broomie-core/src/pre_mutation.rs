@@ -417,11 +417,19 @@ impl PreMutationGuard {
         };
 
         let request = self.build_request(plan, target_root.clone(), request_targets)?;
+        let vault_hint = request
+            .vault_root
+            .as_deref()
+            .map(|dir| format!(" (Auto-CoW-Vault directory `{}`)", dir.display()))
+            .unwrap_or_default();
         let snap_ref = create_pre_mutation_snapshot_with_runner(&request, self.runner.as_ref())
             .map_err(|err| {
                 BroomieError::Other(format!(
-                    "pre-mutation snapshot required before {} ({}) failed: {err}. \
-                     Pass --no-snapshot (or set PreMutationMode::NoSnapshot) to proceed without a snapshot.",
+                    "pre-mutation snapshot for {} ({}) could not be created: {err}{vault_hint}. \
+                     Nothing was deleted: the operation is refused until a verified snapshot exists. \
+                     Check that the snapshot backend and vault directory are writable, or set the \
+                     Pre-Mutation Snapshot Policy to NoSnapshot if you intentionally accept an \
+                     unprotected cleanup.",
                     plan.operation.as_str(),
                     plan.label
                 ))
@@ -893,8 +901,75 @@ mod tests {
         );
     }
 
+    /// Regression: clean targets are collected at *scan* time and applied minutes later, so some
+    /// may vanish before `protect()`. When every state/vault directory is also unprovisioned
+    /// (`StandardPaths::for_home` on a bare tempdir), the guard must provision them and still
+    /// produce a verified snapshot for the surviving targets instead of surfacing a bare
+    /// `No such file or directory (os error 2)`.
     #[test]
-    fn fail_closed_aborts_when_required_snapshot_fails_unless_no_snapshot() {
+    fn protect_provisions_dirs_and_tolerates_targets_vanished_after_scan() {
+        let tmp = TempDir::new().expect("tempdir");
+        let home = tmp.path().join("home");
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&work).expect("work");
+        let paths = StandardPaths::for_home(home);
+        assert!(
+            !paths.state_dir.exists(),
+            "state dir must start unprovisioned"
+        );
+        assert!(
+            !paths.data_dir.exists(),
+            "data dir must start unprovisioned"
+        );
+
+        let live = work.join("live-cache.bin");
+        let vanished = work.join("vanished-cache.bin");
+        std::fs::write(&live, b"live-payload").expect("write live");
+        std::fs::write(&vanished, b"gone-payload").expect("write vanished");
+        std::fs::remove_file(&vanished).expect("remove vanished");
+
+        let guard = PreMutationGuard::new(
+            &paths,
+            PreMutationSnapshotPolicy {
+                mode: PreMutationMode::SmartDefault,
+                preferred_provider: Some(PreMutationSnapshotProvider::CowVault),
+                ..Default::default()
+            },
+        );
+        let plan = PreMutationPlan::for_clean_items(
+            &[
+                make_item(live.clone(), 12, RiskLevel::Caution),
+                make_item(vanished, 12, RiskLevel::Caution),
+            ],
+            DeletionMode::Trash,
+        );
+        assert!(guard.requires_snapshot(&plan));
+
+        let outcome = guard
+            .protect(&plan)
+            .expect("vanished target must not abort the pre-mutation snapshot");
+        assert_eq!(outcome.decision, PreMutationDecision::Created);
+        let snap_ref = outcome.snapshot_ref.expect("snapshot ref");
+        assert_eq!(snap_ref.provider, PreMutationSnapshotProvider::CowVault);
+        assert_eq!(
+            snap_ref.id.split('@').next_back(),
+            Some(
+                std::fs::canonicalize(paths.data_dir.join("pre_mutation_vault"))
+                    .expect("vault root provisioned")
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+
+        // The surviving target is genuinely recoverable from the returned snapshot ref.
+        std::fs::remove_file(&live).expect("delete live");
+        let rb = rollback_pre_mutation_snapshot(&snap_ref).expect("rollback");
+        assert!(rb.succeeded);
+        assert_eq!(std::fs::read(&live).expect("restored"), b"live-payload");
+    }
+
+    #[test]
+    fn fail_closed_reports_layer_neutral_refusal_without_cli_flag_advice() {
         let tmp = TempDir::new().expect("tempdir");
         let paths = StandardPaths::for_home(tmp.path().join("home"));
         let target = tmp.path().join("disk.bin");
@@ -916,6 +991,21 @@ mod tests {
             .protect(&plan)
             .expect_err("required snapshot failure must fail closed");
         let msg = err.to_string();
-        assert!(msg.contains("--no-snapshot"), "unexpected error: {msg}");
+        assert!(
+            msg.contains("could not be created") && msg.contains("Nothing was deleted"),
+            "unexpected error: {msg}"
+        );
+        assert!(
+            msg.contains("Auto-CoW-Vault directory"),
+            "refusal must name the missing/unwritable vault path: {msg}"
+        );
+        assert!(
+            !msg.contains("--no-snapshot"),
+            "daemon/GUI-routed tasks must not receive CLI flag advice: {msg}"
+        );
+        assert!(
+            msg.contains("Pre-Mutation Snapshot Policy"),
+            "refusal must name the layer-neutral setting: {msg}"
+        );
     }
 }
