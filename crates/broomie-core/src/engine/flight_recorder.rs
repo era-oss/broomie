@@ -434,13 +434,12 @@ pub(crate) fn process_uid_matches_current(pid: u32) -> bool {
         }
         // Non-procfs Unix (macOS uses native libproc; other Unix fails closed without spawning `ps`).
         #[cfg(target_os = "macos")]
-        {
-            return broomie_platform::macos_pid_uid(pid).is_some_and(|uid| uid == current_euid);
-        }
+        let native_owner_matches =
+            broomie_platform::macos_pid_uid(pid).is_some_and(|uid| uid == current_euid);
         #[cfg(not(target_os = "macos"))]
-        {
-            false
-        }
+        let native_owner_matches = false;
+
+        native_owner_matches
     }
     #[cfg(windows)]
     {
