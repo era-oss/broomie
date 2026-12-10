@@ -50,6 +50,12 @@ impl Language {
     }
 
     /// Parses a locale/language tag (e.g., `"en"`, `"vi"`, `"ja_JP.UTF-8"`, `"zh-CN"`, `"de"`, `"fr"`, `"es"`) into a [`Language`].
+    ///
+    /// Accepts POSIX `LANGUAGE`-style colon-separated preference lists, returning
+    /// the first candidate that maps to a supported language. Candidates with an
+    /// unknown or unsupported primary subtag (and `"C"`/`"POSIX"`) are skipped, so
+    /// `"ko_KR:de"` resolves to [`Language::De`]; `None` is returned only when no
+    /// candidate matches or `raw` is empty.
     #[must_use]
     pub fn from_code(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
@@ -81,8 +87,9 @@ impl Language {
                 "de" | "deu" | "ger" | "german" => return Some(Self::De),
                 "fr" | "fra" | "fre" | "french" => return Some(Self::Fr),
                 "es" | "spa" | "spanish" => return Some(Self::Es),
-                "c" | "posix" => continue,
-                _ => return None,
+                // Unknown/unsupported primary subtags (including "c"/"posix") are
+                // skipped so a later candidate in a POSIX `LANGUAGE` list can match.
+                _ => continue,
             }
         }
         None
@@ -417,6 +424,8 @@ mod tests {
             ("C", None),
             ("POSIX", None),
             ("ko_KR", None),
+            ("ko_KR:de", Some(Language::De)),
+            ("de:ko_KR", Some(Language::De)),
             ("", None),
         ] {
             assert_eq!(Language::from_code(raw), expected, "from_code({raw:?})");
