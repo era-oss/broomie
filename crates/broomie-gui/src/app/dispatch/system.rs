@@ -1,4 +1,6 @@
-use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "macos"))]
+use std::path::Path;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use broomie_core::platform::{ElevationCredential, ElevationPassword, OsKind};

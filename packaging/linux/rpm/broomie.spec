@@ -40,9 +40,12 @@ Native GPU desktop application (dev.broomie.app) for Broomie.
 cargo build --locked --release -p broomie-cli -p broomie-gui -p broomie-helper
 
 %install
-install -Dm755 target/release/broomie %{buildroot}%{_bindir}/broomie
-install -Dm755 target/release/broomie-helper %{buildroot}%{_bindir}/broomie-helper
-install -Dm755 target/release/broomie-gui %{buildroot}%{_bindir}/broomie-gui
+# `%build` inherits the caller's CARGO_TARGET_DIR (CI points it at a pre-warmed shared target
+# directory), so resolve the binaries from there and fall back to the in-tree `target/`.
+release_dir="${CARGO_TARGET_DIR:-target}/release"
+install -Dm755 "$release_dir/broomie" %{buildroot}%{_bindir}/broomie
+install -Dm755 "$release_dir/broomie-helper" %{buildroot}%{_bindir}/broomie-helper
+install -Dm755 "$release_dir/broomie-gui" %{buildroot}%{_bindir}/broomie-gui
 install -Dm644 packaging/man/broomie.1 %{buildroot}%{_mandir}/man1/broomie.1
 install -Dm644 packaging/linux/broomie.service %{buildroot}%{_userunitdir}/broomie.service
 install -Dm644 packaging/linux/broomie-helper.service %{buildroot}%{_unitdir}/broomie-helper.service
