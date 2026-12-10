@@ -393,13 +393,10 @@ pub(crate) fn can_safely_fallback_to_immutable(path: &Path) -> bool {
     }
 
     #[cfg(unix)]
-    {
-        probe_dir_not_writable_unix(parent)
-    }
+    let probe = probe_dir_not_writable_unix(parent);
     #[cfg(not(unix))]
-    {
-        false
-    }
+    let probe = false;
+    probe
 }
 
 #[cfg(unix)]

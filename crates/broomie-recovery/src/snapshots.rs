@@ -4203,8 +4203,7 @@ fn create_windows_restore_point_native(description: &str) -> Result<i64, Recover
     let sr_set_restore_point: FnSrSetRestorePointW = unsafe { std::mem::transmute(proc) };
 
     let mut desc_buf = [0u16; 256];
-    let mut idx = 0usize;
-    for unit in description.encode_utf16() {
+    for (idx, unit) in description.encode_utf16().enumerate() {
         if idx >= 255 {
             break;
         }
@@ -4213,7 +4212,6 @@ fn create_windows_restore_point_native(description: &str) -> Result<i64, Recover
             break;
         }
         desc_buf[idx] = unit;
-        idx += 1;
     }
 
     let begin_info = RestorePointInfoW {

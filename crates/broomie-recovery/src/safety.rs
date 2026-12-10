@@ -607,6 +607,7 @@ pub(crate) fn sync_dir_best_effort(dir: &Path) {
 }
 
 /// Opens an existing directory read-only without following symlinks (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW` on Unix).
+#[cfg(unix)]
 pub(crate) fn open_dir_readonly_nofollow(path: &Path) -> Result<File, RecoveryError> {
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() || !meta.is_dir() {

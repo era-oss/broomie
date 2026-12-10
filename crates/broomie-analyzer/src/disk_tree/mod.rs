@@ -600,11 +600,12 @@ pub use mft::{
 pub(crate) use aggregation::node_name;
 pub(crate) use policy::{is_windows_reparse_point_metadata, prepare_safe_walk};
 
+// `scan_disk_tree_full_inner` builds `ScanProgressTracker` and finalizes shared candidates on every
+// platform (the Windows MFT path falls through to the same parallel walker), so these stay
+// unconditional; the three names below are only reached from the Unix/post-getattrlist paths.
+use aggregation::{ScanProgressTracker, finalize_shared_candidates_into_tree};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-use aggregation::{
-    ScanProgressTracker, SharedFileCandidate, SubtreeAccumulator,
-    finalize_shared_candidates_into_tree, merge_scan_extras, sort_disk_children,
-};
+use aggregation::{SharedFileCandidate, SubtreeAccumulator, merge_scan_extras, sort_disk_children};
 use aggregation::{modified_utc, physical_size, scan_dir_kept_parallel};
 #[cfg(target_os = "macos")]
 use insights::{MeasureSharedCandidate, finalize_measured_shared};

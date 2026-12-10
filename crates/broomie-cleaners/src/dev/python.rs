@@ -8,7 +8,7 @@ use crate::dev::{DevTargetSpec, scan_dev_targets};
 use crate::error::CleanerError;
 use crate::fs_util::{
     is_program_in_path, is_symlink_or_reparse_point, make_item_id, measure_path_dedup_inodes,
-    run_blocking_scan, run_walk_with_serial_fallback,
+    run_blocking_scan,
 };
 use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
@@ -343,11 +343,13 @@ fn dir_has_external_hardlinks(
     #[cfg(not(unix))]
     {
         let _ = (dir, cancel);
-        return Ok(false);
+        Ok(false)
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+
+        use crate::fs_util::run_walk_with_serial_fallback;
         run_walk_with_serial_fallback(dir, |walker| {
             for entry_res in walker {
                 if cancel.is_cancelled() {

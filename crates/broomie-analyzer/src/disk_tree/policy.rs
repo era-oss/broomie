@@ -1,4 +1,6 @@
-use std::collections::{HashMap, HashSet};
+#[cfg(target_os = "linux")]
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 
@@ -456,11 +458,11 @@ pub(super) mod macos_apfs {
 
     pub(super) const ATTR_BIT_MAP_COUNT: u16 = 5;
     pub(super) const ATTR_CMN_RETURNED_ATTRS: u32 = 0x8000_0000;
-    pub(super) const ATTR_CMNEXT_CLONEID: u32 = 0x0000_0100;
-    pub(super) const ATTR_CMNEXT_EXT_FLAGS: u32 = 0x0000_0200;
+    pub(in crate::disk_tree) const ATTR_CMNEXT_CLONEID: u32 = 0x0000_0100;
+    pub(in crate::disk_tree) const ATTR_CMNEXT_EXT_FLAGS: u32 = 0x0000_0200;
     pub(super) const FSOPT_NOFOLLOW: c_ulong = 0x0000_0001;
     pub(super) const FSOPT_ATTR_CMN_EXTENDED: c_ulong = 0x0000_0020;
-    pub(super) const EF_SHARES_ALL_BLOCKS: u64 = 0x0000_0040;
+    pub(in crate::disk_tree) const EF_SHARES_ALL_BLOCKS: u64 = 0x0000_0040;
 
     #[repr(C)]
     struct AttrList {
