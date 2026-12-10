@@ -7,15 +7,21 @@ use std::time::{Duration, SystemTime};
 use broomie_cleaners::dev::OtherLangsDevCleaner;
 use broomie_cleaners::{
     CleanMethod, CleanerCategory, CleanerModule, CleanerRegistry, CommunityRulePackManifest,
-    CreativeStudioCleaner, GamingSandboxesCleaner, K8sHomelabCleaner, NixGcRootPinKind, RiskLevel,
-    RuleCleanMethod, RuleCleaner, RuleDefinition, ScanContext, SteamCompatdataGuardStatus,
+    CreativeStudioCleaner, GamingSandboxesCleaner, K8sHomelabCleaner, RiskLevel, RuleCleanMethod,
+    RuleCleaner, RuleDefinition, ScanContext, SteamCompatdataGuardStatus,
     build_coresimulator_unavailable_runtime_items, collect_linux_extra_distro_candidates_with,
     collect_macports_candidates_in, collect_scoop_old_version_candidates,
     collect_windows_patchcache_candidate, execute_safe_truncate, import_cleanerml_xml,
     is_rotated_log_filename, load_rules, parse_crictl_images_json, parse_incus_images_json,
-    parse_simctl_runtime_list_json, scan_arr_logs_and_backups, scan_disabled_snap_revisions,
-    scan_home_assistant_recorder_dbs, scan_nix_gcroot_pins_with_roots, scan_rotated_proxy_logs_in,
-    scan_steam_gaming_inventory_with_roots, scan_uninstalled_flatpak_app_orphans,
+    parse_simctl_runtime_list_json, scan_arr_logs_and_backups, scan_home_assistant_recorder_dbs,
+    scan_rotated_proxy_logs_in, scan_steam_gaming_inventory_with_roots,
+    scan_uninstalled_flatpak_app_orphans,
+};
+// Reached only from `#[cfg(unix)]` tests below; importing them unconditionally breaks the
+// Windows clippy run with `unused_imports` denied.
+#[cfg(unix)]
+use broomie_cleaners::{
+    NixGcRootPinKind, scan_disabled_snap_revisions, scan_nix_gcroot_pins_with_roots,
 };
 use broomie_platform::crypto_sign::{Ed25519Keypair, MinisignPublicKey, sign_bytes};
 use broomie_platform::{
