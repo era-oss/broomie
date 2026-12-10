@@ -183,7 +183,9 @@ jobs:
   packaging-smoke:
     name: Packaging Manifests, Scripts & .deb/.rpm Smoke
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    # Two packaging routes each need a full `--release` build of the workspace (the `rune` GUI
+    # dominates: ~18 min per build on a cold runner), plus the spec/packaging checks.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
