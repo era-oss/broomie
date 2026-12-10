@@ -231,13 +231,13 @@ jobs:
           trap 'rm -rf "$STAGE"' EXIT
           mkdir -p "$STAGE/src" "$STAGE/rpm/BUILD" "$STAGE/rpm/RPMS" "$STAGE/rpm/SOURCES" "$STAGE/rpm/SPECS" "$STAGE/rpm/SRPMS"
           cargo build --locked --release -p broomie-cli -p broomie-gui -p broomie-helper
+          ln -s "$PWD/target" "$STAGE/shared-target"
 
           # Build .deb in an isolated copy of the repository so git working tree remains clean.
           tar --exclude='./target' --exclude='./.git' -cf - . | tar -xf - -C "$STAGE/src"
           cp -a packaging/linux/deb "$STAGE/src/debian"
           (
             cd "$STAGE/src"
-            ln -s "$PWD/target" "$STAGE/shared-target"
             CARGO_TARGET_DIR="$STAGE/shared-target" DEB_BUILD_OPTIONS=nocheck \
               dpkg-buildpackage -us -uc -b
           )
@@ -248,7 +248,6 @@ jobs:
           done
 
           # Reuse the shared release build for the RPM smoke build.
-          rm -f "$STAGE/shared-target" && ln -s "$PWD/target" "$STAGE/shared-target"
           tar --transform="s,^\.,broomie-${VERSION}," --exclude='./target' --exclude='./.git' -czf "$STAGE/rpm/SOURCES/v${VERSION}.tar.gz" .
           cp packaging/linux/rpm/broomie.spec "$STAGE/rpm/SPECS/broomie.spec"
           CARGO_TARGET_DIR="$STAGE/shared-target" rpmbuild -bb --nodeps \
