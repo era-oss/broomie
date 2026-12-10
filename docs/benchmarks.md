@@ -1,4 +1,4 @@
-# Release Benchmarks & Cross-OS Verification Matrix (`v1.0.0 GA`)
+# Release Benchmarks & Cross-OS Verification Matrix (`v1.1.0`)
 
 Broomie verifies performance budgets with a deterministic `--release --offline --locked` benchmark runner and validates cross-OS behavior through pure cross-OS parser tests plus a 3-OS native GitHub Actions CI matrix.
 

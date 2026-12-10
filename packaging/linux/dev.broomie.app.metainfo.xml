@@ -52,7 +52,7 @@
   <releases>
     <release version="1.1.0" date="2026-12-08">
       <description>
-        <p>Broomie v1.1.0 release.</p>
+        <p>Broomie v1.1.0 release with 60 strictly read-only MCP tools, opt-in Streamable HTTP MCP transport, 7-language localization (EN/VI/JA/zh-CN/DE/FR/ES), Ed25519-signed Two-Tier policy envelopes, and the O_RDONLY Pro Recovery Stages A/B/C.</p>
       </description>
     </release>
     <release version="1.0.0" date="2026-12-07">

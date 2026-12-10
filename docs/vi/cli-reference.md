@@ -292,7 +292,7 @@ Tất cả 21 lệnh con khôi phục đều thao tác tuyệt đối `O_RDONLY`
 
 ## MCP, Trình bọc Bí mật, Helper, Daemon & Công cụ Shell
 
-- `broomie mcp` — Chạy máy chủ MCP chỉ đọc tuyệt đối gồm 41 công cụ qua stdio JSON-RPC 2.0.
+- `broomie mcp` — Chạy máy chủ MCP chỉ đọc tuyệt đối gồm 60 công cụ qua stdio JSON-RPC 2.0.
 - `broomie secret-run --service <S> --key <K> [--env <VAR>] -- <COMMAND> [ARGS...]` — Tiêm bí mật tiền-runtime từ OS Keychain qua `Command::env` của tiến trình con.
 - `broomie helper {status | install [--dry-run] [-y] | uninstall [--dry-run] [-y]}` — Quản lý dịch vụ tùy chọn tối giản quyền `broomie-helper`.
 - `broomie daemon {run [--idle-timeout <S> | --no-idle-exit] [--embed-sentinel] [--headless] | start [--idle-timeout <S> | --no-idle-exit] [--embed-sentinel] [--headless] | stop [--force] | status | jobs | attach <JOB_ID> | cancel <JOB_ID> | schema}` *(lưu ý: `daemon attach --json` truyền dòng NDJSON tức thì từng sự kiện một)*

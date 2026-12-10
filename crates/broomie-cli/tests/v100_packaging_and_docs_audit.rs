@@ -1,5 +1,6 @@
 #![allow(clippy::expect_used)]
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -274,11 +275,89 @@ fn v100_en_and_vi_documentation_completeness_and_accuracy() {
         let _ = read_non_empty(&root, rel);
     }
 
+    let tools = broomie_mcp::list_tools();
+    let total = tools.len();
+    let tool_names: BTreeSet<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
+
     let readme = read_non_empty(&root, "README.md");
     assert!(
-        readme.contains("41"),
-        "README.md must accurately document 41 MCP tools"
+        readme.contains(&format!("({total} Total)")),
+        "README.md MCP table header must state the real tool count ({total})"
     );
+    assert!(
+        readme.contains(&format!("across all **{total} tools**")),
+        "README.md MCP prose must state the real tool count ({total})"
+    );
+
+    let table_start = readme
+        .find("| Category | Read-Only Tools")
+        .expect("README.md must document the MCP tool categories in a table");
+    let table_end = readme[table_start..]
+        .find("See [MCP & Helper Guide]")
+        .map(|offset| table_start + offset)
+        .expect("README.md MCP tool table must be followed by the guide link");
+    let mcp_section = &readme[table_start..table_end];
+
+    let mut documented = BTreeSet::new();
+    let mut category_total = 0usize;
+    for line in mcp_section.lines() {
+        if !line.starts_with("| **") {
+            continue;
+        }
+        let label = line.split('|').nth(1).unwrap_or_default();
+        let open = label
+            .find('(')
+            .unwrap_or_else(|| panic!("MCP category row lacks a count: {line}"));
+        let close = label[open..]
+            .find(')')
+            .map(|offset| open + offset)
+            .unwrap_or_else(|| panic!("MCP category row lacks a closing paren: {line}"));
+        category_total += label[open + 1..close]
+            .trim()
+            .parse::<usize>()
+            .unwrap_or_else(|_| panic!("MCP category row has a non-numeric count: {line}"));
+    }
+    assert_eq!(
+        category_total, total,
+        "README.md MCP per-category counts must sum to the real tool count ({total})"
+    );
+
+    let mut rest = mcp_section;
+    while let Some(start) = rest.find('`') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('`') else { break };
+        let token = &after[..end];
+        let is_legacy_name = [
+            "find_large_files",
+            "scan_optimizations",
+            "scan_media_duplicates",
+            "scan_broken_files",
+        ]
+        .contains(&token);
+        if token.starts_with("broomie_") || is_legacy_name {
+            documented.insert(token.to_string());
+        }
+        rest = &after[end + 1..];
+    }
+    assert_eq!(
+        documented.len(),
+        total,
+        "README.md MCP table must list exactly the {total} tools from broomie_mcp::list_tools()"
+    );
+    for tool in &tools {
+        assert!(
+            documented.contains(tool.name.as_str()),
+            "README.md MCP table is missing tool `{}`",
+            tool.name
+        );
+    }
+    for name in &documented {
+        assert!(
+            tool_names.contains(name.as_str()),
+            "README.md MCP table documents `{name}`, which broomie_mcp::list_tools() does not expose"
+        );
+    }
+
     assert!(
         readme.contains("13"),
         "README.md must accurately document the 13-crate workspace"
