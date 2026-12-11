@@ -6,10 +6,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use broomie_core::storage::StorageDb;
+// The staged-update trampoline test launches `#!/bin/sh` fixtures, so these are POSIX-only.
+#[cfg(unix)]
 use broomie_core::update_handoff::{
     HandoffState, StageUpdateRequest, handoff_manifest_path, read_handoff_manifest,
     stage_and_verify_update, write_handoff_manifest_atomic,
 };
+#[cfg(unix)]
 use broomie_core::update_install::UpdateMethod;
 use serde_json::Value;
 

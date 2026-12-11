@@ -475,7 +475,8 @@ fn truncate_snippet(raw: &str) -> String {
     out
 }
 
-#[cfg(test)]
+// The module's only test drives a `sh -c` child, so it exists on POSIX only.
+#[cfg(all(test, unix))]
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;

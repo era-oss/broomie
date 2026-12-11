@@ -2793,12 +2793,13 @@ const SENSITIVE_UNIX_ROOTS: &[&str] = &[
 /// macOS exposes `/home`, `/tmp`, `/var`, `/Users` and `/Volumes` as firmlinks onto the data
 /// volume, so their canonical form starts with `/System/Volumes/Data`. Treating that prefix as
 /// the protected `/System` root would reject every legitimate user path.
-#[cfg(target_os = "macos")]
+// Only the POSIX sensitive-root walk consults this; Windows has no firmlinks.
+#[cfg(all(unix, target_os = "macos"))]
 fn is_macos_firmlink_target(resolved: &Path, root: &str) -> bool {
     resolved.starts_with("/System/Volumes/Data") && root == "/System"
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn is_macos_firmlink_target(_resolved: &Path, _root: &str) -> bool {
     false
 }
@@ -2886,6 +2887,9 @@ fn is_sensitive_resolved_path(
     home_path: &Path,
     is_explicit: bool,
 ) -> bool {
+    // Only the POSIX sensitive-root walk below inspects the canonical form.
+    #[cfg(not(unix))]
+    let _ = resolved;
     if requested.parent().is_none() {
         return true;
     }
@@ -2912,7 +2916,8 @@ fn is_sensitive_resolved_path(
     }
     #[cfg(windows)]
     {
-        drop((home_path, is_explicit));
+        // Unused on this branch; both are `Copy`, so `drop` would be a no-op lint error.
+        let _ = (home_path, is_explicit);
         let lower = requested.to_string_lossy().to_ascii_lowercase();
         if lower.starts_with("\\\\.\\") || lower.starts_with("\\\\?\\globalroot") {
             return true;

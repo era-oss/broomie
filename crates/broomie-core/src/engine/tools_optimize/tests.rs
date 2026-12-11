@@ -943,10 +943,11 @@ fn core11_linux_package_uninstallers_route_through_elevated_runner() {
 #[cfg(feature = "mutating-engine")]
 #[test]
 fn core06_helper_discovery_ignores_path_and_install_plans_harden_unix_macos_windows() {
+    #[cfg(unix)]
+    use super::helper_service::helper_service_support::verify_unix_trusted_binary_and_parents;
     use super::helper_service::helper_service_support::{
         TRUSTED_UNIX_HELPER_INSTALL_PATH, build_windows_helper_install_ps_script,
         build_windows_helper_uninstall_ps_script, resolve_helper_binary_path_from,
-        verify_unix_trusted_binary_and_parents,
     };
     use tempfile::TempDir;
 
@@ -1323,6 +1324,8 @@ fn mac_app_bundle_in_applications_sets_elevation_while_user_applications_does_no
         sys_item.requires_elevation.is_some(),
         "/Applications/*.app must require elevation when not owned by current user"
     );
+    #[cfg(not(unix))]
+    let _ = &sys_item;
 
     let user_apps_dir = paths.home.join("Applications");
     let user_bundle_path = user_apps_dir.join("UserApp.app");

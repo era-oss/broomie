@@ -295,7 +295,10 @@ fn assert_allocation_matches(actual: u64, path: &std::path::Path) {
     assert_eq!(actual, expected_physical_file_bytes(path));
     #[cfg(not(unix))]
     {
-        let len = std::fs::metadata(path).expect("metadata").len();
+        let Ok(meta) = std::fs::metadata(path) else {
+            panic!("metadata failed for {}", path.display());
+        };
+        let len = meta.len();
         assert!(
             actual >= len,
             "{}: allocated {actual} must cover the logical length {len}",
