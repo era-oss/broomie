@@ -5,6 +5,131 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0](https://github.com/era-oss/broomie/releases/tag/v1.2.0) - 2026-12-11
+
+### Added
+
+- **m0:** Core/helper/platform P0 hardening, pure-Rust ureq HTTP client, bplist00 parser, and safety fixes ([821ab28](https://github.com/era-oss/broomie/commit/821ab2833eff0bdb079b4d360634ef8fedf69661))
+- **m0:** Migrate secret_hygiene live probe off curl to broomie_platform::http and align allocated-byte tests ([65f1f1e](https://github.com/era-oss/broomie/commit/65f1f1e20b581d4975d37b701d0f810434860382))
+- **m1a-storage:** Decompose broomie-storage, complete v12 retention/WAL hygiene, SQL vault expiry, gzip snapshots, and query fixes ([fd8799e](https://github.com/era-oss/broomie/commit/fd8799ea2e3a6d194e10b27ff63479154336b5e1))
+- **m1:** Decompose disk_tree, add win hardlinks/alloc ranking, resource cadence, alert sinks, and streaming JunkRadar ([566b9d9](https://github.com/era-oss/broomie/commit/566b9d9e7702a8d02cf074e3195eabb40914446b))
+- **platform,helper,i18n:** Implement M1 Wave 1A 3-OS parity, sensors, and shared Language/permissions ([269b847](https://github.com/era-oss/broomie/commit/269b84741c5bdf8f77bea8045c0dc20ebd65f3c1))
+- **cli:** M1C parity, global flags, semantic exit codes, NDJSON attach, and inline unlock ([850705c](https://github.com/era-oss/broomie/commit/850705c25701e487fe017379e917f2a392387ec2))
+- **i18n:** Modularize tables, add tr_plural & formatters, OS locale detect, CLI --lang wiring ([ec1a3ba](https://github.com/era-oss/broomie/commit/ec1a3ba6a1ca8a9561abc7a5e247683c8fd0dfb2))
+- **gui,i18n:** Migrate GUI views, state, and plurals to broomie-i18n ([15bd393](https://github.com/era-oss/broomie/commit/15bd3931dc754224b82fda309399219185305f5b))
+- **cli,i18n:** Localize all CLI commands for EN/VI and add m2_cli_i18n tests ([886deff](https://github.com/era-oss/broomie/commit/886deff3d060ee8fa5377672729acf1c3992af78))
+- **i18n:** Migrate TUI strings, plurals, and locale formatters (EN/VI) ([6fa140f](https://github.com/era-oss/broomie/commit/6fa140fbbf69b1188e57adf8405e3a4d32d9d8d1))
+- **i18n,gui:** Convert remaining plural strings, prune dead keys, add M2 regression tests ([b9076f3](https://github.com/era-oss/broomie/commit/b9076f3f1455e4d4ae53cd5a6c840754a73cd32c))
+- **platform,skills:** Add redirect host pinning, Ed25519/Minisign crypto, and cross-harness SKILL.md ([a1fefaf](https://github.com/era-oss/broomie/commit/a1fefaf5df0596265b9e20b73ca6a0fa1d5637dd))
+- **storage,recovery:** Add v13 BLAKE3 audit ledger chain and 4-backend pre-mutation snapshots ([a7b9905](https://github.com/era-oss/broomie/commit/a7b9905e90a80c507f7cdc8ca1575d363ab289ee))
+- **m3:** Add hardware-aware AI model hub, GGUF VRAM advisor, CoW dedupe, backup auditor, and agent quota guard ([371f69e](https://github.com/era-oss/broomie/commit/371f69edfe9b7b4e4f5a7bdb5df360446e6a1fe4))
+- **core:** Implement Milestone M3 orchestration, BYOK LLM, PreMutationGuard, and Rust updater trampoline ([8d17b97](https://github.com/era-oss/broomie/commit/8d17b9785b63b9cb50c609e86654eb9de2e49dc5))
+- **cli:** Implement M3 Wave 3C CLI surfaces, BYOK LLM config, skill installer, and updater trampoline ([83954c0](https://github.com/era-oss/broomie/commit/83954c07d3cec39ec070f8dac875bf73e0c84c71))
+- **mcp:** Upgrade broomie-mcp to 2025-06-18 spec, resources, prompts & 54 read-only tools ([72995f8](https://github.com/era-oss/broomie/commit/72995f860def0b253dd3d0cc6950df08f8823a11))
+- **m3c:** Add GUI/TUI self-update trampoline, BYOK LLM settings, and Track A/B surfaces ([2e84364](https://github.com/era-oss/broomie/commit/2e84364fc4195b634b9bc276ef8eca2227dba917))
+- **m4a:** Add Rule Schema v2, Ed25519 community pack verifier, and gaming/creative/nix/homelab cleaners ([1ed9094](https://github.com/era-oss/broomie/commit/1ed909405b6364c7be7609902c9baeb1587b7245))
+- **monitor:** Add disk-exhaustion forecasting, ZFS/Btrfs pool care, auth Prometheus, OTLP/HTTP, and Grafana dashboard ([a7da672](https://github.com/era-oss/broomie/commit/a7da6723a218bb89bd0c38f329878bbac3a522c1))
+- **analyzer:** Add 3-OS volume reconciler parity, ncdu 2.6+ CBOR import, and zero-port fleet mode ([6c8f7f7](https://github.com/era-oss/broomie/commit/6c8f7f7e63aeb547c6e3291291a3d5b7b2bf5fd8))
+- **m4a:** Merge Track C/D engine packs (Rule v2, Forecast, Pool Care, 3-OS Space Lens, Fleet) ([aaa7e3f](https://github.com/era-oss/broomie/commit/aaa7e3f3540ddec552252bab75061da5ff5eea83))
+- **m4b:** Implement Track C/D orchestration, policy-code, ci-clean, and daemon Prometheus/OTLP ([fe47828](https://github.com/era-oss/broomie/commit/fe4782825ace4cc86e102c7ce94ce8a65faf9ce2))
+- **m4c:** Add Track C/D CLI commands, 5 read-only MCP tools, broomie://forecast, i18n, and docs ([b2cc201](https://github.com/era-oss/broomie/commit/b2cc2012a3750e1347f6d4435a5451042da6ea95))
+- **m4c:** Add TUI & GUI surfaces for Forecast, Pool Care, Fleet, 3-OS Space Lens, and Nix GC Roots ([0f4dde0](https://github.com/era-oss/broomie/commit/0f4dde04c9e7bed81e2e10c75d26b5b465fede66))
+- **recovery:** Implement v1.2.0 Stage-D O_RDONLY deep recovery engines ([dc45bcc](https://github.com/era-oss/broomie/commit/dc45bccc9d74bc2cf2fafab9b4e211fc559f68d0))
+- **m5a:** Add Ed25519 proposals, Two-Tier policy envelopes, and Streamable HTTP MCP ([360066c](https://github.com/era-oss/broomie/commit/360066c1bd9811483da442b8febdfdef9f889eee))
+- **ui:** Add font scaling, reduced motion toggle, and SVG/PNG snapshot export ([5e444ea](https://github.com/era-oss/broomie/commit/5e444ea561b7c18822df5959d8184a942153498d))
+- **m5a:** Merge Stage-D recovery, Ed25519 Policy Envelopes, Streamable HTTP MCP, and UI polish ([64e006a](https://github.com/era-oss/broomie/commit/64e006a783b3e94aa9f1ba44e230fe4a310f4ca3))
+- **m5b:** Add Policy Envelope GUI/TUI views and 7-language i18n infrastructure ([1e2f214](https://github.com/era-oss/broomie/commit/1e2f214a19793183cbf66818d0dea45e06d5a606))
+- **i18n:** Add complete Japanese (ja) localization tables (6,626 standard + 489 plural) ([4841d37](https://github.com/era-oss/broomie/commit/4841d378d5d266283d99ec85fc6088a8c7d9a686))
+- **i18n:** Add full Simplified Chinese (zh-CN) locale tables ([7449344](https://github.com/era-oss/broomie/commit/744934417028615909beb2d6d8f93f27203e5c86))
+- **i18n:** Add full German (de) standard and plural locale tables ([97d982a](https://github.com/era-oss/broomie/commit/97d982a469767b2af1427c56e9b7a231792c301e))
+- **m5c:** Merge 5-language (ja, zh-CN, de, fr, es) localization tables ([b428ead](https://github.com/era-oss/broomie/commit/b428ead0b79ded6c8060226dde5ae39738647556))
+- **m5c:** Enforce 7-language i18n parity and complete v1.2.0 release gate ([f3e4dd7](https://github.com/era-oss/broomie/commit/f3e4dd7217221cbddd5cf3e1bd5962fbdd89cb53))
+- **i18n:** Localize permission labels and agent/insight hints into all 7 languages ([5cb12b3](https://github.com/era-oss/broomie/commit/5cb12b3515c827fea2fb998710ba7833acc27f2f))
+
+### Fixed
+
+- **engines:** Resolve M0 P0 cleaner, analyzer, recovery, and monitor issues ([4f45b52](https://github.com/era-oss/broomie/commit/4f45b526afe2fcc4890b09b56d343bf7332fb21d))
+- **m0:** Resolve CLI, TUI, GUI, and MCP P0 bugs with regression tests ([6e07f0f](https://github.com/era-oss/broomie/commit/6e07f0feac74e41b250000d43195872628ecdc00))
+- **m0:** Switch secret_run SIGINT to SignalKind::SigInt and confine ureq antiscope guard to broomie-platform ([303c4c9](https://github.com/era-oss/broomie/commit/303c4c906285946ccd0dc320a98e0b8d9467ac6e))
+- **m1a:** Bump expected LATEST_SCHEMA_VERSION to 12 in challenger_v10_backend_probes ([185725e](https://github.com/era-oss/broomie/commit/185725e8eb92ea85ac4fdd75e230ae72c04263f0))
+- **cleaners:** Guard UTF-8 char boundaries in cleanerml prefix checks ([348a48c](https://github.com/era-oss/broomie/commit/348a48c70b214176e58fd6988631deebb4ed9bc4))
+- **deps:** Bump yanked serde trio and make broomie-core tests self-sufficient ([58eb659](https://github.com/era-oss/broomie/commit/58eb65914349bdb75017e966935b6e68cc89f0b0))
+- **ci:** Make a skipped gate distinguishable from a passed one ([dcbe51c](https://github.com/era-oss/broomie/commit/dcbe51c6543babdfd72285751f81b23a8f6c1d79))
+- **recovery:** Skip clean targets that vanished before the pre-mutation snapshot ([b3e9d16](https://github.com/era-oss/broomie/commit/b3e9d169b9c0b8f30ccc88ab0974dac9378178da))
+- **mcp:** Evict the least recently used HTTP session ([c4a12dd](https://github.com/era-oss/broomie/commit/c4a12dd2485c029920592fd1d63129e80571a350))
+- **i18n:** Honour the rest of a POSIX LANGUAGE preference list ([391609b](https://github.com/era-oss/broomie/commit/391609ba832f120782617fd84cb978f708299041))
+- **ci:** Repair the macOS export, the deb build-deps, and the X11 smoke library ([1d0dc52](https://github.com/era-oss/broomie/commit/1d0dc520c5acf163e3110d6ef0382b6c6ff9a464))
+- **ci:** Repair the pre-existing Windows and macOS clippy/compile breakage ([bff1dea](https://github.com/era-oss/broomie/commit/bff1dea3632c1b25d2e7d88ea16e5bf5e92f62a5))
+- **packaging:** Stop specifying the debhelper compat level twice ([d7be754](https://github.com/era-oss/broomie/commit/d7be7543b68008c97198be09fe8653b9fb253d23))
+- **ci:** Finish repairing the Windows-only analyzer build ([205117a](https://github.com/era-oss/broomie/commit/205117a546b4ff8b640539d103e551a639935b45))
+- **ci:** Clear the last Windows-only clippy and visibility errors ([ce3620e](https://github.com/era-oss/broomie/commit/ce3620ed04e8a1860280469db99782f4fbe1c609))
+- **ci:** Drop the unused macOS walker imports that only compiled on some targets ([b1414b2](https://github.com/era-oss/broomie/commit/b1414b2af7edf434bd68e5b875ce6b59db5eff87))
+- **ci:** Resolve the remaining macOS-only unused imports and needless bool ([b29e714](https://github.com/era-oss/broomie/commit/b29e714abe61cf43a4ec0df652c170aa08f6b1df))
+- **ci:** Supply the macOS elevation runner import and gate unix-only test imports ([6907e09](https://github.com/era-oss/broomie/commit/6907e09e2a276010ee8e9bec5ad5aabb19d6564d))
+- **ci:** Fix the macOS borrow conflict in the handoff swap and a dead import ([0dfd26f](https://github.com/era-oss/broomie/commit/0dfd26f35063af1cc44f5881236fc29cbe081068))
+- **ci:** Widen the nested-symlink validator and gate a unix-only test import ([15a8e84](https://github.com/era-oss/broomie/commit/15a8e84c533b75e2178aadb3a3baeba6be9b9c93))
+- **packaging:** Drop the unsupported --no-start from dh_installsystemduser ([b423665](https://github.com/era-oss/broomie/commit/b423665af845ec709e0b2ba143a933b4494f82b3))
+- **ci:** Drop the needless return in the macOS process-owner check ([fcd3631](https://github.com/era-oss/broomie/commit/fcd3631320c5d8f4a0d613125c87d9daa2ba5c35))
+- **ci:** Honour CARGO_TARGET_DIR in the rpm spec and gate the GUI Path import ([184ef9f](https://github.com/era-oss/broomie/commit/184ef9f68f76f322d41756205f526c88c305ce28))
+- **ci:** Keep the smoke cleanup non-fatal and fix the cross-platform dead-code gate ([24cb084](https://github.com/era-oss/broomie/commit/24cb084d49bdc5b74e4e53ca9ff7039cd05264ec))
+- **ci:** Scope the FFI-coverage test imports and handle to unix ([17fa1ec](https://github.com/era-oss/broomie/commit/17fa1ecc53540109a6f5ab8fcb46270fefbc202d))
+- **ci:** Build the release binaries once for both packaging smoke routes ([1bac29f](https://github.com/era-oss/broomie/commit/1bac29f52038e3b0cc675158e49a8f1a231d0092))
+- **ci:** Create the shared cargo target symlink once ([fc70f45](https://github.com/era-oss/broomie/commit/fc70f459a0e7101a2faec41851b24877ec5389d1))
+- **mcp,analyzer:** Stop macOS firmlinks from looking like protected roots ([cf96d0f](https://github.com/era-oss/broomie/commit/cf96d0f52075d03385968cdd996c8e61eea264b2))
+- **ci:** Gate the proposal disk-inspection test to unix ([1e06706](https://github.com/era-oss/broomie/commit/1e067061eb7be38f8ff397d3f8b840ccc56ef9ca))
+- **packaging:** Let debian/rules reuse an external cargo target dir ([ae0ad69](https://github.com/era-oss/broomie/commit/ae0ad695f71550063ed92b06e76620ed413168dd))
+- **tests:** Make three macOS-only failures platform-neutral ([76e0d6e](https://github.com/era-oss/broomie/commit/76e0d6e3e008d724e3f2dc0c6e973187054a5029))
+- **ci:** Gate the second unix-only proposal test ([02de52e](https://github.com/era-oss/broomie/commit/02de52e0f86b284e0ab3aaba6f4e46b2e8a34e32))
+- **ci:** Give the packaging smoke enough time for two release builds ([255c198](https://github.com/era-oss/broomie/commit/255c1984df997c6b0241596e58f8e86a32902de9))
+- **packaging:** Skip the empty debuginfo subpackage in the rpm spec ([98ea7bc](https://github.com/era-oss/broomie/commit/98ea7bc49a687b535eaa2e4a329ce3586485d874))
+- **tests:** Make the suite run on Windows ([3ab8456](https://github.com/era-oss/broomie/commit/3ab84566c9f42e1a4131f4c0224cdb130887bc0b))
+- **tests:** Match the event vector in the Windows export arm ([89f7c65](https://github.com/era-oss/broomie/commit/89f7c65a630d93d46cb1ea6430339c9894584033))
+- Close the remaining Windows-only test and transport failures ([a65161b](https://github.com/era-oss/broomie/commit/a65161b912f25a806e63a80506a7bc07275bd34c))
+
+### Changed
+
+- **core,mcp:** Complete M1 Wave 1B architecture refactor, MCP isolation, hardening & headless alerts ([8a11f20](https://github.com/era-oss/broomie/commit/8a11f20e106bb43d026f7edcb652ac954e7d402b))
+- **tui:** Decompose god-modules, share ui_model/permissions, interactive panes & NO_COLOR ([49cab70](https://github.com/era-oss/broomie/commit/49cab70ecf1c5e54037b58418046dc4f876d0bfe))
+- **gui:** Decompose god modules, adopt ui_model/ProbeSystemPermissions, add tray notifications, pagination, LRU/Arc caching, and full a11y labels ([2426dfa](https://github.com/era-oss/broomie/commit/2426dfa2498ec6a6e427da7e9322c4166dbd75c2))
+
+### Documentation
+
+- Correct the MCP tool count to 60 and drop stale v1.0.0 claims ([93f05cc](https://github.com/era-oss/broomie/commit/93f05cc10c15ec3c31d308c32ee88684e2ac5ef7))
+
+### CI
+
+- Harden M2 workflows, signing/SBOM/SLSA, 3-OS packages, governance & VI docs ([9c5f849](https://github.com/era-oss/broomie/commit/9c5f849b62f31d7d50e93891104e2a64571e9a6d))
+- **hooks:** Make commit and push run every CI gate ([5f52669](https://github.com/era-oss/broomie/commit/5f52669e386a6ccaafcee14b8affe6ecab291cb9))
+- Bootstrap unzip on the Windows runner before installing tools ([4ff597a](https://github.com/era-oss/broomie/commit/4ff597afea82c911f79b3ef2d6fddbfe0e3f9415))
+- Raise the check-job timeout to cover Windows ([0e43b88](https://github.com/era-oss/broomie/commit/0e43b88cb7d4363a61d6ffde0fdbdf859753e62b))
+
+### Testing
+
+- **m1a-storage:** Allow worker auto-flush race in process_write_batcher shutdown check ([2219c2b](https://github.com/era-oss/broomie/commit/2219c2bf9b6a60cc483d313f10c5c88346b93605))
+- **m2:** Add cargo-fuzz harnesses, proptest suites, E2E/PTY/FFI tests, and pin MSRV 1.100 ([2cd7bea](https://github.com/era-oss/broomie/commit/2cd7bea579b170114536fdeee3556e073a822815))
+
+### Miscellaneous
+
+- **m1a:** Refresh Cargo.lock for broomie-i18n -> broomie-platform dependency ([ef3fe48](https://github.com/era-oss/broomie/commit/ef3fe483ba207ba513365169c5fff2b781a94832))
+- **m2:** Integrate CI/packaging/docs and fuzz/proptest/MSRV branches with glue updates ([066b316](https://github.com/era-oss/broomie/commit/066b316e1083a98d8e21436c4574f7802bc8ec26))
+- **m2:** Refresh Cargo.lock for broomie-i18n chrono and regenerate broomie.1 manpage ([30650b3](https://github.com/era-oss/broomie/commit/30650b370be874943301995af338cfca8a656e50))
+- **fuzz:** Sync fuzz/Cargo.lock after removing unused broomie-recovery/thiserror ([76742d5](https://github.com/era-oss/broomie/commit/76742d57d67347f054dbcdd5aee0f4267a891426))
+- **m3a:** Sync Cargo.lock, fuzz/Cargo.lock, and v13 schema assertion ([251877b](https://github.com/era-oss/broomie/commit/251877b130882a5f424af5beb1c6b4ab96e1fdbd))
+- **m3a:** Wire new M3A enum variants and backup_readiness in gui/tui ([5644163](https://github.com/era-oss/broomie/commit/56441634cd842d30f1d753c6fea95b754e783d09))
+
+### I18n
+
+- **fr:** Populate full French standard and plural locale tables ([8d0d4de](https://github.com/era-oss/broomie/commit/8d0d4de3695dcb49929841f253a6a1d97b001f85))
+- **es:** Populate full Spanish localization tables (6,626 standard + 489 plural) ([ae47664](https://github.com/era-oss/broomie/commit/ae476648090a3bbd0e906b63c84cda5af7e027fe))
+
+### Merge
+
+- **m0:** Land m0-core-http (821ab28) ([1d2112c](https://github.com/era-oss/broomie/commit/1d2112c423fb139d29b595811e2bcd1f8d64b91a))
+- **m0:** Land m0-engines (4f45b52) ([300d841](https://github.com/era-oss/broomie/commit/300d84106217d1760b1e106559fcfce14e0197c1))
+- **m0:** Land m0-interfaces (6e07f0f) ([36c0b34](https://github.com/era-oss/broomie/commit/36c0b343dffd7eef6ea3a3e64450f2e0a3d915ea))
+- **m1a:** Land m1a-storage (fd8799e) ([057aea4](https://github.com/era-oss/broomie/commit/057aea41788860d8dae43a8715f173c4620b6c7c))
+- **m1a:** Land m1a-analyzer-monitor (566b9d9) ([0fc1809](https://github.com/era-oss/broomie/commit/0fc18097f7518effb417691b6710870c7b73ee88))
+- **m1a:** Land m1a-platform-3os (269b847) ([c2bc7ca](https://github.com/era-oss/broomie/commit/c2bc7ca0b220e518f187085f0f5591531d40f61a))
 ## [1.1.0](https://github.com/era-oss/broomie/releases/tag/v1.1.0) - 2026-12-08
 
 ### Added

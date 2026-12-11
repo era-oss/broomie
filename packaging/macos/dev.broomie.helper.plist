@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Broomie v1.1.0 opt-in minimal-privilege LaunchDaemon template (GPL-3.0-only) -->
+<!-- Broomie v1.2.0 opt-in minimal-privilege LaunchDaemon template (GPL-3.0-only) -->
 <!-- Replace __ALLOWED_UID__ with your numeric UID (`id -u`), or run `broomie helper install` to generate and load this plist automatically. -->
 <plist version="1.0">
 <dict>

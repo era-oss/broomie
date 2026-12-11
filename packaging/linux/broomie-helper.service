@@ -2,7 +2,7 @@
 # Note: By default this unit binds `broomie-helper` without a specific `--allowed-uid`.
 # Prefer `broomie helper install` to generate a UID-pinned systemd unit for your local user.
 [Unit]
-Description=Broomie Minimal-Privilege Opt-In Helper (v1.1.0)
+Description=Broomie Minimal-Privilege Opt-In Helper (v1.2.0)
 Documentation=https://github.com/era-oss/broomie
 After=local-fs.target
 
