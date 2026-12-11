@@ -55,6 +55,26 @@ pub fn is_benign_upstream_diagnostic(level: DiagnosticLevel, source: &str, messa
         && message.contains(WINIT_INVALID_DISPLAY_ID_MSG)
 }
 
+/// Persisted `broomie.log` messages that older builds emitted at `WARN` but that the current tree no
+/// longer produces: the `jwalk` busy-timeout path is `debug!` since the isolated-pool serial fallback
+/// landed, so these lines only reappear when history is read back from `broomie.log`.
+const RETIRED_PERSISTED_WARN_PREFIXES: [&str; 1] = ["jwalk busy timeout"];
+
+/// Returns `true` for a warning an older Broomie build logged and that the current tree cannot
+/// reproduce, so re-surfacing it from persisted history would report a bug that is already fixed.
+///
+/// Live warnings are never suppressed: the caller only consults this for
+/// [`DiagnosticOrigin::PersistedFile`] entries.
+#[must_use]
+pub fn is_retired_persisted_warning(entry: &DiagnosticEntry) -> bool {
+    entry.origin == DiagnosticOrigin::PersistedFile
+        && entry.level == DiagnosticLevel::Warn
+        && entry.source.starts_with("broomie")
+        && RETIRED_PERSISTED_WARN_PREFIXES
+            .iter()
+            .any(|prefix| entry.message.trim_start().starts_with(prefix))
+}
+
 /// Parses `(found_db_schema, logged_supported_schema)` from a persisted
 /// `database schema version <F> is newer than supported version <S>` warning.
 fn parse_newer_schema_warning_versions(text: &str) -> Option<(i64, i64)> {
@@ -109,6 +129,7 @@ pub fn is_resolved_historical_schema_warning(
 fn should_skip_persisted_entry(entry: &DiagnosticEntry) -> bool {
     is_benign_upstream_diagnostic(entry.level, &entry.source, &entry.message)
         || is_resolved_historical_schema_warning(entry, broomie_storage::LATEST_SCHEMA_VERSION)
+        || is_retired_persisted_warning(entry)
 }
 
 /// Origin indicating whether a [`DiagnosticEntry`] was captured live in the current session
@@ -3706,7 +3727,9 @@ mod tests {
              2026-12-07T16:10:02Z  WARN winit::platform_impl::macos::window_delegate: failed to determine the theme of the appearance\n\
              2026-12-07T16:10:03Z  WARN broomie_core::engine: telemetry database uses a newer schema version than supported by this build; continuing with local telemetry storage disabled err=invalid stored data: database schema version 7 is newer than supported version 1 path=/Users/a/telemetry.db supported_schema=1\n\
              2026-12-07T16:10:04Z  WARN broomie_core::engine: telemetry database uses a newer schema version than supported by this build; continuing with local telemetry storage disabled err=invalid stored data: database schema version 99 is newer than supported version 11 path=/Users/a/telemetry.db supported_schema=11\n\
-             2026-12-07T16:10:05Z  WARN broomie_old: real historical v0.5.0 warning\n",
+             2026-12-07T16:10:05Z  WARN broomie_old: real historical v0.5.0 warning\n\
+             2026-12-07T16:10:06Z  WARN broomie_cleaners::fs_util: jwalk busy timeout during safe directory measurement path=/var/folders/abc error=rayon thread-pool too busy\n\
+             2026-12-07T16:10:07Z  WARN broomie_cleaners::fs_util: jwalk busy timeout during safe directory measurement path=/var/folders/def\n",
         )
         .expect("write synthetic log");
 
@@ -3739,6 +3762,41 @@ mod tests {
                 .any(|e| e.message.contains("real historical v0.5.0 warning"))
         );
 
+        // v1.1.0 logged `jwalk busy timeout` at WARN; the current tree only emits it at debug
+        // (`fs_util`), so the persisted copy must not resurface as an open `fs_walk` warning.
+        assert!(
+            !entries
+                .iter()
+                .any(|e| e.message.contains("jwalk busy timeout"))
+        );
+
+        let retired_busy = DiagnosticEntry {
+            id: 0,
+            timestamp: Utc::now(),
+            level: DiagnosticLevel::Warn,
+            source: "broomie_cleaners::fs_util".to_string(),
+            message: "jwalk busy timeout during safe directory measurement".to_string(),
+            detail: Some("path=/var/folders/abc".to_string()),
+            origin: DiagnosticOrigin::PersistedFile,
+            ..DiagnosticEntry::default()
+        };
+        assert!(is_retired_persisted_warning(&retired_busy));
+        assert!(should_skip_persisted_entry(&retired_busy));
+
+        // A live warning carrying the same text is a current-session signal and must survive.
+        let live_busy = DiagnosticEntry {
+            origin: DiagnosticOrigin::Live,
+            ..retired_busy.clone()
+        };
+        assert!(!is_retired_persisted_warning(&live_busy));
+        assert!(!should_skip_persisted_entry(&live_busy));
+
+        // Only WARN is retired; an ERROR from the same source is never suppressed.
+        let persisted_busy_error = DiagnosticEntry {
+            level: DiagnosticLevel::Error,
+            ..retired_busy
+        };
+        assert!(!is_retired_persisted_warning(&persisted_busy_error));
         // Live schema warnings are NEVER suppressed by `is_resolved_historical_schema_warning`,
         // even if text matches v7/v1.
         let live_schema_warn = DiagnosticEntry {

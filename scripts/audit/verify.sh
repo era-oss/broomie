@@ -54,6 +54,9 @@ else
   skip taplo
 fi
 
+step 'lockfiles (cargo --locked input is current)'
+run_gate scripts/audit/lockfile_check.sh
+
 step 'typos'
 if have typos; then
   typos
@@ -113,6 +116,11 @@ run_gate scripts/audit/dist_plan_check.sh
 if [ "$full" -eq 1 ]; then
   step 'GUI smoke (headless scene, tree, snapshot, live window)'
   run_gate scripts/audit/gui_smoke.sh
+
+  # Late on purpose: it is the slowest gate and the one most likely to be skipped on a laptop
+  # without docker, and CI's `windows-latest` leg remains the authority.
+  step 'portability (Windows target type-check)'
+  run_gate scripts/audit/windows_check.sh
 fi
 
 if [ "$skipped" -gt 0 ]; then

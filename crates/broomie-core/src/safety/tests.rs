@@ -1769,6 +1769,92 @@ fn find_validator_accepts_system_common_empty_trash_underscore_ids() {
     }
 }
 
+#[test]
+fn find_validator_accepts_producer_generated_empty_trash_item_id() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let trash_dir = home.join(".Trash");
+    std::fs::create_dir_all(trash_dir.join("files")).expect("mkdir trash files");
+    std::fs::create_dir_all(trash_dir.join("info")).expect("mkdir trash info");
+    let paths = StandardPaths::for_home(home);
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+
+    // `CommonSystemCleaner` suffixes the item id with `empty_trash:<trash path>`; `make_item_id`
+    // rewrites the `:` to `_` and appends a path hash. This is the exact id Broomie 1.1.0 rejected
+    // with "arbitrary `find -delete` is forbidden" for `~/.Trash`.
+    let id = broomie_cleaners::fs_util::make_item_id(
+        "system.common",
+        &format!("empty_trash:{}", trash_dir.to_string_lossy()),
+    );
+    assert!(
+        id.starts_with("system.common:empty_trash_"),
+        "producer id shape changed: {id}"
+    );
+
+    let trash_str = trash_dir.to_string_lossy().into_owned();
+    for args in [
+        vec![
+            "-P".to_string(),
+            trash_str.clone(),
+            "-mindepth".to_string(),
+            "1".to_string(),
+            "!".to_string(),
+            "-path".to_string(),
+            format!("{trash_str}/.localized"),
+            "-delete".to_string(),
+        ],
+        vec![
+            "-P".to_string(),
+            format!("{trash_str}/files"),
+            format!("{trash_str}/info"),
+            "-mindepth".to_string(),
+            "1".to_string(),
+            "-delete".to_string(),
+        ],
+    ] {
+        let item = CleanItem {
+            id: id.clone(),
+            cleaner_id: "system.common".to_string(),
+            label: "Empty User Trash".to_string(),
+            path: trash_dir.clone(),
+            allowed_root: None,
+            size_bytes: 0,
+            file_count: 0,
+            category: CleanerCategory::System,
+            risk: RiskLevel::Moderate,
+            method: CleanMethod::CliCommand {
+                program: "find".to_string(),
+                args: args.clone(),
+            },
+            selected_by_default: false,
+            requires_elevation: None,
+            active_pids: Vec::new(),
+            activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
+            notes: None,
+        };
+        assert!(
+            validate_cli_command(&guard, &item, "find", &args).is_ok(),
+            "producer-generated trash item {id} must pass find validation for args {args:?}"
+        );
+
+        // Same path and args under a different cleaner profile must stay rejected.
+        let foreign = CleanItem {
+            id: "dev.projects:custom".to_string(),
+            cleaner_id: "dev.projects".to_string(),
+            ..item
+        };
+        assert!(
+            matches!(
+                validate_cli_command(&guard, &foreign, "find", &args),
+                Err(BroomieError::SafetyViolation(_))
+            ),
+            "non-trash cleaner must not inherit the `find -delete` allowlist: {:?}",
+            validate_cli_command(&guard, &foreign, "find", &args)
+        );
+    }
+}
 #[cfg(unix)]
 #[test]
 fn package_cache_env_fixtures_exempted_under_cache_roots_while_workspace_and_creds_blocked() {

@@ -156,12 +156,15 @@ elif [[ -n "${MACOS_SELF_SIGNED_CERT_BASE64:-}" && -n "${MACOS_SELF_SIGNED_CERT_
   CERT_PASS="$MACOS_SELF_SIGNED_CERT_PASSWORD"
   SIGNING_IDENTITY="$MACOS_SELF_SIGNED_IDENTITY"
 else
+  # No certificate. Releasing nothing is worse than releasing an ad-hoc bundle: arm64 macOS
+  # refuses to execute a Mach-O without at least an ad-hoc signature. v1.2.0 `exit 0`'d here and
+  # published a release with no `.dmg` at all.
   if [[ "${BROOMIE_SIGNING_POLICY:-}" == "required" ]]; then
     echo "error: BROOMIE_SIGNING_POLICY=required but macOS signing secrets (APPLE_CERTIFICATE_BASE64/PASSWORD/IDENTITY or MACOS_SELF_SIGNED_*) are unset." >&2
     exit 1
   fi
-  echo "warning: macOS signing secrets are unset; publishing an UNSIGNED DMG (BROOMIE_SIGNING_POLICY is not 'required')." >&2
-  exit 0
+  echo "warning: macOS signing secrets are unset; packaging an AD-HOC signed DMG (BROOMIE_SIGNING_POLICY is not 'required'). macOS will gatekeeper-prompt on first launch." >&2
+  SIGNING_MODE="adhoc"
 fi
 
 setup_ephemeral_keychain() {
@@ -296,13 +299,13 @@ verify_designated_requirement() {
   fi
 }
 
-if [[ "$SIGNING_MODE" != "adhoc" ]]; then
+if [[ "$SIGNING_MODE" == "developer-id" || "$SIGNING_MODE" == "self-signed" ]]; then
   setup_ephemeral_keychain
   if [[ "$SIGNING_MODE" == "self-signed" ]]; then
     resolve_self_signed_sha1
   fi
 else
-  echo "warning: BROOMIE_ALLOW_UNSIGNED_SMOKE=1 active; applying ad-hoc codesign to Broomie.app for non-release smoke build." >&2
+  echo "warning: applying ad-hoc codesign to Broomie.app; Full Disk Access must be re-granted after each update." >&2
 fi
 
 # Strictly inside-out signing: nested binaries first with explicit stable reverse-DNS identifiers,

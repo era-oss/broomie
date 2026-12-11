@@ -83,7 +83,8 @@ impl GuiState {
             ) || broomie_core::is_resolved_historical_schema_warning(
                 &entry,
                 broomie_core::storage::LATEST_SCHEMA_VERSION,
-            ) {
+            ) || broomie_core::is_retired_persisted_warning(&entry)
+            {
                 continue;
             }
             if let Some(cleared_at) = self.logs_cleared_after

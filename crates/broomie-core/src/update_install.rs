@@ -871,9 +871,11 @@ pub fn plan_update_install(
             }
             let asset =
                 select_bundle_asset(&info.assets, prefix, target_triple, ext).ok_or_else(|| {
+                    // A release can be missing the bundle asset (v1.2.0 shipped no `.dmg`); the
+                    // user still needs a path forward, so name the release page explicitly.
                     BroomieError::Other(format!(
-                        "release v{} publishes no `{prefix}*{target_triple}*{ext}` asset",
-                        info.latest_version
+                        "release v{} publishes no `{prefix}*{target_triple}*{ext}` asset; download the update manually from {}",
+                        info.latest_version, info.release_url
                     ))
                 })?;
             let sha = select_checksum_url(&info.assets, &asset.name).ok_or_else(|| {
@@ -2988,6 +2990,34 @@ mod tests {
         assert!(is_safe_asset_file_name(
             "broomie-gui-v0.7.0-aarch64-apple-darwin.dmg"
         ));
+    }
+
+    /// v1.2.0 shipped `broomie-gui-*aarch64-apple-darwin.tar.xz` but no `.dmg`, so in-app update
+    /// failed with an unexplained asset error. The plan must keep refusing to `BinarySwap` a macOS
+    /// bundle and must point the user at the release page.
+    #[test]
+    fn mac_bundle_plan_fails_closed_and_actionable_when_release_ships_no_dmg() {
+        let mut info = v070_release();
+        info.assets.retain(|a| !a.name.contains("apple-darwin.dmg"));
+        assert!(
+            info.assets
+                .iter()
+                .any(|a| a.name == "broomie-gui-aarch64-apple-darwin.tar.xz")
+        );
+        let target = UpdateInstallTarget::MacAppBundle {
+            bundle: PathBuf::from("/Applications/Broomie.app"),
+            exe_name: "broomie-gui".to_string(),
+        };
+
+        let err = plan_update_install(&info, &target, "aarch64-apple-darwin", UpdatePackage::Gui)
+            .expect_err("bundle install must not fall back to the .tar.xz archive");
+        let msg = err.to_string();
+        assert!(msg.contains("broomie-gui-"), "unexpected message: {msg}");
+        assert!(msg.contains(".dmg"), "unexpected message: {msg}");
+        assert!(
+            msg.contains(&info.release_url),
+            "error must link the release page: {msg}"
+        );
     }
 
     #[test]

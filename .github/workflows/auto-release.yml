@@ -17,6 +17,11 @@ on:
     types: [closed]
     branches: [main]
 
+env:
+  # Same variable as `.github/workflows/release.yml`. `required` fails before tagging when a
+  # credential is missing; unset publishes unsigned artifacts and the release job says so.
+  BROOMIE_SIGNING_POLICY: ${{ vars.BROOMIE_SIGNING_POLICY }}
+
 permissions:
   contents: write
   id-token: write
@@ -57,6 +62,31 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      # Fail before tagging, not after 40 minutes of multi-platform builds. The policy is one
+      # workflow-level variable; when it demands signing, every listed secret must exist.
+      - name: Preflight signing credentials
+        if: env.BROOMIE_SIGNING_POLICY == 'required'
+        env:
+          WINDOWS_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
+          WINDOWS_SIGN_PASSWORD: ${{ secrets.WINDOWS_SIGN_PASSWORD }}
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          missing=()
+          for v in WINDOWS_SIGN_PFX_BASE64 WINDOWS_SIGN_PASSWORD \
+                   APPLE_CERTIFICATE_BASE64 APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY \
+                   GPG_PRIVATE_KEY; do
+            [ -n "${!v:-}" ] || missing+=("$v")
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "error: BROOMIE_SIGNING_POLICY=required but these secrets are unset: ${missing[*]}" >&2
+            echo "       Add them, or unset the variable to publish unsigned artifacts." >&2
+            exit 1
+          fi
 
       - name: Install git-cliff
         uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
@@ -151,7 +181,11 @@ jobs:
           cargo_toml.write_text(updated, encoding="utf-8")
           PY
 
+          # Workspace members carry the bumped version, so both lockfiles must be rewritten here.
+          # Missing `fuzz/Cargo.lock` left it pinned to the previous version and every later
+          # `--locked` invocation failed on the next pull request.
           cargo update --workspace
+          cargo metadata --manifest-path fuzz/Cargo.toml --format-version 1 >/dev/null
           git-cliff --tag "$NEXT_TAG" --output CHANGELOG.md
 
           cargo run --locked -p broomie-cli -- manpage > packaging/man/broomie.1
@@ -161,7 +195,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git add Cargo.toml Cargo.lock CHANGELOG.md packaging/ snapcraft.yaml
+          git add Cargo.toml Cargo.lock fuzz/Cargo.lock CHANGELOG.md packaging/ snapcraft.yaml
           if git diff --cached --quiet; then
             echo "should_release=false" >> "$GITHUB_OUTPUT"
             echo "No release diff to commit for ${NEXT_TAG}." >> "$GITHUB_STEP_SUMMARY"

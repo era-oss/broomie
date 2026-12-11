@@ -8,7 +8,8 @@ Instructions for coding agents working in this repository. Human-facing setup li
 **A commit is only valid if `mise run verify` passes on the exact tree being committed.**
 
 `scripts/audit/verify.sh` is the single source of truth and is what CI runs, step for step:
-format, typos, clippy, build, tests, audit, packaging, cargo-dist plan and the headless GUI smoke.
+format, lockfiles, typos, clippy, build, tests, audit, packaging, cargo-dist plan, the headless GUI
+smoke and a Windows-target type-check.
 Never commit or push with `--no-verify`. If a gate skipped because a tool is missing, run
 `mise install` and re-run; a `SKIP:` line is not a pass. A gate that cannot run exits 77, so
 `mise run verify` reports the skip in its final line and never claims every gate ran.
@@ -36,6 +37,8 @@ not evidence.
 | Packaging | `bash scripts/audit/packaging_check.sh` | version/checksum drift in packaging manifests, a bad script, AppStream/desktop/YAML error, missing cargo-dist include, or a bad `rpmspec -P` spec expansion |
 | Release plan | `bash scripts/audit/dist_plan_check.sh` | `dist plan` drops `broomie-cli`/`broomie-gui` or the Windows ARM64 artifact |
 | GUI smoke | `bash scripts/audit/gui_smoke.sh` | the real GUI binary cannot list scenes, export tree/snapshot, or run 4 s standalone |
+| Lockfiles | `bash scripts/audit/lockfile_check.sh` | `Cargo.lock`/`fuzz/Cargo.lock` is stale, so every later `--locked` command fails |
+| Windows typecheck | `bash scripts/audit/windows_check.sh` (CI job `Windows Target Typecheck`) | a `#[cfg(windows)]` arm fails to compile or trips `-D warnings` |
 
 ## Editing these gates
 
