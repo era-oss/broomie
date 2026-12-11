@@ -58,8 +58,12 @@ elif [[ -n "${MACOS_SELF_SIGNED_CERT_BASE64:-}" && -n "${MACOS_SELF_SIGNED_CERT_
   CERT_PASS="$MACOS_SELF_SIGNED_CERT_PASSWORD"
   SIGNING_IDENTITY="$MACOS_SELF_SIGNED_IDENTITY"
 else
-  echo "error: macOS signing secrets (APPLE_CERTIFICATE_BASE64/PASSWORD/IDENTITY or MACOS_SELF_SIGNED_*) are unset; fail-closed signing refuses unsigned release archives." >&2
-  exit 1
+  if [[ "${BROOMIE_SIGNING_POLICY:-}" == "required" ]]; then
+    echo "error: BROOMIE_SIGNING_POLICY=required but macOS signing secrets (APPLE_CERTIFICATE_BASE64/PASSWORD/IDENTITY or MACOS_SELF_SIGNED_*) are unset." >&2
+    exit 1
+  fi
+  echo "warning: macOS signing secrets are unset; publishing UNSIGNED standalone archives (BROOMIE_SIGNING_POLICY is not 'required')." >&2
+  exit 0
 fi
 
 if [[ "$SIGNING_MODE" == "adhoc" ]]; then
