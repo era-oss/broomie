@@ -304,6 +304,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
 
+      # `dtolnay/rust-toolchain`'s `targets:` input is ignored when `rust-toolchain.toml` pins the
+      # channel, so install the target explicitly; otherwise the first dependency fails with
+      # "can't find crate for `core`".
+      - name: Add the Windows target
+        run: rustup target add x86_64-pc-windows-gnu
+
       - name: Type-check every target for Windows
         run: cargo check --locked --target x86_64-pc-windows-gnu --workspace --all-targets
 
