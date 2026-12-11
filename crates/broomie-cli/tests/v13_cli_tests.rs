@@ -284,6 +284,25 @@ fn v13_rules_import_winapp2_and_bundle_verify_e2e() {
         "stderr: {}",
         String::from_utf8_lossy(&export_out.stderr)
     );
+    // The probe list is `PATH`-based, so a machine that has cargo/npm/uv installed can report a
+    // different inventory a moment later (a package finishing an install, a lockfile shard).
+    // Re-export and verify against *that*, so the test checks the verify logic, not a live machine.
+    let baseline = tmp.path().join("machine_bundle_2.json");
+    let reexport_out = broomie_cmd(&home)
+        .args([
+            "bundle",
+            "export",
+            "--out",
+            baseline.to_str().expect("utf8"),
+            "--json",
+        ])
+        .output()
+        .expect("bundle re-export");
+    assert!(
+        reexport_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&reexport_out.stderr)
+    );
     let verify_out = broomie_cmd(&home)
         .args([
             "bundle",
