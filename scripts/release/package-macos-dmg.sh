@@ -156,12 +156,15 @@ elif [[ -n "${MACOS_SELF_SIGNED_CERT_BASE64:-}" && -n "${MACOS_SELF_SIGNED_CERT_
   CERT_PASS="$MACOS_SELF_SIGNED_CERT_PASSWORD"
   SIGNING_IDENTITY="$MACOS_SELF_SIGNED_IDENTITY"
 else
+  # No certificate. Releasing nothing is worse than releasing an ad-hoc bundle: arm64 macOS
+  # refuses to execute a Mach-O without at least an ad-hoc signature. v1.2.0 `exit 0`'d here and
+  # published a release with no `.dmg` at all.
   if [[ "${BROOMIE_SIGNING_POLICY:-}" == "required" ]]; then
     echo "error: BROOMIE_SIGNING_POLICY=required but macOS signing secrets (APPLE_CERTIFICATE_BASE64/PASSWORD/IDENTITY or MACOS_SELF_SIGNED_*) are unset." >&2
     exit 1
   fi
-  echo "warning: macOS signing secrets are unset; packaging an UNSIGNED DMG (BROOMIE_SIGNING_POLICY is not 'required')." >&2
-  SIGNING_MODE="unsigned"
+  echo "warning: macOS signing secrets are unset; packaging an AD-HOC signed DMG (BROOMIE_SIGNING_POLICY is not 'required'). macOS will gatekeeper-prompt on first launch." >&2
+  SIGNING_MODE="adhoc"
 fi
 
 setup_ephemeral_keychain() {
@@ -253,10 +256,6 @@ sign_target() {
     adhoc)
       codesign --force --sign - --identifier "$identifier" "$target_path"
       ;;
-    unsigned)
-      # No certificate: ship the bundle as built. Gatekeeper will quarantine it, which the
-      # release notes call out; signing is still enforced when the secrets exist.
-      ;;
     *)
       echo "error: internal invalid signing mode '$SIGNING_MODE'" >&2
       exit 1
@@ -305,8 +304,8 @@ if [[ "$SIGNING_MODE" == "developer-id" || "$SIGNING_MODE" == "self-signed" ]]; 
   if [[ "$SIGNING_MODE" == "self-signed" ]]; then
     resolve_self_signed_sha1
   fi
-elif [[ "$SIGNING_MODE" == "adhoc" ]]; then
-  echo "warning: BROOMIE_ALLOW_UNSIGNED_SMOKE=1 active; applying ad-hoc codesign to Broomie.app for non-release smoke build." >&2
+else
+  echo "warning: applying ad-hoc codesign to Broomie.app; Full Disk Access must be re-granted after each update." >&2
 fi
 
 # Strictly inside-out signing: nested binaries first with explicit stable reverse-DNS identifiers,
@@ -320,10 +319,8 @@ fi
 sign_target "$MACOS_DIR/broomie" "dev.broomie.cli"
 sign_target "$APP_DIR" "dev.broomie.app"
 
-if [[ "$SIGNING_MODE" != "unsigned" ]]; then
-  codesign --verify --deep --strict --verbose=2 "$APP_DIR"
-  verify_designated_requirement "$APP_DIR" "dev.broomie.app"
-fi
+codesign --verify --deep --strict --verbose=2 "$APP_DIR"
+verify_designated_requirement "$APP_DIR" "dev.broomie.app"
 
 if [[ "$SIGNING_MODE" == "developer-id" ]]; then
   if [[ -n "$NOTARY_API_KEY_B64" && -n "${APPLE_API_KEY_ID:-}" && -n "${APPLE_API_ISSUER_ID:-}" ]]; then

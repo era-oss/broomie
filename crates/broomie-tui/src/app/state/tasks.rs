@@ -970,7 +970,8 @@ impl AppState {
             if is_resolved_historical_schema_warning(
                 &entry,
                 broomie_core::storage::LATEST_SCHEMA_VERSION,
-            ) {
+            ) || broomie_core::is_retired_persisted_warning(&entry)
+            {
                 continue;
             }
             if entry.is_persisted_history() && entry.level < DiagnosticLevel::Warn {

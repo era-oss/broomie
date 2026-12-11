@@ -93,9 +93,12 @@ and the checksum set (GPG + Cosign). A repository variable controls what happens
 | `BROOMIE_SIGNING_POLICY` | Missing certificate secret |
 | :--- | :--- |
 | `required` | The release fails. Use this where the secrets exist. |
-| unset / anything else | The artifacts publish **unsigned**, and the log carries a `warning:` line naming the missing secret. |
+| unset / anything else | macOS gets an **ad-hoc** signed `.dmg` (it is never skipped), Windows and the checksum set publish unsigned, and the log carries a `warning:` line naming the missing secret. |
 
 Verification never degrades: once a signing step runs, a failed `signtool`/`codesign` call or a failed
 post-signature check still aborts the job regardless of the policy. The policy only decides whether an
 **absent** certificate is fatal, so a fork or an unconfigured mirror can still cut releases it cannot
-sign. Set the variable to `required` on any repository that publishes signed binaries.
+sign. Ad-hoc is the floor for macOS: an unsigned Mach-O will not execute on Apple silicon, and a DMG
+that was never packaged fails the `target/distrib/broomie-gui-<tag>-<target>.dmg` existence check in
+the `Package & fail-closed sign macOS DMG bundle` step. Set the variable to `required` on any
+repository that publishes signed binaries.

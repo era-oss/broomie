@@ -97,10 +97,10 @@ pub use diagnostics::{
     current_session_id, diagnostic_reports_dir, diagnostics_state_path, format_bug_report,
     format_bug_report_with_env, format_bundle_report, global_breadcrumbs, global_diagnostics,
     infer_diagnostic_category, init_process_session, is_benign_upstream_diagnostic,
-    is_resolved_historical_schema_warning, load_logs_cleared_after, read_recent_log_file,
-    read_recent_log_file_after, record_breadcrumb, record_diagnostic, redact_diagnostic_text,
-    rotate_log_file_if_oversized, save_diagnostic_report_to_dir, save_logs_cleared_after,
-    scrub_secret_value,
+    is_resolved_historical_schema_warning, is_retired_persisted_warning, load_logs_cleared_after,
+    read_recent_log_file, read_recent_log_file_after, record_breadcrumb, record_diagnostic,
+    redact_diagnostic_text, rotate_log_file_if_oversized, save_diagnostic_report_to_dir,
+    save_logs_cleared_after, scrub_secret_value,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use engine::MockCoreBackend;
