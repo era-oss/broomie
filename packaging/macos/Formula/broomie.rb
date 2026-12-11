@@ -3,7 +3,7 @@ class Broomie < Formula
   homepage "https://github.com/era-oss/broomie"
   url "https://github.com/era-oss/broomie/archive/refs/tags/v1.2.1.tar.gz"
   version "1.2.1"
-  sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+  sha256 "81c10cd3db427cdf3c6fc23fc9384b90a9df039596d9ec25f3e2877b75df49bb"
   license "GPL-3.0-only"
   head "https://github.com/era-oss/broomie.git", branch: "main"
 

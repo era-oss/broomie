@@ -15,7 +15,7 @@ pkgbase = broomie
 	makedepends = libxcb
 	makedepends = fontconfig
 	source = broomie-1.2.1.tar.gz::https://github.com/era-oss/broomie/archive/refs/tags/v1.2.1.tar.gz
-	sha256sums = 0000000000000000000000000000000000000000000000000000000000000000
+	sha256sums = 81c10cd3db427cdf3c6fc23fc9384b90a9df039596d9ec25f3e2877b75df49bb
 
 pkgname = broomie
 	pkgdesc = Broomie CLI, TUI, daemon, and read-only MCP server

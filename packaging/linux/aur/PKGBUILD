@@ -18,7 +18,7 @@ makedepends=(
   'fontconfig'
 )
 source=("${pkgbase}-${pkgver}.tar.gz::https://github.com/era-oss/broomie/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('0000000000000000000000000000000000000000000000000000000000000000')
+sha256sums=('81c10cd3db427cdf3c6fc23fc9384b90a9df039596d9ec25f3e2877b75df49bb')
 
 prepare() {
   cd "${srcdir}/${pkgbase}-${pkgver}"
