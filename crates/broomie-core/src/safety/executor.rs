@@ -1776,7 +1776,7 @@ impl SafetyGuard {
             });
         }
         if dir_meta.permissions().readonly() {
-            drop(clear_readonly_if_non_symlink(dir));
+            let _ = clear_readonly_if_non_symlink(dir);
         }
 
         let entries = std::fs::read_dir(dir).map_err(|source| SafetyError::Io {

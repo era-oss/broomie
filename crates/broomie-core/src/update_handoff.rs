@@ -853,6 +853,7 @@ fn stop_windows_helper_service_if_running() -> bool {
         unsafe { CloseServiceHandle(scm) };
         return false;
     }
+    // SAFETY: `SERVICE_STATUS` is a plain C struct of integers, for which an all-zero value is valid.
     let mut status: SERVICE_STATUS = unsafe { std::mem::zeroed() };
     // SAFETY: `svc` has SERVICE_STOP access and `status` is valid out-pointer.
     let stopped = unsafe { ControlService(svc, SERVICE_CONTROL_STOP, &mut status) != 0 };

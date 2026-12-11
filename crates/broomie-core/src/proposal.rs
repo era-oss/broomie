@@ -1332,6 +1332,7 @@ mod tests {
     use crate::plan::build_cleanup_plan;
     #[cfg(unix)]
     use crate::safety::clean_item_from_hygiene_path;
+    #[cfg(unix)]
     use broomie_platform::PrivilegeLevel;
     use tempfile::TempDir;
 

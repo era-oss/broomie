@@ -1281,24 +1281,26 @@ fn tier4_carves_validates_previews_and_exports_embedded_formats() -> TestResult 
     let tmp = TempDir::new()?;
     let src_file = tmp.path().join("source.img");
     fs::write(&src_file, &raw)?;
-    let same_dir_dest = tmp.path().join("out_same");
-    let blocked = export_candidates(
-        &mem,
-        &src_file,
-        std::slice::from_ref(png_cand),
-        &same_dir_dest,
-        ConflictPolicy::Rename,
-        false,
-        false,
-        &[],
-    );
     // On Windows every drive letter in CI is `C:`, so a temp-dir destination is genuinely on the
-    // same volume and the guard correctly allows it; the rejection is only expressible on POSIX.
+    // same volume and the guard correctly allows the export; only POSIX can express the rejection.
     #[cfg(not(windows))]
-    assert!(matches!(
-        blocked,
-        Err(RecoveryError::SameDriveDestination { .. })
-    ));
+    {
+        let same_dir_dest = tmp.path().join("out_same");
+        let blocked = export_candidates(
+            &mem,
+            &src_file,
+            std::slice::from_ref(png_cand),
+            &same_dir_dest,
+            ConflictPolicy::Rename,
+            false,
+            false,
+            &[],
+        );
+        assert!(matches!(
+            blocked,
+            Err(RecoveryError::SameDriveDestination { .. })
+        ));
+    }
 
     let virtual_src = PathBuf::from("/nonexistent/virtual_disk.img");
     let out_dir = tmp.path().join("exported");

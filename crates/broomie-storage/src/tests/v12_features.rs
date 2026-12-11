@@ -1,3 +1,5 @@
+// Only the POSIX permission probe below constructs paths; Windows uses ACLs.
+#[cfg(unix)]
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
@@ -1355,20 +1357,23 @@ fn can_safely_fallback_to_immutable_probes_unix_writability_and_missing_tables()
 
         // 3. Non-writable root-owned 0o755 directory (when non-root) returns `true` even though
         //    `permissions().readonly()` is `false`.
-        let is_non_root = std::process::Command::new("id")
-            .arg("-u")
-            .output()
-            .ok()
-            .is_some_and(|out| String::from_utf8_lossy(&out.stdout).trim() != "0");
-        if is_non_root && Path::new("/usr").exists() {
-            let usr_probe = Path::new("/usr/broomie_nonexistent_ro_probe.db");
-            assert!(
-                !std::fs::metadata("/usr")
-                    .expect("/usr meta")
-                    .permissions()
-                    .readonly()
-            );
-            assert!(can_safely_fallback_to_immutable(usr_probe));
+        #[cfg(unix)]
+        {
+            let is_non_root = std::process::Command::new("id")
+                .arg("-u")
+                .output()
+                .ok()
+                .is_some_and(|out| String::from_utf8_lossy(&out.stdout).trim() != "0");
+            if is_non_root && Path::new("/usr").exists() {
+                let usr_probe = Path::new("/usr/broomie_nonexistent_ro_probe.db");
+                assert!(
+                    !std::fs::metadata("/usr")
+                        .expect("/usr meta")
+                        .permissions()
+                        .readonly()
+                );
+                assert!(can_safely_fallback_to_immutable(usr_probe));
+            }
         }
     }
 

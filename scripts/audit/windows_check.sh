@@ -38,7 +38,10 @@ export PATH=/usr/local/cargo/bin:$PATH
 apt-get update -qq >/dev/null
 apt-get install -y -qq gcc-mingw-w64-x86-64 >/dev/null
 rustup target add '"$TARGET"' >/dev/null 2>&1 || true
-cargo check --locked --target '"$TARGET"' --workspace --all-targets
+# `cargo clippy -- -D warnings` is the real CI gate; `check` alone misses lints that only fire
+# on Windows (`unused variable` in a POSIX-only assertion, an `unsafe` block without a SAFETY
+# comment in a `cfg(windows)` module).
+cargo clippy --locked --target '"$TARGET"' --workspace --all-targets -- -D warnings
 ' 2>&1 | tail -40
 rc=${PIPESTATUS[0]}
 set -e

@@ -503,6 +503,9 @@ mod tests {
         let (bytes, files) =
             estimate_uv_unreferenced_bytes(&uv_dir, &CancellationToken::new()).unwrap();
         assert!(bytes > 0, "expected non-zero uv prune estimate");
+        // The hardlink fixture is POSIX-only, so `files` is only meaningful there.
+        #[cfg(not(unix))]
+        let _ = files;
         #[cfg(unix)]
         {
             assert_eq!(files, 2, "only unlinked archive + build file should count");

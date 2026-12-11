@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::process::{Command, Stdio};
 
 use broomie_analyzer::{
@@ -448,7 +448,8 @@ fn stream_dataset_http_hashing<W: std::io::Write>(
     }
 }
 
-#[cfg(test)]
+// Only the `sh`-driven tests build a child to read from; Windows has no equivalent fixture.
+#[cfg(all(test, unix))]
 pub(crate) fn read_bounded_child_stdout(
     mut child: std::process::Child,
     max_bytes: u64,

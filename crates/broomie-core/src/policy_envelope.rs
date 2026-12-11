@@ -439,6 +439,9 @@ fn write_file_atomic_nofollow(
 
     let mut opts = OpenOptions::new();
     opts.write(true).create(true).truncate(true);
+    // Windows has no POSIX mode bits; the ACL the file inherits is what protects it.
+    #[cfg(not(unix))]
+    let _ = mode_0600;
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
