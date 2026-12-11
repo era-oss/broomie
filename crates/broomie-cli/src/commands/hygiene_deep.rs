@@ -14,7 +14,10 @@ use serde::Serialize;
 
 use crate::cli::{HygieneDeepArgs, HygieneDeepSubcommand};
 use crate::commands::{ConfirmPolicy, resolve_cwd_path, run_command};
-use crate::output::{format_bytes, pad_display, write_json};
+use crate::output::{
+    CliExitError, cli_tr, cli_tr_fmt, cli_tr_plural_fmt, format_bytes, format_number, pad_display,
+    write_json,
+};
 
 #[derive(Debug, Clone, Serialize)]
 struct SanitizeNamesOutput {
@@ -27,11 +30,11 @@ struct SanitizeNamesOutput {
 /// Dispatches `broomie hygiene-deep <sanitize-names|scan-media-elf|wipe-free>`.
 pub async fn run_hygiene_deep(
     args: HygieneDeepArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
-    let json = args.json;
     match args.command {
         HygieneDeepSubcommand::SanitizeNames {
             path,
@@ -77,7 +80,15 @@ async fn run_sanitize_names(
             CoreEvent::FilenameSanitizeReady(r) => Some(*r),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit FilenameSanitizeReady event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "FilenameSanitizeReady")],
+                )
+            )
+        })?;
 
     if !apply {
         if json {
@@ -94,12 +105,13 @@ async fn run_sanitize_names(
 
     let safe_rename_count = report.candidates.iter().filter(|c| !c.collision).count();
     if !dry_run && !yes && safe_rename_count > 0 {
-        let prompt = format!(
-            "Rename {safe_rename_count} non-colliding file(s) under `{}`?",
-            report.root.display()
+        let prompt = cli_tr_plural_fmt(
+            "cli.hygiene.rename_prompt",
+            safe_rename_count,
+            &[("path", &report.root.display().to_string())],
         );
-        if !confirm.confirm_action(&prompt, "filename sanitization")? {
-            return Err(miette!("filename sanitization aborted by user"));
+        if !confirm.confirm_action(&prompt, cli_tr("cli.hygiene.sanitize_action"))? {
+            return Err(CliExitError::cancelled(cli_tr("cli.hygiene.sanitize_aborted")).into());
         }
     }
 
@@ -117,7 +129,15 @@ async fn run_sanitize_names(
             CoreEvent::FilenameSanitizeApplied(r) => Some(*r),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit FilenameSanitizeApplied event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "FilenameSanitizeApplied")],
+                )
+            )
+        })?;
 
     let output = SanitizeNamesOutput {
         scan: report,
@@ -157,7 +177,15 @@ async fn run_scan_media_elf(
             CoreEvent::MediaElfHygieneReady(r) => Some(*r),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit MediaElfHygieneReady event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "MediaElfHygieneReady")],
+                )
+            )
+        })?;
 
     if json {
         return write_json(out, &report);
@@ -184,13 +212,17 @@ async fn run_wipe_free(
     if !dry_run && !yes {
         let cap_label = max_bytes
             .map(format_bytes)
-            .unwrap_or_else(|| "available - 512 MiB headroom".to_string());
-        let prompt = format!(
-            "Wipe free space in `{}` (cap: {cap_label}, zero_fill: {zero_fill})?",
-            target_dir.display()
+            .unwrap_or_else(|| cli_tr("cli.hygiene.default_wipe_cap").to_string());
+        let prompt = cli_tr_fmt(
+            "cli.hygiene.wipe_prompt",
+            &[
+                ("path", &target_dir.display().to_string()),
+                ("cap", &cap_label),
+                ("zero", &zero_fill.to_string()),
+            ],
         );
-        if !confirm.confirm_action(&prompt, "wipe free space")? {
-            return Err(miette!("free-space wipe aborted by user"));
+        if !confirm.confirm_action(&prompt, cli_tr("cli.hygiene.wipe_action"))? {
+            return Err(CliExitError::cancelled(cli_tr("cli.hygiene.wipe_aborted")).into());
         }
     }
 
@@ -208,7 +240,15 @@ async fn run_wipe_free(
             CoreEvent::WipeFreeSpaceCompleted(r) => Some(*r),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit WipeFreeSpaceCompleted event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "WipeFreeSpaceCompleted")],
+                )
+            )
+        })?;
 
     if json {
         return write_json(out, &report);
@@ -223,23 +263,28 @@ fn write_sanitize_scan_human(
 ) -> miette::Result<()> {
     writeln!(
         out,
-        "Filename Sanitize Scan: {} (scanned: {}, candidates: {}, collisions: {})",
-        report.root.display(),
-        report.scanned_files,
-        report.candidates.len(),
-        report.collision_count
+        "{}",
+        cli_tr_fmt(
+            "cli.hygiene.sanitize_scan_header",
+            &[
+                ("root", &report.root.display().to_string()),
+                ("scanned", &format_number(report.scanned_files)),
+                ("candidates", &format_number(report.candidates.len())),
+                ("collisions", &format_number(report.collision_count)),
+            ],
+        )
     )
     .into_diagnostic()?;
     if report.candidates.is_empty() {
-        writeln!(out, "(no filenames needing sanitization)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.hygiene.sanitize_empty")).into_diagnostic()?;
         return Ok(());
     }
 
     for cand in &report.candidates {
         let tag = if cand.collision {
-            "[COLLISION]"
+            cli_tr("cli.hygiene.tag_collision")
         } else {
-            "[READY]"
+            cli_tr("cli.hygiene.tag_ready")
         };
         writeln!(
             out,
@@ -257,20 +302,32 @@ fn write_sanitize_apply_human(
     out: &mut dyn Write,
     res: &FilenameSanitizeApplyResult,
 ) -> miette::Result<()> {
-    let mode_tag = if res.dry_run { " [DRY-RUN]" } else { "" };
+    let mode_tag = if res.dry_run {
+        cli_tr("cli.common.dry_run_tag")
+    } else {
+        ""
+    };
     writeln!(
         out,
-        "Filename Sanitize Apply{mode_tag}: renamed={}, skipped_collisions={}, failed={}",
-        res.renamed_count, res.skipped_collision_count, res.failed_count
+        "{}",
+        cli_tr_fmt(
+            "cli.hygiene.apply_header",
+            &[
+                ("mode_tag", mode_tag),
+                ("renamed", &format_number(res.renamed_count)),
+                ("skipped", &format_number(res.skipped_collision_count)),
+                ("failed", &format_number(res.failed_count)),
+            ],
+        )
     )
     .into_diagnostic()?;
     for o in &res.outcomes {
         let status = if o.applied {
-            "RENAMED"
+            cli_tr("cli.hygiene.status_renamed")
         } else if res.dry_run && o.skipped_reason.is_none() {
-            "DRY-RUN"
+            cli_tr("cli.hygiene.status_dry_run")
         } else {
-            "SKIPPED"
+            cli_tr("cli.hygiene.status_skipped")
         };
         let reason = o
             .skipped_reason
@@ -294,19 +351,35 @@ fn write_media_elf_human(
 ) -> miette::Result<()> {
     writeln!(
         out,
-        "Corrupted Video Scan: {} (ffprobe: {}, scanned: {}, corrupted: {})",
-        report.videos.root.display(),
-        if report.videos.ffprobe_available {
-            "available"
-        } else {
-            "unavailable"
-        },
-        report.videos.scanned_videos,
-        report.videos.corrupted_videos.len()
+        "{}",
+        cli_tr_fmt(
+            "cli.hygiene.video_header",
+            &[
+                ("root", &report.videos.root.display().to_string()),
+                (
+                    "ffprobe",
+                    if report.videos.ffprobe_available {
+                        cli_tr("cli.common.available")
+                    } else {
+                        cli_tr("cli.common.unavailable")
+                    },
+                ),
+                ("scanned", &format_number(report.videos.scanned_videos)),
+                (
+                    "corrupted",
+                    &format_number(report.videos.corrupted_videos.len()),
+                ),
+            ],
+        )
     )
     .into_diagnostic()?;
     if let Some(ref note) = report.videos.note {
-        writeln!(out, "  Note: {note}").into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.hygiene.video_note", &[("note", note)])
+        )
+        .into_diagnostic()?;
     }
     for v in &report.videos.corrupted_videos {
         writeln!(
@@ -323,24 +396,39 @@ fn write_media_elf_human(
     writeln!(out).into_diagnostic()?;
     writeln!(
         out,
-        "Non-Stripped ELF Scan: {} (elf_files: {}, non_stripped: {}, strippable: {})",
-        report.elf.root.display(),
-        report.elf.scanned_elf_files,
-        report.elf.non_stripped_binaries.len(),
-        format_bytes(report.elf.total_strippable_bytes)
+        "{}",
+        cli_tr_fmt(
+            "cli.hygiene.elf_header",
+            &[
+                ("root", &report.elf.root.display().to_string()),
+                ("total", &format_number(report.elf.scanned_elf_files)),
+                (
+                    "non_stripped",
+                    &format_number(report.elf.non_stripped_binaries.len()),
+                ),
+                (
+                    "strippable",
+                    &format_bytes(report.elf.total_strippable_bytes),
+                ),
+            ],
+        )
     )
     .into_diagnostic()?;
     if !report.elf.non_stripped_binaries.is_empty() {
         writeln!(
             out,
-            "{:<7} {:>10} {:>12}  {:<24} PATH",
-            "ARCH", "SIZE", "STRIPPABLE", "SECTIONS"
+            "{} {:>10} {:>12}  {} {}",
+            pad_display(cli_tr("cli.hygiene.col_arch"), 9),
+            cli_tr("cli.hygiene.col_size"),
+            cli_tr("cli.hygiene.col_strippable"),
+            pad_display(cli_tr("cli.hygiene.col_sections"), 24),
+            cli_tr("cli.hygiene.col_path"),
         )
         .into_diagnostic()?;
         for bin in &report.elf.non_stripped_binaries {
             writeln!(
                 out,
-                "{:<7} {:>10} {:>12}  {} {}",
+                "{:<9} {:>10} {:>12}  {} {}",
                 if bin.is_elf64 { "ELF64" } else { "ELF32" },
                 format_bytes(bin.size_bytes),
                 format_bytes(bin.strippable_bytes),
@@ -355,20 +443,35 @@ fn write_media_elf_human(
 }
 
 fn write_wipe_free_human(out: &mut dyn Write, report: &WipeFreeSpaceReport) -> miette::Result<()> {
-    let mode_tag = if report.dry_run { " [DRY-RUN]" } else { "" };
+    let mode_tag = if report.dry_run {
+        cli_tr("cli.common.dry_run_tag")
+    } else {
+        ""
+    };
     writeln!(
         out,
-        "Wipe Free Space{mode_tag}: {} (fs={}, ssd_or_trim={}, bytes_written={}, cancelled={}, temp_cleaned={})",
-        report.target_dir.display(),
-        report.filesystem,
-        report.is_solid_state_or_trim,
-        format_bytes(report.bytes_written),
-        report.aborted_or_cancelled,
-        report.cleaned_up_temp_file
+        "{}",
+        cli_tr_fmt(
+            "cli.hygiene.wipe_header",
+            &[
+                ("mode_tag", mode_tag),
+                ("dir", &report.target_dir.display().to_string()),
+                ("fs", &report.filesystem),
+                ("ssd", &report.is_solid_state_or_trim.to_string()),
+                ("bytes", &format_bytes(report.bytes_written)),
+                ("cancelled", &report.aborted_or_cancelled.to_string()),
+                ("cleaned", &report.cleaned_up_temp_file.to_string()),
+            ],
+        )
     )
     .into_diagnostic()?;
     if let Some(ref warn) = report.ssd_wear_warning {
-        writeln!(out, "WARNING: {warn}").into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.hygiene.ssd_warning", &[("warn", warn)])
+        )
+        .into_diagnostic()?;
     }
     Ok(())
 }

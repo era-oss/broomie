@@ -1425,6 +1425,7 @@ async fn v050_unix_daemon_rapid_probe_drop_logs_zero_accept_warnings_and_serves_
             endpoint: srv_endpoint.clone(),
             idle_timeout_secs: None,
             embed_sentinel: false,
+            headless: false,
         },
         backend,
         None,

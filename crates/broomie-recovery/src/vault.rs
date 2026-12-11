@@ -10,7 +10,7 @@
 //! - Restores entries atomically with `validate_safe_restore_target` and no-clobber
 //!   guarantees.
 
-use std::fs::{self, File};
+use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,8 +20,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{ConflictPolicy, RecoveryError};
 use crate::safety::{
-    lexical_normalize, numbered_filename, open_readonly_nofollow, portable_name,
-    sanitize_restore_target_leaf, validate_safe_restore_target, write_atomic_noclobber,
+    canonicalize_safe_restore_prefix, create_dir_all_nofollow, lexical_normalize,
+    numbered_filename, open_readonly_nofollow, portable_name, sanitize_restore_target_leaf,
+    sync_dir_best_effort, validate_safe_restore_target, write_atomic_noclobber,
+    write_state_file_atomic,
 };
 
 const IO_BUF_BYTES: usize = 64 * 1024;
@@ -125,6 +127,477 @@ pub struct VaultPruneSummary {
     pub freed_bytes: u64,
 }
 
+/// Persisted metadata for a pre-mutation Auto-CoW-Vault backup batch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreMutationVaultManifest {
+    /// Unique batch identifier (`pmv-<ts_ms>-<seq>`).
+    pub batch_id: String,
+    /// Creation timestamp in Unix epoch milliseconds.
+    pub created_at_ms: i64,
+    /// Human-readable operation label.
+    pub label: String,
+    /// Root path protected by this batch.
+    pub target_root: PathBuf,
+    /// Vault directory storing the payloads and manifests.
+    pub vault_root: PathBuf,
+    /// Protected file snapshot items in this batch.
+    pub items: Vec<VaultSnapshotItem>,
+}
+
+/// Persisted quota-tracking index of active pre-mutation vault items inside `vault_root`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreMutationVaultIndex {
+    /// Currently retained vault items subject to quota and age rotation.
+    pub items: Vec<VaultSnapshotItem>,
+}
+
+/// Validates a pre-mutation vault batch ID against `[A-Za-z0-9_-]+` (1..=128 bytes).
+pub(crate) fn validate_vault_batch_id(batch_id: &str) -> Result<&str, RecoveryError> {
+    if batch_id.is_empty()
+        || batch_id.len() > 128
+        || !batch_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(RecoveryError::InvalidFormat(format!(
+            "invalid pre-mutation vault batch id '{batch_id}'"
+        )));
+    }
+    Ok(batch_id)
+}
+
+fn read_json_state_nofollow<T: serde::de::DeserializeOwned>(
+    path: &Path,
+) -> Result<Option<T>, RecoveryError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(RecoveryError::UnsafeTargetPath {
+                    path: path.to_path_buf(),
+                    reason: "vault metadata file must be a regular non-symlink file".to_string(),
+                });
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(RecoveryError::Io(err)),
+    }
+    let mut file = open_readonly_nofollow(path)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let parsed = serde_json::from_slice(&bytes)?;
+    Ok(Some(parsed))
+}
+
+fn collect_regular_files_for_vault(
+    path: &Path,
+    vault_root: &Path,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), RecoveryError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        // The path vanished mid-walk (concurrent build/cache writer); nothing left to protect.
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(RecoveryError::UnsafeTargetPath {
+            path: path.to_path_buf(),
+            reason: "refusing to protect symlink in recovery vault".to_string(),
+        });
+    }
+    if meta.is_file() {
+        out.push(path.to_path_buf());
+        return Ok(());
+    }
+    if meta.is_dir() {
+        if paths_equivalent(path, vault_root) {
+            return Ok(());
+        }
+        let mut children: Vec<PathBuf> = match fs::read_dir(path) {
+            Ok(entries) => entries.filter_map(Result::ok).map(|e| e.path()).collect(),
+            // Directory removed between the metadata probe and `read_dir`.
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
+        children.sort();
+        for child in children {
+            if paths_equivalent(&child, vault_root) {
+                continue;
+            }
+            let Ok(child_meta) = fs::symlink_metadata(&child) else {
+                continue;
+            };
+            if child_meta.file_type().is_symlink() {
+                continue;
+            }
+            if child_meta.is_dir() {
+                collect_regular_files_for_vault(&child, vault_root, out)?;
+            } else if child_meta.is_file() {
+                out.push(child);
+            }
+        }
+        return Ok(());
+    }
+    Err(RecoveryError::UnsafeTargetPath {
+        path: path.to_path_buf(),
+        reason: "refusing to protect non-regular file in recovery vault".to_string(),
+    })
+}
+
+/// Protects targeted files (or non-symlink regular files beneath `target_root`) via
+/// [`vault_protect_file_with_total`] with Broomie-owned quota tracking and rotation.
+#[allow(clippy::too_many_arguments)]
+pub fn vault_protect_paths_with_quota(
+    target_root: &Path,
+    target_paths: &[PathBuf],
+    vault_root: &Path,
+    label: &str,
+    max_total_bytes: u64,
+    retention_days: u32,
+    now: DateTime<Utc>,
+    dry_run: bool,
+) -> Result<(PreMutationVaultManifest, Vec<String>), RecoveryError> {
+    let norm_target_root = lexical_normalize(target_root)?;
+    let target_meta = match fs::symlink_metadata(&norm_target_root) {
+        Ok(meta) => meta,
+        // The whole root vanished after the plan was built; refuse with the path, never a bare errno.
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Err(RecoveryError::NotFound(format!(
+                "pre-mutation snapshot target root no longer exists: {}",
+                norm_target_root.display()
+            )));
+        }
+        Err(err) => return Err(err.into()),
+    };
+    if target_meta.file_type().is_symlink() {
+        return Err(RecoveryError::UnsafeTargetPath {
+            path: norm_target_root,
+            reason: "target_root must not be a symlink".to_string(),
+        });
+    }
+
+    let watched_root = if target_meta.is_file() {
+        norm_target_root
+            .parent()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| RecoveryError::UnsafeTargetPath {
+                path: norm_target_root.clone(),
+                reason: "target file has no parent directory".to_string(),
+            })?
+    } else if target_meta.is_dir() {
+        norm_target_root.clone()
+    } else {
+        return Err(RecoveryError::UnsafeTargetPath {
+            path: norm_target_root,
+            reason: "target_root must be a regular file or directory".to_string(),
+        });
+    };
+
+    let mut files_to_protect = Vec::new();
+    if target_paths.is_empty() {
+        collect_regular_files_for_vault(&norm_target_root, vault_root, &mut files_to_protect)?;
+    } else {
+        for raw_path in target_paths {
+            let norm = lexical_normalize(raw_path)?;
+            let meta = match fs::symlink_metadata(&norm) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    // Benign scan/apply race: the target vanished after being collected.
+                    tracing::debug!(
+                        path = %norm.display(),
+                        "skipping vanished pre-mutation vault target"
+                    );
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            };
+            if meta.file_type().is_symlink() {
+                return Err(RecoveryError::UnsafeTargetPath {
+                    path: norm,
+                    reason: "refusing to protect symlink in recovery vault".to_string(),
+                });
+            }
+            if meta.is_dir() {
+                collect_regular_files_for_vault(&norm, vault_root, &mut files_to_protect)?;
+            } else {
+                files_to_protect.push(norm);
+            }
+        }
+    }
+
+    let seq = VAULT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let created_at_ms = now.timestamp_millis();
+    let batch_id = format!("pmv-{created_at_ms}-{seq}");
+
+    if dry_run {
+        return Ok((
+            PreMutationVaultManifest {
+                batch_id,
+                created_at_ms,
+                label: label.to_string(),
+                target_root: norm_target_root,
+                vault_root: vault_root.to_path_buf(),
+                items: Vec::new(),
+            },
+            Vec::new(),
+        ));
+    }
+
+    let safe_vault_root = ensure_vault_root_dir(vault_root)?;
+    let manifests_dir = safe_vault_root.join("manifests");
+    create_dir_all_nofollow(&manifests_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&manifests_dir, fs::Permissions::from_mode(0o700))?;
+    }
+
+    let index_path = safe_vault_root.join("pre_mutation_index.json");
+    let mut index: PreMutationVaultIndex =
+        read_json_state_nofollow(&index_path)?.unwrap_or_default();
+
+    let cfg = VaultConfig {
+        enabled: true,
+        watched_dirs: vec![watched_root.clone()],
+        max_total_bytes,
+        retention_days,
+        vault_root: vault_root.to_path_buf(),
+    };
+
+    let mut protected_items = Vec::with_capacity(files_to_protect.len());
+    let mut all_evicted_ids = Vec::new();
+    for file_path in &files_to_protect {
+        let existing_total = index
+            .items
+            .iter()
+            .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+        let res = match vault_protect_file_with_total(
+            file_path,
+            &watched_root,
+            &cfg,
+            existing_total,
+            &index.items,
+        ) {
+            Ok(res) => res,
+            Err(err) => {
+                // Same benign race one step later: the collected file vanished before the clone.
+                // Only skip when the *source* is gone; vault-side I/O failures stay fatal.
+                if matches!(
+                    fs::symlink_metadata(file_path),
+                    Err(io) if io.kind() == ErrorKind::NotFound
+                ) {
+                    tracing::debug!(
+                        path = %file_path.display(),
+                        "skipping pre-mutation vault target that vanished before copy"
+                    );
+                    continue;
+                }
+                return Err(err);
+            }
+        };
+        if !res.evicted_ids.is_empty() {
+            index
+                .items
+                .retain(|item| !res.evicted_ids.iter().any(|eid| eid == &item.id));
+            all_evicted_ids.extend(res.evicted_ids);
+        }
+        protected_items.push(res.outcome.entry.clone());
+        index.items.push(res.outcome.entry);
+    }
+
+    let manifest = PreMutationVaultManifest {
+        batch_id: batch_id.clone(),
+        created_at_ms,
+        label: label.to_string(),
+        target_root: norm_target_root,
+        vault_root: vault_root.to_path_buf(),
+        items: protected_items,
+    };
+    let manifest_path = manifests_dir.join(format!("{batch_id}.json"));
+    write_state_file_atomic(&manifest_path, &serde_json::to_vec(&manifest)?)?;
+
+    if !all_evicted_ids.is_empty() {
+        prune_evicted_ids_from_manifests(&manifests_dir, &all_evicted_ids);
+    }
+    write_state_file_atomic(&index_path, &serde_json::to_vec(&index)?)?;
+
+    Ok((manifest, all_evicted_ids))
+}
+
+/// Restores all protected files belonging to `batch_id` inside `vault_root` using
+/// [`vault_restore_entry`] (strictly `O_RDONLY | O_NOFOLLOW` + atomic no-clobber writes).
+pub fn vault_restore_batch(
+    vault_root: &Path,
+    batch_id: &str,
+    conflict_policy: ConflictPolicy,
+    dry_run: bool,
+    forbidden_prefixes: &[PathBuf],
+) -> Result<Vec<PathBuf>, RecoveryError> {
+    let valid_batch = validate_vault_batch_id(batch_id)?;
+    let safe_vault_root = canonicalize_safe_restore_prefix(vault_root)?;
+    let manifest_path = safe_vault_root
+        .join("manifests")
+        .join(format!("{valid_batch}.json"));
+    let manifest: PreMutationVaultManifest =
+        read_json_state_nofollow(&manifest_path)?.ok_or_else(|| {
+            RecoveryError::NotFound(format!(
+                "pre-mutation vault manifest not found: {}",
+                manifest_path.display()
+            ))
+        })?;
+
+    let mut restored = Vec::with_capacity(manifest.items.len());
+    for item in &manifest.items {
+        if !item.vault_path.starts_with(vault_root)
+            && !item.vault_path.starts_with(&safe_vault_root)
+        {
+            return Err(RecoveryError::UnsafeTargetPath {
+                path: item.vault_path.clone(),
+                reason: "vault manifest item escapes vault_root".to_string(),
+            });
+        }
+        let outcome =
+            vault_restore_entry(item, None, conflict_policy, dry_run, forbidden_prefixes)?;
+        restored.push(outcome.destination);
+    }
+    Ok(restored)
+}
+
+/// Prunes expired, over-count, and over-quota pre-mutation vault items in `vault_root`.
+///
+/// Returns `(pruned_ids, kept_ids, freed_bytes)`.
+pub fn vault_prune_root(
+    vault_root: &Path,
+    now: DateTime<Utc>,
+    max_total_bytes: u64,
+    max_age_secs: Option<u64>,
+    max_snapshots: Option<usize>,
+    dry_run: bool,
+) -> Result<(Vec<String>, Vec<String>, u64), RecoveryError> {
+    if fs::symlink_metadata(vault_root).is_err() {
+        return Ok((Vec::new(), Vec::new(), 0));
+    }
+    let safe_vault_root = canonicalize_safe_restore_prefix(vault_root)?;
+    let index_path = safe_vault_root.join("pre_mutation_index.json");
+    let manifests_dir = safe_vault_root.join("manifests");
+    let Some(index) = read_json_state_nofollow::<PreMutationVaultIndex>(&index_path)? else {
+        return Ok((Vec::new(), Vec::new(), 0));
+    };
+
+    let age_cutoff = max_age_secs.map(|secs| {
+        let clamped = i64::try_from(secs).unwrap_or(i64::MAX / 1000);
+        now - Duration::seconds(clamped)
+    });
+
+    // Determine any manifest batches exceeding `max_snapshots` (newest batches kept).
+    let mut expired_batch_item_ids: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut expired_manifests = Vec::new();
+    if let Some(max_keep) = max_snapshots
+        && manifests_dir.is_dir()
+    {
+        let mut manifests = Vec::new();
+        for entry in fs::read_dir(&manifests_dir)?.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            if let Ok(Some(m)) = read_json_state_nofollow::<PreMutationVaultManifest>(&path) {
+                manifests.push((path, m));
+            }
+        }
+        manifests.sort_by(|a, b| {
+            b.1.created_at_ms
+                .cmp(&a.1.created_at_ms)
+                .then_with(|| b.1.batch_id.cmp(&a.1.batch_id))
+        });
+        for (path, manifest) in manifests.into_iter().skip(max_keep) {
+            for item in &manifest.items {
+                expired_batch_item_ids.insert(item.id.clone());
+            }
+            expired_manifests.push(path);
+        }
+    }
+
+    // Pre-mark items older than `max_age_secs` or belonging to over-count batches as expired
+    // so `vault_prune_entries` enforces expiry + oldest-first byte quota uniformly.
+    let mut normalized_items = Vec::with_capacity(index.items.len());
+    for mut item in index.items {
+        let expired_by_age = age_cutoff.is_some_and(|cutoff| item.created_at <= cutoff);
+        let expired_by_count = expired_batch_item_ids.contains(&item.id);
+        if (expired_by_age || expired_by_count) && item.expires_at > now {
+            item.expires_at = now;
+        }
+        normalized_items.push(item);
+    }
+
+    let (kept_items, evicted_items) = vault_prune_entries(&normalized_items, now, max_total_bytes);
+    let mut freed_bytes = 0u64;
+    let mut pruned_ids = Vec::with_capacity(evicted_items.len());
+    for item in &evicted_items {
+        freed_bytes = freed_bytes.saturating_add(item.size_bytes);
+        pruned_ids.push(item.id.clone());
+        if !dry_run
+            && (item.vault_path.starts_with(vault_root)
+                || item.vault_path.starts_with(&safe_vault_root))
+            && let Ok(meta) = fs::symlink_metadata(&item.vault_path)
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+            && let Err(err) = fs::remove_file(&item.vault_path)
+            && err.kind() != ErrorKind::NotFound
+        {
+            tracing::debug!(path = %item.vault_path.display(), error = %err, "failed removing pruned vault payload");
+        }
+    }
+
+    let kept_ids: Vec<String> = kept_items.iter().map(|i| i.id.clone()).collect();
+    if !dry_run {
+        for manifest_path in expired_manifests {
+            drop(fs::remove_file(manifest_path));
+        }
+        if !pruned_ids.is_empty() && manifests_dir.is_dir() {
+            prune_evicted_ids_from_manifests(&manifests_dir, &pruned_ids);
+        }
+        let updated_index = PreMutationVaultIndex { items: kept_items };
+        write_state_file_atomic(&index_path, &serde_json::to_vec(&updated_index)?)?;
+    }
+
+    Ok((pruned_ids, kept_ids, freed_bytes))
+}
+
+fn prune_evicted_ids_from_manifests(manifests_dir: &Path, evicted_ids: &[String]) {
+    let Ok(entries) = fs::read_dir(manifests_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let Ok(Some(mut manifest)) = read_json_state_nofollow::<PreMutationVaultManifest>(&path)
+        else {
+            continue;
+        };
+        let before = manifest.items.len();
+        manifest
+            .items
+            .retain(|item| !evicted_ids.iter().any(|eid| eid == &item.id));
+        if manifest.items.is_empty() {
+            drop(fs::remove_file(&path));
+        } else if manifest.items.len() != before
+            && let Ok(bytes) = serde_json::to_vec(&manifest)
+        {
+            drop(write_state_file_atomic(&path, &bytes));
+        }
+    }
+}
+
 pub use broomie_platform::try_cow_clone_file;
 
 /// Protects `src` into the opt-in recovery vault for `watched_root`.
@@ -221,7 +694,7 @@ pub fn vault_protect_file_with_total(
         });
     }
 
-    ensure_vault_root_dir(&config.vault_root)?;
+    let _safe_vault_root = ensure_vault_root_dir(&config.vault_root)?;
     verify_same_filesystem(src, &meta, &config.vault_root)?;
 
     let now = Utc::now();
@@ -452,7 +925,7 @@ pub fn vault_prune_entries(
     (kept, evicted)
 }
 
-fn ensure_vault_root_dir(vault_root: &Path) -> Result<(), RecoveryError> {
+fn ensure_vault_root_dir(vault_root: &Path) -> Result<PathBuf, RecoveryError> {
     if let Ok(meta) = fs::symlink_metadata(vault_root)
         && meta.file_type().is_symlink()
     {
@@ -461,13 +934,14 @@ fn ensure_vault_root_dir(vault_root: &Path) -> Result<(), RecoveryError> {
             reason: "vault_root must not be a symlink".to_string(),
         });
     }
-    fs::create_dir_all(vault_root)?;
+    let safe_vault_root = canonicalize_safe_restore_prefix(vault_root)?;
+    create_dir_all_nofollow(&safe_vault_root)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(vault_root, fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(&safe_vault_root, fs::Permissions::from_mode(0o700))?;
     }
-    Ok(())
+    Ok(safe_vault_root)
 }
 
 fn paths_equivalent(a: &Path, b: &Path) -> bool {
@@ -656,21 +1130,8 @@ fn windows_volume_root(path: &Path) -> Option<String> {
     Some(String::from_utf16_lossy(&vol_buf[..nul]))
 }
 
-fn sync_dir_best_effort(dir: &Path) {
-    #[cfg(unix)]
-    {
-        if let Ok(f) = File::open(dir) {
-            drop(f.sync_all());
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
-    }
-}
-
 fn blake3_file_hex(path: &Path, expected_len: u64) -> Result<String, RecoveryError> {
-    let mut file = File::open(path)?;
+    let mut file = open_readonly_nofollow(path)?;
     let mut hasher = blake3::Hasher::new();
     let mut buf = [0u8; IO_BUF_BYTES];
     let mut read_total = 0u64;

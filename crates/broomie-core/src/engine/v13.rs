@@ -1,9 +1,13 @@
-use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, ToSocketAddrs};
+use std::collections::HashMap;
+#[cfg(feature = "mutating-engine")]
+use std::collections::HashSet;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+#[cfg(test)]
+use std::process::{Command, Stdio};
 
 use broomie_analyzer::{
     BatchUninstallItem, FilenameSanitizeOptions, FilenameSanitizeReport, MachineBundle,
@@ -15,21 +19,25 @@ use broomie_cleaners::{
     WipeFreeSpaceOptions, transpile_winapp2_ini, verify_and_install_winapp2_pack,
     verify_sha256_bytes as cleaners_verify_sha256_bytes, wipe_free_space,
 };
+#[cfg(feature = "mutating-engine")]
 use broomie_helper::{HelperClient, LockAccessMode, MAX_LOCK_TARGET_PATHS};
 use broomie_monitor::{
-    HardwareHealthSnapshot, MmdbReader, NetworkAnomalyAlert, NetworkTimelineReport,
-    PcapCaptureConfig, ProBalancePassReport, ResourceSnapshot, ServicePortCatalog,
-    SmartPredictiveReport, TriggerActionKind, TriggerAlertEvent, TriggerEvaluationContext,
-    TriggerMetric, aggregate_processes_by_app, build_flow_rollup_records_from_snapshot,
-    build_network_timeline_summary, detect_silent_focus_mode, discover_local_mmdb_paths,
-    execute_validated_trigger_hook, export_bandwidth_snapshot_to_pcap, inspect_pcap_file,
-    is_local_or_private_ip, run_probalance_pass, sample_hardware_health, sample_lan_neighbors,
+    DiskForecastReport, HardwareHealthSnapshot, MmdbReader, NetworkAnomalyAlert,
+    NetworkTimelineReport, PcapCaptureConfig, PoolHealthReport, ProBalancePassReport,
+    ResourceSnapshot, ServicePortCatalog, SmartPredictiveReport, TriggerActionKind,
+    TriggerAlertEvent, TriggerEvaluationContext, TriggerMetric, aggregate_processes_by_app,
+    build_flow_rollup_records_from_snapshot, build_network_timeline_summary,
+    detect_silent_focus_mode, discover_local_mmdb_paths, execute_validated_trigger_hook,
+    export_bandwidth_snapshot_to_pcap, inspect_pcap_file, is_local_or_private_ip,
+    run_probalance_pass, sample_hardware_health, sample_lan_neighbors,
     sample_process_network_connections, sample_smart_predictive_reports, sample_wifi_observations,
-    send_sentinel_notification, validate_trigger_hook_target,
+    validate_trigger_hook_target,
 };
+#[cfg(feature = "mutating-engine")]
+use broomie_platform::FileLockHolder;
 use broomie_platform::{
-    FileLockHolder, FileLockReport, ProcessInspector, StandardPaths, compute_protected_ancestors,
-    inspect_file_locks_userspace, pick_window_target, sha256_hex,
+    FileLockReport, ProcessInspector, StandardPaths, compute_protected_ancestors,
+    inspect_file_locks_userspace, pick_window_target,
 };
 use broomie_recovery::{
     ConflictPolicy, QUARANTINE_CIPHER_SUITE, QuarantineMetadata, QuarantineRestoreRequest,
@@ -43,9 +51,9 @@ use tokio_util::sync::CancellationToken;
 use crate::config::BroomieConfig;
 use crate::error::BroomieError;
 use crate::events::{CoreEvent, DatasetPackKind, DatasetStatusEntry};
-use crate::explainer::{ExplainerKind, explain_entity};
+use crate::explainer::{ExplainerKind, explain_entity_with_cancel};
 use crate::sleep_mode::{list_app_sleep_states, sleep_app, wake_app};
-use crate::update::validate_https_url;
+use crate::update::{Sha256Hasher, validate_https_url};
 
 use super::{RealCoreBackend, open_storage_ro_graceful};
 
@@ -60,6 +68,8 @@ pub(crate) struct TriggerTelemetryCache {
     hardware: Option<(Instant, HardwareHealthSnapshot)>,
     smart_reports: Option<(Instant, Vec<SmartPredictiveReport>)>,
     public_ip: Option<(Instant, Option<String>)>,
+    pub(super) disk_forecast: Option<(Instant, DiskForecastReport)>,
+    pub(super) pool_health: Option<(Instant, PoolHealthReport)>,
 }
 
 pub fn is_lock_related_error_message(msg: &str) -> bool {
@@ -73,6 +83,7 @@ pub fn is_lock_related_error_message(msg: &str) -> bool {
         || lower.contains("resource busy")
 }
 
+#[cfg(feature = "mutating-engine")]
 fn access_mode_label(mode: LockAccessMode) -> String {
     match mode {
         LockAccessMode::Read => "read".to_string(),
@@ -89,13 +100,20 @@ pub(crate) async fn inspect_locks_merged(
     helper_opt_in_enabled: bool,
     read_only: bool,
 ) -> Result<FileLockReport, BroomieError> {
+    #[cfg(feature = "mutating-engine")]
     let bounded_paths: Vec<PathBuf> = target_paths
         .into_iter()
         .take(MAX_LOCK_TARGET_PATHS)
         .collect();
+    #[cfg(not(feature = "mutating-engine"))]
+    let bounded_paths: Vec<PathBuf> = {
+        let _ = (helper_opt_in_enabled, read_only);
+        target_paths.into_iter().take(256).collect()
+    };
     let paths_for_userspace = bounded_paths.clone();
     let inspector_bg = inspector.clone();
 
+    #[cfg_attr(not(feature = "mutating-engine"), allow(unused_mut))]
     let mut report = tokio::task::spawn_blocking(move || {
         inspect_file_locks_userspace(&paths_for_userspace, inspector_bg.as_ref())
             .map_err(|e| BroomieError::Other(e.to_string()))
@@ -103,6 +121,7 @@ pub(crate) async fn inspect_locks_merged(
     .await
     .map_err(|e| BroomieError::Other(format!("inspect file locks join error: {e}")))??;
 
+    #[cfg(feature = "mutating-engine")]
     if helper_opt_in_enabled
         && !read_only
         && !bounded_paths.is_empty()
@@ -317,46 +336,119 @@ fn ensure_safe_data_subdir(paths: &StandardPaths) -> Result<PathBuf, BroomieErro
     Ok(data_subdir)
 }
 
-fn write_atomic_dataset_bytes(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<(), BroomieError> {
-    if let Ok(meta) = std::fs::symlink_metadata(dest)
-        && meta.file_type().is_symlink()
-    {
+#[cfg(feature = "http-client")]
+fn build_dataset_http_options(url: &str) -> broomie_platform::http::HttpRequestOptions {
+    let mut opts = broomie_platform::http::HttpRequestOptions::get(url.trim());
+    opts.timeout = Duration::from_secs(60);
+    opts.connect_timeout = Some(Duration::from_secs(10));
+    opts.max_response_bytes = MAX_DATASET_PACK_BYTES;
+    opts.max_redirects = 5;
+    opts.https_only = true;
+    opts.ssrf_policy = broomie_platform::http::SsrfPolicy::public_only();
+    opts
+}
+
+struct DatasetHashingWriter<'a, W: std::io::Write> {
+    inner: &'a mut W,
+    hasher: Sha256Hasher,
+    bytes: u64,
+}
+
+impl<W: std::io::Write> std::io::Write for DatasetHashingWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.write_all(buf)?;
+        self.hasher.update(buf);
+        self.bytes = self.bytes.saturating_add(buf.len() as u64);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn stream_local_dataset_hashing<W: std::io::Write>(
+    src_path: &Path,
+    dest: &mut W,
+) -> Result<(u64, String), BroomieError> {
+    use std::io::Read;
+
+    let meta = std::fs::symlink_metadata(src_path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_DATASET_PACK_BYTES {
         return Err(BroomieError::Other(format!(
-            "refusing to overwrite symlinked dataset '{}'",
-            dest.display()
+            "invalid local dataset file '{}'",
+            src_path.display()
         )));
     }
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".dataset-staging-")
-        .tempfile_in(dir)?;
-    std::io::Write::write_all(&mut tmp, bytes)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(dest).map_err(|e| BroomieError::Io(e.error))?;
-    Ok(())
+    let mut file = std::fs::File::open(src_path)?;
+    let mut writer = DatasetHashingWriter {
+        inner: dest,
+        hasher: Sha256Hasher::new(),
+        bytes: 0,
+    };
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if writer.bytes.saturating_add(n as u64) > MAX_DATASET_PACK_BYTES {
+                    return Err(BroomieError::Other(format!(
+                        "local dataset exceeds {} MiB safety limit",
+                        MAX_DATASET_PACK_BYTES / (1024 * 1024)
+                    )));
+                }
+                std::io::Write::write_all(&mut writer, &buf[..n])?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(BroomieError::Io(err)),
+        }
+    }
+    std::io::Write::flush(&mut writer)?;
+    if writer.bytes == 0 {
+        return Err(BroomieError::Other(
+            "local dataset file returned empty body".to_string(),
+        ));
+    }
+    Ok((writer.bytes, writer.hasher.finalize_hex()))
 }
 
-fn build_dataset_curl_args(url: &str) -> Vec<String> {
-    vec![
-        "--silent".to_string(),
-        "--show-error".to_string(),
-        "--fail".to_string(),
-        "--location".to_string(),
-        "--proto".to_string(),
-        "=https".to_string(),
-        "--proto-redir".to_string(),
-        "=https".to_string(),
-        "--globoff".to_string(),
-        "--max-redirs".to_string(),
-        "5".to_string(),
-        "--max-time".to_string(),
-        "60".to_string(),
-        "--max-filesize".to_string(),
-        MAX_DATASET_PACK_BYTES.to_string(),
-        "--".to_string(),
-        url.trim().to_string(),
-    ]
+fn stream_dataset_http_hashing<W: std::io::Write>(
+    url: &str,
+    dest: &mut W,
+    cancel: &CancellationToken,
+) -> Result<(u64, String), BroomieError> {
+    validate_https_url(url, "dataset pack")?;
+    #[cfg(not(feature = "http-client"))]
+    {
+        let _ = (dest, cancel);
+        Err(BroomieError::Other(
+            "http-client feature is disabled in read-only build".to_string(),
+        ))
+    }
+    #[cfg(feature = "http-client")]
+    {
+        let opts = build_dataset_http_options(url);
+        let mut writer = DatasetHashingWriter {
+            inner: dest,
+            hasher: Sha256Hasher::new(),
+            bytes: 0,
+        };
+        let summary = broomie_platform::http::stream_to_writer(&opts, &mut writer, cancel)
+            .map_err(|err| match err {
+                broomie_platform::http::HttpClientError::Cancelled => BroomieError::Cancelled,
+                broomie_platform::http::HttpClientError::Io(io_err) => BroomieError::Io(io_err),
+                other => BroomieError::Other(format!("dataset download failed: {other}")),
+            })?;
+        if summary.bytes_written == 0 {
+            return Err(BroomieError::Other(
+                "dataset download returned empty body".to_string(),
+            ));
+        }
+        Ok((summary.bytes_written, writer.hasher.finalize_hex()))
+    }
 }
 
+#[cfg(test)]
 pub(crate) fn read_bounded_child_stdout(
     mut child: std::process::Child,
     max_bytes: u64,
@@ -433,22 +525,6 @@ pub(crate) fn read_bounded_child_stdout(
         return Err(BroomieError::Other(format!("{label} returned empty body")));
     }
     Ok(out)
-}
-
-fn download_dataset_curl_sync(url: &str) -> Result<Vec<u8>, BroomieError> {
-    validate_https_url(url, "dataset pack")?;
-    let args = build_dataset_curl_args(url);
-    let child = Command::new("curl")
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            BroomieError::Other(format!("failed to invoke curl for dataset download: {e}"))
-        })?;
-
-    read_bounded_child_stdout(child, MAX_DATASET_PACK_BYTES, "dataset download")
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -529,7 +605,7 @@ fn probalance_foreground_pid(inspector: &dyn ProcessInspector) -> Option<u32> {
 }
 
 impl RealCoreBackend {
-    fn open_ro_storage(&self) -> Result<Option<Arc<StorageDb>>, BroomieError> {
+    pub(super) fn open_ro_storage(&self) -> Result<Option<Arc<StorageDb>>, BroomieError> {
         if let Some(ref db) = self.storage {
             return Ok(Some(Arc::clone(db)));
         }
@@ -621,11 +697,6 @@ impl RealCoreBackend {
         rule: TriggerRuleRecord,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::ReadOnly(
-                "UpsertTriggerRule cannot run in read-only mode".to_string(),
-            ));
-        }
         if rule.action_kind.eq_ignore_ascii_case("hook")
             && let Some(ref target) = rule.action_target
         {
@@ -653,11 +724,6 @@ impl RealCoreBackend {
         id: String,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::ReadOnly(
-                "DeleteTriggerRule cannot run in read-only mode".to_string(),
-            ));
-        }
         let db = self.require_rw_storage()?;
         let rules =
             tokio::task::spawn_blocking(move || -> Result<Vec<TriggerRuleRecord>, BroomieError> {
@@ -767,6 +833,9 @@ impl RealCoreBackend {
             && enabled_metrics
                 .iter()
                 .any(|m| matches!(m, TriggerMetric::PublicIpChanged));
+        let needs_disk_forecast = enabled_metrics
+            .iter()
+            .any(|m| matches!(m, TriggerMetric::DiskDaysRemaining));
 
         let owned_hardware = if needs_hardware {
             self.cached_or_sample_hardware().await
@@ -784,12 +853,27 @@ impl RealCoreBackend {
         } else {
             None
         };
+        let disk_forecast = if needs_disk_forecast {
+            let storage_clone = storage.clone();
+            let cache_clone = Arc::clone(&self.trigger_telemetry_cache);
+            tokio::task::spawn_blocking(move || {
+                super::m4::cached_disk_forecast_from_parts(storage_clone.as_deref(), &cache_clone)
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+        } else {
+            None
+        };
 
         let now = Utc::now();
         let mut ctx =
             TriggerEvaluationContext::from_snapshots(resources, hw_ref, &smart_reports, now);
         ctx.public_ip_opt_in = cfg.public_ip_trigger_opt_in;
         ctx.public_ip = public_ip;
+        if let Some(ref forecast) = disk_forecast {
+            ctx = ctx.with_disk_forecast(forecast);
+        }
 
         let fired = {
             let mut eval = self
@@ -814,7 +898,7 @@ impl RealCoreBackend {
                     .await,
                 );
             }
-            dispatch_fired_trigger_alerts(&fired).await;
+            self.dispatch_fired_trigger_alerts(&fired).await;
         }
 
         Ok(fired)
@@ -875,11 +959,6 @@ impl RealCoreBackend {
         dry_run: bool,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::ReadOnly(
-                "SleepApp cannot run in read-only mode".to_string(),
-            ));
-        }
         let db = self.require_rw_storage()?;
         let inspector = self.inspector.clone();
         let signaler = self.signaler.clone();
@@ -907,11 +986,6 @@ impl RealCoreBackend {
         dry_run: bool,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::ReadOnly(
-                "WakeApp cannot run in read-only mode".to_string(),
-            ));
-        }
         let db = self.require_rw_storage()?;
         let inspector = self.inspector.clone();
         let signaler = self.signaler.clone();
@@ -946,11 +1020,6 @@ impl RealCoreBackend {
         &self,
         dry_run: bool,
     ) -> Result<ProBalancePassReport, BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::ReadOnly(
-                "RunProBalancePass cannot run in read-only mode".to_string(),
-            ));
-        }
         let cfg = self.read_config();
         let inspector = self.inspector.clone();
         let tracker = Arc::clone(&self.probalance_tracker);
@@ -979,11 +1048,6 @@ impl RealCoreBackend {
         dry_run: bool,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::ReadOnly(
-                "RunProBalancePass cannot run in read-only mode".to_string(),
-            ));
-        }
         let report = self.run_v13_probalance_pass(dry_run).await?;
         Self::emit(&events, CoreEvent::ProBalancePassReady(Box::new(report))).await;
         Ok(())
@@ -1153,11 +1217,6 @@ impl RealCoreBackend {
         max_packets: usize,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::ReadOnly(
-                "ExportNetworkPcap cannot run in read-only mode".to_string(),
-            ));
-        }
         self.guard.validate_recovery_target(&out_path)?;
         let cfg = self.read_config();
         let packet_probe = cfg.enable_packet_bandwidth_probe;
@@ -1218,11 +1277,6 @@ impl RealCoreBackend {
         dry_run: bool,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::ReadOnly(
-                "ImportWinapp2Ini cannot run in read-only mode".to_string(),
-            ));
-        }
         let paths = self.paths.clone();
         let report = tokio::task::spawn_blocking(move || -> Result<_, BroomieError> {
             if dry_run {
@@ -1261,17 +1315,20 @@ impl RealCoreBackend {
         detail: Option<String>,
         use_ai_fallback: bool,
         events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
     ) -> Result<(), BroomieError> {
         let cfg = self.read_config();
         let paths = self.paths.clone();
+        let cancel_bg = cancel.clone();
         let explanation = tokio::task::spawn_blocking(move || {
-            explain_entity(
+            explain_entity_with_cancel(
                 kind,
                 &identifier,
                 detail.as_deref(),
                 use_ai_fallback,
                 &cfg,
                 &paths,
+                &cancel_bg,
             )
         })
         .await
@@ -1301,11 +1358,6 @@ impl RealCoreBackend {
         events: mpsc::Sender<CoreEvent>,
         cancel: CancellationToken,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::ReadOnly(
-                "RunBatchSilentUninstall cannot run in read-only mode".to_string(),
-            ));
-        }
         let profile = self.profile.clone();
         let paths = self.paths.clone();
         let cancel_bg = cancel.clone();
@@ -1348,11 +1400,6 @@ impl RealCoreBackend {
         dry_run: bool,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::ReadOnly(
-                "ApplyFilenameSanitize cannot run in read-only mode".to_string(),
-            ));
-        }
         self.guard.validate_recovery_target(&report.root)?;
         for cand in &report.candidates {
             self.guard.validate_recovery_target(&cand.original_path)?;
@@ -1395,11 +1442,6 @@ impl RealCoreBackend {
         events: mpsc::Sender<CoreEvent>,
         cancel: CancellationToken,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::ReadOnly(
-                "WipeFreeSpace cannot run in read-only mode".to_string(),
-            ));
-        }
         self.guard.validate_recovery_target(&options.target_dir)?;
         let cancel_bg = cancel.clone();
         let report = tokio::task::spawn_blocking(move || wipe_free_space(&options, &cancel_bg))
@@ -1434,45 +1476,13 @@ impl RealCoreBackend {
         severity: String,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::ReadOnly(
-                "QuarantineFile cannot run in read-only mode".to_string(),
-            ));
-        }
         self.guard.validate_path(&path, None)?;
         let db = self.require_rw_storage()?;
         let paths = self.paths.clone();
 
         let rec =
             tokio::task::spawn_blocking(move || -> Result<QuarantineEntryRecord, BroomieError> {
-                let outcome = quarantine_file(
-                    &path,
-                    &paths,
-                    QuarantineMetadata {
-                        entry_id: String::new(),
-                        reason,
-                        rule_id,
-                        severity,
-                    },
-                )?;
-                let rec = QuarantineEntryRecord {
-                    id: outcome.entry_id,
-                    original_path: outcome.original_path.to_string_lossy().into_owned(),
-                    quarantine_path: outcome.quarantine_path.to_string_lossy().into_owned(),
-                    blake3_hex: outcome.blake3_hex,
-                    size_bytes: outcome.size_bytes,
-                    unix_mode: outcome.unix_mode,
-                    reason: outcome.reason,
-                    rule_id: outcome.rule_id,
-                    severity: outcome.severity,
-                    cipher_suite: QUARANTINE_CIPHER_SUITE.to_string(),
-                    nonce_hex: outcome.nonce_hex,
-                    quarantined_at_ms: outcome.quarantined_at_ms,
-                    restored_at_ms: None,
-                    status: "quarantined".to_string(),
-                };
-                db.upsert_quarantine_entry(&rec)?;
-                Ok(rec)
+                quarantine_file_with_db(&path, &paths, &db, reason, rule_id, severity)
             })
             .await
             .map_err(|e| BroomieError::Other(format!("quarantine file join error: {e}")))??;
@@ -1511,11 +1521,6 @@ impl RealCoreBackend {
         dry_run: bool,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::ReadOnly(
-                "RestoreQuarantinedFile cannot run in read-only mode".to_string(),
-            ));
-        }
         let db = self.require_rw_storage()?;
         let guard = self.guard.clone();
         let paths = self.paths.clone();
@@ -1559,11 +1564,6 @@ impl RealCoreBackend {
         entry_id: String,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::ReadOnly(
-                "PurgeQuarantinedFile cannot run in read-only mode".to_string(),
-            ));
-        }
         let db = self.require_rw_storage()?;
         let paths = self.paths.clone();
         let id_ret = entry_id.clone();
@@ -1625,11 +1625,6 @@ impl RealCoreBackend {
         expected_sha256: Option<String>,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::ReadOnly(
-                "InstallDatasetPack cannot run in read-only mode".to_string(),
-            ));
-        }
         let paths = self.paths.clone();
         let cfg = self.read_config();
 
@@ -1639,16 +1634,15 @@ impl RealCoreBackend {
                 None => None,
             };
 
-            let bytes = match (local_path, url) {
+            let data_dir = ensure_safe_data_subdir(&paths)?;
+            let mut staged = tempfile::Builder::new()
+                .prefix(".dataset-staging-")
+                .tempfile_in(&data_dir)?;
+            let cancel = CancellationToken::new();
+
+            let (byte_len, actual_sha256) = match (local_path, url) {
                 (Some(src_path), _) => {
-                    let meta = std::fs::symlink_metadata(&src_path)?;
-                    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_DATASET_PACK_BYTES {
-                        return Err(BroomieError::Other(format!(
-                            "invalid local dataset file '{}'",
-                            src_path.display()
-                        )));
-                    }
-                    std::fs::read(&src_path)?
+                    stream_local_dataset_hashing(&src_path, staged.as_file_mut())?
                 }
                 (None, Some(remote_url)) => {
                     if expected_norm.is_none() {
@@ -1657,7 +1651,7 @@ impl RealCoreBackend {
                                 .to_string(),
                         ));
                     }
-                    download_dataset_curl_sync(&remote_url)?
+                    stream_dataset_http_hashing(&remote_url, staged.as_file_mut(), &cancel)?
                 }
                 (None, None) => {
                     return Err(BroomieError::Other(
@@ -1666,26 +1660,42 @@ impl RealCoreBackend {
                 }
             };
 
-            if let Some(ref exp) = expected_norm {
-                let actual = sha256_hex(&bytes);
-                if actual != *exp {
-                    return Err(BroomieError::Other(format!(
-                        "dataset SHA-256 verification failed: expected {exp}, got {actual}"
-                    )));
-                }
+            if let Some(ref exp) = expected_norm
+                && actual_sha256 != *exp
+            {
+                return Err(BroomieError::Other(format!(
+                    "dataset SHA-256 verification failed: expected {exp}, got {actual_sha256}"
+                )));
             }
 
             match kind {
                 DatasetPackKind::Winapp2Ini => {
-                    let text = String::from_utf8(bytes).map_err(|e| {
+                    const MAX_WINAPP2_INI_BYTES: u64 = 16 * 1024 * 1024;
+                    if byte_len > MAX_WINAPP2_INI_BYTES {
+                        return Err(BroomieError::Other(format!(
+                            "Winapp2.ini exceeds {} MiB limit",
+                            MAX_WINAPP2_INI_BYTES / (1024 * 1024)
+                        )));
+                    }
+                    let text = std::fs::read_to_string(staged.path()).map_err(|e| {
                         BroomieError::Other(format!("Winapp2.ini must be valid UTF-8: {e}"))
                     })?;
                     verify_and_install_winapp2_pack(&paths, &text, expected_norm.as_deref(), false)?;
                 }
                 DatasetPackKind::GeoIpCountryMmdb | DatasetPackKind::GeoIpAsnMmdb => {
-                    let data_dir = ensure_safe_data_subdir(&paths)?;
                     let dest = data_dir.join(dataset_filename(kind));
-                    write_atomic_dataset_bytes(&data_dir, &dest, &bytes)?;
+                    if let Ok(meta) = std::fs::symlink_metadata(&dest)
+                        && meta.file_type().is_symlink()
+                    {
+                        return Err(BroomieError::Other(format!(
+                            "refusing to overwrite symlinked dataset '{}'",
+                            dest.display()
+                        )));
+                    }
+                    staged.as_file().sync_all()?;
+                    staged
+                        .persist(&dest)
+                        .map_err(|e| BroomieError::Io(e.error))?;
                     if let Err(err) = MmdbReader::open(&dest) {
                         drop(std::fs::remove_file(&dest));
                         return Err(BroomieError::Other(format!(
@@ -1694,10 +1704,20 @@ impl RealCoreBackend {
                     }
                 }
                 DatasetPackKind::NsrlBloomFilter => {
-                    let data_dir = ensure_safe_data_subdir(&paths)?;
                     let dest = data_dir.join(dataset_filename(kind));
-                    write_atomic_dataset_bytes(&data_dir, &dest, &bytes)?;
-                    if let Err(err) = broomie_recovery::NsrlBloomFilter::from_bytes(&bytes) {
+                    if let Ok(meta) = std::fs::symlink_metadata(&dest)
+                        && meta.file_type().is_symlink()
+                    {
+                        return Err(BroomieError::Other(format!(
+                            "refusing to overwrite symlinked dataset '{}'",
+                            dest.display()
+                        )));
+                    }
+                    staged.as_file().sync_all()?;
+                    staged
+                        .persist(&dest)
+                        .map_err(|e| BroomieError::Io(e.error))?;
+                    if let Err(err) = broomie_recovery::NsrlBloomFilter::load_from_path(&dest) {
                         drop(std::fs::remove_file(&dest));
                         return Err(BroomieError::Other(format!(
                             "installed NSRL Bloom filter failed validation and was removed: {err}"
@@ -1813,181 +1833,418 @@ pub(crate) fn validate_trigger_webhook_url(
     Ok((trimmed.to_string(), host, port))
 }
 
-fn resolve_verified_webhook_ip(host: &str, port: u16) -> Result<IpAddr, BroomieError> {
-    if let Ok(ip) = host.trim_end_matches('.').parse::<IpAddr>() {
-        if is_local_or_private_ip(ip) {
-            return Err(BroomieError::Other(format!(
-                "refusing SSRF-blocked webhook IP `{ip}`"
-            )));
-        }
-        return Ok(ip);
-    }
-    let mut addrs = (host, port).to_socket_addrs().map_err(|err| {
-        BroomieError::Other(format!(
-            "failed resolving trigger webhook host `{host}`: {err}"
-        ))
-    })?;
-    let mut first_ip: Option<IpAddr> = None;
-    for sock in addrs.by_ref() {
-        let ip = sock.ip();
-        if is_local_or_private_ip(ip) {
-            return Err(BroomieError::Other(format!(
-                "refusing DNS-resolved SSRF-blocked IP `{ip}` for webhook host `{host}`"
-            )));
-        }
-        if first_ip.is_none() {
-            first_ip = Some(ip);
-        }
-    }
-    first_ip.ok_or_else(|| {
-        BroomieError::Other(format!(
-            "trigger webhook host `{host}` resolved to zero addresses"
-        ))
-    })
-}
-
 fn dispatch_trigger_webhook_sync(url: &str, alert: &TriggerAlertEvent) -> Result<(), BroomieError> {
-    use std::io::Write;
-
-    let (norm_url, host, port) = validate_trigger_webhook_url(url)?;
-    let verified_ip = resolve_verified_webhook_ip(&host, port)?;
-    let resolve_pin = match verified_ip {
-        IpAddr::V6(v6) => format!("{host}:{port}:[{v6}]"),
-        IpAddr::V4(v4) => format!("{host}:{port}:{v4}"),
-    };
-    let payload = serde_json::json!({
-        "event": "broomie_trigger",
-        "id": alert.id,
-        "rule_id": alert.rule_id,
-        "rule_name": alert.rule_name,
-        "metric": alert.metric.as_str(),
-        "observed_value": alert.observed_value,
-        "threshold_value": alert.threshold_value,
-        "title": alert.title,
-        "detail": alert.detail,
-        "triggered_at": alert.triggered_at.to_rfc3339(),
-    });
-    let body = serde_json::to_vec(&payload)
-        .map_err(|e| BroomieError::Other(format!("failed serializing webhook payload: {e}")))?;
-
-    let mut child = Command::new("curl")
-        .args([
-            "--silent",
-            "--show-error",
-            "--fail",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--max-redirs",
-            "0",
-            "--globoff",
-            "--connect-timeout",
-            "3",
-            "--max-time",
-            "5",
-            "--resolve",
-            &resolve_pin,
-            "-H",
-            "Content-Type: application/json",
-            "--data-binary",
-            "@-",
-            "--",
-            &norm_url,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|err| BroomieError::Other(format!("failed spawning curl for webhook: {err}")))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        drop(stdin.write_all(&body));
+    let (norm_url, _host, _port) = validate_trigger_webhook_url(url)?;
+    #[cfg(not(feature = "http-client"))]
+    {
+        let _ = (&norm_url, alert);
+        Err(BroomieError::Other(
+            "http-client feature is disabled in read-only build".to_string(),
+        ))
     }
-    let out = read_bounded_child_stdout(child, 4096, "trigger webhook")
-        .map_err(|_| BroomieError::Other("trigger webhook dispatch failed".to_string()));
-    out.map(|_| ())
+    #[cfg(feature = "http-client")]
+    {
+        let payload = serde_json::json!({
+            "event": "broomie_trigger",
+            "id": alert.id,
+            "rule_id": alert.rule_id,
+            "rule_name": alert.rule_name,
+            "metric": alert.metric.as_str(),
+            "observed_value": alert.observed_value,
+            "threshold_value": alert.threshold_value,
+            "title": alert.title,
+            "detail": alert.detail,
+            "triggered_at": alert.triggered_at.to_rfc3339(),
+        });
+        let body = serde_json::to_vec(&payload)
+            .map_err(|e| BroomieError::Other(format!("failed serializing webhook payload: {e}")))?;
+
+        let mut opts = broomie_platform::http::HttpRequestOptions::post(norm_url, body);
+        opts.headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+        opts.timeout = Duration::from_secs(5);
+        opts.connect_timeout = Some(Duration::from_secs(3));
+        opts.max_redirects = 0;
+        opts.https_only = true;
+        opts.ssrf_policy = broomie_platform::http::SsrfPolicy::public_only();
+        opts.max_response_bytes = 4096;
+
+        let resp =
+            broomie_platform::http::execute(&opts, &CancellationToken::new()).map_err(|err| {
+                BroomieError::Other(format!("trigger webhook dispatch failed: {err}"))
+            })?;
+        if !(200..300).contains(&resp.status) {
+            return Err(BroomieError::Other(format!(
+                "trigger webhook returned HTTP {}",
+                resp.status
+            )));
+        }
+        Ok(())
+    }
 }
 
-async fn dispatch_fired_trigger_alerts(alerts: &[TriggerAlertEvent]) {
-    for alert in alerts {
-        match alert.action_kind {
-            TriggerActionKind::Hook => {
-                if let Some(ref target) = alert.action_target {
-                    match validate_trigger_hook_target(target) {
-                        Ok(validated) => {
-                            let rule_id = alert.rule_id.clone();
-                            let res = tokio::task::spawn_blocking(move || {
-                                execute_validated_trigger_hook(&validated)
-                            })
-                            .await;
-                            if let Ok(Err(err)) = res {
-                                tracing::warn!(rule_id, %err, "trigger hook execution failed");
-                            }
-                        }
-                        Err(err) => {
-                            tracing::warn!(rule_id = %alert.rule_id, %err, "rejected invalid trigger hook");
-                        }
+impl RealCoreBackend {
+    /// Emits an alert across OS desktop notifications (when on a real user home) and all
+    /// configured outbound homelab push alert sinks (`alert_sinks`) asynchronously without
+    /// blocking caller hot paths.
+    pub(crate) fn dispatch_core_alert_with_options(
+        &self,
+        title: String,
+        message: String,
+        severity: broomie_monitor::AlertSeverity,
+        source: &'static str,
+        tags: Vec<String>,
+        allow_desktop: bool,
+    ) {
+        if allow_desktop && self.paths.is_real_home() {
+            let desktop_title = title.clone();
+            let desktop_body = message.clone();
+            let urgency = match severity {
+                broomie_monitor::AlertSeverity::Info => {
+                    broomie_platform::notifications::NotificationUrgency::Low
+                }
+                broomie_monitor::AlertSeverity::Warning => {
+                    broomie_platform::notifications::NotificationUrgency::Normal
+                }
+                broomie_monitor::AlertSeverity::Critical => {
+                    broomie_platform::notifications::NotificationUrgency::Critical
+                }
+            };
+            let send_desktop = move || {
+                let notification = broomie_platform::notifications::DesktopNotification::new(
+                    desktop_title,
+                    desktop_body,
+                )
+                .with_urgency(urgency);
+                if let Err(err) =
+                    broomie_platform::notifications::send_desktop_notification(&notification)
+                {
+                    tracing::debug!(%err, "desktop notification failed");
+                }
+            };
+            if tokio::runtime::Handle::try_current().is_ok() {
+                drop(tokio::task::spawn_blocking(send_desktop));
+            } else {
+                std::thread::spawn(send_desktop);
+            }
+        }
+
+        let cfg = self.read_config();
+        if cfg.alert_sinks.is_empty() {
+            return;
+        }
+        #[cfg(feature = "http-client")]
+        {
+            let hostname =
+                (!self.profile.hostname.is_empty()).then(|| self.profile.hostname.clone());
+            let mut alert = broomie_monitor::AlertNotification::new(title, message, severity);
+            alert.host = hostname;
+            alert.source = source.to_string();
+            alert.tags = tags;
+
+            let deliver = move || {
+                let outcomes = dispatch_alert_to_sinks_for_config(&cfg, &alert);
+                for outcome in outcomes {
+                    if let Err(err) = outcome.result {
+                        tracing::warn!(
+                            sink = outcome.sink_kind,
+                            index = outcome.sink_index,
+                            %err,
+                            "alert sink delivery failed"
+                        );
                     }
                 }
+            };
+            if tokio::runtime::Handle::try_current().is_ok() {
+                drop(tokio::task::spawn_blocking(deliver));
+            } else {
+                std::thread::spawn(deliver);
             }
-            TriggerActionKind::OsNotification => {
-                let title = alert.title.clone();
-                let detail = alert.detail.clone();
-                drop(
-                    tokio::task::spawn_blocking(move || {
-                        let _ = send_sentinel_notification(&title, &detail);
-                    })
-                    .await,
+        }
+        #[cfg(not(feature = "http-client"))]
+        let _ = (source, tags);
+    }
+
+    pub(crate) fn dispatch_smart_transition_alerts(&self, alerts: &[CoreEvent]) {
+        for ev in alerts {
+            if let CoreEvent::SmartFailureTransitionAlert {
+                device_id,
+                previous_grade,
+                new_grade,
+                reasons,
+            } = ev
+            {
+                let severity = match new_grade {
+                    broomie_monitor::SmartHealthGrade::Failing => {
+                        broomie_monitor::AlertSeverity::Critical
+                    }
+                    broomie_monitor::SmartHealthGrade::Warning => {
+                        broomie_monitor::AlertSeverity::Warning
+                    }
+                    broomie_monitor::SmartHealthGrade::Healthy
+                    | broomie_monitor::SmartHealthGrade::Unknown => {
+                        broomie_monitor::AlertSeverity::Info
+                    }
+                };
+                let reason_text = if reasons.is_empty() {
+                    "threshold crossed".to_string()
+                } else {
+                    reasons.join("; ")
+                };
+                self.dispatch_core_alert_with_options(
+                    format!("SMART health degraded: {device_id} ({new_grade:?})"),
+                    format!(
+                        "Drive {device_id} transitioned from {previous_grade:?} to {new_grade:?}: {reason_text}"
+                    ),
+                    severity,
+                    "smart_monitor",
+                    vec!["smart".to_string(), format!("{new_grade:?}").to_ascii_lowercase()],
+                    true,
                 );
             }
-            TriggerActionKind::Webhook => {
-                if let Some(ref target) = alert.action_target {
-                    let url = target.clone();
-                    let alert_clone = alert.clone();
-                    let rule_id = alert.rule_id.clone();
-                    let res = tokio::task::spawn_blocking(move || {
-                        dispatch_trigger_webhook_sync(&url, &alert_clone)
+        }
+    }
+
+    async fn dispatch_fired_trigger_alerts(&self, alerts: &[TriggerAlertEvent]) {
+        for alert in alerts {
+            let mut extra_detail: Option<String> = None;
+            match alert.action_kind {
+                TriggerActionKind::Hook => {
+                    if let Some(ref target) = alert.action_target {
+                        match validate_trigger_hook_target(target) {
+                            Ok(validated) => {
+                                let rule_id = alert.rule_id.clone();
+                                let res = tokio::task::spawn_blocking(move || {
+                                    execute_validated_trigger_hook(&validated)
+                                })
+                                .await;
+                                if let Ok(Err(err)) = res {
+                                    tracing::warn!(rule_id, %err, "trigger hook execution failed");
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(rule_id = %alert.rule_id, %err, "rejected invalid trigger hook");
+                            }
+                        }
+                    }
+                }
+                TriggerActionKind::OsNotification => {}
+                TriggerActionKind::Webhook => {
+                    if let Some(ref target) = alert.action_target {
+                        let url = target.clone();
+                        let alert_clone = alert.clone();
+                        let rule_id = alert.rule_id.clone();
+                        let res = tokio::task::spawn_blocking(move || {
+                            dispatch_trigger_webhook_sync(&url, &alert_clone)
+                        })
+                        .await;
+                        if let Ok(Err(err)) = res {
+                            tracing::warn!(rule_id, %err, "trigger webhook dispatch failed");
+                        }
+                    }
+                }
+                TriggerActionKind::DryRunCleanPreview => {
+                    if !self.read_only {
+                        let summary = format!(
+                            "Trigger '{}' ({}) dry-run preview (zero deletions)",
+                            alert.rule_name, alert.rule_id
+                        );
+                        match self
+                            .create_signed_cleanup_proposal_internal(
+                                crate::ScanProfile::Quick,
+                                crate::DeletionMode::DryRun,
+                                summary,
+                                true,
+                                &CancellationToken::new(),
+                            )
+                            .await
+                        {
+                            Ok(prop) => {
+                                extra_detail = Some(format!(
+                                    "Created dry-run proposal {} ({} items, {} bytes reclaimable; zero deletions).",
+                                    prop.uri,
+                                    prop.plan.items.len(),
+                                    prop.plan.selected_bytes
+                                ));
+                            }
+                            Err(err) => {
+                                tracing::warn!(rule_id = %alert.rule_id, %err, "trigger DryRunCleanPreview failed");
+                            }
+                        }
+                    }
+                }
+                TriggerActionKind::SuggestAppSleep => {
+                    let auto_sleep = alert.action_target.as_deref().is_some_and(|t| {
+                        t.eq_ignore_ascii_case("auto") || t.eq_ignore_ascii_case("apply")
+                    });
+                    let inspector = self.inspector.clone();
+                    let storage = self.storage.clone();
+                    let read_only = self.read_only;
+                    let self_pid = std::process::id();
+                    let msg = tokio::task::spawn_blocking(move || {
+                        let procs = inspector.list_processes().unwrap_or_default();
+                        let groups = aggregate_processes_by_app(&procs, None, None, false);
+                        let candidate = groups.into_iter().find(|g| {
+                            !g.is_background_service
+                                && !g.pids.is_empty()
+                                && !g.pids.contains(&self_pid)
+                                && g.pids.iter().all(|p| *p > 1)
+                        });
+                        match candidate {
+                            Some(grp) => {
+                                if auto_sleep && !read_only
+                                    && let Some(db) = storage.as_deref()
+                                {
+                                    match crate::sleep_mode::sleep_app(
+                                        db,
+                                        inspector.as_ref(),
+                                        &broomie_platform::SysProcessBackend::new(),
+                                        &grp.group_id,
+                                        &grp.display_name,
+                                        &grp.pids,
+                                        &[],
+                                        false,
+                                    ) {
+                                        Ok(_) => format!(
+                                            "Auto-slept background app '{}' ({} PIDs, {} MiB).",
+                                            grp.display_name,
+                                            grp.pids.len(),
+                                            grp.total_memory_bytes / (1024 * 1024)
+                                        ),
+                                        Err(err) => format!(
+                                            "Suggested app sleep for '{}' (auto-sleep skipped: {err}).",
+                                            grp.display_name
+                                        ),
+                                    }
+                                } else {
+                                    format!(
+                                        "App Sleep candidate: '{}' ({} PIDs, {} MiB).",
+                                        grp.display_name,
+                                        grp.pids.len(),
+                                        grp.total_memory_bytes / (1024 * 1024)
+                                    )
+                                }
+                            }
+                            None => "No eligible idle background app group found for App Sleep.".to_string(),
+                        }
                     })
-                    .await;
-                    if let Ok(Err(err)) = res {
-                        tracing::warn!(rule_id, %err, "trigger webhook dispatch failed");
+                    .await
+                    .ok();
+                    extra_detail = msg;
+                }
+                TriggerActionKind::ProBalanceRestrain => {
+                    if !self.read_only {
+                        match self.run_v13_probalance_pass(false).await {
+                            Ok(report) => {
+                                extra_detail = Some(format!(
+                                    "ProBalance processed {} candidate(s) (skipped {} protected).",
+                                    report.outcomes.len(),
+                                    report.skipped_protected_count
+                                ));
+                            }
+                            Err(err) => {
+                                tracing::warn!(rule_id = %alert.rule_id, %err, "trigger ProBalanceRestrain failed");
+                            }
+                        }
                     }
                 }
             }
-            TriggerActionKind::DryRunCleanPreview
-            | TriggerActionKind::SuggestAppSleep
-            | TriggerActionKind::ProBalanceRestrain => {}
+
+            let message = match extra_detail {
+                Some(extra) => format!("{} — {extra}", alert.detail),
+                None => alert.detail.clone(),
+            };
+            let allow_desktop = matches!(
+                alert.action_kind,
+                TriggerActionKind::OsNotification
+                    | TriggerActionKind::DryRunCleanPreview
+                    | TriggerActionKind::SuggestAppSleep
+                    | TriggerActionKind::ProBalanceRestrain
+            );
+            self.dispatch_core_alert_with_options(
+                alert.title.clone(),
+                message,
+                broomie_monitor::AlertSeverity::Warning,
+                "trigger_evaluator",
+                vec![alert.metric.as_str().to_string(), alert.rule_id.clone()],
+                allow_desktop,
+            );
         }
     }
 }
 
+#[cfg(feature = "http-client")]
+fn sink_targets_private_lan_http(
+    sink: &broomie_monitor::AlertSinkConfig,
+    allowed_cidrs: &[String],
+) -> bool {
+    if allowed_cidrs.is_empty() {
+        return false;
+    }
+    let url_str = match sink {
+        broomie_monitor::AlertSinkConfig::Ntfy { topic_url, .. } => topic_url.as_str(),
+        broomie_monitor::AlertSinkConfig::Gotify { server_url, .. } => server_url.as_str(),
+        broomie_monitor::AlertSinkConfig::Discord { webhook_url, .. }
+        | broomie_monitor::AlertSinkConfig::Slack { webhook_url } => webhook_url.as_str(),
+        broomie_monitor::AlertSinkConfig::Telegram { api_base_url, .. } => api_base_url
+            .as_deref()
+            .unwrap_or("https://api.telegram.org"),
+        broomie_monitor::AlertSinkConfig::GenericWebhook { url, .. } => url.as_str(),
+    };
+    let Some(rest) = url_str.trim().strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let Ok((host, _)) = parse_webhook_host_and_port(authority) else {
+        return false;
+    };
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return ip.is_loopback() || is_local_or_private_ip(ip);
+    }
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".lan")
+        || !host.contains('.')
+}
+
+#[cfg(feature = "http-client")]
+pub(crate) fn dispatch_alert_to_sinks_for_config(
+    cfg: &crate::config::BroomieConfig,
+    alert: &broomie_monitor::AlertNotification,
+) -> Vec<broomie_monitor::AlertSinkBatchOutcome> {
+    let cancel = CancellationToken::new();
+    let mut outcomes = Vec::with_capacity(cfg.alert_sinks.len());
+    for (sink_index, sink) in cfg.alert_sinks.iter().enumerate() {
+        let https_only = !sink_targets_private_lan_http(sink, &cfg.allowed_private_cidrs);
+        let policy = broomie_monitor::AlertDeliveryPolicy {
+            allowed_private_cidrs: cfg.allowed_private_cidrs.clone(),
+            https_only,
+            ..broomie_monitor::AlertDeliveryPolicy::default()
+        };
+        outcomes.push(broomie_monitor::AlertSinkBatchOutcome {
+            sink_index,
+            sink_kind: sink.kind_name(),
+            result: broomie_monitor::dispatch_alert(sink, alert, &policy, &cancel),
+        });
+    }
+    outcomes
+}
+
+#[cfg(feature = "http-client")]
 fn fetch_public_ip_https_sync() -> Option<String> {
-    let child = Command::new("curl")
-        .args([
-            "--silent",
-            "--fail",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--max-redirs",
-            "2",
-            "--globoff",
-            "--connect-timeout",
-            "2",
-            "--max-time",
-            "3",
-            "--",
-            "https://api.ipify.org",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let bytes = read_bounded_child_stdout(child, 64, "public_ip probe").ok()?;
-    let ip_str = String::from_utf8(bytes).ok()?;
+    let mut opts = broomie_platform::http::HttpRequestOptions::get("https://api.ipify.org");
+    opts.timeout = Duration::from_secs(3);
+    opts.connect_timeout = Some(Duration::from_secs(2));
+    opts.max_redirects = 2;
+    opts.https_only = true;
+    opts.ssrf_policy = broomie_platform::http::SsrfPolicy::public_only();
+    opts.max_response_bytes = 64;
+
+    let resp = broomie_platform::http::execute(&opts, &CancellationToken::new()).ok()?;
+    if !(200..300).contains(&resp.status) {
+        return None;
+    }
+    let ip_str = String::from_utf8(resp.body).ok()?;
     let trimmed = ip_str.trim();
     let parsed = trimmed.parse::<IpAddr>().ok()?;
     if is_local_or_private_ip(parsed) {
@@ -1996,25 +2253,105 @@ fn fetch_public_ip_https_sync() -> Option<String> {
     Some(parsed.to_string())
 }
 
+#[cfg(not(feature = "http-client"))]
+fn fetch_public_ip_https_sync() -> Option<String> {
+    None
+}
+
+pub(crate) fn quarantine_file_with_db(
+    path: &Path,
+    paths: &StandardPaths,
+    db: &broomie_storage::StorageDb,
+    reason: String,
+    rule_id: String,
+    severity: String,
+) -> Result<QuarantineEntryRecord, BroomieError> {
+    let outcome = quarantine_file(
+        path,
+        paths,
+        QuarantineMetadata {
+            entry_id: String::new(),
+            reason,
+            rule_id,
+            severity,
+        },
+    )?;
+    let rec = QuarantineEntryRecord {
+        id: outcome.entry_id,
+        original_path: outcome.original_path.to_string_lossy().into_owned(),
+        quarantine_path: outcome.quarantine_path.to_string_lossy().into_owned(),
+        blake3_hex: outcome.blake3_hex,
+        size_bytes: outcome.size_bytes,
+        unix_mode: outcome.unix_mode,
+        reason: outcome.reason,
+        rule_id: outcome.rule_id,
+        severity: outcome.severity,
+        cipher_suite: QUARANTINE_CIPHER_SUITE.to_string(),
+        nonce_hex: outcome.nonce_hex,
+        quarantined_at_ms: outcome.quarantined_at_ms,
+        restored_at_ms: None,
+        status: "quarantined".to_string(),
+    };
+    if let Err(db_err) = db.upsert_quarantine_entry(&rec) {
+        let req = QuarantineRestoreRequest {
+            entry_id: rec.id.clone(),
+            original_path: PathBuf::from(&rec.original_path),
+            quarantine_path: PathBuf::from(&rec.quarantine_path),
+            blake3_hex: rec.blake3_hex.clone(),
+            size_bytes: rec.size_bytes,
+            unix_mode: rec.unix_mode,
+            dest_override: None,
+        };
+        match restore_quarantined_file(&req, paths, ConflictPolicy::Skip, false) {
+            Ok(restored) if !restored.skipped => {
+                if let Err(rm_err) = std::fs::remove_file(&rec.quarantine_path)
+                    && rm_err.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!(
+                        blob = %rec.quarantine_path,
+                        %rm_err,
+                        "failed removing rolled-back quarantine blob"
+                    );
+                }
+            }
+            Ok(_) => {
+                tracing::warn!(
+                    path = %rec.original_path,
+                    blob = %rec.quarantine_path,
+                    "skipped rollback restore because destination reappeared concurrently"
+                );
+            }
+            Err(restore_err) => {
+                tracing::error!(
+                    path = %rec.original_path,
+                    blob = %rec.quarantine_path,
+                    %restore_err,
+                    "failed rolling back quarantine after DB error"
+                );
+            }
+        }
+        return Err(db_err.into());
+    }
+    Ok(rec)
+}
+
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 
+    #[cfg(feature = "http-client")]
     #[test]
-    fn dataset_curl_args_enforce_https_redirects_and_globoff() {
-        let args = build_dataset_curl_args("https://example.com/pack.bin?a=1");
-        assert!(args.windows(2).any(|w| w == ["--proto", "=https"]));
-        assert!(args.windows(2).any(|w| w == ["--proto-redir", "=https"]));
-        assert!(args.iter().any(|a| a == "--globoff"));
-        assert!(args.windows(2).any(|w| w == ["--max-redirs", "5"]));
+    fn dataset_http_options_enforce_https_ssrf_and_byte_cap() {
+        let opts = build_dataset_http_options("https://example.com/pack.bin?a=1");
+        assert!(opts.https_only);
+        assert_eq!(opts.max_redirects, 5);
+        assert_eq!(opts.max_response_bytes, MAX_DATASET_PACK_BYTES);
         assert_eq!(
-            args.iter().rev().take(2).collect::<Vec<_>>(),
-            vec![
-                &"https://example.com/pack.bin?a=1".to_string(),
-                &"--".to_string()
-            ]
+            opts.ssrf_policy,
+            broomie_platform::http::SsrfPolicy::public_only()
         );
+        assert_eq!(opts.url, "https://example.com/pack.bin?a=1");
     }
 
     #[cfg(unix)]
@@ -2159,5 +2496,206 @@ mod tests {
             marker.is_file(),
             "validated non-shell Hook target must execute when rule fires"
         );
+    }
+
+    #[test]
+    fn quarantine_db_failure_rolls_back_bqv_and_restores_original_file() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let src = paths.home.join("suspect.bin");
+        std::fs::create_dir_all(&paths.home).expect("mkdir home");
+        std::fs::write(&src, b"suspicious payload bytes").expect("write source");
+
+        let db_path = paths.broomie_telemetry_db();
+        {
+            let _rw = broomie_storage::StorageDb::open(&db_path).expect("init db");
+        }
+        let ro_db = broomie_storage::StorageDb::open_read_only(&db_path)
+            .expect("open ro db")
+            .expect("ro db present");
+
+        let err = quarantine_file_with_db(
+            &src,
+            &paths,
+            &ro_db,
+            "test-db-failure".to_string(),
+            "rule.test".to_string(),
+            "high".to_string(),
+        )
+        .expect_err("read-only DB failure must roll back quarantine");
+        let _ = err;
+
+        // Original file must remain intact and ZERO orphan `.bqv` blobs may linger.
+        assert_eq!(
+            std::fs::read(&src).expect("original file restored"),
+            b"suspicious payload bytes"
+        );
+        let blobs_dir = paths.data_dir.join("quarantine/blobs");
+        let bqv_count = std::fs::read_dir(&blobs_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("bqv"))
+            .count();
+        assert_eq!(
+            bqv_count, 0,
+            "failed DB write must leave zero orphan .bqv files"
+        );
+    }
+
+    #[tokio::test]
+    async fn trigger_dry_run_clean_preview_creates_proposal_with_zero_deletion_and_pushes_alert() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let db = broomie_storage::StorageDb::open(&paths.broomie_telemetry_db()).expect("open db");
+        let cfg = BroomieConfig {
+            idle_days: 0,
+            ..BroomieConfig::default()
+        };
+
+        let stale_file = paths.home.join(".cache/dummy.tmp");
+        std::fs::create_dir_all(stale_file.parent().expect("parent")).expect("mkdir cache");
+        std::fs::write(&stale_file, b"keep-me-untouched").expect("write stale");
+
+        let backend = RealCoreBackend::with_context(
+            broomie_platform::PlatformProfile::detect(),
+            paths.clone(),
+            cfg,
+            Some(db),
+        )
+        .expect("real backend");
+
+        let (tx, _rx) = mpsc::channel(16);
+        let rule = TriggerRuleRecord {
+            id: "dry-run-clean-rule".into(),
+            name: "Disk Dry Run Preview".into(),
+            enabled: true,
+            metric: "cpu_percent".into(),
+            comparator: "gte".into(),
+            threshold_value: 0.0,
+            sustained_secs: 0,
+            action_kind: "dry_run_clean_preview".into(),
+            action_target: None,
+            cooldown_secs: 60,
+            last_triggered_ms: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        backend
+            .cmd_upsert_trigger_rule(rule, tx)
+            .await
+            .expect("upsert trigger rule");
+
+        let mut resources = backend
+            .sample_resources_snapshot()
+            .await
+            .expect("sample resources");
+        resources.cpu_total_percent = 50.0;
+        let fired = backend
+            .evaluate_triggers_with_snapshots(&resources, None)
+            .await
+            .expect("evaluate triggers");
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].action_kind, TriggerActionKind::DryRunCleanPreview);
+
+        // Two-Tier Boundary: DryRunCleanPreview creates a SignedCleanupProposal in DB and NEVER deletes!
+        assert!(
+            stale_file.is_file(),
+            "DryRunCleanPreview trigger must perform ZERO deletions"
+        );
+        let proposals = backend
+            .storage_arc()
+            .expect("storage")
+            .list_signed_cleanup_proposals(10)
+            .expect("list proposals");
+        assert!(
+            !proposals.is_empty(),
+            "DryRunCleanPreview must persist a signed cleanup proposal"
+        );
+        assert_eq!(proposals[0].status, "pending");
+    }
+
+    #[cfg(feature = "http-client")]
+    #[test]
+    fn dispatch_alert_to_sinks_for_config_honors_private_cidr_allowlist() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept webhook");
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .expect("set read timeout");
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        raw.extend_from_slice(&chunk[..n]);
+                        let text = String::from_utf8_lossy(&raw);
+                        if let Some(hdr_end) = text.find("\r\n\r\n") {
+                            let content_len = text[..hdr_end]
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    k.trim()
+                                        .eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            if raw.len() >= hdr_end + 4 + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .expect("write mock webhook 200 OK");
+            String::from_utf8_lossy(&raw).into_owned()
+        });
+
+        let sink = broomie_monitor::AlertSinkConfig::GenericWebhook {
+            url: format!("http://127.0.0.1:{port}/hooks/alerts"),
+            headers: vec![],
+        };
+        let alert = broomie_monitor::AlertNotification::new(
+            "Headless Alert Test",
+            "Disk threshold reached",
+            broomie_monitor::AlertSeverity::Warning,
+        );
+
+        // 1. Strict default (no allowed_private_cidrs) blocks loopback HTTP sink!
+        let strict_cfg = BroomieConfig {
+            alert_sinks: vec![sink.clone()],
+            ..BroomieConfig::default()
+        };
+        let blocked_outcomes = dispatch_alert_to_sinks_for_config(&strict_cfg, &alert);
+        assert_eq!(blocked_outcomes.len(), 1);
+        assert!(blocked_outcomes[0].result.is_err());
+
+        // 2. Opted-in loopback CIDR delivers to homelab sink cleanly!
+        let opted_cfg = BroomieConfig {
+            alert_sinks: vec![sink],
+            allowed_private_cidrs: vec!["127.0.0.0/8".to_string()],
+            ..BroomieConfig::default()
+        };
+        let ok_outcomes = dispatch_alert_to_sinks_for_config(&opted_cfg, &alert);
+        assert_eq!(ok_outcomes.len(), 1);
+        assert!(
+            ok_outcomes[0].result.is_ok(),
+            "opted-in loopback sink failed: {:?}",
+            ok_outcomes[0].result
+        );
+
+        let raw_req = handle.join().expect("server thread");
+        assert!(raw_req.contains("Headless Alert Test"));
     }
 }

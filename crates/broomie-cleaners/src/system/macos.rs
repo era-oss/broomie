@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
@@ -341,23 +342,43 @@ fn collect_macos_candidates_inner(
         }
     }
 
-    // Homebrew cache
-    if profile.has_pkg_manager(PackageManager::Brew)
-        && let Some(brew_cache) = paths.expand_template("~/Library/Caches/Homebrew")
-    {
-        candidates.push(MacosCandidate {
-            id_suffix: "brew".to_string(),
-            label: "Homebrew Cache".to_string(),
-            allowed_root: None,
-            path: brew_cache,
-            risk: RiskLevel::Safe,
-            method: CleanMethod::CliCommand {
-                program: "brew".to_string(),
-                args: vec!["cleanup".to_string(), "--prune=all".to_string()],
-            },
-            requires_elevation: None,
-            notes: Some("Runs brew cleanup --prune=all".to_string()),
-        });
+    // Homebrew cache (respects HOMEBREW_CACHE, ~/Library/Caches/Homebrew, and /Library/Caches/Homebrew)
+    if profile.has_pkg_manager(PackageManager::Brew) {
+        let brew_cache_env = std::env::var_os("HOMEBREW_CACHE");
+        let system_brew_cache = Path::new("/Library/Caches/Homebrew");
+        if let Some(brew_cache) =
+            resolve_homebrew_cache_dir(paths, brew_cache_env.as_deref(), system_brew_cache)
+        {
+            candidates.push(MacosCandidate {
+                id_suffix: "brew".to_string(),
+                label: "Homebrew Cache".to_string(),
+                allowed_root: None,
+                path: brew_cache.clone(),
+                risk: RiskLevel::Safe,
+                method: CleanMethod::CliCommand {
+                    program: "brew".to_string(),
+                    args: vec!["cleanup".to_string(), "--prune=all".to_string()],
+                },
+                requires_elevation: None,
+                notes: Some("Runs brew cleanup --prune=all".to_string()),
+            });
+
+            if paths.is_real_home()
+                && brew_cache != system_brew_cache
+                && is_real_dir(system_brew_cache)
+            {
+                candidates.push(MacosCandidate {
+                    id_suffix: "brew_system".to_string(),
+                    label: "Homebrew System Cache (/Library/Caches/Homebrew)".to_string(),
+                    allowed_root: system_brew_cache.parent().map(Path::to_path_buf),
+                    path: system_brew_cache.to_path_buf(),
+                    risk: RiskLevel::Safe,
+                    method: CleanMethod::FileDelete,
+                    requires_elevation: None,
+                    notes: Some("System-wide Homebrew download cache".to_string()),
+                });
+            }
+        }
     }
 
     // .DS_Store files in top-level standard user directories
@@ -377,6 +398,14 @@ fn collect_macos_candidates_inner(
                 notes: None,
             });
         }
+    }
+
+    // MacPorts distfiles & logs (when running against real macOS root)
+    if paths.is_real_home() {
+        candidates.extend(collect_macports_candidates_in(
+            profile,
+            Path::new("/opt/local/var/macports"),
+        ));
     }
 
     // Time Machine local snapshots (only if tmutil exists or root volume is present on macOS)
@@ -412,6 +441,65 @@ fn collect_macos_candidates_inner(
     }
 
     Ok(candidates)
+}
+
+/// Collects MacPorts `distfiles` and `logs` cache candidates under `macports_var_dir`
+/// (typically `/opt/local/var/macports`).
+pub fn collect_macports_candidates_in(
+    profile: &PlatformProfile,
+    macports_var_dir: &Path,
+) -> Vec<MacosCandidate> {
+    if !matches!(profile.os, OsKind::MacOs { .. }) {
+        return Vec::new();
+    }
+    let needs_elev = profile.privilege != PrivilegeLevel::Root;
+    let mut out = Vec::new();
+    for (sub, id_suffix, label, notes) in [
+        (
+            "distfiles",
+            "macports_distfiles",
+            "MacPorts Distfiles Cache",
+            "MacPorts downloaded source tarballs (/opt/local/var/macports/distfiles)",
+        ),
+        (
+            "logs",
+            "macports_logs",
+            "MacPorts Build Logs",
+            "MacPorts port build logs (/opt/local/var/macports/logs)",
+        ),
+    ] {
+        let dir = macports_var_dir.join(sub);
+        if !is_real_dir(&dir) {
+            continue;
+        }
+        let dir_str = dir.to_string_lossy().into_owned();
+        let args = vec![
+            dir_str,
+            "-mindepth".to_string(),
+            "1".to_string(),
+            "-delete".to_string(),
+        ];
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let elevation = if needs_elev {
+            ElevationPlan::for_command(profile, "find", &arg_refs, label)
+        } else {
+            None
+        };
+        out.push(MacosCandidate {
+            id_suffix: id_suffix.to_string(),
+            label: label.to_string(),
+            path: dir,
+            allowed_root: None,
+            risk: RiskLevel::Safe,
+            method: CleanMethod::CliCommand {
+                program: "find".to_string(),
+                args,
+            },
+            requires_elevation: elevation,
+            notes: Some(notes.to_string()),
+        });
+    }
+    out
 }
 
 #[async_trait]
@@ -477,7 +565,7 @@ impl CleanerModule for MacosSystemCleaner {
                 }
 
                 let (size_bytes, file_count) = if cand.id_suffix == "tmutil" {
-                    (0, 1)
+                    estimate_tmutil_local_snapshots().unwrap_or((0, 1))
                 } else if let Some(&(b, f)) = premeasured.get(&cand.path) {
                     (b, f)
                 } else if matches!(cand.method, CleanMethod::FileDelete) {
@@ -534,5 +622,198 @@ impl CleanerModule for MacosSystemCleaner {
         }
 
         Ok(items)
+    }
+}
+
+/// Resolves the active Homebrew cache directory, honoring `HOMEBREW_CACHE` first, then
+/// `~/Library/Caches/Homebrew`, and falling back to `/Library/Caches/Homebrew` when present.
+pub fn resolve_homebrew_cache_dir(
+    paths: &StandardPaths,
+    homebrew_cache_env: Option<&OsStr>,
+    system_brew_cache: &Path,
+) -> Option<PathBuf> {
+    if let Some(raw) = homebrew_cache_env
+        && !raw.is_empty()
+    {
+        let env_path = PathBuf::from(raw);
+        let isolated_ok = paths.is_real_home() || env_path.starts_with(&paths.home);
+        if env_path.is_absolute()
+            && isolated_ok
+            && !std::fs::symlink_metadata(&env_path).is_ok_and(|m| m.file_type().is_symlink())
+            && (is_real_dir(&env_path) || !env_path.exists())
+        {
+            return Some(env_path);
+        }
+    }
+
+    let user_brew = paths.expand_template("~/Library/Caches/Homebrew");
+    if let Some(ref p) = user_brew
+        && is_real_dir(p)
+    {
+        return user_brew;
+    }
+
+    if paths.is_real_home() && is_real_dir(system_brew_cache) {
+        return Some(system_brew_cache.to_path_buf());
+    }
+
+    user_brew
+}
+
+fn parse_apfs_bytes_after_colon(line: &str) -> Option<u64> {
+    let (_, rhs) = line.split_once(':')?;
+    let trimmed = rhs.trim();
+    let first_tok = trimmed.split_whitespace().next()?;
+    if let Ok(val) = first_tok.replace(',', "").parse::<u64>()
+        && trimmed.contains(" B")
+    {
+        return Some(val);
+    }
+    first_tok.replace(',', "").parse::<u64>().ok()
+}
+
+/// Parses `tmutil listlocalsnapshots` and optional `diskutil apfs list` outputs to estimate
+/// `(snapshot_bytes, snapshot_count)` for Time Machine local APFS snapshots.
+pub fn parse_tmutil_and_apfs_snapshot_estimate(
+    tmutil_output: &str,
+    apfs_output: Option<&str>,
+) -> (u64, u64) {
+    let mut snapshot_names = HashSet::new();
+    for line in tmutil_output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("Snapshots for ")
+            || trimmed.starts_with("No local snapshots")
+        {
+            continue;
+        }
+        let name = trimmed.split_whitespace().next().unwrap_or("").trim();
+        if !name.is_empty() && name.contains('.') {
+            snapshot_names.insert(name.to_string());
+        }
+    }
+
+    let count = snapshot_names.len() as u64;
+    if count == 0 {
+        return (0, 0);
+    }
+
+    let mut snapshot_bytes = 0u64;
+    if let Some(raw_apfs) = apfs_output {
+        for raw_line in raw_apfs.lines() {
+            let line = raw_line
+                .trim()
+                .trim_start_matches(['|', '+', '-', '>', '<'])
+                .trim();
+            if (line.starts_with("Snapshot Size:") || line.starts_with("Size:"))
+                && let Some(bytes) = parse_apfs_bytes_after_colon(line)
+            {
+                snapshot_bytes = snapshot_bytes.saturating_add(bytes);
+            }
+        }
+    }
+
+    (snapshot_bytes, count)
+}
+
+fn estimate_tmutil_local_snapshots() -> Option<(u64, u64)> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::time::Duration;
+
+        use broomie_platform::run_command_bounded;
+
+        let mut combined_tmutil = String::new();
+        let mut any_ok = false;
+        for target in ["/", "/System/Volumes/Data"] {
+            if target != "/" && !Path::new(target).exists() {
+                continue;
+            }
+            if let Ok(out) = run_command_bounded(
+                "tmutil",
+                &["listlocalsnapshots", target],
+                &[],
+                Duration::from_secs(2),
+                256 * 1024,
+            ) && out.status.success()
+            {
+                any_ok = true;
+                combined_tmutil.push_str(&String::from_utf8_lossy(&out.stdout));
+                combined_tmutil.push('\n');
+            }
+        }
+        if !any_ok {
+            return None;
+        }
+
+        let apfs_out = run_command_bounded(
+            "diskutil",
+            &["apfs", "list"],
+            &[],
+            Duration::from_secs(2),
+            512 * 1024,
+        )
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+
+        Some(parse_tmutil_and_apfs_snapshot_estimate(
+            &combined_tmutil,
+            apfs_out.as_deref(),
+        ))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn homebrew_cache_resolution_honors_env_and_system_fallback() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let custom_cache = home.join("custom-brew-cache");
+        let user_cache = home.join("Library/Caches/Homebrew");
+        let sys_cache = tmp.path().join("Library/Caches/Homebrew");
+        std::fs::create_dir_all(&custom_cache).unwrap();
+        std::fs::create_dir_all(&user_cache).unwrap();
+        std::fs::create_dir_all(&sys_cache).unwrap();
+
+        let paths = StandardPaths::for_home(home);
+        assert_eq!(
+            resolve_homebrew_cache_dir(&paths, Some(custom_cache.as_os_str()), &sys_cache),
+            Some(custom_cache)
+        );
+        assert_eq!(
+            resolve_homebrew_cache_dir(&paths, None, &sys_cache),
+            Some(user_cache)
+        );
+    }
+
+    #[test]
+    fn tmutil_snapshot_parser_extracts_count_and_snapshot_bytes() {
+        let tm = "\
+Snapshots for disk3s5 on /:
+com.apple.TimeMachine.2026-12-01-100000.local
+com.apple.TimeMachine.2026-12-02-100000.local
+";
+        let apfs = "\
+|   Snapshot Size:          1073741824 B (1.07 GB)
+|   Snapshot Size:          536870912 B (536.9 MB)
+";
+        assert_eq!(
+            parse_tmutil_and_apfs_snapshot_estimate(tm, Some(apfs)),
+            (1_610_612_736, 2)
+        );
+        assert_eq!(
+            parse_tmutil_and_apfs_snapshot_estimate("No local snapshots found\n", None),
+            (0, 0)
+        );
     }
 }

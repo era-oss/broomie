@@ -38,7 +38,7 @@ fn mk_proc(pid: u32, name: &str, exe: Option<&str>, cpu: f32, mem: u64) -> Proce
 
 #[test]
 fn trigger_engine_covers_all_variants_sustained_windows_cooldown_and_safe_hooks() {
-    assert_eq!(TriggerMetric::ALL.len(), 9);
+    assert_eq!(TriggerMetric::ALL.len(), 11);
     assert_eq!(TriggerActionKind::ALL.len(), 6);
 
     for m in TriggerMetric::ALL {

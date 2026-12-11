@@ -1,9 +1,10 @@
 //! Stateful `rune` and `rune-kit` widget models hosted inside [`crate::GuiState`]
 //! when the `rune-ui` feature is enabled.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 
+use broomie_core::Language;
 use broomie_core::analyzer::DiskTreeNode;
 use broomie_core::recovery::{PreviewKind, PreviewPayload, VirtualTreeNode};
 use rune::{Pixels, TextEdit, Tx};
@@ -12,7 +13,7 @@ use rune_kit::{TableState, ToastStack, TreeModel};
 use zeroize::Zeroize;
 
 use crate::app_icons::AppIconCache;
-use crate::state::{GuiAction, GuiState, format_bytes};
+use crate::state::{GuiAction, GuiState, format_bytes_localized};
 
 /// Node payload stored inside [`GuiWidgets::disk_tree_model`].
 #[derive(Debug, Clone)]
@@ -110,6 +111,7 @@ pub struct GuiWidgets {
     pub recovery_tree_model: TreeModel<RecoveryTreeNodeData>,
     pub recovery_preview_pixels: Option<(u64, Pixels)>,
     pub media_thumbnail_pixels: HashMap<PathBuf, Pixels>,
+    pub media_thumbnail_pixels_lru: VecDeque<PathBuf>,
     pub app_icons: AppIconCache,
 
     // Sonner-style collapsible toast stack machine & measured toast heights
@@ -167,6 +169,7 @@ impl Default for GuiWidgets {
             recovery_tree_model: TreeModel::new().key("recovery-tree-model"),
             recovery_preview_pixels: None,
             media_thumbnail_pixels: HashMap::new(),
+            media_thumbnail_pixels_lru: VecDeque::new(),
             app_icons: AppIconCache::default(),
             toast_stack: ToastStack::default(),
             toast_heights: HashMap::new(),
@@ -224,6 +227,7 @@ impl Clone for GuiWidgets {
             recovery_tree_model: TreeModel::new().key("recovery-tree-model"),
             recovery_preview_pixels: self.recovery_preview_pixels.clone(),
             media_thumbnail_pixels: self.media_thumbnail_pixels.clone(),
+            media_thumbnail_pixels_lru: self.media_thumbnail_pixels_lru.clone(),
             app_icons: self.app_icons.clone(),
             toast_stack: self.toast_stack.clone(),
             toast_heights: self.toast_heights.clone(),
@@ -260,15 +264,38 @@ impl GuiWidgets {
     }
 
     /// Rebuilds [`Self::disk_tree_model`] from a [`DiskTreeNode`] (capped for 60fps on 100k+ trees).
-    pub fn sync_disk_tree(&mut self, root: &DiskTreeNode) {
+    pub fn sync_disk_tree(&mut self, lang: Language, root: &DiskTreeNode) {
         self.disk_tree_model.clear();
         let mut remaining = 1_500usize;
-        insert_disk_tree_node(&mut self.disk_tree_model, None, root, 0, &mut remaining);
+        insert_disk_tree_node(
+            &mut self.disk_tree_model,
+            lang,
+            None,
+            root,
+            0,
+            &mut remaining,
+        );
         let root_id = root.path.to_string_lossy().into_owned();
         self.disk_tree_model.set_expanded(&root_id, true);
     }
 
-    /// Stores pre-decoded RGBA8 thumbnail pixels into [`Self::media_thumbnail_pixels`].
+    /// Promotes `path` to the most-recently-used position in the thumbnail pixel LRU queue.
+    pub fn touch_media_thumbnail(&mut self, path: &std::path::Path) {
+        if self.media_thumbnail_pixels.contains_key(path) {
+            self.media_thumbnail_pixels_lru.retain(|p| p != path);
+            self.media_thumbnail_pixels_lru
+                .push_back(path.to_path_buf());
+        }
+    }
+
+    /// Removes `path` from both [`Self::media_thumbnail_pixels`] and its LRU queue.
+    pub fn remove_media_thumbnail(&mut self, path: &std::path::Path) {
+        self.media_thumbnail_pixels.remove(path);
+        self.media_thumbnail_pixels_lru.retain(|p| p != path);
+    }
+
+    /// Stores pre-decoded RGBA8 thumbnail pixels into [`Self::media_thumbnail_pixels`]
+    /// using bounded 256-entry LRU eviction.
     pub fn insert_media_thumbnail_rgba(
         &mut self,
         path: &std::path::Path,
@@ -276,17 +303,22 @@ impl GuiWidgets {
         height: u32,
         rgba: Vec<u8>,
     ) {
+        const MAX_THUMBNAILS: usize = 256;
         if width == 0 || height == 0 || rgba.is_empty() {
             return;
         }
-        if !self.media_thumbnail_pixels.contains_key(path)
-            && self.media_thumbnail_pixels.len() >= 256
-            && let Some(evict_key) = self.media_thumbnail_pixels.keys().next().cloned()
-        {
-            self.media_thumbnail_pixels.remove(&evict_key);
-        }
+        self.media_thumbnail_pixels_lru.retain(|p| p != path);
+        self.media_thumbnail_pixels_lru
+            .push_back(path.to_path_buf());
         self.media_thumbnail_pixels
             .insert(path.to_path_buf(), Pixels::from_rgba(width, height, rgba));
+        while self.media_thumbnail_pixels.len() > MAX_THUMBNAILS {
+            if let Some(evict_key) = self.media_thumbnail_pixels_lru.pop_front() {
+                self.media_thumbnail_pixels.remove(&evict_key);
+            } else {
+                break;
+            }
+        }
     }
 
     /// Decodes a PNG media thumbnail payload into cached [`rune::Pixels`] (bounded cap 256).
@@ -302,11 +334,11 @@ impl GuiWidgets {
     }
 
     /// Rebuilds [`Self::recovery_tree_model`] from a list of [`VirtualTreeNode`] roots.
-    pub fn sync_recovery_tree(&mut self, roots: &[VirtualTreeNode]) {
+    pub fn sync_recovery_tree(&mut self, lang: Language, roots: &[VirtualTreeNode]) {
         self.recovery_tree_model.clear();
         for (idx, root) in roots.iter().enumerate() {
             let prefix = format!("r{idx}");
-            insert_recovery_tree_node(&mut self.recovery_tree_model, None, &prefix, root, 0);
+            insert_recovery_tree_node(&mut self.recovery_tree_model, lang, None, &prefix, root, 0);
             self.recovery_tree_model.set_expanded(&prefix, true);
         }
     }
@@ -328,6 +360,7 @@ impl GuiWidgets {
 
 fn insert_disk_tree_node(
     model: &mut TreeModel<DiskTreeNodeData>,
+    lang: Language,
     parent: Option<&str>,
     node: &DiskTreeNode,
     depth: usize,
@@ -340,7 +373,7 @@ fn insert_disk_tree_node(
     let id = node.path.to_string_lossy().into_owned();
     let data = DiskTreeNodeData {
         label: node.name.clone(),
-        size_label: format_bytes(node.size_bytes),
+        size_label: format_bytes_localized(lang, node.size_bytes),
         path: node.path.clone(),
         size_bytes: node.size_bytes,
         is_dir: !node.children.is_empty(),
@@ -353,13 +386,14 @@ fn insert_disk_tree_node(
             if *remaining == 0 {
                 break;
             }
-            insert_disk_tree_node(model, Some(&id), child, depth + 1, remaining);
+            insert_disk_tree_node(model, lang, Some(&id), child, depth + 1, remaining);
         }
     }
 }
 
 fn insert_recovery_tree_node(
     model: &mut TreeModel<RecoveryTreeNodeData>,
+    lang: Language,
     parent: Option<&str>,
     node_id: &str,
     node: &VirtualTreeNode,
@@ -368,7 +402,7 @@ fn insert_recovery_tree_node(
     let data = RecoveryTreeNodeData {
         label: node.name.clone(),
         virtual_path: node.virtual_path.clone(),
-        size_label: format_bytes(node.size_bytes),
+        size_label: format_bytes_localized(lang, node.size_bytes),
         is_dir: node.is_dir,
         candidate_id: node.candidate_id,
     };
@@ -378,7 +412,47 @@ fn insert_recovery_tree_node(
         model.insert_branch(parent, node_id, data);
         for (idx, child) in node.children.iter().enumerate() {
             let child_id = format!("{node_id}.{idx}");
-            insert_recovery_tree_node(model, Some(node_id), &child_id, child, depth + 1);
+            insert_recovery_tree_node(model, lang, Some(node_id), &child_id, child, depth + 1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_thumbnail_pixels_evicts_true_lru_entry() {
+        let mut widgets = GuiWidgets::default();
+        for i in 0..256u32 {
+            widgets.insert_media_thumbnail_rgba(
+                &PathBuf::from(format!("/tmp/thumb_{i}.png")),
+                2,
+                2,
+                vec![255; 16],
+            );
+        }
+        // Touch /tmp/thumb_0.png so /tmp/thumb_1.png becomes the least recently used entry.
+        widgets.touch_media_thumbnail(std::path::Path::new("/tmp/thumb_0.png"));
+        widgets.insert_media_thumbnail_rgba(
+            std::path::Path::new("/tmp/thumb_256.png"),
+            2,
+            2,
+            vec![255; 16],
+        );
+        assert_eq!(widgets.media_thumbnail_pixels.len(), 256);
+        assert_eq!(widgets.media_thumbnail_pixels_lru.len(), 256);
+        assert!(
+            widgets
+                .media_thumbnail_pixels
+                .contains_key(std::path::Path::new("/tmp/thumb_0.png")),
+            "recently touched entry must stay cached"
+        );
+        assert!(
+            !widgets
+                .media_thumbnail_pixels
+                .contains_key(std::path::Path::new("/tmp/thumb_1.png")),
+            "least recently used entry must be evicted"
+        );
     }
 }

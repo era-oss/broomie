@@ -2,6 +2,7 @@
 name = "broomie-platform"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
@@ -10,13 +11,20 @@ description = "OS/distro/toolchain detection, standard paths, elevation plans, a
 [lints]
 workspace = true
 
+[features]
+default = ["http-client"]
+http-client = ["dep:tokio-util", "dep:ureq"]
+
 [dependencies]
 directories = { workspace = true }
+ed25519-dalek = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sysinfo = { workspace = true }
 thiserror = { workspace = true }
+tokio-util = { workspace = true, optional = true }
 tracing = { workspace = true }
+ureq = { workspace = true, optional = true }
 zeroize = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]

@@ -147,6 +147,7 @@ pub fn build_toolbar<S: GuiHost>(
         let mut search_group = row().gap(2.0).center_y().child(
             TextInput::new(&state.widgets.search_edit)
                 .placeholder(placeholder)
+                .label(placeholder)
                 .leading_icon(&glyphs::SEARCH)
                 .width(Some(132.0))
                 .on_edit(|s: &mut S| &mut s.gui_mut().widgets.search_edit)
@@ -162,6 +163,7 @@ pub fn build_toolbar<S: GuiHost>(
                 IconButton::new(&glyphs::CLOSE)
                     .variant(IconButtonVariant::GhostMuted)
                     .control_size(ControlSize::Small)
+                    .label(tr(lang, "gui.header.clear_search"))
                     .help(tr(lang, "gui.header.clear_search"))
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                         s.gui_mut().widgets.search_edit.clear();

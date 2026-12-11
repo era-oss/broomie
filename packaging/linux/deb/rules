@@ -1,0 +1,49 @@
+#!/usr/bin/make -f
+export DH_VERBOSE = 1
+export CARGO_TERM_COLOR = never
+
+%:
+	dh $@
+
+override_dh_auto_configure:
+	@true
+
+# Honour an externally provided CARGO_TARGET_DIR (CI reuses one release build for both packagers);
+# fall back to the in-tree `target/` for a plain `dpkg-buildpackage`.
+release_dir = $(or $(CARGO_TARGET_DIR),target)/release
+
+override_dh_auto_build:
+	cargo build --locked --release -p broomie-cli -p broomie-gui -p broomie-helper
+
+override_dh_auto_test:
+ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
+	./$(release_dir)/broomie --version
+	./$(release_dir)/broomie-helper --help >/dev/null
+endif
+
+override_dh_auto_install:
+	install -Dm755 $(release_dir)/broomie debian/tmp/usr/bin/broomie
+	install -Dm755 $(release_dir)/broomie-helper debian/tmp/usr/bin/broomie-helper
+	install -Dm755 $(release_dir)/broomie-gui debian/tmp/usr/bin/broomie-gui
+	install -Dm644 packaging/man/broomie.1 debian/tmp/usr/share/man/man1/broomie.1
+	install -Dm644 packaging/linux/broomie.service debian/tmp/usr/lib/systemd/user/broomie.service
+	install -Dm644 packaging/linux/broomie-helper.service debian/tmp/usr/lib/systemd/system/broomie-helper.service
+	./$(release_dir)/broomie completions bash | install -Dm644 /dev/stdin debian/tmp/usr/share/bash-completion/completions/broomie
+	./$(release_dir)/broomie completions zsh | install -Dm644 /dev/stdin debian/tmp/usr/share/zsh/vendor-completions/_broomie
+	./$(release_dir)/broomie completions fish | install -Dm644 /dev/stdin debian/tmp/usr/share/fish/vendor_completions.d/broomie.fish
+	install -Dm644 assets/linux/broomie.desktop debian/tmp/usr/share/applications/dev.broomie.app.desktop
+	install -Dm644 packaging/linux/dev.broomie.app.metainfo.xml debian/tmp/usr/share/metainfo/dev.broomie.app.metainfo.xml
+	install -Dm644 assets/icons/broomie.svg debian/tmp/usr/share/icons/hicolor/scalable/apps/broomie.svg
+	install -Dm644 assets/icons/broomie-128.png debian/tmp/usr/share/icons/hicolor/128x128/apps/broomie.png
+	install -Dm644 assets/icons/broomie-256.png debian/tmp/usr/share/icons/hicolor/256x256/apps/broomie.png
+	install -Dm644 assets/icons/broomie-512.png debian/tmp/usr/share/icons/hicolor/512x512/apps/broomie.png
+
+override_dh_installsystemd:
+	dh_installsystemd --no-enable --no-start
+
+# `dh_installsystemduser` has no `--no-start` (debhelper never starts user units).
+override_dh_installsystemduser:
+	dh_installsystemduser --no-enable
+
+override_dh_dwz:
+	@true

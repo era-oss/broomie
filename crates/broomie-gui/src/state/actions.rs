@@ -13,7 +13,8 @@ use broomie_core::script_emit::ScriptFormat;
 use broomie_core::storage::TriggerRuleRecord;
 use broomie_core::{
     AutoStartMode, DatasetPackKind, DeletionMode, ElevationPreference, ExplainerKind, Language,
-    OptimizationCategory, OptimizationSeverity, ScanProfile, ThemeKind,
+    LlmNetworkPolicy, LlmProtocol, OptimizationCategory, OptimizationSeverity, PreMutationMode,
+    ScanProfile, ThemeKind, UpdateChannel,
 };
 
 use super::agents::AgentsSubView;
@@ -482,6 +483,12 @@ pub enum GuiAction {
     ApplyVerifiedUpdate,
     /// Direct "Update Now" from the "New Version Available" modal (skips second confirmation when idle).
     ApplyVerifiedUpdateFromPopup,
+    /// Downloads and verifies the staged update, then tears down and relaunches automatically.
+    DownloadAndRestartUpdate,
+    /// Switches the release update channel (`Stable` vs `Beta`).
+    SetUpdateChannel(UpdateChannel),
+    /// Dismisses a post-update rollback alert banner shown after a failed relaunch rollback.
+    DismissPostUpdateRollbackBanner,
     ForceApplyUpdate,
     ConfirmForceUpdate,
     /// Relaunch into the freshly installed version (runs pending installer on Windows).
@@ -803,6 +810,7 @@ pub enum GuiAction {
     HideTrayPopover,
     ToggleTrayPopoverEnabled,
     ToggleTrayFloatingWidget,
+    ToggleTrayNotifications,
     StartScreenCleanMode,
     StopScreenCleanMode {
         cancelled: bool,
@@ -1024,6 +1032,84 @@ pub enum GuiAction {
     ApplyRemoteUpgrade {
         dry_run: bool,
     },
+
+    // External BYOK LLM Settings (M3 Wave 3C)
+    SelectLlmProfile(String),
+    AddLlmPresetProfile(String),
+    DeleteLlmProfile(String),
+    SetLlmProfileProtocol {
+        id: String,
+        protocol: LlmProtocol,
+    },
+    SetLlmProfileBaseUrlDraft(String),
+    ApplyLlmProfileBaseUrl,
+    SetLlmProfileModelDraft(String),
+    ApplyLlmProfileModel,
+    PickLlmFetchedModel(String),
+    SetLlmProfileNetworkPolicy {
+        id: String,
+        policy: LlmNetworkPolicy,
+    },
+    ToggleLlmProfileZeroRetention(String),
+    SetLlmApiKeyDraft(String),
+    SaveLlmProfileApiKey,
+    ClearLlmProfileApiKey,
+    FetchLlmProfileModels,
+    TestLlmProfileConnection,
+
+    // Track A/B Smart Surface-Fit (M3 Wave 3C)
+    SetPreMutationMode(PreMutationMode),
+    VerifyAuditChain,
+    RollbackPreMutationSnapshot {
+        snapshot_id: String,
+    },
+    RefreshBackupAudit,
+    AssessAiModelsVramFit,
+    DedupeAllAiModelWeights,
+    EvaluateAgentQuotas,
+
+    // Track C & D Smart Surface-Fit (M4 Wave 4C)
+    ForecastDiskExhaustion,
+    InspectStoragePools,
+    InspectNixGcRoots,
+    RunFleetStatus,
+    RunFleetProposals,
+    SetFleetTagFilter(String),
+
+    // Track E UI Polish (M5 Wave 5A)
+    SetUiFontScale(f32),
+    StepUiFontScale(i32),
+    ResetUiFontScale,
+    SetUiReducedMotion(bool),
+    ToggleUiReducedMotion,
+    ExportViewSnapshot {
+        view: SnapshotViewKind,
+        format: SnapshotExportFormat,
+    },
+
+    // Policy Envelopes (M5 Wave 5B)
+    InspectPolicyEnvelopes,
+    EvaluatePolicyEnvelopeDryRun {
+        envelope_id: String,
+    },
+    RevokePolicyEnvelope {
+        envelope_id: String,
+    },
+}
+
+/// View surface supported by SVG & PNG snapshot export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotViewKind {
+    Dashboard,
+    Monitor,
+    SpaceLens,
+}
+
+/// Output image format for GUI view snapshot export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotExportFormat {
+    Svg,
+    Png,
 }
 
 /// Target slot for a native folder-picker dialog.

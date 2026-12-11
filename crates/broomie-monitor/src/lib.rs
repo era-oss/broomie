@@ -1,13 +1,17 @@
 //! Real-time resource telemetry, coding agent zombie reaper, and Junk Radar.
 
+pub mod agent_quota;
 pub mod agents;
+pub mod alert_sinks;
 pub mod app_groups;
+pub mod backups;
 pub mod boot_profile;
 pub mod causal_forensics;
 mod cmd;
 pub mod context_guard;
 pub mod ecmp;
 pub mod error;
+pub mod forecast;
 pub mod hardware;
 pub mod health;
 pub mod junk_radar;
@@ -15,7 +19,10 @@ pub mod mmdb;
 pub mod network;
 pub mod network_anomalies;
 pub mod network_intel;
+#[cfg(feature = "http-client")]
+pub mod otlp;
 pub mod pcap;
+pub mod pool_care;
 pub mod probalance;
 pub mod prometheus;
 pub mod resources;
@@ -23,6 +30,13 @@ pub mod sensors;
 pub mod sentinel;
 pub mod triggers;
 
+pub use agent_quota::{
+    AgentQuotaPolicy, AgentQuotaProtectedItem, AgentQuotaReclaimCandidate, AgentQuotaReport,
+    AgentQuotaResourceKind, AgentQuotaViolation, DEFAULT_MAX_AGENT_CACHE_BYTES,
+    DEFAULT_MAX_IDLE_WORKTREES, DEFAULT_MAX_STOPPED_SANDBOX_AGE_HOURS,
+    DEFAULT_MAX_TRANSCRIPT_BYTES, GuardExclusionReason, HarnessQuotaRule, HarnessQuotaUsage,
+    evaluate_agent_quotas, evaluate_agent_quotas_with_processes,
+};
 pub use agents::{
     AgentNode, AgentReaper, AgentRole, AgentSignatures, AgentState, AgentTreeSnapshot,
     AgentUsageReport, ClassifierThresholds, DailyUsageSummary, DuplicateMcpAlert,
@@ -39,8 +53,20 @@ pub use agents::{
     detect_high_autonomy_flags, evaluate_mcp_firewall, format_statusline_compact,
     sample_mcp_firewall, scan_agent_tree, scan_agent_usage, scan_agent_usage_at,
 };
+pub use alert_sinks::{
+    AlertDeliveryPolicy, AlertDeliveryReceipt, AlertNotification, AlertSinkBatchOutcome,
+    AlertSinkConfig, AlertSinkError, NtfyAuth,
+};
+#[cfg(feature = "http-client")]
+pub use alert_sinks::{build_sink_http_request, dispatch_alert, dispatch_alert_to_sinks};
 pub use app_groups::{
     AggregatedAppGroup, aggregate_processes_by_app, aggregate_processes_with_classifier,
+};
+pub use backups::{
+    BackupAuditPolicy, BackupAuditRoots, BackupHealthReport, BackupOversizedCache,
+    BackupProviderKind, BackupProviderStatus, BackupStaleLock,
+    DEFAULT_BACKUP_OVERSIZED_CACHE_BYTES, DEFAULT_BACKUP_STALE_HOURS,
+    DEFAULT_BACKUP_STALE_LOCK_HOURS, audit_backups, audit_backups_with, parse_tmutil_timestamps,
 };
 pub use boot_profile::{
     BootPhaseKind, BootPhaseSpan, BootProfileReport, parse_macos_boot_profile,
@@ -64,6 +90,11 @@ pub use ecmp::{
     run_ecmp_traceroute, run_ecmp_traceroute_with_runner,
 };
 pub use error::MonitorError;
+pub use forecast::{
+    BuyDaysReclaimEstimate, DirGrowthCulprit, DiskForecastPoint, DiskForecastReport,
+    ForecastConfidence, VolumeForecast, compute_disk_forecast,
+    compute_disk_forecast_with_reclaim_map, estimate_buy_days,
+};
 pub use hardware::{
     BatteryHealth, BluetoothBatteryDevice, DiskSmartHealth, HardwareHealthSnapshot,
     SmartAttributeStory, SmartHealthGrade, SmartPredictiveReport, SmartProtocol, SmartStoryReport,
@@ -78,14 +109,14 @@ pub use hardware::{
     render_rma_pdf_bytes, sample_hardware_health, sample_smart_predictive_reports,
 };
 pub use health::{
-    HealthFactor, HealthGrade, SystemHealthScore, apply_smart_predictive_reports,
-    compute_health_score, compute_health_score_with_hardware,
-    compute_health_score_with_smart_reports,
+    BackupReadiness, HealthFactor, HealthGrade, SystemHealthScore, apply_backup_health_report,
+    apply_smart_predictive_reports, compute_health_score, compute_health_score_with_backups,
+    compute_health_score_with_hardware, compute_health_score_with_smart_reports,
 };
 pub use junk_radar::{
-    IoTracker, JunkReport, OsTimerCommandRunner, TimerCommandRunner, TimerStatus,
-    build_junk_report, capture_hot_dir_snapshots, install_radar_timer, radar_timer_status,
-    uninstall_radar_timer,
+    IoTracker, JunkReport, OsTimerCommandRunner, SnapshotOptions, TimerCommandRunner, TimerStatus,
+    build_junk_report, capture_hot_dir_snapshots, capture_hot_dir_snapshots_with_options,
+    collect_watch_candidates, install_radar_timer, radar_timer_status, uninstall_radar_timer,
 };
 pub use mmdb::{
     GeoIpAsnInfo, MmdbMetadata, MmdbReader, discover_local_mmdb_paths, is_local_or_private_ip,
@@ -112,11 +143,24 @@ pub use network_intel::{
     aggregate_network_timeline_records, build_flow_rollup_records_from_snapshot,
     build_network_timeline_summary,
 };
+#[cfg(feature = "http-client")]
+pub use otlp::{
+    OtlpConfig, OtlpError, OtlpHeader, OtlpPushReceipt, build_otlp_export_payload,
+    build_otlp_http_request, push_otlp_metrics,
+};
 pub use pcap::{
     LINKTYPE_ETHERNET, LINKTYPE_RAW, PCAP_DEFAULT_SNAPLEN, PCAP_MAGIC_LE, PCAP_VERSION_MAJOR,
     PCAP_VERSION_MINOR, PcapCaptureConfig, PcapInspectReport, PcapPacketSummary, PcapWriter,
     build_synthetic_ip_packet, export_bandwidth_snapshot_to_pcap, inspect_pcap_bytes,
     inspect_pcap_file,
+};
+pub use pool_care::{
+    BtrfsDeviceStats, BtrfsFilesystemUsage, BtrfsScrubStatus, PoolCommandRunner, PoolHealthReport,
+    PoolKind, PoolStatus, SnapshotRetentionAdvisory, StoragePoolInfo, SystemPoolCommandRunner,
+    ZfsArcStats, ZfsSnapshotRow, ZpoolListEntry, ZpoolStatusEntry, inspect_storage_pools,
+    inspect_storage_pools_with, inspect_storage_pools_with_at, parse_btrfs_device_stats,
+    parse_btrfs_filesystem_usage_b, parse_btrfs_mounts, parse_btrfs_scrub_status,
+    parse_zfs_arcstats, parse_zfs_list_hp, parse_zpool_list_hp, parse_zpool_status,
 };
 pub use probalance::{
     ProBalancePassReport, ProBalancePolicy, ProBalanceRestraintCandidate,
@@ -124,13 +168,16 @@ pub use probalance::{
     evaluate_probalance_candidates_at, run_probalance_pass,
 };
 pub use prometheus::{
-    MAX_PROMETHEUS_REQUEST_BYTES, PrometheusMetricsSnapshot, normalize_prometheus_bind,
-    render_prometheus_metrics, serve_prometheus_metrics, serve_prometheus_metrics_on_listener,
+    MAX_PROMETHEUS_REQUEST_BYTES, PrometheusExtendedSnapshot, PrometheusMetricsSnapshot,
+    PrometheusServerConfig, PrometheusSnapshotRef, ZeroizingString, normalize_prometheus_bind,
+    render_prometheus_metrics, render_prometheus_metrics_extended, serve_prometheus_metrics,
+    serve_prometheus_metrics_on_listener, serve_prometheus_metrics_on_listener_with_config,
+    serve_prometheus_metrics_with_config,
 };
 pub use resources::{
     DiskStats, EnergyImpactTier, ProcessEnergyImpact, ProcessEnergyInput, ResourceMonitor,
-    ResourceSnapshot, TopProcessEntry, compute_process_energy_impacts,
-    compute_process_energy_score,
+    ResourceRefreshStats, ResourceSampleCadence, ResourceSnapshot, TopProcessEntry,
+    compute_process_energy_impacts, compute_process_energy_score,
 };
 pub use sensors::{
     AppleSiliconSensors, DeepSensorsSnapshot, GpuDeviceTelemetry, LinuxPsiMetrics, NpuTelemetry,

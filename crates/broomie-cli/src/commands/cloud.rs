@@ -11,18 +11,22 @@ use crate::commands::scan_clean::{
     extract_scan_summary, write_clean_human,
 };
 use crate::commands::{ConfirmPolicy, run_command};
-use crate::output::{format_bytes, pad_display, write_json};
+use crate::output::{
+    CliExitError, cli_tr, cli_tr_fmt, cli_tr_plural_fmt, format_bytes, format_number, pad_display,
+    write_json,
+};
 
 /// Dispatches `broomie cloud <summary|dehydrate>`.
 pub async fn run_cloud(
     args: CloudArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     match args.command {
-        CloudSubcommand::Summary { json } => run_cloud_summary(json, backend, out).await,
-        CloudSubcommand::Dehydrate { dry_run, yes, json } => {
+        CloudSubcommand::Summary => run_cloud_summary(json, backend, out).await,
+        CloudSubcommand::Dehydrate { dry_run, yes } => {
             run_cloud_dehydrate(dry_run, yes, json, backend, confirm, out).await
         }
     }
@@ -40,7 +44,15 @@ async fn run_cloud_summary(
             CoreEvent::CloudStorageReady(summary) => Some(*summary),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit CloudStorageReady event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "CloudStorageReady")],
+                )
+            )
+        })?;
 
     if json {
         return write_json(out, &summary);
@@ -84,13 +96,13 @@ async fn run_cloud_dehydrate(
         let total_bytes: u64 = cloud_items
             .iter()
             .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
-        let prompt = format!(
-            "Dehydrate {} local cloud file(s) ({}) to evict local SSD blocks while keeping cloud copies intact?",
+        let prompt = cli_tr_plural_fmt(
+            "cli.cloud.dehydrate_prompt",
             cloud_items.len(),
-            format_bytes(total_bytes)
+            &[("bytes", &format_bytes(total_bytes))],
         );
-        if !confirm.confirm_action(&prompt, "cloud dehydration")? {
-            return Err(miette!("cloud dehydration aborted by user"));
+        if !confirm.confirm_action(&prompt, cli_tr("cli.cloud.dehydrate_action"))? {
+            return Err(CliExitError::cancelled(cli_tr("cli.cloud.dehydrate_aborted")).into());
         }
     }
 
@@ -122,26 +134,45 @@ fn write_cloud_summary_human(
     out: &mut dyn Write,
     summary: &CloudStorageSummary,
 ) -> miette::Result<()> {
+    let hydrated_count = usize::try_from(summary.total_hydrated_files).unwrap_or(usize::MAX);
+    let files_str = cli_tr_plural_fmt(
+        "cli.unit.files",
+        hydrated_count,
+        &[("count", &format_number(summary.total_hydrated_files))],
+    );
     writeln!(
         out,
-        "Cloud Storage Summary (providers: {}, hydrated: {} across {} file(s), placeholders: {}, internal caches: {})",
-        summary.providers.len(),
-        format_bytes(summary.total_hydrated_bytes),
-        summary.total_hydrated_files,
-        summary.total_dataless_placeholders,
-        format_bytes(summary.total_cache_bytes)
+        "{}",
+        cli_tr_fmt(
+            "cli.cloud.summary_header",
+            &[
+                ("providers", &format_number(summary.providers.len())),
+                ("hydrated", &format_bytes(summary.total_hydrated_bytes)),
+                ("files", &files_str),
+                (
+                    "placeholders",
+                    &format_number(summary.total_dataless_placeholders),
+                ),
+                ("cache", &format_bytes(summary.total_cache_bytes)),
+            ],
+        )
     )
     .into_diagnostic()?;
 
     if summary.providers.is_empty() {
-        writeln!(out, "(no cloud storage sync roots detected)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.cloud.empty")).into_diagnostic()?;
         return Ok(());
     }
 
     writeln!(
         out,
-        "{:<16} {:>12} {:>8} {:>12} {:>12}  ROOTS",
-        "PROVIDER", "HYDRATED", "FILES", "PLACEHOLDERS", "CACHE"
+        "{} {:>12} {:>8} {:>12} {:>12}  {}",
+        pad_display(cli_tr("cli.cloud.col_provider"), 16),
+        cli_tr("cli.cloud.col_hydrated"),
+        cli_tr("cli.cloud.col_files"),
+        cli_tr("cli.cloud.col_placeholders"),
+        cli_tr("cli.cloud.col_cache"),
+        cli_tr("cli.cloud.col_roots"),
     )
     .into_diagnostic()?;
     for p in &summary.providers {
@@ -159,8 +190,8 @@ fn write_cloud_summary_human(
             "{} {:>12} {:>8} {:>12} {:>12}  {}",
             pad_display(p.provider.display_name(), 16),
             format_bytes(p.hydrated_bytes),
-            p.hydrated_files,
-            p.dataless_placeholders,
+            format_number(p.hydrated_files),
+            format_number(p.dataless_placeholders),
             format_bytes(p.cache_bytes),
             roots
         )

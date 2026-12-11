@@ -23,7 +23,7 @@ pub use protocol::{
 pub use server::{DaemonServer, DaemonServerConfig};
 pub use transport::{
     DaemonEndpoint, DaemonLock, ensure_secure_socket_dir, resolve_daemon_endpoint,
-    spawn_detached_daemon,
+    spawn_detached_daemon, spawn_detached_daemon_with_headless,
 };
 
 /// Environment variable disabling daemon auto-connect/auto-spawn (`1` / `true`).

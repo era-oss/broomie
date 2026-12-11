@@ -1,0 +1,466 @@
+//! Monitor domain commands, events, and DTOs.
+
+#[allow(unused_imports)]
+use broomie_analyzer::*;
+#[allow(unused_imports)]
+use broomie_cleaners::*;
+#[allow(unused_imports)]
+use broomie_monitor::*;
+#[allow(unused_imports)]
+use broomie_platform::*;
+#[allow(unused_imports)]
+use broomie_recovery::*;
+#[allow(unused_imports)]
+use broomie_storage::*;
+#[allow(unused_imports)]
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+#[allow(unused_imports)]
+use std::path::PathBuf;
+
+use super::{CoreCommand, CoreEvent};
+#[allow(unused_imports)]
+use crate::autostart::{AutoStartMode, AutoStartStatus};
+#[allow(unused_imports)]
+use crate::config::{BroomieConfig, DeletionMode, ScanProfile};
+#[allow(unused_imports)]
+use crate::diagnostics::DiagnosticEntry;
+#[allow(unused_imports)]
+use crate::explainer::{ExplainerKind, PlainEnglishExplanation};
+#[allow(unused_imports)]
+use crate::hidden_insights::{HiddenSpaceInsightAction, HiddenSpaceInsightCleanResult};
+#[allow(unused_imports)]
+use crate::optimizer::{OptimizationApplyResult, OptimizationRecommendation, OptimizationReport};
+#[allow(unused_imports)]
+use crate::plan::CleanupPlan;
+#[allow(unused_imports)]
+use crate::proposal::{SignedCleanupProposal, VerifiedProposalInspection};
+#[allow(unused_imports)]
+use crate::remote_upgrade::{RemoteUpgradePlan, RemoteUpgradeReport};
+#[allow(unused_imports)]
+use crate::slim::{SlimCandidate, SlimExecutionOutcome};
+#[allow(unused_imports)]
+use crate::smart_care::{SmartCareApplyResult, SmartCareReport};
+#[allow(unused_imports)]
+use crate::touchid::TouchIdStatus;
+#[allow(unused_imports)]
+use crate::update::{UpdateApplyResult, UpdateCheckResult, UpdatePackage};
+#[allow(unused_imports)]
+use crate::update_install::UpdateProgress;
+#[allow(unused_imports)]
+use crate::upgrade::UniversalUpgradeApplyResult;
+
+/// Monitor-scoped subset of [`CoreCommand`] variants.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
+pub enum MonitorCommand {
+    SampleResources,
+    ListSentinelEvents {
+        limit: usize,
+    },
+    SentinelStatus,
+    InstallSentinelService,
+    UninstallSentinelService,
+    TakeJunkSnapshot,
+    GenerateJunkReport {
+        since_hours: i64,
+    },
+    InstallRadarTimer {
+        interval_minutes: u64,
+    },
+    UninstallRadarTimer,
+    RadarTimerStatus,
+    AcknowledgeSentinelEvent {
+        id: i64,
+    },
+    SampleHardwareHealth,
+    SampleProcessNetwork {
+        top: usize,
+    },
+    SamplePredictiveSmart,
+    SampleProcessBandwidth {
+        enable_packet_probe: Option<bool>,
+    },
+    SampleDeepSensors,
+    ProfileBootTime,
+    BuildCausalForensicsGraph {
+        since_hours: i64,
+    },
+    ListTriggerRules,
+    UpsertTriggerRule {
+        rule: TriggerRuleRecord,
+    },
+    DeleteTriggerRule {
+        id: String,
+    },
+    EvaluateTriggersNow,
+    SampleNetworkTimeline {
+        since_hours: i64,
+        bucket_secs: u32,
+        process_filter: Option<String>,
+        country_filter: Option<String>,
+    },
+    SampleNetworkAnomalies,
+    ExportNetworkPcap {
+        out_path: PathBuf,
+        max_packets: usize,
+    },
+    InspectNetworkPcap {
+        path: PathBuf,
+        limit: usize,
+    },
+    ProbeSmartStoryAndBenchmark {
+        #[serde(default)]
+        device_id: Option<String>,
+        #[serde(default)]
+        run_benchmark: bool,
+        #[serde(default)]
+        benchmark_dir: Option<PathBuf>,
+    },
+    ExportRmaDiagnosticBundle {
+        out_path: PathBuf,
+        #[serde(default)]
+        device_id: Option<String>,
+    },
+    AuditBackups,
+}
+
+impl From<MonitorCommand> for CoreCommand {
+    fn from(cmd: MonitorCommand) -> Self {
+        match cmd {
+            MonitorCommand::SampleResources => Self::SampleResources,
+            MonitorCommand::ListSentinelEvents { limit } => Self::ListSentinelEvents { limit },
+            MonitorCommand::SentinelStatus => Self::SentinelStatus,
+            MonitorCommand::InstallSentinelService => Self::InstallSentinelService,
+            MonitorCommand::UninstallSentinelService => Self::UninstallSentinelService,
+            MonitorCommand::TakeJunkSnapshot => Self::TakeJunkSnapshot,
+            MonitorCommand::GenerateJunkReport { since_hours } => {
+                Self::GenerateJunkReport { since_hours }
+            }
+            MonitorCommand::InstallRadarTimer { interval_minutes } => {
+                Self::InstallRadarTimer { interval_minutes }
+            }
+            MonitorCommand::UninstallRadarTimer => Self::UninstallRadarTimer,
+            MonitorCommand::RadarTimerStatus => Self::RadarTimerStatus,
+            MonitorCommand::AcknowledgeSentinelEvent { id } => {
+                Self::AcknowledgeSentinelEvent { id }
+            }
+            MonitorCommand::SampleHardwareHealth => Self::SampleHardwareHealth,
+            MonitorCommand::SampleProcessNetwork { top } => Self::SampleProcessNetwork { top },
+            MonitorCommand::SamplePredictiveSmart => Self::SamplePredictiveSmart,
+            MonitorCommand::SampleProcessBandwidth {
+                enable_packet_probe,
+            } => Self::SampleProcessBandwidth {
+                enable_packet_probe,
+            },
+            MonitorCommand::SampleDeepSensors => Self::SampleDeepSensors,
+            MonitorCommand::ProfileBootTime => Self::ProfileBootTime,
+            MonitorCommand::BuildCausalForensicsGraph { since_hours } => {
+                Self::BuildCausalForensicsGraph { since_hours }
+            }
+            MonitorCommand::ListTriggerRules => Self::ListTriggerRules,
+            MonitorCommand::UpsertTriggerRule { rule } => Self::UpsertTriggerRule { rule },
+            MonitorCommand::DeleteTriggerRule { id } => Self::DeleteTriggerRule { id },
+            MonitorCommand::EvaluateTriggersNow => Self::EvaluateTriggersNow,
+            MonitorCommand::SampleNetworkTimeline {
+                since_hours,
+                bucket_secs,
+                process_filter,
+                country_filter,
+            } => Self::SampleNetworkTimeline {
+                since_hours,
+                bucket_secs,
+                process_filter,
+                country_filter,
+            },
+            MonitorCommand::SampleNetworkAnomalies => Self::SampleNetworkAnomalies,
+            MonitorCommand::ExportNetworkPcap {
+                out_path,
+                max_packets,
+            } => Self::ExportNetworkPcap {
+                out_path,
+                max_packets,
+            },
+            MonitorCommand::InspectNetworkPcap { path, limit } => {
+                Self::InspectNetworkPcap { path, limit }
+            }
+            MonitorCommand::ProbeSmartStoryAndBenchmark {
+                device_id,
+                run_benchmark,
+                benchmark_dir,
+            } => Self::ProbeSmartStoryAndBenchmark {
+                device_id,
+                run_benchmark,
+                benchmark_dir,
+            },
+            MonitorCommand::ExportRmaDiagnosticBundle {
+                out_path,
+                device_id,
+            } => Self::ExportRmaDiagnosticBundle {
+                out_path,
+                device_id,
+            },
+            MonitorCommand::AuditBackups => Self::AuditBackups,
+        }
+    }
+}
+
+impl TryFrom<CoreCommand> for MonitorCommand {
+    type Error = CoreCommand;
+
+    fn try_from(cmd: CoreCommand) -> Result<Self, Self::Error> {
+        match cmd {
+            CoreCommand::SampleResources => Ok(Self::SampleResources),
+            CoreCommand::ListSentinelEvents { limit } => Ok(Self::ListSentinelEvents { limit }),
+            CoreCommand::SentinelStatus => Ok(Self::SentinelStatus),
+            CoreCommand::InstallSentinelService => Ok(Self::InstallSentinelService),
+            CoreCommand::UninstallSentinelService => Ok(Self::UninstallSentinelService),
+            CoreCommand::TakeJunkSnapshot => Ok(Self::TakeJunkSnapshot),
+            CoreCommand::GenerateJunkReport { since_hours } => {
+                Ok(Self::GenerateJunkReport { since_hours })
+            }
+            CoreCommand::InstallRadarTimer { interval_minutes } => {
+                Ok(Self::InstallRadarTimer { interval_minutes })
+            }
+            CoreCommand::UninstallRadarTimer => Ok(Self::UninstallRadarTimer),
+            CoreCommand::RadarTimerStatus => Ok(Self::RadarTimerStatus),
+            CoreCommand::AcknowledgeSentinelEvent { id } => {
+                Ok(Self::AcknowledgeSentinelEvent { id })
+            }
+            CoreCommand::SampleHardwareHealth => Ok(Self::SampleHardwareHealth),
+            CoreCommand::SampleProcessNetwork { top } => Ok(Self::SampleProcessNetwork { top }),
+            CoreCommand::SamplePredictiveSmart => Ok(Self::SamplePredictiveSmart),
+            CoreCommand::SampleProcessBandwidth {
+                enable_packet_probe,
+            } => Ok(Self::SampleProcessBandwidth {
+                enable_packet_probe,
+            }),
+            CoreCommand::SampleDeepSensors => Ok(Self::SampleDeepSensors),
+            CoreCommand::ProfileBootTime => Ok(Self::ProfileBootTime),
+            CoreCommand::BuildCausalForensicsGraph { since_hours } => {
+                Ok(Self::BuildCausalForensicsGraph { since_hours })
+            }
+            CoreCommand::ListTriggerRules => Ok(Self::ListTriggerRules),
+            CoreCommand::UpsertTriggerRule { rule } => Ok(Self::UpsertTriggerRule { rule }),
+            CoreCommand::DeleteTriggerRule { id } => Ok(Self::DeleteTriggerRule { id }),
+            CoreCommand::EvaluateTriggersNow => Ok(Self::EvaluateTriggersNow),
+            CoreCommand::SampleNetworkTimeline {
+                since_hours,
+                bucket_secs,
+                process_filter,
+                country_filter,
+            } => Ok(Self::SampleNetworkTimeline {
+                since_hours,
+                bucket_secs,
+                process_filter,
+                country_filter,
+            }),
+            CoreCommand::SampleNetworkAnomalies => Ok(Self::SampleNetworkAnomalies),
+            CoreCommand::ExportNetworkPcap {
+                out_path,
+                max_packets,
+            } => Ok(Self::ExportNetworkPcap {
+                out_path,
+                max_packets,
+            }),
+            CoreCommand::InspectNetworkPcap { path, limit } => {
+                Ok(Self::InspectNetworkPcap { path, limit })
+            }
+            CoreCommand::ProbeSmartStoryAndBenchmark {
+                device_id,
+                run_benchmark,
+                benchmark_dir,
+            } => Ok(Self::ProbeSmartStoryAndBenchmark {
+                device_id,
+                run_benchmark,
+                benchmark_dir,
+            }),
+            CoreCommand::ExportRmaDiagnosticBundle {
+                out_path,
+                device_id,
+            } => Ok(Self::ExportRmaDiagnosticBundle {
+                out_path,
+                device_id,
+            }),
+            CoreCommand::AuditBackups => Ok(Self::AuditBackups),
+            other => Err(other),
+        }
+    }
+}
+
+/// Monitor-scoped subset of [`CoreEvent`] variants.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
+pub enum MonitorEvent {
+    ResourceTick(Box<ResourceSnapshot>),
+    SentinelEventsReady(Vec<SentinelEventRecord>),
+    SentinelStatusReady(SentinelStatus),
+    JunkSnapshotSaved {
+        count: usize,
+    },
+    JunkReportReady(JunkReport),
+    RadarTimerUpdated(TimerStatus),
+    HardwareHealthReady(HardwareHealthSnapshot),
+    ProcessNetworkReady(Vec<ProcessSocketSummary>),
+    SentinelEventAcknowledged {
+        id: i64,
+    },
+    PredictiveSmartReady {
+        reports: Vec<SmartPredictiveReport>,
+        trends: Vec<SmartTrendDelta>,
+    },
+    ProcessBandwidthReady(Box<ProcessBandwidthSnapshot>),
+    DeepSensorsReady(Box<DeepSensorsSnapshot>),
+    BootProfileReady(Box<BootProfileReport>),
+    CausalForensicsReady(Box<CausalForensicsGraph>),
+    TriggerRulesReady(Vec<TriggerRuleRecord>),
+    TriggersEvaluated(Vec<TriggerAlertEvent>),
+    NetworkTimelineReady(Box<NetworkTimelineReport>),
+    NetworkAnomaliesReady(Vec<NetworkAnomalyAlert>),
+    NetworkPcapExported {
+        out_path: PathBuf,
+        packet_count: usize,
+        bytes_written: u64,
+    },
+    NetworkPcapInspected(Box<PcapInspectReport>),
+    SmartStoryAndBenchmarkReady {
+        stories: Vec<SmartStoryReport>,
+        benchmark: Option<SsdTrimAndBenchmarkReport>,
+    },
+    SmartFailureTransitionAlert {
+        device_id: String,
+        previous_grade: SmartHealthGrade,
+        new_grade: SmartHealthGrade,
+        reasons: Vec<String>,
+    },
+    RmaDiagnosticBundleExported {
+        out_path: PathBuf,
+        device_count: usize,
+    },
+    BackupsAudited(Box<BackupHealthReport>),
+}
+
+impl From<MonitorEvent> for CoreEvent {
+    fn from(ev: MonitorEvent) -> Self {
+        match ev {
+            MonitorEvent::ResourceTick(v0) => Self::ResourceTick(v0),
+            MonitorEvent::SentinelEventsReady(v0) => Self::SentinelEventsReady(v0),
+            MonitorEvent::SentinelStatusReady(v0) => Self::SentinelStatusReady(v0),
+            MonitorEvent::JunkSnapshotSaved { count } => Self::JunkSnapshotSaved { count },
+            MonitorEvent::JunkReportReady(v0) => Self::JunkReportReady(v0),
+            MonitorEvent::RadarTimerUpdated(v0) => Self::RadarTimerUpdated(v0),
+            MonitorEvent::HardwareHealthReady(v0) => Self::HardwareHealthReady(v0),
+            MonitorEvent::ProcessNetworkReady(v0) => Self::ProcessNetworkReady(v0),
+            MonitorEvent::SentinelEventAcknowledged { id } => {
+                Self::SentinelEventAcknowledged { id }
+            }
+            MonitorEvent::PredictiveSmartReady { reports, trends } => {
+                Self::PredictiveSmartReady { reports, trends }
+            }
+            MonitorEvent::ProcessBandwidthReady(v0) => Self::ProcessBandwidthReady(v0),
+            MonitorEvent::DeepSensorsReady(v0) => Self::DeepSensorsReady(v0),
+            MonitorEvent::BootProfileReady(v0) => Self::BootProfileReady(v0),
+            MonitorEvent::CausalForensicsReady(v0) => Self::CausalForensicsReady(v0),
+            MonitorEvent::TriggerRulesReady(v0) => Self::TriggerRulesReady(v0),
+            MonitorEvent::TriggersEvaluated(v0) => Self::TriggersEvaluated(v0),
+            MonitorEvent::NetworkTimelineReady(v0) => Self::NetworkTimelineReady(v0),
+            MonitorEvent::NetworkAnomaliesReady(v0) => Self::NetworkAnomaliesReady(v0),
+            MonitorEvent::NetworkPcapExported {
+                out_path,
+                packet_count,
+                bytes_written,
+            } => Self::NetworkPcapExported {
+                out_path,
+                packet_count,
+                bytes_written,
+            },
+            MonitorEvent::NetworkPcapInspected(v0) => Self::NetworkPcapInspected(v0),
+            MonitorEvent::SmartStoryAndBenchmarkReady { stories, benchmark } => {
+                Self::SmartStoryAndBenchmarkReady { stories, benchmark }
+            }
+            MonitorEvent::SmartFailureTransitionAlert {
+                device_id,
+                previous_grade,
+                new_grade,
+                reasons,
+            } => Self::SmartFailureTransitionAlert {
+                device_id,
+                previous_grade,
+                new_grade,
+                reasons,
+            },
+            MonitorEvent::RmaDiagnosticBundleExported {
+                out_path,
+                device_count,
+            } => Self::RmaDiagnosticBundleExported {
+                out_path,
+                device_count,
+            },
+            MonitorEvent::BackupsAudited(v0) => Self::BackupsAudited(v0),
+        }
+    }
+}
+
+impl TryFrom<CoreEvent> for MonitorEvent {
+    type Error = CoreEvent;
+
+    fn try_from(ev: CoreEvent) -> Result<Self, Self::Error> {
+        match ev {
+            CoreEvent::ResourceTick(v0) => Ok(Self::ResourceTick(v0)),
+            CoreEvent::SentinelEventsReady(v0) => Ok(Self::SentinelEventsReady(v0)),
+            CoreEvent::SentinelStatusReady(v0) => Ok(Self::SentinelStatusReady(v0)),
+            CoreEvent::JunkSnapshotSaved { count } => Ok(Self::JunkSnapshotSaved { count }),
+            CoreEvent::JunkReportReady(v0) => Ok(Self::JunkReportReady(v0)),
+            CoreEvent::RadarTimerUpdated(v0) => Ok(Self::RadarTimerUpdated(v0)),
+            CoreEvent::HardwareHealthReady(v0) => Ok(Self::HardwareHealthReady(v0)),
+            CoreEvent::ProcessNetworkReady(v0) => Ok(Self::ProcessNetworkReady(v0)),
+            CoreEvent::SentinelEventAcknowledged { id } => {
+                Ok(Self::SentinelEventAcknowledged { id })
+            }
+            CoreEvent::PredictiveSmartReady { reports, trends } => {
+                Ok(Self::PredictiveSmartReady { reports, trends })
+            }
+            CoreEvent::ProcessBandwidthReady(v0) => Ok(Self::ProcessBandwidthReady(v0)),
+            CoreEvent::DeepSensorsReady(v0) => Ok(Self::DeepSensorsReady(v0)),
+            CoreEvent::BootProfileReady(v0) => Ok(Self::BootProfileReady(v0)),
+            CoreEvent::CausalForensicsReady(v0) => Ok(Self::CausalForensicsReady(v0)),
+            CoreEvent::TriggerRulesReady(v0) => Ok(Self::TriggerRulesReady(v0)),
+            CoreEvent::TriggersEvaluated(v0) => Ok(Self::TriggersEvaluated(v0)),
+            CoreEvent::NetworkTimelineReady(v0) => Ok(Self::NetworkTimelineReady(v0)),
+            CoreEvent::NetworkAnomaliesReady(v0) => Ok(Self::NetworkAnomaliesReady(v0)),
+            CoreEvent::NetworkPcapExported {
+                out_path,
+                packet_count,
+                bytes_written,
+            } => Ok(Self::NetworkPcapExported {
+                out_path,
+                packet_count,
+                bytes_written,
+            }),
+            CoreEvent::NetworkPcapInspected(v0) => Ok(Self::NetworkPcapInspected(v0)),
+            CoreEvent::SmartStoryAndBenchmarkReady { stories, benchmark } => {
+                Ok(Self::SmartStoryAndBenchmarkReady { stories, benchmark })
+            }
+            CoreEvent::SmartFailureTransitionAlert {
+                device_id,
+                previous_grade,
+                new_grade,
+                reasons,
+            } => Ok(Self::SmartFailureTransitionAlert {
+                device_id,
+                previous_grade,
+                new_grade,
+                reasons,
+            }),
+            CoreEvent::RmaDiagnosticBundleExported {
+                out_path,
+                device_count,
+            } => Ok(Self::RmaDiagnosticBundleExported {
+                out_path,
+                device_count,
+            }),
+            CoreEvent::BackupsAudited(v0) => Ok(Self::BackupsAudited(v0)),
+            other => Err(other),
+        }
+    }
+}

@@ -2,6 +2,7 @@
 
 pub mod agents_catalog;
 pub mod autostart;
+pub mod ci_clean;
 pub mod config;
 pub mod daemon;
 pub mod diagnostics;
@@ -11,10 +12,14 @@ pub mod events;
 pub mod explainer;
 pub mod hidden_insights;
 pub mod hygiene;
+pub mod llm;
 pub mod macos_signing;
 pub mod media_cache;
 pub mod optimizer;
 pub mod plan;
+pub mod policy_code;
+pub mod policy_envelope;
+pub mod pre_mutation;
 pub mod process_quit;
 pub mod proposal;
 mod recovery_bridge;
@@ -26,8 +31,11 @@ pub mod sleep_mode;
 pub mod slim;
 pub mod smart_care;
 pub mod touchid;
+pub mod ui_model;
 pub mod update;
+pub mod update_handoff;
 pub mod update_install;
+pub mod update_sig;
 pub mod upgrade;
 
 pub use agents_catalog::{
@@ -49,13 +57,22 @@ pub use broomie_monitor as monitor;
 pub use broomie_platform as platform;
 pub use broomie_recovery as recovery;
 pub use broomie_storage as storage;
+pub use ci_clean::{
+    CiCleanReport, CiCleanRequest, CiCleanedItem, format_github_step_summary,
+    query_mount_free_bytes, resolve_ci_categories, run_ci_clean_with,
+};
 
+pub use broomie_platform::permissions::SystemPermissionsSnapshot;
+pub use broomie_recovery::{
+    PreMutationRollbackResult, PreMutationSnapshotProvider, SnapshotPruneReport, SnapshotRef,
+};
 pub use config::{
     BroomieConfig, CustomDiskActionHook, DEFAULT_DEV_CACHE_SWEEP_INTERVAL_HOURS,
     DEFAULT_DEV_CACHE_SWEEP_STALE_DAYS, DEV_CACHE_SWEEP_PROFILE_NAME, DeletionMode,
-    ElevationPreference, HYGIENE_CADENCE_HOURS, HygieneProfile, IconSet, Language,
-    MediaSelectionLearningConfig, ScanProfile, ThemeKind, UiMode, default_dev_cache_sweep_profile,
-    default_hygiene_profiles,
+    ElevationPreference, HYGIENE_CADENCE_HOURS, HygieneProfile, IconSet,
+    KEYCHAIN_ACCOUNT_OTLP_AUTH_TOKEN, KEYCHAIN_ACCOUNT_PROMETHEUS_BEARER, Language,
+    MediaSelectionLearningConfig, OtlpDaemonConfig, PrometheusDaemonConfig, ScanProfile, ThemeKind,
+    UiMode, default_dev_cache_sweep_profile, default_hygiene_profiles, detect_system_language,
 };
 pub use daemon::{
     BROOMIE_DAEMON_CHILD_ENV, BROOMIE_DAEMON_SOCKET_ENV, BROOMIE_NO_DAEMON_ENV, BackgroundJobInfo,
@@ -67,7 +84,8 @@ pub use daemon::{
     daemon_protocol_schema, ensure_daemon_pid_stopped, ensure_secure_socket_dir,
     extract_safe_ndjson_envelope, force_stop_running_daemon, init_startup_exe,
     is_idempotent_retryable_command, prepare_daemon_for_self_update, resolve_daemon_endpoint,
-    resolve_daemon_spawn_exe, resolve_daemon_spawn_exe_with, spawn_detached_daemon, startup_exe,
+    resolve_daemon_spawn_exe, resolve_daemon_spawn_exe_with, spawn_detached_daemon,
+    spawn_detached_daemon_with_headless, startup_exe,
 };
 pub use diagnostics::{
     BreadcrumbKind, BreadcrumbStore, CLEAN_FAILED_ERROR_CODE, DEFAULT_BREADCRUMB_CAPACITY,
@@ -89,12 +107,17 @@ pub use engine::MockCoreBackend;
 pub use engine::{RealCoreBackend, parse_virustotal_file_json};
 pub use error::{BroomieError, SafetyError, is_daemon_busy_error_message};
 pub use events::{
-    AgentFlightSessionSummary, BackendMode, BackendRuntimeInfo, CleanItemOutcome, CleanSummary,
+    AccessClass, AgentFlightSessionSummary, AiModelsVramReport, BackendMode, BackendRuntimeInfo,
+    CleanItemOutcome, CleanSummary, CommandDomain, CommandPolicy, CommunityRulePackSyncReport,
     CoreBackend, CoreCommand, CoreEvent, DaemonControl, DatasetPackKind, DatasetStatusEntry,
-    DevInfraInventory, FlightRewindReport, HelperServiceStatus, RecoverySessionSummary,
-    ScanSummary, VirusTotalHashVerdict, WslVhdxCompactReport, scan_dedup_key,
+    DevInfraInventory, FleetImportReport, FleetImportSource, FlightRewindReport, HelperEbpfMode,
+    HelperServiceCapabilities, HelperServiceStatus, RecoverySessionSummary, ScanSummary,
+    VirusTotalHashVerdict, WslVhdxCompactReport, scan_dedup_key,
 };
-pub use explainer::{ExplainerKind, PlainEnglishExplanation, explain_entity};
+pub use explainer::{
+    ExplainerKind, PlainEnglishExplanation, explain_entity, explain_entity_with_cancel,
+    explain_entity_with_client,
+};
 pub use hidden_insights::{
     HiddenSpaceInsightAction, HiddenSpaceInsightCleanResult, HiddenSpaceInsightGuidance,
     HiddenSpaceInsightPlan, classify_hidden_space_insight,
@@ -109,6 +132,14 @@ pub use hygiene::{
     render_launchd_hygiene_plist, render_schtasks_hygiene_args, render_systemd_hygiene_service,
     render_systemd_hygiene_timer, select_hygiene_items, uninstall_hygiene_timer,
     uninstall_hygiene_timer_with_runner, validate_hygiene_profile_name,
+};
+pub use llm::{
+    LEGACY_OLLAMA_PROFILE_ID, LEGACY_OPENAI_PROFILE_ID, LLM_PRESETS, LlmAuthKind, LlmClient,
+    LlmConfig, LlmError, LlmExplainInput, LlmModelDescriptor, LlmNetworkPolicy, LlmPreset,
+    LlmProbeResult, LlmProfile, LlmProtocol, LlmRawCompletion, LlmReasoningEffort,
+    LlmStructuredExplanation, LlmStructuredMode, PlatformLlmTransport, delete_profile_api_key,
+    find_llm_preset, llm_profile_keychain_account, migrate_legacy_explainer_to_llm,
+    store_profile_api_key, validate_profile_id,
 };
 pub use macos_signing::{
     BROOMIE_CLI_IDENTIFIER, BROOMIE_DISABLE_LOCAL_SIGNING_ENV, BROOMIE_HELPER_IDENTIFIER,
@@ -134,19 +165,54 @@ pub use optimizer::{
     parse_wslconfig_sparse_vhd, probe_paccache_dry_run_preview,
 };
 pub use plan::{CLEANUP_PLAN_VERSION, CleanupPlan, build_cleanup_plan, verify_cleanup_plan};
+pub use policy_code::{
+    MAX_POLICY_FILE_BYTES, MachinePolicyFile, POLICY_SCHEMA_VERSION, PolicyDiffEntry,
+    PolicyDiffReport, PolicyEffectiveSummary, PolicyScope, PolicyValidationReport, RepoPolicyFile,
+    SandboxedRepoPolicy, diff_policy_against_active, load_repo_policy, load_repo_policy_from_file,
+    validate_policy_file,
+};
+pub use policy_envelope::{
+    DEFAULT_ENVELOPE_EXPIRES_DAYS, ENVELOPE_ED25519_KEY_FILENAME, ENVELOPE_ED25519_PUB_FILENAME,
+    EnvelopeItemEvaluation, MAX_ENVELOPE_EXPIRES_DAYS, MAX_POLICY_ENVELOPE_BYTES,
+    POLICY_ENVELOPE_DIR_NAME, POLICY_ENVELOPE_VERSION, PolicyEnvelopeDraft,
+    PolicyEnvelopeEvalReport, PolicyEnvelopeListReport, PolicyEnvelopePayload,
+    PolicyEnvelopeStatus, PolicyEnvelopeSummary, PolicyEnvelopeTickOutcome,
+    REVOKED_ENVELOPES_FILENAME, SignedPolicyEnvelope, cleaner_category_key,
+    default_envelope_pre_mutation_policy, envelope_signing_key_path, envelope_trusted_pubkey_path,
+    evaluate_and_apply_policy_envelope_with, generate_or_load_envelope_signing_key,
+    inspect_policy_envelopes, inspect_policy_envelopes_at,
+    is_path_in_dirty_or_unpushed_git_worktree, load_active_signed_envelopes,
+    load_policy_envelope_file, load_revoked_envelope_ids, load_trusted_envelope_pubkey,
+    normalize_allowed_category, policy_envelope_file_path, policy_envelopes_dir,
+    query_reclaimed_today_bytes, revoke_policy_envelope, revoked_envelopes_path,
+    sign_and_save_policy_envelope, sign_policy_envelope_at, sign_policy_envelope_with_keypair,
+    validate_envelope_id, verify_policy_envelope, verify_policy_envelope_file,
+};
+pub use pre_mutation::{
+    DEFAULT_PRE_MUTATION_MAX_AGE_SECS, DEFAULT_PRE_MUTATION_MAX_SNAPSHOTS,
+    DEFAULT_PRE_MUTATION_SIZE_THRESHOLD_BYTES, DEFAULT_PRE_MUTATION_VAULT_MAX_BYTES,
+    PreMutationDecision, PreMutationGuard, PreMutationMode, PreMutationOperationKind,
+    PreMutationOutcome, PreMutationPlan, PreMutationSnapshotPolicy, build_pre_mutation_request,
+    prune_pre_mutation_snapshots, rollback_pre_mutation_snapshot,
+    rollback_pre_mutation_snapshot_with,
+};
 pub use process_quit::{
     ActiveCleanBlockersReport, BlockingProcessGroup, BlockingProcessInstance, BlockingProcessKind,
     DEFAULT_QUIT_GRACE_TIMEOUT, QuitBlockingReport, QuitProcessTarget,
     inspect_active_clean_blockers, quit_blocking_processes,
 };
 pub use proposal::{
-    CanonicalProposalPayload, PROPOSAL_DEFAULT_TTL_SECS, PROPOSAL_KEY_FILENAME,
-    PROPOSAL_URI_PREFIX, ProposalVerifyStatus, SIGNATURE_KIND_BLAKE3_KEYED_DEVICE,
-    SIGNATURE_KIND_UNSIGNED_NO_KEY, SIGNED_PROPOSAL_VERSION, SignedCleanupProposal,
-    VerifiedProposalInspection, build_signed_cleanup_proposal, constant_time_eq_bytes,
-    ensure_proposal_device_key, load_proposal_device_key, normalize_proposal_hash,
-    proposal_device_key_path, proposal_from_storage_record, proposal_to_storage_record,
-    verify_signed_cleanup_proposal, verify_signed_cleanup_proposal_at,
+    CanonicalProposalPayload, PROPOSAL_DEFAULT_TTL_SECS, PROPOSAL_ED25519_KEY_FILENAME,
+    PROPOSAL_KEY_FILENAME, PROPOSAL_URI_PREFIX, ProposalVerifyStatus,
+    SIGNATURE_KIND_BLAKE3_KEYED_DEVICE, SIGNATURE_KIND_ED25519, SIGNATURE_KIND_ED25519_PREFIX,
+    SIGNATURE_KIND_UNSIGNED_NO_KEY, SIGNED_PROPOSAL_VERSION, SignatureScheme,
+    SignedCleanupProposal, VerifiedProposalInspection, build_ed25519_signed_cleanup_proposal,
+    build_ed25519_signed_cleanup_proposal_with_keypair, build_signed_cleanup_proposal,
+    constant_time_eq_bytes, ensure_proposal_device_key, generate_or_load_proposal_signing_key,
+    load_proposal_device_key, load_proposal_signing_key, normalize_proposal_hash,
+    proposal_device_key_path, proposal_ed25519_key_path, proposal_from_storage_record,
+    proposal_to_storage_record, verify_proposal_with_pubkey, verify_signed_cleanup_proposal,
+    verify_signed_cleanup_proposal_at,
 };
 pub use remote_upgrade::{
     RemoteHostProbe, RemoteHostUpgradeOutcome, RemotePackageManager, RemoteSshOutput,
@@ -179,24 +245,38 @@ pub use touchid::{
     parse_pam_tid_enabled, render_sudo_local_with_tid,
 };
 pub use update::{
-    BROOMIE_NO_UPDATE_CHECK_ENV, ConditionalReleaseFetch, DEFAULT_UPDATE_REPO, InstallPackaging,
-    ReleaseAsset, Sha256Hasher, UPDATE_CHECK_INTERVAL_SECS, UpdateApplyResult, UpdateCheckInfo,
-    UpdateCheckResult, UpdatePackage, apply_github_release_update,
-    apply_github_release_update_for_package, atomic_swap_binary_with_rollback,
-    atomic_swap_file_from_path, check_github_release, check_github_release_cached,
-    check_github_release_for_package, detect_install_packaging, detect_install_packaging_with,
-    extract_binary_from_archive_bytes, host_dist_target_triple, interpret_github_http_response,
-    is_newer_version, load_cached_update_check, parse_github_release_json,
-    parse_github_release_json_for_package, parse_semver_triple, parse_sha256_checksum,
+    ALLOWED_UPDATE_HOSTS, BROOMIE_NO_UPDATE_CHECK_ENV, ConditionalReleaseFetch,
+    DEFAULT_UPDATE_REPO, InstallPackaging, ReleaseAsset, Sha256Hasher, UPDATE_CHECK_INTERVAL_SECS,
+    UpdateApplyResult, UpdateChannel, UpdateCheckInfo, UpdateCheckResult, UpdatePackage,
+    apply_github_release_update, apply_github_release_update_for_package,
+    atomic_swap_binary_with_rollback, atomic_swap_file_from_path, check_github_release,
+    check_github_release_cached, check_github_release_cached_for_channel,
+    check_github_release_for_channel, check_github_release_for_package, detect_install_packaging,
+    detect_install_packaging_with, extract_binary_from_archive_bytes, host_dist_target_triple,
+    interpret_github_http_response, is_newer_version, load_cached_update_check,
+    parse_github_release_json, parse_github_release_json_for_package,
+    parse_github_releases_json_for_channel, parse_semver_triple, parse_sha256_checksum,
     save_cached_update_check, sha256_hex, sha256_hex_matches, strip_v_prefix,
     update_check_cache_path, verify_sha256_bytes,
+};
+pub use update_handoff::{
+    DEFAULT_CRASH_WATCHDOG_DURATION, DEFAULT_PARENT_WAIT_TIMEOUT, HandoffState, StageUpdateRequest,
+    TrampolineOptions, TrampolineOutcome, UPDATE_HANDOFF_FILENAME, UpdateHandoffManifest,
+    confirm_post_update_boot, handoff_manifest_path, read_handoff_manifest,
+    run_staged_update_trampoline, run_staged_update_trampoline_with_options,
+    spawn_staged_update_trampoline, stage_and_verify_update, write_handoff_manifest_atomic,
 };
 pub use update_install::{
     SelfUpdateRequest, UpdateInstallPlan, UpdateInstallTarget, UpdateMethod, UpdateProgress,
     UpdateStage, cleanup_stale_update_artifacts, detect_scoop_install,
     detect_update_install_target, detect_update_install_target_with,
     detect_update_install_target_with_full_probe, detect_update_install_target_with_probe,
-    plan_update_install, run_self_update, run_self_update_with_pre_swap, spawn_relaunch_after_exit,
+    plan_update_install, run_self_update, run_self_update_with_options,
+    run_self_update_with_pre_swap, spawn_relaunch_after_exit,
+};
+pub use update_sig::{
+    DEFAULT_RELEASE_MINISIGN_PUBKEY, default_release_minisign_pubkey, parse_minisign_public_key,
+    resolve_minisign_pubkey, select_minisig_url, verify_sha256sums_minisig,
 };
 pub use upgrade::{
     PreUpgradeSnapshotOutcome, UniversalUpgradeApplyResult, UpgradeItemExecOutcome,

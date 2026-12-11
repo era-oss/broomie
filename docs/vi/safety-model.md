@@ -1,4 +1,4 @@
-# Mô hình An toàn Broomie (`v1.0.0 GA`)
+# Mô hình An toàn Broomie (`v1.1.0 GA`)
 
 Broomie áp dụng cơ chế bảo vệ đóng khi gặp lỗi (**fail-closed**) trước mọi thao tác xóa tệp, sửa đổi SQLite, ngắt tiến trình, giải mã ổ đĩa hay thao tác từ xa.
 
@@ -88,7 +88,7 @@ Broomie áp dụng cơ chế bảo vệ đóng khi gặp lỗi (**fail-closed**)
 ## 8. Tự động Cập nhật Xác minh SHA-256 & Hạn chế của `broomie-helper` / `secret-run` / Homelab
 
 - **Cập nhật (`broomie update`)**: Bắt buộc khớp SHA-256 từ GitHub Releases (`verify_sha256_bytes`), chặn zip bomb, `..`, đường dẫn tuyệt đối/bắt đầu bằng `-`, symlink/hardlink trong gói nén và từ chối ghi đè nếu tệp thực thi đang là symlink.
-- **`broomie-helper` & `broomie-mcp`**: `broomie-mcp` chứa 41 công cụ chỉ đọc, **0** phụ thuộc vào `broomie-helper`, `RealCoreBackend::new_read_only_with_paths` trả về `BroomieError::ReadOnly` với mọi lệnh ghi/giải mã. `broomie-helper` chỉ cung cấp 4 RPC + `Ping`, từ chối mọi op lạ (`OutOfScopeRpc`), từ chối nâng mức ưu tiên CPU (`cpu_nice < current_nice` hoặc ngoài `0..=19`) và bảo vệ PID hệ thống.
+- **`broomie-helper` & `broomie-mcp`**: `broomie-mcp` chứa 60 công cụ chỉ đọc, **0** phụ thuộc vào `broomie-helper`, `RealCoreBackend::new_read_only_with_paths` trả về `BroomieError::ReadOnly` với mọi lệnh ghi/giải mã. `broomie-helper` chỉ cung cấp 4 RPC + `Ping`, từ chối mọi op lạ (`OutOfScopeRpc`), từ chối nâng mức ưu tiên CPU (`cpu_nice < current_nice` hoặc ngoài `0..=19`) và bảo vệ PID hệ thống.
 - **`broomie secret-run`**: Bỏ qua daemon IPC và thông báo cập nhật để giữ nguyên luồng stdio JSON-RPC, chỉ tiêm bí mật qua `Command::env` (không bao giờ truyền qua tham số dòng lệnh hay ghi log), kiểm tra chặt tên biến `[A-Za-z_][A-Za-z0-9_]*` và không chứa `\0`, tự động xóa `Zeroizing<String>` ngay sau khi khởi chạy tiến trình con.
 - **Homelab (`analyze ssh://`, `upgrade --remote`, `network ecmp`, `--prometheus`)**: Gọi thẳng `Command::new("ssh")` không qua shell với `-o BatchMode=yes -o ConnectTimeout=10 -o ClearAllForwardings=yes`, giữ nguyên kiểm tra khóa máy chủ nghiêm ngặt (**không bao giờ** truyền `StrictHostKeyChecking=no`), từ chối tiêm tham số `-...`, ký tự trắng và metacharacter shell. Prometheus `/metrics` tắt mặc định và chuyển `:9100`/`9100` về `127.0.0.1:9100` (chỉ phục vụ `GET /metrics`).
 
@@ -101,7 +101,7 @@ Các giới hạn này được kiểm chứng bằng bộ kiểm thử tự đ�
 1. **KHÔNG** có trình dọn Registry hù dọa (scareware registry cleaner) hay công cụ tăng tốc RAM / "PC Speedup 1-Click" giả tạo.
 2. **KHÔNG** có trình cập nhật driver thương mại.
 3. **KHÔNG** có trình quản lý điện thoại USB MTP / ADB / iOS `usbmuxd` / `AFC`.
-4. **KHÔNG** có bất kỳ công cụ ghi/sửa đổi nào trong `broomie-mcp` (cố định **41** công cụ chỉ đọc).
+4. **KHÔNG** có bất kỳ công cụ ghi/sửa đổi nào trong `broomie-mcp` (cố định **60** công cụ chỉ đọc).
 5. **KHÔNG** có trình diệt virus nhân hệ điều hành thời gian thực hay tường lửa nhân chặn kết nối ra ngoài.
 6. **KHÔNG** có thanh bên chatbot AI ép buộc, tường đăng nhập tài khoản đám mây hay thu thập telemetry gửi về máy chủ ngoài.
 7. **KHÔNG** có nền tảng giao diện thứ 3 (như Web UI) và **KHÔNG** thêm tab cấp cao ngoài 6 Hub (`Overview`, `Clean`, `Storage`, `Recovery`, `Live`, `System` — giữ `Clean` và `Recovery` tách biệt hoàn toàn). (Các tính năng mở rộng như dọn đám mây BYO OAuth hay `CompareView` đối chiếu hai khung được hoãn sang `v1.x`.)

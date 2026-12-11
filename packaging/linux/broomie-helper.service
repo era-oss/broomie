@@ -1,0 +1,35 @@
+# Static systemd system unit for the opt-in Broomie minimal-privilege helper.
+# Note: By default this unit binds `broomie-helper` without a specific `--allowed-uid`.
+# Prefer `broomie helper install` to generate a UID-pinned systemd unit for your local user.
+[Unit]
+Description=Broomie Minimal-Privilege Opt-In Helper (v1.1.0)
+Documentation=https://github.com/era-oss/broomie
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/broomie-helper --socket /run/broomie-helper/helper.sock
+Restart=on-failure
+RestartSec=3s
+RuntimeDirectory=broomie-helper
+RuntimeDirectoryMode=0700
+
+# Minimal capability set (CO-RE eBPF, safe nice, read-only inspection)
+AmbientCapabilities=CAP_BPF CAP_PERFMON CAP_SYS_NICE CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_SYS_NICE CAP_DAC_READ_SEARCH
+
+# Hardened sandboxing
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

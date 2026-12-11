@@ -1,23 +1,26 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use broomie_platform::{
     ElevationPlan, OsKind, PackageManager, PlatformProfile, PrivilegeLevel, StandardPaths,
-    SupportStatus,
+    SupportStatus, run_command_bounded,
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::dev::toolchains::{NixProfileRoots, scan_nix_generations_with_roots};
+use crate::dev::toolchains::{
+    NixGenerationEntry, NixProfileRoots, scan_nix_generations_with_roots,
+};
 use crate::error::CleanerError;
 #[cfg(unix)]
 use crate::fs_util::current_unix_uid;
 use crate::fs_util::{
     MIN_TEMP_ENTRY_AGE, VAR_TMP_MIN_ENTRY_AGE, canonicalize_with_existing_prefix, emit_progress,
     is_ephemeral_cache_git_path, is_excluded, is_program_in_path, is_protected_cleaner_target,
-    is_protected_credential_or_env_component_name, is_real_dir, make_item_id,
-    measure_dir_if_safe_for_clean, measure_path, normalize_lexical_path, run_blocking_scan,
+    is_protected_credential_or_env_component_name, is_real_dir, is_symlink_or_reparse_point,
+    make_item_id, measure_dir_if_safe_for_clean, measure_path, measure_path_dedup_inodes,
+    normalize_lexical_path, run_blocking_scan, run_walk_with_serial_fallback,
     shared_protected_scan_context,
 };
 use crate::traits::{
@@ -498,7 +501,98 @@ pub fn collect_linux_candidates_with_paccache(
         }
     }
 
+    if paths.is_real_home() {
+        candidates.extend(collect_linux_extra_distro_candidates_with(
+            profile,
+            Path::new("/var/cache"),
+        ));
+    }
+
     candidates
+}
+
+/// Collects distro package manager cache candidates for `zypper`, `apk`, `xbps`,
+/// `rpm-ostree`, and `bootc` under `var_cache_root` (typically `/var/cache`).
+pub fn collect_linux_extra_distro_candidates_with(
+    profile: &PlatformProfile,
+    var_cache_root: &Path,
+) -> Vec<LinuxCandidate> {
+    if !matches!(profile.os, OsKind::Linux(_)) {
+        return Vec::new();
+    }
+    let needs_elev = profile.privilege != PrivilegeLevel::Root;
+    let specs: &[(&str, &str, &str, RiskLevel, &str)] = &[
+        (
+            "zypper",
+            "zypp/packages",
+            "Zypper RPM Package Cache",
+            RiskLevel::Safe,
+            "Clears Zypper downloaded RPM packages (/var/cache/zypp/packages)",
+        ),
+        (
+            "apk",
+            "apk",
+            "Alpine apk Package Cache",
+            RiskLevel::Safe,
+            "Clears Alpine apk downloaded package cache (/var/cache/apk)",
+        ),
+        (
+            "xbps",
+            "xbps",
+            "Void xbps Package Cache",
+            RiskLevel::Moderate,
+            "Clears Void Linux xbps cached package archives (/var/cache/xbps)",
+        ),
+        (
+            "rpm_ostree",
+            "rpm-ostree",
+            "rpm-ostree Metadata & Package Cache",
+            RiskLevel::Caution,
+            "Clears rpm-ostree transient cache (/var/cache/rpm-ostree); deployments remain untouched",
+        ),
+        (
+            "bootc",
+            "bootc",
+            "bootc Image & Staging Cache",
+            RiskLevel::Caution,
+            "Clears bootc transient cache (/var/cache/bootc); active deployments remain untouched",
+        ),
+    ];
+
+    let mut out = Vec::new();
+    for &(id_suffix, rel, label, risk, notes) in specs {
+        let dir = var_cache_root.join(rel);
+        if !is_real_dir(&dir) {
+            continue;
+        }
+        let dir_str = dir.to_string_lossy().into_owned();
+        let args = vec![
+            dir_str.clone(),
+            "-mindepth".to_string(),
+            "1".to_string(),
+            "-delete".to_string(),
+        ];
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let elevation = if needs_elev {
+            ElevationPlan::for_command(profile, "find", &arg_refs, label)
+        } else {
+            None
+        };
+        out.push(LinuxCandidate {
+            id_suffix: id_suffix.to_string(),
+            label: label.to_string(),
+            path: dir,
+            allowed_root: None,
+            risk,
+            method: CleanMethod::CliCommand {
+                program: "find".to_string(),
+                args,
+            },
+            requires_elevation: elevation,
+            notes: Some(notes.to_string()),
+        });
+    }
+    out
 }
 
 /// Collects `nh clean`-style Nix profile generation pruning candidates while strictly protecting
@@ -675,6 +769,13 @@ impl CleanerModule for LinuxSystemCleaner {
         let keep_latest_n = ctx.keep_latest_sdk_count();
         let cancel_bg = cancel.clone();
 
+        let nix_gens = if profile.has_pkg_manager(PackageManager::Nix) {
+            let roots = NixProfileRoots::for_paths(&paths);
+            scan_nix_generations_with_roots(&roots, keep_latest_n)
+        } else {
+            Vec::new()
+        };
+
         let (items, total_files, total_bytes) = run_blocking_scan(move || {
             let protected_ctx = shared_protected_scan_context(&paths);
             let mut candidates = collect_linux_candidates(&profile, &paths);
@@ -687,7 +788,6 @@ impl CleanerModule for LinuxSystemCleaner {
             }
             let mut items = Vec::new();
             let mut total_files = 0u64;
-            let mut total_bytes = 0u64;
 
             for cand in candidates {
                 if cancel_bg.is_cancelled() {
@@ -697,31 +797,61 @@ impl CleanerModule for LinuxSystemCleaner {
                     continue;
                 }
 
-                let (size_bytes, file_count) =
-                    if matches!(cand.method, CleanMethod::CliCommand { .. })
-                        && (cand.path == Path::new("/nix/store")
-                            || cand.id_suffix.starts_with("nix_gen_")
-                            || cand.id_suffix == "nix_nh_clean")
-                    {
-                        // Avoid walking /nix/store or failing on non-existent base profile symlink during scan.
-                        (0, 1)
-                    } else if cand.id_suffix == "coredump" {
-                        measure_coredump_files(&cand.path, &cancel_bg)?
-                    } else if matches!(cand.id_suffix.as_str(), "flatpak" | "flatpak_user")
-                        || is_real_dir(&cand.path.join("repo").join("objects"))
-                    {
-                        // Avoid walking 100k+ OSTree objects in `repo/objects`; inspect summary/metadata only.
-                        measure_ostree_or_flatpak_summary(&cand.path, &cancel_bg)?
-                    } else if matches!(cand.method, CleanMethod::FileDelete) {
-                        let Some(measured) =
-                            measure_dir_if_safe_for_clean(&cand.path, &protected_ctx, &cancel_bg)?
-                        else {
-                            continue;
-                        };
-                        measured
+                let (size_bytes, file_count) = if cand.id_suffix == "journalctl" {
+                    estimate_journal_reclaim(
+                        &cand.path,
+                        Some(Duration::from_secs(7 * 86_400)),
+                        None,
+                        &cancel_bg,
+                    )?
+                } else if cand.id_suffix == "journalctl_size" {
+                    estimate_journal_reclaim(&cand.path, None, Some(500 * 1024 * 1024), &cancel_bg)?
+                } else if cand.id_suffix == "paccache" {
+                    estimate_pacman_cache_reclaim(&cand.path, None, 2, &cancel_bg)?
+                } else if cand.id_suffix == "pacman" {
+                    estimate_pacman_cache_reclaim(
+                        &cand.path,
+                        Some(Path::new("/var/lib/pacman/local")),
+                        1,
+                        &cancel_bg,
+                    )?
+                } else if matches!(cand.method, CleanMethod::CliCommand { .. })
+                    && (cand.path == Path::new("/nix/store")
+                        || cand.id_suffix.starts_with("nix_gen_")
+                        || cand.id_suffix == "nix_nh_clean")
+                {
+                    let profile_filter = if cand.id_suffix.starts_with("nix_gen_") {
+                        cand.path
+                            .parent()
+                            .zip(cand.path.file_name().and_then(|n| n.to_str()))
                     } else {
-                        measure_path(&cand.path, &cancel_bg)?
+                        None
                     };
+                    let (est_bytes, est_count) =
+                        measure_nix_prunable_estimate(&nix_gens, profile_filter, &cancel_bg)?;
+                    let fallback_count = if cand.path == Path::new("/nix/store") {
+                        est_count.max(1)
+                    } else {
+                        est_count
+                    };
+                    (est_bytes, fallback_count)
+                } else if cand.id_suffix == "coredump" {
+                    measure_coredump_files(&cand.path, &cancel_bg)?
+                } else if matches!(cand.id_suffix.as_str(), "flatpak" | "flatpak_user") {
+                    measure_flatpak_unused_reclaim(&cand.path, &cancel_bg)?
+                } else if is_real_dir(&cand.path.join("repo").join("objects")) {
+                    // Avoid walking 100k+ OSTree objects in `repo/objects`; inspect summary/metadata only.
+                    measure_ostree_or_flatpak_summary(&cand.path, &cancel_bg)?
+                } else if matches!(cand.method, CleanMethod::FileDelete) {
+                    let Some(measured) =
+                        measure_dir_if_safe_for_clean(&cand.path, &protected_ctx, &cancel_bg)?
+                    else {
+                        continue;
+                    };
+                    measured
+                } else {
+                    measure_path(&cand.path, &cancel_bg)?
+                };
 
                 let permission_gated =
                     cand.requires_elevation.is_some() && std::fs::read_dir(&cand.path).is_err();
@@ -737,7 +867,6 @@ impl CleanerModule for LinuxSystemCleaner {
                 };
 
                 total_files = total_files.saturating_add(file_count);
-                total_bytes = total_bytes.saturating_add(size_bytes);
 
                 let selected_by_default =
                     cand.requires_elevation.is_none() && cand.risk == RiskLevel::Safe;
@@ -763,6 +892,7 @@ impl CleanerModule for LinuxSystemCleaner {
                 });
             }
 
+            let total_bytes = compute_linux_non_overlapping_bytes(&items);
             Ok((items, total_files, total_bytes))
         })
         .await?;
@@ -837,6 +967,453 @@ fn measure_ostree_or_flatpak_summary(
     }
 
     Ok((summary_bytes, entry_count))
+}
+
+fn allocated_file_bytes(meta: &std::fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let blocks = meta.blocks().saturating_mul(512);
+        if blocks > 0 || meta.len() == 0 {
+            blocks
+        } else {
+            meta.len()
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        meta.len()
+    }
+}
+
+/// Computes non-overlapping reclaimable bytes across `system.linux` items so mutually overlapping
+/// targets (`journalctl` vs `journalctl_size`, `paccache` vs `pacman`, `nix` vs `nix_nh_clean` /
+/// `nix_gen_*`) are never double-counted in summary totals.
+pub fn compute_linux_non_overlapping_bytes(items: &[CleanItem]) -> u64 {
+    let mut journal_max = 0u64;
+    let mut pacman_max = 0u64;
+    let mut nix_full_max = 0u64;
+    let mut nix_gen_sum = 0u64;
+    let mut other_sum = 0u64;
+
+    for item in items {
+        if item.id == "system.linux:journalctl" || item.id == "system.linux:journalctl_size" {
+            journal_max = journal_max.max(item.size_bytes);
+        } else if item.id == "system.linux:paccache" || item.id == "system.linux:pacman" {
+            pacman_max = pacman_max.max(item.size_bytes);
+        } else if item.id == "system.linux:nix" || item.id == "system.linux:nix_nh_clean" {
+            nix_full_max = nix_full_max.max(item.size_bytes);
+        } else if item.id.starts_with("system.linux:nix_gen_") {
+            nix_gen_sum = nix_gen_sum.saturating_add(item.size_bytes);
+        } else {
+            other_sum = other_sum.saturating_add(item.size_bytes);
+        }
+    }
+
+    other_sum
+        .saturating_add(journal_max)
+        .saturating_add(pacman_max)
+        .saturating_add(nix_full_max.max(nix_gen_sum))
+}
+
+/// Estimates reclaimable `(bytes, file_count)` for systemd journal vacuuming (`--vacuum-time` or
+/// `--vacuum-size`) without double-counting the full `/var/log/journal` directory across both items.
+pub fn estimate_journal_reclaim(
+    journal_dir: &Path,
+    older_than: Option<Duration>,
+    cap_bytes: Option<u64>,
+    cancel: &CancellationToken,
+) -> Result<(u64, u64), CleanerError> {
+    if cancel.is_cancelled() {
+        return Err(CleanerError::Cancelled);
+    }
+    if !is_real_dir(journal_dir) {
+        return Ok((0, 0));
+    }
+    let now = SystemTime::now();
+    run_walk_with_serial_fallback(journal_dir, |walker| {
+        let mut total_bytes = 0u64;
+        let mut file_count = 0u64;
+        for entry_res in walker {
+            if cancel.is_cancelled() {
+                return Err(CleanerError::Cancelled);
+            }
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            let ft = entry.file_type();
+            if ft.is_symlink() || !ft.is_file() {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if let Some(min_age) = older_than {
+                let is_old = meta
+                    .modified()
+                    .ok()
+                    .and_then(|m| now.duration_since(m).ok())
+                    .is_some_and(|age| age >= min_age);
+                if !is_old {
+                    continue;
+                }
+            }
+            total_bytes = total_bytes.saturating_add(allocated_file_bytes(&meta));
+            file_count = file_count.saturating_add(1);
+        }
+
+        if let Some(cap) = cap_bytes {
+            let reclaim = total_bytes.saturating_sub(cap);
+            if reclaim == 0 {
+                return Ok((0, 0));
+            }
+            return Ok((reclaim, file_count.max(1)));
+        }
+
+        Ok((total_bytes, file_count))
+    })
+}
+
+fn parse_pacman_pkg_filename(name: &str) -> Option<(String, String)> {
+    let base = name.strip_suffix(".sig").unwrap_or(name);
+    let pkg_idx = base.find(".pkg.tar")?;
+    let stem = &base[..pkg_idx];
+    // <pkgname>-<pkgver>-<pkgrel>-<arch>
+    let mut parts = stem.rsplitn(4, '-');
+    let _arch = parts.next()?;
+    let pkgrel = parts.next()?;
+    let pkgver = parts.next()?;
+    let pkgname = parts.next()?;
+    if pkgname.is_empty() || pkgver.is_empty() || pkgrel.is_empty() {
+        return None;
+    }
+    let pkg_ver_rel = format!("{pkgname}-{pkgver}-{pkgrel}");
+    Some((pkgname.to_string(), pkg_ver_rel))
+}
+
+/// Estimates reclaimable `(bytes, file_count)` for `paccache -r -k <keep_versions>` or
+/// `pacman -Sc` (when `local_db_dir` is `Some` and readable).
+pub fn estimate_pacman_cache_reclaim(
+    pkg_dir: &Path,
+    local_db_dir: Option<&Path>,
+    keep_versions: usize,
+    cancel: &CancellationToken,
+) -> Result<(u64, u64), CleanerError> {
+    if cancel.is_cancelled() {
+        return Err(CleanerError::Cancelled);
+    }
+    if !is_real_dir(pkg_dir) {
+        return Ok((0, 0));
+    }
+    let Ok(entries) = std::fs::read_dir(pkg_dir) else {
+        return Ok((0, 0));
+    };
+
+    let installed_set: Option<HashSet<String>> = local_db_dir.and_then(|db| {
+        if !is_real_dir(db) {
+            return None;
+        }
+        let rd = std::fs::read_dir(db).ok()?;
+        let mut set = HashSet::new();
+        for e in rd.flatten() {
+            if let Some(name) = e.file_name().to_str() {
+                set.insert(name.to_string());
+            }
+        }
+        Some(set)
+    });
+
+    struct PkgFile {
+        pkgname: String,
+        pkg_ver_rel: String,
+        bytes: u64,
+        mtime: SystemTime,
+        filename: String,
+    }
+
+    let mut by_ver: BTreeMap<String, PkgFile> = BTreeMap::new();
+    let mut sig_bytes: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+
+    for entry in entries.flatten() {
+        if cancel.is_cancelled() {
+            return Err(CleanerError::Cancelled);
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
+            continue;
+        }
+        let fname = entry.file_name().to_string_lossy().into_owned();
+        let bytes = allocated_file_bytes(&meta);
+
+        if let Some(pkg_fname) = fname.strip_suffix(".sig") {
+            let slot = sig_bytes.entry(pkg_fname.to_string()).or_insert((0, 0));
+            slot.0 = slot.0.saturating_add(bytes);
+            slot.1 = slot.1.saturating_add(1);
+            continue;
+        }
+
+        let Some((pkgname, pkg_ver_rel)) = parse_pacman_pkg_filename(&fname) else {
+            continue;
+        };
+        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        by_ver.insert(
+            fname.clone(),
+            PkgFile {
+                pkgname,
+                pkg_ver_rel,
+                bytes,
+                mtime,
+                filename: fname,
+            },
+        );
+    }
+
+    let mut reclaim_bytes = 0u64;
+    let mut reclaim_files = 0u64;
+
+    if let Some(installed) = installed_set {
+        for (fname, pkg) in by_ver {
+            if !installed.contains(&pkg.pkg_ver_rel) {
+                reclaim_bytes = reclaim_bytes.saturating_add(pkg.bytes);
+                reclaim_files = reclaim_files.saturating_add(1);
+                if let Some((sb, sc)) = sig_bytes.get(&fname) {
+                    reclaim_bytes = reclaim_bytes.saturating_add(*sb);
+                    reclaim_files = reclaim_files.saturating_add(*sc);
+                }
+            }
+        }
+        return Ok((reclaim_bytes, reclaim_files));
+    }
+
+    let mut grouped: BTreeMap<String, Vec<PkgFile>> = BTreeMap::new();
+    for pkg in by_ver.into_values() {
+        grouped.entry(pkg.pkgname.clone()).or_default().push(pkg);
+    }
+    for (_name, mut vers) in grouped {
+        vers.sort_by(|a, b| {
+            b.mtime
+                .cmp(&a.mtime)
+                .then_with(|| b.filename.cmp(&a.filename))
+        });
+        for old in vers.into_iter().skip(keep_versions) {
+            reclaim_bytes = reclaim_bytes.saturating_add(old.bytes);
+            reclaim_files = reclaim_files.saturating_add(1);
+            if let Some((sb, sc)) = sig_bytes.get(&old.filename) {
+                reclaim_bytes = reclaim_bytes.saturating_add(*sb);
+                reclaim_files = reclaim_files.saturating_add(*sc);
+            }
+        }
+    }
+
+    Ok((reclaim_bytes, reclaim_files))
+}
+
+fn measure_nix_prunable_estimate(
+    gens: &[NixGenerationEntry],
+    profile_filter: Option<(&Path, &str)>,
+    cancel: &CancellationToken,
+) -> Result<(u64, u64), CleanerError> {
+    if cancel.is_cancelled() {
+        return Err(CleanerError::Cancelled);
+    }
+    let kept_targets: HashSet<&Path> = gens
+        .iter()
+        .filter(|g| !g.prunable)
+        .filter_map(|g| g.store_target.as_deref())
+        .collect();
+
+    let mut seen_targets: HashSet<&Path> = HashSet::new();
+    let mut prunable_count = 0u64;
+    let mut total_bytes = 0u64;
+
+    for g in gens.iter().filter(|g| g.prunable) {
+        if cancel.is_cancelled() {
+            return Err(CleanerError::Cancelled);
+        }
+        if let Some((dir, name)) = profile_filter
+            && (g.profile_dir != dir || g.profile_name != name)
+        {
+            continue;
+        }
+        prunable_count = prunable_count.saturating_add(1);
+        let Some(target) = g.store_target.as_deref() else {
+            continue;
+        };
+        if kept_targets.contains(target) || !seen_targets.insert(target) {
+            continue;
+        }
+        let (dir_bytes, _) = measure_path_dedup_inodes(target, cancel)?;
+        if dir_bytes > 0 {
+            total_bytes = total_bytes.saturating_add(dir_bytes);
+        } else if target.starts_with("/nix/store")
+            && is_program_in_path("nix-store")
+            && let Some(target_str) = target.to_str()
+            && let Ok(out) = run_command_bounded(
+                "nix-store",
+                &["--query", "--size", target_str],
+                &[],
+                Duration::from_millis(500),
+                64 * 1024,
+            )
+            && out.status.success()
+            && let Ok(sz) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>()
+        {
+            total_bytes = total_bytes.saturating_add(sz);
+        }
+    }
+
+    Ok((total_bytes, prunable_count))
+}
+
+fn parse_flatpak_metadata_refs(content: &str) -> Vec<String> {
+    let mut refs = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        for prefix in ["runtime=", "sdk=", "BaseApp="] {
+            if let Some(val) = trimmed.strip_prefix(prefix) {
+                let r = val.trim();
+                if !r.is_empty() {
+                    refs.push(r.to_string());
+                }
+            }
+        }
+    }
+    refs
+}
+
+fn flatpak_runtime_files_dir(branch_dir: &Path) -> Option<PathBuf> {
+    let active_link = branch_dir.join("active");
+    if let Ok(target) = std::fs::read_link(&active_link) {
+        let candidate = if target.is_relative() {
+            branch_dir.join(&target).join("files")
+        } else {
+            target.join("files")
+        };
+        if is_real_dir(&candidate) {
+            return Some(candidate);
+        }
+    }
+    let Ok(entries) = std::fs::read_dir(branch_dir) else {
+        return None;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path().join("files");
+        if is_real_dir(&p) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Estimates reclaimable `(bytes, count)` for unused Flatpak runtimes under `root` without
+/// walking `repo/objects`, falling back to [`measure_ostree_or_flatpak_summary`] for non-Flatpak
+/// OSTree roots.
+pub fn measure_flatpak_unused_reclaim(
+    root: &Path,
+    cancel: &CancellationToken,
+) -> Result<(u64, u64), CleanerError> {
+    if cancel.is_cancelled() {
+        return Err(CleanerError::Cancelled);
+    }
+    if !is_real_dir(root) {
+        return Ok((0, 0));
+    }
+
+    let runtime_root = root.join("runtime");
+    if !is_real_dir(&runtime_root) {
+        return measure_ostree_or_flatpak_summary(root, cancel);
+    }
+
+    let mut referenced_refs: HashSet<String> = HashSet::new();
+    let app_root = root.join("app");
+    if is_real_dir(&app_root)
+        && let Ok(apps) = std::fs::read_dir(&app_root)
+    {
+        for app_entry in apps.flatten() {
+            let Ok(arches) = std::fs::read_dir(app_entry.path()) else {
+                continue;
+            };
+            for arch_entry in arches.flatten() {
+                let Ok(branches) = std::fs::read_dir(arch_entry.path()) else {
+                    continue;
+                };
+                for branch_entry in branches.flatten() {
+                    let bpath = branch_entry.path();
+                    let meta_path = ["active/metadata", "current/metadata"]
+                        .into_iter()
+                        .map(|rel| bpath.join(rel))
+                        .find(|p| p.is_file());
+                    if let Some(mp) = meta_path
+                        && let Ok(raw) = std::fs::read_to_string(&mp)
+                    {
+                        referenced_refs.extend(parse_flatpak_metadata_refs(&raw));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut unused_bytes = 0u64;
+    let mut unused_count = 0u64;
+    if let Ok(runtimes) = std::fs::read_dir(&runtime_root) {
+        for rt_entry in runtimes.flatten() {
+            if cancel.is_cancelled() {
+                return Err(CleanerError::Cancelled);
+            }
+            let rt_id = rt_entry.file_name().to_string_lossy().into_owned();
+            let Ok(arches) = std::fs::read_dir(rt_entry.path()) else {
+                continue;
+            };
+            for arch_entry in arches.flatten() {
+                let arch = arch_entry.file_name().to_string_lossy().into_owned();
+                let Ok(branches) = std::fs::read_dir(arch_entry.path()) else {
+                    continue;
+                };
+                for branch_entry in branches.flatten() {
+                    let branch = branch_entry.file_name().to_string_lossy().into_owned();
+                    let full_ref = format!("{rt_id}/{arch}/{branch}");
+                    let is_direct_or_ext = referenced_refs.contains(&full_ref)
+                        || referenced_refs.iter().any(|used| {
+                            let Some((used_id, used_rest)) = used.split_once('/') else {
+                                return false;
+                            };
+                            used_rest == format!("{arch}/{branch}")
+                                && rt_id.starts_with(used_id)
+                                && rt_id.as_bytes().get(used_id.len()) == Some(&b'.')
+                        });
+                    if is_direct_or_ext {
+                        continue;
+                    }
+                    if let Some(files_dir) = flatpak_runtime_files_dir(&branch_entry.path()) {
+                        let (bytes, _) = measure_path_dedup_inodes(&files_dir, cancel)?;
+                        unused_bytes = unused_bytes.saturating_add(bytes);
+                        unused_count = unused_count.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+
+    // Add staging tmp bytes from repo/tmp without walking repo/objects.
+    let tmp_dir = root.join("repo").join("tmp");
+    if is_real_dir(&tmp_dir)
+        && let Ok(entries) = std::fs::read_dir(&tmp_dir)
+    {
+        for entry in entries.flatten().take(256) {
+            if let Ok(m) = std::fs::symlink_metadata(entry.path())
+                && !m.file_type().is_symlink()
+                && m.is_file()
+            {
+                unused_bytes = unused_bytes.saturating_add(allocated_file_bytes(&m));
+                unused_count = unused_count.saturating_add(1);
+            }
+        }
+    }
+
+    Ok((unused_bytes, unused_count))
 }
 
 /// Minimum age required for `/var/tmp` entries per the Linux Filesystem Hierarchy Standard (7 days).
@@ -1876,5 +2453,146 @@ mod tests {
             "expected open fd {} in /proc open set: {open_set:?}",
             open_file.display()
         );
+    }
+
+    #[test]
+    fn journal_pacman_flatpak_nix_and_non_overlapping_totals_work() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cancel = CancellationToken::new();
+
+        // 1. Journal >500M cap vs >7d
+        let jdir = tmp.path().join("journal");
+        std::fs::create_dir_all(&jdir).unwrap();
+        let fresh_j = jdir.join("system.journal");
+        std::fs::write(&fresh_j, vec![0u8; 4096]).unwrap();
+        let (cap_bytes, _) = estimate_journal_reclaim(&jdir, None, Some(1024), &cancel).unwrap();
+        assert!(cap_bytes > 0);
+        let (no_excess, _) =
+            estimate_journal_reclaim(&jdir, None, Some(500 * 1024 * 1024), &cancel).unwrap();
+        assert_eq!(no_excess, 0);
+
+        // 2. Pacman paccache -k 2 vs pacman -Sc
+        let pkg_dir = tmp.path().join("pacman/pkg");
+        let db_dir = tmp.path().join("pacman/local");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::create_dir_all(db_dir.join("foo-3.0-1")).unwrap();
+        for (name, age_secs) in [
+            ("foo-1.0-1-x86_64.pkg.tar.zst", 300),
+            ("foo-2.0-1-x86_64.pkg.tar.zst", 200),
+            ("foo-3.0-1-x86_64.pkg.tar.zst", 100),
+        ] {
+            let p = pkg_dir.join(name);
+            std::fs::write(&p, vec![b'a'; 4096]).unwrap();
+            let f = std::fs::File::options().write(true).open(&p).unwrap();
+            let ts = SystemTime::now() - Duration::from_secs(age_secs);
+            f.set_times(std::fs::FileTimes::new().set_modified(ts))
+                .unwrap();
+        }
+        let (pac_keep2_bytes, pac_keep2_files) =
+            estimate_pacman_cache_reclaim(&pkg_dir, None, 2, &cancel).unwrap();
+        assert_eq!(pac_keep2_files, 1);
+        assert!(pac_keep2_bytes > 0);
+        let (pac_sc_bytes, pac_sc_files) =
+            estimate_pacman_cache_reclaim(&pkg_dir, Some(&db_dir), 1, &cancel).unwrap();
+        assert_eq!(pac_sc_files, 2);
+        assert!(pac_sc_bytes > pac_keep2_bytes);
+
+        // 3. Flatpak unused runtime estimate skips used runtimes and repo/objects
+        let fp = tmp.path().join("flatpak");
+        let app_meta = fp.join("app/org.example.App/x86_64/stable/active");
+        std::fs::create_dir_all(&app_meta).unwrap();
+        std::fs::write(
+            app_meta.join("metadata"),
+            "[Application]\nruntime=org.freedesktop.Platform/x86_64/24.08\n",
+        )
+        .unwrap();
+        let used_rt = fp.join("runtime/org.freedesktop.Platform/x86_64/24.08/commit1/files");
+        let unused_rt = fp.join("runtime/org.freedesktop.Platform/x86_64/22.08/commit2/files");
+        let objs = fp.join("repo/objects/ab");
+        for d in [&used_rt, &unused_rt, &objs] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(used_rt.join("lib.so"), vec![1u8; 8192]).unwrap();
+        std::fs::write(unused_rt.join("old.so"), vec![2u8; 4096]).unwrap();
+        std::fs::write(objs.join("deadbeef.file"), vec![3u8; 65_536]).unwrap();
+        let (fp_bytes, fp_cnt) = measure_flatpak_unused_reclaim(&fp, &cancel).unwrap();
+        assert_eq!(fp_cnt, 1);
+        assert!(fp_bytes > 0 && fp_bytes < 16_384);
+
+        // 4. Nix prunable generation estimate
+        let store_old = tmp.path().join("nix/store/aaa-old");
+        let store_kept = tmp.path().join("nix/store/bbb-kept");
+        std::fs::create_dir_all(&store_old).unwrap();
+        std::fs::create_dir_all(&store_kept).unwrap();
+        std::fs::write(store_old.join("bin"), vec![4u8; 4096]).unwrap();
+        std::fs::write(store_kept.join("bin"), vec![5u8; 8192]).unwrap();
+        let gens = vec![
+            NixGenerationEntry {
+                profile_dir: tmp.path().join("profiles"),
+                profile_name: "profile".to_string(),
+                generation: 1,
+                symlink_path: tmp.path().join("profiles/profile-1-link"),
+                store_target: Some(store_old),
+                rank_newest_first: 1,
+                is_latest_n_kept: false,
+                is_current_system: false,
+                is_booted_system: false,
+                is_active_user_profile: false,
+                prunable: true,
+                protection_reasons: Vec::new(),
+            },
+            NixGenerationEntry {
+                profile_dir: tmp.path().join("profiles"),
+                profile_name: "profile".to_string(),
+                generation: 2,
+                symlink_path: tmp.path().join("profiles/profile-2-link"),
+                store_target: Some(store_kept),
+                rank_newest_first: 0,
+                is_latest_n_kept: true,
+                is_current_system: false,
+                is_booted_system: false,
+                is_active_user_profile: false,
+                prunable: false,
+                protection_reasons: Vec::new(),
+            },
+        ];
+        let (nix_bytes, nix_cnt) = measure_nix_prunable_estimate(&gens, None, &cancel).unwrap();
+        assert_eq!(nix_cnt, 1);
+        assert!(nix_bytes > 0);
+
+        // 5. Non-overlapping totals
+        let mk = |id: &str, size_bytes: u64| CleanItem {
+            id: id.to_string(),
+            cleaner_id: "system.linux".to_string(),
+            label: id.to_string(),
+            path: PathBuf::from("/tmp/x"),
+            allowed_root: None,
+            size_bytes,
+            file_count: 1,
+            category: CleanerCategory::System,
+            risk: RiskLevel::Safe,
+            method: CleanMethod::CliCommand {
+                program: "true".to_string(),
+                args: Vec::new(),
+            },
+            selected_by_default: false,
+            requires_elevation: None,
+            active_pids: Vec::new(),
+            activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
+            notes: None,
+        };
+        let total = compute_linux_non_overlapping_bytes(&[
+            mk("system.linux:journalctl", 300),
+            mk("system.linux:journalctl_size", 500),
+            mk("system.linux:paccache", 200),
+            mk("system.linux:pacman", 700),
+            mk("system.linux:nix", 900),
+            mk("system.linux:nix_nh_clean", 900),
+            mk("system.linux:nix_gen_profile_x", 400),
+            mk("system.linux:yay", 50),
+        ]);
+        assert_eq!(total, 500 + 700 + 900 + 50);
     }
 }

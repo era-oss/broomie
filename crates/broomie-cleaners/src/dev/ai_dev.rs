@@ -51,15 +51,9 @@ impl CleanerModule for AiDevCleaner {
                 risk: RiskLevel::Caution,
                 notes: Some("Downloaded HuggingFace model weights and tokenizers"),
             },
-            DevTargetSpec {
-                label: "Ollama Model Blobs",
-                env_overrides: &[("OLLAMA_MODELS", "blobs")],
-                templates: &["~/.ollama/models/blobs"],
-                risk: RiskLevel::Caution,
-                notes: Some(
-                    "Ollama downloaded LLM weight blobs (leaves manifests intact and permanently deletes custom `ollama create` models; prefer `ollama rm`)",
-                ),
-            },
+            // Note: `~/.ollama/models/blobs` is intentionally NOT listed here because
+            // whole-folder FileDelete destroys referenced manifests; orphan Ollama blobs
+            // are safely handled by `AiModelsCleaner` (`dev.ai_models`).
             DevTargetSpec {
                 label: "LM Studio Model Weights",
                 env_overrides: &[],
@@ -159,6 +153,50 @@ impl CleanerModule for AiDevCleaner {
                     "Pretrained PyTorch Hub / torchvision / Whisper checkpoints and Triton/vLLM kernel caches",
                 ),
             },
+            DevTargetSpec {
+                label: "FlashInfer JIT Kernel Cache",
+                env_overrides: &[
+                    ("FLASHINFER_WORKSPACE_BASE", ""),
+                    ("FLASHINFER_CACHE_DIR", ""),
+                ],
+                templates: &[
+                    "$XDG_CACHE_HOME/flashinfer",
+                    "~/.cache/flashinfer",
+                    "~/Library/Caches/flashinfer",
+                    "%LOCALAPPDATA%/flashinfer",
+                ],
+                risk: RiskLevel::Safe,
+                notes: Some("Regenerable FlashInfer compiled CUDA/JIT kernel caches"),
+            },
+            DevTargetSpec {
+                label: "SGLang Cache & Model Artifacts",
+                env_overrides: &[("SGLANG_CACHE_DIR", "")],
+                templates: &[
+                    "$XDG_CACHE_HOME/sglang",
+                    "~/.cache/sglang",
+                    "~/Library/Caches/sglang",
+                    "%LOCALAPPDATA%/sglang/cache",
+                ],
+                risk: RiskLevel::Moderate,
+                notes: Some("SGLang compiled kernels and cached model artifacts"),
+            },
+            DevTargetSpec {
+                label: "Jan Local Model Weights",
+                env_overrides: &[("JAN_DATA_FOLDER", "models")],
+                templates: &[
+                    "~/jan/models",
+                    "~/.jan/models",
+                    "$XDG_DATA_HOME/Jan/data/models",
+                    "~/.local/share/Jan/data/models",
+                    "~/Library/Application Support/Jan/data/models",
+                    "%APPDATA%/Jan/data/models",
+                    "%LOCALAPPDATA%/Jan/data/models",
+                ],
+                risk: RiskLevel::Caution,
+                notes: Some(
+                    "Downloaded local LLM weights in Jan (large re-download required if deleted)",
+                ),
+            },
         ];
 
         scan_dev_targets(
@@ -167,6 +205,9 @@ impl CleanerModule for AiDevCleaner {
             &[
                 "ollama",
                 "vllm",
+                "sglang",
+                "jan",
+                "Jan",
                 "lm-studio",
                 "lms",
                 "llama-server",

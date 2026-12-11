@@ -6,8 +6,13 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+#[cfg(any(target_os = "macos", test))]
+use std::process::Command;
+#[cfg(target_os = "macos")]
+use std::process::Stdio;
+use std::time::Duration;
+#[cfg(target_os = "macos")]
+use std::time::Instant;
 
 use broomie_platform::{OsKind, PlatformProfile, StandardPaths};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -26,17 +31,32 @@ pub const BROOMIE_NO_UPDATE_CHECK_ENV: &str = "BROOMIE_NO_UPDATE_CHECK";
 
 const UPDATE_CHECK_CACHE_FILENAME: &str = "update_check_cache.json";
 const MAX_NOTES_EXCERPT_CHARS: usize = 4096;
+#[cfg(feature = "http-client")]
 const GITHUB_API_TIMEOUT: Duration = Duration::from_secs(20);
+#[cfg(feature = "http-client")]
 const GITHUB_API_MAX_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(feature = "self-update")]
 const UPDATE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_UPDATE_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
-const ALLOWED_UPDATE_HOSTS: &[&str] = &[
+
+/// Allowlisted GitHub Releases & CDN hostnames permitted on every update API or download hop.
+pub const ALLOWED_UPDATE_HOSTS: &[&str] = &[
     "api.github.com",
     "github.com",
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
     "codeload.github.com",
 ];
+
+/// Update stream selected by user configuration or CLI release discovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum UpdateChannel {
+    /// Official non-prerelease GitHub Releases (`/releases/latest`).
+    #[default]
+    Stable,
+    /// Pre-release and stable releases discovered via `/releases?per_page=10`.
+    Beta,
+}
 
 /// Release artifact package target for dual CLI + GUI self-update matching.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -473,6 +493,73 @@ fn excerpt_release_notes(body: Option<&str>) -> Option<String> {
     }
     let trimmed_end = prefix.trim_end();
     Some(format!("{trimmed_end}\n\n..."))
+}
+
+/// Parses GitHub Releases JSON (single release object or releases array) honoring `channel`
+/// (`Stable` filters out `draft`/`prerelease`; `Beta` picks the highest SemVer non-draft release).
+pub fn parse_github_releases_json_for_channel(
+    raw: &str,
+    current_version: &str,
+    target_triple: &str,
+    package: UpdatePackage,
+    channel: UpdateChannel,
+) -> Result<UpdateCheckResult, BroomieError> {
+    let val: serde_json::Value = serde_json::from_str(raw.trim())
+        .map_err(|e| BroomieError::Other(format!("failed to parse GitHub release JSON: {e}")))?;
+    match val {
+        serde_json::Value::Object(ref obj) => {
+            if obj.get("draft").and_then(serde_json::Value::as_bool) == Some(true) {
+                return Err(BroomieError::Other(
+                    "GitHub release is marked as draft".to_string(),
+                ));
+            }
+            if channel == UpdateChannel::Stable
+                && obj.get("prerelease").and_then(serde_json::Value::as_bool) == Some(true)
+            {
+                return Err(BroomieError::Other(
+                    "GitHub release is a prerelease and update_channel is Stable".to_string(),
+                ));
+            }
+            parse_github_release_json_for_package(raw, current_version, target_triple, package)
+        }
+        serde_json::Value::Array(items) => {
+            let mut best: Option<UpdateCheckResult> = None;
+            for item in items {
+                if item.get("draft").and_then(serde_json::Value::as_bool) == Some(true) {
+                    continue;
+                }
+                if channel == UpdateChannel::Stable
+                    && item.get("prerelease").and_then(serde_json::Value::as_bool) == Some(true)
+                {
+                    continue;
+                }
+                let entry_raw = item.to_string();
+                let Ok(parsed) = parse_github_release_json_for_package(
+                    &entry_raw,
+                    current_version,
+                    target_triple,
+                    package,
+                ) else {
+                    continue;
+                };
+                let replace = match &best {
+                    None => true,
+                    Some(prev) => is_newer_version(&prev.latest_version, &parsed.latest_version),
+                };
+                if replace {
+                    best = Some(parsed);
+                }
+            }
+            best.ok_or_else(|| {
+                BroomieError::Other(format!(
+                    "no matching non-draft GitHub releases found for {channel:?} channel"
+                ))
+            })
+        }
+        _ => Err(BroomieError::Other(
+            "expected JSON object or array from GitHub Releases API".to_string(),
+        )),
+    }
 }
 
 /// Parses a GitHub Releases API JSON payload (`/repos/{owner}/{repo}/releases/latest`)
@@ -970,7 +1057,8 @@ fn sanitize_etag_header(etag: Option<&str>) -> Option<String> {
         .map(ToString::to_string)
 }
 
-/// Parses HTTP status code, headers, and body returned by `curl` into [`ConditionalReleaseFetch`].
+/// Parses HTTP status code, headers, and body returned by the HTTP client into
+/// [`ConditionalReleaseFetch`].
 pub fn interpret_github_http_response(
     status_code: u16,
     raw_headers: &str,
@@ -981,17 +1069,43 @@ pub fn interpret_github_http_response(
     prior_etag: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<ConditionalReleaseFetch, BroomieError> {
+    interpret_github_http_response_for_channel(
+        status_code,
+        raw_headers,
+        body,
+        current_version,
+        target_triple,
+        package,
+        UpdateChannel::Stable,
+        prior_etag,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn interpret_github_http_response_for_channel(
+    status_code: u16,
+    raw_headers: &str,
+    body: &str,
+    current_version: &str,
+    target_triple: &str,
+    package: UpdatePackage,
+    channel: UpdateChannel,
+    prior_etag: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<ConditionalReleaseFetch, BroomieError> {
     let headers = parse_last_http_headers(raw_headers);
     match status_code {
         304 => Ok(ConditionalReleaseFetch::NotModified {
             etag: headers.etag.or_else(|| sanitize_etag_header(prior_etag)),
         }),
         200..=299 => {
-            let mut result = parse_github_release_json_for_package(
+            let mut result = parse_github_releases_json_for_channel(
                 body,
                 current_version,
                 target_triple,
                 package,
+                channel,
             )?;
             result.etag = headers.etag;
             Ok(ConditionalReleaseFetch::Fresh {
@@ -1030,7 +1144,7 @@ pub fn interpret_github_http_response(
                 "GitHub release check returned error HTTP status"
             );
             Err(BroomieError::CommandFailed {
-                program: "curl".to_string(),
+                program: "http".to_string(),
                 reason: format!("GitHub release check returned HTTP {status_code}"),
             })
         }
@@ -1044,147 +1158,103 @@ pub fn interpret_github_http_response(
                 "GitHub release check returned error HTTP status"
             );
             Err(BroomieError::CommandFailed {
-                program: "curl".to_string(),
+                program: "http".to_string(),
                 reason: format!("GitHub release check returned HTTP {other}"),
             })
         }
     }
 }
 
-fn run_curl_conditional_github_api(
+#[cfg(feature = "http-client")]
+fn format_http_headers(headers: &[(String, String)]) -> String {
+    let mut out = String::from("HTTP/1.1 200 OK\r\n");
+    for (k, v) in headers {
+        out.push_str(k);
+        out.push_str(": ");
+        out.push_str(v);
+        out.push_str("\r\n");
+    }
+    out
+}
+
+#[cfg(feature = "http-client")]
+fn map_http_err(err: broomie_platform::http::HttpClientError) -> BroomieError {
+    match err {
+        broomie_platform::http::HttpClientError::Cancelled => BroomieError::Cancelled,
+        broomie_platform::http::HttpClientError::Io(io_err) => BroomieError::Io(io_err),
+        other => BroomieError::CommandFailed {
+            program: "http".to_string(),
+            reason: other.to_string(),
+        },
+    }
+}
+
+#[cfg(feature = "http-client")]
+fn run_http_conditional_github_api(
     url: &str,
     if_none_match: Option<&str>,
     timeout: Duration,
 ) -> Result<(u16, String, String), BroomieError> {
-    let hdr_file = tempfile::NamedTempFile::new()?;
-    let hdr_path = hdr_file.path().to_string_lossy().into_owned();
-    let mut args = vec![
-        "-sS".to_string(),
-        "-L".to_string(),
-        "--proto".to_string(),
-        "=https".to_string(),
-        "--proto-redir".to_string(),
-        "=https".to_string(),
-        "--connect-timeout".to_string(),
-        "10".to_string(),
-        "--retry".to_string(),
-        "2".to_string(),
-        "--retry-delay".to_string(),
-        "1".to_string(),
-        "--globoff".to_string(),
-        "--max-time".to_string(),
-        "15".to_string(),
-        "-D".to_string(),
-        hdr_path,
-        "-w".to_string(),
-        "\n%{http_code}".to_string(),
-        "-H".to_string(),
-        "Accept: application/vnd.github+json".to_string(),
-        "-H".to_string(),
-        "X-GitHub-Api-Version: 2022-11-28".to_string(),
-        "-H".to_string(),
-        "User-Agent: broomie".to_string(),
+    let mut headers = vec![
+        (
+            "Accept".to_string(),
+            "application/vnd.github+json".to_string(),
+        ),
+        ("X-GitHub-Api-Version".to_string(), "2022-11-28".to_string()),
     ];
     if let Some(etag) = sanitize_etag_header(if_none_match) {
-        args.push("-H".to_string());
-        args.push(format!("If-None-Match: {etag}"));
+        headers.push(("If-None-Match".to_string(), etag));
     } else {
-        args.push("-H".to_string());
-        args.push("Cache-Control: no-cache".to_string());
-    }
-    args.push("--".to_string());
-    args.push(url.to_string());
-
-    let mut child = Command::new("curl")
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| BroomieError::CommandFailed {
-            program: "curl".to_string(),
-            reason: e.to_string(),
-        })?;
-
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let started = Instant::now();
-
-    let (status, stdout_bytes, stderr_bytes, overflowed) = std::thread::scope(|scope| {
-        let out_h = scope.spawn(move || read_bounded_bytes(stdout_pipe, GITHUB_API_MAX_BYTES));
-        let err_h = scope.spawn(move || read_bounded_bytes(stderr_pipe, 64 * 1024));
-        let wait_res = loop {
-            if started.elapsed() >= timeout {
-                if let Err(err) = child.kill() {
-                    tracing::debug!(%err, "failed killing timed-out curl release check");
-                }
-                if let Err(err) = child.wait() {
-                    tracing::debug!(%err, "failed reaping timed-out curl release check");
-                }
-                break Err(BroomieError::CommandFailed {
-                    program: "curl".to_string(),
-                    reason: format!("timed out after {}s", timeout.as_secs()),
-                });
-            }
-            match child.try_wait() {
-                Ok(Some(st)) => break Ok(st),
-                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-                Err(e) => {
-                    break Err(BroomieError::CommandFailed {
-                        program: "curl".to_string(),
-                        reason: e.to_string(),
-                    });
-                }
-            }
-        };
-        let (out, over) = out_h.join().unwrap_or_default();
-        let (err, _) = err_h.join().unwrap_or_default();
-        (wait_res, out, err, over)
-    });
-
-    let status = status?;
-    if overflowed {
-        return Err(BroomieError::CommandFailed {
-            program: "curl".to_string(),
-            reason: format!("output exceeded {GITHUB_API_MAX_BYTES} byte limit"),
-        });
-    }
-    if !status.success() {
-        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
-        return Err(BroomieError::CommandFailed {
-            program: "curl".to_string(),
-            reason: if stderr.is_empty() {
-                format!("exited with status {status}")
-            } else {
-                stderr
-            },
-        });
+        headers.push(("Cache-Control".to_string(), "no-cache".to_string()));
     }
 
-    let raw_out = String::from_utf8_lossy(&stdout_bytes);
-    let trimmed_out = raw_out.trim_end_matches(['\r', '\n']);
-    let (body, code_str) = match trimmed_out.rsplit_once('\n') {
-        Some((b, c)) => (b.to_string(), c.trim()),
-        None => (String::new(), trimmed_out.trim()),
-    };
-    let http_code = code_str.parse::<u16>().map_err(|_| {
-        BroomieError::Other(format!(
-            "unexpected HTTP status line from curl release check: `{code_str}`"
-        ))
-    })?;
-    let raw_headers = std::fs::read_to_string(hdr_file.path()).unwrap_or_default();
-    Ok((http_code, raw_headers, body))
+    let mut opts = broomie_platform::http::HttpRequestOptions::get(url);
+    opts.headers = headers;
+    opts.timeout = timeout.min(Duration::from_secs(15));
+    opts.connect_timeout = Some(Duration::from_secs(10));
+    opts.max_response_bytes = GITHUB_API_MAX_BYTES as u64;
+    opts.max_redirects = 5;
+    opts.https_only = true;
+    opts.ssrf_policy = broomie_platform::http::SsrfPolicy::public_only();
+    opts.allowed_redirect_hosts = Some(
+        ALLOWED_UPDATE_HOSTS
+            .iter()
+            .map(|h| (*h).to_string())
+            .collect(),
+    );
+    opts.user_agent = Some("broomie".to_string());
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let resp = broomie_platform::http::execute(&opts, &cancel).map_err(map_http_err)?;
+    let raw_headers = format_http_headers(&resp.headers);
+    let body = String::from_utf8_lossy(&resp.body).into_owned();
+    Ok((resp.status, raw_headers, body))
 }
 
-fn fetch_github_release_conditional(
+#[cfg(not(feature = "http-client"))]
+fn run_http_conditional_github_api(
+    _url: &str,
+    _if_none_match: Option<&str>,
+    _timeout: Duration,
+) -> Result<(u16, String, String), BroomieError> {
+    Err(BroomieError::Other(
+        "http-client feature is disabled in read-only build".to_string(),
+    ))
+}
+
+fn fetch_github_release_conditional_for_channel(
     repo: &str,
     current_version: &str,
     profile: &PlatformProfile,
     package: UpdatePackage,
+    channel: UpdateChannel,
     if_none_match: Option<&str>,
 ) -> Result<ConditionalReleaseFetch, BroomieError> {
     let slug = validate_github_repo_slug(repo)?;
-    let url = format!("https://api.github.com/repos/{slug}/releases/latest");
+    let url = match channel {
+        UpdateChannel::Stable => format!("https://api.github.com/repos/{slug}/releases/latest"),
+        UpdateChannel::Beta => format!("https://api.github.com/repos/{slug}/releases?per_page=10"),
+    };
     validate_https_url(&url, "release API")?;
     let triple = host_dist_target_triple(profile).ok_or_else(|| {
         BroomieError::Other(format!(
@@ -1192,8 +1262,9 @@ fn fetch_github_release_conditional(
             profile.arch
         ))
     })?;
+    #[cfg(feature = "http-client")]
     let (http_code, raw_headers, body) =
-        match run_curl_conditional_github_api(&url, if_none_match, GITHUB_API_TIMEOUT) {
+        match run_http_conditional_github_api(&url, if_none_match, GITHUB_API_TIMEOUT) {
             Ok(res) => res,
             Err(err) => {
                 let os_errno = if let BroomieError::Io(ref io_err) = err {
@@ -1212,20 +1283,24 @@ fn fetch_github_release_conditional(
                 return Err(err);
             }
         };
-    interpret_github_http_response(
+    #[cfg(not(feature = "http-client"))]
+    let (http_code, raw_headers, body) =
+        run_http_conditional_github_api(&url, if_none_match, Duration::from_secs(20))?;
+    interpret_github_http_response_for_channel(
         http_code,
         &raw_headers,
         &body,
         current_version,
         triple,
         package,
+        channel,
         if_none_match,
         Utc::now(),
     )
 }
 
-/// Strictly read-only GitHub Releases latest-version check using bounded `curl`
-/// (`--connect-timeout 10 --retry 2 --retry-delay 1`) targeting [`UpdatePackage::Cli`].
+/// Strictly read-only GitHub Releases latest-version check using pure-Rust `broomie_platform::http`
+/// targeting [`UpdatePackage::Cli`] on [`UpdateChannel::Stable`].
 pub fn check_github_release(
     repo: &str,
     current_version: &str,
@@ -1234,14 +1309,39 @@ pub fn check_github_release(
     check_github_release_for_package(repo, current_version, profile, UpdatePackage::Cli)
 }
 
-/// Strictly read-only GitHub Releases latest-version check for `package` (`Cli` or `Gui`).
+/// Strictly read-only GitHub Releases latest-version check for `package` (`Cli` or `Gui`)
+/// on [`UpdateChannel::Stable`].
 pub fn check_github_release_for_package(
     repo: &str,
     current_version: &str,
     profile: &PlatformProfile,
     package: UpdatePackage,
 ) -> Result<UpdateCheckResult, BroomieError> {
-    match fetch_github_release_conditional(repo, current_version, profile, package, None)? {
+    check_github_release_for_channel(
+        repo,
+        current_version,
+        profile,
+        package,
+        UpdateChannel::Stable,
+    )
+}
+
+/// Strictly read-only GitHub Releases check for `(package, channel)`.
+pub fn check_github_release_for_channel(
+    repo: &str,
+    current_version: &str,
+    profile: &PlatformProfile,
+    package: UpdatePackage,
+    channel: UpdateChannel,
+) -> Result<UpdateCheckResult, BroomieError> {
+    match fetch_github_release_conditional_for_channel(
+        repo,
+        current_version,
+        profile,
+        package,
+        channel,
+        None,
+    )? {
         ConditionalReleaseFetch::Fresh { result } => Ok(*result),
         ConditionalReleaseFetch::NotModified { .. } => Err(BroomieError::Other(
             "unexpected HTTP 304 without If-None-Match header".to_string(),
@@ -1255,12 +1355,19 @@ struct UpdateCheckCacheStore {
     entries: BTreeMap<String, UpdateCheckResult>,
 }
 
-fn cache_entry_key(package: UpdatePackage, repo: &str) -> String {
+fn cache_entry_key_for_channel(
+    package: UpdatePackage,
+    repo: &str,
+    channel: UpdateChannel,
+) -> String {
     let pkg = match package {
         UpdatePackage::Cli => "cli",
         UpdatePackage::Gui => "gui",
     };
-    format!("{pkg}:{}", repo.trim())
+    match channel {
+        UpdateChannel::Stable => format!("{pkg}:{}", repo.trim()),
+        UpdateChannel::Beta => format!("{pkg}:{}:beta", repo.trim()),
+    }
 }
 
 fn is_env_truthy(var_name: &str) -> bool {
@@ -1277,15 +1384,16 @@ pub fn update_check_cache_path(paths: &StandardPaths) -> PathBuf {
     paths.state_dir.join(UPDATE_CHECK_CACHE_FILENAME)
 }
 
-fn load_cached_update_entry_any_age(
+fn load_cached_update_entry_any_age_for_channel(
     paths: &StandardPaths,
     repo: &str,
     package: UpdatePackage,
+    channel: UpdateChannel,
 ) -> Option<UpdateCheckResult> {
     let cache_path = update_check_cache_path(paths);
     let raw = std::fs::read_to_string(&cache_path).ok()?;
     let store: UpdateCheckCacheStore = serde_json::from_str(&raw).ok()?;
-    let key = cache_entry_key(package, repo);
+    let key = cache_entry_key_for_channel(package, repo, channel);
     store.entries.get(&key).cloned()
 }
 
@@ -1298,7 +1406,25 @@ pub fn load_cached_update_check(
     package: UpdatePackage,
     now: DateTime<Utc>,
 ) -> Option<UpdateCheckResult> {
-    let mut entry = load_cached_update_entry_any_age(paths, repo, package)?;
+    load_cached_update_check_for_channel(
+        paths,
+        repo,
+        current_version,
+        package,
+        UpdateChannel::Stable,
+        now,
+    )
+}
+
+fn load_cached_update_check_for_channel(
+    paths: &StandardPaths,
+    repo: &str,
+    current_version: &str,
+    package: UpdatePackage,
+    channel: UpdateChannel,
+    now: DateTime<Utc>,
+) -> Option<UpdateCheckResult> {
+    let mut entry = load_cached_update_entry_any_age_for_channel(paths, repo, package, channel)?;
 
     if strip_v_prefix(&entry.current_version) != strip_v_prefix(current_version) {
         return None;
@@ -1324,6 +1450,16 @@ pub fn save_cached_update_check(
     package: UpdatePackage,
     result: &UpdateCheckResult,
 ) -> Result<(), BroomieError> {
+    save_cached_update_check_for_channel(paths, repo, package, UpdateChannel::Stable, result)
+}
+
+fn save_cached_update_check_for_channel(
+    paths: &StandardPaths,
+    repo: &str,
+    package: UpdatePackage,
+    channel: UpdateChannel,
+    result: &UpdateCheckResult,
+) -> Result<(), BroomieError> {
     let cache_path = update_check_cache_path(paths);
     let parent = cache_path
         .parent()
@@ -1336,7 +1472,7 @@ pub fn save_cached_update_check(
         Err(_) => UpdateCheckCacheStore::default(),
     };
 
-    let key = cache_entry_key(package, repo);
+    let key = cache_entry_key_for_channel(package, repo, channel);
     store.entries.insert(key, result.clone());
 
     let serialized = serde_json::to_vec_pretty(&store)
@@ -1359,17 +1495,46 @@ pub fn check_github_release_cached(
     package: UpdatePackage,
     force: bool,
 ) -> Result<UpdateCheckResult, BroomieError> {
+    check_github_release_cached_for_channel(
+        paths,
+        repo,
+        current_version,
+        profile,
+        package,
+        UpdateChannel::Stable,
+        force,
+    )
+}
+
+/// Channel-aware variant of [`check_github_release_cached`].
+pub fn check_github_release_cached_for_channel(
+    paths: &StandardPaths,
+    repo: &str,
+    current_version: &str,
+    profile: &PlatformProfile,
+    package: UpdatePackage,
+    channel: UpdateChannel,
+    force: bool,
+) -> Result<UpdateCheckResult, BroomieError> {
     let no_update_check = is_env_truthy(BROOMIE_NO_UPDATE_CHECK_ENV);
-    check_github_release_cached_conditional_with(
+    check_github_release_cached_conditional_with_channel(
         paths,
         repo,
         current_version,
         package,
+        channel,
         force,
         no_update_check,
         Utc::now(),
         |prior_etag| {
-            fetch_github_release_conditional(repo, current_version, profile, package, prior_etag)
+            fetch_github_release_conditional_for_channel(
+                repo,
+                current_version,
+                profile,
+                package,
+                channel,
+                prior_etag,
+            )
         },
     )
 }
@@ -1388,8 +1553,43 @@ fn check_github_release_cached_conditional_with<F>(
 where
     F: FnOnce(Option<&str>) -> Result<ConditionalReleaseFetch, BroomieError>,
 {
+    check_github_release_cached_conditional_with_channel(
+        paths,
+        repo,
+        current_version,
+        package,
+        UpdateChannel::Stable,
+        force,
+        no_update_check,
+        now,
+        fetch_fn,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_github_release_cached_conditional_with_channel<F>(
+    paths: &StandardPaths,
+    repo: &str,
+    current_version: &str,
+    package: UpdatePackage,
+    channel: UpdateChannel,
+    force: bool,
+    no_update_check: bool,
+    now: DateTime<Utc>,
+    fetch_fn: F,
+) -> Result<UpdateCheckResult, BroomieError>
+where
+    F: FnOnce(Option<&str>) -> Result<ConditionalReleaseFetch, BroomieError>,
+{
     if !force {
-        if let Some(cached) = load_cached_update_check(paths, repo, current_version, package, now) {
+        if let Some(cached) = load_cached_update_check_for_channel(
+            paths,
+            repo,
+            current_version,
+            package,
+            channel,
+            now,
+        ) {
             return Ok(cached);
         }
 
@@ -1413,7 +1613,7 @@ where
         }
     }
 
-    let prior_entry = load_cached_update_entry_any_age(paths, repo, package);
+    let prior_entry = load_cached_update_entry_any_age_for_channel(paths, repo, package, channel);
     let prior_etag = prior_entry
         .as_ref()
         .and_then(|e| sanitize_etag_header(e.etag.as_deref()));
@@ -1443,7 +1643,7 @@ where
     result.from_cache = false;
     result.next_check_at = Some(now + interval);
 
-    if let Err(err) = save_cached_update_check(paths, repo, package, &result) {
+    if let Err(err) = save_cached_update_check_for_channel(paths, repo, package, channel, &result) {
         let os_errno = if let BroomieError::Io(ref io_err) = err {
             io_err.raw_os_error()
         } else {
@@ -1520,6 +1720,7 @@ pub(crate) fn validate_https_url(url: &str, label: &str) -> Result<(), BroomieEr
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn run_bounded_binary_command(
     program: &str,
     args: &[&str],
@@ -1596,6 +1797,7 @@ pub(crate) fn run_bounded_binary_command(
     Ok(stdout_bytes)
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn read_bounded_bytes(pipe: Option<impl Read>, max_bytes: usize) -> (Vec<u8>, bool) {
     let Some(mut reader) = pipe else {
         return (Vec::new(), false);
@@ -2087,80 +2289,93 @@ pub fn apply_github_release_update_for_package(
         .or_else(|| asset_url.rsplit('/').next().filter(|s| !s.is_empty()))
         .ok_or_else(|| BroomieError::Other("update check result missing asset name".to_string()))?;
 
-    let checksum_bytes = run_bounded_binary_command(
-        "curl",
-        &[
-            "-fsSL",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--globoff",
-            "--max-time",
-            "30",
-            "-H",
-            "User-Agent: broomie",
-            sha256_url,
-        ],
-        Duration::from_secs(35),
-        1024 * 1024,
-    )?;
-    let checksum_text = String::from_utf8_lossy(&checksum_bytes);
-    let expected_sha256 = parse_sha256_checksum(&checksum_text, asset_name).ok_or_else(|| {
+    #[cfg(not(feature = "self-update"))]
+    {
+        let _ = (&asset_name, &asset_url, &sha256_url, &package);
+        Err(BroomieError::Other(
+            "self-update feature is disabled in read-only build".to_string(),
+        ))
+    }
+
+    #[cfg(feature = "self-update")]
+    {
+        let cancel = tokio_util::sync::CancellationToken::new();
+
+        let mut sha_opts = broomie_platform::http::HttpRequestOptions::get(sha256_url);
+        sha_opts.timeout = Duration::from_secs(30);
+        sha_opts.connect_timeout = Some(Duration::from_secs(10));
+        sha_opts.max_response_bytes = 1024 * 1024;
+        sha_opts.max_redirects = 5;
+        sha_opts.https_only = true;
+        sha_opts.ssrf_policy = broomie_platform::http::SsrfPolicy::public_only();
+        sha_opts.user_agent = Some("broomie".to_string());
+
+        let checksum_resp =
+            broomie_platform::http::execute(&sha_opts, &cancel).map_err(map_http_err)?;
+        if !(200..300).contains(&checksum_resp.status) {
+            return Err(BroomieError::CommandFailed {
+                program: "http".to_string(),
+                reason: format!("checksum fetch returned HTTP {}", checksum_resp.status),
+            });
+        }
+        let checksum_text = String::from_utf8_lossy(&checksum_resp.body);
+        let expected_sha256 = parse_sha256_checksum(&checksum_text, asset_name).ok_or_else(|| {
         BroomieError::Other(format!(
             "checksum document at `{sha256_url}` did not contain a valid SHA-256 digest for `{asset_name}`"
         ))
     })?;
 
-    let archive_bytes = run_bounded_binary_command(
-        "curl",
-        &[
-            "-fsSL",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--globoff",
-            "--max-time",
-            "115",
-            "-H",
-            "User-Agent: broomie",
-            asset_url,
-        ],
-        UPDATE_DOWNLOAD_TIMEOUT,
-        MAX_UPDATE_ARCHIVE_BYTES,
-    )?;
+        let mut asset_opts = broomie_platform::http::HttpRequestOptions::get(asset_url);
+        asset_opts.timeout = UPDATE_DOWNLOAD_TIMEOUT;
+        asset_opts.connect_timeout = Some(Duration::from_secs(15));
+        asset_opts.max_response_bytes = MAX_UPDATE_ARCHIVE_BYTES as u64;
+        asset_opts.max_redirects = 5;
+        asset_opts.https_only = true;
+        asset_opts.ssrf_policy = broomie_platform::http::SsrfPolicy::public_only();
+        asset_opts.user_agent = Some("broomie".to_string());
 
-    if !verify_sha256_bytes(&archive_bytes, &expected_sha256) {
-        let actual = sha256_hex(&archive_bytes);
-        return Err(BroomieError::Other(format!(
-            "SHA-256 verification failed for `{asset_name}`: expected {expected_sha256}, got {actual}"
-        )));
+        let archive_resp =
+            broomie_platform::http::execute(&asset_opts, &cancel).map_err(map_http_err)?;
+        if !(200..300).contains(&archive_resp.status) {
+            return Err(BroomieError::CommandFailed {
+                program: "http".to_string(),
+                reason: format!("archive download returned HTTP {}", archive_resp.status),
+            });
+        }
+        let archive_bytes = archive_resp.body;
+
+        if !verify_sha256_bytes(&archive_bytes, &expected_sha256) {
+            let actual = sha256_hex(&archive_bytes);
+            return Err(BroomieError::Other(format!(
+                "SHA-256 verification failed for `{asset_name}`: expected {expected_sha256}, got {actual}"
+            )));
+        }
+
+        let expected_bin = package.binary_name();
+        let binary_bytes =
+            extract_binary_from_archive_bytes(&archive_bytes, asset_name, expected_bin)?;
+        let (staged_bytes, macos_signing_outcome, tcc_regrant_hint) =
+            crate::update_install::prepare_standalone_binary_for_swap(
+                &binary_bytes,
+                current_exe,
+                expected_bin,
+            )?;
+        let backup_path = atomic_swap_binary_with_rollback(&staged_bytes, current_exe)?;
+
+        Ok(UpdateApplyResult {
+            previous_version: info.current_version.clone(),
+            new_version: info.latest_version.clone(),
+            binary_path: current_exe.to_path_buf(),
+            sha256_verified: expected_sha256,
+            backup_path,
+            method: crate::update_install::UpdateMethod::BinarySwap,
+            restart_required: true,
+            relaunch_path: Some(current_exe.to_path_buf()),
+            pending_installer: None,
+            macos_signing_outcome,
+            tcc_regrant_hint,
+        })
     }
-
-    let expected_bin = package.binary_name();
-    let binary_bytes = extract_binary_from_archive_bytes(&archive_bytes, asset_name, expected_bin)?;
-    let (staged_bytes, macos_signing_outcome, tcc_regrant_hint) =
-        crate::update_install::prepare_standalone_binary_for_swap(
-            &binary_bytes,
-            current_exe,
-            expected_bin,
-        )?;
-    let backup_path = atomic_swap_binary_with_rollback(&staged_bytes, current_exe)?;
-
-    Ok(UpdateApplyResult {
-        previous_version: info.current_version.clone(),
-        new_version: info.latest_version.clone(),
-        binary_path: current_exe.to_path_buf(),
-        sha256_verified: expected_sha256,
-        backup_path,
-        method: crate::update_install::UpdateMethod::BinarySwap,
-        restart_required: true,
-        relaunch_path: Some(current_exe.to_path_buf()),
-        pending_installer: None,
-        macos_signing_outcome,
-        tcc_regrant_hint,
-    })
 }
 
 #[cfg(test)]

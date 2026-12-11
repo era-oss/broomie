@@ -1,5 +1,5 @@
 [files]
-extend-exclude = ["target/**", "CHANGELOG.md"]
+extend-exclude = ["target/**", "CHANGELOG.md", "crates/broomie-i18n/locales/**"]
 
 [default.extend-words]
 ratatui = "ratatui"
@@ -29,3 +29,6 @@ paeth = "paeth"
 Vai = "Vai"
 lokale = "lokale"
 Paket = "Paket"
+tio = "tio"
+Espace = "Espace"
+fre = "fre"

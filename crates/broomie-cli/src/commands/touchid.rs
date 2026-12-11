@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use broomie_core::platform::{
-    ElevationCredential, ElevationExecOutcome, ElevationPassword, ElevationPlan, ElevationRunner,
-    OsKind, PlatformProfile, PrivilegeLevel,
+    ElevationCredential, ElevationExecOutcome, ElevationPlan, ElevationRunner, OsKind,
+    PlatformProfile, PrivilegeLevel,
 };
 use broomie_core::{
     CoreBackend, TouchIdStatus, build_touchid_elevation_plan, inspect_touchid_status_at,
@@ -15,12 +15,14 @@ use miette::{IntoDiagnostic, miette};
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{TouchIdAction, TouchIdArgs};
-use crate::commands::{ConfirmPolicy, PasswordPolicy};
-use crate::output::write_json;
+use crate::commands::{
+    ConfirmPolicy, ElevationAttempt, ElevationRetryConfig, ElevationRetryOutcome, PasswordPolicy,
+    execute_with_elevation_retries, os_kind_short,
+};
+use crate::output::{CliExitError, cli_tr, cli_tr_fmt, write_json};
 
 const DEFAULT_SUDO_LOCAL_PATH: &str = "/etc/pam.d/sudo_local";
 const DEFAULT_LEGACY_SUDO_PATH: &str = "/etc/pam.d/sudo";
-const MAX_AUTH_ATTEMPTS: usize = 3;
 const ELEVATION_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,6 +50,7 @@ pub struct TouchIdActionOutput {
 /// Runs `broomie touchid [status|enable|disable]`.
 pub async fn run_touchid(
     args: TouchIdArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     password_policy: &PasswordPolicy,
@@ -56,6 +59,7 @@ pub async fn run_touchid(
 ) -> miette::Result<()> {
     run_touchid_at(
         args,
+        json,
         backend,
         confirm,
         password_policy,
@@ -71,6 +75,7 @@ pub async fn run_touchid(
 #[allow(clippy::too_many_arguments)]
 pub async fn run_touchid_at(
     args: TouchIdArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     password_policy: &PasswordPolicy,
@@ -86,9 +91,9 @@ pub async fn run_touchid_at(
         TouchIdAction::Status => {
             let status = inspect_touchid_status_at(&profile, sudo_local_path, legacy_sudo_path);
             let note = (!status.supported_os).then(|| {
-                format!(
-                    "Touch ID for sudo is macOS-only (current host OS: {:?}).",
-                    profile.os
+                cli_tr_fmt(
+                    "cli.touchid.unsupported_note",
+                    &[("os", os_kind_short(&profile.os))],
                 )
             });
             let output = TouchIdStatusOutput {
@@ -96,7 +101,7 @@ pub async fn run_touchid_at(
                 status,
                 note,
             };
-            if args.json {
+            if json {
                 return write_json(out, &output);
             }
             write_status_human(out, &output)
@@ -104,11 +109,23 @@ pub async fn run_touchid_at(
         TouchIdAction::Enable | TouchIdAction::Disable => {
             let enable = matches!(action, TouchIdAction::Enable);
             let action_name = if enable { "enable" } else { "disable" };
+            let action_verb = if enable {
+                cli_tr("cli.touchid.action_enable")
+            } else {
+                cli_tr("cli.touchid.action_disable")
+            };
+            let action_done = if enable {
+                cli_tr("cli.touchid.action_done_enable")
+            } else {
+                cli_tr("cli.touchid.action_done_disable")
+            };
 
             if args.password_stdin && !args.yes && !args.dry_run {
-                return Err(miette!(
-                    "--password-stdin requires -y/--yes because stdin is consumed for the password"
-                ));
+                return Err(CliExitError::usage(
+                    "usage_error",
+                    cli_tr("cli.common.pass_stdin_requires_y"),
+                )
+                .into());
             }
 
             if !matches!(profile.os, OsKind::MacOs { .. }) {
@@ -122,12 +139,12 @@ pub async fn run_touchid_at(
                     diff: None,
                     command: None,
                     target_command: None,
-                    message: format!(
-                        "Touch ID for sudo is macOS-only (current host OS: {:?}); no changes applied.",
-                        profile.os
+                    message: cli_tr_fmt(
+                        "cli.touchid.unsupported_msg",
+                        &[("os", os_kind_short(&profile.os))],
                     ),
                 };
-                if args.json {
+                if json {
                     return write_json(out, &output);
                 }
                 return write_action_human(out, &output);
@@ -138,8 +155,14 @@ pub async fn run_touchid_at(
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
                 Err(err) => {
                     return Err(miette!(
-                        "refusing to modify {}: failed to read existing PAM file ({err})",
-                        sudo_local_path.display()
+                        "{}",
+                        cli_tr_fmt(
+                            "cli.touchid.pam_read_failed",
+                            &[
+                                ("path", &sudo_local_path.display().to_string()),
+                                ("error", &err.to_string()),
+                            ],
+                        )
                     ));
                 }
             };
@@ -149,10 +172,8 @@ pub async fn run_touchid_at(
                 &rendered,
                 sudo_local_path,
             );
-            let plan =
-                build_touchid_elevation_plan(&profile, enable, &rendered).ok_or_else(|| {
-                    miette!("unable to construct Touch ID elevation plan on this host profile")
-                })?;
+            let plan = build_touchid_elevation_plan(&profile, enable, &rendered)
+                .ok_or_else(|| miette!("{}", cli_tr("cli.touchid.plan_failed")))?;
             let command_preview = plan.display_command();
             let target_command = plan.display_target_command();
 
@@ -167,25 +188,37 @@ pub async fn run_touchid_at(
                     diff: Some(diff),
                     command: Some(command_preview),
                     target_command: Some(target_command),
-                    message: format!(
-                        "Dry-run preview: would {action_name} Touch ID for sudo in {}.",
-                        sudo_local_path.display()
+                    message: cli_tr_fmt(
+                        "cli.touchid.dry_run_msg",
+                        &[
+                            ("verb", action_verb),
+                            ("path", &sudo_local_path.display().to_string()),
+                        ],
                     ),
                 };
-                if args.json {
+                if json {
                     return write_json(out, &output);
                 }
                 return write_action_human(out, &output);
             }
 
             if !args.yes {
-                let prompt = format!(
-                    "Proceed to {action_name} Touch ID for sudo in {} (`{}`)? [Admin Required]",
-                    sudo_local_path.display(),
-                    target_command
+                let prompt = cli_tr_fmt(
+                    "cli.touchid.confirm_prompt",
+                    &[
+                        ("verb", action_verb),
+                        ("path", &sudo_local_path.display().to_string()),
+                        ("cmd", &target_command),
+                    ],
                 );
-                if !confirm.confirm_action(&prompt, &format!("touchid {action_name}"))? {
-                    return Err(miette!("touchid {action_name} aborted by user"));
+                let confirm_action =
+                    cli_tr_fmt("cli.touchid.confirm_action", &[("verb", action_verb)]);
+                if !confirm.confirm_action(&prompt, &confirm_action)? {
+                    return Err(CliExitError::cancelled(cli_tr_fmt(
+                        "cli.touchid.aborted",
+                        &[("verb", action_verb)],
+                    ))
+                    .into());
                 }
             }
 
@@ -197,7 +230,7 @@ pub async fn run_touchid_at(
                     &plan,
                     args.elevate,
                     args.password_stdin,
-                    action_name,
+                    action_verb,
                 )
                 .await?;
             } else {
@@ -208,7 +241,13 @@ pub async fn run_touchid_at(
                 )
                 .await?;
                 if outcome != ElevationExecOutcome::Succeeded {
-                    return Err(miette!("failed to {action_name} Touch ID: {outcome:?}"));
+                    return Err(miette!(
+                        "{}",
+                        cli_tr_fmt(
+                            "cli.touchid.failed",
+                            &[("verb", action_verb), ("error", &format!("{outcome:?}"))],
+                        )
+                    ));
                 }
             }
 
@@ -222,12 +261,15 @@ pub async fn run_touchid_at(
                 diff: Some(diff),
                 command: Some(command_preview),
                 target_command: Some(target_command),
-                message: format!(
-                    "Successfully updated {} ({action_name}d Touch ID for sudo).",
-                    sudo_local_path.display()
+                message: cli_tr_fmt(
+                    "cli.touchid.success_msg",
+                    &[
+                        ("path", &sudo_local_path.display().to_string()),
+                        ("done", action_done),
+                    ],
                 ),
             };
-            if args.json {
+            if json {
                 return write_json(out, &output);
             }
             write_action_human(out, &output)
@@ -256,120 +298,63 @@ async fn execute_elevated_touchid_plan(
     password_stdin_flag: bool,
     action_name: &str,
 ) -> miette::Result<()> {
-    if !profile.supports_password_elevation() {
-        let outcome = run_plan_blocking(
-            Arc::clone(runner),
-            plan.clone(),
-            ElevationCredential::NativePrompt,
-        )
-        .await?;
-        return match outcome {
-            ElevationExecOutcome::Succeeded => Ok(()),
-            ElevationExecOutcome::AuthFailed(msg) => {
-                Err(miette!("elevation authentication failed: {msg}"))
-            }
-            ElevationExecOutcome::Failed(msg) => {
-                Err(miette!("failed to {action_name} Touch ID: {msg}"))
-            }
-        };
-    }
-
-    if password_stdin_flag {
-        let stdin_policy = match password_policy {
-            PasswordPolicy::Interactive => PasswordPolicy::Stdin,
-            other => other.clone(),
-        };
-        let pwd = stdin_policy.read_stdin_password()?;
-        let outcome = run_plan_blocking(
-            Arc::clone(runner),
-            plan.clone(),
-            ElevationCredential::Password(pwd),
-        )
-        .await?;
-        return match outcome {
-            ElevationExecOutcome::Succeeded => Ok(()),
-            ElevationExecOutcome::AuthFailed(msg) => {
-                Err(miette!("elevation authentication failed: {msg}"))
-            }
-            ElevationExecOutcome::Failed(msg) => {
-                Err(miette!("failed to {action_name} Touch ID: {msg}"))
-            }
-        };
-    }
-
     let runner_probe = Arc::clone(runner);
-    let has_pwless =
-        tokio::task::spawn_blocking(move || runner_probe.has_cached_or_nopasswd_sudo())
+    let has_pwless = profile.supports_password_elevation()
+        && !password_stdin_flag
+        && tokio::task::spawn_blocking(move || runner_probe.has_cached_or_nopasswd_sudo())
             .await
             .into_diagnostic()?;
-    if has_pwless {
-        match run_plan_blocking(
-            Arc::clone(runner),
-            plan.clone(),
-            ElevationCredential::Password(ElevationPassword::new(String::new())),
-        )
-        .await?
-        {
-            ElevationExecOutcome::Succeeded => return Ok(()),
-            ElevationExecOutcome::AuthFailed(_) => {
-                // Fall through to interactive prompt.
-            }
-            ElevationExecOutcome::Failed(msg) => {
-                return Err(miette!("failed to {action_name} Touch ID: {msg}"));
-            }
-        }
-    }
 
-    if password_policy.is_interactive() {
-        let prompt = format!("[sudo] Admin password for Touch ID ({action_name}): ");
-        for attempt in 0..MAX_AUTH_ATTEMPTS {
-            let policy = password_policy.clone();
-            let prompt_owned = prompt.clone();
-            let pwd = tokio::task::spawn_blocking(move || policy.prompt_password(&prompt_owned))
-                .await
-                .into_diagnostic()??;
+    let interactive_prompt = cli_tr_fmt("cli.touchid.sudo_prompt", &[("verb", action_name)]);
+    let outcome = execute_with_elevation_retries(
+        ElevationRetryConfig {
+            profile,
+            password_policy,
+            password_stdin: password_stdin_flag,
+            passwordless_available: has_pwless,
+            native_notice: None,
+            interactive_prompt: &interactive_prompt,
+        },
+        |credential| {
+            let runner = Arc::clone(runner);
+            let plan = plan.clone();
+            let action_owned = action_name.to_string();
+            async move {
+                let exec = run_plan_blocking(runner, plan, credential).await?;
+                Ok(match exec {
+                    ElevationExecOutcome::Succeeded => ElevationAttempt::Done(()),
+                    ElevationExecOutcome::AuthFailed(msg) => ElevationAttempt::AuthFailed(msg),
+                    ElevationExecOutcome::Failed(msg) => ElevationAttempt::Failed(miette!(
+                        "{}",
+                        cli_tr_fmt(
+                            "cli.touchid.failed",
+                            &[("verb", &action_owned), ("error", &msg)],
+                        )
+                    )),
+                })
+            }
+        },
+    )
+    .await?;
 
-            match run_plan_blocking(
-                Arc::clone(runner),
-                plan.clone(),
-                ElevationCredential::Password(pwd),
-            )
-            .await?
-            {
-                ElevationExecOutcome::Succeeded => return Ok(()),
-                ElevationExecOutcome::AuthFailed(msg) => {
-                    if attempt + 1 < MAX_AUTH_ATTEMPTS {
-                        let mut err = std::io::stderr();
-                        if writeln!(err, "Authentication failed ({msg}); please try again.")
-                            .is_err()
-                        {
-                            // Non-fatal stderr notice failure; continue retry loop.
-                        }
-                    } else {
-                        return Err(miette!(
-                            "elevation authentication failed after {MAX_AUTH_ATTEMPTS} attempts: {msg}"
-                        ));
-                    }
-                }
-                ElevationExecOutcome::Failed(msg) => {
-                    return Err(miette!("failed to {action_name} Touch ID: {msg}"));
-                }
+    match outcome {
+        ElevationRetryOutcome::Completed(()) => Ok(()),
+        ElevationRetryOutcome::NonInteractive => {
+            if elevate_flag {
+                Err(CliExitError::usage(
+                    "usage_error",
+                    cli_tr("cli.mod.elevate_requires_tty_or_stdin"),
+                )
+                .into())
+            } else {
+                Err(CliExitError::usage(
+                    "usage_error",
+                    cli_tr_fmt("cli.touchid.requires_admin", &[("verb", action_name)]),
+                )
+                .into())
             }
         }
-        return Err(miette!(
-            "elevation authentication failed after {MAX_AUTH_ATTEMPTS} attempts"
-        ));
     }
-
-    if elevate_flag {
-        return Err(miette!(
-            "--elevate requires an interactive terminal or --password-stdin"
-        ));
-    }
-
-    Err(miette!(
-        "touchid {action_name} requires administrator privileges; run in an interactive terminal or use --password-stdin -y"
-    ))
 }
 
 fn render_line_diff(before: &str, after: &str, path: &Path) -> String {
@@ -386,7 +371,7 @@ fn render_line_diff(before: &str, after: &str, path: &Path) -> String {
     let after_lines: Vec<&str> = after.lines().collect();
 
     if before_lines == after_lines {
-        if writeln!(out, "(no changes)").is_err() {
+        if writeln!(out, "{}", cli_tr("cli.touchid.no_changes")).is_err() {
             return out;
         }
         return out;
@@ -411,36 +396,63 @@ fn render_line_diff(before: &str, after: &str, path: &Path) -> String {
 }
 
 fn write_status_human(out: &mut dyn Write, output: &TouchIdStatusOutput) -> miette::Result<()> {
-    writeln!(out, "Touch ID for sudo").into_diagnostic()?;
+    writeln!(out, "{}", cli_tr("cli.touchid.title")).into_diagnostic()?;
     if !output.supported {
         if let Some(ref note) = output.note {
-            writeln!(out, "  Status: {note}").into_diagnostic()?;
+            writeln!(
+                out,
+                "{}",
+                cli_tr_fmt("cli.touchid.status_line", &[("note", note)])
+            )
+            .into_diagnostic()?;
         } else {
-            writeln!(out, "  Status: macOS-only (not supported on this host)").into_diagnostic()?;
+            writeln!(out, "{}", cli_tr("cli.touchid.status_macos_only")).into_diagnostic()?;
         }
         return Ok(());
     }
 
     writeln!(
         out,
-        "  Enabled:              {}",
-        if output.status.enabled { "yes" } else { "no" }
+        "{}",
+        cli_tr_fmt(
+            "cli.touchid.enabled_line",
+            &[(
+                "value",
+                if output.status.enabled {
+                    cli_tr("cli.common.yes")
+                } else {
+                    cli_tr("cli.common.no")
+                },
+            )],
+        )
     )
     .into_diagnostic()?;
     writeln!(
         out,
-        "  sudo_local path:      {}",
-        output.status.sudo_local_path.display()
+        "{}",
+        cli_tr_fmt(
+            "cli.touchid.sudo_local_line",
+            &[(
+                "value",
+                &output.status.sudo_local_path.display().to_string()
+            )],
+        )
     )
     .into_diagnostic()?;
     writeln!(
         out,
-        "  Legacy sudo pam_tid:  {}",
-        if output.status.legacy_sudo_has_tid {
-            "yes"
-        } else {
-            "no"
-        }
+        "{}",
+        cli_tr_fmt(
+            "cli.touchid.legacy_tid_line",
+            &[(
+                "value",
+                if output.status.legacy_sudo_has_tid {
+                    cli_tr("cli.common.yes")
+                } else {
+                    cli_tr("cli.common.no")
+                },
+            )],
+        )
     )
     .into_diagnostic()?;
     Ok(())
@@ -453,12 +465,17 @@ fn write_action_human(out: &mut dyn Write, output: &TouchIdActionOutput) -> miet
     }
     if let Some(ref diff) = output.diff {
         writeln!(out).into_diagnostic()?;
-        writeln!(out, "== PAM Diff ==").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.touchid.pam_diff_heading")).into_diagnostic()?;
         write!(out, "{diff}").into_diagnostic()?;
     }
     if let Some(ref cmd) = output.command {
         writeln!(out).into_diagnostic()?;
-        writeln!(out, "Elevation Command: {cmd}").into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.touchid.elev_cmd", &[("cmd", cmd)])
+        )
+        .into_diagnostic()?;
     }
     Ok(())
 }

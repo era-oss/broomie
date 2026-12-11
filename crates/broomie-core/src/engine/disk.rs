@@ -24,6 +24,7 @@ use crate::error::{BroomieError, SafetyError};
 use crate::events::CoreEvent;
 use crate::hidden_insights::{HiddenSpaceInsightAction, execute_hidden_space_insight_action};
 use crate::media_cache::StorageMediaHashCache;
+use crate::pre_mutation::PreMutationPlan;
 use crate::safety::{SafetyGuard, clean_item_from_duplicate_path};
 
 use super::RealCoreBackend;
@@ -47,20 +48,23 @@ impl RealCoreBackend {
         cancel: CancellationToken,
     ) -> Result<(), BroomieError> {
         let cancel_bg = cancel.clone();
-        let events_bg = events.clone();
+        let progress_tx = super::CoalescingProgressSender::spawn(events.clone());
+        let progress_handle = progress_tx.handle();
         let root_bg = root.clone();
-        let (mut tree, extras) = tokio::task::spawn_blocking(move || {
+        let scan_res = tokio::task::spawn_blocking(move || {
             let progress_cb = |progress: broomie_analyzer::DiskScanProgress| {
-                drop(events_bg.try_send(CoreEvent::ScanProgress {
+                progress_handle.update(CoreEvent::ScanProgress {
                     module_id: "disk_tree".to_string(),
                     scanned_files: progress.scanned_files,
                     found_bytes: progress.found_bytes,
-                }));
+                });
             };
             scan_disk_tree_full(&root_bg, max_depth, &cancel_bg, Some(&progress_cb))
         })
         .await
-        .map_err(|e| BroomieError::Other(format!("disk scan join error: {e}")))??;
+        .map_err(|e| BroomieError::Other(format!("disk scan join error: {e}")))?;
+        progress_tx.finish().await;
+        let (mut tree, extras) = scan_res?;
 
         let before_nodes = broomie_analyzer::count_disk_tree_nodes(&tree);
         if broomie_analyzer::compact_disk_tree_for_ipc(
@@ -114,9 +118,6 @@ impl RealCoreBackend {
         events: mpsc::Sender<CoreEvent>,
         cancel: CancellationToken,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::Other("backend is read-only".to_string()));
-        }
         if cancel.is_cancelled() {
             return Err(BroomieError::Cancelled);
         }
@@ -287,14 +288,12 @@ impl RealCoreBackend {
         events: mpsc::Sender<CoreEvent>,
         cancel: CancellationToken,
     ) -> Result<(), BroomieError> {
-        if !dry_run && self.read_only {
-            return Err(BroomieError::Other("backend is read-only".to_string()));
-        }
         if cancel.is_cancelled() {
             return Err(BroomieError::Cancelled);
         }
 
         let guard = self.guard.clone();
+        let pre_mutation_guard = self.pre_mutation_guard();
         let inspector = self.inspector.clone();
         let storage = self.storage.clone();
         let cancel_bg = cancel.clone();
@@ -305,6 +304,10 @@ impl RealCoreBackend {
                 for target in &targets {
                     validate_zero_loss_target(&guard, target)?;
                 }
+
+                let snap_outcome = pre_mutation_guard
+                    .protect(&PreMutationPlan::for_deduplicate(&targets, action, dry_run))?;
+                let snapshot_ref_json = snap_outcome.snapshot_ref_json;
 
                 if action == DedupeAction::Trash && !dry_run {
                     let verified =
@@ -337,13 +340,15 @@ impl RealCoreBackend {
                             entry.reclaimed_bytes,
                             "zero-loss-verified",
                         );
-                        let summary = guard.execute_clean(
+                        let summary = guard.execute_clean_with_progress_and_snapshot(
                             &[clean_item],
                             DeletionMode::Trash,
                             false,
                             inspector.as_ref(),
                             storage.as_deref(),
                             &cancel_bg,
+                            None,
+                            snapshot_ref_json.as_deref(),
                         )?;
                         if summary.succeeded_count == 1 {
                             succeeded_count += 1;
@@ -423,7 +428,15 @@ impl RealCoreBackend {
                             error_msg: r.error.clone(),
                         })
                         .collect();
-                    db.record_audits_batch(&audits)?;
+                    if snapshot_ref_json.is_some() {
+                        let pairs: Vec<(&AuditRecord, Option<&str>)> = audits
+                            .iter()
+                            .map(|rec| (rec, snapshot_ref_json.as_deref()))
+                            .collect();
+                        db.record_audits_batch_with_snapshots(&pairs)?;
+                    } else {
+                        db.record_audits_batch(&audits)?;
+                    }
                 }
 
                 Ok(report)
@@ -450,9 +463,6 @@ impl RealCoreBackend {
         events: mpsc::Sender<CoreEvent>,
         cancel: CancellationToken,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::Other("backend is read-only".to_string()));
-        }
         let db = self.storage.clone().ok_or_else(|| {
             BroomieError::Other("storage database is unavailable for disk snapshots".to_string())
         })?;
@@ -478,7 +488,10 @@ impl RealCoreBackend {
                     dir_count: tree.dir_count,
                     payload_json,
                 };
-                db.insert_disk_snapshot(&rec)?;
+                db.insert_disk_snapshot_with_encoding(
+                    &rec,
+                    broomie_storage::DiskSnapshotEncoding::Gzip,
+                )?;
                 Ok(DiskSnapshotSummary {
                     id,
                     root_path,
@@ -580,9 +593,6 @@ impl RealCoreBackend {
         id: String,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::Other("backend is read-only".to_string()));
-        }
         let storage = self.storage.clone();
         let id_bg = id.clone();
         let deleted = tokio::task::spawn_blocking(move || -> Result<bool, BroomieError> {
@@ -606,9 +616,6 @@ impl RealCoreBackend {
         events: mpsc::Sender<CoreEvent>,
         cancel: CancellationToken,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::Other("backend is read-only".to_string()));
-        }
         let guard = self.guard.clone();
         let existing_storage = self.storage.clone();
         let db_path = self.paths.broomie_telemetry_db();
@@ -774,19 +781,17 @@ impl RealCoreBackend {
         events: mpsc::Sender<CoreEvent>,
         cancel: CancellationToken,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::Other("backend is read-only".to_string()));
-        }
         let guard = self.guard.clone();
         let inspector = self.inspector.clone();
         let storage = self.storage.clone();
         let cancel_bg = cancel.clone();
-        let events_bg = events.clone();
 
         let item_paths: Vec<PathBuf> = items.iter().map(|i| i.path.clone()).collect();
         let helper_opt_in = self.read_config().helper_opt_in_enabled;
 
-        let summary = match tokio::task::spawn_blocking(move || {
+        let progress_tx = super::CoalescingProgressSender::spawn(events.clone());
+        let progress_handle = progress_tx.handle();
+        let clean_join = tokio::task::spawn_blocking(move || {
             guard.execute_user_basket_clean_with_progress(
                 &items,
                 mode,
@@ -795,19 +800,19 @@ impl RealCoreBackend {
                 storage.as_deref(),
                 &cancel_bg,
                 Some(&|completed, total, freed_bytes| {
-                    if let Err(err) = events_bg.try_send(CoreEvent::CleanProgress {
+                    progress_handle.update(CoreEvent::CleanProgress {
                         completed,
                         total,
                         freed_bytes,
-                    }) {
-                        tracing::trace!(%err, "collector basket clean progress event dropped");
-                    }
+                    });
                 }),
             )
         })
         .await
-        .map_err(|e| BroomieError::Other(format!("clean collector basket join error: {e}")))?
-        {
+        .map_err(|e| BroomieError::Other(format!("clean collector basket join error: {e}")))?;
+        progress_tx.finish().await;
+
+        let summary = match clean_join {
             Ok(summary) => summary,
             Err(err) => {
                 let err_str = err.to_string();
@@ -869,9 +874,6 @@ impl RealCoreBackend {
         events: mpsc::Sender<CoreEvent>,
         cancel: CancellationToken,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::Other("backend is read-only".to_string()));
-        }
         if cancel.is_cancelled() {
             return Err(BroomieError::Cancelled);
         }
@@ -960,9 +962,6 @@ impl RealCoreBackend {
         events: mpsc::Sender<CoreEvent>,
         cancel: CancellationToken,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::Other("backend is read-only".to_string()));
-        }
         let guard = self.guard.clone();
         let cancel_bg = cancel.clone();
         let out_bg = out_path.clone();

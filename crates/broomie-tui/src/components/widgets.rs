@@ -16,7 +16,7 @@ use ratatui::widgets::{
 };
 
 use crate::action::Action;
-use crate::i18n::{tr, tr_args, tr_fmt, tr_pick};
+use crate::i18n::{tr, tr_fmt, tr_plural_fmt};
 use crate::theme::ThemePalette;
 
 /// Three-tier responsive layout classification based on terminal width.
@@ -262,63 +262,39 @@ pub fn fractional_bar(ratio: f64, width: usize, icon_set: IconSet) -> String {
     out
 }
 
-/// Formats a byte count into human-readable SI/IEC units.
+/// Formats a byte count into human-readable binary IEC units (`B`, `KiB`, `MiB`, `GiB`, `TiB`, `PiB`).
 pub fn format_bytes(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = KIB * 1024.0;
-    const GIB: f64 = MIB * 1024.0;
-    const TIB: f64 = GIB * 1024.0;
-    let b = bytes as f64;
-    if b >= TIB {
-        format!("{:.2} TiB", b / TIB)
-    } else if b >= GIB {
-        format!("{:.2} GiB", b / GIB)
-    } else if b >= MIB {
-        format!("{:.1} MiB", b / MIB)
-    } else if b >= KIB {
-        format!("{:.1} KiB", b / KIB)
-    } else {
-        format!("{bytes} B")
-    }
+    broomie_i18n::format_bytes(Language::En, bytes)
+}
+
+/// Formats a byte count into locale-aware binary IEC units for `lang`.
+pub fn format_bytes_for(lang: Language, bytes: u64) -> String {
+    broomie_i18n::format_bytes(lang, bytes)
 }
 
 /// Formats a byte count compactly for rail badges and dense telemetry bars (e.g. `4.2G`, `512M`).
 pub fn format_compact_bytes(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = KIB * 1024.0;
-    const GIB: f64 = MIB * 1024.0;
-    const TIB: f64 = GIB * 1024.0;
-    let b = bytes as f64;
-    if b >= TIB {
-        format!("{:.1}T", b / TIB)
-    } else if b >= GIB {
-        format!("{:.1}G", b / GIB)
-    } else if b >= MIB {
-        format!("{:.0}M", b / MIB)
-    } else if b >= KIB {
-        format!("{:.0}K", b / KIB)
-    } else {
-        format!("{bytes}B")
-    }
+    broomie_i18n::format_compact_bytes(bytes)
 }
 
 /// Formats a signed byte delta with `+` / `-` sign.
 pub fn format_signed_bytes(delta: i64) -> String {
-    if delta < 0 {
-        format!("-{}", format_bytes(delta.unsigned_abs()))
-    } else {
-        format!("+{}", format_bytes(delta.unsigned_abs()))
-    }
+    broomie_i18n::format_signed_bytes(Language::En, delta)
+}
+
+/// Formats a signed byte delta with locale-aware formatting for `lang`.
+pub fn format_signed_bytes_for(lang: Language, delta: i64) -> String {
+    broomie_i18n::format_signed_bytes(lang, delta)
 }
 
 /// Formats a byte-per-second throughput rate.
 pub fn format_rate(bytes_per_sec: f64) -> String {
-    let clamped = if bytes_per_sec.is_finite() && bytes_per_sec > 0.0 {
-        bytes_per_sec
-    } else {
-        0.0
-    };
-    format!("{}/s", format_bytes(clamped as u64))
+    broomie_i18n::format_rate(Language::En, bytes_per_sec)
+}
+
+/// Formats a byte-per-second throughput rate with locale-aware formatting for `lang`.
+pub fn format_rate_for(lang: Language, bytes_per_sec: f64) -> String {
+    broomie_i18n::format_rate(lang, bytes_per_sec)
 }
 
 /// Returns a styled [`Span`] badge for a [`RiskLevel`].
@@ -669,41 +645,37 @@ pub fn format_os_label(os: &OsKind) -> String {
 
 pub fn format_privilege_label(priv_level: PrivilegeLevel, lang: Language) -> &'static str {
     match priv_level {
-        PrivilegeLevel::User => tr_pick(lang, "Standard User", "Người dùng thường"),
-        PrivilegeLevel::Root => tr_pick(lang, "Root (Elevated)", "Root (Quản trị)"),
-        PrivilegeLevel::Administrator => tr_pick(lang, "Administrator", "Quản trị viên"),
+        PrivilegeLevel::User => tr(lang, "tui.widget.standard_user"),
+        PrivilegeLevel::Root => tr(lang, "tui.widget.root_elevated"),
+        PrivilegeLevel::Administrator => tr(lang, "tui.widget.administrator"),
     }
 }
 
 pub fn format_category_label(cat: CleanerCategory, lang: Language) -> &'static str {
     match cat {
-        CleanerCategory::System => tr_pick(lang, "System", "Hệ thống"),
-        CleanerCategory::Browser => tr_pick(lang, "Browser", "Trình duyệt"),
-        CleanerCategory::App => tr_pick(lang, "Application", "Ứng dụng"),
-        CleanerCategory::DevGlobal => tr_pick(lang, "Dev Toolchain", "Công cụ Dev"),
-        CleanerCategory::DevProject => tr_pick(lang, "Project Artifact", "Thư mục dự án"),
-        CleanerCategory::Privacy => tr_pick(lang, "Privacy", "Riêng tư"),
-        CleanerCategory::AiAgent => tr_pick(lang, "AI Agent", "AI Agent"),
-        CleanerCategory::Remnant => tr_pick(lang, "App Remnant", "Dữ liệu thừa"),
-        CleanerCategory::Duplicate => tr_pick(lang, "Duplicate", "Trùng lặp"),
-        CleanerCategory::Disk => tr_pick(lang, "Disk", "Ổ đĩa"),
+        CleanerCategory::System => tr(lang, "gui.cleaner.cat_system"),
+        CleanerCategory::Browser => tr(lang, "tui_m.cat_browser"),
+        CleanerCategory::App => tr(lang, "tui_m.cat_app"),
+        CleanerCategory::DevGlobal => tr(lang, "tui.widget.dev_toolchain"),
+        CleanerCategory::DevProject => tr(lang, "tui.widget.project_artifact"),
+        CleanerCategory::Privacy => tr(lang, "gui.cleaner.cat_privacy"),
+        CleanerCategory::AiAgent => tr(lang, "tui.widget.ai_agent"),
+        CleanerCategory::Remnant => tr(lang, "tui.widget.app_remnant"),
+        CleanerCategory::Duplicate => tr(lang, "tui.widget.duplicate"),
+        CleanerCategory::Disk => tr(lang, "gui.cleaner.cat_disk"),
     }
 }
 
 pub fn format_method_label(method: &CleanMethod, lang: Language) -> String {
     match method {
-        CleanMethod::FileDelete => {
-            tr_pick(lang, "Move to Trash / Delete", "Chuyển Thùng rác / Xóa").to_string()
-        }
+        CleanMethod::FileDelete => tr(lang, "tui_m.method_trash_delete").to_string(),
         CleanMethod::CliCommand { program, .. } => {
             tr_fmt(lang, "tui.widget.cli_command", &[("program", program)])
         }
         CleanMethod::SqliteVacuum => "SQLite VACUUM".to_string(),
-        CleanMethod::SqliteDomainPrune { tables, .. } => tr_args(
-            lang,
-            "tui.widget.sqlite_domain_prune_tables",
-            &[&tables.len().to_string()],
-        ),
+        CleanMethod::SqliteDomainPrune { tables, .. } => {
+            tr_plural_fmt(lang, "tui_p.sqlite_domain_prune_tables", tables.len(), &[])
+        }
         CleanMethod::CloudDehydrate => tr(lang, "cloud.dehydrate").to_string(),
         CleanMethod::NativeRecycleBin => tr(lang, "cleaner.method.native_recycle_bin").to_string(),
     }
@@ -711,18 +683,18 @@ pub fn format_method_label(method: &CleanMethod, lang: Language) -> String {
 
 pub fn format_profile_label(profile: ScanProfile, lang: Language) -> &'static str {
     match profile {
-        ScanProfile::Quick => tr_pick(lang, "Quick", "Nhanh"),
-        ScanProfile::Dev => tr_pick(lang, "Developer", "Nhà phát triển"),
-        ScanProfile::Deep => tr_pick(lang, "Deep", "Quét sâu"),
+        ScanProfile::Quick => tr(lang, "tui_m.profile_quick"),
+        ScanProfile::Dev => tr(lang, "tui_m.profile_dev"),
+        ScanProfile::Deep => tr(lang, "tui_m.profile_deep"),
     }
 }
 
 pub fn format_mode_label(mode: DeletionMode, lang: Language) -> &'static str {
     match mode {
-        DeletionMode::DryRun => tr_pick(lang, "Dry Run", "Chạy thử"),
-        DeletionMode::Trash => tr_pick(lang, "Trash", "Thùng rác"),
-        DeletionMode::Permanent => tr_pick(lang, "Permanent", "Xóa vĩnh viễn"),
-        DeletionMode::Shred => tr_pick(lang, "Shred", "Hủy an toàn"),
+        DeletionMode::DryRun => tr(lang, "tui.widget.dry_run"),
+        DeletionMode::Trash => tr(lang, "delete_mode.trash"),
+        DeletionMode::Permanent => tr(lang, "delete_mode.permanent"),
+        DeletionMode::Shred => tr(lang, "tui_m.mode_shred_short"),
     }
 }
 
@@ -773,21 +745,21 @@ pub fn format_app_source_label(source: AppSource) -> &'static str {
 
 pub fn format_remnant_kind_label(kind: RemnantKind, lang: Language) -> &'static str {
     match kind {
-        RemnantKind::Config => tr_pick(lang, "Config", "Cấu hình"),
-        RemnantKind::Cache => tr_pick(lang, "Cache", "Bộ nhớ đệm"),
-        RemnantKind::Data => tr_pick(lang, "Data", "Dữ liệu"),
-        RemnantKind::Log => tr_pick(lang, "Log", "Nhật ký"),
+        RemnantKind::Config => tr(lang, "tui_m.remnant_config"),
+        RemnantKind::Cache => tr(lang, "tui_m.remnant_cache"),
+        RemnantKind::Data => tr(lang, "tui_m.remnant_data"),
+        RemnantKind::Log => tr(lang, "tui_m.remnant_log"),
         RemnantKind::LaunchAgent => "LaunchAgent",
     }
 }
 
 pub fn format_startup_backend_label(backend: StartupBackend, lang: Language) -> &'static str {
     match backend {
-        StartupBackend::SystemdUser => "systemd --user",
-        StartupBackend::XdgAutostart => tr_pick(lang, "XDG Autostart", "XDG Tự khởi động"),
+        StartupBackend::SystemdUser => tr(lang, "tui.widget.systemd_user"),
+        StartupBackend::XdgAutostart => tr(lang, "tui.widget.xdg_autostart"),
         StartupBackend::LaunchAgent => "LaunchAgent",
-        StartupBackend::WindowsRunKey => tr_pick(lang, "Windows Run Key", "Khóa Run Windows"),
-        StartupBackend::WindowsStartupFolder => tr_pick(lang, "Startup Folder", "Thư mục Startup"),
+        StartupBackend::WindowsRunKey => tr(lang, "tui.widget.windows_run_key"),
+        StartupBackend::WindowsStartupFolder => tr(lang, "tui.widget.startup_folder"),
     }
 }
 
@@ -795,6 +767,7 @@ pub fn format_startup_backend_label(backend: StartupBackend, lang: Language) -> 
 pub fn format_autostart_backend_label(backend: AutoStartBackend) -> &'static str {
     match backend {
         AutoStartBackend::LinuxXdgAutostart => "Linux XDG Autostart",
+        AutoStartBackend::LinuxSystemdUser => "Linux systemd --user",
         AutoStartBackend::MacOsLaunchAgent => "macOS LaunchAgent",
         AutoStartBackend::WindowsRegistryRun => "Windows Registry Run",
     }
@@ -803,21 +776,17 @@ pub fn format_autostart_backend_label(backend: AutoStartBackend) -> &'static str
 /// Human-readable localized label for [`InstallPackaging`] (zero `{:?}` leaks).
 pub fn format_install_packaging_label(packaging: InstallPackaging, lang: Language) -> &'static str {
     match packaging {
-        InstallPackaging::StandaloneBinary => tr_pick(
-            lang,
-            "Standalone Binary (in-place atomic swap)",
-            "Nhị phân độc lập (thay thế nguyên tử)",
-        ),
-        InstallPackaging::PackagedBundle => {
-            tr_pick(lang, "Packaged Bundle", "Gói ứng dụng đóng gói")
+        InstallPackaging::StandaloneBinary => {
+            tr(lang, "tui.widget.standalone_binary_in_place_atomic")
         }
+        InstallPackaging::PackagedBundle => tr(lang, "tui.widget.packaged_bundle"),
     }
 }
 
 /// Human-readable localized label for [`AutoStartMode`] (zero `{:?}` leaks).
 pub fn format_autostart_mode_label(mode: AutoStartMode, lang: Language) -> &'static str {
     match mode {
-        AutoStartMode::Daemon => tr_pick(lang, "Daemon (Background)", "Daemon (Chạy nền)"),
+        AutoStartMode::Daemon => tr(lang, "tui.widget.daemon_background"),
         AutoStartMode::Gui => "GUI",
         AutoStartMode::Sentinel => "Sentinel",
     }
@@ -834,15 +803,15 @@ pub fn format_default_autostart_backend_label(os: &OsKind) -> &'static str {
 
 pub fn format_agent_role_label(role: AgentRole, lang: Language) -> &'static str {
     match role {
-        AgentRole::Harness => tr_pick(lang, "Agent Harness", "Agent chính"),
-        AgentRole::McpServer => tr_pick(lang, "MCP Server", "Máy chủ MCP"),
-        AgentRole::HeadlessBrowser => tr_pick(lang, "Headless Browser", "Trình duyệt ẩn"),
-        AgentRole::Lsp => tr_pick(lang, "Language Server", "Máy chủ LSP"),
-        AgentRole::DevServer => tr_pick(lang, "Dev Server", "Máy chủ Dev"),
+        AgentRole::Harness => tr(lang, "tui.widget.agent_harness"),
+        AgentRole::McpServer => tr(lang, "tui.widget.mcp_server"),
+        AgentRole::HeadlessBrowser => tr(lang, "tui.widget.headless_browser"),
+        AgentRole::Lsp => tr(lang, "tui.widget.language_server"),
+        AgentRole::DevServer => tr(lang, "tui.widget.dev_server"),
         AgentRole::AcpAdapter => tr(lang, "agents.role_acp"),
         AgentRole::SandboxRuntime => tr(lang, "agents.role_sandbox"),
         AgentRole::AgentDaemon => tr(lang, "agents.role_daemon"),
-        AgentRole::Helper => tr_pick(lang, "Helper", "Tiến trình phụ"),
+        AgentRole::Helper => tr(lang, "tui.widget.helper"),
     }
 }
 
@@ -852,22 +821,22 @@ pub fn format_optimization_category_label(
     lang: Language,
 ) -> &'static str {
     match cat {
-        OptimizationCategory::Storage => tr_pick(lang, "Storage", "Lưu trữ"),
-        OptimizationCategory::Filesystem => tr_pick(lang, "Filesystem", "Hệ thống tệp"),
-        OptimizationCategory::Virtualization => tr_pick(lang, "Virtualization", "Ảo hóa"),
-        OptimizationCategory::System => tr_pick(lang, "System", "Hệ thống"),
-        OptimizationCategory::Memory => tr_pick(lang, "Memory", "Bộ nhớ"),
-        OptimizationCategory::Container => "Container",
-        OptimizationCategory::Developer => tr_pick(lang, "Developer", "Lập trình"),
+        OptimizationCategory::Storage => tr(lang, "tui_m.opt_cat_storage"),
+        OptimizationCategory::Filesystem => tr(lang, "tui.widget.filesystem"),
+        OptimizationCategory::Virtualization => tr(lang, "tui.widget.virtualization"),
+        OptimizationCategory::System => tr(lang, "gui.cleaner.cat_system"),
+        OptimizationCategory::Memory => tr(lang, "tui.widget.memory"),
+        OptimizationCategory::Container => tr(lang, "tui.widget.container"),
+        OptimizationCategory::Developer => tr(lang, "tui_m.profile_dev"),
     }
 }
 
 /// Human-readable localized label for [`OptimizationRisk`].
 pub fn format_optimization_risk_label(risk: OptimizationRisk, lang: Language) -> &'static str {
     match risk {
-        OptimizationRisk::Safe => tr_pick(lang, "Safe", "An toàn"),
-        OptimizationRisk::Moderate => tr_pick(lang, "Moderate", "Trung bình"),
-        OptimizationRisk::Caution => tr_pick(lang, "Caution", "Thận trọng"),
+        OptimizationRisk::Safe => tr(lang, "gui.cleaner.risk_safe"),
+        OptimizationRisk::Moderate => tr(lang, "tui_m.risk_moderate"),
+        OptimizationRisk::Caution => tr(lang, "tui_m.risk_caution"),
     }
 }
 

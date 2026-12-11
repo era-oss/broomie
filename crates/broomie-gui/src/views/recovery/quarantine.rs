@@ -7,14 +7,14 @@
 use std::path::PathBuf;
 
 use broomie_core::Language;
-use broomie_i18n::tr;
+use broomie_i18n::{tr, tr_fmt};
 use rune::{El, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, glyphs};
 
 use crate::components::inspector::{
     callout_banner, empty_state, neutral_badge, section_card, status_pill,
 };
-use crate::state::{GuiAction, GuiListKind, GuiState, format_bytes};
+use crate::state::{GuiAction, GuiListKind, GuiState, format_bytes_localized};
 use crate::theme::BroomieTheme;
 use crate::views::pagination_bar_with_page_size;
 use crate::widgets::GuiHost;
@@ -60,11 +60,21 @@ pub(super) fn render_quarantine_vault<S: GuiHost>(
             theme,
             "quarantine-last-restore",
             tr(lang, "quarantine.title"),
-            format!(
-                "{} -> {} (dry_run={})",
-                res.entry_id,
-                res.destination.display(),
-                res.dry_run,
+            tr_fmt(
+                lang,
+                "gui_m.rec.quarantine_last_restore",
+                &[
+                    ("id", &res.entry_id),
+                    ("dest", &res.destination.display().to_string()),
+                    (
+                        "dry",
+                        if res.dry_run {
+                            tr(lang, "recovery.tag_dry_run")
+                        } else {
+                            ""
+                        },
+                    ),
+                ],
             ),
             k.c.success.fg,
             k.c.success.bg,
@@ -200,7 +210,10 @@ pub(super) fn render_quarantine_vault<S: GuiHost>(
                         ))
                         .child(neutral_badge(theme, &entry.rule_id))
                         .child(neutral_badge(theme, &entry.severity))
-                        .child(neutral_badge(theme, format_bytes(entry.size_bytes)))
+                        .child(neutral_badge(
+                            theme,
+                            format_bytes_localized(lang, entry.size_bytes),
+                        ))
                         .child(spacer())
                         .child(actions),
                 )

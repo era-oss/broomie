@@ -3,6 +3,7 @@ pub mod ai_dev;
 pub mod ai_models;
 pub mod android_gradle;
 pub mod docker;
+pub mod gguf;
 pub mod git_hygiene;
 pub mod go;
 pub mod jvm_mobile;
@@ -40,8 +41,12 @@ pub use agent_storage::{
 };
 pub use ai_dev::AiDevCleaner;
 pub use ai_models::{
-    AiModelDuplicateCluster, AiModelEntry, AiModelInventory, AiModelRoots, AiModelRuntime,
-    extract_quant_hint, is_weight_filename, scan_ai_models, scan_ai_models_with_roots,
+    AiModelDuplicateCluster, AiModelEntry, AiModelInventory, AiModelReflinkDedupeReport,
+    AiModelReflinkOutcome, AiModelReflinkStatus, AiModelRoots, AiModelRuntime, AiModelsCleaner,
+    VectorDbFootprint, VectorDbInventory, VectorDbKind, VectorDbRoots, blake3_bytes_hex,
+    blake3_file_hex, dedupe_ai_model_weights_reflink, extract_quant_hint, is_weight_filename,
+    scan_ai_models, scan_ai_models_with_roots, scan_vector_dbs, scan_vector_dbs_with_roots,
+    vector_db_safe_cache_clean_items,
 };
 pub use android_gradle::{
     AndroidGradleEntry, AndroidGradleInventory, AndroidGradleKind, android_gradle_to_clean_items,
@@ -53,11 +58,18 @@ pub use docker::{
     build_container_inventory_from_outputs, classify_agent_sandbox_tag, parse_buildx_builders,
     parse_docker_images_json, parse_docker_volumes_json, probe_container_inventory,
 };
+pub use gguf::{
+    GgufError, GgufMetadata, GgufVramAssessment, HostMemoryBudget, RedundantQuantEntry,
+    RedundantQuantGroup, VramFitStatus, VramFootprintEstimate, assess_gguf_file,
+    assess_gguf_inventory, classify_gguf_vram_fit, detect_redundant_quantizations,
+    estimate_gguf_vram_footprint, is_gguf_file, normalize_base_model_key, parse_gguf_bytes,
+    parse_gguf_header,
+};
 pub use git_hygiene::{
     AgentWorktreeCreateOutcome, AgentWorktreeCreatePlan, AgentWorktreeCreateRequest,
-    AgentWorktreePrunePlan, GitHygieneReport, GitOptimizeSummary, GitRepoBloatInfo,
-    GitRepoOptimizeOutcome, GitRepoOptimizePreset, GitRepoOptimizeRequest, GitWorktreeInfo,
-    PruneWorktreeDecision, WorktreeDependencyKind, WorktreeDependencyMember,
+    AgentWorktreePrunePlan, GitHygieneCleaner, GitHygieneReport, GitOptimizeSummary,
+    GitRepoBloatInfo, GitRepoOptimizeOutcome, GitRepoOptimizePreset, GitRepoOptimizeRequest,
+    GitWorktreeInfo, PruneWorktreeDecision, WorktreeDependencyKind, WorktreeDependencyMember,
     WorktreeSharedDependencyCluster, create_agent_worktree_plan,
     discover_worktree_shared_dependency_clusters,
     discover_worktree_shared_dependency_clusters_with_home, execute_create_agent_worktree,
@@ -68,7 +80,11 @@ pub use git_hygiene::{
     scan_git_hygiene_with_processes,
 };
 pub use go::GoDevCleaner;
-pub use jvm_mobile::JvmMobileDevCleaner;
+pub use jvm_mobile::{
+    JvmMobileDevCleaner, SimulatorDeviceInfo, SimulatorRuntimeInfo,
+    build_coresimulator_unavailable_runtime_items, parse_simctl_runtime_list_json,
+    parse_simulator_device_plist,
+};
 pub use mise::MiseDevCleaner;
 pub use nodejs::NodeDevCleaner;
 pub use other_langs::OtherLangsDevCleaner;
@@ -89,14 +105,15 @@ pub use sdk_retention::{
     sdk_retention_to_clean_items,
 };
 pub use toolchains::{
-    NixGenerationEntry, NixProfileRoots, ToolchainInventory, ToolchainStoreEntry,
-    ToolchainStoreKind, collect_nix_retention_candidates, parse_nix_generation_link_name,
-    scan_nix_generations, scan_nix_generations_with_roots, scan_toolchains_inventory,
-    scan_toolchains_inventory_with_extra_nix,
+    NixGcRootPin, NixGcRootPinKind, NixGcRootPinReport, NixGenerationEntry, NixProfileRoots,
+    ToolchainInventory, ToolchainStoreEntry, ToolchainStoreKind, ToolchainsCleaner,
+    collect_nix_retention_candidates, parse_nix_generation_link_name, scan_nix_gcroot_pins,
+    scan_nix_gcroot_pins_with_roots, scan_nix_generations, scan_nix_generations_with_roots,
+    scan_toolchains_inventory, scan_toolchains_inventory_with_extra_nix,
 };
 pub use vm_compact::{
-    VmCompactionPlan, VmDiskEntry, VmDiskImage, VmDiskInventory, VmDiskKind, VmDiskRuntime,
-    discover_vm_disk_images, parse_wslconfig_sparse_vhd, scan_vm_disk_inventory,
+    VmCompactCleaner, VmCompactionPlan, VmDiskEntry, VmDiskImage, VmDiskInventory, VmDiskKind,
+    VmDiskRuntime, discover_vm_disk_images, parse_wslconfig_sparse_vhd, scan_vm_disk_inventory,
 };
 pub use xcode::{
     XcodeArtifactEntry, XcodeArtifactKind, XcodeInventory, collect_xcode_retention_candidates,

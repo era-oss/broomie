@@ -10,27 +10,7 @@ use super::GuiState;
 pub const MONITOR_HISTORY_CAP: usize = 60;
 
 /// Sort criterion for the Top Processes table in Monitor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ProcessSort {
-    #[default]
-    Cpu,
-    Ram,
-    DiskWrite,
-    Pid,
-}
-
-impl ProcessSort {
-    pub const ALL: [Self; 4] = [Self::Cpu, Self::Ram, Self::DiskWrite, Self::Pid];
-
-    pub const fn i18n_key(self) -> &'static str {
-        match self {
-            Self::Cpu => "gui.monitor.sort_cpu",
-            Self::Ram => "gui.monitor.sort_ram",
-            Self::DiskWrite => "gui.monitor.sort_disk",
-            Self::Pid => "gui.monitor.sort_pid",
-        }
-    }
-}
+pub use broomie_core::ui_model::ProcessSort;
 
 impl GuiState {
     /// Appends a sampled [`ResourceSnapshot`] into bounded sparkline histories.

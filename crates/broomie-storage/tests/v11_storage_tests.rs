@@ -382,7 +382,7 @@ CREATE INDEX IF NOT EXISTS idx_signed_proposals_created
 #[test]
 fn network_flow_rollups_batch_insert_and_query_filters() {
     let db = ok(StorageDb::open_in_memory(), "open in-memory db");
-    assert_eq!(LATEST_SCHEMA_VERSION, 11);
+    assert_eq!(LATEST_SCHEMA_VERSION, 13);
 
     assert_eq!(
         ok(db.insert_network_flow_rollups_batch(&[]), "empty batch"),
@@ -907,8 +907,8 @@ fn v10_to_v11_migration_preserves_data_and_ro_v10_degrades_gracefully() {
     );
     drop(ro_v11);
 
-    // 4. Verify schema metadata upgraded cleanly to version 11.
-    let raw = ok(Connection::open(&v10_path), "inspect v11 metadata");
+    // 4. Verify schema metadata upgraded cleanly to LATEST_SCHEMA_VERSION.
+    let raw = ok(Connection::open(&v10_path), "inspect upgraded metadata");
     let uv: i64 = ok(
         raw.query_row("PRAGMA user_version", [], |r| r.get(0)),
         "read user_version",
@@ -919,6 +919,6 @@ fn v10_to_v11_migration_preserves_data_and_ro_v10_degrades_gracefully() {
         }),
         "read max migration",
     );
-    assert_eq!(uv, 11);
-    assert_eq!(max_mig, 11);
+    assert_eq!(uv, LATEST_SCHEMA_VERSION);
+    assert_eq!(max_mig, LATEST_SCHEMA_VERSION);
 }

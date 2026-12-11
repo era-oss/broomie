@@ -22,7 +22,9 @@ use tokio::sync::mpsc;
 
 use super::dispatch::dispatch_live;
 use super::tray_poll::RuneAppState;
-use crate::state::{GuiAction, GuiState, format_bytes, format_rate, now_epoch_ms};
+use crate::state::{
+    GuiAction, GuiState, format_bytes_localized, format_rate_localized, now_epoch_ms,
+};
 
 const MAX_SPARK_POINTS: usize = 24;
 pub const SCREEN_CLEAN_DURATION_SECS: f32 = 15.0;
@@ -739,7 +741,7 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
                         )
                         .child(spacer())
                         .child(
-                            text(format_rate(net_total_bps))
+                            text(format_rate_localized(lang, net_total_bps))
                                 .font(theme.ty_mono_num)
                                 .color(k.c.success.fg)
                                 .truncate(),
@@ -825,15 +827,20 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
                     )
                     .child(
                         text(match hog.energy_impact_score {
-                            Some(score) => format!(
-                                "{:.0}% · {} · Pwr {:.0}",
-                                hog.cpu_percent,
-                                format_bytes(hog.mem_bytes),
-                                score
+                            Some(score) => tr_fmt(
+                                lang,
+                                "gui_m.tray.pwr_chip",
+                                &[
+                                    ("cpu", &format!("{:.0}", hog.cpu_percent)),
+                                    ("mem", &format_bytes_localized(lang, hog.mem_bytes)),
+                                    ("score", &format!("{score:.0}")),
+                                ],
                             ),
-                            None => {
-                                format!("{:.0}% · {}", hog.cpu_percent, format_bytes(hog.mem_bytes))
-                            }
+                            None => format!(
+                                "{:.0}% · {}",
+                                hog.cpu_percent,
+                                format_bytes_localized(lang, hog.mem_bytes)
+                            ),
                         })
                         .font(theme.ty_mono_num)
                         .color(k.c.text_muted),
@@ -1102,8 +1109,8 @@ pub fn view_floating_mini_widget(
     let theme = super::resolve_cached_theme(snap.theme_kind, cx.system_dark());
     let k = &theme.kit;
 
-    let rx_str = format_rate(snap.net_rx_bps);
-    let tx_str = format_rate(snap.net_tx_bps);
+    let rx_str = format_rate_localized(lang, snap.net_rx_bps);
+    let tx_str = format_rate_localized(lang, snap.net_tx_bps);
     let strip = tr_fmt(
         lang,
         "tray.floating.strip_fmt",

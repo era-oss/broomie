@@ -1,6 +1,6 @@
 use broomie_core::cleaners::{
-    AgentStorageKind, AndroidGradleKind, CleanItem, ContainerRuntimeKind, ProjectActivityStatus,
-    ToolchainStoreKind, VmDiskRuntime, XcodeArtifactKind,
+    AgentStorageKind, AndroidGradleKind, CleanItem, ContainerRuntimeKind, NixGcRootPinKind,
+    ProjectActivityStatus, ToolchainStoreKind, VmDiskRuntime, XcodeArtifactKind,
 };
 use broomie_core::{DeletionMode, Language};
 use ratatui::Frame;
@@ -12,16 +12,16 @@ use ratatui::widgets::{Block, BorderType, Borders, ListItem, Paragraph, Wrap};
 use crate::action::Action;
 use crate::app::{
     AiModelListRow, AppState, DevEcosystem, DevInfraRow, DevSortBy, DevSubView, FocusPane,
-    GitHygieneRow, classify_dev_ecosystem,
+    GitHygieneRow, UiModelLabelExt, classify_dev_ecosystem,
 };
 use crate::components::widgets::{
     FilterPillSpec, SortBarSpec, activity_badge, checkbox_span_with, compute_viewport_window,
-    display_width, format_bytes, format_category_label, format_elevation_tool_label,
+    display_width, format_bytes_for, format_category_label, format_elevation_tool_label,
     format_method_label, fractional_bar, render_filter_and_sort_strip, render_inline_search_bar,
-    render_scrollable_paragraph, render_sort_options_strip, render_subview_strip,
-    render_windowed_list, risk_badge, truncate_display,
+    render_sort_options_strip, render_subview_strip, render_windowed_list, risk_badge,
+    truncate_display,
 };
-use crate::i18n::{tr, tr_pick};
+use crate::i18n::{format_number, tr, tr_fmt, tr_plural_args};
 use crate::theme::ThemePalette;
 
 /// Renders `[3] Developer Cleanup`: 1-row subview strip (`Caches`, `AI Models`, `Agents Data`,
@@ -42,11 +42,11 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let sub_labels: Vec<&str> = visible
         .iter()
         .map(|s| match s {
-            DevSubView::Caches => tr_pick(state.language, "Caches", "Bộ nhớ đệm"),
-            DevSubView::AiModels => tr_pick(state.language, "AI Models", "Mô hình AI"),
-            DevSubView::AgentStorage => tr_pick(state.language, "Agents Data", "Dữ liệu Agent"),
-            DevSubView::GitHygiene => tr_pick(state.language, "Git Hygiene", "Vệ sinh Git"),
-            DevSubView::DevInfra => tr_pick(state.language, "Dev Infra", "Hạ tầng Dev"),
+            DevSubView::Caches => tr(state.language, "tui.dev.caches"),
+            DevSubView::AiModels => tr(state.language, "tui.dev.ai_models"),
+            DevSubView::AgentStorage => tr(state.language, "tui_m.dev_sub_agents_data"),
+            DevSubView::GitHygiene => tr(state.language, "tui.dev.git_hygiene"),
+            DevSubView::DevInfra => tr(state.language, "tui.dev.dev_infra"),
         })
         .collect();
     let active_idx = visible
@@ -72,7 +72,16 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 palette.pill_accent_style()
             };
             Some(Span::styled(
-                format!(" [f]{eco} [i]{idle}d [W]{sweep} [M]{mode_lbl} "),
+                tr_fmt(
+                    state.language,
+                    "tui_m.dev_badge_for_ms",
+                    &[
+                        ("eco", eco),
+                        ("idle", &idle.to_string()),
+                        ("sweep", sweep),
+                        ("mode", mode_lbl),
+                    ],
+                ),
                 badge_style,
             ))
         }
@@ -88,7 +97,10 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 .unwrap_or(0);
             if reclaim > 0 {
                 Some(Span::styled(
-                    format!(" {} · [M]{mode_lbl} ", format_bytes(reclaim)),
+                    format!(
+                        " {} · [M]{mode_lbl} ",
+                        format_bytes_for(state.language, reclaim)
+                    ),
                     palette.pill_warning_style(),
                 ))
             } else {
@@ -107,7 +119,10 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 .unwrap_or(0);
             if total > 0 {
                 Some(Span::styled(
-                    format!(" {} · [M]{mode_lbl} ", format_bytes(total)),
+                    format!(
+                        " {} · [M]{mode_lbl} ",
+                        format_bytes_for(state.language, total)
+                    ),
                     palette.pill_secondary_style(),
                 ))
             } else {
@@ -126,7 +141,10 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 .unwrap_or(0);
             if total > 0 {
                 Some(Span::styled(
-                    format!(" {} · [M]{mode_lbl} ", format_bytes(total)),
+                    format!(
+                        " {} · [M]{mode_lbl} ",
+                        format_bytes_for(state.language, total)
+                    ),
                     palette.pill_warning_style(),
                 ))
             } else {
@@ -143,7 +161,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 .saturating_add(inv.containers.total_reclaimable_bytes);
             (total > 0).then(|| {
                 Span::styled(
-                    format!(" {} ", format_bytes(total)),
+                    format!(" {} ", format_bytes_for(state.language, total)),
                     palette.pill_secondary_style(),
                 )
             })
@@ -261,7 +279,7 @@ fn render_list_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         " {} · [f] {eco_filter_lbl} ({items_len}) · {}: {sel_count} ({}) ",
         tr(state.language, "dev.title"),
         tr(state.language, "cleaner.selected"),
-        format_bytes(sel_bytes),
+        format_bytes_for(state.language, sel_bytes),
     );
     let border_style = if state.focus_pane == FocusPane::Master {
         palette.focused_border_style()
@@ -390,7 +408,7 @@ fn build_dev_row(
     } else {
         0usize
     };
-    let size_str = format!("{:>9}", format_bytes(item.size_bytes));
+    let size_str = format!("{:>9}", format_bytes_for(state.language, item.size_bytes));
     let ratio = if max_size > 0 {
         (item.size_bytes as f64 / max_size as f64).clamp(0.0, 1.0)
     } else {
@@ -490,7 +508,7 @@ fn render_inspector_pane(
         ]),
         Line::from(vec![
             Span::styled(
-                tr_pick(state.language, "Cleaner ID: ", "Mã dọn dẹp: "),
+                tr(state.language, "tui.dev.cleaner_id"),
                 palette.muted_style(),
             ),
             Span::styled(item.cleaner_id.clone(), Style::default().fg(palette.info)),
@@ -531,10 +549,14 @@ fn render_inspector_pane(
             ),
             Span::styled(
                 format!(
-                    "{} ({} {})",
-                    format_bytes(item.size_bytes),
-                    item.file_count,
-                    tr(state.language, "cleaner.files")
+                    "{} ({})",
+                    format_bytes_for(state.language, item.size_bytes),
+                    tr_plural_args(
+                        state.language,
+                        "tui_p.count_files",
+                        usize::try_from(item.file_count).unwrap_or(usize::MAX),
+                        &[],
+                    ),
                 ),
                 Style::default().fg(palette.warning),
             ),
@@ -566,7 +588,11 @@ fn render_inspector_pane(
                         format!("{}: ", tr(state.language, "dev.idle_days")),
                         palette.muted_style(),
                     ),
-                    Span::raw(format!("{idle_days}d")),
+                    Span::raw(tr_fmt(
+                        state.language,
+                        "tui_m.days_short",
+                        &[("days", &idle_days.to_string())],
+                    )),
                 ]));
             }
             ProjectActivityStatus::Active { pids } => {
@@ -626,9 +652,7 @@ fn render_inspector_pane(
         ]));
     }
 
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn render_dev_ecosystem_strip(
@@ -737,7 +761,7 @@ fn render_ai_models_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
         " {} ({}) · {} ",
         tr(state.language, "ai_models.title"),
         rows.len(),
-        format_bytes(total_bytes),
+        format_bytes_for(state.language, total_bytes),
     );
     let border_style = if state.focus_pane == FocusPane::Master {
         palette.focused_border_style()
@@ -815,11 +839,11 @@ fn render_ai_models_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
                     ),
                     Span::styled(
                         format!(
-                            "{} ({}) · {} · [f] {}",
+                            "{} ({}) · {} · [f/D] {}",
                             runtimes.join(" + "),
                             c.entries.len(),
-                            format_bytes(c.reclaimable_bytes),
-                            tr(state.language, "ai_models.dedupe_reflink"),
+                            format_bytes_for(state.language, c.reclaimable_bytes),
+                            tr(state.language, "tui_m.ai.dedupe_weights"),
                         ),
                         Style::default().fg(palette.fg),
                     ),
@@ -839,7 +863,7 @@ fn render_ai_models_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
                             "{}: {} ({})",
                             o.runtime.display_name(),
                             o.model_name,
-                            format_bytes(o.size_bytes)
+                            format_bytes_for(state.language, o.size_bytes)
                         ),
                         Style::default().fg(palette.fg),
                     ),
@@ -852,7 +876,7 @@ fn render_ai_models_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
                     .as_deref()
                     .map(|q| format!(" [{q}]"))
                     .unwrap_or_default();
-                ListItem::new(Line::from(vec![
+                let mut row_spans = vec![
                     Span::styled(
                         format!("[{}] ", m.runtime.display_name()),
                         Style::default()
@@ -863,8 +887,35 @@ fn render_ai_models_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
                         format!("{}{quant} ", m.model_name),
                         Style::default().fg(palette.fg),
                     ),
-                    Span::styled(format_bytes(m.size_bytes), palette.muted_style()),
-                ]))
+                    Span::styled(
+                        format_bytes_for(state.language, m.size_bytes),
+                        palette.muted_style(),
+                    ),
+                ];
+                if let Some(vram) = &state.ai_models_vram
+                    && let Some(assess) = vram.assessments.iter().find(|a| a.path == m.path)
+                {
+                    let (v_key, v_style) = match assess.fit_status {
+                        broomie_core::cleaners::VramFitStatus::FitsInVram => {
+                            ("tui_m.ai.vram_fits", palette.pill_success_style())
+                        }
+                        broomie_core::cleaners::VramFitStatus::PartialCpuOffload => {
+                            ("tui_m.ai.vram_partial", palette.pill_warning_style())
+                        }
+                        broomie_core::cleaners::VramFitStatus::Oversized => {
+                            ("tui_m.ai.vram_oversized", palette.pill_danger_style())
+                        }
+                        broomie_core::cleaners::VramFitStatus::Unknown => {
+                            ("tui_m.ai.vram_unknown", palette.pill_secondary_style())
+                        }
+                    };
+                    row_spans.push(Span::raw(" "));
+                    row_spans.push(Span::styled(
+                        format!(" {} ", tr(state.language, v_key)),
+                        v_style,
+                    ));
+                }
+                ListItem::new(Line::from(row_spans))
             }
         })
         .collect();
@@ -927,6 +978,21 @@ fn render_ai_models_inspector(
     };
 
     let mut lines = Vec::new();
+    if let Some(vram) = &state.ai_models_vram
+        && !vram.redundant_groups.is_empty()
+    {
+        for group in vram.redundant_groups.iter().take(2) {
+            let saved = format_bytes_for(state.language, group.reclaimable_bytes);
+            lines.push(Line::from(Span::styled(
+                tr_fmt(
+                    state.language,
+                    "tui_m.ai.redundant_quant_warn",
+                    &[("key", &group.base_model_key), ("saved", &saved)],
+                ),
+                Style::default().fg(palette.warning),
+            )));
+        }
+    }
     match row {
         AiModelListRow::DuplicateCluster(idx) => {
             let c = &inv.duplicate_clusters[idx];
@@ -938,22 +1004,14 @@ fn render_ai_models_inspector(
                 "SHA-256: {}",
                 c.sha256_or_key.chars().take(16).collect::<String>()
             )));
-            lines.push(Line::from(
-                tr_pick(
-                    state.language,
-                    &format!(
-                        "Reclaimable: {} (per copy {})",
-                        format_bytes(c.reclaimable_bytes),
-                        format_bytes(c.size_bytes)
-                    ),
-                    &format!(
-                        "Có thể thu hồi: {} (mỗi bản {})",
-                        format_bytes(c.reclaimable_bytes),
-                        format_bytes(c.size_bytes)
-                    ),
-                )
-                .to_string(),
-            ));
+            lines.push(Line::from(tr_fmt(
+                state.language,
+                "tui.dev.reclaimable_per_copy",
+                &[
+                    ("0", &format_bytes_for(state.language, c.reclaimable_bytes)),
+                    ("1", &format_bytes_for(state.language, c.size_bytes)),
+                ],
+            )));
             lines.push(Line::from(""));
             for e in &c.entries {
                 lines.push(Line::from(vec![
@@ -981,18 +1039,22 @@ fn render_ai_models_inspector(
                     .add_modifier(Modifier::BOLD),
             )));
             let (lbl_rt, lbl_sz, lbl_path) = (
-                tr_pick(state.language, "Runtime", "Trình chạy"),
-                tr_pick(state.language, "Size", "Kích thước"),
-                tr_pick(state.language, "Path", "Đường dẫn"),
+                tr(state.language, "tui_m.dev_runtime_label"),
+                tr(state.language, "cleaner.size"),
+                tr(state.language, "cleaner.path"),
             );
             lines.push(Line::from(format!(
                 "{lbl_rt}: {}",
                 o.runtime.display_name()
             )));
-            lines.push(Line::from(format!("Blob: {}", o.model_name)));
+            lines.push(Line::from(tr_fmt(
+                state.language,
+                "tui_m.dev_ai_blob_line",
+                &[("name", &o.model_name)],
+            )));
             lines.push(Line::from(format!(
                 "{lbl_sz}: {}",
-                format_bytes(o.size_bytes)
+                format_bytes_for(state.language, o.size_bytes)
             )));
             lines.push(Line::from(format!("{lbl_path}: {}", o.path.display())));
         }
@@ -1003,20 +1065,24 @@ fn render_ai_models_inspector(
                 palette.title_style(),
             )));
             let (lbl_rt, lbl_sz, lbl_path) = (
-                tr_pick(state.language, "Runtime", "Trình chạy"),
-                tr_pick(state.language, "Size", "Kích thước"),
-                tr_pick(state.language, "Path", "Đường dẫn"),
+                tr(state.language, "tui_m.dev_runtime_label"),
+                tr(state.language, "cleaner.size"),
+                tr(state.language, "cleaner.path"),
             );
             lines.push(Line::from(format!(
                 "{lbl_rt}: {}",
                 m.runtime.display_name()
             )));
             if let Some(q) = &m.quant {
-                lines.push(Line::from(format!("Quant: {q}")));
+                lines.push(Line::from(tr_fmt(
+                    state.language,
+                    "tui_m.dev_ai_quant_line",
+                    &[("q", q)],
+                )));
             }
             lines.push(Line::from(format!(
                 "{lbl_sz}: {}",
-                format_bytes(m.size_bytes)
+                format_bytes_for(state.language, m.size_bytes)
             )));
             lines.push(Line::from(format!("{lbl_path}: {}", m.path.display())));
             for b in &m.blob_paths {
@@ -1025,27 +1091,19 @@ fn render_ai_models_inspector(
         }
     }
 
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn format_agent_storage_kind(kind: AgentStorageKind, lang: Language) -> &'static str {
     match kind {
-        AgentStorageKind::CursorStateDb => {
-            tr_pick(lang, "SQLite State DB", "CSDL trạng thái SQLite")
-        }
-        AgentStorageKind::ClaudeTranscripts => {
-            tr_pick(lang, "Claude Transcripts", "Nhật ký hội thoại Claude")
-        }
-        AgentStorageKind::ClaudeFileHistory => {
-            tr_pick(lang, "Claude File History", "Lịch sử tệp Claude")
-        }
-        AgentStorageKind::ClineCheckpoints => tr_pick(lang, "Cline Checkpoints", "Điểm lưu Cline"),
-        AgentStorageKind::RooCheckpoints => tr_pick(lang, "Roo Checkpoints", "Điểm lưu Roo"),
-        AgentStorageKind::CodexLogs => tr_pick(lang, "Codex Logs", "Nhật ký Codex"),
-        AgentStorageKind::AiderCache => tr_pick(lang, "Aider Cache", "Bộ nhớ đệm Aider"),
-        AgentStorageKind::Other => tr_pick(lang, "Agent Storage", "Lưu trữ Agent"),
+        AgentStorageKind::CursorStateDb => tr(lang, "tui.dev.sqlite_state_db"),
+        AgentStorageKind::ClaudeTranscripts => tr(lang, "tui_m.dev_claude_transcripts"),
+        AgentStorageKind::ClaudeFileHistory => tr(lang, "gui.dev.claude_file_history"),
+        AgentStorageKind::ClineCheckpoints => tr(lang, "gui.state.cline_checkpoints"),
+        AgentStorageKind::RooCheckpoints => tr(lang, "gui.state.roo_checkpoints"),
+        AgentStorageKind::CodexLogs => tr(lang, "gui.state.codex_logs"),
+        AgentStorageKind::AiderCache => tr(lang, "gui.state.aider_cache"),
+        AgentStorageKind::Other => tr(lang, "tui_m.dev_agent_storage_lbl"),
     }
 }
 
@@ -1056,7 +1114,7 @@ fn render_agent_storage_master(frame: &mut Frame<'_>, area: Rect, state: &mut Ap
     let title = format!(
         " {} ({entries_len}) · {} ",
         tr(state.language, "agent_storage.title"),
-        format_bytes(total_bytes),
+        format_bytes_for(state.language, total_bytes),
     );
     let border_style = if state.focus_pane == FocusPane::Master {
         palette.focused_border_style()
@@ -1152,10 +1210,14 @@ fn render_agent_storage_master(frame: &mut Frame<'_>, area: Rect, state: &mut Ap
                     badge_style,
                 ),
                 Span::styled(
-                    format!(
-                        "{} · {}d · {action_lbl}",
-                        format_bytes(e.size_bytes),
-                        e.age_days
+                    tr_fmt(
+                        state.language,
+                        "tui_m.dev_agent_storage_row_meta",
+                        &[
+                            ("bytes", &format_bytes_for(state.language, e.size_bytes)),
+                            ("age", &e.age_days.to_string()),
+                            ("action", action_lbl),
+                        ],
                     ),
                     palette.muted_style(),
                 ),
@@ -1223,12 +1285,11 @@ fn render_agent_storage_inspector(
         return;
     };
 
-    let (lbl_kind, lbl_path, lbl_sz, lbl_action, items_word) = (
-        tr_pick(state.language, "Kind", "Loại"),
-        tr_pick(state.language, "Path", "Đường dẫn"),
-        tr_pick(state.language, "Size", "Kích thước"),
-        tr_pick(state.language, "Action", "Hành động"),
-        tr_pick(state.language, "items", "mục"),
+    let (lbl_kind, lbl_path, lbl_sz, lbl_action) = (
+        tr(state.language, "tui_m.col_kind"),
+        tr(state.language, "cleaner.path"),
+        tr(state.language, "cleaner.size"),
+        tr(state.language, "opt.action"),
     );
     let mut lines = vec![
         Line::from(Span::styled(
@@ -1240,11 +1301,23 @@ fn render_agent_storage_inspector(
             format_agent_storage_kind(entry.kind, state.language)
         )),
         Line::from(format!("{lbl_path}: {}", entry.path.display())),
-        Line::from(format!(
-            "{lbl_sz}: {} ({} {items_word}, {}d)",
-            format_bytes(entry.size_bytes),
-            entry.item_count,
-            entry.age_days
+        Line::from(tr_fmt(
+            state.language,
+            "tui_m.dev_agent_storage_detail_size",
+            &[
+                ("label", lbl_sz),
+                ("bytes", &format_bytes_for(state.language, entry.size_bytes)),
+                (
+                    "items",
+                    &tr_plural_args(
+                        state.language,
+                        "tui_p.count_items",
+                        usize::try_from(entry.item_count).unwrap_or(usize::MAX),
+                        &[],
+                    ),
+                ),
+                ("age", &entry.age_days.to_string()),
+            ],
         )),
         Line::from(format!("{lbl_action}: {}", entry.safe_action_hint)),
         Line::from(Span::styled(
@@ -1268,9 +1341,7 @@ fn render_agent_storage_inspector(
         }
     }
 
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn render_git_hygiene_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -1378,8 +1449,7 @@ fn render_git_hygiene_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
                     ));
                 }
                 if wt.is_stale_agent_worktree {
-                    let agent_stale_lbl =
-                        tr_pick(state.language, "[Agent Stale] ", "[Worktree Agent cũ] ");
+                    let agent_stale_lbl = tr(state.language, "tui.dev.agent_stale");
                     spans.push(Span::styled(
                         agent_stale_lbl,
                         Style::default()
@@ -1405,13 +1475,16 @@ fn render_git_hygiene_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
                         Style::default().fg(palette.warning),
                     ));
                 }
-                let branch = wt.branch.as_deref().unwrap_or("detached");
+                let branch = wt
+                    .branch
+                    .as_deref()
+                    .unwrap_or_else(|| tr(state.language, "tui_m.dev_wt_detached"));
                 spans.push(Span::styled(
                     format!("{} ({branch}) ", wt.worktree_name),
                     Style::default().fg(palette.fg),
                 ));
                 spans.push(Span::styled(
-                    format_bytes(wt.size_bytes),
+                    format_bytes_for(state.language, wt.size_bytes),
                     palette.muted_style(),
                 ));
                 ListItem::new(Line::from(spans))
@@ -1420,7 +1493,7 @@ fn render_git_hygiene_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
                 let repo = &report.repos[idx];
                 let dirty_span = if repo.is_dirty {
                     Span::styled(
-                        "[DIRTY] ",
+                        tr(state.language, "tui_m.dev_repo_dirty_badge"),
                         Style::default()
                             .fg(palette.danger)
                             .add_modifier(Modifier::BOLD),
@@ -1438,10 +1511,19 @@ fn render_git_hygiene_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
                         Style::default().fg(palette.fg),
                     ),
                     Span::styled(
-                        format!(
-                            "(.git {}, {} loose)",
-                            format_bytes(repo.git_dir_bytes),
-                            repo.loose_objects_estimate
+                        tr_fmt(
+                            state.language,
+                            "tui_m.dev_repo_git_loose",
+                            &[
+                                (
+                                    "bytes",
+                                    &format_bytes_for(state.language, repo.git_dir_bytes),
+                                ),
+                                (
+                                    "loose",
+                                    &format_number(state.language, repo.loose_objects_estimate),
+                                ),
+                            ],
                         ),
                         palette.muted_style(),
                     ),
@@ -1517,12 +1599,12 @@ fn render_git_hygiene_inspector(
                 "git_hygiene.worktrees_card"
             };
             let (lbl_name, lbl_repo, lbl_wt, lbl_admin, lbl_branch, lbl_size) = (
-                tr_pick(state.language, "Name", "Tên"),
-                tr_pick(state.language, "Repo", "Kho"),
-                "Worktree",
-                tr_pick(state.language, "Admin", "Quản trị"),
-                tr_pick(state.language, "Branch", "Nhánh"),
-                tr_pick(state.language, "Size", "Kích thước"),
+                tr(state.language, "disk.name_label"),
+                tr(state.language, "tui.dev.repo"),
+                tr(state.language, "tui.dev.worktree"),
+                tr(state.language, "tui_m.dev_admin_lbl"),
+                tr(state.language, "tui.dev.branch"),
+                tr(state.language, "cleaner.size"),
             );
             lines.push(Line::from(Span::styled(
                 tr(state.language, header_key),
@@ -1546,7 +1628,7 @@ fn render_git_hygiene_inspector(
             }
             lines.push(Line::from(format!(
                 "{lbl_size}: {}",
-                format_bytes(wt.size_bytes)
+                format_bytes_for(state.language, wt.size_bytes)
             )));
             if wt.is_primary_worktree() {
                 lines.push(Line::from(Span::styled(
@@ -1571,22 +1653,15 @@ fn render_git_hygiene_inspector(
                 )));
             }
             if wt.is_dirty {
-                let dirty_detail = tr_pick(
+                let dirty_detail = tr_fmt(
                     state.language,
-                    &format!(
-                        "{} ({} modified, {} untracked)",
-                        tr(state.language, "git_hygiene.badge_dirty"),
-                        wt.dirty_count,
-                        wt.untracked_count
-                    ),
-                    &format!(
-                        "{} ({} đã sửa, {} chưa theo dõi)",
-                        tr(state.language, "git_hygiene.badge_dirty"),
-                        wt.dirty_count,
-                        wt.untracked_count
-                    ),
-                )
-                .to_string();
+                    "tui.dev.modified_untracked",
+                    &[
+                        ("0", tr(state.language, "git_hygiene.badge_dirty")),
+                        ("1", &wt.dirty_count.to_string()),
+                        ("2", &wt.untracked_count.to_string()),
+                    ],
+                );
                 lines.push(Line::from(Span::styled(
                     dirty_detail,
                     Style::default().fg(palette.danger),
@@ -1615,20 +1690,38 @@ fn render_git_hygiene_inspector(
                 tr(state.language, "git_hygiene.repo_bloat"),
                 palette.title_style(),
             )));
-            lines.push(Line::from(format!("Repo: {}", repo.repo_root.display())));
-            if let Some(branch) = &repo.branch {
-                lines.push(Line::from(format!("Branch: {branch}")));
-            }
-            lines.push(Line::from(format!(
-                ".git: {} (objects {}, LFS {}, loose {})",
-                format_bytes(repo.git_dir_bytes),
-                format_bytes(repo.objects_bytes),
-                format_bytes(repo.lfs_bytes),
-                repo.loose_objects_estimate
+            lines.push(Line::from(tr_fmt(
+                state.language,
+                "tui_m.dev_repo_root_line",
+                &[("path", &repo.repo_root.display().to_string())],
             )));
-            lines.push(Line::from(format!(
-                "Untracked: {} · Stashes: {}",
-                repo.untracked_count, repo.stash_count
+            if let Some(branch) = &repo.branch {
+                lines.push(Line::from(tr_fmt(
+                    state.language,
+                    "tui_m.dev_repo_branch_line",
+                    &[("branch", branch)],
+                )));
+            }
+            lines.push(Line::from(tr_fmt(
+                state.language,
+                "tui_m.dev_repo_git_detail",
+                &[
+                    ("git", &format_bytes_for(state.language, repo.git_dir_bytes)),
+                    ("obj", &format_bytes_for(state.language, repo.objects_bytes)),
+                    ("lfs", &format_bytes_for(state.language, repo.lfs_bytes)),
+                    (
+                        "loose",
+                        &format_number(state.language, repo.loose_objects_estimate),
+                    ),
+                ],
+            )));
+            lines.push(Line::from(tr_fmt(
+                state.language,
+                "tui_m.dev_repo_untracked_stashes",
+                &[
+                    ("untracked", &repo.untracked_count.to_string()),
+                    ("stashes", &repo.stash_count.to_string()),
+                ],
             )));
             if repo.is_dirty {
                 lines.push(Line::from(Span::styled(
@@ -1658,7 +1751,7 @@ fn render_git_hygiene_inspector(
                         tr(state.language, "git_hygiene.repo.summary_title"),
                         opt.succeeded,
                         opt.attempted,
-                        format_bytes(opt.total_reclaimed_bytes),
+                        format_bytes_for(state.language, opt.total_reclaimed_bytes),
                     ),
                     Style::default().fg(palette.success),
                 )));
@@ -1666,26 +1759,18 @@ fn render_git_hygiene_inspector(
         }
     }
 
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn format_xcode_kind(kind: XcodeArtifactKind, lang: Language) -> &'static str {
     match kind {
-        XcodeArtifactKind::CoreSimulatorRuntimeDmg => {
-            tr_pick(lang, "Simulator Runtime DMG", "Ảnh DMG Simulator Runtime")
-        }
-        XcodeArtifactKind::UnavailableSimulator => {
-            tr_pick(lang, "Unavailable Simulator", "Simulator không khả dụng")
-        }
+        XcodeArtifactKind::CoreSimulatorRuntimeDmg => tr(lang, "tui.dev.simulator_runtime_dmg"),
+        XcodeArtifactKind::UnavailableSimulator => tr(lang, "tui.dev.unavailable_simulator"),
         XcodeArtifactKind::SwiftUiPreviews => "SwiftUI Previews",
         XcodeArtifactKind::DeviceSupport => "DeviceSupport",
         XcodeArtifactKind::Archives => "Xcode Archives",
         XcodeArtifactKind::DerivedData => "DerivedData",
-        XcodeArtifactKind::CoreSimulatorCaches => {
-            tr_pick(lang, "Simulator Caches", "Bộ nhớ đệm Simulator")
-        }
+        XcodeArtifactKind::CoreSimulatorCaches => tr(lang, "tui.dev.simulator_caches"),
     }
 }
 
@@ -1694,10 +1779,8 @@ fn format_android_kind(kind: AndroidGradleKind, lang: Language) -> &'static str 
         AndroidGradleKind::AndroidNdk => "Android NDK",
         AndroidGradleKind::AndroidAvd => "Android AVD",
         AndroidGradleKind::GradleWrapperDist => "Gradle Wrapper",
-        AndroidGradleKind::GradleCaches => tr_pick(lang, "Gradle Caches", "Bộ nhớ đệm Gradle"),
-        AndroidGradleKind::AndroidBuildCache => {
-            tr_pick(lang, "Android Build Cache", "Bộ nhớ đệm Build Android")
-        }
+        AndroidGradleKind::GradleCaches => tr(lang, "tui.dev.gradle_caches"),
+        AndroidGradleKind::AndroidBuildCache => tr(lang, "tui.dev.android_build_cache"),
     }
 }
 
@@ -1709,7 +1792,7 @@ fn format_toolchain_kind(kind: ToolchainStoreKind, lang: Language) -> &'static s
         ToolchainStoreKind::Mise => "mise",
         ToolchainStoreKind::Pnpm => "pnpm CAS",
         ToolchainStoreKind::Uv => "uv CAS",
-        ToolchainStoreKind::Other => tr_pick(lang, "Toolchain", "Bộ công cụ"),
+        ToolchainStoreKind::Other => tr(lang, "tui.dev.toolchain"),
     }
 }
 
@@ -1727,6 +1810,8 @@ fn format_vm_runtime(kind: VmDiskRuntime) -> &'static str {
         VmDiskRuntime::OrbStack => "OrbStack",
         VmDiskRuntime::Colima => "Colima",
         VmDiskRuntime::Lima => "Lima",
+        VmDiskRuntime::AppleContainer => "Apple Container",
+        VmDiskRuntime::DockerSandbox => "Docker Sandbox",
     }
 }
 
@@ -1767,17 +1852,21 @@ fn render_dev_infra_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
         inner
     };
 
-    let Some(inv) = &state.dev_infra else {
+    if state.dev_infra.is_none() && state.nix_gc_roots.is_none() {
         state.list_body_area = Rect::default();
         state.dev_infra_list_state.select(None);
         frame.render_widget(
-            Paragraph::new(tr(state.language, "cleaner.no_scan"))
-                .style(palette.muted_style())
-                .wrap(Wrap { trim: false }),
+            Paragraph::new(format!(
+                "{}\n[N] {}",
+                tr(state.language, "cleaner.no_scan"),
+                tr(state.language, "tui_m.nix.empty")
+            ))
+            .style(palette.muted_style())
+            .wrap(Wrap { trim: false }),
             body_area,
         );
         return;
-    };
+    }
 
     if rows.is_empty() {
         state.list_body_area = Rect::default();
@@ -1801,105 +1890,164 @@ fn render_dev_infra_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
     );
     let items: Vec<ListItem<'_>> = rows[start..end]
         .iter()
-        .map(|row| match *row {
+        .filter_map(|row| match *row {
             DevInfraRow::Xcode(idx) => {
-                let e = &inv.xcode.entries[idx];
-                ListItem::new(Line::from(vec![
+                let e = state.dev_infra.as_ref()?.xcode.entries.get(idx)?;
+                Some(ListItem::new(Line::from(vec![
                     Span::styled("[Xcode] ", Style::default().fg(palette.info)),
-                    Span::raw(format!("{} ({})", e.name, format_bytes(e.size_bytes))),
-                ]))
+                    Span::raw(format!(
+                        "{} ({})",
+                        e.name,
+                        format_bytes_for(state.language, e.size_bytes)
+                    )),
+                ])))
             }
             DevInfraRow::AndroidGradle(idx) => {
-                let e = &inv.android_gradle.entries[idx];
-                ListItem::new(Line::from(vec![
+                let e = state.dev_infra.as_ref()?.android_gradle.entries.get(idx)?;
+                Some(ListItem::new(Line::from(vec![
                     Span::styled("[Android/Gradle] ", Style::default().fg(palette.info)),
-                    Span::raw(format!("{} ({})", e.name, format_bytes(e.size_bytes))),
-                ]))
+                    Span::raw(format!(
+                        "{} ({})",
+                        e.name,
+                        format_bytes_for(state.language, e.size_bytes)
+                    )),
+                ])))
             }
             DevInfraRow::Toolchain(idx) => {
-                let t = &inv.toolchains.entries[idx];
-                ListItem::new(Line::from(vec![
+                let t = state.dev_infra.as_ref()?.toolchains.entries.get(idx)?;
+                Some(ListItem::new(Line::from(vec![
                     Span::styled(
                         format!("[{}] ", format_toolchain_kind(t.kind, state.language)),
                         Style::default().fg(palette.accent_secondary),
                     ),
-                    Span::raw(
-                        tr_pick(
-                            state.language,
-                            &format!(
-                                "{}: dedup {} (saved {})",
-                                t.name,
-                                format_bytes(t.dedup_bytes),
-                                format_bytes(t.hardlink_saved_bytes)
+                    Span::raw(tr_fmt(
+                        state.language,
+                        "tui.dev.dedup_saved",
+                        &[
+                            ("0", &t.name),
+                            ("1", &format_bytes_for(state.language, t.dedup_bytes)),
+                            (
+                                "2",
+                                &format_bytes_for(state.language, t.hardlink_saved_bytes),
                             ),
-                            &format!(
-                                "{}: khử trùng {} (tiết kiệm {})",
-                                t.name,
-                                format_bytes(t.dedup_bytes),
-                                format_bytes(t.hardlink_saved_bytes)
-                            ),
-                        )
-                        .to_string(),
-                    ),
-                ]))
+                        ],
+                    )),
+                ])))
             }
             DevInfraRow::ContainerSummary => {
+                let inv = state.dev_infra.as_ref()?;
                 let rt = inv
                     .containers
                     .runtime
                     .map(format_container_runtime)
-                    .unwrap_or("Container");
-                ListItem::new(Line::from(vec![
+                    .unwrap_or_else(|| tr(state.language, "tui.widget.container"));
+                Some(ListItem::new(Line::from(vec![
                     Span::styled(
                         format!("[{}] ", tr(state.language, "dev_infra.containers")),
                         Style::default().fg(palette.warning),
                     ),
-                    Span::raw(format!(
-                        "{rt}: {} reclaimable",
-                        format_bytes(inv.containers.total_reclaimable_bytes)
+                    Span::raw(tr_fmt(
+                        state.language,
+                        "tui_m.dev_container_reclaim",
+                        &[
+                            ("rt", rt),
+                            (
+                                "bytes",
+                                &format_bytes_for(
+                                    state.language,
+                                    inv.containers.total_reclaimable_bytes,
+                                ),
+                            ),
+                        ],
                     )),
-                ]))
+                ])))
             }
             DevInfraRow::ContainerImage(idx) => {
-                let img = &inv.containers.images[idx];
-                ListItem::new(Line::from(vec![
-                    Span::styled("[Image] ", palette.muted_style()),
+                let img = state.dev_infra.as_ref()?.containers.images.get(idx)?;
+                Some(ListItem::new(Line::from(vec![
+                    Span::styled(
+                        tr(state.language, "tui_m.dev_container_img_tag"),
+                        palette.muted_style(),
+                    ),
                     Span::raw(format!(
                         "{}:{} ({})",
                         img.repository,
                         img.tag,
-                        format_bytes(img.size_bytes)
+                        format_bytes_for(state.language, img.size_bytes)
                     )),
-                ]))
+                ])))
             }
             DevInfraRow::ContainerVolume(idx) => {
-                let vol = &inv.containers.volumes[idx];
-                ListItem::new(Line::from(vec![
-                    Span::styled("[Volume] ", palette.muted_style()),
-                    Span::raw(format!(
-                        "{} ({}, links={})",
-                        vol.name,
-                        format_bytes(vol.size_bytes),
-                        vol.links
+                let vol = state.dev_infra.as_ref()?.containers.volumes.get(idx)?;
+                Some(ListItem::new(Line::from(vec![
+                    Span::styled(
+                        tr(state.language, "tui_m.dev_container_vol_tag"),
+                        palette.muted_style(),
+                    ),
+                    Span::raw(tr_fmt(
+                        state.language,
+                        "tui_m.dev_container_vol_row",
+                        &[
+                            ("name", &vol.name),
+                            ("bytes", &format_bytes_for(state.language, vol.size_bytes)),
+                            ("links", &vol.links.to_string()),
+                        ],
                     )),
-                ]))
+                ])))
             }
             DevInfraRow::VmDisk(idx) => {
-                let disk = &inv.vm_disks.disks[idx];
-                ListItem::new(Line::from(vec![
+                let disk = state.dev_infra.as_ref()?.vm_disks.disks.get(idx)?;
+                Some(ListItem::new(Line::from(vec![
                     Span::styled(
                         format!("[{}] ", format_vm_runtime(disk.runtime)),
                         Style::default()
                             .fg(palette.warning)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::raw(format!(
-                        "{}: phys {} / virt {}",
-                        disk.label,
-                        format_bytes(disk.physical_bytes),
-                        format_bytes(disk.apparent_bytes)
+                    Span::raw(tr_fmt(
+                        state.language,
+                        "tui_m.dev_vm_phys_virt_row",
+                        &[
+                            ("label", &disk.label),
+                            (
+                                "phys",
+                                &format_bytes_for(state.language, disk.physical_bytes),
+                            ),
+                            (
+                                "virt",
+                                &format_bytes_for(state.language, disk.apparent_bytes),
+                            ),
+                        ],
                     )),
-                ]))
+                ])))
+            }
+            DevInfraRow::NixGcRoot(idx) => {
+                let pin = state.nix_gc_roots.as_ref()?.pins.get(idx)?;
+                let kind_lbl = format_nix_pin_kind(pin.pin_kind);
+                let label = pin
+                    .project_dir
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| pin.target_path.display().to_string());
+                let dangling_tag = if !pin.target_exists {
+                    format!(" [{}]", tr(state.language, "tui_m.nix.dangling"))
+                } else {
+                    String::new()
+                };
+                Some(ListItem::new(Line::from(vec![
+                    Span::styled(
+                        format!("[Nix:{kind_lbl}] "),
+                        Style::default().fg(if pin.target_exists {
+                            palette.info
+                        } else {
+                            palette.warning
+                        }),
+                    ),
+                    Span::raw(format!(
+                        "{label} ({}){dangling_tag}",
+                        format_bytes_for(state.language, pin.store_bytes)
+                    )),
+                ])))
             }
         })
         .collect();
@@ -1937,7 +2085,7 @@ fn render_dev_infra_inspector(
         return;
     }
 
-    let Some(inv) = &state.dev_infra else {
+    if state.dev_infra.is_none() && state.nix_gc_roots.is_none() {
         frame.render_widget(
             Paragraph::new(tr(state.language, "cleaner.no_scan"))
                 .style(palette.muted_style())
@@ -1945,7 +2093,7 @@ fn render_dev_infra_inspector(
             inner,
         );
         return;
-    };
+    }
 
     let rows = state.dev_infra_rows();
     let Some(row) = rows
@@ -1956,19 +2104,24 @@ fn render_dev_infra_inspector(
     };
 
     let mut lines = Vec::new();
-    let (lbl_kind, lbl_ver, lbl_path, lbl_sz, lbl_store, lbl_rt, lbl_tool, files_word) = (
-        tr_pick(state.language, "Kind", "Loại"),
-        tr_pick(state.language, "Version", "Phiên bản"),
-        tr_pick(state.language, "Path", "Đường dẫn"),
-        tr_pick(state.language, "Size", "Kích thước"),
-        tr_pick(state.language, "Store", "Kho lưu"),
-        tr_pick(state.language, "Runtime", "Trình chạy"),
-        tr_pick(state.language, "Tool", "Công cụ"),
-        tr(state.language, "cleaner.files"),
+    let (lbl_kind, lbl_ver, lbl_path, lbl_sz, lbl_store, lbl_rt, lbl_tool) = (
+        tr(state.language, "tui_m.col_kind"),
+        tr(state.language, "tools.col_version"),
+        tr(state.language, "cleaner.path"),
+        tr(state.language, "cleaner.size"),
+        tr(state.language, "tui.dev.store"),
+        tr(state.language, "tui_m.dev_runtime_label"),
+        tr(state.language, "modal.elevate_tool"),
     );
     match row {
         DevInfraRow::Xcode(idx) => {
-            let e = &inv.xcode.entries[idx];
+            let Some(e) = state
+                .dev_infra
+                .as_ref()
+                .and_then(|inv| inv.xcode.entries.get(idx))
+            else {
+                return;
+            };
             lines.push(Line::from(Span::styled(
                 e.name.clone(),
                 palette.title_style(),
@@ -1978,15 +2131,33 @@ fn render_dev_infra_inspector(
                 format_xcode_kind(e.kind, state.language)
             )));
             lines.push(Line::from(format!("{lbl_path}: {}", e.path.display())));
-            lines.push(Line::from(format!(
-                "{lbl_sz}: {} ({} {files_word})",
-                format_bytes(e.size_bytes),
-                e.file_count
+            lines.push(Line::from(tr_fmt(
+                state.language,
+                "tui_m.dev_size_with_files",
+                &[
+                    ("label", lbl_sz),
+                    ("bytes", &format_bytes_for(state.language, e.size_bytes)),
+                    (
+                        "files",
+                        &tr_plural_args(
+                            state.language,
+                            "tui_p.count_files",
+                            usize::try_from(e.file_count).unwrap_or(usize::MAX),
+                            &[],
+                        ),
+                    ),
+                ],
             )));
             lines.push(Line::from(e.note.clone()));
         }
         DevInfraRow::AndroidGradle(idx) => {
-            let e = &inv.android_gradle.entries[idx];
+            let Some(e) = state
+                .dev_infra
+                .as_ref()
+                .and_then(|inv| inv.android_gradle.entries.get(idx))
+            else {
+                return;
+            };
             lines.push(Line::from(Span::styled(
                 e.name.clone(),
                 palette.title_style(),
@@ -1999,15 +2170,33 @@ fn render_dev_infra_inspector(
                 lines.push(Line::from(format!("{lbl_ver}: {v}")));
             }
             lines.push(Line::from(format!("{lbl_path}: {}", e.path.display())));
-            lines.push(Line::from(format!(
-                "{lbl_sz}: {} ({} {files_word})",
-                format_bytes(e.size_bytes),
-                e.file_count
+            lines.push(Line::from(tr_fmt(
+                state.language,
+                "tui_m.dev_size_with_files",
+                &[
+                    ("label", lbl_sz),
+                    ("bytes", &format_bytes_for(state.language, e.size_bytes)),
+                    (
+                        "files",
+                        &tr_plural_args(
+                            state.language,
+                            "tui_p.count_files",
+                            usize::try_from(e.file_count).unwrap_or(usize::MAX),
+                            &[],
+                        ),
+                    ),
+                ],
             )));
             lines.push(Line::from(e.note.clone()));
         }
         DevInfraRow::Toolchain(idx) => {
-            let t = &inv.toolchains.entries[idx];
+            let Some(t) = state
+                .dev_infra
+                .as_ref()
+                .and_then(|inv| inv.toolchains.entries.get(idx))
+            else {
+                return;
+            };
             lines.push(Line::from(Span::styled(
                 t.name.clone(),
                 palette.title_style(),
@@ -2017,53 +2206,55 @@ fn render_dev_infra_inspector(
                 format_toolchain_kind(t.kind, state.language)
             )));
             lines.push(Line::from(format!("{lbl_path}: {}", t.path.display())));
-            lines.push(Line::from(
-                tr_pick(
-                    state.language,
-                    &format!(
-                        "Apparent: {} · Dedup: {} · Hardlink Saved: {}",
-                        format_bytes(t.apparent_bytes),
-                        format_bytes(t.dedup_bytes),
-                        format_bytes(t.hardlink_saved_bytes)
+            lines.push(Line::from(tr_fmt(
+                state.language,
+                "tui.dev.apparent_dedup_hardlink_saved",
+                &[
+                    ("0", &format_bytes_for(state.language, t.apparent_bytes)),
+                    ("1", &format_bytes_for(state.language, t.dedup_bytes)),
+                    (
+                        "2",
+                        &format_bytes_for(state.language, t.hardlink_saved_bytes),
                     ),
-                    &format!(
-                        "Biểu kiến: {} · Khử trùng: {} · Tiết kiệm Hardlink: {}",
-                        format_bytes(t.apparent_bytes),
-                        format_bytes(t.dedup_bytes),
-                        format_bytes(t.hardlink_saved_bytes)
-                    ),
-                )
-                .to_string(),
-            ));
+                ],
+            )));
             lines.push(Line::from(t.note.clone()));
         }
         DevInfraRow::ContainerSummary => {
+            let Some(inv) = state.dev_infra.as_ref() else {
+                return;
+            };
             lines.push(Line::from(Span::styled(
                 tr(state.language, "dev_infra.containers"),
                 palette.title_style(),
             )));
-            lines.push(Line::from(
-                tr_pick(
-                    state.language,
-                    &format!(
-                        "Images: {} · Containers: {} · Volumes: {} · BuildCache: {}",
-                        format_bytes(inv.containers.images_reclaimable_bytes),
-                        format_bytes(inv.containers.containers_reclaimable_bytes),
-                        format_bytes(inv.containers.volumes_reclaimable_bytes),
-                        format_bytes(inv.containers.buildx_reclaimable_bytes),
+            lines.push(Line::from(tr_fmt(
+                state.language,
+                "tui.dev.images_containers_volumes_buildcache",
+                &[
+                    (
+                        "0",
+                        &format_bytes_for(state.language, inv.containers.images_reclaimable_bytes),
                     ),
-                    &format!(
-                        "Image: {} · Container: {} · Volume: {} · Bộ nhớ Build: {}",
-                        format_bytes(inv.containers.images_reclaimable_bytes),
-                        format_bytes(inv.containers.containers_reclaimable_bytes),
-                        format_bytes(inv.containers.volumes_reclaimable_bytes),
-                        format_bytes(inv.containers.buildx_reclaimable_bytes),
+                    (
+                        "1",
+                        &format_bytes_for(
+                            state.language,
+                            inv.containers.containers_reclaimable_bytes,
+                        ),
                     ),
-                )
-                .to_string(),
-            ));
+                    (
+                        "2",
+                        &format_bytes_for(state.language, inv.containers.volumes_reclaimable_bytes),
+                    ),
+                    (
+                        "3",
+                        &format_bytes_for(state.language, inv.containers.buildx_reclaimable_bytes),
+                    ),
+                ],
+            )));
             if !inv.containers.inactive_buildx_builders.is_empty() {
-                let bld_lbl = tr_pick(state.language, "Inactive buildx", "Buildx không hoạt động");
+                let bld_lbl = tr(state.language, "tui.dev.inactive_buildx");
                 lines.push(Line::from(format!(
                     "{bld_lbl}: {}",
                     inv.containers.inactive_buildx_builders.join(", ")
@@ -2071,39 +2262,65 @@ fn render_dev_infra_inspector(
             }
         }
         DevInfraRow::ContainerImage(idx) => {
-            let img = &inv.containers.images[idx];
+            let Some(img) = state
+                .dev_infra
+                .as_ref()
+                .and_then(|inv| inv.containers.images.get(idx))
+            else {
+                return;
+            };
             lines.push(Line::from(Span::styled(
                 format!("{}:{}", img.repository, img.tag),
                 palette.title_style(),
             )));
-            lines.push(Line::from(format!("Image ID: {}", img.image_id)));
-            let dang_lbl = tr_pick(state.language, "Dangling", "Treo");
+            lines.push(Line::from(tr_fmt(
+                state.language,
+                "tui_m.dev_image_id_line",
+                &[("id", &img.image_id)],
+            )));
+            let dang_lbl = tr(state.language, "tui.dev.dangling");
             lines.push(Line::from(format!(
                 "{lbl_sz}: {} · {dang_lbl}: {}",
-                format_bytes(img.size_bytes),
+                format_bytes_for(state.language, img.size_bytes),
                 img.dangling
             )));
         }
         DevInfraRow::ContainerVolume(idx) => {
-            let vol = &inv.containers.volumes[idx];
+            let Some(vol) = state
+                .dev_infra
+                .as_ref()
+                .and_then(|inv| inv.containers.volumes.get(idx))
+            else {
+                return;
+            };
             lines.push(Line::from(Span::styled(
                 vol.name.clone(),
                 palette.title_style(),
             )));
-            lines.push(Line::from(format!("Driver: {}", vol.driver)));
+            lines.push(Line::from(tr_fmt(
+                state.language,
+                "tui_m.dev_driver_line",
+                &[("driver", &vol.driver)],
+            )));
             let (links_lbl, dang_lbl) = (
-                tr_pick(state.language, "Links", "Liên kết"),
-                tr_pick(state.language, "Dangling", "Treo"),
+                tr(state.language, "tui.dev.links"),
+                tr(state.language, "tui.dev.dangling"),
             );
             lines.push(Line::from(format!(
                 "{lbl_sz}: {} · {links_lbl}: {} · {dang_lbl}: {}",
-                format_bytes(vol.size_bytes),
+                format_bytes_for(state.language, vol.size_bytes),
                 vol.links,
                 vol.dangling
             )));
         }
         DevInfraRow::VmDisk(idx) => {
-            let disk = &inv.vm_disks.disks[idx];
+            let Some(disk) = state
+                .dev_infra
+                .as_ref()
+                .and_then(|inv| inv.vm_disks.disks.get(idx))
+            else {
+                return;
+            };
             lines.push(Line::from(Span::styled(
                 tr(state.language, "dev_infra.vm_disks"),
                 palette.title_style(),
@@ -2113,24 +2330,18 @@ fn render_dev_infra_inspector(
                 format_vm_runtime(disk.runtime)
             )));
             lines.push(Line::from(format!("{lbl_path}: {}", disk.path.display())));
-            lines.push(Line::from(
-                tr_pick(
-                    state.language,
-                    &format!(
-                        "Physical: {} · Virtual: {} · Est. Reclaimable: {}",
-                        format_bytes(disk.physical_bytes),
-                        format_bytes(disk.apparent_bytes),
-                        format_bytes(disk.reclaimable_estimate_bytes)
+            lines.push(Line::from(tr_fmt(
+                state.language,
+                "tui.dev.physical_virtual_est_reclaimable",
+                &[
+                    ("0", &format_bytes_for(state.language, disk.physical_bytes)),
+                    ("1", &format_bytes_for(state.language, disk.apparent_bytes)),
+                    (
+                        "2",
+                        &format_bytes_for(state.language, disk.reclaimable_estimate_bytes),
                     ),
-                    &format!(
-                        "Vật lý: {} · Ảo: {} · Ước tính thu hồi: {}",
-                        format_bytes(disk.physical_bytes),
-                        format_bytes(disk.apparent_bytes),
-                        format_bytes(disk.reclaimable_estimate_bytes)
-                    ),
-                )
-                .to_string(),
-            ));
+                ],
+            )));
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
                 tr(state.language, "dev_infra.compact_guide"),
@@ -2156,9 +2367,78 @@ fn render_dev_infra_inspector(
                 )));
             }
         }
+        DevInfraRow::NixGcRoot(idx) => {
+            let Some(nix) = state.nix_gc_roots.as_ref() else {
+                return;
+            };
+            let Some(pin) = nix.pins.get(idx) else {
+                return;
+            };
+            lines.push(Line::from(Span::styled(
+                tr(state.language, "tui_m.nix.title"),
+                palette.title_style(),
+            )));
+            lines.push(Line::from(Span::styled(
+                tr_fmt(
+                    state.language,
+                    "tui_m.nix.summary",
+                    &[
+                        ("count", &nix.pins.len().to_string()),
+                        (
+                            "bytes",
+                            &format_bytes_for(state.language, nix.total_pinned_store_bytes),
+                        ),
+                        ("dangling", &nix.dangling_pins.to_string()),
+                    ],
+                ),
+                palette.muted_style(),
+            )));
+            lines.push(Line::from(""));
+            lines.push(Line::from(format!(
+                "{lbl_kind}: {}",
+                format_nix_pin_kind(pin.pin_kind)
+            )));
+            if let Some(proj) = &pin.project_dir {
+                lines.push(Line::from(format!("{lbl_path}: {}", proj.display())));
+            }
+            lines.push(Line::from(format!(
+                "GC Root: {} -> {}",
+                pin.gcroot_link.display(),
+                pin.target_path.display()
+            )));
+            if let Some(store) = &pin.store_path {
+                lines.push(Line::from(format!("{lbl_store}: {}", store.display())));
+            }
+            lines.push(Line::from(format!(
+                "{lbl_sz}: {}",
+                format_bytes_for(state.language, pin.store_bytes)
+            )));
+            if !pin.target_exists {
+                lines.push(Line::from(Span::styled(
+                    format!("! {}", tr(state.language, "tui_m.nix.dangling")),
+                    Style::default().fg(palette.warning),
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(pin.explanation.clone()));
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                format!("[N] {}", tr(state.language, "tui_m.nix.empty")),
+                palette.muted_style(),
+            )));
+        }
     }
 
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
+}
+
+fn format_nix_pin_kind(kind: NixGcRootPinKind) -> &'static str {
+    match kind {
+        NixGcRootPinKind::Direnv => ".direnv",
+        NixGcRootPinKind::Devenv => ".devenv",
+        NixGcRootPinKind::Devbox => ".devbox",
+        NixGcRootPinKind::Lorri => "lorri",
+        NixGcRootPinKind::ResultSymlink => "result",
+        NixGcRootPinKind::Other => "other",
+    }
 }

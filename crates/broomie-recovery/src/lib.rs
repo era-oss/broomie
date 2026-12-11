@@ -48,13 +48,18 @@ pub use aead::{
     encrypt_chacha20_poly1305, fill_os_csprng,
 };
 pub use carver::{
-    CompiledExternalRule, EMBEDDED_CARVING_RULES_TOML, ExternalCarvingMatcher,
-    MAX_EXTERNAL_HEADER_OFFSET, carve_source, carve_source_from_offset,
-    carve_source_with_external_matcher, export_candidates, extract_metadata_filename,
-    load_external_carving_rules, loaded_external_carving_rule_count, parse_external_carving_rules,
-    supported_carving_format_count, supported_carving_formats,
+    CarveOptions, CompiledExternalRule, EMBEDDED_CARVING_RULES_TOML, ExternalCarvingMatcher,
+    MAX_EXTERNAL_HEADER_OFFSET, carve_source, carve_source_from_offset, carve_source_unaligned,
+    carve_source_with_external_matcher, carve_source_with_options, export_candidates,
+    extract_metadata_filename, load_external_carving_rules, loaded_external_carving_rule_count,
+    parse_external_carving_rules, supported_carving_format_count, supported_carving_formats,
 };
-pub use crypto_unlock::{UnlockedVolumeReadAt, unlock_encrypted_source_in_ram};
+pub use crypto_unlock::{
+    ExtendedContainerKind, UnlockedVolumeReadAt, VeraCryptUnlockOptions,
+    elephant_diffuser_decrypt_sector, elephant_diffuser_encrypt_sector, unlock_corestorage_in_ram,
+    unlock_encrypted_source_in_ram, unlock_extended_container_in_ram, unlock_luks1_in_ram,
+    unlock_veracrypt_in_ram,
+};
 pub use drives::{
     check_destination, enforce_smart_recovery_gate, evaluate_smartctl_json_status, inspect_source,
     is_raw_block_device_path, list_drives, open_source_readonly, probe_source_smart_status,
@@ -88,9 +93,20 @@ pub use safety::{
     lexical_normalize, portable_name, validate_safe_restore_target, write_atomic_noclobber,
 };
 pub use snapshots::{
-    browse_snapshot_dir, diff_snapper_snapshots, diff_snapshot_trees_pure,
-    discover_snapshots_in_roots, list_snapshots, parse_snapper_status_output, parse_tmutil_output,
-    parse_vssadmin_output, restore_snapshot_items, rollback_snapper_snapshot,
+    DetectedTargetFs, PreMutationCommandRunner, PreMutationRollbackResult,
+    PreMutationSnapshotProvider, PreMutationSnapshotRequest, SnapperCsvListRow,
+    SnapshotCommandOutput, SnapshotPruneReport, SnapshotRef, SnapshotRetentionPolicy,
+    SystemPreMutationRunner, WindowsCimShadowInfo, browse_snapshot_dir,
+    create_pre_mutation_snapshot, create_pre_mutation_snapshot_with_runner, diff_snapper_snapshots,
+    diff_snapshot_trees_pure, discover_snapshots_in_roots, is_valid_windows_guid, list_snapshots,
+    parse_linux_mountinfo_fs_for_path, parse_mount_output_fs_for_path, parse_snapper_csv_configs,
+    parse_snapper_csv_list, parse_snapper_status_output, parse_tmutil_localsnapshot_output,
+    parse_tmutil_output, parse_vssadmin_output, parse_windows_cim_shadow_create_json,
+    parse_windows_cim_shadow_list_json, parse_zfs_list_snapshots, prune_broomie_snapshots,
+    prune_broomie_snapshots_with_runner, restore_snapshot_items, rollback_pre_mutation_snapshot,
+    rollback_pre_mutation_snapshot_with_runner, rollback_snapper_snapshot,
+    validate_tmutil_date_stem, validate_tmutil_snapshot_name, validate_windows_drive_root,
+    validate_zfs_dataset_name, validate_zfs_snapshot_name, validate_zfs_snapshot_spec,
 };
 pub use trash_undo::{
     DsStorePutBack, MACOS_TRASH_FDA_HINT, correlate_audit_undo_sessions, empty_linux_trash_roots,
@@ -100,14 +116,20 @@ pub use trash_undo::{
     scan_macos_trash_roots, scan_trash_items,
 };
 pub use vault::{
-    VaultConfig, VaultProtectOutcome, VaultProtectWithEvictions, VaultPruneSummary,
-    VaultRestoreOutcome, VaultSnapshotItem, try_cow_clone_file, vault_protect_file,
-    vault_protect_file_with_total, vault_prune_entries, vault_restore_entry,
+    PreMutationVaultIndex, PreMutationVaultManifest, VaultConfig, VaultProtectOutcome,
+    VaultProtectWithEvictions, VaultPruneSummary, VaultRestoreOutcome, VaultSnapshotItem,
+    try_cow_clone_file, vault_protect_file, vault_protect_file_with_total,
+    vault_protect_paths_with_quota, vault_prune_entries, vault_prune_root, vault_restore_batch,
+    vault_restore_entry,
 };
 pub use virtual_raid::{
-    MDADM_V12_MAGIC, MDADM_V12_OFFSET, MdadmV12Superblock, ShrSliceBand, SynologyShrLayer,
-    SynologyShrMember, VirtualRaidIoCursor, VirtualRaidReader, compute_raid6_pq_into,
+    Lvm2LogicalVolume, Lvm2LogicalVolumeReader, Lvm2PvLabel, Lvm2Segment, Lvm2SegmentType,
+    Lvm2StripeLeg, Lvm2VgMetadata, Lvm2VgPhysicalVolume, MDADM_V12_MAGIC, MDADM_V12_OFFSET,
+    MdadmSuperblockVersion, MdadmV12Superblock, ShrSliceBand, SynologyShrLayer, SynologyShrMember,
+    VirtualRaidIoCursor, VirtualRaidReader, compute_raid6_pq_into, parse_lvm2_mda_ascii,
+    parse_lvm2_pv_label, parse_mdadm_superblock_from_reader, parse_mdadm_v1_superblock_slice,
     parse_mdadm_v12_superblock, parse_mdadm_v12_superblock_from_reader,
+    parse_mdadm_v090_superblock, read_lvm2_mda_text,
 };
 
 use drives::detect_encryption_from_header;

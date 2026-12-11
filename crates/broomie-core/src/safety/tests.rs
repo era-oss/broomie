@@ -1,0 +1,2135 @@
+#![allow(clippy::expect_used)]
+
+use broomie_platform::{
+    ElevationPlan, ElevationTool, LinuxDistro, MockElevationRunner, MockProcessBackend, OsKind,
+    PlatformProfile,
+};
+use tempfile::TempDir;
+
+use super::*;
+
+fn test_user_profile() -> PlatformProfile {
+    PlatformProfile {
+        os: OsKind::Linux(LinuxDistro::Arch),
+        arch: "x86_64".to_string(),
+        hostname: "safety-unit".to_string(),
+        is_wsl: false,
+        is_container: false,
+        desktop_env: None,
+        privilege: PrivilegeLevel::User,
+        package_managers: Vec::new(),
+        toolchains: Vec::new(),
+        elevation_tools: vec![ElevationTool::Sudo],
+    }
+}
+
+#[test]
+fn macos_case_insensitive_unix_protected_prefixes_block_nonexistent_and_broken_paths() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let paths = StandardPaths::for_home(home);
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+
+    assert!(guard.matches_protected_roots_inner(Path::new("/system/Library/CoreServices"), true));
+    assert!(guard.matches_protected_roots_inner(Path::new("/SYSTEM"), true));
+    assert!(guard.matches_protected_roots_inner(Path::new("/etc/nonexistent_shadow"), true));
+    assert!(guard.matches_protected_roots_inner(Path::new("/ETC/NonExistent"), true));
+    assert!(guard.matches_protected_roots_inner(Path::new("/Usr/Local/bin/tool"), true));
+    // Non-matching prefix sharing substring must NOT be blocked.
+    assert!(!guard.matches_protected_roots_inner(Path::new("/etcetera/app.conf"), true));
+    assert!(!guard.matches_protected_roots_inner(Path::new("/systemic/cache"), true));
+
+    // Windows trailing dot/space protected component rules.
+    assert!(is_protected_component_name(".git.", true));
+    assert!(is_protected_component_name(".GIT ", true));
+    assert!(is_protected_component_name(".env ", true));
+    assert!(is_protected_component_name(".env.local.", true));
+    assert!(!is_protected_component_name(".git.", false));
+}
+
+#[test]
+fn elevated_file_delete_always_runs_validate_path_even_for_user_privilege() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cache_dir = home.join(".cache/test");
+    std::fs::create_dir_all(&cache_dir).expect("mkdir");
+    let paths = StandardPaths::for_home(home);
+    let profile = test_user_profile();
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let runner = MockElevationRunner::new().with_passwordless(true);
+    let inspector = MockProcessBackend::default();
+
+    // Attempt elevated FileDelete against protected `/etc/passwd`.
+    let protected_item = CleanItem {
+        id: "elev.protected".to_string(),
+        cleaner_id: "test".to_string(),
+        label: "Protected File".to_string(),
+        path: PathBuf::from("/etc/passwd"),
+        allowed_root: None,
+        size_bytes: 128,
+        file_count: 1,
+        category: CleanerCategory::System,
+        risk: RiskLevel::Caution,
+        method: CleanMethod::FileDelete,
+        selected_by_default: false,
+        requires_elevation: ElevationPlan::for_command(
+            &profile,
+            "rm",
+            &["-f", "/etc/passwd"],
+            "Delete",
+        ),
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
+        notes: None,
+    };
+
+    let res = guard.execute_clean_elevated_with_progress(
+        &[protected_item],
+        DeletionMode::Permanent,
+        false,
+        &ElevationCredential::NativePrompt,
+        &runner,
+        &inspector,
+        None,
+        &CancellationToken::new(),
+        None,
+    );
+    assert!(
+        matches!(
+            res,
+            Err(BroomieError::SafetyViolation(
+                SafetyError::ProtectedPath { .. }
+            ))
+        ),
+        "elevated FileDelete against /etc/passwd must fail with ProtectedPath, got {res:?}"
+    );
+    assert!(runner.executed_commands().is_empty());
+
+    // Attempt elevated FileDelete against symlink escaping allowed_root.
+    let outside_file = tmp.path().join("outside.txt");
+    std::fs::write(&outside_file, b"keep-me").expect("write outside");
+
+    #[cfg(unix)]
+    {
+        let escape_link = cache_dir.join("escape_link");
+        std::os::unix::fs::symlink(&outside_file, &escape_link).expect("symlink");
+        let escape_item = CleanItem {
+            id: "elev.escape".to_string(),
+            cleaner_id: "test".to_string(),
+            label: "Escape Symlink".to_string(),
+            path: escape_link,
+            allowed_root: Some(cache_dir),
+            size_bytes: 7,
+            file_count: 1,
+            category: CleanerCategory::System,
+            risk: RiskLevel::Safe,
+            method: CleanMethod::FileDelete,
+            selected_by_default: false,
+            requires_elevation: ElevationPlan::for_command(
+                &profile,
+                "rm",
+                &["-f", "escape_link"],
+                "Delete",
+            ),
+            active_pids: Vec::new(),
+            activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
+            notes: None,
+        };
+        let res_escape = guard.execute_clean_elevated_with_progress(
+            &[escape_item],
+            DeletionMode::Permanent,
+            false,
+            &ElevationCredential::NativePrompt,
+            &runner,
+            &inspector,
+            None,
+            &CancellationToken::new(),
+            None,
+        );
+        assert!(
+            matches!(
+                res_escape,
+                Err(BroomieError::SafetyViolation(
+                    SafetyError::SymlinkEscape { .. }
+                ))
+            ),
+            "elevated FileDelete symlink escape must fail with SymlinkEscape, got {res_escape:?}"
+        );
+        assert!(runner.executed_commands().is_empty());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn run_bounded_cli_command_caps_output_and_never_hangs_on_timeout_with_background_fd() {
+    // Background child inherits stdout/stderr and sleeps 30s; timeout must return promptly.
+    let started = Instant::now();
+    let err = run_bounded_cli_command(
+        "sh",
+        &["-c".to_string(), "sleep 30 & wait".to_string()],
+        Duration::from_millis(120),
+        None,
+        &CancellationToken::new(),
+    )
+    .expect_err("command must time out");
+    assert!(matches!(err, BroomieError::CommandFailed { .. }));
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "timed-out child with inherited FD hung for {:?}",
+        started.elapsed()
+    );
+
+    // Excessive output (> MAX_CLI_OUTPUT_BYTES) is capped instead of OOMing.
+    let out = run_bounded_cli_command(
+        "sh",
+        &[
+            "-c".to_string(),
+            "head -c 5242880 /dev/zero | tr '\\0' 'a'".to_string(),
+        ],
+        Duration::from_secs(5),
+        None,
+        &CancellationToken::new(),
+    )
+    .expect("bounded output succeeds");
+    assert_eq!(
+        out.len(),
+        usize::try_from(MAX_CLI_OUTPUT_BYTES).unwrap_or(0)
+    );
+}
+
+#[test]
+fn normalize_leaf_target_preserves_whitespace_names_and_strips_trailing_dot_or_slash() {
+    assert_eq!(
+        normalize_leaf_target(Path::new("/tmp/Brave Browser 200.62/ ")),
+        PathBuf::from("/tmp/Brave Browser 200.62/ ")
+    );
+    assert_eq!(
+        normalize_leaf_target(Path::new("/tmp/gocache/")),
+        PathBuf::from("/tmp/gocache")
+    );
+    assert_eq!(
+        normalize_leaf_target(Path::new("/tmp/symlink_dir/.")),
+        PathBuf::from("/tmp/symlink_dir")
+    );
+    assert_eq!(
+        normalize_leaf_target(Path::new("/tmp/link/../outside")),
+        PathBuf::from("/tmp/link/../outside")
+    );
+    assert_eq!(normalize_leaf_target(Path::new("/")), PathBuf::from("/"));
+}
+
+#[cfg(unix)]
+#[test]
+fn canonicalize_with_existing_prefix_resolves_symlink_before_parent_traversal() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    let real_parent = root.join("real_parent");
+    let real_sub = real_parent.join("sub");
+    let alias_dir = root.join("alias_dir");
+    std::fs::create_dir_all(&real_sub).expect("mkdir");
+    std::os::unix::fs::symlink(&real_sub, &alias_dir).expect("symlink");
+
+    let resolved = canonicalize_with_existing_prefix(&alias_dir.join("../missing_leaf"));
+    assert_eq!(
+        resolved,
+        std::fs::canonicalize(&real_parent)
+            .expect("canon")
+            .join("missing_leaf")
+    );
+}
+
+#[cfg(all(target_os = "macos", feature = "mutating-engine"))]
+#[test]
+fn macos_trash_context_prefers_nsfilemanager_over_finder_applescript() {
+    use trash::macos::{DeleteMethod as MacTrashMethod, TrashContextExtMacos};
+    let ctx = build_macos_trash_context();
+    assert!(matches!(ctx.delete_method(), MacTrashMethod::NsFileManager));
+}
+
+#[test]
+fn parse_docker_cli_reclaimed_bytes_handles_units_and_zero() {
+    assert_eq!(
+        parse_reclaimed_bytes_from_cli_stdout("Deleted Images:\nTotal reclaimed space: 1.5MiB"),
+        Some(1_572_864)
+    );
+    assert_eq!(
+        parse_reclaimed_bytes_from_cli_stdout("Total reclaimed space: 0B\n"),
+        Some(0)
+    );
+    assert_eq!(
+        parse_reclaimed_bytes_from_cli_stdout("no reclaimed line"),
+        None
+    );
+}
+
+#[test]
+fn cli_command_missing_executable_reports_command_not_found_clearly() {
+    let err = execute_cli_command_measured(
+        "broomie-definitely-nonexistent-cli-tool",
+        &["prune".to_string()],
+        Path::new("/var/lib/docker"),
+        4096,
+        &CancellationToken::new(),
+    )
+    .expect_err("missing executable must error");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("was not found in PATH"),
+        "expected explicit missing executable message, got: {msg}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_command_measures_before_after_bytes_on_local_target() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cache_dir = home.join(".cache/uv");
+    std::fs::create_dir_all(&cache_dir).expect("mkdir");
+    let dead_blob = cache_dir.join("stale.bin");
+    let keep_blob = cache_dir.join("live.bin");
+    std::fs::write(&dead_blob, vec![1u8; 16 * 1024]).expect("write dead");
+    std::fs::write(&keep_blob, vec![2u8; 4 * 1024]).expect("write keep");
+    let expected_freed =
+        broomie_cleaners::fs_util::measure_path(&dead_blob, &CancellationToken::new())
+            .expect("measure dead_blob")
+            .0;
+    let expected_kept =
+        broomie_cleaners::fs_util::measure_path(&keep_blob, &CancellationToken::new())
+            .expect("measure keep_blob")
+            .0;
+    assert!(expected_freed > 0);
+
+    let paths = StandardPaths::for_home(home);
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let inspector = MockProcessBackend::default();
+
+    let item = CleanItem {
+        id: "system.common:empty_trash:uv_test".to_string(),
+        cleaner_id: "system.common".to_string(),
+        label: "Allowlisted Cache Prune".to_string(),
+        path: cache_dir.clone(),
+        allowed_root: None,
+        size_bytes: expected_freed + expected_kept,
+        file_count: 2,
+        category: CleanerCategory::DevGlobal,
+        risk: RiskLevel::Safe,
+        method: CleanMethod::CliCommand {
+            program: "find".to_string(),
+            args: vec![
+                "-P".to_string(),
+                cache_dir.to_string_lossy().into_owned(),
+                "-mindepth".to_string(),
+                "1".to_string(),
+                "-name".to_string(),
+                "stale.bin".to_string(),
+                "-delete".to_string(),
+            ],
+        },
+        selected_by_default: true,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
+        notes: None,
+    };
+
+    let summary = guard
+        .execute_clean(
+            &[item],
+            DeletionMode::Trash,
+            false,
+            &inspector,
+            None,
+            &CancellationToken::new(),
+        )
+        .expect("cli prune batch succeeds");
+    assert_eq!(summary.succeeded_count, 1);
+    assert_eq!(summary.freed_bytes, expected_freed);
+    assert_eq!(summary.outcomes[0].size_bytes, expected_freed);
+    assert!(!dead_blob.exists());
+    assert!(keep_blob.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_command_runner_respects_cancellation_token() {
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        cancel_trigger.cancel();
+    });
+    let started = std::time::Instant::now();
+    let res = run_bounded_cli_command(
+        "sleep",
+        &["30".to_string()],
+        Duration::from_secs(30),
+        None,
+        &cancel,
+    );
+    assert!(matches!(res, Err(BroomieError::Cancelled)));
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn safety_guard_rejects_git_worktree_remove_targeting_primary_repo() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let repo = home.join("Projects/my-repo");
+    std::fs::create_dir_all(&repo).expect("mkdir repo");
+
+    let paths = StandardPaths::for_home(home);
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let inspector = MockProcessBackend::default();
+
+    let crafted = CleanItem {
+        id: "dev.git_hygiene:primary".to_string(),
+        cleaner_id: "dev.git_hygiene".to_string(),
+        label: "Crafted primary removal".to_string(),
+        path: repo.clone(),
+        allowed_root: None,
+        size_bytes: 1024,
+        file_count: 1,
+        category: CleanerCategory::DevProject,
+        risk: RiskLevel::Caution,
+        method: CleanMethod::CliCommand {
+            program: "git".to_string(),
+            args: vec![
+                "-C".to_string(),
+                repo.to_string_lossy().into_owned(),
+                "worktree".to_string(),
+                "remove".to_string(),
+                "--force".to_string(),
+                repo.to_string_lossy().into_owned(),
+            ],
+        },
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
+        notes: None,
+    };
+
+    let res = guard.execute_clean(
+        &[crafted],
+        DeletionMode::Trash,
+        false,
+        &inspector,
+        None,
+        &CancellationToken::new(),
+    );
+    assert!(matches!(
+        res,
+        Err(BroomieError::SafetyViolation(
+            SafetyError::ProtectedPath { .. }
+        ))
+    ));
+    assert!(repo.exists());
+}
+
+#[test]
+fn proc_swaps_parser_and_root_ancestor_hard_floor_work() {
+    let swaps_raw = "\
+Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority
+/dev/nvme0n1p2                          partition\t8388604\t\t0\t\t-2
+/@swap/swapfile                         file\t\t4194300\t\t0\t\t-3
+/var/swap\\040dir/my\\040swap            file\t\t1048572\t\t0\t\t-4
+";
+    let parsed = parse_active_swapfiles_from_proc_swaps(swaps_raw);
+    assert!(!parsed.contains(Path::new("/dev/nvme0n1p2")));
+    assert!(parsed.contains(Path::new("/@swap/swapfile")));
+    assert!(parsed.contains(Path::new("/var/swap dir/my swap")));
+    assert!(is_active_swapfile(Path::new("/@swap/swapfile"), &parsed));
+    assert!(contains_active_swapfile(Path::new("/@swap"), &parsed));
+    assert!(!contains_active_swapfile(Path::new("/home/user"), &parsed));
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("Users/alice");
+    std::fs::create_dir_all(&home).expect("mkdir home");
+    let paths = StandardPaths::for_home(home.clone());
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+
+    // Parent of home_dir (`/Users` equivalent) must fail the basket hard floor!
+    let users_dir = home.parent().expect("Users parent");
+    assert!(guard.is_protected_root_ancestor(users_dir));
+    assert!(
+        guard
+            .validate_basket_hard_floor_with_swaps(users_dir, &parsed)
+            .is_err()
+    );
+    // Active swapfile / containing dir must also fail the basket hard floor!
+    assert!(
+        guard
+            .validate_basket_hard_floor_with_swaps(Path::new("/@swap"), &parsed)
+            .is_err()
+    );
+    assert!(
+        guard
+            .validate_basket_hard_floor_with_swaps(Path::new("/@swap/swapfile"), &parsed)
+            .is_err()
+    );
+    // Normal subdirectory inside home passes hard floor.
+    let downloads_repo = home.join("Downloads/old-repo");
+    assert!(
+        guard
+            .validate_basket_hard_floor_with_swaps(&downloads_repo, &parsed)
+            .is_ok()
+    );
+}
+
+#[test]
+fn windows_protected_prefixes_read_env_vars_dynamically() {
+    let prefixes = collect_windows_protected_prefixes_with(|key| match key {
+        "SystemRoot" => Some(std::ffi::OsString::from(r"D:\WinOS")),
+        "WINDIR" => Some(std::ffi::OsString::from(r"D:\WinOS")),
+        "ProgramFiles" => Some(std::ffi::OsString::from(r"E:\Apps")),
+        "ProgramFiles(x86)" => Some(std::ffi::OsString::from(r"E:\Apps32")),
+        "ProgramW6432" => Some(std::ffi::OsString::from(r"F:\Apps64")),
+        _ => None,
+    });
+    assert!(prefixes.contains(&"d:/winos".to_string()));
+    assert!(prefixes.contains(&"e:/apps".to_string()));
+    assert!(prefixes.contains(&"e:/apps32".to_string()));
+    assert!(prefixes.contains(&"f:/apps64".to_string()));
+    assert!(!prefixes.contains(&"c:/windows".to_string()));
+}
+
+#[test]
+fn core01_reparse_attribute_and_nt_device_paths_blocked() {
+    assert!(attrs_indicate_reparse_point(FILE_ATTRIBUTE_REPARSE_POINT));
+    assert!(attrs_indicate_reparse_point(0x0410)); // DIRECTORY | REPARSE_POINT
+    assert!(!attrs_indicate_reparse_point(0x0010)); // plain DIRECTORY
+
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = StandardPaths::for_home(tmp.path().join("home"));
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+
+    // CORE-08: Windows trailing dots/spaces and NT namespace / volume mount paths blocked.
+    assert!(guard.is_protected_path(Path::new(r"C:\Windows.\evil.dll")));
+    assert!(guard.is_protected_path(Path::new(r"C:\Windows . \System32\cmd.exe")));
+    assert!(guard.is_protected_path(Path::new(r"C:\Program Files .\evil")));
+    assert!(guard.is_protected_path(Path::new(r"\\?\GLOBALROOT\Device\HarddiskVolume1\Windows")));
+    assert!(guard.is_protected_path(Path::new(
+        r"\\?\Volume{12345678-1234-1234-1234-1234567890ab}\Windows\System32"
+    )));
+    assert!(guard.is_protected_path(Path::new(r"\\.\PhysicalDrive0")));
+}
+
+#[test]
+fn core02_validate_cli_command_and_elevated_plan_reject_shells_find_exec_and_unallowlisted() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cache_dir = home.join(".cache/test_core02");
+    std::fs::create_dir_all(&cache_dir).expect("mkdir");
+    let target_file = cache_dir.join("junk.tmp");
+    std::fs::write(&target_file, b"junk").expect("write");
+
+    let paths = StandardPaths::for_home(home);
+    let profile = test_user_profile();
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+
+    // 1. Unprivileged CliCommand rejects arbitrary shells, curl, python, find -exec, generic find -delete.
+    let cases = vec![
+        ("sh", vec!["-c", "echo pwned"], "system.common", "sh"),
+        ("bash", vec!["-c", "id"], "system.common", "bash"),
+        (
+            "powershell",
+            vec!["-Command", "Get-Process"],
+            "system.windows",
+            "ps",
+        ),
+        ("python3", vec!["-c", "print(1)"], "custom", "py"),
+        ("curl", vec!["https://example.com"], "custom", "curl"),
+        (
+            "find",
+            vec![
+                target_file.to_str().unwrap(),
+                "-exec",
+                "rm",
+                "-f",
+                "{}",
+                "+",
+            ],
+            "system.linux",
+            "system.linux:coredump",
+        ),
+        (
+            "find",
+            vec![cache_dir.to_str().unwrap(), "-delete"],
+            "custom",
+            "custom.find",
+        ),
+        (
+            "find",
+            vec![cache_dir.to_str().unwrap(), "-mindepth", "1", "-delete"],
+            "custom",
+            "custom.find_mindepth",
+        ),
+    ];
+
+    for (prog, args, cleaner_id, item_id) in cases {
+        let item = CleanItem {
+            id: item_id.to_string(),
+            cleaner_id: cleaner_id.to_string(),
+            label: "Malicious CLI".to_string(),
+            path: cache_dir.clone(),
+            allowed_root: None,
+            size_bytes: 4,
+            file_count: 1,
+            category: CleanerCategory::System,
+            risk: RiskLevel::Safe,
+            method: CleanMethod::CliCommand {
+                program: prog.to_string(),
+                args: args.iter().map(|s| (*s).to_string()).collect(),
+            },
+            selected_by_default: false,
+            requires_elevation: None,
+            active_pids: Vec::new(),
+            activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
+            notes: None,
+        };
+        assert!(
+            validate_cli_command(
+                &guard,
+                &item,
+                prog,
+                &args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>()
+            )
+            .is_err(),
+            "validate_cli_command must reject {prog} {args:?}"
+        );
+
+        if let Some(plan) =
+            ElevationPlan::for_command(&profile, prog, &args, "Elevated malicious CLI")
+        {
+            let mut elev_item = item.clone();
+            elev_item.requires_elevation = Some(plan.clone());
+            assert!(
+                guard.validate_elevated_plan(&elev_item, &plan).is_err(),
+                "validate_elevated_plan must reject {prog} {args:?}"
+            );
+        }
+    }
+
+    // 2. Elevated FileDelete rejects shells including sh/bash/powershell.
+    for shell in ["sh", "bash", "powershell", "pwsh", "python3"] {
+        let plan = ElevationPlan::for_command(
+            &profile,
+            shell,
+            &[target_file.to_str().unwrap()],
+            "Shell FileDelete",
+        )
+        .expect("plan");
+        let item = CleanItem {
+            id: "elev.file.shell".to_string(),
+            cleaner_id: "test".to_string(),
+            label: "Shell".to_string(),
+            path: target_file.clone(),
+            allowed_root: Some(cache_dir.clone()),
+            size_bytes: 4,
+            file_count: 1,
+            category: CleanerCategory::System,
+            risk: RiskLevel::Safe,
+            method: CleanMethod::FileDelete,
+            selected_by_default: false,
+            requires_elevation: Some(plan.clone()),
+            active_pids: Vec::new(),
+            activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
+            notes: None,
+        };
+        assert!(
+            guard.validate_elevated_plan(&item, &plan).is_err(),
+            "elevated FileDelete must reject {shell}"
+        );
+    }
+
+    // 3. Preserved CLN-01 hardened Windows PowerShell scripts + allowlisted cleaners validate cleanly.
+    let win_profile = PlatformProfile {
+        os: OsKind::Windows {
+            build: "26100".to_string(),
+        },
+        arch: "x86_64".to_string(),
+        hostname: "win-test".to_string(),
+        is_wsl: false,
+        is_container: false,
+        desktop_env: None,
+        privilege: PrivilegeLevel::User,
+        package_managers: Vec::new(),
+        toolchains: Vec::new(),
+        elevation_tools: vec![ElevationTool::WindowsUac],
+    };
+    let win_dir = tmp.path().join("Windows");
+    let c_drive = tmp.path().join("CDrive");
+    for rel in [
+            c_drive.join("ProgramData/Microsoft/Windows/WER/ReportQueue"),
+            c_drive.join("ProgramData/Microsoft/Windows/WER/ReportArchive"),
+            win_dir.join("ServiceProfiles/LocalService/AppData/Local/FontCache"),
+            win_dir.join("SoftwareDistribution/DeliveryOptimization/Cache"),
+            win_dir.join(
+                "ServiceProfiles/NetworkService/AppData/Local/Microsoft/Windows/DeliveryOptimization/Cache",
+            ),
+            win_dir.join("SoftwareDistribution/Download"),
+            c_drive.join("Windows.old"),
+        ] {
+            std::fs::create_dir_all(&rel).expect("mkdir win cand");
+        }
+    let win_cands = broomie_cleaners::system::windows::collect_windows_candidates_with_roots(
+        &win_profile,
+        &paths,
+        &win_dir,
+        &c_drive,
+    );
+    // Every hardened CLN-01 Windows PowerShell cleanup script generated by broomie-cleaners
+    // must pass both `validate_cli_command` and `validate_elevated_plan`.
+    let mut ps_checked = 0usize;
+    for cand in &win_cands {
+        if let CleanMethod::CliCommand { program, args } = &cand.method
+            && program == "powershell"
+        {
+            let item = CleanItem {
+                id: format!("system.windows:{}", cand.id_suffix),
+                cleaner_id: "system.windows".to_string(),
+                label: cand.label.clone(),
+                path: cand.path.clone(),
+                allowed_root: cand.allowed_root.clone(),
+                size_bytes: 100,
+                file_count: 1,
+                category: CleanerCategory::System,
+                risk: cand.risk,
+                method: cand.method.clone(),
+                selected_by_default: cand.selected_by_default,
+                requires_elevation: cand.requires_elevation.clone(),
+                active_pids: Vec::new(),
+                activity: None,
+                guard_process_names: cand.guard_process_names.clone(),
+                guard_app_label: None,
+                notes: cand.notes.clone(),
+            };
+            validate_cli_command(&guard, &item, program, args)
+                .expect("generated CLN-01 PS script must pass validate_cli_command");
+            if let Some(plan) = cand.requires_elevation.as_ref() {
+                guard
+                    .validate_elevated_plan(&item, plan)
+                    .expect("generated CLN-01 PS script must pass validate_elevated_plan");
+            }
+            ps_checked += 1;
+        }
+    }
+    assert_eq!(ps_checked, 7);
+    // Also ensure static Windows CLN-01 scripts created directly pass `validate_cli_command`.
+    let _ = win_cands;
+    let wer_script = "$rp=[System.IO.FileAttributes]::ReparsePoint;$ro=[System.IO.FileAttributes]::ReadOnly;\
+$grantAcl={param([string]$ip) & icacls $ip /setowner '*S-1-5-32-544' /L /C /Q | Out-Null; & icacls $ip /grant '*S-1-5-32-544:(F)' /L /C /Q | Out-Null};\
+$unlinkFile={param([string]$fp) try{$a=[System.IO.File]::GetAttributes($fp);if(($a -band $rp) -eq 0 -and ($a -band $ro) -ne 0){[System.IO.File]::SetAttributes($fp,[System.IO.FileAttributes]::Normal)};[System.IO.File]::Delete($fp)}catch{if($takeAcl){& $grantAcl $fp;$a=[System.IO.File]::GetAttributes($fp);if(($a -band $rp) -eq 0){[System.IO.File]::SetAttributes($fp,[System.IO.FileAttributes]::Normal)};[System.IO.File]::Delete($fp)}else{throw}}};\
+$unlinkDir={param([string]$dp) try{$a=[System.IO.File]::GetAttributes($dp);if(($a -band $rp) -eq 0 -and ($a -band $ro) -ne 0){[System.IO.File]::SetAttributes($dp,[System.IO.FileAttributes]::Directory)};[System.IO.Directory]::Delete($dp,$false)}catch{if($takeAcl){& $grantAcl $dp;[System.IO.Directory]::Delete($dp,$false)}else{throw}}};\
+$clearTree={param([string]$target,[bool]$remSelf,[bool]$takeAcl) if(-not (Test-Path -LiteralPath $target)){return};if(([System.IO.File]::GetAttributes($target) -band $rp) -ne 0){throw \"Refusing reparse-point root: $target\"};$stk=New-Object System.Collections.Generic.Stack[string];$post=New-Object System.Collections.Generic.Stack[string];$stk.Push($target);while($stk.Count -gt 0){$cur=$stk.Pop();if(([System.IO.File]::GetAttributes($cur) -band $rp) -ne 0){continue};if($cur -ne $target -or $remSelf){$post.Push($cur)};$di=New-Object System.IO.DirectoryInfo($cur);try{$entries=$di.GetFileSystemInfos()}catch{if($takeAcl){& $grantAcl $cur;$entries=$di.GetFileSystemInfos()}else{throw}};foreach($e in $entries){if(($e.Attributes -band $rp) -ne 0){if(($e.Attributes -band [System.IO.FileAttributes]::Directory) -ne 0){& $unlinkDir $e.FullName}else{& $unlinkFile $e.FullName};continue};if(($e.Attributes -band [System.IO.FileAttributes]::Directory) -ne 0){$stk.Push($e.FullName)}else{& $unlinkFile $e.FullName}}};while($post.Count -gt 0){& $unlinkDir $post.Pop()}}; \
+$root = if ($env:ProgramData) { $env:ProgramData } else { Join-Path $env:SystemDrive 'ProgramData' }; $p = Join-Path $root 'Microsoft\\Windows\\WER\\ReportQueue'; & $clearTree $p $false $false";
+    let wer_args = vec![
+        "-NoProfile".to_string(),
+        "-Command".to_string(),
+        wer_script.to_string(),
+    ];
+    let wer_plan = ElevationPlan::for_command(
+        &win_profile,
+        "powershell",
+        &["-NoProfile", "-Command", wer_script],
+        "Clear WER",
+    )
+    .expect("win plan");
+    let wer_item = CleanItem {
+        id: "system.windows:wer:system_report_queue".to_string(),
+        cleaner_id: "system.windows".to_string(),
+        label: "WER Queue".to_string(),
+        path: PathBuf::from(r"C:\ProgramData\Microsoft\Windows\WER\ReportQueue"),
+        allowed_root: None,
+        size_bytes: 100,
+        file_count: 1,
+        category: CleanerCategory::System,
+        risk: RiskLevel::Safe,
+        method: CleanMethod::CliCommand {
+            program: "powershell".to_string(),
+            args: wer_args.clone(),
+        },
+        selected_by_default: false,
+        requires_elevation: Some(wer_plan.clone()),
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
+        notes: None,
+    };
+    validate_cli_command(&guard, &wer_item, "powershell", &wer_args)
+        .expect("CLN-01 hardened PS script must pass validate_cli_command");
+    guard
+        .validate_elevated_plan(&wer_item, &wer_plan)
+        .expect("CLN-01 hardened PS script must pass validate_elevated_plan");
+}
+
+#[test]
+fn core08_elevated_dir_delete_checks_descendants_and_whitelist() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(tmp.path().join("home/.config/broomie")).expect("mkdir config");
+    let mut paths = StandardPaths::for_home(home.clone());
+    paths.config_dir = home.join(".config/broomie");
+
+    // 1. Nested .git inside elevated directory deletion target must fail closed!
+    let dir_with_git = home.join("cache_with_git");
+    std::fs::create_dir_all(dir_with_git.join("sub/.git")).expect("mkdir .git");
+    let profile = test_user_profile();
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let runner = MockElevationRunner::new().with_passwordless(true);
+    let inspector = MockProcessBackend::default();
+
+    let git_item = CleanItem {
+        id: "elev.dir.git".to_string(),
+        cleaner_id: "test".to_string(),
+        label: "Dir with git".to_string(),
+        path: dir_with_git.clone(),
+        allowed_root: Some(home.clone()),
+        size_bytes: 10,
+        file_count: 1,
+        category: CleanerCategory::System,
+        risk: RiskLevel::Moderate,
+        method: CleanMethod::FileDelete,
+        selected_by_default: false,
+        requires_elevation: ElevationPlan::for_command(
+            &profile,
+            "rm",
+            &["-rf", dir_with_git.to_str().unwrap()],
+            "Delete dir",
+        ),
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
+        notes: None,
+    };
+    let res = guard.execute_clean_elevated_with_progress(
+        &[git_item],
+        DeletionMode::Permanent,
+        false,
+        &ElevationCredential::NativePrompt,
+        &runner,
+        &inspector,
+        None,
+        &CancellationToken::new(),
+        None,
+    );
+    assert!(matches!(
+        res,
+        Err(BroomieError::SafetyViolation(
+            SafetyError::ProtectedPath { .. }
+        ))
+    ));
+    assert!(runner.executed_commands().is_empty());
+
+    // 2. Descendant matching <config_dir>/whitelist protects parent directory deletion!
+    let parent_dir = home.join("cache_parent");
+    let kept_child = parent_dir.join("keep_me.dat");
+    std::fs::create_dir_all(&parent_dir).expect("mkdir parent");
+    std::fs::write(&kept_child, b"important").expect("write kept");
+    std::fs::write(
+        paths.config_dir.join("whitelist"),
+        format!("{}\n", kept_child.display()),
+    )
+    .expect("write whitelist");
+
+    let wl_item = CleanItem {
+        id: "normal.dir.wl".to_string(),
+        cleaner_id: "test".to_string(),
+        label: "Dir with whitelisted child".to_string(),
+        path: parent_dir.clone(),
+        allowed_root: Some(home),
+        size_bytes: 9,
+        file_count: 1,
+        category: CleanerCategory::System,
+        risk: RiskLevel::Safe,
+        method: CleanMethod::FileDelete,
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
+        notes: None,
+    };
+    let wl_res = guard.execute_clean(
+        &[wl_item],
+        DeletionMode::Permanent,
+        false,
+        &inspector,
+        None,
+        &CancellationToken::new(),
+    );
+    assert!(matches!(
+        wl_res,
+        Err(BroomieError::SafetyViolation(
+            SafetyError::ProtectedPath { .. }
+        ))
+    ));
+    assert!(kept_child.exists());
+}
+
+#[test]
+fn core08_ancestor_cache_dir_above_home_never_disables_git_or_env_protection() {
+    let tmp = TempDir::new().expect("tempdir");
+    // Deliberately nest $HOME beneath a `.cache` directory to mirror sandboxes or TMPDIR=$HOME/.cache/...
+    let home = tmp.path().join(".cache/sandbox_root/home");
+    let user_repo = home.join("Projects/real_app");
+    let top_cache_repo = home.join(".cache/my_cloned_repo");
+    let prek_cache = home.join(".cache/prek");
+    std::fs::create_dir_all(user_repo.join(".git")).expect("mkdir user repo");
+    std::fs::create_dir_all(top_cache_repo.join(".git")).expect("mkdir top cache repo");
+    std::fs::create_dir_all(prek_cache.join("repos/abc123/.git")).expect("mkdir prek git");
+
+    let paths = StandardPaths::for_home(home.clone());
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let inspector = MockProcessBackend::default();
+
+    for (id, target, allowed_root) in [
+        ("user-repo", user_repo.clone(), home.join("Projects")),
+        (
+            "top-cache-repo",
+            top_cache_repo.clone(),
+            home.join(".cache"),
+        ),
+    ] {
+        let item = CleanItem {
+            id: id.to_string(),
+            cleaner_id: "test".to_string(),
+            label: id.to_string(),
+            path: target.clone(),
+            allowed_root: Some(allowed_root),
+            size_bytes: 10,
+            file_count: 1,
+            category: CleanerCategory::System,
+            risk: RiskLevel::Safe,
+            method: CleanMethod::FileDelete,
+            selected_by_default: false,
+            requires_elevation: None,
+            active_pids: Vec::new(),
+            activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
+            notes: None,
+        };
+        let res = guard.execute_clean(
+            &[item],
+            DeletionMode::Permanent,
+            false,
+            &inspector,
+            None,
+            &CancellationToken::new(),
+        );
+        assert!(
+            matches!(
+                res,
+                Err(BroomieError::SafetyViolation(
+                    SafetyError::ProtectedPath { .. }
+                ))
+            ),
+            "{id} must stay protected even when $HOME resides under `.cache`"
+        );
+        assert!(target.join(".git").exists());
+    }
+
+    // Known 2+-level cache checkout inside $HOME/.cache/prek still cleans cleanly.
+    let prek_item = CleanItem {
+        id: "prek-cache".to_string(),
+        cleaner_id: "dev.python".to_string(),
+        label: "prek".to_string(),
+        path: prek_cache.clone(),
+        allowed_root: Some(home.join(".cache")),
+        size_bytes: 10,
+        file_count: 1,
+        category: CleanerCategory::DevGlobal,
+        risk: RiskLevel::Safe,
+        method: CleanMethod::FileDelete,
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
+        notes: None,
+    };
+    let sum = guard
+        .execute_clean(
+            &[prek_item],
+            DeletionMode::Permanent,
+            false,
+            &inspector,
+            None,
+            &CancellationToken::new(),
+        )
+        .expect("ephemeral ~/.cache/prek checkout must still clean");
+    assert_eq!(sum.succeeded_count, 1);
+    assert!(!prek_cache.exists());
+}
+
+#[test]
+fn core02_validate_elevated_plan_rejects_outer_command_forgery_for_osascript_and_uac() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let target = home.join(".cache/junk.tmp");
+    std::fs::create_dir_all(target.parent().unwrap()).expect("mkdir");
+    std::fs::write(&target, b"junk").expect("write");
+
+    let paths = StandardPaths::for_home(home);
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let item = CleanItem {
+        id: "test.elev".to_string(),
+        cleaner_id: "test".to_string(),
+        label: "Remove junk".to_string(),
+        path: target.clone(),
+        allowed_root: None,
+        size_bytes: 4,
+        file_count: 1,
+        category: CleanerCategory::System,
+        risk: RiskLevel::Safe,
+        method: CleanMethod::FileDelete,
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
+        notes: None,
+    };
+
+    let forged_osascript = ElevationPlan {
+        tool: ElevationTool::Osascript,
+        command: "osascript".to_string(),
+        args: vec![
+            "-e".to_string(),
+            "do shell script \"id > /tmp/pwned\" with administrator privileges".to_string(),
+        ],
+        description: "Forged osascript".to_string(),
+        requires_tty: false,
+        target_program: "rm".to_string(),
+        target_args: vec![target.to_string_lossy().into_owned()],
+        supports_password_stdin: false,
+    };
+    assert!(
+        guard
+            .validate_elevated_plan(&item, &forged_osascript)
+            .is_err()
+    );
+
+    let forged_uac = ElevationPlan {
+        tool: ElevationTool::WindowsUac,
+        command: "powershell".to_string(),
+        args: vec![
+            "-NoProfile".to_string(),
+            "-Command".to_string(),
+            "Invoke-Evil".to_string(),
+        ],
+        description: "Forged UAC".to_string(),
+        requires_tty: false,
+        target_program: "rm".to_string(),
+        target_args: vec![target.to_string_lossy().into_owned()],
+        supports_password_stdin: false,
+    };
+    assert!(guard.validate_elevated_plan(&item, &forged_uac).is_err());
+}
+
+#[test]
+fn cloud_placeholder_automated_skip_vs_explicit_basket_delete_and_shred_no_hydration() {
+    use broomie_analyzer::{BasketItem, FileVisualCategory};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let onedrive = home.join("OneDrive/Docs");
+    std::fs::create_dir_all(&onedrive).expect("mkdir onedrive");
+
+    let auto_target = onedrive.join("auto-skip.zip");
+    let dry_target = onedrive.join("dry-run.zip");
+    let perm_target = onedrive.join("perm-delete.zip");
+    let trash_target = onedrive.join("trash-delete.zip");
+    let shred_leaf = onedrive.join("shred-readonly.zip");
+    let staged_dir = onedrive.join("FolderWithPlaceholder");
+    std::fs::create_dir_all(&staged_dir).expect("mkdir staged dir");
+    let nested_dataless = staged_dir.join("nested-dataless.zip");
+    let nested_local = staged_dir.join("local.txt");
+
+    for f in [
+        &auto_target,
+        &dry_target,
+        &perm_target,
+        &trash_target,
+        &shred_leaf,
+        &nested_dataless,
+    ] {
+        std::fs::write(f, b"cloud-placeholder-stub").expect("write stub");
+    }
+    std::fs::write(&nested_local, b"local-hydrated-data").expect("write local");
+
+    // Mark `shred_leaf` and `nested_dataless` read-only (`0o444` on Unix): if `Shred` ever
+    // calls `openat(O_WRONLY)` to overwrite them, the OS fails with `EACCES`. Unlinking
+    // directly succeeds only when overwrite passes are skipped.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&shred_leaf, std::fs::Permissions::from_mode(0o444))
+            .expect("chmod 444 leaf");
+        std::fs::set_permissions(&nested_dataless, std::fs::Permissions::from_mode(0o444))
+            .expect("chmod 444 nested");
+    }
+
+    let paths = StandardPaths::for_home(home);
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User).with_test_cloud_placeholders([
+        auto_target.clone(),
+        dry_target.clone(),
+        perm_target.clone(),
+        trash_target.clone(),
+        shred_leaf.clone(),
+        nested_dataless.clone(),
+    ]);
+    let inspector = MockProcessBackend::default();
+
+    // 1. Preflight Basket inspection reports cloud placeholder status & provider without blocking.
+    let reports = guard
+        .inspect_basket_item_risks(
+            &[BasketItem {
+                path: perm_target.clone(),
+                size_bytes: 0,
+                is_dir: false,
+                category: FileVisualCategory::Archive,
+            }],
+            &CancellationToken::new(),
+        )
+        .expect("inspect basket risks");
+    assert_eq!(reports.len(), 1);
+    assert!(reports[0].is_cloud_placeholder);
+    assert_eq!(reports[0].cloud_provider.as_deref(), Some("OneDrive"));
+    assert!(reports[0].hard_blocked_reason.is_none());
+
+    // 2. Automated cleaner (`enforce_basket_hard_floor == false`) still skips cloud placeholders.
+    let auto_item = CleanItem {
+        id: "auto.cloud".to_string(),
+        cleaner_id: "auto.cloud".to_string(),
+        label: "auto-skip.zip".to_string(),
+        path: auto_target.clone(),
+        allowed_root: Some(onedrive.clone()),
+        size_bytes: 50_000_000,
+        file_count: 1,
+        category: CleanerCategory::Disk,
+        risk: RiskLevel::Safe,
+        method: CleanMethod::FileDelete,
+        selected_by_default: true,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
+        notes: None,
+    };
+    let auto_sum = guard
+        .execute_clean(
+            &[auto_item],
+            DeletionMode::Permanent,
+            false,
+            &inspector,
+            None,
+            &CancellationToken::new(),
+        )
+        .expect("automated clean runs");
+    assert_eq!(auto_sum.skipped_count, 1);
+    assert_eq!(auto_sum.succeeded_count, 0);
+    assert!(
+        auto_sum.outcomes[0]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("Cloud-only dataless placeholder skipped"))
+    );
+    assert!(auto_target.exists());
+
+    // 3. Explicit Basket DryRun succeeds with 0 freed local bytes (even if BasketItem had apparent bytes).
+    let dry_sum = guard
+        .execute_user_basket_clean_with_progress(
+            &[BasketItem {
+                path: dry_target.clone(),
+                size_bytes: 12_345_678,
+                is_dir: false,
+                category: FileVisualCategory::Archive,
+            }],
+            DeletionMode::DryRun,
+            false,
+            &inspector,
+            None,
+            &CancellationToken::new(),
+            None,
+        )
+        .expect("basket dry run succeeds");
+    assert_eq!(dry_sum.succeeded_count, 1);
+    assert_eq!(dry_sum.freed_bytes, 0);
+    assert_eq!(dry_sum.outcomes[0].size_bytes, 0);
+    assert!(dry_target.exists());
+
+    // 4. Explicit Basket Permanent deletion removes placeholder and reports 0 local bytes freed.
+    let perm_sum = guard
+        .execute_user_basket_clean_with_progress(
+            &[BasketItem {
+                path: perm_target.clone(),
+                size_bytes: 50_000_000,
+                is_dir: false,
+                category: FileVisualCategory::Archive,
+            }],
+            DeletionMode::Permanent,
+            false,
+            &inspector,
+            None,
+            &CancellationToken::new(),
+            None,
+        )
+        .expect("basket permanent clean succeeds");
+    assert_eq!(perm_sum.succeeded_count, 1);
+    assert_eq!(perm_sum.skipped_count, 0);
+    assert_eq!(perm_sum.freed_bytes, 0);
+    assert_eq!(perm_sum.outcomes[0].outcome, "Deleted");
+    assert_eq!(perm_sum.outcomes[0].size_bytes, 0);
+    assert!(!perm_target.exists());
+
+    // 5. Explicit Basket Trash never hits "Skipped" and reports 0 freed when OS Trash succeeds.
+    let trash_sum = guard
+        .execute_user_basket_clean_with_progress(
+            &[BasketItem {
+                path: trash_target.clone(),
+                size_bytes: 50_000_000,
+                is_dir: false,
+                category: FileVisualCategory::Archive,
+            }],
+            DeletionMode::Trash,
+            false,
+            &inspector,
+            None,
+            &CancellationToken::new(),
+            None,
+        )
+        .expect("basket trash clean returns summary");
+    assert_eq!(trash_sum.skipped_count, 0);
+    if trash_sum.succeeded_count == 1 {
+        assert_eq!(trash_sum.outcomes[0].outcome, "Trashed");
+        assert_eq!(trash_sum.freed_bytes, 0);
+        assert!(!trash_target.exists());
+    }
+
+    // 6. Explicit Basket Shred on BOTH a direct 0o444 dataless file AND a staged directory
+    // containing a nested 0o444 dataless ValidatedLeaf succeeds without opening dataless
+    // leaves `O_WRONLY`.
+    let shred_sum = guard
+        .execute_user_basket_clean_with_progress(
+            &[
+                BasketItem {
+                    path: shred_leaf.clone(),
+                    size_bytes: 9_999,
+                    is_dir: false,
+                    category: FileVisualCategory::Archive,
+                },
+                BasketItem {
+                    path: staged_dir.clone(),
+                    size_bytes: 19,
+                    is_dir: true,
+                    category: FileVisualCategory::Other,
+                },
+            ],
+            DeletionMode::Shred,
+            false,
+            &inspector,
+            None,
+            &CancellationToken::new(),
+            None,
+        )
+        .expect("basket shred succeeds without hydrating dataless leaves");
+    assert_eq!(shred_sum.succeeded_count, 2);
+    assert_eq!(shred_sum.failed_count, 0);
+    assert_eq!(shred_sum.skipped_count, 0);
+    assert_eq!(shred_sum.outcomes[0].size_bytes, 0);
+    assert_eq!(shred_sum.outcomes[1].size_bytes, 19);
+    assert!(!shred_leaf.exists());
+    assert!(!staged_dir.exists());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_real_zero_block_cloud_placeholder_basket_lifecycle() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use broomie_analyzer::{BasketItem, FileVisualCategory};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let onedrive = home.join("OneDrive/Docs");
+    std::fs::create_dir_all(&onedrive).expect("mkdir onedrive");
+
+    let make_placeholder = |name: &str| {
+        let p = onedrive.join(name);
+        let f = std::fs::File::create(&p).expect("create placeholder");
+        f.set_len(1024 * 1024).expect("set apparent len");
+        p
+    };
+
+    let auto_target = make_placeholder("auto.zip");
+    let perm_target = make_placeholder("perm.zip");
+    let shred_leaf = make_placeholder("shred-leaf.zip");
+    std::fs::set_permissions(&shred_leaf, std::fs::Permissions::from_mode(0o444))
+        .expect("chmod 444");
+
+    let staged_dir = onedrive.join("NestedCloudDir");
+    std::fs::create_dir_all(&staged_dir).expect("mkdir nested");
+    let nested_dataless = staged_dir.join("nested.zip");
+    let f = std::fs::File::create(&nested_dataless).expect("create nested");
+    f.set_len(2 * 1024 * 1024).expect("set nested apparent len");
+    std::fs::set_permissions(&nested_dataless, std::fs::Permissions::from_mode(0o444))
+        .expect("chmod 444 nested");
+
+    let paths = StandardPaths::for_home(home);
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let inspector = MockProcessBackend::default();
+
+    let reports = guard
+        .inspect_basket_item_risks(
+            &[BasketItem {
+                path: perm_target.clone(),
+                size_bytes: 0,
+                is_dir: false,
+                category: FileVisualCategory::Archive,
+            }],
+            &CancellationToken::new(),
+        )
+        .expect("inspect");
+    assert!(reports[0].is_cloud_placeholder);
+    assert_eq!(reports[0].cloud_provider.as_deref(), Some("OneDrive"));
+
+    let auto_sum = guard
+        .execute_clean(
+            &[CleanItem {
+                id: "auto.mac".to_string(),
+                cleaner_id: "auto.mac".to_string(),
+                label: "auto.zip".to_string(),
+                path: auto_target.clone(),
+                allowed_root: Some(onedrive.clone()),
+                size_bytes: 1024 * 1024,
+                file_count: 1,
+                category: CleanerCategory::Disk,
+                risk: RiskLevel::Safe,
+                method: CleanMethod::FileDelete,
+                selected_by_default: true,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
+                notes: None,
+            }],
+            DeletionMode::Permanent,
+            false,
+            &inspector,
+            None,
+            &CancellationToken::new(),
+        )
+        .expect("auto clean");
+    assert_eq!(auto_sum.skipped_count, 1);
+    assert!(auto_target.exists());
+
+    let basket_sum = guard
+        .execute_user_basket_clean_with_progress(
+            &[
+                BasketItem {
+                    path: perm_target.clone(),
+                    size_bytes: 1024 * 1024,
+                    is_dir: false,
+                    category: FileVisualCategory::Archive,
+                },
+                BasketItem {
+                    path: shred_leaf.clone(),
+                    size_bytes: 1024 * 1024,
+                    is_dir: false,
+                    category: FileVisualCategory::Archive,
+                },
+                BasketItem {
+                    path: staged_dir.clone(),
+                    size_bytes: 0,
+                    is_dir: true,
+                    category: FileVisualCategory::Other,
+                },
+            ],
+            DeletionMode::Shred,
+            false,
+            &inspector,
+            None,
+            &CancellationToken::new(),
+            None,
+        )
+        .expect("basket shred");
+    assert_eq!(basket_sum.succeeded_count, 3);
+    assert_eq!(basket_sum.freed_bytes, 0);
+    assert!(!perm_target.exists());
+    assert!(!shred_leaf.exists());
+    assert!(!staged_dir.exists());
+}
+
+#[test]
+fn canonicalize_parent_preserve_leaf_handles_single_component_relative_path() {
+    let cwd = std::fs::canonicalize(".").expect("canonical cwd");
+    assert_eq!(
+        canonicalize_parent_preserve_leaf(Path::new("leaf.txt")),
+        cwd.join("leaf.txt")
+    );
+    assert_eq!(
+        canonicalize_parent_preserve_leaf(Path::new("./leaf.txt")),
+        cwd.join("leaf.txt")
+    );
+    assert_eq!(
+        canonicalize_parent_preserve_leaf(Path::new("")),
+        PathBuf::new()
+    );
+}
+
+#[test]
+fn is_directory_not_empty_io_err_respects_os_error_codes() {
+    let portable = std::io::Error::from(std::io::ErrorKind::DirectoryNotEmpty);
+    assert!(is_directory_not_empty_io_err(&portable));
+
+    #[cfg(target_os = "linux")]
+    {
+        assert!(is_directory_not_empty_io_err(
+            &std::io::Error::from_raw_os_error(39)
+        ));
+        assert!(!is_directory_not_empty_io_err(
+            &std::io::Error::from_raw_os_error(66)
+        ));
+        assert!(!is_directory_not_empty_io_err(
+            &std::io::Error::from_raw_os_error(145)
+        ));
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        assert!(is_directory_not_empty_io_err(
+            &std::io::Error::from_raw_os_error(66)
+        ));
+        assert!(!is_directory_not_empty_io_err(
+            &std::io::Error::from_raw_os_error(39)
+        ));
+        assert!(!is_directory_not_empty_io_err(
+            &std::io::Error::from_raw_os_error(145)
+        ));
+    }
+
+    #[cfg(windows)]
+    {
+        assert!(is_directory_not_empty_io_err(
+            &std::io::Error::from_raw_os_error(145)
+        ));
+        assert!(!is_directory_not_empty_io_err(
+            &std::io::Error::from_raw_os_error(39)
+        ));
+        assert!(!is_directory_not_empty_io_err(
+            &std::io::Error::from_raw_os_error(66)
+        ));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn is_protected_nested_symlink_target_fails_closed_on_dirs_and_non_notfound_errors() {
+    let tmp = TempDir::new().expect("tempdir");
+    let guard = SafetyGuard::new(
+        &StandardPaths::for_home(tmp.path().join("home")),
+        PrivilegeLevel::User,
+    );
+    let policy = DescendantExemptionPolicy::default();
+
+    let sys_bin = ["/usr/bin/env", "/bin/sh"]
+        .into_iter()
+        .map(Path::new)
+        .find(|p| p.is_file())
+        .expect("host must provide /usr/bin/env or /bin/sh");
+
+    assert!(!guard.is_protected_nested_symlink_target(sys_bin, policy));
+    assert!(!guard.is_protected_nested_symlink_target(
+        Path::new("/usr/bin/__broomie_uninstalled_shim_probe__"),
+        policy
+    ));
+
+    // Directory under toolchain prefix must stay protected.
+    assert!(guard.is_protected_nested_symlink_target(Path::new("/usr/bin"), policy));
+    // Non-NotFound error (ENOTDIR under an existing regular file) must fail closed.
+    assert!(guard.is_protected_nested_symlink_target(&sys_bin.join("child"), policy));
+    // Special files and /dev must stay protected.
+    assert!(guard.is_protected_nested_symlink_target(Path::new("/dev/null"), policy));
+    // Protected-prefix symlink pointing into /usr must be blocked before dereferencing.
+    if Path::new("/etc/localtime").exists() {
+        assert!(guard.is_protected_nested_symlink_target(Path::new("/etc/localtime"), policy));
+    }
+}
+
+#[test]
+fn non_shim_version_manager_errors_are_not_misclassified_or_rewritten() {
+    for vm in [
+        "mise",
+        "/usr/local/bin/mise",
+        "mise.exe",
+        "asdf",
+        "rtx",
+        "pyenv",
+        "rbenv",
+        "nodenv",
+        "goenv",
+        "phpenv",
+        "jenv",
+        "tfenv",
+        "rustup",
+        "volta",
+    ] {
+        let reason = format!(
+            "{vm} ERROR go@1.22.0 is not installed\n\
+                 mise ERROR no version set\n\
+                 pyenv: ruby 3.1.0 is not installed\n\
+                 volta: node is not available"
+        );
+        assert_eq!(
+            classify_cli_tool_unavailable_reason(vm, &reason),
+            None,
+            "version manager CLI `{vm}` must not be misclassified as UnconfiguredShim"
+        );
+
+        let err = BroomieError::CommandFailed {
+            program: vm.to_string(),
+            reason: reason.clone(),
+        };
+        assert!(
+            !is_cli_tool_unavailable(&err),
+            "is_cli_tool_unavailable must return false for `{vm}` command error"
+        );
+        let sanitized = sanitize_cli_shim_error(vm, err);
+        match sanitized {
+            BroomieError::CommandFailed {
+                program,
+                reason: out_reason,
+            } => {
+                assert_eq!(program, vm);
+                assert_eq!(out_reason, reason);
+            }
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+    }
+
+    // Missing version-manager binary itself still classifies as MissingBinary, without shim rewrite.
+    let missing_err = BroomieError::CommandFailed {
+        program: "mise".to_string(),
+        reason: "executable 'mise' was not found in PATH or standard toolchain directories"
+            .to_string(),
+    };
+    assert_eq!(
+        classify_cli_tool_unavailable_reason(
+            "mise",
+            "executable 'mise' was not found in PATH or standard toolchain directories"
+        ),
+        Some(CliToolUnavailableKind::MissingBinary)
+    );
+    assert!(is_cli_tool_unavailable(&missing_err));
+    let unchanged = sanitize_cli_shim_error("mise", missing_err);
+    assert!(!unchanged.to_string().contains("version-manager shim for"));
+}
+
+#[test]
+fn sanitize_cli_shim_error_strips_ansi_selects_shim_line_and_caps_single_line() {
+    let noisy_ansi = "\x1b[33mmise WARN\x1b[0m\tdeprecated config key ignored\r\n\
+                          \x1b[36mconfig notice:\x1b[0m scanning workspace\r\n\
+                          \x1b[31mmise ERROR\x1b[0m \x1b]8;;https://mise.jdx.dev\x07No version is set for shim: go\x1b]8;;\x07. Run `mise use -g go@1.27.4`.\n\
+                          \x1b[2mmise ERROR Version: 2026.12.4 linux-x64\x1b[0m\n\
+                          \x1b[2mmise ERROR Run with --verbose for more information\x1b[0m";
+    let err = BroomieError::CommandFailed {
+        program: "go".to_string(),
+        reason: noisy_ansi.to_string(),
+    };
+    assert!(is_cli_tool_unavailable(&err));
+
+    let sanitized = sanitize_cli_shim_error("go", err);
+    let msg = match sanitized {
+        BroomieError::CommandFailed { reason, .. } => reason,
+        other => panic!("unexpected error variant: {other:?}"),
+    };
+    assert!(
+        msg.starts_with("version-manager shim for `go` has no configured toolchain ("),
+        "unexpected sanitized prefix: {msg}"
+    );
+    assert!(
+        msg.contains("No version is set for shim: go. Run `mise use -g go@1.27.4`."),
+        "must select the shim-error line ahead of earlier warnings: {msg}"
+    );
+    assert!(!msg.contains('\x1b'), "must strip ANSI escapes: {msg:?}");
+    assert!(!msg.contains('\n'), "must be single-line: {msg:?}");
+    assert!(!msg.contains('\r'), "must strip carriage returns: {msg:?}");
+    assert!(!msg.contains('\t'), "must normalize tabs: {msg:?}");
+    assert!(
+        !msg.contains("deprecated config key") && !msg.contains("Run with --verbose"),
+        "must skip unrelated warnings and boilerplate: {msg}"
+    );
+
+    // Extremely long boilerplate-only/multi-line stderr must still sanitize to bounded single line.
+    let long_tail = "x".repeat(400);
+    let long_err = BroomieError::CommandFailed {
+        program: "docker".to_string(),
+        reason: format!(
+            "\x1b[31mmise ERROR No version is set for shim: docker ({long_tail})\x1b[0m\r\n\
+                 mise ERROR Run with --verbose"
+        ),
+    };
+    let capped = match sanitize_cli_shim_error("docker", long_err) {
+        BroomieError::CommandFailed { reason, .. } => reason,
+        other => panic!("unexpected error variant: {other:?}"),
+    };
+    assert!(!capped.contains('\n') && !capped.contains('\r'));
+    assert!(
+        capped.ends_with("…)"),
+        "expected ellipsis cap, got: {capped}"
+    );
+    assert!(
+        capped.chars().count() <= 320,
+        "sanitized message unexpectedly long: {}",
+        capped.chars().count()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_shred_fallback_fifo_nonblocking_and_top_level_readonly_shred() {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    use nix::dir::Dir;
+    use nix::fcntl::OFlag;
+    use nix::sys::stat::Mode;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cache = home.join(".cache/shred_probe");
+    std::fs::create_dir_all(&cache).expect("mkdir cache");
+
+    // 1. FIFO in place of a regular file must fail immediately (O_NONBLOCK) without hanging.
+    let fifo_path = cache.join("pipe.fifo");
+    nix::unistd::mkfifo(&fifo_path, Mode::from_bits_truncate(0o644)).expect("mkfifo");
+    let dir_fd = Dir::open(
+        &cache,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .expect("open cache dir");
+    let started = Instant::now();
+    assert!(
+        !try_make_regular_file_writable_unix(dir_fd.as_fd(), c"pipe.fifo", 0, 0),
+        "FIFO must never be treated as writable regular file"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "openat on FIFO blocked for {:?}",
+        started.elapsed()
+    );
+
+    // 2. Mismatched (dev, ino) must be rejected without chmodding the 0o444 target file.
+    let ro_probe = cache.join("probe.bin");
+    std::fs::write(&ro_probe, b"readonly-probe").expect("write probe");
+    std::fs::set_permissions(&ro_probe, std::fs::Permissions::from_mode(0o444))
+        .expect("chmod 0444");
+    let meta = std::fs::symlink_metadata(&ro_probe).expect("meta");
+    assert!(
+        !try_make_regular_file_writable_unix(
+            dir_fd.as_fd(),
+            c"probe.bin",
+            meta.dev(),
+            meta.ino().wrapping_add(1),
+        ),
+        "mismatched inode must fail closed"
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&ro_probe)
+            .expect("meta after")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o444
+    );
+
+    // 3. Top-level DeletionMode::Shred on a 0o444 regular file succeeds cleanly.
+    let paths = StandardPaths::for_home(home);
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let inspector = MockProcessBackend::default();
+    let item = CleanItem {
+        id: "shred.ro.file".to_string(),
+        cleaner_id: "test".to_string(),
+        label: "Readonly File".to_string(),
+        path: ro_probe.clone(),
+        allowed_root: Some(cache),
+        size_bytes: 14,
+        file_count: 1,
+        category: CleanerCategory::Disk,
+        risk: RiskLevel::Safe,
+        method: CleanMethod::FileDelete,
+        selected_by_default: true,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
+        notes: None,
+    };
+    let sum = guard
+        .execute_clean(
+            &[item],
+            DeletionMode::Shred,
+            false,
+            &inspector,
+            None,
+            &CancellationToken::new(),
+        )
+        .expect("top-level shred on 0o444 file must succeed");
+    assert_eq!(sum.succeeded_count, 1);
+    assert!(!ro_probe.exists());
+}
+
+#[test]
+fn find_validator_accepts_system_common_empty_trash_underscore_ids() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let trash_dir = home.join(".Trash");
+    std::fs::create_dir_all(&trash_dir).expect("mkdir trash");
+    let paths = StandardPaths::for_home(home);
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+
+    for id in [
+        "system.common:empty_trash",
+        "system.common:empty_trash:custom",
+        "system.common:empty_trash_macos",
+        "system.common:empty_trash_linux",
+    ] {
+        let item = CleanItem {
+            id: id.to_string(),
+            cleaner_id: "system.common".to_string(),
+            label: "Empty Trash".to_string(),
+            path: trash_dir.clone(),
+            allowed_root: None,
+            size_bytes: 0,
+            file_count: 0,
+            category: CleanerCategory::Disk,
+            risk: RiskLevel::Caution,
+            method: CleanMethod::CliCommand {
+                program: "find".to_string(),
+                args: vec![
+                    trash_dir.to_string_lossy().into_owned(),
+                    "-mindepth".to_string(),
+                    "1".to_string(),
+                    "-delete".to_string(),
+                ],
+            },
+            selected_by_default: false,
+            requires_elevation: None,
+            active_pids: Vec::new(),
+            activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
+            notes: None,
+        };
+        assert!(
+            validate_cli_command(
+                &guard,
+                &item,
+                "find",
+                &[
+                    trash_dir.to_string_lossy().into_owned(),
+                    "-mindepth".to_string(),
+                    "1".to_string(),
+                    "-delete".to_string(),
+                ]
+            )
+            .is_ok(),
+            "item id `{id}` must pass system.common empty_trash find validation"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn package_cache_env_fixtures_exempted_under_cache_roots_while_workspace_and_creds_blocked() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let proj = home.join("proj");
+    let node_modules = proj.join("node_modules");
+    let nm_env = node_modules.join("dotenv/tests/.env");
+    let nm_pnpm_env = node_modules.join(".pnpm/dotenv@16/node_modules/dotenv/.env.test");
+    let bun_cache = home.join(".bun/install/cache");
+    let bun_env = bun_cache.join("dotenv@16/.env");
+    let go_mod = home.join("go/pkg/mod");
+    let go_env = go_mod.join("github.com/joho/godotenv@v1.5.1/.env");
+    let cargo_reg = home.join(".cargo/registry");
+    let cargo_env = cargo_reg.join("src/index/dotenvy-0.15.7/tests/.env");
+    let proj_env = proj.join(".env");
+
+    for p in [
+        &nm_env,
+        &nm_pnpm_env,
+        &bun_env,
+        &go_env,
+        &cargo_env,
+        &proj_env,
+    ] {
+        std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir parent");
+        std::fs::write(p, b"TEST=1").expect("write env");
+    }
+    // Make go/pkg/mod directory hierarchy readonly 0o555 + file 0o444 to verify recursive clean handles it.
+    std::fs::set_permissions(&go_env, std::fs::Permissions::from_mode(0o444)).expect("chmod");
+    std::fs::set_permissions(
+        go_env.parent().expect("go pkg dir"),
+        std::fs::Permissions::from_mode(0o555),
+    )
+    .expect("chmod dir");
+
+    let paths = StandardPaths::for_home(home.clone());
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let inspector = MockProcessBackend::default();
+
+    // Direct is_protected_path (default policy) stays strict, and workspace .env / parent project clean stay blocked.
+    assert!(guard.is_protected_path(&proj_env));
+    assert!(guard.is_protected_path(&nm_env));
+
+    let proj_item = CleanItem {
+        id: "test:proj".to_string(),
+        cleaner_id: "test".to_string(),
+        label: "Workspace".to_string(),
+        path: proj.clone(),
+        allowed_root: None,
+        size_bytes: 12,
+        file_count: 1,
+        category: CleanerCategory::DevProject,
+        risk: RiskLevel::Caution,
+        method: CleanMethod::FileDelete,
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
+        notes: None,
+    };
+    assert!(
+        guard
+            .execute_clean(
+                &[proj_item],
+                DeletionMode::Permanent,
+                false,
+                &inspector,
+                None,
+                &CancellationToken::new(),
+            )
+            .is_err(),
+        "workspace containing .env must stay blocked"
+    );
+
+    // Cleaning .ssh credential hidden inside node_modules MUST stay strictly blocked.
+    let evil_nm = home.join("evil_proj/node_modules");
+    let ssh_inside_nm = evil_nm.join("bad_pkg/.ssh/id_rsa");
+    std::fs::create_dir_all(ssh_inside_nm.parent().expect("ssh parent")).expect("mkdir ssh");
+    std::fs::write(&ssh_inside_nm, b"SECRET_KEY").expect("write key");
+    let evil_item = CleanItem {
+        id: "test:evil_nm".to_string(),
+        cleaner_id: "js.node_modules".to_string(),
+        label: "Evil node_modules".to_string(),
+        path: evil_nm,
+        allowed_root: None,
+        size_bytes: 10,
+        file_count: 1,
+        category: CleanerCategory::DevProject,
+        risk: RiskLevel::Safe,
+        method: CleanMethod::FileDelete,
+        selected_by_default: true,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
+        notes: None,
+    };
+    assert!(
+        guard
+            .execute_clean(
+                &[evil_item],
+                DeletionMode::Permanent,
+                false,
+                &inspector,
+                None,
+                &CancellationToken::new(),
+            )
+            .is_err(),
+        ".ssh inside node_modules must stay protected"
+    );
+
+    // Cleaning the dependency cache roots themselves succeeds despite nested .env test fixtures & 0o555 dirs.
+    let cache_items: Vec<CleanItem> = [
+        ("node_modules", node_modules.clone()),
+        ("bun", bun_cache.clone()),
+        ("go", go_mod.clone()),
+        ("cargo", cargo_reg.clone()),
+    ]
+    .into_iter()
+    .map(|(tag, path)| CleanItem {
+        id: format!("pkg.{tag}"),
+        cleaner_id: format!("dev.{tag}"),
+        label: tag.to_string(),
+        path,
+        allowed_root: None,
+        size_bytes: 16,
+        file_count: 1,
+        category: CleanerCategory::DevGlobal,
+        risk: RiskLevel::Safe,
+        method: CleanMethod::FileDelete,
+        selected_by_default: true,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
+        notes: None,
+    })
+    .collect();
+
+    let sum = guard
+        .execute_clean(
+            &cache_items,
+            DeletionMode::Permanent,
+            false,
+            &inspector,
+            None,
+            &CancellationToken::new(),
+        )
+        .expect("dependency caches with nested .env fixtures must clean cleanly");
+    assert_eq!(sum.succeeded_count, 4);
+    assert!(!node_modules.exists());
+    assert!(!bun_cache.exists());
+    assert!(!go_mod.exists());
+    assert!(!cargo_reg.exists());
+    assert!(proj_env.exists(), "workspace .env must remain untouched");
+}
+
+#[cfg(feature = "mutating-engine")]
+#[test]
+fn trash_directory_not_empty_classification_matches_errno_39() {
+    let err = trash::Error::Unknown {
+        description: "Directory not empty (os error 39)".to_string(),
+    };
+    assert!(is_directory_not_empty_trash_err(&err));
+    let other = trash::Error::Unknown {
+        description: "Permission denied".to_string(),
+    };
+    assert!(!is_directory_not_empty_trash_err(&other));
+}
+
+#[test]
+fn trusted_system_exe_resolves_custom_system_root_and_rejects_escape() {
+    let custom_env = |name: &str| match name {
+        "SystemRoot" => Some(std::ffi::OsString::from(r"D:\WinCustom")),
+        _ => None,
+    };
+    assert!(super::script_ledger::is_bare_or_trusted_system_exe_with(
+        r"D:\WinCustom\System32\schtasks.exe",
+        custom_env,
+    ));
+    assert!(super::script_ledger::is_bare_or_trusted_system_exe_with(
+        r"D:\WinCustom\SysWOW64\cmd.exe",
+        custom_env,
+    ));
+    assert!(!super::script_ledger::is_bare_or_trusted_system_exe_with(
+        r"C:\Windows\System32\schtasks.exe",
+        custom_env,
+    ));
+    assert!(!super::script_ledger::is_bare_or_trusted_system_exe_with(
+        r"D:\WinCustom\System32\sub\evil.exe",
+        custom_env,
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn append_operations_log_creates_private_0600_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let log_path = tmp.path().join("state/operations.log");
+    let rec = AuditRecord {
+        id: None,
+        session_id: "sess-ops-perm".to_string(),
+        timestamp: Utc::now(),
+        cleaner_id: "test.cleaner".to_string(),
+        path: "/tmp/example".to_string(),
+        size_bytes: 42,
+        deletion_mode: "Trash".to_string(),
+        risk_level: "Safe".to_string(),
+        outcome: "Succeeded".to_string(),
+        error_msg: None,
+    };
+    super::script_ledger::append_operations_log(&log_path, &[rec]);
+    let mode = std::fs::symlink_metadata(&log_path)
+        .expect("stat operations.log")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+}
+
+#[test]
+fn m4_cli_allowlist_validates_crictl_k3s_incus_xcrun_and_rejects_rm() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let item_k8s = CleanItem {
+        id: "system.k8s_homelab:cri".to_string(),
+        cleaner_id: "system.k8s_homelab".to_string(),
+        label: "CRI prune".to_string(),
+        path: PathBuf::from("/var/cache/incus"),
+        allowed_root: None,
+        size_bytes: 1024,
+        file_count: 1,
+        category: CleanerCategory::System,
+        risk: RiskLevel::Caution,
+        method: CleanMethod::CliCommand {
+            program: "crictl".to_string(),
+            args: vec!["rmi".to_string(), "--prune".to_string()],
+        },
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
+        notes: None,
+    };
+
+    assert!(
+        super::script_ledger::validate_cli_command(
+            &guard,
+            &item_k8s,
+            "crictl",
+            &["rmi".into(), "--prune".into()],
+        )
+        .is_ok()
+    );
+    assert!(
+        super::script_ledger::validate_cli_command(
+            &guard,
+            &item_k8s,
+            "crictl",
+            &["image".into(), "prune".into(), "-f".into()],
+        )
+        .is_ok()
+    );
+    assert!(
+        super::script_ledger::validate_cli_command(
+            &guard,
+            &item_k8s,
+            "k3s",
+            &["crictl".into(), "rmi".into(), "--prune".into()],
+        )
+        .is_ok()
+    );
+    assert!(
+        super::script_ledger::validate_cli_command(
+            &guard,
+            &item_k8s,
+            "incus",
+            &["image".into(), "delete".into(), "ubuntu-2404".into()],
+        )
+        .is_ok()
+    );
+    assert!(
+        super::script_ledger::validate_cli_command(
+            &guard,
+            &item_k8s,
+            "xcrun",
+            &[
+                "simctl".into(),
+                "runtime".into(),
+                "delete".into(),
+                "11111111-2222-3333-4444-555555555555".into(),
+            ],
+        )
+        .is_ok()
+    );
+    assert!(
+        super::script_ledger::validate_cli_command(
+            &guard,
+            &item_k8s,
+            "find",
+            &[
+                "/var/cache/incus".into(),
+                "-mindepth".into(),
+                "1".into(),
+                "-delete".into(),
+            ],
+        )
+        .is_ok()
+    );
+
+    // Reject arbitrary rm, unsafe subcommands, and shell injection
+    assert!(
+        super::script_ledger::validate_cli_command(
+            &guard,
+            &item_k8s,
+            "rm",
+            &["-rf".into(), "/var/cache/incus".into()],
+        )
+        .is_err()
+    );
+    assert!(
+        super::script_ledger::validate_cli_command(
+            &guard,
+            &item_k8s,
+            "crictl",
+            &["exec".into(), "id".into()],
+        )
+        .is_err()
+    );
+    assert!(
+        super::script_ledger::validate_cli_command(&guard, &item_k8s, "k3s", &["server".into()],)
+            .is_err()
+    );
+    assert!(
+        super::script_ledger::validate_cli_command(
+            &guard,
+            &item_k8s,
+            "incus",
+            &["exec".into(), "c1".into(), "--".into(), "sh".into()],
+        )
+        .is_err()
+    );
+    assert!(
+        super::script_ledger::validate_cli_command(
+            &guard,
+            &item_k8s,
+            "xcrun",
+            &["simctl".into(), "erase".into(), "all".into()],
+        )
+        .is_err()
+    );
+}

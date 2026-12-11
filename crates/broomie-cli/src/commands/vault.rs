@@ -9,31 +9,34 @@ use broomie_core::storage::VaultEntryRecord;
 use broomie_core::{CoreBackend, CoreCommand, CoreEvent};
 use miette::{IntoDiagnostic, miette};
 
+use broomie_i18n::format_datetime;
+
 use crate::cli::{VaultArgs, VaultSubcommand};
 use crate::commands::{ConfirmPolicy, resolve_cwd_path, run_command};
-use crate::output::{format_bytes, pad_display, write_json};
+use crate::output::{
+    CliExitError, cli_tr, cli_tr_fmt, cli_tr_plural_fmt, current_cli_lang, format_bytes,
+    format_number, pad_display, write_json,
+};
 
 /// Dispatches `broomie vault <protect|list|restore|prune>`.
 pub async fn run_vault(
     args: VaultArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     match args.command {
-        VaultSubcommand::Protect {
-            path,
-            watched_root,
-            json,
-        } => run_vault_protect(path, watched_root, json, backend, out).await,
-        VaultSubcommand::List { limit, json } => run_vault_list(limit, json, backend, out).await,
+        VaultSubcommand::Protect { path, watched_root } => {
+            run_vault_protect(path, watched_root, json, backend, out).await
+        }
+        VaultSubcommand::List { limit } => run_vault_list(limit, json, backend, out).await,
         VaultSubcommand::Restore {
             entry_id,
             dest,
             conflict,
             dry_run,
             yes,
-            json,
         } => {
             run_vault_restore(
                 entry_id,
@@ -48,17 +51,15 @@ pub async fn run_vault(
             )
             .await
         }
-        VaultSubcommand::Prune { yes, json } => {
-            run_vault_prune(yes, json, backend, confirm, out).await
-        }
+        VaultSubcommand::Prune { yes } => run_vault_prune(yes, json, backend, confirm, out).await,
     }
 }
 
 fn cow_badge(used_cow_clone: bool) -> &'static str {
     if used_cow_clone {
-        "[CoW Reflink]"
+        cli_tr("cli.vault.cow_reflink")
     } else {
-        "[Copy Fallback]"
+        cli_tr("cli.vault.copy_fallback")
     }
 }
 
@@ -86,7 +87,15 @@ async fn run_vault_protect(
             CoreEvent::VaultProtected(o) => Some(*o),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit VaultProtected event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "VaultProtected")],
+                )
+            )
+        })?;
 
     if json {
         return write_json(out, &outcome);
@@ -94,26 +103,40 @@ async fn run_vault_protect(
 
     writeln!(
         out,
-        "Vault Protected {} -> id={} ({}, {})",
-        cow_badge(outcome.entry.used_cow_clone),
-        outcome.entry.id,
-        format_bytes(outcome.entry.size_bytes),
-        outcome.entry.original_path.display()
+        "{}",
+        cli_tr_fmt(
+            "cli.vault.protected",
+            &[
+                ("badge", cow_badge(outcome.entry.used_cow_clone)),
+                ("id", &outcome.entry.id),
+                ("bytes", &format_bytes(outcome.entry.size_bytes)),
+                ("path", &outcome.entry.original_path.display().to_string()),
+            ],
+        )
     )
     .into_diagnostic()?;
+    let expires_str = format_datetime(current_cli_lang(), outcome.entry.expires_at);
     writeln!(
         out,
-        "  Vault Path: {} | Expires: {}",
-        outcome.entry.vault_path.display(),
-        outcome.entry.expires_at.to_rfc3339()
+        "{}",
+        cli_tr_fmt(
+            "cli.vault.path_expires",
+            &[
+                ("path", &outcome.entry.vault_path.display().to_string()),
+                ("expires", &expires_str),
+            ],
+        )
     )
     .into_diagnostic()?;
     if outcome.evicted_count > 0 {
         writeln!(
             out,
-            "  Quota Eviction: {} entry/entries ({})",
-            outcome.evicted_count,
-            format_bytes(outcome.evicted_bytes)
+            "{}",
+            cli_tr_plural_fmt(
+                "cli.vault.quota_eviction",
+                outcome.evicted_count,
+                &[("bytes", &format_bytes(outcome.evicted_bytes))],
+            )
         )
         .into_diagnostic()?;
     }
@@ -133,32 +156,53 @@ async fn run_vault_list(
             CoreEvent::VaultEntriesReady(list) => Some(list),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit VaultEntriesReady event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "VaultEntriesReady")],
+                )
+            )
+        })?;
 
     if json {
         return write_json(out, &entries);
     }
 
-    writeln!(out, "Recovery Vault Entries ({})", entries.len()).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.vault.list_title",
+            &[("count", &format_number(entries.len()))],
+        )
+    )
+    .into_diagnostic()?;
     if entries.is_empty() {
-        writeln!(out, "(no vault snapshots stored)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.vault.list_empty")).into_diagnostic()?;
         return Ok(());
     }
 
     writeln!(
         out,
-        "{:<24} {:<15} {:>10} {:<20} ORIGINAL PATH",
-        "ID", "MODE", "SIZE", "EXPIRES"
+        "{} {} {:>10} {} {}",
+        pad_display(cli_tr("cli.vault.col_id"), 24),
+        pad_display(cli_tr("cli.vault.col_mode"), 18),
+        cli_tr("cli.vault.col_size"),
+        pad_display(cli_tr("cli.vault.col_expires"), 22),
+        cli_tr("cli.vault.col_original_path"),
     )
     .into_diagnostic()?;
+    let lang = current_cli_lang();
     for entry in &entries {
         writeln!(
             out,
-            "{} {} {:>10} {:<20} {}",
+            "{} {} {:>10} {} {}",
             pad_display(&entry.id, 24),
-            pad_display(cow_badge(entry.used_cow_clone), 15),
+            pad_display(cow_badge(entry.used_cow_clone), 18),
             format_bytes(entry.size_bytes),
-            entry.expires_at.format("%Y-%m-%d %H:%M"),
+            pad_display(&format_datetime(lang, entry.expires_at), 22),
             entry.original_path
         )
         .into_diagnostic()?;
@@ -183,10 +227,13 @@ async fn run_vault_restore(
         let dest_label = dest_override
             .as_ref()
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "original location".to_string());
-        let prompt = format!("Restore recovery vault entry `{entry_id}` to `{dest_label}`?");
-        if !confirm.confirm_action(&prompt, "vault restore")? {
-            return Err(miette!("vault restore aborted by user"));
+            .unwrap_or_else(|| cli_tr("cli.vault.original_location").to_string());
+        let prompt = cli_tr_fmt(
+            "cli.vault.restore_prompt",
+            &[("id", &entry_id), ("dest", &dest_label)],
+        );
+        if !confirm.confirm_action(&prompt, cli_tr("cli.vault.restore_action"))? {
+            return Err(CliExitError::cancelled(cli_tr("cli.vault.restore_aborted")).into());
         }
     }
 
@@ -206,19 +253,37 @@ async fn run_vault_restore(
             CoreEvent::VaultRestored(o) => Some(*o),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit VaultRestored event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "VaultRestored")],
+                )
+            )
+        })?;
 
     if json {
         return write_json(out, &outcome);
     }
 
-    let mode_tag = if outcome.dry_run { " [DRY-RUN]" } else { "" };
+    let mode_tag = if outcome.dry_run {
+        cli_tr("cli.common.dry_run_tag")
+    } else {
+        ""
+    };
     writeln!(
         out,
-        "Vault Restore{mode_tag}: {} -> {} ({})",
-        outcome.entry_id,
-        outcome.destination.display(),
-        format_bytes(outcome.bytes_written)
+        "{}",
+        cli_tr_fmt(
+            "cli.vault.restore_line",
+            &[
+                ("mode_tag", mode_tag),
+                ("id", &outcome.entry_id),
+                ("dest", &outcome.destination.display().to_string()),
+                ("bytes", &format_bytes(outcome.bytes_written)),
+            ],
+        )
     )
     .into_diagnostic()?;
     Ok(())
@@ -232,9 +297,9 @@ async fn run_vault_prune(
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     if !yes {
-        let prompt = "Prune expired and over-quota recovery vault snapshots?";
-        if !confirm.confirm_action(prompt, "vault prune")? {
-            return Err(miette!("vault prune aborted by user"));
+        let prompt = cli_tr("cli.vault.prune_prompt");
+        if !confirm.confirm_action(prompt, cli_tr("cli.vault.prune_action"))? {
+            return Err(CliExitError::cancelled(cli_tr("cli.vault.prune_aborted")).into());
         }
     }
 
@@ -245,7 +310,15 @@ async fn run_vault_prune(
             CoreEvent::VaultPruned(s) => Some(s),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit VaultPruned event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "VaultPruned")],
+                )
+            )
+        })?;
 
     if json {
         return write_json(out, &summary);
@@ -253,9 +326,12 @@ async fn run_vault_prune(
 
     writeln!(
         out,
-        "Vault Pruned: removed {} snapshot(s), freed {}",
-        summary.removed_count,
-        format_bytes(summary.freed_bytes)
+        "{}",
+        cli_tr_plural_fmt(
+            "cli.vault.pruned",
+            summary.removed_count,
+            &[("bytes", &format_bytes(summary.freed_bytes))],
+        )
     )
     .into_diagnostic()?;
     Ok(())

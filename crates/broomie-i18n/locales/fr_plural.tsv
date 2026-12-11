@@ -1,0 +1,491 @@
+# Broomie plural localization table — French (fr)
+# Format: key<TAB>one<TAB>other (escape literal newlines as \n)
+cli.unit.days	{count} jour	{count} jours
+cli.unit.items	{count} élément	{count} éléments
+cli.unit.files	{count} fichier	{count} fichiers
+cli.unit.entries	{count} entrée	{count} entrées
+cli.unit.bytes	{count} octet	{count} octets
+cli.history.title	Historique d'audit ({count} enregistrement, limite : {limit})	Historique d'audit ({count} enregistrements, limite : {limit})
+cli.cloud.dehydrate_prompt	Déshydrater {count} fichier cloud local ({bytes}) pour libérer les blocs SSD locaux tout en conservant la copie cloud intacte ?	Déshydrater {count} fichiers cloud locaux ({bytes}) pour libérer les blocs SSD locaux tout en conservant les copies cloud intactes ?
+cli.radar.snapshots_captured	{count} instantané de dossier actif capturé.	{count} instantanés de dossiers actifs capturés.
+cli.vault.quota_eviction	  Éviction par quota : {count} entrée ({bytes})	  Éviction par quota : {count} entrées ({bytes})
+cli.vault.pruned	Coffre élagué : {count} instantané supprimé, {bytes} libérés	Coffre élagué : {count} instantanés supprimés, {bytes} libérés
+cli.hygiene.rename_prompt	Renommer {count} fichier sans collision sous `{path}` ?	Renommer {count} fichiers sans collision sous `{path}` ?
+cli.sentinel.clean_prompt	Déplacer {count} élément résiduel Sentinel ({bytes}) pour l'événement #{id} vers la Corbeille ?	Déplacer {count} éléments résiduels Sentinel ({bytes}) pour l'événement #{id} vers la Corbeille ?
+cli.sentinel.remnants	{count} résidu	{count} résidus
+cli.sentinel.events_title	Événements Sentinel ({count} enregistrement, limite : {limit})	Événements Sentinel ({count} enregistrements, limite : {limit})
+cli.unit.drives	{count} disque	{count} disques
+cli.unit.candidates	{count} candidat	{count} candidats
+cli.unit.recommendations	{count} recommandation	{count} recommandations
+cli.unit.rules	{count} règle	{count} règles
+cli.unit.findings	{count} résultat	{count} résultats
+cli.unit.toxic_flows	{count} flux toxique	{count} flux toxiques
+cli.unit.granted_perms	{count} permission accordée	{count} permissions accordées
+cli.unit.hosts	{count} hôte	{count} hôtes
+cli.unit.ready_upgrades_cap	{count} mise à niveau prête	{count} mises à niveau prêtes
+cli.unit.attempted_items	{count} élément tenté	{count} éléments tentés
+cli.unit.active_agents	    - {count} agent de codage actif : {list}	    - {count} agents de codage actifs : {list}
+cli.unit.binaries	{count} binaire	{count} binaires
+cli.upgrade.confirm_prompt	Appliquer {count} mise à niveau prête (gestionnaires vérifiés : {managers}) ?	Appliquer {count} mises à niveau prêtes (gestionnaires vérifiés : {managers}) ?
+cli.upgrade.remote_confirm_prompt	Appliquer la mise à niveau distante en cascade sur {count} hôte ?	Appliquer la mise à niveau distante en cascade sur {count} hôtes ?
+cli.slim.elev_note	 ({count} bundle appartenant à root nécessite les privilèges administrateur)	 ({count} bundles appartenant à root nécessitent les privilèges administrateur)
+cli.slim.confirm_prompt	Alléger {count} bundle d'application universelle (~{bytes} récupérables) vers arm64{elev} ?	Alléger {count} bundles d'applications universelles (~{bytes} récupérables) vers arm64{elev} ?
+cli.slim.failed_all	échec de l'allègement pour le seul ({count}) bundle d'application tenté	échec de l'allègement pour les {count} bundles d'applications tentés
+cli.slim.native_notice	Demande de privilèges administrateur via l'invite système pour {count} bundle appartenant à root...	Demande de privilèges administrateur via l'invite système pour {count} bundles appartenant à root...
+cli.audit.invalid_sig_entries	{count} entrée à signature invalide	{count} entrées à signature invalide
+cli.slim.sudo_prompt	[sudo] Mot de passe admin pour alléger {count} bundle appartenant à root : 	[sudo] Mot de passe admin pour alléger {count} bundles appartenant à root : 
+cli.slim.requires_admin	slim --apply sur {count} bundle appartenant à root nécessite les privilèges administrateur ; exécutez dans un terminal interactif ou utilisez --password-stdin -y	slim --apply sur {count} bundles appartenant à root nécessite les privilèges administrateur ; exécutez dans un terminal interactif ou utilisez --password-stdin -y
+cli.unit.attempted_pids	{count} PID tenté	{count} PID tentés
+cli.unit.events	{count} événement	{count} événements
+cli.unit.matches	{count} correspondance	{count} correspondances
+cli.unit.groups	{count} groupe	{count} groupes
+cli.unit.dirs	{count} dossier	{count} dossiers
+cli.unit.empty_dirs	{count} dossier vide	{count} dossiers vides
+cli.unit.broken_symlinks	{count} lien symbolique cassé	{count} liens symboliques cassés
+cli.unit.commands	{count} commande	{count} commandes
+cli.unit.jobs	{count} tâche	{count} tâches
+cli.unit.models	{count} modèle	{count} modèles
+cli.unit.repos	{count} dépôt Git	{count} dépôts Git
+cli.unit.paths	{count} chemin	{count} chemins
+cli.unit.domains	{count} domaine	{count} domaines
+cli.unit.excludes	{count} exclusion de config	{count} exclusions de config
+cli.unit.errors	{count} erreur	{count} erreurs
+cli.unit.worktrees	{count} worktree Git obsolète/orphelin	{count} worktrees Git obsolètes/orphelins
+cli.unit.copies	{count} copie	{count} copies
+cli.unit.instances	{count} instance	{count} instances
+cli.unit.actions	{count} action	{count} actions
+cli.unit.admin_items	{count} élément nécessitant les droits admin	{count} éléments nécessitant les droits admin
+cli.unit.elevated_items	{count} élément avec élévation	{count} éléments avec élévation
+cli.unit.outdated_packages	{count} paquet obsolète	{count} paquets obsolètes
+cli.unit.remnants	{count} résidu	{count} résidus
+cli.unit.extensions	{count} extension	{count} extensions
+cli.unit.packages_dev	{count} paquet d'installation	{count} paquets d'installation
+cli.unit.file_noun	fichier	fichiers
+cli.unit.snapshots	{count} instantané	{count} instantanés
+cli.unit.ranges	{count} plage	{count} plages
+cli.unit.bins	{count} binaire	{count} binaires
+cli.unit.tracks	{count} piste	{count} pistes
+cli.unit.attempted_targets	{count} cible tentée	{count} cibles tentées
+cli.unit.external_rules	{count} règle de découpage externe	{count} règles de découpage externes
+cli.unit.clusters	{count} cluster	{count} clusters
+cli.policy.diff_header	Diff de politique [{scope}] ({path}) : {count} changement effectif	Diff de politique [{scope}] ({path}) : {count} changements effectifs
+cli.fleet.proposals_header	Propositions de nettoyage de flotte : {count} proposition depuis {reachable}/{total} hôtes	Propositions de nettoyage de flotte : {count} propositions depuis {reachable}/{total} hôtes
+cli.fleet.import_header	Importation d'inventaire de flotte : {count} hôte importé (total={total}) -> {path}	Importation d'inventaire de flotte : {count} hôtes importés (total={total}) -> {path}
+gui_p.runtime_daemon_jobs	Démon • PID {pid} • {count} tâche	Démon • PID {pid} • {count} tâches
+gui_p.items	{count} élément	{count} éléments
+gui_p.selected_items	{count} élément sélectionné	{count} éléments sélectionnés
+gui_p.user_items	{count} élément utilisateur	{count} éléments utilisateur
+gui_p.admin_items	{count} élément admin/système	{count} éléments admin/système
+gui_p.git_repo_markers	{count} marqueur de dépôt Git imbriqué	{count} marqueurs de dépôt Git imbriqués
+gui_p.env_files	{count} fichier secret .env	{count} fichiers secrets .env
+gui_p.paths	{count} chemin	{count} chemins
+gui_p.items_bytes	{count} élément · {bytes}	{count} éléments · {bytes}
+gui_p.title_remnants	{title} ({count} résidu)	{title} ({count} résidus)
+gui_p.offset_extents	0x{0} · {1} étendue	0x{0} · {1} étendues
+gui_p.locked_active_pids	Verrouillé par le PID actif : {pids}	Verrouillé par les PID actifs : {pids}
+gui_p.day_age	{count} jour	{count} jours
+gui_p.more_items	... et {count} autre élément	... et {count} autres éléments
+gui_p.modal_item_pid_summary	{count} élément ({bytes}) · PID {pid_suffix}	{count} éléments ({bytes}) · PID {pid_suffix}
+gui_p.slimmer_bundles_target	{title} ({count} bundle{dry_suffix})	{title} ({count} bundles{dry_suffix})
+gui_p.countdown_banner	{label} : suppression définitive de {count} élément ({bytes}) dans {secs} s…	{label} : suppression définitive de {count} éléments ({bytes}) dans {secs} s…
+gui_p.allowlist_protected	{count} domaine protégé dans la liste blanche des cookies de connexion	{count} domaines protégés dans la liste blanche des cookies de connexion
+gui_p.allowlist_removed	{count} domaine retiré de la liste blanche des cookies de connexion	{count} domaines retirés de la liste blanche des cookies de connexion
+gui_p.slimming_apps	Allègement de {count} application universelle...	Allègement de {count} applications universelles...
+gui_p.git_worktrees_remove	Supprimer {count} worktree Git sélectionné ({bytes}) via les commandes `git worktree` ?	Supprimer {count} worktrees Git sélectionnés ({bytes}) via les commandes `git worktree` ?
+gui_p.git_repos_preview	Simuler l'optimisation Git non destructive (`git gc` / `repack` / `commit-graph`) sur {count} dépôt ({bytes}) ?	Simuler l'optimisation Git non destructive (`git gc` / `repack` / `commit-graph`) sur {count} dépôts ({bytes}) ?
+gui_p.git_repos_optimize	Optimiser {count} dépôt Git ({bytes}) avec la maintenance sûre `git gc` / `repack` / `commit-graph` (fenêtre de grâce de 14 jours) ?	Optimiser {count} dépôts Git ({bytes}) avec la maintenance sûre `git gc` / `repack` / `commit-graph` (fenêtre de grâce de 14 jours) ?
+gui_p.scrub_metadata_prompt	Supprimer sans perte les balises de métadonnées EXIF, XMP et PDF de {count} fichier ?	Supprimer sans perte les balises de métadonnées EXIF, XMP et PDF de {count} fichiers ?
+gui_p.scrub_metadata_dry_run	Simulation de nettoyage des métadonnées sur {count} fichier...	Simulation de nettoyage des métadonnées sur {count} fichiers...
+gui_p.scrub_metadata_running	Nettoyage des métadonnées sur {count} fichier{dry}...	Nettoyage des métadonnées sur {count} fichiers{dry}...
+gui_p.upgrade_pkg	{count} mise à niveau de paquet prête	{count} mises à niveau de paquets prêtes
+gui_p.upgrade_managers	{count} gestionnaire vérifié	{count} gestionnaires vérifiés
+gui_p.upgrade_dry_run_status	Simulation de mise à niveau universelle ({count} élément prêt)...	Simulation de mise à niveau universelle ({count} éléments prêts)...
+gui_p.upgrade_applying_status	Application de {count} mise à niveau universelle{dry}...	Application de {count} mises à niveau universelles{dry}...
+gui_p.slimmer_confirm	Retirer les tranches d'architecture x86_64 inutilisées de {count} bundle .app ?	Retirer les tranches d'architecture x86_64 inutilisées de {count} bundles .app ?
+gui_p.confirm_uninstall_status	Désinstallation confirmée pour {app} ({count} fichier résiduel)...	Désinstallation confirmée pour {app} ({count} fichiers résiduels)...
+gui_p.cleaning_basket_status	Nettoyage de {count} élément du panier ({mode})...	Nettoyage de {count} éléments du panier ({mode})...
+gui_p.basket_confirm	Exécuter {mode} sur {count} élément préparé du panier de collecte ({bytes}) ?	Exécuter {mode} sur {count} éléments préparés du panier de collecte ({bytes}) ?
+gui_p.exec_selected_items	Exécuter {mode} sur {count} élément sélectionné ({bytes}) ?	Exécuter {mode} sur {count} éléments sélectionnés ({bytes}) ?
+gui_p.files_count	{count} fichier	{count} fichiers
+gui_p.move_dupes_trash	Déplacer {count} fichier en double ({bytes}) vers la Corbeille{dry} ?	Déplacer {count} fichiers en double ({bytes}) vers la Corbeille{dry} ?
+gui_p.media_clean_dry_run_ready	Prêt pour simuler {count} doublon média	Prêt pour simuler {count} doublons média
+gui_p.media_clean_trash_ready	Prêt à mettre en corbeille {count} doublon média	Prêt à mettre en corbeille {count} doublons média
+gui_p.media_clean_danger_ready	Prêt ({mode}) pour {count} doublon média	Prêt ({mode}) pour {count} doublons média
+gui_p.recovery_undo_audit	Session Annulation en 1 clic {id} : restaurer {count} élément ({bytes}) vers les chemins d'origine{dry} ?	Session Annulation en 1 clic {id} : restaurer {count} éléments ({bytes}) vers les chemins d'origine{dry} ?
+gui_p.recovery_restore_trash	Restaurer {count} élément sélectionné de la Corbeille ({bytes}) vers {dest}{dry} ?	Restaurer {count} éléments sélectionnés de la Corbeille ({bytes}) vers {dest}{dry} ?
+gui_p.recovery_copy_snapshot	Copier {count} élément d'instantané depuis {snapshot} vers {dest}{dry} ?	Copier {count} éléments d'instantané depuis {snapshot} vers {dest}{dry} ?
+gui_p.recovery_export_files	Exporter {count} fichier récupéré ({bytes}) vers {dest}{dry} ?	Exporter {count} fichiers récupérés ({bytes}) vers {dest}{dry} ?
+gui_p.selected_safe_items	{count} élément sûr sélectionné.	{count} éléments sûrs sélectionnés.
+gui_p.clean_review_smart_care	Smart Care : examiner {count} élément sûr ({bytes})	Smart Care : examiner {count} éléments sûrs ({bytes})
+gui_p.clean_review_safe_before	Examiner {count} élément sûr ({bytes}) avant le nettoyage.	Examiner {count} éléments sûrs ({bytes}) avant le nettoyage.
+gui_p.clean_failures	Nettoyage terminé avec {count} échec	Nettoyage terminé avec {count} échecs
+gui_p.clean_failed_summary	Nettoyage terminé avec {count} échec ({succeeded} réussi)	Nettoyage terminé avec {count} échecs ({succeeded} réussis)
+gui_p.cleaned_freed_skipped	{count} élément nettoyé ({bytes} libérés, {skipped} ignorés)	{count} éléments nettoyés ({bytes} libérés, {skipped} ignorés)
+gui_p.cleaned_freed	{count} élément nettoyé ({bytes} libérés)	{count} éléments nettoyés ({bytes} libérés)
+gui_p.sentinel_notif_body	{path} • {count} fichier ({bytes})	{path} • {count} fichiers ({bytes})
+gui_p.basket_replaced_children	`{path}` préparé dans le panier de collecte ({count} entrée enfant remplacée)	`{path}` préparé dans le panier de collecte ({count} entrées enfants remplacées)
+gui_p.media_selected_similars	{count} doublon sélectionné selon la stratégie	{count} doublons sélectionnés selon la stratégie
+gui_p.media_selected_non_keep	{count} doublon non conservé sélectionné	{count} doublons non conservés sélectionnés
+gui_p.dev_permanent_clean	Supprimer définitivement {count} élément de cache développeur régénérable ({bytes}) ?	Supprimer définitivement {count} éléments de cache développeur régénérables ({bytes}) ?
+gui_p.smart_care_move_trash	Déplacer {count} élément sûr ({bytes}) vers la Corbeille ?	Déplacer {count} éléments sûrs ({bytes}) vers la Corbeille ?
+gui_p.empty_trash_confirm	Supprimer définitivement {count} élément ({bytes}) actuellement dans la Corbeille ? Cette action est irréversible.	Supprimer définitivement {count} éléments ({bytes}) actuellement dans la Corbeille ? Cette action est irréversible.
+gui_p.locks_modal_body	{op} a été bloqué par `{name}` (PID {pid}) sur {count} processus verrouillant. Autoriser Broomie à envoyer un signal d'arrêt doux (`SIGTERM`) et réessayer automatiquement ?	{op} a été bloqué par `{name}` (PID {pid}) sur {count} processus verrouillants. Autoriser Broomie à envoyer un signal d'arrêt doux (`SIGTERM`) et réessayer automatiquement ?
+gui_p.prioritized_assets	{count} ressource priorisée	{count} ressources priorisées
+gui_p.core.scanning_module	Analyse de {module} : {count} fichier ({bytes})	Analyse de {module} : {count} fichiers ({bytes})
+gui_p.core.saved_hot_snapshots	{count} instantané de dossier actif enregistré	{count} instantanés de dossiers actifs enregistrés
+gui_p.core.top_writers	{count} principal rédacteur	{count} principaux rédacteurs
+gui_p.core.tracked_dirs	{count} dossier suivi	{count} dossiers suivis
+gui_p.core.hidden_insights	{count} indice d'espace caché trouvé	{count} indices d'espace caché trouvés
+gui_p.core.large_old_files	{count} fichier volumineux/ancien trouvé	{count} fichiers volumineux/anciens trouvés
+gui_p.core.empty_dirs	{count} dossier vide	{count} dossiers vides
+gui_p.core.broken_symlinks	{count} lien symbolique cassé	{count} liens symboliques cassés
+gui_p.core.dup_groups	{count} groupe	{count} groupes
+gui_p.core.audit_records	{count} enregistrement d'audit chargé	{count} enregistrements d'audit chargés
+gui_p.core.diag_entries	{count} entrée de diagnostic chargée	{count} entrées de diagnostic chargées
+gui_p.core.startup_entries	{count} entrée de démarrage chargée	{count} entrées de démarrage chargées
+gui_p.core.apps_count	{count} application	{count} applications
+gui_p.core.remnants_count	{count} résidu	{count} résidus
+gui_p.core.found_config_refs	{count} référence de config trouvée pour {app}	{count} références de config trouvées pour {app}
+gui_p.core.recommendations	{count} recommandation	{count} recommandations
+gui_p.core.rules_scanned	{count} règle analysée	{count} règles analysées
+gui_p.core.safe_items	{count} élément sûr	{count} éléments sûrs
+gui_p.core.optimizations	{count} optimisation	{count} optimisations
+gui_p.core.orphaned_app_data	Données d'applications orphelines : {count} entrée ({bytes})	Données d'applications orphelines : {count} entrées ({bytes})
+gui_p.core.updates_count	{count} mise à jour	{count} mises à jour
+gui_p.core.managers_count	{count} gestionnaire	{count} gestionnaires
+gui_p.core.smart_disks	{count} disque SMART	{count} disques SMART
+gui_p.core.active_processes	Réseau des processus : {count} processus actif	Réseau des processus : {count} processus actifs
+gui_p.core.images_count	{count} image	{count} images
+gui_p.core.broken_files	{count} fichier corrompu	{count} fichiers corrompus
+gui_p.core.mismatched_exts	{count} extension incohérente	{count} extensions incohérentes
+gui_p.core.sentinel_events	Sentinel : {count} événement récent	Sentinel : {count} événements récents
+gui_p.core.candidates_count	{count} candidat	{count} candidats
+gui_p.core.bundles_count	{count} bundle	{count} bundles
+gui_p.core.audit_sessions	{count} session d'audit	{count} sessions d'audit
+gui_p.core.trash_items	{count} élément en corbeille	{count} éléments en corbeille
+gui_p.core.snapshots_detected	Récupération : {count} instantané détecté	Récupération : {count} instantanés détectés
+gui_p.core.recovery_scan_prog	Analyse de récupération ({phase}) : {count} candidat	Analyse de récupération ({phase}) : {count} candidats
+gui_p.core.loaded_rec_session	Session de récupération chargée {id} : {count} candidat	Session de récupération chargée {id} : {count} candidats
+gui_p.core.placeholders	{count} espace réservé	{count} espaces réservés
+gui_p.core.disk_snapshots_loaded	{count} instantané disque chargé	{count} instantanés disque chargés
+gui_p.core.factory_reset_ready	Réinitialisation d'usine pour {app} : {count} résidu ({bytes})	Réinitialisation d'usine pour {app} : {count} résidus ({bytes})
+gui_p.core.forced_uninstall_ready	Analyse de désinstallation forcée pour {target} : {count} résidu ({bytes})	Analyse de désinstallation forcée pour {target} : {count} résidus ({bytes})
+gui_p.core.sentinel_leftovers_status	Événement Sentinel #{id} : {count} élément résiduel ({bytes})	Événement Sentinel #{id} : {count} éléments résiduels ({bytes})
+gui_p.core.sentinel_move_leftovers	Déplacer {count} élément résiduel ({bytes}) de l'événement Sentinel #{id} vers la Corbeille ?	Déplacer {count} éléments résiduels ({bytes}) de l'événement Sentinel #{id} vers la Corbeille ?
+gui_p.core.browser_domains	Stockage par domaine du navigateur : {count} domaine	Stockage par domaine du navigateur : {count} domaines
+gui_p.core.drives_count	{count} lecteur	{count} lecteurs
+gui_p.core.cleanup_plan_ready	Plan de nettoyage prêt : {count} élément ({bytes}) • sha256:{sha}...	Plan de nettoyage prêt : {count} éléments ({bytes}) • sha256:{sha}...
+gui_p.core.ai_models_count	{count} modèle	{count} modèles
+gui_p.core.ai_orphans_count	{count} orphelin	{count} orphelins
+gui_p.core.dup_clusters	{count} cluster en double	{count} clusters en double
+gui_p.core.agent_stores	Stockage d'agent : {count} dépôt ({bytes})	Stockage d'agent : {count} dépôts ({bytes})
+gui_p.core.git_repos	{count} dépôt	{count} dépôts
+gui_p.core.orphaned_worktrees	{count} worktree orphelin	{count} worktrees orphelins
+gui_p.core.git_opt_dry	Simulation d'optimisation Git : {count} dépôt prévisualisé (~{bytes} récupérables est.)	Simulation d'optimisation Git : {count} dépôts prévisualisés (~{bytes} récupérables est.)
+gui_p.core.entries_count	{count} entrée	{count} entrées
+gui_p.core.findings_count	{count} résultat	{count} résultats
+gui_p.core.scanned_files	{count} fichier analysé	{count} fichiers analysés
+gui_p.core.os_traces	Traces d'activité OS : {count} entrée	Traces d'activité OS : {count} entrées
+gui_p.core.privacy_perms	Permissions de confidentialité : {count} entrée	Permissions de confidentialité : {count} entrées
+gui_p.core.packages_count	{count} paquet	{count} paquets
+gui_p.core.sparkle_apps	{count} app Sparkle	{count} apps Sparkle
+gui_p.core.lost_partitions	Recherche de partition perdue : {count} partition trouvée sur {source}	Recherche de partition perdue : {count} partitions trouvées sur {source}
+gui_p.core.processes_count	{count} processus	{count} processus
+gui_p.core.gpus_count	{count} GPU	{count} GPU
+gui_p.core.gpu_processes	{count} processus GPU	{count} processus GPU
+gui_p.core.boot_phases	{count} phase	{count} phases
+gui_p.core.install_baseline	Référence d'installation '{label}' capturée ({count} entrée)	Référence d'installation '{label}' capturée ({count} entrées)
+gui_p.core.install_traces_loaded	{count} trace d'installation chargée	{count} traces d'installation chargées
+gui_p.core.vault_entries_loaded	{count} entrée du coffre de récupération chargée	{count} entrées du coffre de récupération chargées
+gui_p.core.vault_pruned	{count} entrée expirée du coffre élaguée ({bytes} libérés)	{count} entrées expirées du coffre élaguées ({bytes} libérés)
+gui_p.core.analytics_reclaimed	Analytique récupérée ({days} j) : {bytes} sur {count} élément	Analytique récupérée ({days} j) : {bytes} sur {count} éléments
+gui_p.core.low_disk_alerts	{count} alerte disque faible	{count} alertes disque faible
+gui_p.core.smart_care_ctx_ready	Contexte Smart Care prêt ({count} alerte disque faible)	Contexte Smart Care prêt ({count} alertes disque faible)
+gui_p.core.defer_reasons	{count} motif	{count} motifs
+gui_p.core.rules_imported	{count} règle	{count} règles
+gui_p.core.warnings_count	{count} avertissement	{count} avertissements
+gui_p.core.servers_count	{count} serveur	{count} serveurs
+gui_p.core.proposal_applied	{title} : {bytes} ({count} élément)	{title} : {bytes} ({count} éléments)
+gui_p.core.causal_spikes	{title} : {count} pic	{title} : {count} pics
+gui_p.core.lock_holders	{title} : {count} détenteur	{title} : {count} détenteurs
+gui_p.core.title_candidates	{title} : {count} candidat	{title} : {count} candidats
+gui_p.core.title_files	{title} : {count} fichier	{title} : {count} fichiers
+gui_p.core.title_drives	{title} : {count} lecteur	{title} : {count} lecteurs
+gui_p.core.title_items_bytes	{title} : {count} élément ({bytes})	{title} : {count} éléments ({bytes})
+gui_p.core.title_hosts	{title} : {count} hôte	{title} : {count} hôtes
+gui_p.radar.active_writers	{count} processus rédacteur actif suivi	{count} processus rédacteurs actifs suivis
+gui_p.forensics.nodes	{count} nœud	{count} nœuds
+gui_p.forensics.edges	{count} arête	{count} arêtes
+gui_p.dash.factor_agent_anomalies	{count} anomalie d'agent, {rest}	{count} anomalies d'agent, {rest}
+gui_p.dash.safe_items_ready	{count} élément sûr prêt	{count} éléments sûrs prêts
+gui_p.dash.scanned_items	{count} élément analysé	{count} éléments analysés
+gui_p.dash.items_size	{bytes} ({count} élément)	{bytes} ({count} éléments)
+gui_p.dash.items_selected	{count} élément · {bytes} sélectionnés	{count} éléments · {bytes} sélectionnés
+gui_p.dash.recs	{count} recom.	{count} recom.
+gui_p.dash.items_over_days	{count} élément > {days} j	{count} éléments > {days} j
+gui_p.agents.storms	{count} tempête	{count} tempêtes
+gui_p.agents.procs_short	{count} proc.	{count} proc.
+gui_p.agents.instances	{count} instance	{count} instances
+gui_p.cleaner.all_cleaned_body	{count} élément nettoyé ({bytes} libérés). Cliquez sur Actualiser pour analyser à nouveau.	{count} éléments nettoyés ({bytes} libérés). Cliquez sur Actualiser pour analyser à nouveau.
+gui_p.cleaner.dry_run_preview	Aperçu de simulation : {count} élément ({freed} seraient libérés), {skipped} ignorés, {failed} échoués — aucun fichier supprimé.	Aperçu de simulation : {count} éléments ({freed} seraient libérés), {skipped} ignorés, {failed} échoués — aucun fichier supprimé.
+gui_p.cleaner.cleaned_failed_summary	{count} élément nettoyé ({freed} libérés), {skipped} ignorés, {failed} échoués. Les éléments signalés ci-dessous n'ont PAS été supprimés.	{count} éléments nettoyés ({freed} libérés), {skipped} ignorés, {failed} échoués. Les éléments signalés ci-dessous n'ont PAS été supprimés.
+gui_p.cleaner.cleaned_skipped_summary	{count} élément nettoyé ({freed} libérés), {skipped} ignorés. Les éléments marqués Ignoré n'ont PAS été supprimés.	{count} éléments nettoyés ({freed} libérés), {skipped} ignorés. Les éléments marqués Ignoré n'ont PAS été supprimés.
+gui_p.cleaner.cleaned_ok_summary	{count} élément nettoyé ({freed} libérés).	{count} éléments nettoyés ({freed} libérés).
+gui_p.cleaner.no_secrets_files	Aucun secret en clair trouvé ({count} fichier analysé).	Aucun secret en clair trouvé ({count} fichiers analysés).
+gui_p.storage.providers	{count} fournisseur	{count} fournisseurs
+gui_p.storage.ratio_items	{sel} / {count} élément	{sel} / {count} éléments
+gui_p.storage.domains	{count} domaine	{count} domaines
+gui_p.storage.cookies	{count} cookie	{count} cookies
+gui_p.storage.domains_allowlisted	{count} domaine en liste blanche	{count} domaines en liste blanche
+gui_p.storage.domains_prunable	{count} domaine élaguable	{count} domaines élaguables
+gui_p.storage.file_path	{count} fichier · {path}	{count} fichiers · {path}
+gui_p.opt.rules_count	{count} règle	{count} règles
+gui_p.opt.bins_count	{count} binaire	{count} binaires
+gui_p.opt.binaries_slimmed	{count} binaire allégé	{count} binaires allégés
+gui_p.dev.items_scanned	{count} élément analysé	{count} éléments analysés
+gui_p.dev.reflink_savings_detail	{count} cluster de poids de modèle en double sur les moteurs IA locaux peut être dédupliqué via des reflinks CoW/APFS sans aucune perte de données.	{count} clusters de poids de modèles en double sur les moteurs IA locaux peuvent être dédupliqués via des reflinks CoW/APFS sans aucune perte de données.
+gui_p.dev.clusters_reflink	{count} cluster • {bytes} récupérables via reflink	{count} clusters • {bytes} récupérables via reflink
+gui_p.dev.models_count	{count} modèle	{count} modèles
+gui_p.dev.items_bytes_parens	{count} élément ({bytes})	{count} éléments ({bytes})
+gui_p.dev.worktrees_count	{count} worktree	{count} worktrees
+gui_p.dev.repos_count	{count} dépôt	{count} dépôts
+gui_p.apps.tracked_entries	{count} entrée suivie	{count} entrées suivies
+gui_p.apps.roots_count	{count} racine	{count} racines
+gui_p.apps.traces_count	{count} trace	{count} traces
+gui_p.apps.former_apps	{count} ancienne app	{count} anciennes apps
+gui_p.apps.safest_items	{count} élément le plus sûr	{count} éléments les plus sûrs
+gui_p.apps.managers_checked	{count} gestionnaire vérifié	{count} gestionnaires vérifiés
+gui_p.apps.outdated_packages	{count} paquet obsolète	{count} paquets obsolètes
+gui_p.apps.packages_selected	{count} paquet sélectionné	{count} paquets sélectionnés
+gui_p.apps.ext_flags_a11y	{name} ({browser} {profile}) — {count} indicateur	{name} ({browser} {profile}) — {count} indicateurs
+gui_p.monitor.sockets	{count} sock	{count} socks
+gui_p.monitor.procs_count	{count} proc	{count} procs
+gui_p.monitor.pcap_exported	{count} paquet exporté ({bytes}) vers {path}	{count} paquets exportés ({bytes}) vers {path}
+gui_p.monitor.ecmp_paths	{count} chemin distinct détecté	{count} chemins distincts détectés
+gui_p.monitor.tool_flows	{tool} • {count} flux	{tool} • {count} flux
+gui_p.disk.drives_parens	{rma} ({count} lecteur)	{rma} ({count} lecteurs)
+gui_p.disk.snapshots_paren	{bytes} ({count} instantané)	{bytes} ({count} instantanés)
+gui_p.disk.dirs_paren	{bytes} ({count} dossier)	{bytes} ({count} dossiers)
+gui_p.disk.items_staged	{count} élément préparé	{count} éléments préparés
+gui_p.disk.items_staged_bytes	{count} élément préparé • {bytes}	{count} éléments préparés • {bytes}
+gui_p.disk.days	{count} jour	{count} jours
+gui_p.disk.files	{count} fichier	{count} fichiers
+gui_p.disk.fda_unreadable	{count} dossier n'a pas pu être lu (permission refusée). Accordez l'Accès complet au disque pour une visibilité complète.	{count} dossiers n'ont pas pu être lus (permission refusée). Accordez l'Accès complet au disque pour une visibilité complète.
+gui_p.rec.undo_tracked	{id} · {count} élément suivi ({fda})	{id} · {count} éléments suivis ({fda})
+gui_p.rec.undo_matched	{id} · {count} élément correspondant ({bytes})	{id} · {count} éléments correspondants ({bytes})
+gui_p.rec.domain_map_ranges	{path} • {count} plage ({domain} / {total})	{path} • {count} plages ({domain} / {total})
+gui_p.rec.ddrescue_fill_done	{count} plage de secteurs défectueux remplie dans l'image destination	{count} plages de secteurs défectueux remplies dans l'image destination
+gui_p.rec.session_row_status	Statut : {status} • {count} candidat • {bad} plages défectueuses	Statut : {status} • {count} candidats • {bad} plages défectueuses
+gui_p.rec.evac_items	{count} élément • {bytes}	{count} éléments • {bytes}
+gui_p.rec.evac_done	{count} ressource évacuée ({bytes}) vers {dest}	{count} ressources évacuées ({bytes}) vers {dest}
+gui_p.rec.scan_progress	{phase} : {done} / {total} • {count} candidat • {bad} plages défectueuses	{phase} : {done} / {total} • {count} candidats • {bad} plages défectueuses
+gui_p.rec.mp4_reconstructed	{count} piste • {streams} • {dur}s • {bytes} • {strategy}	{count} pistes • {streams} • {dur}s • {bytes} • {strategy}
+gui_p.rec.acr_gops_stitched	{count} cluster GOP assemblé dans {streams}	{count} clusters GOP assemblés dans {streams}
+gui_p.rec.acr_output_files	{count} fichier de sortie	{count} fichiers de sortie
+gui_p.rec.macb_events	{start} ({count} évt) : {summary}	{start} ({count} évts) : {summary}
+gui_p.rec.raid_inspection	{level} • {present}/{count} disque • {bytes}	{level} • {present}/{count} disques • {bytes}
+gui_p.failures	{count} échec	{count} échecs
+gui_p.rec.trash_emptied_toast	{count} élément vidé de la Corbeille OS ({size} libérés).	{count} éléments vidés de la Corbeille OS ({size} libérés).
+gui_p.rec.trash_dry_run_toast	Simulation : {count} élément ({size}) serait supprimé définitivement de la Corbeille OS.	Simulation : {count} éléments ({size}) seraient supprimés définitivement de la Corbeille OS.
+gui_p.rec.trash_failed_toast	Échec du vidage de la Corbeille OS ({count} erreur). Vérifiez les permissions ou l'Accès complet au disque.	Échec du vidage de la Corbeille OS ({count} erreurs). Vérifiez les permissions ou l'Accès complet au disque.
+gui_p.rec.trash_partial_toast	{count} élément vidé ({size} libérés), avec {failures}.	{count} éléments vidés ({size} libérés), avec {failures}.
+gui_p.agents.flight_rewind_done	Session rembobinée {id} : {count} fichier restauré.	Session rembobinée {id} : {count} fichiers restaurés.
+gui_p.dev.worktree_dedupe_done	{count} fichier dédupliqué entre worktrees, {bytes} économisés.	{count} fichiers dédupliqués entre worktrees, {bytes} économisés.
+gui_p.opt.probalance_active	Actif · {count} limitation	Actif · {count} limitations
+gui_p.monitor.pcap_inspected	{count} paquet analysé depuis {path}	{count} paquets analysés depuis {path}
+gui_p.cleaner.winapp2_installed	{count} règle Winapp2 sûre installée (SHA-256 {sha256}).	{count} règles Winapp2 sûres installées (SHA-256 {sha256}).
+gui_p.cleaner.winapp2_rejected	Le vérificateur de sécurité a rejeté {count} motif trop large ou peu sûr.	Le vérificateur de sécurité a rejeté {count} motifs trop larges ou peu sûrs.
+gui_p.cleaner.winapp2_regkey_skipped	{count} entrée RegKey ignorée — Broomie n'importe jamais les nettoyeurs du Registre Windows.	{count} entrées RegKey ignorées — Broomie n'importe jamais les nettoyeurs du Registre Windows.
+gui_p.cleaner.elf_savings	{count} binaire · ~{bytes} de symboles de débogage supprimables	{count} binaires · ~{bytes} de symboles de débogage supprimables
+gui_p.cleaner.sanitizer_candidates	{count} candidat	{count} candidats
+gui_p.cleaner.pup_results	{count} détection potentielle de PUP/adware sur {scanned}.	{count} détections potentielles de PUP/adware sur {scanned}.
+gui_p.cleaner.plan_verified	CleanupPlan SHA-256 vérifié ({short}… · {count} élément)	CleanupPlan SHA-256 vérifié ({short}… · {count} éléments)
+gui_p.rec.keyword_hits	{count} correspondance sur {bytes} analysés	{count} correspondances sur {bytes} analysés
+gui_p.rec.macb_exported	{count} événement MACB exporté vers {path}	{count} événements MACB exportés vers {path}
+gui_p.rec.custom_rules	{count} règle personnalisée active	{count} règles personnalisées actives
+gui_p.rec.nsrl_skipped	{count} fichier NSRL sain connu ignoré	{count} fichiers NSRL sains connus ignorés
+gui_p.toast.agents_reap_failed	L'arrêt d'agents a eu {count} échec ({reaped} arrêtés)	L'arrêt d'agents a eu {count} échecs ({reaped} arrêtés)
+gui_p.toast.agents_reap_ok	{count} agent arrêté{tag}	{count} agents arrêtés{tag}
+gui_p.toast.radar_saved_snapshots	{count} instantané de répertoire enregistré	{count} instantanés de répertoires enregistrés
+gui_p.core.wsl_compacted	{count} fichier VHDX compacté (~{bytes} récupérés)	{count} fichiers VHDX compactés (~{bytes} récupérés)
+gui_p.toast.uninstaller_config_refs	{app} : {count} référence de config restante (ex. {file}:{line})	{app} : {count} références de config restantes (ex. {file}:{line})
+gui_p.toast.smart_care_failed	Smart Care terminé avec {count} échec ({succeeded} réussis, {bytes} libérés)	Smart Care terminé avec {count} échecs ({succeeded} réussis, {bytes} libérés)
+gui_p.toast.smart_care_done	Smart Care{tag} : {bytes} libérés ({count} élément, {skipped} ignorés) • {health}	Smart Care{tag} : {bytes} libérés ({count} éléments, {skipped} ignorés) • {health}
+gui_p.toast.hygiene_failed	Le profil '{profile}' a eu {count} échec ({succeeded} réussis, {bytes} libérés)	Le profil '{profile}' a eu {count} échecs ({succeeded} réussis, {bytes} libérés)
+gui_p.toast.hygiene_done	Profil '{profile}' : {count} élément nettoyé ({bytes} libérés)	Profil '{profile}' : {count} éléments nettoyés ({bytes} libérés)
+gui_p.monitor.locks_modal_title	Verrouillé par {count} processus — Fermer et réessayer	Verrouillé par {count} processus — Fermer et réessayer
+gui_p.opt.sleep_confirm	Mettre en pause `{name}` ({count} processus) pour libérer le CPU et le swap ? Réveil possible à tout moment.	Mettre en pause `{name}` ({count} processus) pour libérer le CPU et le swap ? Réveil possible à tout moment.
+gui_p.update.bg_local_tasks	Tâche d'arrière-plan interne	Tâches d'arrière-plan internes
+gui_p.update.bg_daemon_jobs	Tâche d'arrière-plan du démon	Tâches d'arrière-plan du démon
+gui_p.disk.cloud_placeholder_note	L'élément cloud uniquement préparé occupe 0 o sur ce disque et ne sera PAS téléchargé. Le supprimer retire la copie synchronisée chez votre fournisseur cloud (réversible via la Corbeille / corbeille du fournisseur en mode Corbeille).	Les éléments cloud uniquement préparés occupent 0 o sur ce disque et ne seront PAS téléchargés. Les supprimer retire la copie synchronisée chez votre fournisseur cloud (réversible via la Corbeille / corbeille du fournisseur en mode Corbeille).
+gui_p.disk.cloud_placeholder_title	Espace réservé cloud uniquement sélectionné (0 o local)	Espaces réservés cloud uniquement sélectionnés (0 o local)
+gui_p.git.confirm_dirty_warn	Avertissement : le worktree sale sélectionné contient des modifications non validées qui seront définitivement supprimées par `git worktree remove --force` :	Avertissement : les worktrees sales sélectionnés contiennent des modifications non validées qui seront définitivement supprimées par `git worktree remove --force` :
+gui_p.git.confirm_untracked_warn	Avertissement : le worktree sélectionné contient des fichiers non suivis impossibles à récupérer depuis l'historique Git :	Avertissement : les worktrees sélectionnés contiennent des fichiers non suivis impossibles à récupérer depuis l'historique Git :
+gui_p.git.confirm_unmerged_warn	Note : le worktree sélectionné contient des commits non fusionnés dans HEAD/main/master :	Note : les worktrees sélectionnés contiennent des commits non fusionnés dans HEAD/main/master :
+gui_p.agents.unpriced_models	Modèle non tarifé : {count}	Modèles non tarifés : {count}
+gui_p.dash.dup_mcp_groups	{count} groupe de serveurs MCP en double détecté.	{count} groupes de serveurs MCP en double détectés.
+gui_p.agents.bloat_alert	{count} alerte de gonflement MCP	{count} alertes de gonflement MCP
+gui_p.dev.stores_bytes	{count} dépôt • {bytes}	{count} dépôts • {bytes}
+gui_p.disk.lifetime_days	~{count} jour restant	~{count} jours restants
+gui_p.monitor.logical_cores	{count} cœur logique	{count} cœurs logiques
+gui_p.settings.rules_import_summary	{imported} importées · {count} avertissement · {rejected} rejetées	{imported} importées · {count} avertissements · {rejected} rejetées
+gui_p.settings.rule_targets	✓ {id} ({name}) — {count} cible	✓ {id} ({name}) — {count} cibles
+gui_p.settings.clients	{count} client	{count} clients
+gui_p.settings.total_jobs	{count} tâche totale	{count} tâches totales
+gui_p.backup.stale_locks	{count} verrou obsolète	{count} verrous obsolètes
+gui_p.backup.oversized_caches	{count} cache surdimensionné	{count} caches surdimensionnés
+gui_p.quota.violations_count	{count} violation de quota	{count} violations de quota
+gui_p.quota.protected_count	{count} espace protégé	{count} espaces protégés
+gui_p.pools.inspected_count	{count} pool de stockage inspecté	{count} pools de stockage inspectés
+gui_p.fleet.proposals_count	{count} proposition de flotte en attente	{count} propositions de flotte en attente
+tui_p.sqlite_domain_prune_tables	Élagage par domaine SQLite ({count} table)	Élagage par domaine SQLite ({count} tables)
+tui_p.daemon_badge_jobs	 Démon #{pid} • {count} tâche 	 Démon #{pid} • {count} tâches 
+tui_p.running_app_pids	{name} ({count} PID · {bytes}){note}	{name} ({count} PID · {bytes}){note}
+tui_p.cloud_placeholder_title	Espace réservé cloud uniquement sélectionné (0 o local)	Espaces réservés cloud uniquement sélectionnés (0 o local)
+tui_p.cloud_placeholder_note	L'élément cloud uniquement préparé occupe 0 o sur ce disque et ne sera PAS téléchargé. Le supprimer retire la copie synchronisée chez votre fournisseur cloud (réversible via la Corbeille / corbeille du fournisseur en mode Corbeille).	Les éléments cloud uniquement préparés occupent 0 o sur ce disque et ne seront PAS téléchargés. Les supprimer retire la copie synchronisée chez votre fournisseur cloud (réversible via la Corbeille / corbeille du fournisseur en mode Corbeille).
+tui_p.elev_trash_only_warning	{count} élément admin/système ne peut pas être déplacé vers la Corbeille et sera supprimé définitivement avec élévation.	{count} éléments admin/système ne peuvent pas être déplacés vers la Corbeille et seront supprimés définitivement avec élévation.
+tui_p.elev_trash_mixed_elev_clause	{count} élément admin/système ne peut pas être déplacé vers la Corbeille et sera supprimé définitivement avec élévation	{count} éléments admin/système ne peuvent pas être déplacés vers la Corbeille et seront supprimés définitivement avec élévation
+tui_p.elev_trash_mixed_user_clause	{count} élément utilisateur ira tout de même à la Corbeille.	{count} éléments utilisateur iront tout de même à la Corbeille.
+tui_p.verified_cleanup_plan	CleanupPlan vérifié ({sha}, {count} élément)	CleanupPlan vérifié ({sha}, {count} éléments)
+tui_p.safe_non_elev_items	{count} élément sûr sans élévation	{count} éléments sûrs sans élévation
+tui_p.non_safe_or_elev_untouched	{count} élément non sûr ou avec élévation restera intact.	{count} éléments non sûrs ou avec élévation resteront intacts.
+tui_p.slim_universal_app_bundles	Alléger {count} bundle .app universel	Alléger {count} bundles .app universels
+tui_p.update_bg_local_tasks	{count} tâche interne	{count} tâches internes
+tui_p.update_bg_daemon_jobs	{count} tâche démon	{count} tâches démon
+tui_p.update_bg_daemon_jobs_preview	{count} tâche démon ({preview}{suffix})	{count} tâches démon ({preview}{suffix})
+tui_p.count_jobs	{count} tâche	{count} tâches
+tui_p.count_items	{count} élément	{count} éléments
+tui_p.export_recovered_files_to	Exporter {count} fichier récupéré vers :\n{dest}	Exporter {count} fichiers récupérés vers :\n{dest}
+tui_p.elev_require_admin_note	({count} élément nécessite les droits admin)	({count} éléments nécessitent les droits admin)
+tui_p.elev_prompt_user_trash	{count} élément utilisateur	{count} éléments utilisateur
+tui_p.elev_prompt_admin_system	{count} élément admin/système	{count} éléments admin/système
+tui_p.subj_large_files	{count} fichier volumineux sélectionné	{count} fichiers volumineux sélectionnés
+tui_p.subj_dupes_hygiene	{count} doublon / élément d'hygiène sélectionné	{count} doublons / éléments d'hygiène sélectionnés
+tui_p.subj_selected_items	{count} élément sélectionné	{count} éléments sélectionnés
+tui_p.subj_broken_bad_ext	{count} fichier corrompu / à extension incohérente	{count} fichiers corrompus / à extension incohérente
+tui_p.subj_selected_broken_bad_ext	{count} fichier corrompu/incohérent sélectionné	{count} fichiers corrompus/incohérents sélectionnés
+tui_p.subj_ai_orphans	{count} blob de modèle IA orphelin	{count} blobs de modèles IA orphelins
+tui_p.subj_agent_storage	{count} élément de stockage d'agent de codage	{count} éléments de stockage d'agent de codage
+tui_p.subj_git_worktrees	{count} worktree Git sélectionné	{count} worktrees Git sélectionnés
+tui_p.subj_external_volume	{count} élément de volume externe	{count} éléments de volume externe
+tui_p.subj_browser_privacy_db	{count} base de confidentialité navigateur	{count} bases de confidentialité navigateur
+tui_p.subj_cloud_cache	{count} élément de cache cloud	{count} éléments de cache cloud
+tui_p.subj_os_trace_files	{count} fichier de trace OS	{count} fichiers de traces OS
+tui_p.subj_staged_basket_items	{count} élément préparé du panier de collecte	{count} éléments préparés du panier de collecte
+tui_p.subj_orphaned_app_data	{count} élément de données d'application orphelin	{count} éléments de données d'applications orphelins
+tui_p.subj_traced_items_by	{count} élément tracé installé par '{app}'	{count} éléments tracés installés par '{app}'
+tui_p.restore_selected_trash_items	Restaurer {count} élément sélectionné de la Corbeille ?	Restaurer {count} éléments sélectionnés de la Corbeille ?
+tui_p.restore_snapshot_items_to	Restaurer {count} élément d'instantané vers :\n{dest}	Restaurer {count} éléments d'instantanés vers :\n{dest}
+tui_p.dryrun_dehydrate_cloud_files	[Simulation] Simuler la déshydratation de {count} fichier cloud local ({size}) ? Aucun bloc ne sera libéré.	[Simulation] Simuler la déshydratation de {count} fichiers cloud locaux ({size}) ? Aucun bloc ne sera libéré.
+tui_p.confirm_dehydrate_cloud_files	Déshydrater {count} fichier cloud local ({size}) ?\nLes blocs SSD locaux seront libérés tandis que les copies cloud resteront intactes.	Déshydrater {count} fichiers cloud locaux ({size}) ?\nLes blocs SSD locaux seront libérés tandis que les copies cloud resteront intactes.
+tui_p.git_confirm_dirty_warn	Avertissement : le worktree sale sélectionné contient des modifications non validées qui seront définitivement supprimées par `git worktree remove --force` :	Avertissement : les worktrees sales sélectionnés contiennent des modifications non validées qui seront définitivement supprimées par `git worktree remove --force` :
+tui_p.git_confirm_unmerged_warn	Note : le worktree sélectionné contient des commits non fusionnés dans HEAD/main/master :	Note : les worktrees sélectionnés contiennent des commits non fusionnés dans HEAD/main/master :
+tui_p.allowlisted_domains_preserved	{count} domaine en liste blanche sera préservé.	{count} domaines en liste blanche seront préservés.
+tui_p.local_hydrated_files_intact	({count} fichier local hydraté conservera sa copie cloud intacte.)	({count} fichiers locaux hydratés conserveront leurs copies cloud intactes.)
+tui_p.dryrun_dehydrate_cloud_cache	[Simulation] Simuler la déshydratation / le nettoyage de {count} élément de cache cloud ({size}) ? Aucun bloc ni fichier ne sera supprimé.\n{note}	[Simulation] Simuler la déshydratation / le nettoyage de {count} éléments de cache cloud ({size}) ? Aucun bloc ni fichier ne sera supprimé.\n{note}
+tui_p.confirm_dehydrate_cloud_cache	Déshydrater / nettoyer {count} élément de cache cloud ({size}) ?\n{note}	Déshydrater / nettoyer {count} éléments de cache cloud ({size}) ?\n{note}
+tui_p.sanitizer_candidates	{count} candidat	{count} candidats
+tui_p.media_similars_selected_notice	{count} média similaire sélectionné selon {strategy} (originaux conservés)	{count} médias similaires sélectionnés selon {strategy} (originaux conservés)
+tui_p.dedupe_confirm_desc	{desc}\n\nConserver : {keep}\nCibles : {count} fichier ({size})	{desc}\n\nConserver : {keep}\nCibles : {count} fichiers ({size})
+tui_p.dedupe_confirm_hardlink_warn	AVERTISSEMENT : {warn}\n\nConserver : {keep}\nCibles : {count} fichier ({size})	AVERTISSEMENT : {warn}\n\nConserver : {keep}\nCibles : {count} fichiers ({size})
+tui_p.dedupe_move_files_trash	Déplacer {count} fichier ({size}) vers la Corbeille ?	Déplacer {count} fichiers ({size}) vers la Corbeille ?
+tui_p.basket_replaced_children	{action} : {path} ({count} entrée enfant remplacée)	{action} : {path} ({count} entrées enfants remplacées)
+tui_p.copied_diag_logs_saved	{count} journal de diagnostic copié et enregistré : {path_disp}	{count} journaux de diagnostic copiés et enregistrés : {path_disp}
+tui_p.copied_diag_logs_clipboard	{count} journal de diagnostic copié dans le presse-papiers.	{count} journaux de diagnostic copiés dans le presse-papiers.
+tui_p.undo_clean_session_confirm	Annulation en 1 clic de la session de nettoyage `{id}` ({count} élément, {size}) ?	Annulation en 1 clic de la session de nettoyage `{id}` ({count} éléments, {size}) ?
+tui_p.empty_trash_confirm_count	VIDER DÉFINITIVEMENT la Corbeille OS ({count} élément, {size}) ?\n\nTous les fichiers et dossiers mis en corbeille seront supprimés définitivement sans possibilité d'annulation.	VIDER DÉFINITIVEMENT la Corbeille OS ({count} éléments, {size}) ?\n\nTous les fichiers et dossiers mis en corbeille seront supprimés définitivement sans possibilité d'annulation.
+tui_p.evac_confirm	Copier {count} ressource priorisée ({bytes}) vers `{dest}` ? Le disque source reste strictement en lecture seule.	Copier {count} ressources priorisées ({bytes}) vers `{dest}` ? Le disque source reste strictement en lecture seule.
+tui_p.selected_safe_os_traces	{count} trace OS sûre sélectionnée.	{count} traces OS sûres sélectionnées.
+tui_p.selected_safe_git_worktrees	{count} worktree Git sûr sélectionné.	{count} worktrees Git sûrs sélectionnés.
+tui_p.selected_unprotected_domains	{count} domaine non protégé sélectionné.	{count} domaines non protégés sélectionnés.
+tui_p.selected_dehydrate_safe_cloud	{count} élément de cache cloud sûr pour la déshydratation sélectionné.	{count} éléments de cache cloud sûrs pour la déshydratation sélectionnés.
+tui_p.selected_safe_external_items	{count} élément sûr de volume externe sélectionné.	{count} éléments sûrs de volume externe sélectionnés.
+tui_p.selected_high_conf_orphans	{count} orphelin à haute confiance sélectionné.	{count} orphelins à haute confiance sélectionnés.
+tui_p.selected_safe_agent_storage	{count} élément sûr de stockage d'agent obsolète sélectionné.	{count} éléments sûrs de stockage d'agent obsolète sélectionnés.
+tui_p.selected_safe_stale_items	{count} élément sûr/obsolète sélectionné.	{count} éléments sûrs/obsolètes sélectionnés.
+tui_p.plan_verified_simulating	Plan vérifié ({sha}, {count} élément) — simulation en cours	Plan vérifié ({sha}, {count} éléments) — simulation en cours
+tui_p.apply_ready_upgrades_head	Appliquer {count} mise à niveau prête	Appliquer {count} mises à niveau prêtes
+tui_p.confirm_strip_universal_x86	Retirer les tranches x86_64 de {count} bundle .app universel ? (sauvegarde clonée avant lipo)	Retirer les tranches x86_64 de {count} bundles .app universels ? (sauvegarde clonée avant lipo)
+tui_p.dedupe_reflink_reclaimable	{desc}\n\nConserver : {keep}\nCibles : {count} fichier ({size} récupérables)	{desc}\n\nConserver : {keep}\nCibles : {count} fichiers ({size} récupérables)
+tui_p.delete_saved_install_trace	Supprimer la trace d'installation enregistrée pour '{app}' ({count} chemin ajouté) ?	Supprimer la trace d'installation enregistrée pour '{app}' ({count} chemins ajoutés) ?
+tui_p.scan_complete_items_found_ms	Analyse terminée : {count} élément trouvé ({ms} ms)	Analyse terminée : {count} éléments trouvés ({ms} ms)
+tui_p.cleaned_items_prefix	{count} élément nettoyé	{count} éléments nettoyés
+tui_p.smart_care_ready_items	Smart Care prêt : {count} élément sûr ({bytes}), {skipped} laissés intacts	Smart Care prêt : {count} éléments sûrs ({bytes}), {skipped} laissés intacts
+tui_p.smart_care_cleaned_head	Smart Care a nettoyé {count} élément	Smart Care a nettoyé {count} éléments
+tui_p.cleaner_rules_count	{count} règle	{count} règles
+tui_p.warning_count	{count} avertissement	{count} avertissements
+tui_p.wsl_compact_done	Compactage VHDX WSL terminé : {count} disque, ~{bytes} récupérés	Compactage VHDX WSL terminé : {count} disques, ~{bytes} récupérés
+tui_p.winapp2_linter_rejected	Le vérificateur de sécurité a rejeté {count} motif trop large ou peu sûr.	Le vérificateur de sécurité a rejeté {count} motifs trop larges ou peu sûrs.
+tui_p.winapp2_installed_status	{count} règle Winapp2 sûre installée (SHA-256 {sha256}).	{count} règles Winapp2 sûres installées (SHA-256 {sha256}).
+tui_p.captured_dir_snapshots	{count} instantané de répertoire capturé.	{count} instantanés de répertoires capturés.
+tui_p.dryrun_trash_empty_items	Simulation : supprimerait définitivement {count} élément de la Corbeille ({freed})	Simulation : supprimerait définitivement {count} éléments de la Corbeille ({freed})
+tui_p.emptied_trash_failed	Corbeille OS vidée : {count} élément supprimé ({freed}), {failed} échoués{err_detail}	Corbeille OS vidée : {count} éléments supprimés ({freed}), {failed} échoués{err_detail}
+tui_p.emptied_trash_done	Corbeille OS vidée : {count} élément supprimé définitivement ({freed} libérés)	Corbeille OS vidée : {count} éléments supprimés définitivement ({freed} libérés)
+tui_p.recovery_scan_finished	Analyse de récupération terminée : {count} candidat trouvé.	Analyse de récupération terminée : {count} candidats trouvés.
+tui_p.disk_image_bad_sectors	Image disque terminée ({count} plage de secteurs défectueux).	Image disque terminée ({count} plages de secteurs défectueux).
+tui_p.recovery_export_dryrun_summary	Simulation vérifiée sur {count} élément ({failed} échoués).	Simulation vérifiée sur {count} éléments ({failed} échoués).
+tui_p.recovery_export_done_summary	{count} élément récupéré ({failed} échoués).	{count} éléments récupérés ({failed} échoués).
+tui_p.loaded_session_candidates	Session chargée {id} ({count} candidat).	Session chargée {id} ({count} candidats).
+tui_p.move_sentinel_leftover_files	Déplacer {count} fichier résiduel Sentinel ({size}) vers la Corbeille ?\n{preview}{extra}	Déplacer {count} fichiers résiduels Sentinel ({size}) vers la Corbeille ?\n{preview}{extra}
+tui_p.count_partitions	{count} partition	{count} partitions
+tui_p.count_ranges	{count} plage	{count} plages
+tui_p.count_files	{count} fichier	{count} fichiers
+tui_p.count_servers	{count} serveur	{count} serveurs
+tui_p.count_findings	{count} résultat	{count} résultats
+tui_p.count_nodes	{count} nœud	{count} nœuds
+tui_p.count_spikes	{count} pic	{count} pics
+tui_p.agent_usage_updated	Utilisation des agents mise à jour ({count} fichier, ~${usd}).	Utilisation des agents mise à jour ({count} fichiers, ~${usd}).
+tui_p.mcp_firewall_sampled	Pare-feu comportemental MCP échantillonné : {count} alerte.	Pare-feu comportemental MCP échantillonné : {count} alertes.
+tui_p.loaded_flight_sessions	{count} session d'enregistreur de vol d'agent chargée.	{count} sessions d'enregistreur de vol d'agent chargées.
+tui_p.flight_rewind_done	Session rembobinée {id} : {count} fichier restauré.	Session rembobinée {id} : {count} fichiers restaurés.
+tui_p.worktree_dedupe_done	{count} fichier dédupliqué entre worktrees, {bytes} économisés.	{count} fichiers dédupliqués entre worktrees, {bytes} économisés.
+tui_p.applied_signed_proposal	Proposition signée appliquée : {count} élément, {freed} récupérés.	Proposition signée appliquée : {count} éléments, {freed} récupérés.
+tui_p.locks_holders	{count} détenteur	{count} détenteurs
+tui_p.locks_target_paths	chemin cible	chemins cibles
+tui_p.probalance_status_active	Actif · {count} limitation	Actif · {count} limitations
+tui_p.pcap_exported_status	{count} paquet exporté ({bytes}) vers {path}	{count} paquets exportés ({bytes}) vers {path}
+tui_p.pcap_inspected_status	{count} paquet analysé depuis {path}	{count} paquets analysés depuis {path}
+tui_p.ddrescue_fill_mode_done	{count} plage de secteurs défectueux remplie dans l'image destination	{count} plages de secteurs défectueux remplies dans l'image destination
+tui_p.forensics_keyword_hits	{count} correspondance sur {bytes} analysés	{count} correspondances sur {bytes} analysés
+tui_p.carver_rules_custom_count	{count} règle personnalisée active	{count} règles personnalisées actives
+tui_p.evac_done	{count} ressource évacuée ({bytes}) vers {dest}	{count} ressources évacuées ({bytes}) vers {dest}
+tui_p.acr_gop_clusters	{count} cluster GOP	{count} clusters GOP
+tui_p.acr_output_files	{count} fichier de sortie	{count} fichiers de sortie
+tui_p.ecmp_divergent_paths	{count} chemin distinct détecté	{count} chemins distincts détectés
+tui_p.nsrl_skipped_count	{count} fichier NSRL sain connu ignoré	{count} fichiers NSRL sains connus ignorés
+tui_p.leftover_config_refs	{count} référence de config shell/IA résiduelle trouvée pour {app} : {preview}{extra}	{count} références de config shell/IA résiduelles trouvées pour {app} : {preview}{extra}
+tui_p.count_apps	{count} application	{count} applications
+tui_p.slimmed_bundles	{count} bundle allégé ({failed} échoués)	{count} bundles allégés ({failed} échoués)
+tui_p.factory_reset_moves_items	Réinitialiser `{app}` ? Cela déplace {count} élément de config/cache/état ({bytes}) vers la Corbeille tout en conservant le binaire de l'app :\n{preview}{extra}	Réinitialiser `{app}` ? Cela déplace {count} éléments de config/cache/état ({bytes}) vers la Corbeille tout en conservant le binaire de l'app :\n{preview}{extra}
+tui_p.forced_uninstall_remnants	Déplacer {count} résidu de désinstallation forcée ({bytes}) pour `{target}` vers la Corbeille ?\n{preview}{extra}	Déplacer {count} résidus de désinstallation forcée ({bytes}) pour `{target}` vers la Corbeille ?\n{preview}{extra}
+tui_p.count_models	{count} modèle	{count} modèles
+tui_p.count_orphans	{count} orphelin	{count} orphelins
+tui_p.count_dup_clusters	{count} cluster en double	{count} clusters en double
+tui_p.count_repos	{count} dépôt	{count} dépôts
+tui_p.count_orphaned_worktrees	{count} worktree orphelin	{count} worktrees orphelins
+tui_p.metadata_scrub_chunks	{count} bloc	{count} blocs
+tui_p.count_entries	{count} entrée	{count} entrées
+tui_p.count_pkgs	{count} paq.	{count} paq.
+tui_p.count_managers	{count} gestionnaire	{count} gestionnaires
+tui_p.pup_findings_clause	{count} détection potentielle de PUP/adware	{count} détections potentielles de PUP/adware
+tui_p.mcp_bloat_alerts	{count} alerte de gonflement MCP	{count} alertes de gonflement MCP
+tui_p.unpriced_models_count	{count} modèle non tarifé	{count} modèles non tarifés
+tui_p.count_edges	{count} arête	{count} arêtes
+tui_p.count_tools	{count} outil	{count} outils
+tui_p.cloud_placeholders	{count} espace réservé	{count} espaces réservés
+tui_p.count_rules	{count} règle	{count} règles
+tui_p.count_cookies	{count} cookie	{count} cookies
+tui_p.count_packets	{count} pqt	{count} pqts
+tui_p.count_hosts	{count} hôte	{count} hôtes
+tui_p.sleep_confirm	Mettre en pause `{name}` ({count} processus) pour libérer le CPU et le swap ? Réveil possible à tout moment.	Mettre en pause `{name}` ({count} processus) pour libérer le CPU et le swap ? Réveil possible à tout moment.
+tui_p.locks_modal_title_multi	Verrouillé par {count} processus — Fermer et réessayer	Verrouillé par {count} processus — Fermer et réessayer
+tui_p.hygiene_elf_savings	{count} binaire · ~{bytes} de symboles de débogage supprimables	{count} binaires · ~{bytes} de symboles de débogage supprimables
+tui_p.tools_hygiene_last	  Dernier ({prof}) : {count} élément · {bytes}	  Dernier ({prof}) : {count} éléments · {bytes}
+tui_p.tools_slim_candidates	  {count} candidat · ~{bytes} récupérables	  {count} candidats · ~{bytes} récupérables
+tui_p.count_binaries	{count} binaire	{count} binaires
+tui_p.tools_slimmed_apps	  Allégé {count} app ({bins})	  Allégé {count} apps ({bins})
+tui_p.tools_rules_hint	{count} règle ([Enter] + / CLEAR)	{count} règles ([Enter] + / CLEAR)
+tui_p.tools_domains_hint	{count} domaine ([Enter] + / CLEAR)	{count} domaines ([Enter] + / CLEAR)
+tui_p.tools_jobs_hint	{count} tâche · [Enter] Actualiser · [x] Annuler · [X] Arrêter	{count} tâches · [Enter] Actualiser · [x] Annuler · [X] Arrêter
+tui_p.tools_custom_hooks_count	{count} hook	{count} hooks
+tui_p.quota.violations	{count} violation	{count} violations

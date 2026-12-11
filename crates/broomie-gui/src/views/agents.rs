@@ -12,7 +12,7 @@ use broomie_core::{
     Language, ProposalVerifyStatus, ResolvedSupportedAgent, ScanProfile, SupportedAgentCapability,
     SupportedAgentLiveStatus, resolve_supported_coding_agents,
 };
-use broomie_i18n::{tr, tr_args, tr_fmt, tr_pick};
+use broomie_i18n::{format_datetime, format_time, tr, tr_args, tr_fmt, tr_plural_fmt};
 use rune::{Color, Cx, El, LineCap, LoopSpec, Shape, Tx, canvas_with, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, TextInput, glyphs};
 
@@ -26,20 +26,15 @@ use crate::components::inspector::{
 };
 use crate::components::skeleton::skeleton_table_rows;
 use crate::state::{
-    AgentsSubView, FlatAgentRow, GuiAction, GuiListKind, GuiState, format_agent_role,
-    format_agent_state, format_bytes,
+    AgentsSubView, FlatAgentRow, GuiAction, GuiListKind, GuiState, format_agent_role_localized,
+    format_agent_state_localized, format_bytes_localized,
 };
 use crate::theme::BroomieTheme;
 use crate::views::{pagination_bar, pagination_bar_with_page_size};
 use crate::widgets::GuiHost;
 
 fn localized_agent_role(lang: Language, role: AgentRole) -> &'static str {
-    match role {
-        AgentRole::AcpAdapter => tr(lang, "agents.role_acp"),
-        AgentRole::SandboxRuntime => tr(lang, "agents.role_sandbox"),
-        AgentRole::AgentDaemon => tr(lang, "agents.role_daemon"),
-        other => format_agent_role(other),
-    }
+    format_agent_role_localized(lang, role)
 }
 
 fn role_badge_el(theme: &BroomieTheme, lang: Language, role: AgentRole) -> Option<El> {
@@ -198,6 +193,10 @@ fn render_live_tree_subview<S: GuiHost>(
         ));
     }
 
+    out = out.child(crate::views::agents_quota::render_agent_quota_guard_card(
+        state, theme, dispatch,
+    ));
+
     out = out.child(bento_card(
         theme,
         "agents-tree-card",
@@ -234,10 +233,16 @@ fn render_duplicate_mcp_storm_card<S: GuiHost>(
             theme,
             tr_fmt(
                 lang,
-                "gui.agents.storm_s_proc",
+                "gui_m.agents.storm_summary_pill",
                 &[
-                    ("0", &alerts.len().to_string()),
-                    ("total_instances", &total_instances.to_string()),
+                    (
+                        "storms",
+                        &tr_plural_fmt(lang, "gui_p.agents.storms", alerts.len(), &[]),
+                    ),
+                    (
+                        "procs",
+                        &tr_plural_fmt(lang, "gui_p.agents.procs_short", total_instances, &[]),
+                    ),
                 ],
             ),
             k.c.danger.fg,
@@ -246,7 +251,11 @@ fn render_duplicate_mcp_storm_card<S: GuiHost>(
         ),
         status_pill(
             theme,
-            format!("{} RSS", format_bytes(total_rss)),
+            tr_fmt(
+                lang,
+                "gui_m.agents.rss_pill",
+                &[("bytes", &format_bytes_localized(lang, total_rss))],
+            ),
             k.c.warning.fg,
             k.c.warning.bg,
             k.c.warning.border,
@@ -352,16 +361,15 @@ fn render_duplicate_mcp_storm_card<S: GuiHost>(
                     )
                     .child(status_pill(
                         theme,
-                        tr_args(
-                            lang,
-                            "gui.agents.instances",
-                            &[&alert.pids.len().to_string()],
-                        ),
+                        tr_plural_fmt(lang, "gui_p.agents.instances", alert.pids.len(), &[]),
                         k.c.danger.fg,
                         k.c.danger.bg,
                         k.c.danger.border,
                     ))
-                    .child(neutral_badge(theme, format_bytes(alert.total_rss_bytes))),
+                    .child(neutral_badge(
+                        theme,
+                        format_bytes_localized(lang, alert.total_rss_bytes),
+                    )),
             )
             .child(
                 text(tr_fmt(
@@ -379,11 +387,20 @@ fn render_duplicate_mcp_storm_card<S: GuiHost>(
             row()
                 .key(format!("agents-mcp-storm-row-{idx}"))
                 .role("group")
-                .label(format!(
-                    "{} · {} instances · {} RSS",
-                    alert.server_signature,
-                    alert.pids.len(),
-                    format_bytes(alert.total_rss_bytes)
+                .label(tr_fmt(
+                    lang,
+                    "gui_m.agents.mcp_storm_a11y",
+                    &[
+                        ("sig", &alert.server_signature),
+                        (
+                            "instances",
+                            &tr_plural_fmt(lang, "gui_p.agents.instances", alert.pids.len(), &[]),
+                        ),
+                        (
+                            "bytes",
+                            &format_bytes_localized(lang, alert.total_rss_bytes),
+                        ),
+                    ],
                 ))
                 .w_full()
                 .min_w(0.0)
@@ -796,7 +813,7 @@ fn render_agent_row<S: GuiHost>(
                         }),
                 )
                 .child(
-                    text(format_bytes(r.memory_bytes))
+                    text(format_bytes_localized(lang, r.memory_bytes))
                         .font(theme.ty_mono_num)
                         .color(k.c.text_base),
                 ),
@@ -809,7 +826,7 @@ fn render_agent_row<S: GuiHost>(
         .child(metrics_col)
         .child(status_pill(
             theme,
-            format_agent_state(r.state),
+            format_agent_state_localized(lang, r.state),
             st_color,
             k.c.layer_02,
             st_color.alpha(0.45),
@@ -843,7 +860,11 @@ fn render_agent_row<S: GuiHost>(
 
     let mut card = InteractiveRow::new(
         format!("agent-row-{pid}"),
-        format!("{} (PID {pid}) — {}", r.name, format_agent_state(r.state)),
+        format!(
+            "{} (PID {pid}) — {}",
+            r.name,
+            format_agent_state_localized(lang, r.state)
+        ),
         body,
     )
     .selected(selected)
@@ -1290,8 +1311,13 @@ fn render_usage_cost_subview<S: GuiHost>(
             theme,
             tr(lang, "agent_usage.widget_rolling_5h"),
             format!(
-                "${:.2} ({} tok)",
-                rep.rolling_window.window_usd, rep.rolling_window.window_tokens
+                "${:.2} ({})",
+                rep.rolling_window.window_usd,
+                tr_fmt(
+                    lang,
+                    "gui_m.agents.tok_unit",
+                    &[("tok", &rep.rolling_window.window_tokens.to_string())],
+                )
             ),
             true,
         ))
@@ -1304,7 +1330,14 @@ fn render_usage_cost_subview<S: GuiHost>(
         .child(kv_row(
             theme,
             tr(lang, "agent_usage.burn_rate_tok_min"),
-            format!("{:.0} tok/min", rep.rolling_window.burn_rate_tokens_per_min),
+            tr_fmt(
+                lang,
+                "gui_m.agents.tok_min",
+                &[(
+                    "rate",
+                    &format!("{:.0}", rep.rolling_window.burn_rate_tokens_per_min),
+                )],
+            ),
             true,
         ))
         .child(kv_row(
@@ -1312,7 +1345,7 @@ fn render_usage_cost_subview<S: GuiHost>(
             tr(lang, "agent_usage.eta_limit"),
             rep.rolling_window
                 .estimated_minutes_to_limit
-                .map(|m| format!("{m} min"))
+                .map(|m| tr_fmt(lang, "gui_m.agents.eta_min", &[("m", &m.to_string())]))
                 .unwrap_or_else(|| "—".to_string()),
             true,
         ))
@@ -1321,7 +1354,7 @@ fn render_usage_cost_subview<S: GuiHost>(
             tr(lang, "agent_usage.window_reset"),
             rep.rolling_window
                 .window_reset_at
-                .map(|t| t.format("%H:%M UTC").to_string())
+                .map(format_time)
                 .unwrap_or_else(|| "—".to_string()),
             true,
         ));
@@ -1366,9 +1399,13 @@ fn render_usage_cost_subview<S: GuiHost>(
                             .min_w(0.0),
                     )
                     .child(
-                        text(format!("{} tok", alert.context_tokens))
-                            .font(theme.ty_mono_num)
-                            .color(k.c.warning.fg),
+                        text(tr_fmt(
+                            lang,
+                            "gui_m.agents.tok_unit",
+                            &[("tok", &alert.context_tokens.to_string())],
+                        ))
+                        .font(theme.ty_mono_num)
+                        .color(k.c.warning.fg),
                     ),
             );
         }
@@ -1386,12 +1423,23 @@ fn render_usage_cost_subview<S: GuiHost>(
 
     let mut harness_col = col().w_full().min_w(0.0).gap(4.0);
     for h in rep.by_harness.iter().take(12) {
+        let tok_label = tr_fmt(
+            lang,
+            "gui_m.agents.tok_unit",
+            &[("tok", &h.totals.total_tokens.to_string())],
+        );
+        let files_label = tr_plural_fmt(lang, "gui_p.files_count", h.file_count, &[]);
         harness_col = harness_col.child(kv_row(
             theme,
             &h.harness_id,
-            format!(
-                "${:.2} · {} tok · {} files",
-                h.totals.estimated_usd, h.totals.total_tokens, h.file_count
+            tr_fmt(
+                lang,
+                "gui_m.agents.harness_usage",
+                &[
+                    ("usd", &format!("{:.2}", h.totals.estimated_usd)),
+                    ("tokens", &tok_label),
+                    ("files", &files_label),
+                ],
             ),
             true,
         ));
@@ -1464,10 +1512,11 @@ fn render_usage_cost_subview<S: GuiHost>(
     if rep.unpriced_model_count > 0 {
         out = out.child(neutral_badge(
             theme,
-            format!(
-                "{}: {}",
-                tr(lang, "agent_usage.unpriced_models"),
-                rep.unpriced_model_count
+            tr_plural_fmt(
+                lang,
+                "gui_p.agents.unpriced_models",
+                usize::try_from(rep.unpriced_model_count).unwrap_or(usize::MAX),
+                &[],
             ),
         ));
     }
@@ -1533,8 +1582,18 @@ fn render_mcp_security_subview<S: GuiHost>(
         ));
     };
 
+    let (srv_start, srv_end, srv_pager) = pagination_bar_with_page_size(
+        theme,
+        "agents-mcp-servers",
+        GuiListKind::AgentsMcpServers,
+        rep.servers.len(),
+        20,
+        state,
+        dispatch,
+    );
     let mut servers_col = col().w_full().min_w(0.0).gap(8.0);
-    for (idx, srv) in rep.servers.iter().enumerate() {
+    for (local_idx, srv) in rep.servers[srv_start..srv_end].iter().enumerate() {
+        let idx = srv_start + local_idx;
         let (status_lbl, status_role) = match srv.baseline_status {
             McpBaselineStatus::PinnedMatch => (tr(lang, "mcp_sec.baseline_pinned"), k.c.success),
             McpBaselineStatus::Drifted => (tr(lang, "mcp_sec.rug_pull_badge"), k.c.danger),
@@ -1638,6 +1697,9 @@ fn render_mcp_security_subview<S: GuiHost>(
                     true,
                 )),
         );
+    }
+    if let Some(pager_el) = srv_pager {
+        servers_col = servers_col.child(pager_el);
     }
     if rep.servers.is_empty() {
         servers_col = servers_col.child(
@@ -1753,8 +1815,18 @@ fn render_mcp_security_subview<S: GuiHost>(
     }
 
     if !rep.toxic_flows.is_empty() {
+        let (t_start, t_end, t_pager) = pagination_bar_with_page_size(
+            theme,
+            "agents-mcp-toxic",
+            GuiListKind::AgentsMcpToxicFlows,
+            rep.toxic_flows.len(),
+            20,
+            state,
+            dispatch,
+        );
         let mut t_col = col().w_full().min_w(0.0).gap(6.0);
-        for (idx, tf) in rep.toxic_flows.iter().enumerate() {
+        for (local_idx, tf) in rep.toxic_flows[t_start..t_end].iter().enumerate() {
+            let idx = t_start + local_idx;
             t_col = t_col.child(
                 col()
                     .key(format!("agents-mcp-toxic-{idx}"))
@@ -1811,6 +1883,9 @@ fn render_mcp_security_subview<S: GuiHost>(
                             .w_full(),
                     ),
             );
+        }
+        if let Some(pager_el) = t_pager {
+            t_col = t_col.child(pager_el);
         }
         out = out.child(bento_card(
             theme,
@@ -1989,7 +2064,7 @@ fn render_flight_recorder_subview<S: GuiHost>(
                                     "{}: {} ({})",
                                     tr(lang, "flight.cow_checkpoint_badge"),
                                     sess.checkpoint_file_count,
-                                    format_bytes(sess.checkpoint_total_bytes)
+                                    format_bytes_localized(lang, sess.checkpoint_total_bytes)
                                 ),
                             ))
                             .child(spacer())
@@ -2065,7 +2140,7 @@ fn render_flight_recorder_subview<S: GuiHost>(
                                 format!(
                                     "{}: {}",
                                     tr(lang, "flight.blast_disk"),
-                                    format_bytes(sess.disk_written_bytes)
+                                    format_bytes_localized(lang, sess.disk_written_bytes)
                                 ),
                             ))
                             .child(neutral_badge(
@@ -2253,6 +2328,7 @@ fn render_proposals_subview<S: GuiHost>(
                 el().grow(1.0).min_w(220.0).child(
                     TextInput::new(&state.v14_edits.proposal_uri)
                         .placeholder("broomie://proposal/<hash>")
+                        .label("Proposal URI")
                         .width(None)
                         .on_edit(|s: &mut S| &mut s.gui_mut().v14_edits.proposal_uri)
                         .on_change(move |s: &mut S, tx: &mut Tx| {
@@ -2400,10 +2476,7 @@ fn render_proposals_subview<S: GuiHost>(
                 .child(kv_row(
                     theme,
                     tr(lang, "proposal.expires_at"),
-                    insp.proposal
-                        .expires_at
-                        .format("%Y-%m-%d %H:%M UTC")
-                        .to_string(),
+                    format_datetime(lang, insp.proposal.expires_at),
                     true,
                 )),
         );
@@ -2435,7 +2508,7 @@ fn matches_supported_agent_query(
     if query.is_empty() {
         return true;
     }
-    let hint = tr_pick(lang, &entry.agent.hint_en, &entry.agent.hint_vi);
+    let hint = tr(lang, &entry.agent.hint_key);
     let category = tr(lang, entry.agent.category.i18n_key());
     let status = tr(lang, entry.status.i18n_key());
     let caps: String = entry
@@ -2484,7 +2557,7 @@ fn render_supported_agent_card(
                 format!(
                     "{} · {}",
                     tr(lang, entry.status.i18n_key()),
-                    format_bytes(entry.detected_storage_bytes)
+                    format_bytes_localized(lang, entry.detected_storage_bytes)
                 )
             } else {
                 tr(lang, entry.status.i18n_key()).to_string()
@@ -2506,7 +2579,7 @@ fn render_supported_agent_card(
         ),
     };
 
-    let hint = tr_pick(lang, &agent.hint_en, &agent.hint_vi);
+    let hint = tr(lang, &agent.hint_key);
 
     let header = row()
         .w_full()

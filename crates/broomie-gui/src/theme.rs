@@ -217,10 +217,25 @@ pub fn theme_color_scheme(kind: ThemeKind) -> ColorScheme {
     }
 }
 
+fn scale_text_style(mut ts: TextStyle, scale: f32) -> TextStyle {
+    if (scale - 1.0).abs() <= 0.001 {
+        return ts;
+    }
+    ts.size = (ts.size * scale * 10.0).round() / 10.0;
+    ts.line_height = (ts.line_height * scale * 10.0).round() / 10.0;
+    ts
+}
+
 impl BroomieTheme {
     /// Resolves a [`BroomieTheme`] for `kind`, honoring `system_dark` when `kind` is
     /// [`ThemeKind::Adaptive`]. [`ThemeKind::StudioLight`] always resolves to Light Mode.
     pub fn resolve(kind: ThemeKind, system_dark: bool) -> Self {
+        Self::resolve_with_font_scale(kind, system_dark, crate::state::FONT_SCALE_DEFAULT)
+    }
+
+    /// Resolves a [`BroomieTheme`] with scaled typography (`font_scale` clamped to `0.9..=1.3`).
+    pub fn resolve_with_font_scale(kind: ThemeKind, system_dark: bool, font_scale: f32) -> Self {
+        let font_scale = crate::state::clamp_font_scale(font_scale);
         let is_light =
             matches!(kind, ThemeKind::StudioLight) || (kind == ThemeKind::Adaptive && !system_dark);
         let high_contrast = kind == ThemeKind::HighContrast;
@@ -761,6 +776,19 @@ impl BroomieTheme {
             ..kit.ty.mono
         };
 
+        kit.ty.ui = scale_text_style(kit.ty.ui, font_scale);
+        kit.ty.ui_medium = scale_text_style(kit.ty.ui_medium, font_scale);
+        kit.ty.ui_compact = scale_text_style(kit.ty.ui_compact, font_scale);
+        kit.ty.small = scale_text_style(kit.ty.small, font_scale);
+        kit.ty.small_medium = scale_text_style(kit.ty.small_medium, font_scale);
+        kit.ty.body = scale_text_style(kit.ty.body, font_scale);
+        kit.ty.body_medium = scale_text_style(kit.ty.body_medium, font_scale);
+        kit.ty.text_small = scale_text_style(kit.ty.text_small, font_scale);
+        kit.ty.text_small_medium = scale_text_style(kit.ty.text_small_medium, font_scale);
+        kit.ty.text_xsmall = scale_text_style(kit.ty.text_xsmall, font_scale);
+        kit.ty.text_xsmall_medium = scale_text_style(kit.ty.text_xsmall_medium, font_scale);
+        kit.ty.mono = scale_text_style(kit.ty.mono, font_scale);
+
         Self {
             kind,
             dark,
@@ -771,14 +799,14 @@ impl BroomieTheme {
             card_shadow,
             accent_glow,
             eco_palette,
-            ty_display,
-            ty_hero,
-            ty_kpi,
-            ty_page_title,
-            ty_section,
-            ty_overline,
-            ty_mono_num,
-            ty_mono_path,
+            ty_display: scale_text_style(ty_display, font_scale),
+            ty_hero: scale_text_style(ty_hero, font_scale),
+            ty_kpi: scale_text_style(ty_kpi, font_scale),
+            ty_page_title: scale_text_style(ty_page_title, font_scale),
+            ty_section: scale_text_style(ty_section, font_scale),
+            ty_overline: scale_text_style(ty_overline, font_scale),
+            ty_mono_num: scale_text_style(ty_mono_num, font_scale),
+            ty_mono_path: scale_text_style(ty_mono_path, font_scale),
             chart_palette,
             treemap_palette,
         }

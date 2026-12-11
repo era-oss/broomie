@@ -8,12 +8,19 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use broomie_platform::StandardPaths;
+use async_trait::async_trait;
+use broomie_platform::{PlatformProfile, StandardPaths, SupportStatus};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use crate::fs_util::{expand_glob_path, is_real_dir, make_item_id, measure_path};
-use crate::traits::{CleanItem, CleanMethod, CleanerCategory, RiskLevel};
+use crate::error::CleanerError;
+use crate::fs_util::{
+    emit_progress, expand_glob_path, is_excluded, is_real_dir, make_item_id, measure_path,
+    run_blocking_scan,
+};
+use crate::traits::{
+    CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
+};
 
 const CLEANER_ID: &str = "os-activity-traces";
 
@@ -262,10 +269,121 @@ pub fn os_traces_to_clean_items(entries: &[OsTraceEntry]) -> Vec<CleanItem> {
     items
 }
 
+/// Built-in cleaner module exposing opt-in OS activity trace cleanup (GTK `recently-used.xbel`,
+/// macOS shared file lists, and Windows Jump Lists).
+pub struct OsTracesCleaner;
+
+#[async_trait]
+impl CleanerModule for OsTracesCleaner {
+    fn meta(&self) -> CleanerMeta {
+        CleanerMeta {
+            id: CLEANER_ID.to_string(),
+            name: "OS Activity Traces".to_string(),
+            description: "Discovers desktop recent-file lists, macOS shared file lists, and Windows Jump Lists (opt-in)".to_string(),
+            category: CleanerCategory::Privacy,
+            risk: RiskLevel::Moderate,
+        }
+    }
+
+    fn support_status(&self, _profile: &PlatformProfile) -> SupportStatus {
+        SupportStatus::Supported
+    }
+
+    async fn scan(
+        &self,
+        ctx: &ScanContext<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<CleanItem>, CleanerError> {
+        if cancel.is_cancelled() {
+            return Err(CleanerError::Cancelled);
+        }
+
+        let paths = ctx.paths.clone();
+        let excludes = ctx.excludes.to_vec();
+        let cancel_bg = cancel.clone();
+
+        let (items, total_files, total_bytes) = run_blocking_scan(move || {
+            if cancel_bg.is_cancelled() {
+                return Err(CleanerError::Cancelled);
+            }
+            let entries = scan_os_activity_traces(&paths);
+            if cancel_bg.is_cancelled() {
+                return Err(CleanerError::Cancelled);
+            }
+            let mut items = os_traces_to_clean_items(&entries);
+            items.retain(|item| !is_excluded(&item.path, &excludes));
+            let total_files = items
+                .iter()
+                .fold(0u64, |acc, item| acc.saturating_add(item.file_count));
+            let total_bytes = items
+                .iter()
+                .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+            Ok((items, total_files, total_bytes))
+        })
+        .await?;
+
+        if total_files > 0 || total_bytes > 0 {
+            emit_progress(ctx, CLEANER_ID, total_files, total_bytes);
+        }
+
+        Ok(items)
+    }
+}
+
 fn regular_non_symlink_file_size(path: &Path) -> Option<u64> {
     let meta = fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return None;
     }
-    Some(meta.len())
+    Some(crate::fs_util::allocated_regular_file_bytes(path, &meta))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn os_traces_cleaner_emits_opt_in_recent_files_item() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let xbel = tmp.path().join(".local/share/recently-used.xbel");
+        std::fs::create_dir_all(xbel.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&xbel, vec![b'x'; 4096]).expect("write xbel");
+
+        let profile = broomie_platform::PlatformProfile {
+            os: broomie_platform::OsKind::MacOs {
+                version: "15.2".to_string(),
+            },
+            arch: "x86_64".to_string(),
+            hostname: "test".to_string(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: None,
+            privilege: broomie_platform::PrivilegeLevel::User,
+            package_managers: Vec::new(),
+            toolchains: Vec::new(),
+            elevation_tools: Vec::new(),
+        };
+        let inspector = broomie_platform::MockProcessBackend::default();
+        let ctx = ScanContext {
+            profile: &profile,
+            paths: &paths,
+            inspector: &inspector,
+            idle_days_threshold: 14,
+            excludes: &[],
+            whitelist_domains: &[],
+            scan_home_projects: false,
+            include_recent_projects: false,
+            progress_tx: None,
+        };
+        let cancel = CancellationToken::new();
+
+        let items = OsTracesCleaner.scan(&ctx, &cancel).await.expect("scan");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].cleaner_id, CLEANER_ID);
+        assert_eq!(items[0].path, xbel);
+        assert!(!items[0].selected_by_default);
+        assert_eq!(items[0].risk, RiskLevel::Moderate);
+    }
 }

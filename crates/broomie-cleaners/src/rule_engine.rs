@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsString;
+use std::fs::OpenOptions;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use broomie_platform::{OsKind, PlatformProfile, StandardPaths, SupportStatus};
@@ -16,6 +19,7 @@ use crate::fs_util::{
     make_item_id, matching_process_pids, measure_dir_if_safe_for_clean, run_blocking_scan,
     run_walk_with_serial_fallback, shared_protected_scan_context,
 };
+use crate::simple_regex::SimpleRegex;
 use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
 };
@@ -52,6 +56,21 @@ pub struct RuleDefinition {
     pub detect_registry: Vec<String>,
 }
 
+/// Execution method declared on a v2 [`RuleTarget`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum RuleCleanMethod {
+    /// Delete or move matched files/directories to Trash via `SafetyGuard`.
+    #[default]
+    #[serde(alias = "file_delete", alias = "delete")]
+    FileDelete,
+    /// Compact a SQLite database file in-place via `CleanMethod::SqliteVacuum`.
+    #[serde(alias = "sqlite_vacuum", alias = "vacuum")]
+    SqliteVacuum,
+    /// Safely truncate/reset a matched regular file (emits `FileDelete` with truncation metadata).
+    #[serde(alias = "truncate")]
+    Truncate,
+}
+
 /// Individual cleanable target group within a [`RuleDefinition`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RuleTarget {
@@ -66,6 +85,27 @@ pub struct RuleTarget {
     pub process_names: Vec<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub files_only: bool,
+    /// Minimum entry age in days required before a matched target is eligible for cleanup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_age_days: Option<u32>,
+    /// Minimum measured byte size required before a matched target is eligible for cleanup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_size_bytes: Option<u64>,
+    /// Number of newest matched entries to retain (oldest entries beyond `N` are cleaned).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_latest_n: Option<usize>,
+    /// LRU byte cap keeping the newest entries whose total size stays at or below this limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_total_bytes: Option<u64>,
+    /// Execution method for this target (`FileDelete`, `SqliteVacuum`, or `Truncate`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clean_method: Option<RuleCleanMethod>,
+    /// Optional regex filter that candidate filename or normalized path must match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_regex: Option<String>,
+    /// Optional regex filter that excludes matching filenames or normalized paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclude_regex: Option<String>,
 }
 
 impl RuleDefinition {
@@ -80,6 +120,24 @@ impl RuleDefinition {
                 "rule '{}' name cannot be empty",
                 rule.id
             )));
+        }
+        for target in &rule.targets {
+            if let Some(pat) = target.include_regex.as_deref() {
+                SimpleRegex::compile(pat).map_err(|err| {
+                    CleanerError::InvalidRule(format!(
+                        "rule '{}' target '{}' invalid include_regex '{pat}': {err}",
+                        rule.id, target.label
+                    ))
+                })?;
+            }
+            if let Some(pat) = target.exclude_regex.as_deref() {
+                SimpleRegex::compile(pat).map_err(|err| {
+                    CleanerError::InvalidRule(format!(
+                        "rule '{}' target '{}' invalid exclude_regex '{pat}': {err}",
+                        rule.id, target.label
+                    ))
+                })?;
+            }
         }
         Ok(rule)
     }
@@ -173,6 +231,8 @@ pub fn load_rules(paths: &StandardPaths) -> Result<Vec<RuleDefinition>, CleanerE
         }
     }
 
+    load_installed_winapp2_rules(paths, &mut by_id);
+
     let user_dir = paths.broomie_user_rules_dir();
     if std::fs::symlink_metadata(&user_dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
     {
@@ -180,8 +240,28 @@ pub fn load_rules(paths: &StandardPaths) -> Result<Vec<RuleDefinition>, CleanerE
         user_files.sort();
 
         for path in user_files {
-            let content = std::fs::read_to_string(&path)?;
-            let mut rule = RuleDefinition::from_toml_str(&content)?;
+            let content = match std::fs::read_to_string(&path) {
+                Ok(c) => c,
+                Err(err) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "skipping unreadable user rule TOML file"
+                    );
+                    continue;
+                }
+            };
+            let mut rule = match RuleDefinition::from_toml_str(&content) {
+                Ok(r) => r,
+                Err(err) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "skipping malformed user rule TOML file"
+                    );
+                    continue;
+                }
+            };
             let is_empty_override = rule.targets.is_empty() && by_id.contains_key(&rule.id);
             if is_empty_override {
                 rule.disabled = true;
@@ -202,6 +282,73 @@ pub fn load_rules(paths: &StandardPaths) -> Result<Vec<RuleDefinition>, CleanerE
     }
 
     Ok(by_id.into_values().collect())
+}
+
+const MAX_WINAPP2_PACK_BYTES: u64 = 32 * 1024 * 1024;
+
+fn load_installed_winapp2_rules(
+    paths: &StandardPaths,
+    by_id: &mut BTreeMap<String, RuleDefinition>,
+) {
+    let winapp2_path = paths.data_dir.join("data").join("Winapp2.ini");
+    let Ok(meta) = std::fs::symlink_metadata(&winapp2_path) else {
+        return;
+    };
+    if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
+        tracing::warn!(
+            path = %winapp2_path.display(),
+            "skipping Winapp2.ini pack because path is a symlink, reparse point, or non-file"
+        );
+        return;
+    }
+    if meta.len() > MAX_WINAPP2_PACK_BYTES {
+        tracing::warn!(
+            path = %winapp2_path.display(),
+            size_bytes = meta.len(),
+            max_bytes = MAX_WINAPP2_PACK_BYTES,
+            "skipping oversized Winapp2.ini pack"
+        );
+        return;
+    }
+    let ini_content = match std::fs::read_to_string(&winapp2_path) {
+        Ok(c) => c,
+        Err(err) => {
+            tracing::warn!(
+                path = %winapp2_path.display(),
+                error = %err,
+                "skipping unreadable Winapp2.ini pack"
+            );
+            return;
+        }
+    };
+
+    let report = crate::winapp2::transpile_winapp2_ini("Winapp2.ini", &ini_content);
+    if report.skipped_regkeys_count > 0 {
+        tracing::debug!(
+            skipped_regkeys = report.skipped_regkeys_count,
+            "ignored Winapp2 RegKey# entries to preserve Broomie's zero-registry-key invariant"
+        );
+    }
+
+    for mut rule in report.imported_rules {
+        if by_id.contains_key(&rule.id) {
+            tracing::debug!(
+                rule_id = %rule.id,
+                "skipping Winapp2 rule that collides with a built-in rule id"
+            );
+            continue;
+        }
+        if let Err(reason) = crate::cleanerml::lint_rule_definition(&rule) {
+            tracing::warn!(
+                rule_id = %rule.id,
+                reason = %reason,
+                "skipping Winapp2 rule that failed static safety linting"
+            );
+            continue;
+        }
+        crate::cleanerml::apply_high_blast_radius_downgrade(&mut rule);
+        by_id.insert(rule.id.clone(), rule);
+    }
 }
 
 fn collect_user_rule_toml_files(root: &Path) -> Result<Vec<PathBuf>, CleanerError> {
@@ -251,25 +398,68 @@ fn is_safe_expanded_rule_path(raw_template: &str, expanded: &Path) -> bool {
         .any(|c| matches!(c, Component::ParentDir))
 }
 
+struct CompiledTargetRegexes {
+    include: Option<SimpleRegex>,
+    exclude: Option<SimpleRegex>,
+}
+
 struct PrecompiledRuleGlobs {
     rule: RuleDefinition,
-    #[allow(dead_code)]
     glob_set: GlobSet,
     segment_matchers: HashMap<String, GlobMatcher>,
+    target_regexes: Vec<CompiledTargetRegexes>,
+}
+
+fn template_to_globset_pattern(norm_template: &str) -> String {
+    const VAR_PREFIXES: &[&str] = &[
+        "~/",
+        "$HOME/",
+        "${HOME}/",
+        "$XDG_CONFIG_HOME/",
+        "${XDG_CONFIG_HOME}/",
+        "$XDG_DATA_HOME/",
+        "${XDG_DATA_HOME}/",
+        "$XDG_CACHE_HOME/",
+        "${XDG_CACHE_HOME}/",
+        "$XDG_STATE_HOME/",
+        "${XDG_STATE_HOME}/",
+        "$TMPDIR/",
+        "${TMPDIR}/",
+        "%USERPROFILE%/",
+        "%LOCALAPPDATA%/",
+        "%APPDATA%/",
+        "%PROGRAMDATA%/",
+        "%PROGRAMFILES%/",
+        "%PROGRAMFILES(X86)%/",
+        "%WINDIR%/",
+        "%TEMP%/",
+        "%TMP%/",
+    ];
+    for prefix in VAR_PREFIXES {
+        if norm_template
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        {
+            return format!("**/{}", &norm_template[prefix.len()..]);
+        }
+    }
+    norm_template.to_string()
 }
 
 impl PrecompiledRuleGlobs {
     fn compile(rule: RuleDefinition) -> Self {
         let mut set_builder = GlobSetBuilder::new();
         let mut segment_matchers = HashMap::new();
+        let mut target_regexes = Vec::with_capacity(rule.targets.len());
 
         for target in &rule.targets {
             for template in &target.paths {
                 let norm = template.trim().replace('\\', "/");
-                if has_glob_meta(&norm)
-                    && let Ok(glob) = Glob::new(&norm)
-                {
-                    set_builder.add(glob);
+                if has_glob_meta(&norm) {
+                    let gs_pat = template_to_globset_pattern(&norm);
+                    if let Ok(glob) = Glob::new(&gs_pat) {
+                        set_builder.add(glob);
+                    }
                 }
                 for seg in norm.split('/') {
                     if !seg.is_empty()
@@ -281,6 +471,15 @@ impl PrecompiledRuleGlobs {
                     }
                 }
             }
+            let include = target
+                .include_regex
+                .as_deref()
+                .and_then(|pat| SimpleRegex::compile(pat).ok());
+            let exclude = target
+                .exclude_regex
+                .as_deref()
+                .and_then(|pat| SimpleRegex::compile(pat).ok());
+            target_regexes.push(CompiledTargetRegexes { include, exclude });
         }
 
         let glob_set = set_builder.build().unwrap_or_else(|_| GlobSet::empty());
@@ -288,8 +487,32 @@ impl PrecompiledRuleGlobs {
             rule,
             glob_set,
             segment_matchers,
+            target_regexes,
         }
     }
+}
+
+/// Safely truncates a regular, non-symlink, non-protected file to zero bytes.
+///
+/// Used for `RuleCleanMethod::Truncate` execution and deterministic verification.
+pub fn execute_safe_truncate(path: &Path) -> Result<u64, CleanerError> {
+    if is_protected_cleaner_target(path) {
+        return Err(CleanerError::InvalidTarget(format!(
+            "refusing to truncate protected path '{}'",
+            path.display()
+        )));
+    }
+    let meta = std::fs::symlink_metadata(path)?;
+    if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
+        return Err(CleanerError::InvalidTarget(format!(
+            "truncate target '{}' must be a regular non-symlink file",
+            path.display()
+        )));
+    }
+    let prev_len = meta.len();
+    let file = OpenOptions::new().write(true).truncate(true).open(path)?;
+    file.sync_all()?;
+    Ok(prev_len)
 }
 
 /// [`CleanerModule`] backed by a declarative [`RuleDefinition`].
@@ -386,8 +609,9 @@ impl CleanerModule for RuleCleaner {
             let mut items = Vec::new();
             let mut total_files: u64 = 0;
             let mut total_bytes: u64 = 0;
+            let now = SystemTime::now();
 
-            for target in &rule.targets {
+            for (target_idx, target) in rule.targets.iter().enumerate() {
                 if cancel_bg.is_cancelled() {
                     return Err(CleanerError::Cancelled);
                 }
@@ -403,7 +627,18 @@ impl CleanerModule for RuleCleaner {
                     matching_process_pids(&all_procs, effective_proc_names)
                 };
 
-                let target_risk = target.risk.unwrap_or(rule.risk);
+                let clean_method = target.clean_method.unwrap_or(RuleCleanMethod::FileDelete);
+                let mut target_risk = target.risk.unwrap_or(rule.risk);
+                if clean_method == RuleCleanMethod::Truncate && target_risk == RiskLevel::Safe {
+                    target_risk = RiskLevel::Moderate;
+                }
+                let regexes = &compiled.target_regexes[target_idx];
+                let require_regular_file = target.files_only
+                    || matches!(
+                        clean_method,
+                        RuleCleanMethod::SqliteVacuum | RuleCleanMethod::Truncate
+                    );
+
                 let mut target_excludes = excludes.clone();
                 for raw_ex in &target.excludes {
                     if let Some(expanded_ex) = expand_rule_template(&paths, raw_ex) {
@@ -412,6 +647,15 @@ impl CleanerModule for RuleCleaner {
                         target_excludes.push(raw_ex.trim().to_string());
                     }
                 }
+
+                struct PendingCandidate {
+                    path: PathBuf,
+                    size_bytes: u64,
+                    file_count: u64,
+                    modified: SystemTime,
+                }
+                let mut pending_candidates: Vec<PendingCandidate> = Vec::new();
+                let mut target_seen_paths: Vec<PathBuf> = Vec::new();
 
                 for template in &target.paths {
                     if cancel_bg.is_cancelled() {
@@ -429,6 +673,7 @@ impl CleanerModule for RuleCleaner {
                         );
                         continue;
                     }
+                    let template_has_glob = has_glob_meta(template);
                     let mut matched_paths = match expand_glob_path_with_cancel_and_cache(
                         &expanded,
                         &cancel_bg,
@@ -453,30 +698,68 @@ impl CleanerModule for RuleCleaner {
                         if cancel_bg.is_cancelled() {
                             return Err(CleanerError::Cancelled);
                         }
-                        if target.files_only {
-                            let Ok(meta) = std::fs::symlink_metadata(&matched) else {
-                                continue;
-                            };
-                            if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
+                        if template_has_glob && !compiled.glob_set.is_empty() {
+                            let matched_norm = matched.to_string_lossy().replace('\\', "/");
+                            if !compiled.glob_set.is_match(matched_norm.as_str()) {
                                 continue;
                             }
+                        }
+                        if let Some(ex_re) = &regexes.exclude
+                            && path_matches_regex(&matched, ex_re)
+                        {
+                            continue;
                         }
                         if is_excluded(&matched, &target_excludes) {
                             continue;
                         }
 
-                        let candidate_paths = if target_excludes.is_empty() {
-                            vec![matched]
-                        } else {
-                            expand_dir_honoring_excludes(&matched, &target_excludes, &cancel_bg)?
-                        };
+                        let mut candidate_paths =
+                            if target_excludes.is_empty() && regexes.exclude.is_none() {
+                                vec![matched]
+                            } else {
+                                expand_dir_honoring_excludes_and_regex(
+                                    &matched,
+                                    &target_excludes,
+                                    regexes.exclude.as_ref(),
+                                    &cancel_bg,
+                                )?
+                            };
+
+                        if let Some(inc_re) = &regexes.include {
+                            let mut filtered = Vec::new();
+                            for cand in candidate_paths {
+                                if path_matches_regex(&cand, inc_re) {
+                                    filtered.push(cand);
+                                } else if std::fs::symlink_metadata(&cand)
+                                    .is_ok_and(|m| !is_symlink_or_reparse_point(&m) && m.is_dir())
+                                {
+                                    filtered.extend(collect_matching_files_in_dir(
+                                        &cand,
+                                        inc_re,
+                                        regexes.exclude.as_ref(),
+                                        &target_excludes,
+                                        &cancel_bg,
+                                    )?);
+                                }
+                            }
+                            candidate_paths = filtered;
+                        }
 
                         for path in candidate_paths {
                             if cancel_bg.is_cancelled() {
                                 return Err(CleanerError::Cancelled);
                             }
+                            if require_regular_file {
+                                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                                    continue;
+                                };
+                                if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
+                                    continue;
+                                }
+                            }
                             if seen_paths
                                 .iter()
+                                .chain(target_seen_paths.iter())
                                 .any(|s| path == *s || path.starts_with(s) || s.starts_with(&path))
                             {
                                 continue;
@@ -484,6 +767,23 @@ impl CleanerModule for RuleCleaner {
                             if is_excluded(&path, &target_excludes)
                                 || is_protected_cleaner_target(&path)
                                 || is_shared_temp_entry_unowned(&path)
+                            {
+                                continue;
+                            }
+                            if let Some(ex_re) = &regexes.exclude
+                                && path_matches_regex(&path, ex_re)
+                            {
+                                continue;
+                            }
+                            if let Some(inc_re) = &regexes.include
+                                && !path_matches_regex(&path, inc_re)
+                            {
+                                continue;
+                            }
+                            if clean_method == RuleCleanMethod::SqliteVacuum
+                                && (!crate::dev::agent_storage::is_valid_sqlite_file(&path)
+                                    || crate::privacy::sqlite_vacuum::verify_sqlite_path_and_sidecars_safe(&path)
+                                        .is_err())
                             {
                                 continue;
                             }
@@ -498,6 +798,22 @@ impl CleanerModule for RuleCleaner {
                                 continue;
                             }
 
+                            let modified = match latest_entry_mtime(&path, &cancel_bg)? {
+                                Some(m) => m,
+                                None if target.min_age_days.is_some() => continue,
+                                None => SystemTime::UNIX_EPOCH,
+                            };
+                            if let Some(min_days) = target.min_age_days {
+                                let min_age =
+                                    Duration::from_secs(u64::from(min_days).saturating_mul(86_400));
+                                if !now
+                                    .duration_since(modified)
+                                    .is_ok_and(|age| age >= min_age)
+                                {
+                                    continue;
+                                }
+                            }
+
                             let Some((size_bytes, file_count)) =
                                 measure_dir_if_safe_for_clean(&path, &protected_ctx, &cancel_bg)?
                             else {
@@ -506,69 +822,142 @@ impl CleanerModule for RuleCleaner {
                             if size_bytes == 0 && file_count == 0 {
                                 continue;
                             }
-
-                            seen_paths.push(path.clone());
-                            total_files = total_files.saturating_add(file_count);
-                            total_bytes = total_bytes.saturating_add(size_bytes);
-
-                            let mut item_active_pids = target_active_pids.clone();
-                            let mut singleton_lock_guard = false;
-                            if rule.category == CleanerCategory::Browser {
-                                let (lock_pids, opaque_lock) =
-                                    check_chromium_singleton_lock(&path, &paths, &live_pids);
-                                for pid in lock_pids {
-                                    if !item_active_pids.contains(&pid) {
-                                        item_active_pids.push(pid);
-                                    }
-                                }
-                                item_active_pids.sort_unstable();
-                                singleton_lock_guard = opaque_lock;
+                            if let Some(min_bytes) = target.min_size_bytes
+                                && size_bytes < min_bytes
+                            {
+                                continue;
                             }
 
-                            let selected_by_default = item_active_pids.is_empty()
-                                && !singleton_lock_guard
-                                && target_risk == RiskLevel::Safe;
-                            let mut notes = target.notes.clone();
-                            if !item_active_pids.is_empty() {
-                                let guard_note = format!(
-                                    "Active process guard: {} running process(es) detected",
-                                    item_active_pids.len()
-                                );
-                                notes = Some(match notes {
-                                    Some(existing) => format!("{existing}; {guard_note}"),
-                                    None => guard_note,
-                                });
-                            } else if singleton_lock_guard {
-                                let lock_note = "Active Chromium SingletonLock guard detected";
-                                notes = Some(match notes {
-                                    Some(existing) => format!("{existing}; {lock_note}"),
-                                    None => lock_note.to_string(),
-                                });
-                            }
-
-                            let suffix = path.to_string_lossy();
-                            let allowed_root = path.parent().map(PathBuf::from);
-                            items.push(CleanItem {
-                                id: make_item_id(&rule.id, &suffix),
-                                cleaner_id: rule.id.clone(),
-                                label: target.label.clone(),
+                            target_seen_paths.push(path.clone());
+                            pending_candidates.push(PendingCandidate {
                                 path,
-                                allowed_root,
                                 size_bytes,
                                 file_count,
-                                category: rule.category,
-                                risk: target_risk,
-                                method: CleanMethod::FileDelete,
-                                selected_by_default,
-                                requires_elevation: None,
-                                active_pids: item_active_pids,
-                                activity: None,
-                                guard_process_names: effective_proc_names.to_vec(),
-                                guard_app_label: Some(rule.name.clone()),
-                                notes,
+                                modified,
                             });
                         }
                     }
+                }
+
+                // Apply LRU retention (`keep_latest_n` and/or `max_total_bytes`), sorting newest-first.
+                if target.keep_latest_n.is_some() || target.max_total_bytes.is_some() {
+                    pending_candidates.sort_by(|a, b| {
+                        b.modified
+                            .cmp(&a.modified)
+                            .then_with(|| a.path.cmp(&b.path))
+                    });
+                }
+
+                let mut kept_bytes: u64 = 0;
+                let mut over_budget = false;
+
+                for (idx, cand) in pending_candidates.into_iter().enumerate() {
+                    if target.keep_latest_n.is_some_and(|n| idx < n) {
+                        kept_bytes = kept_bytes.saturating_add(cand.size_bytes);
+                        continue;
+                    }
+                    if let Some(cap) = target.max_total_bytes {
+                        let next_total = kept_bytes.saturating_add(cand.size_bytes);
+                        if !over_budget && next_total <= cap {
+                            kept_bytes = next_total;
+                            continue;
+                        }
+                        over_budget = true;
+                    }
+
+                    let PendingCandidate {
+                        path,
+                        size_bytes,
+                        file_count,
+                        modified: _,
+                    } = cand;
+
+                    seen_paths.push(path.clone());
+                    total_files = total_files.saturating_add(file_count);
+                    total_bytes = total_bytes.saturating_add(size_bytes);
+
+                    let mut item_active_pids = target_active_pids.clone();
+                    let mut singleton_lock_guard = false;
+                    if rule.category == CleanerCategory::Browser {
+                        let (lock_pids, opaque_lock) =
+                            check_chromium_singleton_lock(&path, &paths, &live_pids);
+                        for pid in lock_pids {
+                            if !item_active_pids.contains(&pid) {
+                                item_active_pids.push(pid);
+                            }
+                        }
+                        item_active_pids.sort_unstable();
+                        singleton_lock_guard = opaque_lock;
+                    }
+
+                    let selected_by_default = item_active_pids.is_empty()
+                        && !singleton_lock_guard
+                        && target_risk == RiskLevel::Safe;
+                    let mut notes = target.notes.clone();
+                    if clean_method == RuleCleanMethod::Truncate {
+                        let trunc_note = "Method: Truncate (safe zero-byte file truncation metadata)";
+                        notes = Some(match notes {
+                            Some(existing) if !existing.contains("Truncate") => {
+                                format!("{existing}; {trunc_note}")
+                            }
+                            Some(existing) => existing,
+                            None => trunc_note.to_string(),
+                        });
+                    } else if clean_method == RuleCleanMethod::SqliteVacuum {
+                        let vac_note = "Method: SqliteVacuum (in-place SQLite VACUUM)";
+                        notes = Some(match notes {
+                            Some(existing) if !existing.contains("SqliteVacuum") => {
+                                format!("{existing}; {vac_note}")
+                            }
+                            Some(existing) => existing,
+                            None => vac_note.to_string(),
+                        });
+                    }
+                    if !item_active_pids.is_empty() {
+                        let guard_note = format!(
+                            "Active process guard: {} running process(es) detected",
+                            item_active_pids.len()
+                        );
+                        notes = Some(match notes {
+                            Some(existing) => format!("{existing}; {guard_note}"),
+                            None => guard_note,
+                        });
+                    } else if singleton_lock_guard {
+                        let lock_note = "Active Chromium SingletonLock guard detected";
+                        notes = Some(match notes {
+                            Some(existing) => format!("{existing}; {lock_note}"),
+                            None => lock_note.to_string(),
+                        });
+                    }
+
+                    let item_method = match clean_method {
+                        RuleCleanMethod::FileDelete | RuleCleanMethod::Truncate => {
+                            CleanMethod::FileDelete
+                        }
+                        RuleCleanMethod::SqliteVacuum => CleanMethod::SqliteVacuum,
+                    };
+
+                    let suffix = path.to_string_lossy();
+                    let allowed_root = path.parent().map(PathBuf::from);
+                    items.push(CleanItem {
+                        id: make_item_id(&rule.id, &suffix),
+                        cleaner_id: rule.id.clone(),
+                        label: target.label.clone(),
+                        path,
+                        allowed_root,
+                        size_bytes,
+                        file_count,
+                        category: rule.category,
+                        risk: target_risk,
+                        method: item_method,
+                        selected_by_default,
+                        requires_elevation: None,
+                        active_pids: item_active_pids,
+                        activity: None,
+                        guard_process_names: effective_proc_names.to_vec(),
+                        guard_app_label: Some(rule.name.clone()),
+                        notes,
+                    });
                 }
             }
 
@@ -655,42 +1044,77 @@ pub(crate) fn check_chromium_singleton_lock(
     (matched_pids, opaque_lock)
 }
 
-fn expand_rule_template(paths: &StandardPaths, template: &str) -> Option<PathBuf> {
+const WINDOWS_SYSTEM_PREFIX_SPECS: &[(&str, &[&str], &str)] = &[
+    ("%PROGRAMDATA%", &["ProgramData"], "ProgramData"),
+    ("%PROGRAMFILES%", &["ProgramFiles"], "Program Files"),
+    (
+        "%PROGRAMFILES(X86)%",
+        &["ProgramFiles(x86)"],
+        "Program Files (x86)",
+    ),
+    ("%WINDIR%", &["WINDIR", "SystemRoot"], "Windows"),
+];
+
+fn expand_windows_system_rule_template_with_lookup(
+    paths: &StandardPaths,
+    template: &str,
+    windows_mode: bool,
+    env_lookup: &dyn Fn(&str) -> Option<OsString>,
+) -> Option<PathBuf> {
     let trimmed = template.trim();
     if trimmed.is_empty() {
         return None;
     }
     let norm = trimmed.replace('\\', "/");
     let upper = norm.to_ascii_uppercase();
-    if upper == "%PROGRAMDATA%" || upper.starts_with("%PROGRAMDATA%/") {
-        #[cfg(windows)]
-        {
-            let prog_data = std::env::var_os("ProgramData")
+
+    for &(token, env_keys, default_subdir) in WINDOWS_SYSTEM_PREFIX_SPECS {
+        let with_slash = format!("{token}/");
+        if upper == token || upper.starts_with(&with_slash) {
+            if !windows_mode {
+                return None;
+            }
+            let base = env_keys
+                .iter()
+                .find_map(|key| env_lookup(key).filter(|v| !v.is_empty()))
                 .map(PathBuf::from)
                 .unwrap_or_else(|| {
-                    let sys_drive = std::env::var_os("SystemDrive")
+                    let sys_drive = env_lookup("SystemDrive")
                         .map(|v| v.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "C:".to_string());
                     PathBuf::from(format!(
-                        "{}\\ProgramData",
+                        "{}\\{default_subdir}",
                         sys_drive.trim_end_matches(['\\', '/'])
                     ))
                 });
-            let rest = &norm["%PROGRAMDATA%".len()..];
-            let replaced = format!("{}{rest}", prog_data.to_string_lossy().replace('\\', "/"));
+            let rest = &norm[token.len()..];
+            let replaced = format!("{}{rest}", base.to_string_lossy().replace('\\', "/"));
             return paths.expand_template(&replaced);
         }
-        #[cfg(not(windows))]
-        {
-            return None;
-        }
     }
+
     paths.expand_template(trimmed)
+}
+
+fn expand_rule_template(paths: &StandardPaths, template: &str) -> Option<PathBuf> {
+    expand_windows_system_rule_template_with_lookup(paths, template, cfg!(windows), &|key| {
+        std::env::var_os(key)
+    })
+}
+
+fn path_matches_regex(path: &Path, regex: &SimpleRegex) -> bool {
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if !file_name.is_empty() && regex.is_match(file_name) {
+        return true;
+    }
+    let norm = path.to_string_lossy().replace('\\', "/");
+    regex.is_match(&norm)
 }
 
 fn dir_has_excluded_descendant(
     dir: &Path,
     excludes: &[String],
+    exclude_regex: Option<&SimpleRegex>,
     cancel: &CancellationToken,
 ) -> Result<bool, CleanerError> {
     run_walk_with_serial_fallback(dir, |walker| {
@@ -714,7 +1138,9 @@ fn dir_has_excluded_descendant(
             if entry.depth() == 0 {
                 continue;
             }
-            if is_excluded(&entry.path(), excludes) {
+            if is_excluded(&entry.path(), excludes)
+                || exclude_regex.is_some_and(|re| path_matches_regex(&entry.path(), re))
+            {
                 return Ok(true);
             }
         }
@@ -722,9 +1148,10 @@ fn dir_has_excluded_descendant(
     })
 }
 
-fn expand_dir_honoring_excludes(
+fn expand_dir_honoring_excludes_and_regex(
     path: &Path,
     excludes: &[String],
+    exclude_regex: Option<&SimpleRegex>,
     cancel: &CancellationToken,
 ) -> Result<Vec<PathBuf>, CleanerError> {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
@@ -736,7 +1163,7 @@ fn expand_dir_honoring_excludes(
     if !meta.is_dir() {
         return Ok(vec![path.to_path_buf()]);
     }
-    if !dir_has_excluded_descendant(path, excludes, cancel)? {
+    if !dir_has_excluded_descendant(path, excludes, exclude_regex, cancel)? {
         return Ok(vec![path.to_path_buf()]);
     }
 
@@ -755,7 +1182,9 @@ fn expand_dir_honoring_excludes(
             if cancel.is_cancelled() {
                 return Err(CleanerError::Cancelled);
             }
-            if is_excluded(&child, excludes) {
+            if is_excluded(&child, excludes)
+                || exclude_regex.is_some_and(|re| path_matches_regex(&child, re))
+            {
                 continue;
             }
             let Ok(cmeta) = std::fs::symlink_metadata(&child) else {
@@ -765,7 +1194,7 @@ fn expand_dir_honoring_excludes(
                 continue;
             }
             if cmeta.is_dir() {
-                if dir_has_excluded_descendant(&child, excludes, cancel)? {
+                if dir_has_excluded_descendant(&child, excludes, exclude_regex, cancel)? {
                     stack.push(child);
                 } else {
                     safe_targets.push(child);
@@ -777,6 +1206,90 @@ fn expand_dir_honoring_excludes(
     }
     safe_targets.sort();
     Ok(safe_targets)
+}
+
+fn collect_matching_files_in_dir(
+    dir: &Path,
+    include_regex: &SimpleRegex,
+    exclude_regex: Option<&SimpleRegex>,
+    excludes: &[String],
+    cancel: &CancellationToken,
+) -> Result<Vec<PathBuf>, CleanerError> {
+    let mut out = Vec::new();
+    run_walk_with_serial_fallback(dir, |walker| {
+        for entry_res in walker {
+            if cancel.is_cancelled() {
+                return Err(CleanerError::Cancelled);
+            }
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            if entry.depth() == 0 {
+                continue;
+            }
+            let p = entry.path();
+            if is_excluded(&p, excludes)
+                || exclude_regex.is_some_and(|re| path_matches_regex(&p, re))
+            {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if is_symlink_or_reparse_point(&meta) {
+                continue;
+            }
+            if meta.is_file() && path_matches_regex(&p, include_regex) {
+                out.push(p);
+            }
+        }
+        Ok(())
+    })?;
+    out.sort();
+    Ok(out)
+}
+
+fn latest_entry_mtime(
+    path: &Path,
+    cancel: &CancellationToken,
+) -> Result<Option<SystemTime>, CleanerError> {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return Ok(None);
+    };
+    if is_symlink_or_reparse_point(&meta) {
+        return Ok(None);
+    }
+    let mut newest = meta.modified().ok();
+    if !meta.is_dir() {
+        return Ok(newest);
+    }
+    run_walk_with_serial_fallback(path, |walker| {
+        for entry_res in walker {
+            if cancel.is_cancelled() {
+                return Err(CleanerError::Cancelled);
+            }
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            if entry.depth() == 0 {
+                continue;
+            }
+            let Ok(emeta) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if is_symlink_or_reparse_point(&emeta) {
+                continue;
+            }
+            if let Ok(m) = emeta.modified() {
+                newest = Some(match newest {
+                    Some(prev) => prev.max(m),
+                    None => m,
+                });
+            }
+        }
+        Ok(())
+    })?;
+    Ok(newest)
 }
 
 fn is_shared_temp_entry_unowned(path: &Path) -> bool {
@@ -953,5 +1466,194 @@ fn windows_registry_key_exists(raw_key: &str) -> bool {
         true
     } else {
         false
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::winapp2::verify_and_install_winapp2_pack;
+    use broomie_platform::sha256_hex;
+
+    #[test]
+    fn load_rules_skips_malformed_user_toml_without_aborting_valid_or_builtin_rules() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let user_dir = paths.broomie_user_rules_dir();
+        std::fs::create_dir_all(&user_dir).expect("mkdir user rules");
+
+        std::fs::write(user_dir.join("00_corrupt.toml"), "id = [not valid toml")
+            .expect("write corrupt rule");
+        std::fs::write(
+            user_dir.join("01_valid.toml"),
+            r#"
+id = "custom.valid_test"
+name = "Valid Custom Test"
+description = "Valid user rule alongside malformed TOML"
+category = "App"
+risk = "Safe"
+
+[[targets]]
+label = "Custom Cache"
+paths = ["~/.cache/custom-valid-test"]
+"#,
+        )
+        .expect("write valid rule");
+
+        let rules = load_rules(&paths).expect("load_rules must survive malformed user TOML");
+        assert!(rules.iter().any(|r| r.id == "custom.valid_test"));
+        assert!(rules.len() > 40, "built-in rules must still be loaded");
+    }
+
+    #[test]
+    fn load_rules_loads_installed_winapp2_pack_while_preserving_zero_regkeys_and_user_overrides() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let ini = r#"
+[SampleWinapp2App *]
+LangSecRef=3021
+FileKey1=%LocalAppData%\SampleWinapp2App\Cache|*.tmp
+RegKey1=HKCU\Software\SampleWinapp2App\Recent
+"#;
+        let sha = sha256_hex(ini.as_bytes());
+        let installed_report = verify_and_install_winapp2_pack(&paths, ini, Some(&sha), false)
+            .expect("install winapp2 pack");
+        assert_eq!(installed_report.skipped_regkeys_count, 1);
+
+        let rules = load_rules(&paths).expect("load_rules with Winapp2.ini");
+        let winapp_rule = rules
+            .iter()
+            .find(|r| r.name == "SampleWinapp2App")
+            .expect("installed Winapp2 rule must be returned by load_rules");
+        assert!(
+            winapp_rule.targets.iter().all(|t| !t
+                .paths
+                .iter()
+                .any(|p| p.contains("HKCU") || p.contains("Software"))),
+            "Winapp2 RegKey# entries must never be materialized into rule targets"
+        );
+
+        // User TOML override with empty targets disables the Winapp2 rule cleanly.
+        let user_dir = paths.broomie_user_rules_dir();
+        std::fs::create_dir_all(&user_dir).expect("mkdir user rules");
+        std::fs::write(
+            user_dir.join("disable_winapp.toml"),
+            format!(
+                "id = \"{}\"\nname = \"SampleWinapp2App\"\ndescription = \"Disable sample rule\"\ncategory = \"App\"\nrisk = \"Safe\"\n",
+                winapp_rule.id
+            ),
+        )
+        .expect("write override");
+        let overridden = load_rules(&paths).expect("load_rules with override");
+        let disabled_rule = overridden
+            .iter()
+            .find(|r| r.id == winapp_rule.id)
+            .expect("overridden winapp2 rule present");
+        assert!(disabled_rule.disabled);
+    }
+
+    #[test]
+    fn expand_rule_template_handles_programfiles_x86_and_windir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+
+        let env_lookup = |key: &str| -> Option<OsString> {
+            match key {
+                "ProgramFiles" => Some(OsString::from(r"D:\Apps")),
+                "ProgramFiles(x86)" => Some(OsString::from(r"D:\Apps32")),
+                "WINDIR" => Some(OsString::from(r"D:\WinOS")),
+                _ => None,
+            }
+        };
+
+        assert_eq!(
+            expand_windows_system_rule_template_with_lookup(
+                &paths,
+                r"%PROGRAMFILES%\Vendor\Cache",
+                true,
+                &env_lookup
+            ),
+            Some(PathBuf::from("D:/Apps/Vendor/Cache"))
+        );
+        assert_eq!(
+            expand_windows_system_rule_template_with_lookup(
+                &paths,
+                r"%ProgramFiles(x86)%\Legacy\logs",
+                true,
+                &env_lookup
+            ),
+            Some(PathBuf::from("D:/Apps32/Legacy/logs"))
+        );
+        assert_eq!(
+            expand_windows_system_rule_template_with_lookup(
+                &paths,
+                r"%WinDir%\Temp",
+                true,
+                &env_lookup
+            ),
+            Some(PathBuf::from("D:/WinOS/Temp"))
+        );
+
+        // Fallback via SystemDrive when ProgramFiles/WINDIR env vars are absent.
+        let fallback_env = |key: &str| -> Option<OsString> {
+            (key == "SystemDrive").then(|| OsString::from("E:"))
+        };
+        assert_eq!(
+            expand_windows_system_rule_template_with_lookup(
+                &paths,
+                r"%PROGRAMFILES%\Foo",
+                true,
+                &fallback_env
+            ),
+            Some(PathBuf::from("E:/Program Files/Foo"))
+        );
+        assert_eq!(
+            expand_windows_system_rule_template_with_lookup(
+                &paths,
+                r"%PROGRAMFILES(X86)%\Bar",
+                true,
+                &fallback_env
+            ),
+            Some(PathBuf::from("E:/Program Files (x86)/Bar"))
+        );
+        assert_eq!(
+            expand_windows_system_rule_template_with_lookup(
+                &paths,
+                r"%WINDIR%\Logs",
+                true,
+                &fallback_env
+            ),
+            Some(PathBuf::from("E:/Windows/Logs"))
+        );
+
+        // Non-Windows platforms refuse Windows-only system environment prefixes.
+        assert_eq!(
+            expand_windows_system_rule_template_with_lookup(
+                &paths,
+                r"%PROGRAMFILES%\Vendor\Cache",
+                false,
+                &env_lookup
+            ),
+            None
+        );
+        assert_eq!(
+            expand_windows_system_rule_template_with_lookup(
+                &paths,
+                r"%PROGRAMFILES(X86)%\Legacy\logs",
+                false,
+                &env_lookup
+            ),
+            None
+        );
+        assert_eq!(
+            expand_windows_system_rule_template_with_lookup(
+                &paths,
+                r"%WINDIR%\Temp",
+                false,
+                &env_lookup
+            ),
+            None
+        );
     }
 }

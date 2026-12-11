@@ -330,7 +330,7 @@ impl GuiState {
         };
         let macos_signing_mode = self
             .permissions_snapshot
-            .macos_signing
+            .macos_signature
             .as_ref()
             .map(|s| format!("{:?}", s.kind));
         let tcc_fda_status = self
@@ -433,7 +433,11 @@ impl GuiState {
         );
         entry.error_code = Some(format!("CMD_{cmd_feature}"));
         self.push_diagnostic(entry, true);
-        self.status_message = format!("Error: {formatted_msg}");
+        self.status_message = broomie_i18n::tr_fmt(
+            self.active_lang(),
+            "gui_m.logs.error_prefix",
+            &[("msg", &formatted_msg)],
+        );
         self.busy = false;
     }
 

@@ -2,7 +2,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use broomie_core::platform::{OsKind, PlatformProfile, StandardPaths};
+use broomie_core::platform::{OsKind, PlatformProfile, PrivilegeLevel, StandardPaths};
 use broomie_core::{
     CoreBackend, CoreCommand, CoreEvent, MacosSignatureInfo, MacosSigningKind,
     inspect_current_app_signature,
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::cli::DoctorArgs;
 use crate::commands::permissions::signing_mode_label;
 use crate::commands::run_command;
-use crate::output::write_json;
+use crate::output::{cli_tr, cli_tr_fmt, pad_display, write_json};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DoctorMacosCodeSigning {
@@ -62,7 +62,8 @@ pub struct DoctorReport {
 }
 
 pub async fn run(
-    args: DoctorArgs,
+    _args: DoctorArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
@@ -94,7 +95,7 @@ pub async fn run(
         macos_code_signing,
     };
 
-    if args.json {
+    if json {
         return write_json(out, &report);
     }
 
@@ -109,27 +110,65 @@ pub(crate) fn write_human(out: &mut dyn Write, report: &DoctorReport) -> miette:
         OsKind::Windows { build } => format!("Windows ({build})"),
     };
 
-    writeln!(out, "broomie doctor").into_diagnostic()?;
+    let title = cli_tr("cli.doctor.title");
+    writeln!(out, "{title}").into_diagnostic()?;
     writeln!(out, "==============").into_diagnostic()?;
-    writeln!(out, "OS / Distro:      {os_desc}").into_diagnostic()?;
-    writeln!(out, "Architecture:     {}", p.arch).into_diagnostic()?;
-    writeln!(out, "Hostname:         {}", p.hostname).into_diagnostic()?;
     writeln!(
         out,
-        "Environment:      wsl={}, container={}",
-        p.is_wsl, p.is_container
+        "{}{os_desc}",
+        pad_display(cli_tr("cli.doctor.os_distro"), 18)
     )
     .into_diagnostic()?;
     writeln!(
         out,
-        "Desktop Session:  {}",
-        p.desktop_env.as_deref().unwrap_or("none")
+        "{}{}",
+        pad_display(cli_tr("cli.doctor.arch"), 18),
+        p.arch
     )
     .into_diagnostic()?;
-    writeln!(out, "Privilege:        {:?}", p.privilege).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}{}",
+        pad_display(cli_tr("cli.doctor.hostname"), 18),
+        p.hostname
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}{}",
+        pad_display(cli_tr("cli.doctor.env"), 18),
+        cli_tr_fmt(
+            "cli.doctor.env_value",
+            &[
+                ("wsl", &p.is_wsl.to_string()),
+                ("container", &p.is_container.to_string()),
+            ],
+        )
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}{}",
+        pad_display(cli_tr("cli.doctor.desktop_session"), 18),
+        p.desktop_env
+            .as_deref()
+            .unwrap_or_else(|| cli_tr("cli.common.none"))
+    )
+    .into_diagnostic()?;
+    let priv_label = match p.privilege {
+        PrivilegeLevel::User => cli_tr("cli.doctor.priv_user"),
+        PrivilegeLevel::Root => cli_tr("cli.doctor.priv_root"),
+        PrivilegeLevel::Administrator => cli_tr("cli.doctor.priv_admin"),
+    };
+    writeln!(
+        out,
+        "{}{priv_label}",
+        pad_display(cli_tr("cli.doctor.privilege"), 18)
+    )
+    .into_diagnostic()?;
 
     let pkg_list = if p.package_managers.is_empty() {
-        "none".to_string()
+        cli_tr("cli.common.none").to_string()
     } else {
         p.package_managers
             .iter()
@@ -137,10 +176,15 @@ pub(crate) fn write_human(out: &mut dyn Write, report: &DoctorReport) -> miette:
             .collect::<Vec<_>>()
             .join(", ")
     };
-    writeln!(out, "Package Managers: {pkg_list}").into_diagnostic()?;
+    writeln!(
+        out,
+        "{}{pkg_list}",
+        pad_display(cli_tr("cli.doctor.pkg_managers"), 18)
+    )
+    .into_diagnostic()?;
 
     let tc_list = if p.toolchains.is_empty() {
-        "none".to_string()
+        cli_tr("cli.common.none").to_string()
     } else {
         p.toolchains
             .iter()
@@ -148,10 +192,15 @@ pub(crate) fn write_human(out: &mut dyn Write, report: &DoctorReport) -> miette:
             .collect::<Vec<_>>()
             .join(", ")
     };
-    writeln!(out, "Dev Toolchains:   {tc_list}").into_diagnostic()?;
+    writeln!(
+        out,
+        "{}{tc_list}",
+        pad_display(cli_tr("cli.doctor.dev_toolchains"), 18)
+    )
+    .into_diagnostic()?;
 
     let elev_list = if p.elevation_tools.is_empty() {
-        "none".to_string()
+        cli_tr("cli.common.none").to_string()
     } else {
         p.elevation_tools
             .iter()
@@ -159,55 +208,121 @@ pub(crate) fn write_human(out: &mut dyn Write, report: &DoctorReport) -> miette:
             .collect::<Vec<_>>()
             .join(", ")
     };
-    writeln!(out, "Elevation Tools:  {elev_list}").into_diagnostic()?;
-
-    writeln!(out).into_diagnostic()?;
-    writeln!(out, "Standard Paths").into_diagnostic()?;
-    writeln!(out, "--------------").into_diagnostic()?;
-    writeln!(out, "Home:             {}", report.paths.home.display()).into_diagnostic()?;
     writeln!(
         out,
-        "Config File:      {} ({})",
+        "{}{elev_list}",
+        pad_display(cli_tr("cli.doctor.elev_tools"), 18)
+    )
+    .into_diagnostic()?;
+
+    writeln!(out).into_diagnostic()?;
+    writeln!(out, "{}", cli_tr("cli.doctor.paths_heading")).into_diagnostic()?;
+    writeln!(out, "--------------").into_diagnostic()?;
+    writeln!(
+        out,
+        "{}{}",
+        pad_display(cli_tr("cli.doctor.home"), 18),
+        report.paths.home.display()
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}{} ({})",
+        pad_display(cli_tr("cli.doctor.config_file"), 18),
         report.config_path.display(),
         if report.config_exists {
-            "present"
+            cli_tr("cli.doctor.config_present")
         } else {
-            "using defaults"
+            cli_tr("cli.doctor.config_defaults")
         }
     )
     .into_diagnostic()?;
-    writeln!(out, "User Rules Dir:   {}", report.user_rules_dir.display()).into_diagnostic()?;
-    writeln!(out, "Telemetry DB:     {}", report.telemetry_db.display()).into_diagnostic()?;
-    writeln!(out, "Log File:         {}", report.log_file.display()).into_diagnostic()?;
     writeln!(
         out,
-        "Cache Dir:        {}",
+        "{}{}",
+        pad_display(cli_tr("cli.doctor.user_rules_dir"), 18),
+        report.user_rules_dir.display()
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}{}",
+        pad_display(cli_tr("cli.doctor.telemetry_db"), 18),
+        report.telemetry_db.display()
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}{}",
+        pad_display(cli_tr("cli.doctor.log_file"), 18),
+        report.log_file.display()
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}{}",
+        pad_display(cli_tr("cli.doctor.cache_dir"), 18),
         report.paths.cache_dir.display()
     )
     .into_diagnostic()?;
-    writeln!(out, "Temp Dir:         {}", report.paths.temp_dir.display()).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}{}",
+        pad_display(cli_tr("cli.doctor.temp_dir"), 18),
+        report.paths.temp_dir.display()
+    )
+    .into_diagnostic()?;
 
     if let Some(ref sig) = report.macos_code_signing {
         writeln!(out).into_diagnostic()?;
-        writeln!(out, "macOS Code Signing").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.doctor.macos_signing_heading")).into_diagnostic()?;
         writeln!(out, "------------------").into_diagnostic()?;
-        writeln!(out, "Signing Mode:     {}", sig.signing_mode).into_diagnostic()?;
+        writeln!(
+            out,
+            "{}{}",
+            pad_display(cli_tr("cli.doctor.signing_mode"), 18),
+            sig.signing_mode
+        )
+        .into_diagnostic()?;
         if let Some(ref auth) = sig.authority {
-            writeln!(out, "Authority:        {auth}").into_diagnostic()?;
+            writeln!(
+                out,
+                "{}{auth}",
+                pad_display(cli_tr("cli.doctor.authority"), 18)
+            )
+            .into_diagnostic()?;
         }
         if let Some(ref team) = sig.team_id {
-            writeln!(out, "Team ID:          {team}").into_diagnostic()?;
+            writeln!(
+                out,
+                "{}{team}",
+                pad_display(cli_tr("cli.doctor.team_id"), 18)
+            )
+            .into_diagnostic()?;
         }
         if let Some(ref sha1) = sig.cert_sha1 {
-            writeln!(out, "Cert SHA-1:       {sha1}").into_diagnostic()?;
+            writeln!(
+                out,
+                "{}{sha1}",
+                pad_display(cli_tr("cli.doctor.cert_sha1"), 18)
+            )
+            .into_diagnostic()?;
         }
         if let Some(ref dr) = sig.designated_requirement {
-            writeln!(out, "Designated Req:   {dr}").into_diagnostic()?;
+            writeln!(
+                out,
+                "{}{dr}",
+                pad_display(cli_tr("cli.doctor.designated_req"), 18)
+            )
+            .into_diagnostic()?;
         }
         writeln!(
             out,
-            "tcc_persists_across_updates: {}",
-            sig.tcc_persists_across_updates
+            "{}",
+            cli_tr_fmt(
+                "cli.doctor.tcc_persists",
+                &[("value", &sig.tcc_persists_across_updates.to_string())],
+            )
         )
         .into_diagnostic()?;
     }

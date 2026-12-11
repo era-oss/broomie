@@ -2,9 +2,25 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use broomie_cleaners::CleanerCategory;
-pub use broomie_i18n::Language;
-use broomie_platform::StandardPaths;
+use broomie_platform::{KeychainBackend, OsKeychainBackend, PlatformError, StandardPaths};
+pub use broomie_platform::{Language, detect_system_language};
 use serde::{Deserialize, Serialize};
+
+/// Keychain service identifier used for persisted API credentials.
+pub const BROOMIE_KEYCHAIN_SERVICE: &str = "broomie";
+/// Keychain account identifier for the VirusTotal v3 API key.
+pub const KEYCHAIN_ACCOUNT_VIRUSTOTAL: &str = "virustotal_api_key";
+/// Keychain account identifier for the opt-in BYOK AI explainer API key.
+pub const KEYCHAIN_ACCOUNT_EXPLAINER_BYOK: &str = "explainer_byok_api_key";
+/// Keychain account identifier for the daemon-hosted Prometheus Bearer token.
+pub const KEYCHAIN_ACCOUNT_PROMETHEUS_BEARER: &str = "prometheus_bearer_token";
+/// Keychain account identifier for the opt-in OTLP/HTTP exporter auth header value.
+pub const KEYCHAIN_ACCOUNT_OTLP_AUTH_TOKEN: &str = "otlp_auth_token";
+
+/// Default environment variable consulted for the Prometheus Bearer token when unset in Keychain.
+pub const DEFAULT_PROMETHEUS_BEARER_ENV: &str = "BROOMIE_PROMETHEUS_BEARER_TOKEN";
+/// Default environment variable consulted for the OTLP/HTTP auth token when unset in Keychain.
+pub const DEFAULT_OTLP_AUTH_ENV: &str = "BROOMIE_OTLP_AUTH_TOKEN";
 
 use crate::error::BroomieError;
 
@@ -312,8 +328,8 @@ pub struct BroomieConfig {
     /// Whether closing the desktop GUI window minimizes to the system tray instead of quitting.
     #[serde(default)]
     pub minimize_to_tray: bool,
-    /// Opt-in VirusTotal API v3 key for manual SHA-256 hash lookups (never logged in diagnostics).
-    #[serde(default)]
+    /// Opt-in VirusTotal API v3 key for manual SHA-256 hash lookups (stored in OS keychain; never written to `config.toml` or logged in diagnostics).
+    #[serde(default, skip_serializing)]
     pub virustotal_api_key: Option<String>,
     /// Package names (`"ripgrep"`) or scoped specs (`"brew:ripgrep"`) pinned from universal upgrades.
     #[serde(default)]
@@ -393,8 +409,8 @@ pub struct BroomieConfig {
     /// Optional local Ollama HTTP endpoint for plain-English AI fallback.
     #[serde(default)]
     pub explainer_ollama_endpoint: Option<String>,
-    /// Optional BYOK OpenAI-compatible API key for plain-English AI fallback.
-    #[serde(default)]
+    /// Optional BYOK OpenAI-compatible API key for plain-English AI fallback (stored in OS keychain; never written to `config.toml`).
+    #[serde(default, skip_serializing)]
     pub explainer_byok_api_key: Option<String>,
     /// Optional local NSRL `BNSRLB01` Bloom filter path for skipping known-good files in recovery.
     #[serde(default)]
@@ -405,6 +421,201 @@ pub struct BroomieConfig {
     /// Optional opt-in Prometheus `/metrics` HTTP bind address (e.g. `":9100"` -> `127.0.0.1:9100`).
     #[serde(default)]
     pub prometheus_bind: Option<String>,
+    /// Opt-in outbound push notification sinks for daemon triggers, sentinel, SMART pre-fail, and job alerts.
+    #[serde(default)]
+    pub alert_sinks: Vec<broomie_monitor::AlertSinkConfig>,
+    /// Explicit private/loopback/Tailscale CIDRs allowed for LAN homelab alert sinks (empty = strict public-only SSRF blocking).
+    #[serde(default)]
+    pub allowed_private_cidrs: Vec<String>,
+    /// Policy governing unified pre-mutation copy-on-write / volume snapshots before mutations.
+    #[serde(default)]
+    pub pre_mutation_policy: crate::pre_mutation::PreMutationSnapshotPolicy,
+    /// Multi-protocol BYOK and local LLM profile settings (API keys stored strictly in OS keychain).
+    #[serde(default)]
+    pub llm: crate::llm::LlmConfig,
+    /// Release stream checked by self-update discovery (`Stable` vs `Beta`).
+    #[serde(default)]
+    pub update_channel: crate::update::UpdateChannel,
+    /// Two-Tier coding agent workspace quota policy (default: generate signed proposal + alert, zero auto-delete).
+    #[serde(default)]
+    pub agent_quota_policy: broomie_monitor::AgentQuotaPolicy,
+    /// Enable background Agent Quota Guard checks during `--headless` daemon ticks (`true` by default).
+    #[serde(default = "default_true")]
+    pub agent_quota_guard_enabled: bool,
+    /// Daemon-hosted authenticated Prometheus `/metrics` configuration (`enabled: false` by default).
+    #[serde(default)]
+    pub prometheus: PrometheusDaemonConfig,
+    /// Opt-in OTLP/HTTP JSON metrics exporter configuration (`enabled: false` by default).
+    #[serde(default)]
+    pub otlp: OtlpDaemonConfig,
+    /// Optional explicit path to `fleet.toml` (defaults to `~/.config/broomie/fleet.toml`).
+    #[serde(default)]
+    pub fleet_inventory_path: Option<PathBuf>,
+}
+
+fn default_prometheus_daemon_bind() -> String {
+    "127.0.0.1:9464".to_string()
+}
+
+fn default_otlp_service_name() -> String {
+    "broomie-monitor".to_string()
+}
+
+fn default_otlp_push_interval_secs() -> u64 {
+    60
+}
+
+/// Configuration for the daemon-hosted read-only Prometheus `/metrics` server (`M4`).
+///
+/// Bearer tokens are NEVER stored in `config.toml` or logged; they are resolved strictly from
+/// environment variables or the OS keychain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrometheusDaemonConfig {
+    /// Master enable switch (`false` by default).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Bind address specification (default `"127.0.0.1:9464"`).
+    #[serde(default = "default_prometheus_daemon_bind")]
+    pub bind: String,
+    /// Rejects non-loopback binds unless a non-empty Bearer token is resolved (`true` by default).
+    #[serde(default = "default_true")]
+    pub require_auth_on_non_loopback: bool,
+    /// Optional environment variable name holding the Bearer token (defaults to `BROOMIE_PROMETHEUS_BEARER_TOKEN`).
+    #[serde(default)]
+    pub bearer_token_env: Option<String>,
+}
+
+impl Default for PrometheusDaemonConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind: default_prometheus_daemon_bind(),
+            require_auth_on_non_loopback: true,
+            bearer_token_env: None,
+        }
+    }
+}
+
+impl PrometheusDaemonConfig {
+    /// Resolves the Prometheus Bearer token from env var or OS keychain (never plaintext config).
+    #[must_use]
+    pub fn resolve_bearer_token(
+        &self,
+        keychain: &dyn KeychainBackend,
+    ) -> Option<broomie_monitor::ZeroizingString> {
+        let env_name = self
+            .bearer_token_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_PROMETHEUS_BEARER_ENV);
+        if let Ok(val) = std::env::var(env_name)
+            && !val.trim().is_empty()
+        {
+            return Some(broomie_monitor::ZeroizingString::new(
+                val.trim().to_string(),
+            ));
+        }
+        if keychain.is_available()
+            && let Ok(Some(secret)) =
+                keychain.get_secret(BROOMIE_KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT_PROMETHEUS_BEARER)
+            && !secret.trim().is_empty()
+        {
+            return Some(broomie_monitor::ZeroizingString::new(
+                secret.trim().to_string(),
+            ));
+        }
+        None
+    }
+}
+
+/// Configuration for the opt-in OTLP/HTTP JSON metrics pusher (`M4`).
+///
+/// Strictly disabled by default (`enabled: false`), performing zero network requests unless
+/// explicitly opted in. Auth tokens are read from env or OS keychain, never serialized to TOML.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OtlpDaemonConfig {
+    /// Master opt-in switch (`false` by default).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Full OTLP/HTTP metrics endpoint URL (e.g. `"https://otel.example.com/v1/metrics"`).
+    #[serde(default)]
+    pub endpoint: String,
+    /// `service.name` resource attribute (`"broomie-monitor"` by default).
+    #[serde(default = "default_otlp_service_name")]
+    pub service_name: String,
+    /// Require `https://` URLs (`true` by default).
+    #[serde(default = "default_true")]
+    pub https_only: bool,
+    /// Explicit private/loopback/Tailscale CIDRs allowed for homelab OTLP collectors.
+    #[serde(default)]
+    pub allowed_private_cidrs: Vec<String>,
+    /// Periodic push cadence in seconds when running in `--headless` daemon mode (default `60`).
+    #[serde(default = "default_otlp_push_interval_secs")]
+    pub push_interval_secs: u64,
+    /// Optional auth header name (e.g. `"Authorization"` or `"X-API-Key"`).
+    #[serde(default)]
+    pub auth_header_name: Option<String>,
+    /// Optional env var name holding the OTLP auth token (defaults to `BROOMIE_OTLP_AUTH_TOKEN`).
+    #[serde(default)]
+    pub auth_token_env: Option<String>,
+}
+
+impl Default for OtlpDaemonConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            endpoint: String::new(),
+            service_name: default_otlp_service_name(),
+            https_only: true,
+            allowed_private_cidrs: Vec::new(),
+            push_interval_secs: default_otlp_push_interval_secs(),
+            auth_header_name: None,
+            auth_token_env: None,
+        }
+    }
+}
+
+impl OtlpDaemonConfig {
+    /// Resolves the optional OTLP auth header from env var or OS keychain (never plaintext config).
+    #[cfg(feature = "http-client")]
+    #[must_use]
+    pub fn resolve_auth_header(
+        &self,
+        keychain: &dyn KeychainBackend,
+    ) -> Option<broomie_monitor::OtlpHeader> {
+        let header_name = self
+            .auth_header_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Authorization");
+        let env_name = self
+            .auth_token_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_OTLP_AUTH_ENV);
+        if let Ok(val) = std::env::var(env_name)
+            && !val.trim().is_empty()
+        {
+            return Some(broomie_monitor::OtlpHeader::new(
+                header_name,
+                val.trim().to_string(),
+            ));
+        }
+        if keychain.is_available()
+            && let Ok(Some(secret)) =
+                keychain.get_secret(BROOMIE_KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT_OTLP_AUTH_TOKEN)
+            && !secret.trim().is_empty()
+        {
+            return Some(broomie_monitor::OtlpHeader::new(
+                header_name,
+                secret.trim().to_string(),
+            ));
+        }
+        None
+    }
 }
 
 fn default_keep_latest_sdk_count() -> usize {
@@ -508,6 +719,19 @@ impl std::fmt::Debug for BroomieConfig {
                 &self.ddrescue_thermal_pause_celsius,
             )
             .field("prometheus_bind", &self.prometheus_bind)
+            .field(
+                "alert_sinks",
+                &format!("[{} configured sink(s)]", self.alert_sinks.len()),
+            )
+            .field("allowed_private_cidrs", &self.allowed_private_cidrs)
+            .field("pre_mutation_policy", &self.pre_mutation_policy)
+            .field("llm", &self.llm)
+            .field("update_channel", &self.update_channel)
+            .field("agent_quota_policy", &self.agent_quota_policy)
+            .field("agent_quota_guard_enabled", &self.agent_quota_guard_enabled)
+            .field("prometheus", &self.prometheus)
+            .field("otlp", &self.otlp)
+            .field("fleet_inventory_path", &self.fleet_inventory_path)
             .finish()
     }
 }
@@ -563,11 +787,30 @@ impl Default for BroomieConfig {
             nsrl_bloom_path: None,
             ddrescue_thermal_pause_celsius: None,
             prometheus_bind: None,
+            alert_sinks: Vec::new(),
+            allowed_private_cidrs: Vec::new(),
+            pre_mutation_policy: crate::pre_mutation::PreMutationSnapshotPolicy::default(),
+            llm: crate::llm::LlmConfig::default(),
+            update_channel: crate::update::UpdateChannel::default(),
+            agent_quota_policy: broomie_monitor::AgentQuotaPolicy::default(),
+            agent_quota_guard_enabled: true,
+            prometheus: PrometheusDaemonConfig::default(),
+            otlp: OtlpDaemonConfig::default(),
+            fleet_inventory_path: None,
         }
     }
 }
 
 impl BroomieConfig {
+    /// Returns default configuration with [`Self::lang`] initialized from the host OS/environment locale.
+    #[must_use]
+    pub fn default_with_detected_language() -> Self {
+        Self {
+            lang: detect_system_language(),
+            ..Self::default()
+        }
+    }
+
     /// Ensures newly introduced built-in hygiene presets (such as `dev-cache-sweep`) are present
     /// in legacy configs loaded from older Broomie versions without altering custom test lists.
     pub fn ensure_builtin_hygiene_profiles(&mut self) {
@@ -606,38 +849,165 @@ impl BroomieConfig {
     /// symlinks, or invalid TOML) so a corrupt configuration never silently drops user `excludes`
     /// or `whitelist_domains`.
     pub fn load_from(path: &std::path::Path) -> Result<Self, BroomieError> {
+        Self::load_from_with_keychain(path, &UnavailableKeychainBackend, false)
+    }
+
+    /// Loads configuration from `path` using an explicit [`KeychainBackend`], automatically
+    /// migrating legacy plaintext API secrets out of `config.toml` into the keychain when
+    /// `allow_migration_write` is `true` (creating a `0o600` backup and scrubbing `config.toml`).
+    pub fn load_from_with_keychain(
+        path: &std::path::Path,
+        keychain: &dyn KeychainBackend,
+        allow_migration_write: bool,
+    ) -> Result<Self, BroomieError> {
+        Self::load_from_with_keychain_and_locale(
+            path,
+            keychain,
+            allow_migration_write,
+            detect_system_language,
+        )
+    }
+
+    fn load_from_with_keychain_and_locale<F>(
+        path: &std::path::Path,
+        keychain: &dyn KeychainBackend,
+        allow_migration_write: bool,
+        detect_locale: F,
+    ) -> Result<Self, BroomieError>
+    where
+        F: FnOnce() -> Language,
+    {
         match std::fs::symlink_metadata(path) {
             Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let mut cfg = Self {
+                    lang: detect_locale(),
+                    ..Self::default()
+                };
+                hydrate_secrets_from_keychain(&mut cfg, keychain);
+                return Ok(cfg);
+            }
             Err(err) => return Err(BroomieError::Io(err)),
         }
         let content = std::fs::read_to_string(path)?;
         let mut cfg: Self = toml::from_str(&content)?;
         cfg.ensure_builtin_hygiene_profiles();
+
+        let raw_table = toml::from_str::<toml::Table>(&content).ok();
+        if !raw_table.as_ref().is_some_and(|t| t.contains_key("lang")) {
+            cfg.lang = detect_locale();
+        }
+
+        let legacy_vt = normalized_secret_opt(cfg.virustotal_api_key.as_deref());
+        let legacy_byok = normalized_secret_opt(cfg.explainer_byok_api_key.as_deref());
+        let raw_has_secret_keys = raw_table.as_ref().is_some_and(|table| {
+            table.contains_key(KEYCHAIN_ACCOUNT_VIRUSTOTAL)
+                || table.contains_key(KEYCHAIN_ACCOUNT_EXPLAINER_BYOK)
+        });
+
+        if allow_migration_write && (legacy_vt.is_some() || legacy_byok.is_some()) {
+            if keychain.is_available() {
+                match migrate_legacy_secrets_to_keychain(
+                    keychain,
+                    legacy_vt.as_deref(),
+                    legacy_byok.as_deref(),
+                ) {
+                    Ok(()) => {
+                        if let Err(err) = backup_and_scrub_config_toml(path, &content, &cfg) {
+                            tracing::warn!(
+                                ?path,
+                                %err,
+                                "secrets migrated to OS keychain, but failed scrubbing legacy config.toml"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            ?path,
+                            %err,
+                            "OS keychain unavailable or failed while migrating config.toml secrets; preserving legacy config.toml"
+                        );
+                    }
+                }
+            } else {
+                tracing::debug!(
+                    ?path,
+                    "OS keychain unavailable during startup; keeping legacy config.toml secrets until keychain becomes available"
+                );
+            }
+        } else if allow_migration_write
+            && raw_has_secret_keys
+            && let Err(err) = backup_and_scrub_config_toml(path, &content, &cfg)
+        {
+            tracing::debug!(?path, %err, "failed scrubbing empty secret fields from config.toml");
+        }
+
+        cfg.virustotal_api_key = legacy_vt;
+        cfg.explainer_byok_api_key = legacy_byok;
+        hydrate_secrets_from_keychain(&mut cfg, keychain);
+        if let Err(err) =
+            crate::llm::migrate_legacy_explainer_to_llm(&mut cfg, keychain, allow_migration_write)
+        {
+            tracing::debug!(%err, "failed migrating legacy explainer configuration to llm profiles");
+        }
         Ok(cfg)
     }
 
-    /// Loads configuration from `paths.broomie_config_path()`, or returns defaults if absent.
+    /// Loads configuration from `paths.broomie_config_path()`, performing 1-time secret migration
+    /// into [`OsKeychainBackend`] on real user home directories.
     pub fn load_or_default(paths: &StandardPaths) -> Result<Self, BroomieError> {
-        Self::load_from(&paths.broomie_config_path())
+        Self::load_or_default_with_access(paths, true)
     }
 
-    /// Persists this configuration to `paths.broomie_config_path()` atomically via temp file + rename.
-    pub fn save(&self, paths: &StandardPaths) -> Result<(), BroomieError> {
-        use std::io::Write;
+    /// Loads configuration from `paths.broomie_config_path()` without modifying `config.toml`
+    /// or creating backups (strictly safe for read-only / MCP startup).
+    pub fn load_or_default_read_only(paths: &StandardPaths) -> Result<Self, BroomieError> {
+        Self::load_or_default_with_access(paths, false)
+    }
 
+    fn load_or_default_with_access(
+        paths: &StandardPaths,
+        allow_migration_write: bool,
+    ) -> Result<Self, BroomieError> {
         let cfg_path = paths.broomie_config_path();
-        let parent = cfg_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."));
-        std::fs::create_dir_all(parent)?;
-        let serialized = toml::to_string_pretty(self)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-        tmp.write_all(serialized.as_bytes())?;
-        tmp.as_file().sync_all()?;
-        tmp.persist(&cfg_path).map_err(|e| e.error)?;
-        Ok(())
+        if paths.is_real_home() {
+            Self::load_from_with_keychain(&cfg_path, &OsKeychainBackend, allow_migration_write)
+        } else {
+            Self::load_from_with_keychain(&cfg_path, &UnavailableKeychainBackend, false)
+        }
+    }
+
+    /// Persists this configuration to `paths.broomie_config_path()` atomically via temp file + rename
+    /// (with API keys scrubbed from `config.toml` and synced to [`OsKeychainBackend`] on real homes).
+    pub fn save(&self, paths: &StandardPaths) -> Result<(), BroomieError> {
+        if paths.is_real_home()
+            && let Err(err) = sync_secrets_to_keychain(&OsKeychainBackend, self)
+        {
+            match err {
+                PlatformError::Unsupported(_) => {
+                    tracing::debug!(%err, "OS keychain unavailable during config save; skipping secret store");
+                }
+                other => {
+                    tracing::warn!(%other, "failed syncing API secrets to OS keychain during config save");
+                }
+            }
+        }
+        write_config_toml_atomic(&paths.broomie_config_path(), self)
+    }
+
+    /// Persists configuration to `paths.broomie_config_path()` (scrubbed of plaintext API keys)
+    /// while storing or clearing `virustotal_api_key` and `explainer_byok_api_key` in `keychain`.
+    pub fn save_with_keychain(
+        &self,
+        paths: &StandardPaths,
+        keychain: &dyn KeychainBackend,
+    ) -> Result<(), BroomieError> {
+        if keychain.is_available() {
+            sync_secrets_to_keychain(keychain, self).map_err(|err| {
+                BroomieError::Other(format!("keychain secret save failed: {err}"))
+            })?;
+        }
+        write_config_toml_atomic(&paths.broomie_config_path(), self)
     }
 
     /// Returns `true` when `version` matches [`Self::skipped_update_version`] (ignoring leading `v`).
@@ -650,6 +1020,207 @@ impl BroomieConfig {
                 .as_deref()
                 .is_some_and(|s| crate::update::strip_v_prefix(s).eq_ignore_ascii_case(norm))
     }
+}
+
+struct UnavailableKeychainBackend;
+
+impl KeychainBackend for UnavailableKeychainBackend {
+    fn backend_name(&self) -> &'static str {
+        "unavailable"
+    }
+
+    fn is_available(&self) -> bool {
+        false
+    }
+
+    fn get_secret(
+        &self,
+        _service: &str,
+        _key: &str,
+    ) -> Result<Option<zeroize::Zeroizing<String>>, PlatformError> {
+        Ok(None)
+    }
+
+    fn set_secret(&self, _service: &str, _key: &str, _value: &str) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported(
+            "OS keychain backend disabled for this operation".to_string(),
+        ))
+    }
+
+    fn delete_secret(&self, _service: &str, _key: &str) -> Result<bool, PlatformError> {
+        Ok(false)
+    }
+}
+
+fn normalized_secret_opt(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn hydrate_secrets_from_keychain(cfg: &mut BroomieConfig, keychain: &dyn KeychainBackend) {
+    if !keychain.is_available() {
+        return;
+    }
+    if cfg.virustotal_api_key.is_none() {
+        match keychain.get_secret(BROOMIE_KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT_VIRUSTOTAL) {
+            Ok(Some(secret)) => {
+                cfg.virustotal_api_key = normalized_secret_opt(Some(secret.as_str()))
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::debug!(%err, "failed reading virustotal_api_key from OS keychain");
+            }
+        }
+    }
+    if cfg.explainer_byok_api_key.is_none() {
+        match keychain.get_secret(BROOMIE_KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT_EXPLAINER_BYOK) {
+            Ok(Some(secret)) => {
+                cfg.explainer_byok_api_key = normalized_secret_opt(Some(secret.as_str()));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::debug!(%err, "failed reading explainer_byok_api_key from OS keychain");
+            }
+        }
+    }
+}
+
+fn migrate_legacy_secrets_to_keychain(
+    keychain: &dyn KeychainBackend,
+    vt_key: Option<&str>,
+    byok_key: Option<&str>,
+) -> Result<(), PlatformError> {
+    if let Some(vt) = vt_key {
+        keychain.set_secret(BROOMIE_KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT_VIRUSTOTAL, vt)?;
+    }
+    if let Some(byok) = byok_key {
+        keychain.set_secret(
+            BROOMIE_KEYCHAIN_SERVICE,
+            KEYCHAIN_ACCOUNT_EXPLAINER_BYOK,
+            byok,
+        )?;
+    }
+    Ok(())
+}
+
+fn sync_secrets_to_keychain(
+    keychain: &dyn KeychainBackend,
+    cfg: &BroomieConfig,
+) -> Result<(), PlatformError> {
+    if !keychain.is_available() {
+        return Ok(());
+    }
+    match normalized_secret_opt(cfg.virustotal_api_key.as_deref()) {
+        Some(val) => {
+            keychain.set_secret(BROOMIE_KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT_VIRUSTOTAL, &val)?;
+        }
+        None => {
+            let _ =
+                keychain.delete_secret(BROOMIE_KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT_VIRUSTOTAL)?;
+        }
+    }
+    match normalized_secret_opt(cfg.explainer_byok_api_key.as_deref()) {
+        Some(val) => {
+            keychain.set_secret(
+                BROOMIE_KEYCHAIN_SERVICE,
+                KEYCHAIN_ACCOUNT_EXPLAINER_BYOK,
+                &val,
+            )?;
+        }
+        None => {
+            let _ = keychain
+                .delete_secret(BROOMIE_KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT_EXPLAINER_BYOK)?;
+        }
+    }
+    if let Some(val) = normalized_secret_opt(cfg.explainer_byok_api_key.as_deref())
+        && let Ok(acct) =
+            crate::llm::llm_profile_keychain_account(crate::llm::LEGACY_OPENAI_PROFILE_ID)
+    {
+        keychain.set_secret(BROOMIE_KEYCHAIN_SERVICE, &acct, &val)?;
+    }
+    Ok(())
+}
+
+fn backup_and_scrub_config_toml(
+    cfg_path: &std::path::Path,
+    raw_content: &str,
+    cfg: &BroomieConfig,
+) -> Result<(), BroomieError> {
+    use std::io::Write;
+
+    let parent = cfg_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let file_name = cfg_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "config.toml".to_string());
+
+    let mut attempt = 0u32;
+    let mut backup_file = loop {
+        let candidate_name = if attempt == 0 {
+            format!("{file_name}.bak.{ts}")
+        } else {
+            format!("{file_name}.bak.{ts}.{attempt}")
+        };
+        let candidate = parent.join(candidate_name);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => break file,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempt < 100 => {
+                attempt += 1;
+            }
+            Err(err) => return Err(BroomieError::Io(err)),
+        }
+    };
+    backup_file.write_all(raw_content.as_bytes())?;
+    backup_file.sync_all()?;
+    drop(backup_file);
+
+    write_config_toml_atomic(cfg_path, cfg)
+}
+
+fn write_config_toml_atomic(
+    cfg_path: &std::path::Path,
+    cfg: &BroomieConfig,
+) -> Result<(), BroomieError> {
+    use std::io::Write;
+
+    if let Ok(meta) = std::fs::symlink_metadata(cfg_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(BroomieError::Other(format!(
+            "refusing to write config through symlink {}",
+            cfg_path.display()
+        )));
+    }
+    let parent = cfg_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let serialized = toml::to_string_pretty(cfg)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600))?;
+    }
+    tmp.write_all(serialized.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(cfg_path).map_err(|e| e.error)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -681,5 +1252,225 @@ mod tests {
 
         cfg.ui_mode = cfg.ui_mode.toggle();
         assert_eq!(cfg.ui_mode, UiMode::Standard);
+    }
+
+    #[test]
+    fn keychain_migration_moves_legacy_secrets_creates_backup_and_scrubs_toml() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg_path = tmp.path().join("config.toml");
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let legacy_toml = concat!(
+            "idle_days = 14\n",
+            "virustotal_api_key = \"vt-legacy-secret-123\"\n",
+            "explainer_byok_api_key = \"sk-byok-legacy-456\"\n",
+        );
+        std::fs::write(&cfg_path, legacy_toml).expect("write legacy config");
+
+        let keychain = broomie_platform::MockKeychainBackend::new();
+
+        // Read-only load must NOT modify config.toml or create backups or write to keychain.
+        let ro_cfg = BroomieConfig::load_from_with_keychain(&cfg_path, &keychain, false)
+            .expect("read-only load");
+        assert_eq!(
+            ro_cfg.virustotal_api_key.as_deref(),
+            Some("vt-legacy-secret-123")
+        );
+        assert_eq!(
+            ro_cfg.explainer_byok_api_key.as_deref(),
+            Some("sk-byok-legacy-456")
+        );
+        assert_eq!(
+            keychain
+                .get_secret(BROOMIE_KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT_VIRUSTOTAL)
+                .expect("read mock keychain"),
+            None
+        );
+
+        // Writable load performs 1-time migration into keychain, creates backup, and scrubs TOML.
+        let rw_cfg = BroomieConfig::load_from_with_keychain(&cfg_path, &keychain, true)
+            .expect("writable migration load");
+        assert_eq!(rw_cfg.idle_days, 14);
+        assert_eq!(
+            rw_cfg.virustotal_api_key.as_deref(),
+            Some("vt-legacy-secret-123")
+        );
+        assert_eq!(
+            rw_cfg.explainer_byok_api_key.as_deref(),
+            Some("sk-byok-legacy-456")
+        );
+
+        assert_eq!(
+            keychain
+                .get_secret(BROOMIE_KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT_VIRUSTOTAL)
+                .expect("vt secret")
+                .as_deref()
+                .map(|z| z.as_str()),
+            Some("vt-legacy-secret-123")
+        );
+        assert_eq!(
+            keychain
+                .get_secret(BROOMIE_KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT_EXPLAINER_BYOK)
+                .expect("byok secret")
+                .as_deref()
+                .map(|z| z.as_str()),
+            Some("sk-byok-legacy-456")
+        );
+
+        let scrubbed = std::fs::read_to_string(&cfg_path).expect("read scrubbed config");
+        assert!(!scrubbed.contains("vt-legacy-secret-123"));
+        assert!(!scrubbed.contains("sk-byok-legacy-456"));
+        assert!(!scrubbed.contains("virustotal_api_key"));
+        assert!(!scrubbed.contains("explainer_byok_api_key"));
+
+        let backup_files: Vec<_> = std::fs::read_dir(tmp.path())
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("config.toml.bak.")
+            })
+            .collect();
+        assert_eq!(backup_files.len(), 1);
+        let backup_content = std::fs::read_to_string(backup_files[0].path()).expect("read backup");
+        assert_eq!(backup_content, legacy_toml);
+
+        // Subsequent load hydrates transparently from keychain.
+        let reloaded = BroomieConfig::load_from_with_keychain(&cfg_path, &keychain, true)
+            .expect("reload after scrub");
+        assert_eq!(
+            reloaded.virustotal_api_key.as_deref(),
+            Some("vt-legacy-secret-123")
+        );
+        assert_eq!(
+            reloaded.explainer_byok_api_key.as_deref(),
+            Some("sk-byok-legacy-456")
+        );
+
+        // Updating and clearing via save_with_keychain updates keychain and keeps config.toml scrubbed.
+        let cfg_save_path = paths.broomie_config_path();
+        let mut cleared = reloaded;
+        cleared.virustotal_api_key = None;
+        cleared.explainer_byok_api_key = Some("sk-rotated-789".to_string());
+        cleared
+            .save_with_keychain(&paths, &keychain)
+            .expect("save_with_keychain");
+        assert_eq!(
+            keychain
+                .get_secret(BROOMIE_KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT_VIRUSTOTAL)
+                .expect("vt deleted"),
+            None
+        );
+        assert_eq!(
+            keychain
+                .get_secret(BROOMIE_KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT_EXPLAINER_BYOK)
+                .expect("byok rotated")
+                .as_deref()
+                .map(|z| z.as_str()),
+            Some("sk-rotated-789")
+        );
+        let saved_toml = std::fs::read_to_string(&cfg_save_path).expect("read saved config");
+        assert!(!saved_toml.contains("sk-rotated-789"));
+    }
+
+    #[test]
+    fn unavailable_keychain_preserves_legacy_config_toml_without_data_loss() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg_path = tmp.path().join("config.toml");
+        let legacy_toml = "virustotal_api_key = \"vt-keep-me\"\n";
+        std::fs::write(&cfg_path, legacy_toml).expect("write legacy config");
+
+        let unavailable = broomie_platform::MockKeychainBackend::unavailable();
+        let cfg = BroomieConfig::load_from_with_keychain(&cfg_path, &unavailable, true)
+            .expect("load with unavailable keychain");
+        assert_eq!(cfg.virustotal_api_key.as_deref(), Some("vt-keep-me"));
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).expect("legacy untouched"),
+            legacy_toml
+        );
+    }
+
+    #[test]
+    fn alert_sinks_and_allowed_private_cidrs_parse_and_redact_secrets_in_debug() {
+        let raw_toml = r#"
+allowed_private_cidrs = ["192.168.1.0/24", "100.64.0.0/10"]
+
+[[alert_sinks]]
+kind = "ntfy"
+topic_url = "https://ntfy.home.lan/broomie"
+tags = ["homelab"]
+[alert_sinks.auth]
+kind = "bearer"
+token = "ntfy-super-secret-token"
+
+[[alert_sinks]]
+kind = "generic_webhook"
+url = "https://hooks.home.lan/secret-webhook-path"
+headers = [["Authorization", "Bearer top-secret-header"]]
+"#;
+        let cfg: BroomieConfig = toml::from_str(raw_toml).expect("parse alert sinks toml");
+        assert_eq!(cfg.alert_sinks.len(), 2);
+        assert_eq!(
+            cfg.allowed_private_cidrs,
+            vec!["192.168.1.0/24", "100.64.0.0/10"]
+        );
+
+        let dbg = format!("{cfg:?}");
+        assert!(dbg.contains("[2 configured sink(s)]"));
+        assert!(!dbg.contains("ntfy-super-secret-token"));
+        assert!(!dbg.contains("top-secret-header"));
+        assert!(!dbg.contains("secret-webhook-path"));
+    }
+
+    #[test]
+    fn unset_lang_falls_back_to_detected_locale_while_explicit_lang_and_default_are_preserved() {
+        assert_eq!(BroomieConfig::default().lang, Language::En);
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let unavailable = broomie_platform::MockKeychainBackend::unavailable();
+
+        let missing_path = tmp.path().join("missing.toml");
+        let cfg_missing = BroomieConfig::load_from_with_keychain_and_locale(
+            &missing_path,
+            &unavailable,
+            false,
+            || Language::Vi,
+        )
+        .expect("missing config falls back to detected locale");
+        assert_eq!(cfg_missing.lang, Language::Vi);
+
+        let unset_path = tmp.path().join("unset.toml");
+        std::fs::write(&unset_path, "idle_days = 21\n").expect("write unset config");
+        let cfg_unset = BroomieConfig::load_from_with_keychain_and_locale(
+            &unset_path,
+            &unavailable,
+            false,
+            || Language::Vi,
+        )
+        .expect("unset lang falls back to detected locale");
+        assert_eq!(cfg_unset.idle_days, 21);
+        assert_eq!(cfg_unset.lang, Language::Vi);
+
+        let explicit_en_path = tmp.path().join("explicit_en.toml");
+        std::fs::write(&explicit_en_path, "lang = \"En\"\n").expect("write explicit En");
+        let cfg_explicit_en = BroomieConfig::load_from_with_keychain_and_locale(
+            &explicit_en_path,
+            &unavailable,
+            false,
+            || Language::Vi,
+        )
+        .expect("explicit En preserved despite Vi OS locale");
+        assert_eq!(cfg_explicit_en.lang, Language::En);
+
+        let explicit_vi_path = tmp.path().join("explicit_vi.toml");
+        std::fs::write(&explicit_vi_path, "lang = \"Vi\"\n").expect("write explicit Vi");
+        let cfg_explicit_vi = BroomieConfig::load_from_with_keychain_and_locale(
+            &explicit_vi_path,
+            &unavailable,
+            false,
+            || Language::En,
+        )
+        .expect("explicit Vi preserved despite En OS locale");
+        assert_eq!(cfg_explicit_vi.lang, Language::Vi);
     }
 }

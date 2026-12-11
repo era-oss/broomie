@@ -2,7 +2,7 @@
 
 <img src="../../assets/icons/broomie.svg" width="96" alt="Broomie" />
 
-# Broomie (`v1.0.0 GA`)
+# Broomie (`v1.1.0 GA`)
 
 **Bộ công cụ Rust đa nền tảng để dọn dẹp hệ thống & cache lập trình viên, khôi phục dữ liệu 4 tầng (Giai đoạn A/B/C), giám sát tài nguyên trực tiếp, xử lý tiến trình coding agent treo, phân tích ổ đĩa, tiện ích Homelab và máy chủ MCP chỉ đọc an toàn — đi kèm GUI GPU bản địa, TUI và CLI.**
 
@@ -12,7 +12,7 @@
 [![Rust Edition](https://img.shields.io/badge/rust-Edition%202024-orange)](architecture.md)
 [![Platforms](https://img.shields.io/badge/platforms-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-informational)](#cài-đặt)
 
-[English README](../../README.md) · [Tính năng nổi bật](#tính-năng-nổi-bật-v0100--v100) · [Cài đặt](#cài-đặt) · [Kiến trúc 13 Crate](architecture.md) · [Mô hình An toàn](safety-model.md) · [Tham chiếu CLI](cli-reference.md)
+[English README](../../README.md) · [Tính năng nổi bật](#tính-năng-nổi-bật-v0100--v110) · [Cài đặt](#cài-đặt) · [Kiến trúc 13 Crate](architecture.md) · [Mô hình An toàn](safety-model.md) · [Tham chiếu CLI](cli-reference.md)
 
 </div>
 
@@ -24,10 +24,10 @@ Broomie kết hợp một lõi Rust độc lập giao diện (`broomie-core` tro
 
 | Giao diện | Tệp nhị phân | Công nghệ | Điểm nổi bật |
 | :--- | :--- | :--- | :--- |
-| **Desktop GUI** | `broomie-gui` | `anomalyco/rune` + `rune-kit` | Ứng dụng GPU bản địa · **Kiến trúc 6-Hub** (12 mục + `Nhật ký` ghim cuối, tách biệt hoàn toàn `Dọn dẹp` & `Khôi phục`) · Space Lens 3.0 (4 chế độ xem: `Treemap`, `Sunburst`, `Miller Columns`, `Flat Files`) · Tray Live Popover & Lau màn hình 15s · 8 giao diện · EN/VI |
-| **Terminal UI** | `broomie` | `ratatui` + `crossterm` | **TUI 10 tab + lớp phủ `Nhật ký & Tác vụ`** đồng bộ với 6-Hub IA · Điều hướng Vim & chuột · Đồ thị Unicode Braille · Command Palette (`Ctrl+P`) · 8 giao diện · EN/VI |
+| **Desktop GUI** | `broomie-gui` | `anomalyco/rune` + `rune-kit` | Ứng dụng GPU bản địa · **Kiến trúc 6-Hub** (12 mục + `Nhật ký` ghim cuối, tách biệt hoàn toàn `Dọn dẹp` & `Khôi phục`) · Space Lens 3.0 (4 chế độ xem: `Treemap`, `Sunburst`, `Miller Columns`, `Flat Files`) · Tray Live Popover & Lau màn hình 15s · 8 giao diện · 7 ngôn ngữ (EN/VI/JA/zh-CN/DE/FR/ES) |
+| **Terminal UI** | `broomie` | `ratatui` + `crossterm` | **TUI 10 tab + lớp phủ `Nhật ký & Tác vụ`** đồng bộ với 6-Hub IA · Điều hướng Vim & chuột · Đồ thị Unicode Braille · Command Palette (`Ctrl+P`) · 8 giao diện · 7 ngôn ngữ (EN/VI/JA/zh-CN/DE/FR/ES) |
 | **CLI** | `broomie <lệnh>` | `clap` | Đầy đủ lệnh kịch bản hóa (`care`, `clean --emit-script`, `dev`, `analyze ssh://`, `dupes`, `agents`, `recover`, `vault`, `quarantine`, `secret-run`, `plan`, `smart`, `network`, `upgrade --remote`, `status --prometheus`, `completions`, `manpage`) · `--json` · `--dry-run` |
-| **MCP Server** | `broomie mcp` | stdio JSON-RPC 2.0 | **41 công cụ chỉ đọc tuyệt đối** (`readOnlyHint: true`, `destructiveHint: false`) · Cô lập hoàn toàn khỏi daemon và `broomie-helper` · Không ghi 1 byte nào lên đĩa |
+| **MCP Server** | `broomie mcp` | stdio JSON-RPC 2.0 | **60 công cụ chỉ đọc tuyệt đối** (`readOnlyHint: true`, `destructiveHint: false`) · Cô lập hoàn toàn khỏi daemon và `broomie-helper` · Không ghi 1 byte nào lên đĩa |
 
 ---
 
@@ -39,7 +39,7 @@ Không gian làm việc Rust Edition 2024 (`resolver = "3"`, phiên bản `1.0.0
 - **Tầng 0.5**: `broomie-helper` (daemon tối giản quyền **tùy chọn 100%**, xác thực ngang hàng `SO_PEERCRED`/`LOCAL_PEERCRED` và SDDL Windows, đúng 4 RPC hẹp + `Ping`, hỗ trợ eBPF CO-RE trên Linux với `UserSpaceFallback`).
 - **Tầng 1**: `broomie-cleaners` · `broomie-monitor` · `broomie-analyzer` · `broomie-recovery`.
 - **Tầng 2**: `broomie-core` (`SafetyGuard`, `SignedCleanupProposal`, `DaemonControl`, cầu nối khôi phục, `--emit-script`, di tản khẩn cấp).
-- **Tầng 2.5**: `broomie-i18n` (song ngữ EN/VI đồng bộ 100% khóa cho GUI và TUI).
+- **Tầng 2.5**: `broomie-i18n` (7 ngôn ngữ `EN`/`VI`/`JA`/`zh-CN`/`DE`/`FR`/`ES`, đồng bộ 100% khóa cho GUI, TUI và CLI).
 - **Tầng 3**: `broomie-mcp` · `broomie-tui` · `broomie-gui` · `broomie-cli`.
 
 ### Cấu trúc 6-Hub của `broomie-gui` & 10 Tab của `broomie-tui`
@@ -56,7 +56,7 @@ Không gian làm việc Rust Edition 2024 (`resolver = "3"`, phiên bản `1.0.0
 
 ---
 
-## Tính năng nổi bật (`v0.10.0` – `v1.0.0`)
+## Tính năng nổi bật (`v0.10.0` – `v1.1.0`)
 
 ### Dọn dẹp Thông minh, Dữ liệu Lai & Bảo mật Quy tắc
 - **Smart Care & Dọn dẹp Lai**: Kết hợp mô-đun Rust với quy tắc TOML (`rules/`) và bộ kiểm lỗi **`Winapp2.ini` nghiêm ngặt** (kiểm tra SHA-256 tùy chọn, **không bao giờ** chuyển `RegKey#` thành công cụ dọn registry, chặn mẫu đường dẫn người dùng quá rộng như `C:\Users\*`, `$HOME/*`).
@@ -95,14 +95,15 @@ Không gian làm việc Rust Edition 2024 (`resolver = "3"`, phiên bản `1.0.0
 Mỗi bản phát hành trên GitHub đều kiểm tra hàm băm SHA-256 bắt buộc:
 
 ```bash
-# Linux & macOS — Cài đặt CLI + TUI (broomie) bản v1.0.0 mới nhất
+# Linux & macOS — Cài đặt CLI + TUI (broomie) bản mới nhất
 curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh
 
-# Linux & macOS — Cài đặt cả Desktop GUI (broomie-gui)
+# Linux & macOS — Cài đặt cả Desktop GUI (broomie-gui) hoặc opt-in Helper (broomie-helper)
 curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh -s -- --gui
+curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh -s -- --cli --helper
 
 # Ghim phiên bản cụ thể
-curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh -s -- --version v1.0.0
+curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh -s -- --version v1.1.0
 ```
 
 ```powershell
@@ -147,8 +148,10 @@ cargo build --release -p broomie-gui
 - [Kiến trúc Hệ thống (13 Crate & 6-Hub IA)](architecture.md)
 - [Mô hình An toàn & 7 Điều khoản Anti-Scope](safety-model.md)
 - [Tham chiếu Đầy đủ Dòng lệnh CLI (`broomie`)](cli-reference.md)
-- [Hướng dẫn Máy chủ MCP (41 Công cụ), `broomie-helper` & `secret-run`](mcp-and-helper-guide.md)
+- [Hướng dẫn Máy chủ MCP (60 Công cụ), `broomie-helper` & `secret-run`](mcp-and-helper-guide.md)
 - [Hướng dẫn Khôi phục Dữ liệu (A/B/C) & Tiện ích Homelab](recovery-and-homelab-guide.md)
+- [Benchmark Phát hành & Ma trận Kiểm chứng Đa Hệ điều hành](benchmarks.md)
+- [Hướng dẫn Viết Bộ dọn dẹp (Cleaner) & Quy tắc TOML](writing-a-cleaner.md)
 
 ### Tài liệu Tiếng Anh (`docs/` & Gốc)
 - [English README (`../../README.md`)](../../README.md)

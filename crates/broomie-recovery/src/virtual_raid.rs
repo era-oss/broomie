@@ -146,7 +146,20 @@ pub fn compute_raid6_pq_into(
 // mdadm v1.2 Superblock Parser
 // ---------------------------------------------------------------------------
 
-/// Parsed `mdadm` v1.2 metadata superblock (offset `4096` on member devices).
+/// `mdadm` superblock format version detected on a member disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MdadmSuperblockVersion {
+    /// Legacy v0.90 superblock near end of disk (`(len & !65535) - 65536`).
+    V0_90,
+    /// v1.0 superblock near end of disk (`(len - 8192) & !4095`).
+    V1_0,
+    /// v1.1 superblock at offset `0`.
+    V1_1,
+    /// v1.2 superblock at offset `4096`.
+    V1_2,
+}
+
+/// Parsed `mdadm` v1.2 (or v0.90/v1.0/v1.1) metadata superblock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MdadmV12Superblock {
     /// Superblock magic (`0xA92B_4EFC`).
@@ -183,27 +196,60 @@ pub struct MdadmV12Superblock {
     pub raid10_copies: u32,
 }
 
-/// Parses an `mdadm` v1.2 superblock either from a slice starting directly at the superblock
-/// (`buf[0..4] == 0xA92B_4EFC` LE) or from a disk prefix slice (`buf[4096..4100] == 0xA92B_4EFC`).
-pub fn parse_mdadm_v12_superblock(buf: &[u8]) -> Result<MdadmV12Superblock, RecoveryError> {
-    let sb = if buf.len() >= MDADM_V12_MIN_LEN
-        && u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) == MDADM_V12_MAGIC
-    {
-        buf
-    } else if buf.len() >= (MDADM_V12_OFFSET as usize) + MDADM_V12_MIN_LEN
-        && u32::from_le_bytes([
-            buf[MDADM_V12_OFFSET as usize],
-            buf[MDADM_V12_OFFSET as usize + 1],
-            buf[MDADM_V12_OFFSET as usize + 2],
-            buf[MDADM_V12_OFFSET as usize + 3],
-        ]) == MDADM_V12_MAGIC
-    {
-        &buf[MDADM_V12_OFFSET as usize..]
-    } else {
-        return Err(RecoveryError::InvalidFormat(
-            "mdadm v1.2 magic 0xA92B4EFC not found at offset 0 or 4096".to_string(),
-        ));
+fn decode_mdadm_level_and_layout(
+    raw_level: i32,
+    raw_layout: i32,
+) -> Result<(VirtualRaidLevel, VirtualRaidLayout, u32), RecoveryError> {
+    let level = match raw_level {
+        0 => VirtualRaidLevel::Raid0,
+        1 => VirtualRaidLevel::Raid1,
+        5 => VirtualRaidLevel::Raid5,
+        6 => VirtualRaidLevel::Raid6,
+        10 => VirtualRaidLevel::Raid10,
+        other => {
+            return Err(RecoveryError::UnsupportedFilesystem(format!(
+                "unsupported mdadm RAID level {other}"
+            )));
+        }
     };
+
+    let (layout, raid10_copies) = match level {
+        VirtualRaidLevel::Raid5 | VirtualRaidLevel::Raid6 => {
+            let l = match raw_layout {
+                0 => VirtualRaidLayout::LeftAsymmetric,
+                1 => VirtualRaidLayout::RightAsymmetric,
+                2 => VirtualRaidLayout::LeftSymmetric,
+                3 => VirtualRaidLayout::RightSymmetric,
+                _ => VirtualRaidLayout::LeftSymmetric,
+            };
+            (l, 2)
+        }
+        VirtualRaidLevel::Raid10 => {
+            let near_copies = (raw_layout & 0xFF).max(0) as u32;
+            let far_copies = ((raw_layout >> 8) & 0xFF).max(0) as u32;
+            if (raw_layout & 0x1_0000) != 0 {
+                let copies = far_copies.max(near_copies).max(2);
+                (VirtualRaidLayout::Raid10Offset, copies)
+            } else if far_copies > 1 {
+                (VirtualRaidLayout::Raid10Far, far_copies)
+            } else {
+                (VirtualRaidLayout::Raid10Near, near_copies.max(2))
+            }
+        }
+        VirtualRaidLevel::Raid0 | VirtualRaidLevel::Raid1 => (VirtualRaidLayout::LeftSymmetric, 2),
+    };
+
+    Ok((level, layout, raid10_copies))
+}
+
+/// Parses an `mdadm` v1.x (v1.0, v1.1, or v1.2) superblock directly from `sb` (`sb[0..4] ==
+/// 0xA92B_4EFC` LE).
+pub fn parse_mdadm_v1_superblock_slice(sb: &[u8]) -> Result<MdadmV12Superblock, RecoveryError> {
+    if sb.len() < MDADM_V12_MIN_LEN || le_u32(sb, 0) != MDADM_V12_MAGIC {
+        return Err(RecoveryError::InvalidFormat(
+            "mdadm v1.x magic 0xA92B4EFC not found".to_string(),
+        ));
+    }
 
     let major_version = le_u32(sb, 4);
     if major_version != 1 {
@@ -233,47 +279,7 @@ pub fn parse_mdadm_v12_superblock(buf: &[u8]) -> Result<MdadmV12Superblock, Reco
     let dev_number = le_u32(sb, 160);
     let max_dev = le_u32(sb, 192);
 
-    let level = match raw_level {
-        0 => VirtualRaidLevel::Raid0,
-        1 => VirtualRaidLevel::Raid1,
-        5 => VirtualRaidLevel::Raid5,
-        6 => VirtualRaidLevel::Raid6,
-        10 => VirtualRaidLevel::Raid10,
-        other => {
-            return Err(RecoveryError::UnsupportedFilesystem(format!(
-                "unsupported mdadm RAID level {other}"
-            )));
-        }
-    };
-
-    let (layout, raid10_copies) = match level {
-        VirtualRaidLevel::Raid5 | VirtualRaidLevel::Raid6 => {
-            let l = match raw_layout {
-                0 => VirtualRaidLayout::LeftAsymmetric,
-                1 => VirtualRaidLayout::RightAsymmetric,
-                2 => VirtualRaidLayout::LeftSymmetric,
-                3 => VirtualRaidLayout::RightSymmetric,
-                _ => VirtualRaidLayout::LeftSymmetric,
-            };
-            (l, 2)
-        }
-        VirtualRaidLevel::Raid10 => {
-            if (raw_layout & 0x1_0000) != 0 {
-                return Err(RecoveryError::UnsupportedFilesystem(
-                    "mdadm RAID-10 offset layout (0x10000) is unsupported; only near and far layouts are supported"
-                        .to_string(),
-                ));
-            }
-            let near_copies = (raw_layout & 0xFF).max(0) as u32;
-            let far_copies = ((raw_layout >> 8) & 0xFF).max(0) as u32;
-            if far_copies > 1 {
-                (VirtualRaidLayout::Raid10Far, far_copies)
-            } else {
-                (VirtualRaidLayout::Raid10Near, near_copies.max(2))
-            }
-        }
-        VirtualRaidLevel::Raid0 | VirtualRaidLevel::Raid1 => (VirtualRaidLayout::LeftSymmetric, 2),
-    };
+    let (level, layout, raid10_copies) = decode_mdadm_level_and_layout(raw_level, raw_layout)?;
 
     let role_off = 256usize.saturating_add((dev_number as usize).saturating_mul(2));
     let dev_role = if (dev_number < max_dev || max_dev == 0) && role_off + 2 <= sb.len() {
@@ -313,6 +319,160 @@ pub fn parse_mdadm_v12_superblock(buf: &[u8]) -> Result<MdadmV12Superblock, Reco
         dev_role,
         raid10_copies,
     })
+}
+
+/// Parses an `mdadm` v0.90 superblock slice (4096 bytes located at `(dev_size & !65535) - 65536`).
+pub fn parse_mdadm_v090_superblock(
+    sb: &[u8],
+    super_offset_bytes: u64,
+) -> Result<MdadmV12Superblock, RecoveryError> {
+    if sb.len() < 300 || le_u32(sb, 0) != MDADM_V12_MAGIC {
+        return Err(RecoveryError::InvalidFormat(
+            "mdadm v0.90 magic 0xA92B4EFC not found".to_string(),
+        ));
+    }
+    let major_version = le_u32(sb, 4);
+    let minor_version = le_u32(sb, 8);
+    if major_version != 0 || minor_version != 90 {
+        return Err(RecoveryError::InvalidFormat(format!(
+            "unsupported mdadm v0.90 version {major_version}.{minor_version}"
+        )));
+    }
+    let mut set_uuid = [0u8; 16];
+    set_uuid[0..4].copy_from_slice(&sb[16..20]);
+    set_uuid[4..16].copy_from_slice(&sb[48..60]);
+    let uuid_string = format_uuid(&set_uuid);
+
+    let raw_level = i32::from_le_bytes([sb[24], sb[25], sb[26], sb[27]]);
+    let size_kib = u64::from(le_u32(sb, 28));
+    let raid_disks = le_u32(sb, 36);
+    let raw_layout = i32::from_le_bytes([sb[88], sb[89], sb[90], sb[91]]);
+    let chunk_size = u64::from(le_u32(sb, 92));
+
+    // `this_disk` (`mdp_disk_t`) begins at offset 256 (`256 + 128 * 0`, or `this_disk` at 256+27*32?
+    // In Linux `mdp_super_t`, `disks[27]` is at 256..1120 and `this_disk` is at 2048..2080, or
+    // compact synthetic headers place `this_disk` at 256). Support standard `2048` and compact `256`.
+    let this_off = if sb.len() >= 2080 && sb[2048..2080].iter().any(|&b| b != 0) {
+        2048usize
+    } else {
+        256usize
+    };
+    let dev_number = le_u32(sb, this_off);
+    let dev_role = u16::try_from(le_u32(sb, this_off + 12)).unwrap_or(0xFFFF);
+
+    let (level, layout, raid10_copies) = decode_mdadm_level_and_layout(raw_level, raw_layout)?;
+    let chunk_size_bytes = if chunk_size == 0 {
+        64 * 1024
+    } else {
+        chunk_size
+    };
+
+    Ok(MdadmV12Superblock {
+        magic: MDADM_V12_MAGIC,
+        major_version,
+        feature_map: 0,
+        set_uuid,
+        uuid_string,
+        set_name: String::new(),
+        level,
+        layout,
+        chunk_size_bytes,
+        raid_disks,
+        data_offset_bytes: 0,
+        data_size_bytes: size_kib.saturating_mul(1024),
+        super_offset_bytes,
+        dev_number,
+        dev_role,
+        raid10_copies,
+    })
+}
+
+/// Parses an `mdadm` v1.2 superblock either from a slice starting directly at the superblock
+/// (`buf[0..4] == 0xA92B_4EFC` LE) or from a disk prefix slice (`buf[4096..4100] == 0xA92B_4EFC`).
+pub fn parse_mdadm_v12_superblock(buf: &[u8]) -> Result<MdadmV12Superblock, RecoveryError> {
+    let sb = if buf.len() >= MDADM_V12_MIN_LEN && le_u32(buf, 0) == MDADM_V12_MAGIC {
+        buf
+    } else if buf.len() >= (MDADM_V12_OFFSET as usize) + MDADM_V12_MIN_LEN
+        && le_u32(buf, MDADM_V12_OFFSET as usize) == MDADM_V12_MAGIC
+    {
+        &buf[MDADM_V12_OFFSET as usize..]
+    } else {
+        return Err(RecoveryError::InvalidFormat(
+            "mdadm v1.2 magic 0xA92B4EFC not found at offset 0 or 4096".to_string(),
+        ));
+    };
+    parse_mdadm_v1_superblock_slice(sb)
+}
+
+/// Probes and parses `mdadm` superblock versions v1.2 (offset `4096`), v1.1 (offset `0`), v1.0
+/// (end of device `(len - 8192) & !4095`), or v0.90 (end of device `(len & !65535) - 65536`)
+/// from `reader`.
+pub fn parse_mdadm_superblock_from_reader(
+    reader: &dyn ReadAt,
+) -> Result<(MdadmSuperblockVersion, MdadmV12Superblock), RecoveryError> {
+    let total_len = reader.len()?;
+    let mut buf = vec![0u8; 4096];
+
+    // 1. Probe v1.2 at offset 4096.
+    if total_len >= MDADM_V12_OFFSET + MDADM_V12_MIN_LEN as u64 {
+        let n = reader.read_exact_or_eof(MDADM_V12_OFFSET, &mut buf)?;
+        if n >= MDADM_V12_MIN_LEN
+            && le_u32(&buf, 0) == MDADM_V12_MAGIC
+            && le_u32(&buf, 4) == 1
+            && let Ok(sb) = parse_mdadm_v1_superblock_slice(&buf[..n])
+        {
+            return Ok((MdadmSuperblockVersion::V1_2, sb));
+        }
+    }
+
+    // 2. Probe v1.1 at offset 0.
+    if total_len >= MDADM_V12_MIN_LEN as u64 {
+        let n = reader.read_exact_or_eof(0, &mut buf)?;
+        if n >= MDADM_V12_MIN_LEN
+            && le_u32(&buf, 0) == MDADM_V12_MAGIC
+            && le_u32(&buf, 4) == 1
+            && let Ok(sb) = parse_mdadm_v1_superblock_slice(&buf[..n])
+        {
+            return Ok((MdadmSuperblockVersion::V1_1, sb));
+        }
+    }
+
+    // 3. Probe v1.0 near end of device: `(total_len - 8192) & !4095`.
+    if total_len >= 12288 {
+        let v10_off = (total_len - 8192) & !4095u64;
+        let n = reader.read_exact_or_eof(v10_off, &mut buf)?;
+        if n >= MDADM_V12_MIN_LEN
+            && le_u32(&buf, 0) == MDADM_V12_MAGIC
+            && le_u32(&buf, 4) == 1
+            && let Ok(mut sb) = parse_mdadm_v1_superblock_slice(&buf[..n])
+        {
+            if sb.data_size_bytes == 0 {
+                sb.data_size_bytes = v10_off;
+            }
+            return Ok((MdadmSuperblockVersion::V1_0, sb));
+        }
+    }
+
+    // 4. Probe v0.90 near end of device: `(total_len & !65535) - 65536`.
+    let aligned_64k = total_len & !65535u64;
+    if aligned_64k >= 131_072 {
+        let v090_off = aligned_64k - 65536;
+        let n = reader.read_exact_or_eof(v090_off, &mut buf)?;
+        if n >= 300
+            && le_u32(&buf, 0) == MDADM_V12_MAGIC
+            && le_u32(&buf, 4) == 0
+            && let Ok(mut sb) = parse_mdadm_v090_superblock(&buf[..n], v090_off)
+        {
+            if sb.data_size_bytes == 0 || sb.data_size_bytes > v090_off {
+                sb.data_size_bytes = v090_off;
+            }
+            return Ok((MdadmSuperblockVersion::V0_90, sb));
+        }
+    }
+
+    Err(RecoveryError::InvalidFormat(
+        "no mdadm v0.90/v1.0/v1.1/v1.2 superblock found on device".to_string(),
+    ))
 }
 
 /// Reads and parses an `mdadm` v1.2 superblock at offset `4096` from `reader`.
@@ -510,7 +670,7 @@ impl VirtualRaidReader {
             VirtualRaidLevel::Raid10 => {
                 let copies = u64::from(config.raid10_copies.max(2));
                 let usable_chunks = match config.layout {
-                    VirtualRaidLayout::Raid10Far => {
+                    VirtualRaidLayout::Raid10Far | VirtualRaidLayout::Raid10Offset => {
                         (common_usable_chunks / copies).saturating_mul(copies)
                     }
                     _ => common_usable_chunks,
@@ -537,7 +697,7 @@ impl VirtualRaidReader {
                     true
                 } else {
                     match config.layout {
-                        VirtualRaidLayout::Raid10Far => (0..n)
+                        VirtualRaidLayout::Raid10Far | VirtualRaidLayout::Raid10Offset => (0..n)
                             .all(|d| (0..copies).any(|c| ordered_readers[(d + c) % n].is_some())),
                         _ => {
                             let total_test_chunks = n.saturating_mul(copies).max(n);
@@ -610,13 +770,13 @@ impl VirtualRaidReader {
         let mut parsed = Vec::new();
         for (idx, (path_opt, r_opt)) in items.into_iter().enumerate() {
             if let Some(r) = r_opt {
-                let sb = parse_mdadm_v12_superblock_from_reader(r.as_ref())?;
+                let (_ver, sb) = parse_mdadm_superblock_from_reader(r.as_ref())?;
                 parsed.push((idx, sb, r, path_opt));
             }
         }
         if parsed.is_empty() {
             return Err(RecoveryError::InvalidFormat(
-                "no readable member disks contain an mdadm v1.2 superblock".to_string(),
+                "no readable member disks contain an mdadm superblock".to_string(),
             ));
         }
 
@@ -1044,6 +1204,23 @@ impl VirtualRaidReader {
                             }
                         }
                     }
+                    VirtualRaidLayout::Raid10Offset => {
+                        let stripe_set = chunk_idx / (n as u64);
+                        let slot = (chunk_idx % (n as u64)) as usize;
+                        for c in 0..copies {
+                            let disk = (slot + c) % n;
+                            if self.members[disk].is_some() {
+                                let phys_stripe = stripe_set
+                                    .saturating_mul(copies as u64)
+                                    .saturating_add(c as u64);
+                                let phys = self.member_phys_offset(disk, phys_stripe, in_chunk);
+                                match self.read_member_exact(disk, phys, out) {
+                                    Ok(()) => return Ok(()),
+                                    Err(e) => last_err = Some(e),
+                                }
+                            }
+                        }
+                    }
                     _ => {
                         for c in 0..copies {
                             let m = chunk_idx
@@ -1428,6 +1605,629 @@ impl ReadAt for SynologyShrLayer {
 }
 
 // ---------------------------------------------------------------------------
+// LVM2 Physical Volume Label (LABELONE) & ASCII MDA Logical Volume Assembly
+// ---------------------------------------------------------------------------
+
+const LVM2_LABEL_MAGIC: &[u8; 8] = b"LABELONE";
+const LVM2_LABEL_TYPE: &[u8; 8] = b"LVM2 001";
+const LVM2_MDA_MAGIC: &[u8; 16] = b" LVM2 x[5A%r0N*>";
+const MAX_LVM2_MDA_BYTES: usize = 4 * 1024 * 1024;
+const MAX_LVM2_SEGMENTS: usize = 65_536;
+
+/// Parsed LVM2 Physical Volume label (`LABELONE` / `LVM2 001`) and metadata area locations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lvm2PvLabel {
+    /// Sector index where the label was found (`0..=3`).
+    pub label_sector: u64,
+    /// Unhyphenated 32-char PV UUID string.
+    pub pv_uuid: String,
+    /// Device size reported in `pv_header` (bytes).
+    pub device_size_bytes: u64,
+    /// Data area descriptors `(offset_bytes, size_bytes)`.
+    pub data_areas: Vec<(u64, u64)>,
+    /// Metadata area descriptors `(offset_bytes, size_bytes)`.
+    pub mda_areas: Vec<(u64, u64)>,
+}
+
+/// LVM2 segment mapping type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lvm2SegmentType {
+    /// Contiguous linear mapping onto a single PV extent range.
+    Linear,
+    /// Striped mapping across `stripe_count` PVs with `stripe_size_bytes`.
+    Striped,
+}
+
+/// Single stripe leg within an LVM2 segment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lvm2StripeLeg {
+    /// Physical volume name in the VG metadata (e.g. `"pv0"`).
+    pub pv_name: String,
+    /// Starting physical extent index on that PV.
+    pub start_pe: u64,
+}
+
+/// Single contiguous or striped segment of an LVM2 logical volume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lvm2Segment {
+    /// Starting logical extent within the LV.
+    pub start_extent: u64,
+    /// Number of logical extents covered by this segment.
+    pub extent_count: u64,
+    /// Mapping type (`Linear` or `Striped`).
+    pub seg_type: Lvm2SegmentType,
+    /// Stripe size in bytes (for `Striped`, typically 64 KiB).
+    pub stripe_size_bytes: u64,
+    /// Ordered stripe legs.
+    pub stripes: Vec<Lvm2StripeLeg>,
+}
+
+/// Parsed LVM2 physical volume descriptor inside VG metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lvm2VgPhysicalVolume {
+    /// Symbolic PV name inside the VG metadata (e.g. `"pv0"`).
+    pub pv_name: String,
+    /// PV UUID string (hyphens stripped).
+    pub pv_uuid: String,
+    /// Start of physical extents on this PV in bytes (`pe_start * 512`).
+    pub pe_start_bytes: u64,
+    /// Number of physical extents on this PV.
+    pub pe_count: u64,
+}
+
+/// Parsed LVM2 logical volume definition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lvm2LogicalVolume {
+    /// Logical volume name.
+    pub name: String,
+    /// Segments ordered by `start_extent`.
+    pub segments: Vec<Lvm2Segment>,
+}
+
+/// Parsed LVM2 Volume Group metadata from an ASCII MDA.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lvm2VgMetadata {
+    /// Volume group name.
+    pub vg_name: String,
+    /// Physical extent size in bytes (`extent_size_sectors * 512`).
+    pub extent_size_bytes: u64,
+    /// Physical volumes in this VG.
+    pub physical_volumes: Vec<Lvm2VgPhysicalVolume>,
+    /// Logical volumes in this VG.
+    pub logical_volumes: Vec<Lvm2LogicalVolume>,
+}
+
+/// Parses an LVM2 `LABELONE` / `LVM2 001` PV label from `reader` (probing sectors `0..4`).
+pub fn parse_lvm2_pv_label(reader: &dyn ReadAt) -> Result<Lvm2PvLabel, RecoveryError> {
+    let mut buf = [0u8; 512];
+    for sector in 0u64..4 {
+        let off = sector * 512;
+        if reader.read_exact_or_eof(off, &mut buf)? < 512 {
+            continue;
+        }
+        if &buf[0..8] != LVM2_LABEL_MAGIC || &buf[24..32] != LVM2_LABEL_TYPE {
+            continue;
+        }
+        let label_sector = le_u64(&buf, 8);
+        let pv_hdr_rel = le_u32(&buf, 20) as usize;
+        if pv_hdr_rel < 32 || pv_hdr_rel + 40 > 512 {
+            return Err(RecoveryError::InvalidFormat(
+                "invalid LVM2 pv_header offset".to_string(),
+            ));
+        }
+        let pv_uuid = String::from_utf8_lossy(&buf[pv_hdr_rel..pv_hdr_rel + 32])
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect::<String>();
+        let device_size_bytes = le_u64(&buf, pv_hdr_rel + 32);
+
+        let mut pos = pv_hdr_rel + 40;
+        let mut data_areas = Vec::new();
+        while pos + 16 <= 512 {
+            let d_off = le_u64(&buf, pos);
+            let d_sz = le_u64(&buf, pos + 8);
+            pos += 16;
+            if d_off == 0 && d_sz == 0 {
+                break;
+            }
+            data_areas.push((d_off, d_sz));
+        }
+
+        let mut mda_areas = Vec::new();
+        while pos + 16 <= 512 {
+            let m_off = le_u64(&buf, pos);
+            let m_sz = le_u64(&buf, pos + 8);
+            pos += 16;
+            if m_off == 0 && m_sz == 0 {
+                break;
+            }
+            mda_areas.push((m_off, m_sz));
+        }
+
+        return Ok(Lvm2PvLabel {
+            label_sector,
+            pv_uuid,
+            device_size_bytes,
+            data_areas,
+            mda_areas,
+        });
+    }
+
+    Err(RecoveryError::InvalidFormat(
+        "LVM2 LABELONE / LVM2 001 physical volume label not found".to_string(),
+    ))
+}
+
+/// Reads the first valid ASCII VG metadata text from an LVM2 PV's MDA area.
+pub fn read_lvm2_mda_text(
+    reader: &dyn ReadAt,
+    pv_label: &Lvm2PvLabel,
+) -> Result<String, RecoveryError> {
+    let total_len = reader.len()?;
+    for &(mda_off, mda_sz) in &pv_label.mda_areas {
+        if mda_sz < 512 || mda_off.saturating_add(512) > total_len {
+            continue;
+        }
+        let mut hdr = [0u8; 512];
+        if reader.read_exact_or_eof(mda_off, &mut hdr)? < 512 {
+            continue;
+        }
+        if &hdr[4..20] != LVM2_MDA_MAGIC {
+            continue;
+        }
+        let mut pos = 40usize;
+        while pos + 24 <= 512 {
+            let rel_off = le_u64(&hdr, pos);
+            let text_len = le_u64(&hdr, pos + 8);
+            pos += 24;
+            if rel_off == 0 && text_len == 0 {
+                break;
+            }
+            if text_len == 0 || text_len > MAX_LVM2_MDA_BYTES as u64 {
+                continue;
+            }
+            let Some(abs_off) = mda_off.checked_add(rel_off) else {
+                continue;
+            };
+            if abs_off.saturating_add(text_len) > total_len {
+                continue;
+            }
+            let len_usize = text_len as usize;
+            let mut text_buf = vec![0u8; len_usize];
+            if reader.read_exact_or_eof(abs_off, &mut text_buf)? == len_usize {
+                let nul_end = text_buf.iter().position(|&b| b == 0).unwrap_or(len_usize);
+                return Ok(String::from_utf8_lossy(&text_buf[..nul_end]).into_owned());
+            }
+        }
+    }
+    Err(RecoveryError::InvalidFormat(
+        "no valid LVM2 MDA metadata text found".to_string(),
+    ))
+}
+
+/// Parses LVM2 ASCII VG metadata text (as stored in an LVM2 MDA) into [`Lvm2VgMetadata`].
+pub fn parse_lvm2_mda_ascii(text: &str) -> Result<Lvm2VgMetadata, RecoveryError> {
+    let mut vg_name = String::new();
+    let mut extent_size_sectors: u64 = 0;
+    let mut physical_volumes = Vec::new();
+    let mut logical_volumes = Vec::new();
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        Top,
+        Vg,
+        Pvs,
+        PvItem,
+        Lvs,
+        LvItem,
+        Segment,
+    }
+
+    let mut stack: Vec<Section> = Vec::new();
+    let mut cur_pv = Lvm2VgPhysicalVolume {
+        pv_name: String::new(),
+        pv_uuid: String::new(),
+        pe_start_bytes: 0,
+        pe_count: 0,
+    };
+    let mut cur_lv = Lvm2LogicalVolume {
+        name: String::new(),
+        segments: Vec::new(),
+    };
+    let mut cur_seg = Lvm2Segment {
+        start_extent: 0,
+        extent_count: 0,
+        seg_type: Lvm2SegmentType::Linear,
+        stripe_size_bytes: 0,
+        stripes: Vec::new(),
+    };
+    let mut in_stripes_array = false;
+    let mut stripes_tokens: Vec<String> = Vec::new();
+
+    for raw_line in text.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        if in_stripes_array {
+            for tok in line
+                .split(['[', ']', ',', ' ', '\t'])
+                .filter(|t| !t.is_empty())
+            {
+                stripes_tokens.push(tok.trim_matches('"').to_string());
+            }
+            if line.contains(']') {
+                in_stripes_array = false;
+                for pair in stripes_tokens.as_chunks::<2>().0 {
+                    if let Ok(pe) = pair[1].parse::<u64>() {
+                        cur_seg.stripes.push(Lvm2StripeLeg {
+                            pv_name: pair[0].clone(),
+                            start_pe: pe,
+                        });
+                    }
+                }
+                stripes_tokens.clear();
+            }
+            continue;
+        }
+
+        if let Some(hdr) = line.strip_suffix('{').map(str::trim) {
+            let cur = stack.last().copied().unwrap_or(Section::Top);
+            match cur {
+                Section::Top => {
+                    vg_name = hdr.to_string();
+                    stack.push(Section::Vg);
+                }
+                Section::Vg => {
+                    if hdr == "physical_volumes" {
+                        stack.push(Section::Pvs);
+                    } else if hdr == "logical_volumes" {
+                        stack.push(Section::Lvs);
+                    } else {
+                        stack.push(Section::Top);
+                    }
+                }
+                Section::Pvs => {
+                    cur_pv = Lvm2VgPhysicalVolume {
+                        pv_name: hdr.to_string(),
+                        pv_uuid: String::new(),
+                        pe_start_bytes: 0,
+                        pe_count: 0,
+                    };
+                    stack.push(Section::PvItem);
+                }
+                Section::Lvs => {
+                    cur_lv = Lvm2LogicalVolume {
+                        name: hdr.to_string(),
+                        segments: Vec::new(),
+                    };
+                    stack.push(Section::LvItem);
+                }
+                Section::LvItem => {
+                    cur_seg = Lvm2Segment {
+                        start_extent: 0,
+                        extent_count: 0,
+                        seg_type: Lvm2SegmentType::Linear,
+                        stripe_size_bytes: 0,
+                        stripes: Vec::new(),
+                    };
+                    stack.push(Section::Segment);
+                }
+                _ => stack.push(cur),
+            }
+            continue;
+        }
+
+        if line == "}" {
+            if let Some(popped) = stack.pop() {
+                match popped {
+                    Section::PvItem => physical_volumes.push(cur_pv.clone()),
+                    Section::Segment => {
+                        if cur_lv.segments.len() < MAX_LVM2_SEGMENTS {
+                            cur_lv.segments.push(cur_seg.clone());
+                        }
+                    }
+                    Section::LvItem => {
+                        cur_lv.segments.sort_by_key(|s| s.start_extent);
+                        logical_volumes.push(cur_lv.clone());
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+
+        let Some((k_raw, v_raw)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k_raw.trim();
+        let val = v_raw.trim();
+        let cur = stack.last().copied().unwrap_or(Section::Top);
+
+        match cur {
+            Section::Vg => {
+                if key == "extent_size" {
+                    extent_size_sectors = val.parse::<u64>().unwrap_or(0);
+                }
+            }
+            Section::PvItem => match key {
+                "id" => {
+                    cur_pv.pv_uuid = val
+                        .trim_matches('"')
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric())
+                        .collect();
+                }
+                "pe_start" => {
+                    cur_pv.pe_start_bytes = val.parse::<u64>().unwrap_or(0).saturating_mul(512);
+                }
+                "pe_count" => {
+                    cur_pv.pe_count = val.parse::<u64>().unwrap_or(0);
+                }
+                _ => {}
+            },
+            Section::Segment => match key {
+                "start_extent" => cur_seg.start_extent = val.parse::<u64>().unwrap_or(0),
+                "extent_count" => cur_seg.extent_count = val.parse::<u64>().unwrap_or(0),
+                "type" => {
+                    let t = val.trim_matches('"');
+                    cur_seg.seg_type = if t == "striped" {
+                        Lvm2SegmentType::Striped
+                    } else {
+                        Lvm2SegmentType::Linear
+                    };
+                }
+                "stripe_size" => {
+                    cur_seg.stripe_size_bytes = val.parse::<u64>().unwrap_or(0).saturating_mul(512);
+                }
+                "stripes" => {
+                    if let Some(rest) = val.strip_prefix('[') {
+                        for tok in rest.split([']', ',', ' ', '\t']).filter(|t| !t.is_empty()) {
+                            stripes_tokens.push(tok.trim_matches('"').to_string());
+                        }
+                        if rest.contains(']') {
+                            for pair in stripes_tokens.as_chunks::<2>().0 {
+                                if let Ok(pe) = pair[1].parse::<u64>() {
+                                    cur_seg.stripes.push(Lvm2StripeLeg {
+                                        pv_name: pair[0].clone(),
+                                        start_pe: pe,
+                                    });
+                                }
+                            }
+                            stripes_tokens.clear();
+                        } else {
+                            in_stripes_array = true;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    if vg_name.is_empty() || extent_size_sectors == 0 || logical_volumes.is_empty() {
+        return Err(RecoveryError::InvalidFormat(
+            "incomplete or invalid LVM2 VG metadata".to_string(),
+        ));
+    }
+
+    Ok(Lvm2VgMetadata {
+        vg_name,
+        extent_size_bytes: extent_size_sectors.saturating_mul(512),
+        physical_volumes,
+        logical_volumes,
+    })
+}
+
+/// Strictly read-only virtual reader over an LVM2 `linear` or `striped` logical volume.
+pub struct Lvm2LogicalVolumeReader {
+    lv_name: String,
+    extent_size_bytes: u64,
+    logical_size_bytes: u64,
+    segments: Vec<Lvm2Segment>,
+    pv_readers: std::collections::HashMap<String, (u64, Arc<dyn ReadAt>)>, // pv_name -> (pe_start_bytes, reader)
+}
+
+impl std::fmt::Debug for Lvm2LogicalVolumeReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Lvm2LogicalVolumeReader")
+            .field("lv_name", &self.lv_name)
+            .field("extent_size_bytes", &self.extent_size_bytes)
+            .field("logical_size_bytes", &self.logical_size_bytes)
+            .field("segments", &self.segments.len())
+            .finish()
+    }
+}
+
+impl Lvm2LogicalVolumeReader {
+    /// Assembles a read-only [`Lvm2LogicalVolumeReader`] for `lv_name` (or the first LV if `None`)
+    /// from the supplied PV [`ReadAt`] devices, parsing `LABELONE` + MDA metadata on the PVs.
+    pub fn from_pv_readers(
+        pvs: Vec<Arc<dyn ReadAt>>,
+        lv_name: Option<&str>,
+    ) -> Result<(Self, Lvm2VgMetadata), RecoveryError> {
+        if pvs.is_empty() {
+            return Err(RecoveryError::InvalidFormat(
+                "LVM2 assembly requires at least one PV reader".to_string(),
+            ));
+        }
+
+        let mut by_uuid: std::collections::HashMap<String, Arc<dyn ReadAt>> =
+            std::collections::HashMap::new();
+        let mut vg_meta: Option<Lvm2VgMetadata> = None;
+
+        for pv in pvs {
+            let label = parse_lvm2_pv_label(pv.as_ref())?;
+            if vg_meta.is_none()
+                && !label.mda_areas.is_empty()
+                && let Ok(text) = read_lvm2_mda_text(pv.as_ref(), &label)
+                && let Ok(meta) = parse_lvm2_mda_ascii(&text)
+            {
+                vg_meta = Some(meta);
+            }
+            by_uuid.insert(label.pv_uuid, pv);
+        }
+
+        let meta = vg_meta.ok_or_else(|| {
+            RecoveryError::InvalidFormat("no LVM2 PV contained readable VG metadata".to_string())
+        })?;
+
+        let lv = match lv_name {
+            Some(want) => meta
+                .logical_volumes
+                .iter()
+                .find(|lv| lv.name == want)
+                .cloned()
+                .ok_or_else(|| {
+                    RecoveryError::InvalidFormat(format!("LVM2 logical volume '{want}' not found"))
+                })?,
+            None => meta.logical_volumes[0].clone(),
+        };
+
+        let mut pv_readers = std::collections::HashMap::new();
+        for pv_desc in &meta.physical_volumes {
+            let Some(r) = by_uuid.get(&pv_desc.pv_uuid) else {
+                return Err(RecoveryError::InvalidFormat(format!(
+                    "LVM2 missing physical volume {} ({})",
+                    pv_desc.pv_name, pv_desc.pv_uuid
+                )));
+            };
+            pv_readers.insert(
+                pv_desc.pv_name.clone(),
+                (pv_desc.pe_start_bytes, Arc::clone(r)),
+            );
+        }
+
+        for seg in &lv.segments {
+            if seg.stripes.is_empty() {
+                return Err(RecoveryError::InvalidFormat(
+                    "LVM2 segment has no stripes".to_string(),
+                ));
+            }
+            for leg in &seg.stripes {
+                if !pv_readers.contains_key(&leg.pv_name) {
+                    return Err(RecoveryError::InvalidFormat(format!(
+                        "LVM2 segment references unknown PV '{}'",
+                        leg.pv_name
+                    )));
+                }
+            }
+            if seg.seg_type == Lvm2SegmentType::Striped
+                && seg.stripes.len() > 1
+                && seg.stripe_size_bytes == 0
+            {
+                return Err(RecoveryError::InvalidFormat(
+                    "LVM2 striped segment has stripe_size == 0".to_string(),
+                ));
+            }
+        }
+
+        let total_extents = lv
+            .segments
+            .iter()
+            .map(|s| s.start_extent.saturating_add(s.extent_count))
+            .max()
+            .unwrap_or(0);
+        let logical_size_bytes = total_extents.saturating_mul(meta.extent_size_bytes);
+
+        Ok((
+            Self {
+                lv_name: lv.name,
+                extent_size_bytes: meta.extent_size_bytes,
+                logical_size_bytes,
+                segments: lv.segments,
+                pv_readers,
+            },
+            meta,
+        ))
+    }
+
+    /// Returns the mounted logical volume name.
+    #[must_use]
+    pub fn lv_name(&self) -> &str {
+        &self.lv_name
+    }
+}
+
+impl ReadAt for Lvm2LogicalVolumeReader {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() || offset >= self.logical_size_bytes {
+            return Ok(0);
+        }
+        let avail = self.logical_size_bytes - offset;
+        let to_read = usize::try_from(avail.min(buf.len() as u64)).unwrap_or(buf.len());
+        let mut done = 0usize;
+
+        while done < to_read {
+            let cur = offset.saturating_add(done as u64);
+            let cur_extent = cur / self.extent_size_bytes;
+            let Some(seg) = self.segments.iter().find(|s| {
+                cur_extent >= s.start_extent
+                    && cur_extent < s.start_extent.saturating_add(s.extent_count)
+            }) else {
+                break;
+            };
+
+            let seg_base_byte = seg.start_extent.saturating_mul(self.extent_size_bytes);
+            let seg_end_byte = seg
+                .start_extent
+                .saturating_add(seg.extent_count)
+                .saturating_mul(self.extent_size_bytes);
+            let in_seg = cur - seg_base_byte;
+
+            let (pv_name, phys_off, max_step) =
+                if seg.seg_type == Lvm2SegmentType::Striped && seg.stripes.len() > 1 {
+                    let n = seg.stripes.len() as u64;
+                    let stripe_sz = seg.stripe_size_bytes;
+                    let stripe_idx = in_seg / stripe_sz;
+                    let in_stripe = in_seg % stripe_sz;
+                    let leg_idx = (stripe_idx % n) as usize;
+                    let row = stripe_idx / n;
+                    let leg = &seg.stripes[leg_idx];
+                    let leg_pe_bytes = leg.start_pe.saturating_mul(self.extent_size_bytes);
+                    let rel_phys = leg_pe_bytes
+                        .saturating_add(row.saturating_mul(stripe_sz))
+                        .saturating_add(in_stripe);
+                    let rem_stripe = stripe_sz - in_stripe;
+                    (&leg.pv_name, rel_phys, rem_stripe.min(seg_end_byte - cur))
+                } else {
+                    let leg = &seg.stripes[0];
+                    let rel_phys = leg
+                        .start_pe
+                        .saturating_mul(self.extent_size_bytes)
+                        .saturating_add(in_seg);
+                    (&leg.pv_name, rel_phys, seg_end_byte - cur)
+                };
+
+            let Some((pe_start, pv_reader)) = self.pv_readers.get(pv_name) else {
+                return Err(std::io::Error::new(
+                    ErrorKind::NotFound,
+                    format!("missing LVM2 PV '{pv_name}'"),
+                ));
+            };
+            let step =
+                usize::try_from(max_step.min((to_read - done) as u64)).unwrap_or(to_read - done);
+            let abs_off = pe_start.saturating_add(phys_off);
+            let got = pv_reader.read_at(abs_off, &mut buf[done..done + step])?;
+            if got == 0 {
+                break;
+            }
+            done += got;
+            if got < step {
+                break;
+            }
+        }
+        Ok(done)
+    }
+
+    fn len(&self) -> std::io::Result<u64> {
+        Ok(self.logical_size_bytes)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
@@ -1727,12 +2527,12 @@ mod tests {
         assert_eq!(raid.config().members[0].path.as_ref(), Some(&p_role0));
         assert_eq!(raid.config().members[1].path.as_ref(), Some(&p_role1));
 
-        // RAID-10 offset layout (`0x10200` = `far=2 | offset=0x10000`) must return UnsupportedFilesystem.
+        // RAID-10 offset layout (`0x10200` = `far=2 | offset=0x10000`) must parse as Raid10Offset.
         let r10_offset_sb = make_sb_disk(0, 0x1_0200, 10);
-        assert!(matches!(
-            parse_mdadm_v12_superblock(&r10_offset_sb),
-            Err(RecoveryError::UnsupportedFilesystem(_))
-        ));
+        let parsed_r10 = parse_mdadm_v12_superblock(&r10_offset_sb)?;
+        assert_eq!(parsed_r10.level, VirtualRaidLevel::Raid10);
+        assert_eq!(parsed_r10.layout, VirtualRaidLayout::Raid10Offset);
+        assert_eq!(parsed_r10.raid10_copies, 2);
         Ok(())
     }
 }

@@ -4,12 +4,12 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use broomie_core::analyzer::{
-    BatchUninstallItem, BatchUninstallStatus, BrowserExtensionInfo, InstalledApp,
+    AppSource, BatchUninstallItem, BatchUninstallStatus, BrowserExtensionInfo, InstalledApp,
     PersistenceCategory, RemnantConfidence, RemnantKind, StartupBackend, UpgradeDecision,
 };
 use broomie_core::platform::TrustStatus;
 use broomie_core::{ExplainerKind, Language};
-use broomie_i18n::{tr, tr_args, tr_fmt, tr_pick};
+use broomie_i18n::{format_date, format_datetime, format_time, tr, tr_args, tr_fmt, tr_plural_fmt};
 use rune::{Align, Color, Cx, El, SurfaceFit, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
     Button, ButtonVariant, Cell, Checkbox, ControlSize, IconButton, IconButtonVariant, MenuEntry,
@@ -33,22 +33,32 @@ use crate::components::skeleton::skeleton_table_rows;
 use crate::state::tools::is_dev_package_manager;
 use crate::state::{
     AppSortBy, AppsSubView, FilePickTarget, GuiAction, GuiListKind, GuiState, OrphanSortBy,
-    RemnantConfidenceFilter, TaskSlot, abbreviate_home_path, format_app_source, format_bytes,
-    format_persistence_category, format_persistence_scope, format_remnant_confidence_localized,
-    format_remnant_kind_localized, format_trust_status, friendly_orphan_title_localized,
-    is_package_pinned, recompute_upgrade_plan_counts,
+    RemnantConfidenceFilter, TaskSlot, abbreviate_home_path, format_app_source,
+    format_app_source_localized, format_bytes_localized, format_persistence_category,
+    format_persistence_scope, format_remnant_confidence_localized, format_remnant_kind_localized,
+    format_trust_status, friendly_orphan_title_localized, is_package_pinned,
+    recompute_upgrade_plan_counts,
 };
 use crate::theme::BroomieTheme;
 use crate::views::{pagination_bar, pagination_bar_with_page_size};
 use crate::widgets::GuiHost;
 
-fn format_startup_backend(backend: StartupBackend) -> &'static str {
+fn format_startup_backend(lang: Language, backend: StartupBackend) -> &'static str {
     match backend {
-        StartupBackend::SystemdUser => "SystemdUser",
-        StartupBackend::XdgAutostart => "XdgAutostart",
+        StartupBackend::SystemdUser => "systemd --user",
+        StartupBackend::XdgAutostart => tr(lang, "gui_m.apps.startup_xdg"),
         StartupBackend::LaunchAgent => "LaunchAgent",
-        StartupBackend::WindowsRunKey => "WindowsRunKey",
-        StartupBackend::WindowsStartupFolder => "WindowsStartupFolder",
+        StartupBackend::WindowsRunKey => tr(lang, "gui_m.apps.startup_win_run"),
+        StartupBackend::WindowsStartupFolder => tr(lang, "gui_m.apps.startup_win_folder"),
+    }
+}
+
+fn app_source_label_from_canonical(lang: Language, canonical: &str) -> String {
+    match canonical {
+        "macOS App" => format_app_source_localized(lang, AppSource::MacAppBundle).to_string(),
+        "Windows App" => format_app_source_localized(lang, AppSource::WindowsUninstall).to_string(),
+        "Other" => format_app_source_localized(lang, AppSource::Other).to_string(),
+        other => other.to_string(),
     }
 }
 
@@ -411,7 +421,7 @@ fn render_uninstaller<S: GuiHost>(
         match sort_by {
             AppSortBy::Name => tr(lang, "gui.sort.name").to_string(),
             AppSortBy::Size => tr(lang, "gui.sort.size").to_string(),
-            AppSortBy::InstallDate => tr_pick(lang, sort_by.label(), "Ngày cài").to_string(),
+            AppSortBy::InstallDate => tr(lang, "gui.apps.sort_install_date").to_string(),
             AppSortBy::Source => tr(lang, "gui.apps.filter_source").to_string(),
         }
     };
@@ -447,10 +457,10 @@ fn render_uninstaller<S: GuiHost>(
         dispatch,
     );
 
-    let sources: BTreeSet<String> = state
+    let sources: BTreeMap<&'static str, AppSource> = state
         .installed_apps
         .iter()
-        .map(|a| format_app_source(a.source).to_string())
+        .map(|a| (format_app_source(a.source), a.source))
         .collect();
     let mut source_opts = vec![FilterMenuOption {
         key: "apps-source-all".to_string(),
@@ -459,21 +469,25 @@ fn render_uninstaller<S: GuiHost>(
         active: state.apps_source_filter.is_none(),
         action: GuiAction::SetAppsSourceFilter(None),
     }];
-    for (idx, src) in sources.into_iter().enumerate() {
+    for (idx, (canonical, src_enum)) in sources.into_iter().enumerate() {
         let active = state
             .apps_source_filter
             .as_deref()
-            .is_some_and(|s| s.eq_ignore_ascii_case(&src));
+            .is_some_and(|s| s.eq_ignore_ascii_case(canonical));
         source_opts.push(FilterMenuOption {
             key: format!("apps-source-{idx}"),
-            label: src.clone(),
+            label: format_app_source_localized(lang, src_enum).to_string(),
             badge: None,
             active,
-            action: GuiAction::SetAppsSourceFilter(Some(src)),
+            action: GuiAction::SetAppsSourceFilter(Some(canonical.to_string())),
         });
     }
     let source_lbl = match state.apps_source_filter.as_deref() {
-        Some(s) => format!("{}: {s}", tr(lang, "gui.filter.source")),
+        Some(s) => format!(
+            "{}: {}",
+            tr(lang, "gui.filter.source"),
+            app_source_label_from_canonical(lang, s)
+        ),
         None => format!(
             "{}: {}",
             tr(lang, "gui.filter.source"),
@@ -504,7 +518,7 @@ fn render_uninstaller<S: GuiHost>(
         active_chips.push(ActiveFilterChip {
             key: "apps-chip-source".to_string(),
             facet: tr(lang, "gui.filter.source").to_string(),
-            value: src.clone(),
+            value: app_source_label_from_canonical(lang, src),
             dot_color: None,
             remove_action: GuiAction::SetAppsSourceFilter(None),
         });
@@ -664,12 +678,15 @@ fn render_uninstaller<S: GuiHost>(
                     .mono(),
                 "installed" => Cell::text(
                     app.installed_at
-                        .map(|dt| dt.format("%Y-%m-%d").to_string())
+                        .map(|dt| format_date(lang, dt))
                         .unwrap_or_else(|| "—".to_string()),
                 )
                 .muted()
                 .mono(),
-                "source" => Cell::el(neutral_badge(&theme_cell, format_app_source(app.source))),
+                "source" => Cell::el(neutral_badge(
+                    &theme_cell,
+                    format_app_source_localized(lang, app.source),
+                )),
                 _ => {
                     let app_bytes = app.estimated_size_bytes.unwrap_or(0);
                     let rem_bytes: u64 = gui
@@ -685,7 +702,7 @@ fn render_uninstaller<S: GuiHost>(
                         .center_y()
                         .child(
                             text(if app.estimated_size_bytes.is_some() || rem_bytes > 0 {
-                                format_bytes(app_bytes)
+                                format_bytes_localized(lang, app_bytes)
                             } else {
                                 "—".to_string()
                             })
@@ -695,7 +712,7 @@ fn render_uninstaller<S: GuiHost>(
                         );
                     if rem_bytes > 0 {
                         size_labels = size_labels.child(
-                            text(format!("+{}", format_bytes(rem_bytes)))
+                            text(format!("+{}", format_bytes_localized(lang, rem_bytes)))
                                 .font(theme_cell.ty_mono_num)
                                 .color(theme_cell.kit.c.warning.fg)
                                 .truncate(),
@@ -1069,6 +1086,7 @@ fn render_install_trace_card<S: GuiHost>(
         .child(
             TextInput::new(&state.widgets.install_trace_app_edit)
                 .placeholder("Application name (e.g. MyApp)...")
+                .label(tr(lang, "install_trace.title"))
                 .width(Some(240.0))
                 .on_edit(|s: &mut S| &mut s.gui_mut().widgets.install_trace_app_edit)
                 .on_change(move |s: &mut S, tx: &mut Tx| {
@@ -1148,12 +1166,31 @@ fn render_install_trace_card<S: GuiHost>(
                     k.c.info.border,
                 ))
                 .child(
-                    text(format!(
-                        "{} • {} tracked entries • {} root(s) • {}",
-                        baseline.label,
-                        baseline.entries.len(),
-                        baseline.roots.len(),
-                        baseline.captured_at.format("%H:%M:%S UTC"),
+                    text(tr_fmt(
+                        lang,
+                        "gui_m.apps.baseline_meta",
+                        &[
+                            ("label", &baseline.label),
+                            (
+                                "entries",
+                                &tr_plural_fmt(
+                                    lang,
+                                    "gui_p.apps.tracked_entries",
+                                    baseline.entries.len(),
+                                    &[],
+                                ),
+                            ),
+                            (
+                                "roots",
+                                &tr_plural_fmt(
+                                    lang,
+                                    "gui_p.apps.roots_count",
+                                    baseline.roots.len(),
+                                    &[],
+                                ),
+                            ),
+                            ("time", &format_time(baseline.captured_at)),
+                        ],
                     ))
                     .font(k.ty.small_medium)
                     .color(k.c.text_base),
@@ -1173,11 +1210,17 @@ fn render_install_trace_card<S: GuiHost>(
             .child(kv_row(
                 theme,
                 &diff.app_name,
-                format!(
-                    "{} added ({}) • {} modified",
-                    diff.added_paths.len(),
-                    format_bytes(diff.total_added_bytes),
-                    diff.modified_paths.len(),
+                tr_fmt(
+                    lang,
+                    "gui_m.apps.trace_diff_summary",
+                    &[
+                        ("added", &diff.added_paths.len().to_string()),
+                        (
+                            "bytes",
+                            &format_bytes_localized(lang, diff.total_added_bytes),
+                        ),
+                        ("modified", &diff.modified_paths.len().to_string()),
+                    ],
                 ),
                 true,
             ));
@@ -1186,7 +1229,7 @@ fn render_install_trace_card<S: GuiHost>(
                 text(format!(
                     "+ {} ({})",
                     entry.path.display(),
-                    format_bytes(entry.size_bytes)
+                    format_bytes_localized(lang, entry.size_bytes)
                 ))
                 .font(k.ty.mono)
                 .color(k.c.text_muted)
@@ -1237,12 +1280,18 @@ fn render_install_trace_card<S: GuiHost>(
                                     .color(k.c.text_base),
                             )
                             .child(
-                                text(format!(
-                                    "{} added ({}) • {} modified • {}",
-                                    trace.added_paths.len(),
-                                    format_bytes(trace.total_added_bytes),
-                                    trace.modified_paths.len(),
-                                    trace.created_at.format("%Y-%m-%d %H:%M UTC"),
+                                text(tr_fmt(
+                                    lang,
+                                    "gui_m.apps.trace_row_meta",
+                                    &[
+                                        ("added", &trace.added_paths.len().to_string()),
+                                        (
+                                            "bytes",
+                                            &format_bytes_localized(lang, trace.total_added_bytes),
+                                        ),
+                                        ("modified", &trace.modified_paths.len().to_string()),
+                                        ("created", &format_datetime(lang, trace.created_at)),
+                                    ],
                                 ))
                                 .font(k.ty.small)
                                 .color(k.c.text_muted),
@@ -1287,7 +1336,12 @@ fn render_install_trace_card<S: GuiHost>(
         None,
         vec![neutral_badge(
             theme,
-            format!("{} traces", state.install_traces.len()),
+            tr_plural_fmt(
+                lang,
+                "gui_p.apps.traces_count",
+                state.install_traces.len(),
+                &[],
+            ),
         )],
         body,
     )
@@ -1497,14 +1551,15 @@ fn render_orphans<S: GuiHost>(
             metric_tile_v2(
                 "orphans-kpi-reclaimable",
                 tr(lang, "gui.apps.orphans_kpi_reclaimable"),
-                format_bytes(total_bytes),
+                format_bytes_localized(lang, total_bytes),
             )
             .size(MetricTileSize::Compact)
             .accent(k.c.text_accent)
-            .detail(tr_args(
+            .detail(tr_plural_fmt(
                 lang,
-                "gui.apps.former_app_s",
-                &[&unique_apps.len().to_string()],
+                "gui_p.apps.former_apps",
+                unique_apps.len(),
+                &[],
             ))
             .build(theme)
             .shrink(),
@@ -1532,14 +1587,15 @@ fn render_orphans<S: GuiHost>(
             metric_tile_v2(
                 "orphans-kpi-high",
                 tr(lang, "gui.apps.orphans_kpi_high"),
-                format_bytes(high_bytes),
+                format_bytes_localized(lang, high_bytes),
             )
             .size(MetricTileSize::Compact)
             .accent(k.c.success.fg)
-            .detail(tr_fmt(
+            .detail(tr_plural_fmt(
                 lang,
-                "gui.apps.safest_item_s",
-                &[("high_count", &high_count.to_string())],
+                "gui_p.apps.safest_items",
+                high_count,
+                &[],
             ))
             .progress(high_ratio, k.c.success.fg)
             .build(theme)
@@ -1549,7 +1605,7 @@ fn render_orphans<S: GuiHost>(
             metric_tile_v2(
                 "orphans-kpi-selected",
                 tr(lang, "gui.apps.orphans_kpi_selected"),
-                format_bytes(total_selected_bytes),
+                format_bytes_localized(lang, total_selected_bytes),
             )
             .size(MetricTileSize::Compact)
             .accent(if state.selected_orphan_ids.is_empty() {
@@ -1589,8 +1645,8 @@ fn render_orphans<S: GuiHost>(
         match sort_by {
             OrphanSortBy::Confidence => tr(lang, "gui.apps.filter_confidence").to_string(),
             OrphanSortBy::Size => tr(lang, "gui.sort.size").to_string(),
-            OrphanSortBy::Name => tr_pick(lang, "App", "Ứng dụng").to_string(),
-            OrphanSortBy::Kind => tr_pick(lang, "Category", "Loại").to_string(),
+            OrphanSortBy::Name => tr(lang, "gui.apps.col_app").to_string(),
+            OrphanSortBy::Kind => tr(lang, "gui.apps.col_category").to_string(),
         }
     };
     let orphan_sort_opts: Vec<SortMenuOption> = OrphanSortBy::ALL
@@ -1953,7 +2009,7 @@ fn render_orphans<S: GuiHost>(
                     conf_label,
                     kind_label,
                     abbrev_path,
-                    format_bytes(entry.size_bytes)
+                    format_bytes_localized(lang, entry.size_bytes)
                 ))
                 .w_full()
                 .min_w(0.0)
@@ -1986,7 +2042,7 @@ fn render_orphans<S: GuiHost>(
                         .label(format!(
                             "{} ({})",
                             display_title,
-                            format_bytes(entry.size_bytes)
+                            format_bytes_localized(lang, entry.size_bytes)
                         ))
                         .hide_label()
                         .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
@@ -2007,7 +2063,7 @@ fn render_orphans<S: GuiHost>(
                 .items_end()
                 .gap(4.0)
                 .child(
-                    text(format_bytes(entry.size_bytes))
+                    text(format_bytes_localized(lang, entry.size_bytes))
                         .font(theme.ty_mono_num)
                         .color(orphan_size_heat_color(theme, ratio)),
                 )
@@ -2020,7 +2076,7 @@ fn render_orphans<S: GuiHost>(
                     entry.app_guess,
                     conf_label,
                     kind_label,
-                    format_bytes(entry.size_bytes)
+                    format_bytes_localized(lang, entry.size_bytes)
                 ),
                 inspect_body,
             )
@@ -2121,7 +2177,7 @@ fn render_orphans<S: GuiHost>(
         .leading(
             RollingText::new(
                 "orphans-dock-bytes-rolling",
-                format_bytes(total_selected_bytes),
+                format_bytes_localized(lang, total_selected_bytes),
             )
             .font(theme.ty_kpi)
             .color(if state.selected_orphan_ids.is_empty() {
@@ -2513,7 +2569,7 @@ fn render_outdated<S: GuiHost>(
                     "{}: {}",
                     tr(lang, "upgrade.snapshot_hook"),
                     if snap_enabled {
-                        tr_pick(lang, "Active", "Bật")
+                        tr(lang, "gui.apps.status_active_short")
                     } else {
                         tr(lang, "tools.off")
                     }
@@ -2669,11 +2725,7 @@ fn render_outdated<S: GuiHost>(
             ))
             .child(neutral_badge(
                 theme,
-                tr_args(
-                    lang,
-                    "gui.apps.manager_s_checked",
-                    &[&full_checked.len().to_string()],
-                ),
+                tr_plural_fmt(lang, "gui_p.apps.managers_checked", full_checked.len(), &[]),
             ));
         if !all_cmds.is_empty() {
             let cmds_copy = all_cmds.clone();
@@ -2730,10 +2782,11 @@ fn render_outdated<S: GuiHost>(
                 .flex_wrap()
                 .child(neutral_badge(
                     theme,
-                    tr_args(
+                    tr_plural_fmt(
                         lang,
-                        "gui.apps.outdated_package_s",
-                        &[&unified_rows.len().to_string()],
+                        "gui_p.apps.outdated_packages",
+                        unified_rows.len(),
+                        &[],
                     ),
                 ))
                 .child(spacer())
@@ -2911,9 +2964,14 @@ fn render_outdated<S: GuiHost>(
                     age_days,
                     required_days,
                 }) => (
-                    format!(
-                        "{} ({age_days}d < {required_days}d)",
-                        tr(lang, "upgrade.status_cooldown")
+                    tr_fmt(
+                        lang,
+                        "gui_m.apps.cooldown_lt",
+                        &[
+                            ("status", tr(lang, "upgrade.status_cooldown")),
+                            ("age", &age_days.to_string()),
+                            ("req", &required_days.to_string()),
+                        ],
                     ),
                     k.c.warning,
                 ),
@@ -3097,16 +3155,22 @@ fn render_outdated<S: GuiHost>(
             .child(kv_row(
                 theme,
                 tr(lang, "upgrade.result_title"),
-                format!(
-                    "{} succeeded, {} failed, {} skipped{}",
-                    res.succeeded,
-                    res.failed,
-                    res.skipped,
-                    if res.dry_run {
-                        tr(lang, "recovery.tag_dry_run")
-                    } else {
-                        ""
-                    }
+                tr_fmt(
+                    lang,
+                    "gui_m.apps.upgrade_result_summary",
+                    &[
+                        ("succeeded", &res.succeeded.to_string()),
+                        ("failed", &res.failed.to_string()),
+                        ("skipped", &res.skipped.to_string()),
+                        (
+                            "dry",
+                            if res.dry_run {
+                                tr(lang, "recovery.tag_dry_run")
+                            } else {
+                                ""
+                            },
+                        ),
+                    ],
                 ),
                 true,
             ));
@@ -3149,13 +3213,37 @@ fn render_outdated<S: GuiHost>(
                 .child(
                     text(tr_fmt(
                         lang,
-                        "upgrade.bundle_summary",
+                        "gui_m.apps.bundle_summary",
                         &[
                             ("os", &bundle.os),
                             ("arch", &bundle.arch),
-                            ("pkgs", &bundle.packages.len().to_string()),
-                            ("mgrs", &bundle.managers.len().to_string()),
-                            ("sparkle", &bundle.sparkle_apps.len().to_string()),
+                            (
+                                "pkgs",
+                                &tr_plural_fmt(
+                                    lang,
+                                    "gui_p.core.packages_count",
+                                    bundle.packages.len(),
+                                    &[],
+                                ),
+                            ),
+                            (
+                                "mgrs",
+                                &tr_plural_fmt(
+                                    lang,
+                                    "gui_p.core.managers_count",
+                                    bundle.managers.len(),
+                                    &[],
+                                ),
+                            ),
+                            (
+                                "sparkle",
+                                &tr_plural_fmt(
+                                    lang,
+                                    "gui_p.core.sparkle_apps",
+                                    bundle.sparkle_apps.len(),
+                                    &[],
+                                ),
+                            ),
                         ],
                     ))
                     .font(k.ty.small_medium)
@@ -3232,11 +3320,7 @@ fn render_outdated<S: GuiHost>(
         let dock = StickyActionDock::new("upgrade-sticky-dock")
             .leading(status_pill(
                 theme,
-                tr_fmt(
-                    lang,
-                    "gui.apps.package_s_selected",
-                    &[("ready_count", &ready_count.to_string())],
-                ),
+                tr_plural_fmt(lang, "gui_p.apps.packages_selected", ready_count, &[]),
                 k.c.info.fg,
                 k.c.info.bg,
                 k.c.info.border,
@@ -3315,7 +3399,7 @@ fn render_startup<S: GuiHost>(
                 entry.name,
                 entry.id,
                 entry.command,
-                format_startup_backend(entry.backend),
+                format_startup_backend(lang, entry.backend),
                 entry
                     .source_path
                     .as_ref()
@@ -3352,7 +3436,7 @@ fn render_startup<S: GuiHost>(
         let i = start + offset;
         let id = entry.id.clone();
         let next_enabled = !entry.enabled;
-        let backend_label = format_startup_backend(entry.backend);
+        let backend_label = format_startup_backend(lang, entry.backend);
         let source_detail = entry
             .source_path
             .as_ref()
@@ -3573,12 +3657,15 @@ fn render_extensions<S: GuiHost>(
             row()
                 .key(format!("browser-ext-row-{idx}"))
                 .role("group")
-                .label(format!(
-                    "{} ({} {}) — {} flags",
-                    ext.name,
-                    ext.browser,
-                    ext.profile,
-                    ext.risk_flags.len()
+                .label(tr_plural_fmt(
+                    lang,
+                    "gui_p.apps.ext_flags_a11y",
+                    ext.risk_flags.len(),
+                    &[
+                        ("name", &ext.name),
+                        ("browser", &ext.browser),
+                        ("profile", &ext.profile),
+                    ],
                 ))
                 .w_full()
                 .padding(10.0)
@@ -3621,7 +3708,7 @@ fn render_extensions<S: GuiHost>(
                     ),
                 )
                 .child(
-                    text(format_bytes(ext.size_bytes))
+                    text(format_bytes_localized(lang, ext.size_bytes))
                         .font(k.ty.mono)
                         .color(k.c.text_accent),
                 ),
@@ -3781,18 +3868,19 @@ fn render_persistence<S: GuiHost>(
                 .child(text(&verdict.detail).font(k.ty.small_medium).color(role.fg))
                 .child(spacer())
                 .child(
-                    Button::new("Copy Permalink")
+                    Button::new(tr(lang, "gui_m.apps.copy_permalink"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Mini)
                         .on_press_tx({
                             let link = verdict.permalink.clone();
+                            let toast_msg = tr(lang, "gui_m.apps.vt_link_copied").to_string();
                             move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
                                     GuiAction::CopyText {
                                         text: link.clone(),
-                                        toast_message: "VirusTotal link copied".to_string(),
+                                        toast_message: toast_msg.clone(),
                                     },
                                 );
                             }
@@ -3808,7 +3896,7 @@ fn render_persistence<S: GuiHost>(
             theme,
             "persistence-empty",
             tr(lang, "persistence.title"),
-            "Run Refresh to audit launch agents, systemd units, cron jobs, and startup items.",
+            tr(lang, "gui_m.apps.persistence_empty_hint"),
         ));
     }
 
@@ -3833,7 +3921,7 @@ fn render_persistence<S: GuiHost>(
             .child(if entry.category == PersistenceCategory::AgentHook {
                 status_pill(
                     theme,
-                    "AgentHook",
+                    format_persistence_category(entry.category, lang),
                     k.c.warning.fg,
                     k.c.warning.bg,
                     k.c.warning.border,

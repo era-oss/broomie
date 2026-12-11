@@ -44,7 +44,7 @@ fn new_state(tab: TabId) -> AppState {
 
 #[test]
 fn challenger_tui_settings_count_38_and_en_vi_render_sanity() {
-    assert_eq!(SETTINGS_COUNT, 46);
+    assert_eq!(SETTINGS_COUNT, 48);
 
     let mut state = new_state(TabId::Agents);
     state.config.ui_mode = broomie_core::UiMode::Power;

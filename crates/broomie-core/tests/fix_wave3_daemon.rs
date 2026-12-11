@@ -96,6 +96,7 @@ async fn start_bound_server(
         endpoint,
         idle_timeout_secs: None,
         embed_sentinel: false,
+        headless: false,
     };
     let server = DaemonServer::bind_with_options(cfg, backend, None, shutdown)
         .await
@@ -698,6 +699,7 @@ async fn core29_concurrent_client_cap_enforced_and_recovers() {
             endpoint: ep.clone(),
             idle_timeout_secs: None,
             embed_sentinel: false,
+            headless: false,
         },
         backend,
         None,
@@ -1361,6 +1363,7 @@ async fn daemon_ndjson_roundtrips_all_startup_events_and_i128_frames_end_to_end(
             notes: Vec::new(),
             btrfs_audit: None,
             reconciliation: Some(rec),
+            ..Default::default()
         };
         let parsed_vsb = roundtrip_server_frame_ndjson(&ServerFrame::Event {
             req_id: 900,

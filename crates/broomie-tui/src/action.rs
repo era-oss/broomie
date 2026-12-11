@@ -6,7 +6,6 @@ use crate::app::{
     LogsJobsOverlayTab, MonitorSubView, OrphanConfidenceFilter, OrphanSortBy, RadarSubView,
     RecoverySubView, TabId, ToolsSubView,
 };
-use broomie_core::UiMode;
 
 /// Semantic actions driving the Elm/TEA update loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -230,7 +229,6 @@ pub enum Action {
     RecoveryPromptDdrescueMapfile,
     RecoveryPromptMp4Repair,
     ScanAgentUsage,
-    AuditMcpSecurity,
     ToggleMcpProbeLive,
     PinMcpBaseline,
     MigrateMcpSecret,
@@ -268,7 +266,6 @@ pub enum Action {
     ToggleNetworkSilentMode,
     PromptExportNetworkPcap,
     PromptInspectNetworkPcap,
-    SampleNetworkIntel,
     EvaluateTriggersNow,
     PromptAddTriggerRule,
     DeleteSelectedTriggerRule,
@@ -311,9 +308,14 @@ pub enum Action {
     PromptRemoteUpgrade,
     ApplyRemoteUpgrade { dry_run: bool },
     PromptRemoteDiskSsh,
+    // M4 Track C & D actions
+    ForecastDiskExhaustion,
+    InspectStoragePools,
+    InspectNixGcRoots,
+    RunFleetStatus,
+    RunFleetProposals,
     // Feature-parity sync Waves 1, 2, 3
     ToggleUiMode,
-    SetUiMode(UiMode),
     ToggleLargeIncludeCloud,
     CycleLargeCategoryFilter,
     CycleLargeSort,
@@ -334,8 +336,31 @@ pub enum Action {
     ApplyFilenameSanitize,
     AuditSecretHygieneAdvanced,
     PromptVerifyMachineBundle,
+    UpdateAndRestart,
+    CycleUpdateChannel,
+    CloseLlmOverlay,
+    LlmOverlayToggleOptIn,
+    LlmOverlayConfirm,
+    LlmOverlayOpenPresetPicker,
+    LlmOverlayPromptApiKey,
+    LlmOverlayFetchModels,
+    LlmOverlayTestConnection,
+    LlmOverlayDeleteProfile,
+    VerifyAuditChain,
+    RollbackAuditSnapshot,
+    CyclePreMutationMode,
+    RefreshBackupAudit,
+    DedupeAiWeightsCow,
+    EvaluateAgentQuotas,
+    OpenPolicyEnvelopeOverlay,
+    ClosePolicyEnvelopeOverlay,
+    PolicyEnvelopeRefresh,
+    PolicyEnvelopeDryRunSelected,
+    PolicyEnvelopeRevokeSelected,
+    ExportViewSvg,
     MouseClick(u16, u16),
     MouseScroll(i16),
+    MouseScrollAt { delta: i16, col: u16, row: u16 },
     InputEvent(KeyEvent),
     Noop,
 }
@@ -587,6 +612,36 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         };
     }
 
+    if state.show_policy_envelope_overlay {
+        return match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => Action::ClosePolicyEnvelopeOverlay,
+            KeyCode::Up | KeyCode::Char('k') => Action::MoveUp,
+            KeyCode::Down | KeyCode::Char('j') => Action::MoveDown,
+            KeyCode::Char('r') | KeyCode::Char('i') => Action::PolicyEnvelopeRefresh,
+            KeyCode::Char('d') | KeyCode::Enter => Action::PolicyEnvelopeDryRunSelected,
+            KeyCode::Char('x') | KeyCode::Char('R') => Action::PolicyEnvelopeRevokeSelected,
+            KeyCode::Char('?') => Action::ToggleHelp,
+            _ => Action::Noop,
+        };
+    }
+
+    if state.show_llm_overlay {
+        return match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => Action::CloseLlmOverlay,
+            KeyCode::Up | KeyCode::Char('k') => Action::MoveUp,
+            KeyCode::Down | KeyCode::Char('j') => Action::MoveDown,
+            KeyCode::Enter => Action::LlmOverlayConfirm,
+            KeyCode::Char('o') => Action::LlmOverlayToggleOptIn,
+            KeyCode::Char('a') => Action::LlmOverlayOpenPresetPicker,
+            KeyCode::Char('K') => Action::LlmOverlayPromptApiKey,
+            KeyCode::Char('m') => Action::LlmOverlayFetchModels,
+            KeyCode::Char('t') => Action::LlmOverlayTestConnection,
+            KeyCode::Char('d') => Action::LlmOverlayDeleteProfile,
+            KeyCode::Char('?') => Action::ToggleHelp,
+            _ => Action::Noop,
+        };
+    }
+
     let is_disk = matches!(state.active_tab, TabId::Disk | TabId::Dupes);
     let is_tools = matches!(
         state.active_tab,
@@ -635,6 +690,7 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         KeyCode::Char('8') => Action::SelectTab(TabId::Agents),
         KeyCode::Char('9') => Action::SelectTab(TabId::AppsUpgrades),
         KeyCode::Char('0') => Action::SelectTab(TabId::SystemSettings),
+        KeyCode::Char('R') if in_update => Action::UpdateAndRestart,
         KeyCode::Char('R') if state.active_tab != TabId::Agents => {
             Action::SelectTab(TabId::Recovery)
         }
@@ -688,6 +744,7 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
             }
         }
         KeyCode::Char('s') | KeyCode::Char('r') => Action::TriggerScan,
+        KeyCode::Char('c') if in_update => Action::CycleUpdateChannel,
         KeyCode::Char('c') => {
             if is_disk && state.disk_subview == DiskSubView::Tree {
                 Action::CycleDiskColorMode
@@ -748,7 +805,16 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         }
         KeyCode::Char('v') if is_disk => Action::InspectVolumeSpaceBreakdown,
         KeyCode::Char('B') if is_disk => Action::BasketConfirmClean,
+        KeyCode::Char('X') if is_disk && state.disk_subview == DiskSubView::Tree => {
+            Action::ExportViewSvg
+        }
         KeyCode::Char('X') if is_disk => Action::BasketClear,
+        KeyCode::Char('X')
+            if state.active_tab == TabId::Dashboard
+                || (state.active_tab == TabId::Monitor && !in_radar) =>
+        {
+            Action::ExportViewSvg
+        }
         KeyCode::Char('m') if is_disk && state.disk_subview == DiskSubView::LargeOld => {
             Action::CycleLargeThreshold
         }
@@ -1232,6 +1298,42 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         KeyCode::Char('A') if state.active_tab == TabId::Monitor && !in_radar => {
             Action::ApplyRemoteUpgrade { dry_run: false }
         }
+        KeyCode::Char('D')
+            if (state.active_tab == TabId::Monitor && !in_radar)
+                || state.active_tab == TabId::Dashboard =>
+        {
+            Action::ForecastDiskExhaustion
+        }
+        KeyCode::Char('Z') if state.active_tab == TabId::Monitor && !in_radar => {
+            Action::InspectStoragePools
+        }
+        KeyCode::Char('Y') if state.active_tab == TabId::Monitor && !in_radar => {
+            Action::RunFleetStatus
+        }
+        KeyCode::Char('Q') if state.active_tab == TabId::Monitor && !in_radar => {
+            Action::RunFleetProposals
+        }
+        KeyCode::Char('F')
+            if is_disk
+                && matches!(
+                    state.disk_subview,
+                    DiskSubView::Tree | DiskSubView::Insights
+                ) =>
+        {
+            Action::ForecastDiskExhaustion
+        }
+        KeyCode::Char('C') if is_disk && state.disk_subview == DiskSubView::Insights => {
+            Action::InspectStoragePools
+        }
+        KeyCode::Char('Q') if is_disk && state.disk_subview == DiskSubView::Insights => {
+            Action::RunFleetStatus
+        }
+        KeyCode::Char('N')
+            if state.active_tab == TabId::DevCaches
+                && state.dev_subview == DevSubView::DevInfra =>
+        {
+            Action::InspectNixGcRoots
+        }
 
         // System Helper controls in Settings (`H` refresh status, `i` install, `u` uninstall, `D` dry-run install)
         KeyCode::Char('H') if is_tools && state.tools_subview == ToolsSubView::Settings => {
@@ -1372,6 +1474,51 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         KeyCode::Char('u') if in_update => Action::ApplyUpdate,
         KeyCode::Char('F') if in_update => Action::ForceUpdate,
         KeyCode::Char('x') if in_update => Action::SkipUpdateVersion,
+        KeyCode::Char('V') if in_radar && state.radar_subview == RadarSubView::Audit => {
+            Action::VerifyAuditChain
+        }
+        KeyCode::Char('X') if in_radar && state.radar_subview == RadarSubView::Audit => {
+            Action::RollbackAuditSnapshot
+        }
+        KeyCode::Char('V')
+            if state.active_tab == TabId::Recovery
+                && state.recovery_subview == RecoverySubView::Snapshots =>
+        {
+            Action::VerifyAuditChain
+        }
+        KeyCode::Char('E')
+            if state.active_tab == TabId::Recovery
+                && state.recovery_subview == RecoverySubView::Snapshots =>
+        {
+            Action::RollbackAuditSnapshot
+        }
+        KeyCode::Char('G') if state.active_tab == TabId::Cleaner => Action::CyclePreMutationMode,
+        KeyCode::Char('g')
+            if state.active_tab == TabId::Recovery
+                && state.recovery_subview == RecoverySubView::Snapshots =>
+        {
+            Action::CyclePreMutationMode
+        }
+        KeyCode::Char('P') if is_tools && state.tools_subview == ToolsSubView::Settings => {
+            Action::CyclePreMutationMode
+        }
+        KeyCode::Char('B') if state.active_tab == TabId::Dashboard => Action::RefreshBackupAudit,
+        KeyCode::Char('F')
+            if state.active_tab == TabId::Recovery
+                && matches!(
+                    state.recovery_subview,
+                    RecoverySubView::TrashUndo | RecoverySubView::Snapshots
+                ) =>
+        {
+            Action::RefreshBackupAudit
+        }
+        KeyCode::Char('D')
+            if state.active_tab == TabId::DevCaches
+                && state.dev_subview == DevSubView::AiModels =>
+        {
+            Action::DedupeAiWeightsCow
+        }
+        KeyCode::Char('Q') if state.active_tab == TabId::Agents => Action::EvaluateAgentQuotas,
 
         // Recovery-specific keys
         KeyCode::Char('u')
@@ -1603,8 +1750,16 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
 pub fn map_mouse_event(mouse: MouseEvent) -> Action {
     match mouse.kind {
         MouseEventKind::Down(_) => Action::MouseClick(mouse.column, mouse.row),
-        MouseEventKind::ScrollUp => Action::MouseScroll(-1),
-        MouseEventKind::ScrollDown => Action::MouseScroll(1),
+        MouseEventKind::ScrollUp => Action::MouseScrollAt {
+            delta: -1,
+            col: mouse.column,
+            row: mouse.row,
+        },
+        MouseEventKind::ScrollDown => Action::MouseScrollAt {
+            delta: 1,
+            col: mouse.column,
+            row: mouse.row,
+        },
         _ => Action::Noop,
     }
 }

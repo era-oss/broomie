@@ -10,7 +10,7 @@ use broomie_core::daemon::{
     BROOMIE_NO_DAEMON_ENV, BackgroundJobInfo, BackgroundJobState, ClientKind, DaemonClientConfig,
     DaemonCoreBackend, DaemonEndpoint, DaemonServer, DaemonServerConfig, DaemonStatusInfo,
     build_id, connect_existing, connect_or_spawn, daemon_protocol_schema, resolve_daemon_endpoint,
-    spawn_detached_daemon, startup_exe,
+    spawn_detached_daemon_with_headless, startup_exe,
 };
 use broomie_core::platform::StandardPaths;
 use broomie_core::{BroomieConfig, BroomieError, CoreCommand, CoreEvent};
@@ -19,9 +19,14 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use broomie_i18n::format_datetime;
+
 use crate::cli::{DaemonArgs, DaemonSubcommand};
 use crate::commands::CtrlCGuard;
-use crate::output::{format_age_secs, format_bytes, write_json};
+use crate::output::{
+    CliExitError, cli_tr, cli_tr_fmt, cli_tr_plural_fmt, current_cli_lang, format_age_secs,
+    format_bytes, format_number, pad_display, write_json, write_json_line,
+};
 
 const DAEMON_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -43,13 +48,6 @@ pub struct DaemonStopOutput {
 pub struct DaemonCancelOutput {
     pub job_id: String,
     pub cancelled: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DaemonAttachOutput {
-    pub detached: bool,
-    pub job: Option<BackgroundJobInfo>,
-    pub events: Vec<CoreEvent>,
 }
 
 /// Returns `true` when `BROOMIE_NO_DAEMON` is set to a truthy flag (`1`, `true`, `yes`).
@@ -140,9 +138,7 @@ pub(crate) async fn submit_detached_job(
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     if standalone || is_no_daemon_env_set() {
-        return Err(miette!(
-            "--detach requires the background daemon (remove --standalone / BROOMIE_NO_DAEMON)"
-        ));
+        return Err(miette!("{}", cli_tr("cli.daemon.detach_requires_daemon")));
     }
 
     let client = connect_or_spawn_daemon(ClientKind::Cli).await?;
@@ -154,19 +150,13 @@ pub(crate) async fn submit_detached_job(
 }
 
 /// Dispatches `broomie daemon <run|start|stop|status|jobs|attach|cancel|schema>`.
-pub async fn run_daemon_command(args: DaemonArgs, out: &mut dyn Write) -> miette::Result<()> {
-    let mut stderr = std::io::stderr();
-    run_daemon_command_with_io(args, true, out, &mut stderr).await
-}
-
-#[allow(dead_code)]
-pub(crate) async fn run_daemon_command_with_options(
+pub async fn run_daemon_command(
     args: DaemonArgs,
-    listen_ctrl_c: bool,
+    json: bool,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     let mut stderr = std::io::stderr();
-    run_daemon_command_with_io(args, listen_ctrl_c, out, &mut stderr).await
+    run_daemon_command_with_io(args, json, true, out, &mut stderr).await
 }
 
 pub(crate) fn daemon_start_flag_mismatch_warnings(
@@ -181,35 +171,38 @@ pub(crate) fn daemon_start_flag_mismatch_warnings(
         let running_idle = status
             .idle_timeout_secs
             .map(|s| format!("{s}s"))
-            .unwrap_or_else(|| "disabled".to_string());
-        mismatches.push(format!(
-            "--no-idle-exit requested, but running daemon has idle timeout {running_idle}"
+            .unwrap_or_else(|| cli_tr("cli.daemon.idle_disabled").to_string());
+        mismatches.push(cli_tr_fmt(
+            "cli.daemon.mismatch_no_idle_exit",
+            &[("running", &running_idle)],
         ));
     } else if let Some(req_secs) = idle_timeout {
         let expected = if req_secs == 0 { None } else { Some(req_secs) };
         if status.idle_timeout_secs != expected {
             let requested_desc = expected
                 .map(|s| format!("{s}s"))
-                .unwrap_or_else(|| "disabled (persistent)".to_string());
+                .unwrap_or_else(|| cli_tr("cli.daemon.idle_disabled_persistent").to_string());
             let running_desc = if status.persistent {
-                "persistent (no idle exit)".to_string()
+                cli_tr("cli.daemon.idle_persistent_desc").to_string()
             } else {
                 status
                     .idle_timeout_secs
                     .map(|s| format!("{s}s"))
-                    .unwrap_or_else(|| "disabled".to_string())
+                    .unwrap_or_else(|| cli_tr("cli.daemon.idle_disabled").to_string())
             };
-            mismatches.push(format!(
-                "--idle-timeout {req_secs} ({requested_desc}) requested, but running daemon is {running_desc}"
+            mismatches.push(cli_tr_fmt(
+                "cli.daemon.mismatch_idle_timeout",
+                &[
+                    ("req", &req_secs.to_string()),
+                    ("req_desc", &requested_desc),
+                    ("running", &running_desc),
+                ],
             ));
         }
     }
 
     if embed_sentinel && !status.sentinel_embedded {
-        mismatches.push(
-            "--embed-sentinel requested, but running daemon does not have sentinel embedded"
-                .to_string(),
-        );
+        mismatches.push(cli_tr("cli.daemon.mismatch_sentinel").to_string());
     }
 
     mismatches
@@ -217,12 +210,13 @@ pub(crate) fn daemon_start_flag_mismatch_warnings(
 
 pub(crate) async fn run_daemon_command_with_io(
     args: DaemonArgs,
+    json: bool,
     listen_ctrl_c: bool,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> miette::Result<()> {
     match args.command {
-        DaemonSubcommand::Schema { json: _ } => {
+        DaemonSubcommand::Schema => {
             let schema = daemon_protocol_schema();
             write_json(out, &schema)
         }
@@ -230,14 +224,19 @@ pub(crate) async fn run_daemon_command_with_io(
             idle_timeout,
             no_idle_exit,
             embed_sentinel,
+            headless,
         } => {
             let (_paths, config, endpoint) = resolve_endpoint_and_config()?;
-            let idle_timeout_secs =
-                resolve_idle_timeout(idle_timeout, no_idle_exit, config.daemon_idle_timeout_secs);
+            let idle_timeout_secs = if headless {
+                None
+            } else {
+                resolve_idle_timeout(idle_timeout, no_idle_exit, config.daemon_idle_timeout_secs)
+            };
             let server_cfg = DaemonServerConfig {
                 endpoint,
                 idle_timeout_secs,
                 embed_sentinel,
+                headless,
             };
             let sid = broomie_core::init_process_session("daemon");
             tracing::info!(
@@ -247,6 +246,7 @@ pub(crate) async fn run_daemon_command_with_io(
                 schema = broomie_core::storage::LATEST_SCHEMA_VERSION,
                 target = std::env::consts::OS,
                 arch = std::env::consts::ARCH,
+                headless,
                 "broomie-daemon session started"
             );
             DaemonServer::run(server_cfg).await.into_diagnostic()
@@ -255,12 +255,15 @@ pub(crate) async fn run_daemon_command_with_io(
             idle_timeout,
             no_idle_exit,
             embed_sentinel,
-            json,
+            headless,
         } => {
             let (_paths, config, endpoint) = resolve_endpoint_and_config()?;
             ensure_endpoint_parent_dir(&endpoint)?;
-            let idle_timeout_secs =
-                resolve_idle_timeout(idle_timeout, no_idle_exit, config.daemon_idle_timeout_secs);
+            let idle_timeout_secs = if headless {
+                None
+            } else {
+                resolve_idle_timeout(idle_timeout, no_idle_exit, config.daemon_idle_timeout_secs)
+            };
             let exe = startup_exe();
             let client_cfg = DaemonClientConfig {
                 endpoint,
@@ -274,7 +277,13 @@ pub(crate) async fn run_daemon_command_with_io(
             let spawned_flag = Arc::clone(&spawned);
             let client = connect_or_spawn_with_spawner(client_cfg, build_id(), move |ep| {
                 spawned_flag.store(true, Ordering::Release);
-                spawn_detached_daemon(&exe, ep, idle_timeout_secs, embed_sentinel)
+                spawn_detached_daemon_with_headless(
+                    &exe,
+                    ep,
+                    idle_timeout_secs,
+                    embed_sentinel,
+                    headless,
+                )
             })
             .await
             .into_diagnostic()?;
@@ -283,16 +292,21 @@ pub(crate) async fn run_daemon_command_with_io(
             if !spawned.load(Ordering::Acquire) {
                 let mismatches = daemon_start_flag_mismatch_warnings(
                     idle_timeout,
-                    no_idle_exit,
+                    no_idle_exit || headless,
                     embed_sentinel,
                     &status,
                 );
                 if !mismatches.is_empty()
                     && let Err(write_err) = writeln!(
                         err,
-                        "Warning: connected to already-running daemon (pid {}); requested flags differ and were not applied: {}. Restart the daemon (`broomie daemon stop && broomie daemon start ...`) to apply new flags.",
-                        status.pid,
-                        mismatches.join("; ")
+                        "{}",
+                        cli_tr_fmt(
+                            "cli.daemon.warn_already_running",
+                            &[
+                                ("pid", &status.pid.to_string()),
+                                ("mismatches", &mismatches.join("; ")),
+                            ],
+                        )
                     )
                     .and_then(|()| err.flush())
                 {
@@ -304,7 +318,7 @@ pub(crate) async fn run_daemon_command_with_io(
             }
             write_daemon_status_details(out, &status)
         }
-        DaemonSubcommand::Stop { force, json } => {
+        DaemonSubcommand::Stop { force } => {
             let (_paths, _config, endpoint) = resolve_endpoint_and_config()?;
             let Some(client) = connect_existing_if_present(&endpoint).await? else {
                 let output = DaemonStopOutput {
@@ -316,7 +330,7 @@ pub(crate) async fn run_daemon_command_with_io(
                 if json {
                     return write_json(out, &output);
                 }
-                writeln!(out, "Broomie daemon is not running.").into_diagnostic()?;
+                writeln!(out, "{}", cli_tr("cli.daemon.not_running")).into_diagnostic()?;
                 return Ok(());
             };
 
@@ -324,25 +338,9 @@ pub(crate) async fn run_daemon_command_with_io(
                 .request_shutdown(true, force)
                 .await
                 .into_diagnostic()?;
-            let output = DaemonStopOutput {
-                running: true,
-                stopped: accepted,
-                accepted,
-                reason: reason.clone(),
-            };
-            if json {
-                return write_json(out, &output);
-            }
-            if accepted {
-                writeln!(out, "Broomie daemon stopped ({reason}).").into_diagnostic()?;
-                Ok(())
-            } else {
-                Err(miette!(
-                    "daemon refused shutdown: {reason} (use --force to stop anyway)"
-                ))
-            }
+            finish_daemon_stop(accepted, &reason, json, out)
         }
-        DaemonSubcommand::Status { json } => {
+        DaemonSubcommand::Status => {
             let (_paths, _config, endpoint) = resolve_endpoint_and_config()?;
             let maybe_client = connect_existing_if_present(&endpoint).await?;
             let status = match maybe_client {
@@ -361,14 +359,21 @@ pub(crate) async fn run_daemon_command_with_io(
             match &output.status {
                 Some(info) => write_daemon_status_details(out, info),
                 None => {
-                    writeln!(out, "Broomie daemon is not running.").into_diagnostic()?;
-                    writeln!(out, "  Socket: {}", endpoint.socket_path.display())
-                        .into_diagnostic()?;
+                    writeln!(out, "{}", cli_tr("cli.daemon.not_running")).into_diagnostic()?;
+                    writeln!(
+                        out,
+                        "{}",
+                        cli_tr_fmt(
+                            "cli.daemon.socket_line",
+                            &[("socket", &endpoint.socket_path.display().to_string())],
+                        )
+                    )
+                    .into_diagnostic()?;
                     Ok(())
                 }
             }
         }
-        DaemonSubcommand::Jobs { json } => {
+        DaemonSubcommand::Jobs => {
             let (_paths, _config, endpoint) = resolve_endpoint_and_config()?;
             let client = require_running_daemon(&endpoint).await?;
             let jobs = client.list_background_jobs().await.into_diagnostic()?;
@@ -377,12 +382,12 @@ pub(crate) async fn run_daemon_command_with_io(
             }
             write_jobs_human(out, &jobs)
         }
-        DaemonSubcommand::Attach { job_id, json } => {
+        DaemonSubcommand::Attach { job_id } => {
             let (_paths, _config, endpoint) = resolve_endpoint_and_config()?;
             let client = require_running_daemon(&endpoint).await?;
             attach_job(&client, &job_id, json, listen_ctrl_c, out).await
         }
-        DaemonSubcommand::Cancel { job_id, json } => {
+        DaemonSubcommand::Cancel { job_id } => {
             let (_paths, _config, endpoint) = resolve_endpoint_and_config()?;
             let client = require_running_daemon(&endpoint).await?;
             let cancelled = client
@@ -393,19 +398,30 @@ pub(crate) async fn run_daemon_command_with_io(
                 job_id: job_id.clone(),
                 cancelled,
             };
+            if !cancelled {
+                if !json {
+                    writeln!(
+                        out,
+                        "{}",
+                        cli_tr_fmt("cli.daemon.job_not_found", &[("job_id", &job_id)])
+                    )
+                    .into_diagnostic()?;
+                }
+                return Err(CliExitError::not_found(
+                    "job_not_found",
+                    cli_tr_fmt("cli.daemon.job_not_found_err", &[("job_id", &job_id)]),
+                )
+                .into());
+            }
             if json {
                 return write_json(out, &output);
             }
-            if cancelled {
-                writeln!(out, "Cancellation requested for background job '{job_id}'.")
-                    .into_diagnostic()?;
-            } else {
-                writeln!(
-                    out,
-                    "Background job '{job_id}' was not running or does not exist."
-                )
-                .into_diagnostic()?;
-            }
+            writeln!(
+                out,
+                "{}",
+                cli_tr_fmt("cli.daemon.cancel_requested", &[("job_id", &job_id)])
+            )
+            .into_diagnostic()?;
             Ok(())
         }
     }
@@ -414,8 +430,11 @@ pub(crate) async fn run_daemon_command_with_io(
 async fn require_running_daemon(endpoint: &DaemonEndpoint) -> miette::Result<DaemonCoreBackend> {
     connect_existing_if_present(endpoint).await?.ok_or_else(|| {
         miette!(
-            "Broomie daemon is not running (socket: {})",
-            endpoint.socket_path.display()
+            "{}",
+            cli_tr_fmt(
+                "cli.daemon.not_running_socket",
+                &[("socket", &endpoint.socket_path.display().to_string())],
+            )
         )
     })
 }
@@ -452,7 +471,8 @@ async fn attach_job_with_token(
     if !json {
         writeln!(
             out,
-            "Attaching to background job '{job_id}' (press Ctrl+C to detach without cancelling)..."
+            "{}",
+            cli_tr_fmt("cli.daemon.attaching", &[("job_id", job_id)])
         )
         .into_diagnostic()?;
         out.flush().into_diagnostic()?;
@@ -460,61 +480,80 @@ async fn attach_job_with_token(
 
     let attach_fut = client.attach_background_job(job_id.to_string(), tx, cancel);
     let drain_fut = async {
-        let mut events = Vec::new();
         while let Some(ev) = rx.recv().await {
             if json {
-                events.push(ev);
+                let line = serde_json::json!({
+                    "type": "event",
+                    "event": ev,
+                });
+                write_json_line(out, &line)?;
             } else {
                 write_attach_event_human(out, &ev)?;
             }
         }
-        Ok::<Vec<CoreEvent>, miette::Report>(events)
+        Ok::<(), miette::Report>(())
     };
 
     let (attach_res, drain_res) = tokio::join!(attach_fut, drain_fut);
     drop(_ctrl_c);
-    let collected = drain_res?;
+    drain_res?;
 
     match attach_res {
         Ok(job) => {
             if json {
-                return write_json(
+                return write_json_line(
                     out,
-                    &DaemonAttachOutput {
-                        detached: false,
-                        job: Some(job),
-                        events: collected,
-                    },
+                    &serde_json::json!({
+                        "type": "summary",
+                        "detached": false,
+                        "job": job,
+                    }),
                 );
             }
+            let events_str = cli_tr_plural_fmt(
+                "cli.unit.events",
+                job.event_count,
+                &[("count", &format_number(job.event_count))],
+            );
             writeln!(
                 out,
-                "Job '{}' ({}) finished: {} ({} event(s))",
-                job.job_id,
-                job.label,
-                format_job_state(job.state),
-                job.event_count
+                "{}",
+                cli_tr_fmt(
+                    "cli.daemon.job_finished",
+                    &[
+                        ("job_id", &job.job_id),
+                        ("label", &job.label),
+                        ("state", format_job_state(job.state)),
+                        ("events", &events_str),
+                    ],
+                )
             )
             .into_diagnostic()?;
             if let Some(err) = &job.error {
-                writeln!(out, "  Error: {err}").into_diagnostic()?;
+                writeln!(
+                    out,
+                    "{}",
+                    cli_tr_fmt("cli.daemon.error_line", &[("err", err)])
+                )
+                .into_diagnostic()?;
             }
             Ok(())
         }
         Err(BroomieError::Cancelled) => {
             if json {
-                return write_json(
+                return write_json_line(
                     out,
-                    &DaemonAttachOutput {
-                        detached: true,
-                        job: None,
-                        events: collected,
-                    },
+                    &serde_json::json!({
+                        "type": "summary",
+                        "detached": true,
+                        "job": serde_json::Value::Null,
+                    }),
                 );
             }
             writeln!(
                 out,
-                "\nDetached from job '{job_id}' (still running in background)."
+                "{}",
+                cli_tr_fmt("cli.daemon.detached", &[("job_id", job_id)])
             )
             .into_diagnostic()?;
             Ok(())
@@ -530,41 +569,86 @@ fn write_attach_event_human(out: &mut dyn Write, ev: &CoreEvent) -> miette::Resu
             scanned_files,
             found_bytes,
         } => {
+            let files_str = cli_tr_plural_fmt(
+                "cli.unit.files",
+                *scanned_files as usize,
+                &[("count", &format_number(*scanned_files))],
+            );
             writeln!(
                 out,
-                "  [progress] {module_id}: {scanned_files} file(s), {}",
-                format_bytes(*found_bytes)
+                "{}",
+                cli_tr_fmt(
+                    "cli.daemon.ev_progress",
+                    &[
+                        ("module", module_id),
+                        ("files", &files_str),
+                        ("bytes", &format_bytes(*found_bytes)),
+                    ],
+                )
             )
             .into_diagnostic()?;
         }
         CoreEvent::ScanCompleted(summary) => {
+            let items_str = cli_tr_plural_fmt(
+                "cli.unit.items",
+                summary.items.len(),
+                &[("count", &format_number(summary.items.len()))],
+            );
             writeln!(
                 out,
-                "  [summary] Cleaner scan ({:?}): {} item(s), {} total ({} selected) in {}ms",
-                summary.profile,
-                summary.items.len(),
-                format_bytes(summary.total_bytes),
-                format_bytes(summary.selected_bytes),
-                summary.duration_ms
+                "{}",
+                cli_tr_fmt(
+                    "cli.daemon.ev_scan_summary",
+                    &[
+                        (
+                            "profile",
+                            crate::commands::scan_clean::scan_profile_label(summary.profile)
+                        ),
+                        ("items", &items_str),
+                        ("total", &format_bytes(summary.total_bytes)),
+                        ("selected", &format_bytes(summary.selected_bytes)),
+                        ("ms", &summary.duration_ms.to_string()),
+                    ],
+                )
             )
             .into_diagnostic()?;
         }
         CoreEvent::DiskTreeReady(tree) => {
+            let files_str = cli_tr_plural_fmt(
+                "cli.unit.files",
+                tree.file_count as usize,
+                &[("count", &format_number(tree.file_count))],
+            );
+            let dirs_str = cli_tr_plural_fmt(
+                "cli.unit.dirs",
+                tree.dir_count as usize,
+                &[("count", &format_number(tree.dir_count))],
+            );
             writeln!(
                 out,
-                "  [summary] Disk tree '{}': {} ({} files, {} dirs)",
-                tree.path.display(),
-                format_bytes(tree.size_bytes),
-                tree.file_count,
-                tree.dir_count
+                "{}",
+                cli_tr_fmt(
+                    "cli.daemon.ev_disk_tree",
+                    &[
+                        ("path", &tree.path.display().to_string()),
+                        ("bytes", &format_bytes(tree.size_bytes)),
+                        ("files", &files_str),
+                        ("dirs", &dirs_str),
+                    ],
+                )
             )
             .into_diagnostic()?;
         }
         CoreEvent::LargeOldReady(entries) => {
+            let matches_str = cli_tr_plural_fmt(
+                "cli.unit.matches",
+                entries.len(),
+                &[("count", &format_number(entries.len()))],
+            );
             writeln!(
                 out,
-                "  [summary] Large/old files: {} match(es)",
-                entries.len()
+                "{}",
+                cli_tr_fmt("cli.daemon.ev_large_old", &[("matches", &matches_str)])
             )
             .into_diagnostic()?;
         }
@@ -572,44 +656,94 @@ fn write_attach_event_human(out: &mut dyn Write, ev: &CoreEvent) -> miette::Resu
             duplicates,
             hygiene,
         } => {
+            let groups_str = cli_tr_plural_fmt(
+                "cli.unit.groups",
+                duplicates.groups.len(),
+                &[("count", &format_number(duplicates.groups.len()))],
+            );
+            let files_str = cli_tr_plural_fmt(
+                "cli.unit.files",
+                duplicates.scanned_files as usize,
+                &[("count", &format_number(duplicates.scanned_files))],
+            );
+            let dirs_str = cli_tr_plural_fmt(
+                "cli.unit.empty_dirs",
+                hygiene.empty_dirs.len(),
+                &[("count", &format_number(hygiene.empty_dirs.len()))],
+            );
+            let syms_str = cli_tr_plural_fmt(
+                "cli.unit.broken_symlinks",
+                hygiene.broken_symlinks.len(),
+                &[("count", &format_number(hygiene.broken_symlinks.len()))],
+            );
             writeln!(
                 out,
-                "  [summary] Duplicates: {} group(s), {} wasted across {} file(s); {} empty dir(s), {} broken symlink(s)",
-                duplicates.groups.len(),
-                format_bytes(duplicates.total_wasted_bytes),
-                duplicates.scanned_files,
-                hygiene.empty_dirs.len(),
-                hygiene.broken_symlinks.len()
+                "{}",
+                cli_tr_fmt(
+                    "cli.daemon.ev_duplicates",
+                    &[
+                        ("groups", &groups_str),
+                        ("wasted", &format_bytes(duplicates.total_wasted_bytes)),
+                        ("files", &files_str),
+                        ("dirs", &dirs_str),
+                        ("symlinks", &syms_str),
+                    ],
+                )
             )
             .into_diagnostic()?;
         }
         CoreEvent::MediaDuplicatesReady(report) => {
+            let groups_str = cli_tr_plural_fmt(
+                "cli.unit.groups",
+                report.groups.len(),
+                &[("count", &format_number(report.groups.len()))],
+            );
             writeln!(
                 out,
-                "  [summary] Media duplicates: {} group(s), {} wasted (images: {}, audio: {}, video: {})",
-                report.groups.len(),
-                format_bytes(report.total_wasted_bytes),
-                report.scanned_images,
-                report.scanned_audio,
-                report.scanned_video
+                "{}",
+                cli_tr_fmt(
+                    "cli.daemon.ev_media_dups",
+                    &[
+                        ("groups", &groups_str),
+                        ("wasted", &format_bytes(report.total_wasted_bytes)),
+                        ("images", &format_number(report.scanned_images)),
+                        ("audio", &format_number(report.scanned_audio)),
+                        ("video", &format_number(report.scanned_video)),
+                    ],
+                )
             )
             .into_diagnostic()?;
         }
         CoreEvent::BrokenFilesReady(report) => {
             writeln!(
                 out,
-                "  [summary] Broken/mismatched files: scanned {}, broken {}, mismatched {}",
-                report.scanned_files,
-                report.broken_files.len(),
-                report.bad_extensions.len()
+                "{}",
+                cli_tr_fmt(
+                    "cli.daemon.ev_broken",
+                    &[
+                        ("scanned", &format_number(report.scanned_files)),
+                        ("broken", &format_number(report.broken_files.len())),
+                        ("mismatched", &format_number(report.bad_extensions.len())),
+                    ],
+                )
             )
             .into_diagnostic()?;
         }
         CoreEvent::Error(msg) => {
-            writeln!(out, "  [error] {msg}").into_diagnostic()?;
+            writeln!(
+                out,
+                "{}",
+                cli_tr_fmt("cli.daemon.ev_error", &[("msg", msg)])
+            )
+            .into_diagnostic()?;
         }
         other => {
-            writeln!(out, "  [event] {other:?}").into_diagnostic()?;
+            writeln!(
+                out,
+                "{}",
+                cli_tr_fmt("cli.daemon.ev_other", &[("ev", &format!("{other:?}"))])
+            )
+            .into_diagnostic()?;
         }
     }
     out.flush().into_diagnostic()?;
@@ -618,10 +752,10 @@ fn write_attach_event_human(out: &mut dyn Write, ev: &CoreEvent) -> miette::Resu
 
 fn format_job_state(state: BackgroundJobState) -> &'static str {
     match state {
-        BackgroundJobState::Running => "running",
-        BackgroundJobState::Completed => "completed",
-        BackgroundJobState::Failed => "failed",
-        BackgroundJobState::Cancelled => "cancelled",
+        BackgroundJobState::Running => cli_tr("cli.daemon.state_running"),
+        BackgroundJobState::Completed => cli_tr("cli.daemon.state_completed"),
+        BackgroundJobState::Failed => cli_tr("cli.daemon.state_failed"),
+        BackgroundJobState::Cancelled => cli_tr("cli.daemon.state_cancelled"),
     }
 }
 
@@ -634,12 +768,30 @@ fn write_job_submitted(
         return write_json(out, job);
     }
 
-    writeln!(out, "Detached background job submitted").into_diagnostic()?;
-    writeln!(out, "  Job ID:  {}", job.job_id).into_diagnostic()?;
-    writeln!(out, "  Label:   {}", job.label).into_diagnostic()?;
-    writeln!(out, "  State:   {}", format_job_state(job.state)).into_diagnostic()?;
+    writeln!(out, "{}", cli_tr("cli.daemon.job_submitted")).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt("cli.daemon.job_id_field", &[("id", &job.job_id)])
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt("cli.daemon.job_label_field", &[("label", &job.label)])
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.daemon.job_state_field",
+            &[("state", format_job_state(job.state))],
+        )
+    )
+    .into_diagnostic()?;
     writeln!(out).into_diagnostic()?;
-    writeln!(out, "Follow progress or inspect status:").into_diagnostic()?;
+    writeln!(out, "{}", cli_tr("cli.daemon.follow_hint")).into_diagnostic()?;
     writeln!(out, "  broomie daemon attach {}", job.job_id).into_diagnostic()?;
     writeln!(out, "  broomie daemon jobs").into_diagnostic()?;
     writeln!(out, "  broomie daemon cancel {}", job.job_id).into_diagnostic()?;
@@ -651,86 +803,201 @@ fn write_daemon_status_details(
     status: &DaemonStatusInfo,
 ) -> miette::Result<()> {
     let idle_desc = match (status.persistent, status.idle_timeout_secs) {
-        (true, _) => "persistent (no idle exit)".to_string(),
+        (true, _) => cli_tr("cli.daemon.idle_persistent_desc").to_string(),
         (false, Some(secs)) => format!("{secs}s"),
-        (false, None) => "disabled".to_string(),
+        (false, None) => cli_tr("cli.daemon.idle_disabled").to_string(),
     };
 
-    writeln!(out, "Broomie Daemon Status (running)").into_diagnostic()?;
-    writeln!(out, "  PID:             {}", status.pid).into_diagnostic()?;
+    let cmds_str = cli_tr_plural_fmt(
+        "cli.unit.commands",
+        status.active_commands,
+        &[("count", &format_number(status.active_commands))],
+    );
+    let jobs_str = cli_tr_plural_fmt(
+        "cli.unit.jobs",
+        status.active_jobs,
+        &[("count", &format_number(status.active_jobs))],
+    );
+
+    writeln!(out, "{}", cli_tr("cli.daemon.status_running_header")).into_diagnostic()?;
     writeln!(
         out,
-        "  Version:         {} (protocol v{})",
-        status.binary_version, status.protocol_version
-    )
-    .into_diagnostic()?;
-    writeln!(out, "  Build ID:        {}", status.build_id).into_diagnostic()?;
-    writeln!(
-        out,
-        "  Uptime:          {}",
-        format_age_secs(status.uptime_secs)
-    )
-    .into_diagnostic()?;
-    writeln!(out, "  Clients:         {}", status.connected_clients).into_diagnostic()?;
-    writeln!(
-        out,
-        "  Active Work:     {} command(s), {} job(s) ({} total retained)",
-        status.active_commands, status.active_jobs, status.total_jobs
-    )
-    .into_diagnostic()?;
-    writeln!(out, "  Idle Timeout:    {idle_desc}").into_diagnostic()?;
-    writeln!(
-        out,
-        "  Warm Telemetry:  {}",
-        if status.warm_telemetry_ready {
-            "ready"
-        } else {
-            "warming"
-        }
+        "{}",
+        cli_tr_fmt("cli.daemon.status_pid", &[("pid", &status.pid.to_string())])
     )
     .into_diagnostic()?;
     writeln!(
         out,
-        "  Sentinel:        {}",
-        if status.sentinel_embedded {
-            "embedded"
-        } else {
-            "not embedded"
-        }
+        "{}",
+        cli_tr_fmt(
+            "cli.daemon.status_version",
+            &[
+                ("ver", &status.binary_version),
+                ("proto", &status.protocol_version.to_string()),
+            ],
+        )
     )
     .into_diagnostic()?;
-    writeln!(out, "  Socket:          {}", status.socket_path).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.daemon.status_build_id",
+            &[("build_id", &status.build_id)]
+        )
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.daemon.status_uptime",
+            &[("uptime", &format_age_secs(status.uptime_secs))],
+        )
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.daemon.status_clients",
+            &[("clients", &format_number(status.connected_clients))],
+        )
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.daemon.status_active_work",
+            &[
+                ("cmds", &cmds_str),
+                ("jobs", &jobs_str),
+                ("total", &format_number(status.total_jobs)),
+            ],
+        )
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt("cli.daemon.status_idle", &[("desc", &idle_desc)])
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.daemon.status_warm",
+            &[(
+                "state",
+                cli_tr(if status.warm_telemetry_ready {
+                    "cli.daemon.warm_ready"
+                } else {
+                    "cli.daemon.warm_warming"
+                }),
+            )],
+        )
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.daemon.status_sentinel",
+            &[(
+                "state",
+                cli_tr(if status.sentinel_embedded {
+                    "cli.daemon.sentinel_embedded"
+                } else {
+                    "cli.daemon.sentinel_not_embedded"
+                }),
+            )],
+        )
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.daemon.status_socket",
+            &[("socket", &status.socket_path)]
+        )
+    )
+    .into_diagnostic()?;
     Ok(())
 }
 
 fn write_jobs_human(out: &mut dyn Write, jobs: &[BackgroundJobInfo]) -> miette::Result<()> {
     if jobs.is_empty() {
-        writeln!(out, "No background jobs.").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.daemon.no_jobs")).into_diagnostic()?;
         return Ok(());
     }
 
     writeln!(
         out,
-        "{:<10}  {:<10}  {:<7}  {:<20}  LABEL",
-        "JOB ID", "STATE", "EVENTS", "STARTED AT"
+        "{}  {}  {:>7}  {}  {}",
+        pad_display(cli_tr("cli.daemon.col_job_id"), 10),
+        pad_display(cli_tr("cli.daemon.col_state"), 10),
+        cli_tr("cli.daemon.col_events"),
+        pad_display(cli_tr("cli.daemon.col_started"), 20),
+        cli_tr("cli.daemon.col_label"),
     )
     .into_diagnostic()?;
+    let lang = current_cli_lang();
     for job in jobs {
         writeln!(
             out,
-            "{:<10}  {:<10}  {:>7}  {:<20}  {}",
-            job.job_id,
-            format_job_state(job.state),
-            job.event_count,
-            job.started_at.format("%Y-%m-%d %H:%M:%S"),
+            "{}  {}  {:>7}  {}  {}",
+            pad_display(&job.job_id, 10),
+            pad_display(format_job_state(job.state), 10),
+            format_number(job.event_count),
+            pad_display(&format_datetime(lang, job.started_at), 20),
             job.label
         )
         .into_diagnostic()?;
         if let Some(err) = &job.error {
-            writeln!(out, "            Error: {err}").into_diagnostic()?;
+            writeln!(
+                out,
+                "{}",
+                cli_tr_fmt("cli.daemon.jobs_error_line", &[("err", err)])
+            )
+            .into_diagnostic()?;
         }
     }
     Ok(())
+}
+
+fn finish_daemon_stop(
+    accepted: bool,
+    reason: &str,
+    json: bool,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let output = DaemonStopOutput {
+        running: true,
+        stopped: accepted,
+        accepted,
+        reason: reason.to_string(),
+    };
+    if json {
+        write_json(out, &output)?;
+    } else if accepted {
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.daemon.stopped_line", &[("reason", reason)])
+        )
+        .into_diagnostic()?;
+    }
+    if accepted {
+        Ok(())
+    } else {
+        Err(miette!(
+            "{}",
+            cli_tr_fmt("cli.daemon.stop_refused", &[("reason", reason)])
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -787,6 +1054,7 @@ mod tests {
                 endpoint: endpoint.clone(),
                 idle_timeout_secs: None,
                 embed_sentinel: false,
+                headless: false,
             },
             real,
             None,
@@ -916,5 +1184,31 @@ mod tests {
             daemon_start_flag_mismatch_warnings(Some(60), false, false, &persistent_with_sentinel);
         assert_eq!(w3.len(), 1);
         assert!(w3[0].contains("--idle-timeout 60"));
+    }
+
+    #[test]
+    fn finish_daemon_stop_exits_nonzero_when_refused_in_human_and_json_modes() {
+        let mut out_json = Vec::new();
+        let err = super::finish_daemon_stop(false, "active background jobs", true, &mut out_json)
+            .expect_err("refused stop in json mode must error");
+        assert!(err.to_string().contains("active background jobs"));
+        let val: serde_json::Value = serde_json::from_slice(&out_json).expect("valid json");
+        assert_eq!(val["stopped"], false);
+        assert_eq!(val["accepted"], false);
+        assert_eq!(val["running"], true);
+        assert_eq!(val["reason"], "active background jobs");
+
+        let mut out_human = Vec::new();
+        let err_human =
+            super::finish_daemon_stop(false, "active background jobs", false, &mut out_human)
+                .expect_err("refused stop in human mode must error");
+        assert!(err_human.to_string().contains("active background jobs"));
+        assert!(out_human.is_empty());
+
+        let mut out_ok = Vec::new();
+        super::finish_daemon_stop(true, "daemon shutting down", true, &mut out_ok)
+            .expect("accepted stop should succeed");
+        let val_ok: serde_json::Value = serde_json::from_slice(&out_ok).expect("valid json");
+        assert_eq!(val_ok["stopped"], true);
     }
 }

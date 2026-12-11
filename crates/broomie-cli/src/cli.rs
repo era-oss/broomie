@@ -1,13 +1,44 @@
 use std::path::PathBuf;
 
-use broomie_core::analyzer::{DedupeAction, DiskColorMode, DiskSizeBasis};
+use broomie_core::analyzer::{DedupeAction, DiskColorMode, DiskSizeBasis, SmartSelectStrategy};
+use broomie_core::cleaners::GitRepoOptimizePreset;
 use broomie_core::recovery::{
     ConflictPolicy, EncryptedContainerKind, MdatStrategy, MediaCategory, ScanMode,
     VirtualRaidLayout, VirtualRaidLevel,
 };
-use broomie_core::{AutoStartMode, DeletionMode, ScanProfile};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use broomie_core::{
+    AutoStartMode, DeletionMode, Language, LlmNetworkPolicy, LlmProtocol, ScanProfile,
+    UpdateChannel,
+};
+use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
+
+/// CLI language override for human-readable output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliLanguageArg {
+    En,
+    Vi,
+    Ja,
+    #[value(name = "zh-CN", alias = "zh-cn", alias = "zh_CN", alias = "zh")]
+    ZhCn,
+    De,
+    Fr,
+    Es,
+}
+
+impl From<CliLanguageArg> for Language {
+    fn from(value: CliLanguageArg) -> Self {
+        match value {
+            CliLanguageArg::En => Language::En,
+            CliLanguageArg::Vi => Language::Vi,
+            CliLanguageArg::Ja => Language::Ja,
+            CliLanguageArg::ZhCn => Language::ZhCn,
+            CliLanguageArg::De => Language::De,
+            CliLanguageArg::Fr => Language::Fr,
+            CliLanguageArg::Es => Language::Es,
+        }
+    }
+}
 
 /// `broomie` — cross-platform system & developer-cache cleaner, resource monitor,
 /// coding-agent zombie reaper, junk radar, analyzer suite, and read-only MCP server.
@@ -22,6 +53,38 @@ pub struct Cli {
     /// Bypass the background daemon and run directly in-process
     #[arg(long, global = true)]
     pub standalone: bool,
+
+    /// Output machine-readable JSON
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    /// Suppress non-essential stderr notices and informational banners
+    #[arg(short = 'q', long, global = true, conflicts_with = "verbose")]
+    pub quiet: bool,
+
+    /// Increase diagnostic verbosity on stderr (-v, -vv, -vvv)
+    #[arg(
+        short = 'v',
+        long,
+        global = true,
+        action = ArgAction::Count,
+        conflicts_with = "quiet"
+    )]
+    pub verbose: u8,
+
+    /// Disable ANSI color output (also honors non-empty NO_COLOR env var)
+    #[arg(long, global = true)]
+    pub no_color: bool,
+
+    /// Output language for human-readable output (`en`, `vi`, `ja`, `zh-CN`, `de`, `fr`, `es`; overrides BROOMIE_LANG / locale)
+    #[arg(
+        long,
+        global = true,
+        value_enum,
+        ignore_case = true,
+        value_name = "LANG"
+    )]
+    pub lang: Option<CliLanguageArg>,
 
     #[command(subcommand)]
     pub command: Option<Commands>,
@@ -121,14 +184,45 @@ pub enum Commands {
     Vault(VaultArgs),
     /// Data recovery: 1-click Undo, OS Trash, Snapshots, Deep Scan, Disk Imaging, and Sessions
     Recover(RecoverArgs),
-    /// Run the read-only MCP server over stdio (JSON-RPC 2.0)
-    Mcp,
+    /// Run the read-only MCP server over stdio or opt-in authenticated Streamable HTTP (JSON-RPC 2.0)
+    Mcp(McpServeArgs),
     /// Execute a command with an OS Keychain secret injected into its environment
     SecretRun(SecretRunArgs),
     /// Manage the opt-in minimal-privilege broomie-helper service
     Helper(HelperArgs),
     /// Manage or run the Broomie background daemon and detached jobs
     Daemon(DaemonArgs),
+    /// Configure, validate, reset, or manage Broomie settings and whitelist paths
+    Config(ConfigArgs),
+    /// List, clear, or export redacted diagnostic log bundles
+    Diagnostics(DiagnosticsArgs),
+    /// List or install optional offline datasets (GeoIP MMDB, Winapp2.ini, NSRL Bloom)
+    Datasets(DatasetsArgs),
+    /// Evaluate or apply a ProBalance-Lite adaptive CPU/nice restraint pass
+    Probalance(ProbalanceArgs),
+    /// Build a Causal Disk & Bandwidth Forensics correlation graph
+    Forensics(ForensicsArgs),
+    /// Explain a process, persistence entry, or cleaner rule in plain English
+    Explain(ExplainArgs),
+    /// Space Lens disk utilities and registered custom action hooks
+    Disk(DiskArgs),
+    /// Inspect predictive disk-exhaustion ETA, growth culprits, and Buy +N Days reclaim impact
+    Forecast(ForecastArgs),
+    /// Inspect local ZFS and Btrfs storage pool health, scrub age, ARC stats, and snapshot retention advisories
+    Pools(PoolsArgs),
+    /// Validate or diff secret-free Policy-as-Code (`policy.toml` / `.broomie.toml`) files
+    Policy(PolicyArgs),
+    /// Manage Ed25519-signed Two-Tier local Policy Envelopes for bounded autonomous daemon cleanup
+    Envelope(EnvelopeArgs),
+    /// Deterministically reclaim CI runner caches until free space reaches `--target-free-gb`
+    #[command(name = "ci-clean")]
+    CiClean(CiCleanArgs),
+    /// Inspect zero-port SSH homelab fleet status, cleanup proposals, and import targets
+    Fleet(FleetArgs),
+    /// Inspect local backup freshness, stale locks, and restore readiness (read-only)
+    Backups(BackupsArgs),
+    /// Install Broomie's official cross-harness Agent Skill (`SKILL.md`)
+    Skill(SkillArgs),
     /// Generate shell completion scripts
     Completions(CompletionsArgs),
     /// Generate a deterministic man(1) roff manual page
@@ -149,9 +243,6 @@ pub struct CareArgs {
     /// Skip interactive confirmation prompt when --apply is used
     #[arg(short = 'y', long)]
     pub yes: bool,
-    /// Output machine-readable JSON
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -159,9 +250,6 @@ pub struct AnalyticsArgs {
     /// Trailing lookback window in days
     #[arg(long, default_value_t = 30)]
     pub days: i64,
-    /// Output machine-readable JSON
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -177,9 +265,6 @@ pub enum RulesSubcommand {
         /// Path to CleanerML XML file
         #[arg(value_name = "XML_FILE")]
         xml_file: PathBuf,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
     /// Validate and install a community TOML rule pack into Broomie's user rules directory
     Install {
@@ -192,9 +277,6 @@ pub enum RulesSubcommand {
         /// Skip interactive confirmation prompt
         #[arg(short = 'y', long)]
         yes: bool,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
     /// Transpile, strictly lint, and optionally install a Winapp2.ini pack (with optional SHA-256 pinning)
     #[command(name = "import-winapp2")]
@@ -211,9 +293,30 @@ pub enum RulesSubcommand {
         /// Skip interactive confirmation prompt when installing
         #[arg(short = 'y', long)]
         yes: bool,
-        /// Output machine-readable JSON
+    },
+    /// Sync and verify signed community rule pack repositories (manual opt-in only)
+    Repo(RulesRepoArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct RulesRepoArgs {
+    #[command(subcommand)]
+    pub command: RulesRepoSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RulesRepoSubcommand {
+    /// Verify Ed25519/Minisign signature and install a community rule pack (hard-capped at Caution risk)
+    Sync {
+        /// Local bundle directory or HTTPS URL of the signed community rule pack
+        #[arg(value_name = "SOURCE")]
+        source: String,
+        /// Optional pinned Ed25519/Minisign public key (hex or Minisign format)
+        #[arg(long, value_name = "HEX")]
+        pubkey: Option<String>,
+        /// Verify signature, checksum, and lint rules without installing to disk
         #[arg(long)]
-        json: bool,
+        dry_run: bool,
     },
 }
 
@@ -222,9 +325,6 @@ pub struct MonitorArgs {
     /// Inspect processes holding open handles or locks on the specified path(s) instead of launching the TUI
     #[arg(long = "locks", value_name = "PATH", num_args = 1..)]
     pub locks: Vec<PathBuf>,
-    /// Output machine-readable JSON (applies when --locks is used)
-    #[arg(long, requires = "locks")]
-    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -236,11 +336,7 @@ pub struct HygieneArgs {
 #[derive(Debug, Subcommand)]
 pub enum HygieneSubcommand {
     /// List configured auto-hygiene profiles
-    List {
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
+    List,
     /// Run an auto-hygiene profile (safe, non-elevated, non-active items only)
     Run {
         /// Optional positional hygiene profile name (used by OS background timers)
@@ -252,9 +348,9 @@ pub enum HygieneSubcommand {
         /// Simulate hygiene cleanup without deleting any files
         #[arg(long)]
         dry_run: bool,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
+        /// Skip interactive confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
     /// Install an OS background timer and enable the schedule for an auto-hygiene profile
     InstallTimer {
@@ -267,36 +363,35 @@ pub enum HygieneSubcommand {
         /// Optional staleness threshold (days) for dev-cache-sweep project caches
         #[arg(long)]
         stale_days: Option<u64>,
-        /// Output machine-readable JSON
+        /// Preview timer installation without writing OS units or saving config
         #[arg(long)]
-        json: bool,
+        dry_run: bool,
+        /// Skip interactive confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
     /// Uninstall the OS background timer and disable the schedule for an auto-hygiene profile
     UninstallTimer {
         /// Hygiene profile name (defaults to "daily-safe")
         #[arg(long, default_value = "daily-safe")]
         profile: String,
-        /// Output machine-readable JSON
+        /// Preview timer removal without modifying OS units or config
         #[arg(long)]
-        json: bool,
+        dry_run: bool,
+        /// Skip interactive confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
     /// Inspect configured schedule, OS timer state, and included steps for a hygiene profile
     Status {
         /// Hygiene profile name (defaults to "dev-cache-sweep")
         #[arg(long, default_value = "dev-cache-sweep")]
         profile: String,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
 }
 
 #[derive(Debug, Args)]
-pub struct DoctorArgs {
-    /// Output machine-readable JSON
-    #[arg(long)]
-    pub json: bool,
-}
+pub struct DoctorArgs {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ProfileArg {
@@ -323,9 +418,6 @@ pub struct ScanArgs {
     /// Submit the scan to the background daemon as a detached job and return immediately
     #[arg(long)]
     pub detach: bool,
-    /// Output machine-readable JSON
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -354,9 +446,16 @@ pub struct CleanArgs {
     /// Read the admin password from stdin (requires -y/--yes unless --dry-run)
     #[arg(long)]
     pub password_stdin: bool,
-    /// Output machine-readable JSON
-    #[arg(long)]
-    pub json: bool,
+    /// Read target file/directory paths from FILE (or `-` for stdin) and route each through SafetyGuard
+    #[arg(
+        long = "paths-from",
+        value_name = "FILE|-",
+        conflicts_with_all = ["only", "profile", "external", "apply_plan"]
+    )]
+    pub paths_from: Option<PathBuf>,
+    /// Expect NUL-delimited (`\0`) entries when reading --paths-from
+    #[arg(short = '0', long = "null", requires = "paths_from")]
+    pub null_delimited: bool,
     /// Scan and clean OS metadata debris on an explicit external volume or directory
     #[arg(long)]
     pub external: Option<PathBuf>,
@@ -364,7 +463,7 @@ pub struct CleanArgs {
     #[arg(long)]
     pub report_file: Option<PathBuf>,
     /// Load and verify a signed CleanupPlan JSON file instead of running a fresh scan
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["only", "profile", "external"])]
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["only", "profile", "external", "paths_from"])]
     pub apply_plan: Option<PathBuf>,
     /// Expected 64-hex SHA-256 digest to verify against the loaded CleanupPlan
     #[arg(long, value_name = "HEX", requires = "apply_plan")]
@@ -372,6 +471,12 @@ pub struct CleanArgs {
     /// Emit an auditable .sh or .ps1 cleanup script to PATH without executing any deletion
     #[arg(long, value_name = "PATH")]
     pub emit_script: Option<PathBuf>,
+    /// Always create a pre-mutation snapshot (Btrfs/ZFS/APFS/VSS/CoW Vault) before non-dry-run cleanup
+    #[arg(long, conflicts_with = "no_snapshot")]
+    pub snapshot: bool,
+    /// Skip pre-mutation snapshot even when high-risk or >1 GiB triggers match
+    #[arg(long, conflicts_with = "snapshot")]
+    pub no_snapshot: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -407,9 +512,6 @@ pub struct PlanArgs {
     /// Atomically write the verified CleanupPlan JSON to FILE
     #[arg(long, value_name = "FILE")]
     pub out: Option<PathBuf>,
-    /// Output machine-readable JSON
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -421,9 +523,6 @@ pub enum PlanSubcommand {
         /// Optional explicit proposal JSON file when verifying a `broomie://plan/<hash>` URI
         #[arg(long, value_name = "FILE")]
         file: Option<PathBuf>,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
     /// Verify and apply a signed cleanup proposal (`broomie://plan/<hash>`, hash, or proposal JSON file)
     Apply {
@@ -435,9 +534,6 @@ pub enum PlanSubcommand {
         /// Skip interactive confirmation prompt
         #[arg(short = 'y', long)]
         yes: bool,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -473,9 +569,6 @@ pub enum HelperSubcommand {
         /// Skip interactive confirmation prompt
         #[arg(short = 'y', long)]
         yes: bool,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
     /// Disable and remove the broomie-helper service
     Uninstall {
@@ -485,16 +578,9 @@ pub enum HelperSubcommand {
         /// Skip interactive confirmation prompt
         #[arg(short = 'y', long)]
         yes: bool,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
     /// Inspect broomie-helper opt-in status, endpoint, protocol version, and eBPF capability mode
-    Status {
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
+    Status,
 }
 
 #[derive(Debug, Args)]
@@ -508,9 +594,6 @@ pub struct InstallersArgs {
     /// Skip confirmation prompt when --clean is used interactively
     #[arg(short = 'y', long)]
     pub yes: bool,
-    /// Output machine-readable JSON
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -529,9 +612,6 @@ pub struct TouchIdArgs {
     /// Skip interactive confirmation prompt
     #[arg(short = 'y', long, global = true)]
     pub yes: bool,
-    /// Output machine-readable JSON
-    #[arg(long, global = true)]
-    pub json: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Subcommand)]
@@ -560,9 +640,6 @@ pub struct SlimArgs {
     /// Skip interactive confirmation prompt when --apply is used
     #[arg(short = 'y', long)]
     pub yes: bool,
-    /// Output machine-readable JSON
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -578,9 +655,6 @@ pub enum PermissionsSubcommand {
         /// Optional path to a .app bundle or executable (defaults to active Broomie.app or executable)
         #[arg(long, value_name = "PATH")]
         path: Option<PathBuf>,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
     /// Re-sign an ad-hoc Broomie.app bundle or binary with a persistent local code-signing certificate
     #[command(name = "stabilize-signing")]
@@ -597,9 +671,6 @@ pub enum PermissionsSubcommand {
         /// Skip interactive confirmation prompt
         #[arg(short = 'y', long)]
         yes: bool,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -626,19 +697,59 @@ pub struct DevArgs {
     /// Skip confirmation prompt when --clean is used interactively
     #[arg(short = 'y', long)]
     pub yes: bool,
-    /// Output machine-readable JSON
-    #[arg(long)]
-    pub json: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum GitOptimizePresetArg {
+    #[default]
+    #[value(name = "standard-safe")]
+    StandardSafe,
+    #[value(name = "deep-repack")]
+    DeepRepack,
+    #[value(name = "lfs-prune")]
+    LfsPrune,
+}
+
+impl From<GitOptimizePresetArg> for GitRepoOptimizePreset {
+    fn from(value: GitOptimizePresetArg) -> Self {
+        match value {
+            GitOptimizePresetArg::StandardSafe => Self::StandardSafe,
+            GitOptimizePresetArg::DeepRepack => Self::DeepRepack,
+            GitOptimizePresetArg::LfsPrune => Self::LfsPrune,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum DevModelsDedupeActionArg {
+    #[default]
+    #[value(name = "reflink")]
+    Reflink,
+}
+
+#[derive(Debug, Args)]
+pub struct DevModelsArgs {
+    /// Assess GGUF model VRAM / Apple Unified Memory fit and detect redundant quantizations
+    #[arg(long, conflicts_with = "dedupe")]
+    pub vram_fit: bool,
+    /// Deduplicate identical AI model weight files across runtimes using zero-copy CoW reflinks
+    #[arg(long, conflicts_with = "vram_fit")]
+    pub dedupe: bool,
+    /// Deduplication strategy when --dedupe is set (`reflink`)
+    #[arg(long, value_enum, default_value_t = DevModelsDedupeActionArg::Reflink, requires = "dedupe")]
+    pub action: DevModelsDedupeActionArg,
+    /// Simulate model weight deduplication without modifying files
+    #[arg(long, requires = "dedupe")]
+    pub dry_run: bool,
+    /// Skip interactive confirmation prompt when --dedupe is used without --dry-run
+    #[arg(short = 'y', long, requires = "dedupe")]
+    pub yes: bool,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum DevSubcommand {
-    /// Inspect local AI/LLM models, orphan blobs, and cross-runtime duplicates
-    Models {
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
+    /// Inspect local AI/LLM models, VRAM fit (--vram-fit), or CoW reflink dedupe (--dedupe)
+    Models(DevModelsArgs),
     /// Inspect or safely clean AI coding agent storage bloat (Cursor, Claude, Cline, Roo, Codex, Aider)
     AgentStorage {
         /// Clean or vacuum safe AI coding agent storage items (moves to Trash or vacuums SQLite)
@@ -650,25 +761,27 @@ pub enum DevSubcommand {
         /// Skip interactive confirmation prompt when --clean is used
         #[arg(short = 'y', long)]
         yes: bool,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
-    /// Inspect Git repositories for .git/objects bloat and orphaned worktrees
+    /// Inspect Git repositories for .git/objects bloat and orphaned worktrees, optionally running safe GC optimization
     Git {
         /// Root directory(ies) to scan for Git repositories (defaults to $HOME)
         #[arg(long, value_name = "DIR")]
         root: Vec<PathBuf>,
-        /// Output machine-readable JSON
+        /// Optimize bloated/scanned Git repositories with allowlisted `git gc` / `repack` / `lfs prune`
         #[arg(long)]
-        json: bool,
+        optimize: bool,
+        /// Git optimization preset when --optimize is set
+        #[arg(long, value_enum, default_value_t = GitOptimizePresetArg::StandardSafe, requires = "optimize")]
+        preset: GitOptimizePresetArg,
+        /// Simulate Git optimization without running `git gc`/`repack`
+        #[arg(long, requires = "optimize")]
+        dry_run: bool,
+        /// Skip interactive confirmation prompt when --optimize is used
+        #[arg(short = 'y', long, requires = "optimize")]
+        yes: bool,
     },
     /// Inspect developer infrastructure (Xcode, Android/Gradle, toolchains, containers, VM disks)
-    Infra {
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
+    Infra,
     /// CoW-reflink deduplicate identical dependency files (node_modules, .venv, target) across sibling Git worktrees
     #[command(name = "worktree-dedupe")]
     WorktreeDedupe {
@@ -681,9 +794,6 @@ pub enum DevSubcommand {
         /// Skip interactive confirmation prompt
         #[arg(short = 'y', long)]
         yes: bool,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
     /// Create an isolated worktrunk-style Git worktree for an AI agent with CoW dependency seeding
     #[command(name = "worktree-create")]
@@ -704,9 +814,6 @@ pub enum DevSubcommand {
         /// Skip CoW-seeding dependency directories (node_modules, .venv, target)
         #[arg(long)]
         no_cow: bool,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
     /// Safely prune stale/orphaned AI-agent Git worktrees (protecting primary, locked, dirty, unpushed, active worktrees)
     #[command(name = "worktree-prune")]
@@ -719,10 +826,10 @@ pub enum DevSubcommand {
         /// Skip interactive confirmation prompt
         #[arg(short = 'y', long)]
         yes: bool,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
+    /// Inspect Nix `/nix/var/nix/gcroots/auto` project pin attributions (`.direnv`, `.devenv`, `.devbox`, `lorri`, `result`)
+    #[command(name = "nix-pins")]
+    NixPins,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -763,31 +870,31 @@ pub struct AnalyzeArgs {
     /// Target directory, file path, or remote `ssh://[user@]host[:port]/path` URI to analyze (defaults to current working directory)
     pub path: Option<PathBuf>,
     /// Maximum number of top entries and large files to display
-    #[arg(long, default_value_t = 20)]
+    #[arg(long, default_value_t = 20, conflicts_with = "detach")]
     pub top: usize,
     /// Minimum size threshold for large files (e.g., 100M, 1G, 512K)
-    #[arg(long, default_value = "100M", value_parser = parse_human_size)]
+    #[arg(long, default_value = "100M", value_parser = parse_human_size, conflicts_with = "detach")]
     pub large: u64,
     /// Optional minimum file age in days
-    #[arg(long)]
+    #[arg(long, conflicts_with = "detach")]
     pub age_days: Option<u64>,
     /// Byte accounting basis (`allocated` physical blocks on disk vs `apparent` logical file size)
-    #[arg(long, value_enum, default_value_t = DiskSizeBasisArg::Allocated)]
+    #[arg(long, value_enum, default_value_t = DiskSizeBasisArg::Allocated, conflicts_with = "detach")]
     pub basis: DiskSizeBasisArg,
     /// Display global flat top-N largest files across the full scanned tree
-    #[arg(long)]
+    #[arg(long, conflicts_with = "detach")]
     pub flat: bool,
     /// Display aggregated file extension breakdown across the full scanned tree
-    #[arg(long)]
+    #[arg(long, conflicts_with = "detach")]
     pub extensions: bool,
     /// Display Year×Month file modification age matrix and MIME/category histogram
-    #[arg(long)]
+    #[arg(long, conflicts_with = "detach")]
     pub age_matrix: bool,
     /// Inspect OS/APFS volume space breakdown (purgeable, local snapshots, container siblings, hidden)
-    #[arg(long)]
+    #[arg(long, conflicts_with = "detach")]
     pub breakdown: bool,
     /// Display visual category, age bucket, or relative size tags alongside top entries
-    #[arg(long, value_enum)]
+    #[arg(long, value_enum, conflicts_with = "detach")]
     pub color_by: Option<DiskColorModeArg>,
     /// Save a persistent disk tree snapshot with an optional label
     #[arg(long, value_name = "LABEL")]
@@ -810,8 +917,8 @@ pub struct AnalyzeArgs {
     /// Export a disk tree to ncdu 2.6+ Zstd block-indexed binary snapshot at PATH
     #[arg(long, value_name = "PATH")]
     pub export_ncdu2: Option<PathBuf>,
-    /// Import and analyze an ncdu 2.6+ Zstd binary snapshot from PATH instead of live scanning
-    #[arg(long, value_name = "PATH")]
+    /// Import and analyze an ncdu 2.6+ CBOR/Zstd (`\xbfncduEX1`), Broomie binary (`.ncdu2`), or ncdu JSON (`.ncdu`) snapshot from PATH instead of live scanning
+    #[arg(long, alias = "import-ncdu", value_name = "PATH")]
     pub import_ncdu2: Option<PathBuf>,
     /// Specific saved snapshot ID to export with --export-ncdu
     #[arg(long, value_name = "ID", requires = "export_ncdu")]
@@ -833,12 +940,12 @@ pub struct AnalyzeArgs {
         requires = "packages"
     )]
     pub max_files: usize,
+    /// Directory traversal depth limit for live tree scans/snapshots (default: 3; pass 0 for unlimited)
+    #[arg(long, value_name = "N")]
+    pub depth: Option<usize>,
     /// Submit the disk scan to the background daemon as a detached job and return immediately
     #[arg(long)]
     pub detach: bool,
-    /// Output machine-readable JSON
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -857,6 +964,32 @@ impl From<DedupeActionArg> for DedupeAction {
             DedupeActionArg::Reflink => Self::Reflink,
             DedupeActionArg::Hardlink => Self::Hardlink,
             DedupeActionArg::ExtentDedupe => Self::ExtentDedupe,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SmartSelectStrategyArg {
+    #[value(name = "lowest-resolution")]
+    LowestResolution,
+    #[value(name = "smallest-size")]
+    SmallestSize,
+    #[value(name = "oldest-modified")]
+    OldestModified,
+    #[value(name = "newest-modified")]
+    NewestModified,
+    #[value(name = "path-priority")]
+    PathPriority,
+}
+
+impl From<SmartSelectStrategyArg> for SmartSelectStrategy {
+    fn from(value: SmartSelectStrategyArg) -> Self {
+        match value {
+            SmartSelectStrategyArg::LowestResolution => Self::LowestResolution,
+            SmartSelectStrategyArg::SmallestSize => Self::SmallestSize,
+            SmartSelectStrategyArg::OldestModified => Self::OldestModified,
+            SmartSelectStrategyArg::NewestModified => Self::NewestModified,
+            SmartSelectStrategyArg::PathPriority => Self::PathPriority,
         }
     }
 }
@@ -883,13 +1016,16 @@ pub struct DupesArgs {
     /// Also scan video files using external ffmpeg CLI in PATH when --media is set
     #[arg(long, requires = "media")]
     pub include_video: bool,
+    /// Explicit keeper-preservation strategy when cleaning perceptual media duplicates (--media --clean)
+    #[arg(long, value_enum, requires = "media")]
+    pub strategy: Option<SmartSelectStrategyArg>,
     /// Scan for structurally broken PNG, JPEG, ZIP, and PDF files
     #[arg(long)]
     pub broken_files: bool,
     /// Scan for files whose extension disagrees with their magic-byte signature
     #[arg(long)]
     pub bad_extensions: bool,
-    /// Clean discovered duplicate groups (defaults to --action trash unless --action is set)
+    /// Clean discovered duplicate groups (explicit opt-in; preserves at least one keeper per group)
     #[arg(long)]
     pub clean: bool,
     /// Deduplication strategy for exact duplicate groups (trash, reflink, hardlink, or extent-dedupe; implies --clean)
@@ -907,9 +1043,12 @@ pub struct DupesArgs {
     /// Emit an auditable .sh or .ps1 deduplication script to PATH without executing any deletion
     #[arg(long, value_name = "PATH", conflicts_with = "detach")]
     pub emit_script: Option<PathBuf>,
-    /// Output machine-readable JSON
-    #[arg(long)]
-    pub json: bool,
+    /// Always create a pre-mutation snapshot before non-dry-run duplicate cleanup
+    #[arg(long, conflicts_with = "no_snapshot")]
+    pub snapshot: bool,
+    /// Skip pre-mutation snapshot during duplicate cleanup
+    #[arg(long, conflicts_with = "snapshot")]
+    pub no_snapshot: bool,
 }
 
 #[derive(Debug, Args)]
@@ -928,9 +1067,6 @@ pub enum AgentsSubcommand {
         /// Highlight duplicate MCP server storm alerts prominently
         #[arg(long)]
         duplicates: bool,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
     /// Reap orphaned, zombie, or specified coding-agent processes
     Reap {
@@ -951,9 +1087,6 @@ pub enum AgentsSubcommand {
         /// Skip interactive confirmation prompt
         #[arg(short = 'y', long)]
         yes: bool,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
     /// Show local AI coding-agent token, prompt-cache, and USD cost telemetry (`ccusage`)
     Usage {
@@ -963,21 +1096,17 @@ pub enum AgentsSubcommand {
         /// Filter usage report to a single coding-agent harness ID (e.g. claude, codex)
         #[arg(long, value_name = "ID")]
         harness: Option<String>,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
     /// Inspect or rewind high-autonomy Agent Flight Recorder sessions
     Flight(AgentsFlightArgs),
+    /// Evaluate coding-agent storage quotas and protected worktrees/active sessions (read-only)
+    Quotas,
 }
 
 #[derive(Debug, Args)]
 pub struct AgentsFlightArgs {
     #[command(subcommand)]
     pub command: Option<AgentsFlightSubcommand>,
-    /// Output machine-readable JSON
-    #[arg(long, global = true)]
-    pub json: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1030,11 +1159,9 @@ pub struct RadarArgs {
 #[derive(Debug, Subcommand)]
 pub enum RadarSubcommand {
     /// Capture a snapshot of hot directories into telemetry.db
-    Snapshot {
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
+    Snapshot,
+    /// Inspect OS Junk Radar background timer status
+    Status,
     /// Install or uninstall the OS background Junk Radar snapshot timer
     InstallTimer {
         /// Snapshot interval in minutes
@@ -1043,9 +1170,12 @@ pub enum RadarSubcommand {
         /// Uninstall the background timer instead of installing it
         #[arg(long)]
         uninstall: bool,
-        /// Output machine-readable JSON
+        /// Preview timer installation/removal without modifying OS units
         #[arg(long)]
-        json: bool,
+        dry_run: bool,
+        /// Skip interactive confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
 }
 
@@ -1062,36 +1192,38 @@ pub enum SentinelSubcommand {
         /// Disable desktop notifications when uninstalled or trashed apps are detected
         #[arg(long)]
         no_notify: bool,
-        /// Output detected events as newline-delimited JSON
-        #[arg(long)]
-        json: bool,
     },
     /// Show Sentinel background service status and active watch directories
-    Status {
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
+    Status,
     /// List recently recorded Sentinel uninstalled-app remnant events
     Events {
         /// Maximum number of recent events to display
         #[arg(long, default_value_t = 20)]
         limit: usize,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
+    },
+    /// Acknowledge and clear a recorded Sentinel uninstalled-app remnant event by ID
+    Ack {
+        /// Sentinel event ID to acknowledge
+        #[arg(value_name = "ID")]
+        id: i64,
     },
     /// Install the opt-in OS background service for Sentinel (`broomie sentinel run`)
     Install {
-        /// Output machine-readable JSON
+        /// Preview service installation without modifying OS units
         #[arg(long)]
-        json: bool,
+        dry_run: bool,
+        /// Skip interactive confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
     /// Uninstall the OS background service for Sentinel
     Uninstall {
-        /// Output machine-readable JSON
+        /// Preview service removal without modifying OS units
         #[arg(long)]
-        json: bool,
+        dry_run: bool,
+        /// Skip interactive confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
     /// Clean safe leftover remnants recorded for a Sentinel event ID (moves to Trash by default)
     Clean {
@@ -1103,9 +1235,6 @@ pub enum SentinelSubcommand {
         /// Skip interactive confirmation prompt
         #[arg(short = 'y', long)]
         yes: bool,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -1118,26 +1247,28 @@ pub struct StartupArgs {
 #[derive(Debug, Subcommand)]
 pub enum StartupSubcommand {
     /// List startup applications and user background services
-    List {
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
+    List,
     /// Enable a startup entry by ID
     Enable {
         /// Startup entry ID
         id: String,
-        /// Output machine-readable JSON
+        /// Preview enabling the startup entry without modifying OS config
         #[arg(long)]
-        json: bool,
+        dry_run: bool,
+        /// Skip interactive confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
     /// Disable a startup entry by ID
     Disable {
         /// Startup entry ID
         id: String,
-        /// Output machine-readable JSON
+        /// Preview disabling the startup entry without modifying OS config
         #[arg(long)]
-        json: bool,
+        dry_run: bool,
+        /// Skip interactive confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
 }
 
@@ -1167,25 +1298,27 @@ pub struct AutostartArgs {
 #[derive(Debug, Subcommand)]
 pub enum AutostartSubcommand {
     /// Inspect current OS login auto-start configuration
-    Status {
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
+    Status,
     /// Enable Broomie to start automatically on OS login
     Enable {
         /// Launch target mode
         #[arg(long, value_enum, default_value_t = AutostartModeArg::Daemon)]
         mode: AutostartModeArg,
-        /// Output machine-readable JSON
+        /// Preview autostart enable without modifying OS login entries
         #[arg(long)]
-        json: bool,
+        dry_run: bool,
+        /// Skip interactive confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
     /// Disable Broomie OS login auto-start
     Disable {
-        /// Output machine-readable JSON
+        /// Preview autostart disable without modifying OS login entries
         #[arg(long)]
-        json: bool,
+        dry_run: bool,
+        /// Skip interactive confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
 }
 
@@ -1217,9 +1350,12 @@ pub struct UninstallArgs {
     /// Skip interactive confirmation prompt
     #[arg(short = 'y', long)]
     pub yes: bool,
-    /// Output machine-readable JSON
-    #[arg(long)]
-    pub json: bool,
+    /// Always create a pre-mutation snapshot before non-dry-run uninstallation
+    #[arg(long, conflicts_with = "no_snapshot")]
+    pub snapshot: bool,
+    /// Skip pre-mutation snapshot during uninstallation
+    #[arg(long, conflicts_with = "snapshot")]
+    pub no_snapshot: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1246,9 +1382,6 @@ pub enum UninstallTraceSubcommand {
         /// Write the captured InstallSnapshot JSON to a file for later `diff --baseline`
         #[arg(long, value_name = "BASELINE_JSON")]
         out: Option<PathBuf>,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
     /// Diff the live filesystem against a baseline snapshot and save the install trace
     Diff {
@@ -1257,57 +1390,50 @@ pub enum UninstallTraceSubcommand {
         /// Path to baseline InstallSnapshot JSON file created by `uninstall trace start --out`
         #[arg(long, value_name = "FILE")]
         baseline: PathBuf,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
     /// List saved install traces
     List {
         /// Maximum number of install traces to display
         #[arg(long, default_value_t = 25)]
         limit: usize,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
     /// Delete a saved install trace by ID
     Delete {
         /// Install trace ID
         id: String,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
 }
 
 #[derive(Debug, Args)]
 pub struct StatusArgs {
-    /// Output machine-readable JSON (or NDJSON stream when combined with --watch)
-    #[arg(long)]
-    pub json: bool,
     /// Continuously sample and stream telemetry at a fixed interval
-    #[arg(long)]
+    #[arg(long, conflicts_with = "prometheus")]
     pub watch: bool,
-    /// Sampling interval in seconds when --watch is enabled (clamped to 1..=3600)
+    /// Sampling interval in seconds when --watch or --prometheus is enabled (clamped to 1..=3600)
     #[arg(long, default_value_t = 2)]
     pub interval: u64,
     /// Optional maximum number of ticks to emit in --watch mode
-    #[arg(long)]
+    #[arg(long, conflicts_with = "prometheus")]
     pub count: Option<usize>,
     /// Include live per-process and per-host network bandwidth telemetry
-    #[arg(long)]
+    #[arg(long, conflicts_with = "prometheus")]
     pub bandwidth: bool,
     /// Opt-in packet-capable probe when sampling bandwidth (falls back safely if unavailable)
-    #[arg(long)]
+    #[arg(long, conflicts_with = "prometheus")]
     pub packet_probe: bool,
     /// Include deep platform sensors (Apple Silicon power/thermals, Linux PSI, GPU/VRAM)
-    #[arg(long)]
+    #[arg(long, conflicts_with = "prometheus")]
     pub sensors: bool,
     /// Include OS boot-time Gantt profiler breakdown
-    #[arg(long)]
+    #[arg(long, conflicts_with = "prometheus")]
     pub boot: bool,
     /// Run a foreground read-only OpenMetrics / Prometheus `/metrics` HTTP server (e.g. `:9100` or `127.0.0.1:9100`)
-    #[arg(long, value_name = "ADDR", num_args = 0..=1)]
+    #[arg(
+        long,
+        value_name = "ADDR",
+        num_args = 0..=1,
+        conflicts_with = "json"
+    )]
     pub prometheus: Option<Option<String>>,
 }
 
@@ -1324,31 +1450,17 @@ pub enum TelemetrySubcommand {
         /// Opt-in packet-capable probe (Linux CAP_NET_RAW; falls back safely when unavailable)
         #[arg(long)]
         packet_probe: bool,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
     /// Sample deep platform sensors (Apple Silicon power/thermals, Linux PSI, GPU/VRAM)
-    Sensors {
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
+    Sensors,
     /// Profile OS boot phases and slowest startup services
-    Boot {
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
+    Boot,
 }
 
 #[derive(Debug, Args)]
 pub struct SmartArgs {
     #[command(subcommand)]
     pub command: Option<SmartSubcommand>,
-    /// Output machine-readable JSON
-    #[arg(long, global = true)]
-    pub json: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1414,11 +1526,7 @@ pub struct CloudArgs {
 #[derive(Debug, Subcommand)]
 pub enum CloudSubcommand {
     /// Show read-only local hydrated storage and placeholder summary across cloud providers
-    Summary {
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
+    Summary,
     /// Evict local SSD blocks of aged hydrated cloud files without deleting authoritative cloud copies
     Dehydrate {
         /// Simulate cloud dehydration without evicting local file blocks
@@ -1427,9 +1535,6 @@ pub enum CloudSubcommand {
         /// Skip interactive confirmation prompt
         #[arg(short = 'y', long)]
         yes: bool,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -1442,11 +1547,7 @@ pub struct PrivacyArgs {
 #[derive(Debug, Subcommand)]
 pub enum PrivacySubcommand {
     /// Inspect per-domain cookies, history, and local/IndexedDB/ServiceWorker storage across browsers
-    Domains {
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
+    Domains,
     /// Scan and optionally clean OS activity traces (recently-used.xbel, MRUs, jump lists)
     Traces {
         /// Move safe cleanable OS activity traces to Trash (never deletes shell history)
@@ -1458,14 +1559,14 @@ pub enum PrivacySubcommand {
         /// Skip interactive confirmation prompt when --clean is used
         #[arg(short = 'y', long)]
         yes: bool,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
 }
 
 #[derive(Debug, Args)]
 pub struct AuditArgs {
+    /// Exit with code 3 when security/privacy audit findings are present
+    #[arg(long, global = true)]
+    pub fail_on_findings: bool,
     #[command(subcommand)]
     pub command: AuditSubcommand,
 }
@@ -1480,23 +1581,25 @@ pub enum AuditSubcommand {
         /// Opt-in VirusTotal v3 SHA-256 reputation lookup (requires virustotal_api_key in config)
         #[arg(long, value_name = "SHA256")]
         vt_lookup: Option<String>,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
     /// Audit developer secret and credential hygiene (strictly redacted; never prints raw secrets)
     Secrets {
         /// Maximum number of files to inspect
-        #[arg(long, default_value_t = 500, value_name = "N")]
+        #[arg(
+            long,
+            default_value_t = 500,
+            value_name = "N",
+            conflicts_with = "fix_ssh"
+        )]
         max_files: usize,
         /// Remediate weak private SSH key permissions to 0600 inside ~/.ssh
         #[arg(long, value_name = "PATH")]
         fix_ssh: Option<PathBuf>,
         /// Filter findings using a CEL-style expression (e.g., "severity == 'High' && path.contains('cursor')")
-        #[arg(long, value_name = "CEL_EXPR")]
+        #[arg(long, value_name = "CEL_EXPR", conflicts_with = "fix_ssh")]
         filter: Option<String>,
         /// Opt-in live token verification for supported provider prefixes (disabled by default)
-        #[arg(long, default_value_t = false)]
+        #[arg(long, conflicts_with = "fix_ssh")]
         verify_live: bool,
         /// Simulate SSH permission fix without modifying file mode
         #[arg(long)]
@@ -1504,9 +1607,6 @@ pub enum AuditSubcommand {
         /// Skip interactive confirmation prompt when --fix-ssh is used
         #[arg(short = 'y', long)]
         yes: bool,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
     /// Audit MCP supply-chain security (BLAKE3 schema pinning, poisoning, toxic data-flows)
     Mcp {
@@ -1519,23 +1619,22 @@ pub enum AuditSubcommand {
         /// Optional project root directory(ies) to scan for .mcp.json and skill files
         #[arg(long = "project-root", value_name = "DIR")]
         project_roots: Vec<PathBuf>,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
     /// Audit cross-platform application privacy permissions (Flatpak, TCC, ConsentStore)
-    Permissions {
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
+    Permissions,
 }
 
 #[derive(Debug, Args)]
 pub struct ScrubArgs {
     /// File path(s) to inspect or scrub embedded metadata from (JPEG, PNG, WebP, PDF)
-    #[arg(required = true, num_args = 1..)]
+    #[arg(required_unless_present = "paths_from", num_args = 0..)]
     pub paths: Vec<PathBuf>,
+    /// Read target file paths from FILE (or `-` for stdin)
+    #[arg(long = "paths-from", value_name = "FILE|-")]
+    pub paths_from: Option<PathBuf>,
+    /// Expect NUL-delimited (`\0`) entries when reading --paths-from
+    #[arg(short = '0', long = "null", requires = "paths_from")]
+    pub null_delimited: bool,
     /// Inspect embedded metadata only without modifying files
     #[arg(long)]
     pub inspect: bool,
@@ -1545,9 +1644,6 @@ pub struct ScrubArgs {
     /// Skip interactive confirmation prompt when scrubbing files
     #[arg(short = 'y', long)]
     pub yes: bool,
-    /// Output machine-readable JSON
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1562,9 +1658,6 @@ pub enum SanitizeSubcommand {
     Probe {
         /// Target file or directory path on the volume to probe
         path: PathBuf,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -1577,11 +1670,22 @@ pub struct ExtensionsArgs {
 #[derive(Debug, Subcommand)]
 pub enum ExtensionsSubcommand {
     /// List installed browser extensions with version, size, enabled state, and high-risk permission flags
-    List {
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
+    List,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum UpdateChannelArg {
+    Stable,
+    Beta,
+}
+
+impl From<UpdateChannelArg> for UpdateChannel {
+    fn from(value: UpdateChannelArg) -> Self {
+        match value {
+            UpdateChannelArg::Stable => Self::Stable,
+            UpdateChannelArg::Beta => Self::Beta,
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -1595,22 +1699,25 @@ pub struct UpdateArgs {
     /// Download, SHA-256 verify, extract, and atomically install the latest GitHub release
     #[arg(long, conflicts_with = "check")]
     pub apply: bool,
-    /// Skip interactive confirmation prompt when --apply is used
+    /// Release stream channel to check or install (`stable` or `beta`; defaults to config `update_channel`)
+    #[arg(long, value_enum)]
+    pub channel: Option<UpdateChannelArg>,
+    /// Download, verify, and stage the update into `update_handoff.json` without swapping or restarting yet
+    #[arg(long, conflicts_with = "check")]
+    pub stage_only: bool,
+    /// Skip interactive confirmation prompt when --apply or --stage-only is used
     #[arg(short = 'y', long)]
     pub yes: bool,
     /// GitHub repository slug (`owner/repo`) to check for releases
     #[arg(long, default_value = "era-oss/broomie")]
     pub repo: String,
-    /// Output machine-readable JSON
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Debug, Args)]
 pub struct OutdatedArgs {
-    /// Output machine-readable JSON
+    /// Exit with code 3 when outdated packages are detected
     #[arg(long)]
-    pub json: bool,
+    pub exit_code: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1653,9 +1760,6 @@ pub struct UpgradeArgs {
     /// Optional non-shell post-upgrade hook command to run on each remote host after upgrading
     #[arg(long = "post-hook", value_name = "HOOK", requires = "remote")]
     pub post_hook: Option<String>,
-    /// Output machine-readable JSON
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1671,35 +1775,23 @@ pub enum BundleSubcommand {
         /// Optional output file path for the MachineBundle JSON
         #[arg(long, value_name = "FILE")]
         out: Option<PathBuf>,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
     /// Diff the current machine's installed packages against a baseline MachineBundle JSON file
     Diff {
         /// Path to baseline MachineBundle JSON file
         #[arg(value_name = "BASELINE_FILE")]
         baseline: PathBuf,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
     /// Verify live machine packages and Sparkle apps against a baseline MachineBundle JSON file
     Verify {
         /// Path to baseline MachineBundle JSON file
         #[arg(value_name = "BASELINE_JSON")]
         baseline: PathBuf,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
 }
 
 #[derive(Debug, Args)]
 pub struct OptimizeArgs {
-    /// Output machine-readable JSON when scanning recommendations
-    #[arg(long)]
-    pub json: bool,
     #[command(subcommand)]
     pub command: Option<OptimizeSubcommand>,
 }
@@ -1724,9 +1816,6 @@ pub struct OptimizeWslCompactArgs {
     /// Skip interactive confirmation prompt
     #[arg(short = 'y', long)]
     pub yes: bool,
-    /// Output machine-readable JSON
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1745,9 +1834,12 @@ pub struct OptimizeApplyArgs {
     /// Skip interactive confirmation prompt
     #[arg(short = 'y', long)]
     pub yes: bool,
-    /// Output machine-readable JSON
-    #[arg(long)]
-    pub json: bool,
+    /// Always create a pre-mutation snapshot before non-dry-run optimization
+    #[arg(long, conflicts_with = "no_snapshot")]
+    pub snapshot: bool,
+    /// Skip pre-mutation snapshot during optimization
+    #[arg(long, conflicts_with = "snapshot")]
+    pub no_snapshot: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1755,9 +1847,9 @@ pub struct HistoryArgs {
     /// Maximum number of audit log entries to display (clamped to 1..=500)
     #[arg(long, default_value_t = 30)]
     pub limit: usize,
-    /// Output machine-readable JSON
+    /// Verify the BLAKE3 hash-chained audit ledger integrity (exits non-zero on tamper)
     #[arg(long)]
-    pub json: bool,
+    pub verify_chain: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1779,6 +1871,9 @@ pub enum DaemonSubcommand {
         /// Embed the Sentinel Trash-Watcher loop inside the daemon (implies persistent)
         #[arg(long)]
         embed_sentinel: bool,
+        /// Run persistently in headless server/homelab mode (keeps fast loop ticking with 0 clients)
+        #[arg(long, conflicts_with = "idle_timeout")]
+        headless: bool,
     },
     /// Spawn the detached background daemon if not already running
     Start {
@@ -1791,53 +1886,32 @@ pub enum DaemonSubcommand {
         /// Embed the Sentinel Trash-Watcher loop inside the daemon (implies persistent)
         #[arg(long)]
         embed_sentinel: bool,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
+        /// Run persistently in headless server/homelab mode (keeps fast loop ticking with 0 clients)
+        #[arg(long, conflicts_with = "idle_timeout")]
+        headless: bool,
     },
     /// Stop the running background daemon
     Stop {
         /// Force shutdown even if background jobs or mutating tasks are active
         #[arg(long)]
         force: bool,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
     /// Inspect background daemon status and runtime diagnostics
-    Status {
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
+    Status,
     /// List active and recently finished background jobs
-    Jobs {
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Attach to a background job and stream its progress/result (Ctrl+C detaches cleanly)
+    Jobs,
+    /// Attach to a background job and stream its progress/result (NDJSON with --json; Ctrl+C detaches cleanly)
     Attach {
         /// Background job ID (e.g., job-1)
         job_id: String,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
     /// Cancel a running background job by ID
     Cancel {
         /// Background job ID (e.g., job-1)
         job_id: String,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
     /// Print the self-describing JSON Schema for the daemon NDJSON IPC protocol
-    Schema {
-        /// Output machine-readable JSON (always JSON)
-        #[arg(long)]
-        json: bool,
-    },
+    Schema,
 }
 
 #[derive(Debug, Args)]
@@ -1919,18 +1993,12 @@ pub enum VaultSubcommand {
         /// Optional watched root directory containing PATH
         #[arg(long, value_name = "DIR")]
         watched_root: Option<PathBuf>,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
     /// List protected recovery vault entries
     List {
         /// Maximum number of vault entries to display
         #[arg(long, default_value_t = 25)]
         limit: usize,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
     /// Restore a protected vault entry back to its original path or --dest
     Restore {
@@ -1948,19 +2016,54 @@ pub enum VaultSubcommand {
         /// Skip interactive confirmation prompt
         #[arg(short = 'y', long)]
         yes: bool,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
     /// Prune expired and over-quota recovery vault snapshots
     Prune {
         /// Skip interactive confirmation prompt
         #[arg(short = 'y', long)]
         yes: bool,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
+}
+
+#[derive(Debug, Clone, Args, Default)]
+pub struct RecoverInlineUnlockArgs {
+    /// Unlock an encrypted SOURCE inline in RAM using passphrase from stdin before running
+    #[arg(
+        long,
+        conflicts_with_all = ["unlock_recovery_key_stdin", "unlock_key_file", "unlocked_session"]
+    )]
+    pub unlock_passphrase_stdin: bool,
+    /// Unlock an encrypted SOURCE inline in RAM using recovery key from stdin before running
+    #[arg(
+        long,
+        conflicts_with_all = ["unlock_passphrase_stdin", "unlock_key_file", "unlocked_session"]
+    )]
+    pub unlock_recovery_key_stdin: bool,
+    /// Unlock an encrypted SOURCE inline in RAM using passphrase/key read from a local secret file
+    #[arg(
+        long,
+        value_name = "FILE",
+        conflicts_with_all = ["unlock_passphrase_stdin", "unlock_recovery_key_stdin", "unlocked_session"]
+    )]
+    pub unlock_key_file: Option<PathBuf>,
+    /// Encrypted container kind hint for inline unlock (luks2, bitlocker, filevault)
+    #[arg(long, value_enum)]
+    pub unlock_kind: Option<EncryptedContainerKindArg>,
+    /// Optional partition byte offset for inline encrypted volume unlock
+    #[arg(long, value_name = "BYTES")]
+    pub unlock_offset: Option<u64>,
+    /// Optional partition byte length for inline encrypted volume unlock
+    #[arg(long, value_name = "BYTES")]
+    pub unlock_length: Option<u64>,
+}
+
+impl RecoverInlineUnlockArgs {
+    #[must_use]
+    pub fn is_requested(&self) -> bool {
+        self.unlock_passphrase_stdin
+            || self.unlock_recovery_key_stdin
+            || self.unlock_key_file.is_some()
+    }
 }
 
 #[derive(Debug, Args)]
@@ -2002,12 +2105,57 @@ pub enum RecoverSubcommand {
     Snapper(RecoverSnapperArgs),
     /// Unlock an encrypted volume (LUKS2, BitLocker, FileVault) strictly in RAM (stdin secret only)
     Unlock(RecoverUnlockArgs),
+    /// Close an in-RAM unlocked recovery volume session ID
+    Lock {
+        /// Unlocked recovery session ID
+        session_id: String,
+    },
+    /// Read bounded read-only hex bytes from a recovery source device, disk image, or unlocked:// URI
+    Hex(RecoverHexArgs),
+    /// Check whether a destination directory resides on a physically separate drive from SOURCE
+    #[command(name = "check-dest")]
+    CheckDest(RecoverCheckDestArgs),
+    /// Reload external custom file-carving signatures (embedded defaults plus optional user TOML rules)
+    #[command(name = "reload-rules")]
+    ReloadRules {
+        /// Optional path to user external carving rules TOML file
+        #[arg(long, value_name = "FILE")]
+        path: Option<PathBuf>,
+    },
     /// Reference-free ACR camera video stitcher (GoPro/DJI/Sony/Insta360)
     #[command(name = "acr-stitch")]
     AcrStitch(RecoverAcrStitchArgs),
     /// Assemble and scan a strictly read-only Virtual Software RAID / NAS array
     #[command(name = "raid-scan")]
     RaidScan(RecoverRaidScanArgs),
+    /// Roll back or restore files from a PreMutationGuard SnapshotRef (JSON string, @FILE, or -)
+    #[command(name = "rollback-snapshot")]
+    RollbackSnapshot {
+        /// SnapshotRef JSON payload, `@FILE` / path to a JSON file, or `-` for stdin
+        #[arg(value_name = "REF")]
+        snapshot_ref: String,
+        /// Skip interactive confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+}
+
+impl RecoverSubcommand {
+    /// Returns `true` when this recovery command acquires an in-RAM unlock credential.
+    #[must_use]
+    pub fn uses_unlock_credential(&self) -> bool {
+        match self {
+            Self::Unlock(_) => true,
+            Self::Drives(a) => a.unlock.is_requested(),
+            Self::Scan(a) => a.unlock.is_requested(),
+            Self::Partitions(a) => a.unlock.is_requested(),
+            Self::Macb(a) => a.unlock.is_requested(),
+            Self::Search(a) => a.unlock.is_requested(),
+            Self::Hex(a) => a.unlock.is_requested(),
+            Self::CheckDest(a) => a.unlock.is_requested(),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
@@ -2048,9 +2196,6 @@ pub struct RecoverRepairMp4Args {
     /// Skip interactive confirmation prompt
     #[arg(short = 'y', long)]
     pub yes: bool,
-    /// Output machine-readable JSON
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -2070,9 +2215,8 @@ pub struct RecoverMacbArgs {
     /// Explicitly allow scanning a failing S.M.A.R.T. drive when SOURCE is a device path
     #[arg(long)]
     pub allow_failing_drive: bool,
-    /// Output machine-readable JSON
-    #[arg(long)]
-    pub json: bool,
+    #[command(flatten)]
+    pub unlock: RecoverInlineUnlockArgs,
 }
 
 #[derive(Debug, Args)]
@@ -2101,9 +2245,8 @@ pub struct RecoverSearchArgs {
     /// Optional in-RAM unlocked/RAID session ID
     #[arg(long, value_name = "SESSION_ID")]
     pub unlocked_session: Option<String>,
-    /// Output machine-readable JSON
-    #[arg(long)]
-    pub json: bool,
+    #[command(flatten)]
+    pub unlock: RecoverInlineUnlockArgs,
 }
 
 #[derive(Debug, Args)]
@@ -2125,9 +2268,6 @@ pub enum RecoverSnapperSubcommand {
         /// Post-change snapshot ID
         #[arg(value_name = "POST_ID")]
         post_id: u64,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
     /// Roll back a Snapper configuration to a previous snapshot ID
     Rollback {
@@ -2143,9 +2283,6 @@ pub enum RecoverSnapperSubcommand {
         /// Skip interactive confirmation prompt
         #[arg(short = 'y', long)]
         yes: bool,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -2178,11 +2315,14 @@ pub struct RecoverUnlockArgs {
     #[arg(long, value_enum)]
     pub kind: Option<EncryptedContainerKindArg>,
     /// Read passphrase from stdin (never passed via CLI arguments)
-    #[arg(long, conflicts_with = "recovery_key_stdin")]
+    #[arg(long, conflicts_with_all = ["recovery_key_stdin", "key_file"])]
     pub passphrase_stdin: bool,
     /// Read recovery password/key from stdin (never passed via CLI arguments)
-    #[arg(long, conflicts_with = "passphrase_stdin")]
+    #[arg(long, conflicts_with_all = ["passphrase_stdin", "key_file"])]
     pub recovery_key_stdin: bool,
+    /// Read passphrase or recovery key from a local file (never passed as CLI text)
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["passphrase_stdin", "recovery_key_stdin"])]
+    pub key_file: Option<PathBuf>,
     /// Optional byte offset of the encrypted partition within SOURCE
     #[arg(long, value_name = "BYTES")]
     pub offset: Option<u64>,
@@ -2195,9 +2335,66 @@ pub struct RecoverUnlockArgs {
     /// Scan mode when --scan is enabled
     #[arg(long, value_enum, default_value_t = ScanModeArg::Unused, requires = "scan")]
     pub mode: ScanModeArg,
-    /// Output machine-readable JSON
+    /// Skip known-good OS files matching an installed NSRL Bloom filter during --scan
+    #[arg(long, requires = "scan")]
+    pub nsrl_bloom: bool,
+    /// Search partitions on the in-RAM unlocked volume before closing
     #[arg(long)]
-    pub json: bool,
+    pub exec_partitions: bool,
+    /// Search unallocated/raw keywords on the in-RAM unlocked volume before closing
+    #[arg(long = "exec-search", value_name = "PATTERN", num_args = 1..)]
+    pub exec_search: Vec<String>,
+    /// Interpret --exec-search patterns as regular expressions
+    #[arg(long, requires = "exec_search")]
+    pub exec_regex: bool,
+    /// Perform case-insensitive --exec-search matching
+    #[arg(long, requires = "exec_search")]
+    pub exec_ignore_case: bool,
+    /// Build a MACB timeline on the in-RAM unlocked volume before closing
+    #[arg(long)]
+    pub exec_macb: bool,
+    /// Read a sector/offset hex slice from the in-RAM unlocked volume before closing
+    #[arg(long)]
+    pub exec_hex: bool,
+    /// Byte offset for --exec-hex (default: 0)
+    #[arg(long, default_value_t = 0, value_parser = parse_human_size, requires = "exec_hex")]
+    pub hex_offset: u64,
+    /// Byte length for --exec-hex (default: 256)
+    #[arg(long, default_value_t = 256, requires = "exec_hex")]
+    pub hex_length: usize,
+}
+
+#[derive(Debug, Args)]
+pub struct RecoverHexArgs {
+    /// Read-only source block device, disk image, or unlocked:// / raid:// URI
+    #[arg(value_name = "SOURCE")]
+    pub source: PathBuf,
+    /// Byte offset to read from (supports human sizes like 512, 4K, 1M)
+    #[arg(long, default_value_t = 0, value_parser = parse_human_size)]
+    pub offset: u64,
+    /// Maximum number of bytes to read
+    #[arg(long, default_value_t = 256)]
+    pub length: usize,
+    /// Optional in-RAM unlocked/RAID session ID
+    #[arg(long, value_name = "SESSION_ID")]
+    pub unlocked_session: Option<String>,
+    #[command(flatten)]
+    pub unlock: RecoverInlineUnlockArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct RecoverCheckDestArgs {
+    /// Read-only source block device, disk image, or unlocked:// URI
+    #[arg(value_name = "SOURCE")]
+    pub source: PathBuf,
+    /// Candidate destination directory to verify drive isolation for
+    #[arg(value_name = "DEST_DIR")]
+    pub dest_dir: PathBuf,
+    /// Optional in-RAM unlocked/RAID session ID
+    #[arg(long, value_name = "SESSION_ID")]
+    pub unlocked_session: Option<String>,
+    #[command(flatten)]
+    pub unlock: RecoverInlineUnlockArgs,
 }
 
 #[derive(Debug, Args)]
@@ -2229,9 +2426,6 @@ pub struct RecoverAcrStitchArgs {
     /// Skip interactive confirmation prompt
     #[arg(short = 'y', long)]
     pub yes: bool,
-    /// Output machine-readable JSON
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -2325,9 +2519,6 @@ pub struct RecoverRaidScanArgs {
     /// Optional explicit in-RAM RAID session ID
     #[arg(long, value_name = "SESSION_ID")]
     pub unlocked_session: Option<String>,
-    /// Output machine-readable JSON
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -2341,9 +2532,6 @@ pub struct RecoverUndoArgs {
     /// Skip interactive confirmation prompt
     #[arg(short = 'y', long)]
     pub yes: bool,
-    /// Output machine-readable JSON
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -2369,9 +2557,6 @@ pub struct RecoverTrashArgs {
     /// Skip interactive confirmation prompt when restoring
     #[arg(short = 'y', long)]
     pub yes: bool,
-    /// Output machine-readable JSON
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -2383,20 +2568,13 @@ pub struct RecoverSnapshotsArgs {
 #[derive(Debug, Subcommand)]
 pub enum RecoverSnapshotsSubcommand {
     /// List discovered read-only snapshots (Snapper, Timeshift, ZFS, APFS, VSS)
-    List {
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
+    List,
     /// Browse entries inside a read-only snapshot
     Browse {
         /// Snapshot identifier (e.g. snapper:42)
         snapshot_id: String,
         /// Relative path inside the snapshot (defaults to root)
         rel_path: Option<PathBuf>,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
     /// Copy selected paths from a read-only snapshot to a safe destination directory
     Restore {
@@ -2417,9 +2595,6 @@ pub enum RecoverSnapshotsSubcommand {
         /// Skip interactive confirmation prompt
         #[arg(short = 'y', long)]
         yes: bool,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -2431,9 +2606,8 @@ pub struct RecoverDrivesArgs {
     /// Optional in-RAM unlocked/RAID session ID when inspecting an unlocked volume
     #[arg(long, value_name = "SESSION_ID")]
     pub unlocked_session: Option<String>,
-    /// Output machine-readable JSON
-    #[arg(long)]
-    pub json: bool,
+    #[command(flatten)]
+    pub unlock: RecoverInlineUnlockArgs,
 }
 
 #[derive(Debug, Args)]
@@ -2452,15 +2626,17 @@ pub struct RecoverScanArgs {
     /// Explicitly allow scanning a drive whose S.M.A.R.T. health is Failing (recommended: image drive first)
     #[arg(long)]
     pub allow_failing_drive: bool,
+    /// Skip known-good OS files matching an installed NSRL Bloom filter (`BNSRLB01`)
+    #[arg(long)]
+    pub nsrl_bloom: bool,
     /// Optional in-RAM unlocked/RAID session ID
     #[arg(long, value_name = "SESSION_ID")]
     pub unlocked_session: Option<String>,
     /// Submit the scan to the background daemon as a detached job and return immediately
     #[arg(long)]
     pub detach: bool,
-    /// Output machine-readable JSON
-    #[arg(long)]
-    pub json: bool,
+    #[command(flatten)]
+    pub unlock: RecoverInlineUnlockArgs,
 }
 
 #[derive(Debug, Args)]
@@ -2488,9 +2664,6 @@ pub struct RecoverExportArgs {
     /// Skip interactive confirmation prompt
     #[arg(short = 'y', long)]
     pub yes: bool,
-    /// Output machine-readable JSON
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -2545,9 +2718,6 @@ pub struct RecoverImageArgs {
     /// Submit the disk imaging job to the background daemon and return immediately
     #[arg(long)]
     pub detach: bool,
-    /// Output machine-readable JSON
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -2563,9 +2733,8 @@ pub struct RecoverPartitionsArgs {
     /// Optional in-RAM unlocked/RAID session ID
     #[arg(long, value_name = "SESSION_ID")]
     pub unlocked_session: Option<String>,
-    /// Output machine-readable JSON
-    #[arg(long)]
-    pub json: bool,
+    #[command(flatten)]
+    pub unlock: RecoverInlineUnlockArgs,
 }
 
 #[derive(Debug, Args)]
@@ -2581,9 +2750,6 @@ pub enum RecoverSessionsSubcommand {
         /// Maximum number of sessions to display
         #[arg(long, default_value_t = 25)]
         limit: usize,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
     /// Show details and candidates for a saved recovery session
     Show {
@@ -2592,12 +2758,18 @@ pub enum RecoverSessionsSubcommand {
         /// Filter candidates by media category
         #[arg(long, value_enum)]
         category: Option<MediaCategoryArg>,
+        /// Filter candidates by recoverability badge (e.g. high, partial, overwritten, trim)
+        #[arg(long, value_name = "LEVEL")]
+        recoverability: Option<String>,
+        /// Filter candidates by substring query matching name, path, or extension
+        #[arg(long, value_name = "QUERY")]
+        search: Option<String>,
         /// Maximum number of candidates to display
         #[arg(long, default_value_t = 100)]
         limit: usize,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
+        /// Zero-based pagination offset into filtered session candidates
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
     },
     /// Delete a saved recovery session
     Delete {
@@ -2609,9 +2781,6 @@ pub enum RecoverSessionsSubcommand {
         /// Skip interactive confirmation prompt
         #[arg(short = 'y', long)]
         yes: bool,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -2619,9 +2788,6 @@ pub enum RecoverSessionsSubcommand {
 pub struct NetworkArgs {
     #[command(subcommand)]
     pub command: NetworkSubcommand,
-    /// Output machine-readable JSON
-    #[arg(long, global = true)]
-    pub json: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -2684,9 +2850,6 @@ pub enum NetworkSubcommand {
 pub struct QuarantineArgs {
     #[command(subcommand)]
     pub command: QuarantineSubcommand,
-    /// Output machine-readable JSON
-    #[arg(long, global = true)]
-    pub json: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -2705,6 +2868,27 @@ pub enum QuarantineSubcommand {
         /// Optional custom root path(s) to include in hotspot scanning
         #[arg(value_name = "PATH")]
         paths: Vec<PathBuf>,
+    },
+    /// Encrypt and quarantine an explicit file into the ChaCha20-Poly1305 vault
+    Add {
+        /// Target file path to quarantine
+        #[arg(value_name = "PATH")]
+        path: PathBuf,
+        /// Quarantine reason label recorded in vault metadata
+        #[arg(long, default_value = "Manual CLI quarantine")]
+        reason: String,
+        /// Rule identifier associated with this quarantine action
+        #[arg(long, default_value = "manual.cli")]
+        rule: String,
+        /// Severity label (Low, Medium, High, Critical)
+        #[arg(long, default_value = "High")]
+        severity: String,
+        /// Preview quarantine without moving or encrypting the file
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip interactive confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
     /// Authenticate, decrypt, and restore a quarantined entry back to its original path or --dest
     Restore {
@@ -2745,9 +2929,6 @@ pub struct SleepArgs {
     /// Skip interactive confirmation prompt
     #[arg(short = 'y', long, global = true)]
     pub yes: bool,
-    /// Output machine-readable JSON
-    #[arg(long, global = true)]
-    pub json: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -2781,9 +2962,6 @@ pub enum SleepSubcommand {
 pub struct TriggersArgs {
     #[command(subcommand)]
     pub command: TriggersSubcommand,
-    /// Output machine-readable JSON
-    #[arg(long, global = true)]
-    pub json: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -2824,12 +3002,24 @@ pub enum TriggersSubcommand {
         /// Store rule disabled initially
         #[arg(long)]
         disabled: bool,
+        /// Preview saving the trigger rule without mutating storage
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip interactive confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
     /// Remove a trigger rule by ID
     Remove {
         /// Trigger rule ID
         #[arg(value_name = "ID")]
         id: String,
+        /// Preview removal without deleting the rule
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip interactive confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
 }
 
@@ -2837,9 +3027,421 @@ pub enum TriggersSubcommand {
 pub struct HygieneDeepArgs {
     #[command(subcommand)]
     pub command: HygieneDeepSubcommand,
-    /// Output machine-readable JSON
-    #[arg(long, global = true)]
-    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ConfigArgs {
+    #[command(subcommand)]
+    pub command: ConfigSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigSubcommand {
+    /// Display the effective Broomie configuration (keychain & webhook secrets always redacted)
+    Show,
+    /// Get a single configuration key value (supports dot notation)
+    Get {
+        /// Configuration key or dot path (e.g. idle_days, probalance_policy.enabled)
+        key: String,
+    },
+    /// Update a configuration key and persist via SaveConfig
+    Set {
+        /// Configuration key or dot path
+        key: String,
+        /// New value (JSON literal or plain string)
+        value: String,
+        /// Preview configuration change without saving to config.toml
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Reset configuration to built-in defaults via SaveConfig
+    Reset {
+        /// Preview reset without overwriting config.toml
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip interactive confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+    /// Validate config.toml syntax, policy invariants, and SafetyGuard whitelist file integrity
+    Validate,
+    /// Inspect or manage SafetyGuard path/domain whitelist entries
+    Whitelist(ConfigWhitelistArgs),
+    /// Configure external BYOK LLM profiles and OS keychain credentials (never stores plaintext keys in config.toml)
+    Llm(ConfigLlmArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ConfigLlmArgs {
+    #[command(subcommand)]
+    pub command: ConfigLlmSubcommand,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum LlmProtocolArg {
+    #[value(name = "openai-chat")]
+    OpenAiChat,
+    #[value(name = "openai-responses")]
+    OpenAiResponses,
+    #[value(name = "anthropic-messages")]
+    AnthropicMessages,
+    #[value(name = "gemini")]
+    GeminiGenerateContent,
+    #[value(name = "ollama-chat")]
+    OllamaChat,
+}
+
+impl From<LlmProtocolArg> for LlmProtocol {
+    fn from(value: LlmProtocolArg) -> Self {
+        match value {
+            LlmProtocolArg::OpenAiChat => Self::OpenAiChat,
+            LlmProtocolArg::OpenAiResponses => Self::OpenAiResponses,
+            LlmProtocolArg::AnthropicMessages => Self::AnthropicMessages,
+            LlmProtocolArg::GeminiGenerateContent => Self::GeminiGenerateContent,
+            LlmProtocolArg::OllamaChat => Self::OllamaChat,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum LlmNetworkPolicyArg {
+    #[value(name = "local-only")]
+    LocalOnly,
+    #[value(name = "trusted-cloud-https")]
+    TrustedCloudHttps,
+    #[value(name = "private-network-https")]
+    PrivateNetworkHttps,
+    #[value(name = "custom-cidrs")]
+    CustomCidrs,
+}
+
+impl From<LlmNetworkPolicyArg> for LlmNetworkPolicy {
+    fn from(value: LlmNetworkPolicyArg) -> Self {
+        match value {
+            LlmNetworkPolicyArg::LocalOnly => Self::LocalOnly,
+            LlmNetworkPolicyArg::TrustedCloudHttps => Self::TrustedCloudHttps,
+            LlmNetworkPolicyArg::PrivateNetworkHttps => Self::PrivateNetworkHttps,
+            LlmNetworkPolicyArg::CustomCidrs => Self::CustomCidrs,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigLlmSubcommand {
+    /// List configured BYOK LLM profiles, active selection, and keychain/env key status
+    List,
+    /// Add or update a BYOK LLM profile from a curated preset (never accepts raw secrets on argv)
+    Add {
+        /// Stable profile identifier (`[A-Za-z0-9._-]`, 1..=64 chars)
+        #[arg(value_name = "ID")]
+        id: String,
+        /// Curated preset ID (e.g. openai-chat, openai-responses, anthropic, gemini, openrouter-zdr, ollama, lm-studio)
+        #[arg(long, value_name = "PRESET")]
+        preset: String,
+        /// Override wire protocol adapter
+        #[arg(long, value_enum)]
+        protocol: Option<LlmProtocolArg>,
+        /// Override base endpoint URL
+        #[arg(long = "base-url", value_name = "URL")]
+        base_url: Option<String>,
+        /// Override target model identifier
+        #[arg(long, value_name = "MODEL")]
+        model: Option<String>,
+        /// Environment variable name fallback (only read if OS keychain has no entry for ID)
+        #[arg(long = "api-key-env", value_name = "VAR")]
+        api_key_env: Option<String>,
+        /// Override outbound SSRF & TLS network policy tier
+        #[arg(long = "network-policy", value_enum)]
+        network_policy: Option<LlmNetworkPolicyArg>,
+        /// Set this profile as the active default LLM profile
+        #[arg(long)]
+        set_default: bool,
+    },
+    /// Store or clear a profile API key in the host OS keychain (reads from TTY prompt, --stdin, or --from-env)
+    #[command(name = "set-key")]
+    SetKey {
+        /// Target BYOK LLM profile identifier
+        #[arg(value_name = "ID")]
+        id: String,
+        /// Read the API key from stdin instead of an interactive masked prompt
+        #[arg(long, conflicts_with_all = ["from_env", "clear"])]
+        stdin: bool,
+        /// Read the API key from the specified environment variable into the OS keychain
+        #[arg(long = "from-env", value_name = "VAR", conflicts_with_all = ["stdin", "clear"])]
+        from_env: Option<String>,
+        /// Delete any stored API key for this profile from the OS keychain
+        #[arg(long, conflicts_with_all = ["stdin", "from_env"])]
+        clear: bool,
+    },
+    /// Select the active BYOK LLM profile by ID
+    Use {
+        /// Target BYOK LLM profile identifier
+        #[arg(value_name = "ID")]
+        id: String,
+        /// Also enable outbound BYOK LLM usage (`llm.enabled = true`)
+        #[arg(long)]
+        enable: bool,
+    },
+    /// Enable outbound BYOK LLM explanations (`llm.enabled = true`)
+    Enable,
+    /// Disable outbound BYOK LLM explanations (`llm.enabled = false`)
+    Disable,
+    /// List available models advertised by a BYOK LLM profile (defaults to active profile)
+    Models {
+        /// Optional profile ID (defaults to active profile)
+        #[arg(value_name = "ID")]
+        id: Option<String>,
+    },
+    /// Run a live connectivity and structured-output test against a BYOK LLM profile
+    Test {
+        /// Optional profile ID (defaults to active profile)
+        #[arg(value_name = "ID")]
+        id: Option<String>,
+    },
+    /// Remove a BYOK LLM profile from config.toml (and delete its OS keychain key unless --keep-key)
+    Remove {
+        /// Target BYOK LLM profile identifier
+        #[arg(value_name = "ID")]
+        id: String,
+        /// Keep the stored API key in the OS keychain after removing the profile
+        #[arg(long)]
+        keep_key: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct BackupsArgs {
+    #[command(subcommand)]
+    pub command: BackupsSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BackupsSubcommand {
+    /// Audit local backup freshness, stale repository locks, and restore readiness (read-only)
+    Status,
+}
+
+#[derive(Debug, Args)]
+pub struct SkillArgs {
+    #[command(subcommand)]
+    pub command: SkillSubcommand,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum SkillHarnessArg {
+    Claude,
+    Codex,
+    Cursor,
+    Antigravity,
+    #[default]
+    All,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SkillSubcommand {
+    /// Install the embedded official Broomie Agent Skill (`SKILL.md`) to agent harness directories
+    Install {
+        /// Target coding-agent harness (`claude`, `codex`, `cursor`, `antigravity`, or `all`; defaults to `all`)
+        #[arg(long, value_enum, conflicts_with = "dir")]
+        harness: Option<SkillHarnessArg>,
+        /// Install directly into a custom skills directory instead of standard harness locations
+        #[arg(long, value_name = "PATH", conflicts_with = "harness")]
+        dir: Option<PathBuf>,
+        /// Preview destination paths without writing files
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct ConfigWhitelistArgs {
+    #[command(subcommand)]
+    pub command: ConfigWhitelistSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigWhitelistSubcommand {
+    /// List configured path whitelist lines, domains, and config excludes
+    List,
+    /// Add a protected path/glob (or --domain) to the SafetyGuard whitelist
+    Add {
+        /// Path/glob pattern (or domain when --domain is set)
+        entry: String,
+        /// Target browser privacy whitelist_domains in config instead of the path whitelist file
+        #[arg(long)]
+        domain: bool,
+        /// Preview change without writing files
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Remove a path/glob (or --domain) from the SafetyGuard whitelist
+    Remove {
+        /// Path/glob pattern (or domain when --domain is set)
+        entry: String,
+        /// Target browser privacy whitelist_domains in config instead of the path whitelist file
+        #[arg(long)]
+        domain: bool,
+        /// Preview change without writing files
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Clear all entries from the path whitelist file (or --domain whitelist_domains)
+    Clear {
+        /// Clear whitelist_domains in config instead of the path whitelist file
+        #[arg(long)]
+        domain: bool,
+        /// Preview change without writing files
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip interactive confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct DiagnosticsArgs {
+    #[command(subcommand)]
+    pub command: DiagnosticsSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DiagnosticsSubcommand {
+    /// List recent live and persisted diagnostic log entries
+    List {
+        /// Maximum number of diagnostic entries to display
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        /// Filter by severity level (error, warn, info)
+        #[arg(long, value_name = "LEVEL")]
+        level: Option<String>,
+    },
+    /// Clear in-memory and persisted diagnostic log history
+    Clear {
+        /// Preview clearing logs without modifying diagnostic state
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip interactive confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+    /// Export a redacted Markdown diagnostic bundle report
+    Bundle {
+        /// Output file path or directory (defaults to <state_dir>/reports/diagnostic-report-*.md)
+        #[arg(long, value_name = "PATH")]
+        out: Option<PathBuf>,
+        /// Maximum number of log entries to include in the bundle
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum DatasetPackKindArg {
+    #[value(name = "geoip-country-mmdb", alias = "geoip_country_mmdb")]
+    GeoipCountryMmdb,
+    #[value(name = "geoip-asn-mmdb", alias = "geoip_asn_mmdb")]
+    GeoipAsnMmdb,
+    #[value(name = "winapp2-ini", alias = "winapp2_ini")]
+    Winapp2Ini,
+    #[value(
+        name = "nsrl-bloom-filter",
+        alias = "nsrl_bloom_filter",
+        alias = "nsrl"
+    )]
+    NsrlBloomFilter,
+}
+
+#[derive(Debug, Args)]
+pub struct DatasetsArgs {
+    #[command(subcommand)]
+    pub command: DatasetsSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DatasetsSubcommand {
+    /// List installation status of optional offline datasets
+    List,
+    /// Validate and install an optional offline dataset pack from a local file or HTTPS URL
+    Install {
+        /// Dataset pack identifier
+        #[arg(value_enum)]
+        pack: DatasetPackKindArg,
+        /// Local source file path for the dataset pack
+        #[arg(long, value_name = "FILE", conflicts_with = "url")]
+        path: Option<PathBuf>,
+        /// HTTPS download URL for the dataset pack (requires --sha256)
+        #[arg(long, value_name = "HTTPS_URL", conflicts_with = "path")]
+        url: Option<String>,
+        /// Expected 64-hex SHA-256 digest (mandatory with --url)
+        #[arg(long, value_name = "HEX")]
+        sha256: Option<String>,
+        /// Skip interactive confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct ProbalanceArgs {
+    /// Evaluate ProBalance candidates without changing process nice values
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Skip interactive confirmation prompt when applying priority restraint
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ForensicsArgs {
+    /// Lookback window (e.g., 24h, 7d)
+    #[arg(long, default_value = "24h", value_parser = parse_duration_hours)]
+    pub since: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ExplainerKindArg {
+    Process,
+    Persistence,
+    Cleaner,
+}
+
+#[derive(Debug, Args)]
+pub struct ExplainArgs {
+    /// Entity category (process, persistence, cleaner)
+    #[arg(value_enum)]
+    pub kind: ExplainerKindArg,
+    /// Process executable name, persistence label/path, or cleaner ID
+    pub identifier: String,
+    /// Optional extra command line or detail context
+    #[arg(long)]
+    pub detail: Option<String>,
+    /// Allow opt-in local Ollama / BYOK AI fallback when enabled in config
+    #[arg(long)]
+    pub ai: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct DiskArgs {
+    #[command(subcommand)]
+    pub command: DiskSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DiskSubcommand {
+    /// Execute a registered shell-free custom disk action hook against TARGET
+    Hook {
+        /// Registered hook ID or label from config.custom_disk_hooks
+        name: String,
+        /// Target path passed as %p/%f/%d placeholders (defaults to current working directory)
+        target: Option<PathBuf>,
+        /// Preview the resolved argv without executing the hook command
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip interactive confirmation prompt
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -2888,6 +3490,191 @@ pub enum HygieneDeepSubcommand {
         /// Skip interactive confirmation prompt
         #[arg(short = 'y', long)]
         yes: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct ForecastArgs {
+    /// Optional mount point path to filter forecast (e.g. `/`, `/home`, `C:\`)
+    #[arg(long, value_name = "PATH")]
+    pub mount: Option<String>,
+    /// Lookback window in days for Junk Radar directory growth attribution (default: 30)
+    #[arg(long, value_name = "N")]
+    pub lookback_days: Option<u32>,
+}
+
+#[derive(Debug, Args)]
+pub struct PoolsArgs {
+    #[command(subcommand)]
+    pub subcommand: Option<PoolsSubcommand>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PoolsSubcommand {
+    /// Display ZFS and Btrfs pool status, capacity, scrub age, ARC stats, and snapshot retention advisories
+    Status,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum McpTransportArg {
+    /// Newline-delimited JSON-RPC 2.0 over stdin/stdout (default)
+    #[default]
+    Stdio,
+    /// Opt-in MCP Spec 2025-06-18 Streamable HTTP + SSE (requires --bearer-token-env)
+    StreamableHttp,
+}
+
+#[derive(Debug, Args)]
+pub struct McpServeArgs {
+    /// MCP server transport (`stdio` or opt-in `streamable-http`)
+    #[arg(long, value_enum, default_value_t = McpTransportArg::Stdio)]
+    pub transport: McpTransportArg,
+    /// Bind address for `--transport streamable-http`
+    #[arg(long, default_value = "127.0.0.1:8787", value_name = "HOST:PORT")]
+    pub bind: String,
+    /// Environment variable holding the required Bearer token for `--transport streamable-http`
+    #[arg(long, default_value = "BROOMIE_MCP_TOKEN", value_name = "ENV_VAR")]
+    pub bearer_token_env: String,
+    /// Explicit allowed HTTP Origin header value(s) for DNS-rebinding protection (repeatable)
+    #[arg(long = "allowed-origin", value_name = "ORIGIN")]
+    pub allowed_origins: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct PolicyArgs {
+    #[command(subcommand)]
+    pub command: PolicySubcommand,
+}
+
+#[derive(Debug, Args)]
+pub struct EnvelopeArgs {
+    #[command(subcommand)]
+    pub command: EnvelopeSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum EnvelopeSubcommand {
+    /// List locally signed policy envelopes, Ed25519 verification status, and today's reclaimed bytes
+    List,
+    /// Sign a bounded local policy envelope with the user's Ed25519 key (strictly Safe + reversible)
+    Sign {
+        /// Unique envelope identifier (`[A-Za-z0-9_-]{1,64}`)
+        #[arg(long, value_name = "ID")]
+        id: String,
+        /// Allowed CleanerCategory list (comma-separated or repeatable, e.g. `system,dev_global`)
+        #[arg(long, value_name = "CATS", value_delimiter = ',', required = true)]
+        categories: Vec<String>,
+        /// Maximum daily reclaimed byte budget expressed in GiB (must be > 0)
+        #[arg(long, value_name = "N")]
+        max_gb_per_day: f64,
+        /// Validity window in days from now (1..=365, default 30)
+        #[arg(long, value_name = "D")]
+        expires_days: Option<u32>,
+        /// Require a verified PreMutationGuard snapshot/vault before any autonomous deletion
+        #[arg(long)]
+        require_snapshot: bool,
+        /// Optional human-readable rationale embedded in the signed envelope
+        #[arg(long, value_name = "TEXT")]
+        description: Option<String>,
+    },
+    /// Verify a signed policy envelope JSON file against the local trusted Ed25519 public key
+    Verify {
+        /// Path to the signed policy envelope JSON file
+        #[arg(value_name = "PATH")]
+        path: PathBuf,
+    },
+    /// Simulate policy envelope execution in read-only mode enforcing all 6 hard invariants
+    #[command(name = "dry-run")]
+    DryRun {
+        /// Envelope identifier to evaluate
+        #[arg(value_name = "ID")]
+        id: String,
+    },
+    /// Revoke a policy envelope by ID so autonomous execution is immediately blocked
+    Revoke {
+        /// Envelope identifier to revoke
+        #[arg(value_name = "ID")]
+        id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PolicySubcommand {
+    /// Validate a secret-free `policy.toml` or sandboxed `.broomie.toml` policy file (exits 3 when invalid)
+    Validate {
+        /// Path to `policy.toml` or `.broomie.toml`
+        #[arg(value_name = "PATH")]
+        path: PathBuf,
+        /// Optional repository root directory for confining `.broomie.toml`
+        #[arg(long, value_name = "DIR")]
+        repo_root: Option<PathBuf>,
+    },
+    /// Diff a validated policy file against the active Broomie configuration
+    Diff {
+        /// Path to `policy.toml` or `.broomie.toml`
+        #[arg(value_name = "PATH")]
+        path: PathBuf,
+        /// Optional repository root directory for confining `.broomie.toml`
+        #[arg(long, value_name = "DIR")]
+        repo_root: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct CiCleanArgs {
+    /// Target free space watermark in GiB; cleanup stops once free space reaches this threshold
+    #[arg(long, value_name = "N")]
+    pub target_free_gb: f64,
+    /// Simulate CI reclaim without deleting any files
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Generate Markdown summary and append to `$GITHUB_STEP_SUMMARY` when set (or print Markdown cleanly)
+    #[arg(long)]
+    pub github_summary: bool,
+    /// Restrict reclaim to specific cleaner categories (repeatable or comma-separated)
+    #[arg(long = "category", value_name = "CAT", value_delimiter = ',')]
+    pub categories: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct FleetArgs {
+    #[command(subcommand)]
+    pub command: FleetSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum FleetSubcommand {
+    /// Probe zero-port SSH homelab fleet status across configured targets
+    Status {
+        /// Path to `fleet.toml` inventory file (defaults to configured fleet inventory)
+        #[arg(long, value_name = "PATH")]
+        inventory: Option<PathBuf>,
+        /// Filter targets by inventory tag
+        #[arg(long, value_name = "TAG")]
+        tag: Option<String>,
+    },
+    /// Collect signed cleanup proposals from reachable homelab fleet targets
+    Proposals {
+        /// Path to `fleet.toml` inventory file (defaults to configured fleet inventory)
+        #[arg(long, value_name = "PATH")]
+        inventory: Option<PathBuf>,
+        /// Filter targets by inventory tag
+        #[arg(long, value_name = "TAG")]
+        tag: Option<String>,
+    },
+    /// Import SSH host targets from `~/.ssh/config` into `fleet.toml`
+    #[command(name = "import-ssh")]
+    ImportSsh {
+        /// Path to `fleet.toml` inventory file (defaults to configured fleet inventory)
+        #[arg(long, value_name = "PATH")]
+        inventory: Option<PathBuf>,
+    },
+    /// Import Tailscale peers from `tailscale status --json` into `fleet.toml`
+    #[command(name = "import-tailscale")]
+    ImportTailscale {
+        /// Path to `fleet.toml` inventory file (defaults to configured fleet inventory)
+        #[arg(long, value_name = "PATH")]
+        inventory: Option<PathBuf>,
     },
 }
 

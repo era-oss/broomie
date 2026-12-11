@@ -128,41 +128,41 @@ impl HiddenSpaceInsightAction {
     /// Localized explanation of what will be cleaned or affected when executed.
     pub const fn impact_summary(self, lang: Language) -> &'static str {
         match (self, lang) {
-            (Self::PruneUnavailableSimulators, Language::En) => {
-                "Deletes unavailable/obsolete iOS, tvOS, and watchOS simulator devices using `xcrun simctl`."
-            }
             (Self::PruneUnavailableSimulators, Language::Vi) => {
                 "Xóa các trình giả lập iOS, tvOS, watchOS không còn khả dụng bằng `xcrun simctl`."
             }
-            (Self::TrashXcodeDerivedData, Language::En) => {
-                "Moves Xcode DerivedData build caches and indexes to Trash (recoverable). Close Xcode before running."
+            (Self::PruneUnavailableSimulators, _) => {
+                "Deletes unavailable/obsolete iOS, tvOS, and watchOS simulator devices using `xcrun simctl`."
             }
             (Self::TrashXcodeDerivedData, Language::Vi) => {
                 "Chuyển bộ nhớ đệm build và chỉ mục Xcode DerivedData vào Thùng rác (có thể khôi phục). Hãy đóng Xcode trước khi chạy."
             }
-            (Self::TrashXcodeSimulatorCaches, Language::En) => {
-                "Moves CoreSimulator dyld and runtime caches to Trash (recoverable). Stop active simulators before running."
+            (Self::TrashXcodeDerivedData, _) => {
+                "Moves Xcode DerivedData build caches and indexes to Trash (recoverable). Close Xcode before running."
             }
             (Self::TrashXcodeSimulatorCaches, Language::Vi) => {
                 "Chuyển bộ nhớ đệm dyld và runtime của CoreSimulator vào Thùng rác (có thể khôi phục). Hãy dừng trình giả lập trước khi chạy."
             }
-            (Self::DockerSystemPrune, Language::En) => {
-                "Removes stopped containers, unused networks, dangling images, and build cache (volumes are preserved)."
+            (Self::TrashXcodeSimulatorCaches, _) => {
+                "Moves CoreSimulator dyld and runtime caches to Trash (recoverable). Stop active simulators before running."
             }
             (Self::DockerSystemPrune, Language::Vi) => {
                 "Dọn container đã dừng, network không dùng, image treo và bộ nhớ đệm build (vẫn giữ lại volume)."
             }
-            (Self::OrbStackDockerPrune, Language::En) => {
-                "Prunes unused OrbStack / Docker containers, networks, dangling images, and build cache (volumes are preserved)."
+            (Self::DockerSystemPrune, _) => {
+                "Removes stopped containers, unused networks, dangling images, and build cache (volumes are preserved)."
             }
             (Self::OrbStackDockerPrune, Language::Vi) => {
                 "Dọn container, network, image treo và bộ nhớ đệm build không dùng trong OrbStack / Docker (vẫn giữ lại volume)."
             }
-            (Self::MisePrune, Language::En) => {
-                "Removes unreferenced mise toolchain installations while keeping active versions."
+            (Self::OrbStackDockerPrune, _) => {
+                "Prunes unused OrbStack / Docker containers, networks, dangling images, and build cache (volumes are preserved)."
             }
             (Self::MisePrune, Language::Vi) => {
                 "Gỡ các phiên bản toolchain mise không còn được tham chiếu và vẫn giữ các bản đang dùng."
+            }
+            (Self::MisePrune, _) => {
+                "Removes unreferenced mise toolchain installations while keeping active versions."
             }
         }
     }
@@ -196,8 +196,8 @@ pub enum HiddenSpaceInsightGuidance {
     ReviewInLargeOld { path: PathBuf, min_age_days: u64 },
     /// Destructive/personal data that must be managed manually in its native app.
     ManualOnly {
-        note_en: &'static str,
-        note_vi: &'static str,
+        /// Stable i18n key for operator guidance (`broomie-core` has no i18n dependency).
+        note_key: &'static str,
     },
 }
 
@@ -218,26 +218,22 @@ pub fn classify_hidden_space_insight(insight: &HiddenSpaceInsight) -> HiddenSpac
         }
         "ios_backups" => {
             return HiddenSpaceInsightGuidance::ManualOnly {
-                note_en: "Manage iOS device backups in Finder or Apple Devices to avoid losing personal backups.",
-                note_vi: "Quản lý bản sao lưu iPhone/iPad trong Finder hoặc Apple Devices để tránh mất dữ liệu sao lưu.",
+                note_key: "insights.manual.ios_backups",
             };
         }
         "steam_library" => {
             return HiddenSpaceInsightGuidance::ManualOnly {
-                note_en: "Uninstall unused games directly from the Steam client.",
-                note_vi: "Gỡ cài đặt các trò chơi không dùng trực tiếp trong ứng dụng Steam.",
+                note_key: "insights.manual.steam_library",
             };
         }
         "orbstack_state" => {
             return HiddenSpaceInsightGuidance::ManualOnly {
-                note_en: "Inspect OrbStack VMs, images, and volumes inside OrbStack before removing disk state.",
-                note_vi: "Kiểm tra máy ảo, image và volume trong OrbStack trước khi xóa trạng thái đĩa.",
+                note_key: "insights.manual.orbstack_state",
             };
         }
         "btrfs_metadata_bloat" => {
             return HiddenSpaceInsightGuidance::ManualOnly {
-                note_en: "Reclaim sparse Btrfs metadata chunks safely via Optimize -> `opt.storage.btrfs_metadata_balance` (`sudo btrfs balance start -musage=50 /`) after confirmation and balance status check.",
-                note_vi: "Thu hồi các chunk metadata Btrfs bị thưa an toàn qua Tối ưu -> `opt.storage.btrfs_metadata_balance` (`sudo btrfs balance start -musage=50 /`) sau khi xác nhận và kiểm tra trạng thái balance.",
+                note_key: "insights.manual.btrfs_metadata_bloat",
             };
         }
         _ => None,
@@ -254,8 +250,7 @@ pub fn classify_hidden_space_insight(insight: &HiddenSpaceInsight) -> HiddenSpac
             uses_trash: act.uses_trash(),
         }),
         None => HiddenSpaceInsightGuidance::ManualOnly {
-            note_en: "Review this directory manually before deleting files.",
-            note_vi: "Hãy kiểm tra thủ công thư mục này trước khi xóa tệp.",
+            note_key: "insights.manual.generic",
         },
     }
 }
@@ -573,6 +568,10 @@ fn run_bounded_command_captured(
             });
         }
     };
+    #[cfg(target_os = "windows")]
+    let _job_guard = broomie_platform::WindowsJobGuard::new()
+        .ok()
+        .filter(|job| job.assign_child_best_effort(&child));
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();

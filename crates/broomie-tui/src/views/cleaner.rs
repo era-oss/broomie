@@ -10,17 +10,17 @@ use ratatui::widgets::{Block, BorderType, Borders, ListItem, Paragraph, Wrap};
 
 use crate::action::Action;
 use crate::app::{
-    AppState, CleanerCategoryFilter, CleanerSubView, CleanupSortBy, CloudSortBy, DomainFilterMode,
-    FocusPane,
+    AppState, CleanerCategoryFilter, CleanerSubView, CleanupSortBy, CleanupSortOsTracesLabelExt,
+    CloudSortBy, DomainFilterMode, FocusPane, UiModelLabelExt,
 };
 use crate::components::widgets::{
     FilterPillSpec, SortBarSpec, checkbox_span_with, compute_viewport_window, display_width,
-    format_bytes, format_category_label, format_elevation_tool_label, format_method_label,
+    format_bytes_for, format_category_label, format_elevation_tool_label, format_method_label,
     fractional_bar, glyphs, render_filter_and_sort_strip, render_inline_search_bar,
-    render_scrollable_paragraph, render_sort_options_strip, render_subview_strip,
-    render_windowed_list, risk_badge, truncate_display,
+    render_sort_options_strip, render_subview_strip, render_windowed_list, risk_badge,
+    truncate_display,
 };
-use crate::i18n::{tr, tr_pick};
+use crate::i18n::{tr, tr_args, tr_fmt, tr_plural_fmt};
 use crate::theme::ThemePalette;
 
 /// Renders `[2] Cleaner`: 1-row subview strip (`Items` / `OS Traces` / `Domain Privacy` /
@@ -41,19 +41,19 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
 
     let sub_labels = if area.width < 110 {
         [
-            tr_pick(state.language, "Items", "Mục dọn"),
-            tr_pick(state.language, "Traces", "Dấu vết"),
-            tr_pick(state.language, "Domains", "Tên miền"),
-            tr_pick(state.language, "Cloud", "Đám mây"),
-            tr_pick(state.language, "External", "Ổ ngoài"),
+            tr(state.language, "tui.cleaner.items"),
+            tr(state.language, "tui.cleaner.traces"),
+            tr(state.language, "tui.cleaner.domains"),
+            tr(state.language, "logs.cat.cloud_placeholder"),
+            tr(state.language, "tui.cleaner.external"),
         ]
     } else {
         [
-            tr_pick(state.language, "Items", "Mục dọn"),
-            tr_pick(state.language, "OS Traces", "Dấu vết HĐH"),
-            tr_pick(state.language, "Domain Privacy", "Riêng tư tên miền"),
-            tr_pick(state.language, "Cloud Storage", "Đám mây"),
-            tr_pick(state.language, "External", "Ổ đĩa ngoài"),
+            tr(state.language, "tui.cleaner.items"),
+            tr(state.language, "tui.cleaner.os_traces"),
+            tr(state.language, "tui_m.cleaner_sub_domain_privacy"),
+            tr(state.language, "tui_m.cleaner_sub_cloud_storage"),
+            tr(state.language, "tui_m.cleaner_sub_external_long"),
         ]
     };
     let active_idx = match state.cleaner_subview {
@@ -92,11 +92,11 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                     palette.pill_success_style(),
                 ))
             } else if state.post_clean_trash_pending_bytes > 0 {
-                let empty_lbl = tr_pick(state.language, "Empty Trash", "Dọn Thùng rác");
+                let empty_lbl = tr(state.language, "cleaner.trash_pending_empty_cta");
                 Some(Span::styled(
                     format!(
                         " [E] {empty_lbl} ({}) ",
-                        format_bytes(state.post_clean_trash_pending_bytes)
+                        format_bytes_for(state.language, state.post_clean_trash_pending_bytes)
                     ),
                     palette.pill_warning_style(),
                 ))
@@ -118,7 +118,10 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             Span::styled(
                 format!(
                     " {} ",
-                    format_bytes(cs.total_hydrated_bytes.saturating_add(cs.total_cache_bytes))
+                    format_bytes_for(
+                        state.language,
+                        cs.total_hydrated_bytes.saturating_add(cs.total_cache_bytes)
+                    )
                 ),
                 palette.pill_secondary_style(),
             )
@@ -129,9 +132,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 .external_volume_root
                 .as_ref()
                 .map(|r| format!(" [o] {} ", r.display()))
-                .unwrap_or_else(|| {
-                    tr_pick(state.language, " [o] Select Path ", " [o] Chọn Đường dẫn ").to_string()
-                }),
+                .unwrap_or_else(|| tr(state.language, "tui.cleaner.o_select_path").to_string()),
             palette.pill_accent_style(),
         )),
     };
@@ -329,7 +330,7 @@ fn render_list_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         " {} · [f] {cat_filter_lbl} ({items_len}) · {}: {sel_count} ({}) ",
         tr(state.language, "cleaner.items_title"),
         tr(state.language, "cleaner.selected"),
-        format_bytes(sel_bytes),
+        format_bytes_for(state.language, sel_bytes),
     );
     let border_style = if state.focus_pane == FocusPane::Master {
         palette.focused_border_style()
@@ -389,11 +390,6 @@ fn render_list_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Min(1)])
             .split(body_area);
-        let ph_word = tr_pick(
-            state.language,
-            "placeholders",
-            tr(state.language, "cloud.placeholders"),
-        );
         let cloud_line = Line::from(vec![
             Span::styled(
                 format!(" {} ", tr(state.language, "cloud.title")),
@@ -401,11 +397,20 @@ fn render_list_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             ),
             Span::styled(
                 format!(
-                    " {} ({} {}) · {} {ph_word}",
-                    format_bytes(cs.total_hydrated_bytes),
-                    cs.total_hydrated_files,
-                    tr(state.language, "cleaner.files"),
-                    cs.total_dataless_placeholders,
+                    " {} ({}) · {}",
+                    format_bytes_for(state.language, cs.total_hydrated_bytes),
+                    tr_plural_fmt(
+                        state.language,
+                        "tui_p.count_files",
+                        usize::try_from(cs.total_hydrated_files).unwrap_or(usize::MAX),
+                        &[],
+                    ),
+                    tr_plural_fmt(
+                        state.language,
+                        "tui_p.cloud_placeholders",
+                        usize::try_from(cs.total_dataless_placeholders).unwrap_or(usize::MAX),
+                        &[],
+                    ),
                 ),
                 palette.muted_style(),
             ),
@@ -425,20 +430,19 @@ fn render_list_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Min(1)])
             .split(list_area);
-        let trash_pending_str = format_bytes(state.post_clean_trash_pending_bytes);
-        let reminder = tr_pick(
+        let trash_pending_str =
+            format_bytes_for(state.language, state.post_clean_trash_pending_bytes);
+        let reminder = tr_fmt(
             state.language,
-            &format!(
-                " {trash_pending_str} moved to OS Trash — space is reclaimed after emptying Trash · Press [E] to Empty Trash"
-            ),
-            &format!(
-                " {trash_pending_str} đã chuyển vào Thùng rác — dung lượng chỉ được giải phóng sau khi dọn · Nhấn [E] để dọn"
-            ),
-        )
-        .to_string();
+            "tui.cleaner.moved_to_os_trash_space",
+            &[("trash_pending_str", &trash_pending_str)],
+        );
         frame.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled(" Trash ", palette.pill_warning_style()),
+                Span::styled(
+                    tr(state.language, "tui_m.cleaner_trash_pill"),
+                    palette.pill_warning_style(),
+                ),
                 Span::styled(reminder, Style::default().fg(palette.warning)),
             ]))
             .style(palette.surface_style()),
@@ -532,12 +536,11 @@ fn render_list_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                             .find(|(hdr_row, ..)| *hdr_row == vis_row)
                             .map(|(_, cat, count, bytes)| {
                                 let header_text = format!(
-                                    " {} {} — {} {} • {}",
+                                    " {} {} — {} • {}",
                                     g.expanded,
                                     format_category_label(*cat, state.language),
-                                    count,
-                                    tr(state.language, "dash.items"),
-                                    format_bytes(*bytes),
+                                    tr_plural_fmt(state.language, "tui_p.count_items", *count, &[]),
+                                    format_bytes_for(state.language, *bytes),
                                 );
                                 ListItem::new(Line::from(Span::styled(
                                     truncate_display(&header_text, inner_w),
@@ -558,12 +561,11 @@ fn render_list_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 .filter_map(|spec| match *spec {
                     CleanerRowSpec::Header { cat, count, bytes } => {
                         let header_text = format!(
-                            " {} {} — {} {} • {}",
+                            " {} {} — {} • {}",
                             g.expanded,
                             format_category_label(cat, state.language),
-                            count,
-                            tr(state.language, "dash.items"),
-                            format_bytes(bytes),
+                            tr_plural_fmt(state.language, "tui_p.count_items", count, &[]),
+                            format_bytes_for(state.language, bytes),
                         );
                         Some(ListItem::new(Line::from(Span::styled(
                             truncate_display(&header_text, inner_w),
@@ -599,11 +601,11 @@ fn render_list_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
 
 fn short_category_tag(cat: CleanerCategory, lang: Language) -> &'static str {
     match cat {
-        CleanerCategory::System => tr_pick(lang, "[Sys] ", "[HT] "),
-        CleanerCategory::Browser => tr_pick(lang, "[Brw] ", "[TD] "),
-        CleanerCategory::App => tr_pick(lang, "[App] ", "[UD] "),
-        CleanerCategory::Privacy => tr_pick(lang, "[Prv] ", "[RT] "),
-        CleanerCategory::Remnant => tr_pick(lang, "[Rem] ", "[Dư] "),
+        CleanerCategory::System => tr(lang, "tui.cleaner.sys"),
+        CleanerCategory::Browser => tr(lang, "tui.cleaner.brw"),
+        CleanerCategory::App => tr(lang, "tui.cleaner.app"),
+        CleanerCategory::Privacy => tr(lang, "tui.cleaner.prv"),
+        CleanerCategory::Remnant => tr(lang, "tui.cleaner.rem"),
         _ => "",
     }
 }
@@ -630,7 +632,7 @@ fn build_cleaner_row(
     } else {
         0usize
     };
-    let size_str = format!("{:>9}", format_bytes(item.size_bytes));
+    let size_str = format!("{:>9}", format_bytes_for(state.language, item.size_bytes));
     let ratio = if max_size > 0 {
         (item.size_bytes as f64 / max_size as f64).clamp(0.0, 1.0)
     } else {
@@ -747,10 +749,14 @@ fn render_inspector_pane(
                 ),
                 Span::styled(
                     format!(
-                        "{} ({} {}: {})",
-                        format_bytes(item.size_bytes),
-                        item.file_count,
-                        tr(state.language, "cleaner.files"),
+                        "{} ({}: {})",
+                        format_bytes_for(state.language, item.size_bytes),
+                        tr_plural_fmt(
+                            state.language,
+                            "tui_p.count_files",
+                            usize::try_from(item.file_count).unwrap_or(usize::MAX),
+                            &[],
+                        ),
                         item.cleaner_id
                     ),
                     Style::default().fg(palette.warning),
@@ -845,14 +851,7 @@ fn render_inspector_pane(
     append_cloud_storage_inspector(&mut lines, state, &palette);
     append_browser_domains_inspector(&mut lines, state, &palette);
 
-    let max_scroll = render_scrollable_paragraph(
-        frame,
-        preview_inner,
-        lines,
-        &mut state.inspector_scroll,
-        None,
-    );
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, preview_inner, lines, state, None);
 }
 
 fn append_shred_sanitization_inspector(
@@ -867,9 +866,10 @@ fn append_shred_sanitization_inspector(
         lines.push(Line::from(""));
     }
     lines.push(Line::from(Span::styled(
-        format!(
-            "{} — NIST SP 800-88 Rev. 2",
-            tr(state.language, "delete_mode.shred")
+        tr_fmt(
+            state.language,
+            "tui_m.cleaner_shred_nist_title",
+            &[("label", tr(state.language, "delete_mode.shred"))],
         ),
         Style::default()
             .fg(palette.warning)
@@ -880,15 +880,21 @@ fn append_shred_sanitization_inspector(
         Style::default().fg(palette.warning),
     )));
     if let Some(vol) = &state.last_volume_sanitization {
-        let fs = vol.filesystem.as_deref().unwrap_or("unknown");
+        let unk = tr(state.language, "tui_m.cleaner_vol_unknown");
+        let fs = vol.filesystem.as_deref().unwrap_or(unk);
         let media = match vol.is_ssd {
             Some(true) => "SSD/NVMe",
             Some(false) => "HDD",
-            None => "unknown",
+            None => unk,
         };
-        lines.push(Line::from(format!(
-            "Volume: fs={fs}, media={media}, CoW={}",
-            vol.is_cow_fs
+        lines.push(Line::from(tr_fmt(
+            state.language,
+            "tui_m.cleaner_vol_sanitize_info",
+            &[
+                ("fs", fs),
+                ("media", media),
+                ("cow", &vol.is_cow_fs.to_string()),
+            ],
         )));
         lines.push(Line::from(vol.nist_guidance.clone()));
     }
@@ -975,30 +981,40 @@ fn append_v13_cleaner_inspector(
         )));
     }
     if let Some(imp) = &state.last_winapp2_import {
-        lines.push(Line::from(format!(
-            "{}: {} rules",
-            tr(lang, "winapp2.title"),
-            imp.imported_rules.len()
+        lines.push(Line::from(tr_fmt(
+            lang,
+            "tui_m.cleaner_winapp2_rules_line",
+            &[
+                ("title", tr(lang, "winapp2.title")),
+                (
+                    "rules",
+                    &tr_plural_fmt(lang, "tui_p.count_rules", imp.imported_rules.len(), &[]),
+                ),
+            ],
         )));
     }
     if let Some(pup) = &state.pup_scan_report {
-        lines.push(Line::from(crate::i18n::tr_fmt(
+        let findings = tr_plural_fmt(lang, "tui_p.pup_findings_clause", pup.findings.len(), &[]);
+        let scanned = tr_plural_fmt(
             lang,
-            "pup.results_summary",
-            &[
-                ("count", &pup.findings.len().to_string()),
-                ("scanned", &pup.scanned_files.to_string()),
-            ],
+            "tui_p.count_items",
+            usize::try_from(pup.scanned_files).unwrap_or(usize::MAX),
+            &[],
+        );
+        lines.push(Line::from(tr_fmt(
+            lang,
+            "tui_m.pup_results_summary_join",
+            &[("findings", &findings), ("scanned", &scanned)],
         )));
     }
     if let Some(wipe) = &state.last_wipe_free_report {
         let status_line = if wipe.aborted_or_cancelled {
             tr(lang, "cleaner.wipe_free_cancelled").to_string()
         } else {
-            crate::i18n::tr_fmt(
+            tr_fmt(
                 lang,
                 "cleaner.wipe_free_done",
-                &[("bytes", &format_bytes(wipe.bytes_written))],
+                &[("bytes", &format_bytes_for(lang, wipe.bytes_written))],
             )
         };
         lines.push(Line::from(Span::styled(
@@ -1044,13 +1060,9 @@ fn append_cleanup_plan_inspector(
         "{}: {} ({})",
         tr(state.language, "plan.apply_dry_run"),
         plan.items.len(),
-        format_bytes(plan.selected_bytes),
+        format_bytes_for(state.language, plan.selected_bytes),
     )));
-    let plan_hint = tr_pick(
-        state.language,
-        "[D] Dry-Run Plan  [g] Export JSON  [V] Verify JSON  [X] MD Report",
-        "[D] Chạy thử  [g] Xuất JSON  [V] Xác minh JSON  [X] Báo cáo MD",
-    );
+    let plan_hint = tr(state.language, "tui.cleaner.d_dry_run_plan_g");
     lines.push(Line::from(Span::styled(plan_hint, palette.muted_style())));
     if let Some(ver) = &state.last_plan_verification {
         lines.push(Line::from(Span::styled(
@@ -1062,19 +1074,11 @@ fn append_cleanup_plan_inspector(
 
 fn format_os_trace_kind(kind: OsTraceKind, lang: Language) -> &'static str {
     match kind {
-        OsTraceKind::RecentFilesXbel => tr_pick(lang, "Recent Files (XBEL)", "Tệp gần đây (XBEL)"),
-        OsTraceKind::MacOsRecentItems => tr_pick(lang, "macOS Recent Items", "Mục gần đây macOS"),
-        OsTraceKind::WindowsJumpLists => {
-            tr_pick(lang, "Windows Jump Lists", "Danh sách Jump Windows")
-        }
-        OsTraceKind::WindowsRecentDocs => {
-            tr_pick(lang, "Windows Recent Docs", "Tài liệu gần đây Windows")
-        }
-        OsTraceKind::ShellHistoryAuditNote => tr_pick(
-            lang,
-            "Shell History (Audit Only)",
-            "Lịch sử Shell (Chỉ kiểm tra)",
-        ),
+        OsTraceKind::RecentFilesXbel => tr(lang, "tui.cleaner.recent_files_xbel"),
+        OsTraceKind::MacOsRecentItems => tr(lang, "tui.cleaner.macos_recent_items"),
+        OsTraceKind::WindowsJumpLists => tr(lang, "tui.cleaner.windows_jump_lists"),
+        OsTraceKind::WindowsRecentDocs => tr(lang, "tui.cleaner.windows_recent_docs"),
+        OsTraceKind::ShellHistoryAuditNote => tr(lang, "tui.cleaner.shell_history_audit_only"),
     }
 }
 
@@ -1288,7 +1292,7 @@ fn render_domains_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
             };
             let right = format!(
                 "{} ({}c)",
-                format_bytes(entry.total_bytes),
+                format_bytes_for(lang, entry.total_bytes),
                 entry.cookie_count
             );
             let fixed = check.width() + badge.width() + display_width(&right) + 2;
@@ -1394,20 +1398,20 @@ fn render_domains_inspector(
             Line::from(format!(
                 "{}: {} · {}: {} · {}: {}",
                 tr(lang, "privacy_domains.local_storage"),
-                format_bytes(entry.local_storage_bytes),
+                format_bytes_for(lang, entry.local_storage_bytes),
                 tr(lang, "privacy_domains.indexed_db"),
-                format_bytes(entry.indexed_db_bytes),
+                format_bytes_for(lang, entry.indexed_db_bytes),
                 tr(lang, "privacy_domains.service_worker"),
-                format_bytes(entry.service_worker_bytes),
+                format_bytes_for(lang, entry.service_worker_bytes),
             )),
             Line::from(format!(
                 "{}: {}",
                 tr(lang, "privacy_domains.total_footprint"),
-                format_bytes(entry.total_bytes)
+                format_bytes_for(lang, entry.total_bytes)
             )),
         ]);
         if !entry.browsers.is_empty() {
-            let browsers_lbl = tr_pick(lang, "Browsers", "Trình duyệt");
+            let browsers_lbl = tr(lang, "tui.cleaner.browsers");
             lines.push(Line::from(format!(
                 "{browsers_lbl}: {}",
                 entry.browsers.join(", ")
@@ -1432,9 +1436,7 @@ fn render_domains_inspector(
             palette.muted_style(),
         )));
     }
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn render_cloud_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -1514,7 +1516,7 @@ fn render_cloud_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
                 Span::styled(
                     format!(
                         "{} ({})  ",
-                        format_bytes(cs.total_hydrated_bytes),
+                        format_bytes_for(lang, cs.total_hydrated_bytes),
                         cs.total_hydrated_files
                     ),
                     Style::default()
@@ -1526,7 +1528,7 @@ fn render_cloud_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
                     palette.muted_style(),
                 ),
                 Span::styled(
-                    format!("{}  ", format_bytes(cs.total_cache_bytes)),
+                    format!("{}  ", format_bytes_for(lang, cs.total_cache_bytes)),
                     Style::default().fg(palette.warning),
                 ),
                 Span::styled(
@@ -1614,7 +1616,7 @@ fn render_cloud_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
                     Style::default().fg(palette.warning),
                 )
             };
-            let right = format!("{:>9}", format_bytes(item.size_bytes));
+            let right = format!("{:>9}", format_bytes_for(lang, item.size_bytes));
             let fixed = check.width() + badge.width() + display_width(&right) + 2;
             let lbl_trim = truncate_display(&item.label, content_w.saturating_sub(fixed).max(8));
             let pad = content_w.saturating_sub(fixed + display_width(&lbl_trim));
@@ -1707,7 +1709,7 @@ fn render_cloud_inspector(
         lines.push(Line::from(format!(
             "{}: {}",
             tr(lang, "cleaner.size"),
-            format_bytes(item.size_bytes)
+            format_bytes_for(lang, item.size_bytes)
         )));
         lines.push(Line::from(format!(
             "{}: {}",
@@ -1716,9 +1718,7 @@ fn render_cloud_inspector(
         )));
     }
     append_cloud_storage_inspector(&mut lines, state, &palette);
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn render_os_traces_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -1733,7 +1733,7 @@ fn render_os_traces_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
     let title = format!(
         " {} ({row_count}) · {} ",
         tr(state.language, "privacy.os_traces"),
-        format_bytes(total_bytes),
+        format_bytes_for(state.language, total_bytes),
     );
     let border_style = if state.focus_pane == FocusPane::Master {
         palette.focused_border_style()
@@ -1842,7 +1842,7 @@ fn render_os_traces_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
                 )
             } else {
                 Span::styled(
-                    format!("[{}] ", tr_pick(state.language, "Audit", "Kiểm tra")),
+                    format!("[{}] ", tr(state.language, "tui_m.cleaner_audit_badge")),
                     Style::default().fg(palette.warning),
                 )
             };
@@ -1850,7 +1850,10 @@ fn render_os_traces_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppSta
                 check,
                 tag,
                 Span::styled(format!("{} ", t.name), Style::default().fg(palette.fg)),
-                Span::styled(format_bytes(t.size_bytes), palette.muted_style()),
+                Span::styled(
+                    format_bytes_for(state.language, t.size_bytes),
+                    palette.muted_style(),
+                ),
             ]))
         })
         .collect();
@@ -1916,11 +1919,11 @@ fn render_os_traces_inspector(
     };
 
     let (lbl_kind, lbl_path, lbl_size, lbl_safe, lbl_note) = (
-        tr_pick(state.language, "Kind", "Loại"),
-        tr_pick(state.language, "Path", "Đường dẫn"),
-        tr_pick(state.language, "Size", "Kích thước"),
-        tr_pick(state.language, "Safe to clean", "An toàn để dọn"),
-        tr_pick(state.language, "Note", "Ghi chú"),
+        tr(state.language, "gui.detail.kind"),
+        tr(state.language, "cleaner.path"),
+        tr(state.language, "cleaner.size"),
+        tr(state.language, "tui.cleaner.safe_to_clean"),
+        tr(state.language, "tui.cleaner.note"),
     );
     let safe_val = if t.safe_to_clean {
         tr(state.language, "tools.on")
@@ -1934,14 +1937,15 @@ fn render_os_traces_inspector(
             format_os_trace_kind(t.kind, state.language)
         )),
         Line::from(format!("{lbl_path}: {}", t.path.display())),
-        Line::from(format!("{lbl_size}: {}", format_bytes(t.size_bytes))),
+        Line::from(format!(
+            "{lbl_size}: {}",
+            format_bytes_for(state.language, t.size_bytes)
+        )),
         Line::from(format!("{lbl_safe}: {safe_val}")),
         Line::from(format!("{lbl_note}: {}", t.note)),
     ];
 
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
 fn append_cloud_storage_inspector(
@@ -1969,11 +1973,6 @@ fn append_cloud_storage_inspector(
         )));
         return;
     }
-    let ph_word = tr_pick(
-        state.language,
-        "placeholders",
-        tr(state.language, "cloud.placeholders"),
-    );
     lines.push(Line::from(vec![
         Span::styled(
             format!("{}: ", tr(state.language, "cloud.reclaim_local")),
@@ -1981,11 +1980,20 @@ fn append_cloud_storage_inspector(
         ),
         Span::styled(
             format!(
-                "{} ({} {}) · {} {ph_word}",
-                format_bytes(cs.total_hydrated_bytes),
-                cs.total_hydrated_files,
-                tr(state.language, "cleaner.files"),
-                cs.total_dataless_placeholders
+                "{} ({}) · {}",
+                format_bytes_for(state.language, cs.total_hydrated_bytes),
+                tr_plural_fmt(
+                    state.language,
+                    "tui_p.count_files",
+                    usize::try_from(cs.total_hydrated_files).unwrap_or(usize::MAX),
+                    &[],
+                ),
+                tr_plural_fmt(
+                    state.language,
+                    "tui_p.cloud_placeholders",
+                    usize::try_from(cs.total_dataless_placeholders).unwrap_or(usize::MAX),
+                    &[],
+                ),
             ),
             Style::default()
                 .fg(palette.warning)
@@ -2005,11 +2013,20 @@ fn append_cloud_storage_inspector(
             Span::styled(format!("{name}: "), Style::default().fg(palette.fg)),
             Span::styled(
                 format!(
-                    "{} ({} {}, {} {ph_word})",
-                    format_bytes(p.hydrated_bytes),
-                    p.hydrated_files,
-                    tr(state.language, "cleaner.files"),
-                    p.dataless_placeholders
+                    "{} ({}, {})",
+                    format_bytes_for(state.language, p.hydrated_bytes),
+                    tr_plural_fmt(
+                        state.language,
+                        "tui_p.count_files",
+                        usize::try_from(p.hydrated_files).unwrap_or(usize::MAX),
+                        &[],
+                    ),
+                    tr_plural_fmt(
+                        state.language,
+                        "tui_p.cloud_placeholders",
+                        usize::try_from(p.dataless_placeholders).unwrap_or(usize::MAX),
+                        &[],
+                    ),
                 ),
                 palette.muted_style(),
             ),
@@ -2045,9 +2062,14 @@ fn append_browser_domains_inspector(
             ),
             Span::styled(
                 format!(
-                    "{} ({} cookies)",
-                    format_bytes(entry.total_bytes),
-                    entry.cookie_count
+                    "{} ({})",
+                    format_bytes_for(state.language, entry.total_bytes),
+                    tr_plural_fmt(
+                        state.language,
+                        "tui_p.count_cookies",
+                        usize::try_from(entry.cookie_count).unwrap_or(usize::MAX),
+                        &[],
+                    )
                 ),
                 Style::default().fg(palette.info),
             ),
@@ -2079,7 +2101,7 @@ fn append_browser_domains_inspector(
         }
     }
     if state.browser_domains.len() > 6 {
-        let more_lbl = tr_pick(state.language, "more", "mục nữa");
+        let more_lbl = tr(state.language, "modal.elevate_more");
         lines.push(Line::from(Span::styled(
             format!("  +{} {more_lbl}", state.browser_domains.len() - 6),
             palette.muted_style(),
@@ -2102,9 +2124,17 @@ fn render_external_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
         .as_ref()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "—".to_string());
-    let title = format!(
-        " External ({root_lbl}) · {row_count} · [M] {} ",
-        state.deletion_mode_short_label(state.cleaner_deletion_mode),
+    let title = tr_fmt(
+        state.language,
+        "tui_m.cleaner_external_master_title",
+        &[
+            ("root", &root_lbl),
+            ("count", &row_count.to_string()),
+            (
+                "mode",
+                state.deletion_mode_short_label(state.cleaner_deletion_mode),
+            ),
+        ],
     );
     let border_style = if state.focus_pane == FocusPane::Master {
         palette.focused_border_style()
@@ -2180,10 +2210,9 @@ fn render_external_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
     if items.is_empty() {
         state.list_body_area = Rect::default();
         state.external_volume_list_state.select(None);
-        let hint = tr_pick(
+        let hint = tr(
             state.language,
-            "External Volume Cleaner — press [o] to choose mount path, then [r] to scan. Non-destructive until [c] Clean.",
-            "Dọn Ổ đĩa Ngoài — nhấn [o] để chọn đường dẫn gắn kết, sau đó nhấn [r] để quét.",
+            "tui.cleaner.external_volume_cleaner_press_o",
         );
         frame.render_widget(
             Paragraph::new(hint)
@@ -2217,7 +2246,7 @@ fn render_external_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppStat
                 Span::raw(format!(
                     " {} ({})",
                     item.label,
-                    format_bytes(item.size_bytes)
+                    format_bytes_for(state.language, item.size_bytes)
                 )),
             ]))
         })
@@ -2241,7 +2270,7 @@ fn render_external_inspector(
     compact_fullscreen: bool,
 ) {
     let palette = state.palette();
-    let ext_lbl = tr_pick(state.language, "External Volume", "Ổ đĩa ngoài");
+    let ext_lbl = tr(state.language, "gui.cleaner.cat_external");
     let title = if compact_fullscreen {
         format!(
             " {ext_lbl} · {} ",
@@ -2267,13 +2296,9 @@ fn render_external_inspector(
         return;
     }
     let items = state.filtered_external_volume_items();
-    let root_lbl = tr_pick(state.language, "Root", "Thư mục gốc");
-    let scanned_lbl = tr_pick(state.language, "Total scanned", "Tổng đã quét");
-    let hint_line = tr_pick(
-        state.language,
-        "[o] Select mount path  [r] Scan  [Space] Toggle  [a] Select Safe  [c] Clean",
-        "[o] Chọn đường dẫn  [r] Quét  [Space] Chọn  [a] Chọn an toàn  [c] Dọn",
-    );
+    let root_lbl = tr(state.language, "gui.disk.root");
+    let scanned_lbl = tr(state.language, "tui.cleaner.total_scanned");
+    let hint_line = tr(state.language, "tui.cleaner.o_select_mount_path_r");
     let mut lines = vec![
         Line::from(format!(
             "{root_lbl}: {}",
@@ -2285,7 +2310,7 @@ fn render_external_inspector(
         )),
         Line::from(format!(
             "{scanned_lbl}: {}",
-            format_bytes(state.external_volume_total_bytes)
+            format_bytes_for(state.language, state.external_volume_total_bytes)
         )),
         Line::from(hint_line),
         Line::from(""),
@@ -2303,24 +2328,14 @@ fn render_external_inspector(
             palette.title_style(),
         )));
         lines.push(Line::from(item.path.display().to_string()));
-        lines.push(Line::from(
-            tr_pick(
-                state.language,
-                &format!(
-                    "Size: {}  Files: {}",
-                    format_bytes(item.size_bytes),
-                    item.file_count
-                ),
-                &format!(
-                    "Dung lượng: {}  Tệp: {}",
-                    format_bytes(item.size_bytes),
-                    item.file_count
-                ),
-            )
-            .to_string(),
-        ));
+        lines.push(Line::from(tr_args(
+            state.language,
+            "tui.cleaner.size_files",
+            &[
+                &format_bytes_for(state.language, item.size_bytes),
+                &item.file_count.to_string(),
+            ],
+        )));
     }
-    let max_scroll =
-        render_scrollable_paragraph(frame, inner, lines, &mut state.inspector_scroll, None);
-    state.inspector_max_scroll = Some(max_scroll);
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
 }

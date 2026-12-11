@@ -8,6 +8,7 @@ pub mod app_icons;
 #[cfg(feature = "rune-ui")]
 pub mod components;
 pub mod error;
+pub mod export;
 pub mod preview;
 pub mod state;
 #[cfg(feature = "rune-ui")]
@@ -31,10 +32,10 @@ pub use state::{
     GuiOptimizeAction, GuiOptimizeConfirmOutcome, GuiSection, GuiState, GuiToast, GuiToastLevel,
     GuiUiEphemeral, GuiUiMode, MonitorChartKind, MonitorSubView, PermissionEntry, PermissionId,
     PermissionRequirement, PermissionStatus, RecoveryInspectorTarget, SectionCacheMeta,
-    SettingsTab, SystemPermissionsSnapshot, TrayMenuSummary, UninstallLeftoverChoice,
-    UninstallReviewState, format_autostart_backend, format_autostart_mode,
-    format_runtime_mode_badge, format_tray_menu_summary, format_tray_tooltip,
-    next_autostart_toggle_target,
+    SettingsTab, SnapshotExportFormat, SnapshotViewKind, SystemPermissionsSnapshot,
+    TrayMenuSummary, UninstallLeftoverChoice, UninstallReviewState, format_autostart_backend,
+    format_autostart_mode, format_runtime_mode_badge, format_tray_menu_summary,
+    format_tray_tooltip, next_autostart_toggle_target,
 };
 #[cfg(feature = "rune-ui")]
 pub use theme::BroomieTheme;

@@ -2,6 +2,7 @@
 name = "broomie-recovery"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
@@ -13,7 +14,7 @@ workspace = true
 [dependencies]
 aho-corasick = { workspace = true }
 blake3 = { workspace = true }
-broomie-platform = { workspace = true }
+broomie-platform = { workspace = true, default-features = false }
 chrono = { workspace = true }
 crc32fast = { workspace = true }
 directories = { workspace = true }
@@ -24,7 +25,6 @@ regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
-thiserror = { workspace = true }
 toml = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
@@ -36,3 +36,6 @@ nix = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

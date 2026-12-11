@@ -141,6 +141,34 @@ mod native {
         LSOF_TIMEOUT, OSASCRIPT_QUIT_TIMEOUT, macos_osascript_quit_args, parse_lsof_ports,
         run_command_stdout_with_timeout, wait_child_status_with_timeout,
     };
+
+    /// Queries the real owning UID (`pbi_uid`) of `pid` natively via `libproc`'s
+    /// `proc_pidinfo(PROC_PIDTBSDINFO)` syscall wrapper without spawning subprocesses.
+    #[cfg(target_os = "macos")]
+    pub fn macos_pid_uid(pid: u32) -> Option<u32> {
+        let raw_pid = libc::c_int::try_from(pid).ok()?;
+        if raw_pid <= 0 {
+            return None;
+        }
+        // SAFETY: `libc::proc_bsdinfo` is a C POD struct valid when zero-initialized.
+        let mut bsd_info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let bsd_size = i32::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
+        // SAFETY: `bsd_info` provides `bsd_size` writable bytes for `PROC_PIDTBSDINFO`.
+        let bsd_ret = unsafe {
+            libc::proc_pidinfo(
+                raw_pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                std::ptr::addr_of_mut!(bsd_info).cast::<libc::c_void>(),
+                bsd_size,
+            )
+        };
+        if bsd_ret == bsd_size {
+            Some(bsd_info.pbi_uid)
+        } else {
+            None
+        }
+    }
     use crate::error::PlatformError;
     use crate::process::{ProcessInfo, SignalKind, map_sysinfo_status};
 
@@ -540,6 +568,7 @@ mod native {
     fn to_nix_signal(signal: SignalKind) -> Signal {
         match signal {
             SignalKind::SigTerm => Signal::SIGTERM,
+            SignalKind::SigInt => Signal::SIGINT,
             SignalKind::SigKill => Signal::SIGKILL,
             SignalKind::SigChld => Signal::SIGCHLD,
             SignalKind::SigStop => Signal::SIGSTOP,
@@ -561,8 +590,8 @@ mod native {
 pub use native::{
     inspect_process_light, inspect_process_light_with_system, is_process_alive,
     is_realtime_scheduled, list_processes, list_processes_light, list_processes_light_with_system,
-    list_processes_with_system, matches_live_process_identity, request_graceful_app_quit,
-    send_signal, send_signal_pgid,
+    list_processes_with_system, macos_pid_uid, matches_live_process_identity,
+    request_graceful_app_quit, send_signal, send_signal_pgid,
 };
 
 #[cfg(all(test, unix))]

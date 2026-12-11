@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use broomie_core::Language;
 use broomie_core::monitor::{ForensicsRemediationAction, JunkReport};
 use broomie_core::storage::{AuditRecord, SentinelEventRecord};
-use broomie_i18n::tr;
+use broomie_i18n::{tr, tr_fmt, tr_plural_fmt};
 use rune::{Align, Cx, El, Tx, col, el, row, spacer, text};
 use rune_kit::{
     Button, ButtonVariant, Cell, ControlSize, Placement, SegmentedControl, Table, TableColumn,
@@ -28,7 +28,8 @@ use crate::components::inspector::{
     unified_empty_state,
 };
 use crate::state::{
-    GuiAction, GuiState, RadarSubView, RadarWindow, format_bytes, format_rate, format_signed_bytes,
+    GuiAction, GuiState, RadarSubView, RadarWindow, format_bytes_localized, format_rate_localized,
+    format_signed_bytes_localized,
 };
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
@@ -263,7 +264,9 @@ fn render_writers_growth<S: GuiHost>(
             .bars(chart_bars)
             .horizontal()
             .color(theme.chart_palette[0])
-            .format(|mib| format_bytes((mib.max(0.0) as f64 * 1024.0 * 1024.0) as u64))
+            .format(move |mib| {
+                format_bytes_localized(lang, (mib.max(0.0) as f64 * 1024.0 * 1024.0) as u64)
+            })
             .build(theme);
         writers_col = writers_col.child(
             el().w_full()
@@ -290,9 +293,9 @@ fn render_writers_growth<S: GuiHost>(
                 "{} ({}) — {} • {} {}",
                 w.process_name,
                 w.app_group,
-                format_bytes(w.total_written_bytes),
+                format_bytes_localized(lang, w.total_written_bytes),
                 tr(lang, "gui.radar.peak_label"),
-                format_rate(w.peak_rate_bytes_per_sec)
+                format_rate_localized(lang, w.peak_rate_bytes_per_sec)
             );
             let body = col()
                 .w_full()
@@ -344,7 +347,7 @@ fn render_writers_growth<S: GuiHost>(
             let trailing = col()
                 .gap(2.0)
                 .child(
-                    text(format_bytes(w.total_written_bytes))
+                    text(format_bytes_localized(lang, w.total_written_bytes))
                         .font(theme.ty_mono_num)
                         .color(k.c.text_accent),
                 )
@@ -352,7 +355,7 @@ fn render_writers_growth<S: GuiHost>(
                     text(format!(
                         "{} {}",
                         tr(lang, "gui.radar.peak_label"),
-                        format_rate(w.peak_rate_bytes_per_sec)
+                        format_rate_localized(lang, w.peak_rate_bytes_per_sec)
                     ))
                     .font(k.ty.small)
                     .color(k.c.text_muted),
@@ -371,10 +374,11 @@ fn render_writers_growth<S: GuiHost>(
         theme,
         "radar-writers-card",
         tr(lang, "radar.writers"),
-        Some(broomie_i18n::tr_args(
+        Some(tr_plural_fmt(
             lang,
-            "gui.radar.active_writer_process_es_tracked",
-            &[&report.top_writers.len().to_string()],
+            "gui_p.radar.active_writers",
+            report.top_writers.len(),
+            &[],
         )),
         Some(theme.chart_palette[0]),
         None,
@@ -411,10 +415,13 @@ fn render_writers_growth<S: GuiHost>(
                 .bars(growing_bars)
                 .horizontal()
                 .color(k.c.warning.fg)
-                .format(|mib| {
+                .format(move |mib| {
                     format!(
                         "+{}",
-                        format_bytes((mib.max(0.0) as f64 * 1024.0 * 1024.0) as u64)
+                        format_bytes_localized(
+                            lang,
+                            (mib.max(0.0) as f64 * 1024.0 * 1024.0) as u64
+                        )
                     )
                 })
                 .build(theme);
@@ -461,15 +468,15 @@ fn render_writers_growth<S: GuiHost>(
                         .child(
                             text(format!(
                                 "{} → {}",
-                                format_bytes(g.baseline_bytes),
-                                format_bytes(g.current_bytes)
+                                format_bytes_localized(lang, g.baseline_bytes),
+                                format_bytes_localized(lang, g.current_bytes)
                             ))
                             .font(theme.ty_mono_num)
                             .color(k.c.text_muted),
                         ),
                 );
 
-            let copy_btn = Button::new(broomie_i18n::tr_pick(lang, "Copy", "Sao chép"))
+            let copy_btn = Button::new(tr(lang, "gui.common.copy"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Mini)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -487,14 +494,18 @@ fn render_writers_growth<S: GuiHost>(
             growth_col = growth_col.child(
                 InteractiveRow::new(
                     format!("growth-dir-{i}"),
-                    format!("{} — {}", g.dir_path, format_signed_bytes(g.delta_bytes)),
+                    format!(
+                        "{} — {}",
+                        g.dir_path,
+                        format_signed_bytes_localized(lang, g.delta_bytes)
+                    ),
                     body,
                 )
                 .accent(delta_color)
                 .hover_action(copy_btn)
                 .hover_action(reveal_btn)
                 .trailing(
-                    text(format_signed_bytes(g.delta_bytes))
+                    text(format_signed_bytes_localized(lang, g.delta_bytes))
                         .font(theme.ty_mono_num)
                         .color(delta_color),
                 )
@@ -549,15 +560,15 @@ fn render_radar_summary_strip(theme: &BroomieTheme, lang: Language, report: &Jun
         .map(|w| {
             format!(
                 "{} • {}",
-                format_bytes(w.total_written_bytes),
-                format_rate(w.peak_rate_bytes_per_sec)
+                format_bytes_localized(lang, w.total_written_bytes),
+                format_rate_localized(lang, w.peak_rate_bytes_per_sec)
             )
         })
         .unwrap_or_default();
     let fastest_val = report
         .dir_growth
         .first()
-        .map(|d| format_signed_bytes(d.delta_bytes))
+        .map(|d| format_signed_bytes_localized(lang, d.delta_bytes))
         .unwrap_or_else(|| "—".to_string());
     let fastest_detail = report
         .dir_growth
@@ -575,14 +586,14 @@ fn render_radar_summary_strip(theme: &BroomieTheme, lang: Language, report: &Jun
             MetricTile::new(
                 "radar-kpi-delta",
                 tr(lang, "radar.col_delta"),
-                format_signed_bytes(report.total_growth_bytes),
+                format_signed_bytes_localized(lang, report.total_growth_bytes),
             )
             .size(MetricTileSize::Compact)
             .accent(delta_color)
             .detail(format!(
                 "{} → {}",
-                report.since.format("%m-%d %H:%M"),
-                report.generated_at.format("%m-%d %H:%M")
+                broomie_i18n::format_datetime(lang, report.since),
+                broomie_i18n::format_datetime(lang, report.generated_at)
             ))
             .build(theme),
         )
@@ -710,19 +721,19 @@ fn render_radar_inspector(theme: &BroomieTheme, lang: Language, report: &JunkRep
         .child(kv_row(
             theme,
             tr(lang, "radar.field_generated"),
-            report.generated_at.format("%Y-%m-%d %H:%M UTC").to_string(),
+            broomie_i18n::format_datetime(lang, report.generated_at),
             true,
         ))
         .child(kv_row(
             theme,
             tr(lang, "radar.field_window_start"),
-            report.since.format("%Y-%m-%d %H:%M UTC").to_string(),
+            broomie_i18n::format_datetime(lang, report.since),
             true,
         ))
         .child(kv_row(
             theme,
             tr(lang, "radar.col_delta"),
-            format_signed_bytes(report.total_growth_bytes),
+            format_signed_bytes_localized(lang, report.total_growth_bytes),
             true,
         ));
 
@@ -739,8 +750,8 @@ fn render_radar_inspector(theme: &BroomieTheme, lang: Language, report: &JunkRep
                 tr(lang, "gui.radar.written_peak"),
                 format!(
                     "{} • {}",
-                    format_bytes(top_writer.total_written_bytes),
-                    format_rate(top_writer.peak_rate_bytes_per_sec)
+                    format_bytes_localized(lang, top_writer.total_written_bytes),
+                    format_rate_localized(lang, top_writer.peak_rate_bytes_per_sec)
                 ),
                 true,
             ));
@@ -758,8 +769,8 @@ fn render_radar_inspector(theme: &BroomieTheme, lang: Language, report: &JunkRep
                 tr(lang, "radar.field_captured"),
                 format!(
                     "{} -> {}",
-                    top_dir.baseline_at.format("%m-%d %H:%M"),
-                    top_dir.current_at.format("%m-%d %H:%M")
+                    broomie_i18n::format_datetime(lang, top_dir.baseline_at),
+                    broomie_i18n::format_datetime(lang, top_dir.current_at)
                 ),
                 true,
             ));
@@ -991,18 +1002,22 @@ fn render_sentinel_event_row<S: GuiHost>(
                 .child(text(&ev.app_name).font(k.ty.ui_medium).color(k.c.text_base))
                 .child(neutral_badge(theme, &ev.event_kind))
                 .child(
-                    text(ev.captured_at.format("%Y-%m-%d %H:%M").to_string())
+                    text(broomie_i18n::format_datetime(lang, ev.captured_at))
                         .font(theme.ty_mono_num)
                         .color(k.c.text_faint),
                 ),
         )
         .child(
             text(format!(
-                "{} • {} {} • {}",
+                "{} • {} • {}",
                 ev.trigger_path,
-                ev.remnant_count,
-                tr(lang, "gui.radar.remnants_unit"),
-                format_bytes(ev.remnant_bytes)
+                tr_plural_fmt(
+                    lang,
+                    "gui_p.core.remnants_count",
+                    usize::try_from(ev.remnant_count).unwrap_or(usize::MAX),
+                    &[],
+                ),
+                format_bytes_localized(lang, ev.remnant_bytes)
             ))
             .font(k.ty.small)
             .color(k.c.text_muted)
@@ -1012,11 +1027,15 @@ fn render_sentinel_event_row<S: GuiHost>(
     InteractiveRow::new(
         format!("sentinel-event-{idx}"),
         format!(
-            "{} • {} {} • {}",
+            "{} • {} • {}",
             ev.app_name,
-            ev.remnant_count,
-            tr(lang, "gui.radar.remnants_unit"),
-            format_bytes(ev.remnant_bytes)
+            tr_plural_fmt(
+                lang,
+                "gui_p.core.remnants_count",
+                usize::try_from(ev.remnant_count).unwrap_or(usize::MAX),
+                &[],
+            ),
+            format_bytes_localized(lang, ev.remnant_bytes)
         ),
         body,
     )
@@ -1157,6 +1176,8 @@ fn render_audit<S: GuiHost>(
         ))
         .active_chips(active_chips_el)
         .build(theme);
+    let chain_bar_empty =
+        crate::views::recovery::backup_audit::render_audit_chain_bar(state, theme, dispatch);
     if records_len == 0 {
         let cta = Button::new(tr(lang, "gui.monitor.refresh_now"))
             .variant(ButtonVariant::Outline)
@@ -1170,6 +1191,7 @@ fn render_audit<S: GuiHost>(
             .min_w(0.0)
             .min_h(0.0)
             .gap(10.0)
+            .child(chain_bar_empty)
             .child(filter_card)
             .child(unified_empty_state(
                 theme,
@@ -1234,7 +1256,7 @@ fn render_audit<S: GuiHost>(
         };
         let kc = &theme_cell.kit;
         match col_id {
-            "time" => Cell::text(rec.timestamp.format("%Y-%m-%d %H:%M").to_string())
+            "time" => Cell::text(broomie_i18n::format_datetime(lang, rec.timestamp))
                 .muted()
                 .mono(),
             "cleaner" => Cell::el(
@@ -1260,7 +1282,7 @@ fn render_audit<S: GuiHost>(
                     outcome_color.alpha(0.45),
                 ))
             }
-            _ => Cell::text(format_bytes(rec.size_bytes)).mono(),
+            _ => Cell::text(format_bytes_localized(lang, rec.size_bytes)).mono(),
         }
     })
     .on_select(move |s: &mut S, row_id: &str, tx: &mut Tx| {
@@ -1283,7 +1305,7 @@ fn render_audit<S: GuiHost>(
     );
 
     let detail_panel = match selected {
-        Some(rec) => render_audit_inspector(theme, lang, rec, dispatch),
+        Some(rec) => render_audit_inspector(state, theme, lang, rec, dispatch),
         None => unified_empty_state(
             theme,
             "audit-inspector-empty",
@@ -1301,12 +1323,14 @@ fn render_audit<S: GuiHost>(
         .min_w(0.0)
         .min_h(0.0)
         .gap(12.0)
+        .child(chain_bar_empty)
         .child(filter_card)
         .child(list)
         .child(detail_panel)
 }
 
 fn render_audit_inspector<S: GuiHost>(
+    state: &GuiState,
     theme: &BroomieTheme,
     lang: Language,
     rec: &AuditRecord,
@@ -1320,7 +1344,7 @@ fn render_audit_inspector<S: GuiHost>(
         .child(kv_row(
             theme,
             tr(lang, "radar.field_timestamp"),
-            rec.timestamp.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+            broomie_i18n::format_datetime_secs(lang, rec.timestamp),
             true,
         ))
         .child(kv_row(
@@ -1350,7 +1374,7 @@ fn render_audit_inspector<S: GuiHost>(
         .child(kv_row(
             theme,
             tr(lang, "radar.col_size"),
-            format_bytes(rec.size_bytes),
+            format_bytes_localized(lang, rec.size_bytes),
             true,
         ))
         .child(kv_row(
@@ -1375,6 +1399,13 @@ fn render_audit_inspector<S: GuiHost>(
 
     if let Some(err) = &rec.error_msg {
         body = body.child(kv_row(theme, tr(lang, "radar.field_error"), err, false));
+    }
+    if let Some(snap) = rec.id.and_then(|id| state.audit_snapshot_refs.get(&id)) {
+        body = body.child(
+            crate::views::recovery::backup_audit::render_snapshot_ref_rollback_row(
+                theme, lang, snap, dispatch,
+            ),
+        );
     }
 
     bento_card(
@@ -1446,11 +1477,23 @@ fn render_causal_forensics<S: GuiHost>(
         .child(kv_row(
             theme,
             tr(lang, "forensics.causal_graph_title"),
-            format!(
-                "{} nodes · {} edges · {}",
-                graph.nodes.len(),
-                graph.edges.len(),
-                format_bytes(graph.total_attributed_growth_bytes)
+            tr_fmt(
+                lang,
+                "gui_m.forensics.graph_stats",
+                &[
+                    (
+                        "nodes",
+                        &tr_plural_fmt(lang, "gui_p.forensics.nodes", graph.nodes.len(), &[]),
+                    ),
+                    (
+                        "edges",
+                        &tr_plural_fmt(lang, "gui_p.forensics.edges", graph.edges.len(), &[]),
+                    ),
+                    (
+                        "bytes",
+                        format_bytes_localized(lang, graph.total_attributed_growth_bytes).as_str(),
+                    ),
+                ],
             ),
             true,
         ));
@@ -1492,7 +1535,7 @@ fn render_causal_forensics<S: GuiHost>(
                 .child(
                     text(format!(
                         "{} ({:.0}%)",
-                        format_bytes(edge.weight_bytes),
+                        format_bytes_localized(lang, edge.weight_bytes),
                         edge.confidence * 100.0
                     ))
                     .font(theme.ty_mono_num)
@@ -1577,7 +1620,7 @@ fn render_causal_forensics<S: GuiHost>(
                             .flex_wrap()
                             .child(status_pill(
                                 theme,
-                                format_bytes(spike.spike_bytes),
+                                format_bytes_localized(lang, spike.spike_bytes),
                                 k.c.warning.fg,
                                 k.c.warning.bg,
                                 k.c.warning.border,
@@ -1594,8 +1637,8 @@ fn render_causal_forensics<S: GuiHost>(
                             .child(
                                 text(format!(
                                     "{} -> {}",
-                                    spike.bucket_start.format("%H:%M"),
-                                    spike.bucket_end.format("%H:%M UTC")
+                                    broomie_i18n::format_time(spike.bucket_start),
+                                    broomie_i18n::format_time(spike.bucket_end)
                                 ))
                                 .font(theme.ty_mono_num)
                                 .color(k.c.text_muted),

@@ -1249,11 +1249,7 @@ async fn elevation_wrong_and_right_password_mixed_batch_flow() {
     // TriggerClean -> ConfirmModal notes elevated count in EN & VI
     state.apply_action(Action::TriggerClean);
     let confirm = state.confirm_modal.as_ref().unwrap();
-    assert!(
-        confirm
-            .message
-            .contains("1 item(s) require admin elevation")
-    );
+    assert!(confirm.message.contains("1 item requires admin elevation"));
 
     state.language = Language::Vi;
     state.confirm_modal = None;
@@ -2003,7 +1999,7 @@ async fn disk_large_old_thresholds_selection_and_trash_deletion() {
             modal.action,
             ConfirmAction::CleanLargeFiles { .. }
         ));
-        assert!(modal.message.contains("1 selected large file(s)"));
+        assert!(modal.message.contains("1 selected large file"));
     }
     for eff in trigger_effects {
         if let TuiEffect::DispatchCore(cmd) = eff {
@@ -3258,6 +3254,7 @@ async fn m1_dashboard_smart_care_scan_confirm_apply_and_hygiene_toasts() {
             grade: HealthGrade::Fair,
             factors: Vec::new(),
             warnings: Vec::new(),
+            backup_readiness: None,
         }),
         safe_clean_items: initial_report.safe_clean_items.clone(),
         safe_reclaimable_bytes: 4 * 1024 * 1024,
@@ -3291,6 +3288,7 @@ async fn m1_dashboard_smart_care_scan_confirm_apply_and_hygiene_toasts() {
                 grade: HealthGrade::Healthy,
                 factors: Vec::new(),
                 warnings: Vec::new(),
+                backup_readiness: None,
             }),
             dry_run: false,
         },
@@ -3585,6 +3583,7 @@ async fn m2_monitor_hardware_network_and_tools_orphans_outdated_wiring() {
                 assert!(txt.contains("[Cao]") && txt.contains("[TB]") && txt.contains("[Thấp]"));
                 assert!(txt.contains("Gói cần cập nhật (2 bản cập nhật)"));
             }
+            _ => unreachable!(),
         }
         assert!(txt.contains("RetiredApp"));
         assert!(txt.contains("ripgrep") && txt.contains("14.1.0 -> 14.1.1"));
@@ -4079,6 +4078,7 @@ async fn m3_tools_sentinel_status_and_events_wiring() {
                     assert!(txt.contains("Đã bật (Tùy chọn)"));
                     assert!(txt.contains("2 đường dẫn theo dõi"));
                 }
+                _ => unreachable!(),
             }
             assert!(txt.contains("systemd-user"));
             assert!(txt.contains("Slack"));
@@ -4488,6 +4488,7 @@ async fn tools_settings_start_with_system_render_and_toggle() {
                         "missing VI Đang tắt badge at {w}x{h}:\n{txt}"
                     );
                 }
+                _ => unreachable!(),
             }
             assert!(
                 txt.contains("Linux XDG Autostart"),
@@ -4592,6 +4593,7 @@ async fn runtime_mode_badge_renders_daemon_and_standalone_across_viewports() {
             let expected = match lang {
                 Language::En => "Standalone",
                 Language::Vi => "Độc lập",
+                _ => unreachable!(),
             };
             assert!(
                 txt.contains(expected),
@@ -4655,6 +4657,7 @@ async fn runtime_mode_badge_renders_daemon_and_standalone_across_viewports() {
             let expected_jobs = match lang {
                 Language::En => "• 3 jobs",
                 Language::Vi => "• 3 tác vụ",
+                _ => unreachable!(),
             };
             assert!(
                 txt.contains(expected_jobs),
@@ -4903,11 +4906,10 @@ async fn update_tab_navigation_cache_toast_minihud_badge_and_apply_confirm() {
     assert!(state.confirm_modal.is_none());
     assert!(confirm_eff.iter().any(|e| matches!(
         e,
-        TuiEffect::DispatchCore(CoreCommand::ApplyUpdate {
+        TuiEffect::PrepareAndApplyNormalUpdate {
             repo,
             target_package: UpdatePackage::Cli,
-            force: false,
-        }) if repo == DEFAULT_UPDATE_REPO
+        } if repo == DEFAULT_UPDATE_REPO
     )));
 
     state.apply_event(CoreEvent::UpdateApplied(UpdateApplyResult {
@@ -5014,7 +5016,7 @@ async fn recovery_tab_subviews_events_rendering_and_safety_modals() {
         .as_ref()
         .map(|m| m.message.clone())
         .unwrap_or_default();
-    assert!(modal_msg.contains("1 item(s)"));
+    assert!(modal_msg.contains("1 item"));
     assert!(modal_msg.contains("cannot be undone"));
     // Render danger confirm modal without panics/clipping.
     let (_m_buf, m_txt) = draw_to_string(&mut state, 120, 36);
@@ -5811,6 +5813,7 @@ async fn v0_3_0_recovery_smart_gate_and_predictive_smart_monitor() {
                 assert!(txt_scroll.contains("Tốt"));
                 assert!(txt_scroll.contains("Tạo ảnh đĩa trước"));
             }
+            _ => unreachable!(),
         }
         assert!(!txt_scroll.contains("SmartPredictiveReport"));
         assert!(!txt_scroll.contains("SmartHealthGrade::"));
@@ -6136,6 +6139,7 @@ async fn v0_3_0_disk_snapshots_temporal_diff_and_ncdu_export() {
                 assert!(txt.contains("Tăng"));
                 assert!(txt.contains("Giảm"));
             }
+            _ => unreachable!(),
         }
     }
 
@@ -6282,6 +6286,7 @@ async fn v0_3_0_tools_factory_reset_forced_uninstall_and_sentinel_leftovers() {
         match lang {
             Language::En => assert!(txt.contains("Clean Leftover Files")),
             Language::Vi => assert!(txt.contains("Dọn dẹp tệp còn sót lại")),
+            _ => unreachable!(),
         }
     }
 }
@@ -6338,6 +6343,7 @@ async fn v0_3_0_browser_domain_storage_and_extensions_rendering() {
                 assert!(txt.contains("Kiểm tra lưu trữ theo tên miền"));
                 assert!(txt.contains("Danh sách giữ lại cookie đăng nhập"));
             }
+            _ => unreachable!(),
         }
         assert!(!txt.contains("DomainStorageEntry"));
     }
@@ -6365,6 +6371,7 @@ async fn v0_3_0_browser_domain_storage_and_extensions_rendering() {
                 assert!(txt.contains("Tiện ích trình duyệt"));
                 assert!(txt.contains("Quyền rủi ro cao"));
             }
+            _ => unreachable!(),
         }
         assert!(!txt.contains("BrowserExtensionInfo"));
     }
@@ -9667,10 +9674,12 @@ async fn cleanup_sort_across_cleaner_dev_and_orphans_with_selection_and_inspecto
         let expected_sort_word = match lang {
             Language::En => "Sort:",
             Language::Vi => "Sắp xếp:",
+            _ => unreachable!(),
         };
         let expected_footer = match lang {
             Language::En => "[o/O] Sort",
             Language::Vi => "[o/O] Sắp xếp",
+            _ => unreachable!(),
         };
 
         state.active_tab = TabId::Cleaner;
@@ -9691,6 +9700,7 @@ async fn cleanup_sort_across_cleaner_dev_and_orphans_with_selection_and_inspecto
                 let ext_footer = match lang {
                     Language::En => "[v/O] Sort",
                     Language::Vi => "[v/O] Sắp xếp",
+                    _ => unreachable!(),
                 };
                 assert!(
                     txt.contains(ext_footer),
@@ -10173,6 +10183,7 @@ async fn tui_btrfs_volume_breakdown_and_optimize_dry_run_cross_platform() {
         }),
         reconciliation: None,
         notes: Vec::new(),
+        ..Default::default()
     });
 
     state.language = Language::En;
@@ -10957,6 +10968,7 @@ async fn tui_v11_space_lens_bar_legend_basis_provenance_and_up_rehighlight() {
             100_000, 60_000, 80_000, 20_000, 10_000, 5_000, 1, 5_000, 0,
         )),
         notes: Vec::new(),
+        ..Default::default()
     });
     let (_buf, txt_rec) = draw_to_string(&mut state, 160, 42);
     assert!(
@@ -11415,10 +11427,11 @@ async fn update_direct_apply_no_double_modal_skip_key_and_restart_pill() {
         state.confirm_modal.is_none(),
         "0 background jobs must NOT open second confirmation modal"
     );
-    assert!(confirm_eff.iter().any(|e| matches!(
-        e,
-        TuiEffect::DispatchCore(CoreCommand::ApplyUpdate { force: false, .. })
-    )));
+    assert!(
+        confirm_eff
+            .iter()
+            .any(|e| matches!(e, TuiEffect::PrepareAndApplyNormalUpdate { .. }))
+    );
 
     // 2. External package manager suppresses SHA-256 verification line; `x` skips version.
     state.update_install_target = UpdateInstallTarget::ExternalPackageManager {
@@ -11784,8 +11797,8 @@ async fn wave3_datasets_git_opt_wsl_sanitize_media_elf_secret_adv_bundle_verify_
     let (_backend, mut state) = populated_mock_state().await;
     state.config.ui_mode = broomie_core::UiMode::Power;
 
-    // 1. Settings 46 coverage + DatasetPacks auto-dispatch
-    assert_eq!(broomie_tui::app::SETTINGS_COUNT, 46);
+    // 1. Settings 47 coverage + DatasetPacks auto-dispatch
+    assert_eq!(broomie_tui::app::SETTINGS_COUNT, 48);
     state.apply_action(Action::SelectTab(TabId::SystemSettings));
     let set_eff = state.apply_action(Action::SelectToolsSubView(ToolsSubView::Settings));
     assert!(
@@ -12254,7 +12267,7 @@ async fn tui_mixed_trash_and_coredump_elevated_confirm_consent_and_diagnostics()
     assert!(
         confirm_en
             .message
-            .contains("1 item(s) require admin elevation")
+            .contains("1 item requires admin elevation")
     );
     let (_buf, confirm_render_en) = draw_to_string(&mut state, 130, 38);
     assert!(confirm_render_en.contains("Permanent Elevated Removal"));
@@ -12543,7 +12556,7 @@ async fn tui_cloud_dehydrate_plus_elevated_trash_confirm_uses_user_trash_count()
         "expected user trash count 1 (not non_cloud_count 2): {en_msg}"
     );
     assert!(
-        en_msg.contains("1 user item(s) will still move to Trash"),
+        en_msg.contains("1 user item will still move to Trash"),
         "expected matching warning below: {en_msg}"
     );
 
@@ -12564,4 +12577,159 @@ async fn tui_cloud_dehydrate_plus_elevated_trash_confirm_uses_user_trash_count()
         vi_msg.contains("1 mục người dùng vẫn được chuyển vào Thùng rác"),
         "expected VI matching warning below: {vi_msg}"
     );
+}
+
+#[tokio::test]
+async fn mouse_click_and_scroll_respect_modals_and_pane_hit_testing() {
+    use broomie_core::ActiveCleanBlockersReport;
+    use broomie_core::analyzer::{DuplicateGroup, DuplicateReport, HygieneScanReport};
+    use broomie_tui::{
+        CommandPaletteState, FocusPane, PromptAction, PromptModal, RunningAppsBlockerModal,
+    };
+
+    let (_backend, mut state) = populated_mock_state().await;
+    state.apply_action(Action::SelectTab(TabId::Cleaner));
+    let (_buf, _txt) = draw_to_string(&mut state, 142, 38);
+    assert!(state.list_body_area.height > 0);
+    assert!(state.inspector_area.height > 0);
+    assert!(state.cleaner_items().len() >= 2);
+    let body = state.list_body_area;
+    let insp = state.inspector_area;
+
+    // 1. RunningAppsBlockerModal blocks both MouseClick and MouseScroll/MouseScrollAt
+    state.cleaner_selected = 0;
+    state.running_apps_modal = Some(RunningAppsBlockerModal {
+        report: ActiveCleanBlockersReport {
+            groups: Vec::new(),
+            affected_item_ids: Vec::new(),
+            probe_error: None,
+        },
+        pending_items: Vec::new(),
+        mode: DeletionMode::Trash,
+        selected_group: 0,
+    });
+    let click_tab_bar = state.tab_bar_areas[1].1;
+    state.apply_action(Action::MouseClick(click_tab_bar.x, click_tab_bar.y));
+    assert_eq!(
+        state.active_tab,
+        TabId::Cleaner,
+        "MouseClick must be blocked while running_apps_modal is open"
+    );
+    state.apply_action(Action::MouseScroll(1));
+    state.apply_action(map_mouse_event(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: body.x + 1,
+        row: body.y + 1,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(state.cleaner_selected, 0);
+    state.running_apps_modal = None;
+
+    // 2. CommandPalette and PromptModal block MouseScroll/MouseScrollAt
+    state.command_palette = Some(CommandPaletteState::default());
+    state.apply_action(Action::MouseScroll(1));
+    state.apply_action(map_mouse_event(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: body.x + 1,
+        row: body.y + 1,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(state.cleaner_selected, 0);
+    assert_eq!(state.command_palette.as_ref().unwrap().selected, 0);
+    state.command_palette = None;
+
+    state.prompt_modal = Some(PromptModal::new(
+        "Title",
+        "Hint",
+        "",
+        false,
+        PromptAction::VerifyMachineBundlePath,
+    ));
+    state.apply_action(map_mouse_event(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: body.x + 1,
+        row: body.y + 1,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(state.cleaner_selected, 0);
+    state.prompt_modal = None;
+
+    // 3. Pane hit-testing: Inspector vs Master vs outside panes
+    state.inspector_max_scroll = Some(10);
+    state.inspector_scroll = 0;
+    state.focus_pane = FocusPane::Master;
+    state.apply_action(map_mouse_event(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: insp.x + 1,
+        row: insp.y + 1,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(
+        state.inspector_scroll, 1,
+        "scrolling over inspector_area must scroll inspector"
+    );
+    assert_eq!(state.cleaner_selected, 0);
+
+    // Master list hit-testing still works even when keyboard focus is on Inspector
+    state.focus_pane = FocusPane::Inspector;
+    state.apply_action(map_mouse_event(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: body.x + 1,
+        row: body.y + 1,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(
+        state.cleaner_selected, 1,
+        "scrolling over list_body_area must move master selection even when Inspector is focused"
+    );
+
+    // Stray scroll on header/tab bar outside scrollable panes is ignored
+    state.apply_action(map_mouse_event(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: 0,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(state.cleaner_selected, 1);
+
+    // 4. Hygiene pane hit-testing in Disk -> Duplicates
+    state.apply_action(Action::SelectTab(TabId::Disk));
+    state.disk_subview = DiskSubView::Duplicates;
+    let home = state.paths.home.clone();
+    state.duplicates = Some(DuplicateReport {
+        scanned_files: 10,
+        groups: vec![
+            DuplicateGroup {
+                hash_hex: "11".repeat(32),
+                file_size: 1024,
+                paths: vec![home.join("d/a1"), home.join("d/a2")],
+                wasted_bytes: 1024,
+            },
+            DuplicateGroup {
+                hash_hex: "22".repeat(32),
+                file_size: 2048,
+                paths: vec![home.join("d/b1"), home.join("d/b2")],
+                wasted_bytes: 2048,
+            },
+        ],
+        total_wasted_bytes: 3072,
+    });
+    state.hygiene = Some(HygieneScanReport {
+        empty_dirs: vec![home.join("empty1"), home.join("empty2")],
+        broken_symlinks: vec![home.join("broken1")],
+    });
+    let (_buf_dup, _txt_dup) = draw_to_string(&mut state, 142, 42);
+    assert!(state.hygiene_body_area.height > 0);
+    assert!(state.hygiene_display_len() >= 2);
+    state.hygiene_selected = 0;
+    state.disk_selected = 0;
+    let hy_area = state.hygiene_body_area;
+    state.apply_action(map_mouse_event(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: hy_area.x + 1,
+        row: hy_area.y + 1,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(state.hygiene_selected, 1);
+    assert_eq!(state.disk_selected, 0);
 }

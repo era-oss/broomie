@@ -2,6 +2,7 @@
 name = "broomie-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
@@ -11,15 +12,22 @@ description = "UI-agnostic async engine, SafetyGuard, configuration, and Command
 workspace = true
 
 [features]
+default = ["mutating-engine", "self-update", "http-client"]
+http-client = [
+  "broomie-platform/http-client",
+  "broomie-analyzer/http-client",
+  "broomie-monitor/http-client",
+]
+self-update = ["http-client"]
+mutating-engine = ["dep:broomie-helper", "dep:trash"]
 test-support = []
 
 [dependencies]
 async-trait = { workspace = true }
-broomie-analyzer = { workspace = true }
+broomie-analyzer = { workspace = true, default-features = false }
 broomie-cleaners = { workspace = true }
-broomie-i18n = { workspace = true }
-broomie-monitor = { workspace = true }
-broomie-platform = { workspace = true }
+broomie-monitor = { workspace = true, default-features = false }
+broomie-platform = { workspace = true, default-features = false }
 broomie-recovery = { workspace = true }
 broomie-storage = { workspace = true }
 chrono = { workspace = true }
@@ -45,10 +53,10 @@ tokio-util = { workspace = true }
 toml = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-trash = { workspace = true }
+trash = { workspace = true, optional = true }
 zip = { workspace = true }
 blake3 = { workspace = true }
-broomie-helper = { workspace = true }
+broomie-helper = { workspace = true, optional = true }
 zeroize = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
@@ -59,3 +67,10 @@ windows-sys = { workspace = true }
 
 [dev-dependencies]
 image = { workspace = true }
+# Integration tests import `MockCoreBackend` / `sign_minisig_for_test`, which are gated behind
+# `test-support`. Cargo does not enable a crate's own feature for its test targets, and relying on
+# feature unification from sibling crates hides the breakage in single-crate `cargo test/clippy -p`.
+broomie-core = { path = ".", features = ["test-support"] }
+# Test-only: `optimizer_tests` asserts a hint key resolves to the expected text. The library must
+# stay free of `broomie-i18n` so `broomie-mcp` keeps its zero-i18n isolation.
+broomie-i18n = { workspace = true }

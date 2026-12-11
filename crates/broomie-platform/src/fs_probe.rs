@@ -216,20 +216,105 @@ fn is_linux_pseudo_filesystem(fs_type: &str, mount_point: &Path) -> bool {
     false
 }
 
+/// Resolves a Linux block device reference (e.g., `/dev/nvme0n1p2`, `/dev/sda1`, `/dev/dm-0`,
+/// `/dev/mmcblk0p1`, `/dev/nvme0n1`) to its base `/sys/block/<disk>` device name.
+#[must_use]
+pub fn resolve_linux_base_block_device(dev: &str) -> Option<String> {
+    let trimmed = dev.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let resolved_path = if trimmed.starts_with("/dev/") {
+        std::fs::canonicalize(trimmed).ok()
+    } else {
+        None
+    };
+    let dev_name = resolved_path
+        .as_deref()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .or_else(|| trimmed.rsplit('/').next())?;
+    resolve_linux_base_block_device_in(Path::new("/sys/class/block"), dev_name)
+}
+
+/// Resolves a Linux block device name against a custom `/sys/class/block` root (deterministic for tests).
+#[must_use]
+pub fn resolve_linux_base_block_device_in(
+    sys_class_block_root: &Path,
+    dev_name: &str,
+) -> Option<String> {
+    let clean = dev_name.trim().rsplit('/').next()?.trim();
+    if clean.is_empty() {
+        return None;
+    }
+
+    let block_node = sys_class_block_root.join(clean);
+    if block_node.exists() || std::fs::symlink_metadata(&block_node).is_ok() {
+        if block_node.join("partition").exists() {
+            if let Ok(canon) = std::fs::canonicalize(&block_node)
+                && let Some(parent_name) = canon
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                && !parent_name.is_empty()
+                && parent_name != "block"
+            {
+                return Some(parent_name.to_string());
+            }
+            return Some(fallback_base_block_name(clean).to_string());
+        }
+        return Some(clean.to_string());
+    }
+
+    Some(fallback_base_block_name(clean).to_string())
+}
+
+fn fallback_base_block_name(dev_name: &str) -> &str {
+    // Partitioned devices that use `p<digits>` separator (`nvme0n1p2`, `mmcblk0p1`, `loop0p1`, `md0p1`, `nbd0p1`, `ram0p1`, `zram0p1`).
+    for prefix in ["nvme", "mmcblk", "loop", "md", "nbd", "ram", "zram"] {
+        if dev_name.starts_with(prefix) {
+            if let Some(p_idx) = dev_name.rfind('p')
+                && p_idx > prefix.len()
+                && !dev_name[p_idx + 1..].is_empty()
+                && dev_name[p_idx + 1..].bytes().all(|b| b.is_ascii_digit())
+            {
+                let before_p = &dev_name[..p_idx];
+                if before_p.as_bytes().last().is_some_and(u8::is_ascii_digit) {
+                    return before_p;
+                }
+            }
+            return dev_name;
+        }
+    }
+    // Whole virtual/DM/CDROM devices (`dm-0`, `sr0`, `vdisk` etc. without partition letters).
+    if dev_name.starts_with("dm-") || dev_name.starts_with("sr") {
+        return dev_name;
+    }
+    // Classic SCSI/VirtIO/Xen/IDE devices (`sda1` -> `sda`, `vda2` -> `vda`, `xvda1` -> `xvda`, etc.).
+    for prefix in ["xvd", "sd", "vd", "hd"] {
+        if let Some(rest) = dev_name.strip_prefix(prefix) {
+            let letter_end = rest
+                .bytes()
+                .position(|b| !b.is_ascii_lowercase())
+                .unwrap_or(rest.len());
+            if letter_end > 0 && rest[letter_end..].bytes().all(|b| b.is_ascii_digit()) {
+                return &dev_name[..prefix.len() + letter_end];
+            }
+        }
+    }
+    dev_name
+}
+
 #[cfg(target_os = "linux")]
 fn linux_mount_is_removable(mount_source: &str, mount_point: &Path) -> bool {
     if mount_point.starts_with("/media/") || mount_point.starts_with("/run/media/") {
         return true;
     }
-    if let Some(base) = mount_source.strip_prefix("/dev/") {
-        let base_name = base.rsplit('/').next().unwrap_or(base);
-        let disk = base_name.trim_end_matches(|c: char| c.is_ascii_digit());
-        let disk = disk.strip_suffix('p').unwrap_or(disk);
-        if !disk.is_empty()
-            && let Ok(val) = std::fs::read_to_string(format!("/sys/block/{disk}/removable"))
-        {
-            return val.trim() == "1";
-        }
+    if mount_source.starts_with("/dev/")
+        && let Some(disk) = resolve_linux_base_block_device(mount_source)
+        && let Ok(val) = std::fs::read_to_string(format!("/sys/block/{disk}/removable"))
+    {
+        return val.trim() == "1";
     }
     false
 }
@@ -417,44 +502,122 @@ fn list_mounted_volumes_macos() -> Vec<MountedVolumeInfo> {
 }
 
 #[cfg(target_os = "windows")]
-fn list_mounted_volumes_windows() -> Vec<MountedVolumeInfo> {
+fn enumerate_windows_volume_mount_paths() -> Vec<PathBuf> {
+    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
-        GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDriveStringsW, GetVolumeInformationW,
+        FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetLogicalDriveStringsW,
+        GetVolumePathNamesForVolumeNameW,
+    };
+
+    let mut out = Vec::new();
+    let mut seen_lower = HashSet::new();
+    let mut push_path = |p: PathBuf| {
+        let key = p.to_string_lossy().to_ascii_lowercase();
+        if !key.is_empty() && seen_lower.insert(key) {
+            out.push(p);
+        }
+    };
+
+    // 1. Enumerate volume GUIDs and all attached path names (drive letters + NTFS directory mounts).
+    let mut vol_buf = vec![0u16; 32 * 1024];
+    // SAFETY: `vol_buf` is a writable UTF-16 buffer for `FindFirstVolumeW`.
+    let find_handle = unsafe { FindFirstVolumeW(vol_buf.as_mut_ptr(), vol_buf.len() as u32) };
+    if find_handle != INVALID_HANDLE_VALUE && !find_handle.is_null() {
+        loop {
+            let mut path_buf = vec![0u16; 4096];
+            let mut returned: u32 = 0;
+            // SAFETY: `vol_buf` holds a NUL-terminated volume GUID name; `path_buf` holds `path_buf.len()` `u16`s.
+            let mut ok = unsafe {
+                GetVolumePathNamesForVolumeNameW(
+                    vol_buf.as_ptr(),
+                    path_buf.as_mut_ptr(),
+                    path_buf.len() as u32,
+                    &mut returned,
+                )
+            };
+            if ok == 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(ERROR_MORE_DATA as i32)
+                && returned > 0
+            {
+                path_buf.resize(returned as usize + 1, 0);
+                // SAFETY: `path_buf` resized to `returned + 1`.
+                ok = unsafe {
+                    GetVolumePathNamesForVolumeNameW(
+                        vol_buf.as_ptr(),
+                        path_buf.as_mut_ptr(),
+                        path_buf.len() as u32,
+                        &mut returned,
+                    )
+                };
+            }
+            if ok != 0 {
+                let len = (returned as usize).min(path_buf.len());
+                for segment in path_buf[..len].split(|&c| c == 0).filter(|s| !s.is_empty()) {
+                    push_path(PathBuf::from(String::from_utf16_lossy(segment)));
+                }
+            }
+            vol_buf.fill(0);
+            // SAFETY: `find_handle` is active and `vol_buf` is writable.
+            if unsafe { FindNextVolumeW(find_handle, vol_buf.as_mut_ptr(), vol_buf.len() as u32) }
+                == 0
+            {
+                break;
+            }
+        }
+        // SAFETY: `find_handle` was returned by `FindFirstVolumeW`.
+        unsafe {
+            FindVolumeClose(find_handle);
+        }
+    }
+
+    // 2. Also include logical drive strings (covers mapped network/subst drives not returned by FindFirstVolumeW).
+    // SAFETY: Querying required UTF-16 buffer length with null pointer.
+    let mut needed = unsafe { GetLogicalDriveStringsW(0, std::ptr::null_mut()) };
+    if needed > 0 {
+        let mut buf: Vec<u16>;
+        let mut written: u32;
+        loop {
+            buf = vec![0u16; needed as usize + 1];
+            // SAFETY: `buf` has capacity `needed + 1` UTF-16 code units.
+            written = unsafe { GetLogicalDriveStringsW(needed, buf.as_mut_ptr()) };
+            if written == 0 {
+                break;
+            }
+            if (written as usize) < buf.len() {
+                for drive_wide in buf[..written as usize]
+                    .split(|&c| c == 0)
+                    .filter(|s| !s.is_empty())
+                {
+                    push_path(PathBuf::from(String::from_utf16_lossy(drive_wide)));
+                }
+                break;
+            }
+            needed = written.saturating_add(16);
+        }
+    }
+
+    out
+}
+
+#[cfg(target_os = "windows")]
+fn list_mounted_volumes_windows() -> Vec<MountedVolumeInfo> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeInformationW,
     };
 
     const DRIVE_REMOVABLE: u32 = 2;
     const DRIVE_CDROM: u32 = 5;
     const FILE_READ_ONLY_VOLUME: u32 = 0x0008_0000;
 
-    // SAFETY: Querying required UTF-16 buffer length with null pointer is documented Win32 usage.
-    let mut needed = unsafe { GetLogicalDriveStringsW(0, std::ptr::null_mut()) };
-    if needed == 0 {
-        return Vec::new();
-    }
-
-    let mut buf: Vec<u16>;
-    let mut written: u32;
-    loop {
-        buf = vec![0u16; needed as usize + 1];
-        // SAFETY: `buf` has capacity `needed + 1` UTF-16 code units.
-        written = unsafe { GetLogicalDriveStringsW(needed, buf.as_mut_ptr()) };
-        if written == 0 {
-            return Vec::new();
-        }
-        if (written as usize) < buf.len() {
-            break;
-        }
-        // A drive mounted between sizing and fill; grow buffer and retry (PLAT-13).
-        needed = written.saturating_add(16);
-    }
-
     let mut volumes = Vec::new();
-    let slice = &buf[..written as usize];
-    for drive_wide in slice.split(|&c| c == 0).filter(|s| !s.is_empty()) {
-        let mut root_w = drive_wide.to_vec();
+    for mount_point in enumerate_windows_volume_mount_paths() {
+        let root_str = mount_point.to_string_lossy().into_owned();
+        let mut root_w: Vec<u16> = mount_point.as_os_str().encode_wide().collect();
+        if !root_str.ends_with('\\') {
+            root_w.push(b'\\' as u16);
+        }
         root_w.push(0);
-        let root_str = String::from_utf16_lossy(drive_wide);
-        let mount_point = PathBuf::from(&root_str);
 
         // SAFETY: `root_w` is NUL-terminated UTF-16.
         let drive_type = unsafe { GetDriveTypeW(root_w.as_ptr()) };
@@ -533,9 +696,8 @@ fn list_mounted_volumes_windows() -> Vec<MountedVolumeInfo> {
     volumes
 }
 
-/// Returns the Unix device ID (`st_dev`) for `path` without following a trailing symlink.
-///
-/// Returns `None` if `path` cannot be stat'd or on non-Unix platforms.
+/// Returns the OS device/volume ID (`st_dev` on Unix, `dwVolumeSerialNumber` on Windows) for
+/// `path` without following a trailing symlink/reparse point.
 #[must_use]
 pub fn path_device_id(path: &Path) -> Option<u64> {
     #[cfg(unix)]
@@ -543,17 +705,19 @@ pub fn path_device_id(path: &Path) -> Option<u64> {
         use std::os::unix::fs::MetadataExt;
         std::fs::symlink_metadata(path).ok().map(|m| m.dev())
     }
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
+    {
+        windows_path_volume_serial(path, false)
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
     {
         let _ = path;
         None
     }
 }
 
-/// Returns the Unix device ID (`st_dev`) for a root directory, following a trailing symlink if the
-/// configured root itself is a symlinked directory.
-///
-/// Returns `None` if `path` cannot be stat'd or on non-Unix platforms.
+/// Returns the OS device/volume ID (`st_dev` on Unix, `dwVolumeSerialNumber` on Windows) for a root
+/// directory, following a trailing symlink/junction if the root itself is a symlink/reparse point.
 #[must_use]
 pub fn dir_device_id(path: &Path) -> Option<u64> {
     #[cfg(unix)]
@@ -561,11 +725,104 @@ pub fn dir_device_id(path: &Path) -> Option<u64> {
         use std::os::unix::fs::MetadataExt;
         std::fs::metadata(path).ok().map(|m| m.dev())
     }
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
+    {
+        windows_path_volume_serial(path, true)
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
     {
         let _ = path;
         None
     }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_path_volume_serial(path: &Path, follow_symlinks: bool) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        GetFileInformationByHandle, GetVolumeInformationW, GetVolumePathNameW, OPEN_EXISTING,
+    };
+
+    let meta = if follow_symlinks {
+        std::fs::metadata(path).ok()?
+    } else {
+        std::fs::symlink_metadata(path).ok()?
+    };
+    let _ = meta;
+
+    let mut wide_path: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide_path.push(0);
+
+    let flags = if follow_symlinks {
+        FILE_FLAG_BACKUP_SEMANTICS
+    } else {
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+    };
+
+    // SAFETY: `wide_path` is NUL-terminated UTF-16; access `0` queries metadata without locking/reading data.
+    let handle = unsafe {
+        CreateFileW(
+            wide_path.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            flags,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle != INVALID_HANDLE_VALUE && !handle.is_null() {
+        // SAFETY: `BY_HANDLE_FILE_INFORMATION` is POD and valid when zeroed.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `handle` is valid and `info` is writable.
+        let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+        // SAFETY: `handle` must be closed.
+        unsafe {
+            CloseHandle(handle);
+        }
+        if ok != 0 {
+            return Some(u64::from(info.dwVolumeSerialNumber));
+        }
+    }
+
+    // Fallback via GetVolumePathNameW + GetVolumeInformationW when handle cannot be opened directly.
+    let target_for_vol = if follow_symlinks {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    let mut vol_in: Vec<u16> = target_for_vol.as_os_str().encode_wide().collect();
+    vol_in.push(0);
+    let mut vol_buf = vec![0u16; vol_in.len().saturating_add(16).max(260)];
+    // SAFETY: `vol_in` is NUL-terminated UTF-16 and `vol_buf` is writable.
+    if unsafe {
+        GetVolumePathNameW(
+            vol_in.as_ptr(),
+            vol_buf.as_mut_ptr(),
+            u32::try_from(vol_buf.len()).unwrap_or(u32::MAX),
+        )
+    } == 0
+    {
+        return None;
+    }
+    let mut serial: u32 = 0;
+    // SAFETY: `vol_buf` is NUL-terminated by `GetVolumePathNameW` and `serial` is writable.
+    let ok = unsafe {
+        GetVolumeInformationW(
+            vol_buf.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            &mut serial,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (ok != 0).then_some(u64::from(serial))
 }
 
 /// Returns `true` if `path` (non-symlink) resides on a mounted read-only filesystem.
@@ -652,10 +909,9 @@ fn is_windows_volume_read_only(path: &Path) -> bool {
     ok != 0 && (fs_flags & FILE_READ_ONLY_VOLUME) != 0
 }
 
-/// Collects child mount points strictly beneath `root` on Linux (by reading `/proc/self/mountinfo`)
-/// so scanners can also detect same-`st_dev` bind mounts.
-///
-/// Returns an empty set on non-Linux platforms or when `/proc/self/mountinfo` is unavailable.
+/// Collects child mount points strictly beneath `root` across Linux (`/proc/self/mountinfo`),
+/// macOS (`getfsstat`), and Windows (`FindFirstVolumeW` + `GetVolumePathNamesForVolumeNameW`) so
+/// scanners detect same-device bind mounts and volume mount points consistently across all 3 OSes.
 #[must_use]
 pub fn collect_mount_points_under(root: &Path) -> HashSet<PathBuf> {
     #[cfg(target_os = "linux")]
@@ -666,11 +922,117 @@ pub fn collect_mount_points_under(root: &Path) -> HashSet<PathBuf> {
         let canon_root = std::fs::canonicalize(root).ok();
         parse_mountinfo_mount_points(&mountinfo, root, canon_root.as_deref())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let canon_root = std::fs::canonicalize(root).ok();
+        let mount_paths: Vec<PathBuf> = list_mounted_volumes_macos()
+            .into_iter()
+            .map(|v| v.mount_point)
+            .collect();
+        collect_child_mounts_from_paths(&mount_paths, root, canon_root.as_deref(), false)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let canon_root = std::fs::canonicalize(root).ok();
+        let mount_paths = enumerate_windows_volume_mount_paths();
+        collect_child_mounts_from_paths(&mount_paths, root, canon_root.as_deref(), true)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         let _ = root;
         HashSet::new()
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn strip_windows_verbatim_prefix(p: &Path) -> PathBuf {
+    let raw = p.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn collect_child_mounts_from_paths(
+    mount_paths: &[PathBuf],
+    root: &Path,
+    canon_root: Option<&Path>,
+    case_insensitive: bool,
+) -> HashSet<PathBuf> {
+    let norm_root = normalize_lexical_path(&strip_windows_verbatim_prefix(root));
+    let norm_canon = canon_root
+        .map(strip_windows_verbatim_prefix)
+        .map(|p| normalize_lexical_path(&p));
+    let mut mounts = HashSet::new();
+
+    for raw_mp in mount_paths {
+        let mp = normalize_lexical_path(&strip_windows_verbatim_prefix(raw_mp));
+        if is_strict_child_path(&mp, &norm_root, case_insensitive) {
+            if let Some(rel) = strip_prefix_case(&mp, &norm_root, case_insensitive) {
+                mounts.insert(root.join(rel));
+            }
+            mounts.insert(mp.clone());
+        }
+        if let Some(ref cr) = norm_canon
+            && is_strict_child_path(&mp, cr, case_insensitive)
+        {
+            if let Some(rel) = strip_prefix_case(&mp, cr, case_insensitive) {
+                mounts.insert(root.join(rel));
+            }
+            mounts.insert(mp);
+        }
+    }
+    mounts
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn split_mount_segments(path: &Path) -> Vec<String> {
+    let raw = path.to_string_lossy();
+    if cfg!(target_os = "windows") || raw.contains('\\') {
+        raw.split(['/', '\\'])
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    } else {
+        path.components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect()
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn is_strict_child_path(candidate: &Path, base: &Path, case_insensitive: bool) -> bool {
+    let cand_raw = split_mount_segments(candidate);
+    let base_raw = split_mount_segments(base);
+    if cand_raw.len() <= base_raw.len() {
+        return false;
+    }
+    if case_insensitive {
+        cand_raw
+            .iter()
+            .zip(base_raw.iter())
+            .all(|(c, b)| c.eq_ignore_ascii_case(b))
+    } else {
+        cand_raw[..base_raw.len()] == base_raw[..]
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn strip_prefix_case(candidate: &Path, base: &Path, case_insensitive: bool) -> Option<PathBuf> {
+    if !is_strict_child_path(candidate, base, case_insensitive) {
+        return None;
+    }
+    let cand_raw = split_mount_segments(candidate);
+    let base_len = split_mount_segments(base).len();
+    let mut rel = PathBuf::new();
+    for seg in &cand_raw[base_len..] {
+        rel.push(seg);
+    }
+    Some(rel)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1096,5 +1458,108 @@ Library/Application Support/Apple\tLibrary/Application Support/Apple
                 "expected root mount '/' in list_mounted_volumes"
             );
         }
+    }
+
+    // Builds a synthetic Linux sysfs tree with `/dev/*` device names and Unix symlinks.
+    #[cfg(unix)]
+    #[test]
+    fn resolve_linux_base_block_device_handles_nvme_dm_mmc_and_partitions() {
+        let tmp = TempDir::new().expect("tempdir");
+        let sys_class = tmp.path().join("sys/class/block");
+        let sys_devs = tmp.path().join("sys/devices");
+
+        // Whole disks & virtual dm-0
+        let nvme_disk = sys_devs.join("pci0000:00/nvme0/nvme0n1");
+        let nvme_part = nvme_disk.join("nvme0n1p2");
+        let sda_disk = sys_devs.join("pci0000:00/ata1/block/sda");
+        let sda_part = sda_disk.join("sda1");
+        let mmc_disk = sys_devs.join("platform/mmc0/block/mmcblk0");
+        let mmc_part = mmc_disk.join("mmcblk0p1");
+        let dm_disk = sys_devs.join("virtual/block/dm-0");
+
+        for d in [&nvme_part, &sda_part, &mmc_part, &dm_disk] {
+            std::fs::create_dir_all(d).expect("mkdir sysfs device");
+        }
+        std::fs::write(nvme_part.join("partition"), b"2\n").expect("write nvme partition");
+        std::fs::write(sda_part.join("partition"), b"1\n").expect("write sda partition");
+        std::fs::write(mmc_part.join("partition"), b"1\n").expect("write mmc partition");
+
+        std::fs::create_dir_all(&sys_class).expect("mkdir class block");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&nvme_disk, sys_class.join("nvme0n1")).expect("sym nvme0n1");
+            symlink(&nvme_part, sys_class.join("nvme0n1p2")).expect("sym nvme0n1p2");
+            symlink(&sda_disk, sys_class.join("sda")).expect("sym sda");
+            symlink(&sda_part, sys_class.join("sda1")).expect("sym sda1");
+            symlink(&mmc_disk, sys_class.join("mmcblk0")).expect("sym mmcblk0");
+            symlink(&mmc_part, sys_class.join("mmcblk0p1")).expect("sym mmcblk0p1");
+            symlink(&dm_disk, sys_class.join("dm-0")).expect("sym dm-0");
+
+            assert_eq!(
+                resolve_linux_base_block_device_in(&sys_class, "nvme0n1p2").as_deref(),
+                Some("nvme0n1")
+            );
+            assert_eq!(
+                resolve_linux_base_block_device_in(&sys_class, "nvme0n1").as_deref(),
+                Some("nvme0n1")
+            );
+            assert_eq!(
+                resolve_linux_base_block_device_in(&sys_class, "dm-0").as_deref(),
+                Some("dm-0")
+            );
+            assert_eq!(
+                resolve_linux_base_block_device_in(&sys_class, "sda1").as_deref(),
+                Some("sda")
+            );
+            assert_eq!(
+                resolve_linux_base_block_device_in(&sys_class, "mmcblk0p1").as_deref(),
+                Some("mmcblk0")
+            );
+        }
+
+        // Lexical fallback when sysfs node is absent
+        for (raw, expected) in [
+            ("nvme0n1p2", "nvme0n1"),
+            ("nvme0n1", "nvme0n1"),
+            ("dm-0", "dm-0"),
+            ("sda1", "sda"),
+            ("mmcblk0p1", "mmcblk0"),
+            ("mmcblk0", "mmcblk0"),
+            ("loop0p1", "loop0"),
+            ("loop0", "loop0"),
+            ("vda12", "vda"),
+        ] {
+            assert_eq!(fallback_base_block_name(raw), expected, "fallback({raw})");
+        }
+    }
+
+    #[test]
+    fn collect_child_mounts_from_paths_handles_macos_and_windows_case_insensitively() {
+        let mac_mounts = vec![
+            PathBuf::from("/"),
+            PathBuf::from("/System/Volumes/Data"),
+            PathBuf::from("/Volumes/ExternalSSD"),
+        ];
+        let mac_children =
+            collect_child_mounts_from_paths(&mac_mounts, Path::new("/Volumes"), None, false);
+        assert!(mac_children.contains(Path::new("/Volumes/ExternalSSD")));
+        assert!(!mac_children.contains(Path::new("/")));
+        assert!(!mac_children.contains(Path::new("/System/Volumes/Data")));
+
+        let win_mounts = vec![
+            PathBuf::from(r"C:\"),
+            PathBuf::from(r"\\?\C:\Users\Alice\DataDrive"),
+            PathBuf::from(r"D:\"),
+        ];
+        let win_children =
+            collect_child_mounts_from_paths(&win_mounts, Path::new(r"c:\users\alice"), None, true);
+        assert!(
+            win_children.iter().any(|p| p
+                .to_string_lossy()
+                .eq_ignore_ascii_case(r"C:\Users\Alice\DataDrive")),
+            "expected child NTFS mount under user dir, got {win_children:?}"
+        );
+        assert!(!win_children.contains(Path::new(r"D:\")));
     }
 }

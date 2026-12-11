@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::cli::{BundleArgs, BundleSubcommand, UpgradeArgs};
 use crate::commands::{ConfirmPolicy, resolve_cwd_path, run_command};
-use crate::output::{pad_display, write_json};
+use crate::output::{
+    CliExitError, cli_tr, cli_tr_fmt, cli_tr_plural_fmt, format_number, pad_display, write_json,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpgradeOutput {
@@ -41,12 +43,13 @@ pub struct BundleExportOutput {
 /// Runs `broomie upgrade [--apply] [--dry-run] [-y] [--manager ...] [--exclude-manager ...] [--pin ...] [--min-age-days N] [--snapshot] [--remote ... --pre-hook ... --post-hook ...] [--json]`.
 pub async fn run_upgrade(
     args: UpgradeArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     if !args.remote.is_empty() {
-        return run_remote_upgrade(args, backend, confirm, out).await;
+        return run_remote_upgrade(args, json, backend, confirm, out).await;
     }
 
     let has_policy_override = !args.manager.is_empty()
@@ -74,10 +77,18 @@ pub async fn run_upgrade(
             CoreEvent::UniversalUpgradePlanReady(p) => Some(*p),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit UniversalUpgradePlanReady event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "UniversalUpgradePlanReady")],
+                )
+            )
+        })?;
 
     if !args.apply {
-        if args.json {
+        if json {
             return write_json(
                 out,
                 &UpgradeOutput {
@@ -89,22 +100,23 @@ pub async fn run_upgrade(
         return write_upgrade_plan_human(out, &plan, false);
     }
 
-    if !args.json {
+    if !json {
         write_upgrade_plan_human(out, &plan, true)?;
     }
 
     if !args.dry_run && !args.yes {
-        let prompt = format!(
-            "Apply {} ready upgrade(s) (checked managers: {})?",
+        let managers = if plan.checked_managers.is_empty() {
+            cli_tr("cli.common.none").to_string()
+        } else {
+            plan.checked_managers.join(", ")
+        };
+        let prompt = cli_tr_plural_fmt(
+            "cli.upgrade.confirm_prompt",
             plan.ready_count,
-            if plan.checked_managers.is_empty() {
-                "none".to_string()
-            } else {
-                plan.checked_managers.join(", ")
-            }
+            &[("managers", &managers)],
         );
-        if !confirm.confirm_action(&prompt, "universal upgrade")? {
-            return Err(miette!("universal upgrade aborted by user"));
+        if !confirm.confirm_action(&prompt, cli_tr("cli.upgrade.confirm_action"))? {
+            return Err(CliExitError::cancelled(cli_tr("cli.upgrade.aborted")).into());
         }
     }
 
@@ -122,9 +134,17 @@ pub async fn run_upgrade(
             CoreEvent::UniversalUpgradeApplied(r) => Some(*r),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit UniversalUpgradeApplied event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "UniversalUpgradeApplied")],
+                )
+            )
+        })?;
 
-    if args.json {
+    if json {
         write_json(
             out,
             &UpgradeOutput {
@@ -138,11 +158,17 @@ pub async fn run_upgrade(
     }
 
     if !result.dry_run && result.failed > 0 && result.succeeded == 0 {
+        let items_str = cli_tr_plural_fmt("cli.unit.attempted_items", result.attempted, &[]);
         return Err(miette!(
-            "universal upgrade failed for all {} attempted item(s) (failed={}, skipped={})",
-            result.attempted,
-            result.failed,
-            result.skipped
+            "{}",
+            cli_tr_fmt(
+                "cli.upgrade.failed_all",
+                &[
+                    ("items", &items_str),
+                    ("failed", &format_number(result.failed)),
+                    ("skipped", &format_number(result.skipped)),
+                ],
+            )
         ));
     }
 
@@ -151,6 +177,7 @@ pub async fn run_upgrade(
 
 async fn run_remote_upgrade(
     args: UpgradeArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
@@ -180,26 +207,31 @@ async fn run_remote_upgrade(
             CoreEvent::RemoteUpgradePlanReady(p) => Some(*p),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit RemoteUpgradePlanReady event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "RemoteUpgradePlanReady")],
+                )
+            )
+        })?;
 
     if !args.apply {
-        if args.json {
+        if json {
             return write_json(out, &RemoteUpgradeOutput { plan, report: None });
         }
         return write_remote_upgrade_plan_human(out, &plan, false);
     }
 
-    if !args.json {
+    if !json {
         write_remote_upgrade_plan_human(out, &plan, true)?;
     }
 
     if !args.dry_run && !args.yes {
-        let prompt = format!(
-            "Apply cascading remote upgrade across {} host(s)?",
-            plan.hosts.len()
-        );
-        if !confirm.confirm_action(&prompt, "remote upgrade")? {
-            return Err(miette!("remote upgrade aborted by user"));
+        let prompt = cli_tr_plural_fmt("cli.upgrade.remote_confirm_prompt", plan.hosts.len(), &[]);
+        if !confirm.confirm_action(&prompt, cli_tr("cli.upgrade.remote_action"))? {
+            return Err(CliExitError::cancelled(cli_tr("cli.upgrade.remote_aborted")).into());
         }
     }
 
@@ -220,9 +252,17 @@ async fn run_remote_upgrade(
             CoreEvent::RemoteUpgradeApplied(r) => Some(*r),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit RemoteUpgradeApplied event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "RemoteUpgradeApplied")],
+                )
+            )
+        })?;
 
-    if args.json {
+    if json {
         write_json(
             out,
             &RemoteUpgradeOutput {
@@ -236,12 +276,18 @@ async fn run_remote_upgrade(
     }
 
     if !report.dry_run && report.failed_hosts > 0 {
+        let hosts_str = cli_tr_plural_fmt("cli.unit.hosts", report.total_hosts, &[]);
         return Err(miette!(
-            "remote upgrade failed on {}/{} host(s) (succeeded={}, skipped={})",
-            report.failed_hosts,
-            report.total_hosts,
-            report.succeeded_hosts,
-            report.skipped_hosts
+            "{}",
+            cli_tr_fmt(
+                "cli.upgrade.remote_failed",
+                &[
+                    ("failed", &format_number(report.failed_hosts)),
+                    ("hosts", &hosts_str),
+                    ("succeeded", &format_number(report.succeeded_hosts)),
+                    ("skipped", &format_number(report.skipped_hosts)),
+                ],
+            )
         ));
     }
 
@@ -254,52 +300,78 @@ fn write_remote_upgrade_plan_human(
     will_apply: bool,
 ) -> miette::Result<()> {
     let mode_label = if will_apply {
-        "Plan"
+        cli_tr("cli.upgrade.mode_plan")
     } else {
-        "Preview (read-only)"
+        cli_tr("cli.upgrade.mode_preview")
     };
+    let hosts_str = cli_tr_plural_fmt("cli.unit.hosts", plan.hosts.len(), &[]);
     writeln!(
         out,
-        "Remote Cascading Upgrade {mode_label}: {} host(s)",
-        plan.hosts.len()
+        "{}",
+        cli_tr_fmt(
+            "cli.upgrade.remote_plan_header",
+            &[("mode", mode_label), ("hosts", &hosts_str)],
+        )
     )
     .into_diagnostic()?;
     if let Some(ref pre) = plan.pre_hook {
-        writeln!(out, "Pre-hook:  {pre}").into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.upgrade.pre_hook", &[("value", pre)])
+        )
+        .into_diagnostic()?;
     }
     if let Some(ref post) = plan.post_hook {
-        writeln!(out, "Post-hook: {post}").into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.upgrade.post_hook", &[("value", post)])
+        )
+        .into_diagnostic()?;
     }
     for w in &plan.warnings {
-        writeln!(out, "WARNING: {w}").into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.upgrade.warning", &[("value", w)])
+        )
+        .into_diagnostic()?;
     }
 
     writeln!(out).into_diagnostic()?;
     writeln!(
         out,
-        "{:<24} {:<10} {:<10} {:>8}  COMMAND",
-        "HOST", "REACHABLE", "MANAGER", "PENDING"
+        "{} {} {} {:>8}  {}",
+        pad_display(cli_tr("cli.upgrade.col_host"), 24),
+        pad_display(cli_tr("cli.upgrade.col_reachable"), 12),
+        pad_display(cli_tr("cli.upgrade.col_manager"), 12),
+        cli_tr("cli.upgrade.col_pending"),
+        cli_tr("cli.upgrade.col_command"),
     )
     .into_diagnostic()?;
     for h in &plan.hosts {
         writeln!(
             out,
-            "{} {:<10} {:<10} {:>8}  {}",
+            "{} {} {} {:>8}  {}",
             pad_display(&h.host_spec, 24),
-            if h.reachable { "yes" } else { "no" },
-            h.package_manager,
-            h.pending_updates,
+            pad_display(
+                if h.reachable {
+                    cli_tr("cli.common.yes")
+                } else {
+                    cli_tr("cli.common.no")
+                },
+                12,
+            ),
+            pad_display(&h.package_manager, 12),
+            format_number(h.pending_updates),
             h.preview_command
         )
         .into_diagnostic()?;
     }
 
     if !will_apply {
-        writeln!(
-            out,
-            "\nRun with `--apply -y` (or `--apply --dry-run`) to execute cascading remote upgrades."
-        )
-        .into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.upgrade.remote_apply_hint")).into_diagnostic()?;
     }
     Ok(())
 }
@@ -308,22 +380,35 @@ fn write_remote_upgrade_apply_human(
     out: &mut dyn Write,
     report: &RemoteUpgradeReport,
 ) -> miette::Result<()> {
-    let mode_tag = if report.dry_run { " [DRY-RUN]" } else { "" };
+    let mode_tag = if report.dry_run {
+        cli_tr("cli.common.dry_run_tag")
+    } else {
+        ""
+    };
     writeln!(
         out,
-        "== Remote Upgrade Execution{mode_tag}: total={}, succeeded={}, failed={}, skipped={} ==",
-        report.total_hosts, report.succeeded_hosts, report.failed_hosts, report.skipped_hosts
+        "{}",
+        cli_tr_fmt(
+            "cli.upgrade.remote_exec_header",
+            &[
+                ("mode_tag", mode_tag),
+                ("total", &format_number(report.total_hosts)),
+                ("succeeded", &format_number(report.succeeded_hosts)),
+                ("failed", &format_number(report.failed_hosts)),
+                ("skipped", &format_number(report.skipped_hosts)),
+            ],
+        )
     )
     .into_diagnostic()?;
     for o in &report.outcomes {
         let status = if let Some(ref reason) = o.skipped_reason {
-            format!("SKIPPED: {reason}")
+            cli_tr_fmt("cli.upgrade.status_skipped", &[("reason", reason)])
         } else if o.dry_run {
-            "DRY-RUN".to_string()
+            cli_tr("cli.upgrade.status_dry_run").to_string()
         } else if o.succeeded {
-            "OK".to_string()
+            cli_tr("cli.upgrade.status_ok").to_string()
         } else {
-            "FAILED".to_string()
+            cli_tr("cli.upgrade.status_failed").to_string()
         };
         writeln!(
             out,
@@ -348,21 +433,32 @@ fn write_remote_upgrade_apply_human(
         }
     }
     for note in &report.notes {
-        writeln!(out, "Note: {note}").into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.upgrade.note_line", &[("note", note)])
+        )
+        .into_diagnostic()?;
     }
     Ok(())
 }
 
 fn format_upgrade_decision(decision: &UpgradeDecision) -> String {
     match decision {
-        UpgradeDecision::Ready => "Ready".to_string(),
-        UpgradeDecision::SkippedPinned => "Pinned".to_string(),
+        UpgradeDecision::Ready => cli_tr("cli.upgrade.dec_ready").to_string(),
+        UpgradeDecision::SkippedPinned => cli_tr("cli.upgrade.dec_pinned").to_string(),
         UpgradeDecision::SkippedCooldown {
             age_days,
             required_days,
-        } => format!("Cooldown({age_days}d/{required_days}d)"),
-        UpgradeDecision::SkippedFiltered => "Filtered".to_string(),
-        UpgradeDecision::ManualOnly { .. } => "ManualOnly".to_string(),
+        } => cli_tr_fmt(
+            "cli.upgrade.dec_cooldown",
+            &[
+                ("age", &age_days.to_string()),
+                ("req", &required_days.to_string()),
+            ],
+        ),
+        UpgradeDecision::SkippedFiltered => cli_tr("cli.upgrade.dec_filtered").to_string(),
+        UpgradeDecision::ManualOnly { .. } => cli_tr("cli.upgrade.dec_manual").to_string(),
     }
 }
 
@@ -372,52 +468,74 @@ fn write_upgrade_plan_human(
     will_apply: bool,
 ) -> miette::Result<()> {
     let mode_label = if will_apply {
-        "Plan"
+        cli_tr("cli.upgrade.mode_plan")
     } else {
-        "Preview (read-only)"
+        cli_tr("cli.upgrade.mode_preview")
     };
+    let items_str = cli_tr_plural_fmt("cli.unit.items", plan.items.len(), &[]);
     writeln!(
         out,
-        "Universal Upgrade {mode_label}: {} item(s) (ready={}, pinned={}, cooldown={}, manual_only={})",
-        plan.items.len(),
-        plan.ready_count,
-        plan.skipped_pinned_count,
-        plan.skipped_cooldown_count,
-        plan.manual_only_count,
+        "{}",
+        cli_tr_fmt(
+            "cli.upgrade.plan_header",
+            &[
+                ("mode", mode_label),
+                ("items", &items_str),
+                ("ready", &format_number(plan.ready_count)),
+                ("pinned", &format_number(plan.skipped_pinned_count)),
+                ("cooldown", &format_number(plan.skipped_cooldown_count)),
+                ("manual", &format_number(plan.manual_only_count)),
+            ],
+        )
     )
     .into_diagnostic()?;
 
     if !plan.checked_managers.is_empty() {
         writeln!(
             out,
-            "Checked managers: {}",
-            plan.checked_managers.join(", ")
+            "{}",
+            cli_tr_fmt(
+                "cli.upgrade.checked_managers",
+                &[("list", &plan.checked_managers.join(", "))],
+            )
         )
         .into_diagnostic()?;
     }
     writeln!(
         out,
-        "Policy: min_release_age_days={}, pre_upgrade_snapshot={}, pinned={}",
-        plan.policy.min_release_age_days,
-        plan.policy.pre_upgrade_snapshot,
-        if plan.policy.pinned_packages.is_empty() {
-            "none".to_string()
-        } else {
-            plan.policy.pinned_packages.join(", ")
-        }
+        "{}",
+        cli_tr_fmt(
+            "cli.upgrade.policy_line",
+            &[
+                ("age", &plan.policy.min_release_age_days.to_string()),
+                ("snap", &plan.policy.pre_upgrade_snapshot.to_string()),
+                (
+                    "pinned",
+                    &if plan.policy.pinned_packages.is_empty() {
+                        cli_tr("cli.common.none").to_string()
+                    } else {
+                        plan.policy.pinned_packages.join(", ")
+                    },
+                ),
+            ],
+        )
     )
     .into_diagnostic()?;
 
     if plan.items.is_empty() {
-        writeln!(out, "(no outdated packages or Sparkle app updates found)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.upgrade.plan_empty")).into_diagnostic()?;
         return Ok(());
     }
 
     writeln!(out).into_diagnostic()?;
     writeln!(
         out,
-        "{:<10} {:<22} {:<24} {:<18} COMMAND",
-        "MANAGER", "PACKAGE", "VERSION", "DECISION"
+        "{} {} {} {} {}",
+        pad_display(cli_tr("cli.upgrade.col_manager"), 12),
+        pad_display(cli_tr("cli.upgrade.col_package"), 22),
+        pad_display(cli_tr("cli.upgrade.col_version"), 24),
+        pad_display(cli_tr("cli.upgrade.col_decision"), 18),
+        cli_tr("cli.upgrade.col_command"),
     )
     .into_diagnostic()?;
     for item in &plan.items {
@@ -427,7 +545,7 @@ fn write_upgrade_plan_human(
         writeln!(
             out,
             "{} {} {} {} {}",
-            pad_display(&c.manager, 10),
+            pad_display(&c.manager, 12),
             pad_display(&c.name, 22),
             pad_display(&version, 24),
             pad_display(&decision, 18),
@@ -435,15 +553,21 @@ fn write_upgrade_plan_human(
         )
         .into_diagnostic()?;
         if let UpgradeDecision::ManualOnly { reason } = &item.decision {
-            writeln!(out, "  Note: {reason}").into_diagnostic()?;
+            writeln!(
+                out,
+                "{}",
+                cli_tr_fmt("cli.upgrade.note_line", &[("note", reason)])
+            )
+            .into_diagnostic()?;
         }
     }
 
     if !will_apply && plan.ready_count > 0 {
+        let ready_str = cli_tr_plural_fmt("cli.unit.ready_upgrades_cap", plan.ready_count, &[]);
         writeln!(
             out,
-            "\nRun `broomie upgrade --apply` (or `--apply --dry-run`) to execute {} Ready upgrade(s).",
-            plan.ready_count
+            "{}",
+            cli_tr_fmt("cli.upgrade.local_apply_hint", &[("items", &ready_str)])
         )
         .into_diagnostic()?;
     }
@@ -455,32 +579,67 @@ fn write_upgrade_apply_human(
     out: &mut dyn Write,
     result: &UniversalUpgradeApplyResult,
 ) -> miette::Result<()> {
-    let mode_tag = if result.dry_run { " [DRY-RUN]" } else { "" };
+    let mode_tag = if result.dry_run {
+        cli_tr("cli.common.dry_run_tag")
+    } else {
+        ""
+    };
     writeln!(
         out,
-        "== Upgrade Execution{mode_tag}: attempted={}, succeeded={}, failed={}, skipped={} ==",
-        result.attempted, result.succeeded, result.failed, result.skipped
+        "{}",
+        cli_tr_fmt(
+            "cli.upgrade.exec_header",
+            &[
+                ("mode_tag", mode_tag),
+                ("attempted", &format_number(result.attempted)),
+                ("succeeded", &format_number(result.succeeded)),
+                ("failed", &format_number(result.failed)),
+                ("skipped", &format_number(result.skipped)),
+            ],
+        )
     )
     .into_diagnostic()?;
 
     if let Some(snap) = &result.snapshot {
         writeln!(
             out,
-            "Pre-upgrade snapshot ({}): attempted={}, succeeded={} — {}",
-            snap.provider, snap.attempted, snap.succeeded, snap.detail
+            "{}",
+            cli_tr_fmt(
+                "cli.upgrade.pre_snapshot_line",
+                &[
+                    ("provider", &snap.provider),
+                    (
+                        "attempted",
+                        cli_tr(if snap.attempted {
+                            "cli.common.yes"
+                        } else {
+                            "cli.common.no"
+                        }),
+                    ),
+                    (
+                        "succeeded",
+                        cli_tr(if snap.succeeded {
+                            "cli.common.yes"
+                        } else {
+                            "cli.common.no"
+                        }),
+                    ),
+                    ("detail", &snap.detail),
+                ],
+            )
         )
         .into_diagnostic()?;
     }
 
     for outcome in &result.outcomes {
         let status = if let Some(reason) = &outcome.skipped_reason {
-            format!("SKIPPED: {reason}")
+            cli_tr_fmt("cli.upgrade.status_skipped", &[("reason", reason)])
         } else if outcome.dry_run {
-            "DRY-RUN".to_string()
+            cli_tr("cli.upgrade.status_dry_run").to_string()
         } else if outcome.succeeded {
-            "OK".to_string()
+            cli_tr("cli.upgrade.status_ok").to_string()
         } else {
-            "FAILED".to_string()
+            cli_tr("cli.upgrade.status_failed").to_string()
         };
         writeln!(
             out,
@@ -499,14 +658,12 @@ fn write_upgrade_apply_human(
 /// Runs `broomie bundle <export|diff>`.
 pub async fn run_bundle(
     args: BundleArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     match args.command {
-        BundleSubcommand::Export {
-            out: out_file,
-            json,
-        } => {
+        BundleSubcommand::Export { out: out_file } => {
             let out_path = out_file.map(resolve_cwd_path).transpose()?;
             let events =
                 run_command(backend, CoreCommand::ExportMachineBundle { out_path }).await?;
@@ -518,14 +675,22 @@ pub async fn run_bundle(
                     }
                     _ => None,
                 })
-                .ok_or_else(|| miette!("backend did not emit MachineBundleReady event"))?;
+                .ok_or_else(|| {
+                    miette!(
+                        "{}",
+                        cli_tr_fmt(
+                            "cli.common.missing_backend_event",
+                            &[("event", "MachineBundleReady")],
+                        )
+                    )
+                })?;
 
             if json {
                 return write_json(out, &BundleExportOutput { saved_path, bundle });
             }
             write_bundle_export_human(out, &bundle, saved_path.as_deref())
         }
-        BundleSubcommand::Diff { baseline, json } => {
+        BundleSubcommand::Diff { baseline } => {
             let baseline_path = resolve_cwd_path(baseline)?;
             let events =
                 run_command(backend, CoreCommand::DiffMachineBundles { baseline_path }).await?;
@@ -535,14 +700,22 @@ pub async fn run_bundle(
                     CoreEvent::MachineBundleDiffReady(d) => Some(*d),
                     _ => None,
                 })
-                .ok_or_else(|| miette!("backend did not emit MachineBundleDiffReady event"))?;
+                .ok_or_else(|| {
+                    miette!(
+                        "{}",
+                        cli_tr_fmt(
+                            "cli.common.missing_backend_event",
+                            &[("event", "MachineBundleDiffReady")],
+                        )
+                    )
+                })?;
 
             if json {
                 return write_json(out, &diff);
             }
             write_bundle_diff_human(out, &diff)
         }
-        BundleSubcommand::Verify { baseline, json } => {
+        BundleSubcommand::Verify { baseline } => {
             let baseline_path = resolve_cwd_path(baseline)?;
             let events =
                 run_command(backend, CoreCommand::VerifyMachineBundle { baseline_path }).await?;
@@ -552,23 +725,53 @@ pub async fn run_bundle(
                     CoreEvent::MachineBundleVerified(d) => Some(*d),
                     _ => None,
                 })
-                .ok_or_else(|| miette!("backend did not emit MachineBundleVerified event"))?;
+                .ok_or_else(|| {
+                    miette!(
+                        "{}",
+                        cli_tr_fmt(
+                            "cli.common.missing_backend_event",
+                            &[("event", "MachineBundleVerified")],
+                        )
+                    )
+                })?;
 
             if json {
-                return write_json(out, &diff);
+                write_json(out, &diff)?;
+            } else {
+                write_bundle_verify_human(out, &diff)?;
             }
-            write_bundle_verify_human(out, &diff)
+
+            if !diff.added.is_empty() || !diff.removed.is_empty() || !diff.changed.is_empty() {
+                return Err(CliExitError::findings(
+                    "bundle_drift",
+                    cli_tr_fmt(
+                        "cli.bundle.drift_err",
+                        &[
+                            ("added", &format_number(diff.added.len())),
+                            ("removed", &format_number(diff.removed.len())),
+                            ("changed", &format_number(diff.changed.len())),
+                        ],
+                    ),
+                )
+                .into());
+            }
+            Ok(())
         }
     }
 }
 
 fn write_bundle_verify_human(out: &mut dyn Write, diff: &MachineBundleDiff) -> miette::Result<()> {
     let status = if diff.added.is_empty() && diff.removed.is_empty() && diff.changed.is_empty() {
-        "CLEAN (matches baseline)"
+        cli_tr("cli.bundle.verify_clean")
     } else {
-        "DRIFT DETECTED"
+        cli_tr("cli.bundle.verify_drift")
     };
-    writeln!(out, "Machine Bundle Verify: {status}").into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt("cli.bundle.verify_header", &[("status", status)])
+    )
+    .into_diagnostic()?;
     write_bundle_diff_human(out, diff)
 }
 
@@ -579,35 +782,69 @@ fn write_bundle_export_human(
 ) -> miette::Result<()> {
     writeln!(
         out,
-        "Machine Bundle (schema v{}, host={}, os={}, arch={})",
-        bundle.schema_version, bundle.hostname, bundle.os, bundle.arch
+        "{}",
+        cli_tr_fmt(
+            "cli.bundle.export_header",
+            &[
+                ("ver", &bundle.schema_version.to_string()),
+                ("host", &bundle.hostname),
+                ("os", &bundle.os),
+                ("arch", &bundle.arch),
+            ],
+        )
     )
     .into_diagnostic()?;
     if let Some(path) = saved_path {
-        writeln!(out, "Saved to: {}", path.display()).into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt(
+                "cli.bundle.saved_to",
+                &[("path", &path.display().to_string())],
+            )
+        )
+        .into_diagnostic()?;
     }
+    let mgr_list = if bundle.managers.is_empty() {
+        cli_tr("cli.common.none").to_string()
+    } else {
+        bundle.managers.join(", ")
+    };
     writeln!(
         out,
-        "Managers ({}): {}",
-        bundle.managers.len(),
-        if bundle.managers.is_empty() {
-            "none".to_string()
-        } else {
-            bundle.managers.join(", ")
-        }
+        "{}",
+        cli_tr_fmt(
+            "cli.bundle.managers_line",
+            &[
+                ("count", &format_number(bundle.managers.len())),
+                ("list", &mgr_list),
+            ],
+        )
     )
     .into_diagnostic()?;
     writeln!(
         out,
-        "Packages: {} | Sparkle Apps: {}",
-        bundle.packages.len(),
-        bundle.sparkle_apps.len()
+        "{}",
+        cli_tr_fmt(
+            "cli.bundle.counts_line",
+            &[
+                ("pkgs", &format_number(bundle.packages.len())),
+                ("apps", &format_number(bundle.sparkle_apps.len())),
+            ],
+        )
     )
     .into_diagnostic()?;
 
     if !bundle.packages.is_empty() {
         writeln!(out).into_diagnostic()?;
-        writeln!(out, "{:<12} {:<28} VERSION", "MANAGER", "PACKAGE").into_diagnostic()?;
+        writeln!(
+            out,
+            "{} {} {}",
+            pad_display(cli_tr("cli.upgrade.col_manager"), 12),
+            pad_display(cli_tr("cli.upgrade.col_package"), 28),
+            cli_tr("cli.upgrade.col_version"),
+        )
+        .into_diagnostic()?;
         for pkg in &bundle.packages {
             writeln!(
                 out,
@@ -622,7 +859,15 @@ fn write_bundle_export_human(
 
     if !bundle.sparkle_apps.is_empty() {
         writeln!(out).into_diagnostic()?;
-        writeln!(out, "== Sparkle Apps ({}) ==", bundle.sparkle_apps.len()).into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt(
+                "cli.bundle.sparkle_heading",
+                &[("count", &format_number(bundle.sparkle_apps.len()))],
+            )
+        )
+        .into_diagnostic()?;
         for app in &bundle.sparkle_apps {
             writeln!(
                 out,
@@ -639,17 +884,30 @@ fn write_bundle_export_human(
 fn write_bundle_diff_human(out: &mut dyn Write, diff: &MachineBundleDiff) -> miette::Result<()> {
     writeln!(
         out,
-        "Machine Bundle Diff: added={}, removed={}, changed={}, unchanged={}",
-        diff.added.len(),
-        diff.removed.len(),
-        diff.changed.len(),
-        diff.unchanged_count
+        "{}",
+        cli_tr_fmt(
+            "cli.bundle.diff_header",
+            &[
+                ("added", &format_number(diff.added.len())),
+                ("removed", &format_number(diff.removed.len())),
+                ("changed", &format_number(diff.changed.len())),
+                ("unchanged", &format_number(diff.unchanged_count)),
+            ],
+        )
     )
     .into_diagnostic()?;
 
-    writeln!(out, "\n== Added ({}) ==", diff.added.len()).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.bundle.added_heading",
+            &[("count", &format_number(diff.added.len()))],
+        )
+    )
+    .into_diagnostic()?;
     if diff.added.is_empty() {
-        writeln!(out, "(none)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.bundle.none_paren")).into_diagnostic()?;
     } else {
         for pkg in &diff.added {
             writeln!(out, "  + [{}:{}] {}", pkg.manager, pkg.name, pkg.version)
@@ -657,9 +915,17 @@ fn write_bundle_diff_human(out: &mut dyn Write, diff: &MachineBundleDiff) -> mie
         }
     }
 
-    writeln!(out, "\n== Removed ({}) ==", diff.removed.len()).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.bundle.removed_heading",
+            &[("count", &format_number(diff.removed.len()))],
+        )
+    )
+    .into_diagnostic()?;
     if diff.removed.is_empty() {
-        writeln!(out, "(none)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.bundle.none_paren")).into_diagnostic()?;
     } else {
         for pkg in &diff.removed {
             writeln!(out, "  - [{}:{}] {}", pkg.manager, pkg.name, pkg.version)
@@ -667,9 +933,17 @@ fn write_bundle_diff_human(out: &mut dyn Write, diff: &MachineBundleDiff) -> mie
         }
     }
 
-    writeln!(out, "\n== Version Changed ({}) ==", diff.changed.len()).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.bundle.changed_heading",
+            &[("count", &format_number(diff.changed.len()))],
+        )
+    )
+    .into_diagnostic()?;
     if diff.changed.is_empty() {
-        writeln!(out, "(none)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.bundle.none_paren")).into_diagnostic()?;
     } else {
         for chg in &diff.changed {
             writeln!(

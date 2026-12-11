@@ -1,0 +1,8 @@
+usr/bin/broomie
+usr/bin/broomie-helper
+usr/share/man/man1/broomie.1
+usr/lib/systemd/user/broomie.service
+usr/lib/systemd/system/broomie-helper.service
+usr/share/bash-completion/completions/broomie
+usr/share/zsh/vendor-completions/_broomie
+usr/share/fish/vendor_completions.d/broomie.fish

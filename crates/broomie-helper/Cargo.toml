@@ -2,6 +2,7 @@
 name = "broomie-helper"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
@@ -19,7 +20,7 @@ name = "broomie_helper"
 path = "src/lib.rs"
 
 [dependencies]
-broomie-platform = { workspace = true }
+broomie-platform = { workspace = true, default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -41,9 +42,15 @@ nix = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_Storage_FileSystem",
+  "Win32_System_IO",
+  "Win32_System_Ioctl",
+  "Win32_System_LibraryLoader",
   "Win32_System_Pipes",
   "Win32_System_Services",
 ] }
 
 [dev-dependencies]
+proptest = { workspace = true }
 tempfile = { workspace = true }

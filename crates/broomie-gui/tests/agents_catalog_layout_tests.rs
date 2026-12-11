@@ -180,6 +180,7 @@ fn supported_coding_agents_renders_in_empty_state_across_viewports_and_languages
                         .any(|t| t.contains(&format!("{} hỗ trợ", catalog.len())))
                 );
             }
+            _ => unreachable!(),
         }
 
         // 3. Close button dismisses modal cleanly

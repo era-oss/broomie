@@ -27,44 +27,25 @@ pub fn parse_defaults_bool(output: &str) -> Option<bool> {
     }
 }
 
+/// Extracts the target executable path from a LaunchAgent plist (`bplist00` or XML).
+pub fn parse_plist_launch_program_bytes(plist_bytes: &[u8]) -> Option<String> {
+    let parsed = broomie_platform::parse_plist_bytes(plist_bytes).ok()?;
+    if let Some(val) = parsed
+        .get_str("Program")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(val.to_string());
+    }
+    parsed
+        .get_string_array("ProgramArguments")
+        .and_then(|items| items.into_iter().next())
+}
+
 /// Extracts the target executable path from an XML LaunchAgent plist (`Program` or
 /// `ProgramArguments[0]`).
 pub fn parse_plist_launch_program(plist_xml: &str) -> Option<String> {
-    if let Some(after_prog) = find_plist_key_body(plist_xml, "Program")
-        && let Some(val) = extract_first_xml_tag_value(after_prog, "string")
-    {
-        return Some(val);
-    }
-    if let Some(after_args) = find_plist_key_body(plist_xml, "ProgramArguments")
-        && let Some(array_start) = after_args.find("<array>")
-    {
-        let array_slice = &after_args[array_start..];
-        let array_end = array_slice.find("</array>").unwrap_or(array_slice.len());
-        if let Some(val) = extract_first_xml_tag_value(&array_slice[..array_end], "string") {
-            return Some(val);
-        }
-    }
-    None
-}
-
-fn find_plist_key_body<'a>(xml: &'a str, key_name: &str) -> Option<&'a str> {
-    let needle = format!("<key>{key_name}</key>");
-    let idx = xml.find(&needle)?;
-    Some(&xml[idx + needle.len()..])
-}
-
-fn extract_first_xml_tag_value(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let rest = &xml[start..];
-    let end = rest.find(&close)?;
-    let val = rest[..end].trim();
-    if val.is_empty() {
-        None
-    } else {
-        Some(val.to_string())
-    }
+    parse_plist_launch_program_bytes(plist_xml.as_bytes())
 }
 
 /// Parses `plutil -lint` stdout/stderr output and returns paths of plist/sfl files that failed validation.
@@ -354,10 +335,10 @@ impl OptimizationRule for MacosLaunchAgentsAuditRule {
             if path.extension().is_none_or(|e| e != "plist") {
                 continue;
             }
-            let Ok(content) = std::fs::read_to_string(&path) else {
+            let Ok(bytes) = std::fs::read(&path) else {
                 continue;
             };
-            let Some(program) = parse_plist_launch_program(&content) else {
+            let Some(program) = parse_plist_launch_program_bytes(&bytes) else {
                 continue;
             };
             if program.starts_with("/Volumes/") {

@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 use crate::fs_meta::dir_tree::DirNodeInput;
 use crate::fs_meta::{
     FilesystemKind, FreeExtentMap, FsMetadataScan, MAX_FREE_RANGES, classify_filename,
+    is_verifiable_cluster_ext, matches_expected_cluster_header, verify_continuation_cluster,
 };
 use crate::io_engine::ReadAt;
 use crate::model::{
@@ -215,13 +216,15 @@ pub fn scan_fat(
                 continue;
             }
 
-            let extents = recover_fat_file_extents(&bpb, &fat, first_cluster, file_size);
+            let timestamps = parse_fat_timestamps(entry);
+            let (category, ext) = classify_filename(&safe_leaf);
+
+            let (extents, validation) =
+                recover_fat_file_extents(reader, &bpb, &fat, first_cluster, file_size, &ext);
             if extents.is_empty() {
                 continue;
             }
 
-            let timestamps = parse_fat_timestamps(entry);
-            let (category, ext) = classify_filename(&safe_leaf);
             let id = *next_candidate_id;
             *next_candidate_id += 1;
 
@@ -240,7 +243,7 @@ pub fn scan_fat(
                 offset: extents[0].offset,
                 extents,
                 size_bytes: file_size,
-                validation: ValidationLevel::Heuristic,
+                validation,
                 recoverability: Recoverability::Unverified,
                 timestamps,
                 resident_data: None,
@@ -468,26 +471,75 @@ fn read_cluster_chain(
 }
 
 fn recover_fat_file_extents(
+    reader: &dyn ReadAt,
     bpb: &FatBpb,
     fat: &[u8],
     start_cluster: u32,
     file_size: u64,
-) -> Vec<Extent> {
+    ext: &str,
+) -> (Vec<Extent>, ValidationLevel) {
+    const MAX_VERIFIED_CLUSTERS: u64 = 1024;
+    const MAX_PROBE_AHEAD: u64 = 256;
+
     let needed_clusters = file_size.div_ceil(bpb.cluster_size).max(1);
     let mut extents: Vec<Extent> = Vec::new();
     let mut cur = start_cluster;
     let mut visited = HashSet::new();
     let mut collected_clusters = 0u64;
+    let mut validation = ValidationLevel::Heuristic;
 
     let max_cluster_excl = u64::from(bpb.total_clusters) + 2;
-    while collected_clusters < needed_clusters
-        && cur >= 2
-        && u64::from(cur) < max_cluster_excl
-        && visited.insert(cur)
-    {
-        let off = bpb
+    let mut header_verified = false;
+    let can_verify = is_verifiable_cluster_ext(ext) && bpb.cluster_size <= 1024 * 1024;
+    let csize_usize = usize::try_from(bpb.cluster_size)
+        .unwrap_or(4096)
+        .min(1024 * 1024);
+    let mut probe_buf = if can_verify {
+        vec![0u8; csize_usize]
+    } else {
+        Vec::new()
+    };
+
+    if can_verify && cur >= 2 && u64::from(cur) < max_cluster_excl {
+        let first_off = bpb
             .data_offset
             .saturating_add(u64::from(cur - 2).saturating_mul(bpb.cluster_size));
+        if let Ok(got) = reader.read_exact_or_eof(first_off, &mut probe_buf)
+            && got > 0
+            && matches_expected_cluster_header(ext, &probe_buf[..got])
+        {
+            header_verified = true;
+            if needed_clusters == 1 {
+                let final_len = usize::try_from(file_size).unwrap_or(got).min(got);
+                let (_, trailer_hit) =
+                    verify_continuation_cluster(ext, &probe_buf[..got], true, final_len);
+                if trailer_hit
+                    || matches!(
+                        ext,
+                        "txt"
+                            | "json"
+                            | "csv"
+                            | "xml"
+                            | "md"
+                            | "log"
+                            | "bmp"
+                            | "sqlite"
+                            | "sqlite3"
+                            | "mp4"
+                            | "mov"
+                            | "m4a"
+                    )
+                {
+                    validation = ValidationLevel::Validated;
+                }
+            }
+        }
+    }
+
+    let push_cluster = |extents: &mut Vec<Extent>, cluster: u32| {
+        let off = bpb
+            .data_offset
+            .saturating_add(u64::from(cluster - 2).saturating_mul(bpb.cluster_size));
         if let Some(last) = extents.last_mut()
             && last.offset.saturating_add(last.length) == off
         {
@@ -498,12 +550,84 @@ fn recover_fat_file_extents(
                 length: bpb.cluster_size,
             });
         }
+    };
+
+    while collected_clusters < needed_clusters
+        && cur >= 2
+        && u64::from(cur) < max_cluster_excl
+        && visited.insert(cur)
+    {
+        push_cluster(&mut extents, cur);
         collected_clusters += 1;
+        if collected_clusters >= needed_clusters {
+            break;
+        }
 
         let next = read_fat_entry(bpb.kind, fat, cur).unwrap_or(0);
         if next == 0 {
-            // Cluster entry was cleared on deletion; compute remaining contiguous run in O(1).
             let rem = needed_clusters.saturating_sub(collected_clusters);
+            if header_verified && needed_clusters <= MAX_VERIFIED_CLUSTERS {
+                // Header-verified continuation recovery: avoid allocated clusters, foreign
+                // headers, and blank clusters, preferring clusters with structural markers.
+                let mut search_c = u64::from(cur).saturating_add(1);
+                let mut picked_next: Option<u32> = None;
+                let mut fallback_free: Option<u32> = None;
+                let is_final = rem == 1;
+                let rem_bytes =
+                    file_size.saturating_sub(collected_clusters.saturating_mul(bpb.cluster_size));
+                let final_valid_len = usize::try_from(rem_bytes)
+                    .unwrap_or(csize_usize)
+                    .min(csize_usize);
+
+                let limit = search_c
+                    .saturating_add(MAX_PROBE_AHEAD)
+                    .min(max_cluster_excl);
+                while search_c < limit {
+                    let cand_u32 = search_c as u32;
+                    if !visited.contains(&cand_u32)
+                        && read_fat_entry(bpb.kind, fat, cand_u32) == Some(0)
+                    {
+                        if fallback_free.is_none() {
+                            fallback_free = Some(cand_u32);
+                        }
+                        let off = bpb
+                            .data_offset
+                            .saturating_add((search_c - 2).saturating_mul(bpb.cluster_size));
+                        if let Ok(got) = reader.read_exact_or_eof(off, &mut probe_buf)
+                            && got > 0
+                        {
+                            let (ok, trailer) = verify_continuation_cluster(
+                                ext,
+                                &probe_buf[..got],
+                                is_final,
+                                final_valid_len,
+                            );
+                            if ok
+                                && (!is_final
+                                    || trailer
+                                    || !matches!(ext, "jpg" | "jpeg" | "pdf" | "png"))
+                            {
+                                if trailer {
+                                    validation = ValidationLevel::Validated;
+                                }
+                                picked_next = Some(cand_u32);
+                                break;
+                            }
+                            if ok && picked_next.is_none() {
+                                picked_next = Some(cand_u32);
+                            }
+                        }
+                    }
+                    search_c += 1;
+                }
+
+                if let Some(next_c) = picked_next.or(fallback_free) {
+                    cur = next_c;
+                    continue;
+                }
+            }
+
+            // O(1) contiguous fallback for unverified/oversized entries.
             let avail_after_cur = max_cluster_excl.saturating_sub(u64::from(cur).saturating_add(1));
             let cont_clusters = rem.min(avail_after_cur);
             if cont_clusters > 0 {
@@ -533,18 +657,18 @@ fn recover_fat_file_extents(
 
     // Clamp total extent byte length to exact logical `file_size`.
     let mut remaining = file_size;
-    for ext in &mut extents {
+    for ext_item in &mut extents {
         if remaining == 0 {
-            ext.length = 0;
-        } else if ext.length > remaining {
-            ext.length = remaining;
+            ext_item.length = 0;
+        } else if ext_item.length > remaining {
+            ext_item.length = remaining;
             remaining = 0;
         } else {
-            remaining -= ext.length;
+            remaining -= ext_item.length;
         }
     }
     extents.retain(|e| e.length > 0);
-    extents
+    (extents, validation)
 }
 
 /// Computes the standard Microsoft FAT 8.3 LFN checksum.

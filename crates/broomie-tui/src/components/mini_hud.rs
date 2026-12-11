@@ -11,10 +11,10 @@ use crate::app::{
     ToolsSubView, format_elapsed_compact,
 };
 use crate::components::widgets::{
-    Glyphs, LayoutTier, format_bytes, format_compact_bytes, format_os_label, glyphs,
+    Glyphs, LayoutTier, format_bytes_for, format_compact_bytes, format_os_label, glyphs,
     health_grade_style, icon_set_name, truncate_display,
 };
-use crate::i18n::{tr, tr_fmt, tr_pick};
+use crate::i18n::{tr, tr_fmt, tr_plural_fmt};
 use crate::theme::{ThemePalette, theme_name};
 
 fn tab_icon(g: &Glyphs, tab: TabId) -> &'static str {
@@ -87,12 +87,18 @@ fn runtime_badge_text_and_style(
             pid, active_jobs, ..
         } => {
             let label = if include_jobs && *active_jobs > 0 {
-                format!(
-                    " Daemon #{pid} • {active_jobs} {} ",
-                    tr(state.language, "hud.jobs")
+                tr_plural_fmt(
+                    state.language,
+                    "tui_p.daemon_badge_jobs",
+                    *active_jobs,
+                    &[("pid", &pid.to_string())],
                 )
             } else {
-                format!(" Daemon #{pid} ")
+                tr_fmt(
+                    state.language,
+                    "tui_m.daemon_pid_badge",
+                    &[("pid", &pid.to_string())],
+                )
             };
             (label, palette.pill_success_style())
         }
@@ -369,7 +375,10 @@ pub fn render_left_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
                 && badge_y < max_tab_y
             {
                 let jobs_line = truncate_display(
-                    &format!("  • {active_jobs} {}", tr(state.language, "hud.jobs")),
+                    &format!(
+                        "  • {}",
+                        tr_plural_fmt(state.language, "tui_p.count_jobs", *active_jobs, &[],)
+                    ),
                     inner.width as usize,
                 );
                 frame.render_widget(
@@ -425,13 +434,71 @@ pub fn render_left_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
                 Paragraph::new(Line::from(Span::styled(overlay_lbl, overlay_style))),
                 Rect::new(inner.x, badge_y, inner.width, 1),
             );
+            badge_y = badge_y.saturating_add(1);
+        }
+        if badge_y < max_tab_y
+            && (state.active_tab == TabId::Monitor
+                || state.monitor_preset_mode
+                || state.active_monitor_preset > 0
+                || state.config.probalance_policy.enabled
+                || state.last_probalance_report.is_some())
+        {
+            let preset_text = if state.monitor_preset_mode {
+                "[p]0-9*".to_string()
+            } else {
+                format!("[p]#{}", state.active_monitor_preset)
+            };
+            let preset_style = if state.monitor_preset_mode {
+                palette.pill_warning_style()
+            } else {
+                palette.muted_style()
+            };
+            let pb_cnt = state
+                .last_probalance_report
+                .as_ref()
+                .map_or(0, |r| r.outcomes.len());
+            let (pb_text, pb_style) = if state.config.probalance_policy.enabled {
+                let lbl = if pb_cnt > 0 {
+                    format!("PB:{pb_cnt}")
+                } else {
+                    tr(state.language, "tui_m.pb_on").to_string()
+                };
+                (lbl, palette.pill_success_style())
+            } else {
+                (
+                    tr(state.language, "tui_m.pb_off").to_string(),
+                    palette.muted_style(),
+                )
+            };
+            let pb_full = if state.config.probalance_policy.enabled && avail_w >= 20 {
+                if pb_cnt > 0 {
+                    format!("ProBalance:{pb_cnt}")
+                } else {
+                    tr(state.language, "tui_m.probalance_on").to_string()
+                }
+            } else {
+                pb_text
+            };
+            let spans = vec![
+                Span::raw(" "),
+                Span::styled(preset_text, preset_style),
+                Span::raw(" "),
+                Span::styled(
+                    truncate_display(&pb_full, avail_w.saturating_sub(8).max(1)),
+                    pb_style,
+                ),
+            ];
+            frame.render_widget(
+                Paragraph::new(Line::from(spans)),
+                Rect::new(inner.x, badge_y, inner.width, 1),
+            );
         }
     }
 
     // Bottom rail status: theme, language, icon set (+ dirty marker if unsaved)
     if inner.height >= 14 {
         let bottom_y = inner.bottom().saturating_sub(1);
-        let lang_code = tr_pick(state.language, "EN", "VI");
+        let lang_code = tr(state.language, "tui.hud.en");
         let dirty = if state.config_dirty { "*" } else { "" };
         let status_text = truncate_display(
             &format!(
@@ -807,7 +874,13 @@ pub fn render_header(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     render_top_header(frame, area, state);
 }
 
-fn render_progress_track(cells: usize, frac: Option<f32>, step: usize, ascii: bool) -> String {
+fn render_progress_track(
+    cells: usize,
+    frac: Option<f32>,
+    step: usize,
+    ascii: bool,
+    reduced_motion: bool,
+) -> String {
     if cells == 0 {
         return String::new();
     }
@@ -819,6 +892,9 @@ fn render_progress_track(cells: usize, frac: Option<f32>, step: usize, ascii: bo
         } else {
             format!("[{}{}]", "█".repeat(filled), "░".repeat(empty))
         }
+    } else if reduced_motion {
+        let fill = if ascii { "=" } else { "─" };
+        format!("[{}]", fill.repeat(cells))
     } else {
         let pulse_len = 3usize.min(cells);
         let travel = cells.saturating_sub(pulse_len) + 1;
@@ -909,9 +985,12 @@ pub fn render_bottom_progress_bar(frame: &mut Frame<'_>, area: Rect, state: &mut
         return;
     }
 
+    let reduced_motion = state.effective_reduced_motion();
     const BRAILLE_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
     const ASCII_FRAMES: [&str; 4] = ["|", "/", "-", "\\"];
-    let spin = if ascii {
+    let spin = if reduced_motion {
+        if ascii { "*" } else { "●" }
+    } else if ascii {
         ASCII_FRAMES[step % ASCII_FRAMES.len()]
     } else {
         BRAILLE_FRAMES[step % BRAILLE_FRAMES.len()]
@@ -937,7 +1016,13 @@ pub fn render_bottom_progress_bar(frame: &mut Frame<'_>, area: Rect, state: &mut
     let mut track_str = if bar_cells > 0 {
         format!(
             "{} ",
-            render_progress_track(bar_cells, snap.progress_fraction, step, ascii)
+            render_progress_track(
+                bar_cells,
+                snap.progress_fraction,
+                step,
+                ascii,
+                reduced_motion,
+            )
         )
     } else {
         String::new()
@@ -1184,8 +1269,8 @@ fn build_telemetry_spans(
         } else {
             format!(
                 "{}/{}",
-                format_bytes(res.mem_used_bytes),
-                format_bytes(res.mem_total_bytes)
+                format_bytes_for(state.language, res.mem_used_bytes),
+                format_bytes_for(state.language, res.mem_total_bytes)
             )
         };
         let net = format!(
@@ -1200,7 +1285,7 @@ fn build_telemetry_spans(
                 if compact_units {
                     format_compact_bytes(d.available_bytes)
                 } else {
-                    format_bytes(d.available_bytes)
+                    format_bytes_for(state.language, d.available_bytes)
                 }
             })
             .unwrap_or_else(|| "—".to_string());
@@ -1492,6 +1577,7 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                 ("F", "gui.cleaner.clean_safe"),
                 ("s", "key.scan"),
                 ("c", "key.clean"),
+                ("X", "tui_m.key.export_svg"),
                 ("Ctrl+P", "key.palette"),
             ],
             TabId::Cleaner => match state.cleaner_subview {
@@ -1625,6 +1711,7 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                         ("v", "space_lens.breakdown_title"),
                         ("n", "key.snapshot"),
                         ("D", "snapshot.diff"),
+                        ("X", "tui_m.key.export_svg"),
                         ("Bksp", "key.up"),
                         ("h/l", "key.subview"),
                         ("s", "key.scan"),
@@ -1715,6 +1802,7 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                             ("r", "key.refresh"),
                             ("/", "key.filter"),
                             ("p", "monitor.preset_hint"),
+                            ("X", "tui_m.key.export_svg"),
                             ("Ctrl+P", "key.palette"),
                         ]
                     } else {
@@ -1725,6 +1813,7 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                             ("r", "key.refresh"),
                             ("/", "key.filter"),
                             ("p", "monitor.preset_hint"),
+                            ("X", "tui_m.key.export_svg"),
                             ("Ctrl+P", "key.palette"),
                         ]
                     }
@@ -2057,7 +2146,7 @@ fn build_keycap_bar(state: &AppState, palette: &ThemePalette, width: u16) -> Lin
     let help_w = Span::raw(help_key).width() + 1 + Span::raw(help_verb).width();
 
     let quit_key = "[q]";
-    let quit_verb = tr_pick(state.language, "Quit", "Thoát");
+    let quit_verb = tr(state.language, "tui.hud.quit");
     let quit_w = Span::raw(quit_key).width() + 1 + Span::raw(quit_verb).width();
     let tail_w = help_w + 2 + quit_w;
 
@@ -2121,8 +2210,8 @@ fn build_keycap_bar(state: &AppState, palette: &ThemePalette, width: u16) -> Lin
 
 fn resolve_hint_verb(lang: broomie_core::Language, verb_key: &str) -> &'static str {
     match verb_key {
-        "tui.key.copy_all_logs" => tr_pick(lang, "Copy All", "Chép tất cả"),
-        "tui.key.empty_trash" => tr_pick(lang, "Empty Trash", "Dọn Thùng rác"),
+        "tui.key.copy_all_logs" => tr(lang, "tui.hud.copy_all"),
+        "tui.key.empty_trash" => tr(lang, "tui_m.key_empty_trash"),
         _ => tr(lang, verb_key),
     }
 }

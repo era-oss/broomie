@@ -11,6 +11,10 @@ label = "Firefox Cache2"
 paths = [
   "$XDG_CACHE_HOME/mozilla/firefox/*/cache2",
   "$HOME/.mozilla/firefox/*/startupCache",
+  "$HOME/.var/app/org.mozilla.firefox/.cache/mozilla/firefox/*/cache2",
+  "$HOME/.var/app/org.mozilla.firefox/.mozilla/firefox/*/startupCache",
+  "~/snap/firefox/common/.cache/mozilla/firefox/*/cache2",
+  "~/snap/firefox/common/.mozilla/firefox/*/startupCache",
   "~/Library/Caches/Firefox/Profiles/*/cache2",
   "~/Library/Caches/Firefox/Profiles/*/startupCache",
   "%LOCALAPPDATA%/Mozilla/Firefox/Profiles/*/cache2",
@@ -22,6 +26,8 @@ risk = "Safe"
 label = "Firefox Crash Reports"
 paths = [
   "$HOME/.mozilla/firefox/Crash Reports/pending",
+  "$HOME/.var/app/org.mozilla.firefox/.mozilla/firefox/Crash Reports/pending",
+  "~/snap/firefox/common/.mozilla/firefox/Crash Reports/pending",
   "~/Library/Application Support/Firefox/Crash Reports/pending",
   "%APPDATA%/Mozilla/Firefox/Crash Reports/pending",
 ]

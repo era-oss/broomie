@@ -7,7 +7,7 @@ cli-e2e = { max-threads = 2 }
 fail-fast = true
 
 [[profile.default.overrides]]
-filter = "package(broomie-monitor) & binary(v12_usage_perf)"
+filter = "(package(broomie-monitor) & binary(v12_usage_perf)) | (package(broomie-gui) & binary(v11_space_lens_perf_tests)) | (package(broomie-tui) & binary(viewport_windowing_bench))"
 threads-required = "num-cpus"
 
 [profile.ci]
@@ -23,5 +23,5 @@ filter = "package(broomie-cli) & (binary(cli_integration) | binary(challenger_cl
 test-group = "cli-e2e"
 
 [[profile.ci.overrides]]
-filter = "package(broomie-monitor) & binary(v12_usage_perf)"
+filter = "(package(broomie-monitor) & binary(v12_usage_perf)) | (package(broomie-gui) & binary(v11_space_lens_perf_tests)) | (package(broomie-tui) & binary(viewport_windowing_bench))"
 threads-required = "num-cpus"

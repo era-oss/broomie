@@ -2,6 +2,7 @@
 name = "broomie-storage"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
@@ -11,7 +12,8 @@ description = "Bundled SQLite storage for broomie audit logs and Junk Radar tele
 workspace = true
 
 [dependencies]
-broomie-platform = { workspace = true }
+blake3 = { workspace = true }
+broomie-platform = { workspace = true, default-features = false }
 chrono = { workspace = true }
 flate2 = { workspace = true }
 rusqlite = { workspace = true, features = ["functions"] }

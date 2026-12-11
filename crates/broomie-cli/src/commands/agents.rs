@@ -2,8 +2,8 @@ use std::io::Write;
 use std::sync::Arc;
 
 use broomie_core::monitor::{
-    AgentNode, AgentRole, AgentState, AgentTreeSnapshot, AgentUsageReport, DuplicateMcpAlert,
-    ReapAction, ReapReport, UsageTokenTotals,
+    AgentNode, AgentQuotaReport, AgentQuotaResourceKind, AgentRole, AgentState, AgentTreeSnapshot,
+    AgentUsageReport, DuplicateMcpAlert, ReapAction, ReapReport, UsageTokenTotals,
 };
 use broomie_core::{
     AgentFlightSessionSummary, CoreBackend, CoreCommand, CoreEvent, FlightRewindReport,
@@ -12,10 +12,14 @@ use miette::{IntoDiagnostic, miette};
 
 use crate::cli::{AgentsArgs, AgentsFlightArgs, AgentsFlightSubcommand, AgentsSubcommand};
 use crate::commands::{ConfirmPolicy, run_command};
-use crate::output::{format_age_secs, format_bytes, pad_display, write_json};
+use crate::output::{
+    CliExitError, cli_tr, cli_tr_fmt, cli_tr_plural_fmt, format_age_secs, format_bytes,
+    format_number, pad_display, write_json,
+};
 
 pub async fn run(
     args: AgentsArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
@@ -24,7 +28,6 @@ pub async fn run(
         AgentsSubcommand::List {
             anomalies_only,
             duplicates,
-            json,
         } => run_list(anomalies_only, duplicates, json, backend, out).await,
         AgentsSubcommand::Reap {
             pid,
@@ -33,7 +36,6 @@ pub async fn run(
             tree,
             allow_non_agent,
             yes,
-            json,
         } => {
             run_reap(
                 pid,
@@ -52,12 +54,130 @@ pub async fn run(
         AgentsSubcommand::Usage {
             statusline,
             harness,
-            json,
         } => run_usage(statusline, harness, json, backend, out).await,
         AgentsSubcommand::Flight(flight_args) => {
-            run_flight(flight_args, confirm, backend, out).await
+            run_flight(flight_args, json, confirm, backend, out).await
+        }
+        AgentsSubcommand::Quotas => run_quotas(json, backend, out).await,
+    }
+}
+
+fn quota_kind_label(kind: AgentQuotaResourceKind) -> &'static str {
+    match kind {
+        AgentQuotaResourceKind::IdleWorktrees => cli_tr("cli.agents.quota_kind_worktrees"),
+        AgentQuotaResourceKind::Transcripts => cli_tr("cli.agents.quota_kind_transcripts"),
+        AgentQuotaResourceKind::FlightVault => cli_tr("cli.agents.quota_kind_flight_vault"),
+        AgentQuotaResourceKind::StoppedSandboxes => cli_tr("cli.agents.quota_kind_sandboxes"),
+        AgentQuotaResourceKind::AgentCaches => cli_tr("cli.agents.quota_kind_caches"),
+    }
+}
+
+async fn run_quotas(
+    json: bool,
+    backend: &Arc<dyn CoreBackend>,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
+    let events = run_command(backend, CoreCommand::EvaluateAgentQuotas).await?;
+    let report: AgentQuotaReport = events
+        .into_iter()
+        .find_map(|ev| match ev {
+            CoreEvent::AgentQuotasEvaluated(rep) => Some(*rep),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "AgentQuotasEvaluated")],
+                )
+            )
+        })?;
+
+    if json {
+        return write_json(out, &report);
+    }
+
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.agents.quotas_header",
+            &[
+                ("harnesses", &format_number(report.harness_usages.len())),
+                ("violations", &format_number(report.violations.len())),
+                (
+                    "candidates",
+                    &format_number(report.reclaim_candidates.len())
+                ),
+                ("protected", &format_number(report.protected_items.len())),
+                ("reclaimable", &format_bytes(report.total_reclaimable_bytes)),
+            ],
+        )
+    )
+    .into_diagnostic()?;
+
+    if let Some(ref summary) = report.alert_summary {
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.agents.quotas_alert", &[("summary", summary)])
+        )
+        .into_diagnostic()?;
+    }
+
+    if !report.harness_usages.is_empty() {
+        writeln!(
+            out,
+            "{} {:>10} {:>10} {:>12} {:>12} {:>12}",
+            pad_display(cli_tr("cli.agents.col_harness"), 16),
+            cli_tr("cli.agents.col_worktrees"),
+            cli_tr("cli.agents.col_protected"),
+            cli_tr("cli.agents.col_transcripts"),
+            cli_tr("cli.agents.col_vault"),
+            cli_tr("cli.agents.col_caches"),
+        )
+        .into_diagnostic()?;
+        for h in &report.harness_usages {
+            writeln!(
+                out,
+                "{} {:>10} {:>10} {:>12} {:>12} {:>12}",
+                pad_display(&h.harness_id, 16),
+                h.total_worktrees,
+                h.protected_worktrees,
+                format_bytes(h.transcript_bytes),
+                format_bytes(h.flight_vault_bytes),
+                format_bytes(h.cache_bytes.saturating_add(h.sandbox_bytes)),
+            )
+            .into_diagnostic()?;
         }
     }
+
+    if !report.violations.is_empty() {
+        writeln!(out).into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt(
+                "cli.agents.quotas_violations_header",
+                &[("count", &format_number(report.violations.len()))],
+            )
+        )
+        .into_diagnostic()?;
+        for v in &report.violations {
+            writeln!(
+                out,
+                "  - [{} / {}] {} (reclaimable {})",
+                v.harness_id,
+                quota_kind_label(v.resource_kind),
+                v.summary,
+                format_bytes(v.reclaimable_bytes),
+            )
+            .into_diagnostic()?;
+        }
+    }
+
+    Ok(())
 }
 
 async fn run_list(
@@ -100,7 +220,11 @@ async fn run_reap(
         let maybe_node = find_node_by_pid(&snapshot.roots, target_pid);
         if maybe_node.is_none() && !allow_non_agent {
             return Err(miette!(
-                "PID {target_pid} is not a detected coding-agent process; pass --allow-non-agent to target it anyway"
+                "{}",
+                cli_tr_fmt(
+                    "cli.agents.not_detected_pid",
+                    &[("pid", &target_pid.to_string())],
+                )
             ));
         }
 
@@ -124,9 +248,11 @@ async fn run_reap(
 
     if !dry_run && !yes {
         let prompt = match &action {
-            ReapAction::GracefulKill { pid } => format!("Gracefully terminate PID {pid}?"),
+            ReapAction::GracefulKill { pid } => {
+                cli_tr_fmt("cli.agents.prompt_graceful", &[("pid", &pid.to_string())])
+            }
             ReapAction::ForceTreeKill { pid } => {
-                format!("Forcefully terminate PID {pid} and its descendant subtree?")
+                cli_tr_fmt("cli.agents.prompt_force_tree", &[("pid", &pid.to_string())])
             }
             ReapAction::ReapZombieParent {
                 zombie_pid,
@@ -134,25 +260,33 @@ async fn run_reap(
                 force_parent_kill,
             } => {
                 if *force_parent_kill {
-                    format!(
-                        "Signal parent PID {parent_pid} (and terminate if needed) to reap zombie PID {zombie_pid}?"
+                    cli_tr_fmt(
+                        "cli.agents.prompt_zombie_force",
+                        &[
+                            ("parent_pid", &parent_pid.to_string()),
+                            ("zombie_pid", &zombie_pid.to_string()),
+                        ],
                     )
                 } else {
-                    format!(
-                        "Send SIGCHLD to parent PID {parent_pid} to reap zombie PID {zombie_pid}?"
+                    cli_tr_fmt(
+                        "cli.agents.prompt_zombie_soft",
+                        &[
+                            ("parent_pid", &parent_pid.to_string()),
+                            ("zombie_pid", &zombie_pid.to_string()),
+                        ],
                     )
                 }
             }
             ReapAction::ReapAllOrphans { force } => {
                 if *force {
-                    "Forcefully terminate all orphaned coding-agent helper subtrees?".to_string()
+                    cli_tr("cli.agents.prompt_orphans_force").to_string()
                 } else {
-                    "Gracefully terminate all orphaned coding-agent helper processes?".to_string()
+                    cli_tr("cli.agents.prompt_orphans_soft").to_string()
                 }
             }
         };
         if !confirm.confirm_action(&prompt, "agents reap")? {
-            return Err(miette!("agent reap aborted by user"));
+            return Err(CliExitError::cancelled(cli_tr("cli.agents.reap_aborted")).into());
         }
     }
 
@@ -163,7 +297,15 @@ async fn run_reap(
             CoreEvent::AgentsReaped(report) => Some(report),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit AgentsReaped event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "AgentsReaped")],
+                )
+            )
+        })?;
 
     if json {
         write_json(out, &report)?;
@@ -172,9 +314,14 @@ async fn run_reap(
     }
 
     if !report.dry_run && !report.failed.is_empty() && report.reaped_pids.is_empty() {
+        let pids = cli_tr_plural_fmt(
+            "cli.unit.attempted_pids",
+            report.failed.len(),
+            &[("count", &format_number(report.failed.len()))],
+        );
         return Err(miette!(
-            "agent reap failed for all {} attempted PID(s)",
-            report.failed.len()
+            "{}",
+            cli_tr_fmt("cli.agents.reap_failed_all", &[("pids", &pids)])
         ));
     }
 
@@ -188,7 +335,15 @@ fn extract_agent_tick(events: Vec<CoreEvent>) -> miette::Result<AgentTreeSnapsho
             CoreEvent::AgentTick(snap) => Some(snap),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit AgentTick event"))
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "AgentTick")]
+                )
+            )
+        })
 }
 
 fn filter_anomalous_nodes(nodes: Vec<AgentNode>) -> Vec<AgentNode> {
@@ -219,15 +374,24 @@ fn find_node_by_pid(nodes: &[AgentNode], pid: u32) -> Option<&AgentNode> {
 
 pub(crate) fn format_agent_role(role: AgentRole) -> &'static str {
     match role {
-        AgentRole::Harness => "Harness",
-        AgentRole::McpServer => "MCP Server",
-        AgentRole::HeadlessBrowser => "Headless Browser",
-        AgentRole::Lsp => "LSP",
-        AgentRole::DevServer => "Dev Server",
-        AgentRole::Helper => "Helper",
-        AgentRole::AcpAdapter => "ACP Adapter",
-        AgentRole::SandboxRuntime => "Sandbox Runtime",
-        AgentRole::AgentDaemon => "Agent Daemon",
+        AgentRole::Harness => cli_tr("cli.agents.role_harness"),
+        AgentRole::McpServer => cli_tr("cli.agents.role_mcp"),
+        AgentRole::HeadlessBrowser => cli_tr("cli.agents.role_browser"),
+        AgentRole::Lsp => cli_tr("cli.agents.role_lsp"),
+        AgentRole::DevServer => cli_tr("cli.agents.role_dev_server"),
+        AgentRole::Helper => cli_tr("cli.agents.role_helper"),
+        AgentRole::AcpAdapter => cli_tr("cli.agents.role_acp"),
+        AgentRole::SandboxRuntime => cli_tr("cli.agents.role_sandbox"),
+        AgentRole::AgentDaemon => cli_tr("cli.agents.role_daemon"),
+    }
+}
+
+fn format_agent_state(state: AgentState) -> &'static str {
+    match state {
+        AgentState::Active => cli_tr("cli.agents.state_active"),
+        AgentState::TrueZombie => cli_tr("cli.agents.state_zombie"),
+        AgentState::OrphanedHelper => cli_tr("cli.agents.state_orphan"),
+        AgentState::Runaway => cli_tr("cli.agents.state_runaway"),
     }
 }
 
@@ -238,15 +402,18 @@ fn write_duplicate_mcp_alerts(
 ) -> miette::Result<()> {
     if alerts.is_empty() {
         if prominent {
-            writeln!(out, "(no duplicate MCP server storms detected)").into_diagnostic()?;
+            writeln!(out, "{}", cli_tr("cli.agents.no_mcp_storms")).into_diagnostic()?;
         }
         return Ok(());
     }
 
     writeln!(
         out,
-        "== Duplicate MCP Server Storm Alerts ({}) ==",
-        alerts.len()
+        "{}",
+        cli_tr_fmt(
+            "cli.agents.mcp_storms_header",
+            &[("count", &format_number(alerts.len()))],
+        )
     )
     .into_diagnostic()?;
     for alert in alerts {
@@ -255,14 +422,24 @@ fn write_duplicate_mcp_alerts(
         } else {
             alert.harnesses.join(", ")
         };
+        let instances = cli_tr_plural_fmt(
+            "cli.unit.instances",
+            alert.pids.len(),
+            &[("count", &format_number(alert.pids.len()))],
+        );
         writeln!(
             out,
-            "  [STORM] {} ({} instances, rss={}, pids={:?}, harnesses={})",
-            alert.server_signature,
-            alert.pids.len(),
-            format_bytes(alert.total_rss_bytes),
-            alert.pids,
-            harnesses
+            "{}",
+            cli_tr_fmt(
+                "cli.agents.mcp_storm_line",
+                &[
+                    ("sig", &alert.server_signature),
+                    ("instances", &instances),
+                    ("rss", &format_bytes(alert.total_rss_bytes)),
+                    ("pids", &format!("{:?}", alert.pids)),
+                    ("harnesses", &harnesses),
+                ],
+            )
         )
         .into_diagnostic()?;
     }
@@ -275,20 +452,29 @@ pub(crate) fn write_agents_human(
     anomalies_only: bool,
     duplicates: bool,
 ) -> miette::Result<()> {
+    let filter_tag = if anomalies_only {
+        cli_tr("cli.agents.anomalies_only_tag")
+    } else {
+        ""
+    };
     writeln!(
         out,
-        "Coding Agents (total: {}, active: {}, zombie: {}, orphan: {}, runaway: {}, dup_mcp_storms: {}){}",
-        snapshot.total_agents,
-        snapshot.active_count,
-        snapshot.zombie_count,
-        snapshot.orphan_count,
-        snapshot.runaway_count,
-        snapshot.duplicate_mcp_alerts.len(),
-        if anomalies_only {
-            " [anomalies only]"
-        } else {
-            ""
-        }
+        "{}",
+        cli_tr_fmt(
+            "cli.agents.summary_header",
+            &[
+                ("total", &format_number(snapshot.total_agents)),
+                ("active", &format_number(snapshot.active_count)),
+                ("zombie", &format_number(snapshot.zombie_count)),
+                ("orphan", &format_number(snapshot.orphan_count)),
+                ("runaway", &format_number(snapshot.runaway_count)),
+                (
+                    "storms",
+                    &format_number(snapshot.duplicate_mcp_alerts.len()),
+                ),
+                ("filter", filter_tag),
+            ],
+        )
     )
     .into_diagnostic()?;
 
@@ -297,7 +483,7 @@ pub(crate) fn write_agents_human(
     }
 
     if snapshot.roots.is_empty() {
-        writeln!(out, "(no matching coding-agent processes detected)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.agents.no_processes")).into_diagnostic()?;
     } else {
         for root in &snapshot.roots {
             write_agent_node(out, root, 0)?;
@@ -316,36 +502,51 @@ fn write_agent_node(out: &mut dyn Write, node: &AgentNode, depth: usize) -> miet
     let indent = "  ".repeat(depth);
     let prefix = if depth == 0 { "" } else { "└─ " };
     let git_info = match (&node.git_branch, node.is_git_worktree) {
-        (Some(branch), true) => format!(" git={branch} [worktree]"),
-        (Some(branch), false) => format!(" git={branch}"),
+        (Some(branch), true) => cli_tr_fmt("cli.agents.git_worktree_suffix", &[("branch", branch)]),
+        (Some(branch), false) => cli_tr_fmt("cli.agents.git_suffix", &[("branch", branch)]),
         (None, _) => String::new(),
     };
     let ports_info = if node.listening_ports.is_empty() {
         String::new()
     } else {
-        format!(" ports={:?}", node.listening_ports)
+        cli_tr_fmt(
+            "cli.agents.ports_suffix",
+            &[("ports", &format!("{:?}", node.listening_ports))],
+        )
     };
     let cwd_info = node
         .cwd
         .as_ref()
-        .map(|p| format!(" cwd={}", p.display()))
+        .map(|p| {
+            cli_tr_fmt(
+                "cli.agents.cwd_suffix",
+                &[("cwd", &p.display().to_string())],
+            )
+        })
         .unwrap_or_default();
 
     writeln!(
         out,
-        "{indent}{prefix}[{:?}] pid={} {} ({}, {}) cpu={:.1}% mem={} age={}{}{}{} — {}",
-        node.state,
-        node.pid,
-        node.name,
-        node.harness_id,
-        format_agent_role(node.role),
-        node.cpu_percent,
-        format_bytes(node.memory_bytes),
-        format_age_secs(node.age_secs),
-        git_info,
-        ports_info,
-        cwd_info,
-        node.reason
+        "{}",
+        cli_tr_fmt(
+            "cli.agents.node_line",
+            &[
+                ("indent", &indent),
+                ("prefix", prefix),
+                ("state", format_agent_state(node.state)),
+                ("pid", &node.pid.to_string()),
+                ("name", &node.name),
+                ("harness", &node.harness_id),
+                ("role", format_agent_role(node.role)),
+                ("cpu", &format!("{:.1}", node.cpu_percent)),
+                ("mem", &format_bytes(node.memory_bytes)),
+                ("age", &format_age_secs(node.age_secs)),
+                ("git", &git_info),
+                ("ports", &ports_info),
+                ("cwd", &cwd_info),
+                ("reason", &node.reason),
+            ],
+        )
     )
     .into_diagnostic()?;
 
@@ -356,22 +557,70 @@ fn write_agent_node(out: &mut dyn Write, node: &AgentNode, depth: usize) -> miet
 }
 
 fn write_reap_human(out: &mut dyn Write, report: &ReapReport) -> miette::Result<()> {
-    writeln!(out, "Agent Reap Report (dry_run: {})", report.dry_run).into_diagnostic()?;
-    writeln!(out, "Attempted PIDs:         {:?}", report.attempted_pids).into_diagnostic()?;
-    writeln!(out, "Reaped PIDs:            {:?}", report.reaped_pids).into_diagnostic()?;
+    let dry_run_label = cli_tr(if report.dry_run {
+        "cli.common.yes"
+    } else {
+        "cli.common.no"
+    });
     writeln!(
         out,
-        "Skipped Protected PIDs: {:?}",
-        report.skipped_protected_pids
+        "{}",
+        cli_tr_fmt(
+            "cli.agents.reap_report_header",
+            &[("dry_run", dry_run_label)],
+        )
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.agents.reap_attempted",
+            &[("pids", &format!("{:?}", report.attempted_pids))],
+        )
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.agents.reap_reaped",
+            &[("pids", &format!("{:?}", report.reaped_pids))],
+        )
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.agents.reap_skipped_protected",
+            &[("pids", &format!("{:?}", report.skipped_protected_pids))],
+        )
     )
     .into_diagnostic()?;
 
     if report.failed.is_empty() {
-        writeln!(out, "Failures:               0").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.agents.reap_failures_zero")).into_diagnostic()?;
     } else {
-        writeln!(out, "Failures ({}):", report.failed.len()).into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt(
+                "cli.agents.reap_failures_header",
+                &[("count", &format_number(report.failed.len()))],
+            )
+        )
+        .into_diagnostic()?;
         for (pid, err) in &report.failed {
-            writeln!(out, "  - pid {pid}: {err}").into_diagnostic()?;
+            writeln!(
+                out,
+                "{}",
+                cli_tr_fmt(
+                    "cli.agents.reap_failure_line",
+                    &[("pid", &pid.to_string()), ("err", err)],
+                )
+            )
+            .into_diagnostic()?;
         }
     }
     Ok(())
@@ -451,7 +700,15 @@ async fn run_usage(
             CoreEvent::AgentUsageReady(r) => Some(*r),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit AgentUsageReady event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "AgentUsageReady")],
+                )
+            )
+        })?;
 
     if let Some(ref target_harness) = harness {
         filter_usage_report_by_harness(&mut report, target_harness);
@@ -569,63 +826,125 @@ fn write_usage_human(
     harness_filter: Option<&str>,
 ) -> miette::Result<()> {
     let filter_note = harness_filter
-        .map(|h| format!(" [harness: {h}]"))
+        .map(|h| cli_tr_fmt("cli.agents.usage_filter_tag", &[("harness", h)]))
         .unwrap_or_default();
+    let files_str = cli_tr_plural_fmt(
+        "cli.unit.files",
+        report.files_scanned,
+        &[("count", &format_number(report.files_scanned))],
+    );
     if harness_filter.is_some() {
         writeln!(
             out,
-            "AI Coding Agent Usage & Cost Telemetry{filter_note} (files: {})",
-            report.files_scanned
+            "{}",
+            cli_tr_fmt(
+                "cli.agents.usage_header_filtered",
+                &[("filter", &filter_note), ("files", &files_str)],
+            )
         )
         .into_diagnostic()?;
     } else {
         writeln!(
             out,
-            "AI Coding Agent Usage & Cost Telemetry (files: {}, cache_hits: {}, unpriced_models: {})",
-            report.files_scanned, report.files_cache_hit, report.unpriced_model_count
+            "{}",
+            cli_tr_fmt(
+                "cli.agents.usage_header",
+                &[
+                    ("files", &files_str),
+                    ("hits", &format_number(report.files_cache_hit)),
+                    ("unpriced", &format_number(report.unpriced_model_count)),
+                ],
+            )
         )
         .into_diagnostic()?;
     }
     writeln!(
         out,
-        "  Totals:         {} tokens (in={}, out={}, cache_create={}, cache_read={}) | cache_hit={:.1}% | est=${:.2}",
-        format_tokens_compact(report.totals.total_tokens),
-        format_tokens_compact(report.totals.input_tokens),
-        format_tokens_compact(report.totals.output_tokens),
-        format_tokens_compact(report.totals.cache_create_tokens),
-        format_tokens_compact(report.totals.cache_read_tokens),
-        report.totals.prompt_cache_hit_ratio_pct,
-        report.totals.estimated_usd
+        "{}",
+        cli_tr_fmt(
+            "cli.agents.usage_totals",
+            &[
+                ("total", &format_tokens_compact(report.totals.total_tokens)),
+                ("in_tok", &format_tokens_compact(report.totals.input_tokens)),
+                (
+                    "out_tok",
+                    &format_tokens_compact(report.totals.output_tokens),
+                ),
+                (
+                    "cc",
+                    &format_tokens_compact(report.totals.cache_create_tokens),
+                ),
+                (
+                    "cr",
+                    &format_tokens_compact(report.totals.cache_read_tokens)
+                ),
+                (
+                    "hit",
+                    &format!("{:.1}", report.totals.prompt_cache_hit_ratio_pct),
+                ),
+                ("usd", &format!("{:.2}", report.totals.estimated_usd)),
+            ],
+        )
     )
     .into_diagnostic()?;
     if harness_filter.is_some() {
         writeln!(
             out,
-            "  {}h Window:      unavailable when --harness filter is active (run without --harness for cross-harness 5h window)",
-            report.rolling_window.window_hours,
+            "{}",
+            cli_tr_fmt(
+                "cli.agents.usage_window_unavail",
+                &[("hours", &report.rolling_window.window_hours.to_string())],
+            )
         )
         .into_diagnostic()?;
     } else {
         writeln!(
             out,
-            "  {}h Window:      {} tokens | ${:.2} | burn=${:.2}/h ({:.0} tok/min)",
-            report.rolling_window.window_hours,
-            format_tokens_compact(report.rolling_window.window_tokens),
-            report.rolling_window.window_usd,
-            report.rolling_window.burn_rate_usd_per_hour,
-            report.rolling_window.burn_rate_tokens_per_min
+            "{}",
+            cli_tr_fmt(
+                "cli.agents.usage_window",
+                &[
+                    ("hours", &report.rolling_window.window_hours.to_string()),
+                    (
+                        "tokens",
+                        &format_tokens_compact(report.rolling_window.window_tokens),
+                    ),
+                    ("usd", &format!("{:.2}", report.rolling_window.window_usd)),
+                    (
+                        "burn",
+                        &format!("{:.2}", report.rolling_window.burn_rate_usd_per_hour),
+                    ),
+                    (
+                        "rate",
+                        &format!("{:.0}", report.rolling_window.burn_rate_tokens_per_min),
+                    ),
+                ],
+            )
         )
         .into_diagnostic()?;
     }
-    writeln!(out, "  Statusline:     {}", report.statusline_compact).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.agents.usage_statusline",
+            &[("line", &report.statusline_compact)],
+        )
+    )
+    .into_diagnostic()?;
 
     if !report.by_harness.is_empty() {
         writeln!(out).into_diagnostic()?;
-        writeln!(out, "== By Harness ==").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.agents.usage_by_harness")).into_diagnostic()?;
         writeln!(
             out,
-            "  {:<14} {:>10} {:>10} {:>9} {:>10}  FILES",
-            "HARNESS", "TOKENS", "CACHE_HIT", "USD", "CACHE_RD"
+            "  {} {:>10} {:>10} {:>9} {:>10}  {}",
+            pad_display(cli_tr("cli.agents.usage_col_harness"), 14),
+            cli_tr("cli.agents.usage_col_tokens"),
+            cli_tr("cli.agents.usage_col_cache_hit"),
+            cli_tr("cli.agents.usage_col_usd"),
+            cli_tr("cli.agents.usage_col_cache_rd"),
+            cli_tr("cli.agents.usage_col_files"),
         )
         .into_diagnostic()?;
         for h in &report.by_harness {
@@ -637,7 +956,7 @@ fn write_usage_human(
                 h.totals.prompt_cache_hit_ratio_pct,
                 h.totals.estimated_usd,
                 format_tokens_compact(h.totals.cache_read_tokens),
-                h.file_count
+                format_number(h.file_count)
             )
             .into_diagnostic()?;
         }
@@ -645,7 +964,7 @@ fn write_usage_human(
 
     if !report.by_project.is_empty() {
         writeln!(out).into_diagnostic()?;
-        writeln!(out, "== Top Projects ==").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.agents.usage_top_projects")).into_diagnostic()?;
         for p in report.by_project.iter().take(15) {
             writeln!(
                 out,
@@ -663,19 +982,27 @@ fn write_usage_human(
         writeln!(out).into_diagnostic()?;
         writeln!(
             out,
-            "== MCP Context Bloat Alerts ({}) ==",
-            report.mcp_bloat_alerts.len()
+            "{}",
+            cli_tr_fmt(
+                "cli.agents.usage_bloat_header",
+                &[("count", &format_number(report.mcp_bloat_alerts.len()))],
+            )
         )
         .into_diagnostic()?;
         for alert in &report.mcp_bloat_alerts {
             writeln!(
                 out,
-                "  [BLOAT] {} session={} context={} cache_create={} — {}",
-                alert.harness_id,
-                alert.session_id,
-                alert.context_tokens,
-                alert.cache_create_tokens,
-                alert.reason
+                "{}",
+                cli_tr_fmt(
+                    "cli.agents.usage_bloat_line",
+                    &[
+                        ("harness", &alert.harness_id),
+                        ("session", &alert.session_id),
+                        ("ctx", &format_number(alert.context_tokens)),
+                        ("cc", &format_number(alert.cache_create_tokens)),
+                        ("reason", &alert.reason),
+                    ],
+                )
             )
             .into_diagnostic()?;
         }
@@ -686,11 +1013,11 @@ fn write_usage_human(
 
 async fn run_flight(
     args: AgentsFlightArgs,
+    json: bool,
     confirm: &ConfirmPolicy,
     backend: &Arc<dyn CoreBackend>,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
-    let json = args.json;
     match args.command {
         None => run_flight_list(25, json, backend, out).await,
         Some(AgentsFlightSubcommand::List { limit }) => {
@@ -723,7 +1050,15 @@ async fn run_flight_list(
             CoreEvent::AgentFlightSessionsReady(s) => Some(s),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit AgentFlightSessionsReady event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "AgentFlightSessionsReady")],
+                )
+            )
+        })?;
 
     if json {
         return write_json(out, &sessions);
@@ -744,15 +1079,16 @@ async fn run_flight_rewind(
 ) -> miette::Result<()> {
     if !dry_run && !yes {
         let term_note = if terminate {
-            " and terminate agent subtree"
+            cli_tr("cli.agents.flight_terminate_note")
         } else {
             ""
         };
-        let prompt = format!(
-            "Rewind Agent Flight session '{session_id}' (restore checkpointed files{term_note})?"
+        let prompt = cli_tr_fmt(
+            "cli.agents.flight_rewind_prompt",
+            &[("session_id", &session_id), ("term_note", term_note)],
         );
         if !confirm.confirm_action(&prompt, "agents flight rewind")? {
-            return Err(miette!("agent flight rewind aborted by user"));
+            return Err(CliExitError::cancelled(cli_tr("cli.agents.flight_rewind_aborted")).into());
         }
     }
 
@@ -771,7 +1107,15 @@ async fn run_flight_rewind(
             CoreEvent::AgentFlightRewound(r) => Some(*r),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit AgentFlightRewound event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "AgentFlightRewound")],
+                )
+            )
+        })?;
 
     if json {
         return write_json(out, &report);
@@ -783,15 +1127,29 @@ fn write_flight_sessions_human(
     out: &mut dyn Write,
     sessions: &[AgentFlightSessionSummary],
 ) -> miette::Result<()> {
-    writeln!(out, "Agent Flight Recorder Sessions ({})", sessions.len()).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.agents.flight_sessions_header",
+            &[("count", &format_number(sessions.len()))],
+        )
+    )
+    .into_diagnostic()?;
     if sessions.is_empty() {
-        writeln!(out, "(no recorded high-autonomy flight sessions)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.agents.flight_sessions_empty")).into_diagnostic()?;
         return Ok(());
     }
     writeln!(
         out,
-        "  {:<32} {:>7} {:<10} {:<12} {:>6} {:>10}  CWD",
-        "SESSION_ID", "PID", "HARNESS", "STATUS", "FILES", "DISK_WR"
+        "  {} {:>7} {} {} {:>6} {:>10}  {}",
+        pad_display(cli_tr("cli.agents.flight_col_session"), 32),
+        cli_tr("cli.agents.flight_col_pid"),
+        pad_display(cli_tr("cli.agents.flight_col_harness"), 10),
+        pad_display(cli_tr("cli.agents.flight_col_status"), 12),
+        cli_tr("cli.agents.flight_col_files"),
+        cli_tr("cli.agents.flight_col_disk_wr"),
+        cli_tr("cli.agents.flight_col_cwd"),
     )
     .into_diagnostic()?;
     for s in sessions {
@@ -807,13 +1165,21 @@ fn write_flight_sessions_human(
             s.pid,
             pad_display(&s.harness_id, 10),
             pad_display(&s.status, 12),
-            s.checkpoint_file_count,
+            format_number(s.checkpoint_file_count),
             format_bytes(s.disk_written_bytes),
             cwd
         )
         .into_diagnostic()?;
         if !s.autonomy_flags.is_empty() {
-            writeln!(out, "    flags: {}", s.autonomy_flags.join(" ")).into_diagnostic()?;
+            writeln!(
+                out,
+                "{}",
+                cli_tr_fmt(
+                    "cli.agents.flight_flags_line",
+                    &[("flags", &s.autonomy_flags.join(" "))],
+                )
+            )
+            .into_diagnostic()?;
         }
     }
     Ok(())
@@ -823,22 +1189,65 @@ fn write_flight_rewind_human(
     out: &mut dyn Write,
     report: &FlightRewindReport,
 ) -> miette::Result<()> {
+    let dry_run_label = cli_tr(if report.dry_run {
+        "cli.common.yes"
+    } else {
+        "cli.common.no"
+    });
+    let term_label = cli_tr(if report.terminated_agent {
+        "cli.common.yes"
+    } else {
+        "cli.common.no"
+    });
     writeln!(
         out,
-        "Agent Flight Rewind (session: {}, dry_run: {}, terminated_agent: {})",
-        report.session_id, report.dry_run, report.terminated_agent
+        "{}",
+        cli_tr_fmt(
+            "cli.agents.flight_rewind_header",
+            &[
+                ("session_id", &report.session_id),
+                ("dry_run", dry_run_label),
+                ("terminated", term_label),
+            ],
+        )
     )
     .into_diagnostic()?;
-    writeln!(out, "  Restored files: {}", report.restored_count).into_diagnostic()?;
-    writeln!(out, "  Skipped/blocked: {}", report.skipped_count).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.agents.flight_restored_files",
+            &[("count", &format_number(report.restored_count))],
+        )
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.agents.flight_skipped_files",
+            &[("count", &format_number(report.skipped_count))],
+        )
+    )
+    .into_diagnostic()?;
     for path in &report.restored_paths {
         writeln!(out, "  + {}", path.display()).into_diagnostic()?;
     }
     for blocked in &report.blocked_paths {
-        writeln!(out, "  ! blocked: {blocked}").into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.agents.flight_blocked_line", &[("path", blocked)])
+        )
+        .into_diagnostic()?;
     }
     for note in &report.notes {
-        writeln!(out, "  note: {note}").into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.agents.flight_note_line", &[("note", note)])
+        )
+        .into_diagnostic()?;
     }
     Ok(())
 }

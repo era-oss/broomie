@@ -1,7 +1,7 @@
-# Hướng dẫn MCP Server (41 Công cụ), `broomie-helper` & `secret-run` (`v1.0.0 GA`)
+# Hướng dẫn MCP Server (60 Công cụ), `broomie-helper` & `secret-run` (`v1.1.0 GA`)
 
 Tài liệu này mô tả 3 thành phần tích hợp chuyên biệt của Broomie trong môi trường tự động hóa AI và hệ thống đa người dùng:
-1. **`broomie mcp`** — Máy chủ Model Context Protocol (MCP) chỉ đọc tuyệt đối với **41 công cụ**.
+1. **`broomie mcp`** — Máy chủ Model Context Protocol (MCP) chỉ đọc tuyệt đối với **60 công cụ**.
 2. **`broomie-helper`** — Dịch vụ tối giản quyền tùy chọn 100% (cô lập hoàn toàn khỏi MCP).
 3. **`broomie secret-run`** — Trình bọc thực thi an toàn lấy khóa bí mật từ OS Keychain.
 
@@ -13,23 +13,77 @@ Chạy `broomie mcp` để khởi động máy chủ JSON-RPC 2.0 qua stdio (`MC
 
 ### Bảo chứng Cô lập & An toàn
 
-- **Đúng 41 công cụ chỉ đọc**: Mọi công cụ trả về từ `tools/list` đều gắn `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`, và `additionalProperties: false`.
+- **Đúng 60 công cụ chỉ đọc**: Mọi công cụ trả về từ `tools/list` đều gắn `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`, và `additionalProperties: false`.
 - **Không phụ thuộc `broomie-helper`**: `crates/broomie-mcp/Cargo.toml` có **0** phụ thuộc vào `broomie-helper`; máy chủ MCP không bao giờ kết nối IPC tới `broomie-helper` hay daemon `broomie`.
 - **0 Byte Ghi lên Đĩa**: Chạy trên `RealCoreBackend::new_read_only_with_paths` (`read_only == true`). Không tạo hay sửa `telemetry.db`, `operations.log`, `quarantine/`, hoặc `proposal.key`.
 - **Kiểm soát Nghiêm ngặt Đầu vào**: Mọi tham số sai kiểu, ngoài giới hạn phân trang (`limit`/`offset`) hoặc trường thừa đều bị từ chối với mã lỗi JSON-RPC `-32602` (`InvalidParams`). Không bao giờ cho phép `verify_live` hoặc `probe_live_schemas: true`.
 
-### Danh mục 41 Công cụ MCP Chỉ đọc
+### Danh mục 60 Công cụ MCP Chỉ đọc
 
-| Nhóm chức năng | Tên Công cụ (`tools/list`) |
-| :--- | :--- |
-| **Sức khỏe & Telemetry (7)** | `broomie_system_health`, `broomie_smart_care`, `broomie_smart_care_context`, `broomie_space_reclaimed_analytics`, `broomie_sample_process_bandwidth`, `broomie_sample_deep_sensors`, `broomie_profile_boot_time` |
-| **Dọn dẹp, Quy tắc & Đề xuất (5)** | `broomie_scan_junk`, `broomie_junk_report`, `broomie_plan_cleanup`, **`broomie_propose_cleanup_plan`**, `broomie_lint_cleanerml` |
-| **Tối ưu & Phân tích Lưu trữ (7)** | `scan_optimizations`, `find_large_files`, `scan_media_duplicates`, `scan_broken_files`, `broomie_volume_space_breakdown`, `broomie_cloud_storage_summary`, `broomie_diff_disk_snapshots` |
-| **Gói & Khóa Tệp (2)** | `broomie_package_disk_ownership`, **`broomie_file_locks`** |
-| **Coding Agents & Dev (6)** | `broomie_list_agents`, `broomie_scan_agent_storage`, `broomie_list_ai_models`, `broomie_list_git_worktrees`, `broomie_dev_infra_summary`, **`broomie_agent_usage_summary`** |
-| **Ứng dụng, Bảo mật & Mạng (8)** | `broomie_list_browser_extensions`, `broomie_list_install_traces`, `broomie_plan_universal_upgrade`, `broomie_export_machine_bundle`, `broomie_audit_persistence`, `broomie_audit_secret_hygiene`, `broomie_audit_permissions`, **`broomie_mcp_security_audit`** |
-| **Mạng & Kho Cách ly (2)** | **`broomie_network_timeline_summary`**, **`broomie_quarantine_list`** *(chỉ liệt kê siêu dữ liệu, không giải mã `.bqv`)* |
-| **Khám phá Khôi phục (4)** | `broomie_list_trash`, `broomie_list_snapshots`, `broomie_list_vault_entries`, `broomie_search_lost_partitions` |
+41 công cụ gốc vẫn tương thích 100%. Bốn công cụ cũ không tiền tố (`find_large_files`, `scan_optimizations`, `scan_media_duplicates`, `scan_broken_files`) giữ nguyên tên chuẩn trong `tools/list` và cũng chấp nhận alias có tiền tố `broomie_` (`broomie_find_large_files`, `broomie_scan_optimizations`, `broomie_scan_media_duplicates`, `broomie_scan_broken_files`) trong `tools/call`:
+
+| # | Tên Công cụ | Nhóm | Mô tả & Giới hạn |
+|---:| :--- | :--- | :--- |
+| 1 | `broomie_system_health` | Sức khỏe & Telemetry | Hồ sơ nền tảng, telemetry CPU/RAM/swap/đĩa/mạng/nhiệt độ, cảnh báo ngưỡng sức khỏe, thông tin ẩn dung lượng đĩa, phần cứng/S.M.A.R.T. dự đoán, socket tiến trình, Sentinel, autostart. |
+| 2 | `broomie_smart_care` | Sức khỏe & Telemetry | Đánh giá Smart Care chỉ đọc (mục `Safe`, tối ưu hóa, bất thường agent, `SystemHealthScore`). |
+| 3 | `broomie_smart_care_context` | Sức khỏe & Telemetry | Đánh giá pin, giờ yên tĩnh, coding agent đang hoạt động và cảnh báo ổ đĩa gần đầy (`policy_override` tùy chọn). |
+| 4 | `broomie_space_reclaimed_analytics` | Sức khỏe & Telemetry | Tổng hợp dung lượng thu hồi theo ngày và theo từng bộ dọn (`days`: `1..=365`, mặc định `30`). |
+| 5 | `broomie_sample_process_bandwidth` | Sức khỏe & Telemetry | Băng thông theo tiến trình và theo host không cần driver (`top`: `1..=100`, mặc định `15`; `enable_packet_probe: false`). |
+| 6 | `broomie_sample_deep_sensors` | Sức khỏe & Telemetry | Cảm biến rootless Apple Silicon, PSI stall Linux, telemetry GPU/VRAM & NPU. |
+| 7 | `broomie_profile_boot_time` | Sức khỏe & Telemetry | Các pha khởi động firmware/loader/kernel/userspace, dịch vụ chậm nhất & đường dẫn tới hạn. |
+| 8 | `broomie_smart_story` | Sức khỏe & Telemetry | Diễn giải sức khỏe S.M.A.R.T. bằng ngôn ngữ đơn giản & chẩn đoán nhiệt (`device_id` tùy chọn, `run_benchmark: false`). |
+| 9 | `broomie_backup_health` | Sức khỏe & Telemetry | Kiểm kê nhà cung cấp backup chỉ đọc, độ mới, khóa cũ và báo cáo mức sẵn sàng (`BackupHealthReport`). |
+| 10 | `broomie_scan_junk` | Dọn dẹp & Quy tắc | Quét rác chỉ đọc (`profile`: `quick\|dev\|deep\|privacy`; `limit`: `1..=1000`, `offset`: `>= 0`). |
+| 11 | `broomie_junk_report` | Dọn dẹp & Quy tắc | Junk Radar: các tác nhân ghi đĩa nhiều nhất & tăng trưởng thư mục nóng (`since`: `24h\|7d\|30d`; `limit`/`offset`). |
+| 12 | `broomie_plan_cleanup` | Dọn dẹp & Quy tắc | `CleanupPlan` SHA-256 xác định (`profile`: `quick\|deep\|dev\|privacy`; `deletion_mode`: chỉ `trash\|dry_run`). |
+| 13 | `broomie_propose_cleanup_plan` | Dọn dẹp & Quy tắc | `SignedCleanupProposal` chỉ đọc (`profile`: `quick\|deep\|dev\|privacy`, chỉ `trash\|dry_run`, `persisted: false`, `uri_resolvable: false`, `handoff_mode: "file"`, không bao giờ tạo `proposal.key`). |
+| 14 | `broomie_lint_cleanerml` | Dọn dẹp & Quy tắc | Bộ phân tích & kiểm lỗi an toàn XML CleanerML tĩnh (`xml` <= `256 KiB`, không ghi đĩa). |
+| 15 | `scan_optimizations` | Dọn dẹp & Quy tắc | Phát hiện tối ưu hệ thống/lưu trữ theo host (`alias`: `broomie_scan_optimizations`). |
+| 16 | `find_large_files` | Đĩa & Đám mây | Tệp lớn & tùy chọn cũ (`min_size_mb`, `min_age_days`, `top`: `1..=200`; `alias`: `broomie_find_large_files`). |
+| 17 | `scan_media_duplicates` | Đĩa & Đám mây | Quét trùng ảnh/âm thanh/video theo cảm nhận (`max_hamming_distance`: `0..=16`, `include_video`, `limit`/`offset`, `total`/`has_more`; `alias`: `broomie_scan_media_duplicates`). |
+| 18 | `scan_broken_files` | Đĩa & Đám mây | Tệp hỏng cấu trúc PNG/JPEG/ZIP/PDF & sai lệch magic-byte phần mở rộng (`limit`/`offset`, `total`/`has_more`; `alias`: `broomie_scan_broken_files`). |
+| 19 | `broomie_scan_disk_tree` | Đĩa & Đám mây | Đo kích thước cây thư mục đệ quy chỉ đọc (`root` tùy chọn, `max_depth`: `1..=64`, mặc định `4`, stream tiến độ). |
+| 20 | `broomie_find_exact_duplicates` | Đĩa & Đám mây | Nhóm trùng lặp chính xác theo hash nội dung BLAKE3 (`root` tùy chọn, `min_bytes`, `limit`/`offset`, `total`/`has_more`). |
+| 21 | `broomie_volume_space_breakdown` | Đĩa & Đám mây | Tổng/đã dùng/khả dụng/có thể thanh tẩy, snapshot APFS/sibling, đối soát không gian ẩn, qgroup Btrfs. |
+| 22 | `broomie_cloud_storage_summary` | Đĩa & Đám mây | Byte/đếm đã hydrate & placeholder dataless trên iCloud, Dropbox, OneDrive, Google Drive. |
+| 23 | `broomie_diff_disk_snapshots` | Đĩa & Đám mây | Liệt kê snapshot đã lưu hoặc diff `before_id`/`after_id`/thư mục trực tiếp (`limit`/`max_entries`: `1..=200`). |
+| 24 | `broomie_package_disk_ownership` | Đĩa & Đám mây | Ánh xạ tệp dưới `root` sang gói OS sở hữu (`pacman`/`dpkg`/`rpm`) so với chưa đóng gói (`max_files`: `1..=50000`). |
+| 25 | `broomie_causal_forensics` | Đĩa & Đám mây | Đồ thị tương quan pháp chứng nhân quả chỉ đọc trên tăng trưởng lưu trữ, tiến trình & sự kiện (`since_hours`: `1..=720`, mặc định `24`). |
+| 26 | `broomie_list_agents` | Coding Agents | Liệt kê 40+ cây tiến trình harness coding agent (`anomalies_only`, `limit`/`offset`). |
+| 27 | `broomie_agent_usage_summary` | Coding Agents | Tóm tắt token `ccusage`, tỷ lệ hit prompt-cache, burn-rate 5h & USD chỉ đọc mà không ghi offset. |
+| 28 | `broomie_scan_agent_storage` | Coding Agents | Dấu chân lưu trữ coding agent (Cursor, Claude, Cline, Roo) & khuyến nghị dọn dẹp. |
+| 29 | `broomie_agent_flight_sessions` | Coding Agents | Tóm tắt phiên flight-recorder của AI agent chỉ đọc (`limit`: `1..=500`, `offset`, `total`/`has_more`). |
+| 30 | `broomie_agent_quotas` | Coding Agents | Đánh giá chỉ đọc hạn ngạch lưu trữ & tiến trình AI agent đã cấu hình (`EvaluateAgentQuotas`). |
+| 31 | `broomie_list_ai_models` | Coding Agents | Trọng số LLM cục bộ (Ollama, HuggingFace, LM Studio, llama.cpp, vLLM), blob mồ côi & trùng (`limit`/`offset`). |
+| 32 | `broomie_gguf_vram_advisor` | Coding Agents | Đánh giá chỉ đọc mức phù hợp RAM/VRAM cho mô hình GGUF/AI cục bộ (`AssessAiModelsVramFit`). |
+| 33 | `broomie_list_git_worktrees` | Coding Agents | Worktree Git mồ côi & phình `.git/objects` dưới `roots` (`limit`/`offset`, `total`/`has_more`). |
+| 34 | `broomie_dev_infra_summary` | Coding Agents | Xcode/simulator, Android/Gradle, toolchain store, container & dung lượng VM. |
+| 35 | `broomie_list_apps` | Ứng dụng, Mạng & Khóa | Kiểm kê ứng dụng đã cài và kích thước (`limit`/`offset`, `total`/`has_more`). |
+| 36 | `broomie_list_browser_extensions` | Ứng dụng, Mạng & Khóa | Tiện ích trình duyệt đã cài + cờ rủi ro quyền (`include_domains`, `limit`/`offset`/`total`/`has_more` trên tiện ích & domain). |
+| 37 | `broomie_list_install_traces` | Ứng dụng, Mạng & Khóa | Bản ghi vết hệ thống tệp trước/sau cài đặt đã lưu (`limit`: `1..=200`, `offset`, `total`/`has_more`). |
+| 38 | `broomie_plan_universal_upgrade` | Ứng dụng, Mạng & Khóa | Xem trước nâng cấp phổ quát tôn trọng `managers`, `pinned_packages` & `min_release_age_days`. |
+| 39 | `broomie_export_machine_bundle` | Ứng dụng, Mạng & Khóa | `MachineBundle` JSON khai báo trả về trong phản hồi mà không ghi đĩa. |
+| 40 | `broomie_file_locks` | Ứng dụng, Mạng & Khóa | Kiểm tra File Locksmith không gian người dùng cho `target_paths` (`1..=256` đường dẫn; không bao giờ kết nối `broomie-helper`). |
+| 41 | `broomie_network_timeline_summary` | Ứng dụng, Mạng & Khóa | Tổng hợp Network Time Machine & cảnh báo bất thường (`since_hours`: `1..=720`, `bucket_secs`: `60..=86400`). |
+| 42 | `broomie_audit_persistence` | Bảo mật & Cách ly | Kiểm toán persistence OS cục bộ & tin cậy chữ ký mã/chủ sở hữu gói (`limit`/`offset`, `total`/`has_more`; không bao giờ gọi VirusTotal). |
+| 43 | `broomie_audit_secret_hygiene` | Bảo mật & Cách ly | Kiểm toán bí mật đã che & quyền SSH yếu (`max_files`: `1..=2000`, `limit`/`offset`, `total`/`has_more`; `verify_live` không bao giờ được phép). |
+| 44 | `broomie_audit_permissions` | Bảo mật & Cách ly | Kiểm toán quyền riêng tư OS (`limit`/`offset`, `total`/`has_more`; TCC, ConsentStore, Flatpak overrides). |
+| 45 | `broomie_mcp_security_audit` | Bảo mật & Cách ly | Kiểm toán offline pinning BLAKE3 MCP, prompt-injection/steganography & toxic-flow (`probe_live_schemas: false`). |
+| 46 | `broomie_mcp_firewall` | Bảo mật & Cách ly | Báo cáo drift tiến trình/cấu hình MCP runtime & cảnh báo firewall (`SampleMcpFirewall`). |
+| 47 | `broomie_helper_status` | Bảo mật & Cách ly | Trạng thái opt-in helper chỉ đọc (`mcp_isolated: true, connected: false`; không bao giờ kết nối `broomie-helper`). |
+| 48 | `broomie_list_audit_logs` | Bảo mật & Cách ly | Bản ghi kiểm toán dọn dẹp/an toàn chỉ đọc từ `telemetry.db` (`limit`/`offset`, `total`/`has_more`). |
+| 49 | `broomie_verify_audit_chain` | Bảo mật & Cách ly | Báo cáo xác minh chuỗi kiểm toán chống giả mạo mật mã (`VerifyAuditChain`). |
+| 50 | `broomie_quarantine_list` | Bảo mật & Cách ly | Chỉ siêu dữ liệu kho cách ly (`status_filter`, `limit`: `1..=500`, `offset`, `total`/`has_more`; không bao giờ giải mã `.bqv`). |
+| 51 | `broomie_list_trash` | Khám phá Khôi phục | Mục Thùng rác OS / Recycle Bin + phiên Broomie có thể hoàn tác (`limit`: `1..=1000`, `offset`). |
+| 52 | `broomie_list_snapshots` | Khám phá Khôi phục | Snapshot CoW/shadow phát hiện được (Btrfs, ZFS, APFS, VSS, phân trang). |
+| 53 | `broomie_list_vault_entries` | Khám phá Khôi phục | Mục CoW Recovery Vault & siêu dữ liệu hết hạn (`limit`: `1..=500`, `offset`, `total`/`has_more`). |
+| 54 | `broomie_search_lost_partitions` | Khám phá Khôi phục | Phát hiện chữ ký GPT, backup GPT, MBR & boot-sector chỉ đọc (`source_path` bắt buộc). |
+| 55 | `broomie_forecast_disk` | Sức khỏe & Telemetry | ETA cạn đĩa dự đoán (Theil-Sen + EWMA), độ tin cậy, thủ phạm Junk Radar & tác động Buy +N Days (`mount`, `lookback_days`: `1..=365`). |
+| 56 | `broomie_pool_health` | Sức khỏe & Telemetry | Trạng thái pool ZFS & Btrfs chỉ đọc, dung lượng, tuổi scrub, bộ đếm lỗi, thống kê ARC & khuyến nghị lưu giữ snapshot (`InspectStoragePools`). |
+| 57 | `broomie_fleet_status` | Homelab & Chính sách | Trạng thái fleet homelab SSH không cổng chỉ đọc trên các mục tiêu đã cấu hình (`inventory_path`, `tag`). |
+| 58 | `broomie_policy_validate` | Homelab & Chính sách | Trình kiểm tra Policy-as-Code không bí mật (`policy.toml` / `.broomie.toml`) (`path` bắt buộc, `repo_root` tùy chọn). |
+| 59 | `broomie_nix_gcroots` | Coding Agents | Gán pin GC-root chỉ đọc `/nix/var/nix/gcroots/auto` (`.direnv`, `.devenv`, `.devbox`, `lorri`, `result`) & kích thước store. |
+| 60 | `broomie_list_policy_envelopes` | Homelab & Chính sách | Trình kiểm tra chỉ đọc các envelope chính sách Hai tầng đã ký cục bộ, xác minh Ed25519/hết hạn/thu hồi, danh mục cho phép & ngân sách thu hồi hàng ngày. |
 
 ### Quy trình Bàn giao Đề xuất Ký (`broomie_propose_cleanup_plan`)
 

@@ -187,11 +187,19 @@ async fn f02_cloud_dehydrator_and_summary_scan_synthetic_roots() {
         .expect("Dropbox summary");
     // .dropbox.cache must NOT be double-counted as a hydrated user file
     assert_eq!(dropbox_sum.hydrated_files, 1);
+    #[cfg(unix)]
+    let alloc_len = |p: &std::path::Path| -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(p)
+            .expect("meta")
+            .blocks()
+            .saturating_mul(512)
+    };
+    #[cfg(not(unix))]
+    let alloc_len =
+        |p: &std::path::Path| -> u64 { std::fs::symlink_metadata(p).expect("meta").len() };
     assert_eq!(dropbox_sum.hydrated_bytes, b"user-synced-file".len() as u64);
-    assert_eq!(
-        dropbox_sum.cache_bytes,
-        b"dropbox-internal-cache-data".len() as u64
-    );
+    assert_eq!(dropbox_sum.cache_bytes, alloc_len(&dropbox_cache));
 
     // 2. macOS scan emits CloudDehydrate for aged >=10 MiB files + FileDelete for internal caches
     let mac_profile = fake_profile(
@@ -718,7 +726,19 @@ async fn f14_modern_browser_rules_cookies_and_domain_storage_inspector() {
     assert!(gh.is_suggested_login);
     assert_eq!(gh.cookie_count, 2); // Edge + Zen
     assert_eq!(gh.history_count, 1);
-    assert_eq!(gh.indexed_db_bytes, b"github-idb-bytes".len() as u64);
+    #[cfg(unix)]
+    let expected_gh_idb = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(
+            chrome_profile.join("IndexedDB/https_github.com_0.indexeddb.leveldb/000001.ldb"),
+        )
+        .expect("meta")
+        .blocks()
+        .saturating_mul(512)
+    };
+    #[cfg(not(unix))]
+    let expected_gh_idb = b"github-idb-bytes".len() as u64;
+    assert_eq!(gh.indexed_db_bytes, expected_gh_idb);
     assert_eq!(gh.total_bytes, gh.indexed_db_bytes);
     assert_eq!(gh.browsers, vec!["Chrome", "Edge", "Zen"]);
 
@@ -766,11 +786,26 @@ async fn f14_modern_browser_rules_cookies_and_domain_storage_inspector() {
         .find(|e| e.domain == "notion.so")
         .expect("notion.so entry");
     assert!(notion.is_suggested_login);
-    assert_eq!(notion.local_storage_bytes, b"notion-ls".len() as u64);
-    assert_eq!(notion.indexed_db_bytes, b"notion-idb".len() as u64);
+    #[cfg(unix)]
+    let alloc_len = |p: &std::path::Path| -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(p)
+            .expect("meta")
+            .blocks()
+            .saturating_mul(512)
+    };
+    #[cfg(not(unix))]
+    let alloc_len =
+        |p: &std::path::Path| -> u64 { std::fs::symlink_metadata(p).expect("meta").len() };
+    let expected_notion_ls =
+        alloc_len(&zen_profile.join("storage/default/https+++notion.so/ls/data.sqlite"));
+    let expected_notion_idb =
+        alloc_len(&zen_profile.join("storage/default/https+++notion.so/idb/data.sqlite"));
+    assert_eq!(notion.local_storage_bytes, expected_notion_ls);
+    assert_eq!(notion.indexed_db_bytes, expected_notion_idb);
     assert_eq!(
         notion.total_bytes,
-        (b"notion-ls".len() + b"notion-idb".len()) as u64
+        expected_notion_ls.saturating_add(expected_notion_idb)
     );
 
     // Verify DomainPrune on Network/Cookies preserves allowlisted github.com and removes tracker

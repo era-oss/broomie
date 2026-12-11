@@ -1,8 +1,28 @@
 //! Error Logs view: severity filters, search status, full-width scrollable entries, and a
 //! spacious Diagnostic Detail modal with full message, structured details, and Markdown Bug Report.
 
-use broomie_core::{DiagnosticEntry, Language, format_bug_report_with_env, redact_diagnostic_text};
-use broomie_i18n::{tr, tr_fmt};
+use broomie_core::{
+    DiagnosticCategory, DiagnosticEntry, Language, format_bug_report_with_env,
+    redact_diagnostic_text,
+};
+use broomie_i18n::{format_datetime_secs, format_time, tr, tr_fmt};
+
+fn diagnostic_category_label(lang: Language, category: DiagnosticCategory) -> &'static str {
+    match category {
+        DiagnosticCategory::General => tr(lang, "logs.cat.general"),
+        DiagnosticCategory::Ipc => tr(lang, "logs.cat.ipc"),
+        DiagnosticCategory::FsWalk => tr(lang, "logs.cat.fs_walk"),
+        DiagnosticCategory::TccPermission => tr(lang, "logs.cat.tcc_permission"),
+        DiagnosticCategory::CloudPlaceholder => tr(lang, "logs.cat.cloud_placeholder"),
+        DiagnosticCategory::Update => tr(lang, "logs.cat.update"),
+        DiagnosticCategory::Database => tr(lang, "logs.cat.database"),
+        DiagnosticCategory::Cleaner => tr(lang, "logs.cat.cleaner"),
+        DiagnosticCategory::Recovery => tr(lang, "logs.cat.recovery"),
+        DiagnosticCategory::Daemon => tr(lang, "logs.cat.daemon"),
+        DiagnosticCategory::Elevation => tr(lang, "logs.cat.elevation"),
+        DiagnosticCategory::Security => tr(lang, "logs.cat.security"),
+    }
+}
 use rune::{Cx, El, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, Collapsible, ControlSize, Dialog, ScrollBar, glyphs};
 
@@ -245,7 +265,7 @@ pub fn render<S: GuiHost>(
                 .child(origin_badge(theme, lang, entry))
                 .child(neutral_badge(
                     theme,
-                    tr(lang, &format!("logs.cat.{}", entry.category.as_str())),
+                    diagnostic_category_label(lang, entry.category),
                 ))
                 .child(
                     col()
@@ -263,7 +283,7 @@ pub fn render<S: GuiHost>(
                             text(format!(
                                 "{} • {}",
                                 entry.source,
-                                entry.timestamp.format("%Y-%m-%d %H:%M:%S UTC")
+                                format_datetime_secs(lang, entry.timestamp)
                             ))
                             .font(k.ty.small)
                             .color(k.c.text_muted)
@@ -344,7 +364,7 @@ fn mount_log_detail_modal<S: GuiHost>(
         &format_bug_report_with_env(entry, &state.profile, Some(&env)),
         true,
     );
-    let ts_utc = entry.timestamp.format("%Y-%m-%d %H:%M:%S UTC").to_string();
+    let ts_utc = format_datetime_secs(lang, entry.timestamp);
     let subtitle = format!("{} • {ts_utc}", entry.source);
 
     let summary_strip = row()
@@ -406,7 +426,7 @@ fn mount_log_detail_modal<S: GuiHost>(
         .child(kv_row(
             theme,
             tr(lang, "logs.field_category"),
-            tr(lang, &format!("logs.cat.{}", entry.category.as_str())),
+            diagnostic_category_label(lang, entry.category),
             false,
         ))
         .child(kv_row(
@@ -471,16 +491,8 @@ fn mount_log_detail_modal<S: GuiHost>(
         ));
     }
     if entry.occurrence_count > 1 {
-        let first_s = entry
-            .first_seen_at
-            .unwrap_or(entry.timestamp)
-            .format("%H:%M:%S")
-            .to_string();
-        let last_s = entry
-            .last_seen_at
-            .unwrap_or(entry.timestamp)
-            .format("%H:%M:%S")
-            .to_string();
+        let first_s = format_time(entry.first_seen_at.unwrap_or(entry.timestamp));
+        let last_s = format_time(entry.last_seen_at.unwrap_or(entry.timestamp));
         meta_card = meta_card.child(kv_row(
             theme,
             tr(lang, "logs.field_occurrences"),

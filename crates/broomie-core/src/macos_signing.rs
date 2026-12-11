@@ -619,9 +619,10 @@ mod platform_macos {
     use broomie_platform::StandardPaths;
 
     use super::*;
-    use crate::update::{atomic_swap_file_from_path, read_bounded_bytes};
+    use crate::update::read_bounded_bytes;
     use crate::update_install::{
-        read_bundle_identifier, swap_staged_app_bundle, validate_app_bundle,
+        read_bundle_identifier, swap_staged_app_bundle,
+        swap_standalone_binary_with_privileged_fallback, validate_app_bundle,
     };
 
     const SIGNING_CMD_TIMEOUT: Duration = Duration::from_secs(60);
@@ -955,19 +956,11 @@ mod platform_macos {
         // CRITICAL SECURITY INVARIANT: NEVER pass `-A` ("allow all applications") to `security import`.
         // Importing without `-A` keeps macOS Keychain ACL control protecting the private key.
         let kc_s = login_kc.to_string_lossy().into_owned();
+        let import_cmd = build_security_import_stdin_command(&p12_s, &kc_s, &import_pass)?;
         run_command_checked(
             "/usr/bin/security",
-            &[
-                "import",
-                p12_s.as_str(),
-                "-k",
-                kc_s.as_str(),
-                "-P",
-                import_pass.as_str(),
-                "-f",
-                "pkcs12",
-            ],
-            None,
+            &["-i"],
+            Some(import_cmd.as_bytes()),
             SIGNING_CMD_TIMEOUT,
         )?;
 
@@ -1263,13 +1256,15 @@ mod platform_macos {
             std::fs::copy(target, &staged_bin)?;
             std::fs::set_permissions(&staged_bin, std::fs::Permissions::from_mode(0o755))?;
             sign_standalone_binary_locally(&staged_bin, &ident, &identity)?;
-            if let Some(backup) = atomic_swap_file_from_path(&staged_bin, target)?
+            let (backup, used_priv) =
+                swap_standalone_binary_with_privileged_fallback(&staged_bin, target)?;
+            if let Some(backup) = backup
                 && let Err(err) = std::fs::remove_file(&backup)
             {
                 tracing::debug!(%err, path = %backup.display(), "failed removing backup after stabilization");
             }
             verify_standalone_signature(target)?;
-            false
+            used_priv
         } else {
             return Err(BroomieError::Other(format!(
                 "`{}` is neither a .app bundle nor a regular executable",
@@ -1411,6 +1406,24 @@ pub use platform_non_macos::{
     trust_local_signing_certificate_for_codesign, verify_bundle_signature,
     verify_standalone_signature,
 };
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn build_security_import_stdin_command(
+    p12_path: &str,
+    keychain_path: &str,
+    passphrase: &str,
+) -> Result<zeroize::Zeroizing<String>, BroomieError> {
+    for field in [p12_path, keychain_path, passphrase] {
+        if field.is_empty() || field.contains(['\0', '\r', '\n', '"', '\\']) {
+            return Err(BroomieError::Other(
+                "invalid character in macOS keychain import parameter".to_string(),
+            ));
+        }
+    }
+    Ok(zeroize::Zeroizing::new(format!(
+        "import \"{p12_path}\" -k \"{keychain_path}\" -P \"{passphrase}\" -f pkcs12\n"
+    )))
+}
 
 #[cfg(test)]
 #[allow(clippy::expect_used)]
@@ -1797,5 +1810,25 @@ TeamIdentifier=not set
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn security_import_stdin_command_never_exposes_passphrase_and_rejects_unsafe_chars() {
+        let cmd = build_security_import_stdin_command(
+            "/tmp/cert.p12",
+            "/Users/alice/Library/Keychains/login.keychain-db",
+            "deadbeef01234567",
+        )
+        .expect("valid security import stdin command");
+        assert!(cmd.starts_with("import \"/tmp/cert.p12\""));
+        assert!(cmd.contains("-P \"deadbeef01234567\""));
+        assert!(cmd.ends_with("-f pkcs12\n"));
+
+        assert!(
+            build_security_import_stdin_command("/tmp/bad\"path.p12", "/tmp/k", "abc").is_err()
+        );
+        assert!(
+            build_security_import_stdin_command("/tmp/cert.p12", "/tmp/k", "bad\npass").is_err()
+        );
     }
 }

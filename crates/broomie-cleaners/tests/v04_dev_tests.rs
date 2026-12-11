@@ -541,7 +541,17 @@ async fn f07_git_hygiene_orphaned_worktrees_bloat_and_dirty_project_guard() {
     assert_eq!(repo_info.branch.as_deref(), Some("main"));
     assert_eq!(repo_info.stash_count, 2);
     assert!(repo_info.loose_objects_estimate >= 260);
-    assert_eq!(repo_info.lfs_bytes, b"lfs-payload".len() as u64);
+    #[cfg(unix)]
+    let expected_lfs_bytes = {
+        use std::os::unix::fs::MetadataExt;
+        fs::symlink_metadata(repo_a.join(".git/lfs/objects/lfs1"))
+            .expect("lfs meta")
+            .blocks()
+            .saturating_mul(512)
+    };
+    #[cfg(not(unix))]
+    let expected_lfs_bytes = b"lfs-payload".len() as u64;
+    assert_eq!(repo_info.lfs_bytes, expected_lfs_bytes);
     assert!(repo_info.objects_bytes > 0);
     assert!(!repo_info.recommendations.is_empty());
     assert!(report.total_bloated_git_bytes > 0);

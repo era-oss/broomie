@@ -16,14 +16,14 @@
 //! - **Homebrew** (`.../Cellar/<formula>/...`): `brew upgrade <formula>` without a shell.
 //!
 //! No step ever interpolates untrusted data into a shell command line: every external program
-//! is invoked with an explicit argv, and the POSIX relaunch helper runs a constant script that
-//! receives its data as positional parameters.
+//! is invoked with an explicit argv, and post-exit replacement/relaunch uses the pure-Rust
+//! [`crate::update_handoff`] trampoline (`<staged> --apply-staged-update --manifest ...`).
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(feature = "self-update")]
+use std::time::Instant;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use broomie_platform::{OsKind, PlatformProfile, StandardPaths};
 use serde::{Deserialize, Serialize};
@@ -33,12 +33,15 @@ use crate::error::BroomieError;
 use crate::macos_signing::UpdateSigningOutcome;
 #[cfg(target_os = "macos")]
 use crate::macos_signing::{MacosSigningKind, UpdateSigningPlan};
+#[cfg(feature = "self-update")]
+use crate::update::parse_sha256_checksum;
+#[cfg(target_os = "macos")]
+use crate::update::run_bounded_binary_command;
 use crate::update::{
     InstallPackaging, ReleaseAsset, Sha256Hasher, UpdateApplyResult, UpdateCheckResult,
     UpdatePackage, atomic_swap_binary_with_rollback, atomic_swap_file_from_path,
     detect_install_packaging_with, extract_binary_from_archive_bytes, is_newer_version,
-    parse_sha256_checksum, read_bounded_bytes, run_bounded_binary_command, sha256_hex_matches,
-    strip_v_prefix, validate_https_url,
+    sha256_hex_matches, strip_v_prefix, validate_https_url,
 };
 
 /// Default `CFBundleIdentifier` of `Broomie.app` (see `scripts/release/package-macos-dmg.sh`).
@@ -48,8 +51,11 @@ pub const BROOMIE_BUNDLE_ID: &str = "dev.broomie.app";
 pub const MAX_SELF_UPDATE_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 
 const MAX_ARCHIVE_IN_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
+#[cfg(feature = "self-update")]
 const CHECKSUM_DOC_MAX_BYTES: usize = 1024 * 1024;
+#[cfg(feature = "self-update")]
 const DOWNLOAD_MAX_TIME_SECS: u64 = 1800;
+#[cfg(feature = "self-update")]
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(120);
 const HOMEBREW_UPGRADE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
@@ -708,6 +714,8 @@ pub struct UpdateInstallPlan {
     pub asset_name: String,
     pub asset_url: String,
     pub sha256_url: String,
+    #[serde(default)]
+    pub minisig_url: Option<String>,
     pub asset_size: Option<u64>,
 }
 
@@ -798,6 +806,7 @@ pub fn plan_update_install(
             asset_name: String::new(),
             asset_url: String::new(),
             sha256_url: String::new(),
+            minisig_url: None,
             asset_size: None,
         });
     }
@@ -886,11 +895,17 @@ pub fn plan_update_install(
         )));
     }
 
+    let minisig_url = crate::update_sig::select_minisig_url(&info.assets, &sha256_url, &asset_name);
+    if let Some(ref sig_u) = minisig_url {
+        validate_https_url(sig_u, "minisig")?;
+    }
+
     Ok(UpdateInstallPlan {
         method,
         asset_name,
         asset_url,
         sha256_url,
+        minisig_url,
         asset_size,
     })
 }
@@ -1055,56 +1070,148 @@ pub fn verify_download(
     Ok(())
 }
 
-fn curl_args(url: &str, max_time_secs: u64, max_bytes: u64) -> Vec<String> {
-    vec![
-        "-fsSL".to_string(),
-        "--proto".to_string(),
-        "=https".to_string(),
-        "--proto-redir".to_string(),
-        "=https".to_string(),
-        "--tlsv1.2".to_string(),
-        "--connect-timeout".to_string(),
-        "15".to_string(),
-        "--retry".to_string(),
-        "3".to_string(),
-        "--retry-delay".to_string(),
-        "2".to_string(),
-        "--globoff".to_string(),
-        "--max-time".to_string(),
-        max_time_secs.to_string(),
-        "--speed-limit".to_string(),
-        "1024".to_string(),
-        "--speed-time".to_string(),
-        "60".to_string(),
-        "--max-filesize".to_string(),
-        max_bytes.to_string(),
-        "-H".to_string(),
-        "User-Agent: broomie-self-update".to_string(),
-        "--".to_string(),
-        url.to_string(),
-    ]
+#[cfg(feature = "self-update")]
+struct HashingProgressWriter<'a, W: Write> {
+    inner: &'a mut W,
+    hasher: Sha256Hasher,
+    total_bytes: u64,
+    expected_size: Option<u64>,
+    last_emit: Option<Instant>,
+    on_progress: &'a mut dyn FnMut(UpdateProgress),
 }
 
-fn fetch_expected_sha256(sha256_url: &str, asset_name: &str) -> Result<String, BroomieError> {
+#[cfg(feature = "self-update")]
+impl<W: Write> Write for HashingProgressWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.write_all(buf)?;
+        self.hasher.update(buf);
+        self.total_bytes = self.total_bytes.saturating_add(buf.len() as u64);
+        if self
+            .last_emit
+            .is_none_or(|t| t.elapsed() >= PROGRESS_EMIT_INTERVAL)
+        {
+            self.last_emit = Some(Instant::now());
+            (self.on_progress)(UpdateProgress {
+                stage: UpdateStage::Downloading,
+                downloaded_bytes: self.total_bytes,
+                total_bytes: self.expected_size,
+                detail: String::new(),
+            });
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+#[cfg(feature = "self-update")]
+fn map_update_http_err(err: broomie_platform::http::HttpClientError) -> BroomieError {
+    match err {
+        broomie_platform::http::HttpClientError::Cancelled => BroomieError::Cancelled,
+        broomie_platform::http::HttpClientError::Io(io_err) => BroomieError::Io(io_err),
+        other => BroomieError::CommandFailed {
+            program: "http".to_string(),
+            reason: other.to_string(),
+        },
+    }
+}
+
+/// Builds hardened [`broomie_platform::http::HttpRequestOptions`] for self-update hops,
+/// pinning HTTPS, public-only SSRF, and explicit [`crate::update::ALLOWED_UPDATE_HOSTS`] redirects.
+#[cfg(feature = "http-client")]
+pub fn build_update_http_options(
+    url: &str,
+    max_response_bytes: u64,
+    user_agent: &str,
+) -> Result<broomie_platform::http::HttpRequestOptions, BroomieError> {
+    validate_https_url(url, "update")?;
+    let mut opts = broomie_platform::http::HttpRequestOptions::get(url);
+    opts.timeout = Duration::from_secs(30);
+    opts.connect_timeout = Some(Duration::from_secs(15));
+    opts.max_response_bytes = max_response_bytes;
+    opts.max_redirects = 5;
+    opts.https_only = true;
+    opts.ssrf_policy = broomie_platform::http::SsrfPolicy::public_only();
+    opts.allowed_redirect_hosts = Some(
+        crate::update::ALLOWED_UPDATE_HOSTS
+            .iter()
+            .map(|h| (*h).to_string())
+            .collect(),
+    );
+    opts.user_agent = Some(user_agent.to_string());
+    Ok(opts)
+}
+
+#[cfg(feature = "self-update")]
+fn fetch_expected_sha256_with_bytes(
+    sha256_url: &str,
+    asset_name: &str,
+) -> Result<(Vec<u8>, String), BroomieError> {
     validate_https_url(sha256_url, "sha256")?;
-    let args = curl_args(sha256_url, 30, CHECKSUM_DOC_MAX_BYTES as u64);
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let bytes = run_bounded_binary_command(
-        "curl",
-        &arg_refs,
-        Duration::from_secs(35),
-        CHECKSUM_DOC_MAX_BYTES,
+    let opts = build_update_http_options(
+        sha256_url,
+        CHECKSUM_DOC_MAX_BYTES as u64,
+        "broomie-self-update",
     )?;
-    let text = String::from_utf8_lossy(&bytes);
-    parse_sha256_checksum(&text, asset_name).ok_or_else(|| {
+
+    let cancel = CancellationToken::new();
+    let resp = broomie_platform::http::execute(&opts, &cancel).map_err(map_update_http_err)?;
+    if !(200..300).contains(&resp.status) {
+        return Err(BroomieError::CommandFailed {
+            program: "http".to_string(),
+            reason: format!("checksum fetch returned HTTP {}", resp.status),
+        });
+    }
+    let text = String::from_utf8_lossy(&resp.body);
+    let sha = parse_sha256_checksum(&text, asset_name).ok_or_else(|| {
         BroomieError::Other(format!(
             "checksum document at `{sha256_url}` has no valid SHA-256 digest for `{asset_name}`; refusing unverified update"
+        ))
+    })?;
+    Ok((resp.body, sha))
+}
+
+#[cfg(not(feature = "self-update"))]
+fn fetch_expected_sha256_with_bytes(
+    _sha256_url: &str,
+    _asset_name: &str,
+) -> Result<(Vec<u8>, String), BroomieError> {
+    Err(BroomieError::Other(
+        "self-update feature is disabled in read-only build".to_string(),
+    ))
+}
+
+#[cfg(feature = "self-update")]
+fn fetch_minisig_document(minisig_url: &str) -> Result<String, BroomieError> {
+    validate_https_url(minisig_url, "minisig")?;
+    let opts = build_update_http_options(minisig_url, 64 * 1024, "broomie-self-update")?;
+    let cancel = CancellationToken::new();
+    let resp = broomie_platform::http::execute(&opts, &cancel).map_err(map_update_http_err)?;
+    if !(200..300).contains(&resp.status) {
+        return Err(BroomieError::CommandFailed {
+            program: "http".to_string(),
+            reason: format!("Minisign signature fetch returned HTTP {}", resp.status),
+        });
+    }
+    String::from_utf8(resp.body).map_err(|err| {
+        BroomieError::Other(format!(
+            "Minisign signature document is not valid UTF-8: {err}"
         ))
     })
 }
 
-/// Streams `url` into `dest` via `curl` (HTTPS-only, allowlisted host), reporting progress and
+#[cfg(not(feature = "self-update"))]
+fn fetch_minisig_document(_minisig_url: &str) -> Result<String, BroomieError> {
+    Err(BroomieError::Other(
+        "self-update feature is disabled in read-only build".to_string(),
+    ))
+}
+
+/// Streams `url` into `dest` via pure-Rust HTTPS (`broomie_platform::http`), reporting progress and
 /// honoring `cancel`. Returns `(bytes, sha256_hex)` of what was written.
+#[cfg(feature = "self-update")]
 fn stream_download(
     url: &str,
     dest: &Path,
@@ -1113,122 +1220,28 @@ fn stream_download(
     on_progress: &mut dyn FnMut(UpdateProgress),
 ) -> Result<(u64, String), BroomieError> {
     validate_https_url(url, "asset")?;
-    let args = curl_args(url, DOWNLOAD_MAX_TIME_SECS, MAX_SELF_UPDATE_DOWNLOAD_BYTES);
-    let mut child = Command::new("curl")
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| BroomieError::CommandFailed {
-            program: "curl".to_string(),
-            reason: e.to_string(),
-        })?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| BroomieError::CommandFailed {
-            program: "curl".to_string(),
-            reason: "missing stdout pipe".to_string(),
-        })?;
-    let stderr = child.stderr.take();
+    let mut opts =
+        build_update_http_options(url, MAX_SELF_UPDATE_DOWNLOAD_BYTES, "broomie-self-update")?;
+    opts.timeout = Duration::from_secs(DOWNLOAD_MAX_TIME_SECS);
+
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(dest)?;
 
-    let done = AtomicBool::new(false);
-    let abort = AtomicBool::new(false);
-    let started = Instant::now();
-    let hard_timeout = Duration::from_secs(DOWNLOAD_MAX_TIME_SECS + 30);
-
-    let (copy_res, wait_res, stderr_bytes) = std::thread::scope(|scope| {
-        let err_handle = scope.spawn(move || read_bounded_bytes(stderr, 64 * 1024));
-        let done_ref = &done;
-        let abort_ref = &abort;
-        let child_ref = &mut child;
-        let watch_handle = scope.spawn(move || {
-            loop {
-                if cancel.is_cancelled()
-                    || abort_ref.load(Ordering::Acquire)
-                    || started.elapsed() >= hard_timeout
-                {
-                    if let Err(err) = child_ref.kill() {
-                        tracing::debug!(%err, "failed killing cancelled update download");
-                    }
-                    return child_ref.wait();
-                }
-                match child_ref.try_wait() {
-                    Ok(Some(status)) => return Ok(status),
-                    Ok(None) => {}
-                    Err(err) => return Err(err),
-                }
-                if done_ref.load(Ordering::Acquire) {
-                    if abort_ref.load(Ordering::Acquire)
-                        && let Err(err) = child_ref.kill()
-                    {
-                        tracing::debug!(%err, "failed killing aborted update download");
-                    }
-                    return child_ref.wait();
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        });
-
-        let mut last_emit: Option<Instant> = None;
-        let mut on_bytes = |bytes: u64| {
-            let due = last_emit.is_none_or(|t| t.elapsed() >= PROGRESS_EMIT_INTERVAL);
-            if due {
-                last_emit = Some(Instant::now());
-                on_progress(UpdateProgress {
-                    stage: UpdateStage::Downloading,
-                    downloaded_bytes: bytes,
-                    total_bytes: expected_size,
-                    detail: String::new(),
-                });
-            }
-        };
-        let copy_res = copy_hashing(
-            stdout,
-            &mut file,
-            MAX_SELF_UPDATE_DOWNLOAD_BYTES,
-            cancel,
-            &mut on_bytes,
-        );
-        if copy_res.is_err() {
-            // Abort reading (limit exceeded / cancelled / I/O error): have the watcher kill curl.
-            abort.store(true, Ordering::Release);
-        }
-        done.store(true, Ordering::Release);
-        let wait_res = watch_handle.join();
-        let (err_bytes, _) = err_handle.join().unwrap_or_default();
-        (copy_res, wait_res, err_bytes)
-    });
-
-    if cancel.is_cancelled() {
-        return Err(BroomieError::Cancelled);
-    }
-    let (bytes, digest) = copy_res?;
-    let status = match wait_res {
-        Ok(Ok(status)) => status,
-        Ok(Err(err)) => return Err(BroomieError::Io(err)),
-        Err(_) => {
-            return Err(BroomieError::Other(
-                "update download watcher thread panicked".to_string(),
-            ));
-        }
+    let mut writer = HashingProgressWriter {
+        inner: &mut file,
+        hasher: Sha256Hasher::new(),
+        total_bytes: 0,
+        expected_size,
+        last_emit: None,
+        on_progress,
     };
-    if !status.success() {
-        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
-        return Err(BroomieError::CommandFailed {
-            program: "curl".to_string(),
-            reason: if stderr.is_empty() {
-                format!("download failed with status {status}")
-            } else {
-                stderr
-            },
-        });
-    }
+
+    let summary = broomie_platform::http::stream_to_writer(&opts, &mut writer, cancel)
+        .map_err(map_update_http_err)?;
+    let bytes = summary.bytes_written;
+    let digest = writer.hasher.finalize_hex();
     file.sync_all()?;
     on_progress(UpdateProgress {
         stage: UpdateStage::Downloading,
@@ -1237,6 +1250,19 @@ fn stream_download(
         detail: String::new(),
     });
     Ok((bytes, digest))
+}
+
+#[cfg(not(feature = "self-update"))]
+fn stream_download(
+    _url: &str,
+    _dest: &Path,
+    _expected_size: Option<u64>,
+    _cancel: &CancellationToken,
+    _on_progress: &mut dyn FnMut(UpdateProgress),
+) -> Result<(u64, String), BroomieError> {
+    Err(BroomieError::Other(
+        "self-update feature is disabled in read-only build".to_string(),
+    ))
 }
 
 /// Returns `true` if `bytes` start with the ELF magic (`\x7FELF`), as AppImages do.
@@ -1294,12 +1320,27 @@ fn extract_update_io_details(err: &BroomieError) -> (Option<std::io::ErrorKind>,
 }
 
 /// Same as [`run_self_update`], invoking `pre_swap_hook` strictly **after** download,
-/// SHA-256 verification, and staging/signing succeed, immediately before modifying the live
-/// installed binary or `.app` bundle.
+/// Minisign signature + SHA-256 verification, and staging/signing succeed, immediately before
+/// modifying the live installed binary or `.app` bundle.
 pub fn run_self_update_with_pre_swap<F>(
     req: &SelfUpdateRequest<'_>,
     on_progress: &mut dyn FnMut(UpdateProgress),
     cancel: &CancellationToken,
+    pre_swap_hook: F,
+) -> Result<UpdateApplyResult, BroomieError>
+where
+    F: FnMut() -> Result<(), BroomieError>,
+{
+    run_self_update_with_options(req, on_progress, cancel, None, pre_swap_hook)
+}
+
+/// Full configurable variant of [`run_self_update_with_pre_swap`], accepting an explicit
+/// `minisig_pubkey_override` for local/offline signature verification E2E tests.
+pub fn run_self_update_with_options<F>(
+    req: &SelfUpdateRequest<'_>,
+    on_progress: &mut dyn FnMut(UpdateProgress),
+    cancel: &CancellationToken,
+    minisig_pubkey_override: Option<&broomie_platform::crypto_sign::MinisignPublicKey>,
     mut pre_swap_hook: F,
 ) -> Result<UpdateApplyResult, BroomieError>
 where
@@ -1360,26 +1401,55 @@ where
         return Ok(result);
     }
 
+    let minisig_url = plan.minisig_url.as_deref().ok_or_else(|| {
+        BroomieError::Other(format!(
+            "release v{} publishes no `SHA256SUMS.minisig` signature for `{}`; refusing unverified update",
+            req.info.latest_version, plan.asset_name
+        ))
+    })?;
+
     on_progress(UpdateProgress::stage(
         UpdateStage::Verifying,
-        format!("Fetching SHA-256 checksum for {}", plan.asset_name),
+        format!(
+            "Fetching SHA-256 checksum and Minisign signature for {}",
+            plan.asset_name
+        ),
     ));
-    let expected_sha = match fetch_expected_sha256(&plan.sha256_url, &plan.asset_name) {
-        Ok(sha) => sha,
+    let (checksum_doc_bytes, expected_sha) =
+        match fetch_expected_sha256_with_bytes(&plan.sha256_url, &plan.asset_name) {
+            Ok(res) => res,
+            Err(err) => {
+                let (io_kind, os_errno) = extract_update_io_details(&err);
+                tracing::warn!(
+                    target_triple = req.target_triple,
+                    method = ?plan.method,
+                    ?io_kind,
+                    os_errno,
+                    error_code = "UPDATE_VERIFY",
+                    %err,
+                    "failed fetching update SHA-256 checksum"
+                );
+                return Err(err);
+            }
+        };
+    let minisig_text = match fetch_minisig_document(minisig_url) {
+        Ok(sig) => sig,
         Err(err) => {
-            let (io_kind, os_errno) = extract_update_io_details(&err);
             tracing::warn!(
                 target_triple = req.target_triple,
                 method = ?plan.method,
-                ?io_kind,
-                os_errno,
-                error_code = "UPDATE_VERIFY",
+                error_code = "UPDATE_SIG",
                 %err,
-                "failed fetching update SHA-256 checksum"
+                "failed fetching update SHA256SUMS.minisig signature"
             );
             return Err(err);
         }
     };
+    crate::update_sig::verify_sha256sums_minisig(
+        &checksum_doc_bytes,
+        &minisig_text,
+        minisig_pubkey_override,
+    )?;
     if cancel.is_cancelled() {
         return Err(BroomieError::Cancelled);
     }
@@ -1705,38 +1775,31 @@ fn run_homebrew_upgrade(formula: &str, cancel: &CancellationToken) -> Result<(),
 // macOS `.app` bundle helpers (pure helpers are cross-platform so they stay unit-testable).
 // ---------------------------------------------------------------------------------------------
 
-fn xml_unescape(raw: &str) -> String {
-    raw.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
+/// Returns every string value associated with `key` in a binary or XML plist.
+pub fn plist_string_values_bytes(plist_bytes: &[u8], key: &str) -> Vec<String> {
+    let Ok(val) = broomie_platform::parse_plist_bytes(plist_bytes) else {
+        return Vec::new();
+    };
+    val.find_all_strings_for_key(key)
 }
 
 /// Returns every `<string>` value that directly follows `<key>{key}</key>` in an XML plist.
 pub fn plist_string_values(plist_xml: &str, key: &str) -> Vec<String> {
-    let needle = format!("<key>{key}</key>");
-    let mut out = Vec::new();
-    let mut rest = plist_xml;
-    while let Some(idx) = rest.find(&needle) {
-        rest = &rest[idx + needle.len()..];
-        let trimmed = rest.trim_start();
-        if let Some(after_open) = trimmed.strip_prefix("<string>")
-            && let Some(end) = after_open.find("</string>")
-        {
-            out.push(xml_unescape(&after_open[..end]));
-        }
-    }
-    out
+    plist_string_values_bytes(plist_xml.as_bytes(), key)
 }
 
-/// Parses the mount point from `hdiutil attach -plist` output (first `mount-point` entry).
-pub fn parse_hdiutil_mount_point(plist_xml: &str) -> Option<PathBuf> {
-    plist_string_values(plist_xml, "mount-point")
+/// Parses the mount point from `hdiutil attach -plist` bytes (first valid `mount-point` entry).
+pub fn parse_hdiutil_mount_point_bytes(plist_bytes: &[u8]) -> Option<PathBuf> {
+    plist_string_values_bytes(plist_bytes, "mount-point")
         .into_iter()
         .map(|s| s.trim().to_string())
         .find(|s| s.starts_with('/'))
         .map(PathBuf::from)
+}
+
+/// Parses the mount point from `hdiutil attach -plist` output (first `mount-point` entry).
+pub fn parse_hdiutil_mount_point(plist_xml: &str) -> Option<PathBuf> {
+    parse_hdiutil_mount_point_bytes(plist_xml.as_bytes())
 }
 
 /// Extracts `CFBundleIdentifier` from an XML `Info.plist`.
@@ -1747,15 +1810,19 @@ pub fn parse_bundle_identifier(info_plist_xml: &str) -> Option<String> {
         .find(|s| !s.is_empty())
 }
 
-/// Reads `CFBundleIdentifier` from `<bundle>/Contents/Info.plist` (XML plists only).
+/// Reads `CFBundleIdentifier` from `<bundle>/Contents/Info.plist` (binary `bplist00` or XML).
 pub fn read_bundle_identifier(bundle: &Path) -> Option<String> {
-    let plist = bundle.join("Contents").join("Info.plist");
-    let meta = std::fs::symlink_metadata(&plist).ok()?;
-    if !meta.file_type().is_file() || meta.len() > 1024 * 1024 {
+    let plist_path = bundle.join("Contents").join("Info.plist");
+    let meta = std::fs::symlink_metadata(&plist_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > 1024 * 1024 {
         return None;
     }
-    let raw = std::fs::read_to_string(plist).ok()?;
-    parse_bundle_identifier(&raw)
+    let parsed = broomie_platform::parse_plist_file(&plist_path).ok()?;
+    parsed
+        .get_str("CFBundleIdentifier")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
 }
 
 /// Locates the `*.app` bundle at the top level of `dir` (a mounted DMG), preferring
@@ -2047,6 +2114,23 @@ pub(crate) fn swap_staged_app_bundle(
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) fn swap_standalone_binary_with_privileged_fallback(
+    staged_bin: &Path,
+    target: &Path,
+) -> Result<(Option<PathBuf>, bool), BroomieError> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| BroomieError::Other("target binary has no parent directory".into()))?;
+    let writable = is_dir_writable(parent);
+    let (backup, used_priv) = swap_app_bundle_with_privileged_fallback(
+        writable,
+        || atomic_swap_file_from_path(staged_bin, target),
+        || swap_standalone_binary_privileged(staged_bin, target),
+    )?;
+    Ok((backup, used_priv))
+}
+
+#[cfg(target_os = "macos")]
 fn install_macos_dmg_with_options<F>(
     dmg: &Path,
     bundle: &Path,
@@ -2094,7 +2178,7 @@ where
         Duration::from_secs(180),
         4 * 1024 * 1024,
     )?;
-    let mount_point = parse_hdiutil_mount_point(&String::from_utf8_lossy(&plist))
+    let mount_point = parse_hdiutil_mount_point_bytes(&plist)
         .ok_or_else(|| BroomieError::Other("hdiutil attach returned no mount point".into()))?;
     let mount = DmgMount { mount_point };
     if cancel.is_cancelled() {
@@ -2178,6 +2262,14 @@ where
     crate::macos_signing::clear_macos_quarantine(bundle);
     crate::macos_signing::refresh_launch_services(bundle);
     crate::macos_signing::verify_bundle_signature(bundle)?;
+    #[cfg(feature = "mutating-engine")]
+    if let Err(err) =
+        crate::engine::tools_optimize::helper_service::helper_service_support::sync_installed_macos_helper_for_bundle(
+            bundle,
+        )
+    {
+        tracing::warn!(%err, bundle = %bundle.display(), "failed synchronizing installed macOS helper after bundle update");
+    }
     Ok((backup, signing_outcome, tcc_regrant_hint))
 }
 
@@ -2395,12 +2487,55 @@ fn swap_app_bundle_privileged(new_app: &Path, bundle: &Path) -> Result<(), Broom
     })
 }
 
-// ---------------------------------------------------------------------------------------------
-// Relaunch helper
-// ---------------------------------------------------------------------------------------------
+#[cfg(target_os = "macos")]
+fn swap_standalone_binary_privileged(staged_bin: &Path, target: &Path) -> Result<(), BroomieError> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| BroomieError::Other("target binary has no parent directory".into()))?;
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| BroomieError::Other("target binary has no file name".into()))?;
+    let suffix = unique_suffix();
+    let stage_target = parent.join(format!(".{name}.update-{suffix}"));
+    let backup = parent.join(format!(".{name}.old-{suffix}"));
+    let script = [
+        "on run argv",
+        "set srcBin to quoted form of (item 1 of argv)",
+        "set dstBin to quoted form of (item 2 of argv)",
+        "set stageBin to quoted form of (item 3 of argv)",
+        "set backupBin to quoted form of (item 4 of argv)",
+        "do shell script \"/usr/bin/install -m 0755 \" & srcBin & \" \" & stageBin & \" || { /bin/rm -f \" & stageBin & \"; exit 1; }; /bin/mv \" & dstBin & \" \" & backupBin & \" || { /bin/rm -f \" & stageBin & \"; exit 1; }; if /bin/mv \" & stageBin & \" \" & dstBin & \"; then /bin/rm -f \" & backupBin & \"; else /bin/mv \" & backupBin & \" \" & dstBin & \"; /bin/rm -f \" & stageBin & \"; exit 1; fi\" with prompt \"Broomie needs administrator access to update the binary.\" with administrator privileges",
+        "end run",
+    ];
+    let mut args: Vec<String> = Vec::new();
+    for line in script {
+        args.push("-e".to_string());
+        args.push(line.to_string());
+    }
+    args.push("--".to_string());
+    for p in [staged_bin, target, stage_target.as_path(), backup.as_path()] {
+        args.push(p.to_string_lossy().into_owned());
+    }
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_bounded_binary_command(
+        "/usr/bin/osascript",
+        &arg_refs,
+        Duration::from_secs(600),
+        64 * 1024,
+    )
+    .map(|_| ())
+    .map_err(|err| {
+        BroomieError::ElevationAuthFailed(format!(
+            "administrator authorization for updating {} failed: {err}",
+            target.display()
+        ))
+    })
+}
 
-/// Constant POSIX script: waits (max ~60s) for PID `$1` to exit, then `exec`s the remaining argv.
-pub const POSIX_RELAUNCH_SCRIPT: &str = "pid=\"$1\"; shift; n=0; while kill -0 \"$pid\" 2>/dev/null; do n=$((n+1)); [ \"$n\" -gt 600 ] && break; sleep 0.1; done; exec \"$@\"";
+// ---------------------------------------------------------------------------------------------
+// Pure-Rust Relaunch Handoff
+// ---------------------------------------------------------------------------------------------
 
 /// Builds the program + argv that relaunches Broomie after `result` (pure, testable).
 /// Returns `None` when there is nothing to relaunch.
@@ -2423,106 +2558,11 @@ pub fn relaunch_command_argv(result: &UpdateApplyResult, is_macos: bool) -> Opti
     }
 }
 
-/// Spawns a detached helper that waits for the current process to exit, then (Windows) runs
-/// any pending verified installer and relaunches the updated Broomie. The caller should quit
-/// right after this returns `Ok`.
+/// Spawns the detached pure-Rust trampoline (`<staged> --apply-staged-update --manifest ...`)
+/// that waits for the current process to exit, performs any OS-specific swap/MSI step, and
+/// launches the updated binary with a 3-second crash-rollback watchdog.
 pub fn spawn_relaunch_after_exit(result: &UpdateApplyResult) -> Result<(), BroomieError> {
-    let pid = std::process::id();
-    spawn_relaunch_impl(result, pid)
-}
-
-#[cfg(unix)]
-fn spawn_relaunch_impl(result: &UpdateApplyResult, pid: u32) -> Result<(), BroomieError> {
-    use std::os::unix::process::CommandExt;
-
-    let argv = relaunch_command_argv(result, cfg!(target_os = "macos"))
-        .ok_or_else(|| BroomieError::Other("no relaunch target recorded for update".into()))?;
-    let mut cmd = Command::new("/bin/sh");
-    cmd.arg("-c")
-        .arg(POSIX_RELAUNCH_SCRIPT)
-        .arg("broomie-relaunch")
-        .arg(pid.to_string())
-        .args(&argv)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0);
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|e| BroomieError::CommandFailed {
-            program: "/bin/sh".to_string(),
-            reason: e.to_string(),
-        })
-}
-
-/// PowerShell relaunch helper (parameters are bound by `-File`, never evaluated as code).
-#[cfg(windows)]
-const WINDOWS_RELAUNCH_PS1: &str = r#"param([int]$WaitPid, [string]$Exe, [string]$Msi = '')
-try { Wait-Process -Id $WaitPid -Timeout 60 -ErrorAction SilentlyContinue } catch {}
-if ($Msi -ne '') {
-  $p = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', ('"' + $Msi + '"'), '/passive', '/norestart') -Wait -PassThru
-  if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { exit $p.ExitCode }
-}
-if ($Exe -ne '' -and (Test-Path -LiteralPath $Exe)) { Start-Process -FilePath $Exe }
-"#;
-
-#[cfg(windows)]
-fn spawn_relaunch_impl(result: &UpdateApplyResult, pid: u32) -> Result<(), BroomieError> {
-    use std::os::windows::process::CommandExt;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    let exe = result
-        .relaunch_path
-        .as_ref()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let msi = result
-        .pending_installer
-        .as_ref()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    if exe.is_empty() && msi.is_empty() {
-        return Err(BroomieError::Other(
-            "no relaunch target recorded for update".into(),
-        ));
-    }
-    let mut script = tempfile::Builder::new()
-        .prefix("broomie-relaunch-")
-        .suffix(".ps1")
-        .tempfile()?;
-    script.write_all(WINDOWS_RELAUNCH_PS1.as_bytes())?;
-    script.as_file().sync_all()?;
-    let (_file, script_path) = script.keep().map_err(|e| BroomieError::Io(e.error))?;
-
-    let mut cmd = Command::new("powershell.exe");
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-WindowStyle",
-        "Hidden",
-        "-File",
-    ])
-    .arg(&script_path)
-    .arg("-WaitPid")
-    .arg(pid.to_string())
-    .arg("-Exe")
-    .arg(&exe)
-    .arg("-Msi")
-    .arg(&msi)
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null())
-    .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|e| BroomieError::CommandFailed {
-            program: "powershell.exe".to_string(),
-            reason: e.to_string(),
-        })
+    crate::update_handoff::spawn_pure_rust_relaunch_handoff(result)
 }
 
 #[cfg(test)]
@@ -3214,9 +3254,6 @@ mod tests {
         );
         res.relaunch_path = None;
         assert_eq!(relaunch_command_argv(&res, true), None);
-        // The POSIX helper script is constant: data only ever arrives as positional params.
-        assert!(!POSIX_RELAUNCH_SCRIPT.contains("eval"));
-        assert!(POSIX_RELAUNCH_SCRIPT.contains("exec \"$@\""));
     }
 
     #[test]

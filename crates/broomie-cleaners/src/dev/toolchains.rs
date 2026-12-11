@@ -7,7 +7,8 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use broomie_platform::StandardPaths;
+use async_trait::async_trait;
+use broomie_platform::{PlatformProfile, StandardPaths, SupportStatus};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
@@ -15,9 +16,13 @@ use crate::dev::resolve_env_override_paths;
 use crate::dev::sdk_retention::{SdkFamily, SdkVersionedEntry, apply_keep_latest_n_retention};
 use crate::error::CleanerError;
 use crate::fs_util::{
-    is_real_dir, make_item_id, measure_path_hardlink_stats, normalize_lexical_path,
+    emit_progress, is_excluded, is_real_dir, list_processes_blocking_safe, make_item_id,
+    matching_process_pids, measure_dir_if_safe_for_clean, measure_path_hardlink_stats,
+    normalize_lexical_path, run_blocking_scan, shared_protected_scan_context,
 };
-use crate::traits::{CleanMethod, RiskLevel};
+use crate::traits::{
+    CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
+};
 
 /// Developer toolchain or content-addressable store family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -228,7 +233,9 @@ pub fn scan_toolchains_inventory_with_extra_nix(
     let total_dedup_bytes = entries
         .iter()
         .fold(0u64, |acc, e| acc.saturating_add(e.dedup_bytes));
-    let total_hardlink_saved_bytes = total_apparent_bytes.saturating_sub(total_dedup_bytes);
+    let total_hardlink_saved_bytes = entries
+        .iter()
+        .fold(0u64, |acc, e| acc.saturating_add(e.hardlink_saved_bytes));
 
     ToolchainInventory {
         entries,
@@ -597,4 +604,413 @@ pub fn collect_nix_retention_candidates(
 
     apply_keep_latest_n_retention(&mut entries, keep_latest_n);
     Ok(entries)
+}
+
+const RUSTUP_PROCESS_GUARDS: &[&str] = &[
+    "rustup",
+    "rustup.exe",
+    "cargo",
+    "cargo.exe",
+    "rustc",
+    "rustc.exe",
+];
+
+/// Built-in cleaner module surfacing hardlink-deduplicated toolchain inventory progress and
+/// safely cleaning Rustup toolchain download archives without touching active toolchains or
+/// content-addressable package stores already owned by language-specific cleaners.
+pub struct ToolchainsCleaner;
+
+#[async_trait]
+impl CleanerModule for ToolchainsCleaner {
+    fn governed_roots(&self, ctx: &ScanContext<'_>) -> Vec<PathBuf> {
+        let mut roots = resolve_env_override_paths("RUSTUP_HOME", "toolchains", &ctx.paths.home);
+        for tmpl in [
+            "~/.rustup/toolchains",
+            "/nix/store",
+            "~/.nix-profile",
+            "/nix/var/nix/profiles",
+        ] {
+            if let Some(p) = ctx.paths.expand_template(tmpl) {
+                roots.push(p);
+            }
+        }
+        roots
+    }
+
+    fn meta(&self) -> CleanerMeta {
+        CleanerMeta {
+            id: "dev.toolchains".to_string(),
+            name: "Toolchain & CAS Downloads".to_string(),
+            description: "Inspects hardlink-deduplicated toolchain stores (Cargo, Rustup, Nix, mise, pnpm, uv) and cleans Rustup download archives".to_string(),
+            category: CleanerCategory::DevGlobal,
+            risk: RiskLevel::Safe,
+        }
+    }
+
+    fn support_status(&self, _profile: &PlatformProfile) -> SupportStatus {
+        SupportStatus::Supported
+    }
+
+    async fn scan(
+        &self,
+        ctx: &ScanContext<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<CleanItem>, CleanerError> {
+        if cancel.is_cancelled() {
+            return Err(CleanerError::Cancelled);
+        }
+
+        let processes = list_processes_blocking_safe(ctx.inspector)?;
+        let guard_process_names: Vec<String> = RUSTUP_PROCESS_GUARDS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let active_pids = matching_process_pids(&processes, &guard_process_names);
+        let paths = ctx.paths.clone();
+        let excludes = ctx.excludes.to_vec();
+        let cancel_bg = cancel.clone();
+
+        let (items, total_files, total_bytes, has_inventory) = run_blocking_scan(move || {
+            let inventory = scan_toolchains_inventory(&paths, &cancel_bg);
+            if cancel_bg.is_cancelled() {
+                return Err(CleanerError::Cancelled);
+            }
+
+            let mut candidate_dirs =
+                resolve_env_override_paths("RUSTUP_HOME", "downloads", &paths.home);
+            if let Some(default_dl) = paths.expand_template("~/.rustup/downloads") {
+                candidate_dirs.push(default_dl);
+            }
+
+            let prot_ctx = shared_protected_scan_context(&paths);
+            let mut seen = HashSet::new();
+            let mut items = Vec::new();
+            let mut total_files = 0u64;
+            let mut total_bytes = 0u64;
+
+            for dir in candidate_dirs {
+                if cancel_bg.is_cancelled() {
+                    return Err(CleanerError::Cancelled);
+                }
+                let key = normalize_lexical_path(&dir);
+                if !seen.insert(key) || !is_real_dir(&dir) || is_excluded(&dir, &excludes) {
+                    continue;
+                }
+                let Some((size_bytes, file_count)) =
+                    measure_dir_if_safe_for_clean(&dir, &prot_ctx, &cancel_bg)?
+                else {
+                    continue;
+                };
+                if size_bytes == 0 && file_count == 0 {
+                    continue;
+                }
+                total_files = total_files.saturating_add(file_count);
+                total_bytes = total_bytes.saturating_add(size_bytes);
+                let risk = if active_pids.is_empty() {
+                    RiskLevel::Safe
+                } else {
+                    RiskLevel::Caution
+                };
+                items.push(CleanItem {
+                    id: make_item_id("dev.toolchains", &dir.to_string_lossy()),
+                    cleaner_id: "dev.toolchains".to_string(),
+                    label: "Rustup Download Cache".to_string(),
+                    allowed_root: dir.parent().map(Path::to_path_buf),
+                    path: dir,
+                    size_bytes,
+                    file_count,
+                    category: CleanerCategory::DevGlobal,
+                    risk,
+                    method: CleanMethod::FileDelete,
+                    selected_by_default: active_pids.is_empty(),
+                    requires_elevation: None,
+                    active_pids: active_pids.clone(),
+                    activity: None,
+                    guard_process_names: guard_process_names.clone(),
+                    guard_app_label: Some("Rustup Toolchain".to_string()),
+                    notes: Some(
+                        "Cached Rustup download archives (safe to delete; installed toolchains remain untouched)".to_string(),
+                    ),
+                });
+            }
+
+            let has_inventory = !inventory.entries.is_empty() || inventory.total_dedup_bytes > 0;
+            Ok((items, total_files, total_bytes, has_inventory))
+        })
+        .await?;
+
+        if total_files > 0 || total_bytes > 0 || has_inventory {
+            emit_progress(ctx, "dev.toolchains", total_files, total_bytes);
+        }
+
+        Ok(items)
+    }
+}
+
+/// Kind of project/developer pin recorded in `/nix/var/nix/gcroots/auto`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NixGcRootPinKind {
+    Direnv,
+    Devenv,
+    Devbox,
+    Lorri,
+    ResultSymlink,
+    Other,
+}
+
+/// Attribution entry explaining how a Nix auto GC root keeps a `/nix/store` path alive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NixGcRootPin {
+    pub gcroot_link: PathBuf,
+    pub target_path: PathBuf,
+    pub project_dir: Option<PathBuf>,
+    pub pin_kind: NixGcRootPinKind,
+    pub store_path: Option<PathBuf>,
+    pub store_bytes: u64,
+    pub target_exists: bool,
+    pub explanation: String,
+}
+
+/// Aggregated report from [`scan_nix_gcroot_pins`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NixGcRootPinReport {
+    pub gcroots_dir: PathBuf,
+    pub pins: Vec<NixGcRootPin>,
+    pub total_pinned_store_bytes: u64,
+    pub dangling_pins: usize,
+}
+
+/// Inspects `/nix/var/nix/gcroots/auto` to attribute which `.direnv`, `.devenv`, `.devbox`,
+/// `lorri`, or `result` project directories pin `/nix/store` paths.
+pub fn scan_nix_gcroot_pins(cancel: &CancellationToken) -> NixGcRootPinReport {
+    scan_nix_gcroot_pins_with_roots(
+        Path::new("/nix/var/nix/gcroots/auto"),
+        Some(Path::new("/nix/store")),
+        cancel,
+    )
+}
+
+/// Testable variant of [`scan_nix_gcroot_pins`] accepting explicit `gcroots_dir` and
+/// optional `nix_store_root`.
+pub fn scan_nix_gcroot_pins_with_roots(
+    gcroots_dir: &Path,
+    nix_store_root: Option<&Path>,
+    cancel: &CancellationToken,
+) -> NixGcRootPinReport {
+    let mut report = NixGcRootPinReport {
+        gcroots_dir: gcroots_dir.to_path_buf(),
+        ..Default::default()
+    };
+    if cancel.is_cancelled() || !is_real_dir(gcroots_dir) {
+        return report;
+    }
+
+    let Ok(rd) = std::fs::read_dir(gcroots_dir) else {
+        return report;
+    };
+    let mut links: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    links.sort();
+
+    let mut seen_store_paths = HashSet::new();
+
+    for gcroot_link in links {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&gcroot_link) else {
+            continue;
+        };
+        if !meta.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(raw_target) = std::fs::read_link(&gcroot_link) else {
+            continue;
+        };
+        let target_path = if raw_target.is_absolute() {
+            normalize_lexical_path(&raw_target)
+        } else {
+            normalize_lexical_path(&gcroots_dir.join(raw_target))
+        };
+
+        let target_exists = std::fs::symlink_metadata(&target_path).is_ok();
+        let (pin_kind, project_dir) = classify_nix_pin_target(&target_path);
+
+        let chain = collect_symlink_chain_targets(&target_path);
+        let store_path = chain.into_iter().find(|p| {
+            nix_store_root.map_or_else(
+                || p.starts_with("/nix/store"),
+                |root| {
+                    let norm_root = normalize_lexical_path(root);
+                    p.starts_with(&norm_root) && *p != norm_root
+                },
+            )
+        });
+
+        let store_bytes = if let Some(sp) = &store_path
+            && (is_real_dir(sp) || std::fs::symlink_metadata(sp).is_ok_and(|m| m.is_file()))
+        {
+            measure_path_hardlink_stats(sp, cancel)
+                .map(|s| s.dedup_bytes)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+
+        if !target_exists {
+            report.dangling_pins = report.dangling_pins.saturating_add(1);
+        }
+        if let Some(sp) = &store_path
+            && seen_store_paths.insert(sp.clone())
+        {
+            report.total_pinned_store_bytes =
+                report.total_pinned_store_bytes.saturating_add(store_bytes);
+        }
+
+        let kind_label = match pin_kind {
+            NixGcRootPinKind::Direnv => ".direnv",
+            NixGcRootPinKind::Devenv => ".devenv",
+            NixGcRootPinKind::Devbox => ".devbox",
+            NixGcRootPinKind::Lorri => "lorri",
+            NixGcRootPinKind::ResultSymlink => "result symlink",
+            NixGcRootPinKind::Other => "GC root",
+        };
+        let proj_str = project_dir
+            .as_deref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| target_path.display().to_string());
+        let store_str = store_path
+            .as_deref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "(unresolved store path)".to_string());
+        let explanation = if target_exists {
+            format!("{kind_label} in '{proj_str}' pins {store_str}")
+        } else {
+            format!(
+                "dangling {kind_label} pin '{proj_str}' (target removed; reclaimable via nix-collect-garbage)"
+            )
+        };
+
+        report.pins.push(NixGcRootPin {
+            gcroot_link,
+            target_path,
+            project_dir,
+            pin_kind,
+            store_path,
+            store_bytes,
+            target_exists,
+            explanation,
+        });
+    }
+
+    report.pins.sort_by(|a, b| {
+        b.store_bytes
+            .cmp(&a.store_bytes)
+            .then_with(|| a.target_path.cmp(&b.target_path))
+    });
+    report
+}
+
+fn classify_nix_pin_target(target_path: &Path) -> (NixGcRootPinKind, Option<PathBuf>) {
+    let mut prefix = PathBuf::new();
+    for comp in target_path.components() {
+        let seg = comp.as_os_str().to_string_lossy();
+        match seg.as_ref() {
+            ".direnv" => {
+                return (
+                    NixGcRootPinKind::Direnv,
+                    (!prefix.as_os_str().is_empty()).then_some(prefix),
+                );
+            }
+            ".devenv" => {
+                return (
+                    NixGcRootPinKind::Devenv,
+                    (!prefix.as_os_str().is_empty()).then_some(prefix),
+                );
+            }
+            ".devbox" => {
+                return (
+                    NixGcRootPinKind::Devbox,
+                    (!prefix.as_os_str().is_empty()).then_some(prefix),
+                );
+            }
+            "lorri" => {
+                return (
+                    NixGcRootPinKind::Lorri,
+                    (!prefix.as_os_str().is_empty()).then_some(prefix),
+                );
+            }
+            _ => prefix.push(comp),
+        }
+    }
+
+    let file_name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if file_name == "result" || file_name.starts_with("result-") {
+        return (
+            NixGcRootPinKind::ResultSymlink,
+            target_path.parent().map(Path::to_path_buf),
+        );
+    }
+    (
+        NixGcRootPinKind::Other,
+        target_path.parent().map(Path::to_path_buf),
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn toolchains_cleaner_governs_toolchains_and_cleans_only_rustup_downloads() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let toolchains_dir = tmp.path().join(".rustup/toolchains/stable");
+        let downloads_dir = tmp.path().join(".rustup/downloads");
+        std::fs::create_dir_all(&toolchains_dir).expect("mkdir toolchains");
+        std::fs::create_dir_all(&downloads_dir).expect("mkdir downloads");
+        std::fs::write(toolchains_dir.join("rustc"), vec![b't'; 8192]).expect("write toolchain");
+        std::fs::write(downloads_dir.join("archive.tar.xz"), vec![b'd'; 8192])
+            .expect("write download");
+
+        let profile = broomie_platform::PlatformProfile {
+            os: broomie_platform::OsKind::MacOs {
+                version: "15.2".to_string(),
+            },
+            arch: "x86_64".to_string(),
+            hostname: "test".to_string(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: None,
+            privilege: broomie_platform::PrivilegeLevel::User,
+            package_managers: Vec::new(),
+            toolchains: Vec::new(),
+            elevation_tools: Vec::new(),
+        };
+        let inspector = broomie_platform::MockProcessBackend::default();
+        let ctx = ScanContext {
+            profile: &profile,
+            paths: &paths,
+            inspector: &inspector,
+            idle_days_threshold: 14,
+            excludes: &[],
+            whitelist_domains: &[],
+            scan_home_projects: false,
+            include_recent_projects: false,
+            progress_tx: None,
+        };
+        let cancel = CancellationToken::new();
+
+        let governed = ToolchainsCleaner.governed_roots(&ctx);
+        assert!(governed.contains(&tmp.path().join(".rustup/toolchains")));
+        assert!(governed.contains(&PathBuf::from("/nix/store")));
+
+        let items = ToolchainsCleaner.scan(&ctx, &cancel).await.expect("scan");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].cleaner_id, "dev.toolchains");
+        assert_eq!(items[0].path, downloads_dir);
+    }
 }

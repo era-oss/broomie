@@ -648,8 +648,8 @@ async fn phase_d_visual_geometry_i18n_and_debug_leak_matrix() {
                             );
                             if sub == MonitorSubView::Overview && w == 80 && h == 24 {
                                 let expected_hdr = match lang {
-                                    Language::En => "Top Processes",
                                     Language::Vi => "Tiến trình hàng đầu",
+                                    _ => "Top Processes",
                                 };
                                 assert!(
                                     txt.contains(expected_hdr),
@@ -1081,8 +1081,8 @@ async fn visual_compact_monitor_hw_net_and_vi_localization_matrix() {
         state.focus_pane = FocusPane::Master;
         let (_buf_m, txt_m) = draw_to_string(&mut state, 80, 24);
         let expected_keycap = match lang {
-            Language::En => "[w] HW/Net",
             Language::Vi => "[w] HW/Mạng",
+            _ => "[w] HW/Net",
         };
         assert!(
             txt_m.contains(expected_keycap),
@@ -1094,8 +1094,8 @@ async fn visual_compact_monitor_hw_net_and_vi_localization_matrix() {
         let (_buf_i, txt_i) = draw_to_string(&mut state, 80, 24);
         assert_no_debug_leaks(&txt_i, &format!("Monitor HW/Net 80x24 {lang:?}"));
         match lang {
-            Language::En => assert!(txt_i.contains("Hardware Health & Battery")),
             Language::Vi => assert!(txt_i.contains("Sức khỏe phần cứng & Pin")),
+            _ => assert!(txt_i.contains("Hardware Health & Battery")),
         }
     }
 

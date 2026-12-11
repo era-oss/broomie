@@ -167,27 +167,24 @@ pub(crate) fn prune_expired_vault_entries(
 ) -> Result<Vec<VaultEntryRecord>, StorageError> {
     // Immediate transaction fails fast on read-only connections even when zero rows are expired.
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now_str = format_utc_rfc3339(now);
     let sql = format!(
         "SELECT {VAULT_ENTRY_COLUMNS}
          FROM vault_entries
+         WHERE expires_at <= ?1
          ORDER BY expires_at ASC, id ASC"
     );
     let mut expired = Vec::new();
     {
         let mut stmt = tx.prepare_cached(&sql)?;
-        let rows = stmt.query_map([], read_raw_vault_row)?;
+        let rows = stmt.query_map(params![&now_str], read_raw_vault_row)?;
         for row in rows {
-            let entry = parse_raw_vault_entry(row?)?;
-            if entry.expires_at <= now {
-                expired.push(entry);
-            }
+            expired.push(parse_raw_vault_entry(row?)?);
         }
     }
     if !expired.is_empty() {
-        let mut del_stmt = tx.prepare_cached("DELETE FROM vault_entries WHERE id = ?1")?;
-        for entry in &expired {
-            del_stmt.execute(params![entry.id])?;
-        }
+        let mut del_stmt = tx.prepare_cached("DELETE FROM vault_entries WHERE expires_at <= ?1")?;
+        del_stmt.execute(params![&now_str])?;
     }
     tx.commit()?;
     Ok(expired)

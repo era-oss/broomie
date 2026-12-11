@@ -8,11 +8,10 @@ use std::time::{Duration, Instant};
 
 use broomie_analyzer::{RemoteSshTarget, scan_remote_disk_ssh};
 use broomie_monitor::{
-    DiskSmartHealth, EcmpProbeConfig, PrometheusMetricsSnapshot, SmartHealthGrade,
-    SmartPredictiveReport, SmartStoryReport, SsdTrimAndBenchmarkReport, build_smart_story_report,
-    compute_health_score_with_smart_reports, export_rma_diagnostic_bundle,
-    probe_ssd_trim_and_benchmark, render_prometheus_metrics, run_ecmp_traceroute,
-    sample_deep_sensors, sample_hardware_health, sample_smart_predictive_reports, scan_agent_usage,
+    DiskSmartHealth, EcmpProbeConfig, SmartHealthGrade, SmartPredictiveReport, SmartStoryReport,
+    SsdTrimAndBenchmarkReport, build_smart_story_report, export_rma_diagnostic_bundle,
+    probe_ssd_trim_and_benchmark, render_prometheus_metrics_extended, run_ecmp_traceroute,
+    sample_smart_predictive_reports,
 };
 use broomie_recovery::{
     DestinationCheck, EmergencyEvacuationItem, EmergencyEvacuationPlan,
@@ -26,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::BroomieError;
 use crate::events::CoreEvent;
-use crate::remote_upgrade::{apply_remote_upgrade, plan_remote_upgrade};
+use crate::remote_upgrade::{apply_remote_upgrade_with_cancel, plan_remote_upgrade_with_cancel};
 use crate::safety::SafetyGuard;
 
 use super::RealCoreBackend;
@@ -45,8 +44,22 @@ pub(crate) struct UnlockedVolumeEntry {
     pub(crate) ttl: Duration,
 }
 
-pub(crate) fn prune_expired_unlocked_volumes(map: &mut HashMap<String, UnlockedVolumeEntry>) {
+pub(crate) fn prune_expired_unlocked_volumes(
+    map: &mut HashMap<String, UnlockedVolumeEntry>,
+) -> usize {
+    let before = map.len();
     map.retain(|_, entry| entry.created_at.elapsed() < entry.ttl);
+    before.saturating_sub(map.len())
+}
+
+impl RealCoreBackend {
+    /// Proactively expires TTL-elapsed unlocked volume leases and returns the number evicted.
+    pub(crate) fn sweep_expired_unlocked_volumes(&self) -> usize {
+        let Ok(mut guard) = self.unlocked_volumes.lock() else {
+            return 0;
+        };
+        prune_expired_unlocked_volumes(&mut guard)
+    }
 }
 
 pub(crate) fn insert_unlocked_volume(
@@ -242,17 +255,24 @@ fn collect_files_readonly(
     depth: usize,
     items: &mut Vec<EmergencyEvacuationItem>,
     seen_sources: &mut HashSet<PathBuf>,
-) {
+    cancel: &CancellationToken,
+) -> Result<(), BroomieError> {
+    if cancel.is_cancelled() {
+        return Err(BroomieError::Cancelled);
+    }
     if depth > MAX_EVACUATION_SCAN_DEPTH || items.len() >= MAX_EVACUATION_SCAN_ITEMS {
-        return;
+        return Ok(());
     }
     let Ok(entries) = fs::read_dir(dir) else {
-        return;
+        return Ok(());
     };
     let mut sorted: Vec<_> = entries.flatten().collect();
     sorted.sort_by_key(|e| e.file_name());
 
     for entry in sorted {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
         if items.len() >= MAX_EVACUATION_SCAN_ITEMS {
             break;
         }
@@ -276,7 +296,8 @@ fn collect_files_readonly(
                 depth + 1,
                 items,
                 seen_sources,
-            );
+                cancel,
+            )?;
         } else if meta.is_file() && seen_sources.insert(path.clone()) {
             let rel_dest = match path.strip_prefix(base_mount) {
                 Ok(rel) => rel.to_path_buf(),
@@ -292,6 +313,7 @@ fn collect_files_readonly(
             });
         }
     }
+    Ok(())
 }
 
 /// Strictly read-only planner for Emergency Pre-Failure Evacuation (`0` bytes written to source).
@@ -313,7 +335,11 @@ pub(crate) fn plan_emergency_evacuation_pure(
     device_id: &str,
     source_mount: &Path,
     dest_dir: Option<&Path>,
+    cancel: &CancellationToken,
 ) -> Result<EmergencyEvacuationPlan, BroomieError> {
+    if cancel.is_cancelled() {
+        return Err(BroomieError::Cancelled);
+    }
     let meta = fs::symlink_metadata(source_mount).map_err(|e| {
         BroomieError::Other(format!(
             "cannot inspect evacuation source '{}': {e}",
@@ -334,6 +360,9 @@ pub(crate) fn plan_emergency_evacuation_pure(
 
     // Priority 1a: SSH & GPG key directories.
     for key_dir in [".ssh", ".gnupg"] {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
         let candidate = source_mount.join(key_dir);
         if is_verified_subdir_under(source_mount, &candidate) {
             collect_files_readonly(
@@ -344,7 +373,8 @@ pub(crate) fn plan_emergency_evacuation_pure(
                 0,
                 &mut items,
                 &mut seen_sources,
-            );
+                cancel,
+            )?;
         }
     }
 
@@ -361,6 +391,9 @@ pub(crate) fn plan_emergency_evacuation_pure(
             .collect();
         dirs.sort();
         for dir in dirs {
+            if cancel.is_cancelled() {
+                return Err(BroomieError::Cancelled);
+            }
             if items.len() >= MAX_EVACUATION_SCAN_ITEMS {
                 break;
             }
@@ -373,7 +406,8 @@ pub(crate) fn plan_emergency_evacuation_pure(
                     0,
                     &mut items,
                     &mut seen_sources,
-                );
+                    cancel,
+                )?;
             } else if let Ok(sub_entries) = fs::read_dir(&dir) {
                 let mut sub_dirs: Vec<PathBuf> = sub_entries
                     .flatten()
@@ -386,6 +420,9 @@ pub(crate) fn plan_emergency_evacuation_pure(
                     .collect();
                 sub_dirs.sort();
                 for sub in sub_dirs {
+                    if cancel.is_cancelled() {
+                        return Err(BroomieError::Cancelled);
+                    }
                     if is_git_repo_dirty_readonly(&sub) {
                         collect_files_readonly(
                             source_mount,
@@ -395,7 +432,8 @@ pub(crate) fn plan_emergency_evacuation_pure(
                             0,
                             &mut items,
                             &mut seen_sources,
-                        );
+                            cancel,
+                        )?;
                     }
                 }
             }
@@ -404,6 +442,9 @@ pub(crate) fn plan_emergency_evacuation_pure(
 
     // Priority 2a: Personal documents / photos directories.
     for doc_dir in ["Documents", "Pictures", "Desktop"] {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
         let candidate = source_mount.join(doc_dir);
         if is_verified_subdir_under(source_mount, &candidate) {
             collect_files_readonly(
@@ -414,7 +455,8 @@ pub(crate) fn plan_emergency_evacuation_pure(
                 0,
                 &mut items,
                 &mut seen_sources,
-            );
+                cancel,
+            )?;
         }
     }
 
@@ -431,6 +473,9 @@ pub(crate) fn plan_emergency_evacuation_pure(
             .collect();
         files.sort();
         for fpath in files {
+            if cancel.is_cancelled() {
+                return Err(BroomieError::Cancelled);
+            }
             if items.len() >= MAX_EVACUATION_SCAN_ITEMS {
                 break;
             }
@@ -555,7 +600,11 @@ pub(crate) fn execute_emergency_evacuation_pure(
     allow_unknown_destination: bool,
     dry_run: bool,
     guard: &SafetyGuard,
+    cancel: &CancellationToken,
 ) -> Result<EmergencyEvacuationSummary, BroomieError> {
+    if cancel.is_cancelled() {
+        return Err(BroomieError::Cancelled);
+    }
     guard.validate_recovery_target(dest_dir)?;
 
     let src_mount_meta = fs::symlink_metadata(&plan.source_mount).map_err(|e| {
@@ -650,6 +699,9 @@ pub(crate) fn execute_emergency_evacuation_pure(
     let mut errors = Vec::new();
 
     for item in &plan.items {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
         if !item.selected {
             files_skipped += 1;
             continue;
@@ -918,19 +970,16 @@ where
     });
 
     match worst_grade {
-        SmartHealthGrade::Healthy | SmartHealthGrade::Warning | SmartHealthGrade::Failing => {
-            Ok(Some(probe_ssd_trim_and_benchmark(
-                backing_dev,
-                worst_grade,
-                Some(dir),
-            )?))
-        }
-        SmartHealthGrade::Unknown => {
-            let mut rep =
-                probe_ssd_trim_and_benchmark(backing_dev, SmartHealthGrade::Unknown, None)?;
+        SmartHealthGrade::Healthy => Ok(Some(probe_ssd_trim_and_benchmark(
+            backing_dev,
+            worst_grade,
+            Some(dir),
+        )?)),
+        SmartHealthGrade::Warning | SmartHealthGrade::Failing | SmartHealthGrade::Unknown => {
+            let mut rep = probe_ssd_trim_and_benchmark(backing_dev, worst_grade, None)?;
             rep.benchmark_dir = Some(dir.to_path_buf());
             rep.benchmark_skipped_reason = Some(format!(
-                "Refused scratch benchmark writes onto '{}' on drive {backing_dev} because backing SMART health grade is Unknown (fail-closed).",
+                "Refused scratch benchmark writes onto '{}' on drive {backing_dev} because backing SMART health grade is {worst_grade:?} (fail-closed).",
                 dir.display()
             ));
             Ok(Some(rep))
@@ -947,12 +996,6 @@ impl RealCoreBackend {
         credential: UnlockCredential,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::ReadOnly(
-                "UnlockEncryptedVolume cannot run in read-only mode".to_string(),
-            ));
-        }
-
         let unlocked_map = Arc::clone(&self.unlocked_volumes);
         let (session_id, info) = tokio::task::spawn_blocking(move || -> Result<_, BroomieError> {
             // Keep credential in ZeroizeOnDrop scope; dropped immediately after unlock.
@@ -1014,11 +1057,6 @@ impl RealCoreBackend {
         session_id: String,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::ReadOnly(
-                "CloseUnlockedVolume cannot run in read-only mode".to_string(),
-            ));
-        }
         let _existed = close_unlocked_volume(&self.unlocked_volumes, &session_id)?;
         Self::emit(&events, CoreEvent::UnlockedVolumeClosed { session_id }).await;
         Ok(())
@@ -1032,12 +1070,6 @@ impl RealCoreBackend {
         events: mpsc::Sender<CoreEvent>,
         cancel: CancellationToken,
     ) -> Result<(), BroomieError> {
-        if run_benchmark && self.read_only {
-            return Err(BroomieError::ReadOnly(
-                "ProbeSmartStoryAndBenchmark with run_benchmark=true cannot run in read-only mode"
-                    .to_string(),
-            ));
-        }
         if cancel.is_cancelled() {
             return Err(BroomieError::Cancelled);
         }
@@ -1072,6 +1104,7 @@ impl RealCoreBackend {
             .await
             .map_err(|e| BroomieError::Other(format!("smart story probe join error: {e}")))??;
 
+        self.dispatch_smart_transition_alerts(&transition_alerts);
         for alert in transition_alerts {
             Self::emit(&events, alert).await;
         }
@@ -1089,11 +1122,6 @@ impl RealCoreBackend {
         device_id: Option<String>,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::ReadOnly(
-                "ExportRmaDiagnosticBundle cannot run in read-only mode".to_string(),
-            ));
-        }
         self.guard.validate_recovery_target(&out_path)?;
 
         let (written_path, device_count) =
@@ -1133,8 +1161,14 @@ impl RealCoreBackend {
         if cancel.is_cancelled() {
             return Err(BroomieError::Cancelled);
         }
+        let cancel_bg = cancel.clone();
         let plan = tokio::task::spawn_blocking(move || {
-            plan_emergency_evacuation_pure(&device_id, &source_mount, dest_dir.as_deref())
+            plan_emergency_evacuation_pure(
+                &device_id,
+                &source_mount,
+                dest_dir.as_deref(),
+                &cancel_bg,
+            )
         })
         .await
         .map_err(|e| BroomieError::Other(format!("plan evacuation join error: {e}")))??;
@@ -1157,11 +1191,6 @@ impl RealCoreBackend {
         events: mpsc::Sender<CoreEvent>,
         cancel: CancellationToken,
     ) -> Result<(), BroomieError> {
-        if !dry_run && self.read_only {
-            return Err(BroomieError::ReadOnly(
-                "ExecuteEmergencyEvacuation cannot run in read-only mode".to_string(),
-            ));
-        }
         if cancel.is_cancelled() {
             return Err(BroomieError::Cancelled);
         }
@@ -1172,6 +1201,7 @@ impl RealCoreBackend {
         }
 
         let guard = self.guard.clone();
+        let cancel_bg = cancel.clone();
         let summary = tokio::task::spawn_blocking(move || {
             execute_emergency_evacuation_pure(
                 &plan,
@@ -1179,6 +1209,7 @@ impl RealCoreBackend {
                 allow_unknown_destination,
                 dry_run,
                 &guard,
+                &cancel_bg,
             )
         })
         .await
@@ -1214,9 +1245,16 @@ impl RealCoreBackend {
         pre_hook: Option<String>,
         post_hook: Option<String>,
         events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
     ) -> Result<(), BroomieError> {
+        let cancel_bg = cancel.clone();
         let plan = tokio::task::spawn_blocking(move || {
-            plan_remote_upgrade(&hosts, pre_hook.as_deref(), post_hook.as_deref())
+            plan_remote_upgrade_with_cancel(
+                &hosts,
+                pre_hook.as_deref(),
+                post_hook.as_deref(),
+                &cancel_bg,
+            )
         })
         .await
         .map_err(|e| BroomieError::Other(format!("plan remote upgrade join error: {e}")))??;
@@ -1233,19 +1271,17 @@ impl RealCoreBackend {
         confirmed: bool,
         dry_run: bool,
         events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
     ) -> Result<(), BroomieError> {
-        if !dry_run && self.read_only {
-            return Err(BroomieError::ReadOnly(
-                "ApplyRemoteUpgrade cannot run in read-only mode".to_string(),
-            ));
-        }
+        let cancel_bg = cancel.clone();
         let report = tokio::task::spawn_blocking(move || {
-            apply_remote_upgrade(
+            apply_remote_upgrade_with_cancel(
                 &hosts,
                 pre_hook.as_deref(),
                 post_hook.as_deref(),
                 confirmed,
                 dry_run,
+                &cancel_bg,
             )
         })
         .await
@@ -1273,26 +1309,21 @@ impl RealCoreBackend {
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
         let resources = self.sample_resources_snapshot().await.ok();
-        let inspector = self.inspector.clone();
         let paths = self.paths.clone();
-        let storage = self.storage.clone();
+        let storage = self.open_ro_storage()?;
+        let inspector = Arc::clone(&self.inspector);
+        let cache = Arc::clone(&self.trigger_telemetry_cache);
+        let pending = Arc::clone(&self.pending_trigger_alerts);
         let metrics_text = tokio::task::spawn_blocking(move || {
-            let hardware = Some(sample_hardware_health());
-            let smart_reports = sample_smart_predictive_reports();
-            let sensors = Some(sample_deep_sensors(inspector.as_ref()));
-            let agent_usage = scan_agent_usage(&paths, storage.as_deref(), false).ok();
-            let health_score = resources.as_ref().map(|res| {
-                compute_health_score_with_smart_reports(res, 0, hardware.as_ref(), &smart_reports)
-            });
-            let snap = PrometheusMetricsSnapshot {
+            let snap = super::m4::build_prometheus_extended_snapshot_from_parts(
+                &paths,
+                storage.as_deref(),
+                inspector.as_ref(),
+                &cache,
+                &pending,
                 resources,
-                hardware,
-                smart_reports,
-                sensors,
-                agent_usage,
-                health_score,
-            };
-            render_prometheus_metrics(&snap)
+            );
+            render_prometheus_metrics_extended(&snap)
         })
         .await
         .map_err(|e| BroomieError::Other(format!("render prometheus metrics join error: {e}")))?;
@@ -1458,6 +1489,33 @@ mod tests {
         );
         assert!(failing_rep.sequential_write_mb_per_sec.is_none());
 
+        // 3b. Backing drive is Warning -> also refuses scratch writes cleanly.
+        let warning_sdd = SmartPredictiveReport {
+            device_id: "/dev/sdd".to_string(),
+            grade: SmartHealthGrade::Warning,
+            ..SmartPredictiveReport::default()
+        };
+        let mut reports_with_warn = reports.clone();
+        reports_with_warn.push(warning_sdd);
+        let warning_rep = evaluate_benchmark_smart_gate_with(
+            &reports_with_warn,
+            None,
+            true,
+            Some(&bench_dir),
+            |dev, _| dev == "/dev/sdd",
+        )
+        .expect("warning gate ok")
+        .expect("report present");
+        assert!(
+            warning_rep
+                .benchmark_skipped_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("Warning")),
+            "expected Warning SMART refusal, got {:?}",
+            warning_rep.benchmark_skipped_reason
+        );
+        assert!(warning_rep.sequential_write_mb_per_sec.is_none());
+
         // 4. Backing drive has Unknown SMART grade -> fails closed.
         let unknown_rep =
             evaluate_benchmark_smart_gate_with(&reports, None, true, Some(&bench_dir), |dev, _| {
@@ -1488,5 +1546,73 @@ mod tests {
         // 6. Windows PhysicalDriveN normalization adds `\\.\PhysicalDriveN`.
         let cands = device_probe_candidates("PhysicalDrive0");
         assert!(cands.iter().any(|p| p == Path::new(r"\\.\PhysicalDrive0")));
+    }
+
+    #[test]
+    fn emergency_evacuation_planner_and_executor_honor_cancellation_and_unlocked_sweep() {
+        struct DummyReadAt;
+        impl ReadAt for DummyReadAt {
+            fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Ok(0)
+            }
+            fn len(&self) -> std::io::Result<u64> {
+                Ok(0)
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        fs::create_dir_all(src.join(".ssh")).expect("mkdir .ssh");
+        fs::create_dir_all(&dst).expect("mkdir dst");
+        fs::write(src.join(".ssh/id_ed25519"), b"secret").expect("write key");
+
+        let pre_cancel = CancellationToken::new();
+        pre_cancel.cancel();
+        let err = plan_emergency_evacuation_pure("/dev/sda1", &src, Some(&dst), &pre_cancel)
+            .expect_err("cancelled planner must exit with Cancelled");
+        assert!(matches!(err, BroomieError::Cancelled));
+
+        let ok_plan = plan_emergency_evacuation_pure(
+            "/dev/sda1",
+            &src,
+            Some(&dst),
+            &CancellationToken::new(),
+        )
+        .expect("plan ok");
+        let guard = SafetyGuard::new(
+            &broomie_platform::StandardPaths::for_home(tmp.path().to_path_buf()),
+            broomie_platform::PrivilegeLevel::User,
+        );
+        let exec_err =
+            execute_emergency_evacuation_pure(&ok_plan, &dst, true, true, &guard, &pre_cancel)
+                .expect_err("cancelled executor must exit with Cancelled");
+        assert!(matches!(exec_err, BroomieError::Cancelled));
+
+        let reader: Arc<dyn ReadAt> = Arc::new(DummyReadAt);
+        let mut map = HashMap::new();
+        map.insert(
+            "expired".to_string(),
+            UnlockedVolumeEntry {
+                reader: Arc::clone(&reader),
+                sector_size: 512,
+                source_path: PathBuf::from("vol0"),
+                created_at: std::time::Instant::now() - std::time::Duration::from_secs(120),
+                ttl: std::time::Duration::from_secs(5),
+            },
+        );
+        map.insert(
+            "active".to_string(),
+            UnlockedVolumeEntry {
+                reader,
+                sector_size: 512,
+                source_path: PathBuf::from("vol1"),
+                created_at: std::time::Instant::now(),
+                ttl: std::time::Duration::from_secs(300),
+            },
+        );
+        assert_eq!(prune_expired_unlocked_volumes(&mut map), 1);
+        assert!(map.contains_key("active"));
+        assert!(!map.contains_key("expired"));
     }
 }

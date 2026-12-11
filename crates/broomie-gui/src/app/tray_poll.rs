@@ -203,6 +203,7 @@ pub struct RuneAppState {
     pub(super) last_auto_fetched_source: Option<PathBuf>,
     pub(super) force_update_detaching_gen: Option<u64>,
     pub(super) force_update_prep_gen: u64,
+    pub(super) quitting_for_update: bool,
     pub(super) tray_overlays: super::tray_overlay::TrayOverlays,
     pub(super) app_handle: AppHandle<RuneAppState>,
 }
@@ -227,10 +228,12 @@ impl GuiHost for RuneAppState {
 
 impl RuneAppState {
     pub(super) fn sync_task_state(&mut self) {
+        self.tasks.set_lang(self.gui.active_lang());
         sync_task_state(&mut self.gui, &self.tasks);
     }
 
     pub(super) fn cancel_slot(&mut self, slot: TaskSlot) {
+        self.tasks.set_lang(self.gui.active_lang());
         if slot == TaskSlot::Update {
             self.force_update_prep_gen = self.force_update_prep_gen.wrapping_add(1);
         }
@@ -249,6 +252,7 @@ impl RuneAppState {
         cmds: Vec<CoreCommand>,
         notify_if_busy: bool,
     ) -> SpawnOutcome {
+        self.tasks.set_lang(self.gui.active_lang());
         let running_jobs = self.gui.background_jobs.clone();
         let outcome = self.tasks.try_spawn_commands(
             slot,
@@ -287,6 +291,7 @@ impl RuneAppState {
     }
 
     pub(super) fn spawn_commands(&mut self, slot: TaskSlot, cmds: Vec<CoreCommand>) {
+        self.tasks.set_lang(self.gui.active_lang());
         if slot.is_scan_slot()
             && cmds
                 .iter()
@@ -308,6 +313,7 @@ impl RuneAppState {
     /// Spawns `cmd` on an in-process backend (bypassing the daemon); see
     /// [`super::tasks::GuiTaskManager::spawn_local_command`].
     pub(super) fn spawn_local_command(&mut self, slot: TaskSlot, cmd: CoreCommand) {
+        self.tasks.set_lang(self.gui.active_lang());
         if self.tasks.cancel_slot(slot) {
             on_slot_cancelled(&mut self.gui, slot);
         }
@@ -656,9 +662,12 @@ impl RuneAppState {
             {
                 let msg = err.to_string();
                 handle.update(move |s: &mut RuneAppState, tx: &mut Tx| {
+                    let lang = s.gui.active_lang();
                     s.fallback_to_standalone(
-                        Some(format!(
-                            "Disconnected from daemon ({msg}); switched to standalone mode."
+                        Some(tr_fmt(
+                            lang,
+                            "gui_m.tray.disconnected_standalone",
+                            &[("msg", &msg)],
                         )),
                         GuiToastLevel::Warn,
                         tx,
@@ -670,6 +679,8 @@ impl RuneAppState {
             let jobs = ctrl.list_background_jobs().await.unwrap_or_default();
             handle.update(move |s: &mut RuneAppState, _tx: &mut Tx| {
                 s.gui.daemon_status = status;
+                let prev_jobs = std::mem::take(&mut s.gui.background_jobs);
+                super::notifications::notify_daemon_jobs_if_minimized(s, &prev_jobs, &jobs);
                 s.gui.background_jobs = jobs;
                 s.gui.runtime_info = s.tasks.backend.runtime_info();
                 s.sync_tray_menu();
@@ -839,6 +850,20 @@ pub(crate) fn handle_key_capture<S: GuiHost>(
         }
         if Chord::parse("mod+r").is_ok_and(|c| c.matches_tx(ev, tx)) {
             dispatch(host, tx, GuiAction::RefreshActiveSection);
+            return true;
+        }
+        if Chord::parse("mod+=").is_ok_and(|c| c.matches_tx(ev, tx))
+            || Chord::parse("mod++").is_ok_and(|c| c.matches_tx(ev, tx))
+        {
+            dispatch(host, tx, GuiAction::StepUiFontScale(1));
+            return true;
+        }
+        if Chord::parse("mod+-").is_ok_and(|c| c.matches_tx(ev, tx)) {
+            dispatch(host, tx, GuiAction::StepUiFontScale(-1));
+            return true;
+        }
+        if Chord::parse("mod+0").is_ok_and(|c| c.matches_tx(ev, tx)) {
+            dispatch(host, tx, GuiAction::ResetUiFontScale);
             return true;
         }
     }
@@ -1264,80 +1289,106 @@ pub(super) fn handle_pick_folder(s: &mut RuneAppState, tx: &mut Tx, target: Fold
             },
             Ok(None) => {}
             Err(err) => {
-                surface_file_dialog_error(app, "Folder picker failed", &err.to_string(), inner_tx);
+                let title = tr(app.gui.active_lang(), "gui_m.dialog.folder_picker_failed");
+                surface_file_dialog_error(app, title, &err.to_string(), inner_tx);
             }
         },
     );
 }
 
 pub(super) fn handle_pick_file(s: &mut RuneAppState, tx: &mut Tx, target: FilePickTarget) {
+    let lang = s.gui.active_lang();
     let mut opts = FileDialogOptions {
-        title: tr(s.gui.active_lang(), "recovery.scan.choose_image").to_string(),
+        title: tr(lang, "recovery.scan.choose_image").to_string(),
         directory: Some(s.home_dir.clone()),
         ..Default::default()
     };
     match target {
         FilePickTarget::RecoveryDiskImageSource => {
-            opts = opts.filter("Disk Images", &["img", "raw", "dd", "iso", "bin"]);
+            opts = opts.filter(
+                tr(lang, "gui_m.dialog.filter_disk_images"),
+                &["img", "raw", "dd", "iso", "bin"],
+            );
         }
         FilePickTarget::RecoveryDiskImageResumeMap => {
-            opts = opts.filter("Recovery Map", &["map", "mapfile", "json"]);
+            opts = opts.filter(
+                tr(lang, "gui_m.dialog.filter_recovery_map"),
+                &["map", "mapfile", "json"],
+            );
         }
         FilePickTarget::MetadataInspect => {
-            opts.title = tr(s.gui.active_lang(), "privacy.scrub_metadata").to_string();
-            opts = opts.filter("Images & PDF", &["jpg", "jpeg", "png", "webp", "pdf"]);
+            opts.title = tr(lang, "privacy.scrub_metadata").to_string();
+            opts = opts.filter(
+                tr(lang, "gui_m.dialog.filter_images_pdf"),
+                &["jpg", "jpeg", "png", "webp", "pdf"],
+            );
         }
         FilePickTarget::MachineBundleBaseline => {
-            opts.title = tr(s.gui.active_lang(), "upgrade.bundle_diff").to_string();
-            opts = opts.filter("Machine Bundle JSON", &["json"]);
+            opts.title = tr(lang, "upgrade.bundle_diff").to_string();
+            opts = opts.filter(tr(lang, "gui_m.dialog.filter_bundle_json"), &["json"]);
         }
         FilePickTarget::VaultProtectFile => {
-            opts.title = tr(s.gui.active_lang(), "vault.protect_file").to_string();
+            opts.title = tr(lang, "vault.protect_file").to_string();
         }
         FilePickTarget::Mp4BrokenFile => {
-            opts.title = tr(s.gui.active_lang(), "recovery.mp4_repair.broken").to_string();
-            opts = opts.filter("MP4 / MOV Video", &["mp4", "mov", "m4v", "3gp"]);
+            opts.title = tr(lang, "recovery.mp4_repair.broken").to_string();
+            opts = opts.filter(
+                tr(lang, "gui_m.dialog.filter_mp4_mov"),
+                &["mp4", "mov", "m4v", "3gp"],
+            );
         }
         FilePickTarget::Mp4ReferenceFile => {
-            opts.title = tr(s.gui.active_lang(), "recovery.mp4_repair.reference").to_string();
-            opts = opts.filter("MP4 / MOV Video", &["mp4", "mov", "m4v", "3gp"]);
+            opts.title = tr(lang, "recovery.mp4_repair.reference").to_string();
+            opts = opts.filter(
+                tr(lang, "gui_m.dialog.filter_mp4_mov"),
+                &["mp4", "mov", "m4v", "3gp"],
+            );
         }
         FilePickTarget::CleanerMlXmlFile => {
-            opts.title = tr(s.gui.active_lang(), "rules.import_cleanerml").to_string();
-            opts = opts.filter("CleanerML XML", &["xml"]);
+            opts.title = tr(lang, "rules.import_cleanerml").to_string();
+            opts = opts.filter(tr(lang, "gui_m.dialog.filter_cleanerml"), &["xml"]);
         }
         FilePickTarget::Winapp2IniFile => {
-            opts.title = tr(s.gui.active_lang(), "winapp2.title").to_string();
-            opts = opts.filter("Winapp2 INI", &["ini"]);
+            opts.title = tr(lang, "winapp2.title").to_string();
+            opts = opts.filter(tr(lang, "gui_m.dialog.filter_winapp2"), &["ini"]);
         }
         FilePickTarget::DatasetLocalPackFile => {
-            opts.title = tr(s.gui.active_lang(), "datasets.local_path_label").to_string();
-            opts = opts.filter("Dataset Pack", DATASET_PACK_EXTENSIONS);
+            opts.title = tr(lang, "datasets.local_path_label").to_string();
+            opts = opts.filter(
+                tr(lang, "gui_m.dialog.filter_dataset"),
+                DATASET_PACK_EXTENSIONS,
+            );
         }
         FilePickTarget::NetworkPcapInspectFile => {
-            opts.title = tr(s.gui.active_lang(), "pcap.inspect_btn").to_string();
-            opts = opts.filter("PCAP Capture", &["pcap"]);
+            opts.title = tr(lang, "pcap.inspect_btn").to_string();
+            opts = opts.filter(tr(lang, "gui_m.dialog.filter_pcap"), &["pcap"]);
         }
         FilePickTarget::MachineBundleVerifyFile => {
-            opts.title = tr(s.gui.active_lang(), "upgrade.bundle_diff").to_string();
-            opts = opts.filter("Machine Bundle JSON", &["json"]);
+            opts.title = tr(lang, "upgrade.bundle_diff").to_string();
+            opts = opts.filter(tr(lang, "gui_m.dialog.filter_bundle_json"), &["json"]);
         }
         FilePickTarget::RecoveryDomainMapfile => {
-            opts.title = tr(s.gui.active_lang(), "ddrescue.domain_map_path").to_string();
-            opts = opts.filter("ddrescue Mapfile", &["map", "mapfile", "txt"]);
+            opts.title = tr(lang, "ddrescue.domain_map_path").to_string();
+            opts = opts.filter(
+                tr(lang, "gui_m.dialog.filter_ddrescue_map"),
+                &["map", "mapfile", "txt"],
+            );
         }
         FilePickTarget::ExternalCarvingRulesToml => {
-            opts.title = tr(s.gui.active_lang(), "carver_rules.external_rules_loaded").to_string();
-            opts = opts.filter("Carving Rules TOML", &["toml"]);
+            opts.title = tr(lang, "carver_rules.external_rules_loaded").to_string();
+            opts = opts.filter(tr(lang, "gui_m.dialog.filter_carver_rules"), &["toml"]);
         }
         FilePickTarget::VirtualRaidMemberFile => {
-            opts.title = tr(s.gui.active_lang(), "raid.members").to_string();
-            opts = opts.filter("Disk Images", &["img", "raw", "dd", "bin"]);
+            opts.title = tr(lang, "raid.members").to_string();
+            opts = opts.filter(
+                tr(lang, "gui_m.dialog.filter_disk_images"),
+                &["img", "raw", "dd", "bin"],
+            );
         }
         FilePickTarget::RmaBundleSaveFile => {
-            opts.title = tr(s.gui.active_lang(), "rma.export_btn").to_string();
+            opts.title = tr(lang, "rma.export_btn").to_string();
             let ext = s.gui.rma_export_format.extension();
-            opts = opts.filter("RMA Diagnostic Bundle", &[ext]);
+            opts = opts.filter(tr(lang, "gui_m.dialog.filter_rma_bundle"), &[ext]);
             opts.file_name = Some(format!("broomie-rma-diagnostic.{ext}"));
             tx.save_file(
                 opts,
@@ -1351,20 +1402,16 @@ pub(super) fn handle_pick_file(s: &mut RuneAppState, tx: &mut Tx, target: FilePi
                     }
                     Ok(None) => {}
                     Err(err) => {
-                        surface_file_dialog_error(
-                            app,
-                            "RMA bundle save dialog failed",
-                            &err.to_string(),
-                            inner_tx,
-                        );
+                        let title = tr(app.gui.active_lang(), "gui_m.dialog.rma_save_failed");
+                        surface_file_dialog_error(app, title, &err.to_string(), inner_tx);
                     }
                 },
             );
             return;
         }
         FilePickTarget::MacbCsvSaveFile => {
-            opts.title = tr(s.gui.active_lang(), "forensics.macb_export_csv").to_string();
-            opts = opts.filter("MACB mactime CSV", &["csv"]);
+            opts.title = tr(lang, "forensics.macb_export_csv").to_string();
+            opts = opts.filter(tr(lang, "gui_m.dialog.filter_macb_csv"), &["csv"]);
             opts.file_name = Some("broomie-macb-timeline.csv".to_string());
             tx.save_file(
                 opts,
@@ -1374,12 +1421,8 @@ pub(super) fn handle_pick_file(s: &mut RuneAppState, tx: &mut Tx, target: FilePi
                     }
                     Ok(None) => {}
                     Err(err) => {
-                        surface_file_dialog_error(
-                            app,
-                            "MACB CSV save dialog failed",
-                            &err.to_string(),
-                            inner_tx,
-                        );
+                        let title = tr(app.gui.active_lang(), "gui_m.dialog.macb_save_failed");
+                        surface_file_dialog_error(app, title, &err.to_string(), inner_tx);
                     }
                 },
             );
@@ -1421,60 +1464,82 @@ pub(super) fn handle_pick_file(s: &mut RuneAppState, tx: &mut Tx, target: FilePi
                 FilePickTarget::Mp4ReferenceFile => {
                     dispatch_live(app, inner_tx, GuiAction::SetMp4ReferencePath(path));
                 }
-                FilePickTarget::CleanerMlXmlFile => match std::fs::read_to_string(&path) {
-                    Ok(xml) => {
+                FilePickTarget::CleanerMlXmlFile => {
+                    let handle = app.app_handle.clone();
+                    app.rt_handle.spawn_blocking(move || {
                         let label = path
                             .file_name()
                             .and_then(|n| n.to_str())
                             .unwrap_or("cleanerml.xml")
                             .to_string();
-                        dispatch_live(app, inner_tx, GuiAction::SetCleanerMlXml(xml.clone()));
-                        dispatch_live(
-                            app,
-                            inner_tx,
-                            GuiAction::ImportCleanerMlXml {
-                                source_label: label,
-                                xml,
-                            },
-                        );
-                    }
-                    Err(err) => {
-                        surface_file_dialog_error(
-                            app,
-                            "CleanerML read failed",
-                            &err.to_string(),
-                            inner_tx,
-                        );
-                    }
-                },
-                FilePickTarget::Winapp2IniFile => match std::fs::read_to_string(&path) {
-                    Ok(ini) => {
+                        let read_res = std::fs::read_to_string(&path).map_err(|e| e.to_string());
+                        handle.update(move |state: &mut RuneAppState, tx_upd: &mut Tx| {
+                            match read_res {
+                                Ok(xml) => {
+                                    dispatch_live(
+                                        state,
+                                        tx_upd,
+                                        GuiAction::SetCleanerMlXml(xml.clone()),
+                                    );
+                                    dispatch_live(
+                                        state,
+                                        tx_upd,
+                                        GuiAction::ImportCleanerMlXml {
+                                            source_label: label,
+                                            xml,
+                                        },
+                                    );
+                                }
+                                Err(err) => {
+                                    let title = tr(
+                                        state.gui.active_lang(),
+                                        "gui_m.dialog.cleanerml_read_failed",
+                                    );
+                                    surface_file_dialog_error(state, title, &err, tx_upd);
+                                }
+                            }
+                        });
+                    });
+                }
+                FilePickTarget::Winapp2IniFile => {
+                    let handle = app.app_handle.clone();
+                    app.rt_handle.spawn_blocking(move || {
                         let label = path
                             .file_name()
                             .and_then(|n| n.to_str())
                             .unwrap_or("Winapp2.ini")
                             .to_string();
-                        dispatch_live(app, inner_tx, GuiAction::SetWinapp2IniDraft(ini.clone()));
-                        dispatch_live(
-                            app,
-                            inner_tx,
-                            GuiAction::ImportWinapp2Ini {
-                                source_label: label,
-                                ini_content: ini,
-                                expected_sha256: None,
-                                dry_run: true,
-                            },
-                        );
-                    }
-                    Err(err) => {
-                        surface_file_dialog_error(
-                            app,
-                            "Winapp2.ini read failed",
-                            &err.to_string(),
-                            inner_tx,
-                        );
-                    }
-                },
+                        let read_res = std::fs::read_to_string(&path).map_err(|e| e.to_string());
+                        handle.update(move |state: &mut RuneAppState, tx_upd: &mut Tx| {
+                            match read_res {
+                                Ok(ini) => {
+                                    dispatch_live(
+                                        state,
+                                        tx_upd,
+                                        GuiAction::SetWinapp2IniDraft(ini.clone()),
+                                    );
+                                    dispatch_live(
+                                        state,
+                                        tx_upd,
+                                        GuiAction::ImportWinapp2Ini {
+                                            source_label: label,
+                                            ini_content: ini,
+                                            expected_sha256: None,
+                                            dry_run: true,
+                                        },
+                                    );
+                                }
+                                Err(err) => {
+                                    let title = tr(
+                                        state.gui.active_lang(),
+                                        "gui_m.dialog.winapp2_read_failed",
+                                    );
+                                    surface_file_dialog_error(state, title, &err, tx_upd);
+                                }
+                            }
+                        });
+                    });
+                }
                 FilePickTarget::DatasetLocalPackFile => {
                     dispatch_live(
                         app,
@@ -1516,15 +1581,18 @@ pub(super) fn handle_pick_file(s: &mut RuneAppState, tx: &mut Tx, target: FilePi
             },
             Ok(None) => {}
             Err(err) => {
-                surface_file_dialog_error(app, "File picker failed", &err.to_string(), inner_tx);
+                let title = tr(app.gui.active_lang(), "gui_m.dialog.file_picker_failed");
+                surface_file_dialog_error(app, title, &err.to_string(), inner_tx);
             }
         },
     );
 }
 
 pub(super) fn handle_pick_save_disk_image(s: &mut RuneAppState, tx: &mut Tx) {
-    let mut opts = FileDialogOptions::default().filter("Disk Image", &["img", "raw"]);
-    opts.title = tr(s.gui.active_lang(), "recovery.imaging.create").to_string();
+    let lang = s.gui.active_lang();
+    let mut opts = FileDialogOptions::default()
+        .filter(tr(lang, "gui_m.dialog.filter_disk_images"), &["img", "raw"]);
+    opts.title = tr(lang, "recovery.imaging.create").to_string();
     opts.directory = Some(s.home_dir.clone());
     opts.file_name = Some("broomie-recovery.img".to_string());
     tx.save_file(
@@ -1535,7 +1603,8 @@ pub(super) fn handle_pick_save_disk_image(s: &mut RuneAppState, tx: &mut Tx) {
             }
             Ok(None) => {}
             Err(err) => {
-                surface_file_dialog_error(app, "Save dialog failed", &err.to_string(), inner_tx);
+                let title = tr(app.gui.active_lang(), "gui_m.dialog.save_failed");
+                surface_file_dialog_error(app, title, &err.to_string(), inner_tx);
             }
         },
     );
@@ -1565,8 +1634,12 @@ pub(super) fn handle_pick_export_report_path(s: &mut RuneAppState, tx: &mut Tx) 
         .as_ref()
         .map(|scan| scan.items.clone())
         .unwrap_or_default();
-    let mut opts = FileDialogOptions::default().filter("Markdown / JSON", &["md", "txt"]);
-    opts.title = tr(s.gui.active_lang(), "report.export_ledger").to_string();
+    let lang = s.gui.active_lang();
+    let mut opts = FileDialogOptions::default().filter(
+        tr(lang, "gui_m.dialog.filter_markdown_json"),
+        &["md", "txt"],
+    );
+    opts.title = tr(lang, "report.export_ledger").to_string();
     opts.file_name = Some("broomie-clean-report.md".to_string());
     tx.save_file(
         opts,
@@ -1621,7 +1694,8 @@ pub(super) fn handle_pick_export_report_path(s: &mut RuneAppState, tx: &mut Tx) 
             }
             Ok(None) => {}
             Err(err) => {
-                surface_file_dialog_error(app, "Export dialog failed", &err.to_string(), inner_tx);
+                let title = tr(app.gui.active_lang(), "gui_m.dialog.export_failed");
+                surface_file_dialog_error(app, title, &err.to_string(), inner_tx);
             }
         },
     );

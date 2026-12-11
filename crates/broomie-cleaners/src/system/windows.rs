@@ -561,66 +561,96 @@ pub fn collect_windows_candidates_with_roots(
         });
     }
 
-    // GPU Shader Caches (NVIDIA, AMD, Intel, DirectX)
-    let gpu_shader_specs: &[(&str, &str, &str)] = &[
+    // GPU Shader Caches (NVIDIA legacy + modern LocalLow, AMD, Intel, DirectX)
+    let gpu_shader_specs: &[(&str, &str, &[&str])] = &[
         (
             "gpu_shader:nvidia_dxcache",
             "NVIDIA DXCache Shader Cache",
-            "%LOCALAPPDATA%/NVIDIA/DXCache",
+            &["%LOCALAPPDATA%/NVIDIA/DXCache"],
         ),
         (
             "gpu_shader:nvidia_glcache",
             "NVIDIA GLCache Shader Cache",
-            "%LOCALAPPDATA%/NVIDIA/GLCache",
+            &["%LOCALAPPDATA%/NVIDIA/GLCache"],
         ),
         (
             "gpu_shader:nvidia_optixcache",
             "NVIDIA OptiX Shader Cache",
-            "%LOCALAPPDATA%/NVIDIA/OptixCache",
+            &["%LOCALAPPDATA%/NVIDIA/OptixCache"],
+        ),
+        (
+            "gpu_shader:nvidia_dxcache_locallow",
+            "NVIDIA DXCache Shader Cache (LocalLow)",
+            &[
+                "%LOCALAPPDATA%Low/NVIDIA/DXCache",
+                "%USERPROFILE%/AppData/LocalLow/NVIDIA/DXCache",
+            ],
+        ),
+        (
+            "gpu_shader:nvidia_glcache_locallow",
+            "NVIDIA GLCache Shader Cache (LocalLow)",
+            &[
+                "%LOCALAPPDATA%Low/NVIDIA/GLCache",
+                "%USERPROFILE%/AppData/LocalLow/NVIDIA/GLCache",
+            ],
+        ),
+        (
+            "gpu_shader:nvidia_optixcache_locallow",
+            "NVIDIA OptiX Shader Cache (LocalLow)",
+            &[
+                "%LOCALAPPDATA%Low/NVIDIA/OptixCache",
+                "%USERPROFILE%/AppData/LocalLow/NVIDIA/OptixCache",
+            ],
         ),
         (
             "gpu_shader:amd_dxcache",
             "AMD DxCache Shader Cache",
-            "%LOCALAPPDATA%/AMD/DxCache",
+            &["%LOCALAPPDATA%/AMD/DxCache"],
         ),
         (
             "gpu_shader:amd_glcache",
             "AMD GLCache Shader Cache",
-            "%LOCALAPPDATA%/AMD/GLCache",
+            &["%LOCALAPPDATA%/AMD/GLCache"],
         ),
         (
             "gpu_shader:intel_shadercache",
             "Intel Shader Cache",
-            "%LOCALAPPDATA%/Intel/ShaderCache",
+            &["%LOCALAPPDATA%/Intel/ShaderCache"],
         ),
         (
             "gpu_shader:directx_d3dscache",
             "DirectX Shader Cache (D3DSCache)",
-            "%LOCALAPPDATA%/D3DSCache",
+            &["%LOCALAPPDATA%/D3DSCache"],
         ),
     ];
 
-    for &(id_suffix, label, template) in gpu_shader_specs {
-        if let Some(shader_dir) = paths.expand_template(template)
-            && is_real_dir(&shader_dir)
-        {
-            let stale = std::fs::symlink_metadata(&shader_dir)
-                .is_ok_and(|m| is_temp_entry_aged_at_least(&shader_dir, &m, GPU_SHADER_STALE_AGE));
-            candidates.push(WindowsCandidate {
-                id_suffix: id_suffix.to_string(),
-                label: label.to_string(),
-                allowed_root: shader_dir.parent().map(Path::to_path_buf),
-                path: shader_dir,
-                risk: RiskLevel::Safe,
-                method: CleanMethod::FileDelete,
-                selected_by_default: stale,
-                requires_elevation: None,
-                guard_process_names: Vec::new(),
-                notes: Some(
-                    "Compiled GPU shaders regenerate automatically on launch; selected by default only when >= 14 days stale to avoid shader-compile stutter"
-                        .to_string(),
-                ),
-            });
+    let mut seen_shader_dirs = std::collections::HashSet::new();
+    for &(id_suffix, label, templates) in gpu_shader_specs {
+        for &template in templates {
+            if let Some(shader_dir) = paths.expand_template(template)
+                && is_real_dir(&shader_dir)
+                && seen_shader_dirs.insert(shader_dir.clone())
+            {
+                let stale = std::fs::symlink_metadata(&shader_dir).is_ok_and(|m| {
+                    is_temp_entry_aged_at_least(&shader_dir, &m, GPU_SHADER_STALE_AGE)
+                });
+                candidates.push(WindowsCandidate {
+                    id_suffix: id_suffix.to_string(),
+                    label: label.to_string(),
+                    allowed_root: shader_dir.parent().map(Path::to_path_buf),
+                    path: shader_dir,
+                    risk: RiskLevel::Safe,
+                    method: CleanMethod::FileDelete,
+                    selected_by_default: stale,
+                    requires_elevation: None,
+                    guard_process_names: Vec::new(),
+                    notes: Some(
+                        "Compiled GPU shaders regenerate automatically on launch; selected by default only when >= 14 days stale to avoid shader-compile stutter"
+                            .to_string(),
+                    ),
+                });
+                break;
+            }
         }
     }
 
@@ -849,26 +879,185 @@ pub fn collect_windows_candidates_with_roots(
         });
     }
 
-    // Chocolatey cache / logs
-    if profile.has_pkg_manager(PackageManager::Choco)
-        && let Some(choco_temp) = paths.expand_template("%TEMP%/chocolatey")
-        && is_real_dir(&choco_temp)
-    {
-        candidates.push(WindowsCandidate {
-            id_suffix: "choco".to_string(),
-            label: "Chocolatey Temp Cache".to_string(),
-            allowed_root: choco_temp.parent().map(Path::to_path_buf),
-            path: choco_temp,
-            risk: RiskLevel::Safe,
-            method: CleanMethod::FileDelete,
-            selected_by_default: true,
-            requires_elevation: None,
-            guard_process_names: Vec::new(),
-            notes: None,
-        });
+    // Scoop old versions (`~/scoop/apps/<app>/<old_ver>` preserving `current` and newest)
+    candidates.extend(collect_scoop_old_version_candidates(paths));
+
+    // Windows Installer `$PatchCache$` (`%WINDIR%\Installer\$PatchCache$`)
+    if let Some(patch_cand) = collect_windows_patchcache_candidate(profile, windir) {
+        candidates.push(patch_cand);
+    }
+
+    // Chocolatey cache / logs (%TEMP%/chocolatey and C:\ProgramData\chocolatey\{logs,cache})
+    if profile.has_pkg_manager(PackageManager::Choco) {
+        if let Some(choco_temp) = paths.expand_template("%TEMP%/chocolatey")
+            && is_real_dir(&choco_temp)
+        {
+            candidates.push(WindowsCandidate {
+                id_suffix: "choco".to_string(),
+                label: "Chocolatey Temp Cache".to_string(),
+                allowed_root: choco_temp.parent().map(Path::to_path_buf),
+                path: choco_temp,
+                risk: RiskLevel::Safe,
+                method: CleanMethod::FileDelete,
+                selected_by_default: true,
+                requires_elevation: None,
+                guard_process_names: Vec::new(),
+                notes: None,
+            });
+        }
+
+        let choco_programdata = system_drive.join("ProgramData").join("chocolatey");
+        for (sub, suffix, label, notes) in [
+            (
+                "logs",
+                "choco_programdata_logs",
+                "Chocolatey ProgramData Logs",
+                "Chocolatey installation and upgrade logs under ProgramData (preserves bin/lib/tools)",
+            ),
+            (
+                "cache",
+                "choco_programdata_cache",
+                "Chocolatey ProgramData Cache",
+                "Chocolatey download cache under ProgramData (preserves bin/lib/tools)",
+            ),
+        ] {
+            let dir = choco_programdata.join(sub);
+            if is_real_dir(&dir) {
+                candidates.push(WindowsCandidate {
+                    id_suffix: suffix.to_string(),
+                    label: label.to_string(),
+                    allowed_root: Some(choco_programdata.clone()),
+                    path: dir,
+                    risk: RiskLevel::Safe,
+                    method: CleanMethod::FileDelete,
+                    selected_by_default: !needs_elev,
+                    requires_elevation: None,
+                    guard_process_names: Vec::new(),
+                    notes: Some(notes.to_string()),
+                });
+            }
+        }
     }
 
     candidates
+}
+
+/// Collects superseded Scoop app version directories under `~/scoop/apps/<app>/<ver>` while
+/// strictly preserving the `current` link target and the newest version directory.
+pub fn collect_scoop_old_version_candidates(paths: &StandardPaths) -> Vec<WindowsCandidate> {
+    let Some(scoop_apps) = paths.expand_template("~/scoop/apps") else {
+        return Vec::new();
+    };
+    if !is_real_dir(&scoop_apps) {
+        return Vec::new();
+    }
+    let Ok(app_rd) = std::fs::read_dir(&scoop_apps) else {
+        return Vec::new();
+    };
+    let mut app_dirs: Vec<PathBuf> = app_rd.flatten().map(|e| e.path()).collect();
+    app_dirs.sort();
+
+    let mut out = Vec::new();
+    for app_dir in app_dirs {
+        if !is_real_dir(&app_dir) {
+            continue;
+        }
+        let Some(app_name) = app_dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let current_target_name = std::fs::read_link(app_dir.join("current"))
+            .ok()
+            .and_then(|t| t.file_name().and_then(|n| n.to_str()).map(str::to_string));
+
+        let Ok(ver_rd) = std::fs::read_dir(&app_dir) else {
+            continue;
+        };
+        let mut versions: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
+        for entry in ver_rd.flatten() {
+            let p = entry.path();
+            if !is_real_dir(&p) {
+                continue;
+            }
+            let Some(vname) = p.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
+                continue;
+            };
+            if vname == "current" {
+                continue;
+            }
+            let mtime = std::fs::symlink_metadata(&p)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            versions.push((mtime, vname, p));
+        }
+        if versions.len() <= 1 {
+            continue;
+        }
+        // Sort newest-first so index 0 is always retained even if `current` link is absent.
+        versions.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+        for (idx, (_mtime, vname, vpath)) in versions.into_iter().enumerate() {
+            if idx == 0 || current_target_name.as_deref() == Some(vname.as_str()) {
+                continue;
+            }
+            out.push(WindowsCandidate {
+                id_suffix: format!("scoop_old:{app_name}:{vname}"),
+                label: format!("Scoop Old Version ({app_name} {vname})"),
+                allowed_root: Some(app_dir.clone()),
+                path: vpath,
+                risk: RiskLevel::Safe,
+                method: CleanMethod::FileDelete,
+                selected_by_default: true,
+                requires_elevation: None,
+                guard_process_names: vec![format!("{app_name}.exe")],
+                notes: Some(format!(
+                    "Superseded Scoop app version '{vname}'; active 'current' and newest version are preserved"
+                )),
+            });
+        }
+    }
+    out
+}
+
+/// Collects `%WINDIR%/Installer/$PatchCache$` when present on Windows (Caution risk, never auto-selected).
+pub fn collect_windows_patchcache_candidate(
+    profile: &PlatformProfile,
+    windows_dir: &Path,
+) -> Option<WindowsCandidate> {
+    if !matches!(profile.os, OsKind::Windows { .. }) {
+        return None;
+    }
+    let installer_dir = windows_dir.join("Installer");
+    let patch_cache = installer_dir.join("$PatchCache$");
+    if !is_real_dir(&patch_cache) {
+        return None;
+    }
+    let needs_elev = profile.privilege != PrivilegeLevel::Administrator;
+    let elevation = if needs_elev {
+        let path_str = patch_cache.to_string_lossy().into_owned();
+        ElevationPlan::for_command(
+            profile,
+            "cmd",
+            &["/c", "rmdir", "/s", "/q", &path_str],
+            "Clear Windows Installer $PatchCache$ baseline cache",
+        )
+    } else {
+        None
+    };
+    Some(WindowsCandidate {
+        id_suffix: "windows_patchcache".to_string(),
+        label: "Windows Installer Baseline Cache ($PatchCache$)".to_string(),
+        allowed_root: Some(installer_dir),
+        path: patch_cache,
+        risk: RiskLevel::Caution,
+        method: CleanMethod::FileDelete,
+        selected_by_default: false,
+        requires_elevation: elevation,
+        guard_process_names: vec!["msiexec.exe".to_string()],
+        notes: Some(
+            "CAUTION: Windows Installer $PatchCache$ stores MSI patch rollback baselines; removing it may require original installation media when repairing/uninstalling older MSI apps."
+                .to_string(),
+        ),
+    })
 }
 
 #[async_trait]
@@ -1329,5 +1518,58 @@ Cache and Temporary Data : 234,50 MB
         let parsed_eu = parse_dism_component_store_output(eu).expect("parse European DISM");
         assert!(parsed_eu.explorer_reported_bytes.expect("eu") > 1_200_000_000);
         assert!(probe_winsxs_component_store(&profile).is_none());
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn nvidia_locallow_and_programdata_chocolatey_candidates_are_discovered() {
+        let tmp = TempDir::new().expect("tempdir");
+        let root = tmp.path();
+        let home = root.join("Users/Alice");
+        let windir = root.join("Windows");
+        let system_drive = root.join("CDrive");
+        let paths = StandardPaths::for_home(home.clone());
+
+        for rel in [
+            "AppData/Local/NVIDIA/DXCache/legacy.bin",
+            "AppData/LocalLow/NVIDIA/DXCache/modern.bin",
+            "AppData/LocalLow/NVIDIA/GLCache/modern.bin",
+            "AppData/LocalLow/NVIDIA/OptixCache/modern.db",
+        ] {
+            let p = home.join(rel);
+            std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+            std::fs::write(&p, b"shader").expect("write");
+        }
+        for rel in [
+            "ProgramData/chocolatey/logs/chocolatey.log",
+            "ProgramData/chocolatey/cache/pkg.nupkg",
+            "ProgramData/chocolatey/lib/installed/pkg.nupkg",
+        ] {
+            let p = system_drive.join(rel);
+            std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+            std::fs::write(&p, b"choco").expect("write");
+        }
+
+        let mut profile = win_profile(PrivilegeLevel::Administrator);
+        profile.package_managers.push(PackageManager::Choco);
+        let cands = collect_windows_candidates_with_roots(&profile, &paths, &windir, &system_drive);
+        let ids: Vec<&str> = cands.iter().map(|c| c.id_suffix.as_str()).collect();
+        for expected in [
+            "gpu_shader:nvidia_dxcache",
+            "gpu_shader:nvidia_dxcache_locallow",
+            "gpu_shader:nvidia_glcache_locallow",
+            "gpu_shader:nvidia_optixcache_locallow",
+            "choco_programdata_logs",
+            "choco_programdata_cache",
+        ] {
+            assert!(ids.contains(&expected), "missing {expected} in {ids:?}");
+        }
+        assert!(
+            !cands
+                .iter()
+                .any(|c| c.path.to_string_lossy().contains("chocolatey/lib")
+                    || c.path.to_string_lossy().contains(r"chocolatey\lib")),
+            "installed chocolatey/lib packages must never be targeted"
+        );
     }
 }

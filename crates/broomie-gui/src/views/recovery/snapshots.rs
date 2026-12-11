@@ -6,8 +6,8 @@ use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, TextInput};
 
 use crate::components::inspector::{empty_state, kv_row, neutral_badge, section_card, status_pill};
 use crate::state::{
-    FolderPickTarget, GuiAction, GuiListKind, GuiState, RecoveryInspectorTarget, format_bytes,
-    format_snapshot_provider,
+    FolderPickTarget, GuiAction, GuiListKind, GuiState, RecoveryInspectorTarget,
+    format_bytes_localized, format_snapshot_provider_localized,
 };
 use crate::theme::BroomieTheme;
 use crate::views::pagination_bar_with_page_size;
@@ -70,7 +70,7 @@ pub(super) fn render_snapshots<S: GuiHost>(
                     .label(format!(
                         "{} ({})",
                         snap.name,
-                        format_snapshot_provider(snap.provider)
+                        format_snapshot_provider_localized(lang, snap.provider)
                     ))
                     .focusable(true)
                     .w_full()
@@ -111,7 +111,7 @@ pub(super) fn render_snapshots<S: GuiHost>(
                             .child(
                                 text(format!(
                                     "{} • {}",
-                                    format_snapshot_provider(snap.provider),
+                                    format_snapshot_provider_localized(lang, snap.provider),
                                     snap.volume
                                 ))
                                 .font(k.ty.small)
@@ -206,7 +206,7 @@ pub(super) fn render_snapshots<S: GuiHost>(
                 text(if entry.is_dir {
                     tr(lang, "recovery.snapshots.dir_tag").to_string()
                 } else {
-                    format_bytes(entry.size_bytes)
+                    format_bytes_localized(lang, entry.size_bytes)
                 })
                 .font(k.ty.mono)
                 .color(k.c.text_muted),
@@ -251,7 +251,7 @@ pub(super) fn render_snapshots<S: GuiHost>(
             .child(kv_row(
                 theme,
                 tr(lang, "gui.sort.provider"),
-                format_snapshot_provider(snap.provider),
+                format_snapshot_provider_localized(lang, snap.provider),
                 false,
             ))
             .child(kv_row(
@@ -322,6 +322,12 @@ pub(super) fn render_snapshots<S: GuiHost>(
         .key("recovery-tab-snapshots")
         .w_full()
         .gap(12.0)
+        .child(super::backup_audit::render_backup_readiness_card(
+            state, theme, dispatch,
+        ))
+        .child(super::backup_audit::render_audit_chain_bar(
+            state, theme, dispatch,
+        ))
         .child(readonly_banner)
         .child(
             col()
@@ -333,6 +339,11 @@ pub(super) fn render_snapshots<S: GuiHost>(
                 .child(left_col),
         )
         .child(insp_card);
+    for snap_ref in state.audit_snapshot_refs.values().take(8) {
+        root_col = root_col.child(super::backup_audit::render_snapshot_ref_rollback_row(
+            theme, lang, snap_ref, dispatch,
+        ));
+    }
     if state.ui_mode.is_power() {
         root_col = root_col.child(render_snapper_diff_rollback_card(
             state, theme, lang, dispatch,
@@ -372,6 +383,7 @@ fn render_snapper_diff_rollback_card<S: GuiHost>(
                 el().w(140.0).child(
                     TextInput::new(&state.v14_edits.snapper_config)
                         .placeholder(tr(lang, "recovery.snapper.config_placeholder"))
+                        .label(tr(lang, "recovery.snapper.config_placeholder"))
                         .width(None)
                         .on_edit(|s: &mut S| &mut s.gui_mut().v14_edits.snapper_config)
                         .on_change(move |s: &mut S, tx: &mut Tx| {
@@ -386,6 +398,7 @@ fn render_snapper_diff_rollback_card<S: GuiHost>(
                 el().w(90.0).child(
                     TextInput::new(&state.v14_edits.snapper_pre_id)
                         .placeholder(tr(lang, "recovery.snapper.pre_id_placeholder"))
+                        .label(tr(lang, "recovery.snapper.pre_id_placeholder"))
                         .width(None)
                         .on_edit(|s: &mut S| &mut s.gui_mut().v14_edits.snapper_pre_id)
                         .on_change(move |s: &mut S, tx: &mut Tx| {
@@ -400,6 +413,7 @@ fn render_snapper_diff_rollback_card<S: GuiHost>(
                 el().w(90.0).child(
                     TextInput::new(&state.v14_edits.snapper_post_id)
                         .placeholder(tr(lang, "recovery.snapper.post_id_placeholder"))
+                        .label(tr(lang, "recovery.snapper.post_id_placeholder"))
                         .width(None)
                         .on_edit(|s: &mut S| &mut s.gui_mut().v14_edits.snapper_post_id)
                         .on_change(move |s: &mut S, tx: &mut Tx| {

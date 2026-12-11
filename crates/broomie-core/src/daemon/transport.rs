@@ -697,14 +697,29 @@ pub fn spawn_detached_daemon(
     idle_timeout_secs: Option<u64>,
     embed_sentinel: bool,
 ) -> Result<(), BroomieError> {
+    spawn_detached_daemon_with_headless(exe, endpoint, idle_timeout_secs, embed_sentinel, false)
+}
+
+/// Spawns a detached `broomie daemon run` child process with optional headless server mode.
+pub fn spawn_detached_daemon_with_headless(
+    exe: &Path,
+    endpoint: &DaemonEndpoint,
+    idle_timeout_secs: Option<u64>,
+    embed_sentinel: bool,
+    headless: bool,
+) -> Result<(), BroomieError> {
     let mut cmd = Command::new(exe);
     cmd.arg("daemon").arg("run");
-    match idle_timeout_secs {
-        Some(secs) => {
-            cmd.arg("--idle-timeout").arg(secs.to_string());
-        }
-        None => {
-            cmd.arg("--no-idle-exit");
+    if headless {
+        cmd.arg("--headless");
+    } else {
+        match idle_timeout_secs {
+            Some(secs) => {
+                cmd.arg("--idle-timeout").arg(secs.to_string());
+            }
+            None => {
+                cmd.arg("--no-idle-exit");
+            }
         }
     }
     if embed_sentinel {

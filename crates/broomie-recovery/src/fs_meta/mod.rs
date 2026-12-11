@@ -581,3 +581,123 @@ pub fn finalize_metadata_candidates(
     // Build virtual directory tree and sync `virtual_path` on candidates.
     dir_tree::build_virtual_tree(&scan.dir_nodes, &mut scan.candidates, &path_map)
 }
+
+/// Returns `true` when `ext` (lowercase without dot) has known magic/structural signatures for
+/// header-verified FAT/exFAT continuation cluster probing.
+pub(crate) fn is_verifiable_cluster_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "jpg"
+            | "jpeg"
+            | "png"
+            | "pdf"
+            | "gif"
+            | "zip"
+            | "docx"
+            | "xlsx"
+            | "pptx"
+            | "mp4"
+            | "mov"
+            | "m4a"
+            | "bmp"
+            | "wav"
+            | "avi"
+            | "webp"
+            | "gz"
+            | "gzip"
+            | "sqlite"
+            | "sqlite3"
+            | "txt"
+            | "json"
+            | "csv"
+            | "xml"
+            | "md"
+            | "log"
+    )
+}
+
+/// Checks whether a first cluster's leading bytes match the expected file signature for `ext`.
+pub(crate) fn matches_expected_cluster_header(ext: &str, buf: &[u8]) -> bool {
+    match ext {
+        "jpg" | "jpeg" => buf.starts_with(b"\xFF\xD8\xFF"),
+        "png" => buf.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "pdf" => buf.starts_with(b"%PDF-"),
+        "gif" => buf.starts_with(b"GIF87a") || buf.starts_with(b"GIF89a"),
+        "zip" | "docx" | "xlsx" | "pptx" => buf.starts_with(b"PK\x03\x04"),
+        "mp4" | "mov" | "m4a" => buf.len() >= 8 && &buf[4..8] == b"ftyp",
+        "bmp" => buf.starts_with(b"BM"),
+        "wav" | "avi" | "webp" => buf.starts_with(b"RIFF"),
+        "gz" | "gzip" => buf.starts_with(b"\x1F\x8B\x08"),
+        "sqlite" | "sqlite3" => buf.starts_with(b"SQLite format 3\0"),
+        "txt" | "json" | "csv" | "xml" | "md" | "log" => is_plausible_text_slice(buf),
+        _ => false,
+    }
+}
+
+/// Returns `true` if `buf` begins with a known file signature belonging to a new/unrelated file
+/// (used to avoid chaining into another file's start cluster on fragmented FAT/exFAT volumes).
+pub(crate) fn starts_with_foreign_file_magic(buf: &[u8]) -> bool {
+    buf.starts_with(b"\xFF\xD8\xFF")
+        || buf.starts_with(b"\x89PNG\r\n\x1a\n")
+        || buf.starts_with(b"%PDF-")
+        || buf.starts_with(b"GIF87a")
+        || buf.starts_with(b"GIF89a")
+        || buf.starts_with(b"PK\x03\x04")
+        || buf.starts_with(b"RIFF")
+        || buf.starts_with(b"\x7FELF")
+        || buf.starts_with(b"SQLite format 3\0")
+        || (buf.len() >= 8 && &buf[4..8] == b"ftyp")
+}
+
+fn is_plausible_text_slice(buf: &[u8]) -> bool {
+    let sample = &buf[..buf.len().min(512)];
+    if sample.is_empty() || sample.iter().all(|&b| b == 0) {
+        return false;
+    }
+    let non_zero_end = sample.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+    std::str::from_utf8(&sample[..non_zero_end]).is_ok_and(|s| {
+        s.bytes()
+            .all(|b| b == b'\n' || b == b'\r' || b == b'\t' || b >= 0x20)
+    })
+}
+
+/// Checks whether `cluster_buf` (read up to `cluster_size`) is a plausible continuation cluster
+/// for a file of extension `ext`, returning `(accepted, trailer_matched)`.
+pub(crate) fn verify_continuation_cluster(
+    ext: &str,
+    cluster_buf: &[u8],
+    is_final_cluster: bool,
+    final_valid_len: usize,
+) -> (bool, bool) {
+    if cluster_buf.is_empty() || starts_with_foreign_file_magic(cluster_buf) {
+        return (false, false);
+    }
+    let active_len = if is_final_cluster {
+        final_valid_len.min(cluster_buf.len()).max(1)
+    } else {
+        cluster_buf.len()
+    };
+    let active = &cluster_buf[..active_len];
+    if active.iter().all(|&b| b == 0) {
+        return (false, false);
+    }
+    if matches!(ext, "txt" | "json" | "csv" | "xml" | "md" | "log")
+        && !is_plausible_text_slice(active)
+    {
+        return (false, false);
+    }
+
+    if is_final_cluster {
+        let trailer_hit = match ext {
+            "jpg" | "jpeg" => active.windows(2).any(|w| w == [0xFF, 0xD9]),
+            "pdf" => active.windows(5).any(|w| w == b"%%EOF"),
+            "png" => active.windows(4).any(|w| w == b"IEND"),
+            "gif" => active.last() == Some(&0x3B),
+            "zip" | "docx" | "xlsx" | "pptx" => active.windows(4).any(|w| w == b"PK\x05\x06"),
+            _ => false,
+        };
+        return (true, trailer_hit);
+    }
+
+    (true, false)
+}

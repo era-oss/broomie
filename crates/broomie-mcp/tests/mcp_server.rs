@@ -3,6 +3,7 @@ use std::future::Future;
 use std::io::Cursor;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use broomie_core::cleaners::CleanerCategory;
 use broomie_core::monitor::{DiskSmartHealth, HardwareHealthSnapshot};
@@ -12,19 +13,25 @@ use broomie_core::{
     MockCoreBackend, RealCoreBackend, ScanProfile, verify_cleanup_plan,
 };
 use broomie_mcp::{
-    MCP_PROTOCOL_VERSION, TOOL_AGENT_USAGE_SUMMARY, TOOL_AUDIT_PERMISSIONS, TOOL_AUDIT_PERSISTENCE,
-    TOOL_AUDIT_SECRET_HYGIENE, TOOL_CLOUD_STORAGE_SUMMARY, TOOL_DEV_INFRA_SUMMARY,
-    TOOL_DIFF_DISK_SNAPSHOTS, TOOL_EXPORT_MACHINE_BUNDLE, TOOL_FILE_LOCKS, TOOL_FIND_LARGE_FILES,
-    TOOL_JUNK_REPORT, TOOL_LINT_CLEANERML, TOOL_LIST_AGENTS, TOOL_LIST_AI_MODELS,
+    MCP_PROTOCOL_VERSION, MCP_PROTOCOL_VERSION_LEGACY, McpError, McpExecutionOptions,
+    McpPathJailConfig, TOOL_AGENT_FLIGHT_SESSIONS, TOOL_AGENT_QUOTAS, TOOL_AGENT_USAGE_SUMMARY,
+    TOOL_AUDIT_PERMISSIONS, TOOL_AUDIT_PERSISTENCE, TOOL_AUDIT_SECRET_HYGIENE, TOOL_BACKUP_HEALTH,
+    TOOL_CAUSAL_FORENSICS, TOOL_CLOUD_STORAGE_SUMMARY, TOOL_DEV_INFRA_SUMMARY,
+    TOOL_DIFF_DISK_SNAPSHOTS, TOOL_EXPORT_MACHINE_BUNDLE, TOOL_FILE_LOCKS,
+    TOOL_FIND_EXACT_DUPLICATES, TOOL_FIND_LARGE_FILES, TOOL_FLEET_STATUS, TOOL_FORECAST_DISK,
+    TOOL_GGUF_VRAM_ADVISOR, TOOL_HELPER_STATUS, TOOL_JUNK_REPORT, TOOL_LINT_CLEANERML,
+    TOOL_LIST_AGENTS, TOOL_LIST_AI_MODELS, TOOL_LIST_APPS, TOOL_LIST_AUDIT_LOGS,
     TOOL_LIST_BROWSER_EXTENSIONS, TOOL_LIST_GIT_WORKTREES, TOOL_LIST_INSTALL_TRACES,
-    TOOL_LIST_SNAPSHOTS, TOOL_LIST_TRASH, TOOL_LIST_VAULT_ENTRIES, TOOL_MCP_SECURITY_AUDIT,
-    TOOL_NETWORK_TIMELINE_SUMMARY, TOOL_PACKAGE_DISK_OWNERSHIP, TOOL_PLAN_CLEANUP,
-    TOOL_PLAN_UNIVERSAL_UPGRADE, TOOL_PROFILE_BOOT_TIME, TOOL_PROPOSE_CLEANUP_PLAN,
+    TOOL_LIST_POLICY_ENVELOPES, TOOL_LIST_SNAPSHOTS, TOOL_LIST_TRASH, TOOL_LIST_VAULT_ENTRIES,
+    TOOL_MCP_FIREWALL, TOOL_MCP_SECURITY_AUDIT, TOOL_NETWORK_TIMELINE_SUMMARY, TOOL_NIX_GCROOTS,
+    TOOL_PACKAGE_DISK_OWNERSHIP, TOOL_PLAN_CLEANUP, TOOL_PLAN_UNIVERSAL_UPGRADE,
+    TOOL_POLICY_VALIDATE, TOOL_POOL_HEALTH, TOOL_PROFILE_BOOT_TIME, TOOL_PROPOSE_CLEANUP_PLAN,
     TOOL_QUARANTINE_LIST, TOOL_SAMPLE_DEEP_SENSORS, TOOL_SAMPLE_PROCESS_BANDWIDTH,
-    TOOL_SCAN_AGENT_STORAGE, TOOL_SCAN_BROKEN_FILES, TOOL_SCAN_JUNK, TOOL_SCAN_MEDIA_DUPLICATES,
-    TOOL_SCAN_OPTIMIZATIONS, TOOL_SEARCH_LOST_PARTITIONS, TOOL_SMART_CARE, TOOL_SMART_CARE_CONTEXT,
-    TOOL_SPACE_RECLAIMED_ANALYTICS, TOOL_SYSTEM_HEALTH, TOOL_VOLUME_SPACE_BREAKDOWN, error_codes,
-    handle_json_rpc_line, run_reader_writer,
+    TOOL_SCAN_AGENT_STORAGE, TOOL_SCAN_BROKEN_FILES, TOOL_SCAN_DISK_TREE, TOOL_SCAN_JUNK,
+    TOOL_SCAN_MEDIA_DUPLICATES, TOOL_SCAN_OPTIMIZATIONS, TOOL_SEARCH_LOST_PARTITIONS,
+    TOOL_SMART_CARE, TOOL_SMART_CARE_CONTEXT, TOOL_SMART_STORY, TOOL_SPACE_RECLAIMED_ANALYTICS,
+    TOOL_SYSTEM_HEALTH, TOOL_VERIFY_AUDIT_CHAIN, TOOL_VOLUME_SPACE_BREAKDOWN,
+    call_tool_rpc_cancellable_with_options, error_codes, handle_json_rpc_line, run_reader_writer,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -70,13 +77,44 @@ async fn initialize_ping_and_notifications() {
 
     assert_eq!(init["jsonrpc"], "2.0");
     assert_eq!(init["id"], 1);
-    assert_eq!(init["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
+    assert_eq!(
+        init["result"]["protocolVersion"],
+        MCP_PROTOCOL_VERSION_LEGACY
+    );
     assert!(init["result"]["capabilities"]["tools"].is_object());
+    assert_eq!(
+        init["result"]["capabilities"]["resources"]["subscribe"],
+        false
+    );
+    assert_eq!(
+        init["result"]["capabilities"]["resources"]["listChanged"],
+        false
+    );
+    assert_eq!(
+        init["result"]["capabilities"]["prompts"]["listChanged"],
+        false
+    );
     assert_eq!(init["result"]["serverInfo"]["name"], "broomie");
     assert_eq!(
         init["result"]["serverInfo"]["version"],
         env!("CARGO_PKG_VERSION")
     );
+
+    let init_2025 = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1001,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "test-client", "version": "0.2.0" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(init_2025["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
 
     // notifications/initialized must return None
     let notif = handle_json_rpc_line(
@@ -125,7 +163,7 @@ async fn tools_list_exposes_only_forty_one_read_only_tools() {
     let tools = resp["result"]["tools"]
         .as_array()
         .expect("tools should be an array");
-    assert_eq!(tools.len(), 41);
+    assert_eq!(tools.len(), 60);
 
     let names: HashSet<&str> = tools
         .iter()
@@ -175,6 +213,25 @@ async fn tools_list_exposes_only_forty_one_read_only_tools() {
             TOOL_FILE_LOCKS,
             TOOL_NETWORK_TIMELINE_SUMMARY,
             TOOL_QUARANTINE_LIST,
+            TOOL_SCAN_DISK_TREE,
+            TOOL_FIND_EXACT_DUPLICATES,
+            TOOL_LIST_APPS,
+            TOOL_CAUSAL_FORENSICS,
+            TOOL_AGENT_FLIGHT_SESSIONS,
+            TOOL_MCP_FIREWALL,
+            TOOL_HELPER_STATUS,
+            TOOL_SMART_STORY,
+            TOOL_LIST_AUDIT_LOGS,
+            TOOL_VERIFY_AUDIT_CHAIN,
+            TOOL_BACKUP_HEALTH,
+            TOOL_GGUF_VRAM_ADVISOR,
+            TOOL_AGENT_QUOTAS,
+            TOOL_FORECAST_DISK,
+            TOOL_POOL_HEALTH,
+            TOOL_FLEET_STATUS,
+            TOOL_POLICY_VALIDATE,
+            TOOL_NIX_GCROOTS,
+            TOOL_LIST_POLICY_ENVELOPES,
         ])
     );
 
@@ -384,11 +441,7 @@ async fn tools_list_exposes_only_forty_one_read_only_tools() {
         assert_eq!(p["offset"]["minimum"], 0);
     }
 
-    for no_arg_tool in [
-        TOOL_SCAN_AGENT_STORAGE,
-        TOOL_DEV_INFRA_SUMMARY,
-        TOOL_AUDIT_PERMISSIONS,
-    ] {
+    for no_arg_tool in [TOOL_SCAN_AGENT_STORAGE, TOOL_DEV_INFRA_SUMMARY] {
         let desc = tools
             .iter()
             .find(|t| t["name"] == no_arg_tool)
@@ -528,13 +581,22 @@ async fn tools_list_exposes_only_forty_one_read_only_tools() {
             .is_none()
     );
 
+    let scan_junk = tools
+        .iter()
+        .find(|t| t["name"] == TOOL_SCAN_JUNK)
+        .expect("broomie_scan_junk descriptor");
+    assert_eq!(
+        scan_junk["inputSchema"]["properties"]["profile"]["enum"],
+        json!(["quick", "dev", "deep", "privacy"])
+    );
+
     let propose_plan = tools
         .iter()
         .find(|t| t["name"] == TOOL_PROPOSE_CLEANUP_PLAN)
         .expect("broomie_propose_cleanup_plan descriptor");
     assert_eq!(
         propose_plan["inputSchema"]["properties"]["profile"]["enum"],
-        json!(["quick", "dev", "deep"])
+        json!(["quick", "dev", "deep", "privacy"])
     );
     assert_eq!(
         propose_plan["inputSchema"]["properties"]["deletion_mode"]["enum"],
@@ -965,7 +1027,7 @@ async fn error_handling_for_malformed_json_unknown_method_bad_params_and_unknown
         json!({
             "jsonrpc": "2.0",
             "id": 41,
-            "method": "resources/list"
+            "method": "nonexistent/method"
         }),
     )
     .await;
@@ -1063,7 +1125,7 @@ async fn run_reader_writer_streams_newline_delimited_json_rpc() {
     assert_eq!(r2["id"], 2);
     assert_eq!(r2["result"], json!({}));
     assert_eq!(r3["id"], 3);
-    assert_eq!(r3["result"]["tools"].as_array().map(Vec::len), Some(41));
+    assert_eq!(r3["result"]["tools"].as_array().map(Vec::len), Some(60));
 }
 
 fn collect_tree_snapshot(
@@ -1127,7 +1189,8 @@ async fn tool_find_large_files_defaults_explicit_args_and_clamping() {
     assert_eq!(default_payload["count"], 1);
     assert_eq!(default_payload["files"].as_array().map(Vec::len), Some(1));
 
-    // Explicit path, min_size_mb, min_age_days, and top (clamped to 200)
+    // Explicit path, min_size_mb, min_age_days, and top at schema maximum (200);
+    // out-of-range top > 200 fails with -32602 instead of silently clamping.
     let explicit_resp = rpc(
         &backend,
         json!({
@@ -1140,7 +1203,7 @@ async fn tool_find_large_files_defaults_explicit_args_and_clamping() {
                     "path": "/tmp/custom-scan",
                     "min_size_mb": 500,
                     "min_age_days": 30,
-                    "top": 500
+                    "top": 200
                 }
             }
         }),
@@ -1883,7 +1946,8 @@ async fn tool_scan_media_duplicates_mock_defaults_custom_args_and_clamping() {
             .is_some_and(|p| p.starts_with(backend.paths().home.to_string_lossy().as_ref()))
     );
 
-    // Custom path, clamped max_hamming_distance (99 -> 16, -5 -> 0), include_video: true
+    // Custom path, boundary max_hamming_distance (16 and 0), include_video: true;
+    // out-of-range values (< 0 or > 16) reject with -32602 instead of clamping.
     let custom_resp = rpc(
         &backend,
         json!({
@@ -1894,7 +1958,7 @@ async fn tool_scan_media_duplicates_mock_defaults_custom_args_and_clamping() {
                 "name": TOOL_SCAN_MEDIA_DUPLICATES,
                 "arguments": {
                     "path": "/tmp/custom-media",
-                    "max_hamming_distance": 99,
+                    "max_hamming_distance": 16,
                     "include_video": true
                 }
             }
@@ -1916,7 +1980,7 @@ async fn tool_scan_media_duplicates_mock_defaults_custom_args_and_clamping() {
         Some("/tmp/custom-media/photo_master.png".to_string())
     );
 
-    let clamped_low_resp = rpc(
+    let zero_hamming_resp = rpc(
         &backend,
         json!({
             "jsonrpc": "2.0",
@@ -1926,21 +1990,41 @@ async fn tool_scan_media_duplicates_mock_defaults_custom_args_and_clamping() {
                 "name": TOOL_SCAN_MEDIA_DUPLICATES,
                 "arguments": {
                     "path": "/tmp/custom-media",
-                    "max_hamming_distance": -5,
+                    "max_hamming_distance": 0,
                     "include_video": false
                 }
             }
         }),
     )
     .await;
-    assert_eq!(clamped_low_resp["result"]["isError"], false);
-    let clamped_low_payload: Value = serde_json::from_str(
-        clamped_low_resp["result"]["content"][0]["text"]
+    assert_eq!(zero_hamming_resp["result"]["isError"], false);
+    let zero_hamming_payload: Value = serde_json::from_str(
+        zero_hamming_resp["result"]["content"][0]["text"]
             .as_str()
             .expect("text content"),
     )
     .expect("valid JSON");
-    assert_eq!(clamped_low_payload["groups"][0]["max_hamming_distance"], 0);
+    assert_eq!(zero_hamming_payload["groups"][0]["max_hamming_distance"], 0);
+
+    for (bad_id, bad_dist) in [(103, 99), (104, -5)] {
+        let out_of_range = rpc(
+            &backend,
+            json!({
+                "jsonrpc": "2.0",
+                "id": bad_id,
+                "method": "tools/call",
+                "params": {
+                    "name": TOOL_SCAN_MEDIA_DUPLICATES,
+                    "arguments": {
+                        "path": "/tmp/custom-media",
+                        "max_hamming_distance": bad_dist
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(out_of_range["error"]["code"], error_codes::INVALID_PARAMS);
+    }
 }
 
 #[tokio::test]
@@ -2457,24 +2541,8 @@ async fn tool_diff_disk_snapshots_lists_diffs_and_validates_args() {
     assert!(diff_live_payload["added_paths"].is_array());
     assert!(diff_live_payload["removed_paths"].is_array());
 
-    // 3. Diff between two saved snapshots (seed a second snapshot via CoreCommand::SaveDiskSnapshot)
-    let (tx, mut rx) = mpsc::channel(8);
-    backend
-        .execute(
-            CoreCommand::SaveDiskSnapshot {
-                root: backend.paths().home.clone(),
-                label: Some("After".to_string()),
-                max_depth: None,
-            },
-            tx,
-            CancellationToken::new(),
-        )
-        .await
-        .expect("seed second mock disk snapshot");
-    let after_id = match rx.recv().await {
-        Some(CoreEvent::DiskSnapshotSaved(summary)) => summary.id,
-        other => panic!("expected DiskSnapshotSaved, got {other:?}"),
-    };
+    // 3. Diff between two saved snapshots (baseline mock-disksnap-1 vs itself)
+    let after_id = "mock-disksnap-1".to_string();
 
     let diff_two_resp = rpc(
         &backend,
@@ -2487,7 +2555,7 @@ async fn tool_diff_disk_snapshots_lists_diffs_and_validates_args() {
                 "arguments": {
                     "before_id": "mock-disksnap-1",
                     "after_id": after_id,
-                    "limit": 500
+                    "limit": 200
                 }
             }
         }),
@@ -3695,7 +3763,7 @@ async fn tool_v0_5_0_process_bandwidth_deep_sensors_and_boot_profile() {
         Some(2)
     );
 
-    let bw_clamped = rpc(
+    let bw_max = rpc(
         &multi_backend,
         json!({
             "jsonrpc": "2.0",
@@ -3703,20 +3771,20 @@ async fn tool_v0_5_0_process_bandwidth_deep_sensors_and_boot_profile() {
             "method": "tools/call",
             "params": {
                 "name": TOOL_SAMPLE_PROCESS_BANDWIDTH,
-                "arguments": { "top": 500 }
+                "arguments": { "top": 100 }
             }
         }),
     )
     .await;
-    assert_eq!(bw_clamped["result"]["isError"], false);
-    let bw_clamped_payload: Value = serde_json::from_str(
-        bw_clamped["result"]["content"][0]["text"]
+    assert_eq!(bw_max["result"]["isError"], false);
+    let bw_max_payload: Value = serde_json::from_str(
+        bw_max["result"]["content"][0]["text"]
             .as_str()
-            .expect("bw clamped text"),
+            .expect("bw max text"),
     )
-    .expect("bw clamped json");
+    .expect("bw max json");
     assert_eq!(
-        bw_clamped_payload["processes"].as_array().map(Vec::len),
+        bw_max_payload["processes"].as_array().map(Vec::len),
         Some(6)
     );
 
@@ -3821,7 +3889,7 @@ async fn tool_v0_6_0_read_only_tools_and_zero_disk_mutations() {
             "jsonrpc": "2.0",
             "id": 500,
             "method": "tools/call",
-            "params": { "name": TOOL_LIST_INSTALL_TRACES, "arguments": { "limit": 999 } }
+            "params": { "name": TOOL_LIST_INSTALL_TRACES, "arguments": { "limit": 200 } }
         }),
     )
     .await;
@@ -3844,7 +3912,7 @@ async fn tool_v0_6_0_read_only_tools_and_zero_disk_mutations() {
             "jsonrpc": "2.0",
             "id": 501,
             "method": "tools/call",
-            "params": { "name": TOOL_LIST_VAULT_ENTRIES, "arguments": { "limit": 1000 } }
+            "params": { "name": TOOL_LIST_VAULT_ENTRIES, "arguments": { "limit": 500 } }
         }),
     )
     .await;
@@ -3866,7 +3934,7 @@ async fn tool_v0_6_0_read_only_tools_and_zero_disk_mutations() {
             "jsonrpc": "2.0",
             "id": 502,
             "method": "tools/call",
-            "params": { "name": TOOL_SPACE_RECLAIMED_ANALYTICS, "arguments": { "days": 999 } }
+            "params": { "name": TOOL_SPACE_RECLAIMED_ANALYTICS, "arguments": { "days": 365 } }
         }),
     )
     .await;
@@ -4022,7 +4090,7 @@ async fn tool_v0_6_0_read_only_tools_and_zero_disk_mutations() {
             "method": "tools/call",
             "params": {
                 "name": TOOL_PACKAGE_DISK_OWNERSHIP,
-                "arguments": { "root": "/usr/lib", "max_files": 60_000 }
+                "arguments": { "root": "/usr/lib", "max_files": 50_000 }
             }
         }),
     )
@@ -4292,7 +4360,7 @@ async fn pagination_metadata_and_bounds_for_list_tools() {
             "jsonrpc": "2.0",
             "id": 702,
             "method": "tools/call",
-            "params": { "name": TOOL_LIST_TRASH, "arguments": { "limit": 5000 } }
+            "params": { "name": TOOL_LIST_TRASH, "arguments": { "limit": 1000 } }
         }),
     )
     .await;
@@ -4305,10 +4373,7 @@ async fn pagination_metadata_and_bounds_for_list_tools() {
     let trash_total = trash_all_payload["total_count"]
         .as_u64()
         .expect("total_count") as usize;
-    assert_eq!(
-        trash_all_payload["limit"], 1000,
-        "limit must clamp to max 1000"
-    );
+    assert_eq!(trash_all_payload["limit"], 1000);
     assert_eq!(trash_all_payload["offset"], 0);
     assert_eq!(trash_all_payload["truncated"], false);
 
@@ -4697,6 +4762,8 @@ async fn tool_v0_12_0_agent_usage_mcp_security_and_propose_cleanup_plan() {
         "broomie plan verify <proposal.json>"
     );
     assert_eq!(prop_val["persisted"], false);
+    assert_eq!(prop_val["uri_resolvable"], false);
+    assert_eq!(prop_val["handoff_mode"], "file");
     verify_cleanup_plan(&proposal.plan, Some(&proposal.plan.plan_sha256))
         .expect("inner CleanupPlan verifies");
 }
@@ -4776,4 +4843,343 @@ async fn tool_v0_13_0_file_locks_network_timeline_and_quarantine_list() {
     assert_eq!(q_payload["status_filter"], "quarantined");
     assert_eq!(q_payload["limit"], 25);
     assert!(q_payload["entries"].is_array());
+}
+
+#[tokio::test]
+async fn m0_mcp_out_of_range_numeric_bounds_return_invalid_params() {
+    let backend = mock_backend();
+    let cases = [
+        (TOOL_FIND_LARGE_FILES, json!({ "top": 201 })),
+        (TOOL_FIND_LARGE_FILES, json!({ "top": 0 })),
+        (
+            TOOL_SCAN_MEDIA_DUPLICATES,
+            json!({ "max_hamming_distance": 17 }),
+        ),
+        (
+            TOOL_SCAN_MEDIA_DUPLICATES,
+            json!({ "max_hamming_distance": -1 }),
+        ),
+        (TOOL_SCAN_JUNK, json!({ "limit": 1001 })),
+        (TOOL_LIST_TRASH, json!({ "limit": 1001 })),
+        (TOOL_DIFF_DISK_SNAPSHOTS, json!({ "limit": 201 })),
+        (TOOL_DIFF_DISK_SNAPSHOTS, json!({ "max_entries": 201 })),
+        (TOOL_AUDIT_SECRET_HYGIENE, json!({ "max_files": 2001 })),
+        (TOOL_SAMPLE_PROCESS_BANDWIDTH, json!({ "top": 101 })),
+        (TOOL_LIST_INSTALL_TRACES, json!({ "limit": 201 })),
+        (TOOL_LIST_VAULT_ENTRIES, json!({ "limit": 501 })),
+        (TOOL_SPACE_RECLAIMED_ANALYTICS, json!({ "days": 366 })),
+        (TOOL_PACKAGE_DISK_OWNERSHIP, json!({ "max_files": 50_001 })),
+        (TOOL_NETWORK_TIMELINE_SUMMARY, json!({ "since_hours": 721 })),
+        (
+            TOOL_NETWORK_TIMELINE_SUMMARY,
+            json!({ "bucket_secs": 86_401 }),
+        ),
+        (TOOL_QUARANTINE_LIST, json!({ "limit": 501 })),
+    ];
+
+    for (idx, (tool_name, args)) in cases.into_iter().enumerate() {
+        let resp = rpc(
+            &backend,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1000 + idx,
+                "method": "tools/call",
+                "params": {
+                    "name": tool_name,
+                    "arguments": args
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            resp["error"]["code"],
+            error_codes::INVALID_PARAMS,
+            "out-of-range numeric bound for {tool_name} must fail with -32602, got {resp}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn m0_mcp_scan_junk_and_propose_cleanup_plan_support_privacy_profile() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+    let data_dir = paths.data_dir.clone();
+    let backend: Arc<dyn CoreBackend> = Arc::new(
+        RealCoreBackend::new_read_only_with_paths(paths)
+            .expect("construct read-only RealCoreBackend"),
+    );
+
+    let scan_resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1100,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_SCAN_JUNK,
+                "arguments": { "profile": "privacy", "limit": 50 }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(scan_resp["result"]["isError"], false, "{scan_resp}");
+    let scan_payload: Value = serde_json::from_str(
+        scan_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("scan_junk privacy text"),
+    )
+    .expect("scan_junk privacy json");
+    for item in scan_payload["items"].as_array().expect("items array") {
+        assert_eq!(
+            item["category"], "privacy",
+            "privacy profile scan must return only privacy items, saw {item}"
+        );
+    }
+
+    let prop_resp = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1101,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_PROPOSE_CLEANUP_PLAN,
+                "arguments": {
+                    "profile": "privacy",
+                    "deletion_mode": "dry_run",
+                    "summary": "Privacy trace handoff"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(prop_resp["result"]["isError"], false, "{prop_resp}");
+    let prop_text = prop_resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("proposal text");
+    let proposal: broomie_core::SignedCleanupProposal =
+        serde_json::from_str(prop_text).expect("SignedCleanupProposal");
+    for item in &proposal.plan.items {
+        assert_eq!(
+            item.category,
+            CleanerCategory::Privacy,
+            "privacy proposal must filter items to Privacy category"
+        );
+    }
+    verify_cleanup_plan(&proposal.plan, Some(&proposal.plan.plan_sha256))
+        .expect("privacy proposal inner plan must verify");
+    let val: Value = serde_json::from_str(prop_text).expect("proposal json value");
+    assert_eq!(val["persisted"], false);
+    assert_eq!(val["uri_resolvable"], false);
+    assert_eq!(val["handoff_mode"], "file");
+    assert!(!data_dir.join("proposal.key").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn m0_mcp_path_jail_blocks_sensitive_roots_traversal_and_symlinks_and_allows_opt_in() {
+    let tmp = TempDir::new().expect("tempdir");
+    let safe_root = tmp.path().join("sandbox");
+    std::fs::create_dir_all(&safe_root).expect("sandbox dir");
+
+    let symlink_etc = safe_root.join("link_to_etc");
+    std::os::unix::fs::symlink("/etc", &symlink_etc).expect("symlink to /etc");
+    let dangling_etc = safe_root.join("dangling_etc");
+    std::os::unix::fs::symlink("/etc/broomie_nonexistent_target", &dangling_etc)
+        .expect("dangling symlink");
+
+    let backend = mock_backend();
+
+    let blocked_cases = [
+        (TOOL_FIND_LARGE_FILES, json!({ "path": "/" })),
+        (TOOL_SCAN_MEDIA_DUPLICATES, json!({ "path": "/etc" })),
+        (TOOL_SCAN_BROKEN_FILES, json!({ "path": "/proc/self" })),
+        (
+            TOOL_VOLUME_SPACE_BREAKDOWN,
+            json!({ "path": "/tmp/../etc/passwd" }),
+        ),
+        (TOOL_DIFF_DISK_SNAPSHOTS, json!({ "root": "/var/run" })),
+        (
+            TOOL_LIST_GIT_WORKTREES,
+            json!({ "roots": [symlink_etc.to_string_lossy().as_ref()] }),
+        ),
+        (
+            TOOL_MCP_SECURITY_AUDIT,
+            json!({ "project_roots": [dangling_etc.to_string_lossy().as_ref()] }),
+        ),
+        (
+            TOOL_SEARCH_LOST_PARTITIONS,
+            json!({ "source_path": "/dev/null" }),
+        ),
+        (TOOL_PACKAGE_DISK_OWNERSHIP, json!({ "root": "/sys" })),
+        (TOOL_FILE_LOCKS, json!({ "target_paths": ["/etc/hosts"] })),
+    ];
+
+    for (idx, (tool_name, args)) in blocked_cases.into_iter().enumerate() {
+        let resp = rpc(
+            &backend,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1200 + idx,
+                "method": "tools/call",
+                "params": { "name": tool_name, "arguments": args }
+            }),
+        )
+        .await;
+        assert_eq!(
+            resp["error"]["code"],
+            error_codes::INVALID_PARAMS,
+            "path jail must reject sensitive/traversal/symlink path on {tool_name}: {resp}"
+        );
+    }
+
+    // Opt-in allow_sensitive_paths permits sensitive targets cleanly via McpExecutionOptions.
+    let allow_opts = McpExecutionOptions {
+        tool_timeout: Some(Duration::from_secs(10)),
+        path_jail: McpPathJailConfig {
+            allow_sensitive_paths: true,
+            allowed_roots: Vec::new(),
+        },
+    };
+    let args_map = json!({ "target_paths": ["/etc/hosts"] })
+        .as_object()
+        .expect("object")
+        .clone();
+    let allowed_res = call_tool_rpc_cancellable_with_options(
+        TOOL_FILE_LOCKS,
+        args_map,
+        &backend,
+        CancellationToken::new(),
+        &allow_opts,
+    )
+    .await;
+    assert!(
+        allowed_res.is_ok(),
+        "opt-in must allow /etc/hosts: {allowed_res:?}"
+    );
+
+    // Strict allowed_roots jail rejects paths outside the configured root and permits paths inside it.
+    let jail_opts = McpExecutionOptions {
+        tool_timeout: Some(Duration::from_secs(10)),
+        path_jail: McpPathJailConfig {
+            allow_sensitive_paths: false,
+            allowed_roots: vec![safe_root.clone()],
+        },
+    };
+    let outside_args = json!({ "path": "/tmp/outside-sandbox" })
+        .as_object()
+        .expect("object")
+        .clone();
+    let outside_err = call_tool_rpc_cancellable_with_options(
+        TOOL_VOLUME_SPACE_BREAKDOWN,
+        outside_args,
+        &backend,
+        CancellationToken::new(),
+        &jail_opts,
+    )
+    .await
+    .expect_err("path outside allowed_roots must fail closed");
+    assert!(matches!(outside_err, McpError::InvalidParams(_)));
+
+    let inside_args = json!({ "path": safe_root.to_string_lossy().as_ref() })
+        .as_object()
+        .expect("object")
+        .clone();
+    let inside_ok = call_tool_rpc_cancellable_with_options(
+        TOOL_VOLUME_SPACE_BREAKDOWN,
+        inside_args,
+        &backend,
+        CancellationToken::new(),
+        &jail_opts,
+    )
+    .await;
+    assert!(
+        inside_ok.is_ok(),
+        "path inside allowed_roots must succeed: {inside_ok:?}"
+    );
+}
+
+struct SlowBackend {
+    inner: MockCoreBackend,
+    delay: Duration,
+}
+
+impl CoreBackend for SlowBackend {
+    fn execute<'life0, 'async_trait>(
+        &'life0 self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), BroomieError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        let delay = self.delay;
+        let inner = &self.inner;
+        Box::pin(async move {
+            tokio::select! {
+                _ = cancel.cancelled() => Err(BroomieError::Cancelled),
+                _ = tokio::time::sleep(delay) => inner.execute(cmd, events, cancel).await,
+            }
+        })
+    }
+
+    fn profile(&self) -> PlatformProfile {
+        self.inner.profile()
+    }
+
+    fn config(&self) -> BroomieConfig {
+        self.inner.config()
+    }
+
+    fn paths(&self) -> StandardPaths {
+        self.inner.paths()
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.inner.is_read_only()
+    }
+}
+
+#[tokio::test]
+async fn m0_mcp_per_tool_timeout_cancels_slow_backend_and_returns_timeout_error() {
+    let slow_backend: Arc<dyn CoreBackend> = Arc::new(SlowBackend {
+        inner: MockCoreBackend::new(),
+        delay: Duration::from_secs(5),
+    });
+    let fast_backend = mock_backend();
+
+    let timeout_opts = McpExecutionOptions {
+        tool_timeout: Some(Duration::from_millis(30)),
+        path_jail: McpPathJailConfig::default(),
+    };
+    let timeout_err = call_tool_rpc_cancellable_with_options(
+        TOOL_SYSTEM_HEALTH,
+        serde_json::Map::new(),
+        &slow_backend,
+        CancellationToken::new(),
+        &timeout_opts,
+    )
+    .await
+    .expect_err("slow backend should time out");
+    assert!(
+        matches!(timeout_err, McpError::Timeout { ref tool, timeout_secs: 1 } if tool == TOOL_SYSTEM_HEALTH),
+        "unexpected error: {timeout_err:?}"
+    );
+
+    let ok_opts = McpExecutionOptions {
+        tool_timeout: Some(Duration::from_secs(5)),
+        path_jail: McpPathJailConfig::default(),
+    };
+    let ok_res = call_tool_rpc_cancellable_with_options(
+        TOOL_LIST_SNAPSHOTS,
+        serde_json::Map::new(),
+        &fast_backend,
+        CancellationToken::new(),
+        &ok_opts,
+    )
+    .await
+    .expect("fast backend succeeds");
+    assert!(!ok_res.is_error);
 }

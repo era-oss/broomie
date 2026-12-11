@@ -1,4 +1,4 @@
-# Kiến trúc Hệ thống Broomie (`v1.0.0 GA`)
+# Kiến trúc Hệ thống Broomie (`v1.1.0 GA`)
 
 `broomie` được tổ chức theo không gian làm việc Cargo gồm **13 crate** sắp xếp thành đồ thị có hướng không chu trình (DAG), sử dụng Rust Edition 2024 (`resolver = "3"`). Kiến trúc này tách bạch hoàn toàn lớp trừu tượng hệ điều hành, dịch vụ hỗ trợ tối giản quyền tùy chọn, lưu trữ SQLite, logic nghiệp vụ miền, điều phối ứng dụng, bản địa hóa dùng chung và các giao diện người dùng mỏng.
 
@@ -16,8 +16,8 @@ flowchart BT
     ANZ["broomie-analyzer (Layer 1: Space Lens 3.0, SSH từ xa, Uninstaller 2.0, PUP, MCP Security 2.0)"]
     REC["broomie-recovery (Layer 1: Khôi phục Giai đoạn A/B/C, Mở khóa RAM, ACR, Virtual RAID, .bqv)"]
     CORE["broomie-core (Layer 2: SafetyGuard, App Sleep, Explainer, --emit-script, Daemon)"]
-    I18N["broomie-i18n (Layer 2.5: EN/VI)"]
-    MCP["broomie-mcp (Layer 3: Chỉ đọc tuyệt đối, 41 Công cụ, Không phụ thuộc Helper)"]
+    I18N["broomie-i18n (Layer 2.5: 7 ngôn ngữ: EN/VI/JA/zh-CN/DE/FR/ES)"]
+    MCP["broomie-mcp (Layer 3: Chỉ đọc tuyệt đối, 60 Công cụ, Không phụ thuộc Helper)"]
     TUI["broomie-tui (Layer 3: TUI 10-Tab + Lớp phủ)"]
     GUI["broomie-gui (Layer 3: bin broomie-gui, Tray Popover + Screen Clean)"]
     CLI["broomie-cli (Layer 3: bin broomie)"]
@@ -82,11 +82,11 @@ Các crate Tầng 1 tuyệt đối không phụ thuộc lẫn nhau và không ph
 ### Tầng 2 (`broomie-core`) & Tầng 2.5 (`broomie-i18n`)
 
 - **`broomie-core`**: Điều phối không đồng bộ độc lập giao diện (`CoreCommand`, `CoreEvent`, `CoreBackend`, `DaemonControl`, `CancellationToken`), `SafetyGuard`, `BroomieConfig`, trình giải thích tiếng Anh thuần túy `explainer.rs` (ưu tiên `explainer.toml` nội bộ), trình sinh kịch bản `--emit-script` (`script_emit.rs`), tích hợp `HelperClient` (tự động ngắt khi `read_only == true`), `remote_upgrade.rs`, lập kế hoạch & thực thi di tản khẩn cấp (`engine/v14.rs`), và `SignedCleanupProposal` (`proposal.rs`: `blake3::hash` + `blake3::keyed_hash`). Phát sinh dấu vân tay biên dịch dùng chung `daemon::build_id()` trong `build.rs`.
-- **`broomie-i18n`**: Bản địa hóa EN/VI dùng chung cho `broomie-tui` và `broomie-gui` với tỷ lệ khớp khóa 100% giữa tiếng Anh và tiếng Việt, không chứa mã phụ thuộc framework giao diện và không rẽ nhánh ngôn ngữ trực tiếp trong code giao diện.
+- **`broomie-i18n`**: Bản địa hóa **7 ngôn ngữ** (`EN`/`VI`/`JA`/`zh-CN`/`DE`/`FR`/`ES`) dùng chung cho `broomie-cli`, `broomie-tui` và `broomie-gui` với tỷ lệ khớp khóa 100% trên cả 7 ngôn ngữ, không chứa mã phụ thuộc framework giao diện và không rẽ nhánh ngôn ngữ trực tiếp trong code giao diện.
 
 ### Tầng 3 (Các Giao diện Người dùng Mỏng)
 
-- **`broomie-mcp`**: Đúng **41 công cụ chỉ đọc** qua JSON-RPC 2.0 stdio, cô lập hoàn toàn khỏi `broomie-helper` và daemon, không ghi đĩa (`0` byte vào `telemetry.db`, `operations.log`, `quarantine/`, `proposal.key`).
+- **`broomie-mcp`**: Đúng **60 công cụ chỉ đọc** qua JSON-RPC 2.0 stdio, cô lập hoàn toàn khỏi `broomie-helper` và daemon, không ghi đĩa (`0` byte vào `telemetry.db`, `operations.log`, `quarantine/`, `proposal.key`).
 - **`broomie-gui`** (`bin: broomie-gui`): Giao diện GPU bản địa (`anomalyco/rune` + `rune-kit`) tuân thủ nghiêm ngặt **Kiến trúc 6-Hub IA**:
   - `GuiHub::ALL.len() == 6` (`Overview`, `Clean`, `Storage`, `Recovery`, `Live`, `System` — giữ `Clean` và `Recovery` tách biệt hoàn toàn ở cấp cao nhất).
   - `GuiSection::ALL.len() == 12` (11 mục trong 6 Hub + mục `Logs` ghim dưới chân thanh bên).

@@ -118,11 +118,16 @@ pub fn resolve_helper_socket_endpoint() -> Result<PathBuf, HelperError> {
     }
 }
 
-/// Validates a Windows SID string (`S-1-<authority>-<subauth>...`) to prevent SDDL injection.
+/// Validates a Windows SID string (`S-1-<authority>-<subauth>...`) to prevent SDDL and command injection.
 pub fn validate_windows_sid_format(sid: &str) -> Result<(), HelperError> {
     if sid.is_empty() || sid.len() > 128 {
         return Err(HelperError::InvalidEndpoint(
             "Windows SID must be 1..=128 characters".to_string(),
+        ));
+    }
+    if sid.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(HelperError::InvalidEndpoint(
+            "Windows SID must not contain whitespace or control characters".to_string(),
         ));
     }
     let Some(rest) = sid.strip_prefix("S-1-") else {
@@ -136,17 +141,36 @@ pub fn validate_windows_sid_format(sid: &str) -> Result<(), HelperError> {
             "Windows SID missing authority: {sid}"
         )));
     };
-    if first.is_empty() || !first.bytes().all(|b| b.is_ascii_digit()) {
+    if first.is_empty()
+        || !first.bytes().all(|b| b.is_ascii_digit())
+        || first
+            .parse::<u64>()
+            .ok()
+            .is_none_or(|a| a > 0xFFFF_FFFF_FFFF)
+    {
         return Err(HelperError::InvalidEndpoint(format!(
             "invalid Windows SID authority: {sid}"
         )));
     }
+    let mut sub_count = 0usize;
     for sub in parts {
-        if sub.is_empty() || !sub.bytes().all(|b| b.is_ascii_digit()) {
+        if sub.is_empty() || !sub.bytes().all(|b| b.is_ascii_digit()) || sub.parse::<u32>().is_err()
+        {
             return Err(HelperError::InvalidEndpoint(format!(
                 "invalid Windows SID sub-authority: {sid}"
             )));
         }
+        sub_count += 1;
+        if sub_count > 15 {
+            return Err(HelperError::InvalidEndpoint(format!(
+                "Windows SID has too many sub-authorities: {sid}"
+            )));
+        }
+    }
+    if sub_count == 0 {
+        return Err(HelperError::InvalidEndpoint(format!(
+            "Windows SID missing sub-authority: {sid}"
+        )));
     }
     Ok(())
 }
@@ -714,6 +738,36 @@ mod windows_impl {
             Err(HelperError::UnauthorizedPeer(format!(
                 "rejected helper named pipe owned by SID {actual_sid}"
             )))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_windows_sid_format;
+
+    #[test]
+    fn windows_sid_validation_enforces_strict_numeric_subauthorities() {
+        assert!(validate_windows_sid_format("S-1-5-18").is_ok());
+        assert!(validate_windows_sid_format("S-1-5-32-544").is_ok());
+        assert!(validate_windows_sid_format("S-1-5-21-100-200-300-1001").is_ok());
+
+        for bad in [
+            "",
+            "S-1-5",
+            "S-1-5-",
+            "S-2-5-18",
+            "S-1-5-18;whoami",
+            "S-1-5-18 & calc.exe",
+            "S-1-5-18\"--foo",
+            "S-1-5-18\n",
+            "S-1-5-4294967296",
+            "S-1-5-1-2-3-4-5-6-7-8-9-10-11-12-13-14-15-16",
+        ] {
+            assert!(
+                validate_windows_sid_format(bad).is_err(),
+                "SID `{bad}` must be rejected"
+            );
         }
     }
 }

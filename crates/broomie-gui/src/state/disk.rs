@@ -17,7 +17,7 @@ use broomie_core::{
     CleanSummary, DeletionMode, HiddenSpaceInsightGuidance, classify_hidden_space_insight,
     clean_item_from_duplicate_path, clean_item_from_hygiene_path, clean_item_from_large_file,
 };
-use broomie_i18n::{tr, tr_args, tr_fmt};
+use broomie_i18n::{tr, tr_args};
 use chrono::{DateTime, Datelike, Local, Utc};
 
 use super::GuiState;
@@ -26,10 +26,10 @@ use super::modals::{GuiCleanAction, GuiConfirmAction, GuiConfirmModal};
 type TreemapCacheKey = (PathBuf, usize, u64, u32, u32, usize);
 type TreemapV3CacheKey = (PathBuf, usize, u64, u32, u32, usize, DiskSizeBasis);
 pub type TreemapNodeMeta = (u64, Option<DateTime<Utc>>);
-pub type TreemapRenderData = (Vec<TreemapRect>, Vec<[f32; 4]>, Option<TreemapNodeMeta>);
+pub type TreemapRenderData = (Arc<[TreemapRect]>, Arc<[[f32; 4]]>, Option<TreemapNodeMeta>);
 pub type TreemapV3RenderData = (
-    Vec<NestedTreemapRect>,
-    Vec<[f32; 4]>,
+    Arc<[NestedTreemapRect]>,
+    Arc<[[f32; 4]]>,
     Option<TreemapNodeMeta>,
 );
 
@@ -68,19 +68,19 @@ pub const fn large_size_bucket_for_bytes(bytes: u64) -> usize {
 #[derive(Debug, Clone)]
 struct CachedTreemap {
     key: TreemapCacheKey,
-    rects: Vec<TreemapRect>,
+    rects: Arc<[TreemapRect]>,
     node_meta_map: HashMap<PathBuf, TreemapNodeMeta>,
     color_key: Option<(DiskColorMode, bool, bool)>,
-    tile_colors: Vec<[f32; 4]>,
+    tile_colors: Arc<[[f32; 4]]>,
 }
 
 #[derive(Debug, Clone)]
 struct CachedTreemapV3 {
     key: TreemapV3CacheKey,
-    rects: Vec<NestedTreemapRect>,
+    rects: Arc<[NestedTreemapRect]>,
     node_meta_map: HashMap<PathBuf, TreemapNodeMeta>,
     color_key: Option<(DiskColorMode, bool, bool, bool)>,
-    tile_colors: Vec<[f32; 4]>,
+    tile_colors: Arc<[[f32; 4]]>,
 }
 
 /// Thread-safe memoization cache for squarified treemap layout rectangles, child metadata, and tile colors.
@@ -148,20 +148,24 @@ impl TreemapCache {
             Some(cached) if cached.key == key => {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 if cached.color_key != Some(desired_color_key) {
-                    cached.tile_colors = compute_colors(&cached.rects, &cached.node_meta_map);
+                    cached.tile_colors =
+                        Arc::from(compute_colors(&cached.rects, &cached.node_meta_map));
                     cached.color_key = Some(desired_color_key);
                 }
                 cached
             }
             _ => {
                 self.misses.fetch_add(1, Ordering::Relaxed);
-                let rects = compute_squarified_treemap(active, qw as f32, qh as f32, max_items);
+                let rects: Arc<[TreemapRect]> = Arc::from(compute_squarified_treemap(
+                    active, qw as f32, qh as f32, max_items,
+                ));
                 let node_meta_map: HashMap<PathBuf, TreemapNodeMeta> = active
                     .children
                     .iter()
                     .map(|c| (c.path.clone(), (c.file_count, c.modified_at)))
                     .collect();
-                let tile_colors = compute_colors(&rects, &node_meta_map);
+                let tile_colors: Arc<[[f32; 4]]> =
+                    Arc::from(compute_colors(&rects, &node_meta_map));
                 guard.insert(CachedTreemap {
                     key,
                     rects,
@@ -173,8 +177,8 @@ impl TreemapCache {
         };
         let hovered_meta = hovered_path.and_then(|p| cached.node_meta_map.get(p).copied());
         (
-            cached.rects.clone(),
-            cached.tile_colors.clone(),
+            Arc::clone(&cached.rects),
+            Arc::clone(&cached.tile_colors),
             hovered_meta,
         )
     }
@@ -217,22 +221,29 @@ impl TreemapCache {
                 if cached.color_key != Some(desired_color_key) {
                     let flat_rects: Vec<TreemapRect> =
                         cached.rects.iter().map(|nr| nr.rect.clone()).collect();
-                    cached.tile_colors = compute_colors(&flat_rects, &cached.node_meta_map);
+                    cached.tile_colors =
+                        Arc::from(compute_colors(&flat_rects, &cached.node_meta_map));
                     cached.color_key = Some(desired_color_key);
                 }
                 cached
             }
             _ => {
                 self.misses.fetch_add(1, Ordering::Relaxed);
-                let rects =
-                    compute_squarified_treemap_v3(active, qw as f32, qh as f32, basis, Some(cap));
+                let rects: Arc<[NestedTreemapRect]> = Arc::from(compute_squarified_treemap_v3(
+                    active,
+                    qw as f32,
+                    qh as f32,
+                    basis,
+                    Some(cap),
+                ));
                 let node_meta_map: HashMap<PathBuf, TreemapNodeMeta> = active
                     .children
                     .iter()
                     .map(|c| (c.path.clone(), (c.file_count, c.modified_at)))
                     .collect();
                 let flat_rects: Vec<TreemapRect> = rects.iter().map(|nr| nr.rect.clone()).collect();
-                let tile_colors = compute_colors(&flat_rects, &node_meta_map);
+                let tile_colors: Arc<[[f32; 4]]> =
+                    Arc::from(compute_colors(&flat_rects, &node_meta_map));
                 guard.insert(CachedTreemapV3 {
                     key,
                     rects,
@@ -244,50 +255,15 @@ impl TreemapCache {
         };
         let hovered_meta = hovered_path.and_then(|p| cached.node_meta_map.get(p).copied());
         (
-            cached.rects.clone(),
-            cached.tile_colors.clone(),
+            Arc::clone(&cached.rects),
+            Arc::clone(&cached.tile_colors),
             hovered_meta,
         )
     }
 }
 
 /// 4 Space Lens 3.0 view modes rendered over a single cached directory tree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum SpaceLensViewMode {
-    #[default]
-    Treemap,
-    Sunburst,
-    MillerColumns,
-    FlatFiles,
-}
-
-impl SpaceLensViewMode {
-    pub const ALL: [Self; 4] = [
-        Self::Treemap,
-        Self::Sunburst,
-        Self::MillerColumns,
-        Self::FlatFiles,
-    ];
-
-    pub const fn i18n_key(self) -> &'static str {
-        match self {
-            Self::Treemap => "space_lens.view_treemap",
-            Self::Sunburst => "space_lens.view_sunburst",
-            Self::MillerColumns => "space_lens.view_miller",
-            Self::FlatFiles => "space_lens.view_flat",
-        }
-    }
-
-    #[must_use]
-    pub const fn is_power_only(self) -> bool {
-        matches!(self, Self::MillerColumns | Self::FlatFiles)
-    }
-
-    #[must_use]
-    pub const fn visible_in(self, mode: super::GuiUiMode) -> bool {
-        !self.is_power_only() || mode.is_power()
-    }
-}
+pub use broomie_core::ui_model::SpaceLensViewMode;
 
 /// Sort column for the full-children Space Lens table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -469,48 +445,7 @@ impl SpaceLensAnalyticsCache {
 pub const GUI_LARGE_FILE_THRESHOLDS_MB: [u64; 4] = [50, 100, 500, 1024];
 
 /// Sub-tabs within the Disk & Space Lens view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum DiskSubView {
-    #[default]
-    SpaceLens,
-    LargeOld,
-    Duplicates,
-    Basket,
-    Insights,
-}
-
-impl DiskSubView {
-    pub const ALL: [Self; 5] = [
-        Self::SpaceLens,
-        Self::LargeOld,
-        Self::Duplicates,
-        Self::Basket,
-        Self::Insights,
-    ];
-
-    pub const fn i18n_key(self) -> &'static str {
-        match self {
-            Self::SpaceLens => "gui.disk.tab_lens",
-            Self::LargeOld => "gui.disk.tab_large",
-            Self::Duplicates => "gui.disk.tab_dupes",
-            Self::Basket => "gui.disk.tab_basket",
-            Self::Insights => "gui.disk.tab_insights",
-        }
-    }
-}
-
-/// Staging status of a path inside Space Lens relative to [`GuiState::collector_basket`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BasketPathStatus {
-    /// Neither the path nor any ancestor/descendant is staged.
-    Unstaged,
-    /// The exact path is staged directly in the basket.
-    StagedDirect,
-    /// An ancestor directory is already staged in the basket.
-    CoveredByAncestor,
-    /// One or more descendant paths inside this directory are staged in the basket.
-    ContainsStagedDescendants(usize),
-}
+pub use broomie_core::ui_model::{BasketPathStatus, DiskSubView};
 
 /// Toggle between exact BLAKE3 file duplicates and perceptual media duplicates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -564,101 +499,7 @@ impl AgeThresholdFilter {
 }
 
 /// File category filter chips for the Large & Old Files sub-view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum LargeFileCategory {
-    Archives,
-    Videos,
-    DiskImages,
-    VirtualMachines,
-    ModelsAndData,
-    Other,
-}
-
-impl LargeFileCategory {
-    pub const ALL: [Self; 6] = [
-        Self::Archives,
-        Self::Videos,
-        Self::DiskImages,
-        Self::VirtualMachines,
-        Self::ModelsAndData,
-        Self::Other,
-    ];
-
-    #[must_use]
-    pub const fn i18n_key(self) -> &'static str {
-        match self {
-            Self::Archives => "gui.disk.cat_archives",
-            Self::Videos => "gui.disk.cat_videos",
-            Self::DiskImages => "gui.disk.cat_disk_images",
-            Self::VirtualMachines => "gui.disk.cat_vms",
-            Self::ModelsAndData => "gui.disk.cat_models_data",
-            Self::Other => "gui.disk.cat_other",
-        }
-    }
-
-    #[must_use]
-    pub fn from_entry(entry: &LargeFileEntry) -> Self {
-        let lower = entry
-            .path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let ext = entry
-            .path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-
-        if matches!(
-            ext.as_str(),
-            "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "7z" | "rar" | "lz4"
-        ) || lower.ends_with(".tar.gz")
-            || lower.ends_with(".tar.xz")
-            || lower.ends_with(".tar.zst")
-        {
-            Self::Archives
-        } else if matches!(
-            ext.as_str(),
-            "mp4" | "mov" | "mkv" | "avi" | "webm" | "m4v" | "prores" | "mpg" | "mpeg" | "ts"
-        ) {
-            Self::Videos
-        } else if matches!(
-            ext.as_str(),
-            "dmg" | "iso" | "img" | "pkg" | "msi" | "appimage" | "deb" | "rpm" | "exe" | "cab"
-        ) {
-            Self::DiskImages
-        } else if matches!(
-            ext.as_str(),
-            "vmdk" | "vdi" | "qcow2" | "vhdx" | "vhd" | "ova" | "ovf" | "pvm" | "sparseimage"
-        ) {
-            Self::VirtualMachines
-        } else if matches!(
-            ext.as_str(),
-            "gguf"
-                | "safetensors"
-                | "bin"
-                | "pt"
-                | "pth"
-                | "onnx"
-                | "ckpt"
-                | "parquet"
-                | "sqlite"
-                | "db"
-                | "h5"
-                | "hdf5"
-                | "npz"
-                | "csv"
-                | "jsonl"
-                | "arrow"
-        ) {
-            Self::ModelsAndData
-        } else {
-            Self::Other
-        }
-    }
-}
+pub use broomie_core::ui_model::LargeFileCategory;
 
 /// Sort column for the Large & Old Files table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1288,7 +1129,8 @@ impl GuiState {
         if let Some(active) =
             resolve_active_disk_node(self.disk_tree.as_ref(), &self.disk_breadcrumb)
         {
-            self.widgets.sync_disk_tree(active);
+            let lang = self.active_lang();
+            self.widgets.sync_disk_tree(lang, active);
         } else {
             self.widgets.disk_tree_model.clear();
         }
@@ -1322,7 +1164,7 @@ impl GuiState {
             && cached.key == key
         {
             self.treemap_cache.hits.fetch_add(1, Ordering::Relaxed);
-            return cached.rects.clone();
+            return cached.rects.to_vec();
         }
         self.treemap_cache.misses.fetch_add(1, Ordering::Relaxed);
         let rects = compute_squarified_treemap(tree, qw as f32, qh as f32, max_items);
@@ -1334,10 +1176,10 @@ impl GuiState {
         if let Ok(mut guard) = self.treemap_cache.inner.lock() {
             *guard = Some(CachedTreemap {
                 key,
-                rects: rects.clone(),
+                rects: Arc::from(rects.as_slice()),
                 node_meta_map,
                 color_key: None,
-                tile_colors: Vec::new(),
+                tile_colors: Arc::from([]),
             });
         }
         rects
@@ -1868,12 +1710,12 @@ impl GuiState {
             BasketAddOutcome::AlreadyCoveredByAncestor => {
                 tr_args(lang, "gui.disk.is_already_covered_by_a", &[&path_str])
             }
-            BasketAddOutcome::ReplacedChildren(n) => tr_args(
+            BasketAddOutcome::ReplacedChildren(n) => broomie_i18n::tr_plural_fmt(
                 lang,
-                "gui.disk.staged_in_collector_basket_replaced",
-                &[&path_str],
-            )
-            .replace("{n}", &n.to_string()),
+                "gui_p.basket_replaced_children",
+                n,
+                &[("path", &path_str)],
+            ),
         };
         outcome
     }
@@ -2044,9 +1886,9 @@ impl GuiState {
     }
 
     /// Returns cached Treemap 3.0 nested rectangles for the active directory.
-    pub fn disk_treemap_v3_rects(&self, width: f32, height: f32) -> Vec<NestedTreemapRect> {
+    pub fn disk_treemap_v3_rects(&self, width: f32, height: f32) -> Arc<[NestedTreemapRect]> {
         let Some(active) = self.active_disk_node() else {
-            return Vec::new();
+            return Arc::from([]);
         };
         let (rects, _, _) = self.treemap_cache.cached_v3_render_data(
             active,
@@ -2491,11 +2333,12 @@ impl GuiState {
         );
         self.selected_media_paths = chosen.into_iter().collect();
         self.prune_media_selection();
-        let count_str = self.selected_media_paths.len().to_string();
-        self.status_message = tr_fmt(
-            self.active_lang(),
-            "media_dupes.selected_similars",
-            &[("count", &count_str)],
+        let lang = self.active_lang();
+        self.status_message = broomie_i18n::tr_plural_fmt(
+            lang,
+            "gui_p.media_selected_similars",
+            self.selected_media_paths.len(),
+            &[],
         );
     }
 
@@ -2514,11 +2357,12 @@ impl GuiState {
         }
         self.selected_media_paths = next;
         self.prune_media_selection();
-        let count_str = self.selected_media_paths.len().to_string();
-        self.status_message = tr_fmt(
-            self.active_lang(),
-            "media_dupes.selected_all_non_keep",
-            &[("count", &count_str)],
+        let lang = self.active_lang();
+        self.status_message = broomie_i18n::tr_plural_fmt(
+            lang,
+            "gui_p.media_selected_non_keep",
+            self.selected_media_paths.len(),
+            &[],
         );
     }
 
@@ -3020,10 +2864,8 @@ mod hidden_insight_tests {
                 if (7..=10).contains(&non_exec_idx) {
                     assert!(matches!(
                         state.hidden_space_insight_guidance(non_exec_idx),
-                        Some(HiddenSpaceInsightGuidance::ManualOnly {
-                            note_en,
-                            note_vi,
-                        }) if !note_en.is_empty() && !note_vi.is_empty()
+                        Some(HiddenSpaceInsightGuidance::ManualOnly { note_key })
+                            if note_key.starts_with("insights.manual.")
                     ));
                 }
                 assert!(
@@ -3843,6 +3685,35 @@ mod hidden_insight_tests {
             |flat, _| vec![[0.9, 0.8, 0.7, 1.0]; flat.len()],
         );
         assert_ne!(c_off, c_on);
+
+        let (r1, tc1, _) = st.treemap_cache.cached_v3_render_data(
+            active,
+            640.0,
+            400.0,
+            DiskSizeBasis::Allocated,
+            None,
+            DiskColorMode::ByType,
+            true,
+            false,
+            true,
+            None,
+            |flat, _| vec![[0.9, 0.8, 0.7, 1.0]; flat.len()],
+        );
+        let (r2, tc2, _) = st.treemap_cache.cached_v3_render_data(
+            active,
+            640.0,
+            400.0,
+            DiskSizeBasis::Allocated,
+            None,
+            DiskColorMode::ByType,
+            true,
+            false,
+            true,
+            None,
+            |flat, _| vec![[0.9, 0.8, 0.7, 1.0]; flat.len()],
+        );
+        assert!(Arc::ptr_eq(&r1, &r2));
+        assert!(Arc::ptr_eq(&tc1, &tc2));
 
         // GUI-15: Expanded Other slice is memoized by Arc across repeated calls.
         st.disk_selected_mime_group = None;

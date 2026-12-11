@@ -1,0 +1,17 @@
+# Default ownership across the Broomie workspace
+* @era-oss/maintainers
+
+# Security-critical, release, and supply-chain paths
+/.github/ @era-oss/maintainers
+/deny.toml @era-oss/maintainers
+/Cargo.toml @era-oss/maintainers
+/Cargo.lock @era-oss/maintainers
+/crates/broomie-core/ @era-oss/maintainers
+/crates/broomie-recovery/ @era-oss/maintainers
+/crates/broomie-helper/ @era-oss/maintainers
+/crates/broomie-mcp/ @era-oss/maintainers
+/scripts/release/ @era-oss/maintainers
+/scripts/audit/ @era-oss/maintainers
+/packaging/ @era-oss/maintainers
+/rules/ @era-oss/maintainers
+/docs/ @era-oss/maintainers

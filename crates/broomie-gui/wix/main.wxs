@@ -103,11 +103,9 @@
                       4. Uncomment the `ComponentRef` tag with the Id attribute value of "License"
                          further down in this file.
                     -->
-                    <!--
                     <Component Id='License' Guid='*'>
-                        <File Id='LicenseFile' Name='ChangeMe' DiskId='1' Source='C:\Path\To\File' KeyPath='yes'/>
+                        <File Id='LicenseFile' Name='LICENSE.rtf' DiskId='1' Source='wix\License.rtf' KeyPath='yes'/>
                     </Component>
-                    -->
 
                     <Directory Id='Bin' Name='bin'>
                         <Component Id='Path' Guid='3A7C9E1D-4B82-4F6A-B2D1-9E8C7A6B5D4F' KeyPath='yes'>
@@ -143,6 +141,22 @@
                                 DiskId='1'
                                 Source='$(var.CargoTargetDir)\$(var.TargetTriple)\$(var.CargoProfile)\broomie-helper.exe'
                                 KeyPath='yes'/>
+                            <ServiceInstall
+                                Id='BroomieHelperService'
+                                Name='BroomieHelper'
+                                DisplayName='Broomie Minimal-Privilege Helper'
+                                Description='Opt-in minimal-privilege helper service for Broomie (process priority, lock inspection, hardware telemetry).'
+                                Type='ownProcess'
+                                Start='demand'
+                                ErrorControl='normal'
+                                Account='NT AUTHORITY\LocalService'
+                                Arguments='--socket \\.\pipe\broomie-helper'/>
+                            <ServiceControl
+                                Id='BroomieHelperServiceControl'
+                                Name='BroomieHelper'
+                                Stop='both'
+                                Remove='uninstall'
+                                Wait='yes'/>
                         </Component>
                     </Directory>
                 </Directory>
@@ -187,7 +201,7 @@
               Uncomment the following `ComponentRef` tag to add the license
               sidecar file to the installer.
             -->
-            <!--<ComponentRef Id='License'/>-->
+            <ComponentRef Id='License'/>
 
             <ComponentRef Id='binary0'/>
             <ComponentRef Id='binary1'/>
@@ -231,8 +245,7 @@
                    the path to a RTF file that will be used as the EULA and
                    displayed in the license agreement dialog.
             -->
-            <Publish Dialog='WelcomeDlg' Control='Next' Event='NewDialog' Value='CustomizeDlg' Order='99'>1</Publish>
-            <Publish Dialog='CustomizeDlg' Control='Back' Event='NewDialog' Value='WelcomeDlg' Order='99'>1</Publish>
+            <!-- LicenseAgreementDlg enabled via WixUILicenseRtf below -->
 
         </UI>
 
@@ -242,7 +255,7 @@
           the following `WixUILicenseRTF` tag and changing the `Value`
           attribute.
         -->
-        <!-- <WixVariable Id='WixUILicenseRtf' Value='Relative\Path\to\Eula.rtf'/> -->
+        <WixVariable Id='WixUILicenseRtf' Value='wix\License.rtf'/>
 
         
         <!--

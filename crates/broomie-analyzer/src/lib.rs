@@ -8,6 +8,7 @@ pub mod disk_tree;
 pub mod dropper_detect;
 pub mod duplicates;
 pub mod error;
+pub mod fleet;
 pub mod hygiene_deep;
 pub mod install_trace;
 pub mod malware_scan;
@@ -101,12 +102,12 @@ pub use btrfs::{
     read_snapper_configs_in, resolve_btrfs_sysfs_uuid_in,
 };
 pub use disk_snapshot::{
-    BROOMIE_SNAP_MAGIC, BinarySnapshotFormat, DiskPathDelta, DiskSnapshotDiff,
-    MAX_BLOCK_UNCOMPRESSED_BYTES, MAX_NCDU_DEPTH, MAX_NCDU_NODES, NCDU_26_EX1_MAGIC,
-    NcduChildEntry, NcduDirRef, NcduExportError, NcduSnapshotSummary, OutOfCoreSnapshotReader,
-    detect_binary_snapshot_format, diff_disk_snapshots, export_broomie_snapshot,
-    export_ncdu_binary, export_ncdu_json, import_broomie_snapshot, import_ncdu_binary,
-    import_ncdu_json,
+    BROOMIE_SNAP_MAGIC, BinarySnapshotFormat, CborValue, DiskPathDelta, DiskSnapshotDiff,
+    MAX_BLOCK_UNCOMPRESSED_BYTES, MAX_CBOR_DEPTH, MAX_NCDU_DEPTH, MAX_NCDU_NODES,
+    NCDU_26_EX1_MAGIC, NcduChildEntry, NcduDirRef, NcduExportError, NcduSnapshotSummary,
+    OutOfCoreSnapshotReader, decode_cbor_value, detect_binary_snapshot_format, diff_disk_snapshots,
+    export_broomie_snapshot, export_ncdu_binary, export_ncdu_json, import_broomie_snapshot,
+    import_ncdu_binary, import_ncdu_json, import_ncdu26_cbor,
 };
 #[cfg(target_os = "macos")]
 pub use disk_tree::query_apfs_clone_info;
@@ -128,6 +129,15 @@ pub use duplicates::{
     DuplicateGroup, DuplicateReport, HygieneScanReport, find_duplicates, find_empty_and_broken,
 };
 pub use error::AnalyzerError;
+pub use fleet::{
+    DEFAULT_FLEET_MAX_CONCURRENCY, DEFAULT_FLEET_TIMEOUT_SECS, DEFAULT_REMOTE_BROOMIE_BIN,
+    FleetBackupFreshnessSummary, FleetCleanupProposalSummary, FleetDiskEtaSummary, FleetExecOutput,
+    FleetHost, FleetInventory, FleetNodeProposal, FleetNodeStatus, FleetProposalsReport,
+    FleetSmartZfsSummary, FleetStatusReport, FleetTransport, FleetTransportMode,
+    MAX_FLEET_CONFIG_BYTES, MAX_FLEET_MAX_CONCURRENCY, MAX_FLEET_STDOUT_BYTES,
+    SshStdioFleetTransport, import_ssh_config, import_tailscale_status_json, parse_ssh_config,
+    run_fleet_proposals, run_fleet_status, validate_fleet_tag, validate_ssh_target,
+};
 pub use hygiene_deep::{
     BadExtensionEntry, BrokenFileEntry, BrokenFilesReport, CorruptedVideoEntry,
     CorruptedVideoReport, ElfDebugInfo, FilenameSanitizeApplyResult, FilenameSanitizeCandidate,
@@ -217,17 +227,25 @@ pub use secret_hygiene::{
     SecretHygieneFinding, SecretHygieneReport, SecretSeverity, WindowsWeakDaclEntry,
     audit_agent_config_content, audit_secret_hygiene, audit_secret_hygiene_advanced,
     audit_secret_hygiene_with_options, audit_secret_hygiene_with_roots, inspect_windows_dacl_bytes,
-    redact_secret, scan_text_redacted_tokens, token_efficiency_score, verify_live_secret_curl,
+    redact_secret, scan_text_redacted_tokens, token_efficiency_score, verify_live_secret,
+    verify_live_secret_curl,
 };
 pub use space_lens::{
     AgeMatrixCell, ApfsContainerAccounting, ApfsLocalSnapshotEntry, BasketAddOutcome, BasketItem,
     CollectorBasket, DiskColorMode, DiskSizeBasis, ExtensionBreakdownEntry, FileAgeBucket,
-    FileVisualCategory, FlatFileEntry, HiddenSpaceReconciliation, MimeHistogramEntry, SunburstArc,
-    VolumeSpaceBreakdown, WorktreeReflinkDirSummary, WorktreeReflinkOverlay,
-    build_age_matrix_and_mime_histogram, build_flat_file_index, classify_file_age_bucket,
-    classify_file_visual_category, compute_sunburst_arcs, estimate_worktree_reflink_overlay,
-    inspect_volume_space_breakdown, inspect_volume_space_breakdown_from_scan, parse_df_pk_line,
-    parse_diskutil_apfs_list, parse_tmutil_local_snapshots, reconcile_volume_space,
+    FileVisualCategory, FlatFileEntry, HiddenSpaceReconciliation, LvmThinLvEntry,
+    LvmThinVolumeAudit, MimeHistogramEntry, SunburstArc, SystemVolumeProbeRunner,
+    VolumeGeometryOverride, VolumeProbeCommandOutput, VolumeProbeRunner, VolumeSpaceBreakdown,
+    WindowsVolumeAccounting, WorktreeReflinkDirSummary, WorktreeReflinkOverlay, ZfsArcStats,
+    ZfsDatasetAccounting, ZfsPoolAccounting, ZfsVolumeAudit, build_age_matrix_and_mime_histogram,
+    build_flat_file_index, classify_file_age_bucket, classify_file_visual_category,
+    compute_sunburst_arcs, estimate_worktree_reflink_overlay, inspect_volume_space_breakdown,
+    inspect_volume_space_breakdown_from_scan, inspect_volume_space_breakdown_with_runner,
+    normalize_windows_filesystem_name, parse_df_pk_line, parse_diskutil_apfs_list, parse_lvs_json,
+    parse_tmutil_local_snapshots, parse_vssadmin_shadowstorage, parse_zfs_arcstats,
+    parse_zfs_list_datasets, parse_zfs_snapshots, parse_zpool_list, path_supports_cow_reflinks,
+    probe_lvm_thin_volume_audit_with, probe_windows_volume_accounting_with,
+    probe_zfs_volume_audit_with, reconcile_volume_space,
 };
 pub use startup::{StartupBackend, StartupEntry, list_startup_entries, set_startup_enabled};
 pub use treemap::{

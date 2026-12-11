@@ -13,7 +13,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::cli::{SmartArgs, SmartSubcommand};
 use crate::commands::{ConfirmPolicy, resolve_cwd_path, run_command};
-use crate::output::{format_bytes, pad_display, write_json};
+use crate::output::{
+    CliExitError, cli_tr, cli_tr_fmt, cli_tr_plural_fmt, format_bytes, format_number, pad_display,
+    write_json,
+};
 
 /// Predictive S.M.A.R.T. health and trend payload emitted by `broomie smart`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -32,11 +35,11 @@ pub struct RmaBundleExportOutput {
 /// Dispatches `broomie smart [story | trim-bench | rma-bundle | evacuate]`.
 pub async fn run_smart(
     args: SmartArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
-    let json = args.json;
     match args.command {
         None => run_smart_predictive(json, backend, out).await,
         Some(SmartSubcommand::Story { device }) => {
@@ -88,7 +91,15 @@ async fn run_smart_predictive(
             CoreEvent::PredictiveSmartReady { reports, trends } => Some((reports, trends)),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit PredictiveSmartReady event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "PredictiveSmartReady")],
+                )
+            )
+        })?;
 
     let payload = SmartOutput { reports, trends };
     if json {
@@ -127,8 +138,15 @@ async fn run_smart_story(
             _ => {}
         }
     }
-    let stories =
-        stories.ok_or_else(|| miette!("backend did not emit SmartStoryAndBenchmarkReady event"))?;
+    let stories = stories.ok_or_else(|| {
+        miette!(
+            "{}",
+            cli_tr_fmt(
+                "cli.common.missing_backend_event",
+                &[("event", "SmartStoryAndBenchmarkReady")],
+            )
+        )
+    })?;
 
     if json {
         return write_json(out, &stories);
@@ -137,8 +155,16 @@ async fn run_smart_story(
     for (dev, prev, next, reasons) in alerts {
         writeln!(
             out,
-            "ALERT: `{dev}` SMART grade degraded {prev:?} -> {next:?} ({})",
-            reasons.join("; ")
+            "{}",
+            cli_tr_fmt(
+                "cli.smart.grade_degraded_alert",
+                &[
+                    ("dev", &dev),
+                    ("prev", format_smart_grade(prev)),
+                    ("next", format_smart_grade(next)),
+                    ("reasons", &reasons.join("; ")),
+                ],
+            )
         )
         .into_diagnostic()?;
     }
@@ -172,7 +198,7 @@ async fn run_smart_trim_bench(
             CoreEvent::SmartStoryAndBenchmarkReady { benchmark, .. } => benchmark,
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit SSD TRIM/benchmark report"))?;
+        .ok_or_else(|| miette!("{}", cli_tr("cli.telemetry.missing_trim_report")))?;
 
     if json {
         return write_json(out, &benchmark);
@@ -208,16 +234,30 @@ async fn run_smart_rma_bundle(
             }),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit RmaDiagnosticBundleExported event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "RmaDiagnosticBundleExported")],
+                )
+            )
+        })?;
 
     if json {
         return write_json(out, &payload);
     }
+    let drives_str = cli_tr_plural_fmt("cli.unit.drives", payload.device_count, &[]);
     writeln!(
         out,
-        "Exported RMA diagnostic bundle to {} ({} drive(s))",
-        payload.out_path.display(),
-        payload.device_count
+        "{}",
+        cli_tr_fmt(
+            "cli.smart.rma_exported",
+            &[
+                ("path", &payload.out_path.display().to_string()),
+                ("drives", &drives_str),
+            ],
+        )
     )
     .into_diagnostic()?;
     Ok(())
@@ -256,31 +296,47 @@ async fn run_smart_evacuate(
             CoreEvent::EmergencyEvacuationPlanReady(p) => Some(*p),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit EmergencyEvacuationPlanReady event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "EmergencyEvacuationPlanReady")],
+                )
+            )
+        })?;
 
     if matches!(
         plan.destination_check,
         Some(DestinationCheck::SameDrive { .. })
     ) {
         return Err(miette!(
-            "refused emergency evacuation: destination `{}` is on the same drive as source `{}`",
-            dest_dir.display(),
-            plan.source_mount.display()
+            "{}",
+            cli_tr_fmt(
+                "cli.smart.refused_same_drive",
+                &[
+                    ("dest", &dest_dir.display().to_string()),
+                    ("src", &plan.source_mount.display().to_string()),
+                ],
+            )
         ));
     }
 
     if !dry_run && !yes {
-        let prompt = format!(
-            "Evacuate {} file(s) ({}, critical={}, docs={}) from `{}` to `{}`?",
-            plan.items.len(),
-            format_bytes(plan.total_bytes),
-            plan.critical_count,
-            plan.documents_count,
-            plan.source_mount.display(),
-            dest_dir.display()
+        let files_str = cli_tr_plural_fmt("cli.unit.files", plan.items.len(), &[]);
+        let prompt = cli_tr_fmt(
+            "cli.smart.evacuate_prompt",
+            &[
+                ("files", &files_str),
+                ("bytes", &format_bytes(plan.total_bytes)),
+                ("crit", &format_number(plan.critical_count)),
+                ("docs", &format_number(plan.documents_count)),
+                ("src", &plan.source_mount.display().to_string()),
+                ("dest", &dest_dir.display().to_string()),
+            ],
         );
-        if !confirm.confirm_action(&prompt, "emergency evacuation")? {
-            return Err(miette!("emergency evacuation aborted by user"));
+        if !confirm.confirm_action(&prompt, cli_tr("cli.smart.evacuate_action"))? {
+            return Err(CliExitError::cancelled(cli_tr("cli.smart.evacuate_aborted")).into());
         }
     }
 
@@ -301,7 +357,15 @@ async fn run_smart_evacuate(
             CoreEvent::EmergencyEvacuationCompleted(s) => Some(*s),
             _ => None,
         })
-        .ok_or_else(|| miette!("backend did not emit EmergencyEvacuationCompleted event"))?;
+        .ok_or_else(|| {
+            miette!(
+                "{}",
+                cli_tr_fmt(
+                    "cli.common.missing_backend_event",
+                    &[("event", "EmergencyEvacuationCompleted")],
+                )
+            )
+        })?;
 
     if json {
         return write_json(out, &summary);
@@ -314,16 +378,16 @@ fn format_smart_protocol(proto: SmartProtocol) -> &'static str {
         SmartProtocol::Nvme => "NVMe",
         SmartProtocol::Sata => "SATA",
         SmartProtocol::Sas => "SAS",
-        SmartProtocol::Unknown => "Unknown",
+        SmartProtocol::Unknown => cli_tr("monitor.smart_unknown"),
     }
 }
 
 fn format_smart_grade(grade: SmartHealthGrade) -> &'static str {
     match grade {
-        SmartHealthGrade::Healthy => "Healthy",
-        SmartHealthGrade::Warning => "Warning",
-        SmartHealthGrade::Failing => "FAILING",
-        SmartHealthGrade::Unknown => "Unknown",
+        SmartHealthGrade::Healthy => cli_tr("cli.smart.grade_healthy"),
+        SmartHealthGrade::Warning => cli_tr("cli.smart.grade_warning"),
+        SmartHealthGrade::Failing => cli_tr("cli.smart.grade_failing"),
+        SmartHealthGrade::Unknown => cli_tr("monitor.smart_unknown"),
     }
 }
 
@@ -332,33 +396,35 @@ fn fmt_opt_u64(val: Option<u64>) -> String {
 }
 
 fn write_smart_human(out: &mut dyn Write, payload: &SmartOutput) -> miette::Result<()> {
+    let drives_str = cli_tr_plural_fmt("cli.unit.drives", payload.reports.len(), &[]);
     writeln!(
         out,
-        "Predictive S.M.A.R.T. Health ({} drive(s))",
-        payload.reports.len()
+        "{}",
+        cli_tr_fmt("cli.smart.predictive_title", &[("drives", &drives_str)])
     )
     .into_diagnostic()?;
 
     if payload.reports.is_empty() {
-        writeln!(out, "(no S.M.A.R.T.-capable drives detected)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.smart.no_drives")).into_diagnostic()?;
         return Ok(());
     }
 
     writeln!(
         out,
-        "{:<16} {:<24} {:<6} {:<8} {:>5} {:>5} {:>7} {:>7} {:>7} {:>7} {:>7} {:>9}  TREND",
-        "DEVICE",
-        "MODEL",
-        "PROTO",
-        "GRADE",
-        "TEMP",
-        "WEAR",
-        "REALLOC",
-        "UNCORR",
-        "TMOUT",
-        "PEND",
-        "OFFLINE",
-        "NVME_ERR"
+        "{} {} {} {} {:>5} {:>5} {:>7} {:>7} {:>7} {:>7} {:>7} {:>9}  {}",
+        pad_display(cli_tr("cli.smart.col_device"), 16),
+        pad_display(cli_tr("cli.smart.col_model"), 24),
+        pad_display(cli_tr("cli.smart.col_proto"), 8),
+        pad_display(cli_tr("cli.smart.col_grade"), 10),
+        cli_tr("cli.smart.col_temp"),
+        cli_tr("cli.smart.col_wear"),
+        cli_tr("cli.smart.col_realloc"),
+        cli_tr("cli.smart.col_uncorr"),
+        cli_tr("cli.smart.col_tmout"),
+        cli_tr("cli.smart.col_pend"),
+        cli_tr("cli.smart.col_offline"),
+        cli_tr("cli.smart.col_nvme_err"),
+        cli_tr("cli.smart.col_trend"),
     )
     .into_diagnostic()?;
 
@@ -377,11 +443,11 @@ fn write_smart_human(out: &mut dyn Write, payload: &SmartOutput) -> miette::Resu
 
         writeln!(
             out,
-            "{} {} {:<6} {:<8} {:>5} {:>5} {:>7} {:>7} {:>7} {:>7} {:>7} {:>9}  {}",
+            "{} {} {} {} {:>5} {:>5} {:>7} {:>7} {:>7} {:>7} {:>7} {:>9}  {}",
             pad_display(&r.device_id, 16),
             pad_display(&r.model, 24),
-            format_smart_protocol(r.protocol),
-            format_smart_grade(r.grade),
+            pad_display(format_smart_protocol(r.protocol), 8),
+            pad_display(format_smart_grade(r.grade), 10),
             temp,
             wear,
             fmt_opt_u64(r.reallocated_sectors),
@@ -403,14 +469,19 @@ fn write_smart_human(out: &mut dyn Write, payload: &SmartOutput) -> miette::Resu
         }
 
         for reason in &r.reasons {
-            writeln!(out, "  Reason: {reason}").into_diagnostic()?;
+            writeln!(
+                out,
+                "{}",
+                cli_tr_fmt("cli.smart.reason_line", &[("reason", reason)])
+            )
+            .into_diagnostic()?;
         }
 
         if r.recommend_image_first {
             writeln!(
                 out,
-                "  WARNING [IMAGE FIRST]: `{}` shows failing S.M.A.R.T. indicators. Create a byte-to-byte image (`broomie recover image {} --out <separate-drive.img>`) before scanning or attempting recovery.",
-                r.device_id, r.device_id
+                "{}",
+                cli_tr_fmt("cli.smart.warn_image_first", &[("dev", &r.device_id)])
             )
             .into_diagnostic()?;
         }
@@ -423,9 +494,15 @@ fn write_smart_story_human(
     out: &mut dyn Write,
     stories: &[SmartStoryReport],
 ) -> miette::Result<()> {
-    writeln!(out, "DriveDx S.M.A.R.T. Story ({} drive(s))", stories.len()).into_diagnostic()?;
+    let drives_str = cli_tr_plural_fmt("cli.unit.drives", stories.len(), &[]);
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt("cli.smart.story_title", &[("drives", &drives_str)])
+    )
+    .into_diagnostic()?;
     if stories.is_empty() {
-        writeln!(out, "(no S.M.A.R.T.-capable drives detected)").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.smart.no_drives")).into_diagnostic()?;
         return Ok(());
     }
     for s in stories {
@@ -440,27 +517,42 @@ fn write_smart_story_human(
             .map_or_else(|| "n/a".to_string(), |tb| format!("{tb:.2} TB"));
         writeln!(
             out,
-            "\n{} ({}) — Grade: {} | Wear: {} | POH: {} | TBW: {} | Est. Lifetime: {}",
-            s.device_id,
-            s.model,
-            format_smart_grade(s.grade),
-            wear_str,
-            poh_str,
-            tbw_str,
-            s.estimated_lifetime_label
+            "{}",
+            cli_tr_fmt(
+                "cli.smart.story_header",
+                &[
+                    ("dev", &s.device_id),
+                    ("model", &s.model),
+                    ("grade", format_smart_grade(s.grade)),
+                    ("wear", &wear_str),
+                    ("poh", &poh_str),
+                    ("tbw", &tbw_str),
+                    ("life", &s.estimated_lifetime_label),
+                ],
+            )
         )
         .into_diagnostic()?;
-        writeln!(out, "  Story: {}", s.summary_story).into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.smart.story_summary", &[("story", &s.summary_story)])
+        )
+        .into_diagnostic()?;
         for attr in &s.attributes {
             writeln!(
                 out,
-                "  - [{}] {} ({}) = {} — {} (Action: {})",
-                format_smart_grade(attr.severity),
-                attr.name,
-                attr.id,
-                attr.raw_value,
-                attr.plain_english_meaning,
-                attr.recommended_action
+                "{}",
+                cli_tr_fmt(
+                    "cli.smart.story_attr",
+                    &[
+                        ("sev", format_smart_grade(attr.severity)),
+                        ("name", &attr.name),
+                        ("id", &attr.id.to_string()),
+                        ("raw", &attr.raw_value),
+                        ("meaning", &attr.plain_english_meaning),
+                        ("action", &attr.recommended_action),
+                    ],
+                )
             )
             .into_diagnostic()?;
         }
@@ -473,24 +565,51 @@ fn write_trim_bench_human(
     rep: &SsdTrimAndBenchmarkReport,
 ) -> miette::Result<()> {
     let trim_label = match rep.trim_supported {
-        Some(true) => "Supported / Enabled",
-        Some(false) => "Unsupported / Disabled",
-        None => "Unknown",
+        Some(true) => cli_tr("cli.smart.trim_supported"),
+        Some(false) => cli_tr("cli.smart.trim_unsupported"),
+        None => cli_tr("monitor.smart_unknown"),
     };
-    writeln!(out, "SSD TRIM & Benchmark: {}", rep.device_id).into_diagnostic()?;
-    writeln!(out, "  TRIM:   {trim_label} ({})", rep.trim_detail).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt("cli.smart.trim_header", &[("dev", &rep.device_id)])
+    )
+    .into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.smart.trim_line",
+            &[("label", trim_label), ("detail", &rep.trim_detail)],
+        )
+    )
+    .into_diagnostic()?;
     if let Some(ref dir) = rep.benchmark_dir {
-        writeln!(out, "  Dir:    {}", dir.display()).into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.smart.dir_line", &[("dir", &dir.display().to_string())])
+        )
+        .into_diagnostic()?;
     }
     if let Some(ref reason) = rep.benchmark_skipped_reason {
-        writeln!(out, "  Bench:  SKIPPED — {reason}").into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.smart.bench_skipped", &[("reason", reason)])
+        )
+        .into_diagnostic()?;
     } else if let (Some(r), Some(w)) = (
         rep.sequential_read_mb_per_sec,
         rep.sequential_write_mb_per_sec,
     ) {
         writeln!(
             out,
-            "  Bench:  Sequential Read {r:.2} MB/s | Sequential Write {w:.2} MB/s"
+            "{}",
+            cli_tr_fmt(
+                "cli.smart.bench_line",
+                &[("read", &format!("{r:.2}")), ("write", &format!("{w:.2}")),],
+            )
         )
         .into_diagnostic()?;
     }
@@ -501,26 +620,46 @@ fn write_evacuation_human(
     out: &mut dyn Write,
     summary: &EmergencyEvacuationSummary,
 ) -> miette::Result<()> {
-    let mode_tag = if summary.dry_run { " [DRY-RUN]" } else { "" };
+    let mode_tag = if summary.dry_run {
+        cli_tr("cli.common.dry_run_tag")
+    } else {
+        ""
+    };
     writeln!(
         out,
-        "Emergency Pre-Failure Evacuation{mode_tag}: {} -> {} (device: {})",
-        summary.source_mount.display(),
-        summary.dest_dir.display(),
-        summary.device_id
+        "{}",
+        cli_tr_fmt(
+            "cli.smart.evac_header",
+            &[
+                ("mode_tag", mode_tag),
+                ("src", &summary.source_mount.display().to_string()),
+                ("dest", &summary.dest_dir.display().to_string()),
+                ("dev", &summary.device_id),
+            ],
+        )
     )
     .into_diagnostic()?;
     writeln!(
         out,
-        "  Files: copied={}, skipped={}, failed={}, bytes={}",
-        summary.files_copied,
-        summary.files_skipped,
-        summary.files_failed,
-        format_bytes(summary.bytes_copied)
+        "{}",
+        cli_tr_fmt(
+            "cli.smart.evac_stats",
+            &[
+                ("copied", &format_number(summary.files_copied)),
+                ("skipped", &format_number(summary.files_skipped)),
+                ("failed", &format_number(summary.files_failed)),
+                ("bytes", &format_bytes(summary.bytes_copied)),
+            ],
+        )
     )
     .into_diagnostic()?;
     for err in &summary.errors {
-        writeln!(out, "  Note/Error: {err}").into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.smart.evac_note_err", &[("err", err)])
+        )
+        .into_diagnostic()?;
     }
     Ok(())
 }

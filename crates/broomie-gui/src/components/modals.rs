@@ -3,14 +3,18 @@
 
 use broomie_core::cleaners::{GitRepoOptimizePreset, plan_git_repo_optimize_commands};
 use broomie_core::platform::{OsKind, PrivilegeLevel};
-use broomie_core::{BackgroundJobState, BlockingProcessKind, DeletionMode, Language, ThemeKind};
-use broomie_i18n::{tr, tr_args, tr_fmt};
+use broomie_core::{
+    BackgroundJobState, BlockingProcessKind, DeletionMode, Language, ThemeKind, UpdateChannel,
+    UpdateStage,
+};
+use broomie_i18n::{format_number, tr, tr_fmt, tr_plural, tr_plural_fmt};
 use rune::{
     El, FieldMenuRequest, PopupEntry, PopupMenuRequest, ScrollSpec, Tx, col, el, row, spacer, text,
 };
 use rune_kit::{
     Button, ButtonVariant, Checkbox, ControlSize, Dialog, IconButton, IconButtonVariant, Keybind,
-    Menu, MenuItem, Progress, RollingText, ScrollBar, ScrollBarStyle, TextInput, glyphs,
+    Menu, MenuItem, Progress, RollingText, ScrollBar, ScrollBarStyle, SegmentedControl, TextInput,
+    glyphs,
 };
 
 use crate::components::inspector::{
@@ -20,9 +24,10 @@ use crate::components::markdown::render_markdown_compact;
 use crate::state::{
     CommandPaletteAction, CommandPaletteDeepLink, CommandPaletteEntry, CommandPaletteV12DeepLink,
     CommandPaletteV13DeepLink, GuiAction, GuiConfirmAction, GuiHub, GuiSection, GuiState,
-    GuiToastLevel, PermissionId, PermissionStatus, format_app_source, format_bytes,
-    format_deletion_mode_localized, format_elapsed_secs, format_elevation_plan_command,
-    format_remnant_kind, format_runtime_mode_badge, now_epoch_ms,
+    GuiToastLevel, PermissionId, PermissionStatus, TaskSlot, format_app_source_localized,
+    format_bytes_localized, format_deletion_mode_localized, format_elapsed_secs_localized,
+    format_elevation_plan_command, format_remnant_kind_localized,
+    format_runtime_mode_badge_localized, now_epoch_ms,
 };
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
@@ -245,21 +250,11 @@ fn mount_confirm_modal<S: GuiHost>(
         );
     }
     if let Some(breakdown) = confirm_elevated_trash_breakdown(state, &modal.action) {
-        let elev_s = breakdown.elevated_permanent_count.to_string();
-        let detail = if breakdown.trash_user_count > 0 {
-            let trash_s = breakdown.trash_user_count.to_string();
-            tr_fmt(
-                lang,
-                "clean.confirm.elevated_trash_mixed_warning",
-                &[("elev_count", &elev_s), ("trash_count", &trash_s)],
-            )
-        } else {
-            tr_fmt(
-                lang,
-                "clean.confirm.elevated_trash_only_warning",
-                &[("elev_count", &elev_s)],
-            )
-        };
+        let detail = elevated_trash_warning_text(
+            lang,
+            breakdown.elevated_permanent_count,
+            breakdown.trash_user_count,
+        );
         content = content.child(callout_banner(
             theme,
             "confirm-elevated-permanent-warning",
@@ -321,7 +316,7 @@ fn mount_confirm_modal<S: GuiHost>(
             review
                 .app
                 .estimated_size_bytes
-                .map(format_bytes)
+                .map(|b| format_bytes_localized(lang, b))
                 .unwrap_or_else(|| "—".to_string())
         };
         let mut app_card = col()
@@ -360,7 +355,10 @@ fn mount_confirm_modal<S: GuiHost>(
                             .truncate()
                             .shrink(),
                     )
-                    .child(neutral_badge(theme, format_app_source(review.app.source))),
+                    .child(neutral_badge(
+                        theme,
+                        format_app_source_localized(lang, review.app.source),
+                    )),
             )
             .child(
                 text(&review.app.identifier)
@@ -404,7 +402,7 @@ fn mount_confirm_modal<S: GuiHost>(
                         text(format!(
                             "{} ({selected_cnt}/{total_leftovers} · {})",
                             tr(lang, "gui.apps.uninstall_leftovers_header"),
-                            format_bytes(selected_bytes),
+                            format_bytes_localized(lang, selected_bytes),
                         ))
                         .font(k.ty.small_medium)
                         .color(k.c.text_base)
@@ -487,7 +485,7 @@ fn mount_confirm_modal<S: GuiHost>(
                     .flex_wrap()
                     .child(neutral_badge(
                         theme,
-                        format_remnant_kind(choice.remnant.kind),
+                        format_remnant_kind_localized(lang, choice.remnant.kind),
                     ));
                 if choice.is_personal_data {
                     meta_row = meta_row.child(status_pill(
@@ -508,7 +506,7 @@ fn mount_confirm_modal<S: GuiHost>(
                     ));
                 }
                 let path_str = choice.remnant.path.display().to_string();
-                let size_str = format_bytes(choice.remnant.size_bytes);
+                let size_str = format_bytes_localized(lang, choice.remnant.size_bytes);
                 list_col = list_col.child(
                     row()
                         .key(format!("confirm-leftover-row-{idx}"))
@@ -838,7 +836,7 @@ fn mount_confirm_modal<S: GuiHost>(
                             .min_w(0.0),
                     )
                     .child(
-                        text(format_bytes(item.size_bytes))
+                        text(format_bytes_localized(lang, item.size_bytes))
                             .font(k.ty.mono)
                             .color(k.c.text_accent),
                     ),
@@ -891,13 +889,36 @@ fn mount_confirm_modal<S: GuiHost>(
                 let any_truncated = review.reports.iter().any(|r| r.scan_truncated);
                 let mut detail_lines = Vec::new();
                 if total_git > 0 || total_env > 0 {
-                    let git_str = total_git.to_string();
-                    let env_str = total_env.to_string();
-                    let count_summary = tr_fmt(
-                        lang,
-                        "gui.modal.found_nested_git_repository_marker",
-                        &[("total_git", &git_str), ("total_env", &env_str)],
-                    );
+                    let count_summary = match (total_git > 0, total_env > 0) {
+                        (true, true) => {
+                            let git_s =
+                                tr_plural_fmt(lang, "gui_p.git_repo_markers", total_git, &[]);
+                            let env_s = tr_plural_fmt(lang, "gui_p.env_files", total_env, &[]);
+                            tr_fmt(
+                                lang,
+                                "gui_m.modal.nested_markers_pair",
+                                &[("git", &git_s), ("env", &env_s)],
+                            )
+                        }
+                        (true, false) => {
+                            let git_s =
+                                tr_plural_fmt(lang, "gui_p.git_repo_markers", total_git, &[]);
+                            tr_fmt(
+                                lang,
+                                "gui_m.modal.nested_markers_found",
+                                &[("markers", &git_s)],
+                            )
+                        }
+                        (false, true) => {
+                            let env_s = tr_plural_fmt(lang, "gui_p.env_files", total_env, &[]);
+                            tr_fmt(
+                                lang,
+                                "gui_m.modal.nested_markers_found",
+                                &[("markers", &env_s)],
+                            )
+                        }
+                        (false, false) => String::new(),
+                    };
                     detail_lines.push(count_summary);
                 }
                 for sample in review
@@ -938,14 +959,21 @@ fn mount_confirm_modal<S: GuiHost>(
                         providers.push(p);
                     }
                 }
-                let mut note = tr(lang, "space_lens.basket_risk_cloud_note").to_string();
+                let cloud_count = review
+                    .reports
+                    .iter()
+                    .filter(|r| r.is_cloud_placeholder)
+                    .count()
+                    .max(1);
+                let mut note =
+                    tr_plural(lang, "gui_p.disk.cloud_placeholder_note", cloud_count).to_string();
                 if !providers.is_empty() {
                     note = format!("{note} ({})", providers.join(", "));
                 }
                 content = content.child(callout_banner(
                     theme,
                     "confirm-basket-cloud-placeholder-warning",
-                    tr(lang, "space_lens.basket_risk_cloud_title"),
+                    tr_plural(lang, "gui_p.disk.cloud_placeholder_title", cloud_count),
                     note,
                     k.c.info.fg,
                     k.c.info.bg,
@@ -980,7 +1008,7 @@ fn mount_confirm_modal<S: GuiHost>(
                 tr(lang, "git_hygiene.badge_dirty"),
                 format!(
                     "{} {}",
-                    tr(lang, "git_hygiene.confirm_dirty_warn"),
+                    tr_plural(lang, "gui_p.git.confirm_dirty_warn", dirty_names.len()),
                     dirty_names.join(", ")
                 ),
                 k.c.danger.fg,
@@ -996,7 +1024,11 @@ fn mount_confirm_modal<S: GuiHost>(
                 tr(lang, "git_hygiene.badge_dirty"),
                 format!(
                     "{} {}",
-                    tr(lang, "git_hygiene.confirm_untracked_warn"),
+                    tr_plural(
+                        lang,
+                        "gui_p.git.confirm_untracked_warn",
+                        untracked_names.len()
+                    ),
                     untracked_names.join(", ")
                 ),
                 k.c.danger.fg,
@@ -1012,7 +1044,11 @@ fn mount_confirm_modal<S: GuiHost>(
                 tr(lang, "git_hygiene.badge_unmerged"),
                 format!(
                     "{} {}",
-                    tr(lang, "git_hygiene.confirm_unmerged_warn"),
+                    tr_plural(
+                        lang,
+                        "gui_p.git.confirm_unmerged_warn",
+                        unmerged_names.len()
+                    ),
                     unmerged_names.join(", ")
                 ),
                 k.c.warning.fg,
@@ -1053,7 +1089,7 @@ fn mount_confirm_modal<S: GuiHost>(
                                         .grow(1.0),
                                 )
                                 .child(
-                                    text(format_bytes(item.size_bytes))
+                                    text(format_bytes_localized(lang, item.size_bytes))
                                         .font(k.ty.mono)
                                         .color(k.c.text_accent),
                                 ),
@@ -1142,7 +1178,7 @@ fn mount_confirm_modal<S: GuiHost>(
                             )
                             .child(neutral_badge(theme, tr(lang, preset_key)))
                             .child(
-                                text(format_bytes(repo_bytes))
+                                text(format_bytes_localized(lang, repo_bytes))
                                     .font(k.ty.mono)
                                     .color(k.c.text_accent),
                             ),
@@ -1220,7 +1256,7 @@ fn mount_confirm_modal<S: GuiHost>(
                                     .grow(1.0),
                             )
                             .child(
-                                text(format_bytes(item.size_bytes))
+                                text(format_bytes_localized(lang, item.size_bytes))
                                     .font(k.ty.mono)
                                     .color(k.c.text_accent),
                             ),
@@ -1236,10 +1272,11 @@ fn mount_confirm_modal<S: GuiHost>(
         }
         if items.len() > 40 {
             list = list.child(
-                text(tr_fmt(
+                text(tr_plural_fmt(
                     lang,
-                    "modal.more_items",
-                    &[("count", &(items.len() - 40).to_string())],
+                    "gui_p.more_items",
+                    items.len() - 40,
+                    &[],
                 ))
                 .font(k.ty.small)
                 .color(k.c.text_muted),
@@ -1274,9 +1311,9 @@ fn mount_confirm_modal<S: GuiHost>(
     }
 
     if let Some(diff) = modal.dry_run_diff_preview() {
-        let count_str = diff.total_count.to_string();
-        let bytes_str = format_bytes(diff.total_bytes);
-        let paths_str = diff.distinct_paths.to_string();
+        let items_phrase = tr_plural_fmt(lang, "gui_p.items", diff.total_count, &[]);
+        let bytes_str = format_bytes_localized(lang, diff.total_bytes);
+        let paths_phrase = tr_plural_fmt(lang, "gui_p.paths", diff.distinct_paths, &[]);
         let mut diff_card = col()
             .key("confirm-dry-run-diff-preview")
             .w_full()
@@ -1304,11 +1341,11 @@ fn mount_confirm_modal<S: GuiHost>(
             .child(
                 text(tr_fmt(
                     lang,
-                    "cleaner.dry_run_diff_summary",
+                    "gui_m.modal.dry_run_diff_summary",
                     &[
-                        ("count", &count_str),
+                        ("items", &items_phrase),
                         ("bytes", &bytes_str),
-                        ("paths", &paths_str),
+                        ("paths", &paths_phrase),
                     ],
                 ))
                 .font(k.ty.small)
@@ -1348,7 +1385,7 @@ fn mount_confirm_modal<S: GuiHost>(
                                 .min_w(0.0),
                         )
                         .child(
-                            text(format_bytes(entry.bytes))
+                            text(format_bytes_localized(lang, entry.bytes))
                                 .font(k.ty.mono)
                                 .color(k.c.text_accent),
                         ),
@@ -1519,7 +1556,7 @@ fn mount_confirm_modal<S: GuiHost>(
                         .child(
                             RollingText::new(
                                 "uninstall-confirm-total-rolling",
-                                format_bytes(modal.total_bytes),
+                                format_bytes_localized(lang, modal.total_bytes),
                             )
                             .font(theme.ty_mono_num)
                             .color(k.c.bg_accent)
@@ -1532,7 +1569,7 @@ fn mount_confirm_modal<S: GuiHost>(
                 summary_box = summary_box.child(kv_row(
                     theme,
                     tr(lang, "gui.modal.confirm_summary_size"),
-                    format_bytes(modal.total_bytes),
+                    format_bytes_localized(lang, modal.total_bytes),
                     true,
                 ));
             }
@@ -1837,14 +1874,13 @@ fn mount_running_apps_modal<S: GuiHost>(
         } else {
             pids_preview
         };
-        let affected_count = group.affected_item_ids.len().to_string();
-        let affected_size = format_bytes(group.total_affected_bytes);
-        let detail_line = tr_args(
+        let affected_size = format_bytes_localized(lang, group.total_affected_bytes);
+        let detail_line = tr_plural_fmt(
             lang,
-            "gui.modal.item_s_pid",
-            &[&affected_count, &affected_size],
-        )
-        .replace("{pid_suffix}", &pid_suffix);
+            "gui_p.modal_item_pid_summary",
+            group.affected_item_ids.len(),
+            &[("bytes", &affected_size), ("pid_suffix", &pid_suffix)],
+        );
         let kind_pill = if group.terminable {
             neutral_badge(theme, kind_label)
         } else {
@@ -2100,7 +2136,9 @@ fn mount_update_available_modal<S: GuiHost>(
         let (planned_asset, _, planned_size) = state.planned_update_asset_display(upd);
         if let Some(asset_name) = planned_asset.as_deref().filter(|a| !a.is_empty()) {
             let asset_val = match planned_size {
-                Some(sz) if sz > 0 => format!("{asset_name} ({})", format_bytes(sz)),
+                Some(sz) if sz > 0 => {
+                    format!("{asset_name} ({})", format_bytes_localized(lang, sz))
+                }
                 _ => asset_name.to_string(),
             };
             version_card = version_card.child(kv_row(
@@ -2112,6 +2150,96 @@ fn mount_update_available_modal<S: GuiHost>(
         }
     }
     content = content.child(version_card);
+
+    let channel_labels = [
+        tr(lang, "gui_m.update.channel_stable"),
+        tr(lang, "gui_m.update.channel_beta"),
+    ];
+    let channel_idx = Some(match state.config.update_channel {
+        UpdateChannel::Stable => 0,
+        UpdateChannel::Beta => 1,
+    });
+    content = content.child(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .child(
+                text(tr(lang, "gui_m.update.channel_label"))
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_muted),
+            )
+            .child(
+                SegmentedControl::new(&channel_labels, channel_idx)
+                    .fit()
+                    .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
+                        let next = if idx == 1 {
+                            UpdateChannel::Beta
+                        } else {
+                            UpdateChannel::Stable
+                        };
+                        dispatch(s, tx, GuiAction::SetUpdateChannel(next));
+                    })
+                    .build(k)
+                    .key("update-popup-channel-seg"),
+            ),
+    );
+
+    if state.update_applying {
+        let prog = state.update_progress.as_ref();
+        let frac = prog.map_or(0.0, |p| p.overall_fraction().clamp(0.0, 1.0));
+        let stage_label = prog.map_or_else(
+            || tr(lang, "update.applying").to_string(),
+            |p| format!("{} ({:.0}%)", tr(lang, p.stage.i18n_key()), frac * 100.0),
+        );
+        content = content.child(
+            col()
+                .key("update-popup-progress-box")
+                .w_full()
+                .min_w(0.0)
+                .padding(10.0)
+                .gap(6.0)
+                .radius(k.radius.sm)
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_muted)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text(stage_label)
+                                .key("update-popup-progress-label")
+                                .font(k.ty.small_medium)
+                                .color(k.c.text_base),
+                        )
+                        .child(spacer())
+                        .child(
+                            Button::new(tr(lang, "update.cancel_btn"))
+                                .variant(ButtonVariant::Outline)
+                                .control_size(ControlSize::Mini)
+                                .disabled(prog.is_some_and(|p| {
+                                    !matches!(
+                                        p.stage,
+                                        UpdateStage::Checking | UpdateStage::Downloading
+                                    )
+                                }))
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::CancelRunningTask(TaskSlot::Update));
+                                })
+                                .build(k)
+                                .key("update-popup-cancel-btn"),
+                        ),
+                )
+                .child(
+                    Progress::new(Some(frac))
+                        .build(k)
+                        .key("update-popup-progress-bar"),
+                ),
+        );
+    }
 
     let notes_body = if let Some(notes) = upd
         .notes_excerpt
@@ -2214,12 +2342,12 @@ fn mount_update_available_modal<S: GuiHost>(
                     .key("update-popup-open-release-btn"),
             )
             .child(
-                Button::new(tr(lang, "update.apply_btn"))
+                Button::new(tr(lang, "gui_m.update.download_and_restart_btn"))
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
                     .disabled(state.update_applying)
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::ApplyVerifiedUpdateFromPopup);
+                        dispatch(s, tx, GuiAction::DownloadAndRestartUpdate);
                     })
                     .build(k)
                     .key("update-popup-update-btn"),
@@ -2248,6 +2376,24 @@ fn mount_update_available_modal<S: GuiHost>(
         })
         .child(body)
         .build(k, layer);
+}
+
+fn elevated_trash_warning_text(lang: Language, elev_count: usize, trash_count: usize) -> String {
+    let elev_phrase = tr_plural_fmt(lang, "gui_p.admin_items", elev_count, &[]);
+    if trash_count > 0 {
+        let trash_phrase = tr_plural_fmt(lang, "gui_p.user_items", trash_count, &[]);
+        tr_fmt(
+            lang,
+            "gui_m.modal.elevated_trash_mixed_warning",
+            &[("elev", &elev_phrase), ("trash", &trash_phrase)],
+        )
+    } else {
+        tr_fmt(
+            lang,
+            "gui_m.modal.elevated_trash_only_warning",
+            &[("elev", &elev_phrase)],
+        )
+    }
 }
 
 fn confirm_elevated_trash_breakdown(
@@ -2343,20 +2489,25 @@ fn mount_elevation_modal<S: GuiHost>(
                 ),
                 "sudo tee /etc/pam.d/sudo_local".to_string(),
             ),
-            crate::state::ElevationTarget::Slim { paths, dry_run } => (
-                format!(
-                    "{} ({} {}{})",
-                    tr(lang, "gui.elevate.slimmer_title"),
-                    paths.len(),
-                    tr(lang, "gui.elevate.bundles_unit"),
-                    if *dry_run {
-                        format!(", {}", tr(lang, "gui.opt.dry_run"))
-                    } else {
-                        String::new()
-                    }
-                ),
-                "sudo lipo -thin arm64 ...".to_string(),
-            ),
+            crate::state::ElevationTarget::Slim { paths, dry_run } => {
+                let dry_suffix = if *dry_run {
+                    format!(", {}", tr(lang, "gui.opt.dry_run"))
+                } else {
+                    String::new()
+                };
+                (
+                    tr_plural_fmt(
+                        lang,
+                        "gui_p.slimmer_bundles_target",
+                        paths.len(),
+                        &[
+                            ("title", tr(lang, "gui.elevate.slimmer_title")),
+                            ("dry_suffix", &dry_suffix),
+                        ],
+                    ),
+                    "sudo lipo -thin arm64 ...".to_string(),
+                )
+            }
             _ => (
                 tr(lang, "gui.elevate.default_target").to_string(),
                 String::new(),
@@ -2382,24 +2533,13 @@ fn mount_elevation_modal<S: GuiHost>(
     {
         let breakdown =
             broomie_core::classify_clean_batch_modes(&prompt.items, state.profile.privilege);
-        let elev_s = breakdown
-            .elevated_permanent_count
-            .max(prompt.elevated_items.len())
-            .to_string();
-        let detail = if breakdown.trash_user_count > 0 {
-            let trash_s = breakdown.trash_user_count.to_string();
-            tr_fmt(
-                lang,
-                "clean.confirm.elevated_trash_mixed_warning",
-                &[("elev_count", &elev_s), ("trash_count", &trash_s)],
-            )
-        } else {
-            tr_fmt(
-                lang,
-                "clean.confirm.elevated_trash_only_warning",
-                &[("elev_count", &elev_s)],
-            )
-        };
+        let detail = elevated_trash_warning_text(
+            lang,
+            breakdown
+                .elevated_permanent_count
+                .max(prompt.elevated_items.len()),
+            breakdown.trash_user_count,
+        );
         content = content.child(callout_banner(
             theme,
             "elevation-permanent-warning",
@@ -3696,7 +3836,7 @@ fn mount_onboarding_modal<S: GuiHost>(
                             .fill(k.c.layer_02)
                             .border(1.0, k.c.border_muted)
                             .child(
-                                text(pid.title(lang))
+                                text(broomie_i18n::permission_title(lang, pid))
                                     .font(k.ty.small_medium)
                                     .color(k.c.text_base)
                                     .grow(1.0),
@@ -4010,7 +4150,7 @@ fn mount_jobs_drawer<S: GuiHost>(
         .pb(16.0)
         .gap(10.0);
 
-    let mode_text = format_runtime_mode_badge(&state.runtime_info.mode);
+    let mode_text = format_runtime_mode_badge_localized(lang, &state.runtime_info.mode);
     body = body.child(
         row()
             .w_full()
@@ -4062,19 +4202,19 @@ fn mount_jobs_drawer<S: GuiHost>(
                 .child(kv_row(
                     theme,
                     tr(lang, "jobs.uptime"),
-                    format_elapsed_secs(ds.uptime_secs),
+                    format_elapsed_secs_localized(lang, ds.uptime_secs),
                     true,
                 ))
                 .child(kv_row(
                     theme,
                     tr(lang, "jobs.active_commands"),
-                    ds.active_commands.to_string(),
+                    format_number(lang, ds.active_commands),
                     true,
                 ))
                 .child(kv_row(
                     theme,
                     tr(lang, "jobs.active_count"),
-                    ds.active_jobs.to_string(),
+                    format_number(lang, ds.active_jobs),
                     true,
                 )),
         );
@@ -4122,7 +4262,10 @@ fn mount_jobs_drawer<S: GuiHost>(
                 } else {
                     task.label.as_str()
                 };
-                let elapsed = format_elapsed_secs(now_ms.saturating_sub(task.started_at_ms) / 1000);
+                let elapsed = format_elapsed_secs_localized(
+                    lang,
+                    now_ms.saturating_sub(task.started_at_ms) / 1000,
+                );
                 let step_part = if task.total_steps > 1 {
                     format!(
                         "{} {}/{} • ",

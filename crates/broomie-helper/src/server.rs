@@ -98,7 +98,11 @@ pub fn probe_helper_capabilities() -> HelperCapabilities {
             target_os = "macos",
             target_os = "windows"
         )),
-        sensor_read_supported: cfg!(target_os = "linux"),
+        sensor_read_supported: cfg!(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "windows"
+        )),
     }
 }
 

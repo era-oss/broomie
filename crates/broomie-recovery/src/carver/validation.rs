@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use crate::carver::formats::{FormatId, FormatSpec};
 use crate::carver::validators_ext;
 use crate::io_engine::ReadAt;
-use crate::model::{MediaCategory, ValidationLevel};
+use crate::model::{Extent, MediaCategory, ValidationLevel};
 
 /// Streaming / bounded validation state returned by structural validators.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1142,7 +1142,7 @@ fn validate_isobmff(
     let mut saw_mdat = false;
     let mut box_hdr = [0u8; 16];
 
-    while pos + 8 <= avail && box_count < 512 {
+    while pos + 8 <= avail && box_count < 8192 {
         if cancel.is_cancelled() {
             return ValidationOutcome::invalid(spec);
         }
@@ -1544,11 +1544,11 @@ fn validate_pdf_stream(
     }
 
     const CHUNK_SIZE: usize = 1024 * 1024;
-    const OVERLAP: usize = 32;
-    const INITIAL_EOF_SEARCH_CAP: u64 = 8 * 1024 * 1024;
+    const OVERLAP: usize = 2048;
+    const INCREMENTAL_LOOKAHEAD_BYTES: u64 = 64 * 1024;
     let needle = b"%%EOF";
 
-    let mut last_eof: Option<u64> = None;
+    let mut last_eof: Option<(u64, bool)> = None; // (end_offset, has_xref_or_trailer)
     let mut chunk_start = 0u64;
     let mut used_initial = false;
 
@@ -1595,15 +1595,24 @@ fn validate_pdf_stream(
                     end += 1;
                 }
                 let abs_end = chunk_start.saturating_add(end as u64);
-                last_eof = Some(abs_end);
+                let tail_ctx = &slice[i.saturating_sub(2048)..i];
+                let has_struct = memmem::find(tail_ctx, b"startxref").is_some()
+                    || memmem::find(tail_ctx, b"trailer").is_some()
+                    || memmem::find(tail_ctx, b"xref").is_some()
+                    || memmem::find(tail_ctx, b"/XRef").is_some();
+                last_eof = Some((abs_end, has_struct));
 
-                // Stop after `%%EOF` if followed by non-PDF zero padding or next signature.
+                // Stop immediately after `%%EOF` if followed by zero padding or next file header.
                 if let Some(rest) = slice.get(end..end + 16)
                     && (rest.iter().all(|&b| b == 0) || rest.starts_with(b"%PDF-"))
                 {
                     return ValidationOutcome {
                         end: CandidateEnd::Complete(abs_end),
-                        level: ValidationLevel::Validated,
+                        level: if has_struct {
+                            ValidationLevel::Validated
+                        } else {
+                            ValidationLevel::Heuristic
+                        },
                         extension: spec.extension,
                         kind: spec.name,
                         category: spec.category,
@@ -1613,30 +1622,40 @@ fn validate_pdf_stream(
         }
 
         let chunk_end = chunk_start.saturating_add(slice.len() as u64);
-        // If we already found `%%EOF` within the initial 8 MiB window (or in the current chunk
-        // beyond 8 MiB), don't scan unbounded trailing disk sectors after a finished PDF.
-        if let Some(end) = last_eof
-            && chunk_end >= INITIAL_EOF_SEARCH_CAP
+        if let Some((end, has_struct)) = last_eof
+            && chunk_end >= end.saturating_add(INCREMENTAL_LOOKAHEAD_BYTES)
         {
             return ValidationOutcome {
                 end: CandidateEnd::Complete(end),
-                level: ValidationLevel::Validated,
+                level: if has_struct {
+                    ValidationLevel::Validated
+                } else {
+                    ValidationLevel::Heuristic
+                },
                 extension: spec.extension,
                 kind: spec.name,
                 category: spec.category,
             };
         }
 
-        if chunk_end >= avail || slice.len() <= OVERLAP {
+        if chunk_end >= avail {
             break;
         }
-        chunk_start = chunk_end - OVERLAP as u64;
+        chunk_start = if slice.len() > OVERLAP {
+            chunk_end - OVERLAP as u64
+        } else {
+            chunk_end
+        };
     }
 
-    if let Some(end) = last_eof {
+    if let Some((end, has_struct)) = last_eof {
         ValidationOutcome {
             end: CandidateEnd::Complete(end),
-            level: ValidationLevel::Validated,
+            level: if has_struct {
+                ValidationLevel::Validated
+            } else {
+                ValidationLevel::Heuristic
+            },
             extension: spec.extension,
             kind: spec.name,
             category: spec.category,
@@ -1644,6 +1663,207 @@ fn validate_pdf_stream(
     } else {
         ValidationOutcome::more(spec)
     }
+}
+
+/// Virtual [`ReadAt`] concatenating two physical [`Extent`] fragments from an underlying reader.
+struct ConcatTwoExtents<'a> {
+    reader: &'a dyn ReadAt,
+    ext1: Extent,
+    ext2: Extent,
+}
+
+impl ReadAt for ConcatTwoExtents<'_> {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        let total = self.ext1.length.saturating_add(self.ext2.length);
+        if buf.is_empty() || offset >= total {
+            return Ok(0);
+        }
+        let mut done = 0usize;
+        if offset < self.ext1.length {
+            let rem1 = self.ext1.length - offset;
+            let step1 = usize::try_from(rem1.min(buf.len() as u64)).unwrap_or(buf.len());
+            let g1 = self
+                .reader
+                .read_at(self.ext1.offset.saturating_add(offset), &mut buf[..step1])?;
+            done += g1;
+            if g1 < step1 || done == buf.len() {
+                return Ok(done);
+            }
+        }
+        let off2 = offset
+            .saturating_add(done as u64)
+            .saturating_sub(self.ext1.length);
+        if off2 < self.ext2.length && done < buf.len() {
+            let rem2 = self.ext2.length - off2;
+            let step2 =
+                usize::try_from(rem2.min((buf.len() - done) as u64)).unwrap_or(buf.len() - done);
+            let g2 = self.reader.read_at(
+                self.ext2.offset.saturating_add(off2),
+                &mut buf[done..done + step2],
+            )?;
+            done += g2;
+        }
+        Ok(done)
+    }
+
+    fn len(&self) -> std::io::Result<u64> {
+        Ok(self.ext1.length.saturating_add(self.ext2.length))
+    }
+}
+
+/// Attempts bi-fragment continuation recovery for JPEG, MP4 (`IsoBmff`), and PDF when fragment 1
+/// hits a free-extent boundary (`area_end`) or an embedded foreign gap before its footer/trailer.
+pub(crate) fn try_validate_bifragment_extents(
+    reader: &dyn ReadAt,
+    format: FormatId,
+    cand_start: u64,
+    area_end: u64,
+    max_file_size: u64,
+    remaining_ranges: &[Extent],
+    cancel: &CancellationToken,
+) -> Option<(Vec<Extent>, ValidationOutcome)> {
+    if !matches!(format, FormatId::Jpeg | FormatId::IsoBmff | FormatId::Pdf)
+        || cancel.is_cancelled()
+    {
+        return None;
+    }
+    let avail1 = area_end.saturating_sub(cand_start).min(max_file_size);
+    if avail1 < 512 {
+        return None;
+    }
+    let mut head = [0u8; 512];
+    if reader.read_exact_or_eof(cand_start, &mut head).ok()? < 64 {
+        return None;
+    }
+
+    let valid_prefix = match format {
+        FormatId::Jpeg => head.starts_with(b"\xFF\xD8\xFF") && head[3] >= 0xC0,
+        FormatId::IsoBmff => {
+            &head[4..8] == b"ftyp" && u32::from_be_bytes([head[0], head[1], head[2], head[3]]) >= 16
+        }
+        FormatId::Pdf => head.starts_with(b"%PDF-1.") || head.starts_with(b"%PDF-2."),
+        _ => false,
+    };
+    if !valid_prefix {
+        return None;
+    }
+
+    // Determine fragment 1's valid length (either up to `area_end`, or up to the discontinuity
+    // inside a single contiguous range).
+    let frag1_len = match format {
+        FormatId::IsoBmff => {
+            let mut pos = 0u64;
+            let mut hdr = [0u8; 16];
+            let mut boxes = 0usize;
+            while pos + 8 <= avail1 && boxes < 1024 {
+                if reader
+                    .read_exact_or_eof(cand_start.saturating_add(pos), &mut hdr)
+                    .unwrap_or(0)
+                    < 8
+                {
+                    break;
+                }
+                let sz32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+                let btype = &hdr[4..8];
+                if !is_known_bmff_box(btype) {
+                    break;
+                }
+                let box_len = if sz32 == 1 {
+                    if reader
+                        .read_exact_or_eof(cand_start.saturating_add(pos), &mut hdr)
+                        .unwrap_or(0)
+                        < 16
+                    {
+                        break;
+                    }
+                    u64::from_be_bytes([
+                        hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
+                    ])
+                } else {
+                    u64::from(sz32)
+                };
+                if box_len < 8 {
+                    break;
+                }
+                if pos.saturating_add(box_len) > avail1 {
+                    pos = avail1;
+                    break;
+                }
+                pos = pos.saturating_add(box_len);
+                boxes += 1;
+            }
+            pos
+        }
+        _ => avail1,
+    };
+    if frag1_len < 512 {
+        return None;
+    }
+    let frag1 = Extent {
+        offset: cand_start,
+        length: frag1_len,
+    };
+
+    // Build candidate fragment-2 ranges: either subsequent free extents, or if none exist,
+    // scan up to 16 MiB forward in the source for the matching tail marker (`FF D9`, `%%EOF`, `moov`).
+    let mut cand_frag2s: Vec<Extent> = Vec::new();
+    for &r in remaining_ranges.iter().take(64) {
+        if r.offset >= area_end && r.length > 0 {
+            cand_frag2s.push(r);
+        }
+    }
+
+    if cand_frag2s.is_empty() {
+        // Single-extent Raw/FullRaw fallback: probe forward up to 16 MiB for a second fragment
+        // after an embedded foreign gap.
+        let source_len = reader.len().ok()?;
+        let probe_start = cand_start.saturating_add(frag1_len).min(source_len);
+        let probe_len = source_len.saturating_sub(probe_start).min(16 * 1024 * 1024);
+        if probe_len > 0 {
+            cand_frag2s.push(Extent {
+                offset: probe_start,
+                length: probe_len,
+            });
+        }
+    }
+
+    for r2 in cand_frag2s {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let max2 = max_file_size.saturating_sub(frag1.length);
+        if max2 < 16 {
+            return None;
+        }
+        let ext2 = Extent {
+            offset: r2.offset,
+            length: r2.length.min(max2),
+        };
+        let concat = ConcatTwoExtents {
+            reader,
+            ext1: frag1,
+            ext2,
+        };
+        let total_avail = frag1.length.saturating_add(ext2.length);
+        let outcome = validate_candidate(&concat, format, 0, total_avail, total_avail);
+        if let CandidateEnd::Complete(total_len) = outcome.end
+            && total_len > frag1.length
+        {
+            let frag2_len = total_len - frag1.length;
+            return Some((
+                vec![
+                    frag1,
+                    Extent {
+                        offset: ext2.offset,
+                        length: frag2_len,
+                    },
+                ],
+                outcome,
+            ));
+        }
+    }
+
+    None
 }
 
 fn validate_zip_stream(

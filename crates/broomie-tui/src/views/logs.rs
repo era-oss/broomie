@@ -1,4 +1,4 @@
-use broomie_core::DiagnosticLevel;
+use broomie_core::{DiagnosticCategory, DiagnosticLevel};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -9,8 +9,7 @@ use crate::action::Action;
 use crate::app::{AppState, FocusPane, LogFilter, LogSessionFilter};
 use crate::components::widgets::{
     compute_viewport_window, format_os_label, format_privilege_label, glyphs,
-    render_inline_search_bar, render_scrollable_paragraph, render_subview_strip,
-    render_windowed_table,
+    render_inline_search_bar, render_subview_strip, render_windowed_table,
 };
 use crate::i18n::{tr, tr_fmt};
 
@@ -485,7 +484,20 @@ fn render_detail_pane(
             )));
             lines.push(Line::from(""));
         }
-        let cat_key = format!("logs.cat.{}", entry.category.as_str());
+        let cat_key = match entry.category {
+            DiagnosticCategory::General => "logs.cat.general",
+            DiagnosticCategory::Ipc => "logs.cat.ipc",
+            DiagnosticCategory::FsWalk => "logs.cat.fs_walk",
+            DiagnosticCategory::TccPermission => "logs.cat.tcc_permission",
+            DiagnosticCategory::CloudPlaceholder => "logs.cat.cloud_placeholder",
+            DiagnosticCategory::Update => "logs.cat.update",
+            DiagnosticCategory::Database => "logs.cat.database",
+            DiagnosticCategory::Cleaner => "logs.cat.cleaner",
+            DiagnosticCategory::Recovery => "logs.cat.recovery",
+            DiagnosticCategory::Daemon => "logs.cat.daemon",
+            DiagnosticCategory::Elevation => "logs.cat.elevation",
+            DiagnosticCategory::Security => "logs.cat.security",
+        };
         lines.extend([
             Line::from(vec![
                 Span::styled(
@@ -506,7 +518,7 @@ fn render_detail_pane(
                     format!("{}: ", tr(state.language, "logs.field_category")),
                     palette.muted_style(),
                 ),
-                Span::raw(tr(state.language, &cat_key)),
+                Span::raw(tr(state.language, cat_key)),
             ]),
             Line::from(vec![
                 Span::styled(
@@ -595,7 +607,11 @@ fn render_detail_pane(
                     format!("{}: ", tr(state.language, "logs.field_session_ver")),
                     palette.muted_style(),
                 ),
-                Span::raw(format!("{sess} · v{ver} · schema {sch}")),
+                Span::raw(tr_fmt(
+                    state.language,
+                    "tui_m.logs_session_schema",
+                    &[("sess", sess), ("ver", ver), ("sch", &sch)],
+                )),
             ]));
         }
         if entry.occurrence_count > 1 {
@@ -657,14 +673,7 @@ fn render_detail_pane(
             }
         }
 
-        let max_scroll = render_scrollable_paragraph(
-            frame,
-            detail_inner,
-            lines,
-            &mut state.inspector_scroll,
-            None,
-        );
-        state.inspector_max_scroll = Some(max_scroll);
+        super::render_inspector_paragraph(frame, detail_inner, lines, state, None);
     } else {
         frame.render_widget(
             Paragraph::new(tr(state.language, "logs.no_selection"))

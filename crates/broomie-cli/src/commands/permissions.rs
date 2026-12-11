@@ -11,8 +11,8 @@ use miette::{IntoDiagnostic, miette};
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{PermissionsArgs, PermissionsSubcommand};
-use crate::commands::ConfirmPolicy;
-use crate::output::write_json;
+use crate::commands::{ConfirmPolicy, resolve_cwd_path};
+use crate::output::{CliExitError, cli_tr, cli_tr_fmt, write_json};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PermissionsSigningStatusOutput {
@@ -98,6 +98,7 @@ fn resolve_default_macos_signing_target() -> Option<PathBuf> {
 
 pub async fn run_permissions(
     args: PermissionsArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     out: &mut dyn Write,
@@ -106,38 +107,36 @@ pub async fn run_permissions(
     let is_macos = matches!(profile.os, OsKind::MacOs { .. });
 
     match args.command {
-        PermissionsSubcommand::Status { path, json } => {
+        PermissionsSubcommand::Status { path } => {
+            let resolved_arg = path.map(resolve_cwd_path).transpose()?;
             if !is_macos {
-                let output = signing_output_from_info(
-                    false,
-                    path,
-                    None,
-                    Some("macOS code-signing status is only applicable on macOS.".to_string()),
-                );
+                let note = cli_tr("cli.permissions.macos_only_status").to_string();
+                let output = signing_output_from_info(false, resolved_arg, None, Some(note));
                 if json {
                     return write_json(out, &output);
                 }
                 writeln!(
                     out,
                     "{}",
-                    output.note.as_deref().unwrap_or("Unsupported OS")
+                    output
+                        .note
+                        .as_deref()
+                        .unwrap_or_else(|| cli_tr("cli.permissions.unsupported_os"))
                 )
                 .into_diagnostic()?;
                 return Ok(());
             }
 
-            let resolved_target = path.or_else(resolve_default_macos_signing_target);
+            let resolved_target = resolved_arg.or_else(resolve_default_macos_signing_target);
             let info = match resolved_target.as_deref() {
                 Some(p) => inspect_bundle_signature(p).ok(),
                 None => inspect_current_app_signature(),
             };
             let note = info.as_ref().map(|sig| {
                 if sig.preserves_tcc_across_updates {
-                    "Code signature is stable — macOS TCC permissions persist across updates."
-                        .to_string()
+                    cli_tr("cli.permissions.tcc_stable").to_string()
                 } else {
-                    "Ad-hoc or unsigned build — macOS resets TCC grants on update. Run `broomie permissions stabilize-signing` to stabilize."
-                        .to_string()
+                    cli_tr("cli.permissions.tcc_unstable").to_string()
                 }
             });
             let output = signing_output_from_info(true, resolved_target, info.as_ref(), note);
@@ -151,31 +150,37 @@ pub async fn run_permissions(
             trust_codesign,
             reset_tcc,
             yes,
-            json,
         } => {
             if !is_macos {
                 return Err(miette!(
-                    "`broomie permissions stabilize-signing` is only supported on macOS"
+                    "{}",
+                    cli_tr("cli.permissions.macos_only_stabilize")
                 ));
             }
             let target = path
+                .map(resolve_cwd_path)
+                .transpose()?
                 .or_else(resolve_default_macos_signing_target)
-                .ok_or_else(|| {
-                    miette!("could not determine target .app bundle or binary; pass --path")
-                })?;
+                .ok_or_else(|| miette!("{}", cli_tr("cli.permissions.target_unresolved")))?;
 
             if !yes {
-                let prompt = format!(
-                    "Sign `{}` inside-out with persistent local certificate `Broomie Local Code Signing`{}?",
-                    target.display(),
-                    if reset_tcc {
-                        " and reset macOS TCC grants (`tccutil reset All`) for a clean one-time re-grant"
-                    } else {
-                        ""
-                    }
+                let reset_clause = if reset_tcc {
+                    cli_tr("cli.permissions.reset_tcc_clause")
+                } else {
+                    ""
+                };
+                let prompt = cli_tr_fmt(
+                    "cli.permissions.stabilize_prompt",
+                    &[
+                        ("target", &target.display().to_string()),
+                        ("reset", reset_clause),
+                    ],
                 );
-                if !confirm.confirm_action(&prompt, "permissions stabilize-signing")? {
-                    return Err(miette!("signing stabilization aborted by user"));
+                if !confirm.confirm_action(&prompt, cli_tr("cli.permissions.stabilize_action"))? {
+                    return Err(CliExitError::cancelled(cli_tr(
+                        "cli.permissions.stabilize_aborted",
+                    ))
+                    .into());
                 }
             }
 
@@ -183,7 +188,15 @@ pub async fn run_permissions(
                 stabilize_installed_target(&target, trust_codesign, reset_tcc)
             })
             .await
-            .map_err(|e| miette!("signing task failed: {e}"))?
+            .map_err(|e| {
+                miette!(
+                    "{}",
+                    cli_tr_fmt(
+                        "cli.permissions.signing_failed",
+                        &[("error", &e.to_string())]
+                    )
+                )
+            })?
             .map_err(miette::Report::new)?;
 
             if json {
@@ -199,32 +212,81 @@ pub(crate) fn write_signing_status_human(
     status: &PermissionsSigningStatusOutput,
 ) -> miette::Result<()> {
     if let Some(ref target) = status.target_path {
-        writeln!(out, "Target:                    {}", target.display()).into_diagnostic()?;
-    }
-    writeln!(out, "Signing Mode:              {}", status.signing_mode).into_diagnostic()?;
-    if let Some(ref id) = status.identifier {
-        writeln!(out, "Identifier:                {id}").into_diagnostic()?;
-    }
-    if let Some(ref auth) = status.authority {
-        writeln!(out, "Authority:                 {auth}").into_diagnostic()?;
-    }
-    if let Some(ref team) = status.team_id {
-        writeln!(out, "Team ID:                   {team}").into_diagnostic()?;
-    }
-    if let Some(ref sha1) = status.cert_sha1 {
-        writeln!(out, "Certificate SHA-1:         {sha1}").into_diagnostic()?;
-    }
-    if let Some(ref dr) = status.designated_requirement {
-        writeln!(out, "Designated Requirement:    {dr}").into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt(
+                "cli.permissions.field_target",
+                &[("value", &target.display().to_string())],
+            )
+        )
+        .into_diagnostic()?;
     }
     writeln!(
         out,
-        "TCC Persists On Update:    {}",
-        status.tcc_persists_across_updates
+        "{}",
+        cli_tr_fmt(
+            "cli.permissions.field_signing_mode",
+            &[("value", &status.signing_mode)],
+        )
+    )
+    .into_diagnostic()?;
+    if let Some(ref id) = status.identifier {
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.permissions.field_identifier", &[("value", id)])
+        )
+        .into_diagnostic()?;
+    }
+    if let Some(ref auth) = status.authority {
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.permissions.field_authority", &[("value", auth)])
+        )
+        .into_diagnostic()?;
+    }
+    if let Some(ref team) = status.team_id {
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.permissions.field_team_id", &[("value", team)])
+        )
+        .into_diagnostic()?;
+    }
+    if let Some(ref sha1) = status.cert_sha1 {
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.permissions.field_cert_sha1", &[("value", sha1)])
+        )
+        .into_diagnostic()?;
+    }
+    if let Some(ref dr) = status.designated_requirement {
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.permissions.field_dr", &[("value", dr)])
+        )
+        .into_diagnostic()?;
+    }
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.permissions.field_tcc_persists",
+            &[("value", &status.tcc_persists_across_updates.to_string())],
+        )
     )
     .into_diagnostic()?;
     if let Some(ref note) = status.note {
-        writeln!(out, "Note:                      {note}").into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.permissions.field_note", &[("value", note)])
+        )
+        .into_diagnostic()?;
     }
     Ok(())
 }
@@ -235,57 +297,83 @@ fn write_stabilize_report_human(
 ) -> miette::Result<()> {
     writeln!(
         out,
-        "Stabilized macOS signing for {}",
-        report.target_path.display()
+        "{}",
+        cli_tr_fmt(
+            "cli.permissions.stabilized_header",
+            &[("target", &report.target_path.display().to_string())],
+        )
     )
     .into_diagnostic()?;
     writeln!(
         out,
-        "Previous Mode:             {}",
-        signing_mode_label(&report.previous.kind)
+        "{}",
+        cli_tr_fmt(
+            "cli.permissions.field_prev_mode",
+            &[("value", signing_mode_label(&report.previous.kind))],
+        )
     )
     .into_diagnostic()?;
     writeln!(
         out,
-        "Current Mode:              {}",
-        signing_mode_label(&report.current.kind)
+        "{}",
+        cli_tr_fmt(
+            "cli.permissions.field_curr_mode",
+            &[("value", signing_mode_label(&report.current.kind))],
+        )
     )
     .into_diagnostic()?;
-    writeln!(out, "Identity SHA-1:            {}", report.identity_sha1).into_diagnostic()?;
+    writeln!(
+        out,
+        "{}",
+        cli_tr_fmt(
+            "cli.permissions.field_identity_sha1",
+            &[("value", &report.identity_sha1)],
+        )
+    )
+    .into_diagnostic()?;
     if let Some(ref dr) = report.current.designated_requirement {
-        writeln!(out, "Designated Requirement:    {dr}").into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.permissions.field_dr", &[("value", dr)])
+        )
+        .into_diagnostic()?;
     }
     writeln!(
         out,
-        "TCC Persists On Update:    {}",
-        report.current.preserves_tcc_across_updates
+        "{}",
+        cli_tr_fmt(
+            "cli.permissions.field_tcc_persists",
+            &[(
+                "value",
+                &report.current.preserves_tcc_across_updates.to_string(),
+            )],
+        )
     )
     .into_diagnostic()?;
     writeln!(
         out,
-        "CodeSign Trust Added:      {}",
-        report.trusted_for_codesign
+        "{}",
+        cli_tr_fmt(
+            "cli.permissions.field_trust_added",
+            &[("value", &report.trusted_for_codesign.to_string())],
+        )
     )
     .into_diagnostic()?;
     writeln!(
         out,
-        "TCC Reset Executed:        {}",
-        report.tcc_reset_executed
+        "{}",
+        cli_tr_fmt(
+            "cli.permissions.field_tcc_reset",
+            &[("value", &report.tcc_reset_executed.to_string())],
+        )
     )
     .into_diagnostic()?;
     if report.used_privileged_swap {
-        writeln!(
-            out,
-            "Swap Mode:                 privileged (App Management / root fallback)"
-        )
-        .into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.permissions.swap_privileged")).into_diagnostic()?;
     }
     if report.tcc_regrant_required {
-        writeln!(
-            out,
-            "\nNext step: Restart Broomie and confirm macOS permissions once in System Settings -> Privacy & Security (future in-app updates will preserve them automatically)."
-        )
-        .into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.permissions.tcc_next_step")).into_diagnostic()?;
     }
     Ok(())
 }

@@ -17,14 +17,15 @@ use broomie_core::{
     CleanItemOutcome, CleanSummary, DeletionMode, DiagnosticLevel, Language, ScanProfile,
     ScanSummary,
 };
-use broomie_i18n::tr;
+use broomie_i18n::{format_number, tr, tr_fmt, tr_plural_fmt};
 
 use super::modals::{
     ElevationTarget, GuiCleanAction, GuiConfirmAction, GuiElevationPrompt, GuiToastLevel,
     build_clean_items_confirm_modal, build_smart_care_confirm_modal,
 };
 use super::{
-    GuiSection, GuiState, format_bytes, format_cleaner_category, format_deletion_mode_localized,
+    GuiSection, GuiState, format_bytes_localized, format_cleaner_category,
+    format_deletion_mode_localized,
 };
 
 /// Sub-tabs inside the System & Junk Cleaner view, including Domain Privacy & Cloud Storage.
@@ -66,44 +67,7 @@ impl CleanerSubView {
 }
 
 /// Category filter pill in the Cleaner view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum CleanerCategoryFilter {
-    #[default]
-    All,
-    System,
-    UserCache,
-    Browser,
-    App,
-    Privacy,
-    Installers,
-    ExternalVolume,
-}
-
-impl CleanerCategoryFilter {
-    pub const ALL: [Self; 8] = [
-        Self::All,
-        Self::System,
-        Self::UserCache,
-        Self::Browser,
-        Self::App,
-        Self::Privacy,
-        Self::Installers,
-        Self::ExternalVolume,
-    ];
-
-    pub const fn i18n_key(self) -> &'static str {
-        match self {
-            Self::All => "gui.cleaner.cat_all",
-            Self::System => "gui.cleaner.cat_system",
-            Self::UserCache => "gui.cleaner.cat_user_cache",
-            Self::Browser => "gui.cleaner.cat_browser",
-            Self::App => "gui.cleaner.cat_app",
-            Self::Privacy => "gui.cleaner.cat_privacy",
-            Self::Installers => "gui.cleaner.cat_installers",
-            Self::ExternalVolume => "gui.cleaner.cat_external",
-        }
-    }
-}
+pub use broomie_core::ui_model::CleanerCategoryFilter;
 
 fn is_installer_clean_item(item: &CleanItem) -> bool {
     let lower = item.label.to_ascii_lowercase();
@@ -212,36 +176,7 @@ impl RiskFilter {
 }
 
 /// Preset options for Rust `cargo sweep` incremental cleanup in Dev Caches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum CargoSweepOption {
-    #[default]
-    Off,
-    Days14,
-    Days30,
-    Days60,
-}
-
-impl CargoSweepOption {
-    pub const ALL: [Self; 4] = [Self::Off, Self::Days14, Self::Days30, Self::Days60];
-
-    pub const fn days(self) -> Option<u64> {
-        match self {
-            Self::Off => None,
-            Self::Days14 => Some(14),
-            Self::Days30 => Some(30),
-            Self::Days60 => Some(60),
-        }
-    }
-
-    pub const fn i18n_key(self) -> &'static str {
-        match self {
-            Self::Off => "dev.cargo_sweep_off",
-            Self::Days14 => "dev.cargo_sweep_14d",
-            Self::Days30 => "dev.cargo_sweep_30d",
-            Self::Days60 => "dev.cargo_sweep_60d",
-        }
-    }
-}
+pub use broomie_core::ui_model::CargoSweepOption;
 
 /// Sub-tabs within the Dev Caches view (`F05` / `F06` / `F07` / `F08`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -285,79 +220,47 @@ impl DevCachesSubView {
 }
 
 /// Developer ecosystem / resource classification for Developer Cleanup badges and filtering.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-pub enum DevEcosystem {
-    #[default]
-    All,
-    Rust,
-    Go,
-    NodeJs,
-    Python,
-    Ruby,
-    SwiftXcode,
-    JavaJvm,
-    BrewToolchains,
-    DockerVm,
-    AiAgents,
-    CppZig,
-    OtherLangs,
-    Other,
+pub use broomie_core::ui_model::DevEcosystem;
+
+/// Returns the GUI localization key matching [`broomie_i18n`] for a [`DevEcosystem`].
+#[must_use]
+pub const fn dev_ecosystem_i18n_key(eco: DevEcosystem) -> &'static str {
+    match eco {
+        DevEcosystem::All => "dev.eco.all",
+        DevEcosystem::Rust => "dev.eco.rust",
+        DevEcosystem::Go => "dev.eco.go",
+        DevEcosystem::NodeJs => "dev.eco.nodejs",
+        DevEcosystem::Python => "dev.eco.python",
+        DevEcosystem::Ruby => "dev.eco.ruby",
+        DevEcosystem::SwiftXcode => "dev.eco.swift_xcode",
+        DevEcosystem::JavaJvm => "dev.eco.java_jvm",
+        DevEcosystem::BrewToolchains => "dev.eco.brew_toolchains",
+        DevEcosystem::DockerVm => "dev.eco.docker_vm",
+        DevEcosystem::AiAgents => "dev.eco.ai_agents",
+        DevEcosystem::CppZig => "dev.eco.cpp_zig",
+        DevEcosystem::OtherLangs => "dev.eco.other_langs",
+        DevEcosystem::Other => "dev.eco.other",
+    }
 }
 
-impl DevEcosystem {
-    pub const ALL: [Self; 14] = [
-        Self::All,
-        Self::Rust,
-        Self::Go,
-        Self::NodeJs,
-        Self::Python,
-        Self::Ruby,
-        Self::SwiftXcode,
-        Self::JavaJvm,
-        Self::BrewToolchains,
-        Self::DockerVm,
-        Self::AiAgents,
-        Self::CppZig,
-        Self::OtherLangs,
-        Self::Other,
-    ];
-
-    pub const fn i18n_key(self) -> &'static str {
-        match self {
-            Self::All => "dev.eco.all",
-            Self::Rust => "dev.eco.rust",
-            Self::Go => "dev.eco.go",
-            Self::NodeJs => "dev.eco.nodejs",
-            Self::Python => "dev.eco.python",
-            Self::Ruby => "dev.eco.ruby",
-            Self::SwiftXcode => "dev.eco.swift_xcode",
-            Self::JavaJvm => "dev.eco.java_jvm",
-            Self::BrewToolchains => "dev.eco.brew_toolchains",
-            Self::DockerVm => "dev.eco.docker_vm",
-            Self::AiAgents => "dev.eco.ai_agents",
-            Self::CppZig => "dev.eco.cpp_zig",
-            Self::OtherLangs => "dev.eco.other_langs",
-            Self::Other => "dev.eco.other",
-        }
-    }
-
-    pub const fn slug(self) -> &'static str {
-        match self {
-            Self::All => "all",
-            Self::Rust => "rust",
-            Self::Go => "go",
-            Self::NodeJs => "nodejs",
-            Self::Python => "python",
-            Self::Ruby => "ruby",
-            Self::SwiftXcode => "swift-xcode",
-            Self::JavaJvm => "java-jvm",
-            Self::BrewToolchains => "brew-toolchains",
-            Self::DockerVm => "docker-vm",
-            Self::AiAgents => "ai-agents",
-            Self::CppZig => "cpp-zig",
-            Self::OtherLangs => "other-langs",
-            Self::Other => "other",
-        }
+/// Returns the stable widget key slug for a [`DevEcosystem`].
+#[must_use]
+pub const fn dev_ecosystem_slug(eco: DevEcosystem) -> &'static str {
+    match eco {
+        DevEcosystem::All => "all",
+        DevEcosystem::Rust => "rust",
+        DevEcosystem::Go => "go",
+        DevEcosystem::NodeJs => "nodejs",
+        DevEcosystem::Python => "python",
+        DevEcosystem::Ruby => "ruby",
+        DevEcosystem::SwiftXcode => "swift-xcode",
+        DevEcosystem::JavaJvm => "java-jvm",
+        DevEcosystem::BrewToolchains => "brew-toolchains",
+        DevEcosystem::DockerVm => "docker-vm",
+        DevEcosystem::AiAgents => "ai-agents",
+        DevEcosystem::CppZig => "cpp-zig",
+        DevEcosystem::OtherLangs => "other-langs",
+        DevEcosystem::Other => "other",
     }
 }
 
@@ -555,32 +458,7 @@ pub struct CleanSelectionStats {
 }
 
 /// Protection filter pills for the Domain Storage Inspector.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum DomainFilterMode {
-    #[default]
-    All,
-    Protected,
-    Unprotected,
-    SuggestedLogins,
-}
-
-impl DomainFilterMode {
-    pub const ALL: [Self; 4] = [
-        Self::All,
-        Self::Protected,
-        Self::Unprotected,
-        Self::SuggestedLogins,
-    ];
-
-    pub const fn i18n_key(self) -> &'static str {
-        match self {
-            Self::All => "privacy_domains.filter_all",
-            Self::Protected => "privacy_domains.filter_protected",
-            Self::Unprotected => "privacy_domains.filter_unprotected",
-            Self::SuggestedLogins => "privacy_domains.filter_suggested",
-        }
-    }
-}
+pub use broomie_core::ui_model::DomainFilterMode;
 
 /// Sort criterion for Standard Cleanup (`Caches & Junk` and `User Cache`) items.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -651,113 +529,8 @@ impl ExternalSortBy {
     }
 }
 
-/// Sort criterion for Domain Storage Inspector entries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum DomainSortBy {
-    #[default]
-    Size,
-    Name,
-    Cookies,
-    Browser,
-}
-
-impl DomainSortBy {
-    pub const ALL: [Self; 4] = [Self::Size, Self::Name, Self::Cookies, Self::Browser];
-
-    pub const fn i18n_key(self) -> &'static str {
-        match self {
-            Self::Size => "privacy_domains.sort_size",
-            Self::Name => "privacy_domains.sort_name",
-            Self::Cookies => "privacy_domains.sort_cookies",
-            Self::Browser => "privacy_domains.sort_browser",
-        }
-    }
-
-    pub const fn key_slug(self) -> &'static str {
-        match self {
-            Self::Size => "size",
-            Self::Name => "name",
-            Self::Cookies => "cookies",
-            Self::Browser => "browser",
-        }
-    }
-
-    pub const fn default_desc(self) -> bool {
-        matches!(self, Self::Size | Self::Cookies)
-    }
-}
-
-/// Sort criterion for Cloud Storage actionable items.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum CloudSortBy {
-    #[default]
-    Size,
-    Name,
-    Provider,
-    Status,
-}
-
-impl CloudSortBy {
-    pub const ALL: [Self; 4] = [Self::Size, Self::Name, Self::Provider, Self::Status];
-
-    pub const fn i18n_key(self) -> &'static str {
-        match self {
-            Self::Size => "gui.sort.size",
-            Self::Name => "gui.sort.name",
-            Self::Provider => "gui.sort.provider",
-            Self::Status => "gui.sort.status",
-        }
-    }
-
-    pub const fn key_slug(self) -> &'static str {
-        match self {
-            Self::Size => "size",
-            Self::Name => "name",
-            Self::Provider => "provider",
-            Self::Status => "status",
-        }
-    }
-
-    pub const fn default_desc(self) -> bool {
-        matches!(self, Self::Size)
-    }
-}
-
-/// Sort criterion for Developer Cleanup (`Dev Caches`) items.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum DevSortBy {
-    #[default]
-    Size,
-    Name,
-    Risk,
-    Ecosystem,
-}
-
-impl DevSortBy {
-    pub const ALL: [Self; 4] = [Self::Size, Self::Name, Self::Risk, Self::Ecosystem];
-
-    pub const fn i18n_key(self) -> &'static str {
-        match self {
-            Self::Size => "gui.sort.size",
-            Self::Name => "gui.sort.name",
-            Self::Risk => "gui.sort.risk",
-            Self::Ecosystem => "gui.sort.ecosystem",
-        }
-    }
-
-    pub const fn key_slug(self) -> &'static str {
-        match self {
-            Self::Size => "size",
-            Self::Name => "name",
-            Self::Risk => "risk",
-            Self::Ecosystem => "ecosystem",
-        }
-    }
-
-    pub const fn default_desc(self) -> bool {
-        matches!(self, Self::Size)
-    }
-}
+/// Sort criterion for Domain Storage Inspector, Cloud Storage, and Developer Cleanup items.
+pub use broomie_core::ui_model::{CloudSortBy, DevSortBy, DomainSortBy};
 
 /// Sort criterion for Local AI & LLM Models entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1248,7 +1021,10 @@ impl GuiState {
                 if query.is_empty() {
                     return true;
                 }
-                let eco_label = tr(self.active_lang(), classify_dev_ecosystem(item).i18n_key());
+                let eco_label = tr(
+                    self.active_lang(),
+                    dev_ecosystem_i18n_key(classify_dev_ecosystem(item)),
+                );
                 let hay = format!(
                     "{} {} {} {}",
                     item.label,
@@ -1286,9 +1062,8 @@ impl GuiState {
                     if desc { o.reverse() } else { o }
                 }
                 DevSortBy::Ecosystem => {
-                    let o = classify_dev_ecosystem(a)
-                        .slug()
-                        .cmp(classify_dev_ecosystem(b).slug());
+                    let o = dev_ecosystem_slug(classify_dev_ecosystem(a))
+                        .cmp(dev_ecosystem_slug(classify_dev_ecosystem(b)));
                     if desc { o.reverse() } else { o }
                 }
             };
@@ -1372,7 +1147,7 @@ impl GuiState {
                 for item in items {
                     let eco = classify_dev_ecosystem(item);
                     buckets
-                        .entry(eco.slug().to_string())
+                        .entry(dev_ecosystem_slug(eco).to_string())
                         .or_insert_with(|| (eco, Vec::new()))
                         .1
                         .push(item);
@@ -1382,8 +1157,8 @@ impl GuiState {
                     .map(|(eco, bucket)| {
                         let group = build_dev_cache_group(
                             &self.selected_clean_ids,
-                            format!("eco-{}", eco.slug()),
-                            tr(lang, eco.i18n_key()).to_string(),
+                            format!("eco-{}", dev_ecosystem_slug(eco)),
+                            tr(lang, dev_ecosystem_i18n_key(eco)).to_string(),
                             Some(eco),
                             bucket,
                         );
@@ -1393,15 +1168,15 @@ impl GuiState {
                 if self.dev_sort_by == DevSortBy::Ecosystem {
                     let desc = self.dev_sort_desc;
                     groups.sort_by(|(eco_a, ga), (eco_b, gb)| {
-                        let o = eco_a.slug().cmp(eco_b.slug());
+                        let o = dev_ecosystem_slug(*eco_a).cmp(dev_ecosystem_slug(*eco_b));
                         (if desc { o.reverse() } else { o })
                             .then_with(|| gb.total_bytes.cmp(&ga.total_bytes))
                     });
                 } else {
                     groups.sort_by(|(eco_a, ga), (eco_b, gb)| {
-                        gb.total_bytes
-                            .cmp(&ga.total_bytes)
-                            .then_with(|| eco_a.slug().cmp(eco_b.slug()))
+                        gb.total_bytes.cmp(&ga.total_bytes).then_with(|| {
+                            dev_ecosystem_slug(*eco_a).cmp(dev_ecosystem_slug(*eco_b))
+                        })
                     });
                 }
                 groups.into_iter().map(|(_, g)| g).collect()
@@ -1752,12 +1527,12 @@ impl GuiState {
         }
         let items = report.safe_clean_items.clone();
         let total_bytes = report.safe_reclaimable_bytes;
-        let count_str = items.len().to_string();
-        let size_str = format_bytes(total_bytes);
-        self.status_message = broomie_i18n::tr_args(
+        let size_str = format_bytes_localized(lang, total_bytes);
+        self.status_message = tr_plural_fmt(
             lang,
-            "gui.cleaner.smart_care_review_safe_item",
-            &[&count_str, &size_str],
+            "gui_p.clean_review_smart_care",
+            items.len(),
+            &[("bytes", &size_str)],
         );
         self.confirm_modal = Some(build_smart_care_confirm_modal(
             lang,
@@ -1818,12 +1593,12 @@ impl GuiState {
             .iter()
             .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
         let mode = self.deletion_mode;
-        let count_str = items.len().to_string();
-        let size_str = format_bytes(total_bytes);
-        self.status_message = broomie_i18n::tr_args(
+        let size_str = format_bytes_localized(lang, total_bytes);
+        self.status_message = tr_plural_fmt(
             lang,
-            "gui.cleaner.review_safe_item_s_before",
-            &[&count_str, &size_str],
+            "gui_p.clean_review_safe_before",
+            items.len(),
+            &[("bytes", &size_str)],
         );
         self.confirm_modal = Some(build_clean_items_confirm_modal(
             lang,
@@ -2415,23 +2190,19 @@ impl GuiState {
         {
             self.git_worktree_deletion_mode = DeletionMode::Trash;
         }
+        let lang = self.active_lang();
         if summary.failed_count > 0 {
-            let lang = self.active_lang();
-            self.record_clean_failures(
-                "broomie_gui::clean",
-                &format!("Clean completed with {} failure(s)", summary.failed_count),
-                &summary,
-            );
+            let failure_msg =
+                tr_plural_fmt(lang, "gui_p.clean_failures", summary.failed_count, &[]);
+            self.record_clean_failures("broomie_gui::clean", &failure_msg, &summary);
             self.push_toast(
                 GuiToastLevel::Error,
                 tr(lang, "nav.section.cleaner"),
-                broomie_i18n::tr_fmt(
+                tr_plural_fmt(
                     lang,
-                    "toast.cleaner.failed_summary",
-                    &[
-                        ("failed", &summary.failed_count.to_string()),
-                        ("succeeded", &summary.succeeded_count.to_string()),
-                    ],
+                    "gui_p.clean_failed_summary",
+                    summary.failed_count,
+                    &[("succeeded", &format_number(lang, summary.succeeded_count))],
                 ),
                 None,
             );
@@ -2439,7 +2210,7 @@ impl GuiState {
             if summary.skipped_count > 0 {
                 self.record_clean_failures(
                     "broomie_gui::clean",
-                    "Some items were skipped during cleanup",
+                    tr(lang, "gui_m.clean.some_skipped"),
                     &summary,
                 );
             }
@@ -2451,40 +2222,50 @@ impl GuiState {
             } else {
                 None
             };
+            let freed_str = format_bytes_localized(lang, summary.freed_bytes);
             if summary.skipped_count > 0 {
+                let body = tr_plural_fmt(
+                    lang,
+                    "gui_p.cleaned_freed_skipped",
+                    summary.succeeded_count,
+                    &[
+                        ("bytes", &freed_str),
+                        ("skipped", &format_number(lang, summary.skipped_count)),
+                    ],
+                );
                 self.push_toast_with_undo(
                     GuiToastLevel::Warn,
-                    "Cleaner",
-                    format!(
-                        "Cleaned {} item(s) ({} freed, {} skipped)",
-                        summary.succeeded_count,
-                        super::format_bytes(summary.freed_bytes),
-                        summary.skipped_count,
-                    ),
+                    tr(lang, "nav.section.cleaner"),
+                    body,
                     None,
                     undo_session,
                 );
             } else {
+                let body = tr_plural_fmt(
+                    lang,
+                    "gui_p.cleaned_freed",
+                    summary.succeeded_count,
+                    &[("bytes", &freed_str)],
+                );
                 self.push_toast_with_undo(
                     GuiToastLevel::Success,
-                    "Cleaner",
-                    format!(
-                        "Cleaned {} item(s) ({} freed)",
-                        summary.succeeded_count,
-                        super::format_bytes(summary.freed_bytes)
-                    ),
+                    tr(lang, "nav.section.cleaner"),
+                    body,
                     None,
                     undo_session,
                 );
             }
         }
-        self.status_message = format!(
-            "Clean complete ({}): {} freed, {} succeeded, {} skipped, {} failed",
-            format_deletion_mode_localized(self.active_lang(), summary.mode),
-            super::format_bytes(summary.freed_bytes),
-            summary.succeeded_count,
-            summary.skipped_count,
-            summary.failed_count
+        self.status_message = tr_fmt(
+            lang,
+            "gui_m.clean.complete_status",
+            &[
+                ("mode", format_deletion_mode_localized(lang, summary.mode)),
+                ("bytes", &format_bytes_localized(lang, summary.freed_bytes)),
+                ("succeeded", &format_number(lang, summary.succeeded_count)),
+                ("skipped", &format_number(lang, summary.skipped_count)),
+                ("failed", &format_number(lang, summary.failed_count)),
+            ],
         );
         self.clean_summary = Some(summary);
         self.busy = false;
@@ -4010,19 +3791,19 @@ pub fn format_selection_summary(
     if !scanned {
         return tr(lang, "gui.cleaner.not_scanned_yet").to_string();
     }
-    let vis_sel_cnt = stats.visible_selected_count.to_string();
-    let vis_cnt = stats.visible_count.to_string();
-    let vis_sel_bytes = format_bytes(stats.visible_selected_bytes);
+    let vis_sel_cnt = format_number(lang, stats.visible_selected_count);
+    let vis_cnt = format_number(lang, stats.visible_count);
+    let vis_sel_bytes = format_bytes_localized(lang, stats.visible_selected_bytes);
     if stats.visible_count == stats.section_count {
-        let vis_tot_bytes = format_bytes(stats.visible_total_bytes);
+        let vis_tot_bytes = format_bytes_localized(lang, stats.visible_total_bytes);
         broomie_i18n::tr_args(
             lang,
             "gui.cleaner.selected_reclaimable",
             &[&vis_sel_cnt, &vis_cnt, &vis_sel_bytes, &vis_tot_bytes],
         )
     } else {
-        let sec_sel_cnt = stats.section_selected_count.to_string();
-        let sec_sel_bytes = format_bytes(stats.section_selected_bytes);
+        let sec_sel_cnt = format_number(lang, stats.section_selected_count);
+        let sec_sel_bytes = format_bytes_localized(lang, stats.section_selected_bytes);
         broomie_i18n::tr_args(
             lang,
             "gui.cleaner.shown_selected_total_selected",

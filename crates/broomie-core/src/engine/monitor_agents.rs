@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+#[cfg(feature = "mutating-engine")]
 use std::time::Duration;
 
 use broomie_analyzer::{
@@ -7,16 +8,19 @@ use broomie_analyzer::{
     audit_mcp_security,
 };
 use broomie_cleaners::CleanItem;
+#[cfg(feature = "mutating-engine")]
 use broomie_helper::{EbpfEventFilter, EbpfEventKind, HelperClient};
+#[cfg(feature = "mutating-engine")]
+use broomie_monitor::McpTelemetryEventKind;
 use broomie_monitor::{
     AgentReaper, AgentSignatures, AgentTreeSnapshot, BootProfileReport, ClassifierThresholds,
     DeepSensorsSnapshot, JunkReport, McpCapabilityTag as FirewallMcpCapabilityTag,
-    McpDeclaredCapabilityProfile, McpRuntimeObservation, McpTelemetryEventKind,
-    OsTimerCommandRunner, ProcessBandwidthSnapshot, ReapAction, ReapReport, ResourceMonitor,
-    ResourceSnapshot, SentinelStatus, SmartHealthGrade, SmartPredictiveReport, SmartProtocol,
-    SmartTrendDelta, SystemHealthScore, TimerStatus, apply_smart_trend_to_report,
+    McpDeclaredCapabilityProfile, McpRuntimeObservation, OsTimerCommandRunner,
+    ProcessBandwidthSnapshot, ReapAction, ReapReport, ResourceMonitor, ResourceSnapshot,
+    SentinelStatus, SmartHealthGrade, SmartPredictiveReport, SmartProtocol, SmartTrendDelta,
+    SystemHealthScore, TimerStatus, apply_smart_trend_to_report, audit_backups,
     build_causal_forensics_graph, build_junk_report, capture_hot_dir_snapshots,
-    compute_health_score_with_hardware, compute_smart_trend, install_radar_timer,
+    compute_health_score_with_backups, compute_smart_trend, install_radar_timer,
     install_sentinel_service, profile_boot_time, radar_timer_status, sample_deep_sensors,
     sample_hardware_health, sample_mcp_firewall, sample_process_network_connections,
     sample_smart_predictive_reports, scan_agent_tree, scan_agent_usage, sentinel_service_status,
@@ -106,15 +110,16 @@ impl RealCoreBackend {
         let storage = self.storage.clone();
         if !self.read_only
             && let Some(db) = storage
+            && let Some(batcher) = self.get_or_init_process_write_batcher(&db)
             && let Err(err) = tokio::task::spawn_blocking(move || {
                 if let Ok(procs) = inspector.list_processes_light()
                     && let Ok(mut tracker) = tracker_arc.lock()
                 {
                     let samples = tracker.tick(&procs);
                     if !samples.is_empty()
-                        && let Err(err) = db.record_process_write_samples(&samples)
+                        && let Err(err) = batcher.enqueue(&samples)
                     {
-                        tracing::debug!(%err, "failed to record process write samples");
+                        tracing::debug!(%err, "failed to enqueue process write samples");
                     }
                 }
             })
@@ -155,17 +160,22 @@ impl RealCoreBackend {
     }
 
     pub(super) async fn sample_health_and_anomalies(&self) -> (Option<SystemHealthScore>, usize) {
-        let (agent_anomalies, hw_res, snap_res) = tokio::join!(
+        let backup_paths = self.paths.clone();
+        let (agent_anomalies, hw_res, backup_res, snap_res) = tokio::join!(
             self.count_agent_anomalies(),
             tokio::task::spawn_blocking(sample_hardware_health),
+            tokio::task::spawn_blocking(move || audit_backups(&backup_paths)),
             self.sample_resources_snapshot(),
         );
         let hw = hw_res.ok();
+        let backup = backup_res.ok();
         let health = match snap_res {
-            Ok(snap) => Some(compute_health_score_with_hardware(
+            Ok(snap) => Some(compute_health_score_with_backups(
                 &snap,
                 agent_anomalies,
                 hw.as_ref(),
+                &[],
+                backup.as_ref(),
             )),
             Err(err) => {
                 tracing::debug!(%err, "resource monitor unavailable while sampling health score");
@@ -213,9 +223,6 @@ impl RealCoreBackend {
         dry_run: bool,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
-        if self.read_only && !dry_run {
-            return Err(BroomieError::Other("backend is read-only".to_string()));
-        }
         let cfg = self.read_config();
         let paths = self.paths.clone();
         let inspector = self.inspector.clone();
@@ -265,6 +272,7 @@ impl RealCoreBackend {
             })
             .collect();
         let alerts = super::v14::collect_smart_grade_transitions(&self.last_smart_grades, &samples);
+        self.dispatch_smart_transition_alerts(&alerts);
         for alert in alerts {
             Self::emit(&events, alert).await;
         }
@@ -332,9 +340,6 @@ impl RealCoreBackend {
         &self,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::Other("backend is read-only".to_string()));
-        }
         let paths = self.paths.clone();
         let status =
             tokio::task::spawn_blocking(move || -> Result<SentinelStatus, BroomieError> {
@@ -355,9 +360,6 @@ impl RealCoreBackend {
         &self,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::Other("backend is read-only".to_string()));
-        }
         let paths = self.paths.clone();
         let status =
             tokio::task::spawn_blocking(move || -> Result<SentinelStatus, BroomieError> {
@@ -374,9 +376,6 @@ impl RealCoreBackend {
         id: i64,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::Other("backend is read-only".to_string()));
-        }
         let existing_storage = self.storage.clone();
         let db_path = self.paths.broomie_telemetry_db();
         let blocked = self.storage_newer_schema_blocked.clone();
@@ -406,9 +405,6 @@ impl RealCoreBackend {
         &self,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::Other("backend is read-only".to_string()));
-        }
         let paths = self.paths.clone();
         let profile = self.profile.clone();
         let storage = self.storage.clone();
@@ -476,9 +472,6 @@ impl RealCoreBackend {
         interval_minutes: u64,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::Other("backend is read-only".to_string()));
-        }
         let profile = self.profile.clone();
         let paths = self.paths.clone();
         let status = tokio::task::spawn_blocking(move || -> Result<TimerStatus, BroomieError> {
@@ -501,9 +494,6 @@ impl RealCoreBackend {
         &self,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::Other("backend is read-only".to_string()));
-        }
         let profile = self.profile.clone();
         let paths = self.paths.clone();
         let status = tokio::task::spawn_blocking(move || -> Result<TimerStatus, BroomieError> {
@@ -579,9 +569,6 @@ impl RealCoreBackend {
         &self,
         cleared_after: Option<DateTime<Utc>>,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::Other("backend is read-only".to_string()));
-        }
         let cutoff = cleared_after.unwrap_or_else(Utc::now);
         global_diagnostics().clear();
         let paths = self.paths.clone();
@@ -605,9 +592,7 @@ impl RealCoreBackend {
             let db = storage
                 .ok_or_else(|| BroomieError::NotFound(format!("sentinel event {event_id}")))?;
             let event = db
-                .list_sentinel_events(1_000)?
-                .into_iter()
-                .find(|ev| ev.id == Some(event_id))
+                .get_sentinel_event_by_id(event_id)?
                 .ok_or_else(|| BroomieError::NotFound(format!("sentinel event {event_id}")))?;
             Ok(crate::sentinel::sentinel_record_to_clean_items(
                 &event,
@@ -662,6 +647,7 @@ impl RealCoreBackend {
             .map(|r| (r.device_id.clone(), r.grade, r.reasons.clone()))
             .collect();
         let alerts = super::v14::collect_smart_grade_transitions(&self.last_smart_grades, &samples);
+        self.dispatch_smart_transition_alerts(&alerts);
         for alert in alerts {
             Self::emit(&events, alert).await;
         }
@@ -981,11 +967,6 @@ impl RealCoreBackend {
         persist_offsets: bool,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
-        if self.read_only && persist_offsets {
-            return Err(BroomieError::Other(
-                "read-only backend cannot access broomie-helper or mutate state".to_string(),
-            ));
-        }
         let paths = self.paths.clone();
         let storage = self.storage_arc();
         let existing_storage = self.storage.clone();
@@ -1021,7 +1002,11 @@ impl RealCoreBackend {
         let inspector = self.inspector.clone();
 
         // Strictly never instantiate or contact `broomie-helper` when `read_only == true`.
+        #[cfg(not(feature = "mutating-engine"))]
+        let helper_observations: Vec<McpRuntimeObservation> = Vec::new();
+        #[cfg(feature = "mutating-engine")]
         let mut helper_observations = Vec::new();
+        #[cfg(feature = "mutating-engine")]
         if cfg.helper_opt_in_enabled
             && !self.read_only
             && let Ok(client) = HelperClient::from_env()

@@ -1,0 +1,62 @@
+[package]
+name = "broomie-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+broomie-cleaners = { path = "../crates/broomie-cleaners" }
+broomie-core = { path = "../crates/broomie-core", default-features = false, features = [
+  "test-support",
+] }
+broomie-helper = { path = "../crates/broomie-helper" }
+broomie-mcp = { path = "../crates/broomie-mcp" }
+broomie-platform = { path = "../crates/broomie-platform", default-features = false }
+broomie-recovery = { path = "../crates/broomie-recovery" }
+libfuzzer-sys = "0.4.13"
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", default-features = false, features = [
+  "rt",
+  "io-util",
+] }
+tokio-util = "0.7.20"
+
+[[bin]]
+name = "recovery_fs_meta"
+path = "fuzz_targets/recovery_fs_meta.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "recovery_carver_mp4"
+path = "fuzz_targets/recovery_carver_mp4.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cleaners_rules_xml_winapp2"
+path = "fuzz_targets/cleaners_rules_xml_winapp2.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mcp_jsonrpc"
+path = "fuzz_targets/mcp_jsonrpc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "helper_ipc_frame"
+path = "fuzz_targets/helper_ipc_frame.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

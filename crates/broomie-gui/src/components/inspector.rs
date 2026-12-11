@@ -14,7 +14,7 @@ use rune_kit::{
     RollingText, State, glyphs,
 };
 
-use crate::state::{GuiAction, format_risk_level};
+use crate::state::{GuiAction, format_risk_level_localized};
 use crate::theme::BroomieTheme;
 
 /// Applies Broomie Design System 2.0 card elevation styling to `base`:
@@ -1190,8 +1190,8 @@ pub fn status_pill(
         .child(text(label).font(k.ty.small_medium).color(fg).a11y_hidden())
 }
 
-/// Renders a risk level pill (`Safe` / `Moderate` / `Caution`).
-pub fn risk_badge(theme: &BroomieTheme, risk: RiskLevel) -> El {
+/// Renders a localized risk level pill (`Safe` / `Moderate` / `Caution`).
+pub fn risk_badge(theme: &BroomieTheme, lang: Language, risk: RiskLevel) -> El {
     let k = &theme.kit;
     let role = match risk {
         RiskLevel::Safe => k.c.success,
@@ -1200,7 +1200,7 @@ pub fn risk_badge(theme: &BroomieTheme, risk: RiskLevel) -> El {
     };
     status_pill(
         theme,
-        format_risk_level(risk),
+        format_risk_level_localized(lang, risk),
         role.fg,
         role.bg,
         role.border,
@@ -1257,17 +1257,6 @@ pub fn kv_row(theme: &BroomieTheme, label: &str, value: impl Into<String>, mono:
                 .min_w(0.0)
                 .child(text(val).font(font).color(k.c.text_base).wrap().w_full()),
         )
-}
-
-/// Renders a copyable command snippet box with a Copy button.
-pub fn copyable_command_box<S: 'static>(
-    theme: &BroomieTheme,
-    key: &str,
-    command: &str,
-    toast_msg: &str,
-    dispatch: fn(&mut S, &mut Tx, GuiAction),
-) -> El {
-    copyable_command_box_localized(theme, Language::En, key, command, toast_msg, dispatch)
 }
 
 /// Renders a copyable command snippet box with a localized Copy button label.

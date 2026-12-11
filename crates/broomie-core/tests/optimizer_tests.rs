@@ -1997,9 +1997,11 @@ Metadata,DUP: Size:30601641984, Used:17958584320 (58.69%)\n";
         hint: "sparse metadata".to_string(),
     });
     match guidance {
-        HiddenSpaceInsightGuidance::ManualOnly { note_en, note_vi } => {
-            assert!(note_en.contains("musage=50"));
-            assert!(note_vi.contains("musage=50"));
+        HiddenSpaceInsightGuidance::ManualOnly { note_key } => {
+            // The command hint lives in the localized string, so assert on the key and on the
+            // resolved English text both.
+            assert_eq!(note_key, "insights.manual.btrfs_metadata_bloat");
+            assert!(broomie_i18n::tr(broomie_i18n::Language::En, note_key).contains("musage=50"));
         }
         other => panic!("expected ManualOnly guidance for btrfs_metadata_bloat, got {other:?}"),
     }

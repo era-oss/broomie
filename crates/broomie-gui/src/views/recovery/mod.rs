@@ -4,6 +4,7 @@
 //! 3. Deep Scan & Carving (Safety banners, Unused/Full scan, Virtual Tree <-> Type List, Preview, Destination Guard)
 //! 4. Drive Check & Imaging (MBR/GPT partition table, `.img`+`.map` imaging, Saved Sessions, Sector Hex Viewer)
 
+pub(crate) mod backup_audit;
 mod deep_scan;
 mod drive_imaging;
 mod quarantine;
@@ -323,7 +324,7 @@ fn render_safety_ladder<S: GuiHost>(
         if active {
             card = card.child(status_pill(
                 theme,
-                broomie_i18n::tr_pick(lang, "Active", "Đang mở"),
+                tr(lang, "gui.recovery.status_active"),
                 role.fg,
                 role.bg,
                 role.border,

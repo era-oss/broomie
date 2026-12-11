@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use broomie_core::CoreBackend;
 use serde_json::{Map, Value, json};
@@ -9,18 +10,139 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::McpError;
-use crate::protocol::{CallToolResult, JsonRpcResponse, MCP_PROTOCOL_VERSION, error_codes};
-use crate::tools::{call_tool_rpc_cancellable, list_tools};
+use crate::prompts::{get_prompt, list_prompts};
+use crate::protocol::{
+    CallToolResult, JsonRpcResponse, ProgressToken, ReadResourceResult, error_codes,
+    negotiate_protocol_version,
+};
+use crate::resources::{list_resource_templates, list_resources, read_resource};
+use crate::tools::{
+    McpExecutionOptions, McpProgressSink, call_tool_rpc_cancellable_with_options_and_progress,
+    list_tools,
+};
 
 /// Maximum byte length accepted for a single incoming JSON-RPC line (2 MiB).
 pub const MAX_JSON_RPC_LINE_BYTES: usize = 2 * 1024 * 1024;
+/// Default per-client burst capacity for the MCP token-bucket rate limiter.
+pub const DEFAULT_RATE_LIMIT_BURST: usize = 256;
+/// Default sustained per-client request refill rate (requests per second).
+pub const DEFAULT_RATE_LIMIT_PER_SEC: f64 = 120.0;
+/// Environment variable overriding per-client rate-limiter burst capacity (`1..=10000`).
+pub const ENV_MCP_RATE_LIMIT_BURST: &str = "BROOMIE_MCP_RATE_LIMIT_BURST";
+/// Environment variable overriding per-client rate-limiter refill rate in requests/sec (`1..=10000`).
+pub const ENV_MCP_RATE_LIMIT_RPS: &str = "BROOMIE_MCP_RATE_LIMIT_RPS";
+
 const WORKER_QUEUE_CAPACITY: usize = 64;
 const RESPONSE_QUEUE_CAPACITY: usize = 64;
 const MAX_PENDING_PIPELINED: usize = 4096;
 const MAX_CONCURRENT_TOOL_CALLS: usize = 8;
+const MAX_RATE_LIMIT_CONFIG: usize = 10_000;
+
+/// Bounded per-client token-bucket rate-limit configuration.
+#[derive(Debug, Clone, Copy)]
+pub struct McpRateLimitConfig {
+    /// Maximum immediate request burst allowed per client session.
+    pub burst: usize,
+    /// Sustained token refill rate in requests per second.
+    pub requests_per_sec: f64,
+}
+
+impl Default for McpRateLimitConfig {
+    fn default() -> Self {
+        Self {
+            burst: DEFAULT_RATE_LIMIT_BURST,
+            requests_per_sec: DEFAULT_RATE_LIMIT_PER_SEC,
+        }
+    }
+}
+
+impl McpRateLimitConfig {
+    /// Loads bounded rate-limit settings from environment variables.
+    pub fn from_env() -> Self {
+        let burst = std::env::var(ENV_MCP_RATE_LIMIT_BURST)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .map_or(DEFAULT_RATE_LIMIT_BURST, |v| {
+                v.clamp(1, MAX_RATE_LIMIT_CONFIG)
+            });
+        let requests_per_sec = std::env::var(ENV_MCP_RATE_LIMIT_RPS)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map_or(DEFAULT_RATE_LIMIT_PER_SEC, |v| {
+                v.clamp(1.0, MAX_RATE_LIMIT_CONFIG as f64)
+            });
+        Self {
+            burst,
+            requests_per_sec,
+        }
+    }
+}
+
+/// Execution and rate-limit configuration for the MCP stdio server loop.
+#[derive(Debug, Clone, Default)]
+pub struct McpServerOptions {
+    /// Per-tool timeouts and path-jail settings.
+    pub execution: McpExecutionOptions,
+    /// Bounded per-client request rate limiter.
+    pub rate_limit: McpRateLimitConfig,
+}
+
+impl McpServerOptions {
+    /// Loads server options from process environment variables.
+    pub fn from_env() -> Self {
+        Self {
+            execution: McpExecutionOptions::from_env(),
+            rate_limit: McpRateLimitConfig::from_env(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct TokenBucketRateLimiter {
+    tokens: f64,
+    capacity: f64,
+    refill_per_sec: f64,
+    last_refill: Instant,
+}
+
+impl TokenBucketRateLimiter {
+    pub(crate) fn new(config: McpRateLimitConfig) -> Self {
+        let capacity = config.burst.clamp(1, MAX_RATE_LIMIT_CONFIG) as f64;
+        let refill_per_sec = config
+            .requests_per_sec
+            .clamp(0.1, MAX_RATE_LIMIT_CONFIG as f64);
+        Self {
+            tokens: capacity,
+            capacity,
+            refill_per_sec,
+            last_refill: Instant::now(),
+        }
+    }
+
+    pub(crate) fn try_acquire(&mut self) -> Result<(), u64> {
+        let now = Instant::now();
+        let elapsed = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
+        if elapsed > 0.0 {
+            self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.capacity);
+            self.last_refill = now;
+        }
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            Ok(())
+        } else {
+            let deficit = 1.0 - self.tokens;
+            let retry_secs = deficit / self.refill_per_sec;
+            let retry_ms = (retry_secs * 1000.0).ceil().max(1.0) as u64;
+            Err(retry_ms)
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum RequestIdKey {
+pub(crate) enum RequestIdKey {
     Str(String),
     Int(i64),
     Uint(u64),
@@ -47,12 +169,22 @@ struct InFlightEntry {
     token: CancellationToken,
 }
 
-struct ToolCallTask {
+enum WorkerKind {
+    ToolCall {
+        name: String,
+        arguments: Map<String, Value>,
+        progress_token: Option<ProgressToken>,
+    },
+    ResourceRead {
+        uri: String,
+    },
+}
+
+struct WorkerTask {
     id: Value,
     id_key: RequestIdKey,
     invocation_id: u64,
-    name: String,
-    arguments: Map<String, Value>,
+    kind: WorkerKind,
     cancel: CancellationToken,
 }
 
@@ -128,7 +260,7 @@ impl<R: AsyncRead + Unpin> BoundedLineReader<R> {
     }
 }
 
-enum ParsedRequest {
+pub(crate) enum ParsedRequest {
     ImmediateResponse(String),
     CancelNotification(Option<RequestIdKey>),
     NoopNotification,
@@ -137,23 +269,44 @@ enum ParsedRequest {
         id_key: RequestIdKey,
         name: String,
         arguments: Map<String, Value>,
+        progress_token: Option<ProgressToken>,
+    },
+    ResourceRead {
+        id: Value,
+        id_key: RequestIdKey,
+        uri: String,
     },
 }
 
 /// Runs the safe, read-only MCP server over process stdin/stdout using newline-delimited JSON-RPC 2.0.
 ///
-/// Logs never go to stdout; only valid JSON-RPC 2.0 responses are written to stdout and flushed.
+/// Logs never go to stdout; only valid JSON-RPC 2.0 responses and `notifications/progress`
+/// notifications are written to stdout and flushed.
 pub async fn run_stdio_server(backend: Arc<dyn CoreBackend>) -> Result<(), McpError> {
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
-    run_reader_writer(stdin, stdout, backend).await
+    run_reader_writer_with_options(stdin, stdout, backend, McpServerOptions::from_env()).await
 }
 
 /// Runs the newline-delimited JSON-RPC 2.0 loop over arbitrary async `reader` and `writer` streams.
 pub async fn run_reader_writer<R, W>(
     reader: R,
+    writer: W,
+    backend: Arc<dyn CoreBackend>,
+) -> Result<(), McpError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    run_reader_writer_with_options(reader, writer, backend, McpServerOptions::from_env()).await
+}
+
+/// Runs the newline-delimited JSON-RPC 2.0 loop with explicit execution and rate-limit options.
+pub async fn run_reader_writer_with_options<R, W>(
+    reader: R,
     mut writer: W,
     backend: Arc<dyn CoreBackend>,
+    options: McpServerOptions,
 ) -> Result<(), McpError>
 where
     R: AsyncRead + Unpin,
@@ -161,12 +314,13 @@ where
 {
     let in_flight: Arc<Mutex<HashMap<RequestIdKey, Vec<InFlightEntry>>>> =
         Arc::new(Mutex::new(HashMap::new()));
-    let (tools_tx, mut tools_rx) = mpsc::channel::<ToolCallTask>(WORKER_QUEUE_CAPACITY);
+    let (tools_tx, mut tools_rx) = mpsc::channel::<WorkerTask>(WORKER_QUEUE_CAPACITY);
     let (resp_tx, mut resp_rx) = mpsc::channel::<String>(RESPONSE_QUEUE_CAPACITY);
 
     let worker_backend = Arc::clone(&backend);
     let worker_in_flight = Arc::clone(&in_flight);
     let worker_resp_tx = resp_tx.clone();
+    let exec_options = Arc::new(options.execution.clone());
     let worker_handle = tokio::spawn(async move {
         let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TOOL_CALLS));
         let mut join_set = JoinSet::new();
@@ -188,21 +342,46 @@ where
                             let backend = Arc::clone(&worker_backend);
                             let in_flight = Arc::clone(&worker_in_flight);
                             let resp_tx = worker_resp_tx.clone();
+                            let task_options = Arc::clone(&exec_options);
                             join_set.spawn(async move {
                                 let _permit = permit;
-                                let outcome = call_tool_rpc_cancellable(
-                                    &task.name,
-                                    task.arguments,
-                                    &backend,
-                                    task.cancel.clone(),
-                                )
-                                .await;
+                                let rpc_resp = match task.kind {
+                                    WorkerKind::ToolCall {
+                                        name,
+                                        arguments,
+                                        progress_token,
+                                    } => {
+                                        let progress = progress_token
+                                            .map(|tok| McpProgressSink::new(resp_tx.clone(), tok));
+                                        let outcome = Box::pin(
+                                            call_tool_rpc_cancellable_with_options_and_progress(
+                                                &name,
+                                                arguments,
+                                                &backend,
+                                                task.cancel.clone(),
+                                                &task_options,
+                                                progress,
+                                            ),
+                                        )
+                                        .await;
+                                        tool_outcome_to_rpc_response(task.id, outcome)
+                                    }
+                                    WorkerKind::ResourceRead { uri } => {
+                                        let outcome = Box::pin(read_resource(
+                                            &uri,
+                                            &backend,
+                                            task.cancel.clone(),
+                                            &task_options,
+                                        ))
+                                        .await;
+                                        resource_outcome_to_rpc_response(task.id, outcome)
+                                    }
+                                };
                                 remove_in_flight(&in_flight, &task.id_key, task.invocation_id);
-                                let rpc_resp = tool_outcome_to_rpc_response(task.id, outcome);
                                 if let Some(line) = rpc_resp.to_json_line()
                                     && let Err(err) = resp_tx.send(line).await
                                 {
-                                    tracing::debug!(%err, "MCP response channel closed before sending tool result");
+                                    tracing::debug!(%err, "MCP response channel closed before sending result");
                                 }
                             });
                         }
@@ -213,7 +392,7 @@ where
                 }
                 Some(join_res) = join_set.join_next(), if !join_set.is_empty() => {
                     if let Err(err) = join_res {
-                        tracing::warn!(%err, "MCP tool worker task terminated unexpectedly");
+                        tracing::warn!(%err, "MCP worker task terminated unexpectedly");
                     }
                 }
             }
@@ -221,9 +400,10 @@ where
     });
 
     let mut line_reader = BoundedLineReader::new(reader, MAX_JSON_RPC_LINE_BYTES);
+    let mut rate_limiter = TokenBucketRateLimiter::new(options.rate_limit);
     let mut tools_tx_opt = Some(tools_tx);
     let mut resp_tx_opt = Some(resp_tx);
-    let mut pending_tasks: VecDeque<ToolCallTask> = VecDeque::new();
+    let mut pending_tasks: VecDeque<WorkerTask> = VecDeque::new();
     let mut pending_responses: VecDeque<String> = VecDeque::new();
     let mut next_invocation_id: u64 = 0;
     let mut eof_reached = false;
@@ -301,7 +481,16 @@ where
                                     id_key,
                                     name,
                                     arguments,
+                                    progress_token,
                                 } => {
+                                    if let Err(retry_after_ms) = rate_limiter.try_acquire() {
+                                        if let Some(err_line) = rate_limit_error_line(id, retry_after_ms)
+                                            && !enqueue_bounded(err_line, &mut pending_responses, &resp_tx_opt)
+                                        {
+                                            break;
+                                        }
+                                        continue;
+                                    }
                                     next_invocation_id = next_invocation_id.wrapping_add(1);
                                     let invocation_id = next_invocation_id;
                                     let cancel = CancellationToken::new();
@@ -311,12 +500,45 @@ where
                                             token: cancel.clone(),
                                         });
                                     }
-                                    let task = ToolCallTask {
+                                    let task = WorkerTask {
                                         id,
                                         id_key: id_key.clone(),
                                         invocation_id,
-                                        name,
-                                        arguments,
+                                        kind: WorkerKind::ToolCall {
+                                            name,
+                                            arguments,
+                                            progress_token,
+                                        },
+                                        cancel,
+                                    };
+                                    if !enqueue_bounded(task, &mut pending_tasks, &tools_tx_opt) {
+                                        remove_in_flight(&in_flight, &id_key, invocation_id);
+                                        break;
+                                    }
+                                }
+                                ParsedRequest::ResourceRead { id, id_key, uri } => {
+                                    if let Err(retry_after_ms) = rate_limiter.try_acquire() {
+                                        if let Some(err_line) = rate_limit_error_line(id, retry_after_ms)
+                                            && !enqueue_bounded(err_line, &mut pending_responses, &resp_tx_opt)
+                                        {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    next_invocation_id = next_invocation_id.wrapping_add(1);
+                                    let invocation_id = next_invocation_id;
+                                    let cancel = CancellationToken::new();
+                                    if let Ok(mut guard) = in_flight.lock() {
+                                        guard.entry(id_key.clone()).or_default().push(InFlightEntry {
+                                            invocation_id,
+                                            token: cancel.clone(),
+                                        });
+                                    }
+                                    let task = WorkerTask {
+                                        id,
+                                        id_key: id_key.clone(),
+                                        invocation_id,
+                                        kind: WorkerKind::ResourceRead { uri },
                                         cancel,
                                     };
                                     if !enqueue_bounded(task, &mut pending_tasks, &tools_tx_opt) {
@@ -359,7 +581,7 @@ where
     }
     io_res?;
     if let Err(err) = worker_handle.await {
-        tracing::warn!(%err, "MCP tool worker task terminated unexpectedly");
+        tracing::warn!(%err, "MCP worker task terminated unexpectedly");
     }
 
     Ok(())
@@ -414,6 +636,16 @@ fn parse_error_line(message: &str, data: Option<Value>) -> Option<String> {
     JsonRpcResponse::error(Value::Null, error_codes::PARSE_ERROR, message, data).to_json_line()
 }
 
+pub(crate) fn rate_limit_error_line(id: Value, retry_after_ms: u64) -> Option<String> {
+    JsonRpcResponse::error(
+        id,
+        error_codes::RATE_LIMITED,
+        format!("Rate limit exceeded; retry after {retry_after_ms}ms"),
+        Some(json!({ "retry_after_ms": retry_after_ms })),
+    )
+    .to_json_line()
+}
+
 async fn write_response_line<W: AsyncWrite + Unpin>(
     writer: &mut W,
     response: &str,
@@ -428,6 +660,7 @@ async fn write_response_line<W: AsyncWrite + Unpin>(
 ///
 /// Returns `None` for notifications (such as `notifications/initialized` or any valid request omitting `id`).
 pub async fn handle_json_rpc_line(line: &str, backend: &Arc<dyn CoreBackend>) -> Option<String> {
+    let options = McpExecutionOptions::from_env();
     match parse_and_route(line) {
         ParsedRequest::ImmediateResponse(resp) => Some(resp),
         ParsedRequest::CancelNotification(_) | ParsedRequest::NoopNotification => None,
@@ -437,15 +670,31 @@ pub async fn handle_json_rpc_line(line: &str, backend: &Arc<dyn CoreBackend>) ->
             arguments,
             ..
         } => {
-            let outcome =
-                call_tool_rpc_cancellable(&name, arguments, backend, CancellationToken::new())
-                    .await;
+            let outcome = Box::pin(call_tool_rpc_cancellable_with_options_and_progress(
+                &name,
+                arguments,
+                backend,
+                CancellationToken::new(),
+                &options,
+                None,
+            ))
+            .await;
             tool_outcome_to_rpc_response(id, outcome).to_json_line()
+        }
+        ParsedRequest::ResourceRead { id, uri, .. } => {
+            let outcome = Box::pin(read_resource(
+                &uri,
+                backend,
+                CancellationToken::new(),
+                &options,
+            ))
+            .await;
+            resource_outcome_to_rpc_response(id, outcome).to_json_line()
         }
     }
 }
 
-fn tool_outcome_to_rpc_response(
+pub(crate) fn tool_outcome_to_rpc_response(
     id: Value,
     outcome: Result<CallToolResult, McpError>,
 ) -> JsonRpcResponse {
@@ -453,6 +702,14 @@ fn tool_outcome_to_rpc_response(
         Ok(res) => res,
         Err(McpError::InvalidParams(msg)) => {
             return JsonRpcResponse::error(id, error_codes::INVALID_PARAMS, msg, None);
+        }
+        Err(McpError::RateLimited { retry_after_ms }) => {
+            return JsonRpcResponse::error(
+                id,
+                error_codes::RATE_LIMITED,
+                format!("Rate limit exceeded; retry after {retry_after_ms}ms"),
+                Some(json!({ "retry_after_ms": retry_after_ms })),
+            );
         }
         Err(err) => CallToolResult::err_message(err.to_string()),
     };
@@ -467,7 +724,47 @@ fn tool_outcome_to_rpc_response(
     }
 }
 
-fn parse_and_route(line: &str) -> ParsedRequest {
+pub(crate) fn resource_outcome_to_rpc_response(
+    id: Value,
+    outcome: Result<ReadResourceResult, McpError>,
+) -> JsonRpcResponse {
+    let res = match outcome {
+        Ok(res) => res,
+        Err(McpError::InvalidParams(msg)) => {
+            return JsonRpcResponse::error(id, error_codes::INVALID_PARAMS, msg, None);
+        }
+        Err(McpError::ResourceNotFound(uri)) => {
+            return JsonRpcResponse::error(
+                id,
+                error_codes::RESOURCE_NOT_FOUND,
+                format!("Resource not found: {uri}"),
+                Some(json!({ "uri": uri })),
+            );
+        }
+        Err(McpError::RateLimited { retry_after_ms }) => {
+            return JsonRpcResponse::error(
+                id,
+                error_codes::RATE_LIMITED,
+                format!("Rate limit exceeded; retry after {retry_after_ms}ms"),
+                Some(json!({ "retry_after_ms": retry_after_ms })),
+            );
+        }
+        Err(err) => {
+            return JsonRpcResponse::error(id, error_codes::INTERNAL_ERROR, err.to_string(), None);
+        }
+    };
+    match serde_json::to_value(res) {
+        Ok(val) => JsonRpcResponse::success(id, val),
+        Err(err) => JsonRpcResponse::error(
+            id,
+            error_codes::INTERNAL_ERROR,
+            "Failed to serialize resource result",
+            Some(Value::String(err.to_string())),
+        ),
+    }
+}
+
+pub(crate) fn parse_and_route(line: &str) -> ParsedRequest {
     let parsed: Value = match serde_json::from_str(line) {
         Ok(val) => val,
         Err(err) => {
@@ -562,19 +859,33 @@ fn parse_and_route(line: &str) -> ParsedRequest {
     let params = obj.get("params");
 
     match method {
-        "initialize" => response_or_noop(JsonRpcResponse::success(
-            id,
-            json!({
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {
-                    "tools": {}
-                },
-                "serverInfo": {
-                    "name": "broomie",
-                    "version": env!("CARGO_PKG_VERSION")
-                }
-            }),
-        )),
+        "initialize" => {
+            let requested = params
+                .and_then(Value::as_object)
+                .and_then(|p| p.get("protocolVersion"))
+                .and_then(Value::as_str);
+            let negotiated = negotiate_protocol_version(requested);
+            response_or_noop(JsonRpcResponse::success(
+                id,
+                json!({
+                    "protocolVersion": negotiated,
+                    "capabilities": {
+                        "tools": {},
+                        "resources": {
+                            "subscribe": false,
+                            "listChanged": false
+                        },
+                        "prompts": {
+                            "listChanged": false
+                        }
+                    },
+                    "serverInfo": {
+                        "name": "broomie",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }),
+            ))
+        }
         "ping" => response_or_noop(JsonRpcResponse::success(id, json!({}))),
         "tools/list" => response_or_noop(JsonRpcResponse::success(
             id,
@@ -614,11 +925,140 @@ fn parse_and_route(line: &str) -> ParsedRequest {
                 }
             };
 
+            let progress_token = match params_obj.get("_meta") {
+                None | Some(Value::Null) => None,
+                Some(Value::Object(meta)) => match meta.get("progressToken") {
+                    None | Some(Value::Null) => None,
+                    Some(tok_val) => match ProgressToken::from_value(tok_val) {
+                        Some(tok) => Some(tok),
+                        None => {
+                            return response_or_noop(JsonRpcResponse::error(
+                                id,
+                                error_codes::INVALID_PARAMS,
+                                "Invalid params: '_meta.progressToken' must be a non-empty string or integer",
+                                None,
+                            ));
+                        }
+                    },
+                },
+                Some(_) => {
+                    return response_or_noop(JsonRpcResponse::error(
+                        id,
+                        error_codes::INVALID_PARAMS,
+                        "Invalid params: '_meta' must be an object",
+                        None,
+                    ));
+                }
+            };
+
             ParsedRequest::ToolCall {
                 id,
                 id_key,
                 name: tool_name.to_string(),
                 arguments,
+                progress_token,
+            }
+        }
+        "resources/list" => response_or_noop(JsonRpcResponse::success(
+            id,
+            json!({
+                "resources": list_resources()
+            }),
+        )),
+        "resources/templates/list" => response_or_noop(JsonRpcResponse::success(
+            id,
+            json!({
+                "resourceTemplates": list_resource_templates()
+            }),
+        )),
+        "resources/read" => {
+            let Some(params_obj) = params.and_then(Value::as_object) else {
+                return response_or_noop(JsonRpcResponse::error(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    "Invalid params: expected object with 'uri'",
+                    None,
+                ));
+            };
+            let Some(uri) = params_obj.get("uri").and_then(Value::as_str) else {
+                return response_or_noop(JsonRpcResponse::error(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    "Invalid params: missing or non-string 'uri'",
+                    None,
+                ));
+            };
+            if uri.trim().is_empty() {
+                return response_or_noop(JsonRpcResponse::error(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    "Invalid params: 'uri' must not be empty",
+                    None,
+                ));
+            }
+            ParsedRequest::ResourceRead {
+                id,
+                id_key,
+                uri: uri.to_string(),
+            }
+        }
+        "prompts/list" => response_or_noop(JsonRpcResponse::success(
+            id,
+            json!({
+                "prompts": list_prompts()
+            }),
+        )),
+        "prompts/get" => {
+            let Some(params_obj) = params.and_then(Value::as_object) else {
+                return response_or_noop(JsonRpcResponse::error(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    "Invalid params: expected object with 'name'",
+                    None,
+                ));
+            };
+            let Some(prompt_name) = params_obj.get("name").and_then(Value::as_str) else {
+                return response_or_noop(JsonRpcResponse::error(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    "Invalid params: missing or non-string 'name'",
+                    None,
+                ));
+            };
+            let arguments: Map<String, Value> = match params_obj.get("arguments") {
+                None | Some(Value::Null) => Map::new(),
+                Some(Value::Object(map)) => map.clone(),
+                Some(_) => {
+                    return response_or_noop(JsonRpcResponse::error(
+                        id,
+                        error_codes::INVALID_PARAMS,
+                        "Invalid params: 'arguments' must be an object",
+                        None,
+                    ));
+                }
+            };
+            match get_prompt(prompt_name, arguments) {
+                Ok(res) => match serde_json::to_value(res) {
+                    Ok(val) => response_or_noop(JsonRpcResponse::success(id, val)),
+                    Err(err) => response_or_noop(JsonRpcResponse::error(
+                        id,
+                        error_codes::INTERNAL_ERROR,
+                        "Failed to serialize prompt result",
+                        Some(Value::String(err.to_string())),
+                    )),
+                },
+                Err(McpError::InvalidParams(msg)) => response_or_noop(JsonRpcResponse::error(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    msg,
+                    None,
+                )),
+                Err(err) => response_or_noop(JsonRpcResponse::error(
+                    id,
+                    error_codes::INTERNAL_ERROR,
+                    err.to_string(),
+                    None,
+                )),
             }
         }
         other => response_or_noop(JsonRpcResponse::error(
@@ -651,7 +1091,7 @@ mod tests {
 
     use tokio::io::AsyncWriteExt;
 
-    use super::{BoundedLine, BoundedLineReader};
+    use super::{BoundedLine, BoundedLineReader, McpRateLimitConfig, TokenBucketRateLimiter};
 
     #[tokio::test]
     async fn bounded_line_reader_is_cancel_safe_across_select_wakeups() {
@@ -728,5 +1168,19 @@ mod tests {
             }
             other => panic!("expected recovery on next line, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn token_bucket_rate_limiter_enforces_burst_and_returns_retry_ms() {
+        let mut limiter = TokenBucketRateLimiter::new(McpRateLimitConfig {
+            burst: 2,
+            requests_per_sec: 10.0,
+        });
+        assert!(limiter.try_acquire().is_ok());
+        assert!(limiter.try_acquire().is_ok());
+        let retry_ms = limiter
+            .try_acquire()
+            .expect_err("3rd call should rate-limit");
+        assert!(retry_ms >= 1);
     }
 }

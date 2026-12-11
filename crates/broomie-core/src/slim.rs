@@ -181,24 +181,18 @@ fn is_system_apple_bundle(bundle_path: &Path) -> bool {
         .is_some_and(|canon| canon.starts_with("/System"))
 }
 
-fn info_plist_forces_rosetta(plist_content: &str) -> bool {
-    plist_content.contains("<key>LSArchitecturesForX86_64</key>")
+fn info_plist_forces_rosetta(plist: &broomie_platform::plist::PlistValue) -> bool {
+    plist.contains_key("LSArchitecturesForX86_64")
 }
 
-fn extract_app_name(bundle_path: &Path, plist_content: Option<&str>) -> String {
-    if let Some(content) = plist_content {
+fn extract_app_name(
+    bundle_path: &Path,
+    plist: Option<&broomie_platform::plist::PlistValue>,
+) -> String {
+    if let Some(doc) = plist {
         for key in ["CFBundleDisplayName", "CFBundleName"] {
-            let tag = format!("<key>{key}</key>");
-            if let Some(idx) = content.find(&tag) {
-                let rest = content[idx + tag.len()..].trim_start();
-                if let Some(after_open) = rest.strip_prefix("<string>")
-                    && let Some(end) = after_open.find("</string>")
-                {
-                    let val = after_open[..end].trim();
-                    if !val.is_empty() {
-                        return val.to_string();
-                    }
-                }
+            if let Some(val) = doc.get_str(key).map(str::trim).filter(|s| !s.is_empty()) {
+                return val.to_string();
             }
         }
     }
@@ -219,17 +213,19 @@ fn collect_app_bundles(roots: &[PathBuf]) -> Vec<PathBuf> {
         };
         for entry in entries.flatten() {
             let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
             if path.extension().and_then(|e| e.to_str()) == Some("app") {
                 if seen.insert(path.clone()) {
                     bundles.push(path);
                 }
                 continue;
             }
-            if depth < 2
-                && let Ok(meta) = std::fs::symlink_metadata(&path)
-                && meta.is_dir()
-                && !meta.file_type().is_symlink()
-            {
+            if depth < 2 {
                 stack.push((path, depth + 1));
             }
         }
@@ -318,8 +314,8 @@ pub fn scan_universal_apps(
     let mut candidates = Vec::new();
     for bundle_path in collect_app_bundles(search_roots) {
         let plist_path = bundle_path.join("Contents/Info.plist");
-        let plist_content = std::fs::read_to_string(&plist_path).ok();
-        let app_name = extract_app_name(&bundle_path, plist_content.as_deref());
+        let parsed_plist = broomie_platform::plist::parse_plist_file(&plist_path).ok();
+        let app_name = extract_app_name(&bundle_path, parsed_plist.as_ref());
 
         let (binary_paths, reclaimable_bytes) = scan_bundle_fat_binaries(&bundle_path);
         if binary_paths.is_empty() && !is_system_apple_bundle(&bundle_path) {
@@ -333,10 +329,7 @@ pub fn scan_universal_apps(
                 "App Store receipt (_MASReceipt) present; slimming breaks App Store signature/updates"
                     .to_string(),
             )
-        } else if plist_content
-            .as_deref()
-            .is_some_and(info_plist_forces_rosetta)
-        {
+        } else if parsed_plist.as_ref().is_some_and(info_plist_forces_rosetta) {
             Some(
                 "Rosetta x86_64 execution is forced (LSArchitecturesForX86_64 in Info.plist)"
                     .to_string(),
@@ -627,11 +620,11 @@ where
     }
 
     remove_temp_arm64_files(&tmp_paths);
-    let backup_trashed = if plan.backup_path.exists() {
-        crate::safety::trash_path_platform_safe(&plan.backup_path).is_ok()
-    } else {
-        false
-    };
+    #[cfg(feature = "mutating-engine")]
+    let backup_trashed = plan.backup_path.exists()
+        && crate::safety::trash_path_platform_safe(&plan.backup_path).is_ok();
+    #[cfg(not(feature = "mutating-engine"))]
+    let backup_trashed = false;
 
     SlimExecutionOutcome {
         bundle_path: plan.bundle_path.clone(),
@@ -653,22 +646,77 @@ fn remove_temp_arm64_files(tmp_paths: &[PathBuf]) {
     }
 }
 
-fn rollback_slim_bundle(bundle_path: &Path, backup_path: &Path, tmp_paths: &[PathBuf]) -> bool {
-    remove_temp_arm64_files(tmp_paths);
-    if !backup_path.exists() {
-        return false;
-    }
-    if bundle_path.exists() {
-        let remove_res = if bundle_path.is_dir() {
-            std::fs::remove_dir_all(bundle_path)
-        } else {
-            std::fs::remove_file(bundle_path)
-        };
-        if remove_res.is_err() {
-            return false;
+fn unique_slim_stale_sibling(bundle_path: &Path) -> PathBuf {
+    static STALE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let pid = std::process::id();
+    let base_name = bundle_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "bundle".to_string());
+    let parent = bundle_path.parent().unwrap_or_else(|| Path::new("."));
+    loop {
+        let seq = STALE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = parent.join(format!(".{base_name}.broomie-stale-{pid}-{seq}"));
+        if std::fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
         }
     }
-    std::fs::rename(backup_path, bundle_path).is_ok()
+}
+
+fn remove_stale_path(stale_path: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(stale_path) else {
+        return;
+    };
+    let res = if !meta.file_type().is_symlink() && meta.is_dir() {
+        std::fs::remove_dir_all(stale_path)
+    } else {
+        std::fs::remove_file(stale_path)
+    };
+    if let Err(err) = res {
+        tracing::warn!(%err, path = %stale_path.display(), "failed cleaning stale slim bundle");
+    }
+}
+
+fn rollback_slim_bundle_with_rename<R>(
+    bundle_path: &Path,
+    backup_path: &Path,
+    tmp_paths: &[PathBuf],
+    mut rename_fn: R,
+) -> bool
+where
+    R: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    remove_temp_arm64_files(tmp_paths);
+    if std::fs::symlink_metadata(backup_path).is_err() {
+        return false;
+    }
+    if std::fs::symlink_metadata(bundle_path).is_err() {
+        return rename_fn(backup_path, bundle_path).is_ok();
+    }
+
+    let stale_path = unique_slim_stale_sibling(bundle_path);
+    if rename_fn(bundle_path, &stale_path).is_err() {
+        return false;
+    }
+    if rename_fn(backup_path, bundle_path).is_err() {
+        if let Err(err) = rename_fn(&stale_path, bundle_path) {
+            tracing::error!(
+                %err,
+                stale = %stale_path.display(),
+                bundle = %bundle_path.display(),
+                "failed restoring stale bundle after failed backup rename"
+            );
+        }
+        return false;
+    }
+    remove_stale_path(&stale_path);
+    true
+}
+
+fn rollback_slim_bundle(bundle_path: &Path, backup_path: &Path, tmp_paths: &[PathBuf]) -> bool {
+    rollback_slim_bundle_with_rename(bundle_path, backup_path, tmp_paths, |src, dst| {
+        std::fs::rename(src, dst)
+    })
 }
 
 #[cfg(test)]
@@ -793,6 +841,115 @@ mod tests {
         assert_eq!(
             std::fs::read(&bin).expect("read restored after codesign fail"),
             b"ORIGINAL_FAT_BINARY"
+        );
+    }
+
+    fn fake_universal_macho_header_bytes() -> Vec<u8> {
+        let mut bytes = vec![0u8; 4096];
+        // FAT_MAGIC 0xcafebabe + nfat_arch = 2 (arm64 + x86_64)
+        bytes[0..4].copy_from_slice(&0xcafe_babeu32.to_be_bytes());
+        bytes[4..8].copy_from_slice(&2u32.to_be_bytes());
+        // arch 0: CPU_TYPE_X86_64 (0x01000007), offset 1024, size 1024
+        bytes[8..12].copy_from_slice(&0x0100_0007u32.to_be_bytes());
+        bytes[16..20].copy_from_slice(&1024u32.to_be_bytes());
+        bytes[20..24].copy_from_slice(&1024u32.to_be_bytes());
+        // arch 1: CPU_TYPE_ARM64 (0x0100000c), offset 2048, size 1024
+        bytes[28..32].copy_from_slice(&0x0100_000cu32.to_be_bytes());
+        bytes[36..40].copy_from_slice(&2048u32.to_be_bytes());
+        bytes[40..44].copy_from_slice(&1024u32.to_be_bytes());
+        bytes
+    }
+
+    #[test]
+    fn binary_bplist_info_plist_triggers_rosetta_skip_and_extracts_name() {
+        let tmp = TempDir::new().expect("tempdir");
+        let app_dir = tmp.path().join("LegacyRosetta.app");
+        std::fs::create_dir_all(app_dir.join("Contents/MacOS")).expect("mkdir app");
+        std::fs::write(
+            app_dir.join("Contents/MacOS/LegacyRosetta"),
+            fake_universal_macho_header_bytes(),
+        )
+        .expect("write fat macho");
+
+        let mut dict = std::collections::BTreeMap::new();
+        dict.insert(
+            "CFBundleDisplayName".to_string(),
+            broomie_platform::PlistValue::String("Legacy Rosetta App".to_string()),
+        );
+        dict.insert(
+            "LSArchitecturesForX86_64".to_string(),
+            broomie_platform::PlistValue::Array(vec![broomie_platform::PlistValue::String(
+                "x86_64".to_string(),
+            )]),
+        );
+        let bplist_bytes =
+            broomie_platform::encode_bplist00(&broomie_platform::PlistValue::Dict(dict))
+                .expect("encode bplist00");
+        assert!(bplist_bytes.starts_with(b"bplist00"));
+        std::fs::write(app_dir.join("Contents/Info.plist"), bplist_bytes).expect("write bplist");
+
+        let candidates = scan_universal_apps(&[tmp.path().to_path_buf()], &mac_arm64_profile());
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].app_name, "Legacy Rosetta App");
+        assert!(
+            candidates[0]
+                .skipped_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("LSArchitecturesForX86_64")),
+            "binary bplist00 LSArchitecturesForX86_64 must trigger Rosetta guard: {:?}",
+            candidates[0].skipped_reason
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_app_bundles_skips_symlinked_app_bundles() {
+        let tmp = TempDir::new().expect("tempdir");
+        let real_target = tmp.path().join("RealTargetDir");
+        std::fs::create_dir_all(real_target.join("Contents/MacOS")).expect("mkdir target");
+        let symlink_app = tmp.path().join("Linked.app");
+        std::os::unix::fs::symlink(&real_target, &symlink_app).expect("symlink .app");
+
+        let bundles = collect_app_bundles(&[tmp.path().to_path_buf()]);
+        assert!(
+            bundles.is_empty(),
+            "symlinked .app bundle must not be collected: {bundles:?}"
+        );
+    }
+
+    #[test]
+    fn atomic_rollback_restores_stale_if_backup_rename_fails() {
+        let tmp = TempDir::new().expect("tempdir");
+        let bundle = tmp.path().join("Demo.app");
+        let backup = tmp.path().join("Demo.app.bak");
+        std::fs::create_dir_all(bundle.join("Contents")).expect("mkdir bundle");
+        std::fs::create_dir_all(backup.join("Contents")).expect("mkdir backup");
+        std::fs::write(bundle.join("Contents/state.txt"), b"partial").expect("write bundle");
+        std::fs::write(backup.join("Contents/state.txt"), b"backup").expect("write backup");
+
+        let mut rename_calls = 0usize;
+        let ok = rollback_slim_bundle_with_rename(&bundle, &backup, &[], |src, dst| {
+            rename_calls += 1;
+            if rename_calls == 2 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated rename backup failure",
+                ));
+            }
+            std::fs::rename(src, dst)
+        });
+        assert!(!ok, "rollback must return false when backup rename fails");
+        assert!(
+            bundle.exists(),
+            "original bundle must be restored from stale"
+        );
+        assert!(
+            backup.exists(),
+            "backup must remain intact when rename fails"
+        );
+        assert_eq!(
+            std::fs::read(bundle.join("Contents/state.txt")).expect("read restored state"),
+            b"partial"
         );
     }
 }

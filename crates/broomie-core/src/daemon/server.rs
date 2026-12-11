@@ -23,8 +23,7 @@ use crate::daemon::transport::{
 };
 use crate::engine::RealCoreBackend;
 use crate::error::BroomieError;
-use crate::events::{CoreBackend, CoreCommand, CoreEvent};
-use crate::optimizer::OptimizationAction;
+use crate::events::{AccessClass, CoreBackend, CoreCommand, CoreEvent};
 use crate::sentinel::handle_sentinel_candidate_with_profile;
 
 const MAX_BUFFERED_JOB_EVENTS: usize = 4096;
@@ -51,6 +50,7 @@ pub struct DaemonServerConfig {
     pub endpoint: DaemonEndpoint,
     pub idle_timeout_secs: Option<u64>,
     pub embed_sentinel: bool,
+    pub headless: bool,
 }
 
 #[derive(Debug)]
@@ -224,6 +224,7 @@ impl JobManager {
                 ))),
             };
 
+            let mut alert_info: Option<(String, String, bool)> = None;
             {
                 let mut guard = manager.inner.lock().await;
                 if let Some(entry) = guard.jobs.get_mut(&job_id) {
@@ -231,20 +232,40 @@ impl JobManager {
                     match exec_res {
                         Ok(()) => {
                             entry.info.state = BackgroundJobState::Completed;
+                            alert_info = Some((
+                                format!("Background job completed: {}", entry.info.label),
+                                format!(
+                                    "Job {} ({}) finished with {} event(s).",
+                                    entry.info.job_id, entry.info.label, entry.info.event_count
+                                ),
+                                false,
+                            ));
                         }
                         Err(err) if is_cancelled_error(&err) || job_cancel.is_cancelled() => {
                             entry.info.state = BackgroundJobState::Cancelled;
                             entry.info.error = Some("cancelled".to_string());
                         }
                         Err(err) => {
+                            let err_msg = err.to_string();
                             entry.info.state = BackgroundJobState::Failed;
-                            entry.info.error = Some(err.to_string());
+                            entry.info.error = Some(err_msg.clone());
+                            alert_info = Some((
+                                format!("Background job failed: {}", entry.info.label),
+                                format!(
+                                    "Job {} ({}) failed: {err_msg}",
+                                    entry.info.job_id, entry.info.label
+                                ),
+                                true,
+                            ));
                         }
                     }
                     // Drop the broadcast sender so attached receivers drain remaining events and observe Closed.
                     entry.tx = None;
                 }
                 prune_finished_jobs_locked(&mut guard);
+            }
+            if let Some((title, message, is_failure)) = alert_info {
+                backend.notify_background_job_finished(title, message, is_failure);
             }
         });
 
@@ -342,152 +363,7 @@ fn prune_finished_jobs_locked(guard: &mut JobManagerInner) {
 
 /// Returns `true` if `cmd` is a read-only/scan command safe to run as a detached background job.
 pub fn is_background_job_allowed(cmd: &CoreCommand) -> bool {
-    matches!(
-        cmd,
-        CoreCommand::DetectPlatform
-            | CoreCommand::ScanCleaners { .. }
-            | CoreCommand::SampleResources
-            | CoreCommand::ScanAgents
-            | CoreCommand::ScanDisk { .. }
-            | CoreCommand::ListHiddenSpaceInsights
-            | CoreCommand::FindLargeOld { .. }
-            | CoreCommand::FindDuplicates { .. }
-            | CoreCommand::FindMediaDuplicates { .. }
-            | CoreCommand::ScanBrokenFiles { .. }
-            | CoreCommand::ScanHygiene { .. }
-            | CoreCommand::ListSentinelEvents { .. }
-            | CoreCommand::SentinelStatus
-            | CoreCommand::GenerateJunkReport { .. }
-            | CoreCommand::RadarTimerStatus
-            | CoreCommand::HygieneTimerStatus { .. }
-            | CoreCommand::ScanExternalVolume { .. }
-            | CoreCommand::CheckUpdate { .. }
-            | CoreCommand::GetTouchIdStatus
-            | CoreCommand::ScanUniversalApps { .. }
-            | CoreCommand::ListAuditLogs { .. }
-            | CoreCommand::ListDiagnosticLogs { .. }
-            | CoreCommand::ListStartup
-            | CoreCommand::GetAutoStartStatus
-            | CoreCommand::ListInstalledApps
-            | CoreCommand::FindAppRemnants { .. }
-            | CoreCommand::ScanAppLeftovers { .. }
-            | CoreCommand::ScanOrphanedAppData
-            | CoreCommand::ScanOutdatedPackages
-            | CoreCommand::SampleHardwareHealth
-            | CoreCommand::SampleProcessNetwork { .. }
-            | CoreCommand::ScanOptimizations
-            | CoreCommand::RunSmartCareScan
-            | CoreCommand::ScanTrashAndAuditUndo
-            | CoreCommand::ListSnapshots
-            | CoreCommand::BrowseSnapshotDir { .. }
-            | CoreCommand::ListRecoveryDrives
-            | CoreCommand::InspectRecoverySource { .. }
-            | CoreCommand::ReadRecoverySourceHex { .. }
-            | CoreCommand::CheckRecoveryDestination { .. }
-            | CoreCommand::ListRecoverySessions { .. }
-            | CoreCommand::LoadRecoverySession { .. }
-            | CoreCommand::StartRecoveryScan { .. }
-            | CoreCommand::PreviewRecoveryCandidate { .. }
-            | CoreCommand::ScanCloudStorage
-            | CoreCommand::ListDiskSnapshots { .. }
-            | CoreCommand::DiffDiskSnapshots { .. }
-            | CoreCommand::ScanAppFactoryReset { .. }
-            | CoreCommand::ScanForcedUninstall { .. }
-            | CoreCommand::BuildSentinelLeftoverItems { .. }
-            | CoreCommand::InspectBrowserDomainStorage
-            | CoreCommand::ListBrowserExtensions
-            | CoreCommand::SamplePredictiveSmart
-            | CoreCommand::GenerateCleanupPlan { .. }
-            | CoreCommand::ScanAiModels
-            | CoreCommand::ScanAgentStorage
-            | CoreCommand::ScanGitHygiene { .. }
-            | CoreCommand::ScanDevInfra
-            | CoreCommand::AuditPersistence { .. }
-            | CoreCommand::LookupVirusTotalHash { .. }
-            | CoreCommand::InspectFileMetadata { .. }
-            | CoreCommand::ScanOsTraces
-            | CoreCommand::AuditSecretHygiene { .. }
-            | CoreCommand::AuditPrivacyPermissions
-            | CoreCommand::ProbeVolumeSanitization { .. }
-            | CoreCommand::InspectVolumeSpaceBreakdown { .. }
-            | CoreCommand::InspectCollectorBasketRisks { .. }
-            | CoreCommand::PlanUniversalUpgrade { .. }
-            | CoreCommand::ExportMachineBundle { out_path: None }
-            | CoreCommand::DiffMachineBundles { .. }
-            | CoreCommand::SearchLostPartitions { .. }
-            | CoreCommand::ScanLostPartition { .. }
-            | CoreCommand::SampleProcessBandwidth { .. }
-            | CoreCommand::SampleDeepSensors
-            | CoreCommand::ProfileBootTime
-            | CoreCommand::CaptureInstallBaseline { .. }
-            | CoreCommand::ListInstallTraces { .. }
-            | CoreCommand::ListVaultEntries { .. }
-            | CoreCommand::GetSpaceReclaimedAnalytics { .. }
-            | CoreCommand::EvaluateSmartCareContext { .. }
-            | CoreCommand::ImportCleanerMlXml { .. }
-            | CoreCommand::InspectPackageDiskOwnership { .. }
-            | CoreCommand::InspectActiveCleanBlockers { .. }
-            | CoreCommand::LoadMediaThumbnail { .. }
-            | CoreCommand::InspectBtrfsCompsize { .. }
-            | CoreCommand::ScanAgentUsage {
-                persist_offsets: false,
-            }
-            | CoreCommand::AuditMcpSecurity { .. }
-            | CoreCommand::AuditSecretHygieneAdvanced {
-                verify_live: false,
-                ..
-            }
-            | CoreCommand::MigrateMcpSecretToKeychain { dry_run: true, .. }
-            | CoreCommand::SampleMcpFirewall
-            | CoreCommand::ListAgentFlightSessions { .. }
-            | CoreCommand::RewindAgentFlightSession { dry_run: true, .. }
-            | CoreCommand::DeduplicateWorktreeReflinks { dry_run: true, .. }
-            | CoreCommand::ProposeSignedCleanupPlan { persist: false, .. }
-            | CoreCommand::VerifySignedCleanupProposal { .. }
-            | CoreCommand::ApplySignedCleanupProposal { dry_run: true, .. }
-            | CoreCommand::BuildCausalForensicsGraph { .. }
-            | CoreCommand::GetHelperStatus
-            | CoreCommand::InstallHelperService { dry_run: true }
-            | CoreCommand::UninstallHelperService { dry_run: true }
-            | CoreCommand::InspectFileLocks { .. }
-            | CoreCommand::SampleAggregatedApps { .. }
-            | CoreCommand::ListTriggerRules
-            | CoreCommand::ListAppSleepStates
-            | CoreCommand::SampleNetworkTimeline { .. }
-            | CoreCommand::SampleNetworkAnomalies
-            | CoreCommand::InspectNetworkPcap { .. }
-            | CoreCommand::ExplainEntity { .. }
-            | CoreCommand::ScanFilenameSanitize { .. }
-            | CoreCommand::ScanCorruptedVideosAndElf { .. }
-            | CoreCommand::ScanPupThreats { .. }
-            | CoreCommand::ListQuarantineEntries { .. }
-            | CoreCommand::VerifyMachineBundle { .. }
-            | CoreCommand::ListDatasetStatuses
-            | CoreCommand::AnalyzeDdrescueBadSectorImpact { .. }
-            | CoreCommand::BuildRecoveryMacbTimeline { .. }
-            | CoreCommand::SearchUnallocatedKeywords { .. }
-            | CoreCommand::DiffSnapperSnapshots { .. }
-            | CoreCommand::ReloadExternalCarvingRules { .. }
-            | CoreCommand::ProbeSmartStoryAndBenchmark {
-                run_benchmark: false,
-                ..
-            }
-            | CoreCommand::PlanEmergencyEvacuation { .. }
-            | CoreCommand::ScanVirtualRaid { .. }
-            | CoreCommand::ScanRemoteDiskSsh { .. }
-            | CoreCommand::PlanRemoteUpgrade { .. }
-            | CoreCommand::RunEcmpTraceroute { .. }
-            | CoreCommand::RenderPrometheusMetrics
-            | CoreCommand::ApplyDdrescueFillMode { dry_run: true, .. }
-            | CoreCommand::RollbackSnapperSnapshot { dry_run: true, .. }
-            | CoreCommand::ExecuteEmergencyEvacuation { dry_run: true, .. }
-            | CoreCommand::StitchCameraVideoAcr {
-                options: broomie_recovery::AcrStitchOptions { dry_run: true, .. },
-                ..
-            }
-            | CoreCommand::RepairMp4Streaming { dry_run: true, .. }
-            | CoreCommand::ApplyRemoteUpgrade { dry_run: true, .. }
-    )
+    cmd.command_policy().background_allowed
 }
 
 fn is_cancelled_error(err: &BroomieError) -> bool {
@@ -502,10 +378,8 @@ fn is_cancelled_error(err: &BroomieError) -> bool {
 
 /// Returns `true` if `cmd` mutates disk/system state (requiring graceful shutdown to wait).
 pub fn is_mutating_command(cmd: &CoreCommand) -> bool {
-    matches!(
-        cmd,
-        CoreCommand::CreateDiskImage { .. } | CoreCommand::CreateDdrescueImage { .. }
-    ) || !is_background_job_allowed(cmd)
+    let policy = cmd.command_policy();
+    matches!(policy.access_class, AccessClass::Mutating) || !policy.background_allowed
 }
 
 /// Returns `true` if `cmd` must never execute inside the headless daemon over IPC.
@@ -514,28 +388,7 @@ pub fn is_mutating_command(cmd: &CoreCommand) -> bool {
 /// client-local in-RAM secrets, or would let an IPC peer make the daemon run caller-supplied
 /// programs. `DaemonCoreBackend` routes every such command to its local in-process backend.
 pub fn is_elevated_ipc_rejected(cmd: &CoreCommand) -> bool {
-    match cmd {
-        CoreCommand::CleanItemsElevated { .. }
-        | CoreCommand::SetTouchId { .. }
-        | CoreCommand::SlimUniversalApps { .. }
-        | CoreCommand::InstallHelperService { dry_run: false }
-        | CoreCommand::UninstallHelperService { dry_run: false }
-        | CoreCommand::UnlockEncryptedVolume { .. }
-        // Optimize-VHD / diskpart require Administrator elevation (CORE-07).
-        | CoreCommand::CompactWslVhdx { .. }
-        // Full uninstalls may run elevated package-manager / UAC uninstallers (CORE-11).
-        | CoreCommand::UninstallApp {
-            remnants_only: false,
-            ..
-        } => true,
-        // Any command-carrying recommendation (elevated or not) embeds a caller-supplied
-        // program/args/elevation plan; never let the daemon execute it on an IPC peer's behalf
-        // (CORE-05). Advisory recommendations are never executed and stay daemon-safe.
-        CoreCommand::ApplyOptimization { recommendation, .. } => {
-            matches!(recommendation.action, OptimizationAction::Command { .. })
-        }
-        _ => false,
-    }
+    cmd.command_policy().elevated_ipc_rejected
 }
 
 struct ServerState {
@@ -565,7 +418,7 @@ impl ServerState {
     }
 
     fn is_persistent(&self) -> bool {
-        self.idle_duration.is_none() || self.config.embed_sentinel
+        self.idle_duration.is_none() || self.config.embed_sentinel || self.config.headless
     }
 
     async fn sample_resources_warm_or_live(&self) -> Result<ResourceSnapshot, BroomieError> {
@@ -650,7 +503,7 @@ impl DaemonServer {
     ) -> Result<Self, BroomieError> {
         let listener = DaemonListener::bind(&config.endpoint).await?;
         let state_notify = Arc::new(Notify::new());
-        let idle_duration = if config.embed_sentinel {
+        let idle_duration = if config.embed_sentinel || config.headless {
             None
         } else {
             idle_override.or_else(|| config.idle_timeout_secs.map(Duration::from_secs))
@@ -735,6 +588,10 @@ impl DaemonServer {
         let flight_recorder_task = spawn_flight_recorder_loop(Arc::clone(&state));
         let v13_fast_task = spawn_v13_fast_loop(Arc::clone(&state));
         let v13_rollup_task = spawn_v13_rollup_loop(Arc::clone(&state));
+        let agent_quota_task = spawn_m3_agent_quota_loop(Arc::clone(&state));
+        let policy_envelope_task = spawn_m5_policy_envelope_loop(Arc::clone(&state));
+        let prometheus_task = spawn_m4_prometheus_server(&state);
+        let otlp_task = spawn_m4_otlp_loop(Arc::clone(&state));
 
         let signal_task = spawn_signal_handlers(state.shutdown.clone());
 
@@ -872,10 +729,17 @@ impl DaemonServer {
         flight_recorder_task.abort();
         v13_fast_task.abort();
         v13_rollup_task.abort();
+        agent_quota_task.abort();
+        policy_envelope_task.abort();
+        if let Some(handle) = prometheus_task {
+            handle.abort();
+        }
+        otlp_task.abort();
         signal_task.abort();
         if let Some(handle) = sentinel_task {
             drop(handle.await);
         }
+        state.backend.shutdown_process_write_batcher();
         Ok(())
     }
 }
@@ -1001,10 +865,25 @@ fn spawn_embedded_sentinel(state: Arc<ServerState>) -> tokio::task::JoinHandle<(
         let watch_paths = default_sentinel_watch_paths(&paths);
         if let Err(err) = run_sentinel_watcher(&watch_paths, &cancel, |candidate| {
             let storage = backend.storage();
-            if let Err(err) =
-                handle_sentinel_candidate_with_profile(&profile, &paths, storage, &candidate, true)
-            {
-                tracing::warn!(%err, app = %candidate.app_name, "embedded sentinel failed to handle candidate");
+            match handle_sentinel_candidate_with_profile(
+                &profile, &paths, storage, &candidate, true,
+            ) {
+                Ok(rec) => {
+                    backend.dispatch_core_alert_with_options(
+                        format!("Sentinel detected uninstalled app: {}", rec.app_name),
+                        format!(
+                            "Detected leftovers for '{}' ({} items, {} bytes). Run `broomie uninstall \"{}\" --remnants-only` to review.",
+                            rec.app_name, rec.remnant_count, rec.remnant_bytes, rec.app_name
+                        ),
+                        broomie_monitor::AlertSeverity::Warning,
+                        "sentinel",
+                        vec!["sentinel".to_string()],
+                        false,
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(%err, app = %candidate.app_name, "embedded sentinel failed to handle candidate");
+                }
             }
         }) {
             tracing::warn!(%err, "embedded sentinel watcher stopped");
@@ -1079,9 +958,10 @@ fn spawn_v13_fast_loop(state: Arc<ServerState>) -> tokio::task::JoinHandle<()> {
             }
             let has_rules = has_enabled_trigger_rules(&state.backend).await;
             let probalance_on = state.backend.config().probalance_policy.enabled;
-            let anomaly_on =
-                state.connected_clients.load(Ordering::SeqCst) > 0 || state.config.embed_sentinel;
-            if !has_rules && !probalance_on && !anomaly_on {
+            let anomaly_on = state.connected_clients.load(Ordering::SeqCst) > 0
+                || state.config.embed_sentinel
+                || state.config.headless;
+            if !has_rules && !probalance_on && !anomaly_on && !state.is_persistent() {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => break,
@@ -1094,6 +974,10 @@ fn spawn_v13_fast_loop(state: Arc<ServerState>) -> tokio::task::JoinHandle<()> {
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {
                     if !has_clients_or_persistent(&state) {
                         continue;
+                    }
+                    let swept_volumes = state.backend.sweep_expired_unlocked_volumes();
+                    if swept_volumes > 0 {
+                        tracing::debug!(swept_volumes, "swept expired unlocked volume leases");
                     }
                     if has_enabled_trigger_rules(&state.backend).await
                         && let Ok(resources) = state.sample_resources_warm_or_live().await
@@ -1112,8 +996,7 @@ fn spawn_v13_fast_loop(state: Arc<ServerState>) -> tokio::task::JoinHandle<()> {
                     {
                         tracing::debug!(%err, "v0.13 probalance tick failed");
                     }
-                    if (state.connected_clients.load(Ordering::SeqCst) > 0
-                        || state.config.embed_sentinel)
+                    if anomaly_on
                         && let Err(err) = state.backend.run_v13_network_anomaly_tick().await
                     {
                         tracing::debug!(%err, "v0.13 network anomaly tick failed");
@@ -1155,6 +1038,256 @@ fn spawn_v13_rollup_loop(state: Arc<ServerState>) -> tokio::task::JoinHandle<()>
             }
         }
     })
+}
+
+fn spawn_m3_agent_quota_loop(state: Arc<ServerState>) -> tokio::task::JoinHandle<()> {
+    let cancel = state.shutdown.child_token();
+    tokio::spawn(async move {
+        loop {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let active = state.config.headless && state.backend.config().agent_quota_guard_enabled;
+            if !active {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    _ = state.state_notify.notified() => continue,
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_secs(300)) => {
+                    if state.config.headless
+                        && state.backend.config().agent_quota_guard_enabled
+                    {
+                        match state.backend.run_m3_agent_quota_tick().await {
+                            Ok(Some(prop)) => {
+                                tracing::info!(
+                                    uri = %prop.uri,
+                                    "headless agent quota guard emitted cleanup review proposal"
+                                );
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                tracing::debug!(%err, "m3 agent quota daemon tick failed");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn spawn_m5_policy_envelope_loop(state: Arc<ServerState>) -> tokio::task::JoinHandle<()> {
+    let cancel = state.shutdown.child_token();
+    tokio::spawn(async move {
+        loop {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let active = state.config.headless;
+            if !active {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    _ = state.state_notify.notified() => continue,
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_secs(300)) => {
+                    if state.config.headless {
+                        match state.backend.run_m5_policy_envelope_tick().await {
+                            Ok(crate::policy_envelope::PolicyEnvelopeTickOutcome::ProposeAndNotifyOnly {
+                                candidate_count,
+                                proposal_uri: Some(uri),
+                            }) => {
+                                tracing::info!(
+                                    candidate_count,
+                                    uri = %uri,
+                                    "headless policy envelope default emitted Propose & Notify proposal (0 auto-deletions)"
+                                );
+                            }
+                            Ok(crate::policy_envelope::PolicyEnvelopeTickOutcome::AutonomousExecuted {
+                                reports,
+                            }) => {
+                                let applied: usize = reports.iter().map(|r| r.applied_count).sum();
+                                tracing::info!(
+                                    envelope_count = reports.len(),
+                                    applied_items = applied,
+                                    "headless policy envelope tick completed"
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                tracing::debug!(%err, "m5 policy envelope daemon tick failed");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn spawn_m4_prometheus_server(state: &Arc<ServerState>) -> Option<tokio::task::JoinHandle<()>> {
+    let cfg = state.backend.config();
+    if !cfg.prometheus.enabled {
+        return None;
+    }
+    let bind = match broomie_monitor::normalize_prometheus_bind(&cfg.prometheus.bind) {
+        Ok(addr) => addr,
+        Err(err) => {
+            tracing::warn!(%err, bind = %cfg.prometheus.bind, "invalid daemon prometheus bind address; skipping server startup");
+            return None;
+        }
+    };
+    let bearer_token = if state.backend.paths().is_real_home() {
+        cfg.prometheus
+            .resolve_bearer_token(&broomie_platform::OsKeychainBackend)
+    } else {
+        cfg.prometheus.resolve_bearer_token(&DaemonNoKeychain)
+    };
+    let server_cfg = broomie_monitor::PrometheusServerConfig {
+        bind,
+        bearer_token,
+        require_auth_on_non_loopback: cfg.prometheus.require_auth_on_non_loopback,
+        ready: true,
+    };
+    let cancel = state.shutdown.child_token();
+    let backend = Arc::clone(&state.backend);
+    Some(tokio::spawn(async move {
+        if let Err(err) = broomie_monitor::serve_prometheus_metrics_with_config(
+            server_cfg,
+            move || backend.build_prometheus_extended_snapshot_sync(),
+            cancel,
+        )
+        .await
+        {
+            tracing::warn!(%err, "daemon Prometheus /metrics exporter exited with error");
+        }
+    }))
+}
+
+fn spawn_m4_otlp_loop(state: Arc<ServerState>) -> tokio::task::JoinHandle<()> {
+    let cancel = state.shutdown.child_token();
+    tokio::spawn(async move {
+        loop {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let cfg = state.backend.config();
+            let active =
+                state.config.headless && cfg.otlp.enabled && !cfg.otlp.endpoint.trim().is_empty();
+            if !active {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    _ = state.state_notify.notified() => continue,
+                }
+            }
+            let interval_secs = cfg.otlp.push_interval_secs.clamp(5, 86_400);
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_secs(interval_secs)) => {
+                    run_m4_otlp_push_once(&state, &cancel).await;
+                }
+            }
+        }
+    })
+}
+
+#[cfg(feature = "http-client")]
+async fn run_m4_otlp_push_once(state: &Arc<ServerState>, cancel: &CancellationToken) {
+    let cfg = state.backend.config();
+    if !state.config.headless || !cfg.otlp.enabled || cfg.otlp.endpoint.trim().is_empty() {
+        return;
+    }
+    let auth_header = if state.backend.paths().is_real_home() {
+        cfg.otlp
+            .resolve_auth_header(&broomie_platform::OsKeychainBackend)
+    } else {
+        cfg.otlp.resolve_auth_header(&DaemonNoKeychain)
+    };
+    let otlp_cfg = broomie_monitor::OtlpConfig {
+        enabled: cfg.otlp.enabled,
+        endpoint: cfg.otlp.endpoint.clone(),
+        service_name: cfg.otlp.service_name.clone(),
+        host_name: None,
+        headers: auth_header.into_iter().collect(),
+        allowed_private_cidrs: cfg.otlp.allowed_private_cidrs.clone(),
+        https_only: cfg.otlp.https_only,
+        ..broomie_monitor::OtlpConfig::default()
+    };
+    let backend = Arc::clone(&state.backend);
+    let cancel_bg = cancel.clone();
+    match tokio::task::spawn_blocking(move || {
+        let snap = backend.build_prometheus_extended_snapshot_sync();
+        broomie_monitor::push_otlp_metrics(&snap, &otlp_cfg, Some(&cancel_bg))
+    })
+    .await
+    {
+        Ok(Ok(receipt)) => {
+            tracing::debug!(
+                status = receipt.status,
+                metrics_sent = receipt.metrics_sent,
+                "pushed OTLP metrics batch"
+            );
+        }
+        Ok(Err(err)) => {
+            tracing::debug!(%err, "OTLP metrics push failed");
+        }
+        Err(err) => {
+            tracing::debug!(%err, "OTLP metrics push join error");
+        }
+    }
+}
+
+#[cfg(not(feature = "http-client"))]
+async fn run_m4_otlp_push_once(_state: &Arc<ServerState>, _cancel: &CancellationToken) {}
+
+struct DaemonNoKeychain;
+
+impl broomie_platform::KeychainBackend for DaemonNoKeychain {
+    fn backend_name(&self) -> &'static str {
+        "disabled"
+    }
+
+    fn is_available(&self) -> bool {
+        false
+    }
+
+    fn get_secret(
+        &self,
+        _service: &str,
+        _key: &str,
+    ) -> Result<Option<zeroize::Zeroizing<String>>, broomie_platform::PlatformError> {
+        Ok(None)
+    }
+
+    fn set_secret(
+        &self,
+        _service: &str,
+        _key: &str,
+        _value: &str,
+    ) -> Result<(), broomie_platform::PlatformError> {
+        Err(broomie_platform::PlatformError::Unsupported(
+            "disabled".to_string(),
+        ))
+    }
+
+    fn delete_secret(
+        &self,
+        _service: &str,
+        _key: &str,
+    ) -> Result<bool, broomie_platform::PlatformError> {
+        Ok(false)
+    }
 }
 
 fn spawn_signal_handlers(shutdown: CancellationToken) -> tokio::task::JoinHandle<()> {
@@ -1367,8 +1500,10 @@ async fn handle_client_connection(
         drop(write_half.shutdown().await);
     });
 
+    let mut foreground_tasks = tokio::task::JoinSet::new();
     let mut loop_err: Option<BroomieError> = None;
     loop {
+        while foreground_tasks.try_join_next().is_some() {}
         let next = tokio::select! {
             _ = conn_shutdown.cancelled() => break,
             res = read_frame::<_, ClientFrame>(&mut reader) => match res {
@@ -1453,7 +1588,7 @@ async fn handle_client_connection(
                 let cmd_feature = cmd.feature_context().1;
                 let req_span = tracing::info_span!("daemon_req", req_id, cmd = cmd_feature);
 
-                tokio::spawn(
+                foreground_tasks.spawn(
                     async move {
                         let _req_permit = req_permit;
                         let mutating = is_mutating_command(&cmd);
@@ -1577,7 +1712,7 @@ async fn handle_client_connection(
                 let req_out = out_tx.clone();
                 let req_map = Arc::clone(&in_flight);
 
-                tokio::spawn(async move {
+                foreground_tasks.spawn(async move {
                     let _req_permit = req_permit;
                     stream_attached_job(&req_state, req_id, &job_id, &req_out, &req_cancel).await;
                     req_map.lock().await.remove(&req_id);
@@ -1609,19 +1744,16 @@ async fn handle_client_connection(
             }
             ClientFrame::DaemonShutdown {
                 req_id,
-                graceful,
+                graceful: _,
                 force,
             } => {
                 let busy_jobs = state.jobs.active_jobs();
                 let busy_mutating = state.active_mutating_tasks.load(Ordering::SeqCst);
-                let (accepted, reason) = if !force
-                    && graceful
-                    && (busy_jobs > 0 || busy_mutating > 0)
-                {
+                let (accepted, reason) = if !force && (busy_jobs > 0 || busy_mutating > 0) {
                     (
                         false,
                         format!(
-                            "refusing graceful shutdown while {busy_jobs} background job(s) and {busy_mutating} mutating task(s) are active"
+                            "refusing shutdown while {busy_jobs} background job(s) and {busy_mutating} mutating task(s) are active"
                         ),
                     )
                 } else {
@@ -1655,6 +1787,15 @@ async fn handle_client_connection(
         }
     }
     conn_shutdown.cancel();
+    if tokio::time::timeout(Duration::from_secs(4), async {
+        while foreground_tasks.join_next().await.is_some() {}
+    })
+    .await
+    .is_err()
+    {
+        foreground_tasks.abort_all();
+        while foreground_tasks.join_next().await.is_some() {}
+    }
     drop(out_tx);
     drop(writer_handle.await);
     match loop_err {
@@ -2175,6 +2316,7 @@ mod tests {
                 },
                 idle_timeout_secs: None,
                 embed_sentinel: false,
+                headless: false,
             },
             idle_duration: None,
             started_at: Instant::now(),
@@ -2720,5 +2862,138 @@ mod tests {
             .await
             .expect("job-3 must start executing");
         release_notify.notify_waiters();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn non_graceful_non_force_shutdown_refused_while_mutating_task_active() {
+        let tmp = TempDir::new().expect("tempdir");
+        let state = test_server_state(&tmp, 8, 8, 8);
+        state.active_mutating_tasks.store(1, Ordering::SeqCst);
+
+        let (srv_sock, cli_sock) = tokio::net::UnixStream::pair().expect("pair");
+        let server_state = Arc::clone(&state);
+        let server_handle = tokio::spawn(async move {
+            handle_client_connection(DaemonStream::Unix(srv_sock), server_state).await
+        });
+
+        let (read_half, mut write_half) = tokio::io::split(cli_sock);
+        let mut reader = BufReader::new(read_half);
+
+        write_frame(
+            &mut write_half,
+            &ClientFrame::Hello {
+                protocol_version: DAEMON_PROTOCOL_VERSION,
+                binary_version: "0.1.0".to_string(),
+                build_id: build_id().to_string(),
+                client_kind: ClientKind::Cli,
+                storage_schema_version: None,
+            },
+        )
+        .await
+        .expect("send hello");
+
+        let welcome = read_frame::<_, ServerFrame>(&mut reader)
+            .await
+            .expect("read welcome")
+            .expect("welcome present");
+        assert!(matches!(welcome, ServerFrame::Welcome { .. }));
+
+        write_frame(
+            &mut write_half,
+            &ClientFrame::DaemonShutdown {
+                req_id: 1,
+                graceful: false,
+                force: false,
+            },
+        )
+        .await
+        .expect("send non-graceful non-force shutdown");
+
+        let ack1 = read_frame::<_, ServerFrame>(&mut reader)
+            .await
+            .expect("read ack1")
+            .expect("ack1 present");
+        assert!(
+            matches!(
+                ack1,
+                ServerFrame::ShutdownAck {
+                    req_id: 1,
+                    accepted: false,
+                    ..
+                }
+            ),
+            "graceful=false, force=false must be refused while busy: {ack1:?}"
+        );
+        assert!(!state.shutdown.is_cancelled());
+
+        write_frame(
+            &mut write_half,
+            &ClientFrame::DaemonShutdown {
+                req_id: 2,
+                graceful: false,
+                force: true,
+            },
+        )
+        .await
+        .expect("send forced shutdown");
+
+        let ack2 = read_frame::<_, ServerFrame>(&mut reader)
+            .await
+            .expect("read ack2")
+            .expect("ack2 present");
+        assert!(
+            matches!(
+                ack2,
+                ServerFrame::ShutdownAck {
+                    req_id: 2,
+                    accepted: true,
+                    ..
+                }
+            ),
+            "force=true must accept shutdown: {ack2:?}"
+        );
+        assert!(state.shutdown.is_cancelled());
+        drop(write_half);
+        drop(server_handle.await);
+    }
+
+    #[tokio::test]
+    async fn headless_daemon_is_persistent_with_zero_clients_and_sweeps_unlocked_volumes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = test_server_state(&tmp, 4, 4, 4);
+        assert!(!state.config.headless);
+
+        let paths = crate::platform::StandardPaths::for_home(tmp.path().to_path_buf());
+        // Platform-correct endpoint: a Unix socket on POSIX, a named pipe on Windows.
+        let ep = crate::daemon::resolve_daemon_endpoint(&paths).expect("resolve endpoint");
+        let backend = Arc::new(
+            crate::engine::RealCoreBackend::with_context(
+                crate::platform::PlatformProfile::detect(),
+                paths,
+                crate::config::BroomieConfig::default(),
+                None,
+            )
+            .expect("backend"),
+        );
+        let srv = DaemonServer::bind_with_options(
+            DaemonServerConfig {
+                endpoint: ep,
+                idle_timeout_secs: Some(30),
+                embed_sentinel: false,
+                headless: true,
+            },
+            backend,
+            Some(Duration::from_millis(50)),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("bind headless daemon");
+        assert!(
+            srv.state.is_persistent(),
+            "headless=true must keep daemon persistent without idle exit"
+        );
+        assert!(has_clients_or_persistent(&srv.state));
+        assert_eq!(srv.state.backend.sweep_expired_unlocked_volumes(), 0);
     }
 }

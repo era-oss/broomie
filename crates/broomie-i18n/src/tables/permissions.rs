@@ -1,0 +1,28 @@
+//! Localization strings for the cross-platform system permission checklist.
+
+crate::i18n_table! {
+    "permissions.full_disk_access.title" => { en: "Full Disk Access", vi: "Truy cập toàn bộ ổ đĩa (FDA)" },
+    "permissions.full_disk_access.description" => { en: "Needed on macOS to inspect/restore ~/.Trash, Safari caches, TCC audit, and protected containers.", vi: "Cần trên macOS để quét/khôi phục ~/.Trash, bộ nhớ đệm Safari, kiểm tra TCC và vùng chứa được bảo vệ." },
+    "permissions.user_folders.title" => { en: "Files & Folders (Desktop/Documents/Downloads)", vi: "Tệp & Thư mục (Desktop/Documents/Downloads)" },
+    "permissions.user_folders.description" => { en: "Allows Cleaner, Space Lens, Duplicate Finder, and Vault to access Desktop, Documents, and Downloads.", vi: "Cho phép Dọn dẹp, Space Lens, Tìm tệp trùng và Kho khôi phục truy cập Desktop, Documents và Downloads." },
+    "permissions.app_management.title" => { en: "App Management", vi: "Quản lý ứng dụng (App Management)" },
+    "permissions.app_management.description" => { en: "Allows Uninstaller and Universal App Slimmer to update or trash bundles in /Applications (macOS).", vi: "Cho phép Trình gỡ cài đặt và Thu gọn ứng dụng cập nhật hoặc xóa gói ứng dụng trong /Applications (macOS)." },
+    "permissions.removable_volumes.title" => { en: "Removable & External Volumes", vi: "Ổ đĩa rời & Thiết bị gắn ngoài" },
+    "permissions.removable_volumes.description" => { en: "Allows External Volume Cleaner, Space Lens, and Recovery to access removable drives.", vi: "Cho phép Dọn ổ ngoài, Space Lens và Khôi phục truy cập ổ đĩa gắn ngoài." },
+    "permissions.automation.title" => { en: "Automation (AppleEvents)", vi: "Tự động hóa (AppleEvents)" },
+    "permissions.automation.description" => { en: "Allows graceful quit requests for running macOS apps via System Events during cleanup.", vi: "Cho phép gửi yêu cầu thoát ứng dụng nhẹ nhàng qua System Events khi dọn dẹp trên macOS." },
+    "permissions.accessibility.title" => { en: "Accessibility", vi: "Trợ năng (Accessibility)" },
+    "permissions.accessibility.description" => { en: "Optional macOS assistive permission for advanced UI/window inspection.", vi: "Quyền Trợ năng tùy chọn trên macOS cho tính năng kiểm tra cửa sổ nâng cao." },
+    "permissions.touchid_sudo.title" => { en: "Touch ID for Administrator Actions", vi: "Touch ID cho tác vụ quản trị (sudo)" },
+    "permissions.touchid_sudo.description" => { en: "Configures pam_tid.so in /etc/pam.d/sudo_local for Touch ID authentication on macOS sudo.", vi: "Cấu hình pam_tid.so trong /etc/pam.d/sudo_local để xác thực sudo bằng Touch ID trên macOS." },
+    "permissions.code_signing.title" => { en: "Code Signing Identity", vi: "Chứng chỉ ký mã ứng dụng" },
+    "permissions.code_signing.description" => { en: "Persistent Developer ID or local keychain certificate keeps macOS TCC permissions intact across updates.", vi: "Chứng chỉ ký bền vững giúp giữ nguyên quyền TCC trên macOS sau khi cập nhật." },
+    "permissions.helper_service.title" => { en: "Privileged Helper Service", vi: "Dịch vụ Helper đặc quyền tối thiểu" },
+    "permissions.helper_service.description" => { en: "Optional opt-in broomie-helper daemon/service for system-wide file lock, safe nice, and sensor telemetry.", vi: "Dịch vụ broomie-helper tùy chọn để kiểm tra khóa tệp hệ thống, giảm ưu tiên tiến trình và đọc cảm biến." },
+    "permissions.admin_elevation.title" => { en: "On-Demand Administrator Elevation", vi: "Nâng quyền quản trị theo tác vụ" },
+    "permissions.admin_elevation.description" => { en: "Runs unprivileged by default; requests elevation on demand only for system caches, snapshots, or tuning.", vi: "Chạy quyền thường mặc định; chỉ xin nâng quyền theo yêu cầu cho bộ nhớ đệm hệ thống hoặc tối ưu OS." },
+    "permissions.windows_backup_privilege.title" => { en: "Windows Backup Privilege (SeBackupPrivilege)", vi: "Quyền sao lưu Windows (SeBackupPrivilege)" },
+    "permissions.windows_backup_privilege.description" => { en: "Enables read-only traversal of protected system directories and NTFS recovery structures on Windows.", vi: "Cho phép duyệt chỉ-đọc các thư mục hệ thống được bảo vệ và cấu trúc khôi phục NTFS trên Windows." },
+    "permissions.windows_raw_disk_access.title" => { en: "Windows Raw Volume & VSS Access", vi: "Truy cập ổ đĩa thô & VSS trên Windows" },
+    "permissions.windows_raw_disk_access.description" => { en: "Allows Windows Volume Shadow Copy (VSS) inspection and raw physical/volume reads during recovery.", vi: "Cho phép kiểm tra bản sao lưu VSS và đọc ổ đĩa thô khi khôi phục dữ liệu trên Windows." },
+}

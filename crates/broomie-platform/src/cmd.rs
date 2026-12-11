@@ -515,6 +515,10 @@ pub fn run_command_bounded_os_with_cancel(
     }
 
     let mut child = cmd.spawn().map_err(BoundedCommandError::Spawn)?;
+    #[cfg(target_os = "windows")]
+    let _job_guard = crate::process::WindowsJobGuard::new()
+        .ok()
+        .filter(|job| job.assign_child_best_effort(&child));
     let stdout_rx = child.stdout.take().map(|s| spawn_pipe_reader(s, max_bytes));
     let stderr_rx = child.stderr.take().map(|s| spawn_pipe_reader(s, max_bytes));
 

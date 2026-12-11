@@ -322,7 +322,7 @@ fn agents_command_center_v2_subviews_and_catalog_overlay_render_and_dispatch() {
 
 #[test]
 fn settings_includes_system_helper_row_37_and_handles_helper_actions() {
-    assert_eq!(SETTINGS_COUNT, 46);
+    assert_eq!(SETTINGS_COUNT, 48);
     assert!(
         SettingsGroup::DaemonElevationUpdates
             .setting_ids()

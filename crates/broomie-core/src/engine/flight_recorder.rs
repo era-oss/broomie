@@ -28,9 +28,6 @@ use crate::events::{AgentFlightSessionSummary, CoreEvent, FlightRewindReport};
 
 use super::RealCoreBackend;
 
-const READ_ONLY_MUTATION_ERR: &str =
-    "read-only backend cannot access broomie-helper or mutate state";
-
 pub(crate) fn flight_vault_root(paths: &StandardPaths) -> PathBuf {
     paths.data_dir.join("flight_vault")
 }
@@ -92,24 +89,148 @@ pub(crate) fn flight_record_to_summary(
     }
 }
 
+fn collect_flight_vault_files_recursive(
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<(PathBuf, u64, std::time::SystemTime)>,
+) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_flight_vault_files_recursive(&path, depth + 1, out);
+        } else if meta.is_file() {
+            let file_name = entry.file_name();
+            if file_name.to_string_lossy().starts_with(".staging-") {
+                continue;
+            }
+            let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            out.push((path, meta.len(), modified));
+        }
+    }
+}
+
 fn compute_existing_flight_vault_bytes(storage: Option<&StorageDb>, vault_root: &Path) -> u64 {
+    let mut files = Vec::new();
+    collect_flight_vault_files_recursive(vault_root, 0, &mut files);
+    let disk_bytes = files
+        .iter()
+        .fold(0u64, |acc, (_, len, _)| acc.saturating_add(*len));
     if let Some(db) = storage
-        && let Ok(sessions) = db.list_agent_flight_sessions(256)
+        && let Ok(sessions) = db.list_agent_flight_sessions(usize::MAX)
     {
-        return sessions
+        let db_bytes = sessions
             .into_iter()
             .flat_map(|s| parse_checkpoint_items(&s.checkpoint_json))
             .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+        return disk_bytes.max(db_bytes);
+    }
+    disk_bytes
+}
+
+fn collect_flight_vault_eviction_candidates(
+    storage: Option<&StorageDb>,
+    vault_root: &Path,
+) -> (
+    Vec<VaultSnapshotItem>,
+    std::collections::HashMap<String, String>,
+) {
+    let mut disk_files = Vec::new();
+    collect_flight_vault_files_recursive(vault_root, 0, &mut disk_files);
+
+    let mut candidates = Vec::new();
+    let mut item_to_session = std::collections::HashMap::new();
+    let mut referenced_paths = HashSet::new();
+
+    if let Some(db) = storage
+        && let Ok(sessions) = db.list_agent_flight_sessions(usize::MAX)
+    {
+        for rec in sessions {
+            for item in parse_checkpoint_items(&rec.checkpoint_json) {
+                referenced_paths.insert(item.vault_path.clone());
+                item_to_session.insert(item.id.clone(), rec.session_id.clone());
+                candidates.push(item);
+            }
+        }
     }
 
-    let Ok(read_dir) = fs::read_dir(vault_root) else {
-        return 0;
+    for (idx, (path, size_bytes, modified)) in disk_files.into_iter().enumerate() {
+        if referenced_paths.contains(&path) {
+            continue;
+        }
+        let modified_dt: chrono::DateTime<Utc> = modified.into();
+        let file_tag = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("orphan");
+        candidates.push(VaultSnapshotItem {
+            id: format!("orphan-{idx}-{file_tag}"),
+            original_path: path.clone(),
+            vault_path: path,
+            size_bytes,
+            content_hash: String::new(),
+            created_at: modified_dt,
+            expires_at: modified_dt,
+            watched_root: vault_root.to_path_buf(),
+            used_cow_clone: false,
+        });
+    }
+
+    (candidates, item_to_session)
+}
+
+/// Removes unreferenced files inside `flight_vault` that are no longer tracked by any
+/// retained `agent_flight_sessions` row in `storage`.
+pub(crate) fn prune_orphaned_flight_vault_files(
+    paths: &StandardPaths,
+    storage: Option<&StorageDb>,
+) -> Result<usize, BroomieError> {
+    let Some(db) = storage else {
+        return Ok(0);
     };
-    read_dir
-        .flatten()
-        .filter_map(|entry| entry.metadata().ok())
-        .filter(|meta| meta.is_file())
-        .fold(0u64, |acc, meta| acc.saturating_add(meta.len()))
+    let vault_root = flight_vault_root(paths);
+    let mut disk_files = Vec::new();
+    collect_flight_vault_files_recursive(&vault_root, 0, &mut disk_files);
+    if disk_files.is_empty() {
+        return Ok(0);
+    }
+
+    let sessions = db.list_agent_flight_sessions(usize::MAX)?;
+    let mut referenced = HashSet::new();
+    for rec in sessions {
+        for item in parse_checkpoint_items(&rec.checkpoint_json) {
+            referenced.insert(item.vault_path);
+        }
+    }
+
+    let mut removed = 0usize;
+    for (path, _, _) in disk_files {
+        if !referenced.contains(&path)
+            && path.starts_with(&vault_root)
+            && match fs::remove_file(&path) {
+                Ok(()) => true,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                Err(err) => {
+                    tracing::debug!(?path, %err, "failed removing orphaned flight_vault file");
+                    false
+                }
+            }
+        {
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 /// Validates that `entry.original_path` is strictly contained within `canonical_cwd` as a regular
@@ -311,24 +432,14 @@ pub(crate) fn process_uid_matches_current(pid: u32) -> bool {
             }
             Err(_) => {}
         }
-        // No procfs (macOS / BSD): ask the OS `ps` for the effective UID with a hard timeout.
-        let pid_arg = pid.to_string();
-        let Ok(out) = broomie_platform::run_command_bounded(
-            "/bin/ps",
-            &["-o", "uid=", "-p", &pid_arg],
-            &[],
-            std::time::Duration::from_secs(3),
-            4096,
-        ) else {
-            return false;
-        };
-        if !out.status.success() {
-            return false;
-        }
-        String::from_utf8_lossy(&out.stdout)
-            .trim()
-            .parse::<u32>()
-            .is_ok_and(|uid| uid == current_euid)
+        // Non-procfs Unix (macOS uses native libproc; other Unix fails closed without spawning `ps`).
+        #[cfg(target_os = "macos")]
+        let native_owner_matches =
+            broomie_platform::macos_pid_uid(pid).is_some_and(|uid| uid == current_euid);
+        #[cfg(not(target_os = "macos"))]
+        let native_owner_matches = false;
+
+        native_owner_matches
     }
     #[cfg(windows)]
     {
@@ -780,13 +891,24 @@ fn capture_flight_checkpoint_with_context(
     });
     let spec = build_flight_checkpoint_spec(matched, session_id)?;
     let vault_cfg = build_flight_vault_config(paths, &spec.cwd);
+    capture_flight_checkpoint_with_vault_cfg(paths, storage, matched, &spec, &vault_cfg, live_ctx)
+}
+
+fn capture_flight_checkpoint_with_vault_cfg(
+    paths: &StandardPaths,
+    storage: Option<&StorageDb>,
+    matched: &HighAutonomyAgentMatch,
+    spec: &broomie_monitor::FlightCheckpointSpec,
+    vault_cfg: &VaultConfig,
+    live_ctx: Option<&FlightLiveContext<'_>>,
+) -> Result<AgentFlightSessionSummary, BroomieError> {
     let mut protected_items = Vec::with_capacity(spec.candidates.files.len());
     let result = capture_flight_checkpoint_inner(
         paths,
         storage,
         matched,
-        &spec,
-        &vault_cfg,
+        spec,
+        vault_cfg,
         &mut protected_items,
         live_ctx,
     );
@@ -806,16 +928,49 @@ fn capture_flight_checkpoint_inner(
     live_ctx: Option<&FlightLiveContext<'_>>,
 ) -> Result<AgentFlightSessionSummary, BroomieError> {
     let mut existing_total = compute_existing_flight_vault_bytes(storage, &vault_cfg.vault_root);
+    let (mut eviction_candidates, item_to_session) =
+        collect_flight_vault_eviction_candidates(storage, &vault_cfg.vault_root);
+    let mut evicted_item_ids = HashSet::new();
+
     for candidate in &spec.candidates.files {
         let outcome = vault_protect_file_with_total(
             &candidate.path,
             &spec.cwd,
             vault_cfg,
             existing_total,
-            &[],
+            &eviction_candidates,
         )?;
-        existing_total = existing_total.saturating_add(outcome.outcome.entry.size_bytes);
+        existing_total = existing_total
+            .saturating_sub(outcome.outcome.evicted_bytes)
+            .saturating_add(outcome.outcome.entry.size_bytes);
+        if !outcome.evicted_ids.is_empty() {
+            for id in &outcome.evicted_ids {
+                evicted_item_ids.insert(id.clone());
+            }
+            eviction_candidates.retain(|item| !evicted_item_ids.contains(&item.id));
+        }
         protected_items.push(outcome.outcome.entry);
+    }
+
+    if !evicted_item_ids.is_empty()
+        && let Some(db) = storage
+    {
+        let affected_sessions: HashSet<&str> = evicted_item_ids
+            .iter()
+            .filter_map(|id| item_to_session.get(id).map(String::as_str))
+            .collect();
+        for sid in affected_sessions {
+            if let Ok(Some(mut sess)) = db.get_agent_flight_session(sid) {
+                let mut items = parse_checkpoint_items(&sess.checkpoint_json);
+                items.retain(|it| !evicted_item_ids.contains(&it.id));
+                if let Ok(updated_json) = serde_json::to_string(&items) {
+                    sess.checkpoint_json = updated_json;
+                    if let Err(err) = db.upsert_agent_flight_session(&sess) {
+                        tracing::debug!(session_id = %sid, %err, "failed pruning evicted vault entries from session");
+                    }
+                }
+            }
+        }
     }
 
     let checkpoint_json = serde_json::to_string(&*protected_items).map_err(|err| {
@@ -978,7 +1133,7 @@ pub(crate) fn run_flight_recorder_auto_pass(
         return Ok(0);
     };
     let procs = inspector.list_processes()?;
-    let existing = db.list_agent_flight_sessions(256)?;
+    let existing = db.list_agent_flight_sessions(usize::MAX)?;
     let sigs = AgentSignatures::load(paths)?;
     let thresholds = ClassifierThresholds {
         runaway_cpu_percent,
@@ -1159,6 +1314,10 @@ pub(crate) fn run_flight_recorder_auto_pass(
         }
     }
 
+    if let Err(err) = prune_orphaned_flight_vault_files(paths, Some(db)) {
+        tracing::debug!(%err, "failed pruning orphaned flight_vault files");
+    }
+
     Ok(created)
 }
 
@@ -1197,9 +1356,6 @@ impl RealCoreBackend {
         pid: u32,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
-        if self.read_only {
-            return Err(BroomieError::Other(READ_ONLY_MUTATION_ERR.to_string()));
-        }
         let cfg = self.read_config();
         let paths = self.paths.clone();
         let storage = self.storage_arc();
@@ -1240,9 +1396,6 @@ impl RealCoreBackend {
     ) -> Result<(), BroomieError> {
         if cancel.is_cancelled() {
             return Err(BroomieError::Cancelled);
-        }
-        if self.read_only && !dry_run {
-            return Err(BroomieError::Other(READ_ONLY_MUTATION_ERR.to_string()));
         }
 
         let paths = self.paths.clone();
@@ -1654,5 +1807,59 @@ mod tests {
         let sessions3 = db.list_agent_flight_sessions(10).expect("list sessions 3");
         assert_eq!(sessions3[0].status, "completed");
         assert!(sessions3[0].ended_at.is_some());
+    }
+
+    #[test]
+    fn flight_vault_rotates_on_max_bytes_and_prunes_orphan_files() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let workspace = paths.home.join("repo");
+        fs::create_dir_all(&workspace).expect("mkdir repo");
+        let f1 = workspace.join("a.rs");
+        let f2 = workspace.join("b.rs");
+        let payload_a = vec![b'a'; 1500];
+        let payload_b = vec![b'b'; 1500];
+        fs::write(&f1, &payload_a).expect("write a.rs");
+        fs::write(&f2, &payload_b).expect("write b.rs");
+
+        let db = StorageDb::open(&paths.broomie_telemetry_db()).expect("open db");
+
+        let make_match = |pid: u32, start: u64| HighAutonomyAgentMatch {
+            harness_id: "codex-cli".to_string(),
+            process_name: "codex".to_string(),
+            pid,
+            cwd: Some(workspace.clone()),
+            start_time_secs: start,
+            autonomy_flags: vec!["--dangerously-bypass-approvals-and-sandbox".to_string()],
+            subtree_pids: vec![pid],
+        };
+
+        let m1 = make_match(10_001, 1_700_000_001);
+        let spec1 = build_flight_checkpoint_spec(&m1, "flight-rot-1".to_string()).expect("spec1");
+        let mut vault_cfg = build_flight_vault_config(&paths, &workspace);
+        vault_cfg.max_total_bytes = 3500;
+
+        capture_flight_checkpoint_with_vault_cfg(&paths, Some(&db), &m1, &spec1, &vault_cfg, None)
+            .expect("first checkpoint fits in 3500B vault");
+
+        // Second checkpoint (another 3000B) MUST trigger eviction rotation of older blobs under 3500B cap.
+        let m2 = make_match(10_002, 1_700_000_002);
+        let spec2 = build_flight_checkpoint_spec(&m2, "flight-rot-2".to_string()).expect("spec2");
+        capture_flight_checkpoint_with_vault_cfg(&paths, Some(&db), &m2, &spec2, &vault_cfg, None)
+            .expect("second checkpoint rotates old blobs");
+
+        let total_after = compute_existing_flight_vault_bytes(Some(&db), &vault_cfg.vault_root);
+        assert!(
+            total_after <= vault_cfg.max_total_bytes,
+            "vault bytes {total_after} must stay <= max_total_bytes {}",
+            vault_cfg.max_total_bytes
+        );
+
+        // Orphan vault file outside DB session tracking is cleaned by prune_orphaned_flight_vault_files.
+        let orphan_blob = vault_cfg.vault_root.join("vault-0-orphan_deleted.txt");
+        fs::write(&orphan_blob, b"stale-orphan").expect("write orphan blob");
+        let pruned = prune_orphaned_flight_vault_files(&paths, Some(&db)).expect("prune orphans");
+        assert!(pruned >= 1);
+        assert!(!orphan_blob.exists());
     }
 }

@@ -167,7 +167,7 @@ fn v100_tui_10_tab_plus_overlay_and_settings_invariants() {
     }
 
     // Settings count & group coverage invariants.
-    assert_eq!(SETTINGS_COUNT, 46);
+    assert_eq!(SETTINGS_COUNT, 48);
     assert_eq!(SettingsGroup::ALL.len(), 4);
     let mut covered_ids = BTreeSet::new();
     for group in SettingsGroup::ALL {

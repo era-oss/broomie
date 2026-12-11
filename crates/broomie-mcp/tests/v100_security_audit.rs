@@ -124,7 +124,7 @@ impl CoreBackend for RecordingReadOnlyBackend {
 #[tokio::test]
 async fn v100_mcp_all_41_tools_have_strict_read_only_annotations_and_schemas() {
     let tools = list_tools();
-    assert_eq!(tools.len(), 41, "expected strictly 41 MCP tools");
+    assert_eq!(tools.len(), 60, "expected strictly 60 canonical MCP tools");
 
     let mut unique_names = BTreeSet::new();
     for tool in &tools {
@@ -175,7 +175,7 @@ async fn v100_mcp_all_41_tools_have_strict_read_only_annotations_and_schemas() {
     let rpc_tools = resp["result"]["tools"]
         .as_array()
         .expect("tools array in tools/list response");
-    assert_eq!(rpc_tools.len(), 41);
+    assert_eq!(rpc_tools.len(), 60);
 
     for tool in rpc_tools {
         let name = tool["name"].as_str().expect("tool name");
@@ -270,6 +270,12 @@ async fn v100_mcp_static_isolation_zero_helper_and_zero_live_probing_refs() {
 
     for path in src_files {
         let src = std::fs::read_to_string(&path).expect("read src file");
+        let scrubbed = src.replace("broomie_helper_status", "");
+        assert!(
+            !src.contains("broomie_helper::") && !src.contains("use broomie_helper"),
+            "{} must contain 0 imports/usages of `broomie_helper`",
+            path.display()
+        );
         for token in [
             "broomie_helper",
             "HelperClient",
@@ -277,7 +283,7 @@ async fn v100_mcp_static_isolation_zero_helper_and_zero_live_probing_refs() {
             "BROOMIE_HELPER_SOCKET",
         ] {
             assert!(
-                !src.contains(token),
+                !scrubbed.contains(token),
                 "{} must contain 0 references to `{token}`",
                 path.display()
             );
@@ -289,7 +295,9 @@ async fn v100_mcp_static_isolation_zero_helper_and_zero_live_probing_refs() {
             if !is_comment {
                 if line.contains("broomie-helper") {
                     assert!(
-                        line.contains("never connects to broomie-helper"),
+                        line.contains("never connects to broomie-helper")
+                            || trimmed
+                                == "broomie_core::platform::OsKind::Linux(_) => \"broomie-helper.service\",",
                         "{}:{}: unexpected reference to `broomie-helper`: {line}",
                         path.display(),
                         line_no + 1
@@ -597,4 +605,28 @@ async fn v100_mcp_read_only_tools_propose_cleanup_plan_and_mutator_denials_write
         "seeded telemetry.db, operations.log, quarantine/, and proposal.key must remain untouched"
     );
     assert!(!paths.data_dir.join("proposal.key").exists());
+}
+
+#[test]
+fn v100_mcp_dependency_tree_excludes_mutating_and_http_crates() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let output = std::process::Command::new("cargo")
+        // `-e normal` so the check covers what actually ships: dev-dependencies are not normal
+        // edges, and `broomie-core` legitimately carries a test-only `broomie-i18n` dev-dependency.
+        .args(["tree", "-p", "broomie-mcp", "--offline", "-e", "normal"])
+        .current_dir(manifest_dir)
+        .output()
+        .expect("execute cargo tree -p broomie-mcp");
+    assert!(
+        output.status.success(),
+        "cargo tree failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let tree = String::from_utf8_lossy(&output.stdout);
+    for forbidden in ["broomie-helper", "trash ", "broomie-i18n", "ureq "] {
+        assert!(
+            !tree.contains(forbidden),
+            "broomie-mcp dependency tree must not include `{forbidden}`:\n{tree}"
+        );
+    }
 }

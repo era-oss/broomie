@@ -2,13 +2,15 @@
 name = "broomie-i18n"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
-description = "Shared English and Vietnamese localization strings for broomie TUI and GUI"
+description = "Shared 7-language localization strings (EN, VI, JA, zh-CN, DE, FR, ES), CLDR plurals, and locale formatters for broomie CLI, TUI, and GUI"
 
 [lints]
 workspace = true
 
 [dependencies]
-serde = { workspace = true }
+broomie-platform = { workspace = true, default-features = false }
+chrono = { workspace = true }

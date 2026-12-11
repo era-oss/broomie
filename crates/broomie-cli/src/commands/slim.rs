@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use broomie_core::platform::{
     ElevationCredential, ElevationExecOutcome, ElevationPassword, ElevationRunner, ElevationTool,
-    OsKind, PlatformProfile, PrivilegeLevel, StandardPaths, SystemElevationRunner,
+    OsKind, PlatformProfile, PrivilegeLevel, StandardPaths,
 };
 use broomie_core::{
     CoreBackend, SlimCandidate, SlimExecutionOutcome, SlimExecutionPlan, build_slim_execution_plan,
@@ -16,12 +16,17 @@ use miette::{IntoDiagnostic, miette};
 use serde::{Deserialize, Serialize};
 
 use crate::cli::SlimArgs;
-use crate::commands::{ConfirmPolicy, PasswordPolicy};
-use crate::output::{format_bytes, pad_display, write_json};
+use crate::commands::{
+    ConfirmPolicy, ElevationAttempt, ElevationRetryConfig, ElevationRetryOutcome, PasswordPolicy,
+    execute_with_elevation_retries, os_kind_short, resolve_cwd_path,
+};
+use crate::output::{
+    CliExitError, cli_tr, cli_tr_fmt, cli_tr_plural_fmt, format_bytes, format_number, pad_display,
+    write_json,
+};
 
 const ELEVATION_TIMEOUT: Duration = Duration::from_secs(120);
 const ELEVATION_VALIDATE_TIMEOUT: Duration = Duration::from_secs(15);
-const MAX_AUTH_ATTEMPTS: usize = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SlimBinaryPlan {
@@ -201,40 +206,33 @@ pub(crate) fn build_bundle_plan(
     }
 }
 
-/// Runs `broomie slim [PATH] [--apply] [--dry-run] [--password-stdin] [-y] [--json]`.
-#[allow(dead_code)]
-pub async fn run_slim(
-    args: SlimArgs,
-    backend: &Arc<dyn CoreBackend>,
-    confirm: &ConfirmPolicy,
-    out: &mut dyn Write,
-) -> miette::Result<()> {
-    let runner: Arc<dyn ElevationRunner> = Arc::new(SystemElevationRunner);
-    run_slim_with_policies(
-        args,
-        backend,
-        confirm,
-        &PasswordPolicy::Interactive,
-        &runner,
-        out,
-    )
-    .await
-}
-
 /// Runs `broomie slim` with explicit confirmation, password, and elevation runner policies.
 pub async fn run_slim_with_policies(
     args: SlimArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     password_policy: &PasswordPolicy,
     runner: &Arc<dyn ElevationRunner>,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
-    run_slim_with_owner_override(args, backend, confirm, password_policy, runner, None, out).await
+    run_slim_with_owner_override(
+        args,
+        json,
+        backend,
+        confirm,
+        password_policy,
+        runner,
+        None,
+        out,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_slim_with_owner_override(
     args: SlimArgs,
+    json: bool,
     backend: &Arc<dyn CoreBackend>,
     confirm: &ConfirmPolicy,
     password_policy: &PasswordPolicy,
@@ -243,9 +241,9 @@ pub(crate) async fn run_slim_with_owner_override(
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     if args.password_stdin && !args.yes && args.apply && !args.dry_run {
-        return Err(miette!(
-            "--password-stdin requires -y/--yes because stdin is consumed for the password"
-        ));
+        return Err(
+            CliExitError::usage("usage_error", cli_tr("cli.common.pass_stdin_requires_y")).into(),
+        );
     }
 
     let profile = backend.profile();
@@ -262,22 +260,24 @@ pub(crate) async fn run_slim_with_owner_override(
             total_reclaimable_bytes: 0,
             plans: Vec::new(),
             results: Vec::new(),
-            message: Some(format!(
-                "Universal binary slimming is only supported on Apple Silicon (macOS arm64; current host: {:?} {}).",
-                profile.os, profile.arch
+            message: Some(cli_tr_fmt(
+                "cli.slim.unsupported_msg",
+                &[("os", os_kind_short(&profile.os)), ("arch", &profile.arch)],
             )),
         };
-        if args.json {
+        if json {
             return write_json(out, &output);
         }
         return write_slim_human(out, &output);
     }
 
+    let resolved_path = args.path.map(resolve_cwd_path).transpose()?;
+
     let (display_roots, scan_roots, single_bundle_filter): (
         Vec<PathBuf>,
         Vec<PathBuf>,
         Option<PathBuf>,
-    ) = match args.path {
+    ) = match resolved_path {
         Some(ref p) if p.extension().and_then(|e| e.to_str()) == Some("app") => {
             let parent = p
                 .parent()
@@ -348,10 +348,7 @@ pub(crate) async fn run_slim_with_owner_override(
 
     if !args.apply || args.dry_run {
         let message = if !supported {
-            Some(
-                "Host is not Apple Silicon (macOS arm64); showing read-only bundle inspection."
-                    .to_string(),
-            )
+            Some(cli_tr("cli.slim.readonly_msg").to_string())
         } else {
             None
         };
@@ -366,16 +363,14 @@ pub(crate) async fn run_slim_with_owner_override(
             results: Vec::new(),
             message,
         };
-        if args.json {
+        if json {
             return write_json(out, &output);
         }
         return write_slim_human(out, &output);
     }
 
     if !supported {
-        return Err(miette!(
-            "--apply requires an Apple Silicon (macOS arm64) host with `lipo` and `codesign`"
-        ));
+        return Err(miette!("{}", cli_tr("cli.slim.requires_arm64")));
     }
 
     if actionable.is_empty() {
@@ -388,9 +383,9 @@ pub(crate) async fn run_slim_with_owner_override(
             total_reclaimable_bytes: 0,
             plans: Vec::new(),
             results: Vec::new(),
-            message: Some("No actionable universal app bundles to slim.".to_string()),
+            message: Some(cli_tr("cli.slim.no_actionable").to_string()),
         };
-        if args.json {
+        if json {
             return write_json(out, &output);
         }
         return write_slim_human(out, &output);
@@ -400,17 +395,20 @@ pub(crate) async fn run_slim_with_owner_override(
 
     if !args.yes {
         let elev_note = if elevated_bundles > 0 {
-            format!(" ({elevated_bundles} root-owned bundle(s) require admin privileges)")
+            cli_tr_plural_fmt("cli.slim.elev_note", elevated_bundles, &[])
         } else {
             String::new()
         };
-        let prompt = format!(
-            "Proceed to slim {} universal app bundle(s) (~{} reclaimable) to arm64{elev_note}?",
+        let prompt = cli_tr_plural_fmt(
+            "cli.slim.confirm_prompt",
             actionable.len(),
-            format_bytes(total_reclaimable_bytes)
+            &[
+                ("bytes", &format_bytes(total_reclaimable_bytes)),
+                ("elev", &elev_note),
+            ],
         );
-        if !confirm.confirm_action(&prompt, "slim apply")? {
-            return Err(miette!("slim aborted by user"));
+        if !confirm.confirm_action(&prompt, cli_tr("cli.slim.confirm_action"))? {
+            return Err(CliExitError::cancelled(cli_tr("cli.slim.aborted")).into());
         }
     }
 
@@ -458,7 +456,7 @@ pub(crate) async fn run_slim_with_owner_override(
         message: None,
     };
 
-    if args.json {
+    if json {
         write_json(out, &output)?;
     } else {
         write_slim_human(out, &output)?;
@@ -466,8 +464,8 @@ pub(crate) async fn run_slim_with_owner_override(
 
     if !output.results.is_empty() && output.results.iter().all(|r| r.error.is_some()) {
         return Err(miette!(
-            "slim failed for all {} attempted app bundle(s)",
-            output.results.len()
+            "{}",
+            cli_tr_plural_fmt("cli.slim.failed_all", output.results.len(), &[])
         ));
     }
 
@@ -495,94 +493,67 @@ async fn acquire_slim_credential(
     password_stdin_flag: bool,
     elevated_bundles: usize,
 ) -> miette::Result<ElevationCredential> {
-    if !profile.supports_password_elevation() {
-        let mut err = std::io::stderr();
-        if writeln!(
-            err,
-            "Requesting administrator privileges via system prompt for {elevated_bundles} root-owned bundle(s)..."
-        )
-        .is_err()
-        {
-            // Non-fatal stderr notice failure; proceed with native elevation prompt.
-        }
-        return Ok(ElevationCredential::NativePrompt);
-    }
-
-    if password_stdin_flag {
-        let stdin_policy = match password_policy {
-            PasswordPolicy::Interactive => PasswordPolicy::Stdin,
-            other => other.clone(),
-        };
-        let pwd = stdin_policy.read_stdin_password()?;
-        return match validate_slim_password(runner, &pwd).await? {
-            ElevationExecOutcome::Succeeded => Ok(ElevationCredential::Password(pwd)),
-            ElevationExecOutcome::AuthFailed(msg) | ElevationExecOutcome::Failed(msg) => {
-                Err(miette!("elevation authentication failed: {msg}"))
-            }
-        };
-    }
-
-    let runner_probe = Arc::clone(runner);
-    let runner_pwless =
+    let runner_pwless = if profile.supports_password_elevation() && !password_stdin_flag {
+        let runner_probe = Arc::clone(runner);
         tokio::task::spawn_blocking(move || runner_probe.has_cached_or_nopasswd_sudo())
             .await
-            .into_diagnostic()?;
-    if runner_pwless || backend.has_passwordless_elevation() {
-        let empty_pwd = ElevationPassword::new(String::new());
-        match validate_slim_password(runner, &empty_pwd).await? {
-            ElevationExecOutcome::Succeeded => {
-                return Ok(ElevationCredential::Password(empty_pwd));
-            }
-            ElevationExecOutcome::AuthFailed(_) => {
-                // Cached/passwordless sudo unavailable or expired; fall through to interactive prompt.
-            }
-            ElevationExecOutcome::Failed(msg) => {
-                return Err(miette!("elevation authentication failed: {msg}"));
-            }
-        }
-    }
+            .into_diagnostic()?
+            || backend.has_passwordless_elevation()
+    } else {
+        false
+    };
 
-    if password_policy.is_interactive() {
-        let prompt =
-            format!("[sudo] Admin password for slimming {elevated_bundles} root-owned bundle(s): ");
-        for attempt in 0..MAX_AUTH_ATTEMPTS {
-            let policy = password_policy.clone();
-            let prompt_owned = prompt.clone();
-            let pwd = tokio::task::spawn_blocking(move || policy.prompt_password(&prompt_owned))
-                .await
-                .into_diagnostic()??;
-
-            match validate_slim_password(runner, &pwd).await? {
-                ElevationExecOutcome::Succeeded => {
-                    return Ok(ElevationCredential::Password(pwd));
-                }
-                ElevationExecOutcome::AuthFailed(msg) => {
-                    if attempt + 1 < MAX_AUTH_ATTEMPTS {
-                        let mut err = std::io::stderr();
-                        if writeln!(err, "Authentication failed ({msg}); please try again.")
-                            .is_err()
-                        {
-                            // Non-fatal stderr notice failure; continue retry loop.
+    let native_notice = cli_tr_plural_fmt("cli.slim.native_notice", elevated_bundles, &[]);
+    let interactive_prompt = cli_tr_plural_fmt("cli.slim.sudo_prompt", elevated_bundles, &[]);
+    let outcome = execute_with_elevation_retries(
+        ElevationRetryConfig {
+            profile,
+            password_policy,
+            password_stdin: password_stdin_flag,
+            passwordless_available: runner_pwless,
+            native_notice: Some(&native_notice),
+            interactive_prompt: &interactive_prompt,
+        },
+        |credential| {
+            let runner = Arc::clone(runner);
+            async move {
+                match credential {
+                    ElevationCredential::NativePrompt => {
+                        Ok(ElevationAttempt::Done(ElevationCredential::NativePrompt))
+                    }
+                    ElevationCredential::Password(pwd) => {
+                        match validate_slim_password(&runner, &pwd).await? {
+                            ElevationExecOutcome::Succeeded => {
+                                Ok(ElevationAttempt::Done(ElevationCredential::Password(pwd)))
+                            }
+                            ElevationExecOutcome::AuthFailed(msg) => {
+                                Ok(ElevationAttempt::AuthFailed(msg))
+                            }
+                            ElevationExecOutcome::Failed(msg) => {
+                                Ok(ElevationAttempt::Failed(miette!(
+                                    "{}",
+                                    cli_tr_fmt(
+                                        "cli.mod.elevation_auth_failed",
+                                        &[("reason", &msg)],
+                                    )
+                                )))
+                            }
                         }
-                    } else {
-                        return Err(miette!(
-                            "elevation authentication failed after {MAX_AUTH_ATTEMPTS} attempts: {msg}"
-                        ));
                     }
                 }
-                ElevationExecOutcome::Failed(msg) => {
-                    return Err(miette!("elevation authentication failed: {msg}"));
-                }
             }
-        }
-        return Err(miette!(
-            "elevation authentication failed after {MAX_AUTH_ATTEMPTS} attempts"
-        ));
-    }
+        },
+    )
+    .await?;
 
-    Err(miette!(
-        "slim --apply on {elevated_bundles} root-owned bundle(s) requires administrator privileges; run in an interactive terminal or use --password-stdin -y"
-    ))
+    match outcome {
+        ElevationRetryOutcome::Completed(cred) => Ok(cred),
+        ElevationRetryOutcome::NonInteractive => Err(CliExitError::usage(
+            "usage_error",
+            cli_tr_plural_fmt("cli.slim.requires_admin", elevated_bundles, &[]),
+        )
+        .into()),
+    }
 }
 
 fn run_step_command(program: &str, args: &[String], step_label: &str) -> Result<(), String> {
@@ -591,12 +562,18 @@ fn run_step_command(program: &str, args: &[String], step_label: &str) -> Result<
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
             if stderr.is_empty() {
-                Err(format!("{step_label} exited with status {}", out.status))
+                Err(cli_tr_fmt(
+                    "cli.slim.step_exit_err",
+                    &[("step", step_label), ("status", &out.status.to_string())],
+                ))
             } else {
                 Err(stderr)
             }
         }
-        Err(err) => Err(format!("failed to execute {step_label}: {err}")),
+        Err(err) => Err(cli_tr_fmt(
+            "cli.slim.step_exec_err",
+            &[("step", step_label), ("error", &err.to_string())],
+        )),
     }
 }
 
@@ -668,11 +645,7 @@ fn execute_elevated_bundle_slim(
     credential: Option<&ElevationCredential>,
 ) -> SlimBundleResult {
     let Some(ref elev_plan) = plan.execution_plan.elevation_plan else {
-        return failed_result(
-            plan,
-            0,
-            "root-owned bundle requires elevation, but no ElevationPlan could be built".to_string(),
-        );
+        return failed_result(plan, 0, cli_tr("cli.slim.no_elev_plan").to_string());
     };
     let cred = credential.unwrap_or(&ElevationCredential::NativePrompt);
     match runner.execute(elev_plan, cred, ELEVATION_TIMEOUT, &|| false) {
@@ -689,31 +662,52 @@ fn execute_elevated_bundle_slim(
             status: "Slimmed".to_string(),
             error: None,
         },
-        ElevationExecOutcome::AuthFailed(msg) => {
-            failed_result(plan, 0, format!("elevation authentication failed: {msg}"))
-        }
+        ElevationExecOutcome::AuthFailed(msg) => failed_result(
+            plan,
+            0,
+            cli_tr_fmt("cli.mod.elevation_auth_failed", &[("reason", &msg)]),
+        ),
         ElevationExecOutcome::Failed(msg) => failed_result(plan, 0, msg),
+    }
+}
+
+fn slim_status_human_label(status: &str) -> &str {
+    match status {
+        "Slimmed" => cli_tr("cli.slim.res_slimmed"),
+        "RolledBack" => cli_tr("cli.slim.res_rolled_back"),
+        "Failed" => cli_tr("cli.slim.res_failed"),
+        other => other,
     }
 }
 
 pub(crate) fn write_slim_human(out: &mut dyn Write, output: &SlimOutput) -> miette::Result<()> {
     writeln!(
         out,
-        "Universal Binary Slimmer (supported: {}, dry-run: {}, candidates: {}, reclaimable: {})",
-        output.supported,
-        output.dry_run,
-        output.candidates.len(),
-        format_bytes(output.total_reclaimable_bytes)
+        "{}",
+        cli_tr_fmt(
+            "cli.slim.header",
+            &[
+                ("supported", &output.supported.to_string()),
+                ("dry", &output.dry_run.to_string()),
+                ("candidates", &format_number(output.candidates.len())),
+                ("reclaimable", &format_bytes(output.total_reclaimable_bytes)),
+            ],
+        )
     )
     .into_diagnostic()?;
 
     if let Some(ref msg) = output.message {
-        writeln!(out, "  Note: {msg}").into_diagnostic()?;
+        writeln!(
+            out,
+            "{}",
+            cli_tr_fmt("cli.slim.note_line", &[("note", msg)])
+        )
+        .into_diagnostic()?;
     }
 
     if output.candidates.is_empty() {
         if output.supported {
-            writeln!(out, "(no universal arm64+x86_64 app bundles detected)").into_diagnostic()?;
+            writeln!(out, "{}", cli_tr("cli.slim.empty")).into_diagnostic()?;
         }
         return Ok(());
     }
@@ -721,42 +715,51 @@ pub(crate) fn write_slim_human(out: &mut dyn Write, output: &SlimOutput) -> miet
     writeln!(out).into_diagnostic()?;
     writeln!(
         out,
-        "{:<24} {:>10}  {:>4}  {:<10}  BUNDLE",
-        "APP", "RECLAIM", "BINS", "STATUS"
+        "{} {:>10}  {:>4}  {}  {}",
+        pad_display(cli_tr("cli.slim.col_app"), 24),
+        cli_tr("cli.slim.col_reclaim"),
+        cli_tr("cli.slim.col_bins"),
+        pad_display(cli_tr("cli.slim.col_status"), 10),
+        cli_tr("cli.slim.col_bundle"),
     )
     .into_diagnostic()?;
     for c in &output.candidates {
         let status = if c.skipped_reason.is_some() {
-            "Skipped"
+            cli_tr("cli.slim.status_skipped")
         } else {
-            "Actionable"
+            cli_tr("cli.slim.status_actionable")
         };
         writeln!(
             out,
-            "{} {:>10}  {:>4}  {:<10}  {}",
+            "{} {:>10}  {:>4}  {}  {}",
             pad_display(&c.app_name, 24),
             format_bytes(c.reclaimable_bytes),
             c.binary_paths.len(),
-            status,
+            pad_display(status, 10),
             c.bundle_path.display()
         )
         .into_diagnostic()?;
         if let Some(ref reason) = c.skipped_reason {
-            writeln!(out, "  Skip Reason: {reason}").into_diagnostic()?;
+            writeln!(
+                out,
+                "{}",
+                cli_tr_fmt("cli.slim.skip_reason", &[("reason", reason)])
+            )
+            .into_diagnostic()?;
         }
     }
 
     if !output.plans.is_empty() {
         writeln!(out).into_diagnostic()?;
         let heading = if output.dry_run {
-            "== Planned Commands (dry-run preview) =="
+            cli_tr("cli.slim.planned_heading")
         } else {
-            "== Hardened Slimming Pipeline =="
+            cli_tr("cli.slim.pipeline_heading")
         };
         writeln!(out, "{heading}").into_diagnostic()?;
         for plan in &output.plans {
             let elev_tag = if plan.requires_elevation {
-                " [Admin Required]"
+                cli_tr("cli.optimize.admin_tag")
             } else {
                 ""
             };
@@ -783,25 +786,31 @@ pub(crate) fn write_slim_human(out: &mut dyn Write, output: &SlimOutput) -> miet
 
     if !output.results.is_empty() {
         writeln!(out).into_diagnostic()?;
-        writeln!(out, "== Slim Results ==").into_diagnostic()?;
+        writeln!(out, "{}", cli_tr("cli.slim.results_heading")).into_diagnostic()?;
         for res in &output.results {
             let err_suffix = res
                 .error
                 .as_deref()
                 .map(|e| format!(" ({e})"))
                 .unwrap_or_default();
+            let bins_str = cli_tr_plural_fmt("cli.unit.binaries", res.binaries_slimmed, &[]);
             writeln!(
                 out,
-                "  [{}] {} ({} binaries, codesign_verified={}, rolled_back={}, backup_trashed={}, backup={}): {}{}",
-                res.status,
-                res.app_name,
-                res.binaries_slimmed,
-                res.codesign_verified,
-                res.rolled_back,
-                res.backup_trashed,
-                res.backup_path.display(),
-                res.bundle_path.display(),
-                err_suffix
+                "{}",
+                cli_tr_fmt(
+                    "cli.slim.result_line",
+                    &[
+                        ("status", slim_status_human_label(&res.status)),
+                        ("app", &res.app_name),
+                        ("bins", &bins_str),
+                        ("verified", &res.codesign_verified.to_string()),
+                        ("rb", &res.rolled_back.to_string()),
+                        ("trashed", &res.backup_trashed.to_string()),
+                        ("backup", &res.backup_path.display().to_string()),
+                        ("bundle", &res.bundle_path.display().to_string()),
+                        ("err", &err_suffix),
+                    ],
+                )
             )
             .into_diagnostic()?;
         }

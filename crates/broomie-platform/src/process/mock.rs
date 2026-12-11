@@ -172,7 +172,8 @@ impl MockProcessBackend {
             .recorded_signals
             .push(RecordedSignal::Pid { pid, signal });
         if signal == SignalKind::SigKill
-            || (signal == SignalKind::SigTerm && !state.stubborn_pids.contains(&pid))
+            || (matches!(signal, SignalKind::SigTerm | SignalKind::SigInt)
+                && !state.stubborn_pids.contains(&pid))
         {
             state.dead_pids.insert(pid);
         } else if signal == SignalKind::SigStop {
@@ -295,7 +296,10 @@ impl ProcessSignaler for MockProcessBackend {
         state
             .recorded_signals
             .push(RecordedSignal::Pgid { pgid, signal });
-        if matches!(signal, SignalKind::SigTerm | SignalKind::SigKill) {
+        if matches!(
+            signal,
+            SignalKind::SigTerm | SignalKind::SigInt | SignalKind::SigKill
+        ) {
             for pid in matching_pids {
                 if signal == SignalKind::SigKill || !state.stubborn_pids.contains(&pid) {
                     state.dead_pids.insert(pid);

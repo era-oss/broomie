@@ -790,7 +790,7 @@ async fn disk_refresh_populates_hidden_space_insights_and_uninstall_refs_emit_to
     assert!(state.toasts.iter().any(|t| {
         t.level == GuiToastLevel::Info
             && t.message.contains("GhostApp")
-            && t.message.contains("1 config reference(s)")
+            && t.message.contains("1 config reference")
     }));
 
     // End-to-end UninstallApp through MockCoreBackend triggers UninstallConfigRefsReady.
@@ -2458,10 +2458,7 @@ mod rune_headless_tests {
         rt.pointer_down(tx, ty);
         rt.pointer_up(tx, ty);
         rt.frame(0.0);
-        assert_eq!(
-            rt.state.status_message,
-            "Ready to trash 1 media duplicate(s)"
-        );
+        assert_eq!(rt.state.status_message, "Ready to trash 1 media duplicate");
     }
 
     #[tokio::test]
@@ -2499,9 +2496,9 @@ mod rune_headless_tests {
             "expected Sentinel status in labels: {labels:?}"
         );
         assert!(
-            labels.iter().any(|l| l.contains("Slack")
-                && l.contains("2 remnant(s)")
-                && l.contains("18.0 MiB")),
+            labels
+                .iter()
+                .any(|l| l.contains("Slack") && l.contains("2 remnants") && l.contains("18.0 MiB")),
             "expected Sentinel event details in labels: {labels:?}"
         );
 
@@ -7597,7 +7594,7 @@ fn headless_uninstall_system_app_warning_and_leftover_review_modal() {
     rt.frame(0.0);
     assert!(rt.state.confirm_modal.is_none());
     assert!(rt.state.uninstall_review.is_none());
-    assert!(rt.state.status_message.contains("1 leftover item(s)"));
+    assert!(rt.state.status_message.contains("1 leftover item"));
 }
 
 #[tokio::test]
@@ -9666,6 +9663,7 @@ async fn gui_btrfs_volume_breakdown_and_optimize_inspector_cross_platform() {
         }),
         reconciliation: None,
         notes: Vec::new(),
+        ..Default::default()
     });
     state.section = GuiSection::Disk;
 
@@ -9858,6 +9856,7 @@ fn gui_state_btrfs_audit_and_optimize_metadata_cross_platform() {
             }),
             reconciliation: None,
             notes: Vec::new(),
+            ..Default::default()
         },
     )));
     let vb = state
@@ -10063,20 +10062,26 @@ fn headless_update_available_popup_lifecycle_external_pkg_and_settings_controls(
     assert!(rt.find("update-popup-open-release-btn").is_some());
     assert!(rt.find("update-popup-update-btn").is_some());
 
-    // 2. Clicking Update Now when idle closes update-available-modal and starts update immediately
-    //    (zero double-modal friction); when background work is active it opens the Force confirm modal.
+    // 2. Clicking Download & Restart when idle keeps update-available-modal open with inline progress bar
+    //    + Cancel + channel selector; when background work is active it opens the Force confirm modal.
+    assert!(rt.find("update-popup-channel-seg").is_some());
     let (ux, uy) = rt.find("update-popup-update-btn").expect("update btn");
     rt.pointer_down(ux, uy);
     rt.pointer_up(ux, uy);
     rt.frame(0.0);
-    assert!(rt.state.update_available_modal.is_none());
+    assert!(rt.state.update_available_modal.is_some());
+    assert!(rt.state.auto_restart_after_update);
     assert!(rt.find("confirm-modal").is_none());
     assert!(rt.state.update_applying);
+    assert!(rt.find("update-popup-progress-bar").is_some());
+    assert!(rt.find("update-popup-cancel-btn").is_some());
     assert!(rt.find("bottom-progress-bar").is_some());
     assert!(rt.find("update-applying-strip").is_none());
     rt.update(|s, _| {
         s.update_applying = false;
+        s.auto_restart_after_update = false;
         s.update_progress = None;
+        s.update_available_modal = None;
     });
     rt.frame(0.0);
 
@@ -10278,6 +10283,7 @@ fn v11_space_lens_four_views_sticky_dock_gating_and_media_dupes_render_cleanly()
                 ..Default::default()
             }),
             notes: Vec::new(),
+            ..Default::default()
         },
     )));
 

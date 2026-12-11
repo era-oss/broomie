@@ -9,6 +9,7 @@ pub mod fs_util;
 pub mod privacy;
 pub mod registry;
 pub mod rule_engine;
+mod simple_regex;
 pub mod system;
 pub mod traits;
 pub mod winapp2;
@@ -16,9 +17,9 @@ pub mod wipe_free;
 
 pub use browser::{PROTECTED_SW_DOMAINS, ServiceWorkerCacheCleaner, is_protected_sw_origin};
 pub use cleanerml::{
-    CleanerMlImportReport, CommunityRulePackManifest, import_cleanerml_xml,
-    install_validated_rule_toml, install_validated_winapp2_pack, lint_rule_definition,
-    validate_community_rule_toml, verify_sha256_bytes,
+    CleanerMlImportReport, CommunityRulePackManifest, VerifiedCommunityRulePack,
+    import_cleanerml_xml, install_validated_rule_toml, install_validated_winapp2_pack,
+    lint_rule_definition, validate_community_rule_toml, verify_sha256_bytes,
 };
 pub use cloud::{
     CloudDehydrationCleaner, CloudProviderSummary, CloudStorageSummary,
@@ -34,8 +35,12 @@ pub use dev::agent_storage::{
     scan_agent_storage_with_inspector, scan_agent_storage_with_root,
 };
 pub use dev::ai_models::{
-    AiModelDuplicateCluster, AiModelEntry, AiModelInventory, AiModelRoots, AiModelRuntime,
-    extract_quant_hint, is_weight_filename, scan_ai_models, scan_ai_models_with_roots,
+    AiModelDuplicateCluster, AiModelEntry, AiModelInventory, AiModelReflinkDedupeReport,
+    AiModelReflinkOutcome, AiModelReflinkStatus, AiModelRoots, AiModelRuntime, AiModelsCleaner,
+    VectorDbFootprint, VectorDbInventory, VectorDbKind, VectorDbRoots, blake3_bytes_hex,
+    blake3_file_hex, dedupe_ai_model_weights_reflink, extract_quant_hint, is_weight_filename,
+    scan_ai_models, scan_ai_models_with_roots, scan_vector_dbs, scan_vector_dbs_with_roots,
+    vector_db_safe_cache_clean_items,
 };
 pub use dev::android_gradle::{
     AndroidGradleEntry, AndroidGradleInventory, AndroidGradleKind, android_gradle_to_clean_items,
@@ -47,26 +52,37 @@ pub use dev::docker::{
     classify_agent_sandbox_tag, parse_buildx_builders, parse_docker_images_json,
     parse_docker_volumes_json, probe_container_inventory,
 };
+pub use dev::gguf::{
+    GgufError, GgufMetadata, GgufVramAssessment, HostMemoryBudget, RedundantQuantEntry,
+    RedundantQuantGroup, VramFitStatus, VramFootprintEstimate, assess_gguf_file,
+    assess_gguf_inventory, classify_gguf_vram_fit, detect_redundant_quantizations,
+    estimate_gguf_vram_footprint, is_gguf_file, normalize_base_model_key, parse_gguf_bytes,
+    parse_gguf_header,
+};
 pub use dev::git_hygiene::{
-    GitHygieneReport, GitOptimizeSummary, GitRepoBloatInfo, GitRepoOptimizeOutcome,
-    GitRepoOptimizePreset, GitRepoOptimizeRequest, GitWorktreeInfo, find_active_git_pids_for_path,
-    git_worktree_to_clean_item, git_worktrees_to_clean_items,
+    GitHygieneCleaner, GitHygieneReport, GitOptimizeSummary, GitRepoBloatInfo,
+    GitRepoOptimizeOutcome, GitRepoOptimizePreset, GitRepoOptimizeRequest, GitWorktreeInfo,
+    find_active_git_pids_for_path, git_worktree_to_clean_item, git_worktrees_to_clean_items,
     git_worktrees_to_selected_clean_items, has_git_lock_markers, inspect_single_git_repo,
     plan_git_repo_optimize_commands, scan_git_hygiene, scan_git_hygiene_with_home,
     scan_git_hygiene_with_processes,
 };
-pub use dev::jvm_mobile::{SimulatorDeviceInfo, parse_simulator_device_plist};
+pub use dev::jvm_mobile::{
+    SimulatorDeviceInfo, SimulatorRuntimeInfo, build_coresimulator_unavailable_runtime_items,
+    parse_simctl_runtime_list_json, parse_simulator_device_plist,
+};
 pub use dev::rust::{
     CargoSweepCandidate, DEFAULT_CARGO_SWEEP_MAX_AGE_DAYS, cargo_sweep_items_for_target,
     cargo_sweep_items_for_target_with_cancel, scan_cargo_sweep_candidates,
 };
 pub use dev::toolchains::{
-    ToolchainInventory, ToolchainStoreEntry, ToolchainStoreKind, scan_toolchains_inventory,
-    scan_toolchains_inventory_with_extra_nix,
+    NixGcRootPin, NixGcRootPinKind, NixGcRootPinReport, ToolchainInventory, ToolchainStoreEntry,
+    ToolchainStoreKind, ToolchainsCleaner, scan_nix_gcroot_pins, scan_nix_gcroot_pins_with_roots,
+    scan_toolchains_inventory, scan_toolchains_inventory_with_extra_nix,
 };
 pub use dev::vm_compact::{
-    VmCompactionPlan, VmDiskEntry, VmDiskImage, VmDiskInventory, VmDiskKind, VmDiskRuntime,
-    discover_vm_disk_images, parse_wslconfig_sparse_vhd, scan_vm_disk_inventory,
+    VmCompactCleaner, VmCompactionPlan, VmDiskEntry, VmDiskImage, VmDiskInventory, VmDiskKind,
+    VmDiskRuntime, discover_vm_disk_images, parse_wslconfig_sparse_vhd, scan_vm_disk_inventory,
 };
 pub use dev::xcode::{
     XcodeArtifactEntry, XcodeArtifactKind, XcodeInventory, scan_xcode_inventory,
@@ -82,16 +98,26 @@ pub use fs_util::{
     parse_systemd_service_working_dirs,
 };
 pub use privacy::{
-    BrowserPrivacyCleaner, DomainStorageEntry, SUGGESTED_LOGIN_DOMAINS, SqliteVacuumCleaner,
-    execute_sqlite_domain_prune, execute_sqlite_vacuum, inspect_browser_domain_storage,
-    inspect_browser_domain_storage_with_cancel,
+    BrowserPrivacyCleaner, DomainStorageEntry, OsTracesCleaner, SUGGESTED_LOGIN_DOMAINS,
+    SqliteVacuumCleaner, execute_sqlite_domain_prune, execute_sqlite_vacuum,
+    inspect_browser_domain_storage, inspect_browser_domain_storage_with_cancel,
 };
 pub use registry::CleanerRegistry;
-pub use rule_engine::{RuleCleaner, RuleDefinition, RuleTarget, load_rules};
+pub use rule_engine::{
+    RuleCleanMethod, RuleCleaner, RuleDefinition, RuleTarget, execute_safe_truncate, load_rules,
+};
 pub use system::{
-    DEFAULT_MIN_ATTACHMENT_AGE_DAYS, DEFAULT_MIN_ATTACHMENT_BYTES, MailAttachmentsCleaner,
-    WinSxSComponentStoreInfo, parse_dism_component_store_output, probe_winsxs_component_store,
-    scan_external_volume, scan_heavy_attachments_in,
+    CreativeStudioCleaner, CrictlImageInfo, DEFAULT_MIN_ATTACHMENT_AGE_DAYS,
+    DEFAULT_MIN_ATTACHMENT_BYTES, GamingSandboxesCleaner, IncusImageInfo, K8sHomelabCleaner,
+    MailAttachmentsCleaner, SteamCompatdataEntry, SteamCompatdataGuardStatus, SteamGamingInventory,
+    WinSxSComponentStoreInfo, collect_linux_extra_distro_candidates_with,
+    collect_macports_candidates_in, collect_scoop_old_version_candidates,
+    collect_windows_patchcache_candidate, is_rotated_log_filename, parse_crictl_images_json,
+    parse_dism_component_store_output, parse_incus_images_json, probe_winsxs_component_store,
+    scan_arr_logs_and_backups, scan_disabled_snap_revisions, scan_external_volume,
+    scan_heavy_attachments_in, scan_home_assistant_recorder_dbs, scan_ios_mobilesync_backups,
+    scan_rotated_proxy_logs_in, scan_steam_gaming_inventory_with_roots,
+    scan_uninstalled_flatpak_app_orphans,
 };
 pub use traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, CleanerProgress,

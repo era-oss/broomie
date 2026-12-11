@@ -12,12 +12,13 @@ use tracing::Instrument as _;
 use crate::browser::ServiceWorkerCacheCleaner;
 use crate::cloud::CloudDehydrationCleaner;
 use crate::dev::{
-    AgentStorageCleaner, AiDevCleaner, DockerDevCleaner, GoDevCleaner, HomeProjectScanner,
-    JvmMobileDevCleaner, MiseDevCleaner, NodeDevCleaner, OtherLangsDevCleaner, PythonDevCleaner,
-    RustDevCleaner, SdkRetentionCleaner,
+    AgentStorageCleaner, AiDevCleaner, AiModelsCleaner, DockerDevCleaner, GitHygieneCleaner,
+    GoDevCleaner, HomeProjectScanner, JvmMobileDevCleaner, MiseDevCleaner, NodeDevCleaner,
+    OtherLangsDevCleaner, PythonDevCleaner, RustDevCleaner, SdkRetentionCleaner, ToolchainsCleaner,
+    VmCompactCleaner,
 };
 use crate::error::CleanerError;
-use crate::privacy::{BrowserPrivacyCleaner, SqliteVacuumCleaner};
+use crate::privacy::{BrowserPrivacyCleaner, OsTracesCleaner, SqliteVacuumCleaner};
 use crate::rule_engine::{RuleCleaner, load_rules};
 #[cfg(target_os = "linux")]
 use crate::system::LinuxSystemCleaner;
@@ -25,7 +26,10 @@ use crate::system::LinuxSystemCleaner;
 use crate::system::MacosSystemCleaner;
 #[cfg(target_os = "windows")]
 use crate::system::WindowsSystemCleaner;
-use crate::system::{CommonSystemCleaner, InstallerCleaner, MailAttachmentsCleaner};
+use crate::system::{
+    CommonSystemCleaner, CreativeStudioCleaner, GamingSandboxesCleaner, InstallerCleaner,
+    K8sHomelabCleaner, MailAttachmentsCleaner,
+};
 use crate::traits::{CleanItem, CleanMethod, CleanerModule, ScanContext, ScanFilter};
 
 /// Registry of built-in and rule-driven [`CleanerModule`] implementations.
@@ -52,6 +56,12 @@ impl CleanerRegistry {
     pub fn with_builtins(paths: &StandardPaths) -> Result<Self, CleanerError> {
         let mut registry = Self::new();
 
+        // Gaming/sandboxes, Creative Studio, and K8s/Homelab cleaners run before generic
+        // CommonSystemCleaner so save-protected Steam compatdata & specialized caches win dedup.
+        registry.register(Arc::new(GamingSandboxesCleaner));
+        registry.register(Arc::new(CreativeStudioCleaner));
+        registry.register(Arc::new(K8sHomelabCleaner));
+
         // System cleaners (compile-time OS gating + runtime PlatformProfile filtering).
         registry.register(Arc::new(CommonSystemCleaner));
         registry.register(Arc::new(InstallerCleaner));
@@ -74,15 +84,20 @@ impl CleanerRegistry {
         registry.register(Arc::new(MiseDevCleaner));
         registry.register(Arc::new(OtherLangsDevCleaner));
         registry.register(Arc::new(AiDevCleaner));
+        registry.register(Arc::new(AiModelsCleaner));
         registry.register(Arc::new(SdkRetentionCleaner));
+        registry.register(Arc::new(ToolchainsCleaner));
+        registry.register(Arc::new(VmCompactCleaner));
 
-        // Single-pass $HOME project artifact scanner.
+        // Single-pass $HOME project artifact scanner and Git worktree hygiene scanner.
         registry.register(Arc::new(HomeProjectScanner::new()));
+        registry.register(Arc::new(GitHygieneCleaner));
 
         // Privacy & SQLite maintenance cleaners.
         registry.register(Arc::new(SqliteVacuumCleaner));
         registry.register(Arc::new(BrowserPrivacyCleaner));
         registry.register(Arc::new(ServiceWorkerCacheCleaner));
+        registry.register(Arc::new(OsTracesCleaner));
 
         // Specialized AI coding agent storage, SQLite VACUUM, and revision/checkpoint pruner
         // (registered before RuleCleaner so age-gated FileDelete paths win deduplication).

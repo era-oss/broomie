@@ -16,12 +16,16 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  CARGO_DIST_VERSION: "0.34.0"
+  CARGO_DIST_SH_SHA256: "abb014a8486f08a3c2d9dd8bbf2c646c62fab61b1f1c9ff5bf2811ab305d17b1"
 
 jobs:
   check:
-    name: Format, Clippy & Test (${{ matrix.os }})
+    name: Format, Lint, Audit & Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 55
+    # Windows needs ~50 min for clippy + build + tests alone (the MSVC link steps dominate), and
+    # that left no room for the headless GUI tests inside the old 55-minute budget.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -31,14 +35,16 @@ jobs:
         if: runner.os == 'Windows'
         run: git config --global core.autocrlf false
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt, clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Install Linux system dependencies for rune and arboard
         if: runner.os == 'Linux'
@@ -53,29 +59,58 @@ jobs:
             libxcb-shape0-dev \
             libxcb-xfixes0-dev \
             libfontconfig1-dev \
+            libxkbcommon-x11-0 \
             pkg-config
 
-      - name: Check formatting
-        run: cargo fmt --all -- --check
+      - name: Check Rust formatting (workspace + fuzz)
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path fuzz/Cargo.toml -- --check
 
-      - name: Install typos-cli (Linux)
-        if: runner.os == 'Linux'
-        uses: taiki-e/install-action@v2
+      # `install-action` unpacks a .zip on Windows and needs `unzip` on PATH; the hosted image
+      # intermittently ships without it, which fails the whole job at the tool-install step.
+      - name: Ensure unzip is available (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command unzip -ErrorAction SilentlyContinue)) {
+            $zip = Join-Path $env:RUNNER_TEMP 'unzip.zip'
+            Invoke-WebRequest -Uri 'https://github.com/StefanScherer/unzip/releases/download/v6.0/unzip-6.0-win32.zip' -OutFile $zip
+            Expand-Archive -Path $zip -DestinationPath (Split-Path $env:RUNNER_TEMP) -Force
+            Add-Content -Path $env:GITHUB_PATH -Value (Split-Path $env:RUNNER_TEMP)
+          }
+
+      - name: Install taplo
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+        with:
+          tool: taplo
+
+      - name: Check TOML formatting (every tracked TOML file)
+        shell: bash
+        run: |
+          git ls-files -z '*.toml' | xargs -0 taplo format --check
+
+      - name: Install typos-cli
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: typos-cli
 
-      - name: Check typos (Linux)
-        if: runner.os == 'Linux'
+      - name: Check typos
         run: typos
 
-      - name: Clippy (all targets)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy (workspace, headless GUI, fuzz)
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p broomie-gui --no-default-features --all-targets -- -D warnings
+          cargo clippy --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
 
-      - name: Clippy headless GUI (--no-default-features)
-        run: cargo clippy -p broomie-gui --no-default-features --all-targets -- -D warnings
+      - name: Build (workspace + headless GUI)
+        run: |
+          cargo build --workspace --locked
+          cargo build -p broomie-gui --no-default-features --locked
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: cargo-nextest
 
@@ -85,15 +120,35 @@ jobs:
       - name: Run headless GUI tests (--no-default-features)
         run: cargo nextest run -p broomie-gui --no-default-features --locked --profile ci
 
-      - name: Install cargo-deny (Linux)
-        if: runner.os == 'Linux'
-        uses: taiki-e/install-action@v2
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: cargo-deny
 
-      - name: Check cargo-deny (Linux)
-        if: runner.os == 'Linux'
+      - name: Check cargo-deny
         run: cargo deny check
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+        with:
+          tool: cargo-audit
+
+      - name: Run cargo-audit (all OSes)
+        run: |
+          cargo audit update-db
+          cargo audit --no-fetch
+
+      - name: Run supply chain audit script (Linux)
+        if: runner.os == 'Linux'
+        run: bash scripts/audit/supply_chain_audit.sh
+
+      - name: Install cargo-machete
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+        with:
+          tool: cargo-machete
+
+      - name: Check unused dependencies with cargo-machete
+        run: cargo machete
 
       - name: Run v1.0.0 GA audit suites (Linux)
         if: runner.os == 'Linux'
@@ -102,47 +157,144 @@ jobs:
           cargo test --locked -p broomie-cli --test v100_packaging_and_docs_audit
           cargo test --locked -p broomie-core --test v100_supply_chain_audit
 
-      - name: Validate packaging manifests & shell scripts (Linux)
-        if: runner.os == 'Linux'
+  gui-smoke:
+    name: Linux Xvfb GUI Binary Smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install Linux GUI and Xvfb dependencies
         run: |
-          python3 scripts/release/update_packaging_manifests.py --check
-          bash -n scripts/audit/supply_chain_audit.sh scripts/bench/run_v100_benchmarks.sh scripts/release/package-linux-appimage.sh scripts/release/package-macos-dmg.sh
-          sh -n scripts/install.sh
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libfontconfig1-dev \
+            pkg-config \
+            xvfb \
+            xauth \
+            dbus-x11 \
+            libvulkan1 \
+            libxkbcommon-x11-0 \
+            mesa-vulkan-drivers \
+            libgl1-mesa-dri
+
+      - name: Build broomie-gui binary and run the smoke
+        run: bash scripts/audit/gui_smoke.sh
+
+  packaging-smoke:
+    name: Packaging Manifests, Scripts & .deb/.rpm Smoke
+    runs-on: ubuntu-latest
+    # Two packaging routes each need a full `--release` build of the workspace (the `rune` GUI
+    # dominates: ~18 min per build on a cold runner), plus the spec/packaging checks.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install packaging validation & Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            debhelper \
+            dpkg-dev \
+            rpm \
+            appstream \
+            desktop-file-utils \
+            python3-yaml \
+            shellcheck \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libfontconfig1-dev \
+            pkg-config
+
+      - name: Validate manifests, YAML, AppStream, desktop entry & scripts
+        run: bash scripts/audit/packaging_check.sh
+
+      - name: Smoke test .deb and .rpm packaging builds
+        run: |
+          set -euo pipefail
+          VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')"
+          rpmspec -P packaging/linux/rpm/broomie.spec >/dev/null
+
+          # Build the release binaries once and let both packagers reuse them. Each packaging
+          # route otherwise pays its own full release build (~17 min) and the job times out.
+          STAGE="$(mktemp -d)"
+          trap 'rm -rf "$STAGE"' EXIT
+          mkdir -p "$STAGE/src" "$STAGE/rpm/BUILD" "$STAGE/rpm/RPMS" "$STAGE/rpm/SOURCES" "$STAGE/rpm/SPECS" "$STAGE/rpm/SRPMS"
+          cargo build --locked --release -p broomie-cli -p broomie-gui -p broomie-helper
+          ln -s "$PWD/target" "$STAGE/shared-target"
+
+          # Build .deb in an isolated copy of the repository so git working tree remains clean.
+          tar --exclude='./target' --exclude='./.git' -cf - . | tar -xf - -C "$STAGE/src"
+          cp -a packaging/linux/deb "$STAGE/src/debian"
+          (
+            cd "$STAGE/src"
+            CARGO_TARGET_DIR="$STAGE/shared-target" DEB_BUILD_OPTIONS=nocheck \
+              dpkg-buildpackage -us -uc -b
+          )
+          ls -la "$STAGE"/broomie*.deb
+          for deb in "$STAGE"/broomie*.deb; do
+            dpkg-deb -I "$deb"
+            dpkg-deb -c "$deb"
+          done
+
+          # Reuse the shared release build for the RPM smoke build.
+          tar --transform="s,^\.,broomie-${VERSION}," --exclude='./target' --exclude='./.git' -czf "$STAGE/rpm/SOURCES/v${VERSION}.tar.gz" .
+          cp packaging/linux/rpm/broomie.spec "$STAGE/rpm/SPECS/broomie.spec"
+          CARGO_TARGET_DIR="$STAGE/shared-target" rpmbuild -bb --nodeps \
+            --define "_topdir $STAGE/rpm" \
+            "$STAGE/rpm/SPECS/broomie.spec"
+          find "$STAGE/rpm/RPMS" -name '*.rpm' -exec rpm -qlp {} +
 
   dist-plan:
     name: Validate cargo-dist Plan
     runs-on: ubuntu-latest
     steps:
-      - name: Preserve LF line endings on Windows
-        if: runner.os == 'Windows'
-        run: git config --global core.autocrlf false
-
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
-      - name: Install cargo-dist
+      - name: Install cargo-dist (SHA-256 verified)
         shell: bash
         run: |
-          curl --proto '=https' --tlsv1.2 -LsSf "https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0/cargo-dist-installer.sh" | sh
+          set -euo pipefail
+          INSTALLER="$(mktemp)"
+          trap 'rm -f "$INSTALLER"' EXIT
+          curl --proto '=https' --tlsv1.2 -LsSf \
+            "https://github.com/axodotdev/cargo-dist/releases/download/v${CARGO_DIST_VERSION}/cargo-dist-installer.sh" \
+            -o "$INSTALLER"
+          echo "${CARGO_DIST_SH_SHA256}  ${INSTALLER}" | sha256sum -c -
+          sh "$INSTALLER"
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
-      - name: Validate dual CLI+GUI dist plan
-        run: |
-          set -euo pipefail
-          dist plan --tag=v0.0.0-ci --force-tag --output-format=json > dist-plan.json
-          jq -e '([.releases[].app_name] | contains(["broomie-cli", "broomie-gui"]))' dist-plan.json
-          python3 - <<'PY'
-          import pathlib, tomllib
-          missing = []
-          for manifest in sorted(pathlib.Path("crates").glob("*/Cargo.toml")):
-              data = tomllib.loads(manifest.read_text(encoding="utf-8"))
-              includes = data.get("package", {}).get("metadata", {}).get("dist", {}).get("include", [])
-              for rel in includes:
-                  target = (manifest.parent / rel).resolve()
-                  if not target.exists():
-                      missing.append(f"{manifest}: {rel} -> {target}")
-          if missing:
-              raise SystemExit("Missing cargo-dist include assets:\n" + "\n".join(missing))
-          PY
+      - name: Validate dual CLI+GUI & Windows ARM64 dist plan
+        run: bash scripts/audit/dist_plan_check.sh

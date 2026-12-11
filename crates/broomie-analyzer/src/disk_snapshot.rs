@@ -530,7 +530,7 @@ pub fn diff_disk_snapshots(
 pub enum BinarySnapshotFormat {
     /// Broomie-native Zstd block-indexed out-of-core snapshot (`NCDU2ZST` / `broomie-snap` v1).
     BroomieSnapV1,
-    /// Upstream `ncdu 2.6+ -O` CBOR+Zstd binary export (`\xbfncduEX1`), not wire-compatible with `NCDU2ZST`.
+    /// Upstream `ncdu 2.6+ -O` CBOR+Zstd binary export (`\xbfncduEX1`), supported by [`import_ncdu_binary`] and [`import_ncdu26_cbor`].
     Ncdu26Export1,
     /// Unrecognized binary snapshot header.
     Unknown,
@@ -1329,12 +1329,23 @@ impl<R: Read + Seek> OutOfCoreSnapshotReader<R> {
     }
 }
 
-/// Imports a Broomie-native (`broomie-snap` / `NCDU2ZST` v1) Zstd block-indexed binary snapshot
-/// into a full [`DiskTreeNode`] tree, enforcing [`MAX_NCDU_DEPTH`], [`MAX_NCDU_NODES`],
-/// [`MAX_BLOCK_UNCOMPRESSED_BYTES`], checked footer bounds, cycle detection, and path-traversal rejection.
+/// Imports a Broomie-native (`broomie-snap` / `NCDU2ZST` v1) OR upstream `ncdu 2.6+ -O`
+/// (`\xbfncduEX1` CBOR+Zstd) binary snapshot into a full [`DiskTreeNode`] tree, enforcing
+/// [`MAX_NCDU_DEPTH`], [`MAX_NCDU_NODES`], [`MAX_BLOCK_UNCOMPRESSED_BYTES`], checked block/footer
+/// bounds, cycle detection, and path-traversal rejection.
 pub fn import_ncdu_binary<R: Read + Seek + ?Sized>(
     reader: &mut R,
 ) -> Result<DiskTreeNode, AnalyzerError> {
+    reader.seek(SeekFrom::Start(0))?;
+    let mut magic = [0u8; 8];
+    if reader.read_exact(&mut magic).is_ok()
+        && detect_binary_snapshot_format(&magic) == BinarySnapshotFormat::Ncdu26Export1
+    {
+        reader.seek(SeekFrom::Start(0))?;
+        return import_ncdu26_cbor(reader);
+    }
+    reader.seek(SeekFrom::Start(0))?;
+
     let mut ooc = OutOfCoreSnapshotReader::open(reader)?;
     let num_dirs = ooc.footer.dir_blocks.len();
     let mut dir_children: Vec<Vec<DecodedChildRecord>> = vec![Vec::new(); num_dirs];
@@ -1549,6 +1560,950 @@ pub fn import_broomie_snapshot<R: Read + Seek + ?Sized>(
     import_ncdu_binary(reader)
 }
 
+// ---------------------------------------------------------------------------
+// Minimal Bounds-Checked Pure-Rust RFC 8949 CBOR Reader & ncdu 2.6+ (`ncduEX1`)
+// ---------------------------------------------------------------------------
+
+/// Maximum CBOR container/tag nesting depth before rejecting malformed input.
+pub const MAX_CBOR_DEPTH: usize = 64;
+const MAX_CBOR_ITEMS: usize = 2_000_000;
+const MAX_CBOR_STRING_BYTES: usize = 16 * 1024 * 1024;
+const MAX_NCDU_EX1_BLOCK_BYTES: usize = 16 * 1024 * 1024;
+const MAX_NCDU_EX1_TOTAL_UNCOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
+
+/// Decoded RFC 8949 CBOR value (covering major types 0–7).
+#[derive(Debug, Clone, PartialEq)]
+pub enum CborValue {
+    /// Major type 0: unsigned integer (`0..=u64::MAX`).
+    Unsigned(u64),
+    /// Major type 1: negative integer (`-1 - n`).
+    Negative(i128),
+    /// Major type 2: byte string.
+    Bytes(Vec<u8>),
+    /// Major type 3: UTF-8 text string.
+    Text(String),
+    /// Major type 4: array of CBOR values.
+    Array(Vec<CborValue>),
+    /// Major type 5: ordered key/value map pairs.
+    Map(Vec<(CborValue, CborValue)>),
+    /// Major type 6: semantic tag wrapping a CBOR value.
+    Tag(u64, Box<CborValue>),
+    /// Major type 7 (`20` / `21`): boolean.
+    Bool(bool),
+    /// Major type 7 (`22`): null.
+    Null,
+    /// Major type 7 (`23`): undefined.
+    Undefined,
+    /// Major type 7 (`24` or `0..=19`): simple value.
+    Simple(u8),
+    /// Major type 7 (`25` / `26` / `27`): IEEE 754 float16/float32/float64 promoted to `f64`.
+    Float(f64),
+}
+
+impl CborValue {
+    fn as_u64(&self) -> Option<u64> {
+        match self {
+            Self::Unsigned(u) => Some(*u),
+            Self::Negative(n) => u64::try_from(*n).ok(),
+            Self::Tag(_, inner) => inner.as_u64(),
+            _ => None,
+        }
+    }
+
+    fn as_i64(&self) -> Option<i64> {
+        match self {
+            Self::Unsigned(u) => i64::try_from(*u).ok(),
+            Self::Negative(n) => i64::try_from(*n).ok(),
+            Self::Tag(_, inner) => inner.as_i64(),
+            _ => None,
+        }
+    }
+
+    fn as_i128(&self) -> Option<i128> {
+        match self {
+            Self::Unsigned(u) => Some(i128::from(*u)),
+            Self::Negative(n) => Some(*n),
+            Self::Tag(_, inner) => inner.as_i128(),
+            _ => None,
+        }
+    }
+
+    fn as_utf8_name(&self) -> Result<String, NcduExportError> {
+        match self {
+            Self::Text(s) => Ok(s.clone()),
+            Self::Bytes(b) => std::str::from_utf8(b)
+                .map(str::to_string)
+                .map_err(|_| NcduExportError::InvalidFormat("non-UTF8 CBOR name".to_string())),
+            Self::Tag(_, inner) => inner.as_utf8_name(),
+            _ => Err(NcduExportError::InvalidFormat(
+                "CBOR entry name must be a byte or text string".to_string(),
+            )),
+        }
+    }
+}
+
+fn cbor_read_bytes<'a>(
+    input: &'a [u8],
+    pos: &mut usize,
+    len: usize,
+) -> Result<&'a [u8], NcduExportError> {
+    let end = pos
+        .checked_add(len)
+        .ok_or_else(|| NcduExportError::InvalidFormat("CBOR offset overflow".to_string()))?;
+    let slice = input
+        .get(*pos..end)
+        .ok_or_else(|| NcduExportError::InvalidFormat("truncated CBOR payload".to_string()))?;
+    *pos = end;
+    Ok(slice)
+}
+
+fn cbor_read_uint_arg(
+    input: &[u8],
+    pos: &mut usize,
+    ai: u8,
+) -> Result<Option<u64>, NcduExportError> {
+    match ai {
+        0..=23 => Ok(Some(u64::from(ai))),
+        24 => {
+            let b = cbor_read_bytes(input, pos, 1)?;
+            Ok(Some(u64::from(b[0])))
+        }
+        25 => {
+            let b = cbor_read_bytes(input, pos, 2)?;
+            Ok(Some(u64::from(u16::from_be_bytes([b[0], b[1]]))))
+        }
+        26 => {
+            let b = cbor_read_bytes(input, pos, 4)?;
+            Ok(Some(u64::from(u32::from_be_bytes([
+                b[0], b[1], b[2], b[3],
+            ]))))
+        }
+        27 => {
+            let b = cbor_read_bytes(input, pos, 8)?;
+            Ok(Some(u64::from_be_bytes([
+                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+            ])))
+        }
+        31 => Ok(None),
+        28..=30 => Err(NcduExportError::InvalidFormat(format!(
+            "reserved CBOR additional info {ai}"
+        ))),
+        _ => Err(NcduExportError::InvalidFormat(
+            "invalid CBOR additional info".to_string(),
+        )),
+    }
+}
+
+fn decode_ieee754_f16(bits: u16) -> f64 {
+    let sign = u32::from((bits >> 15) & 1);
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let mant = u32::from(bits & 0x03ff);
+    let f32_bits = if exp == 0 {
+        if mant == 0 {
+            sign << 31
+        } else {
+            // Subnormal f16 -> normalized f32
+            let mut m = mant;
+            let mut e: i32 = 127 - 14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03ff;
+            (sign << 31) | ((e as u32) << 23) | (m << 13)
+        }
+    } else if exp == 0x1f {
+        (sign << 31) | 0x7f80_0000 | (mant << 13)
+    } else {
+        (sign << 31) | ((exp + (127 - 15)) << 23) | (mant << 13)
+    };
+    f64::from(f32::from_bits(f32_bits))
+}
+
+fn decode_cbor_recursive(
+    input: &[u8],
+    pos: &mut usize,
+    depth: usize,
+    item_budget: &mut usize,
+) -> Result<CborValue, NcduExportError> {
+    if depth > MAX_CBOR_DEPTH {
+        return Err(NcduExportError::DepthLimitExceeded(MAX_CBOR_DEPTH));
+    }
+    *item_budget = item_budget.saturating_add(1);
+    if *item_budget > MAX_CBOR_ITEMS {
+        return Err(NcduExportError::SizeLimitExceeded(MAX_CBOR_ITEMS));
+    }
+
+    let initial = cbor_read_bytes(input, pos, 1)?[0];
+    let major = initial >> 5;
+    let ai = initial & 0x1f;
+
+    match major {
+        0 => {
+            let v = cbor_read_uint_arg(input, pos, ai)?.ok_or_else(|| {
+                NcduExportError::InvalidFormat("indefinite unsigned integer in CBOR".to_string())
+            })?;
+            Ok(CborValue::Unsigned(v))
+        }
+        1 => {
+            let v = cbor_read_uint_arg(input, pos, ai)?.ok_or_else(|| {
+                NcduExportError::InvalidFormat("indefinite negative integer in CBOR".to_string())
+            })?;
+            Ok(CborValue::Negative(-1_i128 - i128::from(v)))
+        }
+        2 => {
+            if let Some(raw_len) = cbor_read_uint_arg(input, pos, ai)? {
+                let len = usize::try_from(raw_len)
+                    .map_err(|_| NcduExportError::SizeLimitExceeded(MAX_CBOR_STRING_BYTES))?;
+                let remaining = input.len().saturating_sub(*pos);
+                if len > MAX_CBOR_STRING_BYTES || len > remaining {
+                    return Err(NcduExportError::SizeLimitExceeded(len));
+                }
+                let slice = cbor_read_bytes(input, pos, len)?;
+                Ok(CborValue::Bytes(slice.to_vec()))
+            } else {
+                let mut buf = Vec::new();
+                loop {
+                    let peek = *input.get(*pos).ok_or_else(|| {
+                        NcduExportError::InvalidFormat(
+                            "unterminated indefinite CBOR byte string".to_string(),
+                        )
+                    })?;
+                    if peek == 0xff {
+                        *pos += 1;
+                        break;
+                    }
+                    if (peek >> 5) != 2 || (peek & 0x1f) == 31 {
+                        return Err(NcduExportError::InvalidFormat(
+                            "invalid chunk inside indefinite CBOR byte string".to_string(),
+                        ));
+                    }
+                    let chunk = decode_cbor_recursive(input, pos, depth + 1, item_budget)?;
+                    if let CborValue::Bytes(b) = chunk {
+                        if buf.len().saturating_add(b.len()) > MAX_CBOR_STRING_BYTES {
+                            return Err(NcduExportError::SizeLimitExceeded(MAX_CBOR_STRING_BYTES));
+                        }
+                        buf.extend_from_slice(&b);
+                    }
+                }
+                Ok(CborValue::Bytes(buf))
+            }
+        }
+        3 => {
+            if let Some(raw_len) = cbor_read_uint_arg(input, pos, ai)? {
+                let len = usize::try_from(raw_len)
+                    .map_err(|_| NcduExportError::SizeLimitExceeded(MAX_CBOR_STRING_BYTES))?;
+                let remaining = input.len().saturating_sub(*pos);
+                if len > MAX_CBOR_STRING_BYTES || len > remaining {
+                    return Err(NcduExportError::SizeLimitExceeded(len));
+                }
+                let slice = cbor_read_bytes(input, pos, len)?;
+                let text = std::str::from_utf8(slice).map_err(|_| {
+                    NcduExportError::InvalidFormat("invalid UTF-8 in CBOR text string".to_string())
+                })?;
+                Ok(CborValue::Text(text.to_string()))
+            } else {
+                let mut buf = String::new();
+                loop {
+                    let peek = *input.get(*pos).ok_or_else(|| {
+                        NcduExportError::InvalidFormat(
+                            "unterminated indefinite CBOR text string".to_string(),
+                        )
+                    })?;
+                    if peek == 0xff {
+                        *pos += 1;
+                        break;
+                    }
+                    if (peek >> 5) != 3 || (peek & 0x1f) == 31 {
+                        return Err(NcduExportError::InvalidFormat(
+                            "invalid chunk inside indefinite CBOR text string".to_string(),
+                        ));
+                    }
+                    let chunk = decode_cbor_recursive(input, pos, depth + 1, item_budget)?;
+                    if let CborValue::Text(s) = chunk {
+                        if buf.len().saturating_add(s.len()) > MAX_CBOR_STRING_BYTES {
+                            return Err(NcduExportError::SizeLimitExceeded(MAX_CBOR_STRING_BYTES));
+                        }
+                        buf.push_str(&s);
+                    }
+                }
+                Ok(CborValue::Text(buf))
+            }
+        }
+        4 => {
+            if let Some(raw_len) = cbor_read_uint_arg(input, pos, ai)? {
+                let len = usize::try_from(raw_len)
+                    .map_err(|_| NcduExportError::SizeLimitExceeded(MAX_CBOR_ITEMS))?;
+                let remaining = input.len().saturating_sub(*pos);
+                if len > remaining || len > MAX_CBOR_ITEMS {
+                    return Err(NcduExportError::SizeLimitExceeded(len));
+                }
+                let mut items = Vec::with_capacity(len.min(1024));
+                for _ in 0..len {
+                    items.push(decode_cbor_recursive(input, pos, depth + 1, item_budget)?);
+                }
+                Ok(CborValue::Array(items))
+            } else {
+                let mut items = Vec::new();
+                loop {
+                    let peek = *input.get(*pos).ok_or_else(|| {
+                        NcduExportError::InvalidFormat(
+                            "unterminated indefinite CBOR array".to_string(),
+                        )
+                    })?;
+                    if peek == 0xff {
+                        *pos += 1;
+                        break;
+                    }
+                    items.push(decode_cbor_recursive(input, pos, depth + 1, item_budget)?);
+                }
+                Ok(CborValue::Array(items))
+            }
+        }
+        5 => {
+            if let Some(raw_len) = cbor_read_uint_arg(input, pos, ai)? {
+                let len = usize::try_from(raw_len)
+                    .map_err(|_| NcduExportError::SizeLimitExceeded(MAX_CBOR_ITEMS))?;
+                let remaining = input.len().saturating_sub(*pos);
+                // Each map pair needs at least 2 bytes in CBOR.
+                if len.saturating_mul(2) > remaining || len > MAX_CBOR_ITEMS {
+                    return Err(NcduExportError::SizeLimitExceeded(len));
+                }
+                let mut pairs = Vec::with_capacity(len.min(64));
+                for _ in 0..len {
+                    let k = decode_cbor_recursive(input, pos, depth + 1, item_budget)?;
+                    let v = decode_cbor_recursive(input, pos, depth + 1, item_budget)?;
+                    pairs.push((k, v));
+                }
+                Ok(CborValue::Map(pairs))
+            } else {
+                let mut pairs = Vec::new();
+                loop {
+                    let peek = *input.get(*pos).ok_or_else(|| {
+                        NcduExportError::InvalidFormat(
+                            "unterminated indefinite CBOR map".to_string(),
+                        )
+                    })?;
+                    if peek == 0xff {
+                        *pos += 1;
+                        break;
+                    }
+                    let k = decode_cbor_recursive(input, pos, depth + 1, item_budget)?;
+                    let v = decode_cbor_recursive(input, pos, depth + 1, item_budget)?;
+                    pairs.push((k, v));
+                }
+                Ok(CborValue::Map(pairs))
+            }
+        }
+        6 => {
+            let tag = cbor_read_uint_arg(input, pos, ai)?.ok_or_else(|| {
+                NcduExportError::InvalidFormat("indefinite CBOR tag number".to_string())
+            })?;
+            let inner = decode_cbor_recursive(input, pos, depth + 1, item_budget)?;
+            Ok(CborValue::Tag(tag, Box::new(inner)))
+        }
+        7 => match ai {
+            0..=19 => Ok(CborValue::Simple(ai)),
+            20 => Ok(CborValue::Bool(false)),
+            21 => Ok(CborValue::Bool(true)),
+            22 => Ok(CborValue::Null),
+            23 => Ok(CborValue::Undefined),
+            24 => {
+                let s = cbor_read_bytes(input, pos, 1)?[0];
+                if s < 32 {
+                    return Err(NcduExportError::InvalidFormat(format!(
+                        "invalid reserved CBOR simple value {s}"
+                    )));
+                }
+                Ok(CborValue::Simple(s))
+            }
+            25 => {
+                let b = cbor_read_bytes(input, pos, 2)?;
+                Ok(CborValue::Float(decode_ieee754_f16(u16::from_be_bytes([
+                    b[0], b[1],
+                ]))))
+            }
+            26 => {
+                let b = cbor_read_bytes(input, pos, 4)?;
+                Ok(CborValue::Float(f64::from(f32::from_be_bytes([
+                    b[0], b[1], b[2], b[3],
+                ]))))
+            }
+            27 => {
+                let b = cbor_read_bytes(input, pos, 8)?;
+                Ok(CborValue::Float(f64::from_be_bytes([
+                    b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                ])))
+            }
+            31 => Err(NcduExportError::InvalidFormat(
+                "unexpected CBOR break code (0xff)".to_string(),
+            )),
+            _ => Err(NcduExportError::InvalidFormat(format!(
+                "invalid CBOR major-type-7 additional info {ai}"
+            ))),
+        },
+        _ => Err(NcduExportError::InvalidFormat(
+            "invalid CBOR major type".to_string(),
+        )),
+    }
+}
+
+/// Decodes a single bounds-checked RFC 8949 CBOR value from `input`, returning `(value, bytes_consumed)`.
+pub fn decode_cbor_value(input: &[u8]) -> Result<(CborValue, usize), AnalyzerError> {
+    let mut pos = 0usize;
+    let mut budget = 0usize;
+    let val = decode_cbor_recursive(input, &mut pos, 0, &mut budget)?;
+    Ok((val, pos))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Ex1ItemLoc {
+    block_idx: usize,
+    offset: usize,
+}
+
+#[derive(Debug, Clone)]
+enum Ex1ItemRef {
+    Absolute(Ex1ItemLoc),
+    Relative(usize),
+}
+
+#[derive(Debug, Clone)]
+struct Ex1Item {
+    item_type: i64,
+    name: String,
+    prev: Option<Ex1ItemRef>,
+    sub: Option<Ex1ItemRef>,
+    asize: Option<u64>,
+    dsize: Option<u64>,
+    cumasize: Option<u64>,
+    cumdsize: Option<u64>,
+    dev: Option<u64>,
+    ino: Option<u64>,
+    nlink: Option<u64>,
+    mtime: Option<DateTime<Utc>>,
+}
+
+fn parse_ex1_item_ref(val: &CborValue) -> Result<Ex1ItemRef, NcduExportError> {
+    match val {
+        CborValue::Unsigned(u) => {
+            let block_idx = usize::try_from(u >> 24).map_err(|_| {
+                NcduExportError::InvalidFormat("itemref block overflow".to_string())
+            })?;
+            let offset = (u & 0x00ff_ffff) as usize;
+            Ok(Ex1ItemRef::Absolute(Ex1ItemLoc { block_idx, offset }))
+        }
+        CborValue::Negative(n) => {
+            let back = (-*n).try_into().map_err(|_| {
+                NcduExportError::InvalidFormat("relative itemref offset overflow".to_string())
+            })?;
+            Ok(Ex1ItemRef::Relative(back))
+        }
+        _ => Err(NcduExportError::InvalidFormat(
+            "ncduEX1 itemref must be an integer".to_string(),
+        )),
+    }
+}
+
+fn resolve_ex1_item_ref(
+    cur: Ex1ItemLoc,
+    r: &Ex1ItemRef,
+    data_blocks: &[Vec<u8>],
+) -> Result<Ex1ItemLoc, NcduExportError> {
+    let loc = match *r {
+        Ex1ItemRef::Absolute(loc) => loc,
+        Ex1ItemRef::Relative(back) => {
+            if back == 0 {
+                return Err(NcduExportError::InvalidFormat(
+                    "zero relative itemref self-loop".to_string(),
+                ));
+            }
+            let offset = cur.offset.checked_sub(back).ok_or_else(|| {
+                NcduExportError::InvalidFormat("relative itemref underflows block".to_string())
+            })?;
+            Ex1ItemLoc {
+                block_idx: cur.block_idx,
+                offset,
+            }
+        }
+    };
+    let blk = data_blocks.get(loc.block_idx).ok_or_else(|| {
+        NcduExportError::InvalidFormat(format!("itemref block {} out of bounds", loc.block_idx))
+    })?;
+    if loc.offset >= blk.len() {
+        return Err(NcduExportError::InvalidFormat(format!(
+            "itemref offset {} out of bounds for block {} (len {})",
+            loc.offset,
+            loc.block_idx,
+            blk.len()
+        )));
+    }
+    Ok(loc)
+}
+
+fn decode_ex1_item_at(
+    data_blocks: &[Vec<u8>],
+    loc: Ex1ItemLoc,
+) -> Result<Ex1Item, NcduExportError> {
+    let block = data_blocks.get(loc.block_idx).ok_or_else(|| {
+        NcduExportError::InvalidFormat(format!("block index {} out of bounds", loc.block_idx))
+    })?;
+    let slice = block.get(loc.offset..).ok_or_else(|| {
+        NcduExportError::InvalidFormat(format!("item offset {} out of bounds", loc.offset))
+    })?;
+    let mut pos = 0usize;
+    let mut budget = 0usize;
+    let val = decode_cbor_recursive(slice, &mut pos, 0, &mut budget)?;
+    let CborValue::Map(pairs) = val else {
+        return Err(NcduExportError::InvalidFormat(
+            "ncduEX1 item must be a CBOR map".to_string(),
+        ));
+    };
+
+    let mut item_type: Option<i64> = None;
+    let mut name: Option<String> = None;
+    let mut prev: Option<Ex1ItemRef> = None;
+    let mut sub: Option<Ex1ItemRef> = None;
+    let mut asize: Option<u64> = None;
+    let mut dsize: Option<u64> = None;
+    let mut cumasize: Option<u64> = None;
+    let mut cumdsize: Option<u64> = None;
+    let mut dev: Option<u64> = None;
+    let mut ino: Option<u64> = None;
+    let mut nlink: Option<u64> = None;
+    let mut mtime: Option<DateTime<Utc>> = None;
+
+    for (k, v) in pairs {
+        match &k {
+            CborValue::Unsigned(0) | CborValue::Text(_)
+                if matches!(&k, CborValue::Unsigned(0))
+                    || matches!(&k, CborValue::Text(s) if s == "type") =>
+            {
+                item_type = v.as_i64();
+            }
+            CborValue::Unsigned(1) => name = Some(v.as_utf8_name()?),
+            CborValue::Unsigned(2) => prev = Some(parse_ex1_item_ref(&v)?),
+            CborValue::Unsigned(3) => asize = v.as_u64(),
+            CborValue::Unsigned(4) => dsize = v.as_u64(),
+            CborValue::Unsigned(5) => dev = v.as_u64(),
+            CborValue::Unsigned(7) => cumasize = v.as_u64(),
+            CborValue::Unsigned(8) => cumdsize = v.as_u64(),
+            CborValue::Unsigned(12) => sub = Some(parse_ex1_item_ref(&v)?),
+            CborValue::Unsigned(13) => ino = v.as_u64(),
+            CborValue::Unsigned(14) => nlink = v.as_u64(),
+            CborValue::Unsigned(18) => {
+                mtime = v
+                    .as_i128()
+                    .and_then(|s| i64::try_from(s).ok())
+                    .and_then(|secs| DateTime::<Utc>::from_timestamp(secs, 0));
+            }
+            CborValue::Text(key) => match key.as_str() {
+                "type" => item_type = v.as_i64(),
+                "name" => name = Some(v.as_utf8_name()?),
+                "prev" => prev = Some(parse_ex1_item_ref(&v)?),
+                "asize" => asize = v.as_u64(),
+                "dsize" => dsize = v.as_u64(),
+                "dev" => dev = v.as_u64(),
+                "cumasize" => cumasize = v.as_u64(),
+                "cumdsize" => cumdsize = v.as_u64(),
+                "sub" => sub = Some(parse_ex1_item_ref(&v)?),
+                "ino" => ino = v.as_u64(),
+                "nlink" => nlink = v.as_u64(),
+                "mtime" => {
+                    mtime = v
+                        .as_i128()
+                        .and_then(|s| i64::try_from(s).ok())
+                        .and_then(|secs| DateTime::<Utc>::from_timestamp(secs, 0));
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    let name = name.ok_or_else(|| {
+        NcduExportError::InvalidFormat("ncduEX1 item missing 'name' field".to_string())
+    })?;
+    if name.is_empty() || name.contains('\0') {
+        return Err(NcduExportError::InvalidFormat(
+            "ncduEX1 item name cannot be empty or contain NUL".to_string(),
+        ));
+    }
+
+    let item_type = item_type.unwrap_or_else(|| if sub.is_some() { 0 } else { 1 });
+    Ok(Ex1Item {
+        item_type,
+        name,
+        prev,
+        sub,
+        asize,
+        dsize,
+        cumasize,
+        cumdsize,
+        dev,
+        ino,
+        nlink,
+        mtime,
+    })
+}
+
+/// Imports an upstream `ncdu 2.6+ -O` binary export (`\xbfncduEX1` CBOR+Zstd) into a [`DiskTreeNode`].
+///
+/// Enforces [`MAX_NCDU_IMPORT_BYTES`], [`MAX_NCDU_DEPTH`], [`MAX_NCDU_NODES`], [`MAX_CBOR_DEPTH`],
+/// Zstd frame decompression bounds, `TypeLen` header/footer consistency, cycle detection across
+/// `prev`/`sub` item references, hardlink deduplication, and path-traversal validation.
+pub fn import_ncdu26_cbor<R: Read + ?Sized>(reader: &mut R) -> Result<DiskTreeNode, AnalyzerError> {
+    let mut raw = Vec::new();
+    reader
+        .take((MAX_NCDU_IMPORT_BYTES + 1) as u64)
+        .read_to_end(&mut raw)?;
+    if raw.len() > MAX_NCDU_IMPORT_BYTES {
+        return Err(NcduExportError::SizeLimitExceeded(MAX_NCDU_IMPORT_BYTES).into());
+    }
+    if raw.len() < 8 || &raw[0..8] != NCDU_26_EX1_MAGIC {
+        return Err(NcduExportError::InvalidFormat(
+            "invalid ncduEX1 binary export magic header".to_string(),
+        )
+        .into());
+    }
+
+    let mut pos = 8usize;
+    let mut data_blocks: Vec<Vec<u8>> = Vec::new();
+    let mut data_block_spans: Vec<(u64, u32)> = Vec::new();
+    let mut total_uncompressed: usize = 0;
+    let mut index_root_ref: Option<Ex1ItemLoc> = None;
+
+    while pos < raw.len() {
+        let hdr_bytes: [u8; 4] = raw
+            .get(pos..pos + 4)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(|| {
+                NcduExportError::InvalidFormat("truncated ncduEX1 block header".to_string())
+            })?;
+        let type_len = u32::from_be_bytes(hdr_bytes);
+        let block_type = type_len >> 28;
+        let block_len = (type_len & 0x0fff_ffff) as usize;
+
+        if !(8..=MAX_NCDU_EX1_BLOCK_BYTES).contains(&block_len) {
+            return Err(NcduExportError::InvalidFormat(format!(
+                "invalid ncduEX1 block length {block_len}"
+            ))
+            .into());
+        }
+        let block_end = pos
+            .checked_add(block_len)
+            .ok_or_else(|| NcduExportError::InvalidFormat("block offset overflow".to_string()))?;
+        if block_end > raw.len() {
+            return Err(NcduExportError::InvalidFormat(
+                "truncated ncduEX1 block payload".to_string(),
+            )
+            .into());
+        }
+        let ftr_bytes: [u8; 4] = raw[block_end - 4..block_end]
+            .try_into()
+            .map_err(|_| NcduExportError::InvalidFormat("missing block footer".to_string()))?;
+        let footer_type_len = u32::from_be_bytes(ftr_bytes);
+        if footer_type_len != type_len {
+            return Err(NcduExportError::InvalidFormat(
+                "ncduEX1 block header/footer TypeLen mismatch".to_string(),
+            )
+            .into());
+        }
+
+        let payload = &raw[pos + 4..block_end - 4];
+        match block_type {
+            0 => {
+                if data_blocks.len() >= MAX_NCDU_BLOCKS {
+                    return Err(NcduExportError::SizeLimitExceeded(MAX_NCDU_BLOCKS).into());
+                }
+                let decompressed = decompress_zstd_frame(payload, MAX_NCDU_EX1_BLOCK_BYTES)
+                    .map_err(|e| NcduExportError::InvalidFormat(e.to_string()))?;
+                total_uncompressed = total_uncompressed.saturating_add(decompressed.len());
+                if total_uncompressed > MAX_NCDU_EX1_TOTAL_UNCOMPRESSED_BYTES {
+                    return Err(NcduExportError::SizeLimitExceeded(
+                        MAX_NCDU_EX1_TOTAL_UNCOMPRESSED_BYTES,
+                    )
+                    .into());
+                }
+                data_block_spans.push((pos as u64, block_len as u32));
+                data_blocks.push(decompressed);
+            }
+            1 => {
+                if block_end != raw.len() {
+                    return Err(NcduExportError::InvalidFormat(
+                        "ncduEX1 index block must be the final block".to_string(),
+                    )
+                    .into());
+                }
+                if payload.len() < 8 || payload.len() % 8 != 0 {
+                    return Err(NcduExportError::InvalidFormat(
+                        "invalid ncduEX1 index block payload size".to_string(),
+                    )
+                    .into());
+                }
+                let num_ptrs = (payload.len() / 8) - 1;
+                if num_ptrs != data_block_spans.len() {
+                    return Err(NcduExportError::InvalidFormat(format!(
+                        "ncduEX1 index pointer count {num_ptrs} does not match {} data blocks",
+                        data_block_spans.len()
+                    ))
+                    .into());
+                }
+                for (i, &(expected_off, expected_len)) in data_block_spans.iter().enumerate() {
+                    let ptr_slice: [u8; 8] =
+                        payload[i * 8..(i + 1) * 8].try_into().map_err(|_| {
+                            NcduExportError::InvalidFormat("index pointer slice error".to_string())
+                        })?;
+                    let ptr = u64::from_be_bytes(ptr_slice);
+                    let off = ptr >> 24;
+                    let len = (ptr & 0x00ff_ffff) as u32;
+                    if off != expected_off || len != expected_len {
+                        return Err(NcduExportError::InvalidFormat(format!(
+                            "ncduEX1 index block pointer {i} mismatch"
+                        ))
+                        .into());
+                    }
+                }
+                let root_slice: [u8; 8] = payload[payload.len() - 8..]
+                    .try_into()
+                    .map_err(|_| NcduExportError::InvalidFormat("missing root ref".to_string()))?;
+                let root_u64 = u64::from_be_bytes(root_slice);
+                let blk_idx = usize::try_from(root_u64 >> 24).map_err(|_| {
+                    NcduExportError::InvalidFormat("root block index overflow".to_string())
+                })?;
+                let item_off = (root_u64 & 0x00ff_ffff) as usize;
+                let blk = data_blocks.get(blk_idx).ok_or_else(|| {
+                    NcduExportError::InvalidFormat("root block index out of bounds".to_string())
+                })?;
+                if item_off >= blk.len() {
+                    return Err(NcduExportError::InvalidFormat(
+                        "root item offset out of bounds".to_string(),
+                    )
+                    .into());
+                }
+                index_root_ref = Some(Ex1ItemLoc {
+                    block_idx: blk_idx,
+                    offset: item_off,
+                });
+            }
+            other => {
+                return Err(NcduExportError::InvalidFormat(format!(
+                    "unsupported ncduEX1 block type {other}"
+                ))
+                .into());
+            }
+        }
+        pos = block_end;
+    }
+
+    let root_loc = index_root_ref
+        .ok_or_else(|| NcduExportError::InvalidFormat("missing ncduEX1 index block".to_string()))?;
+
+    let mut visited_items: HashSet<Ex1ItemLoc> = HashSet::new();
+    let mut seen_hardlink_inodes: HashSet<(u64, u64)> = HashSet::new();
+    let mut total_nodes: usize = 0;
+
+    enum Ex1BuildFrame {
+        Enter {
+            loc: Ex1ItemLoc,
+            parent_path: Option<PathBuf>,
+            is_root: bool,
+            depth: usize,
+        },
+        ExitDir {
+            name: String,
+            path: PathBuf,
+            own_size_bytes: u64,
+            own_apparent_bytes: u64,
+            cumasize: Option<u64>,
+            cumdsize: Option<u64>,
+            modified_at: Option<DateTime<Utc>>,
+            child_count: usize,
+        },
+    }
+
+    let mut stack = vec![Ex1BuildFrame::Enter {
+        loc: root_loc,
+        parent_path: None,
+        is_root: true,
+        depth: 0,
+    }];
+    let mut built: Vec<(DiskTreeNode, bool)> = Vec::new(); // (node, count_dsize_in_parent)
+
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Ex1BuildFrame::Enter {
+                loc,
+                parent_path,
+                is_root,
+                depth,
+            } => {
+                if depth > MAX_NCDU_DEPTH {
+                    return Err(NcduExportError::DepthLimitExceeded(MAX_NCDU_DEPTH).into());
+                }
+                if !visited_items.insert(loc) {
+                    return Err(NcduExportError::InvalidFormat(format!(
+                        "ncduEX1 cycle detected at block {} offset {}",
+                        loc.block_idx, loc.offset
+                    ))
+                    .into());
+                }
+                total_nodes = total_nodes.saturating_add(1);
+                if total_nodes > MAX_NCDU_NODES {
+                    return Err(NcduExportError::SizeLimitExceeded(MAX_NCDU_NODES).into());
+                }
+
+                let item = decode_ex1_item_at(&data_blocks, loc)?;
+                if !is_root {
+                    validate_ncdu_child_name(&item.name)?;
+                }
+
+                let path = match &parent_path {
+                    Some(parent) => parent.join(&item.name),
+                    None => PathBuf::from(&item.name),
+                };
+                let name = if is_root {
+                    node_name(&path)
+                } else {
+                    item.name.clone()
+                };
+
+                if item.item_type == 0 {
+                    // Collect children by walking `sub` -> `prev` linked list, detecting cycles.
+                    let mut child_locs: Vec<Ex1ItemLoc> = Vec::new();
+                    let mut seen_siblings: HashSet<Ex1ItemLoc> = HashSet::new();
+                    if let Some(sub_ref) = &item.sub {
+                        let mut cur_loc = resolve_ex1_item_ref(loc, sub_ref, &data_blocks)?;
+                        loop {
+                            if child_locs.len() >= MAX_NCDU_NODES {
+                                return Err(
+                                    NcduExportError::SizeLimitExceeded(MAX_NCDU_NODES).into()
+                                );
+                            }
+                            if !seen_siblings.insert(cur_loc) {
+                                return Err(NcduExportError::InvalidFormat(
+                                    "ncduEX1 sibling prev cycle detected".to_string(),
+                                )
+                                .into());
+                            }
+                            let child_item = decode_ex1_item_at(&data_blocks, cur_loc)?;
+                            child_locs.push(cur_loc);
+                            if let Some(prev_ref) = &child_item.prev {
+                                cur_loc = resolve_ex1_item_ref(cur_loc, prev_ref, &data_blocks)?;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    // `sub` points to the LAST child; walking `prev` gave reverse order.
+                    // Reversing restores original forward order, and pushing in reverse pops forward!
+                    let child_count = child_locs.len();
+                    stack.push(Ex1BuildFrame::ExitDir {
+                        name,
+                        path: path.clone(),
+                        own_size_bytes: item.dsize.unwrap_or(0),
+                        own_apparent_bytes: item.asize.unwrap_or(0),
+                        cumasize: item.cumasize,
+                        cumdsize: item.cumdsize,
+                        modified_at: item.mtime,
+                        child_count,
+                    });
+                    for child_loc in child_locs {
+                        stack.push(Ex1BuildFrame::Enter {
+                            loc: child_loc,
+                            parent_path: Some(path.clone()),
+                            is_root: false,
+                            depth: depth + 1,
+                        });
+                    }
+                } else {
+                    let apparent_bytes = item.asize.or(item.dsize).unwrap_or(0);
+                    let size_bytes = item.dsize.or(item.asize).unwrap_or(0);
+                    let is_hardlink_dup = (item.item_type == 3
+                        || item.nlink.is_some_and(|n| n > 1))
+                        && item.ino.is_some_and(|ino| {
+                            !seen_hardlink_inodes.insert((item.dev.unwrap_or(0), ino))
+                        });
+                    let count_dsize_in_parent = !is_hardlink_dup;
+                    built.push((
+                        DiskTreeNode {
+                            name,
+                            path,
+                            size_bytes,
+                            apparent_bytes,
+                            file_count: u64::from(item.item_type >= 0),
+                            dir_count: 0,
+                            is_dir: false,
+                            modified_at: item.mtime,
+                            children: Vec::new(),
+                        },
+                        count_dsize_in_parent,
+                    ));
+                }
+            }
+            Ex1BuildFrame::ExitDir {
+                name,
+                path,
+                own_size_bytes,
+                own_apparent_bytes,
+                cumasize,
+                cumdsize,
+                modified_at,
+                child_count,
+            } => {
+                let split_idx = built.len().saturating_sub(child_count);
+                let raw_children = built.split_off(split_idx);
+                let mut sum_size = own_size_bytes;
+                let mut sum_apparent = own_apparent_bytes;
+                let mut file_count = 0u64;
+                let mut dir_count = 0u64;
+                let mut children = Vec::with_capacity(raw_children.len());
+
+                for (child, count_dsize) in raw_children {
+                    if count_dsize {
+                        sum_size = sum_size.saturating_add(child.size_bytes);
+                    }
+                    sum_apparent = sum_apparent.saturating_add(child.apparent_bytes);
+                    file_count = file_count.saturating_add(child.file_count);
+                    dir_count = dir_count
+                        .saturating_add(child.dir_count)
+                        .saturating_add(u64::from(child.is_dir));
+                    children.push(child);
+                }
+
+                children.sort_by(|a, b| {
+                    b.size_bytes
+                        .cmp(&a.size_bytes)
+                        .then_with(|| b.apparent_bytes.cmp(&a.apparent_bytes))
+                        .then_with(|| a.name.cmp(&b.name))
+                });
+
+                let size_bytes = cumdsize.unwrap_or(sum_size);
+                let apparent_bytes = cumasize.unwrap_or(sum_apparent);
+
+                built.push((
+                    DiskTreeNode {
+                        name,
+                        path,
+                        size_bytes,
+                        apparent_bytes,
+                        file_count,
+                        dir_count,
+                        is_dir: true,
+                        modified_at,
+                        children,
+                    },
+                    true,
+                ));
+            }
+        }
+    }
+
+    built.pop().map(|(node, _)| node).ok_or_else(|| {
+        NcduExportError::InvalidFormat("empty ncduEX1 snapshot tree".to_string()).into()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
@@ -1731,5 +2686,290 @@ mod tests {
             err.contains("ncduEX1") && err.contains("broomie-snap"),
             "unexpected error diagnostic: {err}"
         );
+    }
+
+    fn cbor_uint(buf: &mut Vec<u8>, major: u8, val: u64) {
+        let prefix = major << 5;
+        if val <= 23 {
+            buf.push(prefix | (val as u8));
+        } else if val <= u64::from(u8::MAX) {
+            buf.push(prefix | 24);
+            buf.push(val as u8);
+        } else if val <= u64::from(u16::MAX) {
+            buf.push(prefix | 25);
+            buf.extend_from_slice(&(val as u16).to_be_bytes());
+        } else if val <= u64::from(u32::MAX) {
+            buf.push(prefix | 26);
+            buf.extend_from_slice(&(val as u32).to_be_bytes());
+        } else {
+            buf.push(prefix | 27);
+            buf.extend_from_slice(&val.to_be_bytes());
+        }
+    }
+
+    fn cbor_i64(buf: &mut Vec<u8>, v: i64) {
+        if v >= 0 {
+            cbor_uint(buf, 0, v as u64);
+        } else {
+            cbor_uint(buf, 1, (-1_i128 - i128::from(v)) as u64);
+        }
+    }
+
+    fn cbor_bytes(buf: &mut Vec<u8>, b: &[u8]) {
+        cbor_uint(buf, 2, b.len() as u64);
+        buf.extend_from_slice(b);
+    }
+
+    fn cbor_text(buf: &mut Vec<u8>, s: &str) {
+        cbor_uint(buf, 3, s.len() as u64);
+        buf.extend_from_slice(s.as_bytes());
+    }
+
+    fn cbor_map_len(buf: &mut Vec<u8>, pairs: usize) {
+        cbor_uint(buf, 5, pairs as u64);
+    }
+
+    fn pack_ncdu_ex1_blocks(blocks: &[Vec<u8>], root_block: usize, root_offset: usize) -> Vec<u8> {
+        let mut out = Vec::from(*NCDU_26_EX1_MAGIC);
+        let mut spans: Vec<(u64, u32)> = Vec::new();
+        for blk in blocks {
+            let file_off = out.len() as u64;
+            let comp = compress_zstd_frame(blk);
+            let total_len = (comp.len() + 8) as u32;
+            let type_len = total_len; // block_type 0
+            out.extend_from_slice(&type_len.to_be_bytes());
+            out.extend_from_slice(&comp);
+            out.extend_from_slice(&type_len.to_be_bytes());
+            spans.push((file_off, total_len));
+        }
+        let mut idx_payload = Vec::new();
+        for (off, len) in spans {
+            let ptr = (off << 24) | u64::from(len);
+            idx_payload.extend_from_slice(&ptr.to_be_bytes());
+        }
+        let root_ref = ((root_block as u64) << 24) | ((root_offset as u64) & 0x00ff_ffff);
+        idx_payload.extend_from_slice(&root_ref.to_be_bytes());
+        let idx_total_len = (idx_payload.len() + 8) as u32;
+        let idx_type_len = (1u32 << 28) | idx_total_len;
+        out.extend_from_slice(&idx_type_len.to_be_bytes());
+        out.extend_from_slice(&idx_payload);
+        out.extend_from_slice(&idx_type_len.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn cbor_reader_decodes_major_types_0_through_7_and_rejects_malformed_inputs() {
+        // Major 0..7 samples:
+        let (u, n) = decode_cbor_value(&[0x19, 0x01, 0x00]).expect("u16");
+        assert_eq!(u, CborValue::Unsigned(256));
+        assert_eq!(n, 3);
+
+        let (neg, _) = decode_cbor_value(&[0x38, 99]).expect("neg");
+        assert_eq!(neg, CborValue::Negative(-100));
+
+        // Indefinite byte string: 0x5f [0x42, b'a', b'b'] [0x41, b'c'] 0xff
+        let (bstr, _) =
+            decode_cbor_value(&[0x5f, 0x42, b'a', b'b', 0x41, b'c', 0xff]).expect("indef bstr");
+        assert_eq!(bstr, CborValue::Bytes(b"abc".to_vec()));
+
+        // Indefinite text string
+        let (tstr, _) = decode_cbor_value(&[0x7f, 0x62, b'h', b'i', 0xff]).expect("indef tstr");
+        assert_eq!(tstr, CborValue::Text("hi".to_string()));
+
+        // Indefinite array with tag + bool + null + float16 (0x3c00 = 1.0)
+        let (arr, _) = decode_cbor_value(&[0x9f, 0xc1, 0x05, 0xf5, 0xf6, 0xf9, 0x3c, 0x00, 0xff])
+            .expect("indef arr");
+        assert_eq!(
+            arr,
+            CborValue::Array(vec![
+                CborValue::Tag(1, Box::new(CborValue::Unsigned(5))),
+                CborValue::Bool(true),
+                CborValue::Null,
+                CborValue::Float(1.0),
+            ])
+        );
+
+        // Indefinite map
+        let (mp, _) = decode_cbor_value(&[0xbf, 0x61, b'a', 0x01, 0xff]).expect("indef map");
+        assert_eq!(
+            mp,
+            CborValue::Map(vec![(
+                CborValue::Text("a".to_string()),
+                CborValue::Unsigned(1)
+            )])
+        );
+
+        // Reject truncated, stray break, OOM length claim, and excessive nesting depth
+        assert!(decode_cbor_value(&[]).is_err());
+        assert!(decode_cbor_value(&[0xff]).is_err());
+        assert!(decode_cbor_value(&[0x5a, 0x7f, 0xff, 0xff, 0xff, 0x00]).is_err());
+        assert!(decode_cbor_value(&[0x9a, 0x7f, 0xff, 0xff, 0xff, 0x00]).is_err());
+        let deeply_nested = vec![0x81; MAX_CBOR_DEPTH + 4];
+        assert!(decode_cbor_value(&deeply_nested).is_err());
+    }
+
+    #[test]
+    fn ncdu26_cbor_imports_files_dirs_hardlinks_sizes_and_mtime_across_blocks() {
+        // Block 0: two files (alpha.bin + hardlink beta.bin sharing inode 42) inside subdir `sub`,
+        // using negative relative `prev` itemref from beta -> alpha.
+        let mut blk0 = Vec::new();
+        let alpha_off = blk0.len();
+        cbor_map_len(&mut blk0, 7);
+        cbor_i64(&mut blk0, 0);
+        cbor_i64(&mut blk0, 1); // regular file
+        cbor_i64(&mut blk0, 1);
+        cbor_bytes(&mut blk0, b"alpha.bin");
+        cbor_i64(&mut blk0, 3);
+        cbor_uint(&mut blk0, 0, 8192); // asize
+        cbor_i64(&mut blk0, 4);
+        cbor_uint(&mut blk0, 0, 4096); // dsize
+        cbor_i64(&mut blk0, 13);
+        cbor_uint(&mut blk0, 0, 42); // ino
+        cbor_i64(&mut blk0, 14);
+        cbor_uint(&mut blk0, 0, 2); // nlink
+        cbor_i64(&mut blk0, 18);
+        cbor_uint(&mut blk0, 0, 1_700_000_000); // mtime
+
+        let beta_off = blk0.len();
+        cbor_map_len(&mut blk0, 8);
+        cbor_i64(&mut blk0, 0);
+        cbor_i64(&mut blk0, 3); // hardlink item
+        cbor_i64(&mut blk0, 1);
+        cbor_bytes(&mut blk0, b"beta.bin");
+        cbor_i64(&mut blk0, 2);
+        cbor_i64(&mut blk0, -((beta_off - alpha_off) as i64)); // relative prev -> alpha
+        cbor_i64(&mut blk0, 3);
+        cbor_uint(&mut blk0, 0, 8192);
+        cbor_i64(&mut blk0, 4);
+        cbor_uint(&mut blk0, 0, 4096);
+        cbor_i64(&mut blk0, 13);
+        cbor_uint(&mut blk0, 0, 42); // same inode 42
+        cbor_i64(&mut blk0, 14);
+        cbor_uint(&mut blk0, 0, 2);
+        cbor_i64(&mut blk0, 18);
+        cbor_uint(&mut blk0, 0, 1_700_000_100);
+
+        // Block 1: `readme.md` file + `sub` directory (pointing across block to blk0:beta_off) + root `/srv`
+        let mut blk1 = Vec::new();
+        let readme_off = blk1.len();
+        cbor_map_len(&mut blk1, 5);
+        cbor_i64(&mut blk1, 0);
+        cbor_i64(&mut blk1, 1);
+        cbor_i64(&mut blk1, 1);
+        cbor_text(&mut blk1, "readme.md");
+        cbor_i64(&mut blk1, 3);
+        cbor_uint(&mut blk1, 0, 512);
+        cbor_i64(&mut blk1, 4);
+        cbor_uint(&mut blk1, 0, 512);
+        cbor_i64(&mut blk1, 18);
+        cbor_uint(&mut blk1, 0, 1_700_000_200);
+
+        let sub_off = blk1.len();
+        cbor_map_len(&mut blk1, 4);
+        cbor_i64(&mut blk1, 0);
+        cbor_i64(&mut blk1, 0); // dir
+        cbor_i64(&mut blk1, 1);
+        cbor_bytes(&mut blk1, b"sub");
+        cbor_i64(&mut blk1, 2);
+        cbor_i64(&mut blk1, -((sub_off - readme_off) as i64)); // prev -> readme.md
+        cbor_i64(&mut blk1, 12);
+        cbor_uint(&mut blk1, 0, beta_off as u64); // absolute block 0 + beta_off
+
+        let root_off = blk1.len();
+        cbor_map_len(&mut blk1, 4);
+        cbor_i64(&mut blk1, 0);
+        cbor_i64(&mut blk1, 0); // dir
+        cbor_i64(&mut blk1, 1);
+        cbor_bytes(&mut blk1, b"/srv");
+        cbor_i64(&mut blk1, 12);
+        cbor_uint(&mut blk1, 0, (1u64 << 24) | (sub_off as u64)); // absolute block 1 + sub_off
+        cbor_i64(&mut blk1, 18);
+        cbor_uint(&mut blk1, 0, 1_700_000_300);
+
+        let archive = pack_ncdu_ex1_blocks(&[blk0, blk1], 1, root_off);
+        assert_eq!(
+            detect_binary_snapshot_format(&archive),
+            BinarySnapshotFormat::Ncdu26Export1
+        );
+
+        let tree = import_ncdu_binary(&mut Cursor::new(&archive)).expect("import ncdu26_cbor");
+        assert_eq!(tree.path, PathBuf::from("/srv"));
+        assert!(tree.is_dir);
+        // Hardlink inode 42 counted once for dsize: 4096 + 512 = 4608!
+        assert_eq!(tree.size_bytes, 4608);
+        // Apparent sizes summed across all entries: 8192 + 8192 + 512 = 16896
+        assert_eq!(tree.apparent_bytes, 16896);
+        assert_eq!(tree.file_count, 3);
+        assert_eq!(tree.dir_count, 1);
+        assert_eq!(
+            tree.modified_at,
+            DateTime::<Utc>::from_timestamp(1_700_000_300, 0)
+        );
+        assert_eq!(tree.children.len(), 2);
+        let sub = tree.children.iter().find(|c| c.name == "sub").expect("sub");
+        assert_eq!(sub.size_bytes, 4096);
+        assert_eq!(sub.apparent_bytes, 16384);
+        assert_eq!(sub.children.len(), 2);
+        let alpha = sub
+            .children
+            .iter()
+            .find(|c| c.name == "alpha.bin")
+            .expect("alpha");
+        assert_eq!(
+            alpha.modified_at,
+            DateTime::<Utc>::from_timestamp(1_700_000_000, 0)
+        );
+    }
+
+    #[test]
+    fn ncdu26_cbor_rejects_truncated_cyclic_and_path_traversal_inputs_without_panic() {
+        // 1. Truncated ncduEX1 stream
+        let mut trunc = Vec::from(*NCDU_26_EX1_MAGIC);
+        trunc.extend_from_slice(&[0x00, 0x00, 0x00, 0x20]);
+        assert!(import_ncdu_binary(&mut Cursor::new(&trunc)).is_err());
+
+        // 2. Cyclic prev itemref
+        let mut cyc_blk = Vec::new();
+        cbor_map_len(&mut cyc_blk, 3);
+        cbor_i64(&mut cyc_blk, 0);
+        cbor_i64(&mut cyc_blk, 1);
+        cbor_i64(&mut cyc_blk, 1);
+        cbor_bytes(&mut cyc_blk, b"bad");
+        cbor_i64(&mut cyc_blk, 2);
+        cbor_uint(&mut cyc_blk, 0, 0); // self-loop to offset 0!
+        let root_off = cyc_blk.len();
+        cbor_map_len(&mut cyc_blk, 3);
+        cbor_i64(&mut cyc_blk, 0);
+        cbor_i64(&mut cyc_blk, 0);
+        cbor_i64(&mut cyc_blk, 1);
+        cbor_bytes(&mut cyc_blk, b"/scan");
+        cbor_i64(&mut cyc_blk, 12);
+        cbor_uint(&mut cyc_blk, 0, 0);
+        let cyc_archive = pack_ncdu_ex1_blocks(&[cyc_blk], 0, root_off);
+        assert!(import_ncdu_binary(&mut Cursor::new(&cyc_archive)).is_err());
+
+        // 3. Path traversal child name (`../evil`)
+        let mut trav_blk = Vec::new();
+        cbor_map_len(&mut trav_blk, 2);
+        cbor_i64(&mut trav_blk, 0);
+        cbor_i64(&mut trav_blk, 1);
+        cbor_i64(&mut trav_blk, 1);
+        cbor_bytes(&mut trav_blk, b"../evil");
+        let trav_root_off = trav_blk.len();
+        cbor_map_len(&mut trav_blk, 3);
+        cbor_i64(&mut trav_blk, 0);
+        cbor_i64(&mut trav_blk, 0);
+        cbor_i64(&mut trav_blk, 1);
+        cbor_bytes(&mut trav_blk, b"/scan");
+        cbor_i64(&mut trav_blk, 12);
+        cbor_uint(&mut trav_blk, 0, 0);
+        let trav_archive = pack_ncdu_ex1_blocks(&[trav_blk], 0, trav_root_off);
+        assert!(import_ncdu_binary(&mut Cursor::new(&trav_archive)).is_err());
+
+        // 4. Deeply nested CBOR inside ncduEX1 block (> MAX_CBOR_DEPTH)
+        let mut deep_blk = vec![0x81; MAX_CBOR_DEPTH + 10];
+        deep_blk.push(0x00);
+        let deep_archive = pack_ncdu_ex1_blocks(&[deep_blk], 0, 0);
+        assert!(import_ncdu_binary(&mut Cursor::new(&deep_archive)).is_err());
     }
 }

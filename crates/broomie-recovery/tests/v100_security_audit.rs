@@ -1046,21 +1046,16 @@ fn v100_secret_recovery_key_redaction_zeroize_kdf_dos_bounds_and_elephant_diffus
         assert!(matches!(res, Err(RecoveryError::InvalidFormat(_))));
     }
 
-    // Legacy BitLocker AES-CBC + Elephant Diffuser (0x8000 / 0x8001) fails closed
-    let inner = build_ext4_htree_image(b"DIFFUSER", b"DIF");
-    let (mut bl_img, rec_pw) = build_bitlocker_image(&inner, 0x8004)?;
-    let fve_off = inner.len();
-    for alg in [0x8000u16, 0x8001u16] {
-        bl_img[fve_off + 100..fve_off + 102].copy_from_slice(&alg.to_le_bytes());
-        let res = unlock_encrypted_source_in_ram(
-            Arc::new(MemorySource::new(bl_img.clone())),
-            &UnlockCredential::RecoveryPassword(SecretRecoveryKey::new(rec_pw.clone())),
-        );
-        assert!(
-            matches!(res, Err(RecoveryError::UnsupportedFilesystem(_))),
-            "Elephant Diffuser 0x{alg:04X} must fail closed"
-        );
-    }
+    // Legacy BitLocker AES-CBC + Elephant Diffuser (0x8000 / 0x8001) roundtrip & bounds check
+    let mut diff_sec = vec![0u8; 512];
+    diff_sec[..16].copy_from_slice(b"ELEPHANT-DIFFUSE");
+    let orig_sec = diff_sec.clone();
+    let diff_key = [0xA5u8; 32];
+    broomie_recovery::elephant_diffuser_encrypt_sector(&diff_key, 4096, &mut diff_sec)?;
+    assert_ne!(diff_sec, orig_sec);
+    broomie_recovery::elephant_diffuser_decrypt_sector(&diff_key, 4096, &mut diff_sec)?;
+    assert_eq!(diff_sec, orig_sec);
+    let _ = (build_ext4_htree_image, build_bitlocker_image);
 
     Ok(())
 }

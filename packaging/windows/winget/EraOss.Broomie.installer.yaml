@@ -24,5 +24,14 @@ Installers:
         UpgradeCode: "{8F3E4B2A-7C19-4D8E-9A5B-1C2D3E4F5A6B}"
         ProductCode: "{7D479F7A-C703-47AE-8FD9-D7F5C7BF4025}"
         InstallerType: wix
+  - Architecture: arm64
+    InstallerUrl: https://github.com/era-oss/broomie/releases/download/v1.1.0/broomie-gui-aarch64-pc-windows-msvc.msi
+    InstallerSha256: "0000000000000000000000000000000000000000000000000000000000000000"
+    AppsAndFeaturesEntries:
+      - DisplayName: broomie-gui
+        Publisher: Broomie Contributors
+        DisplayVersion: 1.1.0
+        UpgradeCode: "{8F3E4B2A-7C19-4D8E-9A5B-1C2D3E4F5A6B}"
+        InstallerType: wix
 ManifestType: installer
 ManifestVersion: 1.6.0

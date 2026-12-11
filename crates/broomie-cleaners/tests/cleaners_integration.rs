@@ -138,8 +138,8 @@ async fn embedded_rules_load_and_user_overrides_work() {
     let builtin_rules = load_rules(&paths).expect("load builtin rules");
     assert_eq!(
         builtin_rules.len(),
-        42,
-        "expected 10 browsers + 9 apps + 23 agent rules"
+        43,
+        "expected 10 browsers + 10 apps + 23 agent rules"
     );
 
     let ids: Vec<&str> = builtin_rules.iter().map(|r| r.id.as_str()).collect();
@@ -221,7 +221,7 @@ paths = ["~/.cache/my-custom-app"]
     write_bytes(&paths.home.join(".cache/my-custom-app/data.bin"), b"abcdef");
 
     let merged = load_rules(&paths).expect("load merged rules");
-    assert_eq!(merged.len(), 43);
+    assert_eq!(merged.len(), 44);
     let ff = merged
         .iter()
         .find(|r| r.id == "browser.firefox")
@@ -253,7 +253,17 @@ paths = ["~/.cache/my-custom-app"]
         .await
         .expect("scan custom rule");
     assert_eq!(custom_items.len(), 1);
-    assert_eq!(custom_items[0].size_bytes, 6);
+    #[cfg(unix)]
+    let expected_custom_bytes = {
+        use std::os::unix::fs::MetadataExt;
+        fs::symlink_metadata(paths.home.join(".cache/my-custom-app/data.bin"))
+            .expect("meta")
+            .blocks()
+            .saturating_mul(512)
+    };
+    #[cfg(not(unix))]
+    let expected_custom_bytes = 6u64;
+    assert_eq!(custom_items[0].size_bytes, expected_custom_bytes);
 
     let ff_items = RuleCleaner::new(ff.clone())
         .scan(&ctx, &cancel)
@@ -1544,4 +1554,71 @@ risk = "Safe"
         .map(|i| i.cleaner_id.as_str())
         .collect();
     assert_eq!(pw_items, vec!["dev.nodejs"]);
+}
+
+#[tokio::test]
+async fn m0_five_newly_registered_engines_and_safe_ollama_orphan_blobs() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    let paths = StandardPaths::for_home(root.to_path_buf());
+
+    let registry = CleanerRegistry::with_builtins(&paths).expect("with_builtins");
+    let ids: Vec<String> = registry.modules().iter().map(|m| m.meta().id).collect();
+    for expected in [
+        "dev.ai_models",
+        "dev.vm_compact",
+        "dev.git_hygiene",
+        "dev.toolchains",
+        "os-activity-traces",
+    ] {
+        assert!(
+            ids.iter().any(|id| id == expected),
+            "CleanerRegistry::with_builtins must register '{expected}', got: {ids:?}"
+        );
+    }
+
+    // Populate Ollama blobs (1 referenced + 1 orphan) to prove AiDevCleaner does NOT propose
+    // whole-folder FileDelete on `~/.ollama/models/blobs` and AiModelsCleaner handles orphans safely.
+    let blobs_dir = root.join(".ollama/models/blobs");
+    let manifests_dir = root.join(".ollama/models/manifests/registry.ollama.ai/library/codellama");
+    let ref_hex = "a".repeat(64);
+    let orphan_hex = "b".repeat(64);
+    let ref_blob = blobs_dir.join(format!("sha256-{ref_hex}"));
+    let orphan_blob = blobs_dir.join(format!("sha256-{orphan_hex}"));
+    write_bytes(&ref_blob, &vec![0x11; 8192]);
+    write_bytes(&orphan_blob, &vec![0x22; 8192]);
+    write_bytes(
+        &manifests_dir.join("latest"),
+        format!(r#"{{"layers":[{{"digest":"sha256:{ref_hex}","size":8192}}]}}"#).as_bytes(),
+    );
+
+    let profile = fake_profile(OsKind::Linux(LinuxDistro::Ubuntu));
+    let inspector = MockProcessBackend::new(Vec::new(), 1);
+    let ctx = ScanContext {
+        profile: &profile,
+        paths: &paths,
+        inspector: &inspector,
+        idle_days_threshold: 14,
+        excludes: &[],
+        whitelist_domains: &[],
+        scan_home_projects: false,
+        include_recent_projects: false,
+        progress_tx: None,
+    };
+    let items = registry
+        .scan_all(&ctx, &ScanFilter::default(), &CancellationToken::new())
+        .await
+        .expect("scan_all");
+
+    assert!(
+        !items.iter().any(|i| i.path == blobs_dir),
+        "must never propose whole-folder FileDelete on ~/.ollama/models/blobs"
+    );
+    assert!(
+        !items.iter().any(|i| i.path == ref_blob),
+        "referenced Ollama model blob must not be emitted for deletion"
+    );
+    let orphan_items: Vec<_> = items.iter().filter(|i| i.path == orphan_blob).collect();
+    assert_eq!(orphan_items.len(), 1);
+    assert_eq!(orphan_items[0].cleaner_id, "dev.ai_models");
 }

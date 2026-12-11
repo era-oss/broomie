@@ -11,10 +11,10 @@
 
 use broomie_core::platform::OsKind;
 use broomie_core::{
-    AutoStartMode, BackendMode, DatasetPackKind, ElevationPreference, Language, MacosSigningKind,
-    ScanProfile, ThemeKind,
+    AutoStartMode, BackendMode, DatasetPackKind, ElevationPreference, Language,
+    PolicyEnvelopeStatus, ScanProfile, ThemeKind,
 };
-use broomie_i18n::{tr, tr_fmt};
+use broomie_i18n::{tr, tr_fmt, tr_plural_fmt};
 use rune::{Cx, El, Transition, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, SegmentedControl, Switch, TextInput, glyphs};
 
@@ -24,11 +24,11 @@ use crate::components::inspector::{
 };
 use crate::components::sidebar::ICON_BRAND;
 use crate::state::{
-    FilePickTarget, FolderPickTarget, GuiAction, GuiState, PermissionEntry, PermissionId,
-    PermissionRequirement, PermissionStatus, SettingsTab, format_autostart_backend,
-    format_autostart_mode, format_deletion_mode_localized, format_os,
-    format_privilege_level_localized, format_runtime_mode_badge, format_scan_profile,
-    theme_i18n_key,
+    FilePickTarget, FolderPickTarget, GuiAction, GuiState, MacosSigningKindSummary,
+    PermissionEntry, PermissionId, PermissionRequirement, PermissionStatus, SettingsTab,
+    format_autostart_backend, format_autostart_mode_localized, format_deletion_mode_localized,
+    format_os, format_privilege_level_localized, format_runtime_mode_badge_localized,
+    format_scan_profile_localized, theme_i18n_key,
 };
 use crate::theme::BroomieTheme;
 use crate::views::update;
@@ -130,9 +130,13 @@ pub fn render<S: GuiHost>(
     );
 
     let active_body = match state.settings_tab {
-        SettingsTab::Appearance => {
-            render_appearance_tab(state, theme, cx.system_dark(), reduced_motion, dispatch)
-        }
+        SettingsTab::Appearance => render_appearance_tab(
+            state,
+            theme,
+            cx.system_dark(),
+            cx.is_reduced_motion(),
+            dispatch,
+        ),
         SettingsTab::CleaningVault => render_cleaning_vault_tab(state, theme, dispatch),
         SettingsTab::SmartCareRules => render_smart_care_rules_tab(state, theme, dispatch),
         SettingsTab::DaemonStartup => render_daemon_startup_tab(state, theme, dispatch),
@@ -412,8 +416,29 @@ fn render_appearance_tab<S: GuiHost>(
         theme_cards_row,
     );
 
-    let lang_labels = ["English (EN)", "Tiếng Việt (VI)"];
-    let lang_idx = Some(usize::from(draft.lang != Language::En));
+    let mut lang_btns = row()
+        .key("settings-language-picker")
+        .gap(6.0)
+        .center_y()
+        .flex_wrap();
+    for option_lang in Language::ALL {
+        let active = draft.lang == option_lang;
+        lang_btns = lang_btns.child(
+            Button::new(option_lang.display_name())
+                .variant(if active {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetLanguagePreview(option_lang));
+                })
+                .build(k)
+                .label(option_lang.display_name())
+                .key(format!("settings-lang-{}", option_lang.code())),
+        );
+    }
     let ui_mode_labels = [tr(lang, "ui_mode.standard"), tr(lang, "ui_mode.power")];
     let ui_mode_idx = Some(match state.ui_mode {
         crate::state::GuiUiMode::Standard => 0,
@@ -430,14 +455,7 @@ fn render_appearance_tab<S: GuiHost>(
                 "settings-row-language",
                 tr(lang, "gui.settings.display_language"),
                 Some(tr(lang, "settings.lang_desc").to_string()),
-                SegmentedControl::new(&lang_labels, lang_idx)
-                    .fit()
-                    .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
-                        let next = if idx == 1 { Language::Vi } else { Language::En };
-                        dispatch(s, tx, GuiAction::SetLanguagePreview(next));
-                    })
-                    .build(k)
-                    .key("settings-language-picker"),
+                lang_btns,
             ),
             setting_row(
                 theme,
@@ -519,12 +537,105 @@ fn render_appearance_tab<S: GuiHost>(
         ],
     );
 
+    let font_scale_labels = ["0.9×", "1.0×", "1.1×", "1.2×", "1.3×"];
+    let font_scale_idx = crate::state::font_scale_preset_index(state.ui_font_scale);
+    let is_default_font_scale =
+        (state.ui_font_scale - crate::state::FONT_SCALE_DEFAULT).abs() <= 0.005;
+    let can_dec_font = state.ui_font_scale > crate::state::FONT_SCALE_MIN + 0.01;
+    let can_inc_font = state.ui_font_scale < crate::state::FONT_SCALE_MAX - 0.01;
+
+    let font_scale_controls = row()
+        .key("settings-font-scale-controls")
+        .gap(6.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            Button::new("−")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Mini)
+                .disabled(!can_dec_font)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::StepUiFontScale(-1));
+                })
+                .build(k)
+                .label(tr(lang, "gui_m.settings.font_scale_decrease"))
+                .key("settings-font-scale-dec-btn"),
+        )
+        .child(
+            SegmentedControl::new(&font_scale_labels, font_scale_idx)
+                .fit()
+                .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
+                    if let Some(&scale) = crate::state::FONT_SCALE_PRESETS.get(idx) {
+                        dispatch(s, tx, GuiAction::SetUiFontScale(scale));
+                    }
+                })
+                .build(k)
+                .key("settings-font-scale-picker"),
+        )
+        .child(
+            Button::new("+")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Mini)
+                .disabled(!can_inc_font)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::StepUiFontScale(1));
+                })
+                .build(k)
+                .label(tr(lang, "gui_m.settings.font_scale_increase"))
+                .key("settings-font-scale-inc-btn"),
+        )
+        .child(
+            Button::new(tr(lang, "settings.reset"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Mini)
+                .disabled(is_default_font_scale)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ResetUiFontScale);
+                })
+                .build(k)
+                .label(tr(lang, "gui_m.settings.font_scale_reset"))
+                .key("settings-font-scale-reset-btn"),
+        );
+
+    let accessibility_group = grouped_section(
+        theme,
+        "settings-accessibility",
+        tr(lang, "gui_m.settings.accessibility_section"),
+        vec![
+            setting_row(
+                theme,
+                "settings-row-font-scale",
+                format!(
+                    "{} ({})",
+                    tr(lang, "gui_m.settings.font_scale"),
+                    crate::state::format_font_scale_label(state.ui_font_scale)
+                ),
+                Some(tr(lang, "gui_m.settings.font_scale_desc").to_string()),
+                font_scale_controls,
+            ),
+            setting_row(
+                theme,
+                "settings-row-reduced-motion",
+                tr(lang, "gui_m.settings.reduced_motion"),
+                Some(tr(lang, "gui_m.settings.reduced_motion_desc").to_string()),
+                Switch::new(state.effective_reduced_motion(reduced_motion))
+                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ToggleUiReducedMotion);
+                    })
+                    .build(k)
+                    .label(tr(lang, "gui_m.settings.reduced_motion"))
+                    .key("settings-reduced-motion-switch"),
+            ),
+        ],
+    );
+
     col()
         .w_full()
         .min_w(0.0)
         .gap(16.0)
         .child(theme_card)
         .child(prefs_group)
+        .child(accessibility_group)
 }
 
 fn render_cleaning_vault_tab<S: GuiHost>(
@@ -640,6 +751,7 @@ fn render_cleaning_vault_tab<S: GuiHost>(
                     el().grow(1.0).shrink().min_w(180.0).child(
                         TextInput::new(&state.widgets.exclude_edit)
                             .placeholder(tr(lang, "settings.add_exclude_placeholder"))
+                            .label(tr(lang, "settings.add_exclude_placeholder"))
                             .width(None)
                             .on_edit(|s: &mut S| &mut s.gui_mut().widgets.exclude_edit)
                             .on_submit(move |s: &mut S, tx: &mut Tx| {
@@ -733,6 +845,7 @@ fn render_cleaning_vault_tab<S: GuiHost>(
                     el().grow(1.0).shrink().min_w(180.0).child(
                         TextInput::new(&state.widgets.whitelist_edit)
                             .placeholder(tr(lang, "settings.add_domain_placeholder"))
+                            .label(tr(lang, "settings.add_domain_placeholder"))
                             .width(None)
                             .on_edit(|s: &mut S| &mut s.gui_mut().widgets.whitelist_edit)
                             .on_submit(move |s: &mut S, tx: &mut Tx| {
@@ -895,7 +1008,10 @@ fn render_cleaning_vault_tab<S: GuiHost>(
         .min_w(0.0)
         .gap(16.0)
         .child(defaults_group)
-        .child(protection_card);
+        .child(protection_card)
+        .child(crate::views::settings_llm::render_pre_mutation_policy_card(
+            state, theme, dispatch,
+        ));
     if state.ui_mode.is_power() {
         cleaning_col = cleaning_col.child(vault_group);
     }
@@ -1219,6 +1335,7 @@ fn render_smart_care_rules_tab<S: GuiHost>(
                         el().grow(1.0).shrink().min_w(180.0).child(
                             TextInput::new(&state.widgets.vt_api_key_edit)
                                 .placeholder(tr(lang, "settings.vt.placeholder"))
+                                .label(tr(lang, "settings.vt.placeholder"))
                                 .secure()
                                 .width(None)
                                 .on_edit(|s: &mut S| &mut s.gui_mut().widgets.vt_api_key_edit)
@@ -1280,6 +1397,7 @@ fn render_smart_care_rules_tab<S: GuiHost>(
                             .placeholder(
                                 "<cleaner id=\"custom\"><label>Custom</label>...</cleaner>",
                             )
+                            .label(tr(lang, "rules.import_cleanerml"))
                             .width(None)
                             .on_edit(|s: &mut S| &mut s.gui_mut().widgets.cleanerml_xml_edit)
                             .on_change(move |s: &mut S, tx: &mut Tx| {
@@ -1334,12 +1452,12 @@ fn render_smart_care_rules_tab<S: GuiHost>(
             .child(kv_row(
                 theme,
                 &rep.source_label,
-                tr_fmt(
+                tr_plural_fmt(
                     lang,
-                    "settings.rules.import_summary",
+                    "gui_p.settings.rules_import_summary",
+                    rep.warnings.len(),
                     &[
                         ("imported", &rep.imported_rules.len().to_string()),
-                        ("warnings", &rep.warnings.len().to_string()),
                         ("rejected", &rep.rejected_entries.len().to_string()),
                     ],
                 ),
@@ -1347,14 +1465,11 @@ fn render_smart_care_rules_tab<S: GuiHost>(
             ));
         for rule in &rep.imported_rules {
             rep_col = rep_col.child(
-                text(tr_fmt(
+                text(tr_plural_fmt(
                     lang,
-                    "settings.rules.rule_targets",
-                    &[
-                        ("id", &rule.id),
-                        ("name", &rule.name),
-                        ("count", &rule.targets.len().to_string()),
-                    ],
+                    "gui_p.settings.rule_targets",
+                    rule.targets.len(),
+                    &[("id", &rule.id), ("name", &rule.name)],
                 ))
                 .font(k.ty.mono)
                 .color(k.c.success.fg)
@@ -1409,6 +1524,7 @@ fn render_smart_care_rules_tab<S: GuiHost>(
                     el().w(170.0).shrink().min_w(120.0).child(
                         TextInput::new(&state.widgets.community_rule_filename_edit)
                             .placeholder("pack-name.toml")
+                            .label(tr(lang, "rules.community_packs"))
                             .width(None)
                             .on_edit(|s: &mut S| {
                                 &mut s.gui_mut().widgets.community_rule_filename_edit
@@ -1425,6 +1541,7 @@ fn render_smart_care_rules_tab<S: GuiHost>(
                     el().grow(1.0).shrink().min_w(180.0).child(
                         TextInput::new(&state.widgets.community_rule_toml_edit)
                             .placeholder(tr(lang, "settings.rules.toml_placeholder"))
+                            .label(tr(lang, "settings.rules.toml_placeholder"))
                             .width(None)
                             .on_edit(|s: &mut S| &mut s.gui_mut().widgets.community_rule_toml_edit)
                             .on_change(move |s: &mut S, tx: &mut Tx| {
@@ -1518,16 +1635,271 @@ fn render_smart_care_rules_tab<S: GuiHost>(
         rules_body,
     );
 
+    let policy_envelopes_card = render_policy_envelopes_card(state, theme, dispatch);
+
     let mut rules_tab = col()
         .w_full()
         .min_w(0.0)
         .gap(16.0)
         .child(smart_care_group)
+        .child(policy_envelopes_card)
         .child(agents_upgrade_group);
     if state.ui_mode == crate::state::GuiUiMode::Power {
         rules_tab = rules_tab.child(security_card).child(rules_linter_card);
     }
     rules_tab
+}
+
+fn envelope_status_label(lang: Language, status: PolicyEnvelopeStatus) -> &'static str {
+    match status {
+        PolicyEnvelopeStatus::Active => tr(lang, "gui_m.envelope.status_active"),
+        PolicyEnvelopeStatus::Disabled => tr(lang, "gui_m.envelope.status_disabled"),
+        PolicyEnvelopeStatus::Expired => tr(lang, "gui_m.envelope.status_expired"),
+        PolicyEnvelopeStatus::Revoked => tr(lang, "gui_m.envelope.status_revoked"),
+        PolicyEnvelopeStatus::SignatureInvalid => tr(lang, "gui_m.envelope.sig_invalid"),
+        PolicyEnvelopeStatus::PolicyViolation => tr(lang, "gui_m.envelope.status_policy_violation"),
+    }
+}
+
+fn render_policy_envelopes_card<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let lang = state.active_lang();
+    let autonomous_active = state
+        .policy_envelopes
+        .as_ref()
+        .is_some_and(|r| r.active_autonomous_enabled);
+
+    let mode_badge = if autonomous_active {
+        status_pill(
+            theme,
+            tr(lang, "gui_m.envelope.mode_autonomous"),
+            k.c.success.fg,
+            k.c.success.bg,
+            k.c.success.border,
+        )
+        .key("settings-envelope-mode-pill")
+    } else {
+        neutral_badge(theme, tr(lang, "gui_m.envelope.mode_propose_only"))
+            .key("settings-envelope-mode-pill")
+    };
+
+    let mut body = col().w_full().min_w(0.0).gap(10.0).child(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .child(
+                Button::new(tr(lang, "gui_m.envelope.inspect_btn"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::InspectPolicyEnvelopes);
+                    })
+                    .build(k)
+                    .label(tr(lang, "gui_m.envelope.inspect_btn"))
+                    .key("settings-envelope-inspect-btn"),
+            ),
+    );
+
+    if let Some(report) = &state.policy_envelopes {
+        let reclaimed = broomie_i18n::format_bytes(lang, report.reclaimed_today_bytes);
+        body = body.child(
+            text(tr_fmt(
+                lang,
+                "gui_m.envelope.reclaimed_today",
+                &[("bytes", &reclaimed)],
+            ))
+            .font(k.ty.small)
+            .color(k.c.text_muted),
+        );
+
+        if report.envelopes.is_empty() {
+            body = body.child(
+                text(tr(lang, "gui_m.envelope.empty"))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap(),
+            );
+        } else {
+            for env in &report.envelopes {
+                let env_id = env.envelope_id.clone();
+                let env_id_dry = env_id.clone();
+                let env_id_rev = env_id.clone();
+                let sig_lbl = tr(
+                    lang,
+                    if env.signature_valid {
+                        "gui_m.envelope.sig_valid"
+                    } else {
+                        "gui_m.envelope.sig_invalid"
+                    },
+                );
+                let status_lbl = envelope_status_label(lang, env.status);
+                let cats = if env.allowed_categories.is_empty() {
+                    "—".to_string()
+                } else {
+                    env.allowed_categories.join(", ")
+                };
+                let cap_str = broomie_i18n::format_bytes(lang, env.max_bytes_per_day);
+                let dry_label = tr(lang, "gui_m.envelope.dry_run_btn");
+                let rev_label = tr(lang, "gui_m.envelope.revoke_btn");
+
+                let status_badge = match env.status {
+                    PolicyEnvelopeStatus::Active => status_pill(
+                        theme,
+                        status_lbl,
+                        k.c.success.fg,
+                        k.c.success.bg,
+                        k.c.success.border,
+                    ),
+                    PolicyEnvelopeStatus::SignatureInvalid
+                    | PolicyEnvelopeStatus::PolicyViolation
+                    | PolicyEnvelopeStatus::Revoked => status_pill(
+                        theme,
+                        status_lbl,
+                        k.c.danger.fg,
+                        k.c.danger.bg,
+                        k.c.danger.border,
+                    ),
+                    PolicyEnvelopeStatus::Disabled | PolicyEnvelopeStatus::Expired => {
+                        neutral_badge(theme, status_lbl)
+                    }
+                };
+
+                let row_card = col()
+                    .key(format!("settings-envelope-row-{env_id}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .padding(10.0)
+                    .gap(6.0)
+                    .radius(k.radius.sm)
+                    .fill(k.c.layer_02)
+                    .border(1.0, k.c.border_weak)
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(8.0)
+                            .center_y()
+                            .flex_wrap()
+                            .child(
+                                text(env.envelope_id.clone())
+                                    .font(k.ty.small_medium)
+                                    .color(k.c.text_base),
+                            )
+                            .child(status_badge)
+                            .child(neutral_badge(theme, sig_lbl))
+                            .child(spacer())
+                            .child(
+                                Button::new(dry_label)
+                                    .variant(ButtonVariant::Outline)
+                                    .control_size(ControlSize::Mini)
+                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        dispatch(
+                                            s,
+                                            tx,
+                                            GuiAction::EvaluatePolicyEnvelopeDryRun {
+                                                envelope_id: env_id_dry.clone(),
+                                            },
+                                        );
+                                    })
+                                    .build(k)
+                                    .label(format!("{dry_label}: {env_id}"))
+                                    .key(format!("settings-envelope-dryrun-{env_id}")),
+                            )
+                            .child(
+                                Button::new(rev_label)
+                                    .variant(ButtonVariant::Ghost)
+                                    .control_size(ControlSize::Mini)
+                                    .disabled(env.revoked)
+                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        dispatch(
+                                            s,
+                                            tx,
+                                            GuiAction::RevokePolicyEnvelope {
+                                                envelope_id: env_id_rev.clone(),
+                                            },
+                                        );
+                                    })
+                                    .build(k)
+                                    .label(format!("{rev_label}: {env_id}"))
+                                    .key(format!("settings-envelope-revoke-{env_id}")),
+                            ),
+                    )
+                    .child(
+                        text(tr_fmt(
+                            lang,
+                            "gui_m.envelope.categories",
+                            &[("cats", &cats)],
+                        ))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap(),
+                    )
+                    .child(
+                        text(tr_fmt(
+                            lang,
+                            "gui_m.envelope.daily_cap",
+                            &[("cap", &cap_str)],
+                        ))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted),
+                    );
+                body = body.child(row_card);
+            }
+        }
+    } else {
+        body = body.child(
+            text(tr(lang, "gui_m.envelope.empty"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap(),
+        );
+    }
+
+    if let Some(eval) = &state.last_policy_envelope_eval {
+        let remaining = broomie_i18n::format_bytes(lang, eval.remaining_budget_bytes);
+        body = body.child(
+            el().key("settings-envelope-dryrun-summary")
+                .w_full()
+                .min_w(0.0)
+                .padding(8.0)
+                .radius(k.radius.sm)
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_weak)
+                .child(
+                    text(tr_fmt(
+                        lang,
+                        "gui_m.envelope.dry_run_status",
+                        &[
+                            ("id", &eval.envelope_id),
+                            ("eligible", &eval.eligible_count.to_string()),
+                            ("candidates", &eval.candidate_count.to_string()),
+                            ("remaining", &remaining),
+                        ],
+                    ))
+                    .font(k.ty.small)
+                    .color(k.c.text_base)
+                    .wrap(),
+                ),
+        );
+    }
+
+    bento_card(
+        theme,
+        "settings-policy-envelopes-card",
+        tr(lang, "gui_m.envelope.title"),
+        Some(tr(lang, "gui_m.envelope.desc").to_string()),
+        Some(k.c.info.fg),
+        Some(&glyphs::LOCK),
+        vec![mode_badge],
+        body,
+    )
 }
 
 fn render_daemon_startup_tab<S: GuiHost>(
@@ -1603,7 +1975,7 @@ fn render_daemon_startup_tab<S: GuiHost>(
                     format!(
                         "{} ({})",
                         format_autostart_backend(st.backend),
-                        format_autostart_mode(st.mode)
+                        format_autostart_mode_localized(lang, st.mode)
                     ),
                     false,
                 ))
@@ -1707,36 +2079,37 @@ fn render_daemon_startup_tab<S: GuiHost>(
                     dispatch(s, tx, GuiAction::ToggleTrayPopoverEnabled);
                 })
                 .build(k)
+                .label(tr(lang, "tray.popover.title"))
                 .key("settings-tray-popover-switch"),
+        ),
+        setting_row(
+            theme,
+            "settings-row-tray-notifications",
+            tr(lang, "triggers.action_os_notification"),
+            Some(tr(lang, "toast.notifications_label").to_string()),
+            Switch::new(state.tray_notifications_enabled)
+                .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleTrayNotifications);
+                })
+                .build(k)
+                .label(tr(lang, "triggers.action_os_notification"))
+                .key("settings-tray-notifications-switch"),
         ),
     ]);
     if is_power {
-        daemon_tray_rows.extend([
-            setting_row(
-                theme,
-                "settings-row-floating-widget",
-                tr(lang, "tray.popover.floating_toggle"),
-                Some(tr(lang, "tray.floating.title").to_string()),
-                Switch::new(state.config.tray_floating_widget_enabled)
-                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::ToggleTrayFloatingWidget);
-                    })
-                    .build(k)
-                    .key("settings-floating-widget-switch"),
-            ),
-            setting_row(
-                theme,
-                "settings-row-explainer-ai",
-                tr(lang, "explainer.ai_opt_in_badge"),
-                Some(tr(lang, "explainer.ai_opt_in_notice").to_string()),
-                Switch::new(state.config.explainer_ai_opt_in)
-                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::ToggleExplainerAiOptIn);
-                    })
-                    .build(k)
-                    .key("settings-explainer-ai-switch"),
-            ),
-        ]);
+        daemon_tray_rows.extend([setting_row(
+            theme,
+            "settings-row-floating-widget",
+            tr(lang, "tray.popover.floating_toggle"),
+            Some(tr(lang, "tray.floating.title").to_string()),
+            Switch::new(state.config.tray_floating_widget_enabled)
+                .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleTrayFloatingWidget);
+                })
+                .build(k)
+                .label(tr(lang, "tray.popover.floating_toggle"))
+                .key("settings-floating-widget-switch"),
+        )]);
     }
 
     let daemon_tray_group = grouped_section(
@@ -1751,7 +2124,7 @@ fn render_daemon_startup_tab<S: GuiHost>(
     let mut daemon_ctrl_col = col().w_full().min_w(0.0).gap(6.0).child(kv_row(
         theme,
         tr(lang, "gui.modal.confirm_mode"),
-        format_runtime_mode_badge(&state.runtime_info.mode),
+        format_runtime_mode_badge_localized(lang, &state.runtime_info.mode),
         false,
     ));
     if let Some(info) = &state.daemon_status {
@@ -1771,13 +2144,11 @@ fn render_daemon_startup_tab<S: GuiHost>(
                 theme,
                 tr(lang, "settings.daemon_clients_jobs"),
                 format!(
-                    "{} {} · {} {} / {} {}",
-                    info.connected_clients,
-                    tr(lang, "settings.clients_unit"),
+                    "{} · {} {} / {}",
+                    tr_plural_fmt(lang, "gui_p.settings.clients", info.connected_clients, &[]),
                     info.active_jobs,
                     tr(lang, "settings.active_unit"),
-                    info.total_jobs,
-                    tr(lang, "settings.total_jobs_unit")
+                    tr_plural_fmt(lang, "gui_p.settings.total_jobs", info.total_jobs, &[]),
                 ),
                 true,
             ))
@@ -1866,7 +2237,10 @@ fn render_daemon_startup_tab<S: GuiHost>(
         .min_w(0.0)
         .gap(16.0)
         .child(autostart_group)
-        .child(daemon_tray_group);
+        .child(daemon_tray_group)
+        .child(crate::views::settings_llm::render_llm_byok_section(
+            state, theme, dispatch,
+        ));
     if is_power {
         daemon_col = daemon_col.child(daemon_control_card);
     }
@@ -2020,14 +2394,14 @@ fn render_permissions_tab<S: GuiHost>(
         ));
     }
 
-    if is_macos && let Some(sig) = &snap.macos_signing {
+    if is_macos && let Some(sig) = &snap.macos_signature {
         let (sig_msg, sig_role, show_stabilize) = match &sig.kind {
-            MacosSigningKind::AppleDeveloperId { .. } => (
+            MacosSigningKindSummary::AppleDeveloperId { .. } => (
                 tr(lang, "permissions.signing_stable_dev_id").to_string(),
                 k.c.success,
                 false,
             ),
-            MacosSigningKind::LocalCertificate { authority, .. } => (
+            MacosSigningKindSummary::LocalCertificate { authority, .. } => (
                 tr_fmt(
                     lang,
                     "permissions.signing_stable_local",
@@ -2036,7 +2410,7 @@ fn render_permissions_tab<S: GuiHost>(
                 k.c.success,
                 false,
             ),
-            MacosSigningKind::AdHoc { .. } | MacosSigningKind::Unsigned => (
+            MacosSigningKindSummary::AdHoc { .. } | MacosSigningKindSummary::Unsigned => (
                 tr(lang, "permissions.signing_adhoc_warn").to_string(),
                 k.c.warning,
                 true,
@@ -2327,7 +2701,7 @@ fn render_permission_row<S: GuiHost>(
                 .center_y()
                 .flex_wrap()
                 .child(
-                    text(entry.id.title(lang))
+                    text(broomie_i18n::permission_title(lang, entry.id))
                         .font(k.ty.ui_medium)
                         .color(k.c.text_base)
                         .wrap(),
@@ -2336,7 +2710,7 @@ fn render_permission_row<S: GuiHost>(
                 .child(status_badge),
         )
         .child(
-            text(entry.id.description(lang))
+            text(broomie_i18n::permission_description(lang, entry.id))
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .wrap()
@@ -2469,7 +2843,7 @@ fn render_updates_about_tab<S: GuiHost>(
             .child(kv_row(
                 theme,
                 tr(lang, "settings.env.runtime"),
-                format_runtime_mode_badge(&state.runtime_info.mode),
+                format_runtime_mode_badge_localized(lang, &state.runtime_info.mode),
                 false,
             ))
             .child(kv_row(
@@ -2481,7 +2855,7 @@ fn render_updates_about_tab<S: GuiHost>(
             .child(kv_row(
                 theme,
                 tr(lang, "settings.env.default_profile"),
-                format_scan_profile(state.config.default_profile),
+                format_scan_profile_localized(lang, state.config.default_profile),
                 false,
             )),
     );
@@ -3020,6 +3394,7 @@ fn render_datasets_tab<S: GuiHost>(
                     el().w(220.0).child(
                         TextInput::new(&state.v13_edits.dataset_local_path)
                             .placeholder(tr(lang, "datasets.local_path_label"))
+                            .label(tr(lang, "datasets.local_path_label"))
                             .width(None)
                             .on_edit(|s: &mut S| &mut s.gui_mut().v13_edits.dataset_local_path)
                             .on_change(move |s: &mut S, tx: &mut Tx| {
@@ -3048,6 +3423,7 @@ fn render_datasets_tab<S: GuiHost>(
                     el().w(220.0).child(
                         TextInput::new(&state.v13_edits.dataset_url)
                             .placeholder(tr(lang, "datasets.download_url_label"))
+                            .label(tr(lang, "datasets.download_url_label"))
                             .width(None)
                             .on_edit(|s: &mut S| &mut s.gui_mut().v13_edits.dataset_url)
                             .on_change(move |s: &mut S, tx: &mut Tx| {
@@ -3062,6 +3438,7 @@ fn render_datasets_tab<S: GuiHost>(
                     el().w(180.0).child(
                         TextInput::new(&state.v13_edits.dataset_sha256)
                             .placeholder(tr(lang, "datasets.sha256_pin_label"))
+                            .label(tr(lang, "datasets.sha256_pin_label"))
                             .width(None)
                             .on_edit(|s: &mut S| &mut s.gui_mut().v13_edits.dataset_sha256)
                             .on_change(move |s: &mut S, tx: &mut Tx| {
@@ -3259,13 +3636,31 @@ mod tests {
         assert!(rt.find("settings-elevation-pref-in-app").is_some());
         assert!(rt.find("settings-elevation-pref-native").is_some());
 
-        let (nx, ny) = rt
-            .find("settings-elevation-pref-native")
-            .expect("native elevation pref button");
-        rt.pointer_down(nx, ny);
-        rt.pointer_up(nx, ny);
-        rt.frame(0.0);
-        rt.frame(0.05);
+        let scroll_click = |rt: &mut Runtime<crate::GuiState>, key: &str| {
+            for _ in 0..10 {
+                let Some((_, y)) = rt.find(key) else {
+                    break;
+                };
+                if (40.0..=1140.0).contains(&y) {
+                    break;
+                }
+                if let Some((sx, sy)) = rt.find("main-scroll") {
+                    let delta = if y > 1140.0 { -240.0 } else { 240.0 };
+                    rt.wheel(sx, sy, delta);
+                    rt.settle_all();
+                    rt.frame(0.0);
+                } else {
+                    break;
+                }
+            }
+            let (px, py) = rt.find(key).expect("target elevation button");
+            rt.pointer_down(px, py);
+            rt.pointer_up(px, py);
+            rt.frame(0.0);
+            rt.frame(0.05);
+        };
+
+        scroll_click(&mut rt, "settings-elevation-pref-native");
         assert_eq!(
             rt.state.settings_draft.elevation_preference,
             ElevationPreference::NativePrompt
@@ -3273,12 +3668,7 @@ mod tests {
         assert!(rt.state.settings_dirty);
         assert!(rt.find("settings-sticky-save-dock").is_some());
 
-        let (in_app_x, in_app_y) = rt
-            .find("settings-elevation-pref-in-app")
-            .expect("in-app elevation pref button");
-        rt.pointer_down(in_app_x, in_app_y);
-        rt.pointer_up(in_app_x, in_app_y);
-        rt.frame(0.0);
+        scroll_click(&mut rt, "settings-elevation-pref-in-app");
         assert_eq!(
             rt.state.settings_draft.elevation_preference,
             ElevationPreference::InAppPassword

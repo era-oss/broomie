@@ -9,7 +9,7 @@ use broomie_core::{
     BroomieError, CoreBackend, CoreCommand, CoreEvent, DEFAULT_UPDATE_REPO, DiagnosticEntry,
     Language, RealCoreBackend, ScanProfile, UpdatePackage, global_diagnostics,
 };
-use broomie_i18n::{tr, tr_fmt};
+use broomie_i18n::{format_number, tr, tr_fmt};
 use rune::{AppHandle, Tx};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use super::tray_poll::{RuneAppState, is_daemon_ipc_disconnect_error, schedule_toast_prune};
 use crate::app_icons::AppIconLoader;
 use crate::state::{
-    CompletedJobNotice, GuiSection, GuiState, GuiToastLevel, format_bytes, now_epoch_ms,
+    CompletedJobNotice, GuiSection, GuiState, GuiToastLevel, format_bytes_localized, now_epoch_ms,
 };
 pub use crate::state::{RunningTaskInfo, TaskSlot};
 
@@ -66,6 +66,7 @@ pub struct GuiTaskManager {
     last_diag_id: Arc<AtomicU64>,
     pub(super) last_jobs_poll: Instant,
     icon_loader: AppIconLoader,
+    pub(super) lang: Language,
 }
 
 impl GuiTaskManager {
@@ -94,7 +95,12 @@ impl GuiTaskManager {
             last_diag_id,
             last_jobs_poll: Instant::now(),
             icon_loader,
+            lang: Language::En,
         }
+    }
+
+    pub(super) fn set_lang(&mut self, lang: Language) {
+        self.lang = lang;
     }
 
     /// Queues non-blocking background decoding for the currently selected and filtered
@@ -226,7 +232,11 @@ impl GuiTaskManager {
             .map(|&slot| {
                 if let Some(info) = self.meta.get(&slot) {
                     let mut info = info.clone();
-                    if info.total_steps > 1 && info.label == slot.default_label(Language::En) {
+                    if info.total_steps > 1
+                        && Language::ALL
+                            .iter()
+                            .any(|&l| info.label == slot.default_label(l))
+                    {
                         info.label = slot.default_label(lang).to_string();
                     }
                     if info.progress_fraction.is_none() && info.total_steps > 1 {
@@ -263,7 +273,7 @@ impl GuiTaskManager {
             prev.cancel.cancel();
             Some(info.unwrap_or_else(|| RunningTaskInfo {
                 slot,
-                label: slot.default_label(Language::En).to_string(),
+                label: slot.default_label(self.lang).to_string(),
                 detail: String::new(),
                 total_steps: 1,
                 completed_steps: 0,
@@ -370,11 +380,11 @@ impl GuiTaskManager {
         let first_feature = cmds
             .first()
             .map(|c| c.feature_context().1.to_string())
-            .unwrap_or_else(|| slot.default_label(broomie_core::Language::En).to_string());
+            .unwrap_or_else(|| slot.default_label(self.lang).to_string());
         let label = if total_steps == 1 {
             first_feature.clone()
         } else {
-            slot.default_label(broomie_core::Language::En).to_string()
+            slot.default_label(self.lang).to_string()
         };
         self.slots.insert(
             slot,
@@ -569,13 +579,49 @@ impl GuiTaskManager {
                                     }
                                     _ => None,
                                 };
+                                let trigger_auto_restart =
+                                    matches!(ev, CoreEvent::UpdateApplied(_));
+                                let refresh_audit_snapshot_refs =
+                                    matches!(ev, CoreEvent::AuditLogsReady(_));
                                 if let CoreEvent::Error(ref msg) = ev {
+                                    if slot == TaskSlot::Update
+                                        && !broomie_core::is_daemon_busy_error_message(msg)
+                                    {
+                                        s.gui.auto_restart_after_update = false;
+                                    }
+                                    if slot == TaskSlot::Plan {
+                                        s.gui.llm_testing = false;
+                                    }
                                     s.gui.apply_task_slot_error(slot, msg.clone());
                                 }
+                                crate::app::notifications::notify_core_event_if_minimized(s, &ev);
                                 s.gui.apply_event(reconcile_live_update_event(
                                     ev,
                                     env!("CARGO_PKG_VERSION"),
                                 ));
+                                if trigger_auto_restart && s.gui.auto_restart_after_update {
+                                    s.gui.auto_restart_after_update = false;
+                                    crate::app::dispatch::restart_after_update(s, tx);
+                                }
+                                if refresh_audit_snapshot_refs {
+                                    let telemetry_db =
+                                        s.backend.paths().broomie_telemetry_db();
+                                    let ledger_handle = s.app_handle.clone();
+                                    s.rt_handle.spawn_blocking(move || {
+                                        if let Ok(Some(db)) =
+                                            broomie_core::storage::StorageDb::open_read_only(
+                                                &telemetry_db,
+                                            )
+                                            && let Ok(entries) = db.list_audit_ledger_entries(100)
+                                        {
+                                            ledger_handle.update(
+                                                move |app: &mut RuneAppState, _tx: &mut Tx| {
+                                                    app.gui.apply_m3_audit_ledger_entries(&entries);
+                                                },
+                                            );
+                                        }
+                                    });
+                                }
                                 if let Some(alert_device_id) = smart_alert_device {
                                     s.gui.recovery.evacuation_wizard_open = true;
                                     s.gui.section = crate::state::GuiSection::Recovery;
@@ -685,8 +731,14 @@ impl GuiTaskManager {
                         }
                         let handle_ref = handle.clone();
                         handle_ref.update(move |s: &mut RuneAppState, tx: &mut Tx| {
+                            let preserve_auto_restart = slot == TaskSlot::Update
+                                && s.gui.auto_restart_after_update
+                                && broomie_core::is_daemon_busy_error_message(&msg);
                             if s.tasks.is_same_or_unreplaced(slot, gen_id) {
                                 on_slot_cancelled(&mut s.gui, slot);
+                            }
+                            if preserve_auto_restart {
+                                s.gui.auto_restart_after_update = true;
                             }
                             if is_disconnect {
                                 s.fallback_to_standalone(
@@ -988,8 +1040,8 @@ fn progress_update_from_event(lang: Language, ev: &CoreEvent) -> Option<(Option<
                     lang,
                     "tasks.update_downloading",
                     &[
-                        ("done", &format_bytes(p.downloaded_bytes)),
-                        ("total", &format_bytes(total)),
+                        ("done", &format_bytes_localized(lang, p.downloaded_bytes)),
+                        ("total", &format_bytes_localized(lang, total)),
                     ],
                 ),
                 _ => tr_fmt(
@@ -1010,8 +1062,8 @@ fn progress_update_from_event(lang: Language, ev: &CoreEvent) -> Option<(Option<
                 "tasks.scan_progress",
                 &[
                     ("module", module_id),
-                    ("files", &scanned_files.to_string()),
-                    ("bytes", &format_bytes(*found_bytes)),
+                    ("files", &format_number(lang, *scanned_files)),
+                    ("bytes", &format_bytes_localized(lang, *found_bytes)),
                 ],
             ),
         )),
@@ -1025,9 +1077,9 @@ fn progress_update_from_event(lang: Language, ev: &CoreEvent) -> Option<(Option<
                 lang,
                 "tasks.clean_progress",
                 &[
-                    ("completed", &completed.to_string()),
-                    ("total", &total.to_string()),
-                    ("bytes", &format_bytes(*freed_bytes)),
+                    ("completed", &format_number(lang, *completed)),
+                    ("total", &format_number(lang, *total)),
+                    ("bytes", &format_bytes_localized(lang, *freed_bytes)),
                 ],
             ),
         )),
@@ -1042,9 +1094,12 @@ fn progress_update_from_event(lang: Language, ev: &CoreEvent) -> Option<(Option<
                     "tasks.recovery_scan_progress",
                     &[
                         ("phase", &progress.phase),
-                        ("done", &format_bytes(progress.bytes_scanned)),
-                        ("total", &format_bytes(progress.total_bytes)),
-                        ("found", &progress.candidates_found.to_string()),
+                        (
+                            "done",
+                            &format_bytes_localized(lang, progress.bytes_scanned),
+                        ),
+                        ("total", &format_bytes_localized(lang, progress.total_bytes)),
+                        ("found", &format_number(lang, progress.candidates_found)),
                     ],
                 ),
             ))
@@ -1056,24 +1111,25 @@ fn progress_update_from_event(lang: Language, ev: &CoreEvent) -> Option<(Option<
                 frac,
                 format!(
                     "{} / {}",
-                    format_bytes(p.bytes_done),
-                    format_bytes(p.total_bytes)
+                    format_bytes_localized(lang, p.bytes_done),
+                    format_bytes_localized(lang, p.total_bytes)
                 ),
             ))
         }
         CoreEvent::DdrescueProgress(p) => {
             let frac = (p.total_bytes > 0)
                 .then(|| (p.bytes_rescued as f32 / p.total_bytes as f32).clamp(0.0, 1.0));
+            let phase_label = crate::state::format_ddrescue_phase_localized(lang, p.phase);
             Some((
                 frac,
                 tr_fmt(
                     lang,
                     "tasks.ddrescue_progress",
                     &[
-                        ("phase", &format!("{:?}", p.phase)),
-                        ("pass", &p.pass.to_string()),
-                        ("rescued", &format_bytes(p.bytes_rescued)),
-                        ("total", &format_bytes(p.total_bytes)),
+                        ("phase", phase_label),
+                        ("pass", &format_number(lang, p.pass)),
+                        ("rescued", &format_bytes_localized(lang, p.bytes_rescued)),
+                        ("total", &format_bytes_localized(lang, p.total_bytes)),
                     ],
                 ),
             ))
@@ -1181,6 +1237,7 @@ pub(crate) fn on_slot_cancelled(gui: &mut GuiState, slot: TaskSlot) {
             gui.update_prompt_after_check = false;
             gui.update_force_after_check = false;
             gui.update_silent_auto_check = false;
+            gui.auto_restart_after_update = false;
             if gui
                 .update_progress
                 .as_ref()
@@ -1188,6 +1245,9 @@ pub(crate) fn on_slot_cancelled(gui: &mut GuiState, slot: TaskSlot) {
             {
                 gui.update_progress = None;
             }
+        }
+        TaskSlot::Plan => {
+            gui.llm_testing = false;
         }
         TaskSlot::RecoveryScan => {
             gui.recovery.scanning = false;
@@ -1303,6 +1363,11 @@ pub(super) fn build_section_commands(
                 CoreCommand::EvaluateSmartCareContext {
                     policy_override: None,
                 },
+                CoreCommand::AuditBackups,
+                CoreCommand::ForecastDiskExhaustion {
+                    mount: None,
+                    lookback_days: None,
+                },
             ],
         ),
         GuiSection::Cleaner => (
@@ -1337,9 +1402,11 @@ pub(super) fn build_section_commands(
                     sweep_days: gui.dev_sweep_days.days(),
                 },
                 CoreCommand::ScanAiModels,
+                CoreCommand::AssessAiModelsVramFit,
                 CoreCommand::ScanAgentStorage,
                 CoreCommand::ScanGitHygiene { roots: Vec::new() },
                 CoreCommand::ScanDevInfra,
+                CoreCommand::InspectNixGcRoots,
             ],
         ),
         GuiSection::Disk => {
@@ -1369,6 +1436,9 @@ pub(super) fn build_section_commands(
                 CoreCommand::ListRecoverySessions { limit: 30 },
                 CoreCommand::SamplePredictiveSmart,
                 CoreCommand::ListVaultEntries { limit: 100 },
+                CoreCommand::AuditBackups,
+                CoreCommand::ListAuditLogs { limit: 100 },
+                CoreCommand::VerifyAuditChain,
             ],
         ),
         GuiSection::Monitor => (
@@ -1398,6 +1468,11 @@ pub(super) fn build_section_commands(
                         .then(|| gui.net_tm_country_filter.trim().to_string()),
                 },
                 CoreCommand::SampleNetworkAnomalies,
+                CoreCommand::ForecastDiskExhaustion {
+                    mount: None,
+                    lookback_days: None,
+                },
+                CoreCommand::InspectStoragePools,
             ],
         ),
         GuiSection::Agents => {
@@ -1412,6 +1487,7 @@ pub(super) fn build_section_commands(
                 },
                 CoreCommand::SampleMcpFirewall,
                 CoreCommand::ListAgentFlightSessions { limit: 30 },
+                CoreCommand::EvaluateAgentQuotas,
             ];
             if gui.agent_storage.is_none() {
                 cmds.push(CoreCommand::ScanAgentStorage);
@@ -1431,6 +1507,7 @@ pub(super) fn build_section_commands(
                 CoreCommand::SentinelStatus,
                 CoreCommand::ListSentinelEvents { limit: 50 },
                 CoreCommand::ListAuditLogs { limit: 100 },
+                CoreCommand::VerifyAuditChain,
             ],
         ),
         GuiSection::AppsStartup => (
@@ -1473,6 +1550,7 @@ pub(super) fn build_section_commands(
                 CoreCommand::GetTouchIdStatus,
                 CoreCommand::GetHelperStatus,
                 CoreCommand::ListDatasetStatuses,
+                CoreCommand::InspectPolicyEnvelopes,
             ];
             if gui.settings_tab == crate::state::SettingsTab::UpdatesAbout
                 && gui.config.auto_check_updates
@@ -1998,6 +2076,7 @@ mod tests {
             last_auto_fetched_source: None,
             force_update_detaching_gen: None,
             force_update_prep_gen: 0,
+            quitting_for_update: false,
             tray_overlays: Default::default(),
             app_handle,
         };
@@ -2389,6 +2468,7 @@ mod tests {
             last_auto_fetched_source: None,
             force_update_detaching_gen: None,
             force_update_prep_gen: 0,
+            quitting_for_update: false,
             tray_overlays: Default::default(),
             app_handle,
         };
@@ -2786,6 +2866,7 @@ mod tests {
             last_auto_fetched_source: None,
             force_update_detaching_gen: None,
             force_update_prep_gen: 0,
+            quitting_for_update: false,
             tray_overlays: Default::default(),
             app_handle,
         };

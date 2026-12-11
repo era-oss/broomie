@@ -2033,6 +2033,7 @@ fn headless_v0_5_0_space_lens_upgrade_ddrescue_partitions_and_telemetry() {
             btrfs_audit: None,
             reconciliation: None,
             notes: vec!["APFS container accounting reconciled".to_string()],
+            ..Default::default()
         },
     )));
 
@@ -3364,6 +3365,7 @@ async fn hidden_space_insight_live_dispatch_guards_busy_slot_and_refreshes_on_su
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -3909,6 +3911,7 @@ async fn live_clear_logs_persists_watermark_across_reload_and_restart() {
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -4096,6 +4099,7 @@ async fn live_clean_collector_basket_dispatches_command_and_prunes_only_on_compl
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -4448,6 +4452,7 @@ async fn apps_uninstaller_auto_reloads_after_live_cleanup_and_skips_reload_on_dr
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -4740,6 +4745,7 @@ async fn live_run_safe_fixes_and_clean_safe_items_dispatch_end_to_end() {
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -5078,6 +5084,7 @@ async fn live_read_only_mode_blocks_safe_fixes_and_clean_safe_with_toast() {
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -5206,6 +5213,7 @@ async fn disk_navigation_reuses_cached_tree_defers_large_files_and_invalidates_o
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -5860,6 +5868,7 @@ async fn onboarding_steps_skip_persistence_and_drop_files_routing() {
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -6168,6 +6177,7 @@ async fn shared_state_hooks_and_live_dispatch() {
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -6487,6 +6497,7 @@ async fn pass1_gui_core_regressions_verified() {
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -6832,6 +6843,7 @@ async fn empty_trash_command_palette_modal_dispatch_and_auto_reload() {
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -7220,6 +7232,7 @@ async fn live_elevation_always_confirms_then_auto_skips_toctou_fallback_and_nati
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -7717,6 +7730,7 @@ async fn gui_session_elevation_password_caching_and_lock() {
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -8219,6 +8233,7 @@ async fn clean_completed_never_promotes_password_in_trash_or_dry_run_and_mutatio
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -8436,6 +8451,7 @@ async fn request_elevate_item_in_dev_caches_uses_active_deletion_mode_and_headle
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -8735,6 +8751,7 @@ fn vi_localization_covers_btrfs_app_inspector_optimize_confirm_modal_and_hygiene
         }),
         reconciliation: None,
         notes: Vec::new(),
+        ..Default::default()
     });
     let mut disk_rt = new_headless_runtime(disk_gui, (1280.0, 820.0));
     disk_rt.frame(0.0);
@@ -8945,6 +8962,7 @@ async fn dev_caches_scan_skeleton_tracks_dev_scan_and_empty_trash_post_completio
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -9280,6 +9298,7 @@ async fn live_preclean_running_apps_modal_quit_force_quit_skip_and_active_badges
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -9769,6 +9788,7 @@ async fn live_update_popup_queue_persistence_and_silent_startup_failure() {
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -10132,6 +10152,7 @@ async fn round1b_blocker_race_basket_cancel_failclose_and_external_pkg_dispatch(
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -10252,6 +10273,7 @@ async fn round1b_blocker_race_basket_cancel_failclose_and_external_pkg_dispatch(
         s.gui.basket_risk_review = Some(BasketRiskReviewState {
             scanning: true,
             reports: Vec::new(),
+            acknowledged: false,
             error: None,
         });
         s.spawn_command(
@@ -10283,6 +10305,7 @@ async fn round1b_blocker_race_basket_cancel_failclose_and_external_pkg_dispatch(
         s.gui.basket_risk_review = Some(BasketRiskReviewState {
             scanning: true,
             reports: Vec::new(),
+            acknowledged: false,
             error: None,
         });
         handle_slot_post_completion(s, TaskSlot::BasketRisk, false, false);
@@ -10457,6 +10480,7 @@ async fn navigate_to_fresh_section_issues_zero_rescan_commands_while_refresh_and
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -10694,6 +10718,7 @@ async fn gate2_locksmith_auto_retry_safe_renice_readonly_and_tray_kill_focus() {
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -10976,6 +11001,7 @@ async fn v14_gate2_unlock_deep_scan_nsrl_and_confirm_gates() {
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -11178,6 +11204,7 @@ fn new_capturing_live_app_with_handle_and_paths(
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -12080,11 +12107,8 @@ async fn regression_gui_p1_p2_i18n_and_wix_fixes() {
             media_category_label_localized(Language::Vi, MediaCategory::Image),
             "Images"
         );
-        let perm = crate::state::SystemPermissionsSnapshot::baseline_for_profile_localized(
-            &s.gui.profile,
-            None,
-            Language::Vi,
-        );
+        let perm =
+            crate::state::baseline_for_profile_with_touchid(&s.gui.profile, None, Language::Vi);
         assert!(
             perm.entry(crate::state::PermissionId::AdminElevation)
                 .is_some()
@@ -13076,6 +13100,7 @@ async fn gui_mixed_trash_and_coredump_confirm_warning_and_explicit_consent() {
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
         force_update_prep_gen: 0,
+        quitting_for_update: false,
         app_handle,
         tray_overlays: Default::default(),
     };
@@ -13098,7 +13123,7 @@ async fn gui_mixed_trash_and_coredump_confirm_warning_and_explicit_consent() {
             .as_ref()
             .unwrap()
             .message
-            .contains("move 1 user item(s) to Trash")
+            .contains("move 1 user item to Trash")
     );
     let mut modal_rt = new_headless_runtime(rt.state.gui.clone(), (1280.0, 900.0));
     modal_rt.frame(0.0);
@@ -13200,4 +13225,186 @@ async fn gui_mixed_trash_and_coredump_confirm_warning_and_explicit_consent() {
     assert_eq!(sum.succeeded_count, 2);
     assert_eq!(sum.failed_count, 0);
     assert_eq!(rt.state.gui.post_clean_trash_pending_bytes, 2048);
+}
+
+#[test]
+fn kill_process_pid_confirm_modal_displays_process_name_and_pid_without_debug_output() {
+    use broomie_core::monitor::{ResourceSnapshot, TopProcessEntry};
+    use chrono::Utc;
+
+    let backend = MockCoreBackend::new();
+    let mut gui = GuiState::new(backend.profile(), backend.config());
+    gui.apply_event(CoreEvent::ResourceTick(Box::new(ResourceSnapshot {
+        captured_at: Utc::now(),
+        cpu_total_percent: 12.0,
+        cpu_per_core: vec![12.0],
+        load_avg: [0.5, 0.4, 0.3],
+        mem_used_bytes: 1_024 * 1_024 * 1_024,
+        mem_total_bytes: 8 * 1_024 * 1_024 * 1_024,
+        mem_available_bytes: 7 * 1_024 * 1_024 * 1_024,
+        swap_used_bytes: 0,
+        swap_total_bytes: 0,
+        disks: Vec::new(),
+        net_rx_bytes_per_sec: 0.0,
+        net_tx_bytes_per_sec: 0.0,
+        net_total_rx_bytes: 0,
+        net_total_tx_bytes: 0,
+        top_processes: vec![TopProcessEntry {
+            pid: 4242,
+            name: "rust-analyzer".to_string(),
+            cpu_percent: 21.0,
+            mem_bytes: 512 * 1_024 * 1_024,
+            disk_write_bytes_per_sec: 0.0,
+            energy_impact_score: None,
+        }],
+        cpu_temp_celsius: None,
+        gpu_temp_celsius: None,
+        gpu_usage_percent: None,
+        process_energy: Vec::new(),
+    })));
+
+    let mut rt = headless_key_runtime(gui);
+    rt.update(|s, tx| {
+        super::dispatch::dispatch_headless(s, tx, crate::state::GuiAction::KillProcessPid(4242));
+    });
+    let modal = rt
+        .state
+        .confirm_modal
+        .as_ref()
+        .expect("confirm modal opened");
+    assert_eq!(modal.title, "Confirm Process Termination");
+    assert!(modal.message.contains("rust-analyzer"), "{}", modal.message);
+    assert!(modal.message.contains("4242"), "{}", modal.message);
+    assert!(!modal.message.contains("GracefulKill"), "{}", modal.message);
+    assert!(!modal.message.contains("ReapAction"), "{}", modal.message);
+
+    // Unknown PID still renders clean human-readable prompt without Debug formatting
+    rt.update(|s, tx| {
+        s.confirm_modal = None;
+        super::dispatch::dispatch_headless(s, tx, crate::state::GuiAction::KillProcessPid(98765));
+    });
+    let fallback_modal = rt
+        .state
+        .confirm_modal
+        .as_ref()
+        .expect("fallback confirm modal opened");
+    assert_eq!(fallback_modal.title, "Confirm Process Termination");
+    assert!(
+        fallback_modal.message.contains("PID 98765"),
+        "{}",
+        fallback_modal.message
+    );
+    assert!(
+        !fallback_modal.message.contains("GracefulKill"),
+        "{}",
+        fallback_modal.message
+    );
+
+    // Read-only mode surfaces process-termination title on blocked toast
+    rt.update(|s, tx| {
+        s.confirm_modal = None;
+        s.backend_read_only = true;
+        super::dispatch::dispatch_headless(s, tx, crate::state::GuiAction::KillProcessPid(4242));
+    });
+    let toast = rt.state.toasts.last().expect("read-only toast pushed");
+    assert_eq!(toast.source, "Confirm Process Termination");
+}
+
+#[tokio::test]
+async fn export_macb_timeline_csv_offloads_write_via_spawn_blocking() {
+    use broomie_core::recovery::{
+        MacbEventKind, MacbTimelineCluster, MacbTimelineEntry, MacbTimelineReport,
+    };
+    use chrono::Utc;
+    use rune::{Env, Runtime};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let out_csv = tmp.path().join("timeline.csv");
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let rt_handle = tokio::runtime::Handle::current();
+
+    let mut gui = GuiState::new(backend.profile(), backend.config());
+    gui.recovery.macb_timeline = Some(Box::new(MacbTimelineReport {
+        total_events: 1,
+        cluster_window_secs: 60,
+        entries: vec![MacbTimelineEntry {
+            timestamp: Utc::now(),
+            event_flags: "m.c.".to_string(),
+            kinds: vec![MacbEventKind::Modified],
+            size_bytes: 1024,
+            virtual_path: "/Docs/secret.txt".to_string(),
+            candidate_id: Some(1),
+            kind_label: "txt".to_string(),
+            offset: 4096,
+        }],
+        clusters: vec![MacbTimelineCluster {
+            window_start: Utc::now(),
+            window_end: Utc::now(),
+            event_count: 1,
+            summary: "1 modification".to_string(),
+            entries: Vec::new(),
+        }],
+    }));
+    gui.recovery.macb_csv = Some("timestamp,path\n2026-01-01T00:00:00Z,/Docs/secret.txt\n".into());
+
+    let spec = AppSpec::new(
+        "test-macb-export-async",
+        (1280.0, 900.0),
+        || unreachable!(),
+        view_app_state,
+    );
+    let app = App::new(spec);
+    let app_handle = app.handle();
+    let app_state = super::tray_poll::RuneAppState {
+        gui,
+        backend: Arc::clone(&backend),
+        rt_handle: rt_handle.clone(),
+        tasks: GuiTaskManager::new(
+            rt_handle,
+            Arc::clone(&backend),
+            app_handle.clone(),
+            Arc::new(AtomicU64::new(0)),
+        ),
+        home_dir: tmp.path().to_path_buf(),
+        tray: None,
+        tray_rx: None,
+        last_tray_fingerprint: None,
+        window_visible: false,
+        popup_menu: None,
+        field_menu: None,
+        last_live_poll: std::time::Instant::now(),
+        last_tray_poll: std::time::Instant::now(),
+        last_auto_update_check: std::time::Instant::now(),
+        last_auto_fetched_snapshot: None,
+        last_auto_fetched_source: None,
+        force_update_detaching_gen: None,
+        force_update_prep_gen: 0,
+        quitting_for_update: false,
+        app_handle,
+        tray_overlays: Default::default(),
+    };
+    let mut rt = Runtime::new(
+        app_state,
+        view_app_state,
+        (1280.0, 900.0),
+        Env::new(true, 1.0),
+    );
+
+    let out_csv_arg = out_csv.clone();
+    rt.update(|s, tx| {
+        super::dispatch::dispatch_live(
+            s,
+            tx,
+            crate::state::GuiAction::ExportMacbTimelineCsv(out_csv_arg),
+        );
+    });
+
+    for _ in 0..100 {
+        if out_csv.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let written = std::fs::read_to_string(&out_csv).expect("async CSV write completed");
+    assert!(written.contains("/Docs/secret.txt"));
 }
