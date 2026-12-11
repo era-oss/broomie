@@ -1,6 +1,6 @@
 name: broomie
 base: core24
-version: '1.2.0'
+version: '1.2.1'
 summary: System cleaner, live monitor, agent reaper, and O_RDONLY recovery suite
 description: |
   Broomie is a safe, local-first system and developer-cache cleaner, live

@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.1](https://github.com/era-oss/broomie/releases/tag/v1.2.1) - 2026-12-11
+
+### Fixed
+
+- **release:** Still package the macOS DMG without a signing certificate ([9b9a8d0](https://github.com/era-oss/broomie/commit/9b9a8d095048fcec6382497d1e82650f27792a79))
+- Repair the release artifacts, retired log warnings, and update guidance ([0d95a8a](https://github.com/era-oss/broomie/commit/0d95a8a7324d90361275ba999a739ecb6e163a2e))
+
+### CI
+
+- **release:** Do not fail the publish job when the backfill PR is blocked ([6cccd55](https://github.com/era-oss/broomie/commit/6cccd5546af34b17234f77f17dce30e67508aa31))
+- Catch Windows-only breakage and stale lockfiles before they reach a PR ([3e4069d](https://github.com/era-oss/broomie/commit/3e4069d3f4ebd887e20b3bc35f67d030fb668e51))
+- **release:** Preflight signing credentials before cutting the tag ([e624014](https://github.com/era-oss/broomie/commit/e6240141ba0c1f666a525ea78a778139ff0eb239))
+- Install the Windows target explicitly in the typecheck job ([0558c34](https://github.com/era-oss/broomie/commit/0558c343c698b242dff9579a3e4d30f7f4713218))
+
+### Miscellaneous
+
+- **fuzz:** Sync the fuzz lockfile with the 1.2.0 workspace versions ([50e183b](https://github.com/era-oss/broomie/commit/50e183b4340e2f4c7a9ce2996bdae2f98271150a))
 ## [1.2.0](https://github.com/era-oss/broomie/releases/tag/v1.2.0) - 2026-12-11
 
 ### Added
@@ -85,6 +102,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **tests:** Make the suite run on Windows ([3ab8456](https://github.com/era-oss/broomie/commit/3ab84566c9f42e1a4131f4c0224cdb130887bc0b))
 - **tests:** Match the event vector in the Windows export arm ([89f7c65](https://github.com/era-oss/broomie/commit/89f7c65a630d93d46cb1ea6430339c9894584033))
 - Close the remaining Windows-only test and transport failures ([a65161b](https://github.com/era-oss/broomie/commit/a65161b912f25a806e63a80506a7bc07275bd34c))
+- **release:** Gate unsigned fallback behind BROOMIE_SIGNING_POLICY ([151e38a](https://github.com/era-oss/broomie/commit/151e38aaf4e4e17e6fa13f8a5b0e817d6cbd9535))
 
 ### Changed
 
@@ -102,6 +120,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **hooks:** Make commit and push run every CI gate ([5f52669](https://github.com/era-oss/broomie/commit/5f52669e386a6ccaafcee14b8affe6ecab291cb9))
 - Bootstrap unzip on the Windows runner before installing tools ([4ff597a](https://github.com/era-oss/broomie/commit/4ff597afea82c911f79b3ef2d6fddbfe0e3f9415))
 - Raise the check-job timeout to cover Windows ([0e43b88](https://github.com/era-oss/broomie/commit/0e43b88cb7d4363a61d6ffde0fdbdf859753e62b))
+- Install unzip from Chocolatey on the Windows runner ([32e8d66](https://github.com/era-oss/broomie/commit/32e8d667c32151399d744dd428e52628467a0362))
 
 ### Testing
 

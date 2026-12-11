@@ -1,9 +1,9 @@
 class Broomie < Formula
   desc "Cross-platform system/dev cleaner, resource monitor, agent reaper, and recovery CLI/TUI"
   homepage "https://github.com/era-oss/broomie"
-  url "https://github.com/era-oss/broomie/archive/refs/tags/v1.2.0.tar.gz"
-  version "1.2.0"
-  sha256 "75b7771acd514252950a7352b23f20dc1a6049d2d8dba32146602325ccc20627"
+  url "https://github.com/era-oss/broomie/archive/refs/tags/v1.2.1.tar.gz"
+  version "1.2.1"
+  sha256 "0000000000000000000000000000000000000000000000000000000000000000"
   license "GPL-3.0-only"
   head "https://github.com/era-oss/broomie.git", branch: "main"
 
