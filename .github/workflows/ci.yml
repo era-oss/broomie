@@ -23,7 +23,9 @@ jobs:
   check:
     name: Format, Lint, Audit & Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 55
+    # Windows needs ~50 min for clippy + build + tests alone (the MSVC link steps dominate), and
+    # that left no room for the headless GUI tests inside the old 55-minute budget.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
