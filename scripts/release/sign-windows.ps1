@@ -30,13 +30,21 @@ $pfxBase64 = $env:WINDOWS_SIGN_PFX_BASE64
 $pfxPassword = $env:WINDOWS_SIGN_PASSWORD
 $isTagRelease = ($env:GITHUB_REF_TYPE -eq "tag") -or ($env:GITHUB_WORKFLOW -eq "Release")
 $smokeAllowed = ($AllowUnsignedSmoke.IsPresent -or ($env:BROOMIE_ALLOW_UNSIGNED_SMOKE -eq "1")) -and (-not $isTagRelease)
+# `BROOMIE_SIGNING_POLICY=required` makes a missing certificate a hard error; `optional` publishes
+# unsigned artifacts with a loud warning. Verification after signing always fails closed: if
+# signing was attempted, or the policy demands it, a missing secret never degrades silently.
+$requireSigning = ($env:BROOMIE_SIGNING_POLICY -eq "required")
 
 if ([string]::IsNullOrWhiteSpace($pfxBase64) -or [string]::IsNullOrWhiteSpace($pfxPassword)) {
     if ($smokeAllowed) {
         Write-Warning "WINDOWS_SIGN_PFX_BASE64 / WINDOWS_SIGN_PASSWORD unset; allowing unsigned output ONLY because non-release smoke mode is enabled."
         exit 0
     }
-    throw "Fail-closed signing error: WINDOWS_SIGN_PFX_BASE64 and WINDOWS_SIGN_PASSWORD must be configured for Windows release signing."
+    if ($requireSigning) {
+        throw "Fail-closed signing error: BROOMIE_SIGNING_POLICY=required but WINDOWS_SIGN_PFX_BASE64 and WINDOWS_SIGN_PASSWORD are unset."
+    }
+    Write-Warning "WINDOWS_SIGN_PFX_BASE64 / WINDOWS_SIGN_PASSWORD unset; publishing UNSIGNED Windows artifacts (BROOMIE_SIGNING_POLICY is not 'required'). Set both secrets and BROOMIE_SIGNING_POLICY=required to enforce signing."
+    exit 0
 }
 
 function Find-SignTool {

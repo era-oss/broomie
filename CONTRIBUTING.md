@@ -84,3 +84,18 @@ headless Linux host install `vulkan-swrast` (software Vulkan) and `xorg-server-x
 
 Commit through the hooks; do not pass `--no-verify`. When a hook skips a gate for a missing tool, install
 the tool and re-run `mise run verify` before pushing.
+
+## Release Signing Policy
+
+`.github/workflows/release.yml` signs Windows (Authenticode), macOS (Developer ID + notarization),
+and the checksum set (GPG + Cosign). A repository variable controls what happens without credentials:
+
+| `BROOMIE_SIGNING_POLICY` | Missing certificate secret |
+| :--- | :--- |
+| `required` | The release fails. Use this where the secrets exist. |
+| unset / anything else | The artifacts publish **unsigned**, and the log carries a `warning:` line naming the missing secret. |
+
+Verification never degrades: once a signing step runs, a failed `signtool`/`codesign` call or a failed
+post-signature check still aborts the job regardless of the policy. The policy only decides whether an
+**absent** certificate is fatal, so a fork or an unconfigured mirror can still cut releases it cannot
+sign. Set the variable to `required` on any repository that publishes signed binaries.

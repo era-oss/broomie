@@ -141,10 +141,18 @@ jobs:
           }
           Add-Content -Path $env:GITHUB_PATH -Value "$env:USERPROFILE\.cargo\bin"
 
+      # The toolchain action only guarantees the host target on Windows; the aarch64 build needs
+      # its own standard library or `cargo build` fails with "can't find crate for `core`".
+      - name: Add the cross target (Windows)
+        if: runner.os == 'Windows' && matrix.target != 'x86_64-pc-windows-msvc'
+        shell: pwsh
+        run: rustup target add "${{ matrix.target }}"
+
       - name: Pre-build and fail-closed sign Windows binaries
         if: runner.os == 'Windows'
         shell: pwsh
         env:
+          BROOMIE_SIGNING_POLICY: ${{ vars.BROOMIE_SIGNING_POLICY }}
           WINDOWS_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
           WINDOWS_SIGN_PASSWORD: ${{ secrets.WINDOWS_SIGN_PASSWORD }}
         run: |
@@ -218,6 +226,7 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
+          BROOMIE_SIGNING_POLICY: ${{ vars.BROOMIE_SIGNING_POLICY }}
           MACOS_SIGNING_MODE: ${{ vars.MACOS_SIGNING_MODE }}
           APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -233,6 +242,7 @@ jobs:
         env:
           TAG: ${{ needs.plan.outputs.tag }}
           TARGET: ${{ matrix.target }}
+          BROOMIE_SIGNING_POLICY: ${{ vars.BROOMIE_SIGNING_POLICY }}
           MACOS_SIGNING_MODE: ${{ vars.MACOS_SIGNING_MODE }}
           APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -348,6 +358,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         env:
+          BROOMIE_SIGNING_POLICY: ${{ vars.BROOMIE_SIGNING_POLICY }}
           WINDOWS_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
           WINDOWS_SIGN_PASSWORD: ${{ secrets.WINDOWS_SIGN_PASSWORD }}
         run: |
@@ -414,6 +425,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            build-essential \
             debhelper \
             dpkg-dev \
             libxkbcommon-dev \
@@ -613,8 +625,9 @@ jobs:
       - name: Install Cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
-      - name: Sign release artifacts with Cosign and GPG (fail-closed)
+      - name: Sign release artifacts with Cosign and GPG
         env:
+          BROOMIE_SIGNING_POLICY: ${{ vars.BROOMIE_SIGNING_POLICY }}
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
           COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
@@ -622,8 +635,12 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${GPG_PRIVATE_KEY:-}" ]; then
-            echo "error: GPG_PRIVATE_KEY secret is required for fail-closed detached GPG signing." >&2
-            exit 1
+            if [ "${BROOMIE_SIGNING_POLICY:-}" = "required" ]; then
+              echo "error: BROOMIE_SIGNING_POLICY=required but GPG_PRIVATE_KEY is unset; refusing to publish unsigned checksums." >&2
+              exit 1
+            fi
+            echo "warning: GPG_PRIVATE_KEY unset; publishing artifacts without detached GPG/Cosign signatures (BROOMIE_SIGNING_POLICY is not 'required')." >&2
+            exit 0
           fi
 
           GNUPGHOME="$(mktemp -d)"
