@@ -39,10 +39,10 @@ modules:
     sources:
       - type: archive
         url: https://github.com/era-oss/broomie/archive/refs/tags/v1.2.0.tar.gz
-        sha256: 0000000000000000000000000000000000000000000000000000000000000000
+        sha256: 75b7771acd514252950a7352b23f20dc1a6049d2d8dba32146602325ccc20627
       - type: archive
         url: https://github.com/era-oss/broomie/releases/download/v1.2.0/broomie-v1.2.0-vendor.tar.xz
-        sha256: 0000000000000000000000000000000000000000000000000000000000000000
+        sha256: 37f3416f698314266ade36f3af24e831989b98c4a73f562fc7727af3e0ab8275
         dest: vendor
       - type: inline
         dest: .cargo
