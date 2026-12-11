@@ -97,6 +97,12 @@ jobs:
       - name: Check typos
         run: typos
 
+      # A stale lockfile turns every later `--locked` step into a failure that has nothing to do
+      # with the change; the release job used to leave `fuzz/Cargo.lock` behind this way.
+      - name: Check lockfiles are current
+        shell: bash
+        run: bash scripts/audit/lockfile_check.sh
+
       - name: Clippy (workspace, headless GUI, fuzz)
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
@@ -270,6 +276,36 @@ jobs:
             --define "_topdir $STAGE/rpm" \
             "$STAGE/rpm/SPECS/broomie.spec"
           find "$STAGE/rpm/RPMS" -name '*.rpm' -exec rpm -qlp {} +
+
+  windows-typecheck:
+    # The expensive Windows leg takes ~45 minutes; a type error in a `cfg(windows)` arm only shows
+    # up at the end of it. Cross-checking the same code against the GNU Windows target on Linux
+    # catches it in minutes and runs in parallel, so a Windows-only compile error costs one short
+    # job instead of a whole re-run.
+    name: Windows Target Typecheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: windows-typecheck
+
+      - name: Install MinGW cross-compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
+
+      - name: Type-check every target for Windows
+        run: cargo check --locked --target x86_64-pc-windows-gnu --workspace --all-targets
 
   dist-plan:
     name: Validate cargo-dist Plan

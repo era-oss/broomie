@@ -36,3 +36,6 @@ Thumbs.db
 .idea/
 .vscode/
 dist/
+
+# Container build cache for scripts/audit/windows_check.sh
+target-wincheck/

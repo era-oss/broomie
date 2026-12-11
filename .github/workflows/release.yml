@@ -16,6 +16,10 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # One switch for every optional credential. `required` fails the run when a secret is missing;
+  # unset publishes unsigned artifacts with a warning. See CONTRIBUTING.md ("Release Signing
+  # Policy"). Screaming this out at the top keeps a fork and a real release on the same code path.
+  BROOMIE_SIGNING_POLICY: ${{ vars.BROOMIE_SIGNING_POLICY }}
   CARGO_DIST_VERSION: "0.34.0"
   CARGO_DIST_SH_SHA256: "abb014a8486f08a3c2d9dd8bbf2c646c62fab61b1f1c9ff5bf2811ab305d17b1"
   CARGO_DIST_PS1_SHA256: "71ba4767a6fc2c0a553bb098cfab3c233e23558d2a21b598e2feb56427b113d3"

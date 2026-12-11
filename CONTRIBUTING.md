@@ -67,6 +67,8 @@ What it runs, in order:
 | Packaging | manifests `--check`, `shellcheck`, AppStream, desktop entry, YAML parse, `rpmspec -P` |
 | Release plan | `dist plan` (CLI+GUI apps, `aarch64-pc-windows-msvc` artifact) |
 | GUI smoke | real `broomie-gui` under Xvfb: `--list-scenes`, `--tree`/`--snap`, 4 s `--standalone` |
+| Lockfiles | `Cargo.lock` and `fuzz/Cargo.lock` match what `cargo --locked` expects |
+| Windows typecheck | `cargo check --target x86_64-pc-windows-gnu --workspace --all-targets`; the local gate runs it in docker and skips without a daemon, the CI job always runs it |
 
 Git hooks are installed by `mise run setup` (`lefthook install`) and run `mise run verify` on every
 commit and push, so a commit that lands is one CI accepts. A gate whose tool is absent on your host
