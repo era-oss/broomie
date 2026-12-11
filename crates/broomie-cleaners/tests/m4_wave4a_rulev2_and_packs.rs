@@ -64,11 +64,39 @@ fn make_ctx<'a>(
     }
 }
 
+/// Opens a handle able to set timestamps on both files and directories.
+///
+/// `set_times` needs ownership (or write permission) but not write *data* access, so a read-only
+/// handle is enough on POSIX. Windows instead requires the handle to carry
+/// `FILE_WRITE_ATTRIBUTES`, and directories additionally need `FILE_FLAG_BACKUP_SEMANTICS`.
+fn open_for_times(path: &std::path::Path) -> fs::File {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let meta = fs::metadata(path).unwrap();
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            fs::set_permissions(path, perms).unwrap();
+        }
+        fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .unwrap()
+    }
+    #[cfg(not(windows))]
+    {
+        fs::File::open(path).unwrap()
+    }
+}
+
 fn set_mtime_days_ago(path: &std::path::Path, days_ago: u64) {
     let ts = SystemTime::now() - Duration::from_secs(days_ago * 86_400 + 60);
-    // Read-only handles are enough to set timestamps, and `write(true)` is denied on Windows for
-    // files the test wrote without sharing write access.
-    let f = fs::File::open(path).unwrap();
+    let f = open_for_times(path);
     f.set_times(FileTimes::new().set_modified(ts)).unwrap();
 }
 

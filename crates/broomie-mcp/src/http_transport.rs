@@ -730,7 +730,29 @@ async fn write_simple_response(
         stream.flush().await
     })
     .await
-    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "HTTP response write timeout"))?
+    .map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::TimedOut, "HTTP response write timeout")
+    })??;
+
+    // Half-close and drain what the peer still had in flight. Dropping the socket with unread
+    // input makes the stack send RST, which on Windows can discard the response we just wrote
+    // (the body-cap path replies `413` before reading the oversized body).
+    drop(
+        tokio::time::timeout(CONNECTION_WRITE_TIMEOUT, async {
+            if stream.shutdown().await.is_err() {
+                return;
+            }
+            let mut sink = [0u8; 4096];
+            loop {
+                match stream.read(&mut sink).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => continue,
+                }
+            }
+        })
+        .await,
+    );
+    Ok(())
 }
 
 fn accepts_media_type(headers: &[(String, String)], media: &str) -> bool {
