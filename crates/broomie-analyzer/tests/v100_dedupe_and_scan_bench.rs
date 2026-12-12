@@ -199,7 +199,10 @@ fn v100_bench_scan_disk_tree_and_blake3_dedupe_10k_files() -> TestResult {
         );
     }
 
-    #[cfg(debug_assertions)]
+    // Absolute ceilings, not a comparison against a baseline: on a Windows runner every file in
+    // this 10k fixture is scanned by Defender on first touch, which roughly doubles wall time.
+    // Keep them tight where the cost is predictable, and only for the debug (unoptimised) build.
+    #[cfg(all(debug_assertions, not(windows)))]
     {
         assert!(
             scan_ms <= 30_000.0,

@@ -19,9 +19,23 @@ status-level = "pass"
 final-status-level = "slow"
 
 [[profile.ci.overrides]]
-filter = "package(broomie-cli) & (binary(cli_integration) | binary(challenger_cli_probes))"
+filter = "package(broomie-cli) & (binary(cli_integration) | binary(challenger_cli_probes) | binary(m4_cli_tests))"
 test-group = "cli-e2e"
+
+# These spawn real `broomie` child processes per case. On a Windows runner Defender doubles their
+# cost (19 s on Linux, >180 s there), so the 180 s hang detector killed two passing tests. The
+# per-test budget is raised for this group only; a genuinely hung test still terminates.
+[[profile.ci.overrides]]
+filter = "package(broomie-cli) & (binary(cli_integration) | binary(challenger_cli_probes) | binary(m4_cli_tests))"
+slow-timeout = { period = "60s", terminate-after = 10 }
 
 [[profile.ci.overrides]]
 filter = "(package(broomie-monitor) & binary(v12_usage_perf)) | (package(broomie-gui) & binary(v11_space_lens_perf_tests)) | (package(broomie-tui) & binary(viewport_windowing_bench))"
 threads-required = "num-cpus"
+
+# Fixture-building tests: they create tens of thousands of files and then walk them. Defender
+# scans each one on the Windows runner (52 s here versus 30 s there), so the 3-minute hang
+# detector fired on tests that were making progress. A real hang still terminates.
+[[profile.ci.overrides]]
+filter = "package(broomie-analyzer) & (binary(analyzer_tests) | binary(v100_dedupe_and_scan_bench))"
+slow-timeout = { period = "60s", terminate-after = 10 }
