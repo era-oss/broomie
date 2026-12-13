@@ -10,6 +10,7 @@
 //! - Restores entries atomically with `validate_safe_restore_target` and no-clobber
 //!   guarantees.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -31,6 +32,93 @@ const DEFAULT_VAULT_QUOTA_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 const DEFAULT_RETENTION_DAYS: u32 = 14;
 
 static VAULT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug)]
+struct VaultSecurityBlock {
+    path: PathBuf,
+    error: std::io::Error,
+}
+
+impl std::fmt::Display for VaultSecurityBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Windows security software blocked a vault operation for `{}`: {}",
+            self.path.display(),
+            self.error,
+        )
+    }
+}
+
+impl std::error::Error for VaultSecurityBlock {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+/// Identifies `ERROR_VIRUS_INFECTED` (225) and `ERROR_VIRUS_DELETED` (226) in a
+/// Win32 I/O error. An Auto-CoW-Vault error may also carry the affected path.
+/// Only call with errors from Windows (or synthetic Windows errors in tests).
+#[must_use]
+pub fn windows_vault_security_block(error: &std::io::Error) -> Option<(i32, Option<&Path>)> {
+    let (error, path) = if let Some(block) = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<VaultSecurityBlock>())
+    {
+        (&block.error, Some(block.path.as_path()))
+    } else {
+        (error, None)
+    };
+    match error.raw_os_error()? {
+        code @ (225 | 226) => Some((code, path)),
+        _ => None,
+    }
+}
+
+fn native_vault_security_block(error: &std::io::Error) -> Option<(i32, Option<&Path>)> {
+    // Win32 code numbers are not portable errno values. Unit tests inject them explicitly.
+    if cfg!(any(windows, test)) {
+        windows_vault_security_block(error)
+    } else {
+        None
+    }
+}
+
+fn vault_security_error(error: &RecoveryError) -> Option<(i32, Option<&Path>)> {
+    match error {
+        RecoveryError::Io(error) => native_vault_security_block(error),
+        _ => None,
+    }
+}
+
+fn vault_path_missing(error: &std::io::Error) -> bool {
+    error.kind() == ErrorKind::NotFound && native_vault_security_block(error).is_none()
+}
+
+fn with_vault_security_path(error: RecoveryError, path: &Path) -> RecoveryError {
+    match error {
+        RecoveryError::Io(error)
+            if matches!(native_vault_security_block(&error), Some((_, None))) =>
+        {
+            RecoveryError::Io(std::io::Error::other(VaultSecurityBlock {
+                path: path.to_path_buf(),
+                error,
+            }))
+        }
+        error => error,
+    }
+}
+
+// Probes that previously ignored ordinary I/O errors must not swallow a security block.
+fn vault_probe<T>(result: std::io::Result<T>, path: &Path) -> Result<Option<T>, RecoveryError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if native_vault_security_block(&error).is_some() => {
+            Err(with_vault_security_path(error.into(), path))
+        }
+        Err(_) => Ok(None),
+    }
+}
 
 /// Configuration for the opt-in Zero-Copy CoW Recovery Vault.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,7 +266,7 @@ fn read_json_state_nofollow<T: serde::de::DeserializeOwned>(
                 });
             }
         }
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) if vault_path_missing(&err) => return Ok(None),
         Err(err) => return Err(RecoveryError::Io(err)),
     }
     let mut file = open_readonly_nofollow(path)?;
@@ -192,12 +280,13 @@ fn collect_regular_files_for_vault(
     path: &Path,
     vault_root: &Path,
     out: &mut Vec<PathBuf>,
+    metadata: &mut impl FnMut(&Path) -> std::io::Result<fs::Metadata>,
 ) -> Result<(), RecoveryError> {
-    let meta = match fs::symlink_metadata(path) {
+    let meta = match metadata(path) {
         Ok(meta) => meta,
         // The path vanished mid-walk (concurrent build/cache writer); nothing left to protect.
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(err.into()),
+        Err(err) if vault_path_missing(&err) => return Ok(()),
+        Err(err) => return Err(with_vault_security_path(err.into(), path)),
     };
     if meta.file_type().is_symlink() {
         return Err(RecoveryError::UnsafeTargetPath {
@@ -210,28 +299,34 @@ fn collect_regular_files_for_vault(
         return Ok(());
     }
     if meta.is_dir() {
-        if paths_equivalent(path, vault_root) {
+        if paths_equivalent(path, vault_root)? {
             return Ok(());
         }
-        let mut children: Vec<PathBuf> = match fs::read_dir(path) {
-            Ok(entries) => entries.filter_map(Result::ok).map(|e| e.path()).collect(),
+        let entries = match fs::read_dir(path) {
+            Ok(entries) => entries,
             // Directory removed between the metadata probe and `read_dir`.
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
-            Err(err) => return Err(err.into()),
+            Err(err) if vault_path_missing(&err) => return Ok(()),
+            Err(err) => return Err(with_vault_security_path(err.into(), path)),
         };
+        let mut children = Vec::new();
+        for entry in entries {
+            if let Some(entry) = vault_probe(entry, path)? {
+                children.push(entry.path());
+            }
+        }
         children.sort();
         for child in children {
-            if paths_equivalent(&child, vault_root) {
+            if paths_equivalent(&child, vault_root)? {
                 continue;
             }
-            let Ok(child_meta) = fs::symlink_metadata(&child) else {
+            let Some(child_meta) = vault_probe(metadata(&child), &child)? else {
                 continue;
             };
             if child_meta.file_type().is_symlink() {
                 continue;
             }
             if child_meta.is_dir() {
-                collect_regular_files_for_vault(&child, vault_root, out)?;
+                collect_regular_files_for_vault(&child, vault_root, out, metadata)?;
             } else if child_meta.is_file() {
                 out.push(child);
             }
@@ -244,8 +339,8 @@ fn collect_regular_files_for_vault(
     })
 }
 
-/// Protects targeted files (or non-symlink regular files beneath `target_root`) via
-/// [`vault_protect_file_with_total`] with Broomie-owned quota tracking and rotation.
+/// Protects targeted files (or non-symlink regular files beneath `target_root`) as one batch.
+/// All items must fit within the quota; older entries are rotated only after the batch is verified.
 #[allow(clippy::too_many_arguments)]
 pub fn vault_protect_paths_with_quota(
     target_root: &Path,
@@ -261,13 +356,13 @@ pub fn vault_protect_paths_with_quota(
     let target_meta = match fs::symlink_metadata(&norm_target_root) {
         Ok(meta) => meta,
         // The whole root vanished after the plan was built; refuse with the path, never a bare errno.
-        Err(err) if err.kind() == ErrorKind::NotFound => {
+        Err(err) if vault_path_missing(&err) => {
             return Err(RecoveryError::NotFound(format!(
                 "pre-mutation snapshot target root no longer exists: {}",
                 norm_target_root.display()
             )));
         }
-        Err(err) => return Err(err.into()),
+        Err(err) => return Err(with_vault_security_path(err.into(), &norm_target_root)),
     };
     if target_meta.file_type().is_symlink() {
         return Err(RecoveryError::UnsafeTargetPath {
@@ -294,14 +389,20 @@ pub fn vault_protect_paths_with_quota(
     };
 
     let mut files_to_protect = Vec::new();
+    let mut metadata = |path: &Path| fs::symlink_metadata(path);
     if target_paths.is_empty() {
-        collect_regular_files_for_vault(&norm_target_root, vault_root, &mut files_to_protect)?;
+        collect_regular_files_for_vault(
+            &norm_target_root,
+            vault_root,
+            &mut files_to_protect,
+            &mut metadata,
+        )?;
     } else {
         for raw_path in target_paths {
             let norm = lexical_normalize(raw_path)?;
             let meta = match fs::symlink_metadata(&norm) {
                 Ok(meta) => meta,
-                Err(err) if err.kind() == ErrorKind::NotFound => {
+                Err(err) if vault_path_missing(&err) => {
                     // Benign scan/apply race: the target vanished after being collected.
                     tracing::debug!(
                         path = %norm.display(),
@@ -309,7 +410,7 @@ pub fn vault_protect_paths_with_quota(
                     );
                     continue;
                 }
-                Err(err) => return Err(err.into()),
+                Err(err) => return Err(with_vault_security_path(err.into(), &norm)),
             };
             if meta.file_type().is_symlink() {
                 return Err(RecoveryError::UnsafeTargetPath {
@@ -318,7 +419,12 @@ pub fn vault_protect_paths_with_quota(
                 });
             }
             if meta.is_dir() {
-                collect_regular_files_for_vault(&norm, vault_root, &mut files_to_protect)?;
+                collect_regular_files_for_vault(
+                    &norm,
+                    vault_root,
+                    &mut files_to_protect,
+                    &mut metadata,
+                )?;
             } else {
                 files_to_protect.push(norm);
             }
@@ -353,8 +459,7 @@ pub fn vault_protect_paths_with_quota(
     }
 
     let index_path = safe_vault_root.join("pre_mutation_index.json");
-    let mut index: PreMutationVaultIndex =
-        read_json_state_nofollow(&index_path)?.unwrap_or_default();
+    let index: PreMutationVaultIndex = read_json_state_nofollow(&index_path)?.unwrap_or_default();
 
     let cfg = VaultConfig {
         enabled: true,
@@ -364,64 +469,131 @@ pub fn vault_protect_paths_with_quota(
         vault_root: vault_root.to_path_buf(),
     };
 
-    let mut protected_items = Vec::with_capacity(files_to_protect.len());
-    let mut all_evicted_ids = Vec::new();
-    for file_path in &files_to_protect {
-        let existing_total = index
-            .items
-            .iter()
-            .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
-        let res = match vault_protect_file_with_total(
-            file_path,
-            &watched_root,
-            &cfg,
-            existing_total,
-            &index.items,
-        ) {
-            Ok(res) => res,
-            Err(err) => {
-                // Same benign race one step later: the collected file vanished before the clone.
-                // Only skip when the *source* is gone; vault-side I/O failures stay fatal.
-                if matches!(
-                    fs::symlink_metadata(file_path),
-                    Err(io) if io.kind() == ErrorKind::NotFound
-                ) {
-                    tracing::debug!(
-                        path = %file_path.display(),
-                        "skipping pre-mutation vault target that vanished before copy"
-                    );
-                    continue;
-                }
-                return Err(err);
-            }
-        };
-        if !res.evicted_ids.is_empty() {
-            index
-                .items
-                .retain(|item| !res.evicted_ids.iter().any(|eid| eid == &item.id));
-            all_evicted_ids.extend(res.evicted_ids);
-        }
-        protected_items.push(res.outcome.entry.clone());
-        index.items.push(res.outcome.entry);
-    }
-
     let manifest = PreMutationVaultManifest {
-        batch_id: batch_id.clone(),
+        batch_id,
         created_at_ms,
         label: label.to_string(),
         target_root: norm_target_root,
         vault_root: vault_root.to_path_buf(),
-        items: protected_items,
+        items: Vec::with_capacity(files_to_protect.len()),
     };
-    let manifest_path = manifests_dir.join(format!("{batch_id}.json"));
-    write_state_file_atomic(&manifest_path, &serde_json::to_vec(&manifest)?)?;
+    commit_vault_batch(
+        manifest,
+        &files_to_protect,
+        max_total_bytes,
+        &index,
+        &manifests_dir,
+        &index_path,
+        |file_path| copy_vault_item(file_path, &watched_root, &cfg),
+    )
+}
 
-    if !all_evicted_ids.is_empty() {
-        prune_evicted_ids_from_manifests(&manifests_dir, &all_evicted_ids);
+fn commit_vault_batch(
+    mut manifest: PreMutationVaultManifest,
+    files: &[PathBuf],
+    max_total_bytes: u64,
+    index: &PreMutationVaultIndex,
+    manifests_dir: &Path,
+    index_path: &Path,
+    mut copy_item: impl FnMut(&Path) -> Result<VaultSnapshotItem, RecoveryError>,
+) -> Result<(PreMutationVaultManifest, Vec<String>), RecoveryError> {
+    let manifest_path = manifests_dir.join(format!("{}.json", manifest.batch_id));
+    let mut manifest_written = false;
+    let result = (|| -> Result<Vec<String>, RecoveryError> {
+        let mut batch_bytes = 0u64;
+        let mut seen = HashSet::with_capacity(files.len());
+        for file_path in files {
+            // A directory and one of its children may both be explicitly selected.
+            if !seen.insert(file_path) {
+                continue;
+            }
+            let item = match copy_item(file_path) {
+                Ok(item) => item,
+                Err(err) => {
+                    // Quarantine may remove the source. Never let the disappearance probe
+                    // override the original Win32 security error.
+                    if vault_security_error(&err).is_some() {
+                        return Err(with_vault_security_path(err, file_path));
+                    }
+                    match fs::symlink_metadata(file_path) {
+                        Err(io) if vault_path_missing(&io) => {
+                            tracing::debug!(
+                                path = %file_path.display(),
+                                "skipping vanished pre-mutation vault target"
+                            );
+                            continue;
+                        }
+                        Err(io) if native_vault_security_block(&io).is_some() => {
+                            return Err(with_vault_security_path(io.into(), file_path));
+                        }
+                        _ => {}
+                    }
+                    return Err(err);
+                }
+            };
+            let remaining = max_total_bytes - batch_bytes;
+            let size_bytes = item.size_bytes;
+            manifest.items.push(item);
+            if size_bytes > remaining {
+                return Err(RecoveryError::InsufficientSpace {
+                    required: size_bytes,
+                    available: remaining,
+                });
+            }
+            batch_bytes += size_bytes;
+        }
+
+        // Do not evict older snapshots or publish a partial batch while any file
+        // in the current selection still needs to be protected.
+        let existing_total = index
+            .items
+            .iter()
+            .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+        let evictions =
+            plan_vault_evictions(&index.items, existing_total, max_total_bytes - batch_bytes);
+        let evicted_ids: Vec<_> = evictions.iter().map(|item| item.id.clone()).collect();
+        let evicted_id_set: HashSet<&str> = evicted_ids.iter().map(String::as_str).collect();
+        let next_index = PreMutationVaultIndex {
+            items: index
+                .items
+                .iter()
+                .filter(|item| !evicted_id_set.contains(item.id.as_str()))
+                .chain(&manifest.items)
+                .cloned()
+                .collect(),
+        };
+        let manifest_bytes = serde_json::to_vec(&manifest)?;
+        let index_bytes = serde_json::to_vec(&next_index)?;
+        write_state_file_atomic(&manifest_path, &manifest_bytes)?;
+        manifest_written = true;
+        write_state_file_atomic(index_path, &index_bytes)?;
+
+        for old in evictions {
+            remove_vault_payload(old, &manifest.vault_root);
+        }
+        if !evicted_ids.is_empty() {
+            prune_evicted_ids_from_manifests(manifests_dir, &evicted_ids);
+        }
+        Ok(evicted_ids)
+    })();
+    match result {
+        Ok(evicted_ids) => Ok((manifest, evicted_ids)),
+        Err(err) => {
+            // If index publication failed and the manifest cannot be rolled back,
+            // preserve the payloads it references rather than leave a broken manifest.
+            let manifest_absent = !manifest_written
+                || match fs::remove_file(&manifest_path) {
+                    Ok(()) => true,
+                    Err(err) => vault_path_missing(&err),
+                };
+            if manifest_absent {
+                for item in &manifest.items {
+                    remove_vault_payload(item, &manifest.vault_root);
+                }
+            }
+            Err(err)
+        }
     }
-    write_state_file_atomic(&index_path, &serde_json::to_vec(&index)?)?;
-
-    Ok((manifest, all_evicted_ids))
 }
 
 /// Restores all protected files belonging to `batch_id` inside `vault_root` using
@@ -490,8 +662,7 @@ pub fn vault_prune_root(
     });
 
     // Determine any manifest batches exceeding `max_snapshots` (newest batches kept).
-    let mut expired_batch_item_ids: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
+    let mut expired_batch_item_ids = HashSet::new();
     let mut expired_manifests = Vec::new();
     if let Some(max_keep) = max_snapshots
         && manifests_dir.is_dir()
@@ -636,6 +807,64 @@ pub fn vault_protect_file_with_total(
     existing_total_bytes: u64,
     oldest_eviction_candidates: &[VaultSnapshotItem],
 ) -> Result<VaultProtectWithEvictions, RecoveryError> {
+    let entry = copy_vault_item(src, watched_root, config)?;
+    let evictions = plan_vault_evictions(
+        oldest_eviction_candidates,
+        existing_total_bytes,
+        config.max_total_bytes - entry.size_bytes,
+    );
+    let mut evicted_bytes = 0u64;
+    let mut evicted_ids = Vec::with_capacity(evictions.len());
+    for old in evictions {
+        evicted_bytes = evicted_bytes.saturating_add(old.size_bytes);
+        evicted_ids.push(old.id.clone());
+        remove_vault_payload(old, &config.vault_root);
+    }
+
+    Ok(VaultProtectWithEvictions {
+        outcome: VaultProtectOutcome {
+            entry,
+            evicted_count: evicted_ids.len(),
+            evicted_bytes,
+        },
+        evicted_ids,
+    })
+}
+
+fn plan_vault_evictions(
+    candidates: &[VaultSnapshotItem],
+    mut total: u64,
+    budget: u64,
+) -> Vec<&VaultSnapshotItem> {
+    if total <= budget {
+        return Vec::new();
+    }
+    let mut ordered: Vec<_> = candidates.iter().collect();
+    ordered.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    ordered.retain(|item| {
+        if total <= budget {
+            return false;
+        }
+        total = total.saturating_sub(item.size_bytes);
+        true
+    });
+    ordered
+}
+
+fn remove_vault_payload(item: &VaultSnapshotItem, vault_root: &Path) {
+    if item.vault_path.starts_with(vault_root)
+        && let Err(err) = fs::remove_file(&item.vault_path)
+        && err.kind() != ErrorKind::NotFound
+    {
+        tracing::debug!(path = %item.vault_path.display(), error = %err, "failed removing vault snapshot file");
+    }
+}
+
+fn copy_vault_item(
+    src: &Path,
+    watched_root: &Path,
+    config: &VaultConfig,
+) -> Result<VaultSnapshotItem, RecoveryError> {
     if !config.enabled {
         return Err(RecoveryError::UnsafeTargetPath {
             path: src.to_path_buf(),
@@ -643,10 +872,13 @@ pub fn vault_protect_file_with_total(
         });
     }
 
-    let watched_match = config
-        .watched_dirs
-        .iter()
-        .any(|dir| paths_equivalent(dir, watched_root));
+    let mut watched_match = false;
+    for dir in &config.watched_dirs {
+        if paths_equivalent(dir, watched_root)? {
+            watched_match = true;
+            break;
+        }
+    }
     if !watched_match {
         return Err(RecoveryError::UnsafeTargetPath {
             path: watched_root.to_path_buf(),
@@ -664,16 +896,15 @@ pub fn vault_protect_file_with_total(
         });
     }
 
-    let meta = fs::symlink_metadata(src)?;
+    let meta =
+        fs::symlink_metadata(src).map_err(|err| with_vault_security_path(err.into(), src))?;
     if meta.file_type().is_symlink() {
         return Err(RecoveryError::UnsafeTargetPath {
             path: src.to_path_buf(),
             reason: "refusing to protect symlink in recovery vault".to_string(),
         });
     }
-    if broomie_platform::is_cloud_placeholder(src)
-        || broomie_platform::is_cloud_placeholder_metadata(&meta)
-    {
+    if broomie_platform::is_cloud_placeholder_metadata_at(src, &meta) {
         return Err(RecoveryError::UnsafeTargetPath {
             path: src.to_path_buf(),
             reason: "refusing to protect cloud-only placeholder in recovery vault".to_string(),
@@ -694,7 +925,7 @@ pub fn vault_protect_file_with_total(
         });
     }
 
-    let _safe_vault_root = ensure_vault_root_dir(&config.vault_root)?;
+    ensure_vault_root_dir(&config.vault_root)?;
     verify_same_filesystem(src, &meta, &config.vault_root)?;
 
     let now = Utc::now();
@@ -708,13 +939,14 @@ pub fn vault_protect_file_with_total(
     let staging_path = config.vault_root.join(staging_name);
 
     // Clone and sync BEFORE hashing or evicting any existing vault snapshots.
-    let used_cow_clone = try_cow_clone_file(src, &staging_path)?;
+    let used_cow_clone = try_cow_clone_file(src, &staging_path)
+        .map_err(|err| with_vault_security_path(err.into(), src))?;
 
     let content_hash = match blake3_file_hex(&staging_path, size_bytes) {
         Ok(h) => h,
         Err(err) => {
             drop(fs::remove_file(&staging_path));
-            return Err(err);
+            return Err(with_vault_security_path(err, src));
         }
     };
 
@@ -725,59 +957,20 @@ pub fn vault_protect_file_with_total(
 
     if let Err(err) = fs::rename(&staging_path, &vault_path) {
         drop(fs::remove_file(&staging_path));
-        return Err(RecoveryError::Io(err));
+        return Err(with_vault_security_path(err.into(), src));
     }
     sync_dir_best_effort(&config.vault_root);
 
-    // Enforce max_total_bytes by evicting oldest entries ONLY after clone + sync_all succeeded.
-    let mut ordered: Vec<&VaultSnapshotItem> = oldest_eviction_candidates.iter().collect();
-    ordered.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
-
-    let mut current_total = existing_total_bytes;
-    let mut evicted_count = 0usize;
-    let mut evicted_bytes = 0u64;
-    let mut evicted_ids = Vec::new();
-
-    for old in ordered {
-        if current_total.saturating_add(size_bytes) <= config.max_total_bytes {
-            break;
-        }
-        current_total = current_total.saturating_sub(old.size_bytes);
-        evicted_count += 1;
-        evicted_bytes = evicted_bytes.saturating_add(old.size_bytes);
-        evicted_ids.push(old.id.clone());
-
-        if old.vault_path.starts_with(&config.vault_root)
-            && let Err(err) = fs::remove_file(&old.vault_path)
-            && err.kind() != ErrorKind::NotFound
-        {
-            tracing::debug!(
-                path = %old.vault_path.display(),
-                error = %err,
-                "failed removing evicted vault snapshot file"
-            );
-        }
-    }
-
-    let expires_at = now + Duration::days(i64::from(config.retention_days));
-
-    Ok(VaultProtectWithEvictions {
-        outcome: VaultProtectOutcome {
-            entry: VaultSnapshotItem {
-                id,
-                original_path: src.to_path_buf(),
-                vault_path,
-                size_bytes,
-                content_hash,
-                created_at: now,
-                expires_at,
-                watched_root: watched_root.to_path_buf(),
-                used_cow_clone,
-            },
-            evicted_count,
-            evicted_bytes,
-        },
-        evicted_ids,
+    Ok(VaultSnapshotItem {
+        id,
+        original_path: src.to_path_buf(),
+        vault_path,
+        size_bytes,
+        content_hash,
+        created_at: now,
+        expires_at: now + Duration::days(i64::from(config.retention_days)),
+        watched_root: watched_root.to_path_buf(),
+        used_cow_clone,
     })
 }
 
@@ -926,7 +1119,7 @@ pub fn vault_prune_entries(
 }
 
 fn ensure_vault_root_dir(vault_root: &Path) -> Result<PathBuf, RecoveryError> {
-    if let Ok(meta) = fs::symlink_metadata(vault_root)
+    if let Some(meta) = vault_probe(fs::symlink_metadata(vault_root), vault_root)?
         && meta.file_type().is_symlink()
     {
         return Err(RecoveryError::UnsafeTargetPath {
@@ -944,16 +1137,17 @@ fn ensure_vault_root_dir(vault_root: &Path) -> Result<PathBuf, RecoveryError> {
     Ok(safe_vault_root)
 }
 
-fn paths_equivalent(a: &Path, b: &Path) -> bool {
-    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b))
+fn paths_equivalent(a: &Path, b: &Path) -> Result<bool, RecoveryError> {
+    if let Some(ca) = vault_probe(fs::canonicalize(a), a)?
+        && let Some(cb) = vault_probe(fs::canonicalize(b), b)?
         && ca == cb
     {
-        return true;
+        return Ok(true);
     }
-    match (lexical_normalize(a), lexical_normalize(b)) {
+    Ok(match (lexical_normalize(a), lexical_normalize(b)) {
         (Ok(na), Ok(nb)) => na == nb,
         _ => a == b,
-    }
+    })
 }
 
 fn is_path_within_root(path: &Path, root: &Path) -> Result<bool, RecoveryError> {
@@ -962,11 +1156,12 @@ fn is_path_within_root(path: &Path, root: &Path) -> Result<bool, RecoveryError> 
 
     // Resolve the deepest existing ancestor (checking symlink_metadata to catch dangling symlinks too)
     // before checking containment so symlinked parent components inside `root` can never escape.
-    if let Ok(canon_root) = fs::canonicalize(root) {
+    if let Some(canon_root) = vault_probe(fs::canonicalize(root), root)? {
         let mut cur: Option<&Path> = Some(&norm_path);
         while let Some(ancestor) = cur {
-            if fs::symlink_metadata(ancestor).is_ok() {
-                let Ok(canon_ancestor) = fs::canonicalize(ancestor) else {
+            if vault_probe(fs::symlink_metadata(ancestor), ancestor)?.is_some() {
+                let Some(canon_ancestor) = vault_probe(fs::canonicalize(ancestor), ancestor)?
+                else {
                     return Ok(false);
                 };
                 let tail = norm_path.strip_prefix(ancestor).unwrap_or(Path::new(""));
@@ -984,7 +1179,7 @@ fn is_path_within_root(path: &Path, root: &Path) -> Result<bool, RecoveryError> 
     }
     let mut probe: Option<&Path> = Some(&norm_path);
     while let Some(p) = probe {
-        if let Ok(meta) = fs::symlink_metadata(p)
+        if let Some(meta) = vault_probe(fs::symlink_metadata(p), p)?
             && meta.file_type().is_symlink()
         {
             return Ok(false);
@@ -1024,8 +1219,8 @@ fn verify_same_filesystem(
     {
         let _ = src_meta;
         if let (Some(src_vol), Some(vault_vol)) = (
-            windows_volume_serial(src, false),
-            windows_volume_serial(vault_root, true),
+            windows_volume_serial(src, false)?,
+            windows_volume_serial(vault_root, true)?,
         ) {
             if src_vol != vault_vol {
                 return Err(RecoveryError::UnsafeTargetPath {
@@ -1038,7 +1233,7 @@ fn verify_same_filesystem(
             return Ok(());
         }
         if let (Some(src_root), Some(vault_vol_root)) =
-            (windows_volume_root(src), windows_volume_root(vault_root))
+            (windows_volume_root(src)?, windows_volume_root(vault_root)?)
             && !src_root.eq_ignore_ascii_case(&vault_vol_root)
         {
             return Err(RecoveryError::UnsafeTargetPath {
@@ -1059,7 +1254,7 @@ fn verify_same_filesystem(
 }
 
 #[cfg(windows)]
-fn windows_volume_serial(path: &Path, is_dir: bool) -> Option<u32> {
+fn windows_volume_serial(path: &Path, is_dir: bool) -> Result<Option<u32>, RecoveryError> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
@@ -1087,25 +1282,25 @@ fn windows_volume_serial(path: &Path, is_dir: bool) -> Option<u32> {
         )
     };
     if handle == INVALID_HANDLE_VALUE {
-        return None;
+        return vault_probe(Err(std::io::Error::last_os_error()), path);
     }
     // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a plain-old-data Win32 struct.
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: `handle` is valid and `info` is properly aligned and sized.
-    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    let result = if unsafe { GetFileInformationByHandle(handle, &mut info) } != 0 {
+        Ok(info.dwVolumeSerialNumber)
+    } else {
+        Err(std::io::Error::last_os_error())
+    };
     // SAFETY: `handle` was created by `CreateFileW` and must be closed once.
     unsafe {
         CloseHandle(handle);
     }
-    if ok != 0 {
-        Some(info.dwVolumeSerialNumber)
-    } else {
-        None
-    }
+    vault_probe(result, path)
 }
 
 #[cfg(windows)]
-fn windows_volume_root(path: &Path) -> Option<String> {
+fn windows_volume_root(path: &Path) -> Result<Option<String>, RecoveryError> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
 
@@ -1121,13 +1316,13 @@ fn windows_volume_root(path: &Path) -> Option<String> {
         )
     };
     if ok == 0 {
-        return None;
+        return vault_probe(Err(std::io::Error::last_os_error()), path);
     }
     let nul = vol_buf
         .iter()
         .position(|&c| c == 0)
         .unwrap_or(vol_buf.len());
-    Some(String::from_utf16_lossy(&vol_buf[..nul]))
+    Ok(Some(String::from_utf16_lossy(&vol_buf[..nul])))
 }
 
 fn blake3_file_hex(path: &Path, expected_len: u64) -> Result<String, RecoveryError> {
@@ -1152,10 +1347,154 @@ fn blake3_file_hex(path: &Path, expected_len: u64) -> Result<String, RecoveryErr
     Ok(hasher.finalize().to_hex().to_string())
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn win32_security_block_on_nested_file_aborts_vault_walk()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let target = tmp.path().join("target");
+        let cache = target.join("cache");
+        fs::create_dir_all(&cache)?;
+        let child = cache.join("blocked-child.bin");
+        fs::write(&child, b"fixture")?;
+        let vault = tmp.path().join("vault");
+        for code in [225, 226] {
+            let err =
+                collect_regular_files_for_vault(&target, &vault, &mut Vec::new(), &mut |path| {
+                    if path == child.as_path() {
+                        Err(std::io::Error::from_raw_os_error(code))
+                    } else {
+                        fs::symlink_metadata(path)
+                    }
+                })
+                .expect_err("a Win32 security block must not drop a nested target from the batch");
+            assert_eq!(
+                vault_security_error(&err),
+                Some((code, Some(child.as_path())))
+            );
+            assert!(err.to_string().contains("blocked-child.bin"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn win32_security_block_mid_batch_never_commits_or_evicts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for code in [225, 226] {
+            let tmp = tempfile::tempdir()?;
+            let target = tmp.path().join("target");
+            let vault = tmp.path().join("vault");
+            fs::create_dir(&target)?;
+            let safe = target.join("safe.bin");
+            let blocked = target.join("blocked.bin");
+            let last = target.join("last.bin");
+            let prior = target.join("prior.bin");
+            fs::write(&prior, b"prior")?;
+            fs::write(&safe, b"safe")?;
+            let now = Utc::now();
+            let (previous, _) = vault_protect_paths_with_quota(
+                &target,
+                &[prior],
+                &vault,
+                "prior",
+                8,
+                1,
+                now,
+                false,
+            )?;
+            let manifests_dir = vault.join("manifests");
+            let index_path = vault.join("pre_mutation_index.json");
+            let index = read_json_state_nofollow::<PreMutationVaultIndex>(&index_path)?
+                .expect("prior index");
+            let index_before = fs::read(&index_path)?;
+            let old_manifest_path = manifests_dir.join(format!("{}.json", previous.batch_id));
+            let old_manifest_before = fs::read(&old_manifest_path)?;
+            let manifest = PreMutationVaultManifest {
+                batch_id: "blocked-batch".into(),
+                created_at_ms: now.timestamp_millis(),
+                label: "cleanup".into(),
+                target_root: target.clone(),
+                vault_root: vault.clone(),
+                items: Vec::new(),
+            };
+            let config = VaultConfig {
+                enabled: true,
+                watched_dirs: vec![target.clone()],
+                max_total_bytes: 8,
+                retention_days: 1,
+                vault_root: vault.clone(),
+            };
+            let mut staged = None;
+            let result = commit_vault_batch(
+                manifest,
+                &[safe.clone(), blocked.clone(), last],
+                8,
+                &index,
+                &manifests_dir,
+                &index_path,
+                |path| {
+                    if path == blocked.as_path() {
+                        // The source is already gone, as it could be after quarantine.
+                        return Err(std::io::Error::from_raw_os_error(code).into());
+                    }
+                    assert_eq!(path, safe.as_path(), "must stop at the blocked item");
+                    let item = copy_vault_item(path, &target, &config)?;
+                    staged = Some(item.vault_path.clone());
+                    Ok(item)
+                },
+            );
+            let err = result.expect_err("never publish a partial pre-mutation snapshot");
+            assert_eq!(
+                vault_security_error(&err),
+                Some((code, Some(blocked.as_path())))
+            );
+            assert!(!staged.expect("first copy happened").exists());
+            assert!(!manifests_dir.join("blocked-batch.json").exists());
+            assert_eq!(fs::read(&index_path)?, index_before);
+            assert_eq!(fs::read(&old_manifest_path)?, old_manifest_before);
+            assert_eq!(fs::read(&previous.items[0].vault_path)?, b"prior");
+            assert_eq!(fs::read(&safe)?, b"safe");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pre_mutation_batch_cannot_evict_its_own_items_to_meet_quota()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let target = tmp.path().join("target");
+        let vault = tmp.path().join("vault");
+        fs::create_dir(&target)?;
+        let first = target.join("first.bin");
+        let second = target.join("second.bin");
+        fs::write(&first, b"first")?;
+        fs::write(&second, b"second")?;
+        let err = vault_protect_paths_with_quota(
+            &target,
+            &[first, second],
+            &vault,
+            "too-large",
+            10,
+            1,
+            Utc::now(),
+            false,
+        )
+        .expect_err("every file in a protected batch must fit at the same time");
+        assert!(matches!(err, RecoveryError::InsufficientSpace { .. }));
+        assert!(fs::read_dir(vault.join("manifests"))?.next().is_none());
+        assert!(!vault.join("pre_mutation_index.json").exists());
+        assert_eq!(
+            fs::read_dir(&vault)?.count(),
+            1,
+            "only manifests dir remains"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
     #[test]
     fn rec08_vault_blocks_symlink_parent_escape_and_verifies_blake3()
     -> Result<(), Box<dyn std::error::Error>> {

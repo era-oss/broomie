@@ -1,9 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use broomie_core::{
-    CoreCommand, DEFAULT_UPDATE_REPO, DeletionMode, OptimizationAction, ThemeKind, UpdatePackage,
-};
+use broomie_core::{CoreCommand, DeletionMode, OptimizationAction, ThemeKind};
 use broomie_i18n::{next_language, tr, tr_fmt};
 use rune::Tx;
 
@@ -1029,6 +1027,11 @@ pub(super) fn try_dispatch_live(
                 schedule_toast_prune(&s.gui, tx);
                 return DispatchOutcome::EarlyReturn;
             }
+            if section == GuiSection::Settings
+                && s.gui.settings_tab == crate::state::SettingsTab::UpdatesAbout
+            {
+                s.maybe_spawn_automatic_update_check(Instant::now());
+            }
             if !s.gui.section_needs_refresh(section) {
                 s.sync_task_state();
                 s.gui.busy = !s.gui.running_tasks.is_empty();
@@ -1037,16 +1040,7 @@ pub(super) fn try_dispatch_live(
                 return DispatchOutcome::EarlyReturn;
             }
             let (slot, cmds) = build_section_commands(&s.gui, &s.home_dir, section);
-            if s.try_spawn_scan(slot, cmds, false) == SpawnOutcome::Spawned
-                && section == GuiSection::Settings
-                && s.gui.settings_tab == crate::state::SettingsTab::UpdatesAbout
-                && s.gui.update_check.is_none()
-                && !s.gui.update_checking
-                && s.gui.config.auto_check_updates
-            {
-                s.gui.update_silent_auto_check = true;
-                s.gui.update_checking = true;
-            }
+            let _ = s.try_spawn_scan(slot, cmds, false);
             if section == GuiSection::Settings {
                 s.refresh_daemon_jobs_async();
                 if s.gui.settings_tab == crate::state::SettingsTab::Permissions {
@@ -1065,13 +1059,7 @@ pub(super) fn try_dispatch_live(
             if s.gui.section_needs_refresh(GuiSection::Settings) {
                 let (slot, cmds) =
                     build_section_commands(&s.gui, &s.home_dir, GuiSection::Settings);
-                let has_check = cmds
-                    .iter()
-                    .any(|c| matches!(c, CoreCommand::CheckUpdate { .. }));
-                if s.try_spawn_scan(slot, cmds, false) == SpawnOutcome::Spawned && has_check {
-                    s.gui.update_silent_auto_check = true;
-                    s.gui.update_checking = true;
-                }
+                let _ = s.try_spawn_scan(slot, cmds, false);
                 s.refresh_daemon_jobs_async();
                 s.gui.mark_section_loaded(GuiSection::Settings);
             }
@@ -1099,22 +1087,8 @@ pub(super) fn try_dispatch_live(
                 let _ =
                     s.try_spawn_scan_cmd(TaskSlot::Startup, CoreCommand::GetHelperStatus, false);
             }
-            if tab == crate::state::SettingsTab::UpdatesAbout
-                && s.gui.update_check.is_none()
-                && !s.gui.update_checking
-                && s.gui.config.auto_check_updates
-            {
-                let cmd = CoreCommand::CheckUpdate {
-                    repo: DEFAULT_UPDATE_REPO.to_string(),
-                    target_package: UpdatePackage::Gui,
-                    force: false,
-                    current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-                };
-                if s.try_spawn_scan_cmd(TaskSlot::Update, cmd, false) == SpawnOutcome::Spawned {
-                    s.gui.update_silent_auto_check = true;
-                    s.gui.update_checking = true;
-                }
-                s.gui.active_slot_count = s.tasks.active_count();
+            if tab == crate::state::SettingsTab::UpdatesAbout {
+                s.maybe_spawn_automatic_update_check(Instant::now());
             }
         }
         GuiAction::ExecutePaletteAction(act) => {

@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.2](https://github.com/era-oss/broomie/releases/tag/v1.2.2) - 2026-12-13
+
+### Fixed
+
+- GUI-only installations can run in daemon mode without a separate `broomie` executable.
+- macOS Recovery can browse local APFS snapshots through the correct read-only volume.
+- Windows cleanup preserves the entire batch and identifies blocked files when endpoint protection prevents a required snapshot.
+- Automatic update checks no longer repeat immediately or report that the app is up to date when GitHub is unreachable.
+
+### CI
+
+- Isolate scanner fixtures and require all three native CI jobs before approving a release from the tested commit.
+
 ## [1.2.1](https://github.com/era-oss/broomie/releases/tag/v1.2.1) - 2026-12-11
 
 ### Fixed

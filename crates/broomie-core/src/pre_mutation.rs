@@ -13,10 +13,11 @@ use serde::{Deserialize, Serialize};
 use broomie_analyzer::DedupeAction;
 use broomie_cleaners::{CleanItem, RiskLevel};
 use broomie_platform::StandardPaths;
+use broomie_recovery::vault::windows_vault_security_block;
 use broomie_recovery::{
     PreMutationCommandRunner, PreMutationRollbackResult, PreMutationSnapshotProvider,
-    PreMutationSnapshotRequest, SnapshotPruneReport, SnapshotRef, SnapshotRetentionPolicy,
-    SystemPreMutationRunner, create_pre_mutation_snapshot_with_runner,
+    PreMutationSnapshotRequest, RecoveryError, SnapshotPruneReport, SnapshotRef,
+    SnapshotRetentionPolicy, SystemPreMutationRunner, create_pre_mutation_snapshot_with_runner,
     prune_broomie_snapshots_with_runner, rollback_pre_mutation_snapshot_with_runner,
 };
 
@@ -406,10 +407,7 @@ impl PreMutationGuard {
             PreMutationMode::SmartDefault | PreMutationMode::ForceSnapshot => {}
         }
 
-        let Some((target_root, request_targets)) = resolve_targets_and_root(
-            &plan.target_paths,
-            plan.operation == PreMutationOperationKind::Optimize && !plan.allow_cow_vault_for_plan,
-        ) else {
+        let Some((target_root, request_targets)) = resolve_plan_targets(plan)? else {
             return Ok(PreMutationOutcome::skipped(
                 PreMutationDecision::SkippedNoExistingTargets,
                 "no existing non-symlink filesystem targets to snapshot",
@@ -423,17 +421,7 @@ impl PreMutationGuard {
             .map(|dir| format!(" (Auto-CoW-Vault directory `{}`)", dir.display()))
             .unwrap_or_default();
         let snap_ref = create_pre_mutation_snapshot_with_runner(&request, self.runner.as_ref())
-            .map_err(|err| {
-                BroomieError::Other(format!(
-                    "pre-mutation snapshot for {} ({}) could not be created: {err}{vault_hint}. \
-                     Nothing was deleted: the operation is refused until a verified snapshot exists. \
-                     Check that the snapshot backend and vault directory are writable, or set the \
-                     Pre-Mutation Snapshot Policy to NoSnapshot if you intentionally accept an \
-                     unprotected cleanup.",
-                    plan.operation.as_str(),
-                    plan.label
-                ))
-            })?;
+            .map_err(|err| snapshot_refusal(plan, &err, &vault_hint, cfg!(windows)))?;
 
         let snap_json = snap_ref.to_json()?;
         let mut pruned_count = 0usize;
@@ -463,7 +451,7 @@ impl PreMutationGuard {
         target_root: PathBuf,
         target_paths: Vec<PathBuf>,
     ) -> Result<PreMutationSnapshotRequest, BroomieError> {
-        let vault_root = prepare_non_symlink_dir(&self.vault_root)?;
+        let vault_root = prepare_non_symlink_dir(&self.vault_root, plan)?;
         let mut req =
             PreMutationSnapshotRequest::new(target_root, sanitize_label_fragment(&plan.label));
         req.target_paths = target_paths;
@@ -566,10 +554,7 @@ pub fn build_pre_mutation_request(
     policy: &PreMutationSnapshotPolicy,
     plan: &PreMutationPlan,
 ) -> Result<Option<PreMutationSnapshotRequest>, BroomieError> {
-    let Some((target_root, target_paths)) = resolve_targets_and_root(
-        &plan.target_paths,
-        plan.operation == PreMutationOperationKind::Optimize && !plan.allow_cow_vault_for_plan,
-    ) else {
+    let Some((target_root, target_paths)) = resolve_plan_targets(plan)? else {
         return Ok(None);
     };
     let guard = PreMutationGuard::new(paths, policy.clone());
@@ -580,9 +565,16 @@ pub fn build_pre_mutation_request(
     )?))
 }
 
-fn prepare_non_symlink_dir(path: &Path) -> Result<PathBuf, BroomieError> {
-    std::fs::create_dir_all(path)?;
-    Ok(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+fn prepare_non_symlink_dir(path: &Path, plan: &PreMutationPlan) -> Result<PathBuf, BroomieError> {
+    std::fs::create_dir_all(path).map_err(|io| {
+        security_io_refusal(plan, &io, None, cfg!(windows)).unwrap_or(BroomieError::Io(io))
+    })?;
+    std::fs::canonicalize(path).or_else(|io| {
+        if let Some(err) = security_io_refusal(plan, &io, None, cfg!(windows)) {
+            return Err(err);
+        }
+        Ok(path.to_path_buf())
+    })
 }
 
 fn sanitize_label_fragment(raw: &str) -> String {
@@ -605,27 +597,109 @@ fn sanitize_label_fragment(raw: &str) -> String {
     }
 }
 
+fn snapshot_refusal(
+    plan: &PreMutationPlan,
+    err: &RecoveryError,
+    vault_hint: &str,
+    windows: bool,
+) -> BroomieError {
+    if let RecoveryError::Io(io) = err
+        && let Some(refusal) = security_io_refusal(plan, io, None, windows)
+    {
+        return refusal;
+    }
+    BroomieError::Other(format!(
+        "pre-mutation snapshot for {} ({}) could not be created: {err}{vault_hint}. \
+         Nothing was deleted: the operation is refused until a verified snapshot exists. \
+         Check that the snapshot backend and vault directory are writable, or set the \
+         Pre-Mutation Snapshot Policy to NoSnapshot if you intentionally accept an \
+         unprotected cleanup.",
+        plan.operation.as_str(),
+        plan.label,
+    ))
+}
+
+fn security_io_refusal(
+    plan: &PreMutationPlan,
+    io: &std::io::Error,
+    selected_path: Option<&Path>,
+    windows: bool,
+) -> Option<BroomieError> {
+    if !windows {
+        return None;
+    }
+    windows_vault_security_block(io)
+        .map(|(code, path)| security_snapshot_refusal(plan, code, path.or(selected_path)))
+}
+
+fn security_snapshot_refusal(
+    plan: &PreMutationPlan,
+    code: i32,
+    path: Option<&Path>,
+) -> BroomieError {
+    let affected = path
+        .map(|path| format!(" while protecting `{}`", path.display()))
+        .unwrap_or_default();
+    let exclusion = if plan.operation == PreMutationOperationKind::Clean {
+        " If the detection involves a selected item, remove that item (or its containing folder) from the Cleaner selection before retrying the other items."
+    } else {
+        ""
+    };
+    BroomieError::Other(format!(
+        "pre-mutation snapshot for {} ({}) could not be created: Windows security software blocked access{affected} (Win32 error {code}). \
+         Nothing was deleted by Broomie: the entire operation was refused. \
+         Keep protection enabled. Review the detection in Windows Security (Protection history) or your antivirus app and follow its remediation guidance.{exclusion}",
+        plan.operation.as_str(),
+        plan.label,
+    ))
+}
+
+fn resolve_plan_targets(
+    plan: &PreMutationPlan,
+) -> Result<Option<(PathBuf, Vec<PathBuf>)>, BroomieError> {
+    resolve_targets_and_root(plan, cfg!(windows), |path| std::fs::symlink_metadata(path))
+}
+
 fn resolve_targets_and_root(
-    raw_paths: &[PathBuf],
-    volume_level_optimize: bool,
-) -> Option<(PathBuf, Vec<PathBuf>)> {
+    plan: &PreMutationPlan,
+    windows: bool,
+    mut metadata: impl FnMut(&Path) -> std::io::Result<std::fs::Metadata>,
+) -> Result<Option<(PathBuf, Vec<PathBuf>)>, BroomieError> {
+    let volume_level_optimize =
+        plan.operation == PreMutationOperationKind::Optimize && !plan.allow_cow_vault_for_plan;
     let mut seen = HashSet::new();
     let mut resolved = Vec::new();
     let mut parent_dirs = Vec::new();
 
-    for raw in raw_paths {
-        let Ok(meta) = std::fs::symlink_metadata(raw) else {
-            continue;
+    for raw in &plan.target_paths {
+        let meta = match metadata(raw) {
+            Ok(meta) => meta,
+            Err(io) => {
+                if let Some(err) = security_io_refusal(plan, &io, Some(raw), windows) {
+                    return Err(err);
+                }
+                continue;
+            }
         };
         if meta.file_type().is_symlink() {
             continue;
         }
+        let canonicalize = |path: &Path| match std::fs::canonicalize(path) {
+            Ok(canon) => Ok(canon),
+            Err(io) => {
+                if let Some(err) = security_io_refusal(plan, &io, Some(raw), windows) {
+                    return Err(err);
+                }
+                Ok(path.to_path_buf())
+            }
+        };
         let canon = if meta.is_dir() {
-            std::fs::canonicalize(raw).unwrap_or_else(|_| raw.clone())
+            canonicalize(raw)?
         } else {
-            let parent = raw.parent()?;
-            let canon_parent =
-                std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+            let Some(parent) = raw.parent() else {
+                return Ok(None);
+            };
+            let canon_parent = canonicalize(parent)?;
             match raw.file_name() {
                 Some(name) => canon_parent.join(name),
                 None => canon_parent,
@@ -647,7 +721,7 @@ fn resolve_targets_and_root(
     }
 
     if resolved.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     let common = common_dir_ancestor(&parent_dirs).unwrap_or_else(|| parent_dirs[0].clone());
@@ -667,7 +741,7 @@ fn resolve_targets_and_root(
             resolved
         };
 
-    Some((target_root, request_targets))
+    Ok(Some((target_root, request_targets)))
 }
 
 fn is_filesystem_root(path: &Path) -> bool {
@@ -701,7 +775,7 @@ fn common_dir_ancestor(paths: &[PathBuf]) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use broomie_cleaners::{CleanItem, CleanMethod, CleanerCategory};
-    use broomie_recovery::{DetectedTargetFs, RecoveryError, SnapshotCommandOutput};
+    use broomie_recovery::{DetectedTargetFs, SnapshotCommandOutput};
     use chrono::{DateTime, Utc};
     use tempfile::TempDir;
 
@@ -966,6 +1040,67 @@ mod tests {
         let rb = rollback_pre_mutation_snapshot(&snap_ref).expect("rollback");
         assert!(rb.succeeded);
         assert_eq!(std::fs::read(&live).expect("restored"), b"live-payload");
+    }
+
+    fn assert_clean_security_refusal(msg: &str, code: i32) {
+        assert!(msg.contains(&format!("Win32 error {code}")), "{msg}");
+        assert!(msg.contains("Nothing was deleted by Broomie"), "{msg}");
+        assert!(msg.contains("entire operation was refused"), "{msg}");
+        assert!(msg.contains("Protection history"), "{msg}");
+        assert!(msg.contains("Keep protection enabled"), "{msg}");
+        assert!(msg.contains("from the Cleaner selection"), "{msg}");
+        assert!(!msg.contains("NoSnapshot"), "{msg}");
+        assert!(!msg.contains("--no-snapshot"), "{msg}");
+        assert!(!msg.contains("writable"), "{msg}");
+        assert!(!msg.contains("disable"), "{msg}");
+    }
+
+    #[test]
+    fn security_block_during_target_resolution_refuses_the_entire_selection() {
+        let tmp = TempDir::new().expect("tempdir");
+        let safe = tmp.path().join("safe.bin");
+        let blocked = tmp.path().join("blocked.bin");
+        std::fs::write(&safe, b"safe").expect("safe fixture");
+        let plan = PreMutationPlan::for_clean_items(
+            &[
+                make_item(safe, 4, RiskLevel::Safe),
+                make_item(blocked.clone(), 4, RiskLevel::Safe),
+            ],
+            DeletionMode::Permanent,
+        );
+        for code in [225, 226] {
+            let error = resolve_targets_and_root(&plan, true, |path| {
+                if path == blocked.as_path() {
+                    Err(std::io::Error::from_raw_os_error(code))
+                } else {
+                    std::fs::symlink_metadata(path)
+                }
+            })
+            .expect_err("must not silently drop an AV-blocked item");
+            let msg = error.to_string();
+            assert_clean_security_refusal(&msg, code);
+            assert!(msg.contains(blocked.to_string_lossy().as_ref()), "{msg}");
+        }
+    }
+
+    #[test]
+    fn pathless_windows_security_block_does_not_offer_unprotected_cleanup() {
+        let plan = PreMutationPlan::for_clean_items(&[], DeletionMode::Permanent);
+        for code in [225, 226] {
+            let err = RecoveryError::Io(std::io::Error::from_raw_os_error(code));
+            let msg = snapshot_refusal(&plan, &err, "", true).to_string();
+            assert_clean_security_refusal(&msg, code);
+            let other_os = snapshot_refusal(&plan, &err, "", false).to_string();
+            assert!(!other_os.contains("Protection history"), "{other_os}");
+        }
+        let unrelated_errors = [
+            std::io::Error::from_raw_os_error(5),
+            std::io::Error::other("synthetic os error 225"),
+        ];
+        for io in unrelated_errors {
+            let msg = snapshot_refusal(&plan, &RecoveryError::Io(io), "", true).to_string();
+            assert!(!msg.contains("Protection history"), "{msg}");
+        }
     }
 
     #[test]

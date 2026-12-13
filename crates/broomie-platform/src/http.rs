@@ -580,7 +580,10 @@ impl Resolver for SsrfSafeResolver {
             return Err(ureq::Error::Other(Box::new(SsrfBlockedMarker(msg))));
         }
 
-        let resolved = self.inner.resolve(uri, config, timeout)?;
+        let resolved = self
+            .inner
+            .resolve(uri, config, timeout)
+            .map_err(classify_resolver_error)?;
         for addr in &resolved {
             if let Err(reason) = self.policy.check_ip(addr.ip()) {
                 let msg = format!("SSRF blocked `{host}` ({}): {reason}", addr.ip());
@@ -769,6 +772,18 @@ fn collect_headers(response: &ureq::http::Response<ureq::Body>) -> Vec<(String, 
         .collect()
 }
 
+// `DefaultResolver` forwards getaddrinfo failures via `ToSocketAddrs` as I/O errors,
+// including macOS's “nodename nor servname provided, or not known”. These are only
+// DNS errors at the resolver boundary, not arbitrary I/O failures on the connection.
+fn classify_resolver_error(err: ureq::Error) -> ureq::Error {
+    match err {
+        ureq::Error::Io(err) if err.raw_os_error().is_none() => ureq::Error::Other(Box::new(
+            HttpClientError::DnsResolutionFailed(err.to_string()),
+        )),
+        other => other,
+    }
+}
+
 fn map_ureq_error(
     err: ureq::Error,
     rejection: &Arc<Mutex<Option<ResolverRejection>>>,
@@ -809,6 +824,10 @@ fn map_ureq_error(
         ureq::Error::Pem(e) => HttpClientError::Tls(format!("{e:?}")),
         ureq::Error::Rustls(e) => HttpClientError::Tls(format!("{e}")),
         ureq::Error::Io(io_err) => map_io_error(io_err, cancel),
+        ureq::Error::Other(source) => match source.downcast::<HttpClientError>() {
+            Ok(err) => *err,
+            Err(source) => HttpClientError::Transport(ureq::Error::Other(source).to_string()),
+        },
         other => HttpClientError::Transport(other.to_string()),
     }
 }
@@ -1010,6 +1029,25 @@ mod tests {
             IpAddr::V6(v6) => IpCidr::new_v6(v6, 128).ok(),
         };
         SsrfPolicy::with_allowed_private_cidrs(cidr.into_iter().collect())
+    }
+
+    #[test]
+    fn system_lookup_failure_is_dns_only_when_it_comes_from_resolver() {
+        let lookup_error = || {
+            ureq::Error::Io(io::Error::other(
+                "failed to lookup address information: nodename nor servname provided, or not known",
+            ))
+        };
+        let rejection = Arc::new(Mutex::new(None));
+        let cancel = CancellationToken::new();
+        let dns = map_ureq_error(classify_resolver_error(lookup_error()), &rejection, &cancel);
+        assert!(
+            matches!(dns, HttpClientError::DnsResolutionFailed(detail) if detail.contains("nodename"))
+        );
+        assert!(matches!(
+            map_ureq_error(lookup_error(), &rejection, &cancel),
+            HttpClientError::Io(_)
+        ));
     }
 
     #[test]

@@ -442,8 +442,8 @@ impl GuiState {
         self.busy = false;
     }
 
-    /// Records a transient background startup update check failure at `Info` level without
-    /// setting an error status bar message, incrementing unread errors, or popping a toast.
+    /// Records background release-check unavailability without changing the status bar, showing
+    /// a toast, incrementing unread errors, or replacing a previous successful check result.
     pub fn record_silent_update_check_failure(
         &mut self,
         cmd_module: &str,
@@ -452,7 +452,6 @@ impl GuiState {
     ) {
         let msg = msg.into();
         self.update_checking = false;
-        self.update_silent_auto_check = false;
         self.update_prompt_after_check = false;
         self.update_force_after_check = false;
         tracing::debug!(%msg, "silent background update check failed");

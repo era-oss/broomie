@@ -3,11 +3,13 @@ use std::collections::BTreeSet;
 use std::path::Path;
 #[cfg(feature = "rune-ui")]
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use broomie_core::platform::OsKind;
 use broomie_core::{
-    BackendMode, BackgroundJobInfo, BackgroundJobState, DeletionMode, Language, UpdateCheckResult,
-    UpdateMethod,
+    BackendMode, BackgroundJobInfo, BackgroundJobState, CoreCommand, DEFAULT_UPDATE_REPO,
+    DeletionMode, Language, UPDATE_CHECK_INTERVAL_SECS, UpdateCheckResult, UpdateMethod,
+    UpdatePackage,
 };
 use broomie_i18n::{tr, tr_fmt, tr_plural};
 
@@ -476,6 +478,30 @@ impl GuiState {
             TaskSlot::BlockerQuit => self.fail_blocker_quit(msg),
             _ => {}
         }
+    }
+
+    /// Builds the shared GUI background check if the session is due for an attempt.
+    pub(crate) fn automatic_update_check(&self, now: Instant) -> Option<CoreCommand> {
+        (self.config.auto_check_updates
+            && !self.update_checking
+            && !self.update_applying
+            && self.last_update_apply.is_none()
+            && self.last_auto_update_check.is_none_or(|attempted| {
+                now.saturating_duration_since(attempted)
+                    >= Duration::from_secs(UPDATE_CHECK_INTERVAL_SECS)
+            }))
+        .then(|| CoreCommand::CheckUpdate {
+            repo: DEFAULT_UPDATE_REPO.to_string(),
+            target_package: UpdatePackage::Gui,
+            force: false,
+            current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        })
+    }
+
+    /// Records a successfully scheduled attempt; unlike `update_check`, this includes failures.
+    pub(crate) fn mark_automatic_update_check_started(&mut self, now: Instant) {
+        self.last_auto_update_check = Some(now);
+        self.update_checking = true;
     }
 
     /// Returns `true` when `res` should open the automatic "New Version Available" popup.

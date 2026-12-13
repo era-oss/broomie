@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use broomie_core::recovery::RecoveryCandidate;
 use broomie_core::{
-    BroomieError, CoreBackend, CoreCommand, CoreEvent, DEFAULT_UPDATE_REPO, DiagnosticEntry,
-    Language, RealCoreBackend, ScanProfile, UpdatePackage, global_diagnostics,
+    BroomieError, CoreBackend, CoreCommand, CoreEvent, DiagnosticEntry, Language, RealCoreBackend,
+    ScanProfile, global_diagnostics,
 };
 use broomie_i18n::{format_number, tr, tr_fmt};
 use rune::{AppHandle, Tx};
@@ -413,11 +413,15 @@ impl GuiTaskManager {
         self.rt.spawn(async move {
             let mut failed_disconnect = false;
             let mut saw_error = false;
+            let mut automatic_check_unavailable = false;
             for (step_idx, cmd) in cmds.into_iter().enumerate() {
                 if cancel.is_cancelled() {
                     break;
                 }
                 let (cmd_module, cmd_feature) = cmd.feature_context();
+                // All live manual CheckUpdate actions use force=true. Capture the intent on the
+                // command rather than a mutable GUI flag that cancellation/failure cleanup resets.
+                let automatic_check = matches!(&cmd, CoreCommand::CheckUpdate { force: false, .. });
                 if !matches!(
                     &cmd,
                     CoreCommand::SampleResources
@@ -719,6 +723,9 @@ impl GuiTaskManager {
                     }
                     Ok(Err(err)) => {
                         saw_error = true;
+                        let quiet = automatic_check
+                            && matches!(&err, BroomieError::UpdateCheckUnavailable(_));
+                        automatic_check_unavailable = quiet;
                         let is_disconnect = backend.daemon_control().is_some()
                             && is_daemon_ipc_disconnect_error(&err)
                             && !matches!(
@@ -731,6 +738,9 @@ impl GuiTaskManager {
                         }
                         let handle_ref = handle.clone();
                         handle_ref.update(move |s: &mut RuneAppState, tx: &mut Tx| {
+                            if slot == TaskSlot::Update && !s.tasks.is_current(slot, gen_id) {
+                                return;
+                            }
                             let preserve_auto_restart = slot == TaskSlot::Update
                                 && s.gui.auto_restart_after_update
                                 && broomie_core::is_daemon_busy_error_message(&msg);
@@ -750,9 +760,7 @@ impl GuiTaskManager {
                                 );
                             } else if s.tasks.is_current(slot, gen_id) {
                                 s.gui.runtime_info = s.backend.runtime_info();
-                                if slot == TaskSlot::Update
-                                    && std::mem::take(&mut s.gui.update_silent_auto_check)
-                                {
+                                if quiet {
                                     s.gui.record_silent_update_check_failure(
                                         cmd_module,
                                         cmd_feature,
@@ -795,7 +803,7 @@ impl GuiTaskManager {
                     s.gui.push_diagnostic(entry, true);
                 }
                 handle_slot_post_completion(s, slot, was_cancelled, failed_disconnect);
-                if let Some(info) = finished_info {
+                if let Some(info) = finished_info.filter(|_| !automatic_check_unavailable) {
                     record_completed_job_notice_if_last(
                         &mut s.gui,
                         &info,
@@ -1236,7 +1244,6 @@ pub(crate) fn on_slot_cancelled(gui: &mut GuiState, slot: TaskSlot) {
             gui.update_applying = false;
             gui.update_prompt_after_check = false;
             gui.update_force_after_check = false;
-            gui.update_silent_auto_check = false;
             gui.auto_restart_after_update = false;
             if gui
                 .update_progress
@@ -1544,28 +1551,16 @@ pub(super) fn build_section_commands(
             }
             (TaskSlot::Optimize, cmds)
         }
-        GuiSection::Settings => {
-            let mut cmds = vec![
+        GuiSection::Settings => (
+            TaskSlot::Startup,
+            vec![
                 CoreCommand::GetAutoStartStatus,
                 CoreCommand::GetTouchIdStatus,
                 CoreCommand::GetHelperStatus,
                 CoreCommand::ListDatasetStatuses,
                 CoreCommand::InspectPolicyEnvelopes,
-            ];
-            if gui.settings_tab == crate::state::SettingsTab::UpdatesAbout
-                && gui.config.auto_check_updates
-                && gui.update_check.is_none()
-                && !gui.update_checking
-            {
-                cmds.push(CoreCommand::CheckUpdate {
-                    repo: DEFAULT_UPDATE_REPO.to_string(),
-                    target_package: UpdatePackage::Gui,
-                    force: false,
-                    current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-                });
-            }
-            (TaskSlot::Startup, cmds)
-        }
+            ],
+        ),
         GuiSection::Logs => (
             TaskSlot::DaemonJobs,
             vec![CoreCommand::ListDiagnosticLogs { limit: 200 }],
@@ -2071,7 +2066,6 @@ mod tests {
             field_menu: None,
             last_live_poll: Instant::now(),
             last_tray_poll: Instant::now(),
-            last_auto_update_check: Instant::now(),
             last_auto_fetched_snapshot: None,
             last_auto_fetched_source: None,
             force_update_detaching_gen: None,
@@ -2463,7 +2457,6 @@ mod tests {
             field_menu: None,
             last_live_poll: Instant::now(),
             last_tray_poll: Instant::now(),
-            last_auto_update_check: Instant::now(),
             last_auto_fetched_snapshot: None,
             last_auto_fetched_source: None,
             force_update_detaching_gen: None,
@@ -2861,7 +2854,6 @@ mod tests {
             field_menu: None,
             last_live_poll: Instant::now(),
             last_tray_poll: Instant::now(),
-            last_auto_update_check: Instant::now(),
             last_auto_fetched_snapshot: None,
             last_auto_fetched_source: None,
             force_update_detaching_gen: None,

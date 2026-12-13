@@ -5,6 +5,21 @@ use broomie_storage::AuditRecord;
 use tempfile::TempDir;
 
 #[test]
+fn legacy_apfs_snapshot_id_resolves_to_data_not_external_volume() {
+    use broomie_recovery::snapshots::parse_tmutil_output_for_volume;
+
+    let name = "com.apple.TimeMachine.2026-12-03-140000.local";
+    let old_id = format!("apfs:{name}");
+    let external = parse_tmutil_output_for_volume(name, "/Volumes/External");
+    assert!(source_inspect::lookup_snapshot(external.clone(), &old_id).is_none());
+    let mut discovered = external;
+    discovered.extend(parse_tmutil_output_for_volume(name, "/System/Volumes/Data"));
+    let snapshot =
+        source_inspect::lookup_snapshot(discovered, &old_id).expect("boot Data snapshot");
+    assert_eq!(snapshot.volume, "/System/Volumes/Data");
+}
+
+#[test]
 fn scan_trash_and_audit_undo_keeps_audit_sessions_when_trash_has_permission_notice()
 -> Result<(), Box<dyn std::error::Error>> {
     let db = StorageDb::open_in_memory()?;

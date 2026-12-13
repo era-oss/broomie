@@ -82,8 +82,8 @@ fn v13_clean_and_dupes_emit_script_e2e_without_deleting_files() {
     let out_sh = broomie_cmd(&home)
         .args([
             "clean",
-            "--profile",
-            "quick",
+            "--only",
+            "system.common",
             "--emit-script",
             sh_out_path.to_str().expect("utf8"),
             "--json",
@@ -101,13 +101,14 @@ fn v13_clean_and_dupes_emit_script_e2e_without_deleting_files() {
     assert!(thumb.exists(), "--emit-script must NOT delete target files");
     let sh_contents = std::fs::read_to_string(&sh_out_path).expect("read sh");
     assert!(sh_contents.contains("DRY_RUN=\"${DRY_RUN:-1}\""));
+    assert!(sh_contents.contains("thumbnails"));
 
     let ps1_out_path = tmp.path().join("emit_clean.ps1");
     let out_ps1 = broomie_cmd(&home)
         .args([
             "clean",
-            "--profile",
-            "quick",
+            "--only",
+            "system.common",
             "--permanent",
             "--emit-script",
             ps1_out_path.to_str().expect("utf8"),
@@ -118,6 +119,7 @@ fn v13_clean_and_dupes_emit_script_e2e_without_deleting_files() {
     assert!(thumb.exists(), "--emit-script must NOT delete target files");
     let ps1_contents = std::fs::read_to_string(&ps1_out_path).expect("read ps1");
     assert!(ps1_contents.contains("param([switch]$Execute)"));
+    assert!(ps1_contents.contains("thumbnails"));
 
     // Seed duplicate files for `broomie dupes --emit-script`
     let dup_dir = tmp.path().join("dup_root");
@@ -189,6 +191,26 @@ fn v13_monitor_locks_e2e_detects_open_file_handle() {
             "expected current test PID {pid} in holders: {holders:?}"
         );
     }
+}
+
+fn write_bundle_package_probe(bin: &Path) -> std::io::Result<()> {
+    // The bundle's probe list checks plain PATH before running any package manager.
+    // Supply one fixed, nonempty inventory using only shell builtins on each platform.
+    let inventory = r#"{"dependencies":{"fixture-package":{"version":"1.2.3"}}}"#;
+    #[cfg(windows)]
+    std::fs::write(
+        bin.join("npm.cmd"),
+        format!("@echo off\r\necho {inventory}\r\n"),
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let npm = bin.join("npm");
+        std::fs::write(&npm, format!("#!/bin/sh\nprintf '%s\\n' '{inventory}'\n"))?;
+        std::fs::set_permissions(&npm, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -267,9 +289,17 @@ fn v13_rules_import_winapp2_and_bundle_verify_e2e() {
     );
     assert!(paths.data_dir.join("data/Winapp2.ini").is_file());
 
-    // 4. `broomie bundle export` -> `broomie bundle verify`
+    // 4. Export and verify the same fixture inventory, not the runner's changing toolchains.
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir(&bin).expect("create fixture bin");
+    write_bundle_package_probe(&bin).expect("write npm fixture");
+    let bundle_cmd = || {
+        let mut cmd = broomie_cmd(&home);
+        cmd.env("PATH", &bin).env("PATHEXT", ".CMD");
+        cmd
+    };
     let baseline = tmp.path().join("machine_bundle.json");
-    let export_out = broomie_cmd(&home)
+    let export_out = bundle_cmd()
         .args([
             "bundle",
             "export",
@@ -284,26 +314,13 @@ fn v13_rules_import_winapp2_and_bundle_verify_e2e() {
         "stderr: {}",
         String::from_utf8_lossy(&export_out.stderr)
     );
-    // The probe list is `PATH`-based, so a machine that has cargo/npm/uv installed can report a
-    // different inventory a moment later (a package finishing an install, a lockfile shard).
-    // Re-export and verify against *that*, so the test checks the verify logic, not a live machine.
-    let baseline = tmp.path().join("machine_bundle_2.json");
-    let reexport_out = broomie_cmd(&home)
-        .args([
-            "bundle",
-            "export",
-            "--out",
-            baseline.to_str().expect("utf8"),
-            "--json",
-        ])
-        .output()
-        .expect("bundle re-export");
-    assert!(
-        reexport_out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&reexport_out.stderr)
+    let saved_bundle = std::fs::read(&baseline).expect("read bundle export");
+    let exported: Value = serde_json::from_slice(&saved_bundle).expect("valid saved bundle JSON");
+    assert_eq!(
+        exported["packages"],
+        serde_json::json!([{"manager": "npm", "name": "fixture-package", "version": "1.2.3"}])
     );
-    let verify_out = broomie_cmd(&home)
+    let verify_out = bundle_cmd()
         .args([
             "bundle",
             "verify",
@@ -321,6 +338,7 @@ fn v13_rules_import_winapp2_and_bundle_verify_e2e() {
     assert_eq!(verify_json["added"].as_array().map(Vec::len), Some(0));
     assert_eq!(verify_json["removed"].as_array().map(Vec::len), Some(0));
     assert_eq!(verify_json["changed"].as_array().map(Vec::len), Some(0));
+    assert_eq!(verify_json["unchanged_count"], 1);
 }
 
 #[test]

@@ -27,6 +27,9 @@ use crate::safety::{
 };
 use crate::vault::{vault_protect_paths_with_quota, vault_prune_root, vault_restore_batch};
 
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod apfs;
+
 /// Discovers read-only snapshots on the current OS without mutating any mounts.
 pub fn list_snapshots() -> Result<Vec<SnapshotInfo>, RecoveryError> {
     #[cfg(target_os = "linux")]
@@ -224,22 +227,12 @@ pub fn parse_macos_apfs_mount_points(mount_stdout: &str) -> Vec<PathBuf> {
     let mut volumes = Vec::new();
     let mut seen = HashSet::new();
 
-    for line in mount_stdout.lines() {
-        let trimmed = line.trim();
-        let Some((_, rest)) = trimmed.split_once(" on ") else {
-            continue;
-        };
-        let Some((mount_raw, opts_raw)) = rest.rsplit_once(" (") else {
-            continue;
-        };
-        let opts_lower = opts_raw.trim_end_matches(')').to_ascii_lowercase();
-        let first_opt = opts_lower.split(',').next().map(str::trim).unwrap_or("");
-        if first_opt != "apfs" {
+    for (source, mount, _) in macos_apfs_mounts(mount_stdout) {
+        // Snapshot mounts are not base volumes; notably this excludes our own temporary mounts.
+        if source.contains('@') {
             continue;
         }
-        let mount = mount_raw.trim();
-        if mount.is_empty()
-            || mount.contains(".timemachine")
+        if mount.contains(".timemachine")
             || matches!(
                 mount,
                 "/System/Volumes/Preboot"
@@ -275,13 +268,22 @@ pub fn parse_macos_apfs_mount_points(mount_stdout: &str) -> Vec<PathBuf> {
     volumes
 }
 
+fn macos_apfs_mounts(stdout: &str) -> impl Iterator<Item = (&str, &str, bool)> {
+    stdout.lines().filter_map(|line| {
+        let (source, rest) = line.split_once(" on ")?;
+        let (mount, options) = rest.rsplit_once(" (")?;
+        let mut options = options.strip_suffix(')')?.split(',').map(str::trim);
+        if !options.next()?.eq_ignore_ascii_case("apfs") || !mount.starts_with('/') {
+            return None;
+        }
+        Some((source, mount, options.any(|opt| opt == "read-only")))
+    })
+}
+
 #[cfg(target_os = "macos")]
 fn list_macos_snapshots() -> Result<Vec<SnapshotInfo>, RecoveryError> {
-    let mut mount_targets = std::process::Command::new("mount")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| parse_macos_apfs_mount_points(&String::from_utf8_lossy(&o.stdout)))
+    let mut mount_targets = apfs::mount_table()
+        .map(|stdout| parse_macos_apfs_mount_points(&stdout))
         .unwrap_or_default();
 
     for fallback in [PathBuf::from("/System/Volumes/Data"), PathBuf::from("/")] {
@@ -291,29 +293,35 @@ fn list_macos_snapshots() -> Result<Vec<SnapshotInfo>, RecoveryError> {
     }
 
     let mut snapshots = Vec::new();
-    let mut seen_names = HashSet::new();
+    let mut seen_ids = HashSet::new();
 
     for vol in mount_targets {
         let vol_str = vol.to_string_lossy().into_owned();
-        let Ok(output) = std::process::Command::new("tmutil")
-            .args(["listlocalsnapshots", &vol_str])
-            .output()
-        else {
+        let Ok(stdout) = apfs::list_local_snapshots(&vol) else {
             continue;
         };
-        if !output.status.success() {
-            continue;
-        }
-        let stdout = String::from_utf8_lossy(&output.stdout);
         for snap in parse_tmutil_output_for_volume(&stdout, &vol_str) {
-            if seen_names.insert((snap.name.clone(), snap.volume.clone())) {
+            if seen_ids.insert(snap.id.clone()) {
                 snapshots.push(snap);
             }
         }
     }
 
+    prefer_apfs_data_snapshots(&mut snapshots);
     snapshots.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(a.name.cmp(&b.name)));
     Ok(snapshots)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn prefer_apfs_data_snapshots(snapshots: &mut Vec<SnapshotInfo>) {
+    // On a split boot volume, tmutil can report the Data snapshot for both queries.
+    // Prefer the explicit Data descriptor; the bridge also accepts the previous root ID.
+    let data_names: HashSet<_> = snapshots
+        .iter()
+        .filter(|snap| snap.volume == "/System/Volumes/Data")
+        .map(|snap| snap.name.clone())
+        .collect();
+    snapshots.retain(|snap| snap.volume != "/" || !data_names.contains(&snap.name));
 }
 
 #[cfg(target_os = "windows")]
@@ -340,11 +348,10 @@ pub fn parse_tmutil_output_for_volume(stdout: &str, volume: &str) -> Vec<Snapsho
     let mut out = Vec::new();
     for line in stdout.lines() {
         let trimmed = line.trim();
-        if !trimmed.starts_with("com.apple.TimeMachine.") {
+        if validate_tmutil_snapshot_name(trimmed).is_err() {
             continue;
         }
         let created_at = parse_tmutil_timestamp(trimmed);
-        let root_path = resolve_apfs_snapshot_root(trimmed);
         out.push(SnapshotInfo {
             id: if volume == "/" {
                 format!("apfs:{trimmed}")
@@ -354,7 +361,8 @@ pub fn parse_tmutil_output_for_volume(stdout: &str, volume: &str) -> Vec<Snapsho
             provider: SnapshotProvider::ApfsTimeMachine,
             name: trimmed.to_string(),
             created_at,
-            root_path,
+            // tmutil lists snapshot names, not mounted directory paths.
+            root_path: PathBuf::new(),
             volume: volume.to_string(),
             description: Some("APFS local Time Machine snapshot".to_string()),
             is_read_only: true,
@@ -577,6 +585,11 @@ pub fn resolve_apfs_snapshot_root_in(volumes_root: &Path, snapshot_name: &str) -
 }
 
 fn resolve_snapshot_root(snapshot_root: &Path) -> Result<(PathBuf, bool), RecoveryError> {
+    if snapshot_root.as_os_str().is_empty() {
+        return Err(RecoveryError::NotFound(
+            "snapshot has no filesystem root".to_owned(),
+        ));
+    }
     if is_vss_globalroot_path(snapshot_root) {
         let normalized = PathBuf::from(normalize_vss_root(&snapshot_root.to_string_lossy()));
         if let Ok(canon) = fs::canonicalize(&normalized)
@@ -592,16 +605,6 @@ fn resolve_snapshot_root(snapshot_root: &Path) -> Result<(PathBuf, bool), Recove
             )));
         }
         return Ok((normalized, true));
-    }
-
-    if !snapshot_root.exists()
-        && let Some(file_name) = snapshot_root.file_name().and_then(|s| s.to_str())
-        && file_name.starts_with("com.apple.TimeMachine.")
-    {
-        let resolved = resolve_apfs_snapshot_root(file_name);
-        if resolved.is_dir() {
-            return Ok((fs::canonicalize(resolved)?, false));
-        }
     }
 
     Ok((fs::canonicalize(snapshot_root)?, false))
@@ -648,6 +651,32 @@ fn resolve_snapshot_subpath(
     Ok(canon_target)
 }
 
+/// Browses a discovered snapshot, resolving an APFS view only for the duration of the read.
+pub fn browse_discovered_snapshot(
+    snapshot: &SnapshotInfo,
+    rel_path: &Path,
+) -> Result<Vec<SnapshotEntry>, RecoveryError> {
+    // Reject bad paths before initiating APFS mount work.
+    let safe_rel = validate_relative_subpath(rel_path)?;
+    with_discovered_snapshot_root(snapshot, |root| browse_snapshot_subdir(root, &safe_rel))
+}
+
+fn with_discovered_snapshot_root<T>(
+    snapshot: &SnapshotInfo,
+    read: impl FnOnce(&Path) -> Result<T, RecoveryError>,
+) -> Result<T, RecoveryError> {
+    if snapshot.provider == SnapshotProvider::ApfsTimeMachine {
+        #[cfg(target_os = "macos")]
+        return apfs::with_snapshot_root(snapshot, read);
+        #[cfg(not(target_os = "macos"))]
+        return Err(broomie_platform::PlatformError::Unsupported(
+            "browsing or restoring APFS Time Machine snapshots requires macOS".to_owned(),
+        )
+        .into());
+    }
+    read(&snapshot.root_path)
+}
+
 /// Lazily lists immediate children of `snapshot_root / rel_path` while enforcing strict
 /// relative-path traversal rejection and symlink confinement within `snapshot_root`.
 pub fn browse_snapshot_dir(
@@ -655,26 +684,20 @@ pub fn browse_snapshot_dir(
     rel_path: &Path,
 ) -> Result<Vec<SnapshotEntry>, RecoveryError> {
     let safe_rel = validate_relative_subpath(rel_path)?;
-    let (canon_root, is_vss) = resolve_snapshot_root(snapshot_root)?;
-    let canon_target = resolve_snapshot_subpath(&canon_root, is_vss, &safe_rel)?;
-    if !canon_target.is_dir() {
-        return Err(RecoveryError::NotFound(format!(
-            "snapshot directory does not exist: {}",
-            canon_target.display()
-        )));
-    }
+    browse_snapshot_subdir(snapshot_root, &safe_rel)
+}
 
+fn browse_snapshot_subdir(
+    snapshot_root: &Path,
+    safe_rel: &Path,
+) -> Result<Vec<SnapshotEntry>, RecoveryError> {
+    let (canon_root, is_vss) = resolve_snapshot_root(snapshot_root)
+        .map_err(|err| snapshot_directory_error(snapshot_root, err))?;
+    let canon_target = resolve_snapshot_subpath(&canon_root, is_vss, safe_rel)
+        .map_err(|err| snapshot_directory_error(safe_rel, err))?;
     let mut entries = Vec::new();
-    let dir_entries = fs::read_dir(&canon_target).map_err(|err| {
-        if err.kind() == std::io::ErrorKind::PermissionDenied {
-            RecoveryError::PermissionDenied {
-                path: canon_target.clone(),
-                hint: "Insufficient permissions to browse this snapshot directory. Grant Full Disk Access on macOS or elevated read permissions on Linux/Windows.".to_string(),
-            }
-        } else {
-            RecoveryError::Io(err)
-        }
-    })?;
+    let dir_entries = fs::read_dir(&canon_target)
+        .map_err(|err| snapshot_directory_error(&canon_target, err.into()))?;
     for entry in dir_entries {
         let entry = match entry {
             Ok(e) => e,
@@ -688,11 +711,7 @@ pub fn browse_snapshot_dir(
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        let entry_rel = if safe_rel.as_os_str().is_empty() {
-            PathBuf::from(&name)
-        } else {
-            safe_rel.join(&name)
-        };
+        let entry_rel = safe_rel.join(&name);
         let is_dir = meta.is_dir();
         let size_bytes = if is_dir { 0 } else { meta.len() };
         let modified_at = meta.modified().ok().map(DateTime::<Utc>::from);
@@ -710,6 +729,37 @@ pub fn browse_snapshot_dir(
     Ok(entries)
 }
 
+fn snapshot_directory_error(path: &Path, err: RecoveryError) -> RecoveryError {
+    match err {
+        RecoveryError::Io(err) if err.kind() == ErrorKind::PermissionDenied => {
+            RecoveryError::PermissionDenied {
+                path: path.to_path_buf(),
+                hint: "Check that the Broomie process has permission to read this snapshot directory (including Full Disk Access on macOS).".to_string(),
+            }
+        }
+        RecoveryError::Io(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            RecoveryError::NotFound(format!("snapshot directory {}: {err}", path.display()))
+        }
+        other => other,
+    }
+}
+
+/// Restores from a discovered snapshot using the same read-only view as browsing.
+pub fn restore_discovered_snapshot_items(
+    snapshot: &SnapshotInfo,
+    rel_paths: &[PathBuf],
+    dest_dir: &Path,
+    conflict_policy: ConflictPolicy,
+    dry_run: bool,
+    forbidden_prefixes: &[PathBuf],
+) -> Result<RecoveryExportSummary, RecoveryError> {
+    let safe_dest = validate_safe_restore_target(dest_dir, forbidden_prefixes)?;
+    let safe_dest = canonicalize_safe_restore_prefix(&safe_dest)?;
+    with_discovered_snapshot_root(snapshot, |root| {
+        restore_snapshot_paths(root, rel_paths, &safe_dest, conflict_policy, dry_run)
+    })
+}
+
 /// Copies selected relative paths out of a read-only snapshot into `dest_dir` with strict
 /// path validation, free-space check, and no-clobber atomic writes.
 pub fn restore_snapshot_items(
@@ -722,6 +772,22 @@ pub fn restore_snapshot_items(
 ) -> Result<RecoveryExportSummary, RecoveryError> {
     let safe_dest = validate_safe_restore_target(dest_dir, forbidden_prefixes)?;
     let safe_dest = canonicalize_safe_restore_prefix(&safe_dest)?;
+    restore_snapshot_paths(
+        snapshot_root,
+        rel_paths,
+        &safe_dest,
+        conflict_policy,
+        dry_run,
+    )
+}
+
+fn restore_snapshot_paths(
+    snapshot_root: &Path,
+    rel_paths: &[PathBuf],
+    safe_dest: &Path,
+    conflict_policy: ConflictPolicy,
+    dry_run: bool,
+) -> Result<RecoveryExportSummary, RecoveryError> {
     let (canon_root, is_vss) = resolve_snapshot_root(snapshot_root)?;
 
     let mut summary = RecoveryExportSummary {
@@ -739,7 +805,7 @@ pub fn restore_snapshot_items(
             &canon_root,
             is_vss,
             rel,
-            &safe_dest,
+            safe_dest,
             conflict_policy,
             dry_run,
         ) {
@@ -4268,6 +4334,7 @@ devfs on /dev (devfs, local, nobrowse)
 /dev/disk3s2 on /System/Volumes/Preboot (apfs, local, journaled, nobrowse)
 /dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse, protect)
 /dev/disk5s1 on /Volumes/BackupData (apfs, local, nodev, nosuid, journaled)
+com.apple.TimeMachine.2026-12-03-140000.local@/dev/disk3s5 on /private/tmp/broomie-apfs-recovery-Rzu3i/view (apfs, local, read-only)
 /dev/disk5s1 on /Volumes/.timemachine/disk5s1/2026-12-03-140000.backup (apfs, local, read-only)
 //user@nas/share on /Volumes/NAS (smbfs, nodev, nosuid)
 ";
@@ -4293,6 +4360,36 @@ com.apple.TimeMachine.2026-12-03-140000.local
             "apfs:/System/Volumes/Data:com.apple.TimeMachine.2026-12-03-140000.local"
         );
         assert!(snaps[0].created_at.is_some());
+        assert!(snaps[0].root_path.as_os_str().is_empty());
+    }
+
+    #[test]
+    fn apfs_boot_volume_alias_preserves_external_snapshots() {
+        let same_name = "com.apple.TimeMachine.2026-12-03-140000.local";
+        let root_only = "com.apple.TimeMachine.2026-12-04-140000.local";
+        let mut snapshots = parse_tmutil_output(same_name);
+        snapshots.extend(parse_tmutil_output(root_only));
+        snapshots.extend(parse_tmutil_output_for_volume(
+            same_name,
+            "/Volumes/Archive",
+        ));
+        snapshots.extend(parse_tmutil_output_for_volume(
+            same_name,
+            "/System/Volumes/Data",
+        ));
+
+        prefer_apfs_data_snapshots(&mut snapshots);
+        assert_eq!(
+            snapshots
+                .iter()
+                .map(|snap| snap.id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "apfs:com.apple.TimeMachine.2026-12-04-140000.local",
+                "apfs:/Volumes/Archive:com.apple.TimeMachine.2026-12-03-140000.local",
+                "apfs:/System/Volumes/Data:com.apple.TimeMachine.2026-12-03-140000.local",
+            ]
+        );
     }
 
     #[cfg(unix)]

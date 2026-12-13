@@ -642,8 +642,7 @@ pub(in crate::app) enum PermissionsTaskOp {
     GrantAll,
 }
 
-/// Opens the self-update confirmation dialog when a newer release is already known and no
-/// self-update is running. Returns `true` if the dialog was opened.
+/// Builds an explicit GUI check that bypasses the release metadata cache.
 pub(in crate::app) fn build_manual_update_check_cmd() -> CoreCommand {
     CoreCommand::CheckUpdate {
         repo: DEFAULT_UPDATE_REPO.to_string(),
@@ -658,20 +657,15 @@ pub(in crate::app) fn prepare_manual_update_check(
     prompt_after: bool,
     force_after: bool,
 ) {
-    gui.update_silent_auto_check = false;
     gui.update_force_after_check = force_after;
     gui.update_prompt_after_check = prompt_after;
     gui.update_checking = true;
     gui.status_message = tr(gui.active_lang(), "update.checking").to_string();
 }
 
-pub(in crate::app) fn handle_update_check_or_prompt(
-    gui: &mut GuiState,
-    force: bool,
-    prompt_after_check: bool,
-) -> Option<CoreCommand> {
-    if open_update_confirm_if_available(gui, force) || gui.update_applying {
-        return None;
+fn should_check_or_open_update_prompt(gui: &mut GuiState, force: bool) -> bool {
+    if open_update_confirm_if_available(gui, force) || gui.update_applying || gui.update_checking {
+        return false;
     }
     if gui.update_method == UpdateMethod::ExternalPackageManager {
         if gui
@@ -679,17 +673,20 @@ pub(in crate::app) fn handle_update_check_or_prompt(
             .as_ref()
             .is_some_and(|u| u.update_available)
         {
-            return None;
+            return false;
         }
         gui.section = GuiSection::Settings;
         gui.settings_tab = crate::state::SettingsTab::UpdatesAbout;
-        prepare_manual_update_check(gui, false, false);
-        return Some(build_manual_update_check_cmd());
     }
-    prepare_manual_update_check(gui, prompt_after_check, force);
-    Some(build_manual_update_check_cmd())
+    true
 }
 
+fn prepare_update_check_before_apply(gui: &mut GuiState, force: bool) {
+    let self_managed = gui.update_method != UpdateMethod::ExternalPackageManager;
+    prepare_manual_update_check(gui, self_managed && !force, self_managed && force);
+}
+
+/// Opens the self-update confirmation dialog when a newer release is already known.
 pub(crate) fn open_update_confirm_if_available(gui: &mut GuiState, force: bool) -> bool {
     if gui.update_applying {
         return false;
@@ -1436,8 +1433,11 @@ pub(super) fn try_dispatch_headless(
                 open_update_confirm_if_available(gui, false);
             }
         }
-        GuiAction::ForceApplyUpdate => {
-            let _ = handle_update_check_or_prompt(gui, true, false);
+        action @ (GuiAction::ForceApplyUpdate | GuiAction::CheckAndUpdate) => {
+            let force = matches!(action, GuiAction::ForceApplyUpdate);
+            if should_check_or_open_update_prompt(gui, force) {
+                prepare_update_check_before_apply(gui, force);
+            }
         }
         GuiAction::ConfirmForceUpdate => {
             let lang = gui.active_lang();
@@ -1457,9 +1457,6 @@ pub(super) fn try_dispatch_headless(
                 ));
                 gui.status_message = tr(lang, "update.force_applying").to_string();
             }
-        }
-        GuiAction::CheckAndUpdate => {
-            let _ = handle_update_check_or_prompt(gui, false, true);
         }
         GuiAction::RestartAfterUpdate => {
             gui.status_message = tr(gui.active_lang(), "update.restarting").to_string();
@@ -1504,17 +1501,11 @@ pub(super) fn try_dispatch_live(
             if section == GuiSection::Settings
                 && s.gui.settings_tab == crate::state::SettingsTab::UpdatesAbout
             {
-                let cmd = CoreCommand::CheckUpdate {
-                    repo: DEFAULT_UPDATE_REPO.to_string(),
-                    target_package: UpdatePackage::Gui,
-                    force: true,
-                    current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-                };
-                if s.try_spawn_scan_cmd(TaskSlot::Update, cmd, true) == SpawnOutcome::Spawned {
+                if s.try_spawn_scan_cmd(TaskSlot::Update, build_manual_update_check_cmd(), true)
+                    == SpawnOutcome::Spawned
+                {
                     s.gui.mark_section_dirty(section);
-                    s.gui.update_silent_auto_check = false;
-                    s.gui.update_checking = true;
-                    s.gui.status_message = tr(s.gui.active_lang(), "update.checking").to_string();
+                    prepare_manual_update_check(&mut s.gui, false, false);
                 }
                 s.refresh_daemon_jobs_async();
                 s.gui.active_slot_count = s.tasks.active_count();
@@ -1879,13 +1870,13 @@ pub(super) fn try_dispatch_live(
                 open_update_confirm_if_available(&mut s.gui, false);
             }
         }
-        GuiAction::ForceApplyUpdate => {
-            if let Some(cmd) = handle_update_check_or_prompt(&mut s.gui, true, false) {
-                if matches!(cmd, CoreCommand::CheckUpdate { .. }) {
-                    let _ = s.try_spawn_scan_cmd(TaskSlot::Update, cmd, true);
-                } else {
-                    s.spawn_command(TaskSlot::Update, cmd);
-                }
+        action @ (GuiAction::ForceApplyUpdate | GuiAction::CheckAndUpdate) => {
+            let force = matches!(action, GuiAction::ForceApplyUpdate);
+            if should_check_or_open_update_prompt(&mut s.gui, force)
+                && s.try_spawn_scan_cmd(TaskSlot::Update, build_manual_update_check_cmd(), true)
+                    == SpawnOutcome::Spawned
+            {
+                prepare_update_check_before_apply(&mut s.gui, force);
             }
         }
         GuiAction::ConfirmForceUpdate => {
@@ -1896,15 +1887,6 @@ pub(super) fn try_dispatch_live(
             {
                 s.gui.confirm_modal = None;
                 execute_force_self_update(s);
-            }
-        }
-        GuiAction::CheckAndUpdate => {
-            if let Some(cmd) = handle_update_check_or_prompt(&mut s.gui, false, true) {
-                if matches!(cmd, CoreCommand::CheckUpdate { .. }) {
-                    let _ = s.try_spawn_scan_cmd(TaskSlot::Update, cmd, true);
-                } else {
-                    s.spawn_command(TaskSlot::Update, cmd);
-                }
             }
         }
         GuiAction::RestartAfterUpdate => {

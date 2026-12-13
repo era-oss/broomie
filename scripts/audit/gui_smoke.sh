@@ -30,6 +30,10 @@ else
   no_display=1
 fi
 
+# mise and similar shims resolve through $HOME. Resolve the real interpreter before the sandbox
+# rewrites HOME, or the JSON check fails on a machine where a shim shadows the system python3.
+PYTHON_BIN="$(python3 -c 'import sys; print(sys.executable)')"
+
 SMOKE_DIR="$(mktemp -d)"
 # The GUI/container runtimes can leave `xdg-data/containers/...` entries owned by another
 # uid inside the sandbox; a failing cleanup must not turn a green smoke into a red gate.
@@ -65,7 +69,7 @@ if ! run_gui "$GUI_BIN" \
 fi
 test -s "$SMOKE_DIR/tree.json"
 test -s "$SMOKE_DIR/snap.png"
-python3 -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$SMOKE_DIR/tree.json"
+"$PYTHON_BIN" -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$SMOKE_DIR/tree.json"
 
 if [ -n "${no_display:-}" ]; then
   echo "SKIP: no DISPLAY/WAYLAND_DISPLAY and xvfb-run not installed; live --standalone window not started (CI runs it under xvfb)" >&2

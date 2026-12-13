@@ -104,7 +104,7 @@ Các crate Tầng 1 tuyệt đối không phụ thuộc lẫn nhau và không ph
 CLI, TUI và Desktop GUI dùng chung một tiến trình nền (daemon) cho mỗi người dùng theo mặc định (có thể tắt bằng `--standalone` hoặc `BROOMIE_NO_DAEMON=1`, tự thoát sau `300s` nhàn rỗi):
 
 - Do `broomie` và `broomie-gui` dùng chung dấu vân tay biên dịch từ `broomie-core` (`daemon::build_id()`), Desktop GUI kết nối liền mạch vào daemon CLI/TUI đang chạy mà không gặp lỗi `DaemonBuildMismatch`.
-- Khi `broomie-gui` tự khởi chạy daemon, nó chỉ gọi tệp nhị phân anh em `broomie` / `broomie.exe` (hoặc trên `PATH`), không bao giờ gọi đệ quy chính `broomie-gui`, và tự chuyển sang chế độ `Standalone` nếu thiếu `broomie`.
+- Khi chưa có daemon tương thích, `broomie-gui` có thể khởi chạy daemon từ chính tệp thực thi mà không mở thêm cửa sổ hay cần CLI trong `PATH`. Nếu không khởi chạy được daemon, ứng dụng chuyển sang `Standalone`.
 - Mọi thao tác nâng quyền mang mật khẩu đều chạy cục bộ và bỏ qua daemon IPC; `broomie mcp` cũng luôn chạy cô lập chỉ đọc, không khởi tạo hay kết nối daemon.
 
 ---

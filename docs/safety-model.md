@@ -23,6 +23,10 @@
 7. **Auto-Triggered File Locksmith & Bounded Wipe Free Space**: When clean/trash/restore operations hit lock/busy errors (`EBUSY`, `ETXTBSY`, `ERROR_SHARING_VIOLATION`, `ERROR_LOCK_VIOLATION`), `broomie-core` automatically inspects lock holders via user-space File Locksmith (or opt-in `InspectSystemLocks` when enabled & writable) and emits `FileLocksDetectedForFailure`. `wipe_free_space` uses `OpenOptions::create_new(true)` (`TempWipeFileGuard` with `Drop`-guaranteed temp cleanup on completion/error/cancellation), preserves `reserve_free_bytes`, honors `CancellationToken` every 1 MiB, and emits mandatory SSD/NVMe TRIM wear warnings.
 8. **`find` Predicate Allowlist & Producer-Shaped Trash IDs**: Untrusted `find` invocations are parsed by predicate (`script_ledger::validate_find_cli_args`): `-exec*`/`-ok*`/`-fprint*`/`-fls`/`-L`/`-H`/`-follow` are rejected outright, leading targets must match the item path (or its `files`/`info`/`expunged` subdirectories for trash), `..` is rejected, and `-delete` is only accepted for allowlisted cleaner profiles with `-mindepth >= 1`. Trash items derive their ID from the target path (`make_item_id("system.common", "empty_trash:<dir>")`, which sanitizes `:`→`_` and appends a hash), so the `-delete` allowlist matches the *producer shape* (`system.common:empty_trash_*`) rather than a hand-written literal; covered by `safety::tests::find_validator_accepts_producer_generated_empty_trash_item_id`.
 
+On Windows, if endpoint protection blocks access to a file needed for a pre-mutation snapshot,
+Broomie leaves the entire cleanup batch unchanged. Check the antivirus history for the reported
+item, resolve the detection there, then rescan or retry without that item. Keep snapshot protection enabled.
+
 ## 3. Least-Privilege & Per-Action Elevation
 
 `broomie` never runs the TUI or CLI as root/Administrator by default. Items requiring elevated privileges are scanned read-only and tagged with an `ElevationPlan` (`pkexec`/`sudo` on Linux, `osascript`/`sudo` on macOS, UAC on Windows, or a copyable command). Unprivileged batches skip elevation-required items cleanly rather than failing the whole run. In mixed elevated batches (`execute_clean_elevated_with_progress`), supplied passwords (`ElevationPassword`, `Zeroize`d in memory and redacted in `Debug`) are validated once before mutating any normal or elevated item, and diagnostic log layers (`TracingDiagnosticLayer`) redact sensitive field keys (`password`, `secret`, `token`, `credential`).
@@ -82,6 +86,7 @@ Data recovery is fail-closed by design so inspecting or exporting lost files can
 
 ## 6. Verified Self-Update Guardrails
 
+- If a background check cannot reach GitHub, it does not mark the app up to date. Check the connection and retry from the update screen. Download and signature verification are unchanged.
 - `broomie update` checks GitHub Releases, requires a matching release SHA-256 asset (`verify_sha256_bytes` using pure-Rust FIPS 180-4 SHA-256), rejects archive entries containing `..` traversal, absolute/control/leading-`-` paths, symlinks/hardlinks, or zip bombs, and refuses to replace a symlinked executable before performing an atomic binary swap with rollback.
 - macOS `.app` self-update only accepts the `broomie-gui-*<triple>*.dmg` asset and never falls back to the standalone `.tar.xz`; when a release omits the DMG the updater fails closed and names the release URL for a manual download.
 

@@ -426,6 +426,13 @@ impl Default for RecoveryState {
 }
 
 impl RecoveryState {
+    pub(crate) fn select_snapshot_root(&mut self, id: Option<String>) {
+        self.selected_snapshot_id = id;
+        self.snapshot_rel_path.clear();
+        self.snapshot_entries.clear();
+        self.selected_snapshot_paths.clear();
+    }
+
     /// Rebuilds cached filtered trash item indices on [`RecoveryState`].
     pub fn rebuild_trash_cache(&mut self, global_search: &str) {
         self.cached_filtered_trash_indices = self.compute_filtered_trash_indices(global_search);

@@ -1231,7 +1231,6 @@ impl GuiState {
                 self.update_progress = None;
                 self.update_prompt_after_check = false;
                 self.update_force_after_check = false;
-                self.update_silent_auto_check = false;
                 self.smart_care_scanning = false;
                 self.smart_care_applying = false;
                 self.smart_care_auto_prompt_after_scan = false;

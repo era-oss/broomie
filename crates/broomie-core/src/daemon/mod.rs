@@ -11,9 +11,10 @@ use std::sync::OnceLock;
 
 pub use client::{
     DaemonClientConfig, DaemonCoreBackend, DaemonUpdatePrepOutcome, RecoveryTimings,
-    check_daemon_busy_for_self_update, connect_existing, connect_or_fallback, connect_or_spawn,
-    ensure_daemon_pid_stopped, force_stop_running_daemon, is_idempotent_retryable_command,
-    prepare_daemon_for_self_update, resolve_daemon_spawn_exe, resolve_daemon_spawn_exe_with,
+    check_daemon_busy_for_self_update, connect_existing, connect_gui_or_fallback,
+    connect_or_fallback, connect_or_spawn, ensure_daemon_pid_stopped, force_stop_running_daemon,
+    is_idempotent_retryable_command, prepare_daemon_for_self_update, resolve_daemon_spawn_exe,
+    resolve_daemon_spawn_exe_with,
 };
 pub use protocol::{
     BackgroundJobInfo, BackgroundJobState, ClientFrame, ClientKind, DAEMON_PROTOCOL_VERSION,
@@ -32,6 +33,8 @@ pub const BROOMIE_NO_DAEMON_ENV: &str = "BROOMIE_NO_DAEMON";
 pub const BROOMIE_DAEMON_SOCKET_ENV: &str = "BROOMIE_DAEMON_SOCKET";
 /// Environment variable set on spawned daemon child processes to prevent recursive auto-spawn.
 pub const BROOMIE_DAEMON_CHILD_ENV: &str = "BROOMIE_DAEMON_CHILD";
+/// Internal GUI entrypoint that runs the daemon without creating a window.
+pub const GUI_DAEMON_CHILD_ARG: &str = "--broomie-daemon-child";
 /// Default idle timeout (seconds) before an on-demand daemon exits.
 pub const DEFAULT_DAEMON_IDLE_TIMEOUT_SECS: u64 = 300;
 

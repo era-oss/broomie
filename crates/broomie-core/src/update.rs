@@ -17,6 +17,7 @@ use std::time::Instant;
 use broomie_platform::{OsKind, PlatformProfile, StandardPaths};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 
 use crate::error::BroomieError;
 
@@ -1190,10 +1191,31 @@ fn map_http_err(err: broomie_platform::http::HttpClientError) -> BroomieError {
 }
 
 #[cfg(feature = "http-client")]
+fn map_release_check_http_err(err: broomie_platform::http::HttpClientError) -> BroomieError {
+    use broomie_platform::http::HttpClientError;
+    use std::io::ErrorKind;
+
+    let unavailable = match &err {
+        HttpClientError::DnsResolutionFailed(_) => true,
+        HttpClientError::Io(source) => matches!(
+            source.kind(),
+            ErrorKind::NetworkDown | ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable
+        ),
+        _ => false,
+    };
+    if unavailable {
+        BroomieError::UpdateCheckUnavailable(err.to_string())
+    } else {
+        map_http_err(err)
+    }
+}
+
+#[cfg(feature = "http-client")]
 fn run_http_conditional_github_api(
     url: &str,
     if_none_match: Option<&str>,
     timeout: Duration,
+    cancel: &CancellationToken,
 ) -> Result<(u16, String, String), BroomieError> {
     let mut headers = vec![
         (
@@ -1224,8 +1246,8 @@ fn run_http_conditional_github_api(
     );
     opts.user_agent = Some("broomie".to_string());
 
-    let cancel = tokio_util::sync::CancellationToken::new();
-    let resp = broomie_platform::http::execute(&opts, &cancel).map_err(map_http_err)?;
+    let resp =
+        broomie_platform::http::execute(&opts, cancel).map_err(map_release_check_http_err)?;
     let raw_headers = format_http_headers(&resp.headers);
     let body = String::from_utf8_lossy(&resp.body).into_owned();
     Ok((resp.status, raw_headers, body))
@@ -1236,6 +1258,7 @@ fn run_http_conditional_github_api(
     _url: &str,
     _if_none_match: Option<&str>,
     _timeout: Duration,
+    _cancel: &CancellationToken,
 ) -> Result<(u16, String, String), BroomieError> {
     Err(BroomieError::Other(
         "http-client feature is disabled in read-only build".to_string(),
@@ -1249,7 +1272,11 @@ fn fetch_github_release_conditional_for_channel(
     package: UpdatePackage,
     channel: UpdateChannel,
     if_none_match: Option<&str>,
+    cancel: &CancellationToken,
 ) -> Result<ConditionalReleaseFetch, BroomieError> {
+    if cancel.is_cancelled() {
+        return Err(BroomieError::Cancelled);
+    }
     let slug = validate_github_repo_slug(repo)?;
     let url = match channel {
         UpdateChannel::Stable => format!("https://api.github.com/repos/{slug}/releases/latest"),
@@ -1264,10 +1291,20 @@ fn fetch_github_release_conditional_for_channel(
     })?;
     #[cfg(feature = "http-client")]
     let (http_code, raw_headers, body) =
-        match run_http_conditional_github_api(&url, if_none_match, GITHUB_API_TIMEOUT) {
+        match run_http_conditional_github_api(&url, if_none_match, GITHUB_API_TIMEOUT, cancel) {
             Ok(res) => res,
+            Err(BroomieError::Cancelled) => return Err(BroomieError::Cancelled),
+            Err(err @ BroomieError::UpdateCheckUnavailable(_)) => {
+                tracing::debug!(
+                    target_triple = triple,
+                    ?package,
+                    %err,
+                    "GitHub release check unavailable"
+                );
+                return Err(err);
+            }
             Err(err) => {
-                let os_errno = if let BroomieError::Io(ref io_err) = err {
+                let os_errno = if let BroomieError::Io(io_err) = &err {
                     io_err.raw_os_error()
                 } else {
                     None
@@ -1285,7 +1322,7 @@ fn fetch_github_release_conditional_for_channel(
         };
     #[cfg(not(feature = "http-client"))]
     let (http_code, raw_headers, body) =
-        run_http_conditional_github_api(&url, if_none_match, Duration::from_secs(20))?;
+        run_http_conditional_github_api(&url, if_none_match, Duration::from_secs(20), cancel)?;
     interpret_github_http_response_for_channel(
         http_code,
         &raw_headers,
@@ -1341,6 +1378,7 @@ pub fn check_github_release_for_channel(
         package,
         channel,
         None,
+        &CancellationToken::new(),
     )? {
         ConditionalReleaseFetch::Fresh { result } => Ok(*result),
         ConditionalReleaseFetch::NotModified { .. } => Err(BroomieError::Other(
@@ -1516,6 +1554,32 @@ pub fn check_github_release_cached_for_channel(
     channel: UpdateChannel,
     force: bool,
 ) -> Result<UpdateCheckResult, BroomieError> {
+    check_github_release_cached_for_channel_cancellable(
+        paths,
+        repo,
+        current_version,
+        profile,
+        package,
+        channel,
+        force,
+        &CancellationToken::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_github_release_cached_for_channel_cancellable(
+    paths: &StandardPaths,
+    repo: &str,
+    current_version: &str,
+    profile: &PlatformProfile,
+    package: UpdatePackage,
+    channel: UpdateChannel,
+    force: bool,
+    cancel: &CancellationToken,
+) -> Result<UpdateCheckResult, BroomieError> {
+    if cancel.is_cancelled() {
+        return Err(BroomieError::Cancelled);
+    }
     let no_update_check = is_env_truthy(BROOMIE_NO_UPDATE_CHECK_ENV);
     check_github_release_cached_conditional_with_channel(
         paths,
@@ -1534,6 +1598,7 @@ pub fn check_github_release_cached_for_channel(
                 package,
                 channel,
                 prior_etag,
+                cancel,
             )
         },
     )
@@ -3152,6 +3217,101 @@ BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD *dist/broomie-x
             notes_excerpt: Some(format!("Release {latest} for {pkg_label}")),
             ..UpdateCheckResult::default()
         }
+    }
+
+    #[test]
+    fn cancelled_release_check_stops_before_fetch_or_validation() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let paths = test_paths(tmp.path());
+        let profile = profile_for(
+            OsKind::MacOs {
+                version: "15.2".to_string(),
+            },
+            "aarch64",
+        );
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let result = check_github_release_cached_for_channel_cancellable(
+            &paths,
+            "invalid repo slug",
+            "0.1.1",
+            &profile,
+            UpdatePackage::Gui,
+            UpdateChannel::Stable,
+            true,
+            &cancel,
+        );
+        assert!(matches!(result, Err(BroomieError::Cancelled)));
+        assert!(!update_check_cache_path(&paths).exists());
+    }
+
+    #[cfg(feature = "http-client")]
+    #[test]
+    fn offline_release_check_does_not_replace_cached_release_or_report_no_update() {
+        use broomie_platform::http::HttpClientError;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let paths = test_paths(tmp.path());
+        let now = Utc::now();
+        let check = |force, fetch: fn() -> Result<UpdateCheckResult, BroomieError>| {
+            check_github_release_cached_with(
+                &paths,
+                DEFAULT_UPDATE_REPO,
+                "0.1.1",
+                UpdatePackage::Gui,
+                force,
+                false,
+                now,
+                fetch,
+            )
+        };
+        // An unavailable check is an error, not a successful up-to-date reply or a cache entry.
+        let dns = || {
+            Err(map_release_check_http_err(
+                HttpClientError::DnsResolutionFailed("offline".into()),
+            ))
+        };
+        assert!(matches!(
+            check(false, dns),
+            Err(BroomieError::UpdateCheckUnavailable(_))
+        ));
+        assert!(!update_check_cache_path(&paths).exists());
+
+        let mut known = sample_live_result("0.1.1", "0.2.0", "gui");
+        known.checked_at = Some(now);
+        save_cached_update_check(&paths, DEFAULT_UPDATE_REPO, UpdatePackage::Gui, &known)
+            .expect("seed cache");
+        assert!(matches!(
+            check(true, dns),
+            Err(BroomieError::UpdateCheckUnavailable(_))
+        ));
+        let cached = check(false, || panic!("fresh cache should avoid the network"))
+            .expect("existing cache survives a failed forced check");
+        assert!(cached.update_available);
+        assert_eq!(cached.latest_version, "0.2.0");
+        assert_eq!(cached.checked_at, known.checked_at);
+    }
+
+    #[cfg(feature = "http-client")]
+    #[test]
+    fn only_release_check_connectivity_failures_are_unavailable() {
+        use broomie_platform::http::HttpClientError;
+
+        let offline = HttpClientError::Io(std::io::ErrorKind::NetworkUnreachable.into());
+        assert!(matches!(
+            map_release_check_http_err(offline),
+            BroomieError::UpdateCheckUnavailable(_)
+        ));
+        let tls = HttpClientError::Tls("invalid certificate".into());
+        assert!(matches!(
+            map_release_check_http_err(tls),
+            BroomieError::CommandFailed { .. }
+        ));
+        let download_dns = HttpClientError::DnsResolutionFailed("offline".into());
+        assert!(matches!(
+            map_http_err(download_dns),
+            BroomieError::CommandFailed { .. }
+        ));
     }
 
     #[test]

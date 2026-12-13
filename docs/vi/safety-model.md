@@ -33,6 +33,10 @@ Broomie áp dụng cơ chế bảo vệ đóng khi gặp lỗi (**fail-closed**)
    - `wipe_free_space` tạo tệp tạm bằng `OpenOptions::create_new(true)` được bảo vệ bởi `TempWipeFileGuard` (đảm bảo dọn sạch qua `Drop` dù lỗi hoặc hủy), giữ lại `reserve_free_bytes`, kiểm tra `CancellationToken` mỗi 1 MiB, và luôn cảnh báo hao mòn SSD/NVMe TRIM.
 8. **Danh sách trắng vị từ `find` & ID Thùng rác theo mẫu nhà sản xuất**: Mọi lệnh `find` không tin cậy đều được phân tích theo từng vị từ (`script_ledger::validate_find_cli_args`): `-exec*`/`-ok*`/`-fprint*`/`-fls`/`-L`/`-H`/`-follow` bị từ chối tuyệt đối, đường dẫn đích phải khớp `item.path` (hoặc các thư mục con `files`/`info`/`expunged` với Thùng rác), `..` bị từ chối, và `-delete` chỉ được chấp nhận cho các hồ sơ cleaner trong danh sách trắng với `-mindepth >= 1`. ID mục Thùng rác được sinh từ đường dẫn đích (`make_item_id("system.common", "empty_trash:<dir>")`, thay `:`→`_` và thêm hash), nên danh sách trắng khớp theo *mẫu nhà sản xuất* (`system.common:empty_trash_*`) thay vì chuỗi viết tay; được kiểm chứng bằng `safety::tests::find_validator_accepts_producer_generated_empty_trash_item_id`.
 
+Trên Windows, nếu phần mềm bảo vệ chặn truy cập tệp cần cho bản chụp trước khi dọn dẹp,
+Broomie giữ nguyên cả lô. Kiểm tra lịch sử bảo vệ cho mục được báo, xử lý tại đó rồi quét
+lại hoặc thử lại mà không chọn mục đó. Không tắt chức năng bảo vệ bằng bản chụp.
+
 ---
 
 ## 3. Đặc quyền Tối thiểu & Nâng quyền Cục bộ
@@ -88,6 +92,7 @@ Broomie áp dụng cơ chế bảo vệ đóng khi gặp lỗi (**fail-closed**)
 
 ## 8. Tự động Cập nhật Xác minh SHA-256 & Hạn chế của `broomie-helper` / `secret-run` / Homelab
 
+- Nếu kiểm tra cập nhật nền không kết nối được GitHub, ứng dụng không coi phiên bản hiện tại là mới nhất. Kiểm tra kết nối rồi thử lại từ màn hình cập nhật. Việc xác minh tệp tải xuống và chữ ký vẫn giữ nguyên.
 - **Cập nhật (`broomie update`)**: Bắt buộc khớp SHA-256 từ GitHub Releases (`verify_sha256_bytes`), chặn zip bomb, `..`, đường dẫn tuyệt đối/bắt đầu bằng `-`, symlink/hardlink trong gói nén và từ chối ghi đè nếu tệp thực thi đang là symlink.
 - **Gói `.app` trên macOS**: Chỉ chấp nhận asset `broomie-gui-*<triple>*.dmg`, **không bao giờ** rơi về `.tar.xz` độc lập; khi bản phát hành thiếu DMG, bộ cập nhật đóng lỗi và nêu rõ URL trang phát hành để tải thủ công. Việc đóng gói DMG cũng không còn được phép bỏ qua: bước `package-macos-dmg.sh` luôn tạo `.dmg` (ký ad-hoc nếu thiếu chứng chỉ) và workflow kiểm tra sự tồn tại của tệp trước khi phát hành.
 - **`broomie-helper` & `broomie-mcp`**: `broomie-mcp` chứa 60 công cụ chỉ đọc, **0** phụ thuộc vào `broomie-helper`, `RealCoreBackend::new_read_only_with_paths` trả về `BroomieError::ReadOnly` với mọi lệnh ghi/giải mã. `broomie-helper` chỉ cung cấp 4 RPC + `Ping`, từ chối mọi op lạ (`OutOfScopeRpc`), từ chối nâng mức ưu tiên CPU (`cpu_nice < current_nice` hoặc ngoài `0..=19`) và bảo vệ PID hệ thống.

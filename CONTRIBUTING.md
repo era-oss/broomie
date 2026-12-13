@@ -43,16 +43,15 @@ See [docs/writing-a-cleaner.md](docs/writing-a-cleaner.md) for declarative TOML 
 
 ## Pre-Submission Checklist
 
-One command runs every gate CI runs, on the code in the working tree:
+Run the local gates on the code in the working tree:
 
 ```bash
 mise run verify        # or: bash scripts/audit/verify.sh
-mise run verify:fast   # same gate without the headless GUI smoke
+mise run verify:fast   # same gate without the headless GUI smoke and Windows cross-check
 ```
 
-`scripts/audit/verify.sh` is the single source of truth; CI workflow steps call the same scripts
-(`scripts/audit/packaging_check.sh`, `gui_smoke.sh`, `dist_plan_check.sh`) and the same cargo
-commands, so a green local run and a green CI run mean the same thing.
+CI calls the same gate scripts and Cargo commands and additionally checks native runner behavior
+on Linux, macOS and Windows. The local gate cannot substitute for that matrix.
 
 What it runs, in order:
 
@@ -68,24 +67,48 @@ What it runs, in order:
 | Release plan | `dist plan` (CLI+GUI apps, `aarch64-pc-windows-msvc` artifact) |
 | GUI smoke | real `broomie-gui` under Xvfb: `--list-scenes`, `--tree`/`--snap`, 4 s `--standalone` |
 | Lockfiles | `Cargo.lock` and `fuzz/Cargo.lock` match what `cargo --locked` expects |
-| Windows typecheck | `cargo check --target x86_64-pc-windows-gnu --workspace --all-targets`; the local gate runs it in docker and skips without a daemon, the CI job always runs it |
+| Workflows | `actionlint` with ShellCheck validates workflow syntax, expressions, runner labels, and embedded shell |
+| Windows typecheck | `scripts/audit/windows_check.sh` runs Clippy for `x86_64-pc-windows-gnu` with MinGW or Docker; the CI job always uses MinGW |
 
 Git hooks are installed by `mise run setup` (`lefthook install`) and run `mise run verify` on every
-commit and push, so a commit that lands is one CI accepts. A gate whose tool is absent on your host
-prints a `SKIP:` line and exits 77; `mise run verify` counts that as a skip, reports it in its final
-line, and CI still enforces it — the same 77 fails the CI step there. Run `mise install` to get the
+commit and push. When a required tool is missing, the gate prints `SKIP:` and `mise run verify`
+reports an incomplete check with exit 77. The same exit code fails the CI step. Run `mise install` to get the
 full set (`taplo`, `typos`, `shellcheck`, `cargo-deny`, `cargo-audit`, `cargo-machete`, `cargo-dist`,
 `cargo-nextest`, `rpm`). The GUI smoke needs a display or `xvfb-run` plus a Vulkan driver; on a
 headless Linux host install `vulkan-swrast` (software Vulkan) and `xorg-server-xvfb`.
 
 ### Commit & PR Conventions
 
-- Use [Conventional Commits](https://www.conventionalcommits.org/) (`feat(cli): ...`, `fix(recovery): ...`, `docs(vi): ...`, `ci: ...`), as `git-cliff` derives release notes and SemVer bumps from commit history.
+- Use [Conventional Commits](https://www.conventionalcommits.org/) (`feat(cli): ...`, `fix(recovery): ...`, `docs(vi): ...`, `ci: ...`), as `git-cliff` derives release notes and recommends SemVer bumps from commit history.
 - Keep pull requests focused, include regression tests for bug fixes, and update both English (`docs/`) and Vietnamese (`docs/vi/`) documentation when user-facing behavior changes.
 - Every contribution is licensed under the project license ([GNU GPL v3.0](LICENSE)).
 
 Commit through the hooks; do not pass `--no-verify`. When a hook skips a gate for a missing tool, install
 the tool and re-run `mise run verify` before pushing.
+
+## CI and Release Gates
+
+Protect `main` with a ruleset that requires a pull request and the **CI Required** check from
+GitHub Actions, and requires the branch to be up to date or use the merge queue. Apply it without
+admin/bot bypasses. The check fails if any platform, packaging or other prerequisite job does not
+succeed. CI also lints workflow expressions and checks both Cargo lockfiles before native builds.
+
+Prepare the version in a PR: update `workspace.package.version`, refresh `Cargo.lock` with
+`cargo update --workspace` and `fuzz/Cargo.lock` with `cargo metadata --manifest-path fuzz/Cargo.toml`,
+then run `python3 scripts/release/update_packaging_manifests.py --bump <version>`. Regenerate
+`packaging/man/broomie.1` with `cargo run --locked -p broomie-cli -- manpage` and `CHANGELOG.md`
+with `git-cliff --tag v<version> -o CHANGELOG.md`. Run the full gate before merging.
+Apply `release-approved` to that same-repository PR for Auto Release to tag the checked-in version
+after CI succeeds on the exact `main` commit. If `main` advances while CI runs, wait for green CI
+on its new tip and use the manual Auto Release dispatch (`dry_run=false`, `confirm_release=true`).
+The default dispatch previews release notes without changing refs. Auto Release never writes `main`.
+If publishing fails after tagging, re-run the failed jobs. A confirmed dispatch on the same tested
+commit can also reuse an unpublished tag; Auto Release never moves tags.
+
+Release manifests and checksums are attached to the release. To also open a backfill PR, set
+`BROOMIE_OPEN_BACKFILL_PR=true` only where GitHub Actions is permitted to create pull requests.
+If the bot-opened PR asks for workflow approval, select **Approve workflows to run** on the PR.
+If that setting is disabled, use the release's manifest archive for a manual backfill PR.
 
 ## Release Signing Policy
 

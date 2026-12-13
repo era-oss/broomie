@@ -20,14 +20,27 @@ pub(super) fn list_snapshots_cached(
 
 pub(super) fn find_snapshot_by_id(snapshot_id: &str) -> Result<SnapshotInfo, BroomieError> {
     let cached = list_snapshots_cached(false)?;
-    if let Some(found) = cached.into_iter().find(|s| s.id == snapshot_id) {
+    if let Some(found) = lookup_snapshot(cached, snapshot_id) {
         return Ok(found);
     }
-    let fresh = list_snapshots_cached(true)?;
-    fresh
-        .into_iter()
-        .find(|s| s.id == snapshot_id)
-        .ok_or_else(|| BroomieError::NotFound(format!("snapshot `{snapshot_id}` not found")))
+    lookup_snapshot(list_snapshots_cached(true)?, snapshot_id).ok_or_else(|| {
+        BroomieError::NotFound(format!(
+            "snapshot `{snapshot_id}` not found. Refresh Snapshots."
+        ))
+    })
+}
+
+pub(super) fn lookup_snapshot(mut snapshots: Vec<SnapshotInfo>, id: &str) -> Option<SnapshotInfo> {
+    let index = snapshots.iter().position(|s| s.id == id).or_else(|| {
+        // Old tmutil lists exposed a second, unqualified ID for the boot Data snapshot.
+        let name = id.strip_prefix("apfs:")?;
+        snapshots.iter().position(|s| {
+            s.provider == broomie_recovery::SnapshotProvider::ApfsTimeMachine
+                && s.volume == "/System/Volumes/Data"
+                && s.name == name
+        })
+    })?;
+    Some(snapshots.swap_remove(index))
 }
 
 pub(super) fn store_cached_inspection(

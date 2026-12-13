@@ -1,10 +1,15 @@
+use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use broomie_core::platform::PlatformProfile;
+use broomie_core::platform::{PlatformProfile, StandardPaths};
+use broomie_core::storage::{AuditLogFilter, StorageDb};
 use serde_json::Value;
 
-fn broomie_cmd_raw(home: &std::path::Path) -> Command {
+mod isolated_scan_env;
+
+fn broomie_cmd_raw(home: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_broomie"));
     cmd.env("BROOMIE_HOME", home)
         .env("HOME", home)
@@ -16,9 +21,12 @@ fn broomie_cmd_raw(home: &std::path::Path) -> Command {
     cmd
 }
 
-fn broomie_cmd(home: &std::path::Path) -> Command {
+fn broomie_cmd(home: &Path) -> Command {
     let mut cmd = broomie_cmd_raw(home);
-    cmd.env("BROOMIE_NO_DAEMON", "1");
+    cmd.env("BROOMIE_NO_DAEMON", "1")
+        .env("BROOMIE_NO_UPDATE_CHECK", "1")
+        .env("BROOMIE_LANG", "en");
+    isolated_scan_env::isolate_scan_roots(&mut cmd, home);
     cmd
 }
 
@@ -45,21 +53,20 @@ fn doctor_json_emits_pure_json_even_with_trace_logging_and_unwritable_state_dir(
     assert!(!profile.arch.is_empty());
     assert!(!profile.hostname.is_empty());
 
-    // 2. Force log-file fallback to stderr by blocking XDG_STATE_HOME with a regular file
-    let blocked_state = home.path().join("blocked_state_file");
-    std::fs::write(&blocked_state, b"not-a-directory").expect("write blocker");
-    let out_stderr_fallback = Command::new(env!("CARGO_BIN_EXE_broomie"))
-        .env("HOME", home.path())
-        .env("XDG_CONFIG_HOME", home.path().join(".config"))
-        .env("XDG_DATA_HOME", home.path().join(".local/share"))
-        .env("XDG_CACHE_HOME", home.path().join(".cache"))
-        .env("XDG_STATE_HOME", &blocked_state)
-        .env("BROOMIE_NO_DAEMON", "1")
+    // Block the actual state directory of a second isolated home, on every OS.
+    let fallback_home = tempfile::tempdir().expect("fallback tempdir");
+    let paths = StandardPaths::for_home(fallback_home.path().to_path_buf());
+    std::fs::create_dir_all(paths.state_dir.parent().expect("state parent"))
+        .expect("create state parent");
+    std::fs::write(&paths.state_dir, b"not-a-directory").expect("write state blocker");
+    let out_stderr_fallback = broomie_cmd(fallback_home.path())
         .env("RUST_LOG", "debug")
         .args(["doctor", "--json"])
         .output()
         .expect("run doctor --json with stderr log fallback");
-    assert!(out_stderr_fallback.status.success());
+    let stderr = String::from_utf8_lossy(&out_stderr_fallback.stderr);
+    assert!(out_stderr_fallback.status.success(), "{stderr}");
+    assert!(stderr.contains("broomie-cli session started"), "{stderr}");
     let fallback_stdout = String::from_utf8(out_stderr_fallback.stdout).expect("utf8");
     let parsed_fallback: Value = serde_json::from_str(&fallback_stdout)
         .expect("stdout must remain pure JSON even when log file fallback hits stderr");
@@ -76,24 +83,27 @@ fn non_interactive_clean_without_yes_refuses_permanent_shred_and_trash() {
     std::fs::write(&sample, b"precious-bytes").expect("write sample");
 
     for extra_args in [
-        vec!["clean", "--permanent"],
-        vec!["clean", "--shred"],
-        vec!["clean"],
-        vec!["clean", "--permanent", "--json"],
+        ["--permanent"].as_slice(),
+        &["--shred"],
+        &[],
+        &["--permanent", "--json"],
     ] {
         let out = broomie_cmd(home.path())
-            .args(&extra_args)
+            .args(["clean", "--only", "system.common"])
+            .args(extra_args)
             .stdin(Stdio::null())
             .output()
             .expect("run broomie clean");
 
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "clean {extra_args:?}: {stderr}");
         assert!(
-            !out.status.success(),
-            "expected non-zero exit for `{extra_args:?}` in non-interactive mode without -y"
+            stderr.contains("refusing non-interactive"),
+            "expected confirmation refusal for clean {extra_args:?}: {stderr}"
         );
         assert!(
             sample.exists(),
-            "file must NOT be deleted by `{extra_args:?}` without -y"
+            "file must NOT be deleted by `clean {extra_args:?}` without -y"
         );
         assert_eq!(
             std::fs::read(&sample).expect("read preserved file"),
@@ -182,7 +192,12 @@ fn non_interactive_dev_clean_and_uninstall_refuse_without_yes() {
         .stdin(Stdio::null())
         .output()
         .expect("run dev --clean");
-    assert!(!dev_out.status.success());
+    let dev_stderr = String::from_utf8_lossy(&dev_out.stderr);
+    assert_eq!(dev_out.status.code(), Some(2), "{dev_stderr}");
+    assert!(
+        dev_stderr.contains("refusing non-interactive"),
+        "{dev_stderr}"
+    );
     assert!(
         artifact_file.exists(),
         "dev --clean must not delete without -y"
@@ -379,7 +394,7 @@ fn non_interactive_recover_destructive_subcommands_fail_closed_and_guard_overwri
     );
     let parsed: Value = serde_json::from_slice(&dry_out.stdout).expect("valid dry-run json");
     assert_eq!(parsed["dry_run"], true);
-    let actual_image_path = std::path::PathBuf::from(
+    let actual_image_path = PathBuf::from(
         parsed["image_path"]
             .as_str()
             .expect("image_path string in dry-run json"),
@@ -414,26 +429,32 @@ fn dry_run_commands_never_mutate_sqlite_audit_logs() {
     .expect("write Cargo.toml");
     std::fs::write(target_debug.join("demo.bin"), vec![3u8; 1024]).expect("write bin");
 
-    // Seed telemetry.db via `radar snapshot` so the DB exists before dry-runs
-    let snap = broomie_cmd(home.path())
-        .args(["radar", "snapshot", "--json"])
-        .output()
-        .expect("run radar snapshot");
-    assert!(snap.status.success());
+    // Exercise dry runs against a real migrated database without an unrelated CLI snapshot.
+    let db_path = StandardPaths::for_home(home.path().to_path_buf()).broomie_telemetry_db();
+    drop(StorageDb::open(&db_path).expect("create telemetry database"));
 
-    for args in [
-        vec!["clean", "--dry-run", "--json"],
-        vec![
-            "dev",
-            "--idle-days",
-            "0",
-            "--all",
-            "--clean",
-            "--dry-run",
-            "--json",
-        ],
-        vec!["installers", "--clean", "--dry-run", "--json"],
-        vec!["agents", "reap", "--dry-run", "--json"],
+    for (args, target) in [
+        (
+            vec!["clean", "--only", "system.common", "--dry-run", "--json"],
+            Some("thumbnails"),
+        ),
+        (
+            vec![
+                "dev",
+                "--idle-days",
+                "0",
+                "--all",
+                "--clean",
+                "--dry-run",
+                "--json",
+            ],
+            Some("target"),
+        ),
+        (
+            vec!["installers", "--clean", "--dry-run", "--json"],
+            Some("pkg.dmg"),
+        ),
+        (vec!["agents", "reap", "--dry-run", "--json"], None),
     ] {
         let out = broomie_cmd(home.path())
             .args(&args)
@@ -445,19 +466,35 @@ fn dry_run_commands_never_mutate_sqlite_audit_logs() {
             "dry-run `{args:?}` failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let _: Value =
+        let report: Value =
             serde_json::from_slice(&out.stdout).expect("dry-run --json must emit pure valid JSON");
+        if let Some(target) = target {
+            assert_eq!(report["mode"], "DryRun");
+            let outcomes = report["outcomes"].as_array().expect("cleanup outcomes");
+            assert!(
+                outcomes.iter().any(|item| {
+                    let name = item["path"]
+                        .as_str()
+                        .and_then(|path| Path::new(path).file_name());
+                    name == Some(OsStr::new(target)) && item["outcome"] == "DryRun"
+                }),
+                "dry-run `{args:?}` did not preview {target}: {report}"
+            );
+        } else {
+            assert_eq!(report["dry_run"], true);
+            assert_eq!(report["reaped_pids"].as_array().map(Vec::len), Some(0));
+        }
+        let db = StorageDb::open_read_only(&db_path)
+            .expect("open telemetry database")
+            .expect("telemetry database still exists");
+        assert_eq!(
+            db.count_audit_logs_filtered(&AuditLogFilter::default())
+                .expect("count audit rows"),
+            0,
+            "dry-run `{args:?}` must never write audit rows to SQLite"
+        );
     }
-
-    let hist = broomie_cmd(home.path())
-        .args(["history", "--json"])
-        .output()
-        .expect("run broomie history --json");
-    assert!(hist.status.success());
-    let logs: Value = serde_json::from_slice(&hist.stdout).expect("valid history json");
-    assert_eq!(
-        logs.as_array().map(Vec::len),
-        Some(0),
-        "dry-run commands must never write audit_logs to SQLite: {logs}"
-    );
+    assert!(thumbs.join("thumb.png").is_file());
+    assert!(downloads.join("pkg.dmg").is_file());
+    assert!(target_debug.join("demo.bin").is_file());
 }

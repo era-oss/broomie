@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use broomie_core::{
-    BackendMode, BroomieError, CoreBackend, CoreCommand, DEFAULT_UPDATE_REPO, DiagnosticLevel,
-    Language, RealCoreBackend, ScanProfile, UpdatePackage, write_clean_report_ledger,
+    BackendMode, BroomieError, CoreBackend, CoreCommand, DiagnosticLevel, Language,
+    RealCoreBackend, ScanProfile, write_clean_report_ledger,
 };
 use broomie_i18n::{tr, tr_fmt};
 use rune::{
@@ -31,7 +31,6 @@ pub(super) const LIVE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 pub(super) const TRAY_POLL_INTERVAL: Duration = Duration::from_secs(15);
 const JOBS_DRAWER_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const JOBS_DRAWER_TICK_INTERVAL: Duration = Duration::from_secs(1);
-const AUTO_UPDATE_RECHECK_INTERVAL: Duration = Duration::from_secs(12 * 3600);
 
 /// Returns `true` when `err` indicates the shared daemon IPC connection closed or broke.
 pub(crate) fn is_daemon_ipc_disconnect_error(err: &BroomieError) -> bool {
@@ -198,7 +197,6 @@ pub struct RuneAppState {
     pub(super) field_menu: Option<FieldMenuRequest>,
     pub(super) last_live_poll: Instant,
     pub(super) last_tray_poll: Instant,
-    pub(super) last_auto_update_check: Instant,
     pub(super) last_auto_fetched_snapshot: Option<String>,
     pub(super) last_auto_fetched_source: Option<PathBuf>,
     pub(super) force_update_detaching_gen: Option<u64>,
@@ -284,6 +282,17 @@ impl RuneAppState {
         notify_if_busy: bool,
     ) -> SpawnOutcome {
         self.try_spawn_scan(slot, vec![cmd], notify_if_busy)
+    }
+
+    pub(super) fn maybe_spawn_automatic_update_check(&mut self, now: Instant) -> bool {
+        let Some(cmd) = self.gui.automatic_update_check(now) else {
+            return false;
+        };
+        if self.try_spawn_scan_cmd(TaskSlot::Update, cmd, false) != SpawnOutcome::Spawned {
+            return false;
+        }
+        self.gui.mark_automatic_update_check_started(now);
+        true
     }
 
     pub(super) fn spawn_command(&mut self, slot: TaskSlot, cmd: CoreCommand) {
@@ -378,7 +387,10 @@ impl RuneAppState {
             return;
         }
         let mut cmds = Vec::new();
-        if let Some(sid) = self.gui.recovery.selected_snapshot_id.clone()
+        if self.gui.section == GuiSection::Recovery
+            && self.gui.recovery.sub_tab == RecoverySubTab::Snapshots
+            && let Some(sid) = self.gui.recovery.selected_snapshot_id.clone()
+            && self.gui.recovery.snapshot_rel_path.as_os_str().is_empty()
             && self.gui.recovery.snapshot_entries.is_empty()
             && self.last_auto_fetched_snapshot.as_ref() != Some(&sid)
             && self
@@ -1147,24 +1159,7 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
         tx.wake_after(TRAY_POLL_INTERVAL);
     }
 
-    if s.gui.config.auto_check_updates
-        && !s.gui.update_checking
-        && !s.gui.update_applying
-        && s.gui.last_update_apply.is_none()
-        && now.duration_since(s.last_auto_update_check) >= AUTO_UPDATE_RECHECK_INTERVAL
-    {
-        s.last_auto_update_check = now;
-        let cmd = CoreCommand::CheckUpdate {
-            repo: DEFAULT_UPDATE_REPO.to_string(),
-            target_package: UpdatePackage::Gui,
-            force: false,
-            current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-        };
-        if s.try_spawn_scan_cmd(TaskSlot::Update, cmd, false) == SpawnOutcome::Spawned {
-            s.gui.update_silent_auto_check = true;
-            s.gui.update_checking = true;
-        }
-    }
+    changed |= s.maybe_spawn_automatic_update_check(now);
 
     s.tray_overlays.sync_from_gui(&s.gui);
 

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use broomie_platform::StandardPaths;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::daemon::{BROOMIE_DAEMON_CHILD_ENV, BROOMIE_DAEMON_SOCKET_ENV};
+use crate::daemon::{BROOMIE_DAEMON_CHILD_ENV, BROOMIE_DAEMON_SOCKET_ENV, GUI_DAEMON_CHILD_ARG};
 use crate::error::BroomieError;
 
 /// Maximum safe `sockaddr_un.sun_path` UTF-8 byte length across Linux (108) and macOS (104).
@@ -709,7 +709,7 @@ pub fn spawn_detached_daemon_with_headless(
     headless: bool,
 ) -> Result<(), BroomieError> {
     let mut cmd = Command::new(exe);
-    cmd.arg("daemon").arg("run");
+    cmd.args(["daemon", "run"]);
     if headless {
         cmd.arg("--headless");
     } else {
@@ -725,7 +725,21 @@ pub fn spawn_detached_daemon_with_headless(
     if embed_sentinel {
         cmd.arg("--embed-sentinel");
     }
+    spawn_daemon_process(cmd, endpoint)
+}
 
+pub(super) fn spawn_detached_gui_daemon(
+    exe: &Path,
+    endpoint: &DaemonEndpoint,
+    idle_timeout_secs: Option<u64>,
+) -> Result<(), BroomieError> {
+    let mut cmd = Command::new(exe);
+    cmd.arg(GUI_DAEMON_CHILD_ARG)
+        .arg(idle_timeout_secs.unwrap_or_default().to_string());
+    spawn_daemon_process(cmd, endpoint)
+}
+
+fn spawn_daemon_process(mut cmd: Command, endpoint: &DaemonEndpoint) -> Result<(), BroomieError> {
     cmd.env(BROOMIE_DAEMON_CHILD_ENV, "1");
     cmd.env(BROOMIE_DAEMON_SOCKET_ENV, &endpoint.socket_path);
     cmd.stdin(Stdio::null());

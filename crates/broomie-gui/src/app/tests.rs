@@ -32,6 +32,70 @@ use crate::state::{
 };
 
 #[test]
+fn recovery_snapshot_switch_and_prune_clear_previous_snapshot_contents() {
+    use crate::state::{GuiAction, GuiUiMode, RecoverySubTab};
+    use broomie_core::recovery::{SnapshotEntry, snapshots::parse_tmutil_output_for_volume};
+
+    let backend = MockCoreBackend::new();
+    let mut state = GuiState::new(backend.profile(), backend.config());
+    state.section = GuiSection::Recovery;
+    state.ui_mode = GuiUiMode::Power;
+    state.recovery.sub_tab = RecoverySubTab::Snapshots;
+    let snapshots = parse_tmutil_output_for_volume(
+        "com.apple.TimeMachine.2026-12-03-140000.local\ncom.apple.TimeMachine.2026-12-04-140000.local",
+        "/System/Volumes/Data",
+    );
+    let first = snapshots[0].id.clone();
+    let second = snapshots[1].id.clone();
+    state.apply_event(CoreEvent::SnapshotsReady(snapshots.clone()));
+    let entry = SnapshotEntry {
+        name: "notes.txt".to_owned(),
+        rel_path: PathBuf::from("Users/notes.txt"),
+        is_dir: false,
+        size_bytes: 9,
+        modified_at: None,
+    };
+    state.apply_event(CoreEvent::SnapshotEntriesReady {
+        snapshot_id: first.clone(),
+        rel_path: PathBuf::from("Users"),
+        entries: vec![entry.clone()],
+    });
+    state
+        .recovery
+        .selected_snapshot_paths
+        .insert(entry.rel_path.clone());
+    let mut rt = new_headless_runtime(state, (1280.0, 900.0));
+    rt.update(|state, tx| {
+        super::dispatch_headless(state, tx, GuiAction::SelectRecoverySnapshot(second.clone()));
+        assert_eq!(
+            state.recovery.selected_snapshot_id.as_deref(),
+            Some(second.as_str())
+        );
+        assert!(state.recovery.snapshot_entries.is_empty());
+        assert!(state.recovery.selected_snapshot_paths.is_empty());
+        assert!(state.recovery.snapshot_rel_path.as_os_str().is_empty());
+
+        state.apply_event(CoreEvent::SnapshotEntriesReady {
+            snapshot_id: second,
+            rel_path: PathBuf::from("Users"),
+            entries: vec![entry.clone()],
+        });
+        state
+            .recovery
+            .selected_snapshot_paths
+            .insert(entry.rel_path);
+        state.apply_event(CoreEvent::SnapshotsReady(vec![snapshots[0].clone()]));
+        assert_eq!(
+            state.recovery.selected_snapshot_id.as_deref(),
+            Some(first.as_str())
+        );
+        assert!(state.recovery.snapshot_entries.is_empty());
+        assert!(state.recovery.selected_snapshot_paths.is_empty());
+        assert!(state.recovery.snapshot_rel_path.as_os_str().is_empty());
+    });
+}
+
+#[test]
 fn disk_hygiene_scan_button_dispatches_scan_exact_duplicates() {
     let backend = MockCoreBackend::new();
     let mut state = GuiState::new(backend.profile(), backend.config());
@@ -3360,7 +3424,6 @@ async fn hidden_space_insight_live_dispatch_guards_busy_slot_and_refreshes_on_su
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
-        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -3906,7 +3969,6 @@ async fn live_clear_logs_persists_watermark_across_reload_and_restart() {
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
-        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -4094,7 +4156,6 @@ async fn live_clean_collector_basket_dispatches_command_and_prunes_only_on_compl
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
-        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -4447,7 +4508,6 @@ async fn apps_uninstaller_auto_reloads_after_live_cleanup_and_skips_reload_on_dr
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
-        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -4740,7 +4800,6 @@ async fn live_run_safe_fixes_and_clean_safe_items_dispatch_end_to_end() {
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
-        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -5079,7 +5138,6 @@ async fn live_read_only_mode_blocks_safe_fixes_and_clean_safe_with_toast() {
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
-        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -5208,7 +5266,6 @@ async fn disk_navigation_reuses_cached_tree_defers_large_files_and_invalidates_o
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
-        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -5863,7 +5920,6 @@ async fn onboarding_steps_skip_persistence_and_drop_files_routing() {
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
-        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -6172,7 +6228,6 @@ async fn shared_state_hooks_and_live_dispatch() {
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
-        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -6492,7 +6547,6 @@ async fn pass1_gui_core_regressions_verified() {
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
-        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -6838,7 +6892,6 @@ async fn empty_trash_command_palette_modal_dispatch_and_auto_reload() {
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
-        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -7227,7 +7280,6 @@ async fn live_elevation_always_confirms_then_auto_skips_toctou_fallback_and_nati
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
-        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -7725,7 +7777,6 @@ async fn gui_session_elevation_password_caching_and_lock() {
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
-        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -8228,7 +8279,6 @@ async fn clean_completed_never_promotes_password_in_trash_or_dry_run_and_mutatio
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
-        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -8446,7 +8496,6 @@ async fn request_elevate_item_in_dev_caches_uses_active_deletion_mode_and_headle
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
-        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -8957,7 +9006,6 @@ async fn dev_caches_scan_skeleton_tracks_dev_scan_and_empty_trash_post_completio
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
-        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -9293,7 +9341,6 @@ async fn live_preclean_running_apps_modal_quit_force_quit_skip_and_active_badges
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
-        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -9677,13 +9724,13 @@ async fn live_preclean_running_apps_modal_quit_force_quit_skip_and_active_badges
 }
 
 #[tokio::test]
-async fn live_update_popup_queue_persistence_and_silent_startup_failure() {
+async fn live_update_popup_queue_and_persistence() {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use broomie_core::{
-        BroomieConfig, CoreBackend, CoreCommand, CoreEvent, DiagnosticLevel, InstallPackaging,
-        MockCoreBackend, UpdateCheckResult, UpdateInstallTarget,
+        BroomieConfig, CoreBackend, CoreCommand, CoreEvent, InstallPackaging, MockCoreBackend,
+        UpdateCheckResult, UpdateInstallTarget,
     };
     use rune::{App, AppSpec, Env};
     use tokio::sync::{Notify, mpsc};
@@ -9783,7 +9830,6 @@ async fn live_update_popup_queue_persistence_and_silent_startup_failure() {
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
-        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -9908,22 +9954,6 @@ async fn live_update_popup_queue_persistence_and_silent_startup_failure() {
 
         dispatch_live(s, tx, GuiAction::ResetSkippedUpdateVersion);
         assert!(s.gui.config.skipped_update_version.is_none());
-    });
-
-    // 4. Silent startup CheckUpdate failure does not increment error counter or overwrite status.
-    rt.update(|s, _tx| {
-        s.gui.status_message = "Ready".to_string();
-        let before_errors = s.gui.unread_error_count;
-        s.gui.record_silent_update_check_failure(
-            "broomie_core::update",
-            "Startup -> CheckUpdate",
-            "offline DNS failure",
-        );
-        assert_eq!(s.gui.status_message, "Ready");
-        assert_eq!(s.gui.unread_error_count, before_errors);
-        let last_diag = s.gui.diagnostic_logs.last().expect("diagnostic logged");
-        assert_eq!(last_diag.level, DiagnosticLevel::Info);
-        assert!(last_diag.message.contains("offline DNS failure"));
     });
 }
 
@@ -10147,7 +10177,6 @@ async fn round1b_blocker_race_basket_cancel_failclose_and_external_pkg_dispatch(
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
-        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -10475,7 +10504,6 @@ async fn navigate_to_fresh_section_issues_zero_rescan_commands_while_refresh_and
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
-        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -10713,7 +10741,6 @@ async fn gate2_locksmith_auto_retry_safe_renice_readonly_and_tray_kill_focus() {
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
-        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -10996,7 +11023,6 @@ async fn v14_gate2_unlock_deep_scan_nsrl_and_confirm_gates() {
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
-        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -11118,6 +11144,24 @@ fn new_capturing_live_app_with_handle_and_paths(
     Arc<std::sync::Mutex<Vec<CoreCommand>>>,
     Arc<tokio::sync::Notify>,
 ) {
+    new_capturing_live_app_with_update_script(rt_handle, custom_paths, None)
+}
+
+struct PendingUpdateCheck {
+    force: bool,
+    cancel: CancellationToken,
+    reply: tokio::sync::oneshot::Sender<Result<broomie_core::UpdateCheckResult, BroomieError>>,
+}
+
+fn new_capturing_live_app_with_update_script(
+    rt_handle: tokio::runtime::Handle,
+    custom_paths: Option<broomie_core::platform::StandardPaths>,
+    update_requests: Option<mpsc::UnboundedSender<PendingUpdateCheck>>,
+) -> (
+    rune::Runtime<super::tray_poll::RuneAppState>,
+    Arc<std::sync::Mutex<Vec<CoreCommand>>>,
+    Arc<tokio::sync::Notify>,
+) {
     use std::sync::Mutex;
     use tokio::sync::Notify;
 
@@ -11126,6 +11170,7 @@ fn new_capturing_live_app_with_handle_and_paths(
         cmds: Arc<Mutex<Vec<CoreCommand>>>,
         notify: Arc<Notify>,
         custom_paths: Option<broomie_core::platform::StandardPaths>,
+        update_requests: Option<mpsc::UnboundedSender<PendingUpdateCheck>>,
     }
 
     impl CoreBackend for CapturingBackend {
@@ -11144,6 +11189,29 @@ fn new_capturing_live_app_with_handle_and_paths(
             if let Ok(mut guard) = self.cmds.lock() {
                 guard.push(cmd.clone());
                 self.notify.notify_waiters();
+            }
+            if let CoreCommand::CheckUpdate { force, .. } = &cmd
+                && let Some(requests) = &self.update_requests
+            {
+                let (reply, response) = tokio::sync::oneshot::channel();
+                assert!(
+                    requests
+                        .send(PendingUpdateCheck {
+                            force: *force,
+                            cancel,
+                            reply
+                        })
+                        .is_ok()
+                );
+                return Box::pin(async move {
+                    let result = response.await.expect("scripted release check response")?;
+                    drop(
+                        events
+                            .send(CoreEvent::UpdateCheckReady(Box::new(result)))
+                            .await,
+                    );
+                    Ok(())
+                });
             }
             self.inner.execute(cmd, events, cancel)
         }
@@ -11170,6 +11238,7 @@ fn new_capturing_live_app_with_handle_and_paths(
         cmds: Arc::clone(&cmds),
         notify: Arc::clone(&cmd_notify),
         custom_paths,
+        update_requests,
     });
     let gui = GuiState::from_backend(backend.as_ref());
     let spec = rune::AppSpec::new(
@@ -11199,7 +11268,6 @@ fn new_capturing_live_app_with_handle_and_paths(
         field_menu: None,
         last_live_poll: std::time::Instant::now(),
         last_tray_poll: std::time::Instant::now(),
-        last_auto_update_check: std::time::Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -11212,6 +11280,299 @@ fn new_capturing_live_app_with_handle_and_paths(
         .init(move || app_state)
         .headless_runtime((1280.0, 900.0), rune::Env::new(true, 1.0));
     (rt, cmds, cmd_notify)
+}
+
+async fn next_update_request(
+    rx: &mut mpsc::UnboundedReceiver<PendingUpdateCheck>,
+) -> PendingUpdateCheck {
+    tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+        .await
+        .expect("release check was not dispatched")
+        .expect("release check backend dropped")
+}
+
+async fn drive_update_gui_until(
+    rt: &mut rune::Runtime<super::tray_poll::RuneAppState>,
+    ready: impl Fn(&super::tray_poll::RuneAppState) -> bool,
+) {
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !ready(&rt.state) {
+            tokio::task::yield_now().await;
+            rt.frame(0.0);
+        }
+    })
+    .await
+    .expect("update task did not reach expected state");
+}
+
+fn test_current_release() -> broomie_core::UpdateCheckResult {
+    broomie_core::UpdateCheckResult {
+        current_version: env!("CARGO_PKG_VERSION").into(),
+        latest_version: env!("CARGO_PKG_VERSION").into(),
+        checked_at: Some(chrono::Utc::now()),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn automatic_update_dns_failure_is_quiet_and_shared_by_startup_settings_and_poll() {
+    use std::time::{Duration, Instant};
+
+    use super::dispatch::dispatch_live;
+    use crate::state::{GuiAction, SettingsTab};
+    use broomie_core::{DiagnosticLevel, UPDATE_CHECK_INTERVAL_SECS};
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (mut rt, cmds, _) = new_capturing_live_app_with_update_script(
+        tokio::runtime::Handle::current(),
+        None,
+        Some(tx),
+    );
+    let start = Instant::now();
+    let error_count = rt.state.gui.unread_error_count;
+    let toast_count = rt.state.gui.toasts.len();
+    rt.update(|s, _| {
+        s.gui.config.auto_check_updates = true;
+        s.gui.status_message = "Ready".to_string();
+        assert!(s.maybe_spawn_automatic_update_check(start));
+        assert!(!s.maybe_spawn_automatic_update_check(start));
+    });
+    let automatic = next_update_request(&mut rx).await;
+    assert!(!automatic.force);
+    automatic
+        .reply
+        .send(Err(BroomieError::UpdateCheckUnavailable(
+            "DNS resolution failed".into(),
+        )))
+        .expect("respond to startup check");
+    drive_update_gui_until(&mut rt, |s| !s.tasks.is_slot_active(TaskSlot::Update)).await;
+    let gui = &rt.state.gui;
+    assert_eq!(gui.status_message, "Ready");
+    assert_eq!(gui.unread_error_count, error_count);
+    assert_eq!(gui.toasts.len(), toast_count);
+    assert!(!gui.update_checking);
+    assert!(gui.update_check.is_none());
+    assert!(gui.last_completed_job.is_none());
+    assert!(gui.diagnostic_logs.iter().any(|d| {
+        d.level == DiagnosticLevel::Info && d.message.contains("DNS resolution failed")
+    }));
+
+    let interval = Duration::from_secs(UPDATE_CHECK_INTERVAL_SECS);
+    rt.update(|s, tx| {
+        assert!(!s.maybe_spawn_automatic_update_check(start + interval - Duration::from_secs(1)));
+        dispatch_live(s, tx, GuiAction::OpenSettingsTab(SettingsTab::UpdatesAbout));
+        dispatch_live(s, tx, GuiAction::Navigate(GuiSection::Settings));
+        dispatch_live(s, tx, GuiAction::SetSettingsTab(SettingsTab::UpdatesAbout));
+        assert!(!s.tasks.is_slot_active(TaskSlot::Update));
+    });
+    drive_update_gui_until(&mut rt, |s| !s.tasks.is_slot_active(TaskSlot::Startup)).await;
+    rt.update(|s, tx| {
+        dispatch_live(s, tx, GuiAction::CheckForUpdates);
+        assert!(s.gui.update_checking);
+        assert_eq!(
+            s.gui.status_message,
+            broomie_i18n::tr(s.gui.active_lang(), "update.checking")
+        );
+    });
+    let manual = next_update_request(&mut rx).await;
+    assert!(manual.force);
+    manual
+        .reply
+        .send(Err(BroomieError::UpdateCheckUnavailable(
+            "DNS resolution failed".into(),
+        )))
+        .expect("respond to explicit check");
+    drive_update_gui_until(&mut rt, |s| !s.tasks.is_slot_active(TaskSlot::Update)).await;
+    assert!(
+        rt.state
+            .gui
+            .status_message
+            .contains("DNS resolution failed")
+    );
+    assert_eq!(rt.state.gui.unread_error_count, error_count + 1);
+    assert!(!rt.state.gui.update_checking);
+    assert!(rt.state.gui.update_check.is_none());
+
+    assert_eq!(
+        cmds.lock()
+            .expect("commands")
+            .iter()
+            .filter(|cmd| matches!(cmd, CoreCommand::CheckUpdate { .. }))
+            .count(),
+        2
+    );
+    rt.update(|s, _| assert!(s.maybe_spawn_automatic_update_check(start + interval)));
+    let periodic = next_update_request(&mut rx).await;
+    assert!(!periodic.force);
+    periodic
+        .reply
+        .send(Ok(test_current_release()))
+        .expect("respond to scheduled retry");
+    drive_update_gui_until(&mut rt, |s| !s.tasks.is_slot_active(TaskSlot::Update)).await;
+    let gui = &rt.state.gui;
+    assert!(
+        gui.update_check
+            .as_ref()
+            .is_some_and(|result| !result.update_available)
+    );
+    assert_eq!(
+        gui.status_message,
+        broomie_i18n::tr_fmt(
+            gui.active_lang(),
+            "gui_m.core.up_to_date",
+            &[("ver", env!("CARGO_PKG_VERSION"))],
+        )
+    );
+
+    // An automatic check must still surface a real failure, and keep the last verified result.
+    rt.update(|s, _| assert!(s.maybe_spawn_automatic_update_check(start + interval * 2)));
+    let failed = next_update_request(&mut rx).await;
+    failed
+        .reply
+        .send(Err(BroomieError::CommandFailed {
+            program: "http".into(),
+            reason: "TLS error: invalid certificate".into(),
+        }))
+        .expect("respond with non-connectivity failure");
+    drive_update_gui_until(&mut rt, |s| !s.tasks.is_slot_active(TaskSlot::Update)).await;
+    assert!(
+        rt.state
+            .gui
+            .status_message
+            .contains("TLS error: invalid certificate")
+    );
+    assert_eq!(rt.state.gui.unread_error_count, error_count + 2);
+    assert!(rt.state.gui.update_check.is_some());
+}
+
+#[tokio::test]
+async fn cancelled_update_check_cannot_clear_or_report_over_replacement() {
+    use std::time::Instant;
+
+    use super::dispatch::dispatch_live;
+    use crate::state::GuiAction;
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (mut rt, _, _) = new_capturing_live_app_with_update_script(
+        tokio::runtime::Handle::current(),
+        None,
+        Some(tx),
+    );
+    rt.update(|s, _| {
+        s.gui.config.auto_check_updates = true;
+        assert!(s.maybe_spawn_automatic_update_check(Instant::now()));
+    });
+    let stale = next_update_request(&mut rx).await;
+    rt.update(|s, tx| {
+        // A second action must not borrow the in-flight automatic check to trigger a prompt.
+        dispatch_live(s, tx, GuiAction::CheckAndUpdate);
+        assert!(!s.gui.update_prompt_after_check);
+        s.cancel_slot(TaskSlot::Update);
+        dispatch_live(s, tx, GuiAction::CheckForUpdates);
+    });
+    let replacement = next_update_request(&mut rx).await;
+    assert!(stale.cancel.is_cancelled());
+    assert!(replacement.force);
+    assert!(!replacement.cancel.is_cancelled());
+    let error_count = rt.state.gui.unread_error_count;
+    stale
+        .reply
+        .send(Err(BroomieError::UpdateCheckUnavailable(
+            "stale DNS result".into(),
+        )))
+        .expect("simulate a backend that finishes a cancelled request late");
+    replacement
+        .reply
+        .send(Err(BroomieError::Other(
+            "failed to verify update signature".into(),
+        )))
+        .expect("surface a non-connectivity update error");
+    drive_update_gui_until(&mut rt, |s| !s.tasks.is_slot_active(TaskSlot::Update)).await;
+    assert!(!rt.state.gui.update_checking);
+    assert!(
+        rt.state
+            .gui
+            .status_message
+            .contains("failed to verify update signature")
+    );
+    assert_eq!(rt.state.gui.unread_error_count, error_count + 1);
+    assert!(
+        rt.state
+            .gui
+            .diagnostic_logs
+            .iter()
+            .all(|d| !d.message.contains("stale DNS result"))
+    );
+}
+
+#[tokio::test]
+async fn gui_adapter_refresh_does_not_retry_an_offline_background_release_check() {
+    use crate::state::SettingsTab;
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (rt, cmds, _) = new_capturing_live_app_with_update_script(
+        tokio::runtime::Handle::current(),
+        None,
+        Some(tx),
+    );
+    let adapter = crate::GuiAdapter::new(Arc::clone(&rt.state.backend));
+    let mut state = adapter.initial_state();
+    state.config.auto_check_updates = false;
+    state.settings_tab = SettingsTab::UpdatesAbout;
+    adapter
+        .refresh_section(&mut state, GuiSection::Settings)
+        .await
+        .expect("disabled checks");
+    assert!(rx.try_recv().is_err());
+    state.config.auto_check_updates = true;
+    let (res, ()) = tokio::join!(
+        adapter.refresh_section(&mut state, GuiSection::Settings),
+        async {
+            let automatic = next_update_request(&mut rx).await;
+            assert!(!automatic.force);
+            automatic
+                .reply
+                .send(Err(BroomieError::UpdateCheckUnavailable(
+                    "DNS resolution failed".into(),
+                )))
+                .expect("respond to background release check");
+        }
+    );
+    res.expect("offline release check should not fail Settings refresh");
+    assert!(state.update_check.is_none());
+    assert!(!state.update_checking);
+    adapter
+        .refresh_section(&mut state, GuiSection::Settings)
+        .await
+        .expect("cooldown");
+    assert_eq!(
+        cmds.lock()
+            .expect("commands")
+            .iter()
+            .filter(|cmd| { matches!(cmd, CoreCommand::CheckUpdate { .. }) })
+            .count(),
+        1
+    );
+    let (res, ()) = tokio::join!(
+        adapter.check_gui_update(&mut state, broomie_core::DEFAULT_UPDATE_REPO.into()),
+        async {
+            let manual = next_update_request(&mut rx).await;
+            assert!(manual.force);
+            manual
+                .reply
+                .send(Err(BroomieError::UpdateCheckUnavailable(
+                    "DNS resolution failed".into(),
+                )))
+                .expect("respond to explicit release check");
+        }
+    );
+    assert!(matches!(
+        res,
+        Err(crate::GuiError::Core(BroomieError::UpdateCheckUnavailable(
+            _
+        )))
+    ));
+    assert!(state.status_message.contains("DNS resolution failed"));
 }
 
 #[tokio::test]
@@ -11890,23 +12251,15 @@ async fn regression_gui_p1_p2_i18n_and_wix_fixes() {
 
     // GUI-11, GUI-12, GUI-13, GUI-16, GUI-17, GUI-18, GUI-22, GUI-24, I18N-01
     rt.update(|s, tx| {
-        // GUI-12: Settings About skips CheckUpdate when auto_check_updates is false
+        // GUI-12: Settings About skips the shared background update check when disabled.
         s.gui.config.auto_check_updates = false;
-        s.gui.settings_tab = crate::state::SettingsTab::UpdatesAbout;
-        let (_, settings_cmds) = build_section_commands(&s.gui, &s.home_dir, GuiSection::Settings);
-        assert!(
-            !settings_cmds
-                .iter()
-                .any(|c| matches!(c, CoreCommand::CheckUpdate { .. }))
+        dispatch_live(
+            s,
+            tx,
+            GuiAction::SetSettingsTab(crate::state::SettingsTab::UpdatesAbout),
         );
+        assert!(!s.gui.update_checking);
         s.gui.config.auto_check_updates = true;
-        let (_, settings_cmds_on) =
-            build_section_commands(&s.gui, &s.home_dir, GuiSection::Settings);
-        assert!(
-            settings_cmds_on
-                .iter()
-                .any(|c| matches!(c, CoreCommand::CheckUpdate { .. }))
-        );
 
         // GUI-17: SaveCustomDiskHook uses monotonic IDs across deletions
         dispatch_live(
@@ -13095,7 +13448,6 @@ async fn gui_mixed_trash_and_coredump_confirm_warning_and_explicit_consent() {
         field_menu: None,
         last_live_poll: Instant::now(),
         last_tray_poll: Instant::now(),
-        last_auto_update_check: Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,
@@ -13374,7 +13726,6 @@ async fn export_macb_timeline_csv_offloads_write_via_spawn_blocking() {
         field_menu: None,
         last_live_poll: std::time::Instant::now(),
         last_tray_poll: std::time::Instant::now(),
-        last_auto_update_check: std::time::Instant::now(),
         last_auto_fetched_snapshot: None,
         last_auto_fetched_source: None,
         force_update_detaching_gen: None,

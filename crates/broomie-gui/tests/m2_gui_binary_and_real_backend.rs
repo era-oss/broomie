@@ -74,6 +74,96 @@ fn gui_binary_headless_help_and_tree_scene_smoke() -> Result<(), Box<dyn std::er
     Ok(())
 }
 
+#[cfg(feature = "rune-ui")]
+#[tokio::test]
+async fn gui_only_binary_serves_daemon_without_a_window_or_cli()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    use broomie_core::daemon::{
+        BROOMIE_DAEMON_CHILD_ENV, BROOMIE_DAEMON_SOCKET_ENV, ClientKind, DaemonEndpoint,
+        GUI_DAEMON_CHILD_ARG, connect_existing,
+    };
+
+    // A separate process exercises the real entrypoint. Scrub PATH so no CLI can be used.
+    #[cfg(unix)]
+    let tmp = tempfile::tempdir_in(std::fs::canonicalize("/tmp")?)?;
+    #[cfg(windows)]
+    let tmp = tempdir()?;
+    let home = std::fs::canonicalize(tmp.path())?;
+    #[cfg(unix)]
+    let socket_path = {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700))?;
+        home.join("daemon.sock")
+    };
+    #[cfg(windows)]
+    let socket_path = std::path::PathBuf::from(format!(
+        r"\\.\pipe\broomie-gui-test-{}-{}",
+        std::process::id(),
+        tmp.path()
+            .file_name()
+            .ok_or("missing fixture name")?
+            .to_string_lossy()
+    ));
+    let endpoint = DaemonEndpoint {
+        socket_path,
+        lock_path: home.join("daemon.lock"),
+    };
+    let gui = std::path::Path::new(gui_bin());
+    let isolated_exe = home.join(gui.file_name().ok_or("missing GUI executable name")?);
+    std::fs::hard_link(gui, &isolated_exe)
+        .or_else(|_| std::fs::copy(gui, &isolated_exe).map(|_| ()))?;
+
+    let rejected = Command::new(&isolated_exe)
+        .args([GUI_DAEMON_CHILD_ARG, "5"])
+        .env_remove(BROOMIE_DAEMON_CHILD_ENV)
+        .status()?;
+    assert_eq!(
+        rejected.code(),
+        Some(2),
+        "the child flag alone must not start a daemon"
+    );
+
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            drop(self.0.kill());
+            drop(self.0.wait());
+        }
+    }
+    let mut child = ChildGuard(
+        Command::new(&isolated_exe)
+            .args([GUI_DAEMON_CHILD_ARG, "10"])
+            .env("BROOMIE_HOME", &home)
+            .env("PATH", &home)
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("BROOMIE_NO_DAEMON")
+            .env(BROOMIE_DAEMON_CHILD_ENV, "1")
+            .env(BROOMIE_DAEMON_SOCKET_ENV, &endpoint.socket_path)
+            .stdin(Stdio::null())
+            .spawn()?,
+    );
+    let backend = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(status) = child.0.try_wait()? {
+                return Err(format!("GUI daemon child exited before listening: {status}").into());
+            }
+            if let Some(backend) = connect_existing(&endpoint, ClientKind::Gui).await? {
+                return Ok::<_, Box<dyn std::error::Error>>(backend);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await??;
+    assert!(
+        matches!(backend.runtime_info().mode, broomie_core::BackendMode::Daemon { pid, .. } if pid == child.0.id())
+    );
+    Ok(())
+}
+
 #[cfg(not(feature = "rune-ui"))]
 #[test]
 fn gui_binary_without_rune_ui_feature_reports_helpful_error()

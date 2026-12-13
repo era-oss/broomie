@@ -536,7 +536,7 @@ pub struct SnapshotInfo {
     pub name: String,
     /// Snapshot creation timestamp if available.
     pub created_at: Option<DateTime<Utc>>,
-    /// Read-only filesystem path or device root for browsing.
+    /// Read-only filesystem path or device root. Empty for APFS snapshots opened on demand.
     pub root_path: PathBuf,
     /// Associated volume / subvolume / dataset description.
     pub volume: String,
