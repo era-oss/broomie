@@ -3,18 +3,19 @@ experimental = true
 cargo.binstall = true
 
 [tools]
-rust = "stable"
+rust = "1.100"
+"aqua:rhysd/actionlint" = "1.7.12"
 "cargo:cargo-binstall" = "latest"
-"cargo:cargo-nextest" = "latest"
+"cargo:cargo-nextest" = "0.9.152"
 "cargo:bacon" = "latest"
-"cargo:cargo-deny" = "latest"
-"cargo:cargo-audit" = "latest"
-"cargo:cargo-machete" = "latest"
-"cargo:cargo-dist" = "latest"
-"cargo:typos-cli" = "latest"
-taplo = "latest"
+"cargo:cargo-deny" = "0.22.3"
+"cargo:cargo-audit" = "0.23.0"
+"cargo:cargo-machete" = "0.10.1"
+"cargo:cargo-dist" = "0.34.0"
+"cargo:typos-cli" = "1.53.0"
+taplo = "0.10.0"
 just = "latest"
-git-cliff = "latest"
+git-cliff = "2.14.2"
 lefthook = "latest"
 shellcheck = "latest"
 
@@ -71,9 +72,9 @@ cargo build -p broomie-gui --no-default-features --locked
 [tasks.lint]
 description = "Run clippy (workspace, headless GUI, fuzz) and typo linting"
 run = """
-cargo clippy --workspace --all-targets -- -D warnings
-cargo clippy -p broomie-gui --no-default-features --all-targets -- -D warnings
-cargo clippy --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked -p broomie-gui --no-default-features --all-targets -- -D warnings
+cargo clippy --locked --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
 typos
 """
 
@@ -127,11 +128,11 @@ description = "Run the headless broomie-gui scene/tree/snapshot smoke (Xvfb or l
 run = "bash scripts/audit/gui_smoke.sh"
 
 [tasks.verify]
-description = "Full pre-commit/pre-push gate: every CI check (format, lint, build, test, audit, packaging, dist plan, GUI smoke)"
+description = "Full local pre-commit/pre-push gate (format, lint, build, test, audit, packaging, dist plan, GUI smoke, Windows cross-check)"
 run = "bash scripts/audit/verify.sh"
 
 [tasks."verify:fast"]
-description = "Same gate without the GUI smoke (CI still runs the smoke)"
+description = "Local gate without the GUI smoke and Windows cross-check (CI runs both)"
 run = "bash scripts/audit/verify.sh --fast"
 
 [tasks.changelog]

@@ -28,6 +28,10 @@ Tài liệu này hướng dẫn quy trình thực hành an toàn cho **Bộ Khô
    broomie recover snapper diff --config root 41 42
    broomie recover snapshots restore snapper:42 home/user/doc.pdf --dest /mnt/safe-drive
    ```
+   Trên macOS, **Khôi phục → Bản chụp** dùng điểm gắn chỉ đọc có sẵn hoặc thử gắn bản chụp
+   Time Machine cục bộ ở chế độ chỉ đọc, không yêu cầu quyền quản trị. Nếu macOS từ chối,
+   kiểm tra quyền Truy cập Toàn bộ Ổ đĩa của Broomie và daemon hoặc dùng Time Machine.
+   Nếu bản chụp đã bị xóa, hãy làm mới danh sách.
 3. **Tạo ảnh đĩa chống sector lỗi 4 pha (`GNU ddrescue -m`, Tạm dừng Nhiệt & `--fill-mode`)**:
    - Hỗ trợ bản đồ miền `-m` (`--domain-map` hoặc `--allocated-only` tự trích từ bitmap phân bổ của hệ tập tin) để chỉ cứu các vùng có dữ liệu trước.
    - Tự động tạm dừng và lưu checkpoint `.map` khi nhiệt độ ổ đĩa vượt ngưỡng (`--thermal-pause`, mặc định `55°C`) và tiếp tục khi nguội xuống (`--thermal-resume`, mặc định `48°C`).

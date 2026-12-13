@@ -661,7 +661,8 @@ pub(super) fn render_recovery_inspector<S: GuiHost>(
         }
         RecoveryInspectorTarget::Snapshot(id) => {
             if let Some(snap) = rec.snapshots.iter().find(|s| s.id == id) {
-                let root_path = snap.root_path.clone();
+                let root_path =
+                    (!snap.root_path.as_os_str().is_empty()).then(|| snap.root_path.clone());
                 let created_str = snap
                     .created_at
                     .map(|dt| broomie_i18n::format_datetime(lang, dt))
@@ -694,12 +695,14 @@ pub(super) fn render_recovery_inspector<S: GuiHost>(
                         &snap.volume,
                         false,
                     ))
-                    .child(kv_row(
-                        theme,
-                        tr(lang, "gui.detail.root"),
-                        root_path.display().to_string(),
-                        true,
-                    ))
+                    .children((!snap.root_path.as_os_str().is_empty()).then(|| {
+                        kv_row(
+                            theme,
+                            tr(lang, "gui.detail.root"),
+                            snap.root_path.display().to_string(),
+                            true,
+                        )
+                    }))
                     .child(kv_row(
                         theme,
                         tr(lang, "gui.detail.created"),
@@ -748,7 +751,7 @@ pub(super) fn render_recovery_inspector<S: GuiHost>(
                                     .build(k)
                                     .key("recovery-inspector-restore-snap-btn"),
                             )
-                            .child(
+                            .children(root_path.map(|root_path| {
                                 Button::new(tr(lang, "dev.inspector.copy_path"))
                                     .variant(ButtonVariant::Ghost)
                                     .control_size(ControlSize::Small)
@@ -760,8 +763,8 @@ pub(super) fn render_recovery_inspector<S: GuiHost>(
                                         );
                                     })
                                     .build(k)
-                                    .key("recovery-inspector-copy-btn"),
-                            ),
+                                    .key("recovery-inspector-copy-btn")
+                            })),
                     );
             }
         }

@@ -377,7 +377,7 @@ pub(super) async fn execute_real_trash_snapshot_command(
             let entries =
                 tokio::task::spawn_blocking(move || -> Result<Vec<SnapshotEntry>, BroomieError> {
                     let snap = find_snapshot_by_id(&snap_id_bg)?;
-                    Ok(browse_snapshot_dir(&snap.root_path, &rel_bg)?)
+                    Ok(browse_discovered_snapshot(&snap, &rel_bg)?)
                 })
                 .await
                 .map_err(|e| BroomieError::Other(format!("browse snapshot join error: {e}")))??;
@@ -415,8 +415,8 @@ pub(super) async fn execute_real_trash_snapshot_command(
                     let snap = find_snapshot_by_id(&snapshot_id)?;
 
                     let forbidden = guard_owned.recovery_forbidden_prefixes();
-                    Ok(restore_snapshot_items(
-                        &snap.root_path,
+                    Ok(restore_discovered_snapshot_items(
+                        &snap,
                         &rel_paths,
                         &dest_dir,
                         conflict_policy,

@@ -37,6 +37,10 @@ Every Stage A, B, and C recovery engine enforces fail-closed invariants:
   broomie recover snapper diff --config root 41 42
   broomie recover snapper rollback --config root 41 --dry-run
   ```
+  On macOS, **Recovery → Snapshots** uses an existing read-only view or attempts to mount the
+  local Time Machine snapshot read-only, without asking for administrator privileges. If macOS
+  denies access, check Full Disk Access for Broomie and its daemon or browse in Time Machine.
+  If macOS has removed the snapshot, refresh the list.
 - **4-Phase GNU `ddrescue` with `-m` Domain Mapfiles & Thermal Pause (`Tier 4`)**:
   - `--allocated-only` derives a domain mapfile from filesystem allocation bitmaps so only active clusters are imaged first; `--domain-map <MAPFILE>` imports an existing GNU `ddrescue` domain mapfile.
   - `--thermal-pause 55 --thermal-resume 48` pauses and checkpoints `.img` + `.map` when drive temperature exceeds `55°C` and resumes at `<= 48°C`.

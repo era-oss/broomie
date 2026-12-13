@@ -1,21 +1,24 @@
 #!/usr/bin/env bash
-# Type-check the tree for Windows on a Linux host.
-#
-# Motivation: every Windows-only failure in this repository's history was a *type* error or a
-# `-D warnings` lint in a `#[cfg(windows)]` arm, invisible to a Linux `cargo check` but fatal in
-# CI's `windows-latest` leg after 45+ minutes of queueing. `x86_64-pc-windows-msvc` needs the MSVC
-# toolchain for C dependencies (`aws-lc-sys`), so this gate cross-checks the GNU target instead:
-# same Windows `cfg`s, same Rust type-checking, and MinGW's `cc` satisfies the C build scripts.
-#
-# The check runs in a container so a host without MinGW still gets it, and the result is a real
-# compiler verdict rather than a heuristic — verified by re-introducing a known Windows-only
-# `Ok(())`/`Vec` mismatch, which this gate reports as E0308.
+# Catch cfg(windows) compilation and lint failures on Linux. The native Windows MSVC job still
+# tests MSVC-specific behavior; on Linux MinGW supplies a compiler for native dependencies.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
 TARGET="x86_64-pc-windows-gnu"
-IMAGE="${BROOMIE_WIN_CHECK_IMAGE:-rust:1.85-bookworm}"
+if [ "${1:-}" = "--native" ]; then
+  # Install explicitly for the active (rust-toolchain.toml) toolchain, not rustup's default.
+  rustup target add "$TARGET"
+  cargo clippy --locked --target "$TARGET" --workspace --all-targets -- -D warnings
+  cargo clippy --locked --target "$TARGET" -p broomie-gui --no-default-features --all-targets -- -D warnings
+  exit 0
+fi
+
+if [ "$(uname -s)" = "Linux" ] && command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
+  exec bash "$0" --native
+fi
+
+IMAGE="${BROOMIE_WIN_CHECK_IMAGE:-rust:1.100-bookworm}"
 
 if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
   echo "SKIP: no usable docker daemon on this host (CI runs the real windows-latest leg)" >&2
@@ -37,11 +40,7 @@ set -euo pipefail
 export PATH=/usr/local/cargo/bin:$PATH
 apt-get update -qq >/dev/null
 apt-get install -y -qq gcc-mingw-w64-x86-64 >/dev/null
-rustup target add '"$TARGET"' >/dev/null 2>&1 || true
-# `cargo clippy -- -D warnings` is the real CI gate; `check` alone misses lints that only fire
-# on Windows (`unused variable` in a POSIX-only assertion, an `unsafe` block without a SAFETY
-# comment in a `cfg(windows)` module).
-cargo clippy --locked --target '"$TARGET"' --workspace --all-targets -- -D warnings
+bash scripts/audit/windows_check.sh --native
 ' 2>&1 | tail -40
 rc=${PIPESTATUS[0]}
 set -e

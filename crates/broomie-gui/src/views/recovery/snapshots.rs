@@ -256,16 +256,18 @@ pub(super) fn render_snapshots<S: GuiHost>(
             ))
             .child(kv_row(
                 theme,
-                tr(lang, "gui.detail.root"),
-                snap.root_path.display().to_string(),
-                true,
-            ))
-            .child(kv_row(
-                theme,
                 tr(lang, "gui.detail.volume"),
                 &snap.volume,
                 true,
             ));
+        if !snap.root_path.as_os_str().is_empty() {
+            insp_col = insp_col.child(kv_row(
+                theme,
+                tr(lang, "gui.detail.root"),
+                snap.root_path.display().to_string(),
+                true,
+            ));
+        }
     }
     insp_col = insp_col
         .child(kv_row(

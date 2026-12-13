@@ -5031,13 +5031,12 @@ async fn adapter_recovery_auto_fetches_snapshot_entries_and_drive_inspection() {
         "stale daemon_status must clear when standalone"
     );
 
+    state.recovery.sub_tab = broomie_gui::state::RecoverySubTab::Snapshots;
     adapter
         .refresh_section(&mut state, GuiSection::Recovery)
         .await
         .expect("refresh recovery");
-    if state.recovery.selected_snapshot_id.is_some() {
-        assert!(!state.recovery.snapshot_entries.is_empty());
-    }
+    assert!(!state.recovery.snapshot_entries.is_empty());
     if state.recovery.selected_source_path.is_some() {
         assert!(state.recovery.inspection.is_some());
     }

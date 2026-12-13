@@ -672,6 +672,9 @@ fn config_defaults_disable_prometheus_and_otlp_and_never_serialize_secrets() {
 
 #[tokio::test]
 async fn daemon_hosted_prometheus_enforces_bearer_auth_and_serves_metrics() {
+    #[cfg(unix)]
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    #[cfg(windows)]
     let tmp = tempdir().unwrap();
     let paths = StandardPaths::for_home(tmp.path().to_path_buf());
     fs::create_dir_all(&paths.config_dir).unwrap();
@@ -701,8 +704,18 @@ async fn daemon_hosted_prometheus_enforces_bearer_auth_and_serves_metrics() {
     cfg.save(&paths).unwrap();
 
     let backend = std::sync::Arc::new(RealCoreBackend::new_with_paths(paths.clone()).unwrap());
-    // Use the platform's real endpoint: Windows daemons live on a named pipe, not a file socket.
-    let endpoint = broomie_core::daemon::resolve_daemon_endpoint(&paths).unwrap();
+    #[cfg(unix)]
+    let socket_path = tmp.path().join("sock/daemon.sock");
+    #[cfg(windows)]
+    let socket_path = std::path::PathBuf::from(format!(
+        r"\\.\pipe\broomie-test-prometheus-{}-{}",
+        std::process::id(),
+        tmp.path().file_name().unwrap().to_string_lossy()
+    ));
+    let endpoint = broomie_core::daemon::DaemonEndpoint {
+        socket_path,
+        lock_path: tmp.path().join("sock/daemon.lock"),
+    };
     let shutdown = CancellationToken::new();
     let server = DaemonServer::bind_with_options(
         DaemonServerConfig {

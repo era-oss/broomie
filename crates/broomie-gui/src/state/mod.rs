@@ -22,6 +22,7 @@ mod v14_events;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
+use std::time::Instant;
 
 use broomie_core::analyzer::{
     AppRemnant, BatchUninstallItem, BatchUninstallReport, BrokenFilesReport, BrowserExtensionInfo,
@@ -599,8 +600,8 @@ pub struct GuiState {
     pub update_modal_pending: bool,
     /// Normalized release version dismissed for the current GUI session via "Remind Me Later".
     pub dismissed_update_version: Option<String>,
-    /// True while an automatic background startup `CheckUpdate` is in flight so failures stay quiet.
-    pub update_silent_auto_check: bool,
+    /// Last automatic attempt, including failures; section visits and window recreation share it.
+    last_auto_update_check: Option<Instant>,
     /// When true, `UpdateApplied` proceeds directly into `RestartAfterUpdate` trampoline teardown.
     pub auto_restart_after_update: bool,
     /// Pending post-update rollback alert banner `(previous_version, target_version, reason)`.
@@ -1194,7 +1195,7 @@ impl GuiState {
             update_available_modal: None,
             update_modal_pending: false,
             dismissed_update_version: None,
-            update_silent_auto_check: false,
+            last_auto_update_check: None,
             auto_restart_after_update: false,
             post_update_rollback_banner: None,
             llm_selected_profile_id: init_llm_selected,

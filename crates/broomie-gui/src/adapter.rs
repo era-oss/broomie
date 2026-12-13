@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use broomie_core::analyzer::LargeOldFilter;
 use broomie_core::cleaners::{CleanItem, ScanFilter};
@@ -192,7 +193,6 @@ impl GuiAdapter {
                     .await?;
             }
             GuiSection::Recovery => {
-                let prev_snap = state.recovery.selected_snapshot_id.clone();
                 let prev_source = state.recovery.selected_source_path.clone();
                 let cmds = [
                     CoreCommand::ScanTrashAndAuditUndo,
@@ -205,9 +205,10 @@ impl GuiAdapter {
                 self.dispatch_section_commands(state, "Recovery", cmds, cancel.clone())
                     .await?;
                 let mut followups = Vec::new();
-                if prev_snap.is_none()
-                    && let Some(snapshot_id) = state.recovery.selected_snapshot_id.clone()
+                if state.recovery.sub_tab == crate::state::RecoverySubTab::Snapshots
+                    && state.recovery.snapshot_rel_path.as_os_str().is_empty()
                     && state.recovery.snapshot_entries.is_empty()
+                    && let Some(snapshot_id) = state.recovery.selected_snapshot_id.clone()
                 {
                     followups.push(CoreCommand::BrowseSnapshotDir {
                         snapshot_id,
@@ -359,25 +360,14 @@ impl GuiAdapter {
                 } else {
                     state.daemon_status = None;
                 }
+                let now = Instant::now();
                 if state.settings_tab == crate::state::SettingsTab::UpdatesAbout
-                    && state.update_check.is_none()
+                    && !cancel.is_cancelled()
+                    && let Some(cmd) = state.automatic_update_check(now)
                 {
-                    state.update_checking = true;
-                    let res = self
-                        .dispatch_command_cancellable(
-                            state,
-                            CoreCommand::CheckUpdate {
-                                repo: broomie_core::DEFAULT_UPDATE_REPO.to_string(),
-                                target_package: broomie_core::UpdatePackage::Gui,
-                                force: false,
-                                current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-                            },
-                            cancel,
-                        )
-                        .await;
-                    if res.is_err() {
-                        state.update_checking = false;
-                    }
+                    state.mark_automatic_update_check_started(now);
+                    let res = self.dispatch_command_cancellable(state, cmd, cancel).await;
+                    state.update_checking = false;
                     res?;
                 }
             }
@@ -1151,6 +1141,8 @@ impl GuiAdapter {
         }
 
         state.busy = true;
+        let automatic_check = matches!(&cmd, CoreCommand::CheckUpdate { force: false, .. });
+        let (cmd_module, cmd_feature) = cmd.feature_context();
         let (tx, mut rx) = mpsc::channel::<CoreEvent>(64);
         let backend = Arc::clone(&self.backend);
         let cancel_bg = cancel.clone();
@@ -1175,6 +1167,10 @@ impl GuiAdapter {
                     state.apply_event(CoreEvent::ElevationAuthFailed(msg.clone()));
                 }
                 return Err(GuiError::ElevationAuthFailed(msg));
+            }
+            if automatic_check && matches!(&err, BroomieError::UpdateCheckUnavailable(_)) {
+                state.record_silent_update_check_failure(cmd_module, cmd_feature, err.to_string());
+                return Ok(());
             }
             state.status_message = format!("Command failed: {err}");
             return Err(GuiError::Core(err));

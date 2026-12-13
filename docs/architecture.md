@@ -63,7 +63,7 @@ flowchart BT
 CLI, TUI, and Desktop GUI share a single per-user background daemon by default (opt out with `--standalone` or `BROOMIE_NO_DAEMON=1`):
 
 - Because `broomie` and `broomie-gui` share the same `broomie-core` build fingerprint (`daemon::build_id()`), the Desktop GUI connects seamlessly to an active CLI/TUI daemon without `DaemonBuildMismatch`.
-- When `broomie-gui` auto-spawns a daemon (`ClientKind::Gui`), it resolves the sibling `broomie` / `broomie.exe` executable next to `broomie-gui` (falling back to `broomie` on `PATH`) and never invokes `broomie-gui` recursively. If no `broomie` binary is available, it falls back cleanly to `Standalone` mode.
+- When no compatible daemon is running, `broomie-gui` can start one from its own executable without opening a second window or requiring the CLI on `PATH`. It falls back to `Standalone` if the daemon cannot start.
 - Privilege elevation stays strictly local: credential-bearing commands (`--elevate`, `broomie secret-run`, `broomie helper`, `broomie recover unlock`) bypass daemon IPC so admin passwords and secrets never cross sockets or Named Pipes.
 - `broomie mcp` runs strictly isolated read-only and never spawns or connects to the daemon.
 

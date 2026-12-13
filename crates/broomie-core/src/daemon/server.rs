@@ -2960,13 +2960,32 @@ mod tests {
 
     #[tokio::test]
     async fn headless_daemon_is_persistent_with_zero_clients_and_sweeps_unlocked_volumes() {
+        #[cfg(unix)]
+        let tmp = tempfile::tempdir_in("/tmp").expect("short socket directory");
+        #[cfg(windows)]
         let tmp = tempfile::tempdir().expect("tempdir");
         let state = test_server_state(&tmp, 4, 4, 4);
         assert!(!state.config.headless);
 
-        let paths = crate::platform::StandardPaths::for_home(tmp.path().to_path_buf());
-        // Platform-correct endpoint: a Unix socket on POSIX, a named pipe on Windows.
-        let ep = crate::daemon::resolve_daemon_endpoint(&paths).expect("resolve endpoint");
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        // A test must never bind the developer's per-user daemon endpoint.
+        #[cfg(unix)]
+        let ep = DaemonEndpoint {
+            socket_path: tmp.path().join("sock/daemon.sock"),
+            lock_path: tmp.path().join("sock/daemon.lock"),
+        };
+        #[cfg(windows)]
+        let ep = DaemonEndpoint {
+            socket_path: std::path::PathBuf::from(format!(
+                r"\\.\pipe\broomie-test-headless-{}-{}",
+                std::process::id(),
+                tmp.path()
+                    .file_name()
+                    .expect("tempdir name")
+                    .to_string_lossy()
+            )),
+            lock_path: state.config.endpoint.lock_path.clone(),
+        };
         let backend = Arc::new(
             crate::engine::RealCoreBackend::with_context(
                 crate::platform::PlatformProfile::detect(),

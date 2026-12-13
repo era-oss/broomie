@@ -4,13 +4,14 @@ on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.head.ref || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -20,8 +21,40 @@ env:
   CARGO_DIST_SH_SHA256: "abb014a8486f08a3c2d9dd8bbf2c646c62fab61b1f1c9ff5bf2811ab305d17b1"
 
 jobs:
+  preflight:
+    name: Workflow & Lockfile Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Install actionlint (SHA-256 verified)
+        env:
+          VERSION: '1.7.12'
+          SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/actionlint.tar.gz"
+          curl --proto '=https' --tlsv1.2 --retry 3 -fsSL \
+            "https://github.com/rhysd/actionlint/releases/download/v${VERSION}/actionlint_${VERSION}_linux_amd64.tar.gz" \
+            -o "$archive"
+          echo "$SHA256  $archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Validate workflows and release eligibility rules
+        run: bash scripts/audit/workflow_check.sh
+
+      - name: Check lockfiles are current
+        run: bash scripts/audit/lockfile_check.sh
+
   check:
     name: Format, Lint, Audit & Test (${{ matrix.os }})
+    needs: preflight
     runs-on: ${{ matrix.os }}
     # Windows needs ~50 min for clippy + build + tests alone (the MSVC link steps dominate), and
     # that left no room for the headless GUI tests inside the old 55-minute budget.
@@ -82,7 +115,7 @@ jobs:
       - name: Install taplo
         uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
-          tool: taplo
+          tool: taplo@0.10.0
 
       - name: Check TOML formatting (every tracked TOML file)
         shell: bash
@@ -92,22 +125,16 @@ jobs:
       - name: Install typos-cli
         uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
-          tool: typos-cli
+          tool: typos-cli@1.53.0
 
       - name: Check typos
         run: typos
 
-      # A stale lockfile turns every later `--locked` step into a failure that has nothing to do
-      # with the change; the release job used to leave `fuzz/Cargo.lock` behind this way.
-      - name: Check lockfiles are current
-        shell: bash
-        run: bash scripts/audit/lockfile_check.sh
-
       - name: Clippy (workspace, headless GUI, fuzz)
         run: |
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo clippy -p broomie-gui --no-default-features --all-targets -- -D warnings
-          cargo clippy --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked -p broomie-gui --no-default-features --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
 
       - name: Build (workspace + headless GUI)
         run: |
@@ -117,7 +144,7 @@ jobs:
       - name: Install cargo-nextest
         uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
-          tool: cargo-nextest
+          tool: cargo-nextest@0.9.152
 
       - name: Run tests
         run: cargo nextest run --workspace --locked --profile ci
@@ -128,7 +155,7 @@ jobs:
       - name: Install cargo-deny
         uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
-          tool: cargo-deny
+          tool: cargo-deny@0.22.3
 
       - name: Check cargo-deny
         run: cargo deny check
@@ -136,7 +163,7 @@ jobs:
       - name: Install cargo-audit
         uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
-          tool: cargo-audit
+          tool: cargo-audit@0.23.0
 
       - name: Run cargo-audit (all OSes)
         run: |
@@ -150,7 +177,7 @@ jobs:
       - name: Install cargo-machete
         uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
-          tool: cargo-machete
+          tool: cargo-machete@0.10.1
 
       - name: Check unused dependencies with cargo-machete
         run: cargo machete
@@ -164,6 +191,7 @@ jobs:
 
   gui-smoke:
     name: Linux Xvfb GUI Binary Smoke
+    needs: preflight
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -202,9 +230,9 @@ jobs:
 
   packaging-smoke:
     name: Packaging Manifests, Scripts & .deb/.rpm Smoke
+    needs: preflight
     runs-on: ubuntu-latest
-    # Two packaging routes each need a full `--release` build of the workspace (the `rune` GUI
-    # dominates: ~18 min per build on a cold runner), plus the spec/packaging checks.
+    # Reuse a single (potentially cold) release build for both packaging routes.
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -252,12 +280,13 @@ jobs:
           STAGE="$(mktemp -d)"
           trap 'rm -rf "$STAGE"' EXIT
           mkdir -p "$STAGE/src" "$STAGE/rpm/BUILD" "$STAGE/rpm/RPMS" "$STAGE/rpm/SOURCES" "$STAGE/rpm/SPECS" "$STAGE/rpm/SRPMS"
+          # Check .deb inputs in isolation before compiling any of the binaries.
+          tar --exclude='./target' --exclude='./.git' -cf - . | tar -xf - -C "$STAGE/src"
+          cp -a packaging/linux/deb "$STAGE/src/debian"
+          (cd "$STAGE/src" && dpkg-checkbuilddeps)
           cargo build --locked --release -p broomie-cli -p broomie-gui -p broomie-helper
           ln -s "$PWD/target" "$STAGE/shared-target"
 
-          # Build .deb in an isolated copy of the repository so git working tree remains clean.
-          tar --exclude='./target' --exclude='./.git' -cf - . | tar -xf - -C "$STAGE/src"
-          cp -a packaging/linux/deb "$STAGE/src/debian"
           (
             cd "$STAGE/src"
             CARGO_TARGET_DIR="$STAGE/shared-target" DEB_BUILD_OPTIONS=nocheck \
@@ -278,11 +307,9 @@ jobs:
           find "$STAGE/rpm/RPMS" -name '*.rpm' -exec rpm -qlp {} +
 
   windows-typecheck:
-    # The expensive Windows leg takes ~45 minutes; a type error in a `cfg(windows)` arm only shows
-    # up at the end of it. Cross-checking the same code against the GNU Windows target on Linux
-    # catches it in minutes and runs in parallel, so a Windows-only compile error costs one short
-    # job instead of a whole re-run.
+    # Surface Windows-only compile errors and lint failures before the native tests finish.
     name: Windows Target Typecheck
+    needs: preflight
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -292,8 +319,6 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          targets: x86_64-pc-windows-gnu
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -304,17 +329,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
 
-      # `dtolnay/rust-toolchain`'s `targets:` input is ignored when `rust-toolchain.toml` pins the
-      # channel, so install the target explicitly; otherwise the first dependency fails with
-      # "can't find crate for `core`".
-      - name: Add the Windows target
-        run: rustup target add x86_64-pc-windows-gnu
-
-      - name: Type-check every target for Windows
-        run: cargo check --locked --target x86_64-pc-windows-gnu --workspace --all-targets
+      - name: Run Clippy for Windows (workspace and headless GUI)
+        run: bash scripts/audit/windows_check.sh --native
 
   dist-plan:
     name: Validate cargo-dist Plan
+    needs: preflight
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -339,3 +359,25 @@ jobs:
 
       - name: Validate dual CLI+GUI & Windows ARM64 dist plan
         run: bash scripts/audit/dist_plan_check.sh
+
+  required:
+    name: CI Required
+    if: ${{ always() }}
+    needs: [preflight, check, gui-smoke, packaging-smoke, windows-typecheck, dist-plan]
+    permissions:
+      actions: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require success from every gate (including the whole OS matrix)
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          jq -e 'to_entries | all(.value.result == "success")' <<< "$RESULTS"
+          # Use the latest execution of each leg, including jobs not repeated on a partial rerun.
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100" |
+            jq -se '[.[].jobs[]] | group_by(.name) | map(max_by(.id)) as $jobs
+              | all(["ubuntu-latest", "macos-latest", "windows-latest"][];
+                . as $os | any($jobs[];
+                  .name == "Format, Lint, Audit & Test (\($os))" and .conclusion == "success"))'

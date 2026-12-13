@@ -18,6 +18,9 @@ pub(in crate::recovery_bridge) use broomie_recovery::fs_meta::{
     FilesystemKind, FreeExtentMap, detect_filesystem, finalize_metadata_candidates,
     scan_filesystem_metadata,
 };
+pub(in crate::recovery_bridge) use broomie_recovery::snapshots::{
+    browse_discovered_snapshot, restore_discovered_snapshot_items,
+};
 #[cfg(any(test, feature = "test-support"))]
 pub(in crate::recovery_bridge) use broomie_recovery::{
     AcrStitchReport, DdrescueMapRange, DdrescueMapfile, DdrescueProgress, DiskImageProgress,
@@ -37,17 +40,17 @@ pub(in crate::recovery_bridge) use broomie_recovery::{
     RecoveryScanProgress, RecoveryScanSummary, RecoverySourceKind, RecoveryTier,
     RecoveryTimestamps, ScanCategories, ScanMode, SliceReadAt, SnapshotEntry, SnapshotInfo,
     SourceFile, TrashItem, TrashPermissionNotice, TrashScanReport, ValidationLevel,
-    VirtualRaidReader, VirtualTreeNode, analyze_bad_sector_impact, browse_snapshot_dir,
-    build_macb_timeline, carve_source_with_external_matcher, check_destination,
-    correlate_audit_undo_sessions, create_ddrescue_image_with_thermal, create_disk_image,
-    diff_snapper_snapshots, empty_linux_trash_roots, empty_macos_trash_roots, empty_trash,
-    empty_windows_trash_roots, enforce_smart_recovery_gate, export_candidates,
-    export_candidates_from_path, fill_bad_sectors_in_image, filter_known_good_candidates,
-    format_gnu_mapfile, format_mactime_csv, generate_domain_mapfile_from_free_map, inspect_source,
+    VirtualRaidReader, VirtualTreeNode, analyze_bad_sector_impact, build_macb_timeline,
+    carve_source_with_external_matcher, check_destination, correlate_audit_undo_sessions,
+    create_ddrescue_image_with_thermal, create_disk_image, diff_snapper_snapshots,
+    empty_linux_trash_roots, empty_macos_trash_roots, empty_trash, empty_windows_trash_roots,
+    enforce_smart_recovery_gate, export_candidates, export_candidates_from_path,
+    fill_bad_sectors_in_image, filter_known_good_candidates, format_gnu_mapfile,
+    format_mactime_csv, generate_domain_mapfile_from_free_map, inspect_source,
     is_raw_block_device_path, list_drives, list_snapshots, load_external_carving_rules,
     parse_external_carving_rules, parse_gnu_mapfile, portable_name, preview_candidate,
     preview_candidate_from_path, probe_source_smart_status, repair_mp4_streaming,
-    restore_snapshot_items, restore_trash_items, rollback_snapper_snapshot, scan_trash_items,
+    restore_trash_items, rollback_snapper_snapshot, scan_trash_items,
     search_lost_partitions_from_reader, search_unallocated_keywords,
     stitch_camera_video_acr_from_reader,
 };

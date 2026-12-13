@@ -18,11 +18,13 @@ use broomie_analyzer::{
     find_app_remnants, find_duplicates, find_empty_and_broken, find_large_old_files,
     is_system_scoped_path, list_startup_entries, matches_bundle_id_dot_boundary,
     official_uninstaller_warning, parse_lsbom_paths, scan_config_references, scan_disk_tree,
-    scan_disk_tree_with_cloud_stats, scan_disk_tree_with_progress, set_startup_enabled,
+    scan_disk_tree_with_progress, set_startup_enabled,
 };
 use broomie_platform::{LinuxDistro, OsKind, PlatformProfile, PrivilegeLevel, StandardPaths};
 use tempfile::tempdir;
 use tokio_util::sync::CancellationToken;
+
+mod common;
 
 #[allow(clippy::unwrap_used)]
 fn write_bytes(path: &std::path::Path, data: &[u8]) {
@@ -59,6 +61,8 @@ fn disk_tree_aggregates_sorts_respects_max_depth_and_cancels() {
     write_bytes(&root.join("small/tiny.bin"), &vec![b'B'; 4 * 1024]);
     write_bytes(&root.join("mid.bin"), &vec![b'C'; 8 * 1024]);
 
+    let scan_root = common::fixture_scan_root(root).unwrap();
+    let root = scan_root.as_ref();
     let cancel = CancellationToken::new();
     let full = scan_disk_tree(root, None, &cancel).unwrap();
 
@@ -1157,11 +1161,14 @@ fn disk_tree_arena_reconstructs_paths_deep_rollups_and_mft_max_depth() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
 
-    write_bytes(&root.join("a/b/c/deep1.bin"), &vec![1u8; 4096]);
-    write_bytes(&root.join("a/b/other.bin"), &vec![2u8; 2048]);
-    write_bytes(&root.join("a/mid.bin"), &vec![3u8; 1024]);
-    write_bytes(&root.join("top.bin"), &vec![4u8; 512]);
+    fs::create_dir_all(root.join("a/b/c")).unwrap();
+    fs::write(root.join("a/b/c/deep1.bin"), [1u8; 4096]).unwrap();
+    fs::write(root.join("a/b/other.bin"), [2u8; 2048]).unwrap();
+    fs::write(root.join("a/mid.bin"), [3u8; 1024]).unwrap();
+    fs::write(root.join("top.bin"), [4u8; 512]).unwrap();
 
+    let scan_root = common::fixture_scan_root(root).unwrap();
+    let root = scan_root.as_ref();
     let cancel = CancellationToken::new();
     let full = scan_disk_tree(root, None, &cancel).unwrap();
     assert_eq!(full.path, root);
@@ -1172,10 +1179,13 @@ fn disk_tree_arena_reconstructs_paths_deep_rollups_and_mft_max_depth() {
     let node_a = full.children.iter().find(|c| c.name == "a").unwrap();
     assert_eq!(node_a.path, root.join("a"));
     let node_b = node_a.children.iter().find(|c| c.name == "b").unwrap();
-    assert_eq!(node_b.path, root.join("a/b"));
+    assert_eq!(node_b.path, root.join("a").join("b"));
     let node_c = node_b.children.iter().find(|c| c.name == "c").unwrap();
-    assert_eq!(node_c.path, root.join("a/b/c"));
-    assert_eq!(node_c.children[0].path, root.join("a/b/c/deep1.bin"));
+    assert_eq!(node_c.path, root.join("a").join("b").join("c"));
+    assert_eq!(
+        node_c.children[0].path,
+        root.join("a").join("b").join("c").join("deep1.bin")
+    );
 
     for depth_limit in [0, 1, 2] {
         let capped = scan_disk_tree(root, Some(depth_limit), &cancel).unwrap();
@@ -1183,6 +1193,7 @@ fn disk_tree_arena_reconstructs_paths_deep_rollups_and_mft_max_depth() {
         assert_eq!(capped.size_bytes, full.size_bytes);
         assert_eq!(capped.file_count, full.file_count);
         assert_eq!(capped.dir_count, full.dir_count);
+        assert_eq!(max_tree_depth(&capped, 0), depth_limit);
     }
 
     let records = vec![
@@ -1308,7 +1319,7 @@ fn parallel_scan_large_nested_tree_verifies_exact_totals_hardlinks_rollup_and_pr
     let tmp = tempdir().unwrap();
     let root = tmp.path();
 
-    // Build 100 directories across depths 1..=5 totaling 2,500 distinct files (~4096+ ops).
+    // Build 210 directories across depths 1..=5 totaling 2,500 distinct files.
     let payload = vec![b'x'; 512];
     let mut expected_files = 0u64;
     let mut expected_dirs = 0u64;
@@ -1341,8 +1352,8 @@ fn parallel_scan_large_nested_tree_verifies_exact_totals_hardlinks_rollup_and_pr
         }
     }
 
-    // Add a multi-directory hardlink pair across distinct kept subtrees on Unix:
-    // both links share the same inode, so physical & apparent size must be counted once.
+    // On Unix, add a hardlink pair with one link below the depth cap, in a different
+    // branch from the kept link. Physical and apparent size must be counted once.
     let hl_orig = root.join("bucket_00/sub_00/shared_hl.bin");
     let hl_payload = vec![b'h'; 4096];
     fs::write(&hl_orig, &hl_payload).unwrap();
@@ -1361,18 +1372,16 @@ fn parallel_scan_large_nested_tree_verifies_exact_totals_hardlinks_rollup_and_pr
         std::os::unix::fs::symlink(root, &loop_link).unwrap();
     }
 
+    let scan_root = common::fixture_scan_root(root).unwrap();
+    let root = scan_root.as_ref();
     let cancel = CancellationToken::new();
     let t_full = std::time::Instant::now();
     let full = scan_disk_tree(root, None, &cancel).unwrap();
     let elapsed_full = t_full.elapsed();
 
-    let t_capped = std::time::Instant::now();
-    let capped = scan_disk_tree(root, Some(3), &cancel).unwrap();
-    let elapsed_capped = t_capped.elapsed();
-
     let progress_calls = std::sync::atomic::AtomicUsize::new(0);
-    let (with_prog, cloud_stats) = scan_disk_tree_with_cloud_stats(root, Some(3), &cancel).unwrap();
-    let (with_cb, _) = scan_disk_tree_with_progress(
+    let t_capped = std::time::Instant::now();
+    let (capped, cloud_stats) = scan_disk_tree_with_progress(
         root,
         Some(3),
         &cancel,
@@ -1381,6 +1390,8 @@ fn parallel_scan_large_nested_tree_verifies_exact_totals_hardlinks_rollup_and_pr
         }),
     )
     .unwrap();
+    let elapsed_capped = t_capped.elapsed();
+    let progress_calls = progress_calls.load(std::sync::atomic::Ordering::Relaxed);
 
     eprintln!(
         "parallel_scan benchmark: files={} dirs={} full_ms={:.2} capped_ms={:.2} prog_events={}",
@@ -1388,7 +1399,7 @@ fn parallel_scan_large_nested_tree_verifies_exact_totals_hardlinks_rollup_and_pr
         full.dir_count,
         elapsed_full.as_secs_f64() * 1000.0,
         elapsed_capped.as_secs_f64() * 1000.0,
-        progress_calls.load(std::sync::atomic::Ordering::Relaxed),
+        progress_calls,
     );
 
     assert_eq!(full.file_count, expected_files);
@@ -1400,11 +1411,11 @@ fn parallel_scan_large_nested_tree_verifies_exact_totals_hardlinks_rollup_and_pr
     assert_eq!(capped.dir_count, full.dir_count);
     assert_eq!(capped.apparent_bytes, full.apparent_bytes);
     assert_eq!(capped.size_bytes, full.size_bytes);
-    assert!(max_tree_depth(&capped, 0) <= 3);
-
-    assert_eq!(with_prog.size_bytes, capped.size_bytes);
-    assert_eq!(with_cb.size_bytes, capped.size_bytes);
+    assert_eq!(max_tree_depth(&full, 0), 6);
+    assert_eq!(max_tree_depth(&capped, 0), 3);
     assert_eq!(cloud_stats.placeholder_files, 0);
+    // This fixture is below the 4,096-file progress floor, regardless of wall time.
+    assert_eq!(progress_calls, 0);
     let max_scan_time = if cfg!(all(windows, debug_assertions)) {
         Duration::from_secs(60)
     } else {

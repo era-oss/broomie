@@ -13,10 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
-use broomie_core::{
-    CoreBackend, CoreCommand, DEFAULT_UPDATE_REPO, ThemeKind, UpdateMethod, UpdatePackage,
-    global_diagnostics,
-};
+use broomie_core::{CoreBackend, ThemeKind, UpdateMethod, global_diagnostics};
 use broomie_i18n::{format_number, tr, tr_fmt, tr_plural_fmt};
 use rune::{
     App, AppSpec, CloseResponse, Cx, El, Env, FieldMenuRequest, PopupMenuRequest, Runtime,
@@ -955,7 +952,6 @@ pub fn run_gui_with_handle(backend: Arc<dyn CoreBackend>, rt_handle: tokio::runt
             field_menu: None,
             last_live_poll: Instant::now(),
             last_tray_poll: Instant::now(),
-            last_auto_update_check: Instant::now(),
             last_auto_fetched_snapshot: None,
             last_auto_fetched_source: None,
             force_update_detaching_gen: None,
@@ -976,20 +972,7 @@ pub fn run_gui_with_handle(backend: Arc<dyn CoreBackend>, rt_handle: tokio::runt
                 let (slot, cmds) =
                     build_section_commands(&state.gui, &state.home_dir, GuiSection::Dashboard);
                 let _ = state.try_spawn_scan(slot, cmds, false);
-                if state.gui.config.auto_check_updates {
-                    let cmd = CoreCommand::CheckUpdate {
-                        repo: DEFAULT_UPDATE_REPO.to_string(),
-                        target_package: UpdatePackage::Gui,
-                        force: false,
-                        current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-                    };
-                    if state.try_spawn_scan_cmd(TaskSlot::Update, cmd, false)
-                        == tasks::SpawnOutcome::Spawned
-                    {
-                        state.gui.update_silent_auto_check = true;
-                        state.gui.update_checking = true;
-                    }
-                }
+                state.maybe_spawn_automatic_update_check(Instant::now());
                 let cleanup_paths = state.backend.paths();
                 state.rt_handle.spawn_blocking(move || {
                     let exe = std::env::current_exe().ok();

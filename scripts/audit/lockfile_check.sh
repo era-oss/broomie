@@ -1,11 +1,6 @@
 #!/usr/bin/env bash
-# Every cargo invocation in the gate and in CI passes `--locked`, so a lockfile that cargo would
-# rewrite turns into a hard failure on a pull request that otherwise looks fine. The release job
-# bumps `[workspace.package].version`, and until this gate existed it rewrote only `Cargo.lock`,
-# leaving `fuzz/Cargo.lock` pinned to the previous version.
-#
-# `cargo metadata` rewrites a stale lockfile, so run it twice: the first call performs the rewrite,
-# the second must then leave the file byte-identical.
+# Check both lockfiles before any build without modifying either one. Version bumps affect the
+# workspace lockfile and the separately resolved fuzz workspace.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
@@ -25,26 +20,11 @@ check_lockfile() {
     return
   fi
 
-  # Resolve the manifest without touching the tree, then compare against the committed lockfile.
-  local resolved
-  resolved="$(mktemp)"
-  cp "$lockfile" "$resolved"
-
-  if ! cargo metadata --manifest-path "$manifest" --format-version 1 --locked >/dev/null 2>&1; then
-    echo "error: $lockfile is out of date for $manifest (cargo --locked refuses it)" >&2
-    echo "       fix: cargo metadata --manifest-path $manifest --format-version 1 >/dev/null" >&2
+  if ! cargo metadata --manifest-path "$manifest" --format-version 1 --locked >/dev/null; then
+    echo "error: could not resolve $manifest with $lockfile (see Cargo error above)" >&2
+    echo "       if stale, refresh: cargo metadata --manifest-path $manifest --format-version 1 >/dev/null" >&2
     status=1
-  else
-    cargo metadata --manifest-path "$manifest" --format-version 1 >/dev/null 2>&1 || true
-    if ! cmp -s "$resolved" "$lockfile"; then
-      echo "error: cargo rewrote $lockfile; the committed file is stale" >&2
-      echo "       fix: cargo metadata --manifest-path $manifest --format-version 1 >/dev/null" >&2
-      status=1
-    fi
-    git checkout -- "$lockfile" 2>/dev/null || true
   fi
-
-  rm -f "$resolved"
 }
 
 check_lockfile Cargo.toml Cargo.lock

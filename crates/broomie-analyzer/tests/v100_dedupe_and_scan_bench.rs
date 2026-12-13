@@ -19,6 +19,9 @@ use broomie_analyzer::{find_duplicates, scan_disk_tree};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(all(windows, debug_assertions))]
+mod common;
+
 type TestResult = Result<(), Box<dyn Error>>;
 
 const DIR_BUCKETS: usize = 100;
@@ -132,9 +135,17 @@ fn v100_bench_scan_disk_tree_and_blake3_dedupe_10k_files() -> TestResult {
 
     let cancel = CancellationToken::new();
 
+    // Keep the debug scan on the fixture-only walker, independent of the amount of NTFS
+    // metadata on the runner. Release continues to benchmark normal dispatch.
+    let scan_root = root.as_path();
+    #[cfg(all(windows, debug_assertions))]
+    let fixture_root = common::fixture_scan_root(scan_root)?;
+    #[cfg(all(windows, debug_assertions))]
+    let scan_root = fixture_root.as_ref();
+
     // Benchmark 1: `scan_disk_tree`
     let t_scan = Instant::now();
-    let tree = scan_disk_tree(&root, None, &cancel)?;
+    let tree = scan_disk_tree(scan_root, None, &cancel)?;
     let scan_elapsed = t_scan.elapsed();
     let scan_ms = scan_elapsed.as_secs_f64() * 1000.0;
     let scan_secs = scan_elapsed.as_secs_f64().max(1e-6);
@@ -199,10 +210,8 @@ fn v100_bench_scan_disk_tree_and_blake3_dedupe_10k_files() -> TestResult {
         );
     }
 
-    // Absolute ceilings, not a comparison against a baseline: on a Windows runner every file in
-    // this 10k fixture is scanned by Defender on first touch, which roughly doubles wall time.
-    // Keep them tight where the cost is predictable, and only for the debug (unoptimised) build.
-    #[cfg(all(debug_assertions, not(windows)))]
+    // Absolute ceilings for the debug (unoptimised) build, separate from release budgets.
+    #[cfg(debug_assertions)]
     {
         assert!(
             scan_ms <= 30_000.0,

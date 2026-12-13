@@ -5,6 +5,8 @@ use std::process::Command;
 
 use serde_json::Value;
 
+mod isolated_scan_env;
+
 fn broomie_cmd(home: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_broomie"));
     cmd.env("BROOMIE_HOME", home)
@@ -15,7 +17,9 @@ fn broomie_cmd(home: &Path) -> Command {
         .env("XDG_CACHE_HOME", home.join(".cache"))
         .env("XDG_STATE_HOME", home.join(".local/state"))
         .env("BROOMIE_NO_DAEMON", "1")
-        .env("BROOMIE_NO_UPDATE_CHECK", "1");
+        .env("BROOMIE_NO_UPDATE_CHECK", "1")
+        .env_remove("BROOMIE_LANG");
+    isolated_scan_env::isolate_scan_roots(&mut cmd, home);
     cmd
 }
 
@@ -160,7 +164,8 @@ fn m4_cli_binary_track_c_and_d_e2e() {
     let pd_json: Value = serde_json::from_slice(&pd.stdout).expect("pd json");
     assert_eq!(pd_json["has_changes"], true);
 
-    // 4. `broomie ci-clean --dry-run --github-summary` (both with and without $GITHUB_STEP_SUMMARY)
+    // 4. Test summary routing, not live CI cache inventory; scan only the empty fixture's
+    // browser category. Use the human invocation to test LC_ALL=C without a second forecast scan.
     let summary_file = tmp.path().join("step_summary.md");
     let ci_with_env = broomie_cmd(&home)
         .env("GITHUB_STEP_SUMMARY", &summary_file)
@@ -170,6 +175,8 @@ fn m4_cli_binary_track_c_and_d_e2e() {
             "1",
             "--dry-run",
             "--github-summary",
+            "--category",
+            "browser",
         ])
         .output()
         .expect("run ci-clean with summary env");
@@ -183,18 +190,27 @@ fn m4_cli_binary_track_c_and_d_e2e() {
 
     let ci_no_env = broomie_cmd(&home)
         .env_remove("GITHUB_STEP_SUMMARY")
+        .env("LC_ALL", "C")
+        .env("LANG", "vi_VN.UTF-8")
         .args([
             "ci-clean",
             "--target-free-gb",
             "1",
             "--dry-run",
             "--github-summary",
+            "--category",
+            "browser",
         ])
         .output()
         .expect("run ci-clean without summary env");
-    assert!(ci_no_env.status.success());
+    assert!(
+        ci_no_env.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ci_no_env.stderr)
+    );
     let ci_stdout = String::from_utf8(ci_no_env.stdout).expect("utf8");
     assert!(ci_stdout.contains("### Broomie CI Runner Reclaim Summary"));
+    assert!(ci_stdout.starts_with("CI Runner Reclaim"), "{ci_stdout}");
 
     // 5. `broomie --json fleet status --inventory <empty_fleet.toml>`
     let fleet_inv = tmp.path().join("fleet.toml");
@@ -230,12 +246,10 @@ fn m4_cli_binary_track_c_and_d_e2e() {
     let nix_json: Value = serde_json::from_slice(&nix_pins.stdout).expect("nix json");
     assert!(nix_json["pins"].is_array());
 
-    // 7. `broomie analyze --import-ncdu2 <ncduEX1.ncdu> --flat --json` + `LC_ALL=C` English fallback
+    // 7. `broomie analyze --import-ncdu2 <ncduEX1.ncdu> --flat --json`
     let ncdu_path = tmp.path().join("export26.ncdu");
     std::fs::write(&ncdu_path, build_minimal_ncdu_ex1_cbor()).expect("write ncduEX1");
     let az = broomie_cmd(&home)
-        .env("LC_ALL", "C")
-        .env("LANG", "vi_VN.UTF-8")
         .args([
             "--json",
             "analyze",
@@ -254,15 +268,4 @@ fn m4_cli_binary_track_c_and_d_e2e() {
     assert_eq!(az_json["root"], "/demo");
     assert_eq!(az_json["flat_files"][0]["name"], "demo.bin");
     assert_eq!(az_json["flat_files"][0]["size_bytes"], 4096);
-
-    let fc_c_locale = broomie_cmd(&home)
-        .env("LC_ALL", "C")
-        .env("LANG", "vi_VN.UTF-8")
-        .args(["forecast"])
-        .output()
-        .expect("run forecast LC_ALL=C");
-    assert!(fc_c_locale.status.success());
-    let fc_c_str = String::from_utf8(fc_c_locale.stdout).expect("utf8");
-    assert!(fc_c_str.contains("Disk Exhaustion Forecast"));
-    assert!(!fc_c_str.contains("Dự báo"));
 }

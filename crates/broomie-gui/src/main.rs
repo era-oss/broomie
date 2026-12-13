@@ -11,8 +11,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(any(feature = "rune-ui", test))]
+use broomie_core::daemon::GUI_DAEMON_CHILD_ARG;
 #[cfg(feature = "rune-ui")]
-use broomie_core::daemon::{ClientKind, connect_or_fallback, init_startup_exe};
+use broomie_core::daemon::{
+    BROOMIE_DAEMON_CHILD_ENV, DaemonServer, DaemonServerConfig, connect_gui_or_fallback,
+    init_startup_exe, resolve_daemon_endpoint,
+};
 #[cfg(feature = "rune-ui")]
 use broomie_core::platform::StandardPaths;
 #[cfg(feature = "rune-ui")]
@@ -40,6 +45,7 @@ where
 enum StartupDispatch {
     Normal,
     PostUpdateHandoff,
+    DaemonChild(Result<Option<u64>, String>),
     StagedUpdateTrampoline(Result<PathBuf, String>),
 }
 
@@ -63,6 +69,19 @@ where
     let mut manifest_path: Option<PathBuf> = None;
     let mut iter = args.into_iter();
     let _exe = iter.next();
+    let mut iter = iter.peekable();
+    #[cfg(any(feature = "rune-ui", test))]
+    if iter
+        .peek()
+        .is_some_and(|arg| arg.as_ref() == GUI_DAEMON_CHILD_ARG)
+    {
+        let _flag = iter.next();
+        let idle_timeout = iter.next().and_then(|arg| arg.as_ref().parse::<u64>().ok());
+        return StartupDispatch::DaemonChild(match (idle_timeout, iter.next()) {
+            (Some(secs), None) => Ok((secs != 0).then_some(secs)),
+            _ => Err("invalid internal daemon startup arguments".to_owned()),
+        });
+    }
 
     while let Some(arg) = iter.next() {
         let s = arg.as_ref();
@@ -202,7 +221,7 @@ fn init_tracing(paths: Option<&StandardPaths>) {
 
 #[cfg(feature = "rune-ui")]
 async fn connect_gui_backend(standalone: bool) -> Arc<dyn CoreBackend> {
-    match connect_or_fallback(standalone, ClientKind::Gui).await {
+    match connect_gui_or_fallback(standalone).await {
         Ok(backend) => backend,
         Err(err) => {
             tracing::warn!(
@@ -221,9 +240,42 @@ async fn connect_gui_backend(standalone: bool) -> Arc<dyn CoreBackend> {
 }
 
 #[cfg(feature = "rune-ui")]
+fn run_gui_daemon_child(idle_timeout_secs: Option<u64>) -> Result<(), broomie_core::BroomieError> {
+    init_startup_exe();
+    init_process_session("daemon");
+    let paths = StandardPaths::resolve()?;
+    init_tracing(Some(&paths));
+    let config = DaemonServerConfig {
+        endpoint: resolve_daemon_endpoint(&paths)?,
+        idle_timeout_secs,
+        embed_sentinel: false,
+        headless: false,
+    };
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(DaemonServer::run(config))
+}
+
+#[cfg(feature = "rune-ui")]
 fn main() {
     let startup_dispatch = classify_startup_args(std::env::args());
     match &startup_dispatch {
+        StartupDispatch::DaemonChild(Ok(idle_timeout_secs)) => {
+            if std::env::var(BROOMIE_DAEMON_CHILD_ENV).as_deref() != Ok("1") {
+                eprintln!("broomie-gui daemon mode is internal");
+                std::process::exit(2);
+            }
+            if let Err(err) = run_gui_daemon_child(*idle_timeout_secs) {
+                eprintln!("broomie-gui daemon failed: {err}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        StartupDispatch::DaemonChild(Err(err)) => {
+            eprintln!("broomie-gui: {err}");
+            std::process::exit(2);
+        }
         StartupDispatch::StagedUpdateTrampoline(Ok(manifest_path)) => {
             match broomie_core::update_handoff::run_staged_update_trampoline(manifest_path) {
                 Ok(outcome) => {
@@ -319,6 +371,29 @@ mod tests {
         assert!(!is_standalone_requested(["broomie-gui"]));
         assert!(is_standalone_requested(["broomie-gui", "--standalone"]));
         assert!(!is_standalone_requested(["broomie-gui", "--other"]));
+    }
+
+    #[test]
+    fn daemon_child_arguments_require_an_exact_invocation() {
+        let flag = broomie_core::daemon::GUI_DAEMON_CHILD_ARG;
+        assert_eq!(
+            classify_startup_args(["broomie-gui", flag, "7"]),
+            StartupDispatch::DaemonChild(Ok(Some(7)))
+        );
+        assert_eq!(
+            classify_startup_args(["broomie-gui", flag, "0"]),
+            StartupDispatch::DaemonChild(Ok(None))
+        );
+        for args in [
+            vec!["broomie-gui", flag],
+            vec!["broomie-gui", flag, "-1"],
+            vec!["broomie-gui", flag, "7", "--standalone"],
+        ] {
+            assert!(matches!(
+                classify_startup_args(args),
+                StartupDispatch::DaemonChild(Err(_))
+            ));
+        }
     }
 
     #[test]

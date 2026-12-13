@@ -377,12 +377,13 @@ fn recovery_core_commands_and_events_serde_roundtrip() -> TestResult {
             }],
         },
         CoreEvent::SnapshotsReady(vec![SnapshotInfo {
-            id: "snap:1".to_string(),
-            provider: SnapshotProvider::Snapper,
-            name: "s1".to_string(),
+            id: "apfs:/System/Volumes/Data:com.apple.TimeMachine.2026-12-03-140000.local"
+                .to_string(),
+            provider: SnapshotProvider::ApfsTimeMachine,
+            name: "com.apple.TimeMachine.2026-12-03-140000.local".to_string(),
             created_at: Some(now),
-            root_path: PathBuf::from("/.snapshots/1/snapshot"),
-            volume: "/".to_string(),
+            root_path: PathBuf::new(),
+            volume: "/System/Volumes/Data".to_string(),
             description: None,
             is_read_only: true,
         }]),

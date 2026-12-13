@@ -1531,7 +1531,6 @@ impl GuiState {
             }
             CoreEvent::UpdateCheckReady(res) => {
                 self.update_checking = false;
-                self.update_silent_auto_check = false;
                 let prev_latest = self
                     .update_check
                     .as_ref()
@@ -1804,7 +1803,14 @@ impl GuiState {
                     .as_ref()
                     .is_none_or(|sid| !snaps.iter().any(|s| &s.id == sid))
                 {
-                    self.recovery.selected_snapshot_id = snaps.first().map(|s| s.id.clone());
+                    self.recovery
+                        .select_snapshot_root(snaps.first().map(|s| s.id.clone()));
+                    if matches!(
+                        self.selected_recovery_inspector_target,
+                        Some(RecoveryInspectorTarget::Snapshot(_))
+                    ) {
+                        self.selected_recovery_inspector_target = None;
+                    }
                 }
                 self.recovery.snapshots = snaps;
                 self.busy = false;

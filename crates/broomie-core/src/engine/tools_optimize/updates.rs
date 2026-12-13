@@ -31,6 +31,7 @@ impl RealCoreBackend {
         force: bool,
         current_version: Option<String>,
         events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
     ) -> Result<(), BroomieError> {
         let paths = self.paths.clone();
         let profile = self.profile.clone();
@@ -38,8 +39,9 @@ impl RealCoreBackend {
         let effective_version = current_version
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+        let cancel_bg = cancel.clone();
         let result = tokio::task::spawn_blocking(move || {
-            crate::update::check_github_release_cached_for_channel(
+            crate::update::check_github_release_cached_for_channel_cancellable(
                 &paths,
                 &repo,
                 &effective_version,
@@ -47,11 +49,15 @@ impl RealCoreBackend {
                 target_package,
                 channel,
                 force,
+                &cancel_bg,
             )
         })
         .await
-        .map_err(|e| BroomieError::Other(format!("update check join error: {e}")))??;
-        Self::emit(&events, CoreEvent::UpdateCheckReady(Box::new(result))).await;
+        .map_err(|e| BroomieError::Other(format!("update check join error: {e}")))?;
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        Self::emit(&events, CoreEvent::UpdateCheckReady(Box::new(result?))).await;
         Ok(())
     }
 

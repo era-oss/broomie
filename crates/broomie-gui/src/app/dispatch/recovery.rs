@@ -916,7 +916,12 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
             s.maybe_auto_fetch_recovery_details();
         }
         GuiAction::RefreshRecoverySnapshots => {
-            let _ = s.try_spawn_scan_cmd(TaskSlot::RecoveryMeta, CoreCommand::ListSnapshots, true);
+            if s.try_spawn_scan_cmd(TaskSlot::RecoveryMeta, CoreCommand::ListSnapshots, true)
+                == SpawnOutcome::Spawned
+            {
+                // A refresh is an explicit retry of a failed first browse (e.g. after granting FDA).
+                s.last_auto_fetched_snapshot = None;
+            }
         }
         GuiAction::SelectRecoverySnapshot(snapshot_id) => {
             s.last_auto_fetched_snapshot = Some(snapshot_id.clone());

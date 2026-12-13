@@ -26,10 +26,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust toolchain with llvm-tools
+      - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          components: llvm-tools-preview
+
+      - name: Install llvm-tools for the workspace toolchain
+        run: rustup component add llvm-tools-preview
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
@@ -50,7 +51,7 @@ jobs:
       - name: Install cargo-llvm-cov and cargo-nextest
         uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
-          tool: cargo-llvm-cov,cargo-nextest
+          tool: cargo-llvm-cov,cargo-nextest@0.9.152
 
       - name: Generate LCOV coverage report
         run: |

@@ -22,7 +22,7 @@ use crate::daemon::protocol::{
 use crate::daemon::transport::ensure_secure_socket_dir;
 use crate::daemon::transport::{
     DaemonEndpoint, DaemonLock, DaemonStream, connect_stream, remove_stale_socket_if_dead,
-    resolve_daemon_endpoint, spawn_detached_daemon,
+    resolve_daemon_endpoint, spawn_detached_daemon, spawn_detached_gui_daemon,
 };
 use crate::daemon::{
     BROOMIE_DAEMON_CHILD_ENV, BROOMIE_NO_DAEMON_ENV, DEFAULT_DAEMON_IDLE_TIMEOUT_SECS, build_id,
@@ -2690,6 +2690,8 @@ fn classify_command_error(error: Option<String>) -> BroomieError {
         BroomieError::Cancelled
     } else if let Some(rest) = msg.strip_prefix("elevation authentication failed: ") {
         BroomieError::ElevationAuthFailed(rest.to_string())
+    } else if let Some(rest) = msg.strip_prefix("update check unavailable: ") {
+        BroomieError::UpdateCheckUnavailable(rest.to_string())
     } else {
         BroomieError::Other(msg)
     }
@@ -3539,6 +3541,22 @@ pub async fn connect_or_fallback(
     standalone: bool,
     client_kind: ClientKind,
 ) -> Result<Arc<dyn CoreBackend>, BroomieError> {
+    connect_or_fallback_impl(standalone, client_kind, false).await
+}
+
+/// Connects the desktop GUI even when installed without the separate CLI binary.
+/// Call only from an executable implementing the internal GUI daemon entrypoint.
+pub async fn connect_gui_or_fallback(
+    standalone: bool,
+) -> Result<Arc<dyn CoreBackend>, BroomieError> {
+    connect_or_fallback_impl(standalone, ClientKind::Gui, true).await
+}
+
+async fn connect_or_fallback_impl(
+    standalone: bool,
+    client_kind: ClientKind,
+    allow_gui_daemon: bool,
+) -> Result<Arc<dyn CoreBackend>, BroomieError> {
     if standalone
         || env_flag_enabled(BROOMIE_NO_DAEMON_ENV)
         || env_flag_enabled(BROOMIE_DAEMON_CHILD_ENV)
@@ -3578,7 +3596,12 @@ pub async fn connect_or_fallback(
         connect_timeout: Duration::from_secs(3),
     };
 
-    let spawner = make_default_spawner(&client_cfg);
+    let spawner: SharedDaemonSpawner = if allow_gui_daemon {
+        let current = startup_exe();
+        Arc::new(move |endpoint| spawn_detached_gui_daemon(&current, endpoint, idle_timeout_secs))
+    } else {
+        make_default_spawner(&client_cfg)
+    };
     match connect_or_spawn_with_policy(client_cfg, build_id(), true, Some(spawner)).await {
         Ok(backend) => Ok(Arc::new(backend)),
         Err(err) => {
@@ -3723,6 +3746,19 @@ mod tests {
     use super::*;
     use broomie_recovery::{AuditUndoSession, TrashItem, TrashPermissionNotice};
     use chrono::Utc;
+
+    #[test]
+    fn daemon_command_done_preserves_update_check_unavailability() {
+        let failure = BroomieError::UpdateCheckUnavailable("DNS resolution failed".to_string());
+        assert!(matches!(
+            classify_command_error(Some(failure.to_string())),
+            BroomieError::UpdateCheckUnavailable(reason) if reason == "DNS resolution failed"
+        ));
+        assert!(matches!(
+            classify_command_error(Some("failed to verify update signature".to_string())),
+            BroomieError::Other(_)
+        ));
+    }
 
     #[test]
     fn merge_tcc_fallback_events_preserves_daemon_audit_sessions_when_local_empty() {

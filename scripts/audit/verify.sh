@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Single source of truth for the local pre-commit/pre-push gate, matching .github/workflows/ci.yml
-# step for step. `mise run verify` runs the same script, so hooks and CI cannot drift.
+# Local pre-commit/pre-push gate used by `mise run verify`. CI calls the shared gate scripts
+# and exercises the native platform and packaging matrix.
 #
-# Every failure is fatal: a gate that cannot run here prints a loud SKIP line and exits 77.
+# A failure is fatal. An incomplete run reports the missing gates and exits 77.
 #
 # A developer shell that exports NO_COLOR (or FORCE_COLOR) would change theme palettes the
 # TUI tests assert on; CI never sets them, so neutralise them here for identical results.
@@ -57,6 +57,9 @@ fi
 step 'lockfiles (cargo --locked input is current)'
 run_gate scripts/audit/lockfile_check.sh
 
+step 'GitHub Actions workflows'
+run_gate scripts/audit/workflow_check.sh
+
 step 'typos'
 if have typos; then
   typos
@@ -65,9 +68,9 @@ else
 fi
 
 step 'clippy (workspace, headless GUI, fuzz)'
-cargo clippy --workspace --all-targets -- -D warnings
-cargo clippy -p broomie-gui --no-default-features --all-targets -- -D warnings
-cargo clippy --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked -p broomie-gui --no-default-features --all-targets -- -D warnings
+cargo clippy --locked --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
 
 step 'build (workspace + headless GUI)'
 cargo build --workspace --locked
@@ -125,8 +128,9 @@ fi
 
 if [ "$skipped" -gt 0 ]; then
   echo
-  echo "verify passed with ${skipped} gate(s) skipped on this host; CI runs the full set." >&2
+  echo "verify incomplete: ${skipped} gate(s) skipped on this host; CI runs the full set." >&2
+  exit 77
 else
   echo
-  echo "verify passed: every CI gate ran locally."
+  echo "verify passed: all requested local gates ran."
 fi

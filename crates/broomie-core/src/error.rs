@@ -112,6 +112,10 @@ pub enum BroomieError {
     #[error("command `{program}` failed: {reason}")]
     CommandFailed { program: String, reason: String },
 
+    /// GitHub release metadata could not be checked because DNS or the network was unavailable.
+    #[error("update check unavailable: {0}")]
+    UpdateCheckUnavailable(String),
+
     /// Privilege elevation authentication failed (e.g. incorrect sudo password).
     #[error("elevation authentication failed: {0}")]
     #[diagnostic(code(broomie::elevation::auth_failed))]

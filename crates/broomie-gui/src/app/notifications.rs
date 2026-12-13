@@ -189,7 +189,6 @@ mod tests {
             field_menu: None,
             last_live_poll: Instant::now(),
             last_tray_poll: Instant::now(),
-            last_auto_update_check: Instant::now(),
             last_auto_fetched_snapshot: None,
             last_auto_fetched_source: None,
             force_update_detaching_gen: None,

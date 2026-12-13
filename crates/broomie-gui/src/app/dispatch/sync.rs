@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use broomie_core::{BreadcrumbKind, DeletionMode, record_breadcrumb};
 use broomie_i18n::{format_number, tr, tr_fmt, tr_plural_fmt};
 
@@ -1513,9 +1511,7 @@ pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiA
             }
         }
         GuiAction::SelectRecoverySnapshot(id) => {
-            gui.recovery.selected_snapshot_id = Some(id.clone());
-            gui.recovery.snapshot_rel_path = PathBuf::new();
-            gui.recovery.selected_snapshot_paths.clear();
+            gui.recovery.select_snapshot_root(Some(id.clone()));
             gui.selected_recovery_inspector_target =
                 Some(RecoveryInspectorTarget::Snapshot(id.clone()));
         }
