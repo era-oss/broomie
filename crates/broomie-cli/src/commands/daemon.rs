@@ -28,6 +28,9 @@ use crate::output::{
     format_bytes, format_number, pad_display, write_json, write_json_line,
 };
 
+#[cfg(windows)]
+const DAEMON_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(not(windows))]
 const DAEMON_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
