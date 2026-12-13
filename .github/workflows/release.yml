@@ -52,6 +52,8 @@ jobs:
           MACOS_SELF_SIGNED_CERT_PASSWORD: ${{ secrets.MACOS_SELF_SIGNED_CERT_PASSWORD }}
           MACOS_SELF_SIGNED_IDENTITY: ${{ secrets.MACOS_SELF_SIGNED_IDENTITY }}
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          BROOMIE_RELEASE_MINISIGN_PUBKEY: ${{ vars.BROOMIE_RELEASE_MINISIGN_PUBKEY }}
         run: bash scripts/release/check_signing_credentials.sh
 
       - name: Install cargo-dist (SHA-256 verified)
@@ -166,6 +168,7 @@ jobs:
         shell: pwsh
         env:
           BROOMIE_SIGNING_POLICY: ${{ vars.BROOMIE_SIGNING_POLICY }}
+          BROOMIE_RELEASE_MINISIGN_PUBKEY: ${{ vars.BROOMIE_RELEASE_MINISIGN_PUBKEY }}
           WINDOWS_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
           WINDOWS_SIGN_PASSWORD: ${{ secrets.WINDOWS_SIGN_PASSWORD }}
         run: |
@@ -177,6 +180,8 @@ jobs:
             -SignBinariesOnly
 
       - name: Build artifacts
+        env:
+          BROOMIE_RELEASE_MINISIGN_PUBKEY: ${{ vars.BROOMIE_RELEASE_MINISIGN_PUBKEY }}
         run: dist build --artifacts=local --target=${{ matrix.target }} --tag=${{ needs.plan.outputs.tag }}
 
       - name: Build and archive opt-in broomie-helper (Unix)
@@ -626,6 +631,8 @@ jobs:
           )
 
       - name: Consolidate SHA-256 checksums for attestation and signing
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
         run: |
           set -euo pipefail
           (
@@ -635,9 +642,34 @@ jobs:
               ! -name '*.sha256' \
               ! -name '*.asc' \
               ! -name '*.cosign.bundle' \
+              ! -name '*.minisig' \
+              ! -name '*.minisign.pub' \
               ! -name 'sha256.sum' \
               ! -name 'msi-product-code-*.txt' \
               -printf '%f\n' | sort | xargs sha256sum > sha256.sum
+
+            for pattern in \
+              "broomie-gui-${TAG}-aarch64-apple-darwin.dmg" \
+              "broomie-gui-${TAG}-x86_64-apple-darwin.dmg" \
+              "broomie-gui-${TAG}-aarch64-unknown-linux-gnu.AppImage" \
+              "broomie-gui-${TAG}-x86_64-unknown-linux-gnu.AppImage" \
+              "broomie-gui-aarch64-pc-windows-msvc.msi" \
+              "broomie-gui-x86_64-pc-windows-msvc.msi" \
+              "broomie-cli-aarch64-apple-darwin.tar.xz" \
+              "broomie-cli-x86_64-apple-darwin.tar.xz" \
+              "broomie-cli-aarch64-unknown-linux-gnu.tar.xz" \
+              "broomie-cli-x86_64-unknown-linux-gnu.tar.xz" \
+              "broomie-cli-aarch64-pc-windows-msvc.zip" \
+              "broomie-cli-x86_64-pc-windows-msvc.zip" \
+              "broomie-gui-aarch64-pc-windows-msvc.zip" \
+              "broomie-gui-x86_64-pc-windows-msvc.zip"
+            do
+              if ! grep -Fq "  ${pattern}" sha256.sum; then
+                echo "error: consolidated sha256.sum is missing required release artifact '${pattern}'" >&2
+                cat sha256.sum >&2
+                exit 1
+              fi
+            done
           )
 
       - name: Attest SLSA Build Provenance
@@ -690,7 +722,7 @@ jobs:
           for f in target/distrib/*; do
             [ -f "$f" ] || continue
             case "$f" in
-              *.sha256|*.asc|*.cosign.bundle|*/msi-product-code-*.txt)
+              *.sha256|*.asc|*.cosign.bundle|*.minisig|*.minisign.pub|*/msi-product-code-*.txt)
                 continue
                 ;;
             esac
@@ -703,6 +735,72 @@ jobs:
 
             gpg --batch --yes --armor --detach-sign "${PASS_ARGS[@]}" --local-user "$KEY_FINGERPRINT" --output "${f}.asc" "$f"
           done
+
+      - name: Sign checksum manifest with Minisign
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          BROOMIE_SIGNING_POLICY: ${{ vars.BROOMIE_SIGNING_POLICY }}
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+          BROOMIE_RELEASE_MINISIGN_PUBKEY: ${{ vars.BROOMIE_RELEASE_MINISIGN_PUBKEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MINISIGN_SECRET_KEY:-}" ]; then
+            if [ "${BROOMIE_SIGNING_POLICY:-}" = "required" ]; then
+              echo "error: BROOMIE_SIGNING_POLICY=required but MINISIGN_SECRET_KEY is unset; refusing to publish unsigned sha256.sum." >&2
+              exit 1
+            fi
+            echo "warning: MINISIGN_SECRET_KEY unset; publishing artifacts without sha256.sum.minisig (BROOMIE_SIGNING_POLICY is not 'required'). In-app self-update will refuse unsigned releases." >&2
+            exit 0
+          fi
+
+          if ! command -v minisign >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends minisign
+          fi
+
+          MINISIGN_HOME="$(mktemp -d)"
+          chmod 700 "$MINISIGN_HOME"
+          trap 'rm -rf "$MINISIGN_HOME"' EXIT
+
+          KEY_FILE="$MINISIGN_HOME/release.key"
+          if [[ "$MINISIGN_SECRET_KEY" == "untrusted comment:"* ]]; then
+            printf '%s\n' "$MINISIGN_SECRET_KEY" > "$KEY_FILE"
+          else
+            printf '%s' "$MINISIGN_SECRET_KEY" | tr -d '[:space:]' | base64 --decode > "$KEY_FILE"
+          fi
+          chmod 600 "$KEY_FILE"
+
+          PASS_FILE="$MINISIGN_HOME/pass"
+          chmod 600 "$PASS_FILE"
+          if [ -n "${MINISIGN_PASSWORD:-}" ]; then
+            printf '%s\n' "$MINISIGN_PASSWORD" > "$PASS_FILE"
+          else
+            printf '\n' > "$PASS_FILE"
+          fi
+
+          minisign -S -s "$KEY_FILE" \
+            -m target/distrib/sha256.sum \
+            -x target/distrib/sha256.sum.minisig \
+            -t "broomie ${TAG} sha256.sum" < "$PASS_FILE"
+
+          if [ ! -s target/distrib/sha256.sum.minisig ]; then
+            echo "error: failed to produce target/distrib/sha256.sum.minisig" >&2
+            exit 1
+          fi
+
+          EXPECTED_PUBKEY="$(printf '%s\n' "${BROOMIE_RELEASE_MINISIGN_PUBKEY:-}" | grep -v '^untrusted comment:' | tr -d '[:space:]' || true)"
+          if [ -z "$EXPECTED_PUBKEY" ]; then
+            EXPECTED_PUBKEY="$(python3 -c 'import pathlib, re; src = pathlib.Path("crates/broomie-core/src/update_sig.rs").read_text(encoding="utf-8"); m = re.search(r"DEFAULT_RELEASE_MINISIGN_PUBKEY[^=]*=\s*concat!\(\s*\"([^\"]+)\"\s*,\s*\"([^\"]+)\"\s*\)", src, re.S); print(m.group(1) + m.group(2) if m else "")')"
+          fi
+          if [ -z "$EXPECTED_PUBKEY" ]; then
+            echo "error: failed to resolve release Minisign public key for verification" >&2
+            exit 1
+          fi
+
+          PUB_FILE="target/distrib/broomie-release-signing-key.minisign.pub"
+          printf 'untrusted comment: minisign public key\n%s\n' "$EXPECTED_PUBKEY" > "$PUB_FILE"
+          minisign -V -p "$PUB_FILE" -m target/distrib/sha256.sum -x target/distrib/sha256.sum.minisig
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -763,7 +861,7 @@ jobs:
           - **Linux (`.deb` / `.rpm` / `.AppImage`)**: Install distribution `.deb` or `.rpm` packages, or download `broomie-gui-<tag>-<target>.AppImage` (`chmod +x`).
           - **macOS (`.dmg`)**: Open `broomie-gui-<tag>-<target>.dmg` and drag `Broomie.app` into `Applications`. With `BROOMIE_SIGNING_POLICY=required` the bundle carries a stable Developer ID Designated Requirement that preserves TCC/Full Disk Access across updates; unsigned builds are ad-hoc signed, so macOS prompts on first launch and Full Disk Access must be re-granted after each update.
           - **Windows (`.msi` / `.zip` — `x64` & `arm64`)**: Run `broomie-gui-*.msi` (Authenticode-signed, installs `BroomieHelper` on-demand service and GPL-3.0 EULA) or `broomie-gui-installer.ps1`.
-          - **Verification**: Verify SHA-256 (`sha256sum -c sha256.sum`), GPG (`gpg --import broomie-release-signing-key.asc && gpg --verify <artifact>.asc <artifact>`), Cosign (`cosign verify-blob --bundle <artifact>.cosign.bundle ... <artifact>`), and SLSA provenance (`gh attestation verify <artifact> -R era-oss/broomie`).
+          - **Verification**: Verify SHA-256 (`sha256sum -c sha256.sum`), Minisign (`minisign -Vm sha256.sum -p broomie-release-signing-key.minisign.pub` — verified fail-closed by `broomie update` and GUI self-update), GPG (`gpg --import broomie-release-signing-key.asc && gpg --verify <artifact>.asc <artifact>`), Cosign (`cosign verify-blob --bundle <artifact>.cosign.bundle ... <artifact>`), and SLSA provenance (`gh attestation verify <artifact> -R era-oss/broomie`).
           EOF
           cat release-notes.md
 

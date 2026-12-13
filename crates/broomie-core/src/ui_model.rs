@@ -132,6 +132,14 @@ pub enum ElevationTarget {
         mode: DeletionMode,
         allow_permanent_for_elevated: bool,
     },
+    UninstallApp {
+        app_identifier: String,
+        remnants_only: bool,
+        mode: DeletionMode,
+        keep_data: bool,
+        selected_remnant_paths: Option<Vec<PathBuf>>,
+        allow_permanent_for_elevated: bool,
+    },
     Optimize(Box<OptimizationRecommendation>),
     TouchId {
         enabled: bool,

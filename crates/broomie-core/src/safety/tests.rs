@@ -2219,3 +2219,20 @@ fn m4_cli_allowlist_validates_crictl_k3s_incus_xcrun_and_rejects_rm() {
         .is_err()
     );
 }
+
+#[cfg(feature = "mutating-engine")]
+#[test]
+fn trash_permission_denied_unknown_error_is_classified_with_guidance() {
+    let err = trash::Error::Unknown {
+        description: "While deleting '\"/Users/alice/Library/Caches/TeamViewer Host\"', trashItemAtURL failed: “TeamViewer Host” couldn’t be moved to the trash because you don’t have permission to access it.".to_string(),
+    };
+    assert!(
+        super::executor::is_permission_denied_trash_err(&err),
+        "macOS trashItemAtURL Unknown permission failure must classify as permission denied"
+    );
+    let formatted = super::executor::format_trash_permission_error(&err);
+    assert!(
+        formatted.contains("administrator privileges") || formatted.contains("Full Disk Access"),
+        "expected actionable permission guidance, got: {formatted}"
+    );
+}

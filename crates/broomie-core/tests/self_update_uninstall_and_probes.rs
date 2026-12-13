@@ -278,6 +278,8 @@ async fn mock_core_backend_emits_orphan_outdated_hw_net_events_and_respects_keep
             mode: DeletionMode::DryRun,
             keep_data: true,
             selected_remnant_paths: None,
+            credential: Default::default(),
+            allow_permanent_for_elevated: false,
         },
     )
     .await;
@@ -403,6 +405,8 @@ async fn real_core_backend_handles_orphan_outdated_hw_net_read_only_and_keep_dat
             mode: DeletionMode::Permanent,
             keep_data: true,
             selected_remnant_paths: None,
+            credential: Default::default(),
+            allow_permanent_for_elevated: false,
         },
     )
     .await;
@@ -499,6 +503,8 @@ async fn scan_app_leftovers_and_selective_uninstall_deletes_only_checked_paths()
             mode: DeletionMode::Permanent,
             keep_data: false,
             selected_remnant_paths: Some(vec![cache_dir.clone()]),
+            credential: Default::default(),
+            allow_permanent_for_elevated: false,
         },
     )
     .await;

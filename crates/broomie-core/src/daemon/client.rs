@@ -835,14 +835,25 @@ impl DaemonSessionManager {
                 Ok(ConnectionAction::Connected(conn))
             }
             Err(err) => {
-                tracing::warn!(
-                    last_daemon_pid = self.last_daemon_pid.load(Ordering::Relaxed),
-                    transport = ipc_transport_label(),
-                    os_errno = extract_io_os_errno(&err),
-                    error_code = "IPC_RECONNECT",
-                    %err,
-                    "daemon IPC reconnect attempt failed"
-                );
+                if self.policy.allow_local_fallback
+                    && matches!(err, BroomieError::DaemonBuildMismatch { .. })
+                {
+                    tracing::debug!(
+                        last_daemon_pid = self.last_daemon_pid.load(Ordering::Relaxed),
+                        transport = ipc_transport_label(),
+                        %err,
+                        "daemon IPC reconnect deferred to local fallback on build/schema mismatch"
+                    );
+                } else {
+                    tracing::warn!(
+                        last_daemon_pid = self.last_daemon_pid.load(Ordering::Relaxed),
+                        transport = ipc_transport_label(),
+                        os_errno = extract_io_os_errno(&err),
+                        error_code = "IPC_RECONNECT",
+                        %err,
+                        "daemon IPC reconnect attempt failed"
+                    );
+                }
                 if let Ok(mut t) = self.throttle.lock() {
                     t.record_failure(Instant::now(), &err);
                 }
@@ -3442,14 +3453,6 @@ async fn try_connect_checked_raw(
     let active_jobs = raw.active_jobs;
     let active_mutating_tasks = raw.active_mutating_tasks;
     let welcome = raw.snapshot.clone();
-    let backend = DaemonCoreBackend::from_raw_handshake(
-        raw,
-        RecoveryPolicy::existing(
-            &config.endpoint,
-            config.client_kind,
-            expected_build_id.to_string(),
-        ),
-    );
 
     let daemon_has_newer_schema =
         daemon_reports_newer_schema(&welcome.binary_version, welcome.storage_schema_version);
@@ -3458,6 +3461,7 @@ async fn try_connect_checked_raw(
     let daemon_has_newer_protocol = protocol_version > DAEMON_PROTOCOL_VERSION;
 
     if daemon_has_newer_schema || daemon_is_newer_version || daemon_has_newer_protocol {
+        drop(raw);
         tracing::warn!(
             running_build_id = %welcome.build_id,
             running_version = %welcome.binary_version,
@@ -3478,6 +3482,14 @@ async fn try_connect_checked_raw(
     }
 
     if active_jobs == 0 && active_mutating_tasks == 0 {
+        let backend = DaemonCoreBackend::from_raw_handshake(
+            raw,
+            RecoveryPolicy::existing(
+                &config.endpoint,
+                config.client_kind,
+                expected_build_id.to_string(),
+            ),
+        );
         tracing::info!(
             running_build_id = %welcome.build_id,
             running_version = %welcome.binary_version,
@@ -3507,6 +3519,8 @@ async fn try_connect_checked_raw(
                 return Ok(ConnectChecked::ReplacedOldDaemon);
             }
         }
+    } else {
+        drop(raw);
     }
 
     tracing::warn!(
@@ -3605,14 +3619,23 @@ async fn connect_or_fallback_impl(
     match connect_or_spawn_with_policy(client_cfg, build_id(), true, Some(spawner)).await {
         Ok(backend) => Ok(Arc::new(backend)),
         Err(err) => {
-            tracing::warn!(
-                transport = ipc_transport_label(),
-                ?client_kind,
-                os_errno = extract_io_os_errno(&err),
-                error_code = "DAEMON_FALLBACK",
-                %err,
-                "daemon unavailable; falling back to local standalone backend"
-            );
+            if matches!(err, BroomieError::DaemonBuildMismatch { .. }) {
+                tracing::debug!(
+                    transport = ipc_transport_label(),
+                    ?client_kind,
+                    %err,
+                    "using local standalone backend due to daemon build/schema mismatch"
+                );
+            } else {
+                tracing::warn!(
+                    transport = ipc_transport_label(),
+                    ?client_kind,
+                    os_errno = extract_io_os_errno(&err),
+                    error_code = "DAEMON_FALLBACK",
+                    %err,
+                    "daemon unavailable; falling back to local standalone backend"
+                );
+            }
             Ok(Arc::new(RealCoreBackend::new_with_paths(paths)?))
         }
     }

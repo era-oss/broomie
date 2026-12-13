@@ -1458,6 +1458,7 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
             | GuiAction::RequestCleanCollectorBasket
             | GuiAction::RequestCleanHiddenSpaceInsight(_)
             | GuiAction::RequestElevateItem(_)
+            | GuiAction::RequestUninstallApp
             | GuiAction::RequestApplySlimSelected
             | GuiAction::RequestApplyOptimization(_)
             | GuiAction::RunTouchId { dry_run: false, .. }
@@ -1499,18 +1500,20 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
         let _ = route_step!(system::try_dispatch_live(s, tx, a));
     }
 
-    let has_elevated_confirm = s.gui.confirm_modal.as_ref().is_some_and(|m| {
-        m.action
-            .requires_elevation(&s.gui.profile, &s.gui.slim_candidates)
-    }) || s.gui.pending_opt_confirm.as_ref().is_some_and(|rec| {
-        matches!(
-            rec.action,
-            OptimizationAction::Command {
-                requires_elevation: Some(_),
-                ..
-            }
-        )
-    });
+    let has_elevated_confirm = s
+        .gui
+        .confirm_modal
+        .as_ref()
+        .is_some_and(|m| s.gui.confirm_action_requires_elevation(&m.action))
+        || s.gui.pending_opt_confirm.as_ref().is_some_and(|rec| {
+            matches!(
+                rec.action,
+                OptimizationAction::Command {
+                    requires_elevation: Some(_),
+                    ..
+                }
+            )
+        });
     if probe_due_to_pref || (probe_due_to_modal_open && has_elevated_confirm) {
         spawn_elevation_status_probe(s);
     }

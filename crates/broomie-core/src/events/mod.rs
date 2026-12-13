@@ -229,6 +229,10 @@ pub enum CoreCommand {
         keep_data: bool,
         #[serde(default)]
         selected_remnant_paths: Option<Vec<PathBuf>>,
+        #[serde(skip)]
+        credential: ElevationCredential,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        allow_permanent_for_elevated: bool,
     },
     ScanOrphanedAppData,
     ScanOutdatedPackages,

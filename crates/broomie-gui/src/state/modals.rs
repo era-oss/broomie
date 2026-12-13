@@ -959,9 +959,10 @@ impl GuiElevationPrompt {
     /// (for example headless Linux with `sudo` only and no `pkexec` GUI helper).
     pub fn native_prompt_requires_tty(&self, profile: &PlatformProfile) -> bool {
         match &self.target {
-            ElevationTarget::CleanBatch { elevated_items, .. } => {
-                elevated_items.iter().any(|(_, plan)| plan.requires_tty)
-            }
+            ElevationTarget::CleanBatch { .. } | ElevationTarget::UninstallApp { .. } => self
+                .elevated_items
+                .iter()
+                .any(|(_, plan)| plan.requires_tty),
             ElevationTarget::Optimize(rec) => match &rec.action {
                 OptimizationAction::Command {
                     requires_elevation: Some(plan),

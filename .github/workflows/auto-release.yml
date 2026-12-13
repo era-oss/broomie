@@ -122,6 +122,8 @@ jobs:
           MACOS_SELF_SIGNED_CERT_PASSWORD: ${{ secrets.MACOS_SELF_SIGNED_CERT_PASSWORD }}
           MACOS_SELF_SIGNED_IDENTITY: ${{ secrets.MACOS_SELF_SIGNED_IDENTITY }}
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          BROOMIE_RELEASE_MINISIGN_PUBKEY: ${{ vars.BROOMIE_RELEASE_MINISIGN_PUBKEY }}
         run: bash scripts/release/check_signing_credentials.sh
 
       - name: Dry-run preview

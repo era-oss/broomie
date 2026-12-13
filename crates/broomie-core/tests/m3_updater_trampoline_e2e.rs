@@ -17,11 +17,12 @@ use broomie_core::platform::http::{HttpClientError, SsrfPolicy, execute as execu
 use broomie_core::update_install::build_update_http_options;
 use broomie_core::update_sig::sign_minisig_for_test;
 use broomie_core::{
-    ALLOWED_UPDATE_HOSTS, HandoffState, SelfUpdateRequest, StageUpdateRequest, TrampolineOptions,
-    UpdateChannel, UpdateCheckResult, UpdateInstallTarget, UpdateMethod, UpdatePackage,
-    confirm_post_update_boot, handoff_manifest_path, parse_github_releases_json_for_channel,
+    ALLOWED_UPDATE_HOSTS, HandoffState, ReleaseAsset, SelfUpdateRequest, StageUpdateRequest,
+    TrampolineOptions, UpdateChannel, UpdateCheckResult, UpdateInstallTarget, UpdateMethod,
+    UpdatePackage, confirm_post_update_boot, handoff_manifest_path,
+    parse_github_releases_json_for_channel, parse_sha256_checksum, plan_update_install,
     read_handoff_manifest, run_self_update_with_options, run_staged_update_trampoline_with_options,
-    stage_and_verify_update, verify_sha256sums_minisig,
+    sha256_hex, stage_and_verify_update, verify_sha256sums_minisig,
 };
 use tempfile::tempdir;
 use tokio_util::sync::CancellationToken;
@@ -192,6 +193,82 @@ fn bad_or_missing_minisig_signature_fails_closed_before_swap() {
     assert_eq!(
         std::fs::read(&target_exe).expect("read"),
         b"existing-binary"
+    );
+
+    // Release layout with unsigned per-asset `.dmg.sha256` + signed `sha256.sum` + `sha256.sum.minisig`:
+    // `plan_update_install` must select the signed `sha256.sum` + `sha256.sum.minisig` pair so
+    // macOS `.app` DMG verification succeeds rather than verifying `sha256.sum.minisig` against `.dmg.sha256`.
+    let dmg_name = "broomie-gui-v1.2.3-aarch64-apple-darwin.dmg";
+    let dmg_bytes = b"UDZO_FAKE_DMG_PAYLOAD";
+    let dmg_sha = sha256_hex(dmg_bytes);
+    let release_sums = format!(
+        "{dmg_sha}  {dmg_name}\n1111111111111111111111111111111111111111111111111111111111111111  broomie-cli-aarch64-apple-darwin.tar.xz\n"
+    );
+    let release_sig = sign_minisig_for_test(
+        &kp,
+        key_id,
+        release_sums.as_bytes(),
+        "broomie v1.2.3",
+        "timestamp:1760000001\tfile:sha256.sum",
+    );
+    let dmg_check = UpdateCheckResult {
+        current_version: "1.2.1".to_string(),
+        latest_version: "1.2.3".to_string(),
+        update_available: true,
+        release_url: "https://github.com/era-oss/broomie/releases/tag/v1.2.3".to_string(),
+        assets: vec![
+            ReleaseAsset {
+                name: dmg_name.to_string(),
+                url: format!(
+                    "https://github.com/era-oss/broomie/releases/download/v1.2.3/{dmg_name}"
+                ),
+                size: Some(dmg_bytes.len() as u64),
+            },
+            ReleaseAsset {
+                name: format!("{dmg_name}.sha256"),
+                url: format!(
+                    "https://github.com/era-oss/broomie/releases/download/v1.2.3/{dmg_name}.sha256"
+                ),
+                size: None,
+            },
+            ReleaseAsset {
+                name: "sha256.sum".to_string(),
+                url: "https://github.com/era-oss/broomie/releases/download/v1.2.3/sha256.sum"
+                    .to_string(),
+                size: None,
+            },
+            ReleaseAsset {
+                name: "sha256.sum.minisig".to_string(),
+                url:
+                    "https://github.com/era-oss/broomie/releases/download/v1.2.3/sha256.sum.minisig"
+                        .to_string(),
+                size: None,
+            },
+        ],
+        ..Default::default()
+    };
+    let mac_target = UpdateInstallTarget::MacAppBundle {
+        bundle: PathBuf::from("/Applications/Broomie.app"),
+        exe_name: "broomie-gui".to_string(),
+    };
+    let plan = plan_update_install(
+        &dmg_check,
+        &mac_target,
+        "aarch64-apple-darwin",
+        UpdatePackage::Gui,
+    )
+    .expect("plan mac dmg");
+    assert_eq!(plan.asset_name, dmg_name);
+    assert!(plan.sha256_url.ends_with("/sha256.sum"));
+    assert_eq!(
+        plan.minisig_url.as_deref(),
+        Some("https://github.com/era-oss/broomie/releases/download/v1.2.3/sha256.sum.minisig")
+    );
+    verify_sha256sums_minisig(release_sums.as_bytes(), &release_sig, Some(&pubkey))
+        .expect("signed sha256.sum verifies");
+    assert_eq!(
+        parse_sha256_checksum(&release_sums, &plan.asset_name).as_deref(),
+        Some(dmg_sha.as_str())
     );
 }
 

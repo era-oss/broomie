@@ -2331,11 +2331,32 @@ impl MockCoreBackend {
                 mode,
                 keep_data,
                 selected_remnant_paths,
+                credential,
+                allow_permanent_for_elevated,
             } => {
                 let matched_app = self.apps.iter().find(|a| {
                     a.identifier.eq_ignore_ascii_case(&app_identifier)
                         || a.name.eq_ignore_ascii_case(&app_identifier)
                 });
+                let app_item_opt = if !remnants_only {
+                    matched_app.and_then(|app| {
+                        crate::engine::app_uninstall_item_preview(app, &self.profile, &self.paths)
+                    })
+                } else {
+                    None
+                };
+                if mode != DeletionMode::DryRun
+                    && app_item_opt
+                        .as_ref()
+                        .is_some_and(|item| item.requires_elevation.is_some())
+                    && (mode != DeletionMode::Trash || allow_permanent_for_elevated)
+                    && let ElevationCredential::Password(ref pwd) = credential
+                    && let Some(msg) = self.validate_mock_elevation_password(pwd)
+                {
+                    RealCoreBackend::emit(&events, CoreEvent::ElevationAuthFailed(msg.clone()))
+                        .await;
+                    return Err(BroomieError::ElevationAuthFailed(msg));
+                }
                 let official_warning = matched_app
                     .and_then(|app| official_uninstaller_warning(&app.name, Some(&app.identifier)))
                     .or_else(|| {
@@ -2406,8 +2427,11 @@ impl MockCoreBackend {
                         .collect();
                     let mut freed_bytes = 0u64;
                     let mut outcomes = Vec::new();
+                    let mut failed_count = 0usize;
+                    let mut succeeded_count = 0usize;
                     for r in &matching {
                         freed_bytes = freed_bytes.saturating_add(r.size_bytes);
+                        succeeded_count += 1;
                         outcomes.push(CleanItemOutcome {
                             item_id: format!("remnant:{}", r.path.to_string_lossy()),
                             path: r.path.clone(),
@@ -2420,12 +2444,48 @@ impl MockCoreBackend {
                             error: None,
                         });
                     }
+                    if let Some(app_item) = app_item_opt {
+                        if app_item.requires_elevation.is_some()
+                            && self.profile.privilege == PrivilegeLevel::User
+                            && mode == DeletionMode::Trash
+                            && !allow_permanent_for_elevated
+                        {
+                            failed_count += 1;
+                            outcomes.push(CleanItemOutcome {
+                                item_id: app_item.id,
+                                path: app_item.path,
+                                size_bytes: app_item.size_bytes,
+                                outcome: "Failed".to_string(),
+                                error: Some(
+                                    "Refused elevated destructive command in Trash mode; elevated system items cannot move to OS Trash — re-run with Permanent or Shred deletion mode (or confirm permanent elevated removal)".to_string(),
+                                ),
+                            });
+                        } else {
+                            freed_bytes = freed_bytes.saturating_add(app_item.size_bytes);
+                            succeeded_count += 1;
+                            outcomes.push(CleanItemOutcome {
+                                item_id: app_item.id,
+                                path: app_item.path,
+                                size_bytes: app_item.size_bytes,
+                                outcome: if mode == DeletionMode::DryRun {
+                                    "DryRun".to_string()
+                                } else if app_item.requires_elevation.is_some()
+                                    || matches!(mode, DeletionMode::Permanent | DeletionMode::Shred)
+                                {
+                                    "Deleted".to_string()
+                                } else {
+                                    "Trashed".to_string()
+                                },
+                                error: None,
+                            });
+                        }
+                    }
                     let summary = CleanSummary {
                         session_id: format!("mock-uninstall-{}", Utc::now().timestamp_millis()),
                         mode,
                         freed_bytes,
-                        succeeded_count: outcomes.len(),
-                        failed_count: 0,
+                        succeeded_count,
+                        failed_count,
                         skipped_count: 0,
                         outcomes,
                     };

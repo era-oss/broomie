@@ -4006,6 +4006,50 @@ fn safety_guard_skips_actively_modified_directory_on_persistent_directory_not_em
     );
 }
 
+#[test]
+fn safety_guard_removes_directory_with_hidden_dotfiles_and_transient_writer() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cache_root = home.join(".cache");
+    let target_dir = cache_root.join("target/debug/incremental/broomie_gui-hidden");
+    let nested_hidden = target_dir.join(".fingerprint/sub");
+    std::fs::create_dir_all(&nested_hidden).expect("mkdir nested_hidden");
+    std::fs::write(target_dir.join(".rustc_info.json"), b"{}").expect("write .rustc_info.json");
+    std::fs::write(nested_hidden.join(".lock"), b"0").expect("write .lock");
+
+    // Brief concurrent writer that stops within ~15ms so DirectoryNotEmpty retry succeeds.
+    let writer_dir = target_dir.clone();
+    let writer = std::thread::spawn(move || {
+        for seq in 0..8u64 {
+            drop(std::fs::write(writer_dir.join(format!(".tmp_{seq}")), b"x"));
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    });
+
+    let paths = StandardPaths::for_home(home);
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let inspector = MockProcessBackend::default();
+    let summary = guard
+        .execute_clean(
+            &[make_file_item(
+                "hidden-incremental",
+                target_dir.clone(),
+                Some(cache_root),
+                64,
+            )],
+            DeletionMode::Permanent,
+            false,
+            &inspector,
+            None,
+            &CancellationToken::new(),
+        )
+        .expect("hidden dotfiles and transient writer must succeed or skip without error");
+
+    writer.join().expect("join writer");
+    assert_eq!(summary.failed_count, 0);
+    assert_eq!(summary.succeeded_count + summary.skipped_count, 1);
+}
+
 #[cfg(unix)]
 #[test]
 fn nested_intermediate_hop_symlinks_to_etc_localtime_and_ssh_chains_are_strictly_blocked() {

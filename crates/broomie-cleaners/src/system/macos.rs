@@ -13,7 +13,8 @@ use crate::error::CleanerError;
 use crate::fs_util::{
     ProtectedScanContext, emit_progress, expand_glob_path, is_excluded,
     is_protected_cleaner_target, is_real_dir, make_item_id, measure_dir_if_safe_for_clean,
-    measure_path, run_blocking_scan, shared_protected_scan_context,
+    measure_dir_if_safe_for_clean_with_ownership, measure_path, run_blocking_scan,
+    shared_protected_scan_context,
 };
 use crate::traits::{
     CleanItem, CleanMethod, CleanerCategory, CleanerMeta, CleanerModule, RiskLevel, ScanContext,
@@ -251,6 +252,23 @@ pub fn collect_macos_candidates(
     .unwrap_or_default()
 }
 
+/// Resolves optional elevation plan + note when a macOS cleaner path cannot be removed unprivileged.
+fn resolve_macos_file_delete_elevation(
+    profile: &PlatformProfile,
+    needs_elev: bool,
+    path_needs_elev: bool,
+    path: &Path,
+    description: String,
+    elevated_note: Option<&str>,
+) -> Option<(Option<ElevationPlan>, Option<String>)> {
+    if !needs_elev || !path_needs_elev {
+        return Some((None, None));
+    }
+    let path_str = path.to_string_lossy();
+    let plan = ElevationPlan::for_command(profile, "rm", &["-rf", path_str.as_ref()], description)?;
+    Some((Some(plan), elevated_note.map(str::to_string)))
+}
+
 fn collect_macos_candidates_inner(
     profile: &PlatformProfile,
     paths: &StandardPaths,
@@ -280,12 +298,25 @@ fn collect_macos_candidates_inner(
             if should_skip_macos_library_cache(&name) || is_protected_cleaner_target(&path) {
                 continue;
             }
-            let Some(measured) = measure_dir_if_safe_for_clean(&path, protected_ctx, cancel)?
+            let Some(measured) =
+                measure_dir_if_safe_for_clean_with_ownership(&path, protected_ctx, cancel)?
             else {
                 continue;
             };
+            let Some((requires_elevation, notes)) = resolve_macos_file_delete_elevation(
+                profile,
+                needs_elev,
+                measured.requires_elevation,
+                &path,
+                format!("Clean elevated macOS cache: {name}"),
+                Some(
+                    "Requires administrator privileges (owned by another user or non-writable parent)",
+                ),
+            ) else {
+                continue;
+            };
             if let Some(cache_map) = premeasured.as_deref_mut() {
-                cache_map.insert(path.clone(), measured);
+                cache_map.insert(path.clone(), (measured.bytes, measured.files));
             }
             candidates.push(MacosCandidate {
                 id_suffix: format!("cache:{name}"),
@@ -294,8 +325,8 @@ fn collect_macos_candidates_inner(
                 path,
                 risk: RiskLevel::Safe,
                 method: CleanMethod::FileDelete,
-                requires_elevation: None,
-                notes: None,
+                requires_elevation,
+                notes,
             });
         }
     }
@@ -317,12 +348,25 @@ fn collect_macos_candidates_inner(
             if should_skip_macos_library_log(&name) || is_protected_cleaner_target(&path) {
                 continue;
             }
-            let Some(measured) = measure_dir_if_safe_for_clean(&path, protected_ctx, cancel)?
+            let Some(measured) =
+                measure_dir_if_safe_for_clean_with_ownership(&path, protected_ctx, cancel)?
             else {
                 continue;
             };
+            let Some((requires_elevation, notes)) = resolve_macos_file_delete_elevation(
+                profile,
+                needs_elev,
+                measured.requires_elevation,
+                &path,
+                format!("Clean elevated macOS logs: {name}"),
+                Some(
+                    "Requires administrator privileges (owned by another user or non-writable parent)",
+                ),
+            ) else {
+                continue;
+            };
             if let Some(cache_map) = premeasured.as_deref_mut() {
-                cache_map.insert(path.clone(), measured);
+                cache_map.insert(path.clone(), (measured.bytes, measured.files));
             }
             let is_diag = name == "DiagnosticReports";
             candidates.push(MacosCandidate {
@@ -336,8 +380,8 @@ fn collect_macos_candidates_inner(
                 path,
                 risk: RiskLevel::Safe,
                 method: CleanMethod::FileDelete,
-                requires_elevation: None,
-                notes: None,
+                requires_elevation,
+                notes,
             });
         }
     }
@@ -366,7 +410,26 @@ fn collect_macos_candidates_inner(
             if paths.is_real_home()
                 && brew_cache != system_brew_cache
                 && is_real_dir(system_brew_cache)
+                && let Some(measured) = measure_dir_if_safe_for_clean_with_ownership(
+                    system_brew_cache,
+                    protected_ctx,
+                    cancel,
+                )?
+                && let Some((elev, _)) = resolve_macos_file_delete_elevation(
+                    profile,
+                    needs_elev,
+                    measured.requires_elevation,
+                    system_brew_cache,
+                    "Clean Homebrew System Cache (/Library/Caches/Homebrew)".to_string(),
+                    None,
+                )
             {
+                if let Some(cache_map) = premeasured {
+                    cache_map.insert(
+                        system_brew_cache.to_path_buf(),
+                        (measured.bytes, measured.files),
+                    );
+                }
                 candidates.push(MacosCandidate {
                     id_suffix: "brew_system".to_string(),
                     label: "Homebrew System Cache (/Library/Caches/Homebrew)".to_string(),
@@ -374,7 +437,7 @@ fn collect_macos_candidates_inner(
                     path: system_brew_cache.to_path_buf(),
                     risk: RiskLevel::Safe,
                     method: CleanMethod::FileDelete,
-                    requires_elevation: None,
+                    requires_elevation: elev,
                     notes: Some("System-wide Homebrew download cache".to_string()),
                 });
             }
@@ -387,6 +450,26 @@ fn collect_macos_candidates_inner(
         if std::fs::symlink_metadata(&ds_store)
             .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
         {
+            #[cfg(unix)]
+            let ds_elev_res = crate::fs_util::path_requires_elevation_for_uid(
+                &ds_store,
+                nix::unistd::geteuid().as_raw(),
+            );
+            #[cfg(not(unix))]
+            let ds_elev_res: Result<bool, ()> = Ok(false);
+            let Ok(ds_needs_elev) = ds_elev_res else {
+                continue;
+            };
+            let Some((requires_elevation, _)) = resolve_macos_file_delete_elevation(
+                profile,
+                needs_elev,
+                ds_needs_elev,
+                &ds_store,
+                format!("Remove protected .DS_Store ({rel})"),
+                None,
+            ) else {
+                continue;
+            };
             candidates.push(MacosCandidate {
                 id_suffix: format!("ds_store:{rel}"),
                 label: format!(".DS_Store ({rel})"),
@@ -394,7 +477,7 @@ fn collect_macos_candidates_inner(
                 path: ds_store,
                 risk: RiskLevel::Safe,
                 method: CleanMethod::FileDelete,
-                requires_elevation: None,
+                requires_elevation,
                 notes: None,
             });
         }
@@ -814,6 +897,83 @@ com.apple.TimeMachine.2026-12-02-100000.local
         assert_eq!(
             parse_tmutil_and_apfs_snapshot_estimate("No local snapshots found\n", None),
             (0, 0)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn macos_user_cache_unwritable_parent_requires_elevation_and_deselects_default() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let caches_dir = home.join("Library/Caches");
+        let normal_cache = caches_dir.join("NormalApp");
+        std::fs::create_dir_all(&normal_cache).unwrap();
+        std::fs::write(normal_cache.join("cache.bin"), vec![1u8; 2048]).unwrap();
+
+        let paths = StandardPaths::for_home(home);
+        let profile = PlatformProfile {
+            os: OsKind::MacOs {
+                version: "27.2.1".to_string(),
+            },
+            arch: "aarch64".to_string(),
+            hostname: "mac".to_string(),
+            is_wsl: false,
+            is_container: false,
+            desktop_env: None,
+            privilege: PrivilegeLevel::User,
+            package_managers: Vec::new(),
+            toolchains: Vec::new(),
+            elevation_tools: vec![broomie_platform::ElevationTool::Osascript],
+        };
+        let inspector = broomie_platform::MockProcessBackend::default();
+        let ctx = ScanContext {
+            profile: &profile,
+            paths: &paths,
+            inspector: &inspector,
+            idle_days_threshold: 30,
+            excludes: &[],
+            whitelist_domains: &[],
+            scan_home_projects: false,
+            include_recent_projects: false,
+            progress_tx: None,
+        };
+        let cancel = CancellationToken::new();
+
+        // 1. Normal writable ~/Library/Caches/* entry is unprivileged and selected by default.
+        let writable_items = MacosSystemCleaner.scan(&ctx, &cancel).await.unwrap();
+        let normal = writable_items
+            .iter()
+            .find(|i| i.path.ends_with("NormalApp"))
+            .expect("NormalApp cache item");
+        assert!(normal.requires_elevation.is_none());
+        assert!(normal.selected_by_default);
+
+        // 2. Entry in an unwritable caches parent requires elevation and is deselected by default.
+        let tv_cache = caches_dir.join("TeamViewer Host");
+        std::fs::create_dir_all(&tv_cache).unwrap();
+        std::fs::write(tv_cache.join("tv.log"), vec![2u8; 4096]).unwrap();
+        std::fs::set_permissions(&caches_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let locked_items = MacosSystemCleaner.scan(&ctx, &cancel).await.unwrap();
+        std::fs::set_permissions(&caches_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tv = locked_items
+            .iter()
+            .find(|i| i.path.ends_with("TeamViewer Host"))
+            .expect("TeamViewer Host cache item");
+        assert!(
+            tv.requires_elevation.is_some(),
+            "cache under unwritable parent must require elevation instead of failing Trash"
+        );
+        assert!(
+            !tv.selected_by_default,
+            "elevated cache must not be selected by default for Smart Care"
         );
     }
 }

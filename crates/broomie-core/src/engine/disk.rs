@@ -64,19 +64,38 @@ impl RealCoreBackend {
         .await
         .map_err(|e| BroomieError::Other(format!("disk scan join error: {e}")))?;
         progress_tx.finish().await;
-        let (mut tree, extras) = scan_res?;
+        let (mut tree, mut extras) = scan_res?;
 
         let before_nodes = broomie_analyzer::count_disk_tree_nodes(&tree);
-        if broomie_analyzer::compact_disk_tree_for_ipc(
+        if broomie_analyzer::compact_disk_tree_for_ipc_within_bytes(
             &mut tree,
             broomie_analyzer::MAX_IPC_DISK_TREE_NODES,
+            broomie_analyzer::MAX_IPC_DISK_TREE_BYTES,
         ) {
             let after_nodes = broomie_analyzer::count_disk_tree_nodes(&tree);
             tracing::debug!(
                 root = %root.display(),
                 before_nodes,
                 after_nodes,
-                "compacted disk tree to stay within IPC frame node budget"
+                "compacted disk tree to stay within IPC frame budget"
+            );
+        }
+
+        let before_provenance = extras.provenance_by_path.len();
+        if broomie_analyzer::compact_disk_extras_for_ipc(
+            &tree,
+            &mut extras,
+            broomie_analyzer::MAX_IPC_PROVENANCE_ENTRIES,
+            broomie_analyzer::MAX_IPC_EXTENSION_ENTRIES,
+            broomie_analyzer::MAX_IPC_DISK_EXTRAS_BYTES,
+        ) {
+            tracing::debug!(
+                root = %root.display(),
+                before_provenance,
+                after_provenance = extras.provenance_by_path.len(),
+                extensions = extras.precompacted_extensions.len(),
+                apparent_extensions = extras.precompacted_apparent_extensions.len(),
+                "compacted disk scan extras to stay within IPC frame budget"
             );
         }
 

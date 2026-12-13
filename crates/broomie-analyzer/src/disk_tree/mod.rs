@@ -586,7 +586,11 @@ fn scan_disk_tree_full_inner(
     Ok((tree, extras))
 }
 
-pub use aggregation::{MAX_IPC_DISK_TREE_NODES, compact_disk_tree_for_ipc, count_disk_tree_nodes};
+pub use aggregation::{
+    MAX_IPC_DISK_EXTRAS_BYTES, MAX_IPC_DISK_TREE_BYTES, MAX_IPC_DISK_TREE_NODES,
+    MAX_IPC_EXTENSION_ENTRIES, MAX_IPC_PROVENANCE_ENTRIES, compact_disk_extras_for_ipc,
+    compact_disk_tree_for_ipc, compact_disk_tree_for_ipc_within_bytes, count_disk_tree_nodes,
+};
 pub use insights::collect_hidden_space_insights;
 pub use large_old::find_large_old_files;
 pub use mft::{

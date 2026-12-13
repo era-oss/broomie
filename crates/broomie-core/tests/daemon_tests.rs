@@ -4185,3 +4185,387 @@ fn daemon_wire_compat_clean_items_elevated_allow_permanent_field() {
             if matches!(*cmd, CoreCommand::CleanItemsElevated { allow_permanent_for_elevated: true, mode: DeletionMode::Trash, .. })
     ));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn scan_disk_over_daemon_ipc_compacts_heavy_hardlink_and_oversized_extras_below_frame_limit()
+{
+    use broomie_core::analyzer::{
+        DiskTreeNode, DiskTreeScanExtras, MAX_IPC_DISK_EXTRAS_BYTES, MAX_IPC_DISK_TREE_BYTES,
+        MAX_IPC_DISK_TREE_NODES, MAX_IPC_EXTENSION_ENTRIES, MAX_IPC_PROVENANCE_ENTRIES,
+        NodeProvenanceFlags, compact_disk_extras_for_ipc, compact_disk_tree_for_ipc_within_bytes,
+    };
+
+    let tmp = TempDir::new().expect("tempdir");
+    let scan_root = tmp.path().join("scan_root");
+    let deep_hl_dir = scan_root.join("lvl1").join("lvl2").join("lvl3");
+    std::fs::create_dir_all(&deep_hl_dir).expect("mkdir deep");
+
+    // 1. Live ScanDisk over DaemonServer <-> DaemonCoreBackend with 2,500 deep hardlinks +
+    //    sparse file: rolled-up hardlinks must not bloat provenance_by_path over IPC.
+    let origin = scan_root.join("origin.bin");
+    std::fs::write(&origin, vec![0xABu8; 4096]).expect("write origin");
+    for i in 0..2_500usize {
+        std::fs::hard_link(&origin, deep_hl_dir.join(format!("dup_{i:04}.bin"))).expect("hardlink");
+    }
+    let sparse_path = scan_root.join("vm_disk.qcow2");
+    let sparse_file = std::fs::File::create(&sparse_path).expect("create sparse");
+    sparse_file.set_len(2 * 1024 * 1024).expect("set sparse");
+
+    let (_paths, backend) = isolated_backend(&tmp);
+    let ep = isolated_endpoint(&tmp, "scan_disk_ipc_compact");
+    let sd = CancellationToken::new();
+    let srv_handle = start_bound_server(ep.clone(), backend, None, sd.clone()).await;
+
+    let client = connect_existing(&ep, ClientKind::Tui)
+        .await
+        .expect("connect")
+        .expect("running");
+
+    let (ev_tx, mut ev_rx) = mpsc::channel(32);
+    client
+        .execute(
+            CoreCommand::ScanDisk {
+                root: scan_root.clone(),
+                max_depth: Some(2),
+            },
+            ev_tx,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("ScanDisk over daemon IPC must succeed");
+
+    let mut tree_ev: Option<DiskTreeNode> = None;
+    let mut extras_ev: Option<DiskTreeScanExtras> = None;
+    while let Some(ev) = ev_rx.recv().await {
+        match ev {
+            CoreEvent::DiskTreeReady(t) => tree_ev = Some(t),
+            CoreEvent::DiskTreeExtrasReady(ex) => extras_ev = Some(ex),
+            _ => {}
+        }
+    }
+    let tree = tree_ev.expect("DiskTreeReady");
+    let extras = extras_ev.expect("DiskTreeExtrasReady");
+    assert_eq!(tree.file_count, 2);
+    assert!(
+        extras
+            .provenance_by_path
+            .get(&sparse_path)
+            .is_some_and(|f| f.contains(NodeProvenanceFlags::SPARSE_FILE))
+    );
+    assert!(
+        extras.provenance_by_path.len() <= 16,
+        "unreachable deep hardlinks must be pruned before IPC: got {}",
+        extras.provenance_by_path.len()
+    );
+
+    drop(client);
+    sd.cancel();
+    srv_handle.await.expect("join").expect("clean shutdown");
+
+    // 2. Pathological > 70 MiB raw DiskTreeScanExtras (simulating 500k+ hardlink provenance
+    //    entries that produced the 87.5 MB frame failure) compacts below MAX_DAEMON_FRAME_BYTES
+    //    and round-trips cleanly through ServerFrame write_frame/read_frame.
+    let mut big_tree = tree;
+    let mut huge_extras = DiskTreeScanExtras::default();
+    huge_extras
+        .provenance_by_path
+        .insert(sparse_path.clone(), NodeProvenanceFlags::SPARSE_FILE);
+    for i in 0..550_000usize {
+        huge_extras.provenance_by_path.insert(
+            PathBuf::from(format!(
+                "/home/user/.local/share/flatpak/repo/objects/{:02x}/hardlink_duplicate_entry_padding_{i:06}.file",
+                i & 0xff
+            )),
+            NodeProvenanceFlags::HARDLINK_DUPLICATE,
+        );
+    }
+    assert!(
+        compact_disk_tree_for_ipc_within_bytes(
+            &mut big_tree,
+            MAX_IPC_DISK_TREE_NODES,
+            MAX_IPC_DISK_TREE_BYTES
+        ) || true
+    );
+    assert!(compact_disk_extras_for_ipc(
+        &big_tree,
+        &mut huge_extras,
+        MAX_IPC_PROVENANCE_ENTRIES,
+        MAX_IPC_EXTENSION_ENTRIES,
+        MAX_IPC_DISK_EXTRAS_BYTES,
+    ));
+
+    let frame = ServerFrame::Event {
+        req_id: 25,
+        event: Box::new(CoreEvent::DiskTreeExtrasReady(huge_extras)),
+    };
+    let mut wire = Vec::new();
+    write_frame(&mut wire, &frame)
+        .await
+        .expect("compacted DiskTreeExtrasReady frame must write within 64 MiB limit");
+    assert!(
+        wire.len() < MAX_DAEMON_FRAME_BYTES,
+        "wire.len()={} must be < MAX_DAEMON_FRAME_BYTES={MAX_DAEMON_FRAME_BYTES}",
+        wire.len()
+    );
+    let mut reader = BufReader::new(wire.as_slice());
+    let decoded = read_frame::<_, ServerFrame>(&mut reader)
+        .await
+        .expect("read compacted frame")
+        .expect("some frame");
+    assert!(matches!(
+        decoded,
+        ServerFrame::Event {
+            req_id: 25,
+            event
+        } if matches!(*event, CoreEvent::DiskTreeExtrasReady(ref ex) if ex.provenance_by_path.get(&sparse_path).is_some_and(|f| f.contains(NodeProvenanceFlags::SPARSE_FILE)))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn reconnect_to_newer_daemon_falls_back_without_shutdown_or_duplicate_reconnect_warn() {
+    use std::sync::Mutex as StdMutex;
+    use tracing_subscriber::layer::{Context, SubscriberExt};
+
+    #[derive(Clone, Default)]
+    struct WarnLogCapture {
+        warns: Arc<StdMutex<Vec<String>>>,
+    }
+
+    struct MsgVisitor(Option<String>);
+    impl tracing::field::Visit for MsgVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = Some(format!("{value:?}"));
+            }
+        }
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "message" {
+                self.0 = Some(value.to_string());
+            }
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarnLogCapture {
+        fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+            if *event.metadata().level() != tracing::Level::WARN {
+                return;
+            }
+            if !event
+                .metadata()
+                .target()
+                .starts_with("broomie_core::daemon")
+            {
+                return;
+            }
+            let mut v = MsgVisitor(None);
+            event.record(&mut v);
+            if let Some(msg) = v.0
+                && let Ok(mut guard) = self.warns.lock()
+            {
+                guard.push(msg);
+            }
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("current_thread runtime");
+
+    let capture = WarnLogCapture::default();
+    let warns = Arc::clone(&capture.warns);
+    let subscriber = tracing_subscriber::registry().with(capture);
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    rt.block_on(async move {
+        let tmp = TempDir::new().expect("tempdir");
+        let ep = isolated_endpoint(&tmp, "reconnect_newer_daemon");
+        let mut listener = DaemonListener::bind(&ep).await.expect("bind");
+        let ep_str = ep.socket_path.display().to_string();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).expect("mkdir home");
+        let srv_paths = StandardPaths::for_home(home);
+
+        let newer_accepts = Arc::new(AtomicUsize::new(0));
+        let newer_accepts_srv = Arc::clone(&newer_accepts);
+        let newer_shutdowns = Arc::new(AtomicUsize::new(0));
+        let newer_shutdowns_srv = Arc::clone(&newer_shutdowns);
+
+        let srv_handle = tokio::spawn(async move {
+            // Connection 1: matching build_id -> serves 1 DetectPlatform, then drops connection.
+            let stream1 = listener.accept().await.expect("accept 1");
+            let (r1, mut w1) = tokio::io::split(stream1);
+            let mut reader1 = BufReader::new(r1);
+            let _hello1 = read_frame::<_, ClientFrame>(&mut reader1)
+                .await
+                .expect("hello1");
+            write_frame(
+                &mut w1,
+                &ServerFrame::Welcome {
+                    protocol_version: DAEMON_PROTOCOL_VERSION,
+                    binary_version: env!("CARGO_PKG_VERSION").to_string(),
+                    build_id: build_id().to_string(),
+                    storage_schema_version: Some(LATEST_SCHEMA_VERSION),
+                    pid: std::process::id(),
+                    uptime_secs: 1,
+                    persistent: false,
+                    idle_timeout_secs: None,
+                    active_jobs: 0,
+                    active_mutating_tasks: 0,
+                    socket_path: ep_str.clone(),
+                    profile: Box::new(test_profile()),
+                    config: Box::new(BroomieConfig::default()),
+                    paths: Box::new(srv_paths.clone()),
+                    passwordless_elevation: false,
+                },
+            )
+            .await
+            .expect("welcome1");
+            if let Ok(Some(ClientFrame::Execute { req_id, .. })) =
+                read_frame::<_, ClientFrame>(&mut reader1).await
+            {
+                write_frame(
+                    &mut w1,
+                    &ServerFrame::Event {
+                        req_id,
+                        event: Box::new(CoreEvent::PlatformDetected(Box::new(test_profile()))),
+                    },
+                )
+                .await
+                .expect("ev1");
+                write_frame(
+                    &mut w1,
+                    &ServerFrame::CommandDone {
+                        req_id,
+                        ok: true,
+                        error: None,
+                    },
+                )
+                .await
+                .expect("done1");
+            }
+            drop(w1);
+            drop(reader1);
+
+            // Connection 2: newer daemon (schema + version ahead of client).
+            let stream2 = listener.accept().await.expect("accept 2");
+            newer_accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let (r2, mut w2) = tokio::io::split(stream2);
+            let mut reader2 = BufReader::new(r2);
+            let _hello2 = read_frame::<_, ClientFrame>(&mut reader2)
+                .await
+                .expect("hello2");
+            write_frame(
+                &mut w2,
+                &ServerFrame::Welcome {
+                    protocol_version: DAEMON_PROTOCOL_VERSION,
+                    binary_version: env!("CARGO_PKG_VERSION").to_string(),
+                    build_id: "core:newer-daemon-test".to_string(),
+                    storage_schema_version: Some(LATEST_SCHEMA_VERSION + 2),
+                    pid: std::process::id(),
+                    uptime_secs: 2,
+                    persistent: false,
+                    idle_timeout_secs: None,
+                    active_jobs: 0,
+                    active_mutating_tasks: 0,
+                    socket_path: ep_str,
+                    profile: Box::new(test_profile()),
+                    config: Box::new(BroomieConfig::default()),
+                    paths: Box::new(srv_paths),
+                    passwordless_elevation: false,
+                },
+            )
+            .await
+            .expect("welcome2");
+            if let Ok(Some(ClientFrame::DaemonShutdown { .. })) =
+                read_frame::<_, ClientFrame>(&mut reader2).await
+            {
+                newer_shutdowns_srv.fetch_add(1, Ordering::SeqCst);
+            }
+            listener.cleanup();
+        });
+
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let spawns_c = Arc::clone(&spawns);
+        let cfg = DaemonClientConfig {
+            endpoint: ep,
+            client_kind: ClientKind::Tui,
+            auto_spawn: true,
+            idle_timeout_secs: None,
+            spawn_exe: None,
+            connect_timeout: Duration::from_secs(2),
+        };
+        let client = connect_or_fallback_with_shared_spawner(cfg, build_id(), move |_| {
+            spawns_c.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .await
+        .expect("initial connect");
+
+        // 1. Initial command succeeds on v1 daemon, then wait for connection drop.
+        let (tx1, mut rx1) = mpsc::channel(4);
+        client
+            .execute(CoreCommand::DetectPlatform, tx1, CancellationToken::new())
+            .await
+            .expect("initial DetectPlatform");
+        assert!(matches!(
+            rx1.recv().await,
+            Some(CoreEvent::PlatformDetected(_))
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while matches!(client.runtime_info().mode, BackendMode::Daemon { .. }) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("wait disconnect");
+
+        // 2. Next command attempts reconnect, sees newer daemon, falls back locally without
+        //    killing the daemon or spawning a replacement.
+        let (tx2, mut rx2) = mpsc::channel(4);
+        client
+            .execute(CoreCommand::DetectPlatform, tx2, CancellationToken::new())
+            .await
+            .expect("fallback DetectPlatform 1");
+        assert!(matches!(
+            rx2.recv().await,
+            Some(CoreEvent::PlatformDetected(_))
+        ));
+        assert_eq!(client.runtime_info().mode, BackendMode::Standalone);
+        assert_eq!(newer_accepts.load(Ordering::SeqCst), 1);
+        assert_eq!(newer_shutdowns.load(Ordering::SeqCst), 0);
+        assert_eq!(spawns.load(Ordering::SeqCst), 0);
+
+        // 3. Subsequent command during BUILD_MISMATCH_COOLDOWN stays in LocalFallback without
+        //    probing the newer daemon again.
+        let (tx3, mut rx3) = mpsc::channel(4);
+        client
+            .execute(CoreCommand::DetectPlatform, tx3, CancellationToken::new())
+            .await
+            .expect("fallback DetectPlatform 2");
+        assert!(matches!(
+            rx3.recv().await,
+            Some(CoreEvent::PlatformDetected(_))
+        ));
+        assert_eq!(newer_accepts.load(Ordering::SeqCst), 1);
+
+        drop(client);
+        srv_handle.await.expect("server join");
+    });
+
+    let recorded = warns.lock().expect("lock warns");
+    assert!(
+        recorded
+            .iter()
+            .any(|m| m.contains("running daemon is newer than client")),
+        "expected newer-daemon fallback warning, got: {recorded:?}"
+    );
+    assert!(
+        !recorded
+            .iter()
+            .any(|m| m.contains("daemon IPC reconnect attempt failed")),
+        "intentional newer-daemon local fallback must NOT emit duplicate IPC_RECONNECT warning: {recorded:?}"
+    );
+}

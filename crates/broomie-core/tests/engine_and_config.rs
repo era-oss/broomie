@@ -391,6 +391,8 @@ async fn mock_core_backend_executes_all_commands() {
             mode: DeletionMode::DryRun,
             keep_data: false,
             selected_remnant_paths: None,
+            credential: Default::default(),
+            allow_permanent_for_elevated: false,
         },
     )
     .await;
@@ -707,6 +709,8 @@ async fn real_core_backend_isolated_end_to_end_flows() {
             mode: DeletionMode::DryRun,
             keep_data: false,
             selected_remnant_paths: None,
+            credential: Default::default(),
+            allow_permanent_for_elevated: false,
         },
     )
     .await;
@@ -728,6 +732,8 @@ async fn real_core_backend_isolated_end_to_end_flows() {
             mode: DeletionMode::Permanent,
             keep_data: false,
             selected_remnant_paths: None,
+            credential: Default::default(),
+            allow_permanent_for_elevated: false,
         },
     )
     .await;
@@ -978,6 +984,8 @@ async fn read_only_backend_fails_closed_for_all_mutating_commands_with_zero_side
                 mode: DeletionMode::Permanent,
                 keep_data: false,
                 selected_remnant_paths: None,
+                credential: Default::default(),
+                allow_permanent_for_elevated: false,
             },
         ),
         (
@@ -1724,6 +1732,8 @@ async fn hidden_space_insights_and_uninstaller_edr_guard_and_config_refs() {
             mode: DeletionMode::Permanent,
             keep_data: false,
             selected_remnant_paths: None,
+            credential: Default::default(),
+            allow_permanent_for_elevated: false,
         },
     )
     .await;
@@ -1774,6 +1784,8 @@ async fn hidden_space_insights_and_uninstaller_edr_guard_and_config_refs() {
             mode: DeletionMode::Permanent,
             keep_data: false,
             selected_remnant_paths: None,
+            credential: Default::default(),
+            allow_permanent_for_elevated: false,
         },
     )
     .await;
@@ -1801,6 +1813,8 @@ async fn hidden_space_insights_and_uninstaller_edr_guard_and_config_refs() {
             mode: DeletionMode::Trash,
             keep_data: false,
             selected_remnant_paths: None,
+            credential: Default::default(),
+            allow_permanent_for_elevated: false,
         },
     )
     .await;

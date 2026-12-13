@@ -41,7 +41,8 @@ lại hoặc thử lại mà không chọn mục đó. Không tắt chức năng
 
 ## 3. Đặc quyền Tối thiểu & Nâng quyền Cục bộ
 
-- Broomie không bao giờ chạy TUI/CLI dưới quyền root/Administrator mặc định. Các mục cần quyền cao được gắn nhãn `ElevationPlan` (`pkexec`/`sudo`, `osascript`, UAC).
+- Broomie không bao giờ chạy TUI/CLI dưới quyền root/Administrator mặc định. Các mục cần quyền cao (bao gồm thư mục bộ nhớ đệm macOS thuộc sở hữu người dùng khác hoặc thư mục cha không ghi được) được quét chỉ đọc và gắn nhãn `ElevationPlan` (`pkexec`/`sudo`, `osascript`/`sudo`, UAC).
+- Ở chế độ Thùng rác (`Trash`), các mục và ứng dụng cần quyền cao không bao giờ bị chuyển ngầm sang xóa vĩnh viễn: Broomie từ chối bằng `ELEVATED_TRASH_UNSUPPORTED` trừ khi người dùng xác nhận rõ ràng việc xóa vĩnh viễn có nâng quyền (trong khi phần còn lại không cần quyền cao vẫn vào Thùng rác).
 - Mật khẩu quản trị (`ElevationPassword` được `Zeroize` trong bộ nhớ và che trong `Debug`) được xác thực cục bộ một lần và không bao giờ đi qua daemon IPC. Lớp log `TracingDiagnosticLayer` tự động che các khóa `password`, `secret`, `token`, `credential`.
 
 ---

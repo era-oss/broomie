@@ -4447,12 +4447,16 @@ async fn apps_uninstaller_auto_reloads_after_live_cleanup_and_skips_reload_on_dr
         notify: Arc::clone(&notify),
     });
 
+    let demo_temp = tempfile::tempdir().expect("create demo tempdir");
+    let demo_bundle = demo_temp.path().join("Applications/DemoApp.app");
+    std::fs::create_dir_all(demo_bundle.join("Contents/MacOS")).expect("create demo bundle");
+
     let app1 = InstalledApp {
         name: "DemoApp".to_string(),
         identifier: "com.example.demo".to_string(),
         version: Some("1.0.0".to_string()),
         source: AppSource::MacAppBundle,
-        install_path: Some(PathBuf::from("/Applications/DemoApp.app")),
+        install_path: Some(demo_bundle.clone()),
         estimated_size_bytes: Some(10_000),
         installed_at: None,
         icon_path: None,
@@ -13758,4 +13762,210 @@ async fn export_macb_timeline_csv_offloads_write_via_spawn_blocking() {
     }
     let written = std::fs::read_to_string(&out_csv).expect("async CSV write completed");
     assert!(written.contains("/Docs/secret.txt"));
+}
+
+#[tokio::test]
+#[allow(clippy::expect_used)]
+async fn elevated_mac_app_uninstall_in_trash_mode_prompts_and_sets_allow_permanent() {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    use broomie_core::analyzer::{AppSource, InstalledApp};
+    use broomie_core::platform::{
+        ElevationCredential, ElevationTool, LinuxDistro, OsKind, PrivilegeLevel,
+    };
+    use broomie_core::ui_model::ElevationTarget;
+    use rune::Env;
+
+    use super::dispatch::dispatch_live;
+    use super::tray_poll::RuneAppState;
+    use crate::state::GuiAction;
+
+    let recorded = Arc::new(Mutex::new(Vec::<CoreCommand>::new()));
+    let notify = Arc::new(tokio::sync::Notify::new());
+
+    struct RecordingUninstallBackend {
+        inner: MockCoreBackend,
+        recorded: Arc<Mutex<Vec<CoreCommand>>>,
+        notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl CoreBackend for RecordingUninstallBackend {
+        fn profile(&self) -> broomie_core::platform::PlatformProfile {
+            let mut p = self.inner.profile();
+            p.os = OsKind::Linux(LinuxDistro::Arch);
+            p.privilege = PrivilegeLevel::User;
+            p.elevation_tools = vec![ElevationTool::Pkexec, ElevationTool::Sudo];
+            p
+        }
+
+        fn paths(&self) -> broomie_core::platform::StandardPaths {
+            self.inner.paths()
+        }
+
+        fn config(&self) -> broomie_core::BroomieConfig {
+            self.inner.config()
+        }
+
+        fn runtime_info(&self) -> broomie_core::BackendRuntimeInfo {
+            self.inner.runtime_info()
+        }
+
+        fn has_passwordless_elevation(&self) -> bool {
+            false
+        }
+
+        fn execute<'life0, 'async_trait>(
+            &'life0 self,
+            cmd: CoreCommand,
+            _events: mpsc::Sender<CoreEvent>,
+            _cancel: CancellationToken,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), BroomieError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.recorded.lock().expect("lock").push(cmd);
+            self.notify.notify_waiters();
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let backend: Arc<dyn CoreBackend> = Arc::new(RecordingUninstallBackend {
+        inner: MockCoreBackend::new().with_passwordless_elevation(false),
+        recorded: Arc::clone(&recorded),
+        notify: Arc::clone(&notify),
+    });
+
+    let pdfgear = InstalledApp {
+        name: "PDFgear".to_string(),
+        identifier: "com.pdfeditor.pdfeditormac".to_string(),
+        version: Some("2.0".to_string()),
+        source: AppSource::MacAppBundle,
+        install_path: Some(PathBuf::from("/Applications/PDFgear.app")),
+        estimated_size_bytes: Some(50_000_000),
+        installed_at: None,
+        icon_path: None,
+    };
+
+    let mut gui = GuiState::from_backend(backend.as_ref());
+    gui.section = crate::state::GuiSection::AppsStartup;
+    gui.deletion_mode = DeletionMode::Trash;
+    gui.installed_apps = vec![pdfgear.clone()];
+    gui.selected_app_id = Some(pdfgear.identifier.clone());
+    gui.config.elevation_preference = broomie_core::ElevationPreference::Auto;
+    gui.settings_draft.elevation_preference = broomie_core::ElevationPreference::Auto;
+
+    let spec = AppSpec::new(
+        "test-elevated-uninstall",
+        (1280.0, 800.0),
+        || unreachable!(),
+        view_app_state,
+    );
+    let app = App::new(spec);
+    let app_handle = app.handle();
+    let rt_handle = tokio::runtime::Handle::current();
+    let app_state = RuneAppState {
+        gui,
+        backend: Arc::clone(&backend),
+        rt_handle: rt_handle.clone(),
+        tasks: GuiTaskManager::new(
+            rt_handle,
+            Arc::clone(&backend),
+            app_handle.clone(),
+            Arc::new(AtomicU64::new(0)),
+        ),
+        home_dir: backend.paths().home,
+        tray: None,
+        tray_rx: None,
+        last_tray_fingerprint: None,
+        window_visible: false,
+        popup_menu: None,
+        field_menu: None,
+        last_live_poll: Instant::now(),
+        last_tray_poll: Instant::now(),
+        last_auto_fetched_snapshot: None,
+        last_auto_fetched_source: None,
+        force_update_detaching_gen: None,
+        force_update_prep_gen: 0,
+        quitting_for_update: false,
+        app_handle,
+        tray_overlays: Default::default(),
+    };
+    let mut rt = app
+        .init(move || app_state)
+        .headless_runtime((1280.0, 800.0), Env::new(true, 1.0));
+
+    // RequestUninstallApp opens ConfirmModal with elevated + permanent-removal warning.
+    rt.update(|s, tx| {
+        dispatch_live(s, tx, GuiAction::RequestUninstallApp);
+        let action = s
+            .gui
+            .confirm_modal
+            .as_ref()
+            .expect("confirm modal opened")
+            .action
+            .clone();
+        assert!(s.gui.confirm_action_requires_elevation(&action));
+        assert!(s.gui.confirm_modal_elevation_badge().is_some());
+
+        // Confirming in Trash mode starts elevation probe rather than blindly dispatching UninstallApp.
+        dispatch_live(s, tx, GuiAction::ConfirmModalExecute);
+        assert!(s.gui.confirm_modal.is_none());
+        assert!(!s.tasks.slots.contains_key(&TaskSlot::Mutation));
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            rt.frame(0.0);
+            if rt.state.gui.elevation_prompt.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("elevation prompt opened for elevated UninstallApp");
+
+    rt.update(|s, tx| {
+        let prompt = s
+            .gui
+            .elevation_prompt
+            .as_ref()
+            .expect("elevation prompt opened for elevated UninstallApp");
+        assert!(matches!(
+            prompt.target,
+            ElevationTarget::UninstallApp {
+                allow_permanent_for_elevated: true,
+                ..
+            }
+        ));
+
+        s.gui.widgets.password_edit.text = "secret".to_string();
+        dispatch_live(s, tx, GuiAction::SubmitPasswordElevation);
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let found = recorded.lock().expect("lock").iter().any(|c| {
+                matches!(
+                    c,
+                    CoreCommand::UninstallApp {
+                        allow_permanent_for_elevated: true,
+                        credential: ElevationCredential::Password(_),
+                        mode: DeletionMode::Trash,
+                        ..
+                    }
+                )
+            });
+            if found {
+                break;
+            }
+            notify.notified().await;
+        }
+    })
+    .await
+    .expect("consented elevated UninstallApp dispatched");
 }

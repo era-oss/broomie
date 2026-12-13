@@ -529,3 +529,14 @@ fn core23_and_core24_checkpoint_flushes_pending_candidates_before_advancing_offs
     }
     Ok(())
 }
+
+#[test]
+fn invalidate_snapshot_cache_clears_cached_snapshot_list() {
+    let cache = SNAPSHOT_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), Vec::new()));
+    }
+    source_inspect::invalidate_snapshot_cache();
+    let guard = cache.lock().expect("snapshot cache lock");
+    assert!(guard.is_none(), "expected snapshot cache to be cleared");
+}

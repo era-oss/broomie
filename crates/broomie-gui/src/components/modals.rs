@@ -2403,6 +2403,18 @@ fn confirm_elevated_trash_breakdown(
     if state.profile.privilege != PrivilegeLevel::User {
         return None;
     }
+    if matches!(
+        action,
+        GuiConfirmAction::UninstallApp {
+            remnants_only: false,
+            mode: DeletionMode::Trash,
+            ..
+        }
+    ) {
+        let items = state.uninstall_preview_items_for_action(action);
+        let breakdown = broomie_core::classify_clean_batch_modes(&items, state.profile.privilege);
+        return (breakdown.elevated_permanent_count > 0).then_some(breakdown);
+    }
     let (items, mode) = match action {
         GuiConfirmAction::CleanItems { items, mode, .. }
         | GuiConfirmAction::CleanGitWorktrees { items, mode, .. }
@@ -2525,6 +2537,10 @@ fn mount_elevation_modal<S: GuiHost>(
     if matches!(
         prompt.target,
         crate::state::ElevationTarget::CleanBatch {
+            mode: DeletionMode::Trash,
+            allow_permanent_for_elevated: true,
+            ..
+        } | crate::state::ElevationTarget::UninstallApp {
             mode: DeletionMode::Trash,
             allow_permanent_for_elevated: true,
             ..

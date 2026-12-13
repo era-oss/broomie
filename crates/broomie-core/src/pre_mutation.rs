@@ -35,8 +35,18 @@ pub const DEFAULT_PRE_MUTATION_MAX_SNAPSHOTS: Option<usize> = Some(10);
 /// Default maximum age in seconds (7 days) for Broomie-owned snapshots during auto-rotation.
 pub const DEFAULT_PRE_MUTATION_MAX_AGE_SECS: Option<u64> = Some(7 * 24 * 3600);
 
-/// Default byte quota (`2 GiB`) for the `Auto-CoW-Vault` pre-mutation fallback store.
-pub const DEFAULT_PRE_MUTATION_VAULT_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Default byte quota (`8 GiB`) for the `Auto-CoW-Vault` pre-mutation fallback store.
+pub const DEFAULT_PRE_MUTATION_VAULT_MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+/// Legacy v1.2.x default vault quota (`2 GiB`) still honored for automatic scaling when
+/// persisted in older `config.toml` files without an explicit custom override.
+const LEGACY_DEFAULT_PRE_MUTATION_VAULT_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Volume headroom reserved when scaling the default Auto-CoW-Vault budget on non-CoW volumes.
+const VAULT_AUTO_HEADROOM_RESERVE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Minimum metadata headroom required on CoW-capable volumes when scaling past the baseline quota.
+const VAULT_COW_MIN_METADATA_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Operator override controlling when pre-mutation snapshots are required.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -425,7 +435,12 @@ impl PreMutationGuard {
 
         let snap_json = snap_ref.to_json()?;
         let mut pruned_count = 0usize;
-        match self.prune_after_snapshot(&target_root, snap_ref.provider, &request.vault_root) {
+        match self.prune_after_snapshot(
+            &target_root,
+            snap_ref.provider,
+            &request.vault_root,
+            request.vault_max_bytes,
+        ) {
             Ok(report) => pruned_count = report.pruned_ids.len(),
             Err(err) => {
                 tracing::warn!(%err, provider = %snap_ref.provider.as_str(), "post-snapshot rotation failed");
@@ -452,12 +467,13 @@ impl PreMutationGuard {
         target_paths: Vec<PathBuf>,
     ) -> Result<PreMutationSnapshotRequest, BroomieError> {
         let vault_root = prepare_non_symlink_dir(&self.vault_root, plan)?;
+        let effective_vault_max_bytes = self.effective_vault_max_bytes(plan, &vault_root);
         let mut req =
             PreMutationSnapshotRequest::new(target_root, sanitize_label_fragment(&plan.label));
         req.target_paths = target_paths;
         req.preferred_provider = self.policy.preferred_provider;
         req.vault_root = Some(vault_root);
-        req.vault_max_bytes = self.policy.vault_max_bytes;
+        req.vault_max_bytes = effective_vault_max_bytes;
         req.allow_cow_vault_fallback =
             self.policy.allow_cow_vault_fallback && plan.allow_cow_vault_for_plan;
         req.registry_dir = Some(self.registry_dir.clone());
@@ -465,16 +481,37 @@ impl PreMutationGuard {
         Ok(req)
     }
 
+    fn effective_vault_max_bytes(&self, plan: &PreMutationPlan, vault_root: &Path) -> u64 {
+        let configured = self.policy.vault_max_bytes;
+        let using_default_quota = configured == DEFAULT_PRE_MUTATION_VAULT_MAX_BYTES
+            || configured == LEGACY_DEFAULT_PRE_MUTATION_VAULT_MAX_BYTES;
+        if !using_default_quota {
+            return configured;
+        }
+        let baseline = configured.max(DEFAULT_PRE_MUTATION_VAULT_MAX_BYTES);
+        let required_with_margin = plan.total_bytes.saturating_add(plan.total_bytes / 10);
+        if required_with_margin <= baseline {
+            return baseline;
+        }
+        let is_cow_fs = self
+            .runner
+            .detect_target_fs(vault_root)
+            .is_ok_and(|d| is_cow_capable_fs_type(&d.fs_type));
+        let disk_avail = broomie_recovery::safety::available_space_bytes(vault_root).ok();
+        resolve_effective_vault_max_bytes(configured, plan.total_bytes, is_cow_fs, disk_avail)
+    }
+
     fn prune_after_snapshot(
         &self,
         target_root: &Path,
         provider: PreMutationSnapshotProvider,
         vault_root: &Option<PathBuf>,
+        effective_vault_max_bytes: u64,
     ) -> Result<SnapshotPruneReport, BroomieError> {
         let policy = SnapshotRetentionPolicy {
             max_snapshots: self.policy.max_snapshots,
             max_age_secs: self.policy.max_age_secs,
-            vault_max_bytes: self.policy.vault_max_bytes,
+            vault_max_bytes: effective_vault_max_bytes,
             target_root: Some(target_root.to_path_buf()),
             providers: vec![provider],
             vault_root: vault_root.clone(),
@@ -563,6 +600,48 @@ pub fn build_pre_mutation_request(
         target_root,
         target_paths,
     )?))
+}
+
+fn is_cow_capable_fs_type(fs_type: &str) -> bool {
+    matches!(
+        fs_type.to_ascii_lowercase().as_str(),
+        "btrfs" | "apfs" | "xfs" | "refs" | "bcachefs"
+    )
+}
+
+fn resolve_effective_vault_max_bytes(
+    configured_quota: u64,
+    plan_total_bytes: u64,
+    is_cow_fs: bool,
+    disk_available_bytes: Option<u64>,
+) -> u64 {
+    let using_default_quota = configured_quota == DEFAULT_PRE_MUTATION_VAULT_MAX_BYTES
+        || configured_quota == LEGACY_DEFAULT_PRE_MUTATION_VAULT_MAX_BYTES;
+    if !using_default_quota {
+        return configured_quota;
+    }
+    let baseline = configured_quota.max(DEFAULT_PRE_MUTATION_VAULT_MAX_BYTES);
+    let required_with_margin = plan_total_bytes.saturating_add(plan_total_bytes / 10);
+    if required_with_margin <= baseline {
+        return baseline;
+    }
+    if is_cow_fs {
+        return match disk_available_bytes {
+            Some(avail) if avail < VAULT_COW_MIN_METADATA_BYTES => baseline,
+            _ => baseline.max(required_with_margin),
+        };
+    }
+    match disk_available_bytes {
+        Some(avail) => {
+            let safe_ceiling = avail.saturating_sub(VAULT_AUTO_HEADROOM_RESERVE_BYTES);
+            if safe_ceiling >= required_with_margin {
+                baseline.max(required_with_margin)
+            } else {
+                baseline
+            }
+        }
+        None => baseline,
+    }
 }
 
 fn prepare_non_symlink_dir(path: &Path, plan: &PreMutationPlan) -> Result<PathBuf, BroomieError> {
@@ -1142,5 +1221,94 @@ mod tests {
             msg.contains("Pre-Mutation Snapshot Policy"),
             "refusal must name the layer-neutral setting: {msg}"
         );
+    }
+
+    #[test]
+    fn default_vault_budget_scales_with_cow_or_free_space_and_respects_custom_caps() {
+        let gib = 1024 * 1024 * 1024u64;
+        let legacy_2gib = 2 * gib;
+        let plan_12gib = 12 * gib;
+        let expected_12gib_with_margin = plan_12gib + plan_12gib / 10;
+
+        // Default and legacy-2GiB policies scale up on CoW filesystems (e.g., Linux Btrfs)
+        // as long as metadata headroom (>= 64 MiB) is available.
+        for default_cap in [DEFAULT_PRE_MUTATION_VAULT_MAX_BYTES, legacy_2gib] {
+            assert_eq!(
+                resolve_effective_vault_max_bytes(default_cap, plan_12gib, true, Some(500 * gib)),
+                expected_12gib_with_margin
+            );
+            assert_eq!(
+                resolve_effective_vault_max_bytes(
+                    default_cap,
+                    plan_12gib,
+                    true,
+                    Some(128 * 1024 * 1024)
+                ),
+                expected_12gib_with_margin
+            );
+            // Tiny metadata-exhausted CoW volume falls back to baseline instead of scaling.
+            assert_eq!(
+                resolve_effective_vault_max_bytes(
+                    default_cap,
+                    plan_12gib,
+                    true,
+                    Some(16 * 1024 * 1024)
+                ),
+                DEFAULT_PRE_MUTATION_VAULT_MAX_BYTES
+            );
+
+            // Non-CoW filesystems scale only when disk free space covers batch + 512 MiB reserve.
+            assert_eq!(
+                resolve_effective_vault_max_bytes(default_cap, plan_12gib, false, Some(50 * gib)),
+                expected_12gib_with_margin
+            );
+            assert_eq!(
+                resolve_effective_vault_max_bytes(
+                    default_cap,
+                    plan_12gib,
+                    false,
+                    Some(expected_12gib_with_margin + 100 * 1024 * 1024)
+                ),
+                DEFAULT_PRE_MUTATION_VAULT_MAX_BYTES
+            );
+        }
+
+        // Explicit non-default custom quota is never overridden.
+        let custom_cap = 500 * 1024 * 1024;
+        assert_eq!(
+            resolve_effective_vault_max_bytes(custom_cap, plan_12gib, true, Some(500 * gib)),
+            custom_cap
+        );
+    }
+
+    #[test]
+    fn custom_vault_quota_refusal_reports_vault_quota_not_disk_free_space() {
+        let tmp = TempDir::new().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().join("home"));
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&work).expect("mkdir work");
+        let target = work.join("large-cache.bin");
+        std::fs::write(&target, vec![0x5Au8; 128]).expect("write target");
+
+        let guard = PreMutationGuard::new(
+            &paths,
+            PreMutationSnapshotPolicy {
+                mode: PreMutationMode::ForceSnapshot,
+                preferred_provider: Some(PreMutationSnapshotProvider::CowVault),
+                vault_max_bytes: 64,
+                ..Default::default()
+            },
+        );
+        let plan = PreMutationPlan::for_clean_items(
+            &[make_item(target.clone(), 128, RiskLevel::Safe)],
+            DeletionMode::Trash,
+        );
+        let err = guard
+            .protect(&plan)
+            .expect_err("explicit custom vault_max_bytes=64 must fail closed for 128B item");
+        let msg = err.to_string();
+        assert!(msg.contains("vault quota"), "{msg}");
+        assert!(!msg.contains("insufficient free space"), "{msg}");
+        assert!(target.exists(), "target must remain untouched on refusal");
     }
 }

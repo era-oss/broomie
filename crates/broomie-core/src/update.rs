@@ -373,8 +373,11 @@ fn is_checksum_or_signature_asset(name_lower: &str) -> bool {
         || name_lower.ends_with(".sig")
         || name_lower.ends_with(".minisig")
         || name_lower.ends_with(".asc")
+        || name_lower.ends_with(".cosign.bundle")
+        || name_lower.ends_with(".pub")
         || name_lower.ends_with(".sbom.json")
         || name_lower.ends_with(".spdx.json")
+        || name_lower.ends_with(".cdx.json")
 }
 
 fn is_archive_asset(name_lower: &str) -> bool {
@@ -665,36 +668,47 @@ pub fn parse_github_release_json_for_package(
     let asset_name = selected_asset.map(|(n, _)| n.to_string());
     let asset_url = selected_asset.map(|(_, u)| u.to_string());
 
-    let sha256_url = selected_asset
-        .and_then(|(chosen_name, _)| {
-            let expected_sha = format!("{chosen_name}.sha256");
-            let expected_shasum = format!("{chosen_name}.sha256sum");
-            assets
-                .iter()
-                .find(|(name, _)| *name == expected_sha || *name == expected_shasum)
-                .map(|(_, url)| (*url).to_string())
-        })
-        .or_else(|| {
-            selected_asset.and_then(|_| {
+    let pick_checksum = |require_minisig: bool| -> Option<String> {
+        let sig_ok = |name: &str| {
+            !require_minisig || crate::update_sig::has_matching_minisig_asset(&all_assets, name)
+        };
+        selected_asset
+            .and_then(|(chosen_name, _)| {
+                let expected_sha = format!("{chosen_name}.sha256");
+                let expected_shasum = format!("{chosen_name}.sha256sum");
                 assets
                     .iter()
                     .find(|(name, _)| {
-                        is_target_package_sha256_asset(
-                            name,
-                            target_triple,
-                            package,
-                            allow_legacy_cli,
-                        )
+                        (*name == expected_sha || *name == expected_shasum) && sig_ok(name)
                     })
                     .map(|(_, url)| (*url).to_string())
             })
-        })
-        .or_else(|| {
-            assets
-                .iter()
-                .find(|(name, _)| is_manifest_checksum_name(&name.to_ascii_lowercase()))
-                .map(|(_, url)| (*url).to_string())
-        });
+            .or_else(|| {
+                selected_asset.and_then(|_| {
+                    assets
+                        .iter()
+                        .find(|(name, _)| {
+                            is_target_package_sha256_asset(
+                                name,
+                                target_triple,
+                                package,
+                                allow_legacy_cli,
+                            ) && sig_ok(name)
+                        })
+                        .map(|(_, url)| (*url).to_string())
+                })
+            })
+            .or_else(|| {
+                assets
+                    .iter()
+                    .find(|(name, _)| {
+                        is_manifest_checksum_name(&name.to_ascii_lowercase()) && sig_ok(name)
+                    })
+                    .map(|(_, url)| (*url).to_string())
+            })
+    };
+
+    let sha256_url = pick_checksum(true).or_else(|| pick_checksum(false));
 
     Ok(UpdateCheckResult {
         current_version: strip_v_prefix(current_version).to_string(),
@@ -3916,6 +3930,51 @@ xattr -dr com.apple.quarantine /Applications/Broomie.app
         )
         .expect_err("429 error");
         assert!(err_429.to_string().contains("45 sec"));
+    }
+
+    #[test]
+    fn parse_github_release_prefers_minisigned_sha256_sum_over_unsigned_per_asset_sha256() {
+        let json = r###"{
+            "tag_name": "v1.2.3",
+            "html_url": "https://github.com/era-oss/broomie/releases/tag/v1.2.3",
+            "assets": [
+                {
+                    "name": "broomie-cli-aarch64-apple-darwin.tar.xz",
+                    "browser_download_url": "https://github.com/era-oss/broomie/releases/download/v1.2.3/broomie-cli-aarch64-apple-darwin.tar.xz"
+                },
+                {
+                    "name": "broomie-cli-aarch64-apple-darwin.tar.xz.sha256",
+                    "browser_download_url": "https://github.com/era-oss/broomie/releases/download/v1.2.3/broomie-cli-aarch64-apple-darwin.tar.xz.sha256"
+                },
+                {
+                    "name": "broomie-gui-aarch64-apple-darwin.tar.xz",
+                    "browser_download_url": "https://github.com/era-oss/broomie/releases/download/v1.2.3/broomie-gui-aarch64-apple-darwin.tar.xz"
+                },
+                {
+                    "name": "broomie-gui-aarch64-apple-darwin.tar.xz.sha256",
+                    "browser_download_url": "https://github.com/era-oss/broomie/releases/download/v1.2.3/broomie-gui-aarch64-apple-darwin.tar.xz.sha256"
+                },
+                {
+                    "name": "sha256.sum",
+                    "browser_download_url": "https://github.com/era-oss/broomie/releases/download/v1.2.3/sha256.sum"
+                },
+                {
+                    "name": "sha256.sum.minisig",
+                    "browser_download_url": "https://github.com/era-oss/broomie/releases/download/v1.2.3/sha256.sum.minisig"
+                }
+            ]
+        }"###;
+
+        for pkg in [UpdatePackage::Cli, UpdatePackage::Gui] {
+            let res =
+                parse_github_release_json_for_package(json, "1.2.1", "aarch64-apple-darwin", pkg)
+                    .expect("parse signed release");
+            assert_eq!(
+                res.sha256_url.as_deref(),
+                Some("https://github.com/era-oss/broomie/releases/download/v1.2.3/sha256.sum"),
+                "must prefer signed sha256.sum over unsigned per-asset .sha256 for {pkg:?}"
+            );
+        }
     }
 
     #[test]

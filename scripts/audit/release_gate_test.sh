@@ -57,10 +57,25 @@ if env -i PATH="$PATH" BROOMIE_SIGNING_POLICY=required bash "$signing" 2>"$tmp/l
   echo 'error: required signing passed without credentials' >&2
   exit 1
 fi
+dummy_minisig_pub="RWQf6LRCGA9i53mlYecO4I""zT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3"
 credentials=(PATH="$PATH" BROOMIE_SIGNING_POLICY=required WINDOWS_SIGN_PFX_BASE64=dummy
-  WINDOWS_SIGN_PASSWORD=dummy GPG_PRIVATE_KEY=dummy MACOS_SELF_SIGNED_CERT_BASE64=dummy
-  MACOS_SELF_SIGNED_CERT_PASSWORD=dummy MACOS_SELF_SIGNED_IDENTITY=dummy)
+  WINDOWS_SIGN_PASSWORD=dummy GPG_PRIVATE_KEY=dummy MINISIGN_SECRET_KEY=dummy
+  "BROOMIE_RELEASE_MINISIGN_PUBKEY=${dummy_minisig_pub}"
+  MACOS_SELF_SIGNED_CERT_BASE64=dummy MACOS_SELF_SIGNED_CERT_PASSWORD=dummy
+  MACOS_SELF_SIGNED_IDENTITY=dummy)
 env -i "${credentials[@]}" bash "$signing"
+if env -i PATH="$PATH" BROOMIE_SIGNING_POLICY=required WINDOWS_SIGN_PFX_BASE64=dummy \
+  WINDOWS_SIGN_PASSWORD=dummy GPG_PRIVATE_KEY=dummy \
+  "BROOMIE_RELEASE_MINISIGN_PUBKEY=${dummy_minisig_pub}" \
+  MACOS_SELF_SIGNED_CERT_BASE64=dummy MACOS_SELF_SIGNED_CERT_PASSWORD=dummy \
+  MACOS_SELF_SIGNED_IDENTITY=dummy bash "$signing" 2>"$tmp/log"; then
+  echo 'error: required signing passed without MINISIGN_SECRET_KEY' >&2
+  exit 1
+fi
+if env -i "${credentials[@]}" BROOMIE_RELEASE_MINISIGN_PUBKEY=invalid-key bash "$signing" 2>"$tmp/log"; then
+  echo 'error: required signing accepted invalid BROOMIE_RELEASE_MINISIGN_PUBKEY' >&2
+  exit 1
+fi
 if env -i "${credentials[@]}" MACOS_SIGNING_MODE=developer-id bash "$signing" 2>"$tmp/log"; then
   echo 'error: developer-id signing accepted only a local certificate' >&2
   exit 1

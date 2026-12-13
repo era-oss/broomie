@@ -164,19 +164,29 @@ impl GuiState {
             self.diagnostic_logs[existing_idx].id = fresh_id;
         }
         let existing = &mut self.diagnostic_logs[existing_idx];
-        let added_count = entry.occurrence_count.max(1);
-        let new_count = existing.occurrence_count.saturating_add(added_count);
-        let prev_first = existing.first_seen_at.unwrap_or(existing.timestamp);
-        let entry_first = entry.first_seen_at.unwrap_or(entry.timestamp);
-        let prev_last = existing.last_seen_at.unwrap_or(existing.timestamp);
-        let entry_last = entry.last_seen_at.unwrap_or(entry.timestamp);
-        if new_count > 1 {
-            existing.first_seen_at = Some(prev_first.min(entry_first));
-            existing.last_seen_at = Some(prev_last.max(entry_last));
-        }
-        existing.occurrence_count = new_count;
-        if entry.timestamp > existing.timestamp {
-            existing.timestamp = entry.timestamp;
+        // A PersistedFile row read back from `broomie.log` during `ListDiagnosticLogs` for a
+        // Live event already captured in this session must not inflate `occurrence_count`.
+        let is_persisted_echo_of_live = existing.origin == DiagnosticOrigin::Live
+            && entry.origin == DiagnosticOrigin::PersistedFile
+            && (entry.timestamp - existing.timestamp).num_seconds().abs() <= 1
+            && (existing.session_id.is_none()
+                || entry.session_id.is_none()
+                || existing.session_id == entry.session_id);
+        if !is_persisted_echo_of_live {
+            let added_count = entry.occurrence_count.max(1);
+            let new_count = existing.occurrence_count.saturating_add(added_count);
+            let prev_first = existing.first_seen_at.unwrap_or(existing.timestamp);
+            let entry_first = entry.first_seen_at.unwrap_or(entry.timestamp);
+            let prev_last = existing.last_seen_at.unwrap_or(existing.timestamp);
+            let entry_last = entry.last_seen_at.unwrap_or(entry.timestamp);
+            if new_count > 1 {
+                existing.first_seen_at = Some(prev_first.min(entry_first));
+                existing.last_seen_at = Some(prev_last.max(entry_last));
+            }
+            existing.occurrence_count = new_count;
+            if entry.timestamp > existing.timestamp {
+                existing.timestamp = entry.timestamp;
+            }
         }
         if existing.detail.is_none() && entry.detail.is_some() {
             existing.detail = entry.detail.take();
@@ -1002,5 +1012,60 @@ mod tests {
                 .iter()
                 .any(|e| e.message.contains("version 99"))
         );
+    }
+
+    #[test]
+    fn merge_diagnostic_logs_does_not_inflate_occurrence_count_for_persisted_live_echo() {
+        let mut state = test_state();
+        let now = Utc::now();
+        let msg = "Refused elevated destructive command in Trash mode; elevated system items cannot move to OS Trash";
+        state.push_diagnostic(
+            DiagnosticEntry {
+                id: 1,
+                timestamp: now,
+                level: DiagnosticLevel::Warn,
+                source: "broomie_core::safety::executor".to_string(),
+                message: msg.to_string(),
+                detail: Some("error_code=\"ELEVATED_TRASH_UNSUPPORTED\"".to_string()),
+                origin: DiagnosticOrigin::Live,
+                ..Default::default()
+            },
+            false,
+        );
+        assert_eq!(state.diagnostic_logs.len(), 1);
+        assert_eq!(state.diagnostic_logs[0].occurrence_count, 1);
+
+        // Two consecutive `ListDiagnosticLogs` reloads reading the exact same persisted line
+        // within <= 1s of the `Live` event must NOT inflate `occurrence_count` to 3.
+        for delta_ms in [0i64, 400] {
+            state.merge_diagnostic_logs(vec![DiagnosticEntry {
+                id: 0,
+                timestamp: now + chrono::Duration::milliseconds(delta_ms),
+                level: DiagnosticLevel::Warn,
+                source: "broomie_core::safety::executor".to_string(),
+                message: msg.to_string(),
+                detail: Some("error_code=\"ELEVATED_TRASH_UNSUPPORTED\"".to_string()),
+                origin: DiagnosticOrigin::PersistedFile,
+                ..Default::default()
+            }]);
+        }
+        assert_eq!(state.diagnostic_logs.len(), 1);
+        assert_eq!(
+            state.diagnostic_logs[0].occurrence_count, 1,
+            "persisted file echo of a live diagnostic must not multiply occurrence_count"
+        );
+
+        // A genuinely older persisted occurrence (> 1s earlier) still counts.
+        state.merge_diagnostic_logs(vec![DiagnosticEntry {
+            id: 0,
+            timestamp: now - chrono::Duration::seconds(60),
+            level: DiagnosticLevel::Warn,
+            source: "broomie_core::safety::executor".to_string(),
+            message: msg.to_string(),
+            detail: Some("error_code=\"ELEVATED_TRASH_UNSUPPORTED\"".to_string()),
+            origin: DiagnosticOrigin::PersistedFile,
+            ..Default::default()
+        }]);
+        assert_eq!(state.diagnostic_logs[0].occurrence_count, 2);
     }
 }

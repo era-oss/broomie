@@ -251,6 +251,8 @@ impl AppState {
                                 mode: self.cleaner_deletion_mode,
                                 keep_data: self.uninstall_keep_data,
                                 selected_remnant_paths,
+                                credential: ElevationCredential::NativePrompt,
+                                allow_permanent_for_elevated: false,
                             }));
                         }
                         ConfirmAction::ApplyOptimization(rec) => {

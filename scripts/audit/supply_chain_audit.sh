@@ -17,8 +17,10 @@ echo "[supply-chain-audit] 2/4: cargo audit (--no-fetch)"
 cargo audit --no-fetch
 
 echo "[supply-chain-audit] 3/4: workspace metadata version & license check"
-metadata_json="$(cargo metadata --offline --locked --no-deps --format-version 1)"
-python3 - "$metadata_json" <<'PY'
+metadata_file="$(mktemp)"
+trap 'rm -f "$metadata_file"' EXIT
+cargo metadata --offline --locked --no-deps --format-version 1 > "$metadata_file"
+python3 - "$metadata_file" <<'PY'
 import json
 import sys
 import tomllib
@@ -28,7 +30,8 @@ with open("Cargo.toml", "rb") as fh:
 expected_version = ws_pkg["version"]
 expected_license = ws_pkg["license"]
 
-meta = json.loads(sys.argv[1])
+with open(sys.argv[1], "rb") as fh:
+    meta = json.load(fh)
 packages = meta.get("packages", [])
 if len(packages) != 13:
     raise SystemExit(f"expected 13 workspace crates, found {len(packages)}")
