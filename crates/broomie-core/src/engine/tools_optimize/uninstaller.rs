@@ -544,8 +544,7 @@ pub(super) fn is_bundle_owned_by_current_user(bundle_path: &Path, _paths: &Stand
     }
     #[cfg(not(unix))]
     {
-        let _ = bundle_path;
-        true
+        !bundle_path.starts_with("/Applications")
     }
 }
 

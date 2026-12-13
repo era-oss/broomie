@@ -4460,8 +4460,10 @@ com.apple.TimeMachine.2026-12-03-140000.local
         fs::write(snap_root.join("file.txt"), b"hello")?;
         let err_sub = browse_snapshot_dir(&snap_root, Path::new("missing/dir"))
             .expect_err("missing subpath must fail");
+        let expected_sub = Path::new("missing").join("dir");
+        let expected_sub_str = expected_sub.to_string_lossy();
         assert!(
-            matches!(err_sub, RecoveryError::NotFound(ref msg) if msg.contains("missing/dir")),
+            matches!(err_sub, RecoveryError::NotFound(ref msg) if msg.contains(expected_sub_str.as_ref())),
             "expected NotFound for missing subpath, got: {err_sub:?}"
         );
 
