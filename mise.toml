@@ -18,6 +18,7 @@ just = "latest"
 git-cliff = "2.14.2"
 lefthook = "latest"
 shellcheck = "latest"
+minisign = "2.0.1"
 
 [env]
 RUST_BACKTRACE = "1"
