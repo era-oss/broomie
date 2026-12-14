@@ -361,7 +361,10 @@ DMG_NAME="broomie-gui-${TAG}-${TARGET}.dmg"
 DMG_PATH="$OUT_DIR/$DMG_NAME"
 rm -f "$DMG_PATH" "${DMG_PATH}.sha256"
 
-hdiutil create -volname "Broomie" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH"
+# Give hdiutil explicit volume headroom so APFS/HFS+ copy into /Volumes/Broomie never hits ENOSPC.
+STAGE_MB="$(du -sm "$DMG_STAGE" | awk '{print $1}')"
+DMG_SIZE_MB="$((STAGE_MB + 128))"
+hdiutil create -volname "Broomie" -srcfolder "$DMG_STAGE" -size "${DMG_SIZE_MB}m" -ov -format UDZO "$DMG_PATH"
 
 if [[ "$SIGNING_MODE" == "developer-id" ]]; then
   codesign --force --timestamp --sign "$SIGNING_IDENTITY" "$DMG_PATH"

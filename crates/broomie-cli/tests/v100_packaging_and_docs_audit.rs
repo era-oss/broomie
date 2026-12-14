@@ -191,6 +191,10 @@ fn v100_packaging_manifests_exist_parse_and_match_metadata() {
         macos_dmg_script.contains("codesign --verify --deep --strict"),
         "package-macos-dmg.sh must verify bundle structure strictly"
     );
+    assert!(
+        macos_dmg_script.contains("hdiutil create") && macos_dmg_script.contains("-size "),
+        "package-macos-dmg.sh must pass explicit -size headroom to hdiutil create"
+    );
     let macos_standalone_script = read_non_empty(&root, "scripts/release/sign-macos-standalone.sh");
     assert!(
         macos_standalone_script.contains("codesign -d -r-"),
@@ -264,6 +268,11 @@ fn v100_release_signing_and_minisig_audit() {
     assert!(
         release_yml.contains("minisign -V"),
         "release.yml must verify sha256.sum.minisig fail-closed before publishing"
+    );
+    assert!(
+        release_yml.contains(r#"install -m 600 /dev/null "$KEY_FILE""#)
+            && release_yml.contains(r#"install -m 600 /dev/null "$PASS_FILE""#),
+        "release.yml must pre-create $KEY_FILE and $PASS_FILE with mode 600 before writing"
     );
     for required_art in [
         "aarch64-apple-darwin.dmg",
