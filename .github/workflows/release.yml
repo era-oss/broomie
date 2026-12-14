@@ -277,6 +277,7 @@ jobs:
           MACOS_SELF_SIGNED_IDENTITY: ${{ secrets.MACOS_SELF_SIGNED_IDENTITY }}
         run: |
           set -euo pipefail
+          df -h . "${TMPDIR:-/tmp}" || true
           EXTRACT_DIR="$(mktemp -d)"
           trap 'rm -rf "$EXTRACT_DIR"' EXIT
           mkdir -p "$EXTRACT_DIR/cli" "$EXTRACT_DIR/gui"
@@ -326,6 +327,7 @@ jobs:
           APPIMAGETOOL_VERSION: "1.9.1"
         run: |
           set -euo pipefail
+          df -h . "${TMPDIR:-/tmp}" || true
           EXTRACT_DIR="$(mktemp -d)"
           trap 'rm -rf "$EXTRACT_DIR"' EXIT
           mkdir -p "$EXTRACT_DIR/cli" "$EXTRACT_DIR/gui"
@@ -764,15 +766,15 @@ jobs:
           trap 'rm -rf "$MINISIGN_HOME"' EXIT
 
           KEY_FILE="$MINISIGN_HOME/release.key"
+          install -m 600 /dev/null "$KEY_FILE"
           if [[ "$MINISIGN_SECRET_KEY" == "untrusted comment:"* ]]; then
             printf '%s\n' "$MINISIGN_SECRET_KEY" > "$KEY_FILE"
           else
             printf '%s' "$MINISIGN_SECRET_KEY" | tr -d '[:space:]' | base64 --decode > "$KEY_FILE"
           fi
-          chmod 600 "$KEY_FILE"
 
           PASS_FILE="$MINISIGN_HOME/pass"
-          chmod 600 "$PASS_FILE"
+          install -m 600 /dev/null "$PASS_FILE"
           if [ -n "${MINISIGN_PASSWORD:-}" ]; then
             printf '%s\n' "$MINISIGN_PASSWORD" > "$PASS_FILE"
           else
