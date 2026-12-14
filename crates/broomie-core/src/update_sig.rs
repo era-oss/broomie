@@ -9,13 +9,12 @@ use crate::error::BroomieError;
 use crate::update::ReleaseAsset;
 
 /// Compiled-in Broomie release Minisign public key (`RW...` format, `"Ed"` + 8-byte key ID +
-/// 32-byte Ed25519 public key). Replace with Broomie's production release signing key during
-/// release engineering (or inject `BROOMIE_RELEASE_MINISIGN_PUBKEY` at build time); verification
-/// accepts an explicit override only in tests or custom builds.
+/// 32-byte Ed25519 public key). May be overridden at build time via `BROOMIE_RELEASE_MINISIGN_PUBKEY`;
+/// verification accepts an explicit override only in tests or custom builds.
 // Split across concat! so camel-case spellcheckers do not flag base64 substrings.
 pub const DEFAULT_RELEASE_MINISIGN_PUBKEY: &str = concat!(
-    "RWQf6LRCGA9i53mlYecO4I",
-    "zT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3"
+    "RWTv84hDoDAxgqQQWRx1Stju",
+    "oh7PbU6badI0J6+HkDKEp4jE+kz4kqXo"
 );
 
 /// Returns the compiled-in release Minisign public key string.

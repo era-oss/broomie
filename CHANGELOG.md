@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.3](https://github.com/era-oss/broomie/releases/tag/v1.2.3) - 2026-12-14
+
+### Fixed
+
+- Bound `DiskTreeReady` and `DiskTreeExtrasReady` IPC compaction within the 64 MiB daemon frame limit, downgrade redundant reconnect local-fallback warnings, and widen the Windows daemon readiness timeout (#9).
+- Separate pre-mutation vault quota exhaustion from filesystem out-of-space errors, pre-flight planned CoW/copy budgets, raise the default vault budget from 2 GiB to 8 GiB, and handle concurrent transient files cleanly (#9).
+- Route unwritable, root-owned, or immutable macOS cleanup targets to explicit elevation plans, classify `trashItemAtURL` denials with Full Disk Access guidance, wire explicit permanent-deletion consent for elevated app uninstalls, and deduplicate diagnostic log echoes (#9).
+- Resolve sealed SSV `/` mounts for local APFS snapshots, normalize snapshot directory error paths, and invalidate stale snapshot cache entries on `NotFound` (#9).
+
+### Security
+
+- Embed Broomie's production Minisign release public key (`DEFAULT_RELEASE_MINISIGN_PUBKEY`), publish `sha256.sum.minisig` and `broomie-release-signing-key.minisign.pub`, pair `.minisig` lookups strictly with the selected checksum manifest, and support `broomie-gui-*.msi` fallback for Windows CLI self-updates (#9).
+
 ## [1.2.2](https://github.com/era-oss/broomie/releases/tag/v1.2.2) - 2026-12-13
 
 ### Fixed
