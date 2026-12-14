@@ -11,7 +11,7 @@ use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, TextInput, glyphs,
 };
 
-use crate::state::{GuiAction, GuiHub, GuiSection, GuiState};
+use crate::state::{GuiAction, GuiSection, GuiState};
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
 
@@ -35,12 +35,12 @@ fn active_subview_label(state: &GuiState, lang: Language) -> Option<&'static str
         GuiSection::Disk => Some(tr(lang, state.disk_subview.i18n_key())),
         GuiSection::Recovery => Some(tr(lang, state.recovery.sub_tab.i18n_key())),
         GuiSection::Monitor => Some(state.monitor_subview.label(lang)),
-        GuiSection::Agents => Some(tr(lang, GuiSection::Agents.i18n_key())),
-        GuiSection::JunkRadar => Some(tr(lang, GuiSection::JunkRadar.i18n_key())),
+        GuiSection::Agents => Some(tr(lang, state.agents_subview.i18n_key())),
+        GuiSection::JunkRadar => Some(tr(lang, state.radar_subview.i18n_key())),
         GuiSection::AppsStartup => Some(tr(lang, state.apps_subview.i18n_key())),
         GuiSection::Optimize => Some(tr(lang, state.optimize_subview.i18n_key())),
         GuiSection::Settings => Some(state.settings_tab.label(lang)),
-        GuiSection::Dashboard | GuiSection::Logs => None,
+        GuiSection::Dashboard | GuiSection::Update | GuiSection::About | GuiSection::Logs => None,
     }
 }
 
@@ -54,10 +54,7 @@ pub fn build_toolbar<S: GuiHost>(
 ) -> Toolbar {
     let k = &theme.kit;
 
-    let title_str = match GuiHub::from_section(state.section) {
-        Some(hub) => hub.localized_label(lang),
-        None => tr(lang, state.section.i18n_key()),
-    };
+    let title_str = state.section.localized_label(lang);
 
     let mut title_el = row().gap(6.0).center_y().shrink().min_w(0.0).child(
         text(title_str)

@@ -269,85 +269,96 @@ impl GuiUiEphemeral {
     }
 }
 
-/// 6-Hub top-level sidebar destinations mapping cleanly onto [`GuiSection`] (`Clean` & `Recovery` strictly separate).
+/// 5-Group Sidebar IA mapping cleanly onto [`GuiSection`] (`CleanStorage` & `SafetyRecovery` strictly isolated).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum GuiHub {
-    Overview,
-    Clean,
-    Storage,
-    Recovery,
-    Live,
-    System,
+pub enum GuiSidebarGroup {
+    CleanStorage,
+    AppsTune,
+    SafetyRecovery,
+    MonitorAi,
+    AppSystem,
 }
 
-impl GuiHub {
-    pub const ALL: [GuiHub; 6] = [
-        Self::Overview,
-        Self::Clean,
-        Self::Storage,
-        Self::Recovery,
-        Self::Live,
-        Self::System,
+impl GuiSidebarGroup {
+    pub const ALL: [GuiSidebarGroup; 5] = [
+        Self::CleanStorage,
+        Self::AppsTune,
+        Self::SafetyRecovery,
+        Self::MonitorAi,
+        Self::AppSystem,
     ];
 
-    /// Maps a [`GuiSection`] to its owning top-level hub (`None` for the pinned footer `Logs`).
+    /// Maps a [`GuiSection`] to its owning sidebar group (`None` for top anchor `Dashboard` and footer `Logs`).
     pub const fn from_section(section: GuiSection) -> Option<Self> {
         match section {
-            GuiSection::Dashboard => Some(Self::Overview),
-            GuiSection::Cleaner | GuiSection::DevCaches => Some(Self::Clean),
-            GuiSection::Disk => Some(Self::Storage),
-            GuiSection::Recovery => Some(Self::Recovery),
-            GuiSection::Monitor | GuiSection::Agents | GuiSection::JunkRadar => Some(Self::Live),
-            GuiSection::AppsStartup | GuiSection::Optimize | GuiSection::Settings => {
-                Some(Self::System)
+            GuiSection::Cleaner | GuiSection::DevCaches | GuiSection::Disk => {
+                Some(Self::CleanStorage)
             }
-            GuiSection::Logs => None,
+            GuiSection::AppsStartup | GuiSection::Optimize => Some(Self::AppsTune),
+            GuiSection::Recovery => Some(Self::SafetyRecovery),
+            GuiSection::Monitor | GuiSection::Agents | GuiSection::JunkRadar => {
+                Some(Self::MonitorAi)
+            }
+            GuiSection::Settings | GuiSection::Update | GuiSection::About => Some(Self::AppSystem),
+            GuiSection::Dashboard | GuiSection::Logs => None,
         }
     }
 
-    /// Primary [`GuiSection`] activated when clicking this hub in the sidebar.
+    /// Ordered [`GuiSection`]s rendered under this sidebar group header.
+    pub const fn sections(self) -> &'static [GuiSection] {
+        match self {
+            Self::CleanStorage => &[GuiSection::Cleaner, GuiSection::DevCaches, GuiSection::Disk],
+            Self::AppsTune => &[GuiSection::AppsStartup, GuiSection::Optimize],
+            Self::SafetyRecovery => &[GuiSection::Recovery],
+            Self::MonitorAi => &[
+                GuiSection::Monitor,
+                GuiSection::Agents,
+                GuiSection::JunkRadar,
+            ],
+            Self::AppSystem => &[GuiSection::Settings, GuiSection::Update, GuiSection::About],
+        }
+    }
+
+    /// Primary [`GuiSection`] inside this sidebar group.
     pub const fn default_section(self) -> GuiSection {
         match self {
-            Self::Overview => GuiSection::Dashboard,
-            Self::Clean => GuiSection::Cleaner,
-            Self::Storage => GuiSection::Disk,
-            Self::Recovery => GuiSection::Recovery,
-            Self::Live => GuiSection::Monitor,
-            Self::System => GuiSection::AppsStartup,
+            Self::CleanStorage => GuiSection::Cleaner,
+            Self::AppsTune => GuiSection::AppsStartup,
+            Self::SafetyRecovery => GuiSection::Recovery,
+            Self::MonitorAi => GuiSection::Monitor,
+            Self::AppSystem => GuiSection::Settings,
         }
     }
 
-    /// Stable Rune element key for this sidebar hub item.
-    pub const fn nav_key(self) -> &'static str {
+    /// Stable Rune element key for this sidebar group header.
+    pub const fn group_key(self) -> &'static str {
         match self {
-            Self::Overview => "nav-dashboard",
-            Self::Clean => "nav-cleaner",
-            Self::Storage => "nav-disk",
-            Self::Recovery => "nav-recovery",
-            Self::Live => "nav-live",
-            Self::System => "nav-settings",
+            Self::CleanStorage => "sidebar-group-clean-storage",
+            Self::AppsTune => "sidebar-group-apps-tune",
+            Self::SafetyRecovery => "sidebar-group-safety-recovery",
+            Self::MonitorAi => "sidebar-group-monitor-ai",
+            Self::AppSystem => "sidebar-group-app-system",
         }
     }
 
-    /// `broomie-i18n` key for the localized hub label.
+    /// `broomie-i18n` key for the localized group overline header.
     pub const fn i18n_key(self) -> &'static str {
         match self {
-            Self::Overview => "nav.hub.overview",
-            Self::Clean => "nav.hub.clean",
-            Self::Storage => "nav.hub.storage",
-            Self::Recovery => "nav.hub.recovery",
-            Self::Live => "nav.hub.live",
-            Self::System => "nav.hub.system",
+            Self::CleanStorage => "nav.group.clean_storage",
+            Self::AppsTune => "nav.group.apps_tune",
+            Self::SafetyRecovery => "nav.group.safety_recovery",
+            Self::MonitorAi => "nav.group.monitor_ai",
+            Self::AppSystem => "nav.group.app_system",
         }
     }
 
-    /// Concise localized hub label resolved via `broomie-i18n`.
+    /// Concise localized group label resolved via `broomie-i18n`.
     pub fn localized_label(self, lang: Language) -> &'static str {
         tr(lang, self.i18n_key())
     }
 }
 
-/// Top-level tabs inside the redesigned Apple-style Settings hub.
+/// Top-level tabs inside Settings (7 tabs: 5 in Standard, 7 in Power; Update & About live in dedicated sections).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsTab {
     #[default]
@@ -357,31 +368,28 @@ pub enum SettingsTab {
     DaemonStartup,
     Permissions,
     Datasets,
-    UpdatesAbout,
     SystemHelper,
 }
 
 impl SettingsTab {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 7] = [
         Self::Appearance,
         Self::CleaningVault,
         Self::SmartCareRules,
         Self::DaemonStartup,
         Self::Permissions,
         Self::Datasets,
-        Self::UpdatesAbout,
         Self::SystemHelper,
     ];
 
     pub fn i18n_key(self) -> &'static str {
         match self {
             Self::Appearance => "gui.state.appearance",
-            Self::CleaningVault => "settings.tab_cleaning",
+            Self::CleaningVault => "settings.group.cleaning_vault",
             Self::SmartCareRules => "gui.state.smart_care_rules",
             Self::DaemonStartup => "gui.state.daemon_startup",
             Self::Permissions => "gui.state.permissions",
             Self::Datasets => "datasets.tab_label",
-            Self::UpdatesAbout => "nav.section.updates_about",
             Self::SystemHelper => "helper.tab_label",
         }
     }
@@ -452,54 +460,89 @@ pub enum MonitorChartKind {
     CpuCore,
 }
 
-/// Top-level navigation sections rendered in the `broomie` desktop GUI (12 sections across 6 Hubs + pinned Logs).
+/// Top-level navigation sections rendered in the `broomie` desktop GUI (14 sections: Overview + 12 across 5 Sidebar groups + pinned Logs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum GuiSection {
     Dashboard,
     Cleaner,
     DevCaches,
     Disk,
+    AppsStartup,
+    Optimize,
     Recovery,
     Monitor,
     Agents,
     JunkRadar,
-    AppsStartup,
-    Optimize,
     Settings,
+    Update,
+    About,
     Logs,
 }
 
 impl GuiSection {
-    /// Ordered list of all 12 GUI navigation sections.
-    pub const ALL: [GuiSection; 12] = [
+    /// Ordered list of all 14 GUI navigation sections matching the 5-group Sidebar order.
+    pub const ALL: [GuiSection; 14] = [
         GuiSection::Dashboard,
         GuiSection::Cleaner,
         GuiSection::DevCaches,
         GuiSection::Disk,
+        GuiSection::AppsStartup,
+        GuiSection::Optimize,
         GuiSection::Recovery,
         GuiSection::Monitor,
         GuiSection::Agents,
         GuiSection::JunkRadar,
-        GuiSection::AppsStartup,
-        GuiSection::Optimize,
         GuiSection::Settings,
+        GuiSection::Update,
+        GuiSection::About,
         GuiSection::Logs,
     ];
+
+    /// Top 9 sidebar sections bound to `⌘1`..`⌘9` / `Ctrl+1`..`Ctrl+9`.
+    pub const PRIMARY_SHORTCUT_SECTIONS: [GuiSection; 9] = [
+        GuiSection::Dashboard,
+        GuiSection::Cleaner,
+        GuiSection::DevCaches,
+        GuiSection::Disk,
+        GuiSection::AppsStartup,
+        GuiSection::Optimize,
+        GuiSection::Recovery,
+        GuiSection::Monitor,
+        GuiSection::Agents,
+    ];
+
+    /// Returns the `1..=9` numeric shortcut index for the top 9 sidebar sections.
+    pub const fn shortcut_digit(self) -> Option<u8> {
+        match self {
+            Self::Dashboard => Some(1),
+            Self::Cleaner => Some(2),
+            Self::DevCaches => Some(3),
+            Self::Disk => Some(4),
+            Self::AppsStartup => Some(5),
+            Self::Optimize => Some(6),
+            Self::Recovery => Some(7),
+            Self::Monitor => Some(8),
+            Self::Agents => Some(9),
+            Self::JunkRadar | Self::Settings | Self::Update | Self::About | Self::Logs => None,
+        }
+    }
 
     /// `broomie-i18n` key for the localized section title.
     pub const fn i18n_key(self) -> &'static str {
         match self {
-            Self::Dashboard => "nav.section.dashboard",
+            Self::Dashboard => "nav.section.overview",
             Self::Cleaner => "nav.section.system_privacy",
             Self::DevCaches => "nav.section.dev_ai_caches",
-            Self::Disk => "nav.section.disk",
+            Self::Disk => "nav.section.space_lens_disk",
+            Self::AppsStartup => "nav.section.apps_uninstaller",
+            Self::Optimize => "nav.section.optimize_short",
             Self::Recovery => "nav.section.recovery",
-            Self::Monitor => "nav.section.monitor",
+            Self::Monitor => "nav.section.system_monitor",
             Self::Agents => "nav.section.agents",
-            Self::JunkRadar => "nav.section.junk_radar_forensics",
-            Self::AppsStartup => "nav.section.apps",
-            Self::Optimize => "nav.section.optimize_security",
+            Self::JunkRadar => "nav.section.junk_radar",
             Self::Settings => "nav.section.settings",
+            Self::Update => "nav.section.update",
+            Self::About => "nav.section.about",
             Self::Logs => "nav.section.logs",
         }
     }
@@ -512,17 +555,19 @@ impl GuiSection {
     /// Human-readable English section title fallback.
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Dashboard => "Dashboard",
+            Self::Dashboard => "Overview",
             Self::Cleaner => "System & Privacy",
             Self::DevCaches => "Dev & AI Caches",
-            Self::Disk => "Disk & Space Lens",
+            Self::Disk => "Space Lens & Disk",
+            Self::AppsStartup => "Apps & Uninstaller",
+            Self::Optimize => "Optimize",
             Self::Recovery => "Recovery",
-            Self::Monitor => "Monitor",
+            Self::Monitor => "System Monitor",
             Self::Agents => "Coding Agents",
-            Self::JunkRadar => "Junk Radar & Forensics",
-            Self::AppsStartup => "Apps & Startup",
-            Self::Optimize => "Optimize & Security",
+            Self::JunkRadar => "Junk Radar",
             Self::Settings => "Settings",
+            Self::Update => "Update",
+            Self::About => "About",
             Self::Logs => "Error Logs",
         }
     }
@@ -548,13 +593,15 @@ impl GuiSection {
             Self::Cleaner => "nav-cleaner",
             Self::DevCaches => "nav-dev-caches",
             Self::Disk => "nav-disk",
+            Self::AppsStartup => "nav-apps",
+            Self::Optimize => "nav-optimize",
             Self::Recovery => "nav-recovery",
             Self::Monitor => "nav-monitor",
             Self::Agents => "nav-agents",
             Self::JunkRadar => "nav-junk-radar",
-            Self::AppsStartup => "nav-apps",
-            Self::Optimize => "nav-optimize",
             Self::Settings => "nav-settings",
+            Self::Update => "nav-update",
+            Self::About => "nav-about",
             Self::Logs => "nav-logs",
         }
     }

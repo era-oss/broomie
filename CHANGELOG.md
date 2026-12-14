@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0](https://github.com/era-oss/broomie/releases/tag/v1.3.0) - 2026-12-14
+
+### Changed
+
+- Reorganize `broomie-gui` navigation into a **5-Group Sidebar IA** (`14` sections: top anchor `Overview`, 5 named groups `Clean & Storage`, `Apps & Tune`, `Safety & Recovery`, `Monitor & AI`, `App & System`, and pinned `Activity & Logs` footer), keeping `Clean & Storage` and `Safety & Recovery` strictly separate, removing the secondary `hub-section-tabs` row, promoting `Apps & Uninstaller` to a top-level item, adding `16x16` monochrome SVG icons and semantic badges, and aligning `⌘1`–`⌘9` / `⌘Shift+R` / `⌘,` shortcuts, Command Palette entries, and Toolbar breadcrumbs.
+- Split `UpdatesAbout` out of `Settings` (`7` tabs) into dedicated `Update` (elevated Release Notes card, SHA-256 verification and 12h cooldown metadata, instant-save `auto_check_updates` switch, auto-check on enter) and `About` (Brand Hero, Copy System Info, safety pillars, license and source repository) views.
+- Consolidate Space Lens and Apps & Uninstaller controls into compact overflow/control rows, move Dashboard SVG/PNG export actions into the System Health Score card header, remove duplicate in-view Refresh buttons across views, and reveal row-level `Explain Item` actions on hover in Cleaner.
+- Update 7-language (`en`, `vi`, `ja`, `zh-CN`, `de`, `fr`, `es`) localization tables and EN/VI documentation (`README.md`, `docs/architecture.md`, `docs/safety-model.md`, and `docs/vi/`) for the 5-Group Sidebar IA.
+
+### Fixed
+
+- Resolve the `SettingsTab::CleaningVault` translation key (`settings.group.cleaning_vault`), filter `Recovery` sub-tabs cleanly between `Standard` and `Power` modes with an inline `Unlock Power Recovery` prompt, scope the Monitor process sort bar to `Processes`, and scope the `Carver Formats: 79` badge to `Deep Scan`.
+
 ## [1.2.3](https://github.com/era-oss/broomie/releases/tag/v1.2.3) - 2026-12-14
 
 ### Fixed

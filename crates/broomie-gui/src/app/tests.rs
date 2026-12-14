@@ -2629,7 +2629,6 @@ fn v0_6_0_f18_f19_recovery_vault_and_mp4_repair_render() {
 
     let mut rt = new_headless_runtime(state, (1280.0, 2400.0));
     rt.frame(0.0);
-    assert!(rt.find("recovery-carver-formats-badge").is_some());
     assert!(rt.find("recovery-vault-card").is_some());
     assert!(rt.find("recovery-vault-row-0").is_some());
     assert!(rt.find("recovery-vault-cow-badge-0").is_some());
@@ -2668,6 +2667,7 @@ fn v0_6_0_f18_f19_recovery_vault_and_mp4_repair_render() {
         })));
     });
     rt.frame(0.0);
+    assert!(rt.find("recovery-carver-formats-badge").is_some());
     assert!(rt.find("recovery-mp4-repair-card").is_some());
     assert!(rt.find("recovery-mp4-repair-report").is_some());
 }
@@ -5456,22 +5456,28 @@ fn headless_key_runtime(state: GuiState) -> rune::Runtime<GuiState> {
 }
 
 #[test]
-fn cmd_1_to_8_switches_hubs_and_contextual_cmd_f_focuses_active_search() {
-    use crate::state::{AppsSubView, GuiHub, RecoverySubTab};
+fn cmd_1_to_9_and_comma_switches_sections_and_contextual_cmd_f_focuses_active_search() {
+    use crate::state::{AppsSubView, RecoverySubTab};
 
     let backend = MockCoreBackend::new();
     let mut rt = headless_key_runtime(GuiState::new(backend.profile(), backend.config()));
 
-    // 1. ⌘1..8 switch to every top-level hub's default section.
-    for (idx, hub) in GuiHub::ALL.iter().enumerate() {
+    // 1. ⌘1..9 switch directly to the top 9 sidebar sections, and ⌘, opens Settings.
+    for (idx, &expected_sec) in GuiSection::PRIMARY_SHORTCUT_SECTIONS.iter().enumerate() {
         let digit = (idx + 1).to_string();
         rt.key(rune::KeyEvent {
             key: rune::Key::Text(digit),
             mods: primary_shortcut_mods(),
         });
         rt.frame(0.0);
-        assert_eq!(rt.state.section, hub.default_section());
+        assert_eq!(rt.state.section, expected_sec);
     }
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Text(",".into()),
+        mods: primary_shortcut_mods(),
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.section, GuiSection::Settings);
 
     // 2. Contextual ⌘F resolves the current hub/subview's active search input.
     rt.update(|s, _tx| {
@@ -9916,11 +9922,16 @@ async fn live_update_popup_queue_and_persistence() {
         );
     });
 
-    // 3. SkipUpdateVersion persists SaveConfig AND preserves dirty settings_draft on ConfigUpdated.
+    // 3. ToggleAutoCheckUpdates persists SaveConfig immediately (without settings_dirty);
+    //    SkipUpdateVersion persists SaveConfig AND preserves dirty settings_draft on ConfigUpdated.
     rt.update(|s, tx| {
         dispatch_live(s, tx, GuiAction::ToggleAutoCheckUpdates);
-        assert!(s.gui.settings_dirty);
+        assert!(!s.gui.settings_dirty);
+        assert!(!s.gui.config.auto_check_updates);
         assert!(!s.gui.settings_draft.auto_check_updates);
+
+        // Keep an unrelated dirty draft edit to verify ConfigUpdated preserves dirty drafts.
+        s.gui.settings_dirty = true;
 
         dispatch_live(s, tx, GuiAction::SkipUpdateVersion);
         assert!(s.gui.update_available_modal.is_none());
@@ -10391,8 +10402,7 @@ async fn round1b_blocker_race_basket_cancel_failclose_and_external_pkg_dispatch(
         };
 
         dispatch_live(s, tx, GuiAction::CheckAndUpdate);
-        assert_eq!(s.gui.section, GuiSection::Settings);
-        assert_eq!(s.gui.settings_tab, crate::state::SettingsTab::UpdatesAbout);
+        assert_eq!(s.gui.section, GuiSection::Update);
         assert!(s.gui.update_checking);
         assert!(!s.gui.update_prompt_after_check);
         assert!(!s.gui.update_force_after_check);
@@ -10601,17 +10611,13 @@ async fn navigate_to_fresh_section_issues_zero_rescan_commands_while_refresh_and
     .expect("ScanHygiene command expected");
     assert!(hygiene_dispatched);
 
-    // OpenSettingsTab(UpdatesAbout) on an unloaded Settings section must queue CheckUpdate once.
+    // Navigating to Update when update_check is None must queue CheckUpdate once.
     cmds.lock().expect("lock").clear();
     rt.update(|s, tx| {
-        s.gui.mark_section_dirty(GuiSection::Settings);
+        s.gui.mark_section_dirty(GuiSection::Update);
         s.gui.update_check = None;
         s.gui.update_checking = false;
-        dispatch_live(
-            s,
-            tx,
-            GuiAction::OpenSettingsTab(crate::state::SettingsTab::UpdatesAbout),
-        );
+        dispatch_live(s, tx, GuiAction::Navigate(GuiSection::Update));
     });
     let update_check_dispatched = tokio::time::timeout(std::time::Duration::from_secs(2), async {
         loop {
@@ -10629,7 +10635,7 @@ async fn navigate_to_fresh_section_issues_zero_rescan_commands_while_refresh_and
         }
     })
     .await
-    .expect("CheckUpdate expected on OpenSettingsTab(UpdatesAbout)");
+    .expect("CheckUpdate expected on Navigate(GuiSection::Update)");
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     let total_check_updates = cmds
         .lock()
@@ -10643,7 +10649,7 @@ async fn navigate_to_fresh_section_issues_zero_rescan_commands_while_refresh_and
     );
     assert_eq!(
         total_check_updates, 1,
-        "OpenSettingsTab(UpdatesAbout) on unloaded Settings must dispatch CheckUpdate once, got {total_check_updates}"
+        "Navigate(GuiSection::Update) on unloaded Update section must dispatch CheckUpdate once, got {total_check_updates}"
     );
 }
 
@@ -11323,7 +11329,7 @@ async fn automatic_update_dns_failure_is_quiet_and_shared_by_startup_settings_an
     use std::time::{Duration, Instant};
 
     use super::dispatch::dispatch_live;
-    use crate::state::{GuiAction, SettingsTab};
+    use crate::state::GuiAction;
     use broomie_core::{DiagnosticLevel, UPDATE_CHECK_INTERVAL_SECS};
 
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -11364,9 +11370,7 @@ async fn automatic_update_dns_failure_is_quiet_and_shared_by_startup_settings_an
     let interval = Duration::from_secs(UPDATE_CHECK_INTERVAL_SECS);
     rt.update(|s, tx| {
         assert!(!s.maybe_spawn_automatic_update_check(start + interval - Duration::from_secs(1)));
-        dispatch_live(s, tx, GuiAction::OpenSettingsTab(SettingsTab::UpdatesAbout));
-        dispatch_live(s, tx, GuiAction::Navigate(GuiSection::Settings));
-        dispatch_live(s, tx, GuiAction::SetSettingsTab(SettingsTab::UpdatesAbout));
+        dispatch_live(s, tx, GuiAction::Navigate(GuiSection::Update));
         assert!(!s.tasks.is_slot_active(TaskSlot::Update));
     });
     drive_update_gui_until(&mut rt, |s| !s.tasks.is_slot_active(TaskSlot::Startup)).await;
@@ -11511,8 +11515,6 @@ async fn cancelled_update_check_cannot_clear_or_report_over_replacement() {
 
 #[tokio::test]
 async fn gui_adapter_refresh_does_not_retry_an_offline_background_release_check() {
-    use crate::state::SettingsTab;
-
     let (tx, mut rx) = mpsc::unbounded_channel();
     let (rt, cmds, _) = new_capturing_live_app_with_update_script(
         tokio::runtime::Handle::current(),
@@ -11522,15 +11524,15 @@ async fn gui_adapter_refresh_does_not_retry_an_offline_background_release_check(
     let adapter = crate::GuiAdapter::new(Arc::clone(&rt.state.backend));
     let mut state = adapter.initial_state();
     state.config.auto_check_updates = false;
-    state.settings_tab = SettingsTab::UpdatesAbout;
+    state.section = GuiSection::Update;
     adapter
-        .refresh_section(&mut state, GuiSection::Settings)
+        .refresh_section(&mut state, GuiSection::Update)
         .await
         .expect("disabled checks");
     assert!(rx.try_recv().is_err());
     state.config.auto_check_updates = true;
     let (res, ()) = tokio::join!(
-        adapter.refresh_section(&mut state, GuiSection::Settings),
+        adapter.refresh_section(&mut state, GuiSection::Update),
         async {
             let automatic = next_update_request(&mut rx).await;
             assert!(!automatic.force);
@@ -11542,11 +11544,11 @@ async fn gui_adapter_refresh_does_not_retry_an_offline_background_release_check(
                 .expect("respond to background release check");
         }
     );
-    res.expect("offline release check should not fail Settings refresh");
+    res.expect("offline release check should not fail Update refresh");
     assert!(state.update_check.is_none());
     assert!(!state.update_checking);
     adapter
-        .refresh_section(&mut state, GuiSection::Settings)
+        .refresh_section(&mut state, GuiSection::Update)
         .await
         .expect("cooldown");
     assert_eq!(
@@ -12255,13 +12257,9 @@ async fn regression_gui_p1_p2_i18n_and_wix_fixes() {
 
     // GUI-11, GUI-12, GUI-13, GUI-16, GUI-17, GUI-18, GUI-22, GUI-24, I18N-01
     rt.update(|s, tx| {
-        // GUI-12: Settings About skips the shared background update check when disabled.
+        // GUI-12: Update section skips the shared background update check when disabled.
         s.gui.config.auto_check_updates = false;
-        dispatch_live(
-            s,
-            tx,
-            GuiAction::SetSettingsTab(crate::state::SettingsTab::UpdatesAbout),
-        );
+        dispatch_live(s, tx, GuiAction::Navigate(GuiSection::Update));
         assert!(!s.gui.update_checking);
         s.gui.config.auto_check_updates = true;
 
@@ -12509,8 +12507,7 @@ async fn regression_gui_p1_p2_i18n_and_wix_fixes() {
     assert!(rt.find("agents-proposal-uri-input").is_some());
 
     rt.update(|s, _tx| {
-        s.gui.section = GuiSection::Settings;
-        s.gui.settings_tab = crate::state::SettingsTab::UpdatesAbout;
+        s.gui.section = GuiSection::Update;
         s.gui.update_checking = false;
         s.gui.update_check = None;
     });
@@ -12522,6 +12519,7 @@ async fn regression_gui_p1_p2_i18n_and_wix_fixes() {
     }));
 
     rt.update(|s, _tx| {
+        s.gui.section = GuiSection::Settings;
         s.gui.settings_tab = crate::state::SettingsTab::Datasets;
         s.gui.dataset_statuses = vec![broomie_core::DatasetStatusEntry {
             kind: DatasetPackKind::Winapp2Ini,
@@ -12546,26 +12544,27 @@ async fn wave4_gui19_gui26_i18n03_controls_and_guards() {
     use super::dispatch::dispatch_live;
     use crate::components::modals::build_palette_entries;
     use crate::state::{
-        AppsSubView, CleanerSubView, CommandPaletteAction, CommandPaletteDeepLink, GuiAction,
-        MonitorSubView, RecoverySubTab,
+        AppsSubView, CleanerSubView, CommandPaletteAction, GuiAction, MonitorSubView,
+        RecoverySubTab,
     };
     use broomie_core::Language;
     use broomie_core::analyzer::{AppSource, BatchUninstallItem, InstalledApp};
     use broomie_core::recovery::VirtualRaidLayout;
 
-    // GUI-26: Single Updates & About palette entry (no duplicate nav:open-updates)
+    // GUI-26: Dedicated top-level Update & About palette entries (no duplicate UpdatesAbout subview)
     let entries = build_palette_entries(Language::En);
-    let updates_entries: Vec<_> = entries
+    let update_entries: Vec<_> = entries
         .iter()
-        .filter(|e| {
-            matches!(
-                e.action,
-                CommandPaletteAction::NavigateSubView(CommandPaletteDeepLink::UpdatesAbout)
-            )
-        })
+        .filter(|e| matches!(e.action, CommandPaletteAction::Navigate(GuiSection::Update)))
         .collect();
-    assert_eq!(updates_entries.len(), 1);
-    assert_eq!(updates_entries[0].id, "nav:sub-updates-about");
+    assert_eq!(update_entries.len(), 1);
+    assert_eq!(update_entries[0].id, "nav:nav-update");
+    let about_entries: Vec<_> = entries
+        .iter()
+        .filter(|e| matches!(e.action, CommandPaletteAction::Navigate(GuiSection::About)))
+        .collect();
+    assert_eq!(about_entries.len(), 1);
+    assert_eq!(about_entries[0].id, "nav:nav-about");
 
     let (mut rt, cmds, notify) = new_capturing_live_app();
 

@@ -178,7 +178,6 @@ status.config_saved	設定を保存しました。
 status.clean_tab_only	選択項目をクリーンアップするには、クリーナー・開発者クリーンアップ・ダッシュボードに切り替えてください。
 status.settings_readonly	config.toml で除外/ホワイトリストを編集し、[S] を押して保存してください。
 nav.group.overview	概要
-nav.section.dashboard	ダッシュボード
 nav.section.cleaner	クリーナー
 nav.section.dev_caches	開発者クリーンアップ
 nav.section.disk	ディスク＆スペースレンズ
@@ -341,18 +340,9 @@ running_apps.non_terminable_hint	自動的に終了できません。スキッ�
 running_apps.all_skipped_notice	選択されたすべての項目は実行中のアプリに属しているためスキップされました。
 running_apps.checking_status	クリーンアップ対象をロックしている実行中アプリを確認中...
 running_apps.quitting_status	選択したブロック中のアプリを終了中...
-nav.hub.overview	概要
-nav.hub.clean	クリーン
-nav.hub.storage	ストレージ
-nav.hub.recovery	リカバリ
-nav.hub.live	ライブ
-nav.hub.system	システム
 nav.section.overview	概要
 nav.section.system_privacy	システム＆プライバシー
 nav.section.dev_ai_caches	開発＆AI キャッシュ
-nav.section.junk_radar_forensics	ジャンクレーダー＆フォレンジック
-nav.section.optimize_security	最適化＆セキュリティ
-nav.section.updates_about	更新＆製品情報
 ui_mode.label	インターフェースモード
 ui_mode.standard	スタンダード
 ui_mode.power	パワー
@@ -368,7 +358,6 @@ ui_mode.toast_auto_promoted_detail	{target} を開くためパワーモードに
 ui_mode.settings_summary_standard	有効な範囲: コアクリーンアップ · スペースレンズ (Treemap & Sunburst) · ゴミ箱/ボールト/スナップショット · システム健全性
 ui_mode.settings_summary_power	パワーモードで解放: +2 設定タブ (データセット, システムヘルパー) · +3 リカバリフォレンジックタブ · シュレッド＆空き領域消去 · Miller/Flat/Hooks/Btrfs · Locksmith/ECMP/Prometheus · ProBalance＆フライトレコーダー
 ui_mode.power_workbench_title	パワーワークベンチ
-ui_mode.unlock_recovery_power_cta	ディープスキャン＆イメージングを解放（パワーモード）
 tab.dupes	重複
 tab.short.dupes	重複
 tab.short.recovery	リカバリ
@@ -1945,12 +1934,11 @@ settings.sec_appearance	外観＆言語
 settings.sec_scanning	スキャン＆安全性
 settings.sec_agents_radar	コーディングエージェント＆ジャンクレーダー
 settings.sec_daemon_tray	デーモン、自動起動＆システムトレイ
-settings.sec_about	製品情報＆更新
 settings.save	設定を保存
 settings.reset	変更をリセット
 settings.unsaved	未保存の変更があります
 settings.theme_desc	配色を選択します。アダプティブは OS のライト/ダークモードに従います。
-settings.lang_desc	インターフェース言語を英語とベトナム語の間で切り替えます。
+settings.lang_desc	対応している 7 つの言語からインターフェースの表示言語を選択します。
 settings.default_profile	デフォルトスキャンプロファイル
 settings.default_profile_desc	クイックスキャンまたはスマートケア起動時のデフォルトスキャン深度です。
 settings.idle_days_desc	プロジェクトのビルド成果物が「古い（Stale）」と判定されるまでの非アクティブ日数です。
@@ -3294,7 +3282,7 @@ gui.radar.audit_filter_mode	モード
 gui.radar.audit_filter_outcome	結果
 gui.apps.tab_uninstaller	アンインストーラーと残留データ
 gui.apps.tab_orphaned	孤立したアプリデータ
-gui.apps.tab_outdated	古いパッケージ
+gui.apps.tab_outdated	アプリ＆パッケージ更新
 gui.apps.tab_startup	スタートアップマネージャー
 gui.apps.keep_personal_data	個人データを保持
 gui.apps.remnants_only	残留データのみ
@@ -3548,13 +3536,6 @@ gui.settings.required_permissions	必須の権限
 gui.settings.recommended_optional_capabilities	推奨および任意の機能
 gui.settings.cross_platform_developer_system_util	クロスプラットフォームの開発者・システムユーティリティスイート
 gui.update.release_url_copied	リリース URL をコピーしました
-gui.recovery.fastest_1_click_lossless	最速 · 1クリック ロスレス
-gui.recovery.cow_vault	CoW ボールト
-gui.recovery.instant_zero_copy_restore	瞬時のゼロコピー復元
-gui.recovery.os_snapshots	OS スナップショット
-gui.recovery.read_only_apfs_btrfs_vss	読み取り専用 APFS / Btrfs / VSS
-gui.recovery.deep_scan_imaging	ディープスキャンとイメージング
-gui.recovery.raw_carving_ddrescue	Raw カービングと ddrescue
 gui.recovery.separate_safe_volume	✓ 安全な別ボリューム
 gui.recovery.same_drive_blocked	✕ 同一ドライブはブロック
 gui.recovery.unknown_volume_confirm	? 不明なボリューム（要確認）
@@ -3668,7 +3649,6 @@ gui.disk.format	形式
 gui.disk.structural_reason	構造上の理由
 gui.disk.declared_extension	宣言された拡張子
 gui.disk.detected_magic_type	検出されたマジックタイプ
-gui.recovery.status_active	有効
 gui.dev.activity_stale	古い項目
 gui.dev.activity_recent	最近
 gui.dev.activity_active	有効
@@ -3790,7 +3770,7 @@ gui.shortcuts.cat_nav	ナビゲーションとハブ
 gui.shortcuts.cat_list	一覧とインスペクター
 gui.shortcuts.cat_actions	検索とクイック操作
 gui.shortcuts.cat_overlays	モーダルとヘルプ
-gui.shortcuts.hub_switch	トップレベルハブ 1..8 を切り替え
+gui.shortcuts.hub_switch	サイドバー項目 1..9 を切り替え
 gui.shortcuts.palette	コマンドパレットを開く
 gui.shortcuts.search_focus	現在のビューの検索欄にフォーカス
 gui.shortcuts.inspector_toggle	右側のインスペクターを切り替え
@@ -3843,7 +3823,6 @@ gui.palette.sub_git_hygiene	開発・AIへ移動: Git ハイジーン
 gui.palette.sub_cow_vault	リカバリへ移動: CoW ボールト
 gui.palette.sub_boot_profile	最適化へ移動: 起動プロファイル
 gui.palette.sub_permissions	設定へ移動: 権限
-gui.palette.sub_updates_about	設定へ移動: 更新とアプリ情報
 gui.palette.sub_persistence	最適化へ移動: 永続化
 gui.palette.sub_secrets	最適化へ移動: シークレット監査
 gui.palette.sub_duplicates	ストレージへ移動: 重複
@@ -3854,7 +3833,6 @@ gui.onboarding.vault_undo_title	1クリック元に戻す & CoW ボールト
 gui.onboarding.vault_undo_desc	クリーン済み項目を OS のゴミ箱から 1 クリックで復元したり、コピーオンライトのボールトスナップショット経由で保護されたファイルを即座に復元したりできます。
 gui.onboarding.dev_permanent_title	開発キャッシュはデフォルトで完全削除
 gui.onboarding.dev_permanent_desc	再生成可能なビルド成果物やツールチェーンキャッシュは、OS のゴミ箱を軽快かつ清潔に保つため、デフォルトで完全削除になります。
-gui.sidebar.status_preview	プレビューモード（決定論的）
 gui.charts.time_today	今日
 gui.charts.time_one_day_ago	1日前
 gui.charts.time_days_ago	{days}日前
@@ -6697,3 +6675,31 @@ insights.manual.steam_library	未使用のゲームは Steam クライアント�
 insights.manual.orbstack_state	ディスク状態を削除する前に、OrbStack 内で VM、イメージ、ボリュームを確認してください。
 insights.manual.btrfs_metadata_bloat	確認と balance 状態のチェック後、最適化 -> `opt.storage.btrfs_metadata_balance`（`sudo btrfs balance start -musage=50 /`）から疎な Btrfs メタデータチャンクを安全に回収します。
 insights.manual.generic	ファイルを削除する前に、このディレクトリを手動で確認してください。
+# === 5-Group Sidebar IA, About & View Polish ===
+nav.group.clean_storage	クリーン＆ストレージ
+nav.group.apps_tune	アプリ＆最適化
+nav.group.safety_recovery	安全＆リカバリ
+nav.group.monitor_ai	モニター＆AI
+nav.group.app_system	アプリ＆システム
+nav.section.apps_uninstaller	アプリ＆アンインストーラー
+nav.section.about	製品情報
+nav.section.junk_radar	ジャンクレーダー
+nav.section.space_lens_disk	スペースレンズ＆ディスク
+nav.section.system_monitor	システムモニター
+nav.section.optimize_short	最適化
+about.copy_sysinfo_btn	システム情報をコピー
+about.sysinfo_copied	システム情報をクリップボードにコピーしました
+about.check_updates_btn	更新を確認
+about.shortcuts_btn	キーボードショートカット
+about.safety_title	安全＆プライバシー保証
+about.pillar_trash	ゴミ箱優先クリーンアップ
+about.pillar_trash_desc	削除操作は既定で元に戻せる OS のゴミ箱へ移動し、完全削除モードでは 5 秒間の安全カウントダウンを実行します。
+about.pillar_readonly	読み取り専用リカバリ (O_RDONLY)
+about.pillar_readonly_desc	ディープスキャン、スナップショット、ディスクイメージングは、元ドライブに 1 バイトも書き込みません。
+about.pillar_offline	オフライン優先＆テレメトリ完全ゼロ
+about.pillar_offline_desc	すべてのスキャン、診断、ルールはバックグラウンド追跡なしでローカルマシン上でのみ実行されます。
+about.source_repo	ソースリポジトリ
+about.repo_copied	リポジトリ URL をコピーしました
+update.prefs_and_verify	更新設定＆検証
+recovery.unlock_power_btn	パワーリカバリを解放
+gui.tools_menu	ツール

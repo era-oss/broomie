@@ -20,8 +20,8 @@ use broomie_gui::app::tray_overlay::{
 };
 use broomie_gui::preview::audit_runtime_layout;
 use broomie_gui::state::{
-    AgentsSubView, AppsSubView, DiskSubView, GuiAction, GuiConfirmAction, GuiHub, GuiListKind,
-    GuiSection, RecoverySubTab, SettingsTab,
+    AgentsSubView, AppsSubView, DiskSubView, GuiAction, GuiConfirmAction, GuiListKind, GuiSection,
+    GuiSidebarGroup, RecoverySubTab, SettingsTab,
 };
 use broomie_gui::{GuiAdapter, GuiHost, GuiState, new_headless_runtime, view_gui};
 use chrono::Utc;
@@ -518,9 +518,9 @@ fn challenger_gui_confirm_modal_gating_on_all_v13_destructive_flows() {
 
 #[test]
 fn challenger_gui_ia_invariants_and_auto_locksmith_empty_holders_guard() {
-    assert_eq!(GuiSection::ALL.len(), 12);
-    assert_eq!(SettingsTab::ALL.len(), 8);
-    assert_eq!(GuiHub::ALL.len(), 6);
+    assert_eq!(GuiSection::ALL.len(), 14);
+    assert_eq!(SettingsTab::ALL.len(), 7);
+    assert_eq!(GuiSidebarGroup::ALL.len(), 5);
 
     let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
     let adapter = GuiAdapter::new(backend);

@@ -179,7 +179,6 @@ status.config_saved	Configuración guardada.
 status.clean_tab_only	Cambia a Limpiador, Limpieza de desarrollo o Panel para limpiar los elementos seleccionados.
 status.settings_readonly	Edita exclusiones/lista blanca en config.toml y pulsa [S] para guardar.
 nav.group.overview	Resumen
-nav.section.dashboard	Panel
 nav.section.cleaner	Limpiador
 nav.section.dev_caches	Limpieza de desarrollo
 nav.section.disk	Disco y Space Lens
@@ -342,18 +341,9 @@ running_apps.non_terminable_hint	No se puede cerrar automáticamente; omite o ci
 running_apps.all_skipped_notice	Todos los elementos seleccionados pertenecen a aplicaciones en ejecución y fueron omitidos.
 running_apps.checking_status	Comprobando aplicaciones en ejecución que bloquean objetivos de limpieza...
 running_apps.quitting_status	Cerrando aplicaciones bloqueantes seleccionadas...
-nav.hub.overview	Resumen
-nav.hub.clean	Limp.
-nav.hub.storage	Almacenamiento
-nav.hub.recovery	Recuperación
-nav.hub.live	En vivo
-nav.hub.system	Sistema
 nav.section.overview	Resumen
 nav.section.system_privacy	Sistema y privacidad
 nav.section.dev_ai_caches	Cachés de desarrollo e IA
-nav.section.junk_radar_forensics	Radar de basura y análisis forense
-nav.section.optimize_security	Optimización y seguridad
-nav.section.updates_about	Actualizaciones e información
 ui_mode.label	Modo de interfaz
 ui_mode.standard	Estándar
 ui_mode.power	Avanzado (Power)
@@ -369,7 +359,6 @@ ui_mode.toast_auto_promoted_detail	Cambiado a modo Avanzado (Power) para abrir {
 ui_mode.settings_summary_standard	Ámbito activo: Limpieza básica · Space Lens (Treemap y Sunburst) · Papelera/Bóveda/Instantáneas · Salud del sistema
 ui_mode.settings_summary_power	Desbloqueado en Power: +2 pestañas de Ajustes (Conjuntos de datos, Asistente del sistema) · +3 pestañas forenses de Recuperación · Triturar y Borrar espacio libre · Miller/Plano/Hooks/Btrfs · Locksmith/ECMP/Prometheus · ProBalance y Flight Recorder
 ui_mode.power_workbench_title	Mesa de trabajo Power
-ui_mode.unlock_recovery_power_cta	Desbloquear escaneo profundo e imágenes (Modo Power)
 tab.dupes	Duplicados
 tab.short.dupes	Duplicados
 tab.short.recovery	Recup.
@@ -1946,12 +1935,11 @@ settings.sec_appearance	Apariencia e idioma
 settings.sec_scanning	Escaneo y seguridad
 settings.sec_agents_radar	Agentes de código y Radar de basura
 settings.sec_daemon_tray	Daemon, inicio automático y bandeja del sistema
-settings.sec_about	Acerca de y actualizaciones
 settings.save	Guardar ajustes
 settings.reset	Restablecer cambios
 settings.unsaved	Tienes cambios sin guardar
 settings.theme_desc	Elige el esquema de color; Adaptativo sigue el modo claro/oscuro de tu sistema.
-settings.lang_desc	Cambia el idioma de la interfaz entre inglés y vietnamita.
+settings.lang_desc	Elige el idioma de la interfaz entre 7 idiomas compatibles.
 settings.default_profile	Perfil de escaneo predeterminado
 settings.default_profile_desc	Profundidad de escaneo predeterminada al iniciar Escaneo rápido o Smart Care.
 settings.idle_days_desc	Días de inactividad antes de marcar artefactos de compilación de proyectos como inactivos.
@@ -3295,7 +3283,7 @@ gui.radar.audit_filter_mode	Modo
 gui.radar.audit_filter_outcome	Resultado
 gui.apps.tab_uninstaller	Desinstalador y restos
 gui.apps.tab_orphaned	Datos de aplicaciones huérfanos
-gui.apps.tab_outdated	Paquetes desactualizados
+gui.apps.tab_outdated	Actualizaciones de apps y paquetes
 gui.apps.tab_startup	Gestor de inicio
 gui.apps.keep_personal_data	Conservar datos personales
 gui.apps.remnants_only	Solo restos
@@ -3549,13 +3537,6 @@ gui.settings.required_permissions	Permisos requeridos
 gui.settings.recommended_optional_capabilities	Capacidades recomendadas y opcionales
 gui.settings.cross_platform_developer_system_util	Suite multiplataforma de utilidades de sistema y desarrollo
 gui.update.release_url_copied	URL de lanzamiento copiada
-gui.recovery.fastest_1_click_lossless	Más rápido · Sin pérdidas en 1 clic
-gui.recovery.cow_vault	Bóveda CoW
-gui.recovery.instant_zero_copy_restore	Restauración instantánea sin copia
-gui.recovery.os_snapshots	Instantáneas del SO
-gui.recovery.read_only_apfs_btrfs_vss	APFS / Btrfs / VSS de solo lectura
-gui.recovery.deep_scan_imaging	Escaneo profundo e imágenes
-gui.recovery.raw_carving_ddrescue	Tallado sin procesar y ddrescue
 gui.recovery.separate_safe_volume	✓ Volumen separado seguro
 gui.recovery.same_drive_blocked	✕ Misma unidad bloqueada
 gui.recovery.unknown_volume_confirm	? Volumen desconocido (Confirmar)
@@ -3669,7 +3650,6 @@ gui.disk.format	Formato
 gui.disk.structural_reason	Motivo estructural
 gui.disk.declared_extension	Extensión declarada
 gui.disk.detected_magic_type	Tipo mágico detectado
-gui.recovery.status_active	Activo
 gui.dev.activity_stale	Inactivo
 gui.dev.activity_recent	Reciente
 gui.dev.activity_active	Activo
@@ -3791,7 +3771,7 @@ gui.shortcuts.cat_nav	Navegación y secciones
 gui.shortcuts.cat_list	Listas e inspector
 gui.shortcuts.cat_actions	Búsqueda y acciones rápidas
 gui.shortcuts.cat_overlays	Modales y ayuda
-gui.shortcuts.hub_switch	Cambiar secciones principales 1..8
+gui.shortcuts.hub_switch	Cambiar secciones de barra lateral 1..9
 gui.shortcuts.palette	Abrir paleta de comandos
 gui.shortcuts.search_focus	Enfocar búsqueda de la vista actual
 gui.shortcuts.inspector_toggle	Mostrar/ocultar inspector derecho
@@ -3844,7 +3824,6 @@ gui.palette.sub_git_hygiene	Ir a Dev e IA: Higiene de Git
 gui.palette.sub_cow_vault	Ir a Recuperación: Bóveda CoW
 gui.palette.sub_boot_profile	Ir a Optimizar: Perfil de arranque
 gui.palette.sub_permissions	Ir a Ajustes: Permisos
-gui.palette.sub_updates_about	Ir a Ajustes: Actualizaciones e info
 gui.palette.sub_persistence	Ir a Optimizar: Persistencia
 gui.palette.sub_secrets	Ir a Optimizar: Auditoría de secretos
 gui.palette.sub_duplicates	Ir a Almacenamiento: Duplicados
@@ -3855,7 +3834,6 @@ gui.onboarding.vault_undo_title	Deshacer en 1 clic y Bóveda CoW
 gui.onboarding.vault_undo_desc	Recupera elementos limpiados de la Papelera del sistema en 1 clic o restaura archivos protegidos al instante con instantáneas CoW de Bóveda.
 gui.onboarding.dev_permanent_title	Cachés dev permanentes por defecto
 gui.onboarding.dev_permanent_desc	Los artefactos de compilación regenerables y cachés de herramientas usan eliminación permanente por defecto para que la Papelera siga rápida y limpia.
-gui.sidebar.status_preview	Modo vista previa (determinista)
 gui.charts.time_today	Hoy
 gui.charts.time_one_day_ago	Hace 1 día
 gui.charts.time_days_ago	Hace {days}d
@@ -6698,3 +6676,31 @@ insights.manual.steam_library	Desinstala los juegos sin usar directamente desde 
 insights.manual.orbstack_state	Inspecciona las VM, imágenes y volúmenes de OrbStack dentro de OrbStack antes de eliminar el estado del disco.
 insights.manual.btrfs_metadata_bloat	Recupera de forma segura los chunks dispersos de metadatos Btrfs desde Optimizar -> `opt.storage.btrfs_metadata_balance` (`sudo btrfs balance start -musage=50 /`) tras confirmar y comprobar el estado del balance.
 insights.manual.generic	Revisa este directorio manualmente antes de eliminar archivos.
+# === 5-Group Sidebar IA, About & View Polish ===
+nav.group.clean_storage	Limpieza y almacenamiento
+nav.group.apps_tune	Apps y ajustes
+nav.group.safety_recovery	Seguridad y recuperación
+nav.group.monitor_ai	Monitor e IA
+nav.group.app_system	App y sistema
+nav.section.apps_uninstaller	Apps y desinstalador
+nav.section.about	Acerca de
+nav.section.junk_radar	Radar de basura
+nav.section.space_lens_disk	Space Lens y disco
+nav.section.system_monitor	Monitor del sistema
+nav.section.optimize_short	Optimizar
+about.copy_sysinfo_btn	Copiar info del sistema
+about.sysinfo_copied	Información del sistema copiada al portapapeles
+about.check_updates_btn	Buscar actualizaciones
+about.shortcuts_btn	Atajos de teclado
+about.safety_title	Garantías de seguridad y privacidad
+about.pillar_trash	Limpieza priorizando la Papelera
+about.pillar_trash_desc	Las acciones destructivas usan por defecto la Papelera del sistema con deshacer y una cuenta atrás de seguridad de 5 segundos en modos permanentes.
+about.pillar_readonly	Recuperación de solo lectura (O_RDONLY)
+about.pillar_readonly_desc	El escaneo profundo, las instantáneas y la creación de imágenes nunca escriben un solo byte en las unidades de origen.
+about.pillar_offline	Sin conexión primero y cero telemetría
+about.pillar_offline_desc	Todos los escaneos, diagnósticos y reglas se ejecutan localmente en tu equipo sin rastreo en segundo plano.
+about.source_repo	Repositorio de código fuente
+about.repo_copied	URL del repositorio copiada
+update.prefs_and_verify	Ajustes de actualización y verificación
+recovery.unlock_power_btn	Desbloquear recuperación avanzada
+gui.tools_menu	Herramientas

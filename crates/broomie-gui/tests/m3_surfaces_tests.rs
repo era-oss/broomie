@@ -73,13 +73,13 @@ fn m3_updater_modal_and_settings_download_restart_and_channel_selector() {
     assert!(rt.find("update-popup-progress-bar").is_some());
     assert!(rt.find("update-popup-cancel-btn").is_some());
 
-    // Settings -> UpdatesAbout shows BOTH Download & Restart + Update Now + Stable/Beta selector cleanly.
+    // Update section shows BOTH Download & Restart + Update Now + Stable/Beta selector cleanly.
     rt.update(|s, tx| {
         s.update_applying = false;
         s.auto_restart_after_update = false;
         s.update_progress = None;
         s.update_available_modal = None;
-        GuiHost::dispatch_action(s, tx, GuiAction::OpenSettingsTab(SettingsTab::UpdatesAbout));
+        GuiHost::dispatch_action(s, tx, GuiAction::Navigate(GuiSection::Update));
     });
     rt.frame(0.0);
     assert!(rt.find("update-channel-seg").is_some());

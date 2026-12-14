@@ -25,11 +25,10 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Progress, ScrollBar, glyphs};
 use crate::adapter::GuiAdapter;
 use crate::components::detail_inspector::render_inspector;
 use crate::components::header::build_toolbar;
-use crate::components::inspector::hub_tabs_bar;
 use crate::components::modals::{OverlayMenuState, mount_global_overlays};
 use crate::components::sidebar::render_sidebar;
 use crate::components::toasts::render_toast_stack;
-use crate::state::{DiskSubView, GuiAction, GuiHub, GuiSection, GuiState, format_bytes_localized};
+use crate::state::{DiskSubView, GuiAction, GuiSection, GuiState, format_bytes_localized};
 use crate::theme::BroomieTheme;
 use crate::views;
 use crate::widgets::GuiHost;
@@ -83,74 +82,6 @@ pub(super) fn resolve_cached_theme_scaled(
     })
 }
 
-fn render_hub_subbar<S: GuiHost>(
-    gui: &GuiState,
-    theme: &BroomieTheme,
-    lang: broomie_core::Language,
-    reduced_motion: bool,
-    dispatch: fn(&mut S, &mut Tx, GuiAction),
-) -> Option<El> {
-    let hub = GuiHub::from_section(gui.section)?;
-    let tabs: Vec<(&str, bool, GuiAction)> = match hub {
-        GuiHub::Overview | GuiHub::Storage | GuiHub::Recovery => return None,
-        GuiHub::Clean => vec![
-            (
-                tr(lang, "nav.section.system_privacy"),
-                gui.section == GuiSection::Cleaner,
-                GuiAction::Navigate(GuiSection::Cleaner),
-            ),
-            (
-                tr(lang, "nav.section.dev_ai_caches"),
-                gui.section == GuiSection::DevCaches,
-                GuiAction::Navigate(GuiSection::DevCaches),
-            ),
-        ],
-        GuiHub::Live => vec![
-            (
-                tr(lang, "nav.section.monitor"),
-                gui.section == GuiSection::Monitor,
-                GuiAction::Navigate(GuiSection::Monitor),
-            ),
-            (
-                tr(lang, "nav.section.agents"),
-                gui.section == GuiSection::Agents,
-                GuiAction::Navigate(GuiSection::Agents),
-            ),
-            (
-                tr(lang, "nav.section.junk_radar_forensics"),
-                gui.section == GuiSection::JunkRadar,
-                GuiAction::Navigate(GuiSection::JunkRadar),
-            ),
-        ],
-        GuiHub::System => vec![
-            (
-                tr(lang, "nav.section.apps"),
-                gui.section == GuiSection::AppsStartup,
-                GuiAction::Navigate(GuiSection::AppsStartup),
-            ),
-            (
-                tr(lang, "nav.section.optimize_security"),
-                gui.section == GuiSection::Optimize,
-                GuiAction::Navigate(GuiSection::Optimize),
-            ),
-            (
-                tr(lang, "nav.section.settings"),
-                gui.section == GuiSection::Settings,
-                GuiAction::Navigate(GuiSection::Settings),
-            ),
-        ],
-    };
-
-    Some(el().w_full().px(20.0).pt(8.0).pb(4.0).child(hub_tabs_bar(
-        theme,
-        "hub-section-tabs",
-        &tabs,
-        None,
-        reduced_motion,
-        dispatch,
-    )))
-}
-
 fn render_shell<S: GuiHost>(
     host: &S,
     cx: &mut Cx<S>,
@@ -192,10 +123,6 @@ fn render_shell<S: GuiHost>(
         .min_h(0.0)
         .min_w(0.0)
         .fill(k.c.bg_base);
-
-    if let Some(hub_bar) = render_hub_subbar(gui, theme, active_lang, reduced_motion, dispatch) {
-        main_pane = main_pane.child(hub_bar);
-    }
 
     if let Some(applied) = &gui.last_update_apply {
         let ready_text = tr_fmt(
@@ -245,8 +172,7 @@ fn render_shell<S: GuiHost>(
         && upd.update_available
         && !gui.update_applying
         && !gui.update_banner_dismissed
-        && !(gui.section == GuiSection::Settings
-            && gui.settings_tab == crate::state::SettingsTab::UpdatesAbout)
+        && gui.section != GuiSection::Update
     {
         let banner_text = format!(
             "{} — v{} ({} v{})",
@@ -300,11 +226,7 @@ fn render_shell<S: GuiHost>(
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(
-                            s,
-                            tx,
-                            GuiAction::OpenSettingsTab(crate::state::SettingsTab::UpdatesAbout),
-                        );
+                        dispatch(s, tx, GuiAction::Navigate(GuiSection::Update));
                     })
                     .build(k)
                     .key("update-banner-open-btn"),
@@ -699,6 +621,10 @@ pub fn run_gui_headless_preview() -> ! {
         ("settings", |s| {
             crate::preview::apply_scene_preset(s, "settings")
         }),
+        ("update", |s| {
+            crate::preview::apply_scene_preset(s, "update")
+        }),
+        ("about", |s| crate::preview::apply_scene_preset(s, "about")),
         ("logs", |s| crate::preview::apply_scene_preset(s, "logs")),
         ("narrow-960", |s| {
             crate::preview::apply_scene_preset(s, "narrow-960")

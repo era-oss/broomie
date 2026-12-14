@@ -1,13 +1,6 @@
-//! Settings view: 6-tab full-width layout (`Appearance`, `Cleaning & Vault`, `Smart Care & Rules`,
-//! `Daemon & Startup`, `Permissions`, `Updates & About`).
-//!
-//! Tabs:
-//! 1. Appearance (7 Themes, EN/VI, Native Sidebar Vibrancy)
-//! 2. Cleaning & Vault (Scan Profile, Stale Dev Idle Days, Excludes, Whitelist, Opt-In CoW Vault)
-//! 3. Smart Care & Rules (Schedule Policy, Runaway/Radar/Upgrades, VirusTotal, CleanerML Linter)
-//! 4. Daemon & Startup (Start with System, Daemon Auto-Start, Idle Timeout, Tray, Live Daemon Control)
-//! 5. Permissions (macOS TCC / Full Disk Access, Personal Folders, App Management, Volumes, Touch ID)
-//! 6. Updates & About (Self-Updater, Environment & Safety Summary, About/License)
+//! Settings view: 7-tab full-width layout (`Appearance`, `Cleaning & Vault`, `Smart Care & Rules`,
+//! `Daemon & Startup`, `Permissions`, and Power-only `Datasets` & `System Helper`). Update and
+//! About live in their own top-level sidebar sections.
 
 use broomie_core::platform::OsKind;
 use broomie_core::{
@@ -19,19 +12,16 @@ use rune::{Cx, El, Transition, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, SegmentedControl, Switch, TextInput, glyphs};
 
 use crate::components::inspector::{
-    HubTabItem, StickyActionDock, bento_card, callout_banner, grouped_section, h_divider,
+    HubTabItem, StickyActionDock, bento_card, callout_banner, grouped_section,
     hub_tabs_bar_with_badges, kv_row, neutral_badge, setting_row, status_pill,
 };
-use crate::components::sidebar::ICON_BRAND;
 use crate::state::{
     FilePickTarget, FolderPickTarget, GuiAction, GuiState, MacosSigningKindSummary,
     PermissionEntry, PermissionId, PermissionRequirement, PermissionStatus, SettingsTab,
-    format_autostart_backend, format_autostart_mode_localized, format_deletion_mode_localized,
-    format_os, format_privilege_level_localized, format_runtime_mode_badge_localized,
-    format_scan_profile_localized, theme_i18n_key,
+    format_autostart_backend, format_autostart_mode_localized, format_os,
+    format_runtime_mode_badge_localized, theme_i18n_key,
 };
 use crate::theme::BroomieTheme;
-use crate::views::update;
 use crate::widgets::GuiHost;
 
 const ALL_THEMES: [ThemeKind; 8] = [
@@ -48,11 +38,11 @@ const ALL_THEMES: [ThemeKind; 8] = [
 const ALL_PROFILES: [ScanProfile; 3] = [ScanProfile::Quick, ScanProfile::Dev, ScanProfile::Deep];
 
 pub fn render<S: GuiHost>(
-    host: &S,
+    _host: &S,
     state: &GuiState,
     theme: &BroomieTheme,
     cx: &mut Cx<S>,
-    layer: &mut Vec<El>,
+    _layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
@@ -142,9 +132,6 @@ pub fn render<S: GuiHost>(
         SettingsTab::DaemonStartup => render_daemon_startup_tab(state, theme, dispatch),
         SettingsTab::Permissions => render_permissions_tab(state, theme, dispatch),
         SettingsTab::Datasets => render_datasets_tab(state, theme, dispatch),
-        SettingsTab::UpdatesAbout => {
-            render_updates_about_tab(host, state, theme, cx, layer, dispatch)
-        }
         SettingsTab::SystemHelper => render_system_helper_tab(state, theme, dispatch),
     };
 
@@ -2757,199 +2744,6 @@ fn render_permission_row<S: GuiHost>(
         .flex_wrap()
         .child(left)
         .child(el().shrink().min_w(0.0).child(grant_btn))
-}
-
-fn render_updates_about_tab<S: GuiHost>(
-    host: &S,
-    state: &GuiState,
-    theme: &BroomieTheme,
-    cx: &mut Cx<S>,
-    layer: &mut Vec<El>,
-    dispatch: fn(&mut S, &mut Tx, GuiAction),
-) -> El {
-    let k = &theme.kit;
-    let lang = state.active_lang();
-    let draft = &state.settings_draft;
-
-    let mut update_pref_rows = vec![setting_row(
-        theme,
-        "settings-row-auto-check-updates",
-        tr(lang, "settings.auto_check_updates"),
-        Some(tr(lang, "settings.auto_check_updates_desc").to_string()),
-        Switch::new(draft.auto_check_updates)
-            .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::ToggleAutoCheckUpdates);
-            })
-            .build(k)
-            .label(tr(lang, "settings.auto_check_updates"))
-            .key("settings-auto-check-updates-switch"),
-    )];
-    if let Some(skipped) = &state.config.skipped_update_version {
-        update_pref_rows.push(setting_row(
-            theme,
-            "settings-row-skipped-update-version",
-            tr(lang, "settings.skipped_update_version"),
-            Some(format!("v{skipped}")),
-            Button::new(tr(lang, "settings.clear_skipped_version_btn"))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::ResetSkippedUpdateVersion);
-                })
-                .build(k)
-                .key("settings-clear-skipped-version-btn"),
-        ));
-    }
-    let update_prefs_group = grouped_section(
-        theme,
-        "settings-update-prefs",
-        tr(lang, "update.tab_title"),
-        update_pref_rows,
-    );
-
-    let update_el = update::render(host, state, theme, cx, layer, dispatch);
-
-    // Environment & Safety Summary (moved cleanly from Home!)
-    let env_card = bento_card(
-        theme,
-        "settings-env-card",
-        tr(lang, "gui.dash.env_summary"),
-        None,
-        None,
-        None,
-        vec![],
-        col()
-            .w_full()
-            .min_w(0.0)
-            .gap(6.0)
-            .child(kv_row(
-                theme,
-                tr(lang, "settings.env.os"),
-                format_os(&state.profile.os),
-                false,
-            ))
-            .child(kv_row(
-                theme,
-                tr(lang, "settings.env.arch"),
-                &state.profile.arch,
-                true,
-            ))
-            .child(kv_row(
-                theme,
-                tr(lang, "settings.env.privilege"),
-                format_privilege_level_localized(lang, state.profile.privilege),
-                false,
-            ))
-            .child(kv_row(
-                theme,
-                tr(lang, "settings.env.runtime"),
-                format_runtime_mode_badge_localized(lang, &state.runtime_info.mode),
-                false,
-            ))
-            .child(kv_row(
-                theme,
-                tr(lang, "settings.env.default_deletion"),
-                format_deletion_mode_localized(lang, state.deletion_mode),
-                false,
-            ))
-            .child(kv_row(
-                theme,
-                tr(lang, "settings.env.default_profile"),
-                format_scan_profile_localized(lang, state.config.default_profile),
-                false,
-            )),
-    );
-
-    let k = &theme.kit;
-    let about_tagline = tr(lang, "gui.settings.cross_platform_developer_system_util");
-    let about_brand_hero = row()
-        .key("settings-about-brand")
-        .w_full()
-        .min_w(0.0)
-        .pb(6.0)
-        .gap(14.0)
-        .center_y()
-        .child(
-            el().key("settings-about-brand-mark")
-                .size(52.0, 52.0)
-                .shrink()
-                .center()
-                .child(icon(&ICON_BRAND, 52.0)),
-        )
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(2.0)
-                .child(
-                    row()
-                        .gap(8.0)
-                        .center_y()
-                        .flex_wrap()
-                        .child(text("Broomie").font(theme.ty_section).color(k.c.text_base))
-                        .child(neutral_badge(
-                            theme,
-                            format!("v{}", env!("CARGO_PKG_VERSION")),
-                        )),
-                )
-                .child(
-                    text(about_tagline)
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .wrap()
-                        .w_full(),
-                ),
-        );
-
-    let about_card = bento_card(
-        theme,
-        "settings-about",
-        tr(lang, "settings.sec_about"),
-        None,
-        None,
-        None,
-        vec![],
-        col()
-            .w_full()
-            .min_w(0.0)
-            .gap(8.0)
-            .child(about_brand_hero)
-            .child(h_divider(theme))
-            .child(kv_row(
-                theme,
-                tr(lang, "update.current_version"),
-                env!("CARGO_PKG_VERSION"),
-                true,
-            ))
-            .child(kv_row(
-                theme,
-                tr(lang, "update.build_fingerprint"),
-                &state.runtime_info.build_id,
-                true,
-            ))
-            .child(kv_row(
-                theme,
-                tr(lang, "settings.about_license"),
-                "GPL-3.0-only (Broomie Contributors)",
-                false,
-            ))
-            .child(kv_row(
-                theme,
-                tr(lang, "settings.about_packaging"),
-                tr(lang, state.update_method.i18n_key()),
-                false,
-            )),
-    );
-
-    col()
-        .w_full()
-        .min_w(0.0)
-        .gap(16.0)
-        .child(update_prefs_group)
-        .child(update_el)
-        .child(env_card)
-        .child(about_card)
 }
 
 fn render_system_helper_tab<S: GuiHost>(

@@ -709,8 +709,7 @@ fn should_check_or_open_update_prompt(gui: &mut GuiState, force: bool) -> bool {
         {
             return false;
         }
-        gui.section = GuiSection::Settings;
-        gui.settings_tab = crate::state::SettingsTab::UpdatesAbout;
+        gui.section = GuiSection::Update;
     }
     true
 }
@@ -1532,9 +1531,7 @@ pub(super) fn try_dispatch_live(
     match action {
         GuiAction::RefreshActiveSection => {
             let section = s.gui.section;
-            if section == GuiSection::Settings
-                && s.gui.settings_tab == crate::state::SettingsTab::UpdatesAbout
-            {
+            if section == GuiSection::Update {
                 if s.try_spawn_scan_cmd(TaskSlot::Update, build_manual_update_check_cmd(), true)
                     == SpawnOutcome::Spawned
                 {
@@ -1542,6 +1539,17 @@ pub(super) fn try_dispatch_live(
                     prepare_manual_update_check(&mut s.gui, false, false);
                 }
                 s.refresh_daemon_jobs_async();
+                s.gui.active_slot_count = s.tasks.active_count();
+            } else if section == GuiSection::About {
+                s.gui.runtime_info = s.backend.runtime_info();
+                s.refresh_daemon_jobs_async();
+                s.gui.mark_section_loaded(section);
+                let lang = s.gui.active_lang();
+                s.gui.status_message = tr_fmt(
+                    lang,
+                    "gui_m.dispatch.refreshing_section",
+                    &[("section", section.localized_label(lang))],
+                );
                 s.gui.active_slot_count = s.tasks.active_count();
             } else if section == GuiSection::Disk {
                 if spawn_disk_section_tasks(s, true) {
@@ -1556,7 +1564,7 @@ pub(super) fn try_dispatch_live(
                 s.gui.active_slot_count = s.tasks.active_count();
             } else {
                 let (slot, cmds) = build_section_commands(&s.gui, &s.home_dir, section);
-                if s.try_spawn_scan(slot, cmds, true) == SpawnOutcome::Spawned {
+                if !cmds.is_empty() && s.try_spawn_scan(slot, cmds, true) == SpawnOutcome::Spawned {
                     s.gui.mark_section_dirty(section);
                     if matches!(section, GuiSection::Cleaner | GuiSection::DevCaches) {
                         s.gui.clean_banner_visible = false;
@@ -1806,7 +1814,9 @@ pub(super) fn try_dispatch_live(
                 );
             }
         }
-        GuiAction::SkipUpdateVersion | GuiAction::ResetSkippedUpdateVersion => {
+        GuiAction::SkipUpdateVersion
+        | GuiAction::ResetSkippedUpdateVersion
+        | GuiAction::ToggleAutoCheckUpdates => {
             let cfg = s.gui.config.clone();
             s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(cfg));
         }

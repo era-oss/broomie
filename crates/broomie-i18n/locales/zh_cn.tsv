@@ -179,7 +179,6 @@ status.config_saved	配置已保存。
 status.clean_tab_only	请切换到清理器、开发者清理或仪表盘以清理所选项目。
 status.settings_readonly	请在 config.toml 中编辑排除项/白名单，然后按 [S] 保存。
 nav.group.overview	概览
-nav.section.dashboard	仪表盘
 nav.section.cleaner	清理器
 nav.section.dev_caches	开发者清理
 nav.section.disk	磁盘与空间透镜
@@ -342,18 +341,9 @@ running_apps.non_terminable_hint	无法自动退出；请跳过或手动关闭�
 running_apps.all_skipped_notice	所有选定项目均属于正在运行的程序，已跳过。
 running_apps.checking_status	正在检查锁定清理目标的运行中应用...
 running_apps.quitting_status	正在关闭选定的阻塞应用...
-nav.hub.overview	概览
-nav.hub.clean	清理
-nav.hub.storage	存储
-nav.hub.recovery	恢复
-nav.hub.live	实时
-nav.hub.system	系统
 nav.section.overview	概览
 nav.section.system_privacy	系统与隐私
 nav.section.dev_ai_caches	开发与 AI 缓存
-nav.section.junk_radar_forensics	垃圾雷达与取证
-nav.section.optimize_security	优化与安全
-nav.section.updates_about	更新与关于
 ui_mode.label	界面模式
 ui_mode.standard	标准
 ui_mode.power	高级
@@ -369,7 +359,6 @@ ui_mode.toast_auto_promoted_detail	已切换至高级模式以打开 {target}。
 ui_mode.settings_summary_standard	当前范围：核心清理 · 空间透镜（矩形树图与旭日图）· 回收站/保险库/快照 · 系统健康
 ui_mode.settings_summary_power	高级模式已解锁：+2 个设置标签页（数据集、系统辅助程序）· +3 个恢复取证标签页 · 粉碎与擦除可用空间 · Miller/扁平/钩子/Btrfs · Locksmith/ECMP/Prometheus · ProBalance 与飞行记录器
 ui_mode.power_workbench_title	高级工作台
-ui_mode.unlock_recovery_power_cta	解锁深度扫描与镜像（高级模式）
 tab.dupes	重复项
 tab.short.dupes	重复项
 tab.short.recovery	恢复
@@ -1946,12 +1935,11 @@ settings.sec_appearance	外观与语言
 settings.sec_scanning	扫描与安全
 settings.sec_agents_radar	编码 Agent 与垃圾雷达
 settings.sec_daemon_tray	守护进程、开机自启与系统托盘
-settings.sec_about	关于与更新
 settings.save	保存设置
 settings.reset	重置更改
 settings.unsaved	您有未保存的更改
 settings.theme_desc	选择配色方案；“自适应”将跟随操作系统的浅色/深色模式。
-settings.lang_desc	在英语和越南语之间切换界面语言。
+settings.lang_desc	从支持的 7 种语言中选择界面显示语言。
 settings.default_profile	默认扫描配置方案
 settings.default_profile_desc	启动快速扫描或智能维护时的默认扫描深度。
 settings.idle_days_desc	项目构建产物被标记为“过期”前的不活跃天数。
@@ -3295,7 +3283,7 @@ gui.radar.audit_filter_mode	模式
 gui.radar.audit_filter_outcome	结果
 gui.apps.tab_uninstaller	卸载与残留清理
 gui.apps.tab_orphaned	孤立应用数据
-gui.apps.tab_outdated	过时软件包
+gui.apps.tab_outdated	应用与软件包更新
 gui.apps.tab_startup	启动项管理
 gui.apps.keep_personal_data	保留个人数据
 gui.apps.remnants_only	仅残留项
@@ -3549,13 +3537,6 @@ gui.settings.required_permissions	必需权限
 gui.settings.recommended_optional_capabilities	推荐与可选功能
 gui.settings.cross_platform_developer_system_util	跨平台开发者与系统实用工具套件
 gui.update.release_url_copied	已复制发布页 URL
-gui.recovery.fastest_1_click_lossless	最快 · 一键无损
-gui.recovery.cow_vault	CoW 保险库
-gui.recovery.instant_zero_copy_restore	瞬时零拷贝恢复
-gui.recovery.os_snapshots	系统快照
-gui.recovery.read_only_apfs_btrfs_vss	只读 APFS / Btrfs / VSS
-gui.recovery.deep_scan_imaging	深度扫描与镜像
-gui.recovery.raw_carving_ddrescue	原始数据雕刻与 ddrescue
 gui.recovery.separate_safe_volume	✓ 独立安全卷
 gui.recovery.same_drive_blocked	✕ 已阻止同盘恢复
 gui.recovery.unknown_volume_confirm	? 未知卷（需确认）
@@ -3669,7 +3650,6 @@ gui.disk.format	格式
 gui.disk.structural_reason	结构原因
 gui.disk.declared_extension	声明扩展名
 gui.disk.detected_magic_type	检测到的魔数类型
-gui.recovery.status_active	已激活
 gui.dev.activity_stale	陈旧
 gui.dev.activity_recent	近期
 gui.dev.activity_active	已激活
@@ -3791,7 +3771,7 @@ gui.shortcuts.cat_nav	导航与功能中心
 gui.shortcuts.cat_list	列表与详情面板
 gui.shortcuts.cat_actions	搜索与快捷操作
 gui.shortcuts.cat_overlays	弹窗与帮助
-gui.shortcuts.hub_switch	切换顶层功能中心 1..8
+gui.shortcuts.hub_switch	切换侧边栏页面 1..9
 gui.shortcuts.palette	打开命令面板
 gui.shortcuts.search_focus	聚焦当前视图搜索框
 gui.shortcuts.inspector_toggle	切换右侧详情面板
@@ -3844,7 +3824,6 @@ gui.palette.sub_git_hygiene	前往开发与 AI：Git 卫生
 gui.palette.sub_cow_vault	前往恢复：CoW 保险库
 gui.palette.sub_boot_profile	前往优化：启动配置
 gui.palette.sub_permissions	前往设置：权限
-gui.palette.sub_updates_about	前往设置：更新与关于
 gui.palette.sub_persistence	前往优化：持久化项
 gui.palette.sub_secrets	前往优化：密钥审计
 gui.palette.sub_duplicates	前往存储：重复项
@@ -3855,7 +3834,6 @@ gui.onboarding.vault_undo_title	一键撤销与 CoW 保险库
 gui.onboarding.vault_undo_desc	一键从系统回收站恢复已清理项，或通过写时复制保险库快照即时还原受保护文件。
 gui.onboarding.dev_permanent_title	开发者缓存默认永久删除
 gui.onboarding.dev_permanent_desc	可重新生成的构建产物和工具链缓存默认采用永久删除，以保持系统回收站快速整洁。
-gui.sidebar.status_preview	预览模式（确定性）
 gui.charts.time_today	今天
 gui.charts.time_one_day_ago	1 天前
 gui.charts.time_days_ago	{days} 天前
@@ -6698,3 +6676,31 @@ insights.manual.steam_library	请直接在 Steam 客户端中卸载不再使用�
 insights.manual.orbstack_state	删除磁盘状态前，请先在 OrbStack 中检查其虚拟机、镜像和卷。
 insights.manual.btrfs_metadata_bloat	确认并检查平衡状态后，可通过优化 -> `opt.storage.btrfs_metadata_balance`（`sudo btrfs balance start -musage=50 /`）安全回收稀疏的 Btrfs 元数据块。
 insights.manual.generic	删除文件前请先手动检查此目录。
+# === 5-Group Sidebar IA, About & View Polish ===
+nav.group.clean_storage	清理与存储
+nav.group.apps_tune	应用与调优
+nav.group.safety_recovery	安全与恢复
+nav.group.monitor_ai	监控与 AI
+nav.group.app_system	应用与系统
+nav.section.apps_uninstaller	应用与卸载
+nav.section.about	关于
+nav.section.junk_radar	垃圾雷达
+nav.section.space_lens_disk	空间透镜与磁盘
+nav.section.system_monitor	系统监控
+nav.section.optimize_short	优化
+about.copy_sysinfo_btn	复制系统信息
+about.sysinfo_copied	已将系统信息复制到剪贴板
+about.check_updates_btn	检查更新
+about.shortcuts_btn	键盘快捷键
+about.safety_title	安全与隐私保障
+about.pillar_trash	回收站优先清理
+about.pillar_trash_desc	破坏性操作默认移至可撤销的系统回收站，并在永久删除模式下提供 5 秒安全倒计时。
+about.pillar_readonly	只读恢复 (O_RDONLY)
+about.pillar_readonly_desc	深度扫描、快照和磁盘镜像绝不向源驱动器写入任何字节。
+about.pillar_offline	离线优先与零遥测
+about.pillar_offline_desc	所有扫描、诊断和规则均在您的本机运行，无任何后台跟踪。
+about.source_repo	源代码仓库
+about.repo_copied	已复制仓库 URL
+update.prefs_and_verify	更新设置与验证
+recovery.unlock_power_btn	解锁高级恢复
+gui.tools_menu	工具

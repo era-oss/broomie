@@ -1874,6 +1874,8 @@ impl GuiState {
             | GuiSection::AppsStartup
             | GuiSection::Optimize
             | GuiSection::Settings
+            | GuiSection::Update
+            | GuiSection::About
             | GuiSection::Logs
             | GuiSection::Recovery => Vec::new(),
         };

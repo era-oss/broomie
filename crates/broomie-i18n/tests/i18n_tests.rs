@@ -123,7 +123,7 @@ fn language_helpers_and_unknown_fallback_work() {
         tr_pick(Language::Vi, "Fallback EN", "Tiếng Việt"),
         "Tiếng Việt"
     );
-    assert!(has_key("nav.hub.overview"));
+    assert!(has_key("nav.section.overview"));
     assert!(!has_key("__nonexistent_key__"));
 }
 
@@ -458,20 +458,27 @@ fn update_popup_and_external_pkg_keys_present_in_both_languages() {
 }
 
 #[test]
-fn v0_10_0_six_hub_and_tui_consolidation_keys_present_in_both_languages() {
+fn v0_10_0_five_group_sidebar_and_tui_consolidation_keys_present_in_both_languages() {
     let required_keys = [
-        "nav.hub.overview",
-        "nav.hub.clean",
-        "nav.hub.storage",
-        "nav.hub.recovery",
-        "nav.hub.live",
-        "nav.hub.system",
+        "nav.group.clean_storage",
+        "nav.group.apps_tune",
+        "nav.group.safety_recovery",
+        "nav.group.monitor_ai",
+        "nav.group.app_system",
         "nav.section.overview",
         "nav.section.system_privacy",
         "nav.section.dev_ai_caches",
-        "nav.section.junk_radar_forensics",
-        "nav.section.optimize_security",
-        "nav.section.updates_about",
+        "nav.section.space_lens_disk",
+        "nav.section.apps_uninstaller",
+        "nav.section.optimize_short",
+        "nav.section.recovery",
+        "nav.section.system_monitor",
+        "nav.section.agents",
+        "nav.section.junk_radar",
+        "nav.section.settings",
+        "nav.section.update",
+        "nav.section.about",
+        "nav.section.logs",
         "ui_mode.label",
         "ui_mode.standard",
         "ui_mode.power",
@@ -501,7 +508,6 @@ fn v0_10_0_six_hub_and_tui_consolidation_keys_present_in_both_languages() {
         "gui.palette.sub_cow_vault",
         "gui.palette.sub_boot_profile",
         "gui.palette.sub_permissions",
-        "gui.palette.sub_updates_about",
         "gui.palette.sub_persistence",
         "gui.palette.sub_secrets",
         "gui.palette.sub_duplicates",
@@ -1293,7 +1299,7 @@ fn v1_0_1_sync_and_parity_keys_present_in_both_languages() {
         "ui_mode.settings_summary_standard",
         "ui_mode.settings_summary_power",
         "ui_mode.power_workbench_title",
-        "ui_mode.unlock_recovery_power_cta",
+        "recovery.unlock_power_btn",
         // Large & Old Files UX upgrade
         "gui.disk.cat_archives",
         "gui.disk.cat_videos",
@@ -2328,7 +2334,7 @@ fn m5b_seven_language_plural_rules_formatters_and_fallbacks() {
     assert_eq!(format_date(Language::Fr, dt), "09/12/2026");
     assert_eq!(format_date(Language::Es, dt), "09/12/2026");
 
-    // All 7 languages return their real localized string for `nav.hub.overview`
+    // All 7 languages return their real localized string for `nav.section.overview`
     for (lang, expected) in [
         (Language::En, "Overview"),
         (Language::Vi, "Tổng quan"),
@@ -2338,7 +2344,7 @@ fn m5b_seven_language_plural_rules_formatters_and_fallbacks() {
         (Language::Fr, "Vue d'ensemble"),
         (Language::Es, "Resumen"),
     ] {
-        assert_eq!(tr(lang, "nav.hub.overview"), expected);
+        assert_eq!(tr(lang, "nav.section.overview"), expected);
     }
 
     // Missing/blank localized entries fall back cleanly to En, and unregistered keys return the language sentinel
@@ -2361,4 +2367,83 @@ fn m5b_seven_language_plural_rules_formatters_and_fallbacks() {
         assert_eq!(tr(lang, "missing.unregistered.key"), sentinel);
     }
     assert_eq!(tr(Language::En, "missing.unregistered.key"), "Unknown");
+}
+
+#[test]
+fn five_group_sidebar_about_and_view_polish_keys_across_all_7_languages() {
+    let new_keys = [
+        "nav.group.clean_storage",
+        "nav.group.apps_tune",
+        "nav.group.safety_recovery",
+        "nav.group.monitor_ai",
+        "nav.group.app_system",
+        "nav.section.apps_uninstaller",
+        "nav.section.about",
+        "nav.section.junk_radar",
+        "nav.section.space_lens_disk",
+        "nav.section.system_monitor",
+        "nav.section.optimize_short",
+        "about.copy_sysinfo_btn",
+        "about.sysinfo_copied",
+        "about.check_updates_btn",
+        "about.shortcuts_btn",
+        "about.safety_title",
+        "about.pillar_trash",
+        "about.pillar_trash_desc",
+        "about.pillar_readonly",
+        "about.pillar_readonly_desc",
+        "about.pillar_offline",
+        "about.pillar_offline_desc",
+        "about.source_repo",
+        "about.repo_copied",
+        "update.prefs_and_verify",
+        "recovery.unlock_power_btn",
+        "gui.tools_menu",
+    ];
+    let updated_keys = ["settings.lang_desc", "gui.apps.tab_outdated"];
+
+    let all: HashSet<&str> = ALL_KEYS.iter().copied().collect();
+    let sentinels = [
+        (Language::En, "Unknown"),
+        (Language::Vi, "Không rõ"),
+        (Language::Ja, "不明"),
+        (Language::ZhCn, "未知"),
+        (Language::De, "Unbekannt"),
+        (Language::Fr, "Inconnu"),
+        (Language::Es, "Desconocido"),
+    ];
+
+    for key in new_keys.into_iter().chain(updated_keys) {
+        assert!(all.contains(key), "missing key in ALL_KEYS: {key}");
+        let en = tr(Language::En, key);
+        let vi = tr(Language::Vi, key);
+        assert_ne!(en, vi, "expected distinct VI translation for {key}");
+        for (lang, sentinel) in sentinels {
+            let val = tr(lang, key);
+            assert!(
+                !val.trim().is_empty(),
+                "empty translation for {key} ({lang:?})"
+            );
+            assert_ne!(val, sentinel, "missing translation for {key} ({lang:?})");
+            assert_ne!(val, "Unknown", "EN fallback sentinel for {key} ({lang:?})");
+        }
+    }
+
+    for (lang, _) in sentinels {
+        let lang_desc = tr(lang, "settings.lang_desc");
+        assert!(
+            lang_desc.contains('7'),
+            "settings.lang_desc should mention 7 supported languages in {lang:?}: {lang_desc:?}"
+        );
+    }
+    assert_eq!(
+        tr(Language::En, "gui.apps.tab_outdated"),
+        "App & Package Updates"
+    );
+    assert_eq!(
+        tr(Language::Vi, "gui.apps.tab_outdated"),
+        "Cập nhật ứng dụng & gói"
+    );
+    assert!(tr(Language::En, "gui.shortcuts.hub_switch").contains("1..9"));
+    assert!(tr(Language::Vi, "gui.shortcuts.hub_switch").contains("1..9"));
 }

@@ -6,17 +6,20 @@ use broomie_i18n::{format_date, tr, tr_args, tr_fmt, tr_plural_fmt};
 use chrono::Utc;
 use rune::{El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{
-    Button, ButtonVariant, Checkbox, ControlSize, Progress, ScrollBar, SegmentedControl, Switch,
-    TextInput, Tree, TreeItem, glyphs,
+    Button, ButtonVariant, Checkbox, ControlSize, MenuEntry, MenuItem, Progress, ScrollBar,
+    SegmentedControl, Switch, TextInput, Tree, TreeItem, glyphs,
 };
 
 use crate::components::charts::{interactive_sunburst, interactive_treemap_v3, treemap_tile_color};
-use crate::components::filter_bar::filter_trigger_button;
+use crate::components::filter_bar::{
+    filter_trigger_button, is_filter_menu_open, tools_overflow_menu,
+};
 use crate::components::inspector::{bento_card, neutral_badge, status_pill, unified_empty_state};
 use crate::components::skeleton::{skeleton_table_rows, skeleton_treemap};
 use crate::state::{
-    BasketPathStatus, DiskSortBy, DiskSubView, GUI_LIST_PAGE_SIZE, GuiAction, GuiListKind,
-    GuiState, SnapshotExportFormat, SnapshotViewKind, SpaceLensViewMode, format_bytes_localized,
+    BasketPathStatus, DiskSortBy, DiskSubView, FolderPickTarget, GUI_LIST_PAGE_SIZE, GuiAction,
+    GuiListKind, GuiState, SnapshotExportFormat, SnapshotViewKind, SpaceLensViewMode,
+    format_bytes_localized,
 };
 use crate::theme::BroomieTheme;
 use crate::views::{pagination_bar, pagination_bar_with_page_size};
@@ -30,10 +33,53 @@ fn render_space_lens_top_strip<S: GuiHost>(
     theme: &BroomieTheme,
     lang: Language,
     wide_split: bool,
+    layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
     let is_power = state.ui_mode.is_power();
+
+    let choose_folder_btn = Button::new(tr(lang, "picker.choose_folder"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::PickFolder(FolderPickTarget::DiskRoot));
+        })
+        .build(k)
+        .key("disk-choose-folder-btn");
+
+    let root_label = if state.disk_root.as_os_str().is_empty() {
+        tr(lang, "picker.home_root").to_string()
+    } else {
+        state.disk_root.display().to_string()
+    };
+    let root_full_a11y = format!("{}: {root_label}", tr(lang, "picker.current_root"));
+    let root_display = truncate_middle_for_ui(&root_label, 24);
+    let root_pill = row()
+        .key("disk-scan-root-pill")
+        .role("status")
+        .label(root_full_a11y)
+        .h(26.0)
+        .max_w(180.0)
+        .shrink()
+        .min_w(0.0)
+        .px(8.0)
+        .center_y()
+        .radius(k.radius.sm)
+        .continuous_corners()
+        .fill(if theme.is_high_contrast() {
+            k.c.bg_deep
+        } else {
+            k.c.layer_02
+        })
+        .border(1.0, k.c.border_muted)
+        .child(
+            text(root_display)
+                .font(theme.ty_mono_path)
+                .color(k.c.text_muted)
+                .truncate()
+                .a11y_hidden(),
+        );
 
     let visible_modes: Vec<SpaceLensViewMode> = SpaceLensViewMode::ALL
         .iter()
@@ -58,13 +104,34 @@ fn render_space_lens_top_strip<S: GuiHost>(
         .build(k)
         .key("disk-view-mode-switcher");
 
+    let bar_fill = if theme.is_high_contrast() {
+        k.c.bg_deep
+    } else if theme.dark {
+        k.c.layer_01.alpha(0.72)
+    } else {
+        k.c.layer_02
+    };
+    let bar_border = if theme.is_high_contrast() {
+        k.c.border_strong
+    } else {
+        k.c.border_muted
+    };
+
     let mut top_bar = row()
         .key("disk-v3-controls-bar")
         .w_full()
         .min_w(0.0)
+        .px(10.0)
+        .py(6.0)
         .gap(6.0)
         .center_y()
         .flex_wrap()
+        .radius(k.radius.md)
+        .continuous_corners()
+        .fill(bar_fill)
+        .border(1.0, bar_border)
+        .child(choose_folder_btn)
+        .child(root_pill)
         .child(view_switcher);
 
     if is_power {
@@ -108,6 +175,8 @@ fn render_space_lens_top_strip<S: GuiHost>(
         }
     }
 
+    top_bar = top_bar.child(spacer());
+
     if let Some(bd) = &state.volume_space_breakdown
         && bd
             .reconciliation
@@ -128,43 +197,72 @@ fn render_space_lens_top_strip<S: GuiHost>(
         ));
     }
 
-    top_bar = top_bar
-        .child(
-            Button::new(tr(lang, "gui_m.export.svg_btn"))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::ExportViewSnapshot {
-                            view: SnapshotViewKind::SpaceLens,
-                            format: SnapshotExportFormat::Svg,
-                        },
-                    );
-                })
-                .build(k)
-                .label(tr(lang, "gui_m.export.svg_a11y"))
-                .key("space-lens-export-svg-btn"),
-        )
-        .child(
-            Button::new(tr(lang, "gui_m.export.png_btn"))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::ExportViewSnapshot {
-                            view: SnapshotViewKind::SpaceLens,
-                            format: SnapshotExportFormat::Png,
-                        },
-                    );
-                })
-                .build(k)
-                .label(tr(lang, "gui_m.export.png_a11y"))
-                .key("space-lens-export-png-btn"),
-        );
+    let disk_tools_menu = tools_overflow_menu(
+        theme,
+        "disk-tools-menu",
+        "disk-tools-trigger",
+        tr(lang, "gui.tools_menu"),
+        vec![
+            MenuEntry::item(
+                MenuItem::new(tr(lang, "gui_m.export.svg_btn"))
+                    .a11y_label(tr(lang, "gui_m.export.svg_a11y"))
+                    .key("space-lens-export-svg-btn")
+                    .on_select_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::CloseFilterMenu);
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::ExportViewSnapshot {
+                                view: SnapshotViewKind::SpaceLens,
+                                format: SnapshotExportFormat::Svg,
+                            },
+                        );
+                    }),
+            ),
+            MenuEntry::item(
+                MenuItem::new(tr(lang, "gui_m.export.png_btn"))
+                    .a11y_label(tr(lang, "gui_m.export.png_a11y"))
+                    .key("space-lens-export-png-btn")
+                    .on_select_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::CloseFilterMenu);
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::ExportViewSnapshot {
+                                view: SnapshotViewKind::SpaceLens,
+                                format: SnapshotExportFormat::Png,
+                            },
+                        );
+                    }),
+            ),
+            MenuEntry::Separator,
+            MenuEntry::item(
+                MenuItem::new(tr(lang, "jobs.run_in_bg"))
+                    .key("disk-run-bg-btn")
+                    .disabled(!matches!(
+                        state.runtime_info.mode,
+                        broomie_core::BackendMode::Daemon { .. }
+                    ))
+                    .on_select_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::CloseFilterMenu);
+                        dispatch(s, tx, GuiAction::SubmitDiskBackgroundJob);
+                    }),
+            ),
+            MenuEntry::item(
+                MenuItem::new(tr(lang, "worktree.reflink_overlay"))
+                    .key("disk-reflink-overlay-btn")
+                    .checked(state.disk_reflink_overlay_enabled)
+                    .on_select_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::CloseFilterMenu);
+                        dispatch(s, tx, GuiAction::ToggleDiskReflinkOverlay);
+                    }),
+            ),
+        ],
+        is_filter_menu_open(state, "disk-tools-menu"),
+        layer,
+        dispatch,
+    );
+    top_bar = top_bar.child(disk_tools_menu);
 
     let mut strip = col().w_full().min_w(0.0).gap(6.0).child(top_bar);
 
@@ -274,16 +372,6 @@ fn render_space_lens_top_strip<S: GuiHost>(
                     .key("disk-readonly-mounts-toggle"),
             );
         }
-        vol_row = vol_row.child(
-            Button::new(tr(lang, "jobs.refresh"))
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::RefreshMountedVolumes);
-                })
-                .build(k)
-                .key("disk-volumes-refresh-btn"),
-        );
         strip = strip.child(vol_row);
     }
 
@@ -810,15 +898,36 @@ pub(super) fn render_space_lens<S: GuiHost>(
     } else {
         (avail_w - 40.0).max(220.0).floor()
     };
+    let volume_reserve = if state.mounted_volumes.is_empty() {
+        0.0
+    } else {
+        48.0
+    };
+    let banner_reserve = if state.disk_session_cache.len() > 1 {
+        34.0
+    } else {
+        0.0
+    } + if state.disk_reflink_overlay_enabled
+        || state
+            .disk_tree_extras
+            .as_ref()
+            .is_some_and(|e| e.reflink_reclaimable_bytes > 0)
+    {
+        44.0
+    } else {
+        0.0
+    };
     let treemap_h = if wide_split {
-        (win_h * 0.50).clamp(320.0, 480.0).floor()
+        (win_h - 435.0 - volume_reserve - banner_reserve)
+            .clamp(240.0, 440.0)
+            .floor()
     } else {
         (win_h * 0.22).clamp(136.0, 280.0).floor()
     };
 
-    let mut out = col().w_full().min_w(0.0).min_h(0.0).gap(10.0);
+    let mut out = col().w_full().min_w(0.0).min_h(0.0).gap(8.0);
     out = out.child(render_space_lens_top_strip(
-        state, theme, lang, wide_split, dispatch,
+        state, theme, lang, wide_split, layer, dispatch,
     ));
 
     // Breadcrumbs + `.. Up` + Color mode switcher on one crisp top control strip
@@ -923,20 +1032,6 @@ pub(super) fn render_space_lens<S: GuiHost>(
                 .key("disk-breadcrumb-up"),
         );
     }
-    crumbs = crumbs.child(spacer()).child(
-        Button::new(tr(lang, "worktree.reflink_overlay"))
-            .variant(if state.disk_reflink_overlay_enabled {
-                ButtonVariant::Submit
-            } else {
-                ButtonVariant::Outline
-            })
-            .control_size(ControlSize::Mini)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::ToggleDiskReflinkOverlay);
-            })
-            .build(k)
-            .key("disk-reflink-overlay-btn"),
-    );
     out = out.child(crumbs);
 
     let reflink_reclaimable_bytes = state

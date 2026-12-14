@@ -1,8 +1,9 @@
-//! Modular view renderers for all 12 Broomie GUI sections.
+//! Modular view renderers for all 14 Broomie GUI sections.
 //!
 //! Every section module exports:
 //! `pub fn render<S: GuiHost>(host: &S, state: &GuiState, theme: &BroomieTheme, cx: &mut Cx<S>, layer: &mut Vec<El>, dispatch: fn(&mut S, &mut Tx, GuiAction)) -> El`
 
+pub mod about;
 pub mod agents;
 pub(crate) mod agents_quota;
 pub mod apps_startup;
@@ -181,6 +182,8 @@ pub fn render_active_section<S: GuiHost>(
         GuiSection::AppsStartup => apps_startup::render(host, state, theme, cx, layer, dispatch),
         GuiSection::Optimize => optimize::render(host, state, theme, cx, layer, dispatch),
         GuiSection::Settings => settings::render(host, state, theme, cx, layer, dispatch),
+        GuiSection::Update => update::render(host, state, theme, cx, layer, dispatch),
+        GuiSection::About => about::render(host, state, theme, cx, layer, dispatch),
         GuiSection::Logs => logs::render(host, state, theme, cx, layer, dispatch),
     }
 }

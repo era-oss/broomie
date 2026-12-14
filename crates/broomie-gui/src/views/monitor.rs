@@ -343,13 +343,6 @@ fn render_controls_bar<S: GuiHost>(
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
-    let sort_labels: Vec<&str> = ProcessSort::ALL
-        .iter()
-        .map(|s| tr(lang, s.i18n_key()))
-        .collect();
-    let sort_idx = ProcessSort::ALL
-        .iter()
-        .position(|&s| s == state.process_sort);
 
     // Unified Live Status Pill with a single pulsing dot (no duplicate Live badges).
     let live_dot_color = if state.monitor_live {
@@ -414,15 +407,6 @@ fn render_controls_bar<S: GuiHost>(
         .build(k)
         .key("monitor-live-switch");
 
-    let refresh_btn = Button::new(tr(lang, "gui.monitor.refresh_now"))
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            dispatch(s, tx, GuiAction::RefreshMonitorNow);
-        })
-        .build(k)
-        .key("monitor-refresh-btn");
-
     let health_label = health
         .map(|h| {
             format!(
@@ -479,7 +463,7 @@ fn render_controls_bar<S: GuiHost>(
         .label(tr(lang, "gui_m.export.png_a11y"))
         .key("monitor-export-png-btn");
 
-    let bar = row()
+    let mut bar = row()
         .key("monitor-controls")
         .w_full()
         .min_w(0.0)
@@ -489,12 +473,19 @@ fn render_controls_bar<S: GuiHost>(
         .flex_wrap()
         .child(live_pill)
         .child(live_switch)
-        .child(refresh_btn)
         .child(health_pill)
         .child(export_svg_btn)
-        .child(export_png_btn)
-        .child(spacer())
-        .child(
+        .child(export_png_btn);
+
+    if state.monitor_subview == MonitorSubView::Processes {
+        let sort_labels: Vec<&str> = ProcessSort::ALL
+            .iter()
+            .map(|s| tr(lang, s.i18n_key()))
+            .collect();
+        let sort_idx = ProcessSort::ALL
+            .iter()
+            .position(|&s| s == state.process_sort);
+        bar = bar.child(spacer()).child(
             SegmentedControl::new(&sort_labels, sort_idx)
                 .fit()
                 .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
@@ -505,6 +496,7 @@ fn render_controls_bar<S: GuiHost>(
                 .build(k)
                 .key("monitor-sort-control"),
         );
+    }
     apply_card_surface(bar, theme, k.radius.md)
 }
 
@@ -4695,5 +4687,34 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn monitor_sort_control_only_renders_on_processes_and_refresh_btn_removed() {
+        use crate::state::GuiUiMode;
+
+        let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+        let adapter = GuiAdapter::new(backend);
+        let mut state = adapter.initial_state();
+        state.ui_mode = GuiUiMode::Power;
+        state.section = GuiSection::Monitor;
+
+        for (subview, expect_sort) in [
+            (MonitorSubView::Overview, false),
+            (MonitorSubView::Processes, true),
+            (MonitorSubView::Hardware, false),
+            (MonitorSubView::NetworkBoot, false),
+        ] {
+            let mut st = state.clone();
+            st.monitor_subview = subview;
+            let mut rt = Runtime::new(st, crate::view_gui, (1280.0, 820.0), Env::new(true, 1.0));
+            rt.frame(0.0);
+            assert!(rt.find("monitor-refresh-btn").is_none());
+            assert_eq!(
+                rt.find("monitor-sort-control").is_some(),
+                expect_sort,
+                "unexpected monitor-sort-control state on {subview:?}"
+            );
+        }
     }
 }

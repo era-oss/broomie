@@ -24,6 +24,10 @@ pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiA
             if *section == GuiSection::Logs {
                 gui.mark_logs_read();
             }
+            if *section == GuiSection::Update {
+                gui.update_available_modal = None;
+                gui.update_modal_pending = false;
+            }
             if matches!(section, GuiSection::Optimize | GuiSection::DevCaches) {
                 gui.refresh_dev_sweep_steps();
             }
@@ -46,10 +50,6 @@ pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiA
             gui.dev_settings_popover_open = false;
             gui.close_log_detail_modal();
             gui.widgets.inspector_pane.set_open(false);
-            if *tab == crate::state::SettingsTab::UpdatesAbout {
-                gui.update_available_modal = None;
-                gui.update_modal_pending = false;
-            }
             let lang = gui.active_lang();
             gui.status_message = tr_fmt(
                 lang,
@@ -250,8 +250,9 @@ pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiA
             gui.settings_draft.skipped_update_version = None;
         }
         GuiAction::ToggleAutoCheckUpdates => {
-            gui.settings_draft.auto_check_updates = !gui.settings_draft.auto_check_updates;
-            gui.settings_dirty = true;
+            let next = !gui.config.auto_check_updates;
+            gui.config.auto_check_updates = next;
+            gui.settings_draft.auto_check_updates = next;
         }
         GuiAction::SetCleanerCategoryFilter(cat) => {
             gui.cleaner_category_filter = *cat;
@@ -1546,10 +1547,6 @@ pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiA
         GuiAction::SetSettingsTab(tab) => {
             gui.active_filter_menu = None;
             gui.settings_tab = *tab;
-            if *tab == crate::state::SettingsTab::UpdatesAbout {
-                gui.update_available_modal = None;
-                gui.update_modal_pending = false;
-            }
         }
         GuiAction::SetMonitorSubView(sub) => {
             gui.active_filter_menu = None;

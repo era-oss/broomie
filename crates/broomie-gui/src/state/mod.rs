@@ -172,7 +172,7 @@ pub use formatting::{
     friendly_orphan_title_localized, now_epoch_ms, orphan_location_root, theme_i18n_key,
 };
 pub use palette::{
-    DiskUiLocalState, GUI_LIST_PAGE_SIZE, GuiHub, GuiListKind, GuiSection, GuiUiEphemeral,
+    DiskUiLocalState, GUI_LIST_PAGE_SIZE, GuiListKind, GuiSection, GuiSidebarGroup, GuiUiEphemeral,
     GuiUiMode, MonitorChartKind, MonitorSubView, RmaExportFormat, SectionCacheMeta, SettingsTab,
     TreemapContextMenuState, TriggerRuleDraft,
 };

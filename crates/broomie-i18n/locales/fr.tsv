@@ -2540,7 +2540,6 @@ status.config_saved	Configuration enregistrée.
 status.clean_tab_only	Passez à Nettoyeur, Nettoyage Dev ou Tableau de bord pour nettoyer la sélection.
 status.settings_readonly	Modifiez exclusions/liste blanche dans config.toml, puis appuyez sur [S] pour enregistrer.
 nav.group.overview	Vue d'ensemble
-nav.section.dashboard	Tableau de bord
 nav.section.cleaner	Nettoyeur
 nav.section.dev_caches	Nettoyage Dev
 nav.section.disk	Disque et espace
@@ -2703,18 +2702,9 @@ running_apps.non_terminable_hint	Ne peut pas être quitté automatiquement ; ign
 running_apps.all_skipped_notice	Tous les éléments sélectionnés appartiennent à des applications actives et ont été ignorés.
 running_apps.checking_status	Recherche des applications actives verrouillant les cibles de nettoyage...
 running_apps.quitting_status	Fermeture des applications bloquantes sélectionnées...
-nav.hub.overview	Vue d'ensemble
-nav.hub.clean	Nett.
-nav.hub.storage	Stockage
-nav.hub.recovery	Récupération
-nav.hub.live	Direct
-nav.hub.system	Système
 nav.section.overview	Vue d'ensemble
 nav.section.system_privacy	Système et confidentialité
 nav.section.dev_ai_caches	Caches Dev et IA
-nav.section.junk_radar_forensics	Radar Junk et forensique
-nav.section.optimize_security	Optimisation et sécurité
-nav.section.updates_about	Mises à jour et à propos
 ui_mode.label	Mode d'interface
 ui_mode.standard	Standard
 ui_mode.power	Expert
@@ -2730,7 +2720,6 @@ ui_mode.toast_auto_promoted_detail	Basculé en mode Expert pour ouvrir {target}.
 ui_mode.settings_summary_standard	Portée active : Nettoyage essentiel · Space Lens (Treemap & Sunburst) · Corbeille/Coffre/Instantanés · Santé système
 ui_mode.settings_summary_power	Déverrouillé en Expert : +2 onglets Paramètres (Jeux de données, Assistant système) · +3 onglets forensiques Récupération · Broyage et effacement espace libre · Miller/À plat/Hooks/Btrfs · Locksmith/ECMP/Prometheus · ProBalance et Enregistreur de vol
 ui_mode.power_workbench_title	Atelier Expert
-ui_mode.unlock_recovery_power_cta	Déverrouiller Analyse approfondie et imagerie (Mode Expert)
 tab.dupes	Doublons
 tab.short.dupes	Doublons
 tab.short.recovery	Récup.
@@ -3854,7 +3843,7 @@ gui.shortcuts.cat_nav	Navigation et sections
 gui.shortcuts.cat_list	Listes et inspecteur
 gui.shortcuts.cat_actions	Recherche et actions rapides
 gui.shortcuts.cat_overlays	Fenêtres et aide
-gui.shortcuts.hub_switch	Changer de section principale 1..8
+gui.shortcuts.hub_switch	Changer de section latérale 1..9
 gui.shortcuts.palette	Ouvrir la palette de commandes
 gui.shortcuts.search_focus	Cibler la recherche de la vue active
 gui.shortcuts.inspector_toggle	Afficher/masquer l'inspecteur droit
@@ -3907,7 +3896,6 @@ gui.palette.sub_git_hygiene	Aller à Dev et IA : Hygiène Git
 gui.palette.sub_cow_vault	Aller à Récupération : Coffre CoW
 gui.palette.sub_boot_profile	Aller à Optimisation : Profil de démarrage
 gui.palette.sub_permissions	Aller à Paramètres : Permissions
-gui.palette.sub_updates_about	Aller à Paramètres : Mises à jour et à propos
 gui.palette.sub_persistence	Aller à Optimisation : Persistance
 gui.palette.sub_secrets	Aller à Optimisation : Audit des secrets
 gui.palette.sub_duplicates	Aller à Stockage : Doublons
@@ -3918,7 +3906,6 @@ gui.onboarding.vault_undo_title	Annulation en 1 clic et Coffre CoW
 gui.onboarding.vault_undo_desc	Récupérez les éléments nettoyés depuis la Corbeille OS en 1 clic ou restaurez instantanément les fichiers protégés via des instantanés CoW du coffre.
 gui.onboarding.dev_permanent_title	Caches Dev permanents par défaut
 gui.onboarding.dev_permanent_desc	Les artefacts de build régénérables et caches de chaînes d'outils utilisent la suppression permanente par défaut afin que votre Corbeille OS reste rapide et propre.
-gui.sidebar.status_preview	Mode aperçu (déterministe)
 gui.charts.time_today	Aujourd'hui
 gui.charts.time_one_day_ago	Il y a 1 jour
 gui.charts.time_days_ago	Il y a {days} j
@@ -4315,7 +4302,7 @@ gui.radar.audit_filter_mode	Mode
 gui.radar.audit_filter_outcome	Résultat
 gui.apps.tab_uninstaller	Désinstalleur et résidus
 gui.apps.tab_orphaned	Données d'apps orphelines
-gui.apps.tab_outdated	Paquets obsolètes
+gui.apps.tab_outdated	Mises à jour d'apps et paquets
 gui.apps.tab_startup	Gestionnaire de démarrage
 gui.apps.keep_personal_data	Conserver les données personnelles
 gui.apps.remnants_only	Résidus uniquement
@@ -4569,13 +4556,6 @@ gui.settings.required_permissions	Permissions requises
 gui.settings.recommended_optional_capabilities	Capacités recommandées et optionnelles
 gui.settings.cross_platform_developer_system_util	Suite d'utilitaires système et développeur multiplateforme
 gui.update.release_url_copied	URL de version copiée
-gui.recovery.fastest_1_click_lossless	Le plus rapide · Sans perte en 1 clic
-gui.recovery.cow_vault	Coffre CoW
-gui.recovery.instant_zero_copy_restore	Restauration instantanée sans copie
-gui.recovery.os_snapshots	Instantanés OS
-gui.recovery.read_only_apfs_btrfs_vss	Lecture seule APFS / Btrfs / VSS
-gui.recovery.deep_scan_imaging	Analyse approfondie et imagerie
-gui.recovery.raw_carving_ddrescue	Découpage brut et ddrescue
 gui.recovery.separate_safe_volume	✓ Volume sûr séparé
 gui.recovery.same_drive_blocked	✕ Même disque bloqué
 gui.recovery.unknown_volume_confirm	? Volume inconnu (Confirmer)
@@ -4689,7 +4669,6 @@ gui.disk.format	Format
 gui.disk.structural_reason	Motif structurel
 gui.disk.declared_extension	Extension déclarée
 gui.disk.detected_magic_type	Type magique détecté
-gui.recovery.status_active	Actif
 gui.dev.activity_stale	Obsolète
 gui.dev.activity_recent	Récent
 gui.dev.activity_active	Actif
@@ -5481,12 +5460,11 @@ settings.sec_appearance	Apparence et langue
 settings.sec_scanning	Analyse et sécurité
 settings.sec_agents_radar	Agents de codage et Radar Junk
 settings.sec_daemon_tray	Démon, démarrage auto et barre d'état
-settings.sec_about	À propos et mises à jour
 settings.save	Enregistrer les réglages
 settings.reset	Réinitialiser
 settings.unsaved	Vous avez des modifications non enregistrées
 settings.theme_desc	Choisissez le thème ; Adaptatif suit le mode clair/sombre de votre OS.
-settings.lang_desc	Changer la langue de l'interface entre l'anglais et le vietnamien.
+settings.lang_desc	Choisissez la langue d'affichage parmi 7 langues prises en charge.
 settings.default_profile	Profil d'analyse par défaut
 settings.default_profile_desc	Profondeur d'analyse par défaut lors d'une analyse rapide ou Smart Care.
 settings.idle_days_desc	Nombre de jours d'inactivité avant que les artefacts de build soient marqués Obsolètes.
@@ -6698,3 +6676,31 @@ insights.manual.steam_library	Désinstaller les jeux inutilisés directement dep
 insights.manual.orbstack_state	Inspecter les VM, images et volumes OrbStack dans OrbStack avant de supprimer l'état du disque.
 insights.manual.btrfs_metadata_bloat	Récupérer les chunks de métadonnées Btrfs clairsemés en toute sécurité via Optimiser -> `opt.storage.btrfs_metadata_balance` (`sudo btrfs balance start -musage=50 /`) après confirmation et vérification de l'état du balance.
 insights.manual.generic	Examiner ce répertoire manuellement avant de supprimer des fichiers.
+# === 5-Group Sidebar IA, About & View Polish ===
+nav.group.clean_storage	Nettoyage et stockage
+nav.group.apps_tune	Apps et optimisation
+nav.group.safety_recovery	Sécurité et récupération
+nav.group.monitor_ai	Moniteur et IA
+nav.group.app_system	App et système
+nav.section.apps_uninstaller	Apps et désinstalleur
+nav.section.about	À propos
+nav.section.junk_radar	Radar Junk
+nav.section.space_lens_disk	Space Lens et disque
+nav.section.system_monitor	Moniteur système
+nav.section.optimize_short	Optimiser
+about.copy_sysinfo_btn	Copier les infos système
+about.sysinfo_copied	Informations système copiées dans le presse-papiers
+about.check_updates_btn	Vérifier les mises à jour
+about.shortcuts_btn	Raccourcis clavier
+about.safety_title	Garanties de sécurité et confidentialité
+about.pillar_trash	Nettoyage vers la Corbeille d'abord
+about.pillar_trash_desc	Les actions destructrices utilisent par défaut la Corbeille du système avec annulation et un compte à rebours de sécurité de 5 secondes en mode permanent.
+about.pillar_readonly	Récupération en lecture seule (O_RDONLY)
+about.pillar_readonly_desc	L'analyse approfondie, les instantanés et l'imagerie disque n'écrivent jamais un seul octet sur les disques sources.
+about.pillar_offline	Hors ligne d'abord et zéro télémétrie
+about.pillar_offline_desc	Toutes les analyses, diagnostics et règles s'exécutent localement sur votre machine sans aucun suivi en arrière-plan.
+about.source_repo	Dépôt du code source
+about.repo_copied	URL du dépôt copiée
+update.prefs_and_verify	Paramètres de mise à jour et vérification
+recovery.unlock_power_btn	Déverrouiller la récupération Expert
+gui.tools_menu	Outils

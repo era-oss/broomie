@@ -3,7 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use broomie_core::Language;
-use broomie_gui::state::{GuiHub, GuiSection, MonitorSubView, RecoverySubTab, SettingsTab};
+use broomie_gui::state::{
+    GuiSection, GuiSidebarGroup, MonitorSubView, RecoverySubTab, SettingsTab,
+};
 use broomie_i18n::tr;
 
 fn workspace_root() -> PathBuf {
@@ -64,12 +66,16 @@ fn code_without_line_comment(line: &str) -> &str {
 }
 
 #[test]
-fn v100_six_hub_ia_invariants_and_clean_recovery_separation() {
-    assert_eq!(GuiHub::ALL.len(), 6, "GUI must preserve the 6-Hub IA");
+fn v100_five_group_sidebar_ia_invariants_and_clean_recovery_separation() {
+    assert_eq!(
+        GuiSidebarGroup::ALL.len(),
+        5,
+        "GUI must preserve the 5-group Sidebar IA"
+    );
     assert_eq!(
         GuiSection::ALL.len(),
-        12,
-        "GUI must preserve the 12 sections across 6 Hubs + Logs"
+        14,
+        "GUI must preserve the 14 sections (Overview + 12 across 5 groups + Logs)"
     );
     assert_eq!(
         RecoverySubTab::ALL.len(),
@@ -78,8 +84,8 @@ fn v100_six_hub_ia_invariants_and_clean_recovery_separation() {
     );
     assert_eq!(
         SettingsTab::ALL.len(),
-        8,
-        "Settings must preserve 8 sub-tabs"
+        7,
+        "Settings must preserve 7 sub-tabs (Update & About live in dedicated sections)"
     );
     assert_eq!(
         MonitorSubView::ALL.len(),
@@ -87,59 +93,76 @@ fn v100_six_hub_ia_invariants_and_clean_recovery_separation() {
         "Monitor must preserve 4 sub-views"
     );
 
-    // Clean and Recovery must remain strictly separate top-level hubs.
-    assert_ne!(GuiHub::Clean, GuiHub::Recovery);
+    // CleanStorage and SafetyRecovery must remain strictly separate sidebar groups.
     assert_ne!(
-        GuiHub::Clean.default_section(),
-        GuiHub::Recovery.default_section()
+        GuiSidebarGroup::CleanStorage,
+        GuiSidebarGroup::SafetyRecovery
     );
-    assert_eq!(GuiHub::Clean.default_section(), GuiSection::Cleaner);
-    assert_eq!(GuiHub::Recovery.default_section(), GuiSection::Recovery);
-    assert_eq!(
-        GuiHub::from_section(GuiSection::Cleaner),
-        Some(GuiHub::Clean)
+    assert_ne!(
+        GuiSidebarGroup::CleanStorage.default_section(),
+        GuiSidebarGroup::SafetyRecovery.default_section()
     );
     assert_eq!(
-        GuiHub::from_section(GuiSection::DevCaches),
-        Some(GuiHub::Clean)
+        GuiSidebarGroup::CleanStorage.default_section(),
+        GuiSection::Cleaner
     );
     assert_eq!(
-        GuiHub::from_section(GuiSection::Recovery),
-        Some(GuiHub::Recovery)
+        GuiSidebarGroup::SafetyRecovery.default_section(),
+        GuiSection::Recovery
+    );
+    assert_eq!(
+        GuiSidebarGroup::from_section(GuiSection::Cleaner),
+        Some(GuiSidebarGroup::CleanStorage)
+    );
+    assert_eq!(
+        GuiSidebarGroup::from_section(GuiSection::DevCaches),
+        Some(GuiSidebarGroup::CleanStorage)
+    );
+    assert_eq!(
+        GuiSidebarGroup::from_section(GuiSection::Disk),
+        Some(GuiSidebarGroup::CleanStorage)
+    );
+    assert_eq!(
+        GuiSidebarGroup::from_section(GuiSection::Recovery),
+        Some(GuiSidebarGroup::SafetyRecovery)
     );
 
-    let expected_hubs = [
-        GuiHub::Overview,
-        GuiHub::Clean,
-        GuiHub::Storage,
-        GuiHub::Recovery,
-        GuiHub::Live,
-        GuiHub::System,
+    let expected_groups = [
+        GuiSidebarGroup::CleanStorage,
+        GuiSidebarGroup::AppsTune,
+        GuiSidebarGroup::SafetyRecovery,
+        GuiSidebarGroup::MonitorAi,
+        GuiSidebarGroup::AppSystem,
     ];
-    assert_eq!(GuiHub::ALL, expected_hubs);
+    assert_eq!(GuiSidebarGroup::ALL, expected_groups);
 
-    let mut hub_keys = BTreeSet::new();
-    let mut hub_i18n = BTreeSet::new();
-    for hub in GuiHub::ALL {
+    let mut group_keys = BTreeSet::new();
+    let mut group_i18n = BTreeSet::new();
+    for group in GuiSidebarGroup::ALL {
         assert!(
-            hub_keys.insert(hub.nav_key()),
-            "duplicate nav_key for {hub:?}"
+            group_keys.insert(group.group_key()),
+            "duplicate group_key for {group:?}"
         );
         assert!(
-            hub_i18n.insert(hub.i18n_key()),
-            "duplicate i18n_key for {hub:?}"
+            group_i18n.insert(group.i18n_key()),
+            "duplicate i18n_key for {group:?}"
         );
         for lang in [Language::En, Language::Vi] {
-            let label = hub.localized_label(lang);
+            let label = group.localized_label(lang);
             assert!(
                 !label.trim().is_empty(),
-                "empty hub label for {hub:?} in {lang:?}"
+                "empty group label for {group:?} in {lang:?}"
             );
             assert_ne!(
                 label,
-                hub.i18n_key(),
+                group.i18n_key(),
                 "missing translation key {} for {lang:?}",
-                hub.i18n_key()
+                group.i18n_key()
+            );
+            assert!(
+                label != "Unknown" && label != "Không rõ",
+                "unresolved i18n fallback `{label}` for {group:?} ({}) in {lang:?}",
+                group.i18n_key()
             );
         }
     }
@@ -150,19 +173,27 @@ fn v100_six_hub_ia_invariants_and_clean_recovery_separation() {
             seen_sections.insert(section),
             "duplicate GuiSection in ALL: {section:?}"
         );
-        let mapped = GuiHub::from_section(section);
-        if section == GuiSection::Logs {
-            assert_eq!(mapped, None, "Logs must remain in pinned sidebar footer");
+        let mapped = GuiSidebarGroup::from_section(section);
+        if matches!(section, GuiSection::Dashboard | GuiSection::Logs) {
+            assert_eq!(
+                mapped, None,
+                "Dashboard top anchor and pinned Logs footer remain ungrouped"
+            );
         } else {
             assert!(
                 mapped.is_some(),
-                "non-Logs section {section:?} must map to a GuiHub"
+                "core section {section:?} must map to a GuiSidebarGroup"
             );
         }
         for lang in [Language::En, Language::Vi] {
             let label = section.localized_label(lang);
             assert!(!label.trim().is_empty());
             assert_ne!(label, section.i18n_key());
+            assert!(
+                label != "Unknown" && label != "Không rõ",
+                "unresolved i18n fallback `{label}` for {section:?} ({}) in {lang:?}",
+                section.i18n_key()
+            );
         }
     }
 
@@ -171,6 +202,7 @@ fn v100_six_hub_ia_invariants_and_clean_recovery_separation() {
             let label = tr(lang, tab.i18n_key());
             assert!(!label.trim().is_empty());
             assert_ne!(label, tab.i18n_key());
+            assert!(label != "Unknown" && label != "Không rõ");
         }
     }
     for tab in SettingsTab::ALL {
@@ -178,6 +210,11 @@ fn v100_six_hub_ia_invariants_and_clean_recovery_separation() {
             let label = tab.label(lang);
             assert!(!label.trim().is_empty());
             assert_ne!(label, tab.i18n_key());
+            assert!(
+                label != "Unknown" && label != "Không rõ",
+                "unresolved i18n fallback `{label}` for {tab:?} ({}) in {lang:?}",
+                tab.i18n_key()
+            );
         }
     }
     for view in MonitorSubView::ALL {
@@ -185,6 +222,7 @@ fn v100_six_hub_ia_invariants_and_clean_recovery_separation() {
             let label = view.label(lang);
             assert!(!label.trim().is_empty());
             assert_ne!(label, view.i18n_key());
+            assert!(label != "Unknown" && label != "Không rõ");
         }
     }
 }
@@ -322,7 +360,7 @@ mod rendered_gui_audit {
 
     use broomie_core::{CoreBackend, Language, MockCoreBackend};
     use broomie_gui::preview::audit_runtime_layout;
-    use broomie_gui::state::{GuiHub, GuiSection, GuiState, SettingsTab};
+    use broomie_gui::state::{GuiSection, GuiSidebarGroup, GuiState};
     use broomie_gui::{GuiAdapter, new_headless_runtime};
     use rune::Runtime;
 
@@ -340,71 +378,97 @@ mod rendered_gui_audit {
     }
 
     #[test]
-    fn v100_gui_renders_sidebar_and_updates_about_1_0_0_without_overflow_en_vi() {
+    fn v100_gui_renders_5_group_sidebar_update_and_about_without_overflow_en_vi() {
         let viewport = (1280.0_f32, 900.0_f32);
         let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
         let adapter = GuiAdapter::new(backend);
 
         for lang in [Language::En, Language::Vi] {
-            let mut state = adapter.initial_state();
-            state.config.lang = lang;
-            state.settings_draft.lang = lang;
-            state.section = GuiSection::Settings;
-            state.settings_tab = SettingsTab::UpdatesAbout;
+            for section in [GuiSection::Update, GuiSection::About] {
+                let mut state = adapter.initial_state();
+                state.config.lang = lang;
+                state.settings_draft.lang = lang;
+                state.section = section;
 
-            let mut rt = new_headless_runtime(state, viewport);
-            rt.frame(0.0);
-            rt.frame(0.05);
+                let mut rt = new_headless_runtime(state, viewport);
+                rt.frame(0.0);
+                rt.frame(0.05);
 
-            let report = audit_runtime_layout(&rt, viewport);
-            assert!(
-                report.total_elements >= 50,
-                "[{lang:?}] expected rich rendered tree, got {}",
-                report.total_elements
-            );
-            assert_eq!(
-                report.toolbar_count, 1,
-                "[{lang:?}] expected single unified toolbar, got {}",
-                report.toolbar_count
-            );
-            assert_eq!(
-                report.empty_toolbars, 0,
-                "[{lang:?}] unexpected empty toolbar"
-            );
-            assert!(
-                report.overflow_elements.is_empty(),
-                "[{lang:?}] horizontal overflow detected: {:#?}",
-                report.overflow_elements
-            );
-            assert!(
-                report.debug_leak_texts.is_empty(),
-                "[{lang:?}] debug leak detected: {:#?}",
-                report.debug_leak_texts
-            );
-
-            // Verify all 6 top-level hub keys and sidebar footer render cleanly.
-            for hub in GuiHub::ALL {
+                let report = audit_runtime_layout(&rt, viewport);
                 assert!(
-                    rt.find(hub.nav_key()).is_some(),
-                    "[{lang:?}] missing sidebar hub {}",
-                    hub.nav_key()
+                    report.total_elements >= 50,
+                    "[{lang:?}-{section:?}] expected rich rendered tree, got {}",
+                    report.total_elements
                 );
-            }
-            assert!(rt.find("sidebar-status-footer").is_some());
-            assert!(rt.find("settings-about").is_some());
-            assert!(rt.find("settings-about-brand").is_some());
+                assert_eq!(
+                    report.toolbar_count, 1,
+                    "[{lang:?}-{section:?}] expected single unified toolbar, got {}",
+                    report.toolbar_count
+                );
+                assert_eq!(
+                    report.empty_toolbars, 0,
+                    "[{lang:?}-{section:?}] unexpected empty toolbar"
+                );
+                assert!(
+                    report.overflow_elements.is_empty(),
+                    "[{lang:?}-{section:?}] horizontal overflow detected: {:#?}",
+                    report.overflow_elements
+                );
+                assert!(
+                    report.debug_leak_texts.is_empty(),
+                    "[{lang:?}-{section:?}] debug leak detected: {:#?}",
+                    report.debug_leak_texts
+                );
 
-            let expected_version = env!("CARGO_PKG_VERSION");
-            let expected_tag = format!("v{expected_version}");
-            let texts = collect_all_texts(&rt);
-            assert!(
-                texts.iter().any(|t| t == expected_version),
-                "[{lang:?}] Settings -> Updates & About must render exact version `{expected_version}`"
-            );
-            assert!(
-                texts.iter().any(|t| t == &expected_tag),
-                "[{lang:?}] Sidebar brand & About hero must render `{expected_tag}`"
-            );
+                // Verify all 14 sidebar nav items, all 5 group headings, and footer without hub-section-tabs or sidebar-status-msg.
+                assert!(rt.find("hub-section-tabs").is_none());
+                assert!(rt.find("sidebar-status-msg").is_none());
+                assert!(rt.find("sidebar-brand").is_some());
+                for group in GuiSidebarGroup::ALL {
+                    assert!(
+                        rt.find(group.group_key()).is_some(),
+                        "[{lang:?}] missing sidebar group {}",
+                        group.group_key()
+                    );
+                }
+                for nav_sec in GuiSection::ALL {
+                    assert!(
+                        rt.find(nav_sec.nav_key()).is_some(),
+                        "[{lang:?}] missing sidebar section {}",
+                        nav_sec.nav_key()
+                    );
+                }
+                assert!(rt.find("sidebar-status-footer").is_some());
+
+                match section {
+                    GuiSection::Update => {
+                        assert!(rt.find("update-view").is_some());
+                        assert!(rt.find("update-hero-card").is_some());
+                        assert!(rt.find("settings-auto-check-updates-switch").is_some());
+                    }
+                    GuiSection::About => {
+                        assert!(rt.find("view-about").is_some());
+                        assert!(rt.find("settings-env-card").is_some());
+                        assert!(rt.find("about-safety-card").is_some());
+                        assert!(rt.find("settings-about").is_some());
+                        assert!(rt.find("settings-about-brand").is_some());
+                        assert!(rt.find("settings-about-brand-mark").is_some());
+
+                        let expected_version = env!("CARGO_PKG_VERSION");
+                        let expected_tag = format!("v{expected_version}");
+                        let texts = collect_all_texts(&rt);
+                        assert!(
+                            texts.iter().any(|t| t == expected_version),
+                            "[{lang:?}] About must render exact version `{expected_version}`"
+                        );
+                        assert!(
+                            texts.iter().any(|t| t == &expected_tag),
+                            "[{lang:?}] Sidebar brand & About hero must render `{expected_tag}`"
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+            }
         }
     }
 }

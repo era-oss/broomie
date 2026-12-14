@@ -10,7 +10,7 @@ use broomie_core::recovery::TrashItem;
 use broomie_core::storage::AuditRecord;
 use broomie_core::{MockCoreBackend, ScanProfile, ScanSummary};
 use broomie_gui::state::{
-    DiskSubView, GuiAction, GuiHub, GuiSection, GuiUiMode, MonitorSubView, RadarSubView,
+    DiskSubView, GuiAction, GuiSection, GuiSidebarGroup, GuiUiMode, MonitorSubView, RadarSubView,
     RecoverySubTab,
 };
 use broomie_gui::{GuiHost, GuiState, new_headless_runtime};
@@ -295,21 +295,25 @@ fn tab_switch_without_dirty_data_is_sub_16ms_and_marks_cache_fresh() {
 }
 
 #[test]
-fn ui_mode_standard_vs_power_and_six_hub_invariants() {
-    assert_eq!(GuiHub::ALL.len(), 6);
+fn ui_mode_standard_vs_power_and_five_group_ia_invariants() {
+    assert_eq!(GuiSidebarGroup::ALL.len(), 5);
+    assert_eq!(GuiSection::ALL.len(), 14);
     assert_eq!(
-        GuiHub::from_section(GuiSection::Cleaner),
-        Some(GuiHub::Clean)
+        GuiSidebarGroup::from_section(GuiSection::Cleaner),
+        Some(GuiSidebarGroup::CleanStorage)
     );
     assert_eq!(
-        GuiHub::from_section(GuiSection::DevCaches),
-        Some(GuiHub::Clean)
+        GuiSidebarGroup::from_section(GuiSection::DevCaches),
+        Some(GuiSidebarGroup::CleanStorage)
     );
     assert_eq!(
-        GuiHub::from_section(GuiSection::Recovery),
-        Some(GuiHub::Recovery)
+        GuiSidebarGroup::from_section(GuiSection::Recovery),
+        Some(GuiSidebarGroup::SafetyRecovery)
     );
-    assert_ne!(GuiHub::Clean, GuiHub::Recovery);
+    assert_ne!(
+        GuiSidebarGroup::CleanStorage,
+        GuiSidebarGroup::SafetyRecovery
+    );
 
     let backend = MockCoreBackend::new();
     let mut state = GuiState::from_backend(&backend);
@@ -321,11 +325,11 @@ fn ui_mode_standard_vs_power_and_six_hub_invariants() {
     rt.frame(0.0);
     rt.frame(0.05);
     assert!(rt.find("sidebar-ui-mode-toggle").is_some());
-    for hub in GuiHub::ALL {
+    for section in GuiSection::ALL {
         assert!(
-            rt.find(hub.nav_key()).is_some(),
-            "missing hub nav {}",
-            hub.nav_key()
+            rt.find(section.nav_key()).is_some(),
+            "missing section nav {}",
+            section.nav_key()
         );
     }
     assert!(

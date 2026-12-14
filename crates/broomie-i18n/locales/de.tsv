@@ -178,7 +178,6 @@ status.config_saved	Konfiguration gespeichert.
 status.clean_tab_only	Wechsle zu Bereinigung, Entwickler-Bereinigung oder Dashboard, um ausgewählte Elemente zu bereinigen.
 status.settings_readonly	Ausschlüsse/Whitelist in config.toml bearbeiten, dann [S] zum Speichern drücken.
 nav.group.overview	Übersicht
-nav.section.dashboard	Dashboard
 nav.section.cleaner	Bereinigung
 nav.section.dev_caches	Entwickler-Bereinigung
 nav.section.disk	Datenträger & Speicherlupe
@@ -341,18 +340,9 @@ running_apps.non_terminable_hint	Kann nicht automatisch beendet werden; diese Si
 running_apps.all_skipped_notice	Alle ausgewählten Elemente gehören zu laufenden Apps und wurden übersprungen.
 running_apps.checking_status	Prüfe auf laufende Anwendungen, die Bereinigungsziele sperren...
 running_apps.quitting_status	Schließe ausgewählte blockierende Anwendungen...
-nav.hub.overview	Übersicht
-nav.hub.clean	Berein.
-nav.hub.storage	Speicher
-nav.hub.recovery	Wiederherstellung
-nav.hub.live	Live
-nav.hub.system	System
 nav.section.overview	Übersicht
 nav.section.system_privacy	System & Datenschutz
 nav.section.dev_ai_caches	Entw. & KI-Caches
-nav.section.junk_radar_forensics	Junk-Radar & Forensik
-nav.section.optimize_security	Optimierung & Sicherheit
-nav.section.updates_about	Updates & Info
 ui_mode.label	Oberflächenmodus
 ui_mode.standard	Standard
 ui_mode.power	Power
@@ -368,7 +358,6 @@ ui_mode.toast_auto_promoted_detail	Zum Öffnen von {target} in den Power-Modus g
 ui_mode.settings_summary_standard	Aktiver Umfang: Kernbereinigung · Speicherlupe (Treemap & Sunburst) · Papierkorb/Tresor/Schnappschüsse · Systemzustand
 ui_mode.settings_summary_power	Im Power-Modus freigeschaltet: +2 Einstellungs-Tabs (Datasets, System-Helfer) · +3 Forensik-Wiederherstellungs-Tabs · Schreddern & Freien Speicher überschreiben · Miller/Flach/Hooks/Btrfs · Locksmith/ECMP/Prometheus · ProBalance & Flight Recorder
 ui_mode.power_workbench_title	Power-Werkbank
-ui_mode.unlock_recovery_power_cta	Tiefenscan & Imaging freischalten (Power-Modus)
 tab.dupes	Duplikate
 tab.short.dupes	Duplikate
 tab.short.recovery	Wiederh.
@@ -1945,12 +1934,11 @@ settings.sec_appearance	Darstellung & Sprache
 settings.sec_scanning	Scannen & Sicherheit
 settings.sec_agents_radar	Coding-Agenten & Junk-Radar
 settings.sec_daemon_tray	Daemon, Autostart & System-Tray
-settings.sec_about	Info & Updates
 settings.save	Einstellungen speichern
 settings.reset	Änderungen verwerfen
 settings.unsaved	Du hast ungespeicherte Änderungen
 settings.theme_desc	Farbschema wählen; Adaptiv folgt dem Hell-/Dunkelmodus deines Betriebssystems.
-settings.lang_desc	Oberflächensprache zwischen Englisch und Vietnamesisch wechseln.
+settings.lang_desc	Anzeigesprache der Oberfläche aus 7 unterstützten Sprachen wählen.
 settings.default_profile	Standard-Scan-Profil
 settings.default_profile_desc	Standard-Scantiefe beim Starten von Schnellscan oder Smart Care.
 settings.idle_days_desc	Anzahl inaktiver Tage, bevor Projekt-Build-Artefakte als veraltet markiert werden.
@@ -3294,7 +3282,7 @@ gui.radar.audit_filter_mode	Modus
 gui.radar.audit_filter_outcome	Ergebnis
 gui.apps.tab_uninstaller	Deinstaller & Reste
 gui.apps.tab_orphaned	Verwaiste App-Daten
-gui.apps.tab_outdated	Veraltete Pakete
+gui.apps.tab_outdated	App- & Paket-Updates
 gui.apps.tab_startup	Autostart-Manager
 gui.apps.keep_personal_data	Persönliche Daten behalten
 gui.apps.remnants_only	Nur Reste
@@ -3548,13 +3536,6 @@ gui.settings.required_permissions	Erforderliche Berechtigungen
 gui.settings.recommended_optional_capabilities	Empfohlene & optionale Funktionen
 gui.settings.cross_platform_developer_system_util	Plattformübergreifende Entwickler- & Systemwerkzeug-Suite
 gui.update.release_url_copied	Release-URL kopiert
-gui.recovery.fastest_1_click_lossless	Am schnellsten · 1-Klick verlustfrei
-gui.recovery.cow_vault	CoW-Tresor
-gui.recovery.instant_zero_copy_restore	Sofortige Zero-Copy-Wiederherstellung
-gui.recovery.os_snapshots	OS-Schnappschüsse
-gui.recovery.read_only_apfs_btrfs_vss	Schreibgeschützt APFS / Btrfs / VSS
-gui.recovery.deep_scan_imaging	Tiefenscan & Imaging
-gui.recovery.raw_carving_ddrescue	Roh-Carving & ddrescue
 gui.recovery.separate_safe_volume	✓ Separates sicheres Volume
 gui.recovery.same_drive_blocked	✕ Gleiches Laufwerk blockiert
 gui.recovery.unknown_volume_confirm	? Unbekanntes Volume (Bestätigen)
@@ -3668,7 +3649,6 @@ gui.disk.format	Format
 gui.disk.structural_reason	Struktureller Grund
 gui.disk.declared_extension	Deklarierte Erweiterung
 gui.disk.detected_magic_type	Erkannter Magic-Typ
-gui.recovery.status_active	Aktiv
 gui.dev.activity_stale	Veraltet
 gui.dev.activity_recent	Kürzlich
 gui.dev.activity_active	Aktiv
@@ -3790,7 +3770,7 @@ gui.shortcuts.cat_nav	Navigation & Bereiche
 gui.shortcuts.cat_list	Listen & Inspektor
 gui.shortcuts.cat_actions	Suche & Schnellaktionen
 gui.shortcuts.cat_overlays	Dialoge & Hilfe
-gui.shortcuts.hub_switch	Zwischen Hauptbereichen 1..8 wechseln
+gui.shortcuts.hub_switch	Seitenleisten-Bereiche 1..9 wechseln
 gui.shortcuts.palette	Befehlspalette öffnen
 gui.shortcuts.search_focus	Suche in aktueller Ansicht fokussieren
 gui.shortcuts.inspector_toggle	Rechten Inspektor umschalten
@@ -3843,7 +3823,6 @@ gui.palette.sub_git_hygiene	Zu Entw. & KI: Git-Hygiene
 gui.palette.sub_cow_vault	Zu Wiederherstellung: CoW-Tresor
 gui.palette.sub_boot_profile	Zu Optimierung: Boot-Profil
 gui.palette.sub_permissions	Zu Einstellungen: Berechtigungen
-gui.palette.sub_updates_about	Zu Einstellungen: Updates & Info
 gui.palette.sub_persistence	Zu Optimierung: Persistenz
 gui.palette.sub_secrets	Zu Optimierung: Geheimnisse-Audit
 gui.palette.sub_duplicates	Zu Speicher: Duplikate
@@ -3854,7 +3833,6 @@ gui.onboarding.vault_undo_title	1-Klick-Rückgängig & CoW-Tresor
 gui.onboarding.vault_undo_desc	Stelle bereinigte Elemente mit 1 Klick aus dem OS-Papierkorb oder geschützte Dateien sofort über Copy-on-Write-Tresor-Schnappschüsse wieder her.
 gui.onboarding.dev_permanent_title	Entwickler-Caches dauerhaft als Standard
 gui.onboarding.dev_permanent_desc	Regenerierbare Build-Artefakte und Toolchain-Caches werden standardmäßig dauerhaft gelöscht, damit dein OS-Papierkorb schnell und sauber bleibt.
-gui.sidebar.status_preview	Vorschaumodus (deterministisch)
 gui.charts.time_today	Heute
 gui.charts.time_one_day_ago	Vor 1 Tag
 gui.charts.time_days_ago	vor {days}T
@@ -6697,3 +6675,31 @@ insights.manual.steam_library	Nicht genutzte Spiele direkt im Steam-Client deins
 insights.manual.orbstack_state	OrbStack-VMs, Images und Volumes in OrbStack prüfen, bevor der Festplattenzustand entfernt wird.
 insights.manual.btrfs_metadata_bloat	Spärliche Btrfs-Metadaten-Chunks sicher über Optimieren -> `opt.storage.btrfs_metadata_balance` (`sudo btrfs balance start -musage=50 /`) zurückgewinnen, nach Bestätigung und Prüfung des Balance-Status.
 insights.manual.generic	Dieses Verzeichnis vor dem Löschen von Dateien manuell prüfen.
+# === 5-Group Sidebar IA, About & View Polish ===
+nav.group.clean_storage	Bereinigung & Speicher
+nav.group.apps_tune	Apps & Optimierung
+nav.group.safety_recovery	Sicherheit & Rettung
+nav.group.monitor_ai	Monitor & KI
+nav.group.app_system	App & System
+nav.section.apps_uninstaller	Apps & Deinstaller
+nav.section.about	Über
+nav.section.junk_radar	Junk-Radar
+nav.section.space_lens_disk	Speicherlupe & Datenträger
+nav.section.system_monitor	Systemmonitor
+nav.section.optimize_short	Optimieren
+about.copy_sysinfo_btn	Systeminfo kopieren
+about.sysinfo_copied	Systeminformationen in die Zwischenablage kopiert
+about.check_updates_btn	Nach Updates suchen
+about.shortcuts_btn	Tastaturkürzel
+about.safety_title	Sicherheits- & Datenschutzgarantien
+about.pillar_trash	Papierkorb-zuerst-Bereinigung
+about.pillar_trash_desc	Löschvorgänge nutzen standardmäßig den System-Papierkorb mit Rückgängig-Funktion sowie einen 5-Sekunden-Countdown für dauerhaftes Löschen.
+about.pillar_readonly	Schreibgeschützte Rettung (O_RDONLY)
+about.pillar_readonly_desc	Tiefenscan, Schnappschüsse und Datenträger-Imaging schreiben kein einziges Byte auf Quelllaufwerke.
+about.pillar_offline	Offline-First & null Telemetrie
+about.pillar_offline_desc	Alle Scans, Diagnosen und Regeln laufen lokal auf Ihrem Gerät ohne Hintergrund-Tracking.
+about.source_repo	Quellcode-Repository
+about.repo_copied	Repository-URL kopiert
+update.prefs_and_verify	Update-Einstellungen & Verifizierung
+recovery.unlock_power_btn	Power-Wiederherstellung freischalten
+gui.tools_menu	Werkzeuge

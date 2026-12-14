@@ -96,6 +96,18 @@ pub const PREVIEW_SCENES: &[PreviewSceneMeta] = &[
         dark: true,
     },
     PreviewSceneMeta {
+        id: "update",
+        title: "Update Center",
+        viewport: (1280.0, 820.0),
+        dark: true,
+    },
+    PreviewSceneMeta {
+        id: "about",
+        title: "About Broomie",
+        viewport: (1280.0, 820.0),
+        dark: true,
+    },
+    PreviewSceneMeta {
         id: "logs",
         title: "Activity & Error Logs",
         viewport: (1280.0, 820.0),
@@ -182,6 +194,12 @@ pub fn apply_scene_preset(state: &mut GuiState, scene_id: &str) {
         }
         "settings" => {
             state.section = GuiSection::Settings;
+        }
+        "update" => {
+            state.section = GuiSection::Update;
+        }
+        "about" => {
+            state.section = GuiSection::About;
         }
         "logs" => {
             state.section = GuiSection::Logs;

@@ -19,7 +19,7 @@ flowchart BT
     I18N["broomie-i18n (Layer 2.5: 7 ngôn ngữ: EN/VI/JA/zh-CN/DE/FR/ES)"]
     MCP["broomie-mcp (Layer 3: Chỉ đọc tuyệt đối, 60 Công cụ, Không phụ thuộc Helper)"]
     TUI["broomie-tui (Layer 3: TUI 10-Tab + Lớp phủ)"]
-    GUI["broomie-gui (Layer 3: bin broomie-gui, Tray Popover + Screen Clean)"]
+    GUI["broomie-gui (Layer 3: bin broomie-gui, Sidebar 5 Nhóm IA, Tray Popover + Screen Clean)"]
     CLI["broomie-cli (Layer 3: bin broomie)"]
 
     PLAT --> HLP & CLN & MON & ANZ & REC & CORE
@@ -87,14 +87,13 @@ Các crate Tầng 1 tuyệt đối không phụ thuộc lẫn nhau và không ph
 ### Tầng 3 (Các Giao diện Người dùng Mỏng)
 
 - **`broomie-mcp`**: Đúng **60 công cụ chỉ đọc** qua JSON-RPC 2.0 stdio, cô lập hoàn toàn khỏi `broomie-helper` và daemon, không ghi đĩa (`0` byte vào `telemetry.db`, `operations.log`, `quarantine/`, `proposal.key`).
-- **`broomie-gui`** (`bin: broomie-gui`): Giao diện GPU bản địa (`anomalyco/rune` + `rune-kit`) tuân thủ nghiêm ngặt **Kiến trúc 6-Hub IA**:
-  - `GuiHub::ALL.len() == 6` (`Overview`, `Clean`, `Storage`, `Recovery`, `Live`, `System` — giữ `Clean` và `Recovery` tách biệt hoàn toàn ở cấp cao nhất).
-  - `GuiSection::ALL.len() == 12` (11 mục trong 6 Hub + mục `Logs` ghim dưới chân thanh bên).
-  - `RecoverySubTab::ALL.len() == 6` (`TrashUndo`, `Vault`, `QuarantineVault`, `Snapshots`, `DeepScan`, `Imaging`).
-  - `SettingsTab::ALL.len() == 8` (gồm `Datasets`, `UpdatesAbout`, `SystemHelper`).
+- **`broomie-gui`** (`bin: broomie-gui`): Giao diện GPU bản địa (`anomalyco/rune` + `rune-kit`) tuân thủ nghiêm ngặt **Kiến trúc Sidebar 5 Nhóm IA**:
+  - `GuiSection::ALL.len() == 14` (`Overview` đầu thanh bên + 5 nhóm: `Dọn dẹp & Lưu trữ` [`Cleaner`, `DevCaches`, `Disk`], `Ứng dụng & Tối ưu` [`AppsStartup` — *Ứng dụng & Gỡ bỏ*, `Optimize`], `An toàn & Khôi phục` [`Recovery`], `Giám sát & AI` [`Monitor`, `Agents`, `JunkRadar`], `Hệ thống & Ứng dụng` [`Settings`, `Update`, `About`] — cộng chân trang ghim `Nhật ký & Lỗi` [`Logs`], giữ `Dọn dẹp & Lưu trữ` tách biệt tuyệt đối khỏi `An toàn & Khôi phục`, bỏ hẳn tầng `hub-section-tabs` và giữ ổn định cả 13 mục thanh bên giữa `Tiêu chuẩn` / `Nâng cao`).
+  - `RecoverySubTab::ALL.len() == 6` (`TrashUndo`, `Vault`, `Snapshots` ở Tiêu chuẩn; thêm `QuarantineVault`, `DeepScan`, `Imaging` ở Nâng cao).
+  - `SettingsTab::ALL.len() == 7` (5 tab ở Tiêu chuẩn; thêm `Datasets` và `SystemHelper` ở Nâng cao — với `Update` & `About` được tách thành mục thanh bên độc lập).
   - `MonitorSubView::ALL.len() == 4` (`Overview`, `Processes`, `Hardware`, `NetworkBoot`).
   - Hỗ trợ Tray Live Popover dựng sẵn, Floating Mini-Widget, Chế độ lau màn hình 15s và biểu ngữ Di tản Khẩn cấp tự động.
-- **`broomie-tui`**: Giao diện đầu cuối **10 tab + lớp phủ `Logs`/`Jobs`** (`TabId::ALL.len() == 10`) đồng bộ với 6-Hub IA: `[1] Dashboard`, `[2] Cleaner`, `[3] DevCaches`, `[4] Disk`, `[5] Dupes`, `[6] Recovery`/`[R]`, `[7] Monitor`, `[8] Agents`, `[9] Apps & Upgrades`, `[0] System & Settings`, và lớp phủ `[L]`/`F9`.
+- **`broomie-tui`**: Giao diện đầu cuối **10 tab + lớp phủ `Logs`/`Jobs`** (`TabId::ALL.len() == 10`): `[1] Dashboard`, `[2] Cleaner`, `[3] DevCaches`, `[4] Disk`, `[5] Dupes`, `[6] Recovery`/`[R]`, `[7] Monitor`, `[8] Agents`, `[9] Apps & Upgrades`, `[0] System & Settings`, và lớp phủ `[L]`/`F9`.
 - **`broomie-cli`** (`bin: broomie`): Nhị phân CLI nhẹ dùng cho máy chủ và hệ thống không màn hình (không phụ thuộc `broomie-gui`), tích hợp TUI mặc định, `broomie manpage`, `broomie completions`, `broomie secret-run`, và toàn bộ lệnh con quản trị/khôi phục/homelab.
 
 ---
