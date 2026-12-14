@@ -20,7 +20,8 @@ use broomie_core::{
 };
 use broomie_gui::preview::audit_runtime_layout;
 use broomie_gui::state::{
-    AgentsSubView, GuiAction, GuiConfirmAction, GuiHub, GuiSection, RadarSubView, SettingsTab,
+    AgentsSubView, GuiAction, GuiConfirmAction, GuiSection, GuiSidebarGroup, RadarSubView,
+    SettingsTab,
 };
 use broomie_gui::{GuiAdapter, GuiState, view_gui};
 use chrono::{Duration, Utc};
@@ -57,11 +58,11 @@ fn assert_clean(rt: &Runtime<GuiState>, label: &str, viewport: (f32, f32)) {
 
 #[tokio::test]
 async fn challenger_gui_en_vi_render_sanity_and_all_v12_confirm_modal_gates() {
-    assert_eq!(GuiSection::ALL.len(), 12);
-    assert_eq!(GuiHub::ALL.len(), 6);
+    assert_eq!(GuiSection::ALL.len(), 14);
+    assert_eq!(GuiSidebarGroup::ALL.len(), 5);
     assert_ne!(
-        GuiHub::from_section(GuiSection::Cleaner),
-        GuiHub::from_section(GuiSection::Recovery)
+        GuiSidebarGroup::from_section(GuiSection::Cleaner),
+        GuiSidebarGroup::from_section(GuiSection::Recovery)
     );
 
     let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());

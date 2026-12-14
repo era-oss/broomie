@@ -244,4 +244,5 @@ crate::i18n_table! {
     "vault.status_disabled" => { en: "Opt-In Disabled", vi: "Chưa bật Kho bảo vệ" },
     "vault.protect_placeholder" => { en: "Path inside watched folder to snapshot in Vault...", vi: "Đường dẫn trong thư mục theo dõi để chụp vào Kho..." },
     "vault.entry_meta" => { en: "{size} · root {root} · expires {expires}", vi: "{size} · gốc {root} · hết hạn {expires}" },
+    "recovery.unlock_power_btn" => { en: "Unlock Power Recovery", vi: "Mở khóa Khôi phục Nâng cao" },
 }

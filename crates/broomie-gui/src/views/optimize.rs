@@ -177,24 +177,11 @@ pub fn render<S: GuiHost>(
         })
         .unwrap_or_else(|| tr(lang, "gui.cleaner.not_scanned_yet").to_string());
 
-    let trailing = row()
-        .gap(8.0)
-        .center_y()
-        .flex_wrap()
-        .child(
-            text(summary_text)
-                .font(k.ty.small_medium)
-                .color(k.c.text_muted),
-        )
-        .child(
-            Button::new(tr(lang, "jobs.refresh"))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::RefreshActiveSection);
-                })
-                .build(k),
-        );
+    let trailing = row().center_y().child(
+        text(summary_text)
+            .font(k.ty.small_medium)
+            .color(k.c.text_muted),
+    );
 
     let top_bar =
         rune::el()

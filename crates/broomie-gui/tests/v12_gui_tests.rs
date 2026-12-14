@@ -17,7 +17,7 @@ use broomie_core::{CoreBackend, CoreCommand, CoreEvent, Language, MockCoreBacken
 use broomie_gui::preview::audit_runtime_layout;
 use broomie_gui::state::{
     AgentsSubView, CommandPaletteAction, CommandPaletteV12DeepLink, GuiAction, GuiConfirmAction,
-    GuiHub, GuiSection, GuiUiMode, RadarSubView, SettingsTab,
+    GuiSection, GuiSidebarGroup, GuiUiMode, RadarSubView, SettingsTab,
 };
 use broomie_gui::{GuiAdapter, GuiState, view_gui};
 use chrono::Utc;
@@ -53,16 +53,16 @@ fn assert_clean(rt: &Runtime<GuiState>, label: &str, viewport: (f32, f32)) {
 }
 
 #[test]
-fn gui_section_invariant_twelve_sections_six_hubs_clean_separate_from_recovery() {
-    assert_eq!(GuiSection::ALL.len(), 12);
-    assert_eq!(GuiHub::ALL.len(), 6);
+fn gui_section_invariant_fourteen_sections_five_groups_clean_separate_from_recovery() {
+    assert_eq!(GuiSection::ALL.len(), 14);
+    assert_eq!(GuiSidebarGroup::ALL.len(), 5);
     assert_ne!(
-        GuiHub::from_section(GuiSection::Cleaner),
-        GuiHub::from_section(GuiSection::Recovery)
+        GuiSidebarGroup::from_section(GuiSection::Cleaner),
+        GuiSidebarGroup::from_section(GuiSection::Recovery)
     );
     assert_ne!(
-        GuiHub::from_section(GuiSection::DevCaches),
-        GuiHub::from_section(GuiSection::Recovery)
+        GuiSidebarGroup::from_section(GuiSection::DevCaches),
+        GuiSidebarGroup::from_section(GuiSection::Recovery)
     );
 }
 
@@ -443,6 +443,13 @@ async fn space_lens_reflink_reclaimable_overlay_badge_and_dedupe_confirm() {
     rt.frame(0.0);
     rt.frame(0.05);
 
+    if rt.find("disk-reflink-overlay-btn").is_none()
+        && let Some((tx, ty)) = rt.find("disk-tools-trigger")
+    {
+        rt.pointer_down(tx, ty);
+        rt.pointer_up(tx, ty);
+        rt.frame(0.0);
+    }
     assert!(rt.find("disk-reflink-overlay-btn").is_some());
     assert!(rt.find("disk-reflink-overlay-banner").is_some());
     assert!(rt.find("disk-reflink-dedupe-btn").is_some());

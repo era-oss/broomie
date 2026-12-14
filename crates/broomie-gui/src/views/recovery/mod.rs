@@ -18,7 +18,7 @@ use broomie_core::recovery::{
     supported_carving_format_count,
 };
 use broomie_i18n::{tr, tr_fmt};
-use rune::{Cx, El, Tx, col, el, row, text};
+use rune::{Cx, El, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize};
 
 use crate::components::inspector::{
@@ -42,9 +42,28 @@ pub fn render<S: GuiHost>(
     let rec = &state.recovery;
     let reduced_motion = cx.is_reduced_motion();
 
-    let tab_items: Vec<HubTabItem<'_>> = RecoverySubTab::ALL
+    let visible_tabs: Vec<RecoverySubTab> = RecoverySubTab::ALL
+        .iter()
+        .copied()
+        .filter(|tab| tab.visible_in(state.ui_mode))
+        .collect();
+    let tab_labels: Vec<String> = visible_tabs
         .iter()
         .map(|&tab| {
+            let base = tr(lang, tab.i18n_key());
+            match tab {
+                RecoverySubTab::TrashUndo => format!("1. {base}"),
+                RecoverySubTab::Vault => format!("2. {base}"),
+                RecoverySubTab::Snapshots => format!("3. {base}"),
+                RecoverySubTab::DeepScan => format!("4. {base}"),
+                RecoverySubTab::QuarantineVault | RecoverySubTab::Imaging => base.to_string(),
+            }
+        })
+        .collect();
+    let tab_items: Vec<HubTabItem<'_>> = visible_tabs
+        .iter()
+        .zip(tab_labels.iter())
+        .map(|(&tab, label)| {
             let count = match tab {
                 RecoverySubTab::TrashUndo => rec.trash_items.len(),
                 RecoverySubTab::Vault => rec.vault_entries.len(),
@@ -54,7 +73,7 @@ pub fn render<S: GuiHost>(
                 RecoverySubTab::QuarantineVault => state.quarantine_entries.len(),
             };
             let mut item = HubTabItem::new(
-                tr(lang, tab.i18n_key()),
+                label.as_str(),
                 rec.sub_tab == tab,
                 GuiAction::SetRecoverySubTab(tab),
             );
@@ -74,11 +93,9 @@ pub fn render<S: GuiHost>(
         ConflictPolicy::Skip => ConflictPolicy::Rename,
     };
 
-    let mut trailing = row()
-        .gap(8.0)
-        .center_y()
-        .flex_wrap()
-        .child(
+    let mut trailing = row().min_w(0.0).shrink().gap(8.0).center_y().flex_wrap();
+    if rec.sub_tab == RecoverySubTab::DeepScan {
+        trailing = trailing.child(
             neutral_badge(
                 theme,
                 format!(
@@ -88,7 +105,9 @@ pub fn render<S: GuiHost>(
                 ),
             )
             .key("recovery-carver-formats-badge"),
-        )
+        );
+    }
+    trailing = trailing
         .child(
             Checkbox::new(rec.dry_run)
                 .label(tr(lang, "recovery.confirm.dry_run"))
@@ -141,6 +160,19 @@ pub fn render<S: GuiHost>(
         );
     }
 
+    if !state.ui_mode.is_power() {
+        trailing = trailing.child(
+            Button::new(tr(lang, "recovery.unlock_power_btn"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetUiMode(crate::state::GuiUiMode::Power));
+                })
+                .build(k)
+                .key("recovery-unlock-power-btn"),
+        );
+    }
+
     let top_bar = rune::el()
         .key("recovery-top-bar")
         .w_full()
@@ -153,9 +185,6 @@ pub fn render<S: GuiHost>(
             reduced_motion,
             dispatch,
         ));
-
-    let safety_ladder =
-        render_safety_ladder(theme, lang, rec.sub_tab, state.ui_mode.is_power(), dispatch);
 
     let body = match rec.sub_tab {
         RecoverySubTab::TrashUndo => {
@@ -192,181 +221,8 @@ pub fn render<S: GuiHost>(
                         .color(k.c.text_muted),
                 ),
         )
-        .child(safety_ladder)
         .child(top_bar)
         .child(body)
-}
-
-fn render_safety_ladder<S: GuiHost>(
-    theme: &BroomieTheme,
-    lang: Language,
-    active_tab: RecoverySubTab,
-    is_power: bool,
-    dispatch: fn(&mut S, &mut Tx, GuiAction),
-) -> El {
-    let k = &theme.kit;
-    let tiers: [(&str, &str, &str, RecoverySubTab, bool); 4] = [
-        (
-            "1",
-            tr(lang, "recovery.tab.trash_undo"),
-            tr(lang, "gui.recovery.fastest_1_click_lossless"),
-            RecoverySubTab::TrashUndo,
-            active_tab == RecoverySubTab::TrashUndo,
-        ),
-        (
-            "2",
-            tr(lang, "gui.recovery.cow_vault"),
-            tr(lang, "gui.recovery.instant_zero_copy_restore"),
-            RecoverySubTab::Vault,
-            active_tab == RecoverySubTab::Vault,
-        ),
-        (
-            "3",
-            tr(lang, "gui.recovery.os_snapshots"),
-            tr(lang, "gui.recovery.read_only_apfs_btrfs_vss"),
-            RecoverySubTab::Snapshots,
-            active_tab == RecoverySubTab::Snapshots,
-        ),
-        (
-            "4",
-            tr(lang, "gui.recovery.deep_scan_imaging"),
-            tr(lang, "gui.recovery.raw_carving_ddrescue"),
-            RecoverySubTab::DeepScan,
-            matches!(
-                active_tab,
-                RecoverySubTab::DeepScan | RecoverySubTab::Imaging
-            ),
-        ),
-    ];
-
-    let mut strip = row()
-        .key("recovery-safety-ladder")
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .flex_wrap();
-
-    for (num, title, rationale, target_tab, active) in tiers {
-        let role = if num == "1" || num == "2" {
-            k.c.success
-        } else if num == "3" {
-            k.c.info
-        } else {
-            k.c.warning
-        };
-        let fill = if active {
-            if theme.is_high_contrast() {
-                k.c.layer_02
-            } else {
-                role.bg
-            }
-        } else {
-            k.c.layer_01
-        };
-        let border = if active { role.border } else { k.c.border_weak };
-        let step_badge = el()
-            .size(22.0, 22.0)
-            .shrink()
-            .center()
-            .radius(999.0)
-            .fill(if active { role.fg } else { k.c.layer_02 })
-            .border(1.0, if active { role.fg } else { k.c.border_muted })
-            .child(text(num).font(k.ty.small_medium).color(if active {
-                k.c.bg_deep
-            } else {
-                k.c.text_muted
-            }));
-
-        let mut card = row()
-            .key(format!("recovery-ladder-tier-{num}"))
-            .role("button")
-            .label(format!("Tier {num}: {title} — {rationale}"))
-            .focusable(true)
-            .grow(1.0)
-            .shrink()
-            .min_w(148.0)
-            .px(10.0)
-            .py(8.0)
-            .gap(8.0)
-            .center_y()
-            .radius(k.radius.md)
-            .continuous_corners()
-            .fill(fill)
-            .border(if active { 1.5 } else { 1.0 }, border)
-            .hover_fill(k.c.layer_02)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::SetRecoverySubTab(target_tab));
-            })
-            .child(step_badge)
-            .child(
-                col()
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .gap(1.0)
-                    .child(
-                        text(title)
-                            .font(if active {
-                                k.ty.ui_medium
-                            } else {
-                                k.ty.small_medium
-                            })
-                            .color(if active { role.fg } else { k.c.text_base })
-                            .truncate(),
-                    )
-                    .child(
-                        text(rationale)
-                            .font(k.ty.small)
-                            .color(k.c.text_muted)
-                            .truncate(),
-                    ),
-            );
-        if active {
-            card = card.child(status_pill(
-                theme,
-                tr(lang, "gui.recovery.status_active"),
-                role.fg,
-                role.bg,
-                role.border,
-            ));
-        }
-        strip = strip.child(card);
-    }
-    if !is_power {
-        let unlock_label = tr(lang, "ui_mode.unlock_recovery_power_cta");
-        strip = strip.child(
-            row()
-                .key("recovery-unlock-power-tile")
-                .role("button")
-                .label(unlock_label)
-                .focusable(true)
-                .grow(1.0)
-                .shrink()
-                .min_w(168.0)
-                .px(10.0)
-                .py(8.0)
-                .gap(8.0)
-                .center_y()
-                .radius(k.radius.md)
-                .continuous_corners()
-                .fill(k.c.layer_01)
-                .border(1.0, k.c.warning.border)
-                .hover_fill(k.c.warning.bg)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::OpenRecoveryPowerDeepScan);
-                })
-                .child(
-                    text(unlock_label)
-                        .font(k.ty.small_medium)
-                        .color(k.c.warning.fg)
-                        .wrap()
-                        .grow(1.0)
-                        .a11y_hidden(),
-                ),
-        );
-    }
-
-    strip
 }
 
 pub(super) fn safe_destination_flow_strip(
@@ -638,23 +494,28 @@ mod tests {
     }
 
     fn verify_recovery_safety_ladder_views(base: crate::GuiState) {
-        // 1. 4-tier Safety Ladder Strip + tier navigation + Trash destination flow
+        // 1. Standard mode shows only the 3 safe recovery sub-tabs with tier prefixes + Unlock button,
+        //    and hides the Carver Formats badge outside Deep Scan.
         let mut rt = Runtime::new(base.clone(), view_gui, (1280.0, 820.0), Env::new(true, 1.0));
         rt.frame(0.0);
-        assert!(rt.find("recovery-safety-ladder").is_some());
-        for tier in 1..=4 {
-            assert!(rt.find(&format!("recovery-ladder-tier-{tier}")).is_some());
-        }
+        assert!(rt.find("recovery-safety-ladder").is_none());
+        assert!(rt.find("recovery-carver-formats-badge").is_none());
+        assert!(rt.find("recovery-subtab-tabs-tab-0").is_some());
+        assert!(rt.find("recovery-subtab-tabs-tab-1").is_some());
+        assert!(rt.find("recovery-subtab-tabs-tab-2").is_some());
+        assert!(rt.find("recovery-subtab-tabs-tab-3").is_none());
+        assert!(rt.find("recovery-unlock-power-btn").is_some());
         assert!(rt.find("recovery-trash-dest-flow").is_some());
 
         // Clicking Tier 2 switches to Vault subtab with restore destination bar & inspector wiring
         let (t2x, t2y) = rt
-            .find("recovery-ladder-tier-2")
-            .expect("recovery-ladder-tier-2");
+            .find("recovery-subtab-tabs-tab-1")
+            .expect("recovery-subtab-tabs-tab-1");
         rt.pointer_down(t2x, t2y);
         rt.pointer_up(t2x, t2y);
         rt.frame(0.0);
         assert_eq!(rt.state.recovery.sub_tab, RecoverySubTab::Vault);
+        assert!(rt.find("recovery-carver-formats-badge").is_none());
         assert!(rt.find("recovery-vault-dest-bar").is_some());
         assert!(rt.find("recovery-vault-dest-flow").is_some());
         assert!(rt.find("recovery-vault-dest-pick-btn").is_some());
@@ -675,12 +536,13 @@ mod tests {
 
         // Clicking Tier 3 switches to Snapshots and opens Right Inspector on item click
         let (t3x, t3y) = rt
-            .find("recovery-ladder-tier-3")
-            .expect("recovery-ladder-tier-3");
+            .find("recovery-subtab-tabs-tab-2")
+            .expect("recovery-subtab-tabs-tab-2");
         rt.pointer_down(t3x, t3y);
         rt.pointer_up(t3x, t3y);
         rt.frame(0.0);
         assert_eq!(rt.state.recovery.sub_tab, RecoverySubTab::Snapshots);
+        assert!(rt.find("recovery-carver-formats-badge").is_none());
         if !rt.state.recovery.snapshots.is_empty() {
             let snap_id = rt.state.recovery.snapshots[0].id.clone();
             let (sx, sy) = rt
@@ -695,8 +557,20 @@ mod tests {
             );
         }
 
-        // 4. Deep Scan row click -> Right Inspector + Safe Destination Guard SameDrive warning
+        // Clicking Unlock Power Recovery switches to Power mode and reveals Power recovery sub-tabs
+        let (ux, uy) = rt
+            .find("recovery-unlock-power-btn")
+            .expect("recovery-unlock-power-btn");
+        rt.pointer_down(ux, uy);
+        rt.pointer_up(ux, uy);
+        rt.frame(0.0);
+        assert!(rt.state.ui_mode.is_power());
+        assert!(rt.find("recovery-unlock-power-btn").is_none());
+        assert!(rt.find("recovery-subtab-tabs-tab-5").is_some());
+
+        // 4. Deep Scan row click -> Right Inspector + Carver Formats badge + Safe Destination Guard SameDrive warning
         let mut ds_state = base.clone();
+        ds_state.ui_mode = crate::state::GuiUiMode::Power;
         ds_state.recovery.sub_tab = RecoverySubTab::DeepScan;
         ds_state.recovery.view_mode = RecoveryViewMode::TypeList;
         ds_state.recovery.export_dest_dir = Some(PathBuf::from("/same-drive-restore"));
@@ -741,6 +615,7 @@ mod tests {
             Env::new(true, 1.0),
         );
         ds_rt.frame(0.0);
+        assert!(ds_rt.find("recovery-carver-formats-badge").is_some());
         assert!(ds_rt.find("recovery-dest-flow-strip").is_some());
         assert!(
             ds_rt

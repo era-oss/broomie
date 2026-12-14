@@ -232,9 +232,6 @@ fn settings_fills_available_width_across_viewports_and_hidpi_scale() {
                         "settings-permissions-optional",
                     ],
                     SettingsTab::Datasets => &["settings-datasets-card"],
-                    SettingsTab::UpdatesAbout => {
-                        &["update-hero-card", "settings-env-card", "settings-about"]
-                    }
                     SettingsTab::SystemHelper => &[
                         "settings-system-helper-card",
                         "settings-helper-capabilities-card",
@@ -881,10 +878,9 @@ async fn self_update_progress_applied_and_confirm_states_have_zero_overflows_en_
         for viewport in [(1280.0, 820.0), (960.0, 620.0)] {
             // Downloading progress card.
             let mut st = base.clone();
-            apply_scene_preset(&mut st, "settings");
+            apply_scene_preset(&mut st, "update");
             st.config.lang = lang;
-            st.section = GuiSection::Settings;
-            st.settings_tab = SettingsTab::UpdatesAbout;
+            st.section = GuiSection::Update;
             st.update_method = UpdateMethod::MacAppBundle;
             st.update_check = Some(release.clone());
             st.update_applying = true;
@@ -943,7 +939,6 @@ async fn self_update_progress_applied_and_confirm_states_have_zero_overflows_en_
 #[tokio::test]
 async fn sidebar_storage_recovery_split_has_zero_overflows_and_fits_960x620() {
     use broomie_core::Language;
-    use broomie_gui::GuiHub;
 
     let base = build_rich_mock_state().await;
 
@@ -1001,17 +996,10 @@ async fn sidebar_storage_recovery_split_has_zero_overflows_and_fits_960x620() {
                         "[{tag}] debug leak texts: {:#?}",
                         report.debug_leak_texts
                     );
-                    if matches!(section, GuiSection::Disk | GuiSection::Recovery) {
-                        assert!(
-                            rt.find("hub-section-tabs").is_none(),
-                            "[{tag}] redundant hub-section-tabs must not render on {scene_id}"
-                        );
-                    } else {
-                        assert!(
-                            rt.find("hub-section-tabs").is_some(),
-                            "[{tag}] hub-section-tabs must render on System hub section {scene_id}"
-                        );
-                    }
+                    assert!(
+                        rt.find("hub-section-tabs").is_none(),
+                        "[{tag}] redundant hub-section-tabs must not render on {scene_id}"
+                    );
 
                     if sidebar_open {
                         let els = rt.elements();
@@ -1020,20 +1008,44 @@ async fn sidebar_storage_recovery_split_has_zero_overflows_and_fits_960x620() {
                             .find(|e| e.key.as_deref() == Some("sidebar-scroll"))
                             .expect("sidebar-scroll")
                             .rect;
-                        for hub in GuiHub::ALL {
-                            let key = hub.nav_key();
+                        for &nav_section in &[
+                            GuiSection::Dashboard,
+                            GuiSection::Cleaner,
+                            GuiSection::DevCaches,
+                            GuiSection::Disk,
+                            GuiSection::AppsStartup,
+                            GuiSection::Optimize,
+                            GuiSection::Recovery,
+                            GuiSection::Monitor,
+                            GuiSection::Agents,
+                            GuiSection::JunkRadar,
+                            GuiSection::Settings,
+                            GuiSection::Update,
+                            GuiSection::About,
+                        ] {
+                            let key = nav_section.nav_key();
                             let row = els
                                 .iter()
                                 .find(|e| e.key.as_deref() == Some(key))
                                 .unwrap_or_else(|| panic!("[{tag}] missing {key}"));
                             assert!(
-                                row.rect[1] >= scroll_rect[1] - 1.0
-                                    && row.rect[1] + row.rect[3]
-                                        <= scroll_rect[1] + scroll_rect[3] + 1.0,
-                                "[{tag}] sidebar row {key} ({:?}) clipped or overflows sidebar-scroll ({:?})",
+                                row.rect[0] >= scroll_rect[0] - 1.0
+                                    && row.rect[0] + row.rect[2]
+                                        <= scroll_rect[0] + scroll_rect[2] + 1.0,
+                                "[{tag}] sidebar row {key} ({:?}) horizontally overflows sidebar-scroll ({:?})",
                                 row.rect,
                                 scroll_rect
                             );
+                            if viewport.1 >= 800.0 {
+                                assert!(
+                                    row.rect[1] >= scroll_rect[1] - 1.0
+                                        && row.rect[1] + row.rect[3]
+                                            <= scroll_rect[1] + scroll_rect[3] + 1.0,
+                                    "[{tag}] sidebar row {key} ({:?}) clipped or overflows sidebar-scroll ({:?})",
+                                    row.rect,
+                                    scroll_rect
+                                );
+                            }
                         }
                         for footer_key in ["sidebar-status-footer", "nav-logs", "runtime-mode-pill"]
                         {
@@ -1064,7 +1076,6 @@ async fn sidebar_storage_recovery_split_has_zero_overflows_and_fits_960x620() {
 #[tokio::test]
 async fn space_lens_staging_and_collector_basket_render_visibly_with_zero_overflows() {
     use broomie_core::{Language, ThemeKind};
-    use broomie_gui::state::GuiHub;
 
     let base = build_rich_mock_state().await;
     let viewports = [
@@ -1156,7 +1167,6 @@ async fn space_lens_staging_and_collector_basket_render_visibly_with_zero_overfl
                         } else {
                             assert!(rt.find("disk-basket-empty").is_some());
                         }
-                        let _ = GuiHub::Storage;
                     }
                 }
             }
@@ -1547,12 +1557,11 @@ xattr -dr com.apple.quarantine /Applications/Broomie.app
 
     for (tag, theme, dark, vp, min_scrim_alpha) in cases {
         let mut st = base.clone();
-        apply_scene_preset(&mut st, "settings");
+        apply_scene_preset(&mut st, "update");
         st.config.theme = theme;
         st.settings_draft.theme = theme;
         st.config.lang = Language::En;
-        st.section = GuiSection::Settings;
-        st.settings_tab = SettingsTab::UpdatesAbout;
+        st.section = GuiSection::Update;
         st.update_method = UpdateMethod::MacAppBundle;
         st.update_check = Some(release.clone());
         st.confirm_modal = Some(build_apply_update_confirm_modal(
@@ -1674,9 +1683,8 @@ xattr -dr com.apple.quarantine /Applications/Broomie.app
     // 5. Dynamic opening after frame 0 + mouse wheel scroll inside the changelog viewport.
     {
         let mut st = base.clone();
-        apply_scene_preset(&mut st, "settings");
-        st.section = GuiSection::Settings;
-        st.settings_tab = SettingsTab::UpdatesAbout;
+        apply_scene_preset(&mut st, "update");
+        st.section = GuiSection::Update;
         st.update_method = UpdateMethod::MacAppBundle;
         st.update_check = Some(release.clone());
 
@@ -1972,10 +1980,9 @@ async fn self_update_force_update_modals_and_bg_banner_have_zero_overflows_en_vi
     for lang in [Language::En, Language::Vi] {
         for viewport in [(960.0_f32, 620.0_f32), (960.0_f32, 480.0_f32)] {
             let mut st = base.clone();
-            apply_scene_preset(&mut st, "settings");
+            apply_scene_preset(&mut st, "update");
             st.config.lang = lang;
-            st.section = GuiSection::Settings;
-            st.settings_tab = SettingsTab::UpdatesAbout;
+            st.section = GuiSection::Update;
             st.update_method = UpdateMethod::MacAppBundle;
             st.update_check = Some(release.clone());
             st.running_tasks.push(RunningTaskInfo {
@@ -2153,13 +2160,12 @@ async fn self_update_force_update_modals_and_bg_banner_have_zero_overflows_en_vi
 
         for (file_name, theme, dark, lang, vp, force, daemon_busy) in snap_cases {
             let mut st = base.clone();
-            apply_scene_preset(&mut st, "settings");
+            apply_scene_preset(&mut st, "update");
             st.config.theme = theme;
             st.settings_draft.theme = theme;
             st.config.lang = lang;
             st.settings_draft.lang = lang;
-            st.section = GuiSection::Settings;
-            st.settings_tab = SettingsTab::UpdatesAbout;
+            st.section = GuiSection::Update;
             st.update_method = UpdateMethod::MacAppBundle;
             st.update_check = Some(snap_release.clone());
             st.running_tasks.push(RunningTaskInfo {

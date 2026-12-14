@@ -255,10 +255,6 @@ pub(super) fn apply_command_palette_deep_link(
             gui.settings_tab = crate::state::SettingsTab::Permissions;
             GuiSection::Settings
         }
-        crate::state::CommandPaletteDeepLink::UpdatesAbout => {
-            gui.settings_tab = crate::state::SettingsTab::UpdatesAbout;
-            GuiSection::Settings
-        }
         crate::state::CommandPaletteDeepLink::Persistence => {
             auto_promote_to_power_for_target(gui, tr(lang, AppsSubView::Persistence.i18n_key()));
             gui.apps_subview = AppsSubView::Persistence;
@@ -1027,9 +1023,8 @@ pub(super) fn try_dispatch_live(
                 schedule_toast_prune(&s.gui, tx);
                 return DispatchOutcome::EarlyReturn;
             }
-            if section == GuiSection::Settings
-                && s.gui.settings_tab == crate::state::SettingsTab::UpdatesAbout
-            {
+            if section == GuiSection::Update {
+                s.gui.runtime_info = s.backend.runtime_info();
                 s.maybe_spawn_automatic_update_check(Instant::now());
             }
             if !s.gui.section_needs_refresh(section) {
@@ -1040,7 +1035,9 @@ pub(super) fn try_dispatch_live(
                 return DispatchOutcome::EarlyReturn;
             }
             let (slot, cmds) = build_section_commands(&s.gui, &s.home_dir, section);
-            let _ = s.try_spawn_scan(slot, cmds, false);
+            if !cmds.is_empty() {
+                let _ = s.try_spawn_scan(slot, cmds, false);
+            }
             if section == GuiSection::Settings {
                 s.refresh_daemon_jobs_async();
                 if s.gui.settings_tab == crate::state::SettingsTab::Permissions {
@@ -1052,6 +1049,12 @@ pub(super) fn try_dispatch_live(
                     );
                 }
                 s.gui.mark_section_loaded(GuiSection::Settings);
+            } else if section == GuiSection::Update {
+                s.gui.mark_section_loaded(GuiSection::Update);
+            } else if section == GuiSection::About {
+                s.gui.runtime_info = s.backend.runtime_info();
+                s.refresh_daemon_jobs_async();
+                s.gui.mark_section_loaded(GuiSection::About);
             }
             s.gui.active_slot_count = s.tasks.active_count();
         }
@@ -1086,9 +1089,6 @@ pub(super) fn try_dispatch_live(
             if tab == crate::state::SettingsTab::SystemHelper && s.gui.helper_status.is_none() {
                 let _ =
                     s.try_spawn_scan_cmd(TaskSlot::Startup, CoreCommand::GetHelperStatus, false);
-            }
-            if tab == crate::state::SettingsTab::UpdatesAbout {
-                s.maybe_spawn_automatic_update_check(Instant::now());
             }
         }
         GuiAction::ExecutePaletteAction(act) => {

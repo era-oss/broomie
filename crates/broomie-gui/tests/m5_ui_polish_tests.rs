@@ -209,7 +209,14 @@ fn font_scale_keyboard_shortcuts_and_settings_controls_work_headless() {
 async fn scaled_typography_preserves_layout_invariants_across_key_views() {
     let base = rich_mock_state().await;
     for scale in [FONT_SCALE_PRESETS[0], FONT_SCALE_PRESETS[4]] {
-        for scene_id in ["dashboard-dark", "monitor", "disk", "settings"] {
+        for scene_id in [
+            "dashboard-dark",
+            "monitor",
+            "disk",
+            "settings",
+            "update",
+            "about",
+        ] {
             let mut st = base.clone();
             apply_scene_preset(&mut st, scene_id);
             st.ui_font_scale = scale;
@@ -288,6 +295,13 @@ async fn snapshot_export_generates_valid_svg_and_png_and_wires_view_buttons() {
         st.section = section;
         let mut rt = Runtime::new(st, view_gui, (1240.0, 820.0), Env::new(true, 1.0));
         rt.frame(0.0);
+        if rt.find(svg_btn).is_none()
+            && let Some((tx, ty)) = rt.find("disk-tools-trigger")
+        {
+            rt.pointer_down(tx, ty);
+            rt.pointer_up(tx, ty);
+            rt.frame(0.0);
+        }
         let (sx, sy) = rt
             .find(svg_btn)
             .unwrap_or_else(|| panic!("missing {svg_btn} on {section:?}"));
@@ -306,6 +320,13 @@ async fn snapshot_export_generates_valid_svg_and_png_and_wires_view_buttons() {
                     && t.detail.as_deref().is_some_and(|p| p.ends_with(".svg"))),
             "expected SVG success toast on {section:?}"
         );
+        if rt.find(png_btn).is_none()
+            && let Some((tx, ty)) = rt.find("disk-tools-trigger")
+        {
+            rt.pointer_down(tx, ty);
+            rt.pointer_up(tx, ty);
+            rt.frame(0.0);
+        }
         let (px, py) = rt
             .find(png_btn)
             .unwrap_or_else(|| panic!("missing {png_btn} on {section:?}"));

@@ -21,8 +21,8 @@ use crate::components::filter_bar::{
     ActiveFilterChip, FilterMenuOption, FilterSegmentOption, FilterToolbar, SortMenuOption,
     active_filter_chips_bar, filter_count_label, filter_dropdown_menu, filter_popover_chip_grid,
     filter_popover_footer, filter_popover_section, filter_popover_trigger, filter_search_input,
-    filter_segment_track, is_filter_menu_open, list_selection_header, sort_menu_control,
-    tools_overflow_menu,
+    filter_segment_track, filter_trigger_button, is_filter_menu_open, list_selection_header,
+    sort_menu_control, tools_overflow_menu,
 };
 use crate::components::inspector::{
     HubTabItem, InteractiveRow, MetricTileSize, StickyActionDock, apply_card_surface,
@@ -114,17 +114,6 @@ pub fn render<S: GuiHost>(
         })
         .collect();
 
-    let trailing = row().gap(8.0).center_y().flex_wrap().child(
-        Button::new(tr(lang, "jobs.refresh"))
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::RefreshActiveSection);
-            })
-            .build(k)
-            .key("apps-refresh-btn"),
-    );
-
     let header = el()
         .key("apps-summary")
         .w_full()
@@ -133,7 +122,7 @@ pub fn render<S: GuiHost>(
             theme,
             "apps-subview-tabs",
             &tab_items,
-            Some(trailing),
+            None,
             reduced_motion,
             dispatch,
         ));
@@ -303,6 +292,7 @@ pub(crate) fn app_icon_or_monogram(
 fn render_apps_dropzone_banner(state: &GuiState, theme: &BroomieTheme, lang: Language) -> El {
     let k = &theme.kit;
     let active = state.drag_drop_hover;
+    let compact_hint = !state.installed_apps.is_empty() && !active;
     let (title, hint, badge_label) = match (cfg!(target_os = "macos"), active) {
         (true, true) => (
             tr(lang, "gui.apps.release_to_inspect_uninstall_dropped"),
@@ -325,6 +315,37 @@ fn render_apps_dropzone_banner(state: &GuiState, theme: &BroomieTheme, lang: Lan
             tr(lang, "gui.apps.drag_drop_app_2"),
         ),
     };
+    if compact_hint {
+        return row()
+            .key("apps-dropzone-banner")
+            .role("status")
+            .label(format!("{title}: {hint}"))
+            .w_full()
+            .min_w(0.0)
+            .px(10.0)
+            .py(5.0)
+            .gap(8.0)
+            .center_y()
+            .radius(k.radius.sm)
+            .continuous_corners()
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_weak)
+            .child(
+                icon(&glyphs::FOLDER, 12.0)
+                    .color(k.c.text_muted)
+                    .a11y_hidden(),
+            )
+            .child(
+                text(format!("{title} — {hint}"))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .truncate()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+            )
+            .child(neutral_badge(theme, badge_label));
+    }
     let fill = if active {
         if theme.is_high_contrast() {
             k.c.layer_02
@@ -532,10 +553,135 @@ fn render_uninstaller<S: GuiHost>(
         dispatch,
     );
 
+    let selected_app = state
+        .selected_app_id
+        .as_ref()
+        .and_then(|id| state.installed_apps.iter().find(|a| &a.identifier == id));
+
+    let hunter_btn = filter_trigger_button(
+        theme,
+        "apps-hunter-pick-btn",
+        tr(lang, "uninstaller.hunter_btn"),
+        Some(&glyphs::EYE),
+        Some(tr(lang, "uninstaller.hunter_btn")),
+        0,
+        false,
+        false,
+        GuiAction::PickWindowTarget,
+        dispatch,
+    );
+
+    let apps_tools_entries = if let Some(app) = selected_app {
+        let app_clone = app.clone();
+        let exp_name = app.name.clone();
+        let sleep_id = app.identifier.clone();
+        let sleep_name = app.name.clone();
+        let is_sleeping = state
+            .app_sleep_states
+            .iter()
+            .any(|st| st.app_id == app.identifier && st.state == "sleeping");
+        vec![
+            MenuEntry::item(
+                MenuItem::new(tr(lang, "uninstaller.batch_add_btn"))
+                    .key("apps-batch-add-btn")
+                    .on_select_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::CloseFilterMenu);
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::AddToBatchUninstallQueue(Box::new(BatchUninstallItem {
+                                app: app_clone.clone(),
+                                silent_plan: None,
+                                uninstall_program: None,
+                                uninstall_args: Vec::new(),
+                                include_remnants: true,
+                                keep_personal_data: true,
+                            })),
+                        );
+                    }),
+            ),
+            MenuEntry::item(
+                MenuItem::new(tr(lang, "explainer.explain_btn"))
+                    .key("apps-explain-btn")
+                    .on_select_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::CloseFilterMenu);
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::ExplainEntity {
+                                kind: ExplainerKind::Persistence,
+                                identifier: exp_name.clone(),
+                                detail: None,
+                                use_ai_fallback: false,
+                            },
+                        );
+                    }),
+            ),
+            MenuEntry::Separator,
+            MenuEntry::item(if is_sleeping {
+                let wake_id = sleep_id.clone();
+                MenuItem::new(tr(lang, "sleep.wake_btn"))
+                    .key("apps-wake-btn")
+                    .on_select_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::CloseFilterMenu);
+                        dispatch(s, tx, GuiAction::WakeApp(wake_id.clone()));
+                    })
+            } else {
+                MenuItem::new(tr(lang, "sleep.sleep_btn"))
+                    .key("apps-sleep-btn")
+                    .on_select_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::CloseFilterMenu);
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::RequestSleepApp {
+                                app_id: sleep_id.clone(),
+                                display_name: sleep_name.clone(),
+                                pids: Vec::new(),
+                                unit_names: Vec::new(),
+                            },
+                        );
+                    })
+            }),
+        ]
+    } else {
+        vec![
+            MenuEntry::item(
+                MenuItem::new(tr(lang, "uninstaller.batch_add_btn"))
+                    .key("apps-batch-add-btn")
+                    .disabled(true),
+            ),
+            MenuEntry::item(
+                MenuItem::new(tr(lang, "explainer.explain_btn"))
+                    .key("apps-explain-btn")
+                    .disabled(true),
+            ),
+            MenuEntry::Separator,
+            MenuEntry::item(
+                MenuItem::new(tr(lang, "sleep.sleep_btn"))
+                    .key("apps-sleep-btn")
+                    .disabled(true),
+            ),
+        ]
+    };
+
+    let apps_tools_menu = tools_overflow_menu(
+        theme,
+        "apps-tools-menu",
+        "apps-tools-trigger",
+        tr(lang, "gui.tools_menu"),
+        apps_tools_entries,
+        is_filter_menu_open(state, "apps-tools-menu"),
+        layer,
+        dispatch,
+    );
+
     let apps_toolbar = FilterToolbar::new("apps-search-sort-bar", tr(lang, "gui.filter.title"))
         .leading(search_input)
         .leading(source_menu)
+        .trailing(hunter_btn)
         .trailing(apps_sort_ctrl)
+        .trailing(apps_tools_menu)
         .trailing(filter_count_label(
             theme,
             lang,
@@ -780,14 +926,17 @@ fn render_uninstaller<S: GuiHost>(
             .child(table.h_full())
     };
 
-    col()
+    let mut root_col = col()
         .w_full()
         .min_w(0.0)
         .min_h(0.0)
-        .gap(12.0)
-        .child(render_apps_dropzone_banner(state, theme, lang))
-        .child(render_uninstaller_v13_bar(state, theme, lang, dispatch))
+        .gap(10.0)
         .child(apps_toolbar)
+        .child(render_apps_dropzone_banner(state, theme, lang));
+    if let Some(active_bar) = render_uninstaller_v13_bar(state, theme, lang, dispatch) {
+        root_col = root_col.child(active_bar);
+    }
+    root_col
         .child(table_section)
         .child(render_install_trace_card(state, theme, dispatch))
 }
@@ -797,113 +946,29 @@ fn render_uninstaller_v13_bar<S: GuiHost>(
     theme: &BroomieTheme,
     lang: Language,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
-) -> El {
+) -> Option<El> {
     let k = &theme.kit;
-    let selected_app = state
-        .selected_app_id
-        .as_ref()
-        .and_then(|id| state.installed_apps.iter().find(|a| &a.identifier == id));
-
-    let hunter_btn = Button::new(tr(lang, "uninstaller.hunter_btn"))
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            dispatch(s, tx, GuiAction::PickWindowTarget);
-        })
-        .build(k)
-        .key("apps-hunter-pick-btn");
-
-    let mut top_row = row()
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .center_y()
-        .flex_wrap()
-        .child(hunter_btn);
-
-    if let Some(app) = selected_app {
-        let app_clone = app.clone();
-        let exp_name = app.name.clone();
-        let sleep_id = app.identifier.clone();
-        let sleep_name = app.name.clone();
-        let is_sleeping = state
-            .app_sleep_states
-            .iter()
-            .any(|st| st.app_id == app.identifier && st.state == "sleeping");
-        top_row = top_row
-            .child(
-                Button::new(tr(lang, "uninstaller.batch_add_btn"))
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(
-                            s,
-                            tx,
-                            GuiAction::AddToBatchUninstallQueue(Box::new(BatchUninstallItem {
-                                app: app_clone.clone(),
-                                silent_plan: None,
-                                uninstall_program: None,
-                                uninstall_args: Vec::new(),
-                                include_remnants: true,
-                                keep_personal_data: true,
-                            })),
-                        );
-                    })
-                    .build(k)
-                    .key("apps-batch-add-btn"),
-            )
-            .child(
-                Button::new(tr(lang, "explainer.explain_btn"))
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(
-                            s,
-                            tx,
-                            GuiAction::ExplainEntity {
-                                kind: ExplainerKind::Persistence,
-                                identifier: exp_name.clone(),
-                                detail: None,
-                                use_ai_fallback: false,
-                            },
-                        );
-                    })
-                    .build(k)
-                    .key("apps-explain-btn"),
-            )
-            .child(if is_sleeping {
-                let wake_id = sleep_id.clone();
-                Button::new(tr(lang, "sleep.wake_btn"))
-                    .variant(ButtonVariant::Submit)
-                    .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::WakeApp(wake_id.clone()));
-                    })
-                    .build(k)
-                    .key("apps-wake-btn")
-            } else {
-                Button::new(tr(lang, "sleep.sleep_btn"))
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(
-                            s,
-                            tx,
-                            GuiAction::RequestSleepApp {
-                                app_id: sleep_id.clone(),
-                                display_name: sleep_name.clone(),
-                                pids: Vec::new(),
-                                unit_names: Vec::new(),
-                            },
-                        );
-                    })
-                    .build(k)
-                    .key("apps-sleep-btn")
-            });
+    let has_queue = !state.batch_uninstall_queue.is_empty();
+    let has_hunter = state.last_picked_window.is_some();
+    let has_explainer = state.last_explanation.is_some();
+    let has_batch_results = state.last_batch_uninstall.is_some();
+    if !has_queue && !has_hunter && !has_explainer && !has_batch_results {
+        return None;
     }
 
-    if !state.batch_uninstall_queue.is_empty() {
-        top_row = top_row
+    let mut box_col = col()
+        .key("apps-uninstaller-v13-bar")
+        .w_full()
+        .padding(10.0)
+        .gap(8.0);
+
+    if has_queue {
+        let top_row = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
             .child(neutral_badge(
                 theme,
                 format!(
@@ -951,14 +1016,8 @@ fn render_uninstaller_v13_bar<S: GuiHost>(
                     .build(k)
                     .key("apps-batch-clear-btn"),
             );
+        box_col = box_col.child(top_row);
     }
-
-    let mut box_col = col()
-        .key("apps-uninstaller-v13-bar")
-        .w_full()
-        .padding(10.0)
-        .gap(8.0)
-        .child(top_row);
 
     if !state.batch_uninstall_queue.is_empty() {
         let mut queue_col = col().key("apps-batch-queue-list").w_full().gap(4.0);
@@ -1067,7 +1126,7 @@ fn render_uninstaller_v13_bar<S: GuiHost>(
         }
     }
 
-    apply_card_surface(box_col, theme, k.radius.md)
+    Some(apply_card_surface(box_col, theme, k.radius.md))
 }
 
 fn render_install_trace_card<S: GuiHost>(
@@ -4166,9 +4225,20 @@ mod tests {
         rt.frame(0.05);
 
         assert!(rt.find("apps-dropzone-banner").is_some());
+        assert!(rt.find("apps-refresh-btn").is_none());
+        assert!(rt.find("apps-hunter-pick-btn").is_some());
+        assert!(rt.find("apps-tools-trigger").is_some());
+        assert!(rt.find("apps-uninstaller-v13-bar").is_none());
         if !rt.state.installed_apps.is_empty() {
             assert!(rt.find("installed-app-avatar-0").is_some());
             assert!(rt.find("installed-app-footprint-bar-0").is_some());
+            let (tx, ty) = rt.find("apps-tools-trigger").expect("apps-tools-trigger");
+            rt.pointer_down(tx, ty);
+            rt.pointer_up(tx, ty);
+            rt.frame(0.0);
+            assert!(rt.find("apps-batch-add-btn").is_some());
+            assert!(rt.find("apps-explain-btn").is_some());
+            assert!(rt.find("apps-sleep-btn").is_some() || rt.find("apps-wake-btn").is_some());
         }
 
         // Scanning skeleton renders when TaskSlot::Apps is active and app list is empty

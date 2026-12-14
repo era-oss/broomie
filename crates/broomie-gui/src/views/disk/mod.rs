@@ -206,48 +206,53 @@ pub fn render<S: GuiHost>(
         })
         .collect();
 
-    let root_label = if state.disk_root.as_os_str().is_empty() {
-        tr(lang, "picker.home_root").to_string()
+    let trailing = if state.disk_subview == DiskSubView::SpaceLens {
+        None
     } else {
-        state.disk_root.display().to_string()
+        let root_label = if state.disk_root.as_os_str().is_empty() {
+            tr(lang, "picker.home_root").to_string()
+        } else {
+            state.disk_root.display().to_string()
+        };
+        Some(
+            row()
+                .min_w(0.0)
+                .shrink()
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    Button::new(tr(lang, "picker.choose_folder"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::PickFolder(FolderPickTarget::DiskRoot));
+                        })
+                        .build(k),
+                )
+                .child(
+                    Button::new(tr(lang, "jobs.run_in_bg"))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .disabled(!matches!(
+                            state.runtime_info.mode,
+                            broomie_core::BackendMode::Daemon { .. }
+                        ))
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SubmitDiskBackgroundJob);
+                        })
+                        .build(k),
+                )
+                .child(
+                    el().min_w(0.0).shrink().max_w(260.0).child(
+                        text(format!("{}: {root_label}", tr(lang, "picker.current_root")))
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .truncate(),
+                    ),
+                ),
+        )
     };
-
-    let trailing = row()
-        .min_w(0.0)
-        .shrink()
-        .gap(8.0)
-        .center_y()
-        .flex_wrap()
-        .child(
-            Button::new(tr(lang, "picker.choose_folder"))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::PickFolder(FolderPickTarget::DiskRoot));
-                })
-                .build(k),
-        )
-        .child(
-            Button::new(tr(lang, "jobs.run_in_bg"))
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .disabled(!matches!(
-                    state.runtime_info.mode,
-                    broomie_core::BackendMode::Daemon { .. }
-                ))
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SubmitDiskBackgroundJob);
-                })
-                .build(k),
-        )
-        .child(
-            el().min_w(0.0).shrink().max_w(260.0).child(
-                text(format!("{}: {root_label}", tr(lang, "picker.current_root")))
-                    .font(k.ty.small)
-                    .color(k.c.text_muted)
-                    .truncate(),
-            ),
-        );
 
     let header_bar = el()
         .key("disk-summary")
@@ -257,7 +262,7 @@ pub fn render<S: GuiHost>(
             theme,
             "disk-subview-tabs",
             &tab_specs,
-            Some(trailing),
+            trailing,
             reduced_motion,
             dispatch,
         ));
@@ -296,7 +301,7 @@ pub fn render<S: GuiHost>(
         .w_full()
         .min_w(0.0)
         .min_h(0.0)
-        .gap(12.0)
+        .gap(10.0)
         .child(header_bar)
         .child(body)
 }
@@ -520,5 +525,38 @@ mod tests {
         let sparse_flags = super::flat_file_provenance_flags(Some(&extras), &sparse_entry);
         assert!(sparse_flags.contains(NodeProvenanceFlags::SPARSE_FILE));
         assert!(!sparse_flags.contains(NodeProvenanceFlags::CLOUD_PLACEHOLDER));
+    }
+
+    #[tokio::test]
+    async fn space_lens_chrome_merges_controls_and_tools_overflow_menu() {
+        use rune::{Env, Runtime};
+
+        use crate::state::{DiskSubView, GuiSection};
+        use crate::view_gui;
+
+        let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+        let adapter = GuiAdapter::new(backend);
+        let mut state = adapter.initial_state();
+        adapter
+            .refresh_section(&mut state, GuiSection::Disk)
+            .await
+            .expect("refresh disk");
+        state.section = GuiSection::Disk;
+        state.disk_subview = DiskSubView::SpaceLens;
+
+        let mut rt = Runtime::new(state, view_gui, (1280.0, 820.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("disk-volumes-refresh-btn").is_none());
+        assert!(rt.find("disk-choose-folder-btn").is_some());
+        assert!(rt.find("disk-scan-root-pill").is_some());
+        assert!(rt.find("disk-view-mode-switcher").is_some());
+        let (tx, ty) = rt.find("disk-tools-trigger").expect("disk-tools-trigger");
+        rt.pointer_down(tx, ty);
+        rt.pointer_up(tx, ty);
+        rt.frame(0.0);
+        assert!(rt.find("space-lens-export-svg-btn").is_some());
+        assert!(rt.find("space-lens-export-png-btn").is_some());
+        assert!(rt.find("disk-run-bg-btn").is_some());
+        assert!(rt.find("disk-reflink-overlay-btn").is_some());
     }
 }

@@ -610,7 +610,9 @@ impl GuiState {
             | GuiSection::Monitor
             | GuiSection::Agents
             | GuiSection::Logs
-            | GuiSection::Settings => std::time::Duration::from_secs(30),
+            | GuiSection::Settings
+            | GuiSection::Update
+            | GuiSection::About => std::time::Duration::from_secs(30),
             GuiSection::Cleaner
             | GuiSection::DevCaches
             | GuiSection::Disk

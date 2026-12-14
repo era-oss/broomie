@@ -15,7 +15,7 @@ use broomie_i18n::{tr, tr_fmt, tr_plural};
 
 use super::formatting::{format_bytes_localized, now_epoch_ms};
 use super::modals::{GuiToast, GuiToastLevel, build_daemon_busy_force_update_modal};
-use super::palette::{GuiListKind, GuiSection, SettingsTab};
+use super::palette::{GuiListKind, GuiSection};
 use super::permissions::{PermissionId, PermissionStatus, baseline_for_profile_with_touchid};
 use super::{DevCachesSubView, GuiState};
 
@@ -510,8 +510,7 @@ impl GuiState {
         if !res.update_available
             || self.update_applying
             || self.last_update_apply.is_some()
-            || (self.section == GuiSection::Settings
-                && self.settings_tab == SettingsTab::UpdatesAbout)
+            || self.section == GuiSection::Update
         {
             return false;
         }

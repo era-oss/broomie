@@ -26,7 +26,7 @@ use broomie_core::{CoreBackend, CoreEvent, Language, MockCoreBackend, ScanSummar
 use broomie_gui::preview::audit_runtime_layout;
 use broomie_gui::state::{
     AppsSubView, CommandPaletteAction, CommandPaletteV13DeepLink, GuiAction, GuiConfirmAction,
-    GuiHub, GuiListKind, GuiSection, MonitorSubView, RecoverySubTab, SettingsTab,
+    GuiListKind, GuiSection, GuiSidebarGroup, MonitorSubView, RecoverySubTab, SettingsTab,
 };
 use broomie_gui::{GuiAdapter, GuiHost, GuiState, view_gui};
 use chrono::Utc;
@@ -49,19 +49,19 @@ fn assert_clean(rt: &Runtime<GuiState>, label: &str, viewport: (f32, f32)) {
 }
 
 #[test]
-fn ia_invariants_preserved_12_sections_6_hubs_8_settings_tabs_6_recovery_tabs() {
-    assert_eq!(GuiSection::ALL.len(), 12);
-    assert_eq!(GuiHub::ALL.len(), 6);
-    assert_eq!(SettingsTab::ALL.len(), 8);
+fn ia_invariants_preserved_14_sections_5_groups_7_settings_tabs_6_recovery_tabs() {
+    assert_eq!(GuiSection::ALL.len(), 14);
+    assert_eq!(GuiSidebarGroup::ALL.len(), 5);
+    assert_eq!(SettingsTab::ALL.len(), 7);
     assert_eq!(RecoverySubTab::ALL.len(), 6);
     assert_ne!(
-        GuiHub::from_section(GuiSection::Cleaner),
-        GuiHub::from_section(GuiSection::Recovery)
+        GuiSidebarGroup::from_section(GuiSection::Cleaner),
+        GuiSidebarGroup::from_section(GuiSection::Recovery)
     );
 }
 
 #[test]
-fn all_8_settings_tabs_including_datasets_render_cleanly_en_and_vi() {
+fn all_7_settings_tabs_including_datasets_render_cleanly_en_and_vi() {
     let backend = MockCoreBackend::new();
     for lang in [Language::En, Language::Vi] {
         for &tab in &SettingsTab::ALL {

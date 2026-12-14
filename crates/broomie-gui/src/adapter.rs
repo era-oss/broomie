@@ -360,9 +360,11 @@ impl GuiAdapter {
                 } else {
                     state.daemon_status = None;
                 }
+            }
+            GuiSection::Update => {
+                state.runtime_info = self.backend.runtime_info();
                 let now = Instant::now();
-                if state.settings_tab == crate::state::SettingsTab::UpdatesAbout
-                    && !cancel.is_cancelled()
+                if !cancel.is_cancelled()
                     && let Some(cmd) = state.automatic_update_check(now)
                 {
                     state.mark_automatic_update_check_started(now);
@@ -370,6 +372,9 @@ impl GuiAdapter {
                     state.update_checking = false;
                     res?;
                 }
+            }
+            GuiSection::About => {
+                state.runtime_info = self.backend.runtime_info();
             }
             GuiSection::Logs => {
                 state.mark_logs_read();

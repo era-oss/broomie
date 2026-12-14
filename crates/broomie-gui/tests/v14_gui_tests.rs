@@ -10,8 +10,8 @@ use broomie_core::recovery::{
 };
 use broomie_core::{CoreBackend, CoreEvent, DatasetPackKind, Language, MockCoreBackend};
 use broomie_gui::state::{
-    GuiHub, GuiSection, GuiState, GuiToastLevel, MonitorSubView, RecoverySubTab, SettingsTab,
-    build_emergency_evacuation_confirm_modal, build_snapper_rollback_confirm_modal,
+    GuiSection, GuiSidebarGroup, GuiState, GuiToastLevel, MonitorSubView, RecoverySubTab,
+    SettingsTab, build_emergency_evacuation_confirm_modal, build_snapper_rollback_confirm_modal,
 };
 use broomie_gui::{GuiAdapter, GuiConfirmAction};
 
@@ -38,13 +38,16 @@ fn sample_evacuation_plan(dest_dir: PathBuf) -> EmergencyEvacuationPlan {
 
 #[test]
 fn v14_ia_invariants_preserved() {
-    assert_eq!(GuiSection::ALL.len(), 12);
-    assert_eq!(GuiHub::ALL.len(), 6);
-    assert!(GuiHub::ALL.contains(&GuiHub::Clean));
-    assert!(GuiHub::ALL.contains(&GuiHub::Recovery));
-    assert_ne!(GuiHub::Clean, GuiHub::Recovery);
+    assert_eq!(GuiSection::ALL.len(), 14);
+    assert_eq!(GuiSidebarGroup::ALL.len(), 5);
+    assert!(GuiSidebarGroup::ALL.contains(&GuiSidebarGroup::CleanStorage));
+    assert!(GuiSidebarGroup::ALL.contains(&GuiSidebarGroup::SafetyRecovery));
+    assert_ne!(
+        GuiSidebarGroup::CleanStorage,
+        GuiSidebarGroup::SafetyRecovery
+    );
     assert_eq!(RecoverySubTab::ALL.len(), 6);
-    assert_eq!(SettingsTab::ALL.len(), 8);
+    assert_eq!(SettingsTab::ALL.len(), 7);
     assert_eq!(MonitorSubView::ALL.len(), 4);
 }
 

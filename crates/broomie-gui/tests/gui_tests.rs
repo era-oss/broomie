@@ -1672,16 +1672,9 @@ mod rune_headless_tests {
         let mut rt = new_headless_runtime(state, (1280.0, 800.0));
         rt.frame(0.0);
 
-        // Verify 6-hub sidebar navigation elements + Activity & Logs footer + dashboard metrics.
-        for nav_key in [
-            "nav-dashboard",
-            "nav-cleaner",
-            "nav-disk",
-            "nav-recovery",
-            "nav-live",
-            "nav-settings",
-            "nav-logs",
-        ] {
+        // Verify 5-group sidebar navigation elements + Activity & Logs footer + dashboard metrics.
+        for section in GuiSection::ALL {
+            let nav_key = section.nav_key();
             assert!(
                 rt.find(nav_key).is_some(),
                 "missing sidebar nav element {nav_key}"
@@ -1739,7 +1732,7 @@ mod rune_headless_tests {
             "expected Cargo Registry Cache in dev cache labels"
         );
 
-        let (x, y) = rt.find("nav-live").expect("nav-live");
+        let (x, y) = rt.find(GuiSection::Monitor.nav_key()).expect("nav-monitor");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.0);
@@ -1857,32 +1850,43 @@ mod rune_headless_tests {
         assert!(rt.find("view-recovery").is_some());
         assert!(rt.find("hub-section-tabs").is_none());
 
-        // Navigate to System hub (`nav-settings`), switch between Apps & Startup, Optimize, and Settings
-        let (sx, sy) = rt.find("nav-settings").expect("nav-settings");
-        rt.pointer_down(sx, sy);
-        rt.pointer_up(sx, sy);
+        // Navigate across App & Tune and App & System sections directly via sidebar (no hub-section-tabs)
+        assert!(rt.find("hub-section-tabs").is_none());
+        let (ax, ay) = rt.find("nav-apps").expect("nav-apps");
+        rt.pointer_down(ax, ay);
+        rt.pointer_up(ax, ay);
         rt.frame(0.0);
         rt.frame(0.05);
         assert_eq!(rt.state.section, GuiSection::AppsStartup);
-        assert!(rt.find("hub-section-tabs").is_some());
+        assert!(rt.find("hub-section-tabs").is_none());
 
-        let (ox, oy) = rt
-            .find("hub-section-tabs-tab-1")
-            .expect("hub-section-tabs-tab-1");
+        let (ox, oy) = rt.find("nav-optimize").expect("nav-optimize");
         rt.pointer_down(ox, oy);
         rt.pointer_up(ox, oy);
         rt.frame(0.0);
         rt.frame(0.05);
         assert_eq!(rt.state.section, GuiSection::Optimize);
 
-        let (stx, sty) = rt
-            .find("hub-section-tabs-tab-2")
-            .expect("hub-section-tabs-tab-2");
-        rt.pointer_down(stx, sty);
-        rt.pointer_up(stx, sty);
+        let (sx, sy) = rt.find("nav-settings").expect("nav-settings");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
         rt.frame(0.0);
         rt.frame(0.05);
         assert_eq!(rt.state.section, GuiSection::Settings);
+
+        let (ux, uy) = rt.find("nav-update").expect("nav-update");
+        rt.pointer_down(ux, uy);
+        rt.pointer_up(ux, uy);
+        rt.frame(0.0);
+        rt.frame(0.05);
+        assert_eq!(rt.state.section, GuiSection::Update);
+
+        let (abx, aby) = rt.find("nav-about").expect("nav-about");
+        rt.pointer_down(abx, aby);
+        rt.pointer_up(abx, aby);
+        rt.frame(0.0);
+        rt.frame(0.05);
+        assert_eq!(rt.state.section, GuiSection::About);
 
         let (x, y) = rt.find(GuiSection::Logs.nav_key()).expect("nav-logs");
         rt.pointer_down(x, y);
@@ -2830,11 +2834,21 @@ mod rune_headless_tests {
         rt.frame(0.0);
 
         let vi_labels = collect_a11y_labels(&rt);
-        for hub in broomie_gui::GuiHub::ALL {
-            let expected = hub.localized_label(Language::Vi);
+        for group in broomie_gui::GuiSidebarGroup::ALL {
+            let expected = group.localized_label(Language::Vi);
             assert!(
                 vi_labels.iter().any(|l| l == expected),
-                "missing VI 8-hub sidebar label '{expected}': {vi_labels:?}"
+                "missing VI sidebar group label '{expected}': {vi_labels:?}"
+            );
+        }
+        for section in GuiSection::ALL {
+            if section == GuiSection::Logs {
+                continue;
+            }
+            let expected = section.localized_label(Language::Vi);
+            assert!(
+                vi_labels.iter().any(|l| l == expected),
+                "missing VI section sidebar label '{expected}': {vi_labels:?}"
             );
         }
 
@@ -3532,14 +3546,10 @@ mod rune_headless_tests {
         assert!(rt.find("update-banner-open-btn").is_some());
         assert!(rt.find("update-banner-dismiss-btn").is_some());
 
-        // Navigate to Settings -> Updates & About tab: banner hides when already on Updates & About.
+        // Navigate to Update section: banner hides when already on GuiSection::Update.
         rt.update(|s, tx| {
             GuiHost::dispatch_action(s, tx, GuiAction::ResetSettingsDraft);
-            GuiHost::dispatch_action(
-                s,
-                tx,
-                GuiAction::OpenSettingsTab(broomie_gui::SettingsTab::UpdatesAbout),
-            );
+            GuiHost::dispatch_action(s, tx, GuiAction::Navigate(GuiSection::Update));
         });
         rt.frame(0.0);
         assert!(!rt.state.settings_dirty);
@@ -4124,19 +4134,29 @@ fn state_exact_duplicates_keep_one_invariant_hygiene_and_toast_expiry_timing() {
 #[test]
 fn update_section_registration_and_banner_dismiss_state() {
     use broomie_core::{Language, UpdateCheckResult};
-    use broomie_gui::{GuiHub, SettingsTab};
+    use broomie_gui::GuiSidebarGroup;
 
-    assert_eq!(GuiSection::ALL.len(), 12);
-    assert_eq!(GuiHub::ALL.len(), 6);
+    assert_eq!(GuiSection::ALL.len(), 14);
+    assert_eq!(GuiSidebarGroup::ALL.len(), 5);
     assert_eq!(
-        GuiHub::from_section(GuiSection::Settings),
-        Some(GuiHub::System)
+        GuiSidebarGroup::from_section(GuiSection::Settings),
+        Some(GuiSidebarGroup::AppSystem)
+    );
+    assert_eq!(
+        GuiSidebarGroup::from_section(GuiSection::Update),
+        Some(GuiSidebarGroup::AppSystem)
+    );
+    assert_eq!(
+        GuiSidebarGroup::from_section(GuiSection::About),
+        Some(GuiSidebarGroup::AppSystem)
     );
     assert_eq!(GuiSection::Settings.nav_key(), "nav-settings");
-    let _ = SettingsTab::UpdatesAbout;
+    assert_eq!(GuiSection::Update.nav_key(), "nav-update");
+    assert_eq!(GuiSection::About.nav_key(), "nav-about");
     for lang in [Language::En, Language::Vi] {
         for key in [
-            "nav.section.updates_about",
+            "nav.section.update",
+            "nav.section.about",
             "update.banner_available",
             "update.banner_action",
             "update.tab_title",
@@ -4242,8 +4262,7 @@ fn headless_self_update_check_confirm_cancel_progress_and_restart_flow() {
     let backend = MockCoreBackend::new();
     let mut state = GuiState::from_backend(&backend);
     state.update_method = UpdateMethod::MacAppBundle;
-    state.section = GuiSection::Settings;
-    state.settings_tab = broomie_gui::SettingsTab::UpdatesAbout;
+    state.section = GuiSection::Update;
     let mut rt = new_headless_runtime(state, (1280.0, 900.0));
     rt.frame(0.0);
 
@@ -4410,8 +4429,7 @@ fn headless_self_update_check_when_up_to_date_shows_toast_without_dialog() {
 
     let backend = MockCoreBackend::new();
     let mut state = GuiState::from_backend(&backend);
-    state.section = GuiSection::Settings;
-    state.settings_tab = broomie_gui::SettingsTab::UpdatesAbout;
+    state.section = GuiSection::Update;
     let mut rt = new_headless_runtime(state, (1280.0, 900.0));
     rt.frame(0.0);
     rt.update(|s, tx| GuiHost::dispatch_action(s, tx, GuiAction::CheckAndUpdate));
@@ -4488,13 +4506,9 @@ fn headless_update_tab_banner_cooldown_and_confirm_modal() {
     rt.frame(0.0);
     assert!(rt.find("update-available-banner").is_none());
 
-    // Navigate to Settings -> UpdatesAbout and verify cooldown notice + confirm modal flow.
+    // Navigate to Update section and verify cooldown notice + confirm modal flow.
     rt.update(|s, tx| {
-        GuiHost::dispatch_action(
-            s,
-            tx,
-            GuiAction::OpenSettingsTab(broomie_gui::SettingsTab::UpdatesAbout),
-        );
+        GuiHost::dispatch_action(s, tx, GuiAction::Navigate(GuiSection::Update));
     });
     rt.frame(0.0);
     assert!(rt.find("update-view").is_some());
@@ -4551,12 +4565,12 @@ async fn adapter_recovery_section_and_destination_guard_logic() {
         RecoveryTimestamps, ScanMode, ValidationLevel, VirtualTreeNode,
     };
     use broomie_core::{Language, RecoverySessionSummary};
-    use broomie_gui::GuiHub;
+    use broomie_gui::GuiSidebarGroup;
     use broomie_gui::state::format_sector_hex_dump;
 
     assert_eq!(
-        GuiHub::from_section(GuiSection::Recovery),
-        Some(GuiHub::Recovery)
+        GuiSidebarGroup::from_section(GuiSection::Recovery),
+        Some(GuiSidebarGroup::SafetyRecovery)
     );
     assert_eq!(GuiSection::Recovery.nav_key(), "nav-recovery");
     assert_eq!(GuiSection::Recovery.i18n_key(), "nav.section.recovery");
@@ -7853,34 +7867,40 @@ fn headless_recovery_drive_permission_notice_renders_inline_without_error_logs()
 
 #[cfg(feature = "rune-ui")]
 #[tokio::test]
-async fn headless_sidebar_splits_storage_recovery_and_optimize_into_separate_hubs() {
+async fn headless_sidebar_splits_storage_recovery_and_optimize_into_five_groups() {
     use broomie_core::Language;
     use broomie_gui::state::GuiAction;
-    use broomie_gui::{GuiHost, GuiHub, new_headless_runtime};
+    use broomie_gui::{GuiHost, GuiSidebarGroup, new_headless_runtime};
 
-    assert_eq!(GuiHub::ALL.len(), 6);
+    assert_eq!(GuiSidebarGroup::ALL.len(), 5);
     assert_eq!(
-        GuiHub::from_section(GuiSection::Disk),
-        Some(GuiHub::Storage)
+        GuiSidebarGroup::from_section(GuiSection::Disk),
+        Some(GuiSidebarGroup::CleanStorage)
     );
     assert_eq!(
-        GuiHub::from_section(GuiSection::Recovery),
-        Some(GuiHub::Recovery)
+        GuiSidebarGroup::from_section(GuiSection::Recovery),
+        Some(GuiSidebarGroup::SafetyRecovery)
     );
     assert_eq!(
-        GuiHub::from_section(GuiSection::AppsStartup),
-        Some(GuiHub::System)
+        GuiSidebarGroup::from_section(GuiSection::AppsStartup),
+        Some(GuiSidebarGroup::AppsTune)
     );
     assert_eq!(
-        GuiHub::from_section(GuiSection::Optimize),
-        Some(GuiHub::System)
+        GuiSidebarGroup::from_section(GuiSection::Optimize),
+        Some(GuiSidebarGroup::AppsTune)
     );
-    assert_eq!(GuiHub::Storage.default_section(), GuiSection::Disk);
-    assert_eq!(GuiHub::Recovery.default_section(), GuiSection::Recovery);
-    assert_eq!(GuiHub::System.default_section(), GuiSection::AppsStartup);
-    assert_eq!(GuiHub::Storage.nav_key(), "nav-disk");
-    assert_eq!(GuiHub::Recovery.nav_key(), "nav-recovery");
-    assert_eq!(GuiHub::System.nav_key(), "nav-settings");
+    assert_eq!(
+        GuiSidebarGroup::CleanStorage.default_section(),
+        GuiSection::Cleaner
+    );
+    assert_eq!(
+        GuiSidebarGroup::SafetyRecovery.default_section(),
+        GuiSection::Recovery
+    );
+    assert_eq!(
+        GuiSidebarGroup::AppSystem.default_section(),
+        GuiSection::Settings
+    );
 
     let backend = Arc::new(MockCoreBackend::new());
     let adapter = GuiAdapter::new(backend);
@@ -7897,10 +7917,14 @@ async fn headless_sidebar_splits_storage_recovery_and_optimize_into_separate_hub
             .expect("refresh section");
     }
 
-    for (lang, storage_label, recovery_label, system_label) in [
-        (Language::En, "Storage", "Recovery", "System"),
-        (Language::Vi, "Lưu trữ", "Khôi phục", "Hệ thống"),
-    ] {
+    for lang in [Language::En, Language::Vi] {
+        let storage_label = GuiSection::Disk.localized_label(lang);
+        let recovery_label = GuiSection::Recovery.localized_label(lang);
+        let apps_label = GuiSection::AppsStartup.localized_label(lang);
+        let settings_label = GuiSection::Settings.localized_label(lang);
+        let update_label = GuiSection::Update.localized_label(lang);
+        let about_label = GuiSection::About.localized_label(lang);
+
         let mut state = base.clone();
         state.config.lang = lang;
         state.settings_draft.lang = lang;
@@ -7911,7 +7935,14 @@ async fn headless_sidebar_splits_storage_recovery_and_optimize_into_separate_hub
         rt.frame(0.05);
 
         let labels = collect_labels(&rt);
-        for expected in [storage_label, recovery_label, system_label] {
+        for expected in [
+            storage_label,
+            recovery_label,
+            apps_label,
+            settings_label,
+            update_label,
+            about_label,
+        ] {
             assert!(
                 labels.iter().any(|l| l == expected),
                 "[{lang:?}] expected '{expected}' sidebar item: {labels:?}"
@@ -7937,7 +7968,6 @@ async fn headless_sidebar_splits_storage_recovery_and_optimize_into_separate_hub
                 storage_label,
                 "view-disk",
                 "disk-subview-tabs",
-                false,
             ),
             (
                 "nav-recovery",
@@ -7945,21 +7975,24 @@ async fn headless_sidebar_splits_storage_recovery_and_optimize_into_separate_hub
                 recovery_label,
                 "view-recovery",
                 "recovery-subtab-tabs",
-                false,
+            ),
+            (
+                "nav-apps",
+                GuiSection::AppsStartup,
+                apps_label,
+                "view-apps-startup",
+                "apps-subview-tabs",
             ),
             (
                 "nav-settings",
-                GuiSection::AppsStartup,
-                system_label,
-                "view-apps-startup",
-                "apps-subview-tabs",
-                true,
+                GuiSection::Settings,
+                settings_label,
+                "view-settings",
+                "settings-tabs",
             ),
         ];
 
-        for (nav_key, expected_section, expected_title, view_key, subtabs_key, has_hub_tabs) in
-            nav_cases
-        {
+        for (nav_key, expected_section, expected_title, view_key, subtabs_key) in nav_cases {
             let (nx, ny) = rt.find(nav_key).expect(nav_key);
             rt.pointer_down(nx, ny);
             rt.pointer_up(nx, ny);
@@ -7972,10 +8005,9 @@ async fn headless_sidebar_splits_storage_recovery_and_optimize_into_separate_hub
                 rt.find(subtabs_key).is_some(),
                 "[{lang:?}] missing {subtabs_key}"
             );
-            assert_eq!(
-                rt.find("hub-section-tabs").is_some(),
-                has_hub_tabs,
-                "[{lang:?}] {nav_key} hub-section-tabs presence mismatch"
+            assert!(
+                rt.find("hub-section-tabs").is_none(),
+                "[{lang:?}] {nav_key} must not render removed hub-section-tabs"
             );
 
             let els = rt.elements();
@@ -7985,7 +8017,7 @@ async fn headless_sidebar_splits_storage_recovery_and_optimize_into_separate_hub
                 .expect("section-title element");
             assert_eq!(title_el.text.as_deref(), Some(expected_title));
 
-            for other_key in ["nav-disk", "nav-recovery", "nav-settings"] {
+            for other_key in ["nav-disk", "nav-recovery", "nav-apps", "nav-settings"] {
                 let row = els
                     .iter()
                     .find(|e| e.key.as_deref() == Some(other_key))
@@ -8004,7 +8036,7 @@ async fn headless_sidebar_splits_storage_recovery_and_optimize_into_separate_hub
             }
         }
 
-        // Command Palette exposes Storage, Recovery, Apps & Startup, and Optimize navigation entries
+        // Command Palette exposes Disk, Recovery, Update, and About navigation entries
         rt.update(|s, tx| {
             GuiHost::dispatch_action(s, tx, GuiAction::ToggleCommandPalette);
         });
@@ -8013,6 +8045,8 @@ async fn headless_sidebar_splits_storage_recovery_and_optimize_into_separate_hub
         for (palette_key, expected_substr) in [
             ("palette-row-nav:nav-disk", storage_label),
             ("palette-row-nav:nav-recovery", recovery_label),
+            ("palette-row-nav:nav-update", update_label),
+            ("palette-row-nav:nav-about", about_label),
         ] {
             let entry = els
                 .iter()
@@ -8058,7 +8092,7 @@ async fn headless_sidebar_splits_storage_recovery_and_optimize_into_separate_hub
             .into_iter()
             .find(|e| e.key.as_deref() == Some("section-title"))
             .and_then(|e| e.text);
-        assert_eq!(collapsed_title.as_deref(), Some(system_label));
+        assert_eq!(collapsed_title.as_deref(), Some(settings_label));
     }
 }
 
@@ -8794,7 +8828,7 @@ fn dev_caches_and_recovery_right_inspectors_render_real_details_without_empty_pa
 #[test]
 fn shell_960x620_sidebar_groups_header_search_and_modals_have_zero_overflow() {
     use broomie_core::Language;
-    use broomie_gui::{GuiHub, new_headless_runtime};
+    use broomie_gui::{GuiSidebarGroup, new_headless_runtime};
 
     let backend = MockCoreBackend::new();
     let mut state = GuiState::new(backend.profile(), backend.config());
@@ -8808,12 +8842,19 @@ fn shell_960x620_sidebar_groups_header_search_and_modals_have_zero_overflow() {
         });
         rt.frame(0.0);
 
-        // Verify all 6 hubs inside sidebar-scroll + footer + header inline search + breadcrumb.
-        for hub in GuiHub::ALL {
+        // Verify all 5 sidebar groups + 14 sections inside sidebar + footer + header inline search + breadcrumb.
+        for group in GuiSidebarGroup::ALL {
             assert!(
-                rt.find(hub.nav_key()).is_some(),
-                "missing hub {}",
-                hub.nav_key()
+                rt.find(group.group_key()).is_some(),
+                "missing group {}",
+                group.group_key()
+            );
+        }
+        for section in GuiSection::ALL {
+            assert!(
+                rt.find(section.nav_key()).is_some(),
+                "missing section {}",
+                section.nav_key()
             );
         }
         assert!(rt.find("sidebar-ui-mode-toggle").is_some());
@@ -8921,8 +8962,7 @@ fn headless_self_update_with_background_work_surfaces_force_update_en_vi() {
         let mut state = GuiState::from_backend(&backend);
         state.config.lang = lang;
         state.update_method = UpdateMethod::BinarySwap;
-        state.section = GuiSection::Settings;
-        state.settings_tab = broomie_gui::SettingsTab::UpdatesAbout;
+        state.section = GuiSection::Update;
         state.update_check = Some(release.clone());
         state.running_tasks.push(RunningTaskInfo {
             slot: TaskSlot::CleanerScan,
@@ -10019,7 +10059,7 @@ fn gui_state_session_elevation_password_redacts_debug_and_handles_invalidation()
 #[test]
 fn headless_update_available_popup_lifecycle_external_pkg_and_settings_controls() {
     use broomie_core::{InstallPackaging, UpdateCheckResult, UpdateInstallTarget, UpdateMethod};
-    use broomie_gui::state::{GuiAction, SettingsTab};
+    use broomie_gui::state::GuiAction;
     use broomie_gui::{GuiHost, new_headless_runtime};
 
     let backend = MockCoreBackend::new();
@@ -10178,11 +10218,7 @@ fn headless_update_available_popup_lifecycle_external_pkg_and_settings_controls(
     assert!(rt.find("update-banner-open-release-btn").is_some());
 
     rt.update(|s, tx| {
-        GuiHost::dispatch_action(
-            s,
-            tx,
-            GuiAction::OpenSettingsTab(broomie_gui::SettingsTab::UpdatesAbout),
-        )
+        GuiHost::dispatch_action(s, tx, GuiAction::Navigate(GuiSection::Update));
     });
     rt.frame(0.0);
     assert!(rt.find("update-external-pkg-banner").is_some());
@@ -10190,10 +10226,9 @@ fn headless_update_available_popup_lifecycle_external_pkg_and_settings_controls(
     assert!(rt.find("update-external-open-release-btn").is_some());
     assert!(rt.find("update-apply-btn").is_none());
 
-    // 7. Settings -> UpdatesAbout renders auto-check switch and Reset Skipped Version control.
+    // 7. GuiSection::Update renders auto-check switch and Reset Skipped Version control.
     rt.update(|s, tx| {
-        GuiHost::dispatch_action(s, tx, GuiAction::Navigate(GuiSection::Settings));
-        GuiHost::dispatch_action(s, tx, GuiAction::SetSettingsTab(SettingsTab::UpdatesAbout));
+        GuiHost::dispatch_action(s, tx, GuiAction::Navigate(GuiSection::Update));
     });
     rt.frame(0.0);
     assert!(rt.find("settings-auto-check-updates-switch").is_some());

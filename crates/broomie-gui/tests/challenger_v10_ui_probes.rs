@@ -12,7 +12,7 @@ use broomie_core::{
 };
 use broomie_gui::state::{
     AppsSubView, CleanerSubView, CommandPaletteAction, CommandPaletteDeepLink, DevCachesSubView,
-    DiskSubView, GuiAction, GuiHub, GuiSection, GuiUiMode, MonitorSubView, RecoverySubTab,
+    DiskSubView, GuiAction, GuiSection, GuiSidebarGroup, GuiUiMode, MonitorSubView, RecoverySubTab,
     SettingsTab,
 };
 use broomie_gui::{GuiHost, GuiState, new_headless_runtime};
@@ -50,28 +50,31 @@ fn collect_texts(rt: &Runtime<GuiState>) -> Vec<String> {
 }
 
 #[test]
-fn six_hub_ia_separation_update_routing_and_standard_power_toggle() {
-    // 1. Exactly 6 Hubs; Clean and Recovery are strictly separate; 12 Sections without Update.
-    assert_eq!(GuiHub::ALL.len(), 6);
-    assert_eq!(GuiSection::ALL.len(), 12);
-    assert_ne!(GuiHub::Clean, GuiHub::Recovery);
-    assert_eq!(
-        GuiHub::from_section(GuiSection::Cleaner),
-        Some(GuiHub::Clean)
+fn five_group_ia_separation_update_routing_and_standard_power_toggle() {
+    // 1. Exactly 5 Sidebar groups + 14 Sections (incl. Update & About); CleanStorage and SafetyRecovery strictly separate.
+    assert_eq!(GuiSidebarGroup::ALL.len(), 5);
+    assert_eq!(GuiSection::ALL.len(), 14);
+    assert_ne!(
+        GuiSidebarGroup::CleanStorage,
+        GuiSidebarGroup::SafetyRecovery
     );
     assert_eq!(
-        GuiHub::from_section(GuiSection::DevCaches),
-        Some(GuiHub::Clean)
+        GuiSidebarGroup::from_section(GuiSection::Cleaner),
+        Some(GuiSidebarGroup::CleanStorage)
     );
     assert_eq!(
-        GuiHub::from_section(GuiSection::Recovery),
-        Some(GuiHub::Recovery)
+        GuiSidebarGroup::from_section(GuiSection::DevCaches),
+        Some(GuiSidebarGroup::CleanStorage)
     );
     assert_eq!(
-        GuiHub::from_section(GuiSection::Settings),
-        Some(GuiHub::System)
+        GuiSidebarGroup::from_section(GuiSection::Recovery),
+        Some(GuiSidebarGroup::SafetyRecovery)
     );
-    assert_eq!(GuiHub::from_section(GuiSection::Logs), None);
+    assert_eq!(
+        GuiSidebarGroup::from_section(GuiSection::Settings),
+        Some(GuiSidebarGroup::AppSystem)
+    );
+    assert_eq!(GuiSidebarGroup::from_section(GuiSection::Logs), None);
 
     let backend = MockCoreBackend::new();
     let mut state = GuiState::from_backend(&backend);
@@ -94,17 +97,17 @@ fn six_hub_ia_separation_update_routing_and_standard_power_toggle() {
     rt.frame(0.0);
     rt.settle_all();
 
-    // 2. Clean hub renders subbar with Cleaner & DevCaches, never Recovery.
+    // 2. Cleaner renders without redundant hub-section-tabs and never exposes Recovery.
     dispatch_sync(&mut rt, GuiAction::Navigate(GuiSection::Cleaner));
-    assert!(rt.find("hub-section-tabs").is_some());
+    assert!(rt.find("hub-section-tabs").is_none());
     assert!(rt.find("view-recovery").is_none());
 
-    // Recovery hub renders cleanly without Clean subbar or Clean controls.
+    // Recovery renders cleanly without hub-section-tabs or Clean controls.
     dispatch_sync(&mut rt, GuiAction::Navigate(GuiSection::Recovery));
     assert!(rt.find("hub-section-tabs").is_none());
     assert!(rt.find("view-cleaner").is_none());
 
-    // 3. Update banner appears outside UpdatesAbout and routes directly to SettingsTab::UpdatesAbout.
+    // 3. Update banner appears outside GuiSection::Update and routes directly to GuiSection::Update.
     dispatch_sync(&mut rt, GuiAction::Navigate(GuiSection::Dashboard));
     assert!(rt.find("update-available-banner").is_some());
     let (bx, by) = rt
@@ -114,16 +117,15 @@ fn six_hub_ia_separation_update_routing_and_standard_power_toggle() {
     rt.pointer_up(bx, by);
     rt.frame(0.0);
     rt.settle_all();
-    assert_eq!(rt.state.section, GuiSection::Settings);
-    assert_eq!(rt.state.settings_tab, SettingsTab::UpdatesAbout);
-    // Banner hides once user is on SettingsTab::UpdatesAbout.
+    assert_eq!(rt.state.section, GuiSection::Update);
+    // Banner hides once user is on GuiSection::Update.
     assert!(rt.find("update-available-banner").is_none());
 
     // 4. Standard / Power toggle works via action and sidebar pills cleanly.
     assert_eq!(rt.state.ui_mode, GuiUiMode::Standard);
     dispatch_sync(
         &mut rt,
-        GuiAction::SetSettingsTab(SettingsTab::SmartCareRules),
+        GuiAction::OpenSettingsTab(SettingsTab::SmartCareRules),
     );
     assert!(rt.find("settings-virustotal").is_none());
     let (px, py) = rt
@@ -188,11 +190,6 @@ fn command_palette_all_12_deep_links_route_to_exact_section_and_subview() {
             GuiSection::Settings,
         ),
         (
-            CommandPaletteDeepLink::UpdatesAbout,
-            "palette-row-nav:sub-updates-about",
-            GuiSection::Settings,
-        ),
-        (
             CommandPaletteDeepLink::Persistence,
             "palette-row-nav:sub-persistence",
             GuiSection::AppsStartup,
@@ -254,9 +251,6 @@ fn command_palette_all_12_deep_links_route_to_exact_section_and_subview() {
             }
             CommandPaletteDeepLink::Permissions => {
                 assert_eq!(rt.state.settings_tab, SettingsTab::Permissions);
-            }
-            CommandPaletteDeepLink::UpdatesAbout => {
-                assert_eq!(rt.state.settings_tab, SettingsTab::UpdatesAbout);
             }
             CommandPaletteDeepLink::Persistence => {
                 assert_eq!(rt.state.apps_subview, AppsSubView::Persistence);

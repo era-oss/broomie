@@ -1017,7 +1017,6 @@ pub enum CommandPaletteDeepLink {
     CowVault,
     BootProfile,
     Permissions,
-    UpdatesAbout,
     Persistence,
     Secrets,
     Duplicates,

@@ -35,9 +35,8 @@ use crate::components::inspector::{
 };
 use crate::state::{
     AgentsSubView, GuiAction, GuiSection, GuiState, SnapshotExportFormat, SnapshotViewKind,
-    format_autostart_mode_localized, format_bytes_localized, format_cleaner_category_localized,
-    format_deletion_mode_localized, format_os, format_rate_localized,
-    format_runtime_mode_badge_localized,
+    format_bytes_localized, format_cleaner_category_localized, format_deletion_mode_localized,
+    format_rate_localized,
 };
 use crate::theme::BroomieTheme;
 use crate::views::cleaner::empty_state_card;
@@ -399,11 +398,12 @@ fn render_dashboard_impact_card<S: GuiHost>(
     )
 }
 
-fn render_health_card(
+fn render_health_card<S: GuiHost>(
     theme: &BroomieTheme,
     lang: Language,
     health: Option<&SystemHealthScore>,
     reduced_motion: bool,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
     let mut factors_col = col().grow(1.0).shrink().min_w(160.0).gap(7.0);
@@ -466,7 +466,7 @@ fn render_health_card(
         );
     }
 
-    let health_badge = health
+    let mut health_actions: Vec<El> = health
         .map(|h| {
             let fg = theme.health_color(h.grade);
             let (bg, border) = match h.grade {
@@ -478,7 +478,43 @@ fn render_health_card(
             status_pill(theme, format_health_grade(lang, h.grade), fg, bg, border)
         })
         .into_iter()
-        .collect::<Vec<_>>();
+        .collect();
+    health_actions.push(
+        Button::new(tr(lang, "gui_m.export.svg_btn"))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Mini)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(
+                    s,
+                    tx,
+                    GuiAction::ExportViewSnapshot {
+                        view: SnapshotViewKind::Dashboard,
+                        format: SnapshotExportFormat::Svg,
+                    },
+                );
+            })
+            .build(k)
+            .label(tr(lang, "gui_m.export.svg_a11y"))
+            .key("dashboard-export-svg-btn"),
+    );
+    health_actions.push(
+        Button::new(tr(lang, "gui_m.export.png_btn"))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Mini)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(
+                    s,
+                    tx,
+                    GuiAction::ExportViewSnapshot {
+                        view: SnapshotViewKind::Dashboard,
+                        format: SnapshotExportFormat::Png,
+                    },
+                );
+            })
+            .build(k)
+            .label(tr(lang, "gui_m.export.png_a11y"))
+            .key("dashboard-export-png-btn"),
+    );
 
     bento_card_hero(
         theme,
@@ -487,7 +523,7 @@ fn render_health_card(
         Some(tr(lang, "gui.dash.health_factors").to_string()),
         health.map(|h| theme.health_color(h.grade)),
         Some(&glyphs::SPARKLE),
-        health_badge,
+        health_actions,
         row()
             .w_full()
             .min_w(0.0)
@@ -841,30 +877,47 @@ fn render_smart_care_card<S: GuiHost>(
     }
     smart_body = smart_body.child(quick_cleaner_col);
 
-    // Compact protection & host readiness strip anchored cleanly inside Smart Care card
+    // Actionable Deletion Mode pill anchored cleanly inside Smart Care card
+    // (static OS/runtime/autostart badges live in About).
     let mode_label = format_deletion_mode_localized(lang, state.deletion_mode);
-    let runtime_label = format_runtime_mode_badge_localized(lang, &state.runtime_info.mode);
-    let os_label = format_os(&state.profile.os);
-    let mut env_strip = row()
-        .w_full()
-        .min_w(0.0)
-        .pt(6.0)
-        .gap(6.0)
-        .flex_wrap()
+    let mode_pill_text = format!("{}: {mode_label}", tr(lang, "delete_mode.label"));
+    let deletion_mode_pill = row()
+        .key("dashboard-deletion-mode-pill")
+        .role("button")
+        .label(mode_pill_text.clone())
+        .focusable(true)
+        .h(22.0)
+        .px(8.0)
+        .gap(5.0)
         .center_y()
-        .child(neutral_badge(theme, os_label))
-        .child(neutral_badge(
-            theme,
-            format!("{}: {mode_label}", tr(lang, "delete_mode.label")),
-        ))
-        .child(neutral_badge(theme, runtime_label));
-    if let Some(auto) = &state.auto_start_status {
-        env_strip = env_strip.child(neutral_badge(
-            theme,
-            format_autostart_mode_localized(lang, auto.mode),
-        ));
-    }
-    smart_body = smart_body.child(env_strip);
+        .radius(k.radius.sm)
+        .continuous_corners()
+        .fill(k.c.layer_02)
+        .hover_fill(k.c.layer_03)
+        .border(1.0, k.c.border_weak)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(
+                s,
+                tx,
+                GuiAction::OpenSettingsTab(crate::state::SettingsTab::CleaningVault),
+            );
+        })
+        .child(
+            text(mode_pill_text)
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted)
+                .a11y_hidden(),
+        );
+    smart_body = smart_body.child(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .pt(6.0)
+            .gap(6.0)
+            .flex_wrap()
+            .center_y()
+            .child(deletion_mode_pill),
+    );
 
     let (status_text, status_role) = if state.smart_care_applying {
         (tr(lang, "gui.dash.smart_status_applying"), k.c.info)
@@ -1960,7 +2013,7 @@ pub fn render<S: GuiHost>(
         reduced_motion,
         dispatch,
     );
-    let health_card = render_health_card(theme, lang, health.as_ref(), reduced_motion);
+    let health_card = render_health_card(theme, lang, health.as_ref(), reduced_motion, dispatch);
     let smart_care_card = render_smart_care_card(state, theme, lang, reduced_motion, dispatch);
 
     let hero_row = if is_wide_2col {
@@ -2058,59 +2111,12 @@ pub fn render<S: GuiHost>(
             .child(cpu_spark_card)
     };
 
-    let k = &theme.kit;
-    let export_bar = row()
-        .key("dashboard-export-bar")
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .center_y()
-        .flex_wrap()
-        .child(spacer())
-        .child(
-            Button::new(tr(lang, "gui_m.export.svg_btn"))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::ExportViewSnapshot {
-                            view: SnapshotViewKind::Dashboard,
-                            format: SnapshotExportFormat::Svg,
-                        },
-                    );
-                })
-                .build(k)
-                .label(tr(lang, "gui_m.export.svg_a11y"))
-                .key("dashboard-export-svg-btn"),
-        )
-        .child(
-            Button::new(tr(lang, "gui_m.export.png_btn"))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::ExportViewSnapshot {
-                            view: SnapshotViewKind::Dashboard,
-                            format: SnapshotExportFormat::Png,
-                        },
-                    );
-                })
-                .build(k)
-                .label(tr(lang, "gui_m.export.png_a11y"))
-                .key("dashboard-export-png-btn"),
-        );
-
     let mut root = col()
         .key("view-dashboard")
         .w_full()
         .min_w(0.0)
         .min_h(0.0)
-        .gap(12.0)
-        .child(export_bar);
+        .gap(12.0);
     for banner in context_banners {
         root = root.child(banner);
     }
@@ -2426,5 +2432,33 @@ mod tests {
             format_autostart_mode_localized(Language::Vi, AutoStartMode::Gui),
             "Ứng dụng Desktop"
         );
+    }
+
+    #[test]
+    fn dashboard_header_exports_live_in_health_card_and_deletion_pill_opens_settings() {
+        use broomie_core::{CoreBackend, MockCoreBackend};
+        use rune::{Env, Runtime};
+
+        use crate::state::{GuiSection, SettingsTab};
+        use crate::{GuiAdapter, view_gui};
+
+        let backend = std::sync::Arc::new(MockCoreBackend::new());
+        let adapter = GuiAdapter::new(backend as std::sync::Arc<dyn CoreBackend>);
+        let mut state = adapter.initial_state();
+        state.section = GuiSection::Dashboard;
+
+        let mut rt = Runtime::new(state, view_gui, (1280.0, 820.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("dashboard-export-bar").is_none());
+        assert!(rt.find("dashboard-export-svg-btn").is_some());
+        assert!(rt.find("dashboard-export-png-btn").is_some());
+        let (dx, dy) = rt
+            .find("dashboard-deletion-mode-pill")
+            .expect("dashboard-deletion-mode-pill");
+        rt.pointer_down(dx, dy);
+        rt.pointer_up(dx, dy);
+        rt.frame(0.0);
+        assert_eq!(rt.state.section, GuiSection::Settings);
+        assert_eq!(rt.state.settings_tab, SettingsTab::CleaningVault);
     }
 }

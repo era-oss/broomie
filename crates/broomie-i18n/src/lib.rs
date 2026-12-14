@@ -261,7 +261,7 @@ mod tests {
         assert_eq!(tr_pick(Language::En, "Hello", "Xin chào"), "Hello");
         assert_eq!(tr_pick(Language::Vi, "Hello", ""), "Hello");
         assert_eq!(tr_pick(Language::Vi, "Hello", "Xin chào"), "Xin chào");
-        assert!(has_key("nav.hub.overview"));
+        assert!(has_key("nav.section.overview"));
         assert!(!has_key("__nonexistent_key__"));
     }
 

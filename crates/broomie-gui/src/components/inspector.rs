@@ -2031,7 +2031,7 @@ mod tests {
             );
         }
 
-        // 2. Cleaner hub + category + risk tabs
+        // 2. Cleaner + Dev Caches via sidebar navigation (no hub-section-tabs)
         {
             let mut state = build_standalone_preview_state("cleaner");
             state.ui_mode = crate::state::GuiUiMode::Power;
@@ -2040,7 +2040,7 @@ mod tests {
             rt.frame(0.0);
             rt.frame(0.05);
 
-            assert_tab_bar_highlight(&rt.elements(), "hub-section-tabs", 2, 0, &theme);
+            assert!(rt.find("hub-section-tabs").is_none());
             assert_segment_track_highlight(&rt.elements(), "cleaner-cat-tabs", 5, 0, &theme);
 
             click_key(&mut rt, "cleaner-cat-tabs-tab-2");
@@ -2070,9 +2070,9 @@ mod tests {
             );
             click_key(&mut rt, "cleaner-filter-trigger");
 
-            click_key(&mut rt, "hub-section-tabs-tab-1");
+            click_key(&mut rt, "nav-dev-caches");
             assert_eq!(rt.state.section, GuiSection::DevCaches);
-            assert_tab_bar_highlight(&rt.elements(), "hub-section-tabs", 2, 1, &theme);
+            assert!(rt.find("hub-section-tabs").is_none());
             assert_tab_bar_highlight(
                 &rt.elements(),
                 "dev-caches-subview-tabs",
@@ -2091,7 +2091,7 @@ mod tests {
             );
         }
 
-        // 3. Monitor & Agents + Junk Radar tabs
+        // 3. Monitor & Junk Radar subviews via sidebar navigation
         {
             let mut state = build_standalone_preview_state("monitor");
             state.ui_mode = crate::state::GuiUiMode::Power;
@@ -2100,7 +2100,7 @@ mod tests {
             rt.frame(0.0);
             rt.frame(0.05);
 
-            assert_tab_bar_highlight(&rt.elements(), "hub-section-tabs", 3, 0, &theme);
+            assert!(rt.find("hub-section-tabs").is_none());
             assert_tab_bar_highlight(
                 &rt.elements(),
                 "monitor-subview-tabs",
@@ -2118,9 +2118,9 @@ mod tests {
                 &theme,
             );
 
-            click_key(&mut rt, "hub-section-tabs-tab-2");
+            click_key(&mut rt, "nav-junk-radar");
             assert_eq!(rt.state.section, GuiSection::JunkRadar);
-            assert_tab_bar_highlight(&rt.elements(), "hub-section-tabs", 3, 2, &theme);
+            assert!(rt.find("hub-section-tabs").is_none());
             click_key(&mut rt, "radar-subview-tabs-tab-1");
             assert_eq!(rt.state.radar_subview, RadarSubView::ALL[1]);
             assert_tab_bar_highlight(
@@ -2132,7 +2132,7 @@ mod tests {
             );
         }
 
-        // 4. Apps & Startup and Optimize live under the unified System hub (`hub-section-tabs`)
+        // 4. Apps & Uninstaller and Optimize via sidebar navigation (no hub-section-tabs)
         {
             let mut state = build_standalone_preview_state("apps");
             state.ui_mode = crate::state::GuiUiMode::Power;
@@ -2141,7 +2141,7 @@ mod tests {
             rt.frame(0.0);
             rt.frame(0.05);
 
-            assert!(rt.find("hub-section-tabs").is_some());
+            assert!(rt.find("hub-section-tabs").is_none());
             assert_tab_bar_highlight(
                 &rt.elements(),
                 "apps-subview-tabs",
@@ -2159,9 +2159,9 @@ mod tests {
                 &theme,
             );
 
-            click_key(&mut rt, "hub-section-tabs-tab-1");
+            click_key(&mut rt, "nav-optimize");
             assert_eq!(rt.state.section, GuiSection::Optimize);
-            assert!(rt.find("hub-section-tabs").is_some());
+            assert!(rt.find("hub-section-tabs").is_none());
             click_key(&mut rt, "opt-subview-tabs-tab-1");
             assert_eq!(rt.state.optimize_subview, OptimizeSubView::ALL[1]);
             assert_tab_bar_highlight(

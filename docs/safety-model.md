@@ -115,6 +115,18 @@ Data recovery is fail-closed by design so inspecting or exporting lost files can
 - **Opt-In Localhost-Default Prometheus `/metrics`**: Disabled by default (`prometheus_bind: None`). Shorthand `:PORT` or `PORT` normalizes strictly to `127.0.0.1:PORT` (never `0.0.0.0` unless explicitly supplied), serves read-only `GET /metrics` OpenMetrics text over a bounded 8 KiB HTTP/1.1 request buffer, and shuts down cleanly on `Ctrl+C` / `CancellationToken`.
 - **ECMP Traceroute, Bluetooth Batteries & Process Energy Impact**: `ecmp.rs` validates target hosts/IPs against flag/shell injection before running multi-flow probes; Bluetooth peripheral battery telemetry (`BluetoothBatteryDevice`) and per-process `PowerScore` energy impact (`ProcessEnergyImpact`) operate strictly read-only without elevated privileges.
 
+## 11. Anti-Scope Guardrails & Clean / Recovery Isolation
+
+Verified across the workspace by `v100_ia_antiscope_audit` and `v100_security_audit`:
+
+1. **No scareware registry cleaners** or fake RAM boosters / "1-click PC speedup" utilities.
+2. **No commercial driver updaters**.
+3. **No USB phone MTP / ADB / iOS `usbmuxd` / `AFC` device managers**.
+4. **No mutating MCP tools** (`broomie-mcp` exposes strictly **60** read-only tools).
+5. **No kernel antivirus** or kernel outbound-blocking packet-filter firewall drivers.
+6. **No forced AI chatbot sidebars**, cloud account login walls, or background telemetry collection.
+7. **No 3rd UI platform (such as Web UI) and strict IA isolation**: `broomie-gui` enforces the **5-Group Sidebar IA** (14 `GuiSection`s: `Overview` top anchor + 5 groups `Clean & Storage`, `Apps & Tune`, `Safety & Recovery`, `Monitor & AI`, `App & System` including dedicated `Apps & Uninstaller`, `Update`, and `About` + pinned `Activity & Logs` footer, with `SettingsTab` = 7 and **strict isolation between `Clean & Storage` and `Safety & Recovery`**), while `broomie-tui` preserves its **10-tab + `Logs`/`Jobs` overlay** layout.
+
 ## Related Guides
 
 - **English**: [Architecture](architecture.md) · [CLI Reference](cli-reference.md) · [MCP & Helper Guide](mcp-and-helper-guide.md) · [Recovery & Homelab Guide](recovery-and-homelab-guide.md) · [Benchmarks](benchmarks.md)

@@ -1561,6 +1561,8 @@ pub(super) fn build_section_commands(
                 CoreCommand::InspectPolicyEnvelopes,
             ],
         ),
+        GuiSection::Update => (TaskSlot::Update, Vec::new()),
+        GuiSection::About => (TaskSlot::Startup, Vec::new()),
         GuiSection::Logs => (
             TaskSlot::DaemonJobs,
             vec![CoreCommand::ListDiagnosticLogs { limit: 200 }],

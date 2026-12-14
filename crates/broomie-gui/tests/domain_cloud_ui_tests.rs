@@ -1191,7 +1191,7 @@ fn pass1_dashboard_vi_localizes_health_factors_categories_and_env_badges() {
     assert!(texts.iter().any(|t| t == "Nhiệt độ"));
     assert!(texts.iter().any(|t| t == "Độ ổn định hệ thống"));
     assert!(texts.iter().any(|t| t == "Độc lập"));
-    assert!(texts.iter().any(|t| t == "Ứng dụng Desktop"));
+    assert!(texts.iter().any(|t| t.starts_with("Chế độ xóa:")));
     assert!(texts.iter().any(|t| t.starts_with("Hệ thống:")));
     assert!(texts.iter().any(|t| t.starts_with("Quyền riêng tư:")));
 }

@@ -20,7 +20,7 @@ use super::tasks::{
 };
 use crate::state::{
     AppsSubView, DevCachesSubView, DiskSubView, DupesMode, FilePickTarget, FolderPickTarget,
-    GUI_LIST_PAGE_SIZE, GuiAction, GuiHub, GuiListKind, GuiSection, GuiState, GuiToastLevel,
+    GUI_LIST_PAGE_SIZE, GuiAction, GuiListKind, GuiSection, GuiState, GuiToastLevel,
     RecoverySubTab, SpaceLensViewMode, format_tray_menu_summary, format_tray_tooltip, now_epoch_ms,
 };
 use crate::widgets::GuiHost;
@@ -639,11 +639,7 @@ impl RuneAppState {
                         self.app_handle.open();
                         self.app_handle.focus();
                         self.window_visible = true;
-                        dispatch_live(
-                            self,
-                            tx,
-                            GuiAction::OpenSettingsTab(crate::state::SettingsTab::UpdatesAbout),
-                        );
+                        dispatch_live(self, tx, GuiAction::Navigate(GuiSection::Update));
                     }
                     "quit" => {
                         self.gui.clear_session_elevation_password();
@@ -798,7 +794,11 @@ pub(crate) fn contextual_search_focus_key(gui: &GuiState) -> Option<&'static str
         | GuiSection::Monitor
         | GuiSection::Agents
         | GuiSection::Logs => Some("header-search-input"),
-        GuiSection::Dashboard | GuiSection::JunkRadar | GuiSection::Settings => None,
+        GuiSection::Dashboard
+        | GuiSection::JunkRadar
+        | GuiSection::Settings
+        | GuiSection::Update
+        | GuiSection::About => None,
     }
 }
 
@@ -858,6 +858,10 @@ pub(crate) fn handle_key_capture<S: GuiHost>(
         }
         if Chord::parse("mod+shift+r").is_ok_and(|c| c.matches_tx(ev, tx)) {
             dispatch(host, tx, GuiAction::Navigate(GuiSection::Recovery));
+            return true;
+        }
+        if Chord::parse("mod+,").is_ok_and(|c| c.matches_tx(ev, tx)) {
+            dispatch(host, tx, GuiAction::Navigate(GuiSection::Settings));
             return true;
         }
         if Chord::parse("mod+r").is_ok_and(|c| c.matches_tx(ev, tx)) {
@@ -965,15 +969,15 @@ pub(crate) fn handle_key_capture<S: GuiHost>(
         }
     }
 
-    // `⌘1..6` (`Ctrl+1..6` on Linux/Windows) switch directly among the 6 top-level hubs.
+    // `⌘1..9` (`Ctrl+1..9` on Linux/Windows) switch directly among the top 9 sidebar sections.
     if !has_blocking_modal_or_drawer(host.gui())
         && !host.gui().command_palette.open
         && !host.gui().shortcuts_modal_open
     {
-        for (idx, hub) in GuiHub::ALL.iter().enumerate() {
+        for (idx, &section) in GuiSection::PRIMARY_SHORTCUT_SECTIONS.iter().enumerate() {
             let spec = format!("mod+{}", idx + 1);
             if Chord::parse(&spec).is_ok_and(|c| c.matches_tx(ev, tx)) {
-                dispatch(host, tx, GuiAction::Navigate(hub.default_section()));
+                dispatch(host, tx, GuiAction::Navigate(section));
                 return true;
             }
         }

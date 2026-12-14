@@ -230,16 +230,6 @@ fn render_cleaner_impact_card<S: GuiHost>(
     )
 }
 
-fn primary_scan_action_for_subview(subview: CleanerSubView) -> GuiAction {
-    match subview {
-        CleanerSubView::CachesJunk | CleanerSubView::UserCache => GuiAction::RefreshActiveSection,
-        CleanerSubView::DomainPrivacy => GuiAction::InspectBrowserDomainStorage,
-        CleanerSubView::CloudStorage => GuiAction::ScanCloudStorage,
-        CleanerSubView::ExternalVolume => GuiAction::ScanExternalVolume,
-        CleanerSubView::PrivacyHygiene => GuiAction::ScanOsTraces,
-    }
-}
-
 pub fn render<S: GuiHost>(
     _host: &S,
     state: &GuiState,
@@ -305,25 +295,12 @@ pub fn render<S: GuiHost>(
         })
         .collect();
 
-    let scan_action = primary_scan_action_for_subview(effective_subview);
-    let scan_disabled =
-        effective_subview == CleanerSubView::ExternalVolume && state.external_volume_root.is_none();
-    let primary_scan_btn = Button::new(tr(lang, "jobs.refresh"))
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Small)
-        .disabled(scan_disabled)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            dispatch(s, tx, scan_action.clone());
-        })
-        .build(k)
-        .key("cleaner-primary-scan-btn");
-
-    // Tier 1: Peer 6-tab subview strip + primary Scan/Refresh button
+    // Tier 1: Peer 6-tab subview strip (global Refresh lives in unified Toolbar)
     let tier1_bar = hub_tabs_bar_with_badges(
         theme,
         "cleaner-subview-tabs",
         &subview_tabs,
-        Some(primary_scan_btn),
+        None,
         reduced_motion,
         dispatch,
     );
@@ -1191,40 +1168,13 @@ fn render_cleaner_items_card<S: GuiHost>(
                     .w_full(),
             )
             .child(
-                row()
+                text(explainer_caption)
+                    .key(format!("cleaner-item-explainer-{idx}"))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .truncate()
                     .w_full()
-                    .min_w(0.0)
-                    .gap(6.0)
-                    .center_y()
-                    .child(
-                        text(explainer_caption)
-                            .key(format!("cleaner-item-explainer-{idx}"))
-                            .font(k.ty.small)
-                            .color(k.c.text_muted)
-                            .truncate()
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0),
-                    )
-                    .child(
-                        Button::new(tr(lang, "explainer.explain_btn"))
-                            .variant(ButtonVariant::Ghost)
-                            .control_size(ControlSize::Mini)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                dispatch(
-                                    s,
-                                    tx,
-                                    GuiAction::ExplainEntity {
-                                        kind: ExplainerKind::Cleaner,
-                                        identifier: item_cid.clone(),
-                                        detail: Some(item_lbl.clone()),
-                                        use_ai_fallback: false,
-                                    },
-                                );
-                            })
-                            .build(k)
-                            .key(format!("cleaner-explain-btn-{idx}")),
-                    ),
+                    .min_w(0.0),
             );
 
         let mut trailing_row = row().shrink().min_w(0.0).gap(8.0).center_y();
@@ -1276,6 +1226,25 @@ fn render_cleaner_items_card<S: GuiHost>(
                 })
                 .build(k)
                 .key(format!("cleaner-item-check-{idx}")),
+        )
+        .hover_action(
+            Button::new(tr(lang, "explainer.explain_btn"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::ExplainEntity {
+                            kind: ExplainerKind::Cleaner,
+                            identifier: item_cid.clone(),
+                            detail: Some(item_lbl.clone()),
+                            use_ai_fallback: false,
+                        },
+                    );
+                })
+                .build(k)
+                .key(format!("cleaner-explain-btn-{idx}")),
         )
         .hover_action(
             IconButton::new(&glyphs::FOLDER)

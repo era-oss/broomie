@@ -7,12 +7,12 @@ use broomie_core::{
 };
 use broomie_i18n::tr;
 use chrono::Utc;
-use rune::{Cx, El, Tx, col, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Progress, SegmentedControl, glyphs};
+use rune::{Cx, El, Tx, col, el, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, Progress, SegmentedControl, Switch, glyphs};
 
 use crate::components::inspector::{
-    callout_banner, copyable_command_box_localized, empty_state, kv_row, metric_tile,
-    neutral_badge, section_card, status_pill,
+    callout_banner, copyable_command_box_localized, empty_state, grouped_section, h_divider,
+    kv_row, metric_tile, neutral_badge, section_card, setting_row, status_pill,
 };
 use crate::components::markdown::render_markdown;
 use crate::state::{GuiAction, GuiState, TaskSlot, format_bytes_localized};
@@ -580,6 +580,85 @@ pub fn render<S: GuiHost>(
     }
 
     if let Some(upd) = &state.update_check {
+        let notes_body = if let Some(notes) = &upd.notes_excerpt
+            && !notes.trim().is_empty()
+        {
+            render_markdown(theme, "update-notes-md", notes)
+        } else {
+            text(tr(lang, "update.no_release_notes"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+        };
+
+        content = content.child(section_card(
+            theme,
+            "update-notes-card",
+            tr(lang, "update.release_notes"),
+            None,
+            None,
+            None,
+            Vec::new(),
+            notes_body,
+        ));
+    } else {
+        content = content.child(empty_state(
+            theme,
+            "update-empty-state",
+            tr(lang, "update.checking"),
+            tr(lang, "update.rate_limit_note"),
+        ));
+    }
+
+    let mut update_pref_rows = vec![setting_row(
+        theme,
+        "settings-row-auto-check-updates",
+        tr(lang, "settings.auto_check_updates"),
+        Some(tr(lang, "settings.auto_check_updates_desc").to_string()),
+        Switch::new(state.config.auto_check_updates)
+            .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleAutoCheckUpdates);
+            })
+            .build(k)
+            .label(tr(lang, "settings.auto_check_updates"))
+            .key("settings-auto-check-updates-switch"),
+    )];
+    if let Some(skipped) = &state.config.skipped_update_version {
+        update_pref_rows.push(setting_row(
+            theme,
+            "settings-row-skipped-update-version",
+            tr(lang, "settings.skipped_update_version"),
+            Some(format!("v{skipped}")),
+            Button::new(tr(lang, "settings.clear_skipped_version_btn"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ResetSkippedUpdateVersion);
+                })
+                .build(k)
+                .key("settings-clear-skipped-version-btn"),
+        ));
+    }
+    let prefs_card = grouped_section(
+        theme,
+        "update-prefs-card",
+        tr(lang, "update.tab_title"),
+        update_pref_rows,
+    );
+
+    let mut bottom_section = col()
+        .key("update-prefs-verify-section")
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .child(
+            text(tr(lang, "update.prefs_and_verify"))
+                .font(theme.ty_overline)
+                .color(k.c.text_faint),
+        );
+
+    if let Some(upd) = &state.update_check {
         let cache_badge = if upd.from_cache {
             status_pill(
                 theme,
@@ -606,10 +685,22 @@ pub fn render<S: GuiHost>(
             .unwrap_or_else(|| "—".to_string());
         let cooldown_str = format_remaining_cooldown(lang, upd);
 
+        let packaging_label = tr(lang, state.update_method.i18n_key());
+        let (planned_asset_name, planned_sha_url, planned_asset_size) =
+            state.planned_update_asset_display(upd);
+        let asset_display = match (planned_asset_name.as_deref(), planned_asset_size) {
+            (Some(name), Some(sz)) if sz > 0 => {
+                format!("{name} ({})", format_bytes_localized(lang, sz))
+            }
+            (Some(name), _) => name.to_string(),
+            _ => "—".to_string(),
+        };
+
         let mut rate_col = col()
+            .key("update-rate-limit-card")
             .w_full()
             .min_w(0.0)
-            .gap(8.0)
+            .gap(6.0)
             .child(
                 row()
                     .w_full()
@@ -619,10 +710,13 @@ pub fn render<S: GuiHost>(
                     .flex_wrap()
                     .child(cache_badge)
                     .child(
-                        text(tr(lang, "update.rate_limit_note"))
-                            .font(k.ty.small)
-                            .color(k.c.text_muted)
-                            .wrap(),
+                        el().grow(1.0).shrink().min_w(160.0).child(
+                            text(tr(lang, "update.rate_limit_note"))
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .wrap()
+                                .w_full(),
+                        ),
                     ),
             )
             .child(kv_row(
@@ -651,40 +745,21 @@ pub fn render<S: GuiHost>(
                     .fill(k.c.layer_02)
                     .border(1.0, k.c.border_muted)
                     .child(
-                        text(format!(
-                            "{} ({}: {})",
-                            tr(lang, "update.cooldown_notice"),
-                            tr(lang, "update.next_check_in"),
-                            cooldown_str
-                        ))
-                        .font(k.ty.small)
-                        .color(k.c.text_base)
-                        .wrap(),
+                        el().grow(1.0).shrink().min_w(0.0).child(
+                            text(format!(
+                                "{} ({}: {})",
+                                tr(lang, "update.cooldown_notice"),
+                                tr(lang, "update.next_check_in"),
+                                cooldown_str
+                            ))
+                            .font(k.ty.small)
+                            .color(k.c.text_base)
+                            .wrap()
+                            .w_full(),
+                        ),
                     ),
             );
         }
-
-        content = content.child(section_card(
-            theme,
-            "update-rate-limit-card",
-            tr(lang, "update.rate_limit_note"),
-            None,
-            None,
-            None,
-            Vec::new(),
-            rate_col,
-        ));
-
-        let packaging_label = tr(lang, state.update_method.i18n_key());
-        let (planned_asset_name, planned_sha_url, planned_asset_size) =
-            state.planned_update_asset_display(upd);
-        let asset_display = match (planned_asset_name.as_deref(), planned_asset_size) {
-            (Some(name), Some(sz)) if sz > 0 => {
-                format!("{name} ({})", format_bytes_localized(lang, sz))
-            }
-            (Some(name), _) => name.to_string(),
-            _ => "—".to_string(),
-        };
 
         let mut pkg_col = col()
             .w_full()
@@ -732,7 +807,9 @@ pub fn render<S: GuiHost>(
             ));
         }
 
-        content = content.child(section_card(
+        pkg_col = pkg_col.child(h_divider(theme)).child(rate_col);
+
+        let verify_card = section_card(
             theme,
             "update-packaging-card",
             tr(lang, "update.verification_packaging_title"),
@@ -741,38 +818,20 @@ pub fn render<S: GuiHost>(
             None,
             Vec::new(),
             pkg_col,
-        ));
+        );
 
-        let notes_body = if let Some(notes) = &upd.notes_excerpt
-            && !notes.trim().is_empty()
-        {
-            render_markdown(theme, "update-notes-md", notes)
-        } else {
-            text(tr(lang, "update.no_release_notes"))
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .wrap()
+        bottom_section = bottom_section.child(
+            row()
                 .w_full()
-        };
-
-        content = content.child(section_card(
-            theme,
-            "update-notes-card",
-            tr(lang, "update.release_notes"),
-            None,
-            None,
-            None,
-            Vec::new(),
-            notes_body,
-        ));
+                .min_w(0.0)
+                .gap(14.0)
+                .flex_wrap()
+                .child(el().grow(1.0).shrink().min_w(300.0).child(prefs_card))
+                .child(el().grow(1.0).shrink().min_w(300.0).child(verify_card)),
+        );
     } else {
-        content = content.child(empty_state(
-            theme,
-            "update-empty-state",
-            tr(lang, "update.checking"),
-            tr(lang, "update.rate_limit_note"),
-        ));
+        bottom_section = bottom_section.child(prefs_card);
     }
 
-    content
+    content.child(bottom_section)
 }

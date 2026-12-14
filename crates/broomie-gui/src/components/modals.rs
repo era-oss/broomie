@@ -23,11 +23,10 @@ use crate::components::inspector::{
 use crate::components::markdown::render_markdown_compact;
 use crate::state::{
     CommandPaletteAction, CommandPaletteDeepLink, CommandPaletteEntry, CommandPaletteV12DeepLink,
-    CommandPaletteV13DeepLink, GuiAction, GuiConfirmAction, GuiHub, GuiSection, GuiState,
-    GuiToastLevel, PermissionId, PermissionStatus, TaskSlot, format_app_source_localized,
-    format_bytes_localized, format_deletion_mode_localized, format_elapsed_secs_localized,
-    format_elevation_plan_command, format_remnant_kind_localized,
-    format_runtime_mode_badge_localized, now_epoch_ms,
+    CommandPaletteV13DeepLink, GuiAction, GuiConfirmAction, GuiSection, GuiState, GuiToastLevel,
+    PermissionId, PermissionStatus, TaskSlot, format_app_source_localized, format_bytes_localized,
+    format_deletion_mode_localized, format_elapsed_secs_localized, format_elevation_plan_command,
+    format_remnant_kind_localized, format_runtime_mode_badge_localized, now_epoch_ms,
 };
 use crate::theme::BroomieTheme;
 use crate::widgets::GuiHost;
@@ -2727,23 +2726,13 @@ pub(crate) fn build_palette_entries(lang: Language) -> Vec<CommandPaletteEntry> 
     let mut entries: Vec<CommandPaletteEntry> = GuiSection::ALL
         .iter()
         .map(|&section| {
-            let label = if section == GuiSection::Disk {
-                format!(
-                    "{} — {}",
-                    GuiHub::Storage.localized_label(lang),
-                    tr(lang, section.i18n_key())
-                )
-            } else {
-                tr(lang, section.i18n_key()).to_string()
-            };
-            let hub_shortcut = GuiHub::ALL
-                .iter()
-                .position(|h| h.default_section() == section)
-                .map(|idx| format!("{mod_prefix}+{}", idx + 1));
-            let shortcut = if section == GuiSection::Recovery {
-                Some(format!("{mod_prefix}+Shift+R"))
-            } else {
-                hub_shortcut
+            let label = tr(lang, section.i18n_key()).to_string();
+            let shortcut = match section {
+                GuiSection::Recovery => Some(format!("{mod_prefix}+Shift+R")),
+                GuiSection::Settings => Some(format!("{mod_prefix}+,")),
+                _ => section
+                    .shortcut_digit()
+                    .map(|digit| format!("{mod_prefix}+{digit}")),
             };
             CommandPaletteEntry {
                 id: format!("nav:{}", section.nav_key()),
@@ -2804,13 +2793,6 @@ pub(crate) fn build_palette_entries(lang: Language) -> Vec<CommandPaletteEntry> 
             category: nav_cat.clone(),
             shortcut: None,
             action: CommandPaletteAction::NavigateSubView(CommandPaletteDeepLink::Permissions),
-        },
-        CommandPaletteEntry {
-            id: "nav:sub-updates-about".to_string(),
-            label: tr(lang, "gui.palette.sub_updates_about").to_string(),
-            category: nav_cat.clone(),
-            shortcut: None,
-            action: CommandPaletteAction::NavigateSubView(CommandPaletteDeepLink::UpdatesAbout),
         },
         CommandPaletteEntry {
             id: "nav:sub-persistence".to_string(),
@@ -3486,7 +3468,8 @@ fn mount_shortcuts_modal<S: GuiHost>(
             theme,
             tr(lang, "gui.shortcuts.cat_nav"),
             vec![
-                (tr(lang, "gui.shortcuts.hub_switch"), vec![mod_cap, "1..6"]),
+                (tr(lang, "gui.shortcuts.hub_switch"), vec![mod_cap, "1..9"]),
+                (tr(lang, "nav.section.settings"), vec![mod_cap, ","]),
                 (tr(lang, "gui.shortcuts.palette"), vec![mod_cap, "K"]),
                 (
                     tr(lang, "gui.shortcuts.inspector_toggle"),
