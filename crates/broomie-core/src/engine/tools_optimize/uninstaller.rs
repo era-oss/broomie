@@ -67,6 +67,8 @@ pub(super) fn execute_uninstall_against_apps(
         mode,
         keep_data,
         selected_remnant_paths,
+        false,
+        &ElevationCredential::NativePrompt,
     )
 }
 
@@ -87,6 +89,8 @@ pub(super) fn execute_uninstall_against_apps_with_pre_mutation(
     mode: DeletionMode,
     keep_data: bool,
     selected_remnant_paths: Option<&[PathBuf]>,
+    allow_permanent_for_elevated: bool,
+    credential: &ElevationCredential,
 ) -> Result<(CleanSummary, Vec<ConfigReference>, Option<String>), BroomieError> {
     let matched_app = apps.iter().find(|a| {
         a.identifier.eq_ignore_ascii_case(app_id_for_task)
@@ -232,11 +236,12 @@ pub(super) fn execute_uninstall_against_apps_with_pre_mutation(
     };
 
     let summary = if use_elevated {
-        guard.execute_clean_elevated_with_progress_and_snapshot(
+        guard.execute_clean_elevated_with_options_and_snapshot(
             &items,
             mode,
             false,
-            &ElevationCredential::NativePrompt,
+            allow_permanent_for_elevated,
+            credential,
             elevation_runner.as_ref(),
             inspector.as_ref(),
             storage.map(Arc::as_ref),
@@ -353,6 +358,8 @@ impl RealCoreBackend {
         mode: DeletionMode,
         keep_data: bool,
         selected_remnant_paths: Option<Vec<PathBuf>>,
+        credential: ElevationCredential,
+        allow_permanent_for_elevated: bool,
         events: mpsc::Sender<CoreEvent>,
         cancel: CancellationToken,
     ) -> Result<(), BroomieError> {
@@ -386,6 +393,8 @@ impl RealCoreBackend {
                     mode,
                     keep_data,
                     selected_remnant_paths.as_deref(),
+                    allow_permanent_for_elevated,
+                    &credential,
                 )
             },
         )
@@ -508,12 +517,34 @@ pub(super) fn is_bundle_owned_by_current_user(bundle_path: &Path, _paths: &Stand
         let Ok(meta) = std::fs::metadata(bundle_path) else {
             return !bundle_path.starts_with("/Applications");
         };
-        meta.uid() == nix::unistd::geteuid().as_raw()
+        let euid = nix::unistd::geteuid().as_raw();
+        if meta.uid() != euid {
+            return false;
+        }
+        if euid != 0
+            && let Some(parent) = bundle_path.parent().filter(|p| !p.as_os_str().is_empty())
+            && parent.exists()
+            && nix::unistd::access(
+                parent,
+                nix::unistd::AccessFlags::W_OK | nix::unistd::AccessFlags::X_OK,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        for sub in ["Contents", "Contents/MacOS"] {
+            let sub_path = bundle_path.join(sub);
+            if let Ok(sub_meta) = std::fs::symlink_metadata(&sub_path)
+                && sub_meta.uid() != euid
+            {
+                return false;
+            }
+        }
+        true
     }
     #[cfg(not(unix))]
     {
-        let _ = bundle_path;
-        true
+        !bundle_path.starts_with("/Applications")
     }
 }
 
@@ -538,6 +569,19 @@ fn is_brew_cask(identifier: &str, install_path: Option<&Path>) -> bool {
         .stderr(std::process::Stdio::null())
         .status()
         .is_ok_and(|s| s.success())
+}
+
+/// Builds the [`CleanItem`] preview for uninstalling `app` (including `requires_elevation`),
+/// returning `None` for protected system apps or non-uninstallable entries.
+pub fn app_uninstall_item_preview(
+    app: &InstalledApp,
+    profile: &PlatformProfile,
+    paths: &StandardPaths,
+) -> Option<CleanItem> {
+    if app.is_system_app() {
+        return None;
+    }
+    build_app_uninstall_item(app, profile, paths)
 }
 
 #[cfg(test)]

@@ -21,7 +21,7 @@ final-status-level = "slow"
 # These spawn real `broomie` child processes per case. Limit their concurrency and keep
 # their existing larger budget: past Windows runs exceeded the default 180 s limit.
 [[profile.ci.overrides]]
-filter = "package(broomie-cli) & (binary(cli_integration) | binary(challenger_cli_probes) | binary(m4_cli_tests))"
+filter = "package(broomie-cli) & (binary(cli_integration) | binary(challenger_cli_probes) | binary(m4_cli_tests) | binary(m5_cli_tests))"
 test-group = "cli-e2e"
 slow-timeout = { period = "60s", terminate-after = 10 }
 

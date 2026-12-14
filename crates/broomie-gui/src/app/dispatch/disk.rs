@@ -1224,6 +1224,12 @@ pub(super) fn try_dispatch_live(
         GuiAction::FlushIrreversibleCountdownNow => {
             if let Some(cd) = s.gui.pending_irreversible_countdown.take() {
                 if let Some(prompt) = s.gui.build_elevation_prompt_for_confirm(&cd.action) {
+                    if matches!(
+                        prompt.target,
+                        crate::state::ElevationTarget::UninstallApp { .. }
+                    ) {
+                        s.gui.uninstall_review = None;
+                    }
                     dispatch_or_resolve_elevated_prompt(s, prompt);
                 } else {
                     execute_confirmed_action_with_basket_flag(
@@ -1238,6 +1244,12 @@ pub(super) fn try_dispatch_live(
             if let Some((action, allow_nested)) = s.gui.tick_irreversible_countdown(now_ms_epoch())
             {
                 if let Some(prompt) = s.gui.build_elevation_prompt_for_confirm(&action) {
+                    if matches!(
+                        prompt.target,
+                        crate::state::ElevationTarget::UninstallApp { .. }
+                    ) {
+                        s.gui.uninstall_review = None;
+                    }
                     dispatch_or_resolve_elevated_prompt(s, prompt);
                 } else {
                     execute_confirmed_action_with_basket_flag(s, action, allow_nested);

@@ -8,6 +8,37 @@ fn is_rule_truncate_item(item: &CleanItem) -> bool {
             .is_some_and(|n| n.contains("Method: Truncate"))
 }
 
+#[cfg(feature = "mutating-engine")]
+pub(super) fn is_permission_denied_trash_err(err: &trash::Error) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("don’t have permission")
+        || msg.contains("don't have permission")
+        || msg.contains("permission denied")
+        || msg.contains("operation not permitted")
+        || msg.contains("nsfilewritenopermissionerror")
+        || msg.contains("access is denied")
+        || msg.contains("not authorized")
+        || msg.contains("eacces")
+        || msg.contains("eperm")
+}
+
+#[cfg(feature = "mutating-engine")]
+pub(super) fn format_trash_permission_error(err: &trash::Error) -> String {
+    let raw = err.to_string();
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("trashitematurl")
+        || lower.contains("don’t have permission")
+        || lower.contains("don't have permission")
+        || lower.contains("nsfilewritenopermissionerror")
+    {
+        format!(
+            "{raw} — item may require administrator privileges or macOS Full Disk Access (System Settings > Privacy & Security > Full Disk Access)"
+        )
+    } else {
+        raw
+    }
+}
+
 impl SafetyGuard {
     /// Executes cleanup across `items`, enforcing all safety guards and logging every outcome to `storage`.
     pub fn execute_clean(
@@ -1262,6 +1293,15 @@ impl SafetyGuard {
                         source: std::io::Error::new(
                             std::io::ErrorKind::DirectoryNotEmpty,
                             e.to_string(),
+                        ),
+                    };
+                }
+                if is_permission_denied_trash_err(&e) {
+                    return SafetyError::Io {
+                        path: target.to_path_buf(),
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format_trash_permission_error(&e),
                         ),
                     };
                 }

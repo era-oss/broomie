@@ -10,22 +10,25 @@ use crate::update::ReleaseAsset;
 
 /// Compiled-in Broomie release Minisign public key (`RW...` format, `"Ed"` + 8-byte key ID +
 /// 32-byte Ed25519 public key). Replace with Broomie's production release signing key during
-/// release engineering; verification accepts an explicit override only in tests or custom builds.
+/// release engineering (or inject `BROOMIE_RELEASE_MINISIGN_PUBKEY` at build time); verification
+/// accepts an explicit override only in tests or custom builds.
 // Split across concat! so camel-case spellcheckers do not flag base64 substrings.
 pub const DEFAULT_RELEASE_MINISIGN_PUBKEY: &str = concat!(
     "RWQf6LRCGA9i53mlYecO4I",
     "zT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3"
 );
 
-/// Canonical checksum manifest signature filenames recognized on GitHub Releases.
-const MANIFEST_MINISIG_NAMES: &[&str] = &[
-    "sha256sums.minisig",
-    "sha256sums.txt.minisig",
-    "sha256sum.txt.minisig",
-    "checksums.txt.minisig",
-    "sha256.sum.minisig",
-    "sha256.txt.minisig",
-];
+/// Returns the compiled-in release Minisign public key string.
+///
+/// Uses the compile-time `BROOMIE_RELEASE_MINISIGN_PUBKEY` environment variable when set and
+/// non-empty (e.g. injected by release CI), falling back to [`DEFAULT_RELEASE_MINISIGN_PUBKEY`].
+#[must_use]
+pub const fn compiled_release_minisign_pubkey_str() -> &'static str {
+    match option_env!("BROOMIE_RELEASE_MINISIGN_PUBKEY") {
+        Some(raw) if !raw.trim_ascii().is_empty() => raw.trim_ascii(),
+        _ => DEFAULT_RELEASE_MINISIGN_PUBKEY,
+    }
+}
 
 /// Parses a single-line (`RW...`) or 2-line `.pub` Minisign public key.
 pub fn parse_minisign_public_key(raw: &str) -> Result<MinisignPublicKey, BroomieError> {
@@ -33,9 +36,9 @@ pub fn parse_minisign_public_key(raw: &str) -> Result<MinisignPublicKey, Broomie
         .map_err(|err| BroomieError::Other(format!("invalid release Minisign public key: {err}")))
 }
 
-/// Parses and returns [`DEFAULT_RELEASE_MINISIGN_PUBKEY`].
+/// Parses and returns the compiled-in release Minisign public key.
 pub fn default_release_minisign_pubkey() -> Result<MinisignPublicKey, BroomieError> {
-    parse_minisign_public_key(DEFAULT_RELEASE_MINISIGN_PUBKEY)
+    parse_minisign_public_key(compiled_release_minisign_pubkey_str())
 }
 
 /// Resolves the verification public key, preferring `override_pubkey` when explicitly supplied.
@@ -76,41 +79,46 @@ pub fn verify_sha256sums_minisig(
     })
 }
 
-/// Finds the matching `.minisig` signature asset URL for the selected checksum manifest or asset.
+/// Returns `true` when `assets` publishes a `.minisig` signature matching `checksum_asset_name`
+/// (`<checksum_asset_name>.minisig`, case-insensitive).
+#[must_use]
+pub fn has_matching_minisig_asset(assets: &[ReleaseAsset], checksum_asset_name: &str) -> bool {
+    let trimmed = checksum_asset_name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let expected = format!("{}.minisig", trimmed.to_ascii_lowercase());
+    assets
+        .iter()
+        .any(|a| a.name.trim().to_ascii_lowercase() == expected)
+}
+
+/// Finds the matching `.minisig` signature asset URL for the exact checksum document at `sha256_url`.
+///
+/// Only returns `<checksum_file_name>.minisig` so a signature for one checksum document (e.g.
+/// `sha256.sum.minisig`) is never verified against a different document (e.g. `<asset>.sha256`).
 #[must_use]
 pub fn select_minisig_url(
     assets: &[ReleaseAsset],
     sha256_url: &str,
-    asset_name: &str,
+    _asset_name: &str,
 ) -> Option<String> {
     let checksum_file_name = sha256_url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
         .rsplit('/')
         .next()
         .map(str::trim)
         .unwrap_or("")
         .to_ascii_lowercase();
-    if !checksum_file_name.is_empty() {
-        let exact = format!("{checksum_file_name}.minisig");
-        if let Some(hit) = assets.iter().find(|a| a.name.to_ascii_lowercase() == exact) {
-            return Some(hit.url.clone());
-        }
+    if checksum_file_name.is_empty() {
+        return None;
     }
-
-    let asset_sha_sig = format!("{}.sha256.minisig", asset_name.to_ascii_lowercase());
-    let asset_sig = format!("{}.minisig", asset_name.to_ascii_lowercase());
-    if let Some(hit) = assets.iter().find(|a| {
-        let lower = a.name.to_ascii_lowercase();
-        lower == asset_sha_sig || lower == asset_sig
-    }) {
-        return Some(hit.url.clone());
-    }
-
+    let exact = format!("{checksum_file_name}.minisig");
     assets
         .iter()
-        .find(|a| {
-            let lower = a.name.to_ascii_lowercase();
-            MANIFEST_MINISIG_NAMES.iter().any(|name| lower == *name)
-        })
+        .find(|a| a.name.trim().to_ascii_lowercase() == exact)
         .map(|a| a.url.clone())
 }
 
@@ -192,27 +200,74 @@ mod tests {
     }
 
     #[test]
-    fn select_minisig_url_prefers_exact_checksum_sig_then_manifest_sig() {
+    fn select_minisig_url_requires_exact_checksum_sig_match_and_strips_query() {
         let assets = vec![
             ReleaseAsset {
+                name: "broomie-gui-v1.2.2-aarch64-apple-darwin.dmg.sha256".to_string(),
+                url: "https://github.com/o/r/releases/download/v1.2.2/broomie-gui-v1.2.2-aarch64-apple-darwin.dmg.sha256".to_string(),
+                size: None,
+            },
+            ReleaseAsset {
+                name: "broomie-gui-v1.2.2-aarch64-apple-darwin.dmg.minisig".to_string(),
+                url: "https://github.com/o/r/releases/download/v1.2.2/broomie-gui-v1.2.2-aarch64-apple-darwin.dmg.minisig".to_string(),
+                size: None,
+            },
+            ReleaseAsset {
+                name: "sha256.sum".to_string(),
+                url: "https://github.com/o/r/releases/download/v1.2.2/sha256.sum".to_string(),
+                size: None,
+            },
+            ReleaseAsset {
+                name: "sha256.sum.minisig".to_string(),
+                url: "https://github.com/o/r/releases/download/v1.2.2/sha256.sum.minisig".to_string(),
+                size: None,
+            },
+            ReleaseAsset {
                 name: "SHA256SUMS".to_string(),
-                url: "https://github.com/o/r/releases/download/v1/SHA256SUMS".to_string(),
+                url: "https://github.com/o/r/releases/download/v1.2.2/SHA256SUMS".to_string(),
                 size: None,
             },
             ReleaseAsset {
                 name: "SHA256SUMS.minisig".to_string(),
-                url: "https://github.com/o/r/releases/download/v1/SHA256SUMS.minisig".to_string(),
+                url: "https://github.com/o/r/releases/download/v1.2.2/SHA256SUMS.minisig".to_string(),
                 size: None,
             },
         ];
+        // Exact match for sha256.sum and query-suffixed SHA256SUMS.
         assert_eq!(
             select_minisig_url(
                 &assets,
-                "https://github.com/o/r/releases/download/v1/SHA256SUMS",
+                "https://github.com/o/r/releases/download/v1.2.2/sha256.sum",
+                "broomie-gui-v1.2.2-aarch64-apple-darwin.dmg"
+            )
+            .as_deref(),
+            Some("https://github.com/o/r/releases/download/v1.2.2/sha256.sum.minisig")
+        );
+        assert_eq!(
+            select_minisig_url(
+                &assets,
+                "https://github.com/o/r/releases/download/v1.2.2/SHA256SUMS?download=1",
                 "broomie-cli-x86_64-unknown-linux-gnu.tar.xz"
             )
             .as_deref(),
-            Some("https://github.com/o/r/releases/download/v1/SHA256SUMS.minisig")
+            Some("https://github.com/o/r/releases/download/v1.2.2/SHA256SUMS.minisig")
         );
+
+        // Must NOT pair an unsigned per-asset `.dmg.sha256` with `sha256.sum.minisig` or raw `.dmg.minisig`.
+        assert_eq!(
+            select_minisig_url(
+                &assets,
+                "https://github.com/o/r/releases/download/v1.2.2/broomie-gui-v1.2.2-aarch64-apple-darwin.dmg.sha256",
+                "broomie-gui-v1.2.2-aarch64-apple-darwin.dmg"
+            ),
+            None
+        );
+
+        assert!(has_matching_minisig_asset(&assets, "SHA256.SUM"));
+        assert!(!has_matching_minisig_asset(
+            &assets,
+            "broomie-gui-v1.2.2-aarch64-apple-darwin.dmg.sha256"
+        ));
+        assert!(!has_matching_minisig_asset(&assets, ""));
     }
 }

@@ -87,6 +87,14 @@ pub enum RecoveryError {
         available: u64,
     },
 
+    /// Auto-CoW-Vault snapshot exceeds the configured vault byte quota.
+    VaultQuotaExceeded {
+        /// Total byte size required by the snapshot batch or item.
+        required: u64,
+        /// Configured Auto-CoW-Vault byte quota.
+        quota: u64,
+    },
+
     /// Source drive is reporting critical S.M.A.R.T. failure indicators; direct scanning is blocked.
     FailingDriveBlocked {
         /// Source path that triggered the S.M.A.R.T. safety gate.
@@ -150,6 +158,10 @@ impl fmt::Display for RecoveryError {
             } => write!(
                 f,
                 "insufficient free space: need {required} bytes, only {available} bytes available"
+            ),
+            Self::VaultQuotaExceeded { required, quota } => write!(
+                f,
+                "Auto-CoW-Vault snapshot requires {required} bytes, which exceeds the configured vault quota of {quota} bytes"
             ),
             Self::FailingDriveBlocked { source, reasons } => write!(
                 f,

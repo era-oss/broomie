@@ -864,6 +864,8 @@ async fn core34_mock_read_only_rejects_all_previously_unguarded_mutators() {
                 mode: DeletionMode::DryRun,
                 keep_data: true,
                 selected_remnant_paths: None,
+                credential: Default::default(),
+                allow_permanent_for_elevated: false,
             },
         ),
         (

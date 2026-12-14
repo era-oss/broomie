@@ -245,6 +245,58 @@ fn v100_packaging_manifests_exist_parse_and_match_metadata() {
 }
 
 #[test]
+fn v100_release_signing_and_minisig_audit() {
+    let root = repo_root();
+
+    let release_yml = read_non_empty(&root, ".github/workflows/release.yml");
+    assert!(
+        release_yml.contains("sha256.sum.minisig"),
+        "release.yml must sign consolidated sha256.sum into sha256.sum.minisig"
+    );
+    assert!(
+        release_yml.contains("MINISIGN_SECRET_KEY"),
+        "release.yml must wire MINISIGN_SECRET_KEY for release signing"
+    );
+    assert!(
+        release_yml.contains("BROOMIE_RELEASE_MINISIGN_PUBKEY"),
+        "release.yml must forward BROOMIE_RELEASE_MINISIGN_PUBKEY to release builds and verification"
+    );
+    assert!(
+        release_yml.contains("minisign -V"),
+        "release.yml must verify sha256.sum.minisig fail-closed before publishing"
+    );
+    for required_art in [
+        "aarch64-apple-darwin.dmg",
+        "x86_64-apple-darwin.dmg",
+        "aarch64-unknown-linux-gnu.AppImage",
+        "x86_64-unknown-linux-gnu.AppImage",
+        "aarch64-pc-windows-msvc.msi",
+        "x86_64-pc-windows-msvc.msi",
+    ] {
+        assert!(
+            release_yml.contains(required_art),
+            "release.yml must verify {required_art} is present in consolidated sha256.sum"
+        );
+    }
+
+    let auto_release_yml = read_non_empty(&root, ".github/workflows/auto-release.yml");
+    assert!(
+        auto_release_yml.contains("MINISIGN_SECRET_KEY"),
+        "auto-release.yml preflight must pass MINISIGN_SECRET_KEY to check_signing_credentials.sh"
+    );
+    assert!(
+        auto_release_yml.contains("BROOMIE_RELEASE_MINISIGN_PUBKEY"),
+        "auto-release.yml preflight must pass BROOMIE_RELEASE_MINISIGN_PUBKEY to check_signing_credentials.sh"
+    );
+
+    let check_creds = read_non_empty(&root, "scripts/release/check_signing_credentials.sh");
+    assert!(
+        check_creds.contains("MINISIGN_SECRET_KEY"),
+        "check_signing_credentials.sh must enforce MINISIGN_SECRET_KEY when BROOMIE_SIGNING_POLICY=required"
+    );
+}
+
+#[test]
 fn v100_en_and_vi_documentation_completeness_and_accuracy() {
     let root = repo_root();
 

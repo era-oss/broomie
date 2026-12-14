@@ -63,6 +63,9 @@ pub(crate) fn proceed_confirmed_action_after_blocker_check(
         return;
     }
     if let Some(prompt) = s.gui.build_elevation_prompt_for_confirm(&action) {
+        if matches!(prompt.target, ElevationTarget::UninstallApp { .. }) {
+            s.gui.uninstall_review = None;
+        }
         dispatch_or_resolve_elevated_prompt(s, prompt);
     } else {
         execute_confirmed_action_with_basket_flag(s, action, allow_nested_project_markers);
@@ -195,6 +198,8 @@ pub(in crate::app) fn execute_confirmed_action_with_basket_flag(
                     mode,
                     keep_data,
                     selected_remnant_paths,
+                    credential: ElevationCredential::NativePrompt,
+                    allow_permanent_for_elevated: false,
                 },
             );
             if reset_mode {
@@ -1106,6 +1111,9 @@ pub(super) fn try_dispatch_headless(
                     return DispatchOutcome::EarlyReturn;
                 }
                 if let Some(prompt) = gui.build_elevation_prompt_for_confirm(&modal.action) {
+                    if matches!(prompt.target, ElevationTarget::UninstallApp { .. }) {
+                        gui.uninstall_review = None;
+                    }
                     gui.widgets.clear_password();
                     gui.elevation_prompt = Some(prompt);
                     gui.status_message =

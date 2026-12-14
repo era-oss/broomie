@@ -270,6 +270,7 @@ pub fn parse_macos_apfs_mount_points(mount_stdout: &str) -> Vec<PathBuf> {
 
 fn macos_apfs_mounts(stdout: &str) -> impl Iterator<Item = (&str, &str, bool)> {
     stdout.lines().filter_map(|line| {
+        let line = line.trim_end();
         let (source, rest) = line.split_once(" on ")?;
         let (mount, options) = rest.rsplit_once(" (")?;
         let mut options = options.strip_suffix(')')?.split(',').map(str::trim);
@@ -658,7 +659,14 @@ pub fn browse_discovered_snapshot(
 ) -> Result<Vec<SnapshotEntry>, RecoveryError> {
     // Reject bad paths before initiating APFS mount work.
     let safe_rel = validate_relative_subpath(rel_path)?;
-    with_discovered_snapshot_root(snapshot, |root| browse_snapshot_subdir(root, &safe_rel))
+    let display_root = if snapshot.provider == SnapshotProvider::ApfsTimeMachine {
+        Path::new(&snapshot.volume)
+    } else {
+        snapshot.root_path.as_path()
+    };
+    with_discovered_snapshot_root(snapshot, |root| {
+        browse_snapshot_subdir(root, display_root, &safe_rel)
+    })
 }
 
 fn with_discovered_snapshot_root<T>(
@@ -684,20 +692,26 @@ pub fn browse_snapshot_dir(
     rel_path: &Path,
 ) -> Result<Vec<SnapshotEntry>, RecoveryError> {
     let safe_rel = validate_relative_subpath(rel_path)?;
-    browse_snapshot_subdir(snapshot_root, &safe_rel)
+    browse_snapshot_subdir(snapshot_root, snapshot_root, &safe_rel)
 }
 
 fn browse_snapshot_subdir(
     snapshot_root: &Path,
+    display_root: &Path,
     safe_rel: &Path,
 ) -> Result<Vec<SnapshotEntry>, RecoveryError> {
     let (canon_root, is_vss) = resolve_snapshot_root(snapshot_root)
-        .map_err(|err| snapshot_directory_error(snapshot_root, err))?;
+        .map_err(|err| snapshot_directory_error(display_root, err))?;
+    let display_target = if safe_rel.as_os_str().is_empty() {
+        display_root
+    } else {
+        safe_rel
+    };
     let canon_target = resolve_snapshot_subpath(&canon_root, is_vss, safe_rel)
-        .map_err(|err| snapshot_directory_error(safe_rel, err))?;
+        .map_err(|err| snapshot_directory_error(display_target, err))?;
     let mut entries = Vec::new();
     let dir_entries = fs::read_dir(&canon_target)
-        .map_err(|err| snapshot_directory_error(&canon_target, err.into()))?;
+        .map_err(|err| snapshot_directory_error(display_target, err.into()))?;
     for entry in dir_entries {
         let entry = match entry {
             Ok(e) => e,
@@ -755,8 +769,20 @@ pub fn restore_discovered_snapshot_items(
 ) -> Result<RecoveryExportSummary, RecoveryError> {
     let safe_dest = validate_safe_restore_target(dest_dir, forbidden_prefixes)?;
     let safe_dest = canonicalize_safe_restore_prefix(&safe_dest)?;
+    let display_root = if snapshot.provider == SnapshotProvider::ApfsTimeMachine {
+        Path::new(&snapshot.volume)
+    } else {
+        snapshot.root_path.as_path()
+    };
     with_discovered_snapshot_root(snapshot, |root| {
-        restore_snapshot_paths(root, rel_paths, &safe_dest, conflict_policy, dry_run)
+        restore_snapshot_paths(
+            root,
+            display_root,
+            rel_paths,
+            &safe_dest,
+            conflict_policy,
+            dry_run,
+        )
     })
 }
 
@@ -774,6 +800,7 @@ pub fn restore_snapshot_items(
     let safe_dest = canonicalize_safe_restore_prefix(&safe_dest)?;
     restore_snapshot_paths(
         snapshot_root,
+        snapshot_root,
         rel_paths,
         &safe_dest,
         conflict_policy,
@@ -783,12 +810,14 @@ pub fn restore_snapshot_items(
 
 fn restore_snapshot_paths(
     snapshot_root: &Path,
+    display_root: &Path,
     rel_paths: &[PathBuf],
     safe_dest: &Path,
     conflict_policy: ConflictPolicy,
     dry_run: bool,
 ) -> Result<RecoveryExportSummary, RecoveryError> {
-    let (canon_root, is_vss) = resolve_snapshot_root(snapshot_root)?;
+    let (canon_root, is_vss) = resolve_snapshot_root(snapshot_root)
+        .map_err(|err| snapshot_directory_error(display_root, err))?;
 
     let mut summary = RecoveryExportSummary {
         total_requested: rel_paths.len(),
@@ -853,9 +882,11 @@ fn restore_single_snapshot_path(
         ));
     }
 
-    let canon_src = resolve_snapshot_subpath(canon_root, is_vss, &safe_rel)?;
+    let canon_src = resolve_snapshot_subpath(canon_root, is_vss, &safe_rel)
+        .map_err(|err| snapshot_directory_error(&safe_rel, err))?;
 
-    let meta = fs::symlink_metadata(&canon_src)?;
+    let meta = fs::symlink_metadata(&canon_src)
+        .map_err(|err| snapshot_directory_error(&safe_rel, err.into()))?;
     let leaf_name = safe_rel
         .file_name()
         .map(|s| portable_name(&s.to_string_lossy()))
@@ -4410,5 +4441,100 @@ com.apple.TimeMachine.2026-12-03-140000.local
         assert!(matches!(res, Err(RecoveryError::UnsafeTargetPath { .. })));
         assert!(!victim.join("pwn.txt").exists());
         Ok(())
+    }
+
+    #[test]
+    fn browse_and_restore_snapshot_missing_paths_return_not_found_instead_of_raw_io()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let missing_root = tmp.path().join("pruned_snapshot");
+        let err_root = browse_snapshot_dir(&missing_root, Path::new(""))
+            .expect_err("missing snapshot root must fail");
+        assert!(
+            matches!(err_root, RecoveryError::NotFound(ref msg) if msg.contains("snapshot directory")),
+            "expected NotFound for missing snapshot root, got: {err_root:?}"
+        );
+
+        let snap_root = tmp.path().join("live_snapshot");
+        fs::create_dir_all(&snap_root)?;
+        fs::write(snap_root.join("file.txt"), b"hello")?;
+        let err_sub = browse_snapshot_dir(&snap_root, Path::new("missing/dir"))
+            .expect_err("missing subpath must fail");
+        let expected_sub = Path::new("missing").join("dir");
+        let expected_sub_str = expected_sub.to_string_lossy();
+        assert!(
+            matches!(err_sub, RecoveryError::NotFound(ref msg) if msg.contains(expected_sub_str.as_ref())),
+            "expected NotFound for missing subpath, got: {err_sub:?}"
+        );
+
+        let err_file_as_dir = browse_snapshot_dir(&snap_root, Path::new("file.txt"))
+            .expect_err("browsing file as directory must fail");
+        assert!(
+            matches!(err_file_as_dir, RecoveryError::NotFound(ref msg) if msg.contains("file.txt")),
+            "expected NotFound for non-directory subpath, got: {err_file_as_dir:?}"
+        );
+
+        let restore_dest = tmp.path().join("restore_dest");
+        fs::create_dir_all(&restore_dest)?;
+        let restore_missing_root = restore_snapshot_items(
+            &missing_root,
+            &[PathBuf::from("file.txt")],
+            &restore_dest,
+            ConflictPolicy::Rename,
+            true,
+            &[],
+        )
+        .expect_err("restoring from missing snapshot root must return NotFound");
+        assert!(
+            matches!(restore_missing_root, RecoveryError::NotFound(_)),
+            "expected NotFound for missing restore root, got: {restore_missing_root:?}"
+        );
+
+        let restore_missing_sub = restore_snapshot_items(
+            &snap_root,
+            &[PathBuf::from("missing.txt")],
+            &restore_dest,
+            ConflictPolicy::Rename,
+            true,
+            &[],
+        )?;
+        assert_eq!(restore_missing_sub.failed, 1);
+        let item_err = restore_missing_sub.items[0]
+            .error
+            .as_deref()
+            .unwrap_or_default();
+        assert!(
+            item_err.contains("snapshot directory missing.txt"),
+            "expected structured snapshot directory error, got: {item_err}"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn macos_apfs_mounts_handles_crlf_and_trailing_spaces() {
+        let mount_out = "/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled)\r\n\
+                         /dev/disk5s1 on /Volumes/Work (SSD) (apfs, local, read-only)   \n";
+        let rows: Vec<_> = macos_apfs_mounts(mount_out).collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("/dev/disk3s5", "/System/Volumes/Data", false),
+                ("/dev/disk5s1", "/Volumes/Work (SSD)", true),
+            ]
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn browse_discovered_apfs_snapshot_requires_macos_without_io_not_found() {
+        let snap = parse_tmutil_output_for_volume(
+            "com.apple.TimeMachine.2026-12-03-140000.local",
+            "/System/Volumes/Data",
+        )
+        .remove(0);
+        let err = browse_discovered_snapshot(&snap, Path::new(""))
+            .expect_err("APFS browse on non-macOS must fail cleanly");
+        assert!(matches!(err, RecoveryError::Platform(_)), "got: {err:?}");
     }
 }

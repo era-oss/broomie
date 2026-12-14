@@ -377,7 +377,22 @@ pub(super) async fn execute_real_trash_snapshot_command(
             let entries =
                 tokio::task::spawn_blocking(move || -> Result<Vec<SnapshotEntry>, BroomieError> {
                     let snap = find_snapshot_by_id(&snap_id_bg)?;
-                    Ok(browse_discovered_snapshot(&snap, &rel_bg)?)
+                    match browse_discovered_snapshot(&snap, &rel_bg) {
+                        Ok(entries) => Ok(entries),
+                        Err(RecoveryError::NotFound(msg)) => {
+                            invalidate_snapshot_cache();
+                            if rel_bg.as_os_str().is_empty()
+                                && lookup_snapshot(list_snapshots_cached(true)?, &snap_id_bg)
+                                    .is_none()
+                            {
+                                return Err(BroomieError::NotFound(format!(
+                                    "snapshot `{snap_id_bg}` not found. Refresh Snapshots."
+                                )));
+                            }
+                            Err(RecoveryError::NotFound(msg).into())
+                        }
+                        Err(err) => Err(err.into()),
+                    }
                 })
                 .await
                 .map_err(|e| BroomieError::Other(format!("browse snapshot join error: {e}")))??;
@@ -415,14 +430,21 @@ pub(super) async fn execute_real_trash_snapshot_command(
                     let snap = find_snapshot_by_id(&snapshot_id)?;
 
                     let forbidden = guard_owned.recovery_forbidden_prefixes();
-                    Ok(restore_discovered_snapshot_items(
+                    match restore_discovered_snapshot_items(
                         &snap,
                         &rel_paths,
                         &dest_dir,
                         conflict_policy,
                         dry_run,
                         &forbidden,
-                    )?)
+                    ) {
+                        Ok(summary) => Ok(summary),
+                        Err(err @ RecoveryError::NotFound(_)) => {
+                            invalidate_snapshot_cache();
+                            Err(err.into())
+                        }
+                        Err(err) => Err(err.into()),
+                    }
                 },
             )
             .await

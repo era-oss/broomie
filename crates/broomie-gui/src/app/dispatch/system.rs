@@ -504,6 +504,30 @@ pub(in crate::app) fn execute_elevation_target(
                 allow_permanent_for_elevated,
             }
         }
+        ElevationTarget::UninstallApp {
+            app_identifier,
+            remnants_only,
+            mode,
+            keep_data,
+            selected_remnant_paths,
+            allow_permanent_for_elevated,
+        } => {
+            if mode != DeletionMode::DryRun {
+                s.gui.last_health_score_before_clean = s.gui.health_score().map(|h| h.score);
+            }
+            if matches!(mode, DeletionMode::Permanent | DeletionMode::Shred) {
+                s.gui.deletion_mode = DeletionMode::Trash;
+            }
+            CoreCommand::UninstallApp {
+                app_identifier,
+                remnants_only,
+                mode,
+                keep_data,
+                selected_remnant_paths,
+                credential,
+                allow_permanent_for_elevated,
+            }
+        }
         ElevationTarget::Optimize(recommendation) => CoreCommand::ApplyOptimization {
             recommendation,
             dry_run: false,
@@ -526,6 +550,16 @@ pub(in crate::app) fn execute_elevation_target(
         CoreCommand::CleanItemsElevated { .. } => {
             tr(lang, "gui.cleaner.cleaning_in_progress").to_string()
         }
+        CoreCommand::UninstallApp {
+            app_identifier,
+            selected_remnant_paths,
+            ..
+        } => tr_plural_fmt(
+            lang,
+            "gui_p.confirm_uninstall_status",
+            selected_remnant_paths.as_ref().map_or(0, Vec::len),
+            &[("app", app_identifier)],
+        ),
         CoreCommand::ApplyOptimization { recommendation, .. } => tr_fmt(
             lang,
             "gui_m.dispatch.applying_opt",

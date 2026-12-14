@@ -7,9 +7,18 @@ if [[ "${BROOMIE_SIGNING_POLICY:-}" != required ]]; then
 fi
 
 missing=()
-for var in WINDOWS_SIGN_PFX_BASE64 WINDOWS_SIGN_PASSWORD GPG_PRIVATE_KEY; do
+for var in WINDOWS_SIGN_PFX_BASE64 WINDOWS_SIGN_PASSWORD GPG_PRIVATE_KEY MINISIGN_SECRET_KEY; do
   [[ -n "${!var:-}" ]] || missing+=("$var")
 done
+if [[ -n "${BROOMIE_RELEASE_MINISIGN_PUBKEY:-}" ]]; then
+  pub_line="$(printf '%s\n' "$BROOMIE_RELEASE_MINISIGN_PUBKEY" | grep -v '^untrusted comment:' | tr -d '[:space:]' || true)"
+  if [[ ! "$pub_line" =~ ^RW[A-Za-z0-9+/=]{40,}$ ]]; then
+    echo 'error: BROOMIE_RELEASE_MINISIGN_PUBKEY must be a valid RW... Minisign public key' >&2
+    exit 1
+  fi
+elif [[ -f "crates/broomie-core/src/update_sig.rs" ]] && grep -q 'RWQf6LRCGA9i53mlYecO4I' crates/broomie-core/src/update_sig.rs; then
+  missing+=("BROOMIE_RELEASE_MINISIGN_PUBKEY")
+fi
 apple_cert() {
   [[ -n "${APPLE_CERTIFICATE_BASE64:-}" && -n "${APPLE_CERTIFICATE_PASSWORD:-}" && -n "${APPLE_SIGNING_IDENTITY:-}" ]]
 }

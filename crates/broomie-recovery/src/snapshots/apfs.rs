@@ -11,6 +11,58 @@ fn snapshot_source<'a>(table: &'a str, snapshot: &SnapshotInfo) -> Option<&'a st
     macos_apfs_mounts(table)
         .find(|(source, mount, _)| *mount == snapshot.volume && !source.contains('@'))
         .map(|(source, _, _)| source)
+        .or_else(|| {
+            // Sealed macOS SSV root mounts may report `com.apple.os.update-<hash>@/dev/diskXsYsZ on /`.
+            if snapshot.volume != "/" {
+                return None;
+            }
+            macos_apfs_mounts(table).find_map(|(source, mount, _)| {
+                if mount != "/" {
+                    return None;
+                }
+                let (prefix, dev) = source.split_once('@')?;
+                prefix.starts_with("com.apple.os.update-").then_some(dev)
+            })
+        })
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn classify_command_stderr(stderr: &str) -> std::io::ErrorKind {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("permission denied") || lower.contains("operation not permitted") {
+        std::io::ErrorKind::PermissionDenied
+    } else if lower.contains("no such file or directory")
+        || lower.contains("not found")
+        || lower.contains("does not exist")
+    {
+        std::io::ErrorKind::NotFound
+    } else {
+        std::io::ErrorKind::Other
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn mount_error(name: &str, volume: &Path, err: std::io::Error) -> RecoveryError {
+    let context = format!(
+        "could not mount APFS snapshot {name} on {}: {err}",
+        volume.display()
+    );
+    match err.kind() {
+        std::io::ErrorKind::NotFound => RecoveryError::NotFound(format!(
+            "{context}. It may have been removed by macOS; refresh Snapshots."
+        )),
+        std::io::ErrorKind::PermissionDenied => RecoveryError::PermissionDenied {
+            path: volume.to_path_buf(),
+            hint: format!(
+                "{context}. Verify Full Disk Access for Broomie and its daemon. If macOS still refuses the mount, browse the snapshot in Time Machine."
+            ),
+        },
+        kind => std::io::Error::new(
+            kind,
+            format!("{context}. Try browsing the snapshot in Time Machine."),
+        )
+        .into(),
+    }
 }
 
 fn matching_snapshot_mounts<'a>(
@@ -87,7 +139,7 @@ mod system {
         )
         .map_err(|err| match err {
             BoundedCommandError::Spawn(err) | BoundedCommandError::Wait(err) => {
-                io::Error::other(format!("{program}: {err}"))
+                io::Error::new(err.kind(), format!("{program}: {err}"))
             }
             BoundedCommandError::TimedOut => {
                 io::Error::new(ErrorKind::TimedOut, format!("{program} timed out"))
@@ -99,14 +151,7 @@ mod system {
         }
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stderr = stderr.trim();
-        let kind =
-            if stderr.contains("Permission denied") || stderr.contains("Operation not permitted") {
-                ErrorKind::PermissionDenied
-            } else if stderr.contains("No such file or directory") {
-                ErrorKind::NotFound
-            } else {
-                ErrorKind::Other
-            };
+        let kind = classify_command_stderr(stderr);
         Err(io::Error::new(
             kind,
             format!("{program} exited with {}: {stderr}", output.status),
@@ -209,29 +254,6 @@ mod system {
             if let Err(err) = fs::remove_dir(&self.parent) {
                 tracing::warn!(path = %self.parent.display(), %err, "could not remove recovery snapshot mount directory");
             }
-        }
-    }
-
-    fn mount_error(name: &str, volume: &Path, err: io::Error) -> RecoveryError {
-        let context = format!(
-            "could not mount APFS snapshot {name} on {}: {err}",
-            volume.display()
-        );
-        match err.kind() {
-            ErrorKind::NotFound => RecoveryError::NotFound(format!(
-                "{context}. It may have been removed by macOS; refresh Snapshots."
-            )),
-            ErrorKind::PermissionDenied => RecoveryError::PermissionDenied {
-                path: volume.to_path_buf(),
-                hint: format!(
-                    "{context}. Verify Full Disk Access for Broomie and its daemon. If macOS still refuses the mount, browse the snapshot in Time Machine."
-                ),
-            },
-            kind => io::Error::new(
-                kind,
-                format!("{context}. Try browsing the snapshot in Time Machine."),
-            )
-            .into(),
         }
     }
 
@@ -382,5 +404,88 @@ mod tests {
         assert!(
             matches!(result, Err(RecoveryError::NotFound(msg)) if msg.contains(DATA) && msg.contains(NAME))
         );
+    }
+
+    #[test]
+    fn apfs_sealed_ssv_root_resolves_underlying_device_not_time_machine_mount()
+    -> Result<(), RecoveryError> {
+        let tmp = tempfile::tempdir()?;
+        let view = tmp.path().join("ssv-view");
+        fs::create_dir_all(&view)?;
+        let root_snap = parse_tmutil_output_for_volume(NAME, "/").remove(0);
+        let table = format!(
+            "com.apple.os.update-6C38A1B2@/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)\n\
+             {NAME}@/dev/disk3s5 on /System/Volumes/Data (apfs, local, read-only)\n"
+        );
+        let entries = with_snapshot_mount(
+            &root_snap,
+            &table,
+            |_, _, _| false,
+            |device, volume| {
+                assert_eq!(device, "/dev/disk3s1s1");
+                assert_eq!(volume, Path::new("/"));
+                Ok(view)
+            },
+            |root| browse_snapshot_dir(root, Path::new("")),
+        )?;
+        assert!(entries.is_empty());
+
+        let tm_only_table =
+            format!("{NAME}@/dev/disk3s1s1 on / (apfs, local, read-only, nobrowse)\n");
+        let missing = with_snapshot_mount(
+            &root_snap,
+            &tm_only_table,
+            |_, _, _| false,
+            |_, _| -> Result<PathBuf, RecoveryError> { panic!("must not treat TM mount as base") },
+            |root| browse_snapshot_dir(root, Path::new("")),
+        );
+        assert!(matches!(missing, Err(RecoveryError::NotFound(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn apfs_command_stderr_and_mount_error_classify_not_found_and_permission_denied() {
+        use std::io::ErrorKind;
+
+        assert_eq!(
+            classify_command_stderr("mount_apfs: snapshot not found"),
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            classify_command_stderr(
+                "mount_apfs: volume could not be mounted: No such file or directory"
+            ),
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            classify_command_stderr("mount_apfs: Operation not permitted"),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            classify_command_stderr("mount_apfs: permission denied"),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            classify_command_stderr("mount_apfs: Resource busy"),
+            ErrorKind::Other
+        );
+
+        let nf = mount_error(
+            NAME,
+            Path::new(DATA),
+            std::io::Error::new(ErrorKind::NotFound, "no such file"),
+        );
+        assert!(matches!(nf, RecoveryError::NotFound(msg) if msg.contains(NAME)));
+
+        let pd = mount_error(
+            NAME,
+            Path::new(DATA),
+            std::io::Error::new(ErrorKind::PermissionDenied, "operation not permitted"),
+        );
+        assert!(matches!(
+            pd,
+            RecoveryError::PermissionDenied { path, hint }
+                if path == Path::new(DATA) && hint.contains("Full Disk Access")
+        ));
     }
 }

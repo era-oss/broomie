@@ -434,6 +434,8 @@ async fn real_core_backend_app_uninstall_and_hygiene_timer_uninstall_e2e()
             mode: DeletionMode::Permanent,
             keep_data: false,
             selected_remnant_paths: Some(vec![app_cache.clone()]),
+            credential: Default::default(),
+            allow_permanent_for_elevated: false,
         },
     )
     .await;
@@ -449,6 +451,8 @@ async fn real_core_backend_app_uninstall_and_hygiene_timer_uninstall_e2e()
             mode: DeletionMode::Permanent,
             keep_data: true,
             selected_remnant_paths: None,
+            credential: Default::default(),
+            allow_permanent_for_elevated: false,
         },
     )
     .await?;
@@ -474,6 +478,8 @@ async fn real_core_backend_app_uninstall_and_hygiene_timer_uninstall_e2e()
             mode: DeletionMode::Permanent,
             keep_data: false,
             selected_remnant_paths: Some(vec![app_cfg.clone()]),
+            credential: Default::default(),
+            allow_permanent_for_elevated: false,
         },
     )
     .await?;

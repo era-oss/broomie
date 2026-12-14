@@ -45,7 +45,7 @@ pub(crate) mod v14;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use mock::MockCoreBackend;
-pub use tools_optimize::parse_virustotal_file_json;
+pub use tools_optimize::{app_uninstall_item_preview, parse_virustotal_file_json};
 #[cfg(any(test, feature = "test-support"))]
 pub use v13::{is_lock_related_error_message, maybe_emit_failure_locks};
 
@@ -1051,6 +1051,8 @@ impl RealCoreBackend {
                 mode,
                 keep_data,
                 selected_remnant_paths,
+                credential,
+                allow_permanent_for_elevated,
             } => {
                 self.cmd_uninstall_app(
                     app_identifier,
@@ -1058,6 +1060,8 @@ impl RealCoreBackend {
                     mode,
                     keep_data,
                     selected_remnant_paths,
+                    credential,
+                    allow_permanent_for_elevated,
                     events,
                     cancel,
                 )

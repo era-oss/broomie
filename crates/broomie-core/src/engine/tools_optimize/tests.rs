@@ -1407,3 +1407,49 @@ SERVICE_NAME: BroomieHelper\n\
     assert_eq!(parse_windows_sc_query_state(true, sc_running), (true, true));
     assert_eq!(parse_windows_sc_query_state(false, ""), (false, false));
 }
+
+#[test]
+fn system_command_uninstall_app_wire_serde_defaults_allow_permanent_fail_closed() {
+    use crate::config::DeletionMode;
+    use crate::events::SystemCommand;
+
+    let legacy_json = r#"{
+        "UninstallApp": {
+            "app_identifier": "com.pdfeditor.pdfeditormac",
+            "remnants_only": false,
+            "mode": "Trash",
+            "keep_data": false
+        }
+    }"#;
+    let decoded: SystemCommand =
+        serde_json::from_str(legacy_json).expect("decode legacy UninstallApp");
+    assert!(matches!(
+        decoded,
+        SystemCommand::UninstallApp {
+            allow_permanent_for_elevated: false,
+            mode: DeletionMode::Trash,
+            ..
+        }
+    ));
+
+    let consented = SystemCommand::UninstallApp {
+        app_identifier: "com.pdfeditor.pdfeditormac".to_string(),
+        remnants_only: false,
+        mode: DeletionMode::Trash,
+        keep_data: false,
+        selected_remnant_paths: None,
+        credential: ElevationCredential::default(),
+        allow_permanent_for_elevated: true,
+    };
+    let wire = serde_json::to_string(&consented).expect("encode consented UninstallApp");
+    assert!(wire.contains("\"allow_permanent_for_elevated\":true"));
+    let roundtrip: SystemCommand =
+        serde_json::from_str(&wire).expect("decode consented UninstallApp");
+    assert!(matches!(
+        roundtrip,
+        SystemCommand::UninstallApp {
+            allow_permanent_for_elevated: true,
+            ..
+        }
+    ));
+}

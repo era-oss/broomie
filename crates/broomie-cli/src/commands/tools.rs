@@ -489,6 +489,8 @@ pub async fn run_uninstall(
                 mode,
                 keep_data: args.keep_data,
                 selected_remnant_paths: None,
+                credential: broomie_core::platform::ElevationCredential::NativePrompt,
+                allow_permanent_for_elevated: false,
             },
         ),
     )

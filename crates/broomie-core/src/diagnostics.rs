@@ -226,8 +226,37 @@ fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
 
 /// Stable error code for elevated destructive commands refused in Trash deletion mode.
 pub const ELEVATED_TRASH_UNSUPPORTED_ERROR_CODE: &str = "ELEVATED_TRASH_UNSUPPORTED";
+/// Stable error code for cleaner permission / TCC access failures.
+pub const CLEAN_PERMISSION_DENIED_ERROR_CODE: &str = "FS_EPERM";
 /// Stable generic error code for cleaner execution failures.
 pub const CLEAN_FAILED_ERROR_CODE: &str = "CLEAN_FAILED";
+
+fn is_macos_trash_permission_message(text: &str) -> bool {
+    let has_permission_phrase = contains_ascii_ignore_case(text, "don’t have permission")
+        || contains_ascii_ignore_case(text, "don't have permission")
+        || contains_ascii_ignore_case(text, "NSFileWriteNoPermissionError");
+    has_permission_phrase
+        && (contains_ascii_ignore_case(text, "trashItemAtURL")
+            || contains_ascii_ignore_case(text, "moved to the trash")
+            || contains_ascii_ignore_case(text, "to Trash")
+            || contains_ascii_ignore_case(text, "NSFileWriteNoPermissionError"))
+}
+
+fn is_tcc_permission_text(text: &str) -> bool {
+    text.contains("TCC")
+        || text.contains("Full Disk Access")
+        || text.contains("Operation not permitted")
+        || is_macos_trash_permission_message(text)
+}
+
+fn is_generic_permission_denied_text(text: &str) -> bool {
+    contains_ascii_ignore_case(text, "permission denied")
+        || text.contains("PermissionDenied")
+        || text.contains(CLEAN_PERMISSION_DENIED_ERROR_CODE)
+        || contains_ascii_ignore_case(text, "access is denied")
+        || text.contains("EACCES")
+        || text.contains("EPERM")
+}
 
 /// Classifies a failed clean item error string into `(DiagnosticCategory, error_code)`.
 #[must_use]
@@ -238,6 +267,16 @@ pub fn classify_clean_outcome_error(error_msg: &str) -> (DiagnosticCategory, &'s
         (
             DiagnosticCategory::Elevation,
             ELEVATED_TRASH_UNSUPPORTED_ERROR_CODE,
+        )
+    } else if is_tcc_permission_text(error_msg) {
+        (
+            DiagnosticCategory::TccPermission,
+            CLEAN_PERMISSION_DENIED_ERROR_CODE,
+        )
+    } else if is_generic_permission_denied_text(error_msg) {
+        (
+            DiagnosticCategory::Cleaner,
+            CLEAN_PERMISSION_DENIED_ERROR_CODE,
         )
     } else {
         (DiagnosticCategory::Cleaner, CLEAN_FAILED_ERROR_CODE)
@@ -272,9 +311,8 @@ pub fn infer_diagnostic_category(
     let text_has =
         |needle: &str| message.contains(needle) || detail.is_some_and(|d| d.contains(needle));
     let is_tcc_signal = os_errno == Some(1)
-        || text_has("TCC")
-        || text_has("Full Disk Access")
-        || text_has("Operation not permitted");
+        || is_tcc_permission_text(message)
+        || detail.is_some_and(is_tcc_permission_text);
 
     if let Some(code) = extract_error_code_from_detail(detail) {
         if code == ELEVATED_TRASH_UNSUPPORTED_ERROR_CODE {
@@ -4573,5 +4611,26 @@ rel=\\Users\\frank\\Docs";
                 "{label}: expected redacted marker, got `{redacted}`"
             );
         }
+    }
+
+    #[test]
+    fn macos_trash_permission_error_classifies_as_tcc_permission_fs_eperm() {
+        let err = "failed to move /Users/alice/Library/Caches/TeamViewer Host to Trash: Error during a trash operation: Unknown { description: \"While deleting '\\\"/Users/alice/Library/Caches/TeamViewer Host\\\"', trashItemAtURL failed: “TeamViewer Host” couldn’t be moved to the trash because you don’t have permission to access it.\" }";
+        assert_eq!(
+            classify_clean_outcome_error(err),
+            (
+                DiagnosticCategory::TccPermission,
+                CLEAN_PERMISSION_DENIED_ERROR_CODE
+            )
+        );
+        assert_eq!(
+            infer_diagnostic_category(
+                "broomie_gui::smart_care",
+                err,
+                Some("item_id=system.macos:cache_TeamViewer_Host_8c7c021c16657e14 outcome=Failed"),
+                None,
+            ),
+            DiagnosticCategory::TccPermission
+        );
     }
 }

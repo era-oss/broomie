@@ -725,6 +725,8 @@ fn is_checksum_name(lower: &str) -> bool {
         || lower.ends_with(".sig")
         || lower.ends_with(".asc")
         || lower.ends_with(".minisig")
+        || lower.ends_with(".cosign.bundle")
+        || lower.ends_with(".pub")
 }
 
 fn is_manifest_name(lower: &str) -> bool {
@@ -757,20 +759,27 @@ pub fn select_bundle_asset<'a>(
     })
 }
 
-/// Finds the checksum document URL for `asset_name`: exact `<asset>.sha256` / `.sha256sum`
-/// sibling first, then a release-wide manifest (`sha256.sum`, `SHA256SUMS`, ...).
+/// Finds the checksum document URL for `asset_name`: prefers any checksum document that publishes
+/// a matching `.minisig` signature (`<asset>.sha256` + `.minisig`, then manifest `sha256.sum` /
+/// `SHA256SUMS` + `.minisig`), falling back to unsigned `<asset>.sha256` or unsigned manifest.
 pub fn select_checksum_url(assets: &[ReleaseAsset], asset_name: &str) -> Option<String> {
     let exact_sha = format!("{asset_name}.sha256");
     let exact_sum = format!("{asset_name}.sha256sum");
-    assets
-        .iter()
-        .find(|a| a.name == exact_sha || a.name == exact_sum)
-        .or_else(|| {
-            assets
-                .iter()
-                .find(|a| is_manifest_name(&a.name.to_ascii_lowercase()))
-        })
-        .map(|a| a.url.clone())
+    let find_matching = |require_minisig: bool| -> Option<String> {
+        let sig_ok = |name: &str| {
+            !require_minisig || crate::update_sig::has_matching_minisig_asset(assets, name)
+        };
+        assets
+            .iter()
+            .find(|a| (a.name == exact_sha || a.name == exact_sum) && sig_ok(&a.name))
+            .or_else(|| {
+                assets
+                    .iter()
+                    .find(|a| is_manifest_name(&a.name.to_ascii_lowercase()) && sig_ok(&a.name))
+            })
+            .map(|a| a.url.clone())
+    };
+    find_matching(true).or_else(|| find_matching(false))
 }
 
 /// Builds the [`UpdateInstallPlan`] for `target`, picking the matching platform/arch asset and
@@ -836,23 +845,40 @@ pub fn plan_update_install(
                             .to_string(),
                     )
                 })?;
-            let sha = info
+            let cached_sha = info
                 .sha256_url
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    BroomieError::Other(
-                        "update check result missing `sha256_url`; refusing unverified update"
-                            .to_string(),
-                    )
-                })?;
+                .filter(|s| !s.is_empty());
+            let resolved_sha = if !info.assets.is_empty() {
+                let cached_has_sig = cached_sha.is_some_and(|u| {
+                    crate::update_sig::select_minisig_url(&info.assets, u, name).is_some()
+                });
+                if cached_has_sig {
+                    cached_sha.map(ToString::to_string)
+                } else if let Some(candidate) = select_checksum_url(&info.assets, name)
+                    && crate::update_sig::select_minisig_url(&info.assets, &candidate, name)
+                        .is_some()
+                {
+                    Some(candidate)
+                } else {
+                    cached_sha.map(ToString::to_string)
+                }
+            } else {
+                cached_sha.map(ToString::to_string)
+            };
+            let sha = resolved_sha.ok_or_else(|| {
+                BroomieError::Other(
+                    "update check result missing `sha256_url`; refusing unverified update"
+                        .to_string(),
+                )
+            })?;
             let size = info
                 .assets
                 .iter()
                 .find(|a| a.name == name)
                 .and_then(|a| a.size);
-            (name.to_string(), url.to_string(), sha.to_string(), size)
+            (name.to_string(), url.to_string(), sha, size)
         }
         UpdateMethod::MacAppBundle
         | UpdateMethod::LinuxAppImage
@@ -869,8 +895,15 @@ pub fn plan_update_install(
                     "release asset list unavailable; run a fresh update check".to_string(),
                 ));
             }
-            let asset =
-                select_bundle_asset(&info.assets, prefix, target_triple, ext).ok_or_else(|| {
+            let asset = select_bundle_asset(&info.assets, prefix, target_triple, ext)
+                .or_else(|| {
+                    (method == UpdateMethod::WindowsInstaller && package == UpdatePackage::Cli)
+                        .then(|| {
+                            select_bundle_asset(&info.assets, "broomie-gui-", target_triple, ext)
+                        })
+                        .flatten()
+                })
+                .ok_or_else(|| {
                     // A release can be missing the bundle asset (v1.2.0 shipped no `.dmg`); the
                     // user still needs a path forward, so name the release page explicitly.
                     BroomieError::Other(format!(
@@ -1405,7 +1438,7 @@ where
 
     let minisig_url = plan.minisig_url.as_deref().ok_or_else(|| {
         BroomieError::Other(format!(
-            "release v{} publishes no `SHA256SUMS.minisig` signature for `{}`; refusing unverified update",
+            "release v{} publishes no Minisign signature (`sha256.sum.minisig` / `SHA256SUMS.minisig`) for `{}`; refusing unverified update",
             req.info.latest_version, plan.asset_name
         ))
     })?;
@@ -3626,5 +3659,185 @@ mod tests {
             local_identity_lookup_hints(&adhoc, true),
             Some((None, None))
         );
+    }
+
+    #[test]
+    fn plan_selects_signed_sha256_sum_and_minisig_across_all_release_targets() {
+        let mut info = v070_release();
+        info.latest_version = "1.2.3".to_string();
+        info.assets = [
+            "broomie-cli-aarch64-apple-darwin.tar.xz",
+            "broomie-cli-aarch64-apple-darwin.tar.xz.sha256",
+            "broomie-cli-x86_64-apple-darwin.tar.xz",
+            "broomie-cli-x86_64-apple-darwin.tar.xz.sha256",
+            "broomie-cli-x86_64-unknown-linux-gnu.tar.xz",
+            "broomie-cli-x86_64-unknown-linux-gnu.tar.xz.sha256",
+            "broomie-cli-aarch64-unknown-linux-gnu.tar.xz",
+            "broomie-cli-aarch64-unknown-linux-gnu.tar.xz.sha256",
+            "broomie-cli-x86_64-pc-windows-msvc.zip",
+            "broomie-cli-x86_64-pc-windows-msvc.zip.sha256",
+            "broomie-cli-aarch64-pc-windows-msvc.zip",
+            "broomie-cli-aarch64-pc-windows-msvc.zip.sha256",
+            "broomie-gui-aarch64-apple-darwin.tar.xz",
+            "broomie-gui-aarch64-apple-darwin.tar.xz.sha256",
+            "broomie-gui-x86_64-apple-darwin.tar.xz",
+            "broomie-gui-x86_64-apple-darwin.tar.xz.sha256",
+            "broomie-gui-v1.2.3-aarch64-apple-darwin.dmg",
+            "broomie-gui-v1.2.3-aarch64-apple-darwin.dmg.sha256",
+            "broomie-gui-v1.2.3-x86_64-apple-darwin.dmg",
+            "broomie-gui-v1.2.3-x86_64-apple-darwin.dmg.sha256",
+            "broomie-gui-v1.2.3-x86_64-unknown-linux-gnu.AppImage",
+            "broomie-gui-v1.2.3-x86_64-unknown-linux-gnu.AppImage.sha256",
+            "broomie-gui-v1.2.3-aarch64-unknown-linux-gnu.AppImage",
+            "broomie-gui-v1.2.3-aarch64-unknown-linux-gnu.AppImage.sha256",
+            "broomie-gui-x86_64-unknown-linux-gnu.tar.xz",
+            "broomie-gui-x86_64-unknown-linux-gnu.tar.xz.sha256",
+            "broomie-gui-aarch64-unknown-linux-gnu.tar.xz",
+            "broomie-gui-aarch64-unknown-linux-gnu.tar.xz.sha256",
+            "broomie-gui-x86_64-pc-windows-msvc.zip",
+            "broomie-gui-x86_64-pc-windows-msvc.zip.sha256",
+            "broomie-gui-aarch64-pc-windows-msvc.zip",
+            "broomie-gui-aarch64-pc-windows-msvc.zip.sha256",
+            "broomie-gui-x86_64-pc-windows-msvc.msi",
+            "broomie-gui-x86_64-pc-windows-msvc.msi.sha256",
+            "broomie-gui-aarch64-pc-windows-msvc.msi",
+            "broomie-gui-aarch64-pc-windows-msvc.msi.sha256",
+            "sha256.sum",
+            "sha256.sum.minisig",
+            "broomie-release-signing-key.minisign.pub",
+        ]
+        .iter()
+        .map(|n| asset(n))
+        .collect();
+
+        let bundle = UpdateInstallTarget::MacAppBundle {
+            bundle: PathBuf::from("/Applications/Broomie.app"),
+            exe_name: "broomie-gui".to_string(),
+        };
+        let appimage = UpdateInstallTarget::LinuxAppImage {
+            appimage: PathBuf::from("/home/u/Broomie.AppImage"),
+        };
+        let msi = UpdateInstallTarget::WindowsInstaller {
+            exe: PathBuf::from(r"C:\Program Files\broomie-gui\bin\broomie-gui.exe"),
+        };
+        let standalone = UpdateInstallTarget::StandaloneBinary {
+            exe: PathBuf::from("/usr/local/bin/broomie"),
+        };
+
+        let cases: Vec<(&UpdateInstallTarget, &str, UpdatePackage, &str)> = vec![
+            (
+                &bundle,
+                "aarch64-apple-darwin",
+                UpdatePackage::Gui,
+                "broomie-gui-v1.2.3-aarch64-apple-darwin.dmg",
+            ),
+            (
+                &bundle,
+                "x86_64-apple-darwin",
+                UpdatePackage::Gui,
+                "broomie-gui-v1.2.3-x86_64-apple-darwin.dmg",
+            ),
+            (
+                &appimage,
+                "x86_64-unknown-linux-gnu",
+                UpdatePackage::Gui,
+                "broomie-gui-v1.2.3-x86_64-unknown-linux-gnu.AppImage",
+            ),
+            (
+                &appimage,
+                "aarch64-unknown-linux-gnu",
+                UpdatePackage::Gui,
+                "broomie-gui-v1.2.3-aarch64-unknown-linux-gnu.AppImage",
+            ),
+            (
+                &msi,
+                "x86_64-pc-windows-msvc",
+                UpdatePackage::Gui,
+                "broomie-gui-x86_64-pc-windows-msvc.msi",
+            ),
+            (
+                &msi,
+                "aarch64-pc-windows-msvc",
+                UpdatePackage::Gui,
+                "broomie-gui-aarch64-pc-windows-msvc.msi",
+            ),
+            (
+                &msi,
+                "aarch64-pc-windows-msvc",
+                UpdatePackage::Cli,
+                "broomie-gui-aarch64-pc-windows-msvc.msi",
+            ),
+            (
+                &standalone,
+                "x86_64-unknown-linux-gnu",
+                UpdatePackage::Cli,
+                "broomie-cli-x86_64-unknown-linux-gnu.tar.xz",
+            ),
+            (
+                &standalone,
+                "aarch64-pc-windows-msvc",
+                UpdatePackage::Cli,
+                "broomie-cli-aarch64-pc-windows-msvc.zip",
+            ),
+        ];
+
+        for (target, triple, pkg, expected_asset) in cases {
+            let mut per_case = info.clone();
+            if matches!(target, UpdateInstallTarget::StandaloneBinary { .. }) {
+                let archive_name = if triple.contains("windows") {
+                    format!("broomie-cli-{triple}.zip")
+                } else {
+                    format!("broomie-cli-{triple}.tar.xz")
+                };
+                per_case.asset_name = Some(archive_name.clone());
+                per_case.asset_url = Some(asset(&archive_name).url);
+                // Even if a stale cache stored an unsigned `.sha256`, plan upgrades to `sha256.sum`.
+                per_case.sha256_url = Some(asset(&format!("{archive_name}.sha256")).url);
+            }
+            let plan = plan_update_install(&per_case, target, triple, pkg).expect("plan");
+            assert_eq!(plan.asset_name, expected_asset);
+            assert!(
+                plan.sha256_url.ends_with("/sha256.sum"),
+                "expected sha256.sum for {expected_asset}, got {}",
+                plan.sha256_url
+            );
+            assert!(
+                plan.minisig_url
+                    .as_deref()
+                    .is_some_and(|u| u.ends_with("/sha256.sum.minisig")),
+                "expected sha256.sum.minisig for {expected_asset}, got {:?}",
+                plan.minisig_url
+            );
+        }
+
+        // Without `sha256.sum.minisig` (like v1.2.2), MacAppBundle has `minisig_url = None` and
+        // `run_self_update_with_options` refuses fail-closed before touching the app bundle.
+        let mut unsigned = info;
+        unsigned.assets.retain(|a| !a.name.ends_with(".minisig"));
+        let unsigned_plan = plan_update_install(
+            &unsigned,
+            &bundle,
+            "aarch64-apple-darwin",
+            UpdatePackage::Gui,
+        )
+        .expect("unsigned plan");
+        assert!(unsigned_plan.minisig_url.is_none());
+
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let err = run_self_update_with_options(
+            &SelfUpdateRequest {
+                info: &unsigned,
+                target: &bundle,
+                package: UpdatePackage::Gui,
+                target_triple: "aarch64-apple-darwin",
+                staging_root: &tmp.path().join("staging"),
+            },
+            &mut |_| {},
+            &CancellationToken::new(),
+            None,
+            || panic!("pre_swap_hook must never run without minisig"),
+        )
+        .expect_err("unsigned DMG update must fail closed");
+        assert!(err.to_string().contains("SHA256SUMS.minisig"), "{err}");
     }
 }

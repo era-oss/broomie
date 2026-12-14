@@ -1,14 +1,17 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::Metadata;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering as AtomicOrdering};
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use rayon::prelude::*;
+use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::AnalyzerError;
+use crate::space_lens::{ExtensionBreakdownEntry, FileVisualCategory};
 
 use super::policy::{
     FirmlinkWalkPolicy, is_virtual_pseudo_fs_root, is_windows_reparse_point_metadata,
@@ -454,6 +457,40 @@ pub(super) fn finalize_shared_candidates_into_tree(
 /// typical scans untouched.
 pub const MAX_IPC_DISK_TREE_NODES: usize = 32_000;
 
+/// Maximum serialized JSON byte budget for a `DiskTreeNode` payload sent over daemon IPC (32 MiB,
+/// leaving ample headroom below the 64 MiB `MAX_DAEMON_FRAME_BYTES` frame limit).
+pub const MAX_IPC_DISK_TREE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum number of `provenance_by_path` entries retained in `DiskTreeScanExtras` for daemon IPC.
+pub const MAX_IPC_PROVENANCE_ENTRIES: usize = 32_000;
+
+/// Maximum number of extension histogram entries retained per basis in `DiskTreeScanExtras` for
+/// daemon IPC; any long tail is folded into `"(other)"`.
+pub const MAX_IPC_EXTENSION_ENTRIES: usize = 1_024;
+
+/// Maximum serialized JSON byte budget for a `DiskTreeScanExtras` payload sent over daemon IPC
+/// (16 MiB, well below the 64 MiB `MAX_DAEMON_FRAME_BYTES` frame limit).
+pub const MAX_IPC_DISK_EXTRAS_BYTES: usize = 16 * 1024 * 1024;
+
+struct JsonByteCounter(usize);
+
+impl Write for JsonByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialized_json_bytes<T: Serialize>(value: &T) -> Option<usize> {
+    let mut counter = JsonByteCounter(0);
+    serde_json::to_writer(&mut counter, value).ok()?;
+    Some(counter.0)
+}
+
 /// Counts the total number of nodes in `tree` iteratively.
 #[must_use]
 pub fn count_disk_tree_nodes(tree: &DiskTreeNode) -> usize {
@@ -584,6 +621,283 @@ pub fn compact_disk_tree_for_ipc(tree: &mut DiskTreeNode, max_nodes: usize) -> b
     }
 
     true
+}
+
+/// Compacts `tree` to satisfy both the `max_nodes` node budget and the `max_json_bytes` serialized
+/// JSON byte budget, guaranteeing `DiskTreeReady` stays well below daemon IPC frame limits even on
+/// trees with extremely deep or long paths.
+///
+/// Returns `true` if `tree` was modified.
+pub fn compact_disk_tree_for_ipc_within_bytes(
+    tree: &mut DiskTreeNode,
+    max_nodes: usize,
+    max_json_bytes: usize,
+) -> bool {
+    let mut changed = compact_disk_tree_for_ipc(tree, max_nodes);
+    let Some(mut json_bytes) = serialized_json_bytes(tree) else {
+        return changed;
+    };
+    while json_bytes > max_json_bytes {
+        let current_nodes = count_disk_tree_nodes(tree);
+        if current_nodes <= 1 {
+            break;
+        }
+        let scaled = ((current_nodes as u128 * max_json_bytes as u128)
+            / (json_bytes.max(1) as u128)) as usize;
+        let next_budget = (scaled * 9 / 10)
+            .min(current_nodes.saturating_sub(1))
+            .max(1);
+        if compact_disk_tree_for_ipc(tree, next_budget) {
+            changed = true;
+        } else {
+            break;
+        }
+        let Some(next_bytes) = serialized_json_bytes(tree) else {
+            break;
+        };
+        json_bytes = next_bytes;
+    }
+    changed
+}
+
+fn compact_extension_breakdown(
+    entries: &mut Vec<ExtensionBreakdownEntry>,
+    max_entries: usize,
+) -> bool {
+    if max_entries == 0 {
+        if entries.is_empty() {
+            return false;
+        }
+        entries.clear();
+        return true;
+    }
+    if entries.len() <= max_entries {
+        return false;
+    }
+    let keep = max_entries.saturating_sub(1);
+    let tail = entries.split_off(keep);
+    let mut other_files = 0u64;
+    let mut other_bytes = 0u64;
+    let mut other_ratio = 0.0f32;
+    for item in tail {
+        other_files = other_files.saturating_add(item.file_count);
+        other_bytes = other_bytes.saturating_add(item.total_bytes);
+        other_ratio += item.ratio;
+    }
+    if other_files > 0 || other_bytes > 0 {
+        if let Some(existing) = entries.iter_mut().find(|e| e.extension == "(other)") {
+            existing.file_count = existing.file_count.saturating_add(other_files);
+            existing.total_bytes = existing.total_bytes.saturating_add(other_bytes);
+            existing.ratio += other_ratio;
+        } else {
+            entries.push(ExtensionBreakdownEntry {
+                extension: "(other)".to_string(),
+                category: FileVisualCategory::Other,
+                file_count: other_files,
+                total_bytes: other_bytes,
+                ratio: other_ratio,
+            });
+        }
+        entries.sort_by(|a, b| {
+            b.total_bytes
+                .cmp(&a.total_bytes)
+                .then_with(|| b.file_count.cmp(&a.file_count))
+                .then_with(|| a.extension.cmp(&b.extension))
+        });
+    }
+    true
+}
+
+fn trim_provenance_map_to_limit(
+    tree: &DiskTreeNode,
+    extras: &mut DiskTreeScanExtras,
+    limit: usize,
+) -> bool {
+    if extras.provenance_by_path.len() <= limit {
+        return false;
+    }
+    if limit == 0 {
+        extras.provenance_by_path.clear();
+        return true;
+    }
+
+    let mut old = std::mem::take(&mut extras.provenance_by_path);
+    let mut kept = BTreeMap::new();
+
+    for path in &extras.unreadable_paths {
+        if kept.len() >= limit {
+            break;
+        }
+        if let Some((k, v)) = old.remove_entry(path) {
+            kept.insert(k, v);
+        }
+    }
+    for entry in extras
+        .precompacted_allocated_flat
+        .iter()
+        .chain(extras.precompacted_apparent_flat.iter())
+    {
+        if kept.len() >= limit {
+            break;
+        }
+        if let Some((k, v)) = old.remove_entry(&entry.path) {
+            kept.insert(k, v);
+        }
+    }
+
+    if kept.len() < limit {
+        let mut queue = VecDeque::new();
+        queue.push_back(tree);
+        while let Some(node) = queue.pop_front() {
+            if kept.len() >= limit {
+                break;
+            }
+            if let Some((k, v)) = old.remove_entry(&node.path) {
+                kept.insert(k, v);
+            }
+            for child in &node.children {
+                queue.push_back(child);
+            }
+        }
+    }
+
+    extras.provenance_by_path = kept;
+    true
+}
+
+/// Prunes and bounds `extras` for daemon IPC so `DiskTreeExtrasReady` cannot exceed the daemon
+/// frame limit even on filesystems with hundreds of thousands of hardlinks, sparse files,
+/// unreadable directories, or unique file extensions.
+///
+/// Retains all provenance entries whose paths are still reachable in the compacted `tree`,
+/// `precompacted_*_flat`, or `unreadable_paths`, folds tail extensions beyond `max_extensions`
+/// into `"(other)"` while preserving exact totals, and enforces `max_json_bytes`.
+///
+/// Returns `true` if `extras` was modified.
+pub fn compact_disk_extras_for_ipc(
+    tree: &DiskTreeNode,
+    extras: &mut DiskTreeScanExtras,
+    max_provenance_entries: usize,
+    max_extensions: usize,
+    max_json_bytes: usize,
+) -> bool {
+    let mut changed = false;
+
+    if !extras.provenance_by_path.is_empty() {
+        let raw_map = std::mem::take(&mut extras.provenance_by_path);
+        let before_len = raw_map.len();
+        let mut retained_paths: HashSet<&Path> = HashSet::new();
+        let mut stack = vec![tree];
+        while let Some(node) = stack.pop() {
+            retained_paths.insert(node.path.as_path());
+            for child in &node.children {
+                stack.push(child);
+            }
+        }
+        for entry in &extras.precompacted_allocated_flat {
+            retained_paths.insert(entry.path.as_path());
+        }
+        for entry in &extras.precompacted_apparent_flat {
+            retained_paths.insert(entry.path.as_path());
+        }
+        for path in &extras.unreadable_paths {
+            retained_paths.insert(path.as_path());
+        }
+
+        let mut filtered = BTreeMap::new();
+        for (path, flags) in raw_map {
+            if retained_paths.contains(path.as_path()) {
+                filtered.insert(path, flags);
+            }
+        }
+        if filtered.len() != before_len {
+            changed = true;
+        }
+        extras.provenance_by_path = filtered;
+
+        if trim_provenance_map_to_limit(tree, extras, max_provenance_entries) {
+            changed = true;
+        }
+    }
+
+    if compact_extension_breakdown(&mut extras.precompacted_extensions, max_extensions) {
+        changed = true;
+    }
+    if compact_extension_breakdown(&mut extras.precompacted_apparent_extensions, max_extensions) {
+        changed = true;
+    }
+
+    let Some(mut json_bytes) = serialized_json_bytes(extras) else {
+        return changed;
+    };
+    while json_bytes > max_json_bytes {
+        let mut shrunk = false;
+        if !extras.provenance_by_path.is_empty() {
+            let next_cap = if extras.provenance_by_path.len() <= 1 {
+                0
+            } else {
+                extras.provenance_by_path.len() / 2
+            };
+            if trim_provenance_map_to_limit(tree, extras, next_cap) {
+                changed = true;
+                shrunk = true;
+            }
+        } else {
+            if extras.precompacted_allocated_flat.len() > 1 {
+                let half = extras.precompacted_allocated_flat.len() / 2;
+                extras.precompacted_allocated_flat.truncate(half);
+                changed = true;
+                shrunk = true;
+            } else if !extras.precompacted_allocated_flat.is_empty() {
+                extras.precompacted_allocated_flat.clear();
+                changed = true;
+                shrunk = true;
+            }
+            if extras.precompacted_apparent_flat.len() > 1 {
+                let half = extras.precompacted_apparent_flat.len() / 2;
+                extras.precompacted_apparent_flat.truncate(half);
+                changed = true;
+                shrunk = true;
+            } else if !extras.precompacted_apparent_flat.is_empty() {
+                extras.precompacted_apparent_flat.clear();
+                changed = true;
+                shrunk = true;
+            }
+            if extras.unreadable_paths.len() > 1 {
+                let half = extras.unreadable_paths.len() / 2;
+                extras.unreadable_paths.truncate(half);
+                changed = true;
+                shrunk = true;
+            } else if !extras.unreadable_paths.is_empty() {
+                extras.unreadable_paths.clear();
+                changed = true;
+                shrunk = true;
+            }
+            if extras.precompacted_extensions.len() > 16 {
+                let half = extras.precompacted_extensions.len() / 2;
+                if compact_extension_breakdown(&mut extras.precompacted_extensions, half) {
+                    changed = true;
+                    shrunk = true;
+                }
+            }
+            if extras.precompacted_apparent_extensions.len() > 16 {
+                let half = extras.precompacted_apparent_extensions.len() / 2;
+                if compact_extension_breakdown(&mut extras.precompacted_apparent_extensions, half) {
+                    changed = true;
+                    shrunk = true;
+                }
+            }
+        }
+        if !shrunk {
+            break;
+        }
+        let Some(next_bytes) = serialized_json_bytes(extras) else {
+            break;
+        };
+        json_bytes = next_bytes;
+    }
+
+    changed
 }
 
 #[allow(clippy::too_many_arguments)]

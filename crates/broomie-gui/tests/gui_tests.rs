@@ -804,6 +804,8 @@ async fn disk_refresh_populates_hidden_space_insights_and_uninstall_refs_emit_to
                 mode: DeletionMode::DryRun,
                 keep_data: false,
                 selected_remnant_paths: None,
+                credential: broomie_core::platform::ElevationCredential::NativePrompt,
+                allow_permanent_for_elevated: false,
             },
         )
         .await
@@ -7431,11 +7433,14 @@ fn headless_uninstall_system_app_warning_and_leftover_review_modal() {
         source: AppSource::MacAppBundle,
         icon_path: None,
     };
+    let brave_temp = tempfile::tempdir().unwrap();
+    let brave_bundle = brave_temp.path().join("Applications/Brave Browser.app");
+    std::fs::create_dir_all(brave_bundle.join("Contents/MacOS")).unwrap();
     let brave = InstalledApp {
         name: "Brave Browser".to_string(),
         identifier: "com.brave.Browser".to_string(),
         version: Some("1.75.0".to_string()),
-        install_path: Some(PathBuf::from("/Applications/Brave Browser.app")),
+        install_path: Some(brave_bundle),
         estimated_size_bytes: Some(250 * 1024 * 1024),
         installed_at: None,
         source: AppSource::MacAppBundle,

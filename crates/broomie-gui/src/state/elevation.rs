@@ -1,10 +1,11 @@
 use broomie_core::cleaners::CleanItem;
 use broomie_core::platform::{
-    ElevationPassword, ElevationPlan, ElevationTool, OsKind, PrivilegeLevel,
+    ElevationPassword, ElevationPlan, ElevationTool, OsKind, PrivilegeLevel, StandardPaths,
 };
 use broomie_core::{
     AutoStartMode, CoreBackend, ElevationPreference, Language, OptimizationAction,
-    OptimizationRecommendation, ThemeKind, load_logs_cleared_after,
+    OptimizationRecommendation, ThemeKind, app_uninstall_item_preview, clean_item_from_remnant,
+    load_logs_cleared_after,
 };
 use broomie_i18n::tr;
 
@@ -200,13 +201,87 @@ impl GuiState {
         }
     }
 
+    fn uninstall_app_item_for_identifier(&self, app_identifier: &str) -> Option<CleanItem> {
+        let app = self
+            .uninstall_review
+            .as_ref()
+            .map(|r| &r.app)
+            .filter(|a| {
+                a.identifier.eq_ignore_ascii_case(app_identifier)
+                    || a.name.eq_ignore_ascii_case(app_identifier)
+            })
+            .or_else(|| {
+                self.installed_apps.iter().find(|a| {
+                    a.identifier.eq_ignore_ascii_case(app_identifier)
+                        || a.name.eq_ignore_ascii_case(app_identifier)
+                })
+            })?;
+        let home = if self.disk_root.as_os_str().is_empty() {
+            std::env::temp_dir()
+        } else {
+            self.disk_root.clone()
+        };
+        let paths = StandardPaths::for_home(home);
+        app_uninstall_item_preview(app, &self.profile, &paths)
+    }
+
+    /// Builds the preview [`CleanItem`] batch (selected remnants + app bundle/package) for an
+    /// active or pending [`GuiConfirmAction::UninstallApp`].
+    pub fn uninstall_preview_items_for_action(&self, action: &GuiConfirmAction) -> Vec<CleanItem> {
+        let GuiConfirmAction::UninstallApp {
+            app_identifier,
+            remnants_only,
+            ..
+        } = action
+        else {
+            return Vec::new();
+        };
+        let mut items: Vec<CleanItem> = if let Some(review) = &self.uninstall_review {
+            review
+                .leftovers
+                .iter()
+                .filter(|c| c.selected)
+                .map(|c| clean_item_from_remnant(&c.remnant))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !*remnants_only
+            && let Some(app_item) = self.uninstall_app_item_for_identifier(app_identifier)
+        {
+            items.push(app_item);
+        }
+        items
+    }
+
+    /// Returns `true` when `action` (including elevated `.app`/package uninstalls) requires
+    /// administrator elevation under the current [`PlatformProfile`].
+    pub fn confirm_action_requires_elevation(&self, action: &GuiConfirmAction) -> bool {
+        if action.requires_elevation(&self.profile, &self.slim_candidates) {
+            return true;
+        }
+        if self.profile.privilege != PrivilegeLevel::User {
+            return false;
+        }
+        if let GuiConfirmAction::UninstallApp {
+            app_identifier,
+            remnants_only: false,
+            mode,
+            ..
+        } = action
+            && *mode != DeletionMode::DryRun
+        {
+            return self
+                .uninstall_app_item_for_identifier(app_identifier)
+                .is_some_and(|item| item.requires_elevation.is_some());
+        }
+        false
+    }
+
     /// Returns the subtle status badge shown in the Confirm Modal for elevated actions.
     pub fn confirm_modal_elevation_badge(&self) -> Option<(GuiToastLevel, &'static str)> {
         let modal = self.confirm_modal.as_ref()?;
-        if !modal
-            .action
-            .requires_elevation(&self.profile, &self.slim_candidates)
-        {
+        if !self.confirm_action_requires_elevation(&modal.action) {
             return None;
         }
         Some(self.elevation_badge_for_authenticated_op())
@@ -236,11 +311,57 @@ impl GuiState {
         action: &GuiConfirmAction,
     ) -> Option<GuiElevationPrompt> {
         if self.profile.privilege != PrivilegeLevel::User
-            || !action.requires_elevation(&self.profile, &self.slim_candidates)
+            || !self.confirm_action_requires_elevation(action)
         {
             return None;
         }
         match action {
+            GuiConfirmAction::UninstallApp {
+                app_identifier,
+                remnants_only,
+                mode,
+                keep_data,
+            } => {
+                if *mode == DeletionMode::DryRun || *remnants_only {
+                    return None;
+                }
+                let items = self.uninstall_preview_items_for_action(action);
+                let elevated_items: Vec<(CleanItem, ElevationPlan)> = items
+                    .iter()
+                    .filter_map(|item| {
+                        item.requires_elevation
+                            .as_ref()
+                            .map(|plan| (item.clone(), plan.clone()))
+                    })
+                    .collect();
+                if elevated_items.is_empty() {
+                    return None;
+                }
+                let selected_remnant_paths =
+                    self.uninstall_review.as_ref().map(|r| r.selected_paths());
+                let password_supported = self.profile.supports_password_elevation()
+                    && elevated_items
+                        .iter()
+                        .all(|(_, plan)| plan.sudo_stdin_command().is_some());
+                Some(GuiElevationPrompt {
+                    target: ElevationTarget::UninstallApp {
+                        app_identifier: app_identifier.clone(),
+                        remnants_only: *remnants_only,
+                        mode: *mode,
+                        keep_data: *keep_data,
+                        selected_remnant_paths,
+                        allow_permanent_for_elevated: *mode == DeletionMode::Trash,
+                    },
+                    items,
+                    elevated_items,
+                    optimization: None,
+                    mode: Some(*mode),
+                    password_supported,
+                    error: None,
+                    attempts: 0,
+                    submitting: false,
+                })
+            }
             GuiConfirmAction::CleanItems { items, mode, .. }
             | GuiConfirmAction::CleanGitWorktrees { items, mode, .. }
             | GuiConfirmAction::CleanMediaDuplicates { items, mode }

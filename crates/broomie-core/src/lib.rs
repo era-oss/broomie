@@ -104,7 +104,7 @@ pub use diagnostics::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use engine::MockCoreBackend;
-pub use engine::{RealCoreBackend, parse_virustotal_file_json};
+pub use engine::{RealCoreBackend, app_uninstall_item_preview, parse_virustotal_file_json};
 pub use error::{BroomieError, SafetyError, is_daemon_busy_error_message};
 pub use events::{
     AccessClass, AgentFlightSessionSummary, AiModelsVramReport, BackendMode, BackendRuntimeInfo,

@@ -2408,6 +2408,81 @@ impl ProtectedScanContext {
     }
 }
 
+/// Safe directory measurement result including whether unprivileged removal requires elevation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SafeDirMeasure {
+    pub bytes: u64,
+    pub files: u64,
+    pub requires_elevation: bool,
+}
+
+#[cfg(unix)]
+fn unix_parent_unwritable_for_uid(path: &Path, child_meta: &std::fs::Metadata, euid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return false;
+    };
+    let Ok(parent_meta) = std::fs::symlink_metadata(parent) else {
+        return false;
+    };
+    let is_real_euid = nix::unistd::geteuid().as_raw() == euid;
+    if is_real_euid {
+        if nix::unistd::access(
+            parent,
+            nix::unistd::AccessFlags::W_OK | nix::unistd::AccessFlags::X_OK,
+        )
+        .is_err()
+        {
+            return true;
+        }
+    } else if parent_meta.uid() != euid && (parent_meta.mode() & 0o002) == 0 {
+        return true;
+    }
+    // Sticky bit (`S_ISVTX`): only the file owner or directory owner may unlink.
+    let sticky = (parent_meta.mode() & 0o1000) != 0;
+    sticky && parent_meta.uid() != euid && child_meta.uid() != euid
+}
+
+#[cfg(target_os = "macos")]
+fn macos_immutable_flags(meta: &std::fs::Metadata) -> (bool, bool) {
+    use std::os::macos::fs::MetadataExt;
+    const UF_IMMUTABLE_FLAG: u32 = 0x0000_0002;
+    const SF_IMMUTABLE_FLAG: u32 = 0x0002_0000;
+    let flags = meta.st_flags();
+    (
+        (flags & UF_IMMUTABLE_FLAG) != 0,
+        (flags & SF_IMMUTABLE_FLAG) != 0,
+    )
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn macos_immutable_flags(_meta: &std::fs::Metadata) -> (bool, bool) {
+    (false, false)
+}
+
+/// Checks whether cleaning `path` as an unprivileged user requires elevation (foreign UID owner,
+/// unwritable parent, or macOS immutable flags) without walking descendants.
+#[cfg(unix)]
+pub(crate) fn path_requires_elevation_for_uid(path: &Path, euid: u32) -> Result<bool, ()> {
+    use std::os::unix::fs::MetadataExt;
+
+    if euid == 0 {
+        return Ok(false);
+    }
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return Ok(false);
+    };
+    let (uf_imm, sf_imm) = macos_immutable_flags(&meta);
+    if sf_imm {
+        return Err(());
+    }
+    if meta.uid() != euid || uf_imm || unix_parent_unwritable_for_uid(path, &meta, euid) {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 /// Single-pass non-following measurement for an unowned cache/temp entry that verifies it
 /// contains no sockets, FIFOs, device nodes, protected credentials/env/VCS entries, protected
 /// cleaner targets, or symlinks resolving into protected paths.
@@ -2419,7 +2494,24 @@ pub(crate) fn measure_dir_if_safe_for_clean(
     ctx: &ProtectedScanContext,
     cancel: &CancellationToken,
 ) -> Result<Option<(u64, u64)>, CleanerError> {
-    measure_dir_if_safe_for_clean_with_progress(path, ctx, cancel, |_, _| {})
+    Ok(
+        measure_dir_if_safe_for_clean_with_ownership(path, ctx, cancel)?
+            .map(|m| (m.bytes, m.files)),
+    )
+}
+
+/// Variant of [`measure_dir_if_safe_for_clean`] that also reports whether unprivileged removal
+/// requires administrator elevation (foreign-owned entry/descendant or unwritable parent).
+pub(crate) fn measure_dir_if_safe_for_clean_with_ownership(
+    path: &Path,
+    ctx: &ProtectedScanContext,
+    cancel: &CancellationToken,
+) -> Result<Option<SafeDirMeasure>, CleanerError> {
+    #[cfg(unix)]
+    let euid = Some(nix::unistd::geteuid().as_raw());
+    #[cfg(not(unix))]
+    let euid = None;
+    measure_dir_if_safe_for_clean_inner(path, ctx, cancel, euid, |_, _| {})
 }
 
 /// Streaming variant of [`measure_dir_if_safe_for_clean`] invoking `on_chunk(delta_files, delta_bytes)`
@@ -2428,8 +2520,28 @@ pub(crate) fn measure_dir_if_safe_for_clean_with_progress<F>(
     path: &Path,
     ctx: &ProtectedScanContext,
     cancel: &CancellationToken,
-    mut on_chunk: F,
+    on_chunk: F,
 ) -> Result<Option<(u64, u64)>, CleanerError>
+where
+    F: FnMut(u64, u64),
+{
+    #[cfg(unix)]
+    let euid = Some(nix::unistd::geteuid().as_raw());
+    #[cfg(not(unix))]
+    let euid = None;
+    Ok(
+        measure_dir_if_safe_for_clean_inner(path, ctx, cancel, euid, on_chunk)?
+            .map(|m| (m.bytes, m.files)),
+    )
+}
+
+pub(crate) fn measure_dir_if_safe_for_clean_inner<F>(
+    path: &Path,
+    ctx: &ProtectedScanContext,
+    cancel: &CancellationToken,
+    effective_uid: Option<u32>,
+    mut on_chunk: F,
+) -> Result<Option<SafeDirMeasure>, CleanerError>
 where
     F: FnMut(u64, u64),
 {
@@ -2450,6 +2562,19 @@ where
         return Ok(None);
     }
     #[cfg(unix)]
+    let mut requires_elevation = match effective_uid {
+        Some(uid) => match path_requires_elevation_for_uid(path, uid) {
+            Ok(elev) => elev,
+            Err(()) => return Ok(None),
+        },
+        None => false,
+    };
+    #[cfg(not(unix))]
+    let requires_elevation = {
+        let _ = effective_uid;
+        false
+    };
+    #[cfg(unix)]
     {
         use std::os::unix::fs::FileTypeExt;
         let root_ft = meta.file_type();
@@ -2468,11 +2593,19 @@ where
     }
     if !meta.is_dir() {
         if !meta.is_file() {
-            return Ok(Some((0, 0)));
+            return Ok(Some(SafeDirMeasure {
+                bytes: 0,
+                files: 0,
+                requires_elevation,
+            }));
         }
         let allocated = allocated_regular_file_bytes(path, &meta);
         on_chunk(1, allocated);
-        return Ok(Some((allocated, 1)));
+        return Ok(Some(SafeDirMeasure {
+            bytes: allocated,
+            files: 1,
+            requires_elevation,
+        }));
     }
 
     #[cfg(unix)]
@@ -2537,6 +2670,19 @@ where
             }
             let ft = entry.file_type();
             let entry_meta = entry.metadata().ok();
+            #[cfg(unix)]
+            if let (Some(uid), Some(m)) = (effective_uid, entry_meta.as_ref())
+                && uid != 0
+            {
+                use std::os::unix::fs::MetadataExt;
+                let (uf_imm, sf_imm) = macos_immutable_flags(m);
+                if sf_imm {
+                    return Ok(None);
+                }
+                if m.uid() != uid || uf_imm {
+                    requires_elevation = true;
+                }
+            }
             let entry_is_reparse =
                 entry_meta.as_ref().is_some_and(is_symlink_or_reparse_point) || ft.is_symlink();
             #[cfg(unix)]
@@ -2642,7 +2788,11 @@ where
             reported_bytes = reported_bytes.max(total_bytes);
         }
 
-        Ok(Some((total_bytes, file_count)))
+        Ok(Some(SafeDirMeasure {
+            bytes: total_bytes,
+            files: file_count,
+            requires_elevation,
+        }))
     })
 }
 
@@ -4291,6 +4441,66 @@ mod tests {
         assert!(
             !saw_timeout_or_warn.load(Ordering::SeqCst),
             "jwalk must never emit busy timeout or warn/error events under global rayon saturation"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn measure_dir_if_safe_for_clean_inner_flags_foreign_uid_and_unwritable_parent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        let writable_dir = home.join("Library/Caches/NormalApp");
+        let locked_parent = home.join("Library/Caches/LockedParent");
+        let child_cache = locked_parent.join("TeamViewer Host");
+        std::fs::create_dir_all(&writable_dir).expect("mkdir writable");
+        std::fs::create_dir_all(&child_cache).expect("mkdir child_cache");
+        std::fs::write(writable_dir.join("ok.bin"), vec![1u8; 512]).expect("write ok.bin");
+        std::fs::write(child_cache.join("tv.bin"), vec![2u8; 1024]).expect("write tv.bin");
+
+        let paths = broomie_platform::StandardPaths::for_home(home);
+        let ctx = ProtectedScanContext::for_paths(&paths);
+        let cancel = CancellationToken::new();
+        let uid = nix::unistd::geteuid().as_raw();
+        if uid == 0 {
+            return;
+        }
+
+        let writable_same =
+            measure_dir_if_safe_for_clean_inner(&writable_dir, &ctx, &cancel, Some(uid), |_, _| {})
+                .expect("measure writable same uid")
+                .expect("safe dir");
+        assert!(!writable_same.requires_elevation);
+        assert_eq!(writable_same.files, 1);
+
+        let foreign_uid = uid.wrapping_add(1);
+        let foreign_owned = measure_dir_if_safe_for_clean_inner(
+            &writable_dir,
+            &ctx,
+            &cancel,
+            Some(foreign_uid),
+            |_, _| {},
+        )
+        .expect("measure foreign uid")
+        .expect("safe dir");
+        assert!(
+            foreign_owned.requires_elevation,
+            "foreign UID target must set requires_elevation=true"
+        );
+
+        std::fs::set_permissions(&locked_parent, std::fs::Permissions::from_mode(0o555))
+            .expect("chmod 0o555");
+        let unwritable_parent =
+            measure_dir_if_safe_for_clean_inner(&child_cache, &ctx, &cancel, Some(uid), |_, _| {})
+                .expect("measure unwritable parent");
+        std::fs::set_permissions(&locked_parent, std::fs::Permissions::from_mode(0o755))
+            .expect("restore chmod 0o755");
+
+        let unwritable_parent = unwritable_parent.expect("safe dir under unwritable parent");
+        assert!(
+            unwritable_parent.requires_elevation,
+            "entry inside 0o555 parent must set requires_elevation=true"
         );
     }
 }

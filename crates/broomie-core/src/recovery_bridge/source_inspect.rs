@@ -18,6 +18,14 @@ pub(super) fn list_snapshots_cached(
     Ok(fresh)
 }
 
+pub(super) fn invalidate_snapshot_cache() {
+    if let Some(cache) = SNAPSHOT_CACHE.get()
+        && let Ok(mut guard) = cache.lock()
+    {
+        *guard = None;
+    }
+}
+
 pub(super) fn find_snapshot_by_id(snapshot_id: &str) -> Result<SnapshotInfo, BroomieError> {
     let cached = list_snapshots_cached(false)?;
     if let Some(found) = lookup_snapshot(cached, snapshot_id) {

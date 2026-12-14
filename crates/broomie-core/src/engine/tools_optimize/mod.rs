@@ -129,6 +129,7 @@ pub(in crate::engine) use optimize_exec::{format_optimization_command, optimizat
 pub use security_audit::parse_virustotal_file_json;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use security_audit::{normalize_virustotal_sha256, validate_virustotal_opt_in};
+pub use uninstaller::app_uninstall_item_preview;
 use uninstaller::is_bundle_owned_by_current_user;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use updates::merge_upgrade_policy;

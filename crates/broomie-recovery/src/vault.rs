@@ -21,10 +21,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{ConflictPolicy, RecoveryError};
 use crate::safety::{
-    canonicalize_safe_restore_prefix, create_dir_all_nofollow, lexical_normalize,
-    numbered_filename, open_readonly_nofollow, portable_name, sanitize_restore_target_leaf,
-    sync_dir_best_effort, validate_safe_restore_target, write_atomic_noclobber,
-    write_state_file_atomic,
+    available_space_bytes, canonicalize_safe_restore_prefix, create_dir_all_nofollow,
+    lexical_normalize, numbered_filename, open_readonly_nofollow, portable_name,
+    sanitize_restore_target_leaf, sync_dir_best_effort, validate_safe_restore_target,
+    write_atomic_noclobber, write_state_file_atomic,
 };
 
 const IO_BUF_BYTES: usize = 64 * 1024;
@@ -488,6 +488,32 @@ pub fn vault_protect_paths_with_quota(
     )
 }
 
+fn is_disk_full_io_err(err: &std::io::Error) -> bool {
+    if err.kind() == ErrorKind::StorageFull {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(
+        err.raw_os_error(),
+        Some(code) if code == libc::ENOSPC || code == libc::EDQUOT
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(err.raw_os_error(), Some(112 | 39)) {
+        return true;
+    }
+    false
+}
+
+fn insufficient_disk_space_error(vault_root: &Path, required: u64) -> RecoveryError {
+    let available = available_space_bytes(vault_root).unwrap_or(0);
+    RecoveryError::InsufficientSpace {
+        required,
+        available,
+    }
+}
+
 fn commit_vault_batch(
     mut manifest: PreMutationVaultManifest,
     files: &[PathBuf],
@@ -500,13 +526,36 @@ fn commit_vault_batch(
     let manifest_path = manifests_dir.join(format!("{}.json", manifest.batch_id));
     let mut manifest_written = false;
     let result = (|| -> Result<Vec<String>, RecoveryError> {
-        let mut batch_bytes = 0u64;
+        // Deduplicate once up front and pre-flight the total batch size before copying or hashing
+        // any payload so oversized batches fail immediately without gigabytes of wasted I/O.
         let mut seen = HashSet::with_capacity(files.len());
+        let mut unique_files = Vec::with_capacity(files.len());
+        let mut planned_bytes = 0u64;
         for file_path in files {
             // A directory and one of its children may both be explicitly selected.
-            if !seen.insert(file_path) {
+            if !seen.insert(file_path.as_path()) {
                 continue;
             }
+            match fs::symlink_metadata(file_path) {
+                Ok(meta) => planned_bytes = planned_bytes.saturating_add(meta.len()),
+                Err(io) if native_vault_security_block(&io).is_some() => {
+                    return Err(with_vault_security_path(io.into(), file_path));
+                }
+                Err(io) if vault_path_missing(&io) => {}
+                Err(_) => {}
+            }
+            unique_files.push(file_path);
+        }
+        if planned_bytes > max_total_bytes {
+            return Err(RecoveryError::VaultQuotaExceeded {
+                required: planned_bytes,
+                quota: max_total_bytes,
+            });
+        }
+
+        let mut batch_bytes = 0u64;
+        let mut verified_non_cow_disk_headroom = false;
+        for file_path in unique_files {
             let item = match copy_item(file_path) {
                 Ok(item) => item,
                 Err(err) => {
@@ -514,6 +563,15 @@ fn commit_vault_batch(
                     // override the original Win32 security error.
                     if vault_security_error(&err).is_some() {
                         return Err(with_vault_security_path(err, file_path));
+                    }
+                    if let RecoveryError::Io(ref io) = err
+                        && is_disk_full_io_err(io)
+                    {
+                        let remaining_needed = planned_bytes.saturating_sub(batch_bytes).max(1);
+                        return Err(insufficient_disk_space_error(
+                            &manifest.vault_root,
+                            remaining_needed,
+                        ));
                     }
                     match fs::symlink_metadata(file_path) {
                         Err(io) if vault_path_missing(&io) => {
@@ -531,16 +589,33 @@ fn commit_vault_batch(
                     return Err(err);
                 }
             };
-            let remaining = max_total_bytes - batch_bytes;
+            let remaining = max_total_bytes.saturating_sub(batch_bytes);
             let size_bytes = item.size_bytes;
+            let used_cow_clone = item.used_cow_clone;
             manifest.items.push(item);
             if size_bytes > remaining {
-                return Err(RecoveryError::InsufficientSpace {
-                    required: size_bytes,
-                    available: remaining,
+                return Err(RecoveryError::VaultQuotaExceeded {
+                    required: batch_bytes.saturating_add(size_bytes),
+                    quota: max_total_bytes,
                 });
             }
-            batch_bytes += size_bytes;
+            batch_bytes = batch_bytes.saturating_add(size_bytes);
+            // Zero-copy CoW reflinks (`FICLONE`/`fclonefileat`/`FSCTL_DUPLICATE_EXTENTS_TO_FILE`)
+            // share extents without allocating full extra data blocks. Once a file falls back to
+            // a byte-for-byte copy, verify real filesystem free space against the remaining batch.
+            if !used_cow_clone && !verified_non_cow_disk_headroom {
+                verified_non_cow_disk_headroom = true;
+                let remaining_to_copy = planned_bytes.saturating_sub(batch_bytes);
+                if remaining_to_copy > 0
+                    && let Ok(avail) = available_space_bytes(&manifest.vault_root)
+                    && remaining_to_copy > avail
+                {
+                    return Err(RecoveryError::InsufficientSpace {
+                        required: remaining_to_copy,
+                        available: avail,
+                    });
+                }
+            }
         }
 
         // Do not evict older snapshots or publish a partial batch while any file
@@ -919,9 +994,9 @@ fn copy_vault_item(
 
     let size_bytes = meta.len();
     if size_bytes > config.max_total_bytes {
-        return Err(RecoveryError::InsufficientSpace {
+        return Err(RecoveryError::VaultQuotaExceeded {
             required: size_bytes,
-            available: config.max_total_bytes,
+            quota: config.max_total_bytes,
         });
     }
 
@@ -939,8 +1014,13 @@ fn copy_vault_item(
     let staging_path = config.vault_root.join(staging_name);
 
     // Clone and sync BEFORE hashing or evicting any existing vault snapshots.
-    let used_cow_clone = try_cow_clone_file(src, &staging_path)
-        .map_err(|err| with_vault_security_path(err.into(), src))?;
+    let used_cow_clone = try_cow_clone_file(src, &staging_path).map_err(|err| {
+        if is_disk_full_io_err(&err) {
+            insufficient_disk_space_error(&config.vault_root, size_bytes)
+        } else {
+            with_vault_security_path(err.into(), src)
+        }
+    })?;
 
     let content_hash = match blake3_file_hex(&staging_path, size_bytes) {
         Ok(h) => h,
@@ -1483,7 +1563,13 @@ mod tests {
             false,
         )
         .expect_err("every file in a protected batch must fit at the same time");
-        assert!(matches!(err, RecoveryError::InsufficientSpace { .. }));
+        assert!(matches!(
+            err,
+            RecoveryError::VaultQuotaExceeded {
+                required: 11,
+                quota: 10
+            }
+        ));
         assert!(fs::read_dir(vault.join("manifests"))?.next().is_none());
         assert!(!vault.join("pre_mutation_index.json").exists());
         assert_eq!(
@@ -1536,6 +1622,129 @@ mod tests {
         );
         assert!(matches!(res, Err(RecoveryError::InvalidFormat(_))));
         assert!(!restore_dest.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn commit_vault_batch_preflight_rejects_oversized_batch_before_copying()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let target = tmp.path().join("target");
+        let vault = tmp.path().join("vault");
+        let manifests_dir = vault.join("manifests");
+        fs::create_dir_all(&target)?;
+        fs::create_dir_all(&manifests_dir)?;
+        let f1 = target.join("a.bin");
+        let f2 = target.join("b.bin");
+        fs::write(&f1, vec![0x11u8; 50])?;
+        fs::write(&f2, vec![0x22u8; 50])?;
+
+        let manifest = PreMutationVaultManifest {
+            batch_id: "oversized-preflight".into(),
+            created_at_ms: Utc::now().timestamp_millis(),
+            label: "clean-test".into(),
+            target_root: target.clone(),
+            vault_root: vault.clone(),
+            items: Vec::new(),
+        };
+        let index_path = vault.join("pre_mutation_index.json");
+        let index = PreMutationVaultIndex::default();
+        let mut copy_calls = 0usize;
+        let err = commit_vault_batch(
+            manifest,
+            &[f1.clone(), f2, f1],
+            60,
+            &index,
+            &manifests_dir,
+            &index_path,
+            |_| {
+                copy_calls += 1;
+                unreachable!("oversized batch must fail pre-flight before copying any file")
+            },
+        )
+        .expect_err("batch exceeding quota must fail pre-flight");
+
+        assert_eq!(copy_calls, 0);
+        assert!(matches!(
+            err,
+            RecoveryError::VaultQuotaExceeded {
+                required: 100,
+                quota: 60
+            }
+        ));
+        assert!(!err.to_string().contains("insufficient free space"));
+        Ok(())
+    }
+
+    #[test]
+    fn commit_vault_batch_translates_disk_full_error_to_real_insufficient_space()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let target = tmp.path().join("target");
+        let vault = tmp.path().join("vault");
+        let manifests_dir = vault.join("manifests");
+        fs::create_dir_all(&target)?;
+        fs::create_dir_all(&manifests_dir)?;
+        let f1 = target.join("first.bin");
+        let f2 = target.join("second.bin");
+        fs::write(&f1, vec![0xAAu8; 16])?;
+        fs::write(&f2, vec![0xBBu8; 32])?;
+
+        let manifest = PreMutationVaultManifest {
+            batch_id: "disk-full".into(),
+            created_at_ms: Utc::now().timestamp_millis(),
+            label: "clean-disk-full".into(),
+            target_root: target.clone(),
+            vault_root: vault.clone(),
+            items: Vec::new(),
+        };
+        let config = VaultConfig {
+            enabled: true,
+            watched_dirs: vec![target.clone()],
+            max_total_bytes: 1024,
+            retention_days: 1,
+            vault_root: vault.clone(),
+        };
+        let index_path = vault.join("pre_mutation_index.json");
+        let index = PreMutationVaultIndex::default();
+        let mut first_vault_path = None;
+        let err = commit_vault_batch(
+            manifest,
+            &[f1.clone(), f2.clone()],
+            1024,
+            &index,
+            &manifests_dir,
+            &index_path,
+            |path| {
+                if path == f2.as_path() {
+                    return Err(RecoveryError::Io(std::io::Error::from(
+                        ErrorKind::StorageFull,
+                    )));
+                }
+                let item = copy_vault_item(path, &target, &config)?;
+                first_vault_path = Some(item.vault_path.clone());
+                Ok(item)
+            },
+        )
+        .expect_err("StorageFull must fail closed");
+
+        let real_avail = available_space_bytes(&vault)?;
+        assert!(
+            matches!(
+                err,
+                RecoveryError::InsufficientSpace {
+                    required: 32,
+                    available
+                } if available.abs_diff(real_avail) <= 64 * 1024 * 1024 && available > 1024
+            ),
+            "expected real statvfs available space near {real_avail}, got {err:?}"
+        );
+        assert!(
+            !first_vault_path
+                .expect("first item staged before second failed")
+                .exists(),
+            "prior staged item must be rolled back on disk-full failure"
+        );
         Ok(())
     }
 }

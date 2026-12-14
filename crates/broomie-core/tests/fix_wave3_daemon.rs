@@ -171,6 +171,8 @@ async fn core05_core07_core11_ipc_rejects_dangerous_and_routes_elevated_locally(
         mode: DeletionMode::DryRun,
         keep_data: false,
         selected_remnant_paths: None,
+        credential: Default::default(),
+        allow_permanent_for_elevated: false,
     }));
     assert!(!is_elevated_ipc_rejected(&CoreCommand::UninstallApp {
         app_identifier: "pkg".to_string(),
@@ -178,6 +180,8 @@ async fn core05_core07_core11_ipc_rejects_dangerous_and_routes_elevated_locally(
         mode: DeletionMode::DryRun,
         keep_data: false,
         selected_remnant_paths: None,
+        credential: Default::default(),
+        allow_permanent_for_elevated: false,
     }));
 
     let non_elev_cmd_opt = sample_opt(OptimizationAction::Command {
@@ -240,6 +244,8 @@ async fn core05_core07_core11_ipc_rejects_dangerous_and_routes_elevated_locally(
                 mode: DeletionMode::DryRun,
                 keep_data: false,
                 selected_remnant_paths: None,
+                credential: Default::default(),
+                allow_permanent_for_elevated: false,
             },
         ),
         (
@@ -654,6 +660,8 @@ async fn core28_and_routing_execute_in_ram_and_elevated_commands_without_ipc() {
                     mode: DeletionMode::DryRun,
                     keep_data: false,
                     selected_remnant_paths: None,
+                    credential: Default::default(),
+                    allow_permanent_for_elevated: false,
                 },
                 tx_uninst,
                 CancellationToken::new(),

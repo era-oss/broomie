@@ -664,3 +664,162 @@ fn find_large_old_files_filters_and_ranks_by_allocated_bytes_and_dedups_hardlink
     assert_eq!(all_ranked[2].allocated_bytes, 0);
     assert_eq!(all_ranked[2].size_bytes, 10 * 1024 * 1024);
 }
+
+#[test]
+fn compact_disk_tree_and_extras_enforce_ipc_entry_and_byte_budgets() {
+    use crate::space_lens::{ExtensionBreakdownEntry, FileVisualCategory, FlatFileEntry};
+
+    // 1. Tree with <= MAX_IPC_DISK_TREE_NODES nodes whose very long paths still exceed a byte cap.
+    let long_seg = "very_long_segment_".repeat(60); // ~1080 bytes per segment
+    let mut children = Vec::new();
+    for i in 0..40usize {
+        let dir_path = PathBuf::from(format!("/scan/{long_seg}_{i}"));
+        let mut leaves = Vec::new();
+        for j in 0..10usize {
+            let leaf_name = format!("leaf_{i}_{j}_{long_seg}.bin");
+            leaves.push(DiskTreeNode {
+                name: leaf_name.clone(),
+                path: dir_path.join(&leaf_name),
+                size_bytes: 1024,
+                apparent_bytes: 1024,
+                file_count: 1,
+                dir_count: 0,
+                is_dir: false,
+                modified_at: None,
+                children: Vec::new(),
+            });
+        }
+        children.push(DiskTreeNode {
+            name: format!("{long_seg}_{i}"),
+            path: dir_path,
+            size_bytes: 10 * 1024,
+            apparent_bytes: 10 * 1024,
+            file_count: 10,
+            dir_count: 0,
+            is_dir: true,
+            modified_at: None,
+            children: leaves,
+        });
+    }
+    let mut tree = DiskTreeNode {
+        name: "scan".to_string(),
+        path: PathBuf::from("/scan"),
+        size_bytes: 400 * 1024,
+        apparent_bytes: 400 * 1024,
+        file_count: 400,
+        dir_count: 40,
+        is_dir: true,
+        modified_at: None,
+        children,
+    };
+    let raw_tree_bytes = serde_json::to_vec(&tree).unwrap().len();
+    assert!(raw_tree_bytes > 150_000, "raw_tree_bytes={raw_tree_bytes}");
+
+    let tree_changed =
+        compact_disk_tree_for_ipc_within_bytes(&mut tree, MAX_IPC_DISK_TREE_NODES, 80_000);
+    assert!(tree_changed);
+    let compacted_tree_bytes = serde_json::to_vec(&tree).unwrap().len();
+    assert!(
+        compacted_tree_bytes <= 80_000,
+        "compacted_tree_bytes={compacted_tree_bytes}"
+    );
+    // Root rollup totals must remain exact after compaction.
+    assert_eq!(tree.size_bytes, 400 * 1024);
+    assert_eq!(tree.apparent_bytes, 400 * 1024);
+    assert_eq!(tree.file_count, 400);
+    assert_eq!(tree.dir_count, 40);
+
+    // 2. Extras with huge unreachable provenance (simulating 100k+ hardlink duplicates /
+    //    rolled-up sparse files) plus 3,000 unique extensions.
+    let mut extras = DiskTreeScanExtras::default();
+    let kept_dir_path = tree.children[0].path.clone();
+    extras.record_provenance(
+        kept_dir_path.clone(),
+        NodeProvenanceFlags::REFLINK_RECLAIMABLE,
+    );
+    let flat_path = PathBuf::from("/scan/top_sparse.qcow2");
+    extras.record_provenance(flat_path.clone(), NodeProvenanceFlags::SPARSE_FILE);
+    extras.precompacted_allocated_flat.push(FlatFileEntry {
+        name: "top_sparse.qcow2".to_string(),
+        path: flat_path.clone(),
+        size_bytes: 4096,
+        apparent_bytes: 1_000_000,
+        extension: "qcow2".to_string(),
+        category: FileVisualCategory::Other,
+        modified_at: None,
+    });
+    let denied_path = PathBuf::from("/scan/unreadable_dir");
+    extras.record_permission_denied(denied_path.clone());
+
+    for i in 0..25_000usize {
+        extras.record_provenance(
+            PathBuf::from(format!("/scan/hardlink_dup_bucket_{i}/file_{i}.dat")),
+            NodeProvenanceFlags::HARDLINK_DUPLICATE,
+        );
+    }
+    for i in 0..3_000usize {
+        let ext_bytes = (3_000 - i) as u64;
+        extras
+            .precompacted_extensions
+            .push(ExtensionBreakdownEntry {
+                extension: format!("ext{i:04}"),
+                category: FileVisualCategory::Other,
+                file_count: 1,
+                total_bytes: ext_bytes,
+                ratio: 1.0 / 3_000.0,
+            });
+    }
+    let expected_ext_total_bytes: u64 = extras
+        .precompacted_extensions
+        .iter()
+        .map(|e| e.total_bytes)
+        .sum();
+    let expected_ext_total_files: u64 = extras
+        .precompacted_extensions
+        .iter()
+        .map(|e| e.file_count)
+        .sum();
+
+    let extras_changed = compact_disk_extras_for_ipc(&tree, &mut extras, 100, 128, 64 * 1024);
+    assert!(extras_changed);
+    assert_eq!(extras.provenance_by_path.len(), 3);
+    assert!(
+        extras
+            .provenance_by_path
+            .get(&kept_dir_path)
+            .is_some_and(|f| f.contains(NodeProvenanceFlags::REFLINK_RECLAIMABLE))
+    );
+    assert!(
+        extras
+            .provenance_by_path
+            .get(&flat_path)
+            .is_some_and(|f| f.contains(NodeProvenanceFlags::SPARSE_FILE))
+    );
+    assert!(
+        extras
+            .provenance_by_path
+            .get(&denied_path)
+            .is_some_and(|f| f.contains(NodeProvenanceFlags::PERMISSION_DENIED))
+    );
+
+    assert!(extras.precompacted_extensions.len() <= 128);
+    assert!(
+        extras
+            .precompacted_extensions
+            .iter()
+            .any(|e| e.extension == "(other)")
+    );
+    let actual_ext_total_bytes: u64 = extras
+        .precompacted_extensions
+        .iter()
+        .map(|e| e.total_bytes)
+        .sum();
+    let actual_ext_total_files: u64 = extras
+        .precompacted_extensions
+        .iter()
+        .map(|e| e.file_count)
+        .sum();
+    assert_eq!(actual_ext_total_bytes, expected_ext_total_bytes);
+    assert_eq!(actual_ext_total_files, expected_ext_total_files);
+    assert!(serde_json::to_vec(&extras).unwrap().len() <= 64 * 1024);
+}

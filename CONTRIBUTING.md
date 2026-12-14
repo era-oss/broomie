@@ -113,12 +113,15 @@ If that setting is disabled, use the release's manifest archive for a manual bac
 ## Release Signing Policy
 
 `.github/workflows/release.yml` signs Windows (Authenticode), macOS (Developer ID + notarization),
-and the checksum set (GPG + Cosign). A repository variable controls what happens without credentials:
+and the checksum set (Minisign `sha256.sum.minisig`, GPG `*.asc`, and Cosign `*.cosign.bundle`).
+Set `BROOMIE_RELEASE_MINISIGN_PUBKEY` alongside `MINISIGN_SECRET_KEY` so release binaries compile
+with the matching Minisign public key for fail-closed self-update verification. A repository
+variable controls what happens without credentials:
 
 | `BROOMIE_SIGNING_POLICY` | Missing certificate secret |
 | :--- | :--- |
 | `required` | The release fails. Use this where the secrets exist. |
-| unset / anything else | macOS gets an **ad-hoc** signed `.dmg` (it is never skipped), Windows and the checksum set publish unsigned, and the log carries a `warning:` line naming the missing secret. |
+| unset / anything else | macOS gets an **ad-hoc** signed `.dmg` (it is never skipped), Windows and the checksum set publish unsigned (`sha256.sum.minisig` is omitted and in-app self-update refuses unsigned releases), and the log carries a `warning:` line naming the missing secret. |
 
 Verification never degrades: once a signing step runs, a failed `signtool`/`codesign` call or a failed
 post-signature check still aborts the job regardless of the policy. The policy only decides whether an
