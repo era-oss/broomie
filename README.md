@@ -2,7 +2,7 @@
 
 <img src="assets/icons/broomie.svg" width="96" alt="Broomie" />
 
-# Broomie `v1.3.0`
+# Broomie `v1.4.0`
 
 **Cross-platform Rust system & developer-cache cleaner, Pro 4-tier data recovery suite, live resource & homelab monitor, coding-agent command center, Space Lens 3.0 analyzer, and strictly read-only MCP server — with a native GPU Desktop GUI, 5-group TUI, and scriptable CLI.**
 
@@ -40,7 +40,7 @@ Broomie pairs a UI-agnostic 13-crate Rust Edition 2024 core (`broomie-core`) wit
 
 - **5-Group Sidebar IA — 14 Sections (`Overview` + 5 Named Groups + Pinned `Activity & Logs` Footer)** (`Clean & Storage` and `Safety & Recovery` are strictly isolated, with all 13 sidebar items kept stable across `Standard` and `Power` modes and zero secondary `hub-section-tabs` row):
   - **Overview** *(top anchor)*: `Dashboard` (0–100 Health Score radial gauge with integrated `Export SVG`/`PNG`, Smart Care 1-Click, Space-Reclaimed Analytics trends, Context-Aware Smart Care deferral & low-disk alerts, live KPIs, Start with System).
-  - **Clean & Storage**: `System & Privacy` (System, Browser, App, Privacy, OS Traces, Installers, External Volume picker, `Winapp2.ini` & CleanerML packs, `--emit-script`, Export Report) · `Dev & AI Caches` (toolchains, local AI/LLM models, coding-agent storage & SQLite `VACUUM`, Git Worktree CoW Reflink, Containers/VMs/K8s/Android, `$HOME` artifacts, Rust `cargo sweep`, Deep Hygiene Pack) · `Space Lens & Disk` (**Space Lens 3.0** with 4 views — `Treemap`, `Sunburst`, `MillerColumns`, `FlatFiles` — plus `Allocated` vs `Apparent` byte basis, Volume Space Reconciler, `ncdu2` Zstd snapshots & diffs, Package-Aware Linux Lens, Large/Old files, Collector Basket, **Media Dupes 2.0** with zero auto-select for similars, difference badges & adaptive learning, Broken Files & Bad Extensions).
+  - **Clean & Storage**: `System & Privacy` (System, Browser, App, Privacy, OS Traces, Installers, External Volume picker, `Winapp2.ini` & CleanerML packs, `--emit-script`, Export Report) · `Dev & AI Caches` (toolchains, local AI/LLM models, coding-agent storage & SQLite `VACUUM`, Git Worktree CoW Reflink, multi-context **Docker & Containers** across `docker`/`podman`/Apple `container`/`nerdctl`/`finch` with strict volume confirmation, VMs/K8s/Android, `$HOME` artifacts, Rust `cargo sweep`, Deep Hygiene Pack, fast Permanent-default dev cleanup with `--trash` opt-in) · `Space Lens & Disk` (**Space Lens 3.0** with 4 views — `Treemap`, `Sunburst`, `MillerColumns`, `FlatFiles` — plus `Allocated` vs `Apparent` byte basis, Volume Space Reconciler, `ncdu2` Zstd snapshots & diffs, Package-Aware Linux Lens, Large/Old files, Collector Basket, **Media Dupes 2.0** with zero auto-select for similars, difference badges & adaptive learning, Broken Files & Bad Extensions).
   - **Apps & Tune**: `Apps & Uninstaller` (Uninstaller 2.0 with 300+ blueprints, 4-tier BCU confidence, batch queue, `--reset`, `--force`, Install Trace Snapshots, Orphaned App Data, App & Package Updates & `--remote` SSH cascading upgrades, Machine Bundle export/diff/verify, Browser Extensions, Persistence Audit, Startup Manager) · `Optimize` (36-rule optimizer, Secret Hygiene 2.0, Privacy/Permissions, local PUP scanner, Auto-Hygiene timers, System Doctor, macOS Touch ID & Universal App Slimmer).
   - **Safety & Recovery**: Dedicated 6-sub-tab `Recovery` section (`Trash & Undo`, `CoW Vault`, `Snapshots` incl. `snapper diff`/rollback, plus Power-mode `Quarantine` `.bqv`, `Deep Scan` Stages A/B/C with 79+ format carver + external `carving_rules.toml` + `untrunc` + MACB + keyword search + NSRL + ACR camera stitcher + Virtual RAID + in-RAM Unlock, and `Disk Imaging` with `ddrescue -m`/thermal pause/DriveDx SMART/RMA PDF/Emergency Evacuation — strictly separate from Clean).
   - **Monitor & AI**: `System Monitor` (unified 5 sub-tabs across GUI & TUI: `Overview` with 900-sample `1m|5m|15m` CPU/RAM/Disk/Net/GPU/Thermals charts + P/E core clusters + `MemoryComposition` bar + KPI jump CTAs, `Processes` with collapsible Process Tree + `0.5s|1s|2s|5s` pause/cadence + 7-way sort/Asc-Desc + Deep Process Inspector & guarded Quit/Force Kill, `Hardware & Sensors` with Cooling Fans/`ThermalThrottleState`/fanless hint/extended GPU telemetry/Bluetooth/NPU/S.M.A.R.T., `Network` with Time Machine + GeoIP `.mmdb` + Anomaly Alerts + Silent Mode + PCAP + ECMP, and Power-only `Automation & Boot` with Trigger Rules/ProBalance-Lite/File Locksmith/Boot Gantt/Prometheus `/metrics`, plus JSON/Markdown snapshot export & presets) · `Coding Agents` (AI Command Center 2.0: 40+ harnesses, `ccusage` token/USD telemetry, Duplicate MCP Storm detector, MCP Supply-Chain Security 2.0 & Behavioral Firewall, Agent Flight Recorder, `broomie secret-run` Keychain migration) · `Junk Radar` (disk writers, directory growth, read-only Sentinel, SQLite audit logs).
@@ -108,7 +108,7 @@ See [MCP & Helper Guide](docs/mcp-and-helper-guide.md) for schemas, bounds, and 
 
 ## Installation
 
-### Quick Install Script (Latest `v1.3.0` Release)
+### Quick Install Script (Latest `v1.4.0` Release)
 
 Installs the latest GitHub Release with automatic OS/architecture detection and mandatory SHA-256 verification:
 
@@ -123,7 +123,7 @@ curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/instal
 curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh -s -- --helper
 
 # Combine component flags, pin a specific version, or choose a custom directory
-curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh -s -- --cli --helper --version v1.3.0 --dir /usr/local/bin
+curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh -s -- --cli --helper --version v1.4.0 --dir /usr/local/bin
 ```
 
 ```powershell
@@ -190,7 +190,7 @@ broomie-gui                                         # Launch the 5-Group Sidebar
 ```
 
 <details open>
-<summary><strong>Essential v1.3.0 Workflows</strong></summary>
+<summary><strong>Essential v1.4.0 Workflows</strong></summary>
 
 ```bash
 # Smart Care, Script Export & Hygiene
