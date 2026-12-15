@@ -14,6 +14,8 @@
 
 [Interfaces](#interfaces-at-a-glance) · [Features](#features) · [Install](#installation) · [Quick Start](#quick-start) · [Safety](#safety-first) · [Architecture](#workspace-architecture) · [Docs](#documentation)
 
+**English** | [Tiếng Việt](docs/vi/README.md) · *7-language in-app UI (`EN / VI / DE / ES / FR / JA / zh-CN`)*
+
 </div>
 
 ---
@@ -272,7 +274,6 @@ Broomie is an acyclic **13-crate** Rust Edition 2024 workspace (`resolver = "3"`
 
 ## Documentation
 
-### English Guides
 - [Architecture Overview](docs/architecture.md)
 - [Safety Model](docs/safety-model.md)
 - [CLI Reference](docs/cli-reference.md)
@@ -281,13 +282,7 @@ Broomie is an acyclic **13-crate** Rust Edition 2024 workspace (`resolver = "3"`
 - [Release Benchmarks & Cross-OS Verification Matrix](docs/benchmarks.md)
 - [Writing a Cleaner](docs/writing-a-cleaner.md)
 
-### Tài liệu Tiếng Việt (Vietnamese)
-- [Tổng quan Broomie](docs/vi/README.md)
-- [Kiến trúc hệ thống](docs/vi/architecture.md)
-- [Mô hình an toàn](docs/vi/safety-model.md)
-- [Tham chiếu CLI](docs/vi/cli-reference.md)
-- [Hướng dẫn MCP & Helper](docs/vi/mcp-and-helper-guide.md)
-- [Hướng dẫn Phục hồi Dữ liệu & Homelab](docs/vi/recovery-and-homelab-guide.md)
+Localized documentation: [Tiếng Việt (`docs/vi/`)](docs/vi/README.md) · In-app UI supports 7 languages (`EN / VI / DE / ES / FR / JA / zh-CN`).
 
 ---
 

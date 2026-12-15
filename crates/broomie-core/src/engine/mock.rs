@@ -1304,6 +1304,7 @@ const fn mock_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::CleanItemsElevated { .. }
         | CoreCommand::RecordElevatedAudit { .. }
         | CoreCommand::SampleResources
+        | CoreCommand::SampleResourcesLite
         | CoreCommand::ScanAgents
         | CoreCommand::ReapAgents { .. }
         | CoreCommand::ScanDisk { .. }
@@ -1838,6 +1839,13 @@ impl MockCoreBackend {
                     CoreEvent::ResourceTick(Box::new(self.fixture_resources())),
                 )
                 .await;
+                Ok(())
+            }
+            CoreCommand::SampleResourcesLite => {
+                let mut lite = self.fixture_resources();
+                lite.top_processes.clear();
+                lite.process_energy.clear();
+                RealCoreBackend::emit(&events, CoreEvent::ResourceTick(Box::new(lite))).await;
                 Ok(())
             }
             CoreCommand::ScanAgents => {

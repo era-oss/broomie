@@ -244,7 +244,7 @@ impl TaskKind {
             CoreCommand::ListInstalledApps => Self::ToolsInstalledApps,
             CoreCommand::ScanOrphanedAppData => Self::ToolsOrphans,
             CoreCommand::ScanOutdatedPackages => Self::ToolsOutdated,
-            CoreCommand::SampleResources => Self::Resources,
+            CoreCommand::SampleResources | CoreCommand::SampleResourcesLite => Self::Resources,
             CoreCommand::SampleHardwareHealth => Self::HardwareHealth,
             CoreCommand::SampleProcessNetwork { .. } => Self::ProcessNetwork,
             CoreCommand::ScanCleaners { .. } => Self::CleanerScan,

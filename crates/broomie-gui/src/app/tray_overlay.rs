@@ -1476,6 +1476,17 @@ pub struct TrayOverlays {
 }
 
 impl TrayOverlays {
+    /// Returns `true` when any overlay is currently active or just transitioned to closed and needs
+    /// one final sync to hide/update native overlay handles.
+    pub fn should_sync_in_poll(&self, gui: &GuiState) -> bool {
+        gui.tray_popover_open
+            || gui.config.tray_floating_widget_enabled
+            || gui.screen_clean_active
+            || self.last_overlay_fingerprint.is_some_and(|prev| {
+                prev.popover_open || prev.floating_enabled || prev.screen_clean_active
+            })
+    }
+
     pub fn ensure_prewarmed(&mut self, app_handle: &AppHandle<RuneAppState>, gui: &GuiState) {
         if self.popover.is_none() {
             let init_state = TrayPopoverState::from_gui(gui)

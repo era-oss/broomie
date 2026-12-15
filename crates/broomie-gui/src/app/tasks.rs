@@ -425,6 +425,7 @@ impl GuiTaskManager {
                 if !matches!(
                     &cmd,
                     CoreCommand::SampleResources
+                        | CoreCommand::SampleResourcesLite
                         | CoreCommand::SampleDeepSensors
                         | CoreCommand::LoadMediaThumbnail { .. }
                 ) {
@@ -447,7 +448,9 @@ impl GuiTaskManager {
                 let wants_thumb_decode = matches!(&cmd, CoreCommand::LoadMediaThumbnail { .. });
                 let wants_fan_sample = matches!(
                     &cmd,
-                    CoreCommand::SampleResources | CoreCommand::SampleDeepSensors
+                    CoreCommand::SampleResources
+                        | CoreCommand::SampleResourcesLite
+                        | CoreCommand::SampleDeepSensors
                 );
                 type DecodedThumbnailQueue = Arc<Mutex<VecDeque<(PathBuf, u32, u32, Vec<u8>)>>>;
                 let decoded_thumbs: DecodedThumbnailQueue =

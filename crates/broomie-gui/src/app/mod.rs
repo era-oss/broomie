@@ -11,9 +11,9 @@ mod tray_poll;
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use broomie_core::{CoreBackend, ThemeKind, UpdateMethod, global_diagnostics};
+use broomie_core::{CoreBackend, CoreCommand, ThemeKind, UpdateMethod, global_diagnostics};
 use broomie_i18n::{format_number, tr, tr_fmt, tr_plural_fmt};
 use rune::{
     App, AppSpec, CloseResponse, Cx, El, Env, FieldMenuRequest, PopupMenuRequest, Runtime,
@@ -38,7 +38,7 @@ use tasks::build_section_commands;
 pub use tasks::{GuiTaskManager, TaskSlot};
 pub use tray_poll::{DATASET_PACK_EXTENSIONS, RuneAppState};
 use tray_poll::{
-    LIVE_POLL_INTERVAL, TRAY_POLL_INTERVAL, handle_global_key_capture, poll_app_state,
+    TRAY_POLL_INTERVAL, handle_global_key_capture, live_section_poll_interval, poll_app_state,
     should_hide_to_tray,
 };
 
@@ -821,9 +821,59 @@ pub fn run_gui_with_handle(backend: Arc<dyn CoreBackend>, rt_handle: tokio::runt
             s.window_visible = visible;
             s.sync_tray_menu();
             if visible {
-                tx.wake_after(LIVE_POLL_INTERVAL);
+                if s.gui.section == GuiSection::Monitor
+                    && s.gui
+                        .resources
+                        .as_ref()
+                        .is_some_and(|r| r.top_processes.is_empty())
+                {
+                    let _ = s.tasks.try_spawn_commands(
+                        TaskSlot::MonitorTick,
+                        vec![CoreCommand::SampleResources],
+                        tasks::SpawnPolicy::IgnoreIfRunning,
+                        &[],
+                    );
+                    s.sync_task_state();
+                }
+                tx.wake_after(live_section_poll_interval(&s.gui));
             }
         })
+        .on_reopen(
+            |s: &mut RuneAppState, has_visible_windows: bool, tx: &mut Tx| {
+                s.restore_window_on_reopen(has_visible_windows, tx)
+            },
+        )
+        .on_quit(|s: &mut RuneAppState, _tx: &mut Tx| {
+            s.cleanup_for_quit();
+        })
+        .on_quit_cleanup(
+            Duration::from_millis(800),
+            |s: &mut RuneAppState, cleanup, _tx: &mut Tx| {
+                if s.quitting_for_update {
+                    cleanup.finish();
+                    return;
+                }
+                let Some(ctrl) = s.backend.daemon_control() else {
+                    cleanup.finish();
+                    return;
+                };
+                s.rt_handle.spawn(async move {
+                    let _cleanup_guard = cleanup;
+                    if tokio::time::timeout(
+                        Duration::from_millis(750),
+                        broomie_core::shutdown_gui_managed_daemon_on_quit(
+                            ctrl,
+                            Duration::from_millis(600),
+                        ),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        tracing::debug!("ephemeral GUI daemon teardown timed out during quit");
+                    }
+                });
+            },
+        )
         .on_close_request(|s: &mut RuneAppState, tx: &mut Tx| {
             if !s.quitting_for_update && s.gui.active_minimize_to_tray() {
                 s.ensure_tray();
@@ -841,11 +891,7 @@ pub fn run_gui_with_handle(backend: Arc<dyn CoreBackend>, rt_handle: tokio::runt
                     "minimize_to_tray is enabled but system tray is unavailable; quitting normally"
                 );
             }
-            s.gui.clear_session_elevation_password();
-            s.gui.widgets.clear_password();
-            s.tray = None;
-            s.last_tray_fingerprint = None;
-            s.tray_overlays.close_all(&mut s.gui);
+            s.cleanup_for_quit();
             tx.quit();
             CloseResponse::Close
         });

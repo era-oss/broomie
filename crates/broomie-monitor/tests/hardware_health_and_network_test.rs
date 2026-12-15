@@ -10,6 +10,7 @@ use broomie_monitor::{
     parse_macos_bluetooth_batteries_json, parse_macos_ioreg_battery, parse_nvme_smart_json,
     parse_proc_net_table, parse_smartctl_json, parse_windows_bluetooth_batteries_json,
     parse_windows_netstat_ano, sample_hardware_health, sample_process_network_connections,
+    sample_process_network_connections_with_processes,
 };
 use broomie_platform::{
     MockProcessBackend, PlatformError, ProcessInfo, ProcessInspector, SysProcessBackend,
@@ -571,6 +572,19 @@ fn sample_process_network_connections_handles_live_and_failing_inspectors() {
 
     let mock_backend = MockProcessBackend::new(vec![], std::process::id());
     assert!(sample_process_network_connections(&mock_backend, 10).is_empty());
+    assert!(sample_process_network_connections_with_processes(&[], 10).is_empty());
+
+    let listed = sys_backend
+        .list_processes()
+        .expect("list processes for network connection test");
+    assert!(sample_process_network_connections_with_processes(&listed, 0).is_empty());
+    let with_procs = sample_process_network_connections_with_processes(&listed, 5);
+    assert!(with_procs.len() <= 5);
+    for pair in with_procs.windows(2) {
+        let total_a = pair[0].tcp_established + pair[0].tcp_listen + pair[0].udp_sockets;
+        let total_b = pair[1].tcp_established + pair[1].tcp_listen + pair[1].udp_sockets;
+        assert!(total_a >= total_b, "expected descending sort order");
+    }
 
     let sample = ProcessSocketSummary {
         pid: 42,

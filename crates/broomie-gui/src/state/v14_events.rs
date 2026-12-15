@@ -1009,6 +1009,8 @@ impl GuiState {
                     ],
                 );
                 self.space_reclaimed_analytics = Some(*analytics);
+                self.tray_analytics_dirty = false;
+                self.last_space_reclaimed_fetch = Some(std::time::Instant::now());
                 self.busy = false;
             }
             CoreEvent::SmartCareContextReady(evaluation) => {
@@ -1286,6 +1288,7 @@ impl GuiState {
                     self.large_files_scanned_root = None;
                     self.large_files_scanned_min_age = None;
                     self.recovery_trash_reload_needed = true;
+                    self.tray_analytics_dirty = true;
                     self.recovery.loaded_once = false;
                     self.recovery.trash_permission_notices = summary.permission_notices.clone();
                     if summary.failed_count == 0 {

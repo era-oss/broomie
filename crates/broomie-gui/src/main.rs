@@ -50,13 +50,15 @@ enum StartupDispatch {
 }
 
 #[cfg_attr(not(feature = "rune-ui"), allow(dead_code))]
+const NORMAL_LAUNCH_LOCK_RETRY_MAX: Duration = Duration::from_secs(3);
+#[cfg_attr(not(feature = "rune-ui"), allow(dead_code))]
 const POST_UPDATE_LOCK_RETRY_MAX: Duration = Duration::from_secs(5);
 #[cfg_attr(not(feature = "rune-ui"), allow(dead_code))]
-const POST_UPDATE_LOCK_BACKOFF_INITIAL_MS: u64 = 50;
+const LOCK_RETRY_BACKOFF_INITIAL_MS: u64 = 50;
 #[cfg_attr(not(feature = "rune-ui"), allow(dead_code))]
-const POST_UPDATE_LOCK_BACKOFF_MAX_MS: u64 = 250;
+const LOCK_RETRY_BACKOFF_MAX_MS: u64 = 250;
 #[cfg_attr(not(feature = "rune-ui"), allow(dead_code))]
-const POST_UPDATE_LOCK_BACKOFF_STEP_MS: u64 = 50;
+const LOCK_RETRY_BACKOFF_STEP_MS: u64 = 50;
 
 #[cfg_attr(not(feature = "rune-ui"), allow(dead_code))]
 fn classify_startup_args<I, S>(args: I) -> StartupDispatch
@@ -118,8 +120,15 @@ where
 }
 
 #[cfg_attr(not(feature = "rune-ui"), allow(dead_code))]
+fn single_instance_retry_budget(dispatch: &StartupDispatch) -> Duration {
+    match dispatch {
+        StartupDispatch::PostUpdateHandoff => POST_UPDATE_LOCK_RETRY_MAX,
+        _ => NORMAL_LAUNCH_LOCK_RETRY_MAX,
+    }
+}
+
+#[cfg_attr(not(feature = "rune-ui"), allow(dead_code))]
 fn acquire_single_instance_with_retry<F, S>(
-    retry_handoff: bool,
     max_wait: Duration,
     mut try_acquire: F,
     mut sleep_fn: S,
@@ -131,12 +140,12 @@ where
     if try_acquire() {
         return true;
     }
-    if !retry_handoff || max_wait.is_zero() {
+    if max_wait.is_zero() {
         return false;
     }
 
     let start = Instant::now();
-    let mut delay_ms = POST_UPDATE_LOCK_BACKOFF_INITIAL_MS;
+    let mut delay_ms = LOCK_RETRY_BACKOFF_INITIAL_MS;
     loop {
         let elapsed = start.elapsed();
         if elapsed >= max_wait {
@@ -151,8 +160,7 @@ where
         if try_acquire() {
             return true;
         }
-        delay_ms =
-            (delay_ms + POST_UPDATE_LOCK_BACKOFF_STEP_MS).min(POST_UPDATE_LOCK_BACKOFF_MAX_MS);
+        delay_ms = (delay_ms + LOCK_RETRY_BACKOFF_STEP_MS).min(LOCK_RETRY_BACKOFF_MAX_MS);
     }
 }
 
@@ -306,10 +314,9 @@ fn main() {
     let paths = StandardPaths::resolve().ok();
     init_tracing(paths.as_ref());
 
-    let post_update_handoff = matches!(startup_dispatch, StartupDispatch::PostUpdateHandoff);
+    let lock_retry_max = single_instance_retry_budget(&startup_dispatch);
     if !acquire_single_instance_with_retry(
-        post_update_handoff,
-        POST_UPDATE_LOCK_RETRY_MAX,
+        lock_retry_max,
         || rune::single_instance("dev.broomie.app"),
         std::thread::sleep,
     ) {
@@ -362,8 +369,9 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        StartupDispatch, acquire_single_instance_with_retry, classify_startup_args,
-        is_standalone_requested,
+        NORMAL_LAUNCH_LOCK_RETRY_MAX, POST_UPDATE_LOCK_RETRY_MAX, StartupDispatch,
+        acquire_single_instance_with_retry, classify_startup_args, is_standalone_requested,
+        single_instance_retry_budget,
     };
 
     #[test]
@@ -430,26 +438,53 @@ mod tests {
     }
 
     #[test]
-    fn single_instance_retries_with_50_to_250ms_backoff_only_on_post_update_handoff() {
+    fn single_instance_retries_unconditionally_with_50_to_250ms_backoff() {
+        assert_eq!(
+            single_instance_retry_budget(&StartupDispatch::Normal),
+            NORMAL_LAUNCH_LOCK_RETRY_MAX
+        );
+        assert_eq!(
+            single_instance_retry_budget(&StartupDispatch::PostUpdateHandoff),
+            POST_UPDATE_LOCK_RETRY_MAX
+        );
+
+        let mut zero_attempts = 0usize;
+        let mut zero_sleeps = Vec::new();
+        assert!(!acquire_single_instance_with_retry(
+            Duration::ZERO,
+            || {
+                zero_attempts += 1;
+                false
+            },
+            |d| zero_sleeps.push(d),
+        ));
+        assert_eq!(zero_attempts, 1);
+        assert!(zero_sleeps.is_empty());
+
         let mut normal_attempts = 0usize;
         let mut normal_sleeps = Vec::new();
-        assert!(!acquire_single_instance_with_retry(
-            false,
-            Duration::from_secs(5),
+        assert!(acquire_single_instance_with_retry(
+            NORMAL_LAUNCH_LOCK_RETRY_MAX,
             || {
                 normal_attempts += 1;
-                false
+                normal_attempts >= 4
             },
             |d| normal_sleeps.push(d),
         ));
-        assert_eq!(normal_attempts, 1);
-        assert!(normal_sleeps.is_empty());
+        assert_eq!(normal_attempts, 4);
+        assert_eq!(
+            normal_sleeps,
+            vec![
+                Duration::from_millis(50),
+                Duration::from_millis(100),
+                Duration::from_millis(150),
+            ]
+        );
 
         let mut handoff_attempts = 0usize;
         let mut handoff_sleeps = Vec::new();
         assert!(acquire_single_instance_with_retry(
-            true,
-            Duration::from_secs(5),
+            POST_UPDATE_LOCK_RETRY_MAX,
             || {
                 handoff_attempts += 1;
                 handoff_attempts >= 7

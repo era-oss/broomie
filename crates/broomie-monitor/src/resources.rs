@@ -476,9 +476,21 @@ impl ResourceMonitor {
             )
     }
 
+    fn system_lite_refresh_kind() -> RefreshKind {
+        RefreshKind::nothing()
+            .with_cpu(CpuRefreshKind::nothing().with_usage())
+            .with_memory(MemoryRefreshKind::everything())
+    }
+
     /// Refreshes live telemetry and cadence-throttled heavy probes, returning a [`ResourceSnapshot`].
     pub fn sample(&mut self) -> ResourceSnapshot {
         self.sample_with_force(false)
+    }
+
+    /// Refreshes CPU usage, memory/swap, and throttled disks/networks/sensors WITHOUT scanning
+    /// OS processes (`with_processes(...)`), keeping idle Dashboard and Tray polling lightweight.
+    pub fn sample_lite(&mut self) -> ResourceSnapshot {
+        self.sample_inner(false, false)
     }
 
     /// Forces an immediate refresh of all probes (disks, sensors, GPUs, and wakeups) regardless
@@ -490,6 +502,10 @@ impl ResourceMonitor {
     /// Refreshes telemetry trackers with optional `force_refresh` override for deterministic tests
     /// and on-demand manual refreshes.
     pub fn sample_with_force(&mut self, force_refresh: bool) -> ResourceSnapshot {
+        self.sample_inner(force_refresh, true)
+    }
+
+    fn sample_inner(&mut self, force_refresh: bool, include_processes: bool) -> ResourceSnapshot {
         let tick = self.stats.sample_count;
         let refresh_disks =
             Self::should_refresh(tick, self.cadence.disk_refresh_ticks, force_refresh);
@@ -497,10 +513,15 @@ impl ResourceMonitor {
             Self::should_refresh(tick, self.cadence.component_refresh_ticks, force_refresh);
         let refresh_gpus =
             Self::should_refresh(tick, self.cadence.gpu_refresh_ticks, force_refresh);
-        let refresh_wakeups =
-            Self::should_refresh(tick, self.cadence.wakeup_refresh_ticks, force_refresh);
+        let refresh_wakeups = include_processes
+            && Self::should_refresh(tick, self.cadence.wakeup_refresh_ticks, force_refresh);
 
-        self.system.refresh_specifics(Self::system_refresh_kind());
+        let refresh_kind = if include_processes {
+            Self::system_refresh_kind()
+        } else {
+            Self::system_lite_refresh_kind()
+        };
+        self.system.refresh_specifics(refresh_kind);
         self.networks.refresh(refresh_disks);
 
         let now_instant = Instant::now();
@@ -555,8 +576,11 @@ impl ResourceMonitor {
         let net_tx_bytes_per_sec = net_tx_bytes as f64 / dt_secs;
 
         let disks = self.cached_disks.clone();
-        let (top_processes, process_energy) =
-            self.collect_top_processes_and_energy(dt_secs, now_instant, refresh_wakeups);
+        let (top_processes, process_energy) = if include_processes {
+            self.collect_top_processes_and_energy(dt_secs, now_instant, refresh_wakeups)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let (cpu_temp_celsius, gpu_temp_celsius) = self.cached_temps;
         let gpu_usage_percent = self.cached_gpu_usage;
 
@@ -1427,5 +1451,26 @@ mod tests {
         assert_eq!(procs[0].0, 3);
         assert_eq!(procs[1].0, 5);
         assert_eq!(procs[2].0, 1);
+    }
+
+    #[test]
+    fn sample_lite_skips_process_and_wakeup_scans_while_preserving_cpu_mem_and_cadence() {
+        let mut monitor =
+            ResourceMonitor::new_with_options(ResourceSampleCadence::default(), false)
+                .expect("resource monitor init");
+
+        let lite = monitor.sample_lite();
+        assert!(lite.top_processes.is_empty());
+        assert!(lite.process_energy.is_empty());
+        assert!(lite.cpu_total_percent.is_finite());
+        assert!(lite.mem_total_bytes > 0);
+        assert_eq!(monitor.refresh_stats().sample_count, 1);
+        assert_eq!(monitor.refresh_stats().wakeup_refreshes, 0);
+        assert_eq!(monitor.refresh_stats().disk_refreshes, 1);
+
+        let full = monitor.sample_with_force(true);
+        assert!(!full.top_processes.is_empty());
+        assert_eq!(monitor.refresh_stats().sample_count, 2);
+        assert_eq!(monitor.refresh_stats().wakeup_refreshes, 1);
     }
 }

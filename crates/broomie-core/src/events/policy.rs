@@ -214,6 +214,7 @@ impl CoreCommand {
                 CommandPolicy::read_only(CommandDomain::Recovery)
             }
             Self::SampleResources
+            | Self::SampleResourcesLite
             | Self::ListSentinelEvents { .. }
             | Self::SentinelStatus
             | Self::GenerateJunkReport { .. }
@@ -565,6 +566,10 @@ impl CoreCommand {
                 ("broomie_storage::audit", "Audit -> RecordElevatedAudit")
             }
             Self::SampleResources => ("broomie_monitor::resources", "Monitor -> SampleResources"),
+            Self::SampleResourcesLite => (
+                "broomie_monitor::resources",
+                "Monitor -> SampleResourcesLite",
+            ),
             Self::ScanAgents => ("broomie_monitor::agents", "Coding Agents -> ScanAgents"),
             Self::ReapAgents { .. } => ("broomie_monitor::agents", "Coding Agents -> ReapAgents"),
             Self::ScanDisk { .. } => (

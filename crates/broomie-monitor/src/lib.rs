@@ -130,6 +130,7 @@ pub use network::{
     parse_linux_ss_tcp_info, parse_lsof_network_output, parse_macos_nettop_csv,
     parse_proc_net_table, parse_remote_endpoint_host_port, parse_windows_net_tcp_json,
     parse_windows_netstat_ano, sample_process_bandwidth, sample_process_network_connections,
+    sample_process_network_connections_with_processes,
 };
 pub use network_anomalies::{
     AlertSeverity, LanNeighborEntry, NetworkAnomalyAlert, NetworkAnomalyDetector,

@@ -49,7 +49,10 @@ pub use tools_optimize::{app_uninstall_item_preview, parse_virustotal_file_json}
 #[cfg(any(test, feature = "test-support"))]
 pub use v13::{is_lock_related_error_message, maybe_emit_failure_locks};
 
-pub(super) type MonitorReq = tokio::sync::oneshot::Sender<Result<ResourceSnapshot, BroomieError>>;
+pub(super) struct MonitorReq {
+    pub(super) lite: bool,
+    pub(super) reply: tokio::sync::oneshot::Sender<Result<ResourceSnapshot, BroomieError>>,
+}
 
 pub(super) struct CachedDiskScanMetrics {
     pub(super) root: PathBuf,
@@ -654,6 +657,7 @@ const fn real_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::CleanItemsElevated { .. }
         | CoreCommand::RecordElevatedAudit { .. }
         | CoreCommand::SampleResources
+        | CoreCommand::SampleResourcesLite
         | CoreCommand::ScanAgents
         | CoreCommand::ReapAgents { .. }
         | CoreCommand::ScanDisk { .. }
@@ -956,6 +960,7 @@ impl RealCoreBackend {
             } => self.cmd_record_elevated_audit(*item, outcome, error).await,
 
             CoreCommand::SampleResources => self.cmd_sample_resources(events).await,
+            CoreCommand::SampleResourcesLite => self.cmd_sample_resources_lite(events).await,
             CoreCommand::ScanAgents => self.cmd_scan_agents(events).await,
             CoreCommand::ReapAgents { action, dry_run } => {
                 self.cmd_reap_agents(action, dry_run, events).await

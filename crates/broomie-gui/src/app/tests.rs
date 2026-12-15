@@ -13968,3 +13968,188 @@ async fn elevated_mac_app_uninstall_in_trash_mode_prompts_and_sets_allow_permane
     .await
     .expect("consented elevated UninstallApp dispatched");
 }
+
+#[test]
+fn idle_poll_intervals_commands_fingerprints_and_overlay_sync_throttle() {
+    use std::time::{Duration, Instant};
+
+    use super::tray_overlay::{TrayOverlayFingerprint, TrayOverlays};
+    use super::tray_poll::{
+        AGENTS_ACTIVE_POLL_INTERVAL, AGENTS_IDLE_POLL_INTERVAL, DASHBOARD_POLL_INTERVAL,
+        LIVE_POLL_INTERVAL, TRAY_ANALYTICS_INTERVAL, TRAY_POLL_INTERVAL, hidden_tray_poll_commands,
+        live_section_poll_commands, live_section_poll_interval, should_fetch_tray_analytics,
+    };
+    use crate::state::MonitorSubView;
+    use broomie_core::monitor::{AgentTreeSnapshot, ResourceSnapshot};
+    use broomie_core::storage::{CleanerReclaimedBucket, SpaceReclaimedAnalytics};
+    use chrono::Utc;
+
+    let backend = MockCoreBackend::new();
+    let mut gui = GuiState::new(backend.profile(), backend.config());
+
+    // 1. Dashboard polls SampleResourcesLite every 5s.
+    gui.section = GuiSection::Dashboard;
+    assert_eq!(live_section_poll_interval(&gui), DASHBOARD_POLL_INTERVAL);
+    assert_eq!(DASHBOARD_POLL_INTERVAL, Duration::from_secs(5));
+    let dash_cmds = live_section_poll_commands(&gui);
+    assert_eq!(dash_cmds.len(), 1);
+    assert!(matches!(dash_cmds[0], CoreCommand::SampleResourcesLite));
+
+    // 2. Monitor polls SampleResources every 2s and only adds SampleProcessNetwork on NetworkBoot.
+    gui.section = GuiSection::Monitor;
+    assert_eq!(live_section_poll_interval(&gui), LIVE_POLL_INTERVAL);
+    for sv in [
+        MonitorSubView::Overview,
+        MonitorSubView::Processes,
+        MonitorSubView::Hardware,
+    ] {
+        gui.monitor_subview = sv;
+        let cmds = live_section_poll_commands(&gui);
+        assert_eq!(
+            cmds.len(),
+            1,
+            "subview {sv:?} must not poll SampleProcessNetwork"
+        );
+        assert!(matches!(cmds[0], CoreCommand::SampleResources));
+    }
+    gui.monitor_subview = MonitorSubView::NetworkBoot;
+    let net_cmds = live_section_poll_commands(&gui);
+    assert_eq!(net_cmds.len(), 2);
+    assert!(matches!(net_cmds[0], CoreCommand::SampleResources));
+    assert!(matches!(
+        net_cmds[1],
+        CoreCommand::SampleProcessNetwork { top: 10 }
+    ));
+
+    // 3. Agents polls ScanAgents every 5s when active, 10s when no active agents.
+    gui.section = GuiSection::Agents;
+    assert_eq!(live_section_poll_interval(&gui), AGENTS_IDLE_POLL_INTERVAL);
+    assert_eq!(AGENTS_IDLE_POLL_INTERVAL, Duration::from_secs(10));
+    gui.agents = Some(AgentTreeSnapshot {
+        captured_at: Utc::now(),
+        total_agents: 2,
+        active_count: 1,
+        zombie_count: 0,
+        orphan_count: 0,
+        runaway_count: 0,
+        roots: Vec::new(),
+        duplicate_mcp_alerts: Vec::new(),
+    });
+    assert_eq!(
+        live_section_poll_interval(&gui),
+        AGENTS_ACTIVE_POLL_INTERVAL
+    );
+    assert_eq!(AGENTS_ACTIVE_POLL_INTERVAL, Duration::from_secs(5));
+    let agent_cmds = live_section_poll_commands(&gui);
+    assert_eq!(agent_cmds.len(), 1);
+    assert!(matches!(agent_cmds[0], CoreCommand::ScanAgents));
+
+    // 4. Hidden tray interval is 60s, uses SampleResourcesLite, and fetches analytics lazily.
+    assert_eq!(TRAY_POLL_INTERVAL, Duration::from_secs(60));
+    let now = Instant::now();
+    assert!(should_fetch_tray_analytics(&gui, now));
+    gui.apply_event(CoreEvent::SpaceReclaimedAnalyticsReady(Box::new(
+        SpaceReclaimedAnalytics {
+            days: 30,
+            total_bytes: 1024,
+            total_items: 1,
+            daily: Vec::new(),
+            by_cleaner: vec![CleanerReclaimedBucket {
+                cleaner_id: "test".to_string(),
+                bytes: 1024,
+                item_count: 1,
+            }],
+        },
+    )));
+    assert!(!should_fetch_tray_analytics(
+        &gui,
+        Instant::now() + Duration::from_secs(60)
+    ));
+    assert!(should_fetch_tray_analytics(
+        &gui,
+        Instant::now() + TRAY_ANALYTICS_INTERVAL + Duration::from_secs(1)
+    ));
+    gui.tray_analytics_dirty = true;
+    assert!(should_fetch_tray_analytics(&gui, Instant::now()));
+
+    let tray_lite_cmds = hidden_tray_poll_commands(false);
+    assert_eq!(tray_lite_cmds.len(), 2);
+    assert!(matches!(
+        tray_lite_cmds[0],
+        CoreCommand::SampleResourcesLite
+    ));
+    assert!(matches!(
+        tray_lite_cmds[1],
+        CoreCommand::EvaluateSmartCareContext { .. }
+    ));
+    let tray_full_cmds = hidden_tray_poll_commands(true);
+    assert_eq!(tray_full_cmds.len(), 3);
+    assert!(matches!(
+        tray_full_cmds[2],
+        CoreCommand::GetSpaceReclaimedAnalytics { days: 30 }
+    ));
+
+    // 5. Overlay poll sync skips when all overlays are closed unless one just closed.
+    let mut overlays = TrayOverlays::default();
+    gui.tray_popover_open = false;
+    gui.config.tray_floating_widget_enabled = false;
+    gui.screen_clean_active = false;
+    assert!(!overlays.should_sync_in_poll(&gui));
+
+    gui.tray_popover_open = true;
+    assert!(overlays.should_sync_in_poll(&gui));
+    overlays.last_overlay_fingerprint = Some(TrayOverlayFingerprint::from_gui(&gui));
+    gui.tray_popover_open = false;
+    assert!(
+        overlays.should_sync_in_poll(&gui),
+        "must sync once when an overlay just transitioned to closed"
+    );
+    overlays.last_overlay_fingerprint = Some(TrayOverlayFingerprint::from_gui(&gui));
+    assert!(!overlays.should_sync_in_poll(&gui));
+
+    // 6. Dashboard resources_fingerprint quantizes 0.1% jitter.
+    gui.section = GuiSection::Dashboard;
+    let base_snap = ResourceSnapshot {
+        captured_at: Utc::now(),
+        cpu_total_percent: 12.1,
+        cpu_per_core: vec![12.1],
+        load_avg: [0.31, 0.28, 0.25],
+        mem_total_bytes: 16 * 1024 * 1024 * 1024,
+        mem_used_bytes: 8 * 1024 * 1024 * 1024,
+        mem_available_bytes: 8 * 1024 * 1024 * 1024,
+        swap_total_bytes: 0,
+        swap_used_bytes: 0,
+        net_rx_bytes_per_sec: 1200.0,
+        net_tx_bytes_per_sec: 400.0,
+        net_total_rx_bytes: 0,
+        net_total_tx_bytes: 0,
+        disks: Vec::new(),
+        top_processes: Vec::new(),
+        process_energy: Vec::new(),
+        cpu_temp_celsius: None,
+        gpu_temp_celsius: None,
+        gpu_usage_percent: None,
+    };
+    gui.apply_event(CoreEvent::ResourceTick(Box::new(base_snap.clone())));
+    let fp1 = gui.resources_fingerprint();
+
+    let mut jitter_snap = base_snap;
+    jitter_snap.cpu_total_percent = 12.3;
+    jitter_snap.mem_used_bytes += 4096;
+    jitter_snap.net_rx_bytes_per_sec = 2500.0;
+    jitter_snap.load_avg[0] = 0.39;
+    gui.apply_event(CoreEvent::ResourceTick(Box::new(jitter_snap.clone())));
+    let fp2 = gui.resources_fingerprint();
+    assert_eq!(
+        fp1, fp2,
+        "sub-1% jitter on Dashboard must not change fingerprint"
+    );
+
+    jitter_snap.cpu_total_percent = 18.0;
+    gui.apply_event(CoreEvent::ResourceTick(Box::new(jitter_snap)));
+    let fp3 = gui.resources_fingerprint();
+    assert_ne!(
+        fp1, fp3,
+        "meaningful integer % CPU change must update fingerprint"
+    );
+}

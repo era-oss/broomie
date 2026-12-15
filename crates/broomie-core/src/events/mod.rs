@@ -145,6 +145,7 @@ pub enum CoreCommand {
         error: Option<String>,
     },
     SampleResources,
+    SampleResourcesLite,
     ScanAgents,
     ReapAgents {
         action: ReapAction,
@@ -1442,6 +1443,12 @@ pub trait DaemonControl: Send + Sync {
     /// Returns the OS process ID of the connected daemon when known.
     fn daemon_pid(&self) -> Option<u32> {
         None
+    }
+
+    /// Returns `true` when the connected daemon is a GUI-managed `--broomie-daemon-child`
+    /// helper process (rather than an external CLI/service daemon).
+    fn is_gui_managed_child(&self) -> bool {
+        false
     }
 }
 

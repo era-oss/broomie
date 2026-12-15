@@ -63,19 +63,26 @@ impl RealCoreBackend {
             .name("broomie-resource-monitor".to_string())
             .spawn(move || {
                 let mut monitor: Option<ResourceMonitor> = None;
-                while let Ok(reply) = rx.recv() {
+                while let Ok(req) = rx.recv() {
+                    let sample_fn = |m: &mut ResourceMonitor| {
+                        if req.lite {
+                            m.sample_lite()
+                        } else {
+                            m.sample()
+                        }
+                    };
                     let res = match monitor.as_mut() {
-                        Some(m) => Ok(m.sample()),
+                        Some(m) => Ok(sample_fn(m)),
                         None => match ResourceMonitor::new() {
                             Ok(mut m) => {
-                                let snap = m.sample();
+                                let snap = sample_fn(&mut m);
                                 monitor = Some(m);
                                 Ok(snap)
                             }
                             Err(err) => Err(BroomieError::Monitor(err)),
                         },
                     };
-                    if reply.send(res).is_err() {
+                    if req.reply.send(res).is_err() {
                         tracing::debug!("resource monitor caller dropped before reply");
                     }
                 }
@@ -85,16 +92,37 @@ impl RealCoreBackend {
     }
 
     pub(crate) async fn sample_resources_snapshot(&self) -> Result<ResourceSnapshot, BroomieError> {
+        self.sample_resources_snapshot_with_mode(false).await
+    }
+
+    pub(crate) async fn sample_resources_lite_snapshot(
+        &self,
+    ) -> Result<ResourceSnapshot, BroomieError> {
+        self.sample_resources_snapshot_with_mode(true).await
+    }
+
+    async fn sample_resources_snapshot_with_mode(
+        &self,
+        lite: bool,
+    ) -> Result<ResourceSnapshot, BroomieError> {
         let tx = self.ensure_monitor_sender()?;
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        let reply_rx = match tx.send(reply_tx) {
+        let req = MonitorReq {
+            lite,
+            reply: reply_tx,
+        };
+        let reply_rx = match tx.send(req) {
             Ok(()) => reply_rx,
             Err(send_err) => {
                 self.reset_monitor_sender();
                 let fresh_tx = self.ensure_monitor_sender()?;
                 let (retry_tx, retry_rx) = tokio::sync::oneshot::channel();
+                let retry_req = MonitorReq {
+                    lite,
+                    reply: retry_tx,
+                };
                 drop(send_err);
-                fresh_tx.send(retry_tx).map_err(|_| {
+                fresh_tx.send(retry_req).map_err(|_| {
                     BroomieError::Other("resource monitor worker thread terminated".to_string())
                 })?;
                 retry_rx
@@ -105,27 +133,29 @@ impl RealCoreBackend {
             BroomieError::Other("resource monitor reply channel closed".to_string())
         })??;
 
-        let tracker_arc = self.io_tracker.clone();
-        let inspector = self.inspector.clone();
-        let storage = self.storage.clone();
-        if !self.read_only
-            && let Some(db) = storage
-            && let Some(batcher) = self.get_or_init_process_write_batcher(&db)
-            && let Err(err) = tokio::task::spawn_blocking(move || {
-                if let Ok(procs) = inspector.list_processes_light()
-                    && let Ok(mut tracker) = tracker_arc.lock()
-                {
-                    let samples = tracker.tick(&procs);
-                    if !samples.is_empty()
-                        && let Err(err) = batcher.enqueue(&samples)
+        if !lite {
+            let tracker_arc = self.io_tracker.clone();
+            let inspector = self.inspector.clone();
+            let storage = self.storage.clone();
+            if !self.read_only
+                && let Some(db) = storage
+                && let Some(batcher) = self.get_or_init_process_write_batcher(&db)
+                && let Err(err) = tokio::task::spawn_blocking(move || {
+                    if let Ok(procs) = inspector.list_processes_light()
+                        && let Ok(mut tracker) = tracker_arc.lock()
                     {
-                        tracing::debug!(%err, "failed to enqueue process write samples");
+                        let samples = tracker.tick(&procs);
+                        if !samples.is_empty()
+                            && let Err(err) = batcher.enqueue(&samples)
+                        {
+                            tracing::debug!(%err, "failed to enqueue process write samples");
+                        }
                     }
-                }
-            })
-            .await
-        {
-            tracing::debug!(%err, "io tracker task join error");
+                })
+                .await
+            {
+                tracing::debug!(%err, "io tracker task join error");
+            }
         }
 
         Ok(snapshot)
@@ -190,6 +220,15 @@ impl RealCoreBackend {
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
         let snapshot = self.sample_resources_snapshot().await?;
+        Self::emit(&events, CoreEvent::ResourceTick(Box::new(snapshot))).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_sample_resources_lite(
+        &self,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> Result<(), BroomieError> {
+        let snapshot = self.sample_resources_lite_snapshot().await?;
         Self::emit(&events, CoreEvent::ResourceTick(Box::new(snapshot))).await;
         Ok(())
     }

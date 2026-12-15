@@ -29,7 +29,6 @@ use crate::sentinel::handle_sentinel_candidate_with_profile;
 const MAX_BUFFERED_JOB_EVENTS: usize = 4096;
 const MAX_RETAINED_FINISHED_JOBS: usize = 32;
 const RESOURCE_WARM_TTL: Duration = Duration::from_secs(2);
-const RESOURCE_TICK_INTERVAL: Duration = Duration::from_secs(1);
 const HARDWARE_HEALTH_TTL: Duration = Duration::from_secs(30);
 const DB_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const DB_STARTUP_MAINTENANCE_DELAY: Duration = Duration::from_secs(5);
@@ -400,7 +399,7 @@ struct ServerState {
     active_commands: AtomicUsize,
     active_mutating_tasks: AtomicUsize,
     warm_telemetry_ready: AtomicBool,
-    warm_resource: RwLock<Option<(Instant, ResourceSnapshot)>>,
+    warm_resource: RwLock<Option<(Instant, ResourceSnapshot, bool)>>,
     warm_hardware: RwLock<Option<(Instant, HardwareHealthSnapshot)>>,
     client_semaphore: Arc<Semaphore>,
     max_clients: usize,
@@ -424,7 +423,8 @@ impl ServerState {
     async fn sample_resources_warm_or_live(&self) -> Result<ResourceSnapshot, BroomieError> {
         {
             let guard = self.warm_resource.read().await;
-            if let Some((captured, snap)) = guard.as_ref()
+            if let Some((captured, snap, is_full)) = guard.as_ref()
+                && *is_full
                 && captured.elapsed() < RESOURCE_WARM_TTL
             {
                 return Ok(snap.clone());
@@ -433,7 +433,30 @@ impl ServerState {
         let snap = self.backend.sample_resources_snapshot().await?;
         {
             let mut guard = self.warm_resource.write().await;
-            *guard = Some((Instant::now(), snap.clone()));
+            *guard = Some((Instant::now(), snap.clone(), true));
+        }
+        self.warm_telemetry_ready.store(true, Ordering::SeqCst);
+        Ok(snap)
+    }
+
+    async fn sample_resources_lite_warm_or_live(&self) -> Result<ResourceSnapshot, BroomieError> {
+        {
+            let guard = self.warm_resource.read().await;
+            if let Some((captured, snap, _is_full)) = guard.as_ref()
+                && captured.elapsed() < RESOURCE_WARM_TTL
+            {
+                return Ok(snap.clone());
+            }
+        }
+        let snap = self.backend.sample_resources_lite_snapshot().await?;
+        {
+            let mut guard = self.warm_resource.write().await;
+            let keep_full = guard.as_ref().is_some_and(|(captured, _, is_full)| {
+                *is_full && captured.elapsed() < RESOURCE_WARM_TTL
+            });
+            if !keep_full {
+                *guard = Some((Instant::now(), snap.clone(), false));
+            }
         }
         self.warm_telemetry_ready.store(true, Ordering::SeqCst);
         Ok(snap)
@@ -757,38 +780,14 @@ fn compute_idle_deadline(
 }
 
 async fn run_warm_telemetry_loop(state: Arc<ServerState>) {
-    // Initial warm-up after listener bind so first SampleResources is already fast.
+    // Initial warm-up after listener bind so first SampleResources is already fast without
+    // spinning a 1 Hz process-scanning background loop while clients are idle.
     if !state.shutdown.is_cancelled()
         && let Err(err) = state.sample_resources_warm_or_live().await
     {
         tracing::debug!(%err, "initial daemon telemetry warm-up failed");
     }
-
-    loop {
-        if state.shutdown.is_cancelled() {
-            break;
-        }
-        let should_tick =
-            state.connected_clients.load(Ordering::SeqCst) > 0 || state.is_persistent();
-        if should_tick {
-            tokio::select! {
-                _ = state.shutdown.cancelled() => break,
-                _ = tokio::time::sleep(RESOURCE_TICK_INTERVAL) => {
-                    if (state.connected_clients.load(Ordering::SeqCst) > 0 || state.is_persistent())
-                        && let Err(err) = state.sample_resources_warm_or_live().await
-                    {
-                        tracing::debug!(%err, "warm telemetry refresh failed");
-                    }
-                }
-            }
-        } else {
-            // Completely idle: sleep without polling until a client connects or daemon shuts down.
-            tokio::select! {
-                _ = state.shutdown.cancelled() => break,
-                _ = state.state_notify.notified() => {}
-            }
-        }
-    }
+    state.shutdown.cancelled().await;
 }
 
 /// Runs one pass of SQLite retention pruning + passive WAL checkpointing on a blocking thread.
@@ -942,6 +941,10 @@ fn spawn_flight_recorder_loop(state: Arc<ServerState>) -> tokio::task::JoinHandl
     })
 }
 
+fn should_run_periodic_network_anomaly_loop(config: &DaemonServerConfig) -> bool {
+    config.embed_sentinel || config.headless
+}
+
 fn spawn_v13_fast_loop(state: Arc<ServerState>) -> tokio::task::JoinHandle<()> {
     let cancel = state.shutdown.child_token();
     tokio::spawn(async move {
@@ -958,9 +961,7 @@ fn spawn_v13_fast_loop(state: Arc<ServerState>) -> tokio::task::JoinHandle<()> {
             }
             let has_rules = has_enabled_trigger_rules(&state.backend).await;
             let probalance_on = state.backend.config().probalance_policy.enabled;
-            let anomaly_on = state.connected_clients.load(Ordering::SeqCst) > 0
-                || state.config.embed_sentinel
-                || state.config.headless;
+            let anomaly_on = should_run_periodic_network_anomaly_loop(&state.config);
             if !has_rules && !probalance_on && !anomaly_on && !state.is_persistent() {
                 tokio::select! {
                     biased;
@@ -1979,6 +1980,18 @@ async fn execute_command_on_server(
     match cmd {
         CoreCommand::SampleResources => {
             let snap = state.sample_resources_warm_or_live().await?;
+            drop(
+                out_tx
+                    .send(ServerFrame::Event {
+                        req_id,
+                        event: Box::new(CoreEvent::ResourceTick(Box::new(snap))),
+                    })
+                    .await,
+            );
+            Ok(())
+        }
+        CoreCommand::SampleResourcesLite => {
+            let snap = state.sample_resources_lite_warm_or_live().await?;
             drop(
                 out_tx
                     .send(ServerFrame::Event {
@@ -3014,5 +3027,48 @@ mod tests {
         );
         assert!(has_clients_or_persistent(&srv.state));
         assert_eq!(srv.state.backend.sweep_expired_unlocked_volumes(), 0);
+    }
+
+    #[test]
+    fn periodic_network_anomaly_loop_requires_sentinel_or_headless_not_just_clients() {
+        #[cfg(unix)]
+        let tmp = tempfile::tempdir_in("/tmp").expect("short socket directory");
+        #[cfg(windows)]
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = test_server_state(&tmp, 4, 4, 4);
+        state.connected_clients.store(3, Ordering::SeqCst);
+        assert!(
+            !should_run_periodic_network_anomaly_loop(&state.config),
+            "connected GUI/TUI clients alone must NOT trigger 5s background network anomaly polling"
+        );
+
+        let mut sentinel_cfg = state.config.clone();
+        sentinel_cfg.embed_sentinel = true;
+        assert!(should_run_periodic_network_anomaly_loop(&sentinel_cfg));
+
+        let mut headless_cfg = state.config.clone();
+        headless_cfg.headless = true;
+        assert!(should_run_periodic_network_anomaly_loop(&headless_cfg));
+    }
+
+    #[tokio::test]
+    async fn server_sample_resources_lite_does_not_overwrite_warm_full_cache() {
+        #[cfg(unix)]
+        let tmp = tempfile::tempdir_in("/tmp").expect("short socket directory");
+        #[cfg(windows)]
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = test_server_state(&tmp, 4, 4, 4);
+
+        let lite = state
+            .sample_resources_lite_warm_or_live()
+            .await
+            .expect("lite warm sample");
+        assert!(lite.top_processes.is_empty());
+
+        let full = state
+            .sample_resources_warm_or_live()
+            .await
+            .expect("full warm sample must not return cached lite snapshot");
+        assert!(!full.top_processes.is_empty());
     }
 }

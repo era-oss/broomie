@@ -104,6 +104,7 @@ impl GuiState {
                 self.apply_basket_clean_completed(&summary);
                 self.apply_clean_completed_event(summary);
                 if mutated {
+                    self.tray_analytics_dirty = true;
                     self.mark_section_dirty(GuiSection::Cleaner);
                     self.mark_section_dirty(GuiSection::DevCaches);
                     self.mark_section_dirty(GuiSection::Disk);
@@ -594,6 +595,7 @@ impl GuiState {
                     .unwrap_or_else(|| result.insight_id.clone());
                 let lang = self.active_lang();
                 if result.succeeded {
+                    self.tray_analytics_dirty = true;
                     self.disk_rescan_needed = true;
                     self.large_files_scanned_root = None;
                     self.large_files_scanned_min_age = None;
@@ -1110,6 +1112,7 @@ impl GuiState {
                 if !res.dry_run && res.clean_summary.mode != DeletionMode::DryRun {
                     if res.clean_summary.succeeded_count > 0 {
                         self.recovery.loaded_once = false;
+                        self.tray_analytics_dirty = true;
                     }
                     if res.clean_summary.mode == DeletionMode::Trash
                         && res.clean_summary.freed_bytes > 0

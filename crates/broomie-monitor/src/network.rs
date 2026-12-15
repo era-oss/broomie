@@ -6,7 +6,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 use std::time::Instant;
 
-use broomie_platform::ProcessInspector;
+use broomie_platform::{ProcessInfo, ProcessInspector};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -435,25 +435,23 @@ pub fn parse_windows_netstat_ano(raw: &str) -> Vec<ProcessSocketSummary> {
     summaries
 }
 
-/// Samples live per-process network connections/sockets and returns the top `top` processes
-/// ranked by `tcp_established + tcp_listen + udp_sockets` descending.
+/// Samples live per-process network connections/sockets using a caller-provided process list
+/// and returns the top `top` processes ranked by `tcp_established + tcp_listen + udp_sockets`
+/// descending.
 ///
+/// Reuses `processes` directly without invoking [`ProcessInspector::list_processes`] again.
 /// Strictly read-only and degrades gracefully on `EPERM` or unsupported environments.
-pub fn sample_process_network_connections(
-    inspector: &dyn ProcessInspector,
+pub fn sample_process_network_connections_with_processes(
+    processes: &[ProcessInfo],
     top: usize,
 ) -> Vec<ProcessSocketSummary> {
-    if top == 0 {
+    if top == 0 || processes.is_empty() {
         return Vec::new();
     }
 
-    let Ok(processes) = inspector.list_processes() else {
-        return Vec::new();
-    };
-
     let pid_to_name: HashMap<u32, String> = processes
-        .into_iter()
-        .map(|proc_info| (proc_info.pid, proc_info.name))
+        .iter()
+        .map(|proc_info| (proc_info.pid, proc_info.name.clone()))
         .collect();
     if pid_to_name.is_empty() {
         return Vec::new();
@@ -477,6 +475,25 @@ pub fn sample_process_network_connections(
     sort_summaries(&mut summaries);
     summaries.truncate(top);
     summaries
+}
+
+/// Samples live per-process network connections/sockets and returns the top `top` processes
+/// ranked by `tcp_established + tcp_listen + udp_sockets` descending.
+///
+/// Strictly read-only and degrades gracefully on `EPERM` or unsupported environments.
+pub fn sample_process_network_connections(
+    inspector: &dyn ProcessInspector,
+    top: usize,
+) -> Vec<ProcessSocketSummary> {
+    if top == 0 {
+        return Vec::new();
+    }
+
+    let Ok(processes) = inspector.list_processes() else {
+        return Vec::new();
+    };
+
+    sample_process_network_connections_with_processes(&processes, top)
 }
 
 #[cfg(target_os = "linux")]

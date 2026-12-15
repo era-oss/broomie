@@ -30,8 +30,8 @@ use broomie_monitor::{
     detect_silent_focus_mode, discover_local_mmdb_paths, execute_validated_trigger_hook,
     export_bandwidth_snapshot_to_pcap, inspect_pcap_file, is_local_or_private_ip,
     run_probalance_pass, sample_hardware_health, sample_lan_neighbors,
-    sample_process_network_connections, sample_smart_predictive_reports, sample_wifi_observations,
-    validate_trigger_hook_target,
+    sample_process_network_connections_with_processes, sample_smart_predictive_reports,
+    sample_wifi_observations, validate_trigger_hook_target,
 };
 #[cfg(feature = "mutating-engine")]
 use broomie_platform::FileLockHolder;
@@ -62,6 +62,7 @@ const MAX_DATASET_PACK_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_BUNDLE_JSON_BYTES: u64 = 16 * 1024 * 1024;
 const TRIGGER_HARDWARE_TTL: Duration = Duration::from_secs(60);
 const TRIGGER_PUBLIC_IP_TTL: Duration = Duration::from_secs(120);
+const PERIODIC_WIFI_LAN_ANOMALY_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 pub(crate) struct TriggerTelemetryCache {
@@ -70,6 +71,15 @@ pub(crate) struct TriggerTelemetryCache {
     public_ip: Option<(Instant, Option<String>)>,
     pub(super) disk_forecast: Option<(Instant, DiskForecastReport)>,
     pub(super) pool_health: Option<(Instant, PoolHealthReport)>,
+    pub(super) wifi_lan_anomaly_probe_at: Option<Instant>,
+}
+
+pub(crate) fn should_probe_wifi_lan_anomalies(
+    last_probe: Option<Instant>,
+    now: Instant,
+    min_interval: Duration,
+) -> bool {
+    last_probe.is_none_or(|prev| now.saturating_duration_since(prev) >= min_interval)
 }
 
 pub fn is_lock_related_error_message(msg: &str) -> bool {
@@ -1145,8 +1155,25 @@ impl RealCoreBackend {
         Ok(())
     }
 
+    fn claim_periodic_wifi_lan_probe(&self, now: Instant) -> bool {
+        let Ok(mut cache) = self.trigger_telemetry_cache.lock() else {
+            return true;
+        };
+        if should_probe_wifi_lan_anomalies(
+            cache.wifi_lan_anomaly_probe_at,
+            now,
+            PERIODIC_WIFI_LAN_ANOMALY_INTERVAL,
+        ) {
+            cache.wifi_lan_anomaly_probe_at = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+
     async fn evaluate_network_anomalies_live(
         &self,
+        probe_wifi_and_lan: bool,
     ) -> Result<Vec<NetworkAnomalyAlert>, BroomieError> {
         let cfg = self.read_config();
         let inspector = Arc::clone(&self.inspector);
@@ -1157,9 +1184,12 @@ impl RealCoreBackend {
             let procs = inspector
                 .list_processes()
                 .map_err(|e| BroomieError::Other(e.to_string()))?;
-            let sockets = sample_process_network_connections(inspector.as_ref(), 5000);
-            let wifi = sample_wifi_observations();
-            let lan = sample_lan_neighbors();
+            let sockets = sample_process_network_connections_with_processes(&procs, 5000);
+            let (wifi, lan) = if probe_wifi_and_lan {
+                (sample_wifi_observations(), sample_lan_neighbors())
+            } else {
+                (Vec::new(), Vec::new())
+            };
             let silent_mode = cfg_silent || detect_silent_focus_mode(&procs, cfg_silent);
             let now = Utc::now();
 
@@ -1167,8 +1197,10 @@ impl RealCoreBackend {
                 BroomieError::Other("network anomaly detector mutex poisoned".to_string())
             })?;
             let mut alerts = guard.detect_first_seen_binaries(&procs, &sockets, silent_mode, now);
-            alerts.extend(guard.evaluate_wifi_observations(&wifi, silent_mode, now));
-            alerts.extend(guard.evaluate_lan_neighbors(&lan, silent_mode, now));
+            if probe_wifi_and_lan {
+                alerts.extend(guard.evaluate_wifi_observations(&wifi, silent_mode, now));
+                alerts.extend(guard.evaluate_lan_neighbors(&lan, silent_mode, now));
+            }
             Ok(alerts)
         })
         .await
@@ -1179,7 +1211,8 @@ impl RealCoreBackend {
     pub async fn run_v13_network_anomaly_tick(
         &self,
     ) -> Result<Vec<NetworkAnomalyAlert>, BroomieError> {
-        let alerts = self.evaluate_network_anomalies_live().await?;
+        let probe_wifi_lan = self.claim_periodic_wifi_lan_probe(Instant::now());
+        let alerts = self.evaluate_network_anomalies_live(probe_wifi_lan).await?;
         if !alerts.is_empty()
             && let Ok(mut pending) = self.pending_network_anomalies.lock()
         {
@@ -1196,7 +1229,7 @@ impl RealCoreBackend {
         &self,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
-        let live_alerts = self.evaluate_network_anomalies_live().await?;
+        let live_alerts = self.evaluate_network_anomalies_live(true).await?;
         let mut combined = {
             let mut pending = self.pending_network_anomalies.lock().map_err(|_| {
                 BroomieError::Other("pending network anomalies mutex poisoned".to_string())
@@ -2698,5 +2731,50 @@ mod tests {
 
         let raw_req = handle.join().expect("server thread");
         assert!(raw_req.contains("Headless Alert Test"));
+    }
+
+    #[test]
+    fn periodic_wifi_lan_anomaly_probe_is_throttled_to_at_least_60s() {
+        let t0 = Instant::now();
+        assert!(should_probe_wifi_lan_anomalies(
+            None,
+            t0,
+            PERIODIC_WIFI_LAN_ANOMALY_INTERVAL
+        ));
+        assert!(!should_probe_wifi_lan_anomalies(
+            Some(t0),
+            t0 + Duration::from_secs(5),
+            PERIODIC_WIFI_LAN_ANOMALY_INTERVAL
+        ));
+        assert!(!should_probe_wifi_lan_anomalies(
+            Some(t0),
+            t0 + Duration::from_secs(59),
+            PERIODIC_WIFI_LAN_ANOMALY_INTERVAL
+        ));
+        assert!(should_probe_wifi_lan_anomalies(
+            Some(t0),
+            t0 + Duration::from_secs(60),
+            PERIODIC_WIFI_LAN_ANOMALY_INTERVAL
+        ));
+    }
+
+    #[tokio::test]
+    async fn sample_resources_lite_omits_processes_while_keeping_cpu_and_memory() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let backend = RealCoreBackend::with_context(
+            crate::platform::PlatformProfile::detect(),
+            paths,
+            BroomieConfig::default(),
+            None,
+        )
+        .expect("backend");
+        let snap = backend
+            .sample_resources_lite_snapshot()
+            .await
+            .expect("lite snapshot");
+        assert!(snap.top_processes.is_empty());
+        assert!(snap.process_energy.is_empty());
+        assert!(snap.mem_total_bytes > 0);
     }
 }

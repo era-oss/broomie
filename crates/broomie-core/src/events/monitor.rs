@@ -55,6 +55,7 @@ use crate::upgrade::UniversalUpgradeApplyResult;
 #[allow(clippy::large_enum_variant)]
 pub enum MonitorCommand {
     SampleResources,
+    SampleResourcesLite,
     ListSentinelEvents {
         limit: usize,
     },
@@ -129,6 +130,7 @@ impl From<MonitorCommand> for CoreCommand {
     fn from(cmd: MonitorCommand) -> Self {
         match cmd {
             MonitorCommand::SampleResources => Self::SampleResources,
+            MonitorCommand::SampleResourcesLite => Self::SampleResourcesLite,
             MonitorCommand::ListSentinelEvents { limit } => Self::ListSentinelEvents { limit },
             MonitorCommand::SentinelStatus => Self::SentinelStatus,
             MonitorCommand::InstallSentinelService => Self::InstallSentinelService,
@@ -211,6 +213,7 @@ impl TryFrom<CoreCommand> for MonitorCommand {
     fn try_from(cmd: CoreCommand) -> Result<Self, Self::Error> {
         match cmd {
             CoreCommand::SampleResources => Ok(Self::SampleResources),
+            CoreCommand::SampleResourcesLite => Ok(Self::SampleResourcesLite),
             CoreCommand::ListSentinelEvents { limit } => Ok(Self::ListSentinelEvents { limit }),
             CoreCommand::SentinelStatus => Ok(Self::SentinelStatus),
             CoreCommand::InstallSentinelService => Ok(Self::InstallSentinelService),
