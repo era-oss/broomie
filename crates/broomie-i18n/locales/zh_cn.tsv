@@ -68,7 +68,6 @@ key.apply	应用
 key.copy	复制
 key.bars_tree	条形/树状
 key.media_mode	媒体/精确
-key.hw_net	硬件/网络
 key.procs	进程
 key.sentinel	哨兵
 palette.scan_smart	运行智能清理器扫描
@@ -2479,7 +2478,6 @@ tui.dev.links	链接
 tui.disk.large	大文件
 tui.radar.ack	确认
 tui.radar.new	新增
-tui.monitor.bandwidth	带宽
 tui.monitor.sensors	传感器
 tui.recovery.deep_scan	深度扫描
 tui.recovery.imaging	正在创建镜像
@@ -2780,12 +2778,6 @@ tui_m.subview_usage_cost	用量与费用
 tui_m.subview_mcp_security	MCP 安全
 tui_m.subview_flight_recorder	飞行记录器
 tui_m.subview_proposals	清理建议
-tui_m.subview_overview	概览
-tui_m.subview_bandwidth	带宽
-tui_m.subview_sensors	传感器
-tui_m.subview_boot	启动
-tui_m.subview_net_intel	网络情报
-tui_m.subview_triggers_locks	触发器与锁
 tui_m.subview_optimize	优化
 tui_m.subview_persistence	持久化项
 tui_m.subview_secrets	密钥与凭据
@@ -2911,7 +2903,6 @@ tui_m.dev_image_id_line	镜像 ID：{id}
 tui_m.dev_driver_line	驱动：{driver}
 tui_m.dev_ai_quant_line	量化：{q}
 tui_m.dev_ai_blob_line	Blob：{name}
-tui_m.monitor_sub_boot	启动
 tui_m.boot_phase_firmware	固件
 tui_m.boot_phase_loader	引导加载程序
 tui_m.boot_phase_kernel	内核
@@ -3491,7 +3482,6 @@ gui.logs.copied_raw_diagnostic_detail_to	已将原始诊断详情复制到剪贴
 gui.logs.opening_prefilled_github_issue_in	正在浏览器中打开预填的 GitHub Issue...
 gui.logs.open_github_issue_prefilled	打开 GitHub Issue（已预填）
 gui.monitor.now	当前
-gui.monitor.live_2s	实时 · 2秒
 gui.monitor.auto_poll	自动轮询
 gui.monitor.memory_usage	内存使用率 (%)
 gui.opt.filter_rules_or_causes	筛选规则或原因...
@@ -3891,9 +3881,7 @@ gui.state.appearance	外观
 gui.state.smart_care_rules	智能养护与规则
 gui.state.daemon_startup	守护进程与启动项
 gui.state.permissions	权限
-gui.state.processes_bandwidth	进程与带宽
 gui.state.hardware_sensors	硬件与传感器
-gui.state.sockets_boot	套接字与启动
 gui.state.config	配置
 gui.state.data	数据
 gui.state.log	日志
@@ -6747,3 +6735,89 @@ docker.tui_countdown_ready	[Enter] 执行数据卷清理（倒计时已完成）
 docker.tui_volume_ack_checkbox	我已核实上方未使用的数据卷，确认永久删除
 docker.tui_mode_dry_run	空运行
 docker.tui_mode_cli_prune	CLI 清理
+gui.monitor.export_snapshot	导出监控快照
+gui.monitor.live_cadence	实时 · {cadence}
+gui.monitor.live_paused	监控已暂停
+gui.monitor.live_resumed	已恢复实时监控
+gui.state.monitor_export	监控快照导出
+gui.state.monitor_process_inspect	进程检查器
+monitor.cadence_hint	采样间隔
+monitor.chart.disk_io	磁盘读写 (MB/s)
+monitor.chart.gpu	GPU 利用率 (%)
+monitor.chart.thermals	CPU / GPU 温度 (°C)
+monitor.cluster.e_cores	能效核 (E)
+monitor.cluster.p_cores	性能核 (P)
+monitor.cluster.std_cores	核心
+monitor.col_energy	能耗
+monitor.col_network	网络/秒
+monitor.copy_cmd_btn	复制命令
+monitor.copy_pid_btn	复制 PID
+monitor.cta.hardware	硬件
+monitor.cta.inspect_ram	检查内存
+monitor.cta.junk_radar	垃圾雷达
+monitor.export_json_btn	导出 JSON
+monitor.export_md_btn	导出 Markdown
+monitor.export_success	已将 {format} 快照 ({size}) 导出到 {path}
+monitor.exporting_status	正在导出 {format} 监控快照...
+monitor.fanless_hint	检测到无风扇被动散热设计
+monitor.fans_empty	固件未提供风扇转速传感器
+monitor.fans_title	散热风扇与温控
+monitor.filter.all	全部
+monitor.filter.high_cpu	高 CPU
+monitor.filter.high_energy	高能耗
+monitor.filter.high_ram	高内存
+monitor.filter.networked	联网中
+monitor.filter_hint_key	筛选
+monitor.force_kill_btn	强制终止 (SIGKILL)
+monitor.force_kill_confirm_title	确认强制终止 (SIGKILL)
+monitor.hot_processes_title	前 5 个高负载进程
+monitor.hot_view_all	查看全部进程
+monitor.inspect_btn	检查
+monitor.inspect_selected_btn	检查选中进程
+monitor.inspector_cmdline	命令行
+monitor.inspector_cwd	工作目录
+monitor.inspector_empty_desc	选择一个进程以查看其命令行、可执行路径、打开文件、网络端点及实时 CPU/内存曲线。
+monitor.inspector_empty_title	未选择进程
+monitor.inspector_exe	可执行文件
+monitor.inspector_live_sparkline	实时 CPU / 内存历史
+monitor.inspector_loading	正在采集进程详细信息...
+monitor.inspector_remotes	远程端点
+monitor.inspector_threads_fds	线程 / 文件句柄
+monitor.inspector_title	进程检查器
+monitor.inspector_uptime	运行时长
+monitor.inspector_user	用户
+monitor.jump_locks_status	已预填文件锁检查目标：{target}
+monitor.kpi.disk_io	磁盘 I/O
+monitor.kpi.disk_io_high	磁盘 I/O 过高
+monitor.kpi.health_thermal	温控与 SMART
+monitor.kpi.hw_warning	硬件警告
+monitor.kpi.swap_warn	交换空间 {pct}% 偏高
+monitor.mem_comp.active	活跃
+monitor.mem_comp.cached	缓存
+monitor.mem_comp.compressed	已压缩
+monitor.mem_comp.free	空闲
+monitor.mem_comp.title	内存组成
+monitor.mem_comp.wired	联动内存
+monitor.preset.compact	紧凑视图
+monitor.preset.dev_heavy	开发高负载
+monitor.preset.network_debug	网络调试
+monitor.preset.thermal_battery	温控与电池
+monitor.protected_pid_badge	受保护的系统 PID
+monitor.quit_btn	退出 (SIGTERM)
+monitor.quit_confirm_msg	确认向 {name} (PID {pid}) 发送 {signal}？
+monitor.quit_confirm_title	确认结束进程
+monitor.sort_dir_asc	▲ 升序
+monitor.sort_dir_desc	▼ 降序
+monitor.tab.automation_boot	自动化与启动
+monitor.tab.network	网络
+monitor.tab.processes	进程
+monitor.throttle.critical	温控降频：严重紧急
+monitor.throttle.fair	温度状态：尚可
+monitor.throttle.nominal	温度状态：正常
+monitor.throttle.serious	温控降频：严重
+monitor.throttle.unknown	温度状态：未知
+monitor.tree_children_subtree	{count} 子项 · CPU {cpu}% · {ram}
+monitor.view_flat	平铺
+monitor.view_tree	进程树
+monitor.window_hint	时间窗
+key.hw_net	硬件/网络

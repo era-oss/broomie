@@ -2481,6 +2481,78 @@ impl GuiState {
                 );
                 self.busy = false;
             }
+            CoreEvent::ProcessDetailReady(detail) => {
+                if self.selected_process_pid.is_none()
+                    || self.selected_process_pid == Some(detail.pid)
+                {
+                    self.selected_process_pid = Some(detail.pid);
+                    if self.selected_process_cpu_history.is_empty() {
+                        self.selected_process_cpu_history
+                            .push_back(detail.cpu_percent);
+                        self.selected_process_ram_history
+                            .push_back((detail.mem_bytes as f64 / (1024.0 * 1024.0)) as f32);
+                    }
+                    self.selected_process_detail = Some(*detail);
+                }
+            }
+            CoreEvent::ProcessQuitResult {
+                pid: _,
+                force,
+                succeeded,
+                message,
+            } => {
+                let lang = self.active_lang();
+                self.busy = false;
+                self.status_message = message.clone();
+                self.push_toast(
+                    if succeeded {
+                        GuiToastLevel::Success
+                    } else {
+                        GuiToastLevel::Error
+                    },
+                    tr(
+                        lang,
+                        if force {
+                            "monitor.force_kill_btn"
+                        } else {
+                            "monitor.quit_btn"
+                        },
+                    ),
+                    message,
+                    None,
+                );
+            }
+            CoreEvent::MonitorSnapshotExported {
+                path,
+                format,
+                bytes_written,
+            } => {
+                let lang = self.active_lang();
+                self.busy = false;
+                let fmt_str = match format {
+                    super::MonitorExportFormat::Json => "JSON",
+                    super::MonitorExportFormat::Markdown => "Markdown",
+                };
+                let size_str = format_bytes_localized(lang, bytes_written);
+                let path_str = path.display().to_string();
+                let msg = tr_fmt(
+                    lang,
+                    "monitor.export_success",
+                    &[
+                        ("format", fmt_str),
+                        ("size", &size_str),
+                        ("path", &path_str),
+                    ],
+                );
+                self.last_monitor_snapshot_export = Some((path, format, bytes_written));
+                self.status_message = msg.clone();
+                self.push_toast(
+                    GuiToastLevel::Success,
+                    tr(lang, "gui.monitor.export_snapshot"),
+                    msg,
+                    None,
+                );
+            }
             _ => {
                 self.handle_m3_event(&event);
             }

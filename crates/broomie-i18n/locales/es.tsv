@@ -68,7 +68,6 @@ key.apply	Aplicar
 key.copy	Copiar
 key.bars_tree	Barras/Árbol
 key.media_mode	Multimedia/Exacto
-key.hw_net	HW/Red
 key.procs	Procesos
 key.sentinel	Sentinel
 palette.scan_smart	Ejecutar escaneo inteligente del limpiador
@@ -2479,7 +2478,6 @@ tui.dev.links	Enlaces
 tui.disk.large	Grandes
 tui.radar.ack	Conf.
 tui.radar.new	Nuevo
-tui.monitor.bandwidth	Ancho de banda
 tui.monitor.sensors	Sensores
 tui.recovery.deep_scan	Escaneo profundo
 tui.recovery.imaging	Imágenes
@@ -2780,12 +2778,6 @@ tui_m.subview_usage_cost	Uso y coste
 tui_m.subview_mcp_security	Seguridad MCP
 tui_m.subview_flight_recorder	Registrador de vuelo
 tui_m.subview_proposals	Propuestas
-tui_m.subview_overview	Resumen
-tui_m.subview_bandwidth	Ancho de banda
-tui_m.subview_sensors	Sensores
-tui_m.subview_boot	Arranque
-tui_m.subview_net_intel	Intel de red
-tui_m.subview_triggers_locks	Disparadores y bloqueos
 tui_m.subview_optimize	Optimizar
 tui_m.subview_persistence	Persistencia
 tui_m.subview_secrets	Secretos
@@ -2911,7 +2903,6 @@ tui_m.dev_image_id_line	ID de imagen: {id}
 tui_m.dev_driver_line	Controlador: {driver}
 tui_m.dev_ai_quant_line	Cuant.: {q}
 tui_m.dev_ai_blob_line	Blob: {name}
-tui_m.monitor_sub_boot	Arranque
 tui_m.boot_phase_firmware	Firmware
 tui_m.boot_phase_loader	Cargador
 tui_m.boot_phase_kernel	Kernel
@@ -3491,7 +3482,6 @@ gui.logs.copied_raw_diagnostic_detail_to	Detalle de diagnóstico sin procesar co
 gui.logs.opening_prefilled_github_issue_in	Abriendo incidencia prellenada de GitHub en el navegador...
 gui.logs.open_github_issue_prefilled	Abrir incidencia en GitHub (Prellenada)
 gui.monitor.now	Ahora
-gui.monitor.live_2s	En vivo · 2s
 gui.monitor.auto_poll	Sondeo auto.
 gui.monitor.memory_usage	Uso de memoria (%)
 gui.opt.filter_rules_or_causes	Filtrar reglas o causas...
@@ -3891,9 +3881,7 @@ gui.state.appearance	Apariencia
 gui.state.smart_care_rules	Smart Care y reglas
 gui.state.daemon_startup	Daemon e inicio
 gui.state.permissions	Permisos
-gui.state.processes_bandwidth	Procesos y ancho de banda
 gui.state.hardware_sensors	Hardware y sensores
-gui.state.sockets_boot	Sockets y arranque
 gui.state.config	Configuración
 gui.state.data	Datos
 gui.state.log	Registro
@@ -6747,3 +6735,89 @@ docker.tui_countdown_ready	[Enter] Ejecutar limpieza de volúmenes (cuenta atrá
 docker.tui_volume_ack_checkbox	He verificado los volúmenes anteriores y acepto eliminarlos definitivamente
 docker.tui_mode_dry_run	Simulacro
 docker.tui_mode_cli_prune	CLI Prune
+gui.monitor.export_snapshot	Exportar instantánea del monitor
+gui.monitor.live_cadence	En vivo · {cadence}
+gui.monitor.live_paused	Monitoreo en pausa
+gui.monitor.live_resumed	Monitoreo en vivo reanudado
+gui.state.monitor_export	Exportación de instantánea
+gui.state.monitor_process_inspect	Inspector de procesos
+monitor.cadence_hint	Cadencia
+monitor.chart.disk_io	Disco Lectura / Escritura (MB/s)
+monitor.chart.gpu	Uso de GPU (%)
+monitor.chart.thermals	Temp. CPU / GPU (°C)
+monitor.cluster.e_cores	Núcleos E
+monitor.cluster.p_cores	Núcleos P
+monitor.cluster.std_cores	Núcleos
+monitor.col_energy	Energía
+monitor.col_network	Red/s
+monitor.copy_cmd_btn	Copiar comando
+monitor.copy_pid_btn	Copiar PID
+monitor.cta.hardware	Hardware
+monitor.cta.inspect_ram	Revisar RAM
+monitor.cta.junk_radar	Radar de basura
+monitor.export_json_btn	Exportar JSON
+monitor.export_md_btn	Exportar Markdown
+monitor.export_success	Instantánea {format} ({size}) exportada en {path}
+monitor.exporting_status	Exportando instantánea {format} del monitor...
+monitor.fanless_hint	Diseño de refrigeración pasiva sin ventilador detectado
+monitor.fans_empty	El firmware no expone sensores RPM de ventilador
+monitor.fans_title	Ventiladores y térmica
+monitor.filter.all	Todos
+monitor.filter.high_cpu	CPU alta
+monitor.filter.high_energy	Energía alta
+monitor.filter.high_ram	RAM alta
+monitor.filter.networked	Con red
+monitor.filter_hint_key	Filtro
+monitor.force_kill_btn	Forzar cierre (SIGKILL)
+monitor.force_kill_confirm_title	Confirmar cierre forzado (SIGKILL)
+monitor.hot_processes_title	Top 5 procesos activos
+monitor.hot_view_all	Ver todos los procesos
+monitor.inspect_btn	Inspeccionar
+monitor.inspect_selected_btn	Inspeccionar selección
+monitor.inspector_cmdline	Línea de comandos
+monitor.inspector_cwd	Directorio de trabajo
+monitor.inspector_empty_desc	Seleccione un proceso para ver su comando, ruta ejecutable, archivos abiertos, conexiones y gráfico CPU/RAM.
+monitor.inspector_empty_title	Ningún proceso seleccionado
+monitor.inspector_exe	Ejecutable
+monitor.inspector_live_sparkline	Historial CPU / RAM en vivo
+monitor.inspector_loading	Muestreando métricas detalladas del proceso...
+monitor.inspector_remotes	Extremos remotos
+monitor.inspector_threads_fds	Hilos / FDs
+monitor.inspector_title	Inspector de procesos
+monitor.inspector_uptime	Tiempo activo
+monitor.inspector_user	Usuario
+monitor.jump_locks_status	File Locksmith precompletado: {target}
+monitor.kpi.disk_io	E/S de disco
+monitor.kpi.disk_io_high	E/S de disco alta
+monitor.kpi.health_thermal	Térmica y SMART
+monitor.kpi.hw_warning	Alerta de hardware
+monitor.kpi.swap_warn	Swap {pct}% alto
+monitor.mem_comp.active	Activa
+monitor.mem_comp.cached	Caché
+monitor.mem_comp.compressed	Comprimida
+monitor.mem_comp.free	Libre
+monitor.mem_comp.title	Composición de memoria
+monitor.mem_comp.wired	Cableada
+monitor.preset.compact	Compacto
+monitor.preset.dev_heavy	Dev intenso
+monitor.preset.network_debug	Depurar red
+monitor.preset.thermal_battery	Térmica/Batería
+monitor.protected_pid_badge	PID del sistema protegida
+monitor.quit_btn	Salir (SIGTERM)
+monitor.quit_confirm_msg	¿Enviar {signal} a {name} (PID {pid})?
+monitor.quit_confirm_title	Confirmar salida de proceso
+monitor.sort_dir_asc	▲ Asc.
+monitor.sort_dir_desc	▼ Desc.
+monitor.tab.automation_boot	Automatización y Arranque
+monitor.tab.network	Red
+monitor.tab.processes	Procesos
+monitor.throttle.critical	Limitación térmica: Crítica
+monitor.throttle.fair	Térmica: Moderada
+monitor.throttle.nominal	Térmica: Nominal
+monitor.throttle.serious	Limitación térmica: Grave
+monitor.throttle.unknown	Térmica: Desconocida
+monitor.tree_children_subtree	{count} hijos · CPU {cpu}% · {ram}
+monitor.view_flat	Plano
+monitor.view_tree	Árbol de procesos
+monitor.window_hint	Ventana
+key.hw_net	HW/Red

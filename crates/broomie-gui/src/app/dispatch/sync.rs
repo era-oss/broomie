@@ -5,8 +5,9 @@ use crate::app::tasks::{TaskSlot, on_slot_cancelled};
 use crate::components::modals::filtered_palette_entries;
 use crate::state::{
     CleanerCategoryFilter, CleanerSubView, DiskSubView, GuiAction, GuiConfirmAction, GuiListKind,
-    GuiOptimizeAction, GuiSection, GuiState, GuiToastLevel, MonitorChartKind, OptimizeSubView,
-    RecoveryInspectorTarget, RecoverySubTab, build_run_hygiene_confirm_modal,
+    GuiOptimizeAction, GuiSection, GuiState, GuiToastLevel, MonitorChartKind, MonitorPreset,
+    MonitorSubView, OptimizeSubView, ProcessQuickFilter, ProcessSort, ProcessViewMode,
+    RecoveryInspectorTarget, RecoverySubTab, SortDirection, build_run_hygiene_confirm_modal,
 };
 
 use super::*;
@@ -899,9 +900,94 @@ pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiA
         }
         GuiAction::ToggleMonitorLive => {
             gui.monitor_live = !gui.monitor_live;
+            let lang = gui.active_lang();
+            gui.status_message = tr(
+                lang,
+                if gui.monitor_live {
+                    "gui.monitor.live_resumed"
+                } else {
+                    "gui.monitor.live_paused"
+                },
+            )
+            .to_string();
         }
         GuiAction::SetProcessSort(ps) => {
             gui.process_sort = *ps;
+            gui.rebuild_process_cache();
+        }
+        GuiAction::ToggleProcessSortDirection => {
+            gui.process_sort_dir = gui.process_sort_dir.flipped();
+            gui.rebuild_process_cache();
+        }
+        GuiAction::SetProcessSortDirection(dir) => {
+            gui.process_sort_dir = *dir;
+            gui.rebuild_process_cache();
+        }
+        GuiAction::SetProcessViewMode(mode) => {
+            gui.process_view_mode = *mode;
+            gui.monitor_apps_view = *mode == ProcessViewMode::GroupedApps;
+        }
+        GuiAction::SetProcessQuickFilter(filter) => {
+            gui.process_quick_filter = *filter;
+            gui.rebuild_process_cache();
+        }
+        GuiAction::ToggleProcessTreeBranch(pid) => {
+            if !gui.collapsed_process_pids.remove(pid) {
+                gui.collapsed_process_pids.insert(*pid);
+            }
+        }
+        GuiAction::SetMonitorTimeWindow(win) => {
+            gui.monitor_window = *win;
+        }
+        GuiAction::SetMonitorRefreshCadence(cad) => {
+            gui.monitor_cadence = *cad;
+        }
+        GuiAction::SelectMonitorProcess(pid_opt) => {
+            if gui.selected_process_pid != *pid_opt {
+                gui.selected_process_pid = *pid_opt;
+                gui.selected_process_detail = None;
+                gui.selected_process_cpu_history.clear();
+                gui.selected_process_ram_history.clear();
+            }
+            if pid_opt.is_some() {
+                gui.widgets.inspector_pane.set_open(true);
+            }
+        }
+        GuiAction::ApplyMonitorPreset(preset) => {
+            gui.active_monitor_preset = Some(*preset);
+            let sub = MonitorSubView::from_core(preset.default_subview());
+            if sub.visible_in(gui.ui_mode) {
+                gui.monitor_subview = sub;
+            }
+            let (sort, dir) = preset.default_sort();
+            gui.process_sort = sort;
+            gui.process_sort_dir = dir;
+            gui.monitor_window = preset.default_window();
+            if *preset == MonitorPreset::DevHeavy {
+                gui.process_view_mode = ProcessViewMode::Tree;
+                gui.monitor_apps_view = false;
+            } else if *preset == MonitorPreset::Compact {
+                gui.process_view_mode = ProcessViewMode::Flat;
+                gui.monitor_apps_view = false;
+                gui.widgets.inspector_pane.set_open(false);
+            }
+            gui.rebuild_process_cache();
+            let lang = gui.active_lang();
+            let preset_name = match preset {
+                MonitorPreset::DevHeavy => tr(lang, "monitor.preset.dev_heavy"),
+                MonitorPreset::NetworkDebug => tr(lang, "monitor.preset.network_debug"),
+                MonitorPreset::ThermalBattery => tr(lang, "monitor.preset.thermal_battery"),
+                MonitorPreset::Compact => tr(lang, "monitor.preset.compact"),
+            };
+            gui.status_message = tr_fmt(lang, "monitor.preset_applied", &[("preset", preset_name)]);
+        }
+        GuiAction::MonitorJumpProcessesByRam => {
+            gui.monitor_subview = MonitorSubView::Processes;
+            gui.process_view_mode = ProcessViewMode::Flat;
+            gui.monitor_apps_view = false;
+            gui.process_sort = ProcessSort::Ram;
+            gui.process_sort_dir = SortDirection::Desc;
+            gui.process_quick_filter = ProcessQuickFilter::All;
             gui.rebuild_process_cache();
         }
         GuiAction::ToggleAgentsAnomaliesOnly => {
@@ -1742,7 +1828,10 @@ pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiA
         GuiAction::SetMonitorChartHover { chart, idx } => match chart {
             MonitorChartKind::Cpu => gui.monitor_cpu_chart_hover = *idx,
             MonitorChartKind::Memory => gui.monitor_mem_chart_hover = *idx,
+            MonitorChartKind::DiskIo => gui.monitor_disk_chart_hover = *idx,
             MonitorChartKind::Network => gui.monitor_net_chart_hover = *idx,
+            MonitorChartKind::Gpu => gui.monitor_gpu_chart_hover = *idx,
+            MonitorChartKind::Thermals => gui.monitor_thermals_chart_hover = *idx,
             MonitorChartKind::CpuCore => gui.monitor_cpu_core_hover = *idx,
         },
         GuiAction::DismissPostCleanImpact => {

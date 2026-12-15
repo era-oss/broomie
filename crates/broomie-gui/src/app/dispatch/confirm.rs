@@ -182,6 +182,14 @@ pub(in crate::app) fn execute_confirmed_action_with_basket_flag(
                 CoreCommand::ReapAgents { action, dry_run },
             );
         }
+        GuiConfirmAction::QuitMonitorProcess {
+            pid,
+            name: _,
+            force,
+        } => {
+            s.gui.busy = true;
+            s.spawn_command(TaskSlot::Mutation, CoreCommand::QuitProcess { pid, force });
+        }
         GuiConfirmAction::UninstallApp {
             app_identifier,
             remnants_only,

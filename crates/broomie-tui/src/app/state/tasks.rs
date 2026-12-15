@@ -235,6 +235,8 @@ pub enum BusyOp {
     NixGcRoots,
     FleetStatus,
     FleetProposals,
+    QuitProcess,
+    ExportMonitorSnapshot,
 }
 
 impl BusyOp {
@@ -272,6 +274,7 @@ impl BusyOp {
                 | Self::ProposalApply
                 | Self::RecoverySnapperRollback
                 | Self::McpSecretMigrate
+                | Self::QuitProcess
         )
     }
 
@@ -604,6 +607,8 @@ impl BusyOp {
             Self::NixGcRoots => TaskKind::InspectNixGcRoots,
             Self::FleetStatus => TaskKind::RunFleetStatus,
             Self::FleetProposals => TaskKind::RunFleetProposals,
+            Self::QuitProcess => TaskKind::QuitProcess,
+            Self::ExportMonitorSnapshot => TaskKind::ExportMonitorSnapshot,
         }
     }
 
@@ -686,7 +691,10 @@ impl BusyOp {
             | Self::RemoteUpgradePlan
             | Self::RemoteUpgradeApply
             | Self::PersistenceAudit => "nav.section.apps_uninstaller",
-            Self::FleetStatus | Self::FleetProposals => "tab.monitor",
+            Self::FleetStatus
+            | Self::FleetProposals
+            | Self::QuitProcess
+            | Self::ExportMonitorSnapshot => "tab.monitor",
             Self::Optimizations | Self::SecretHygiene | Self::PrivacyPermissions => {
                 "nav.section.optimize_short"
             }

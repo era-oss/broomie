@@ -371,39 +371,22 @@ pub enum MonitorSubView {
     Overview,
     Processes,
     Hardware,
-    NetworkBoot,
-    Bandwidth,
-    Sensors,
-    Boot,
-    NetworkIntel,
-    TriggersLocks,
-    JunkRadar,
+    Network,
+    Automation,
 }
 
 impl MonitorSubView {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 5] = [
         Self::Overview,
         Self::Processes,
         Self::Hardware,
-        Self::NetworkBoot,
-        Self::Bandwidth,
-        Self::Sensors,
-        Self::Boot,
-        Self::NetworkIntel,
-        Self::TriggersLocks,
-        Self::JunkRadar,
+        Self::Network,
+        Self::Automation,
     ];
 
     #[must_use]
     pub const fn is_power_only(self) -> bool {
-        matches!(
-            self,
-            Self::NetworkBoot
-                | Self::Boot
-                | Self::NetworkIntel
-                | Self::TriggersLocks
-                | Self::JunkRadar
-        )
+        matches!(self, Self::Automation)
     }
 
     #[must_use]
@@ -610,6 +593,15 @@ impl SortDirection {
             Self::Asc => broomie_monitor::ProcessTreeSortDir::Asc,
         }
     }
+
+    /// Compact ASCII/Unicode directional glyph for headers and chips.
+    #[must_use]
+    pub const fn indicator(self) -> &'static str {
+        match self {
+            Self::Desc => "▼",
+            Self::Asc => "▲",
+        }
+    }
 }
 
 /// Sort criterion for the Top Processes table in Monitor.
@@ -690,6 +682,245 @@ pub fn build_process_tree_sorted(
     dir: SortDirection,
 ) -> Vec<broomie_monitor::ProcessTreeRow> {
     broomie_monitor::build_process_tree(procs, collapsed_pids, sort.to_tree_sort(dir))
+}
+
+/// Time window displayed on expanded System Monitor live telemetry charts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum MonitorTimeWindow {
+    #[default]
+    OneMin,
+    FiveMin,
+    FifteenMin,
+}
+
+impl MonitorTimeWindow {
+    pub const ALL: [Self; 3] = [Self::OneMin, Self::FiveMin, Self::FifteenMin];
+
+    /// Window span in seconds (`60`, `300`, `900`).
+    #[must_use]
+    pub const fn seconds(self) -> u64 {
+        match self {
+            Self::OneMin => 60,
+            Self::FiveMin => 300,
+            Self::FifteenMin => 900,
+        }
+    }
+
+    /// Number of ring-buffer samples corresponding to this window at 1 Hz baseline (capped at 900).
+    #[must_use]
+    pub const fn sample_count(self) -> usize {
+        match self {
+            Self::OneMin => 60,
+            Self::FiveMin => 300,
+            Self::FifteenMin => 900,
+        }
+    }
+
+    /// Short human-readable label (`"1m"`, `"5m"`, `"15m"`).
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::OneMin => "1m",
+            Self::FiveMin => "5m",
+            Self::FifteenMin => "15m",
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::OneMin => Self::FiveMin,
+            Self::FiveMin => Self::FifteenMin,
+            Self::FifteenMin => Self::OneMin,
+        }
+    }
+}
+
+/// Live telemetry sampling cadence in the System Monitor workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum MonitorRefreshCadence {
+    Ms500,
+    #[default]
+    Sec1,
+    Sec2,
+    Sec5,
+}
+
+impl MonitorRefreshCadence {
+    pub const ALL: [Self; 4] = [Self::Ms500, Self::Sec1, Self::Sec2, Self::Sec5];
+
+    /// Polling interval in milliseconds.
+    #[must_use]
+    pub const fn millis(self) -> u64 {
+        match self {
+            Self::Ms500 => 500,
+            Self::Sec1 => 1_000,
+            Self::Sec2 => 2_000,
+            Self::Sec5 => 5_000,
+        }
+    }
+
+    /// Polling interval as [`std::time::Duration`].
+    #[must_use]
+    pub const fn duration(self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.millis())
+    }
+
+    /// Short human-readable label (`"0.5s"`, `"1s"`, `"2s"`, `"5s"`).
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Ms500 => "0.5s",
+            Self::Sec1 => "1s",
+            Self::Sec2 => "2s",
+            Self::Sec5 => "5s",
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Ms500 => Self::Sec1,
+            Self::Sec1 => Self::Sec2,
+            Self::Sec2 => Self::Sec5,
+            Self::Sec5 => Self::Ms500,
+        }
+    }
+}
+
+/// Display mode for the System Monitor `Processes` subview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ProcessViewMode {
+    #[default]
+    Flat,
+    Tree,
+    GroupedApps,
+}
+
+impl ProcessViewMode {
+    pub const ALL: [Self; 3] = [Self::Flat, Self::Tree, Self::GroupedApps];
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Flat => Self::Tree,
+            Self::Tree => Self::GroupedApps,
+            Self::GroupedApps => Self::Flat,
+        }
+    }
+}
+
+/// Quick threshold filter chips for the System Monitor `Processes` subview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ProcessQuickFilter {
+    #[default]
+    All,
+    HighCpu,
+    HighRam,
+    HighEnergy,
+    Networked,
+}
+
+impl ProcessQuickFilter {
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::HighCpu,
+        Self::HighRam,
+        Self::HighEnergy,
+        Self::Networked,
+    ];
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::All => Self::HighCpu,
+            Self::HighCpu => Self::HighRam,
+            Self::HighRam => Self::HighEnergy,
+            Self::HighEnergy => Self::Networked,
+            Self::Networked => Self::All,
+        }
+    }
+
+    /// Localization key for displaying this quick-filter chip in GUI & TUI.
+    #[must_use]
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::All => "monitor.filter.all",
+            Self::HighCpu => "monitor.filter.high_cpu",
+            Self::HighRam => "monitor.filter.high_ram",
+            Self::HighEnergy => "monitor.filter.high_energy",
+            Self::Networked => "monitor.filter.networked",
+        }
+    }
+
+    /// Returns `true` if a process telemetry row matches this quick filter.
+    #[must_use]
+    pub fn matches_process(
+        self,
+        cpu_percent: f32,
+        mem_bytes: u64,
+        energy_impact: Option<f32>,
+        net_bps: Option<f64>,
+    ) -> bool {
+        match self {
+            Self::All => true,
+            Self::HighCpu => cpu_percent >= 5.0,
+            Self::HighRam => mem_bytes >= 256 * 1024 * 1024,
+            Self::HighEnergy => energy_impact.unwrap_or(0.0) >= 15.0,
+            Self::Networked => net_bps.unwrap_or(0.0) > 0.0,
+        }
+    }
+}
+
+/// Named System Monitor diagnostic layout presets shared across GUI and TUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MonitorPreset {
+    DevHeavy,
+    NetworkDebug,
+    ThermalBattery,
+    Compact,
+}
+
+impl MonitorPreset {
+    pub const ALL: [Self; 4] = [
+        Self::DevHeavy,
+        Self::NetworkDebug,
+        Self::ThermalBattery,
+        Self::Compact,
+    ];
+
+    /// Primary subview focused by this preset.
+    #[must_use]
+    pub const fn default_subview(self) -> MonitorSubView {
+        match self {
+            Self::DevHeavy => MonitorSubView::Processes,
+            Self::NetworkDebug => MonitorSubView::Network,
+            Self::ThermalBattery => MonitorSubView::Hardware,
+            Self::Compact => MonitorSubView::Overview,
+        }
+    }
+
+    /// Preferred process sort key & direction for this preset.
+    #[must_use]
+    pub const fn default_sort(self) -> (ProcessSort, SortDirection) {
+        match self {
+            Self::DevHeavy => (ProcessSort::Cpu, SortDirection::Desc),
+            Self::NetworkDebug => (ProcessSort::Network, SortDirection::Desc),
+            Self::ThermalBattery => (ProcessSort::EnergyImpact, SortDirection::Desc),
+            Self::Compact => (ProcessSort::Ram, SortDirection::Desc),
+        }
+    }
+
+    /// Preferred live-chart time window for this preset.
+    #[must_use]
+    pub const fn default_window(self) -> MonitorTimeWindow {
+        match self {
+            Self::DevHeavy => MonitorTimeWindow::FiveMin,
+            Self::NetworkDebug => MonitorTimeWindow::OneMin,
+            Self::ThermalBattery => MonitorTimeWindow::FifteenMin,
+            Self::Compact => MonitorTimeWindow::OneMin,
+        }
+    }
 }
 
 /// Sort field for the installed applications list in the Uninstaller.
@@ -1212,8 +1443,25 @@ mod tests {
 
     #[test]
     fn subviews_and_sorts_expose_expected_defaults_and_visibility() {
-        assert!(!MonitorSubView::NetworkIntel.visible_in(UiMode::Standard));
-        assert!(MonitorSubView::NetworkIntel.visible_in(UiMode::Power));
+        assert_eq!(MonitorSubView::ALL.len(), 5);
+        assert!(MonitorSubView::Overview.visible_in(UiMode::Standard));
+        assert!(MonitorSubView::Processes.visible_in(UiMode::Standard));
+        assert!(MonitorSubView::Hardware.visible_in(UiMode::Standard));
+        assert!(MonitorSubView::Network.visible_in(UiMode::Standard));
+        assert!(!MonitorSubView::Automation.visible_in(UiMode::Standard));
+        assert!(MonitorSubView::Automation.visible_in(UiMode::Power));
+        assert_eq!(MonitorTimeWindow::OneMin.sample_count(), 60);
+        assert_eq!(MonitorTimeWindow::FiveMin.sample_count(), 300);
+        assert_eq!(MonitorTimeWindow::FifteenMin.sample_count(), 900);
+        assert_eq!(MonitorRefreshCadence::Ms500.millis(), 500);
+        assert_eq!(MonitorRefreshCadence::ALL.len(), 4);
+        assert_eq!(ProcessViewMode::Flat.next(), ProcessViewMode::Tree);
+        assert!(ProcessQuickFilter::HighCpu.matches_process(12.0, 0, None, None));
+        assert!(!ProcessQuickFilter::HighCpu.matches_process(1.0, 0, None, None));
+        assert_eq!(
+            MonitorPreset::NetworkDebug.default_subview(),
+            MonitorSubView::Network
+        );
         assert!(!AgentsSubView::Proposals.visible_in(UiMode::Standard));
         assert!(AgentsSubView::LiveTree.visible_in(UiMode::Standard));
         assert!(!SpaceLensViewMode::MillerColumns.visible_in(UiMode::Standard));

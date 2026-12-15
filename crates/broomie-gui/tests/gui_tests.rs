@@ -2334,7 +2334,7 @@ mod rune_headless_tests {
         );
 
         rt.update(|s, _tx| {
-            s.monitor_subview = broomie_gui::MonitorSubView::NetworkBoot;
+            s.monitor_subview = broomie_gui::MonitorSubView::Network;
         });
         rt.frame(0.0);
         assert!(rt.find("monitor-process-network").is_some());

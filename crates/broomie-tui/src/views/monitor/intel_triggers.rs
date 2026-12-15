@@ -423,7 +423,7 @@ pub(super) fn render_network_intel_view(frame: &mut Frame<'_>, area: Rect, state
     }
 }
 
-pub(super) fn render_triggers_locks_view(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+pub(super) fn render_automation_view(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     state.list_body_area = Rect::default();
     state.sleep_body_area = Rect::default();
     state.locks_body_area = Rect::default();
@@ -605,10 +605,34 @@ pub(super) fn render_triggers_locks_view(frame: &mut Frame<'_>, area: Rect, stat
         );
     }
 
-    let right_rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
-        .split(cols[1]);
+    let has_boot = state.boot_profile.is_some();
+    let boot_only_all = has_boot
+        && state.trigger_rules.is_empty()
+        && state.app_sleep_states.is_empty()
+        && state.file_lock_report.is_none()
+        && area.height < 26;
+    if boot_only_all {
+        super::details::render_boot_view(frame, area, state);
+        return;
+    }
+    let right_rows = if has_boot {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Percentage(30),
+                Constraint::Percentage(34),
+                Constraint::Percentage(36),
+            ])
+            .split(cols[1])
+    } else {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+            .split(cols[1])
+    };
+    if has_boot && right_rows.len() > 2 {
+        super::details::render_boot_view(frame, right_rows[2], state);
+    }
 
     let sleep_border = if state.triggers_locks_focus == 1 {
         palette.focused_border_style()

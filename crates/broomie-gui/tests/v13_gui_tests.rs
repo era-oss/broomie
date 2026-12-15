@@ -441,7 +441,7 @@ fn monitor_npu_app_groups_net_tm_and_cleaner_explainer_render_en_and_vi() {
         );
 
         // Network Time Machine + Anomalies
-        state.monitor_subview = MonitorSubView::NetworkBoot;
+        state.monitor_subview = MonitorSubView::Network;
         state.network_timeline = Some(Box::new(NetworkTimelineReport {
             generated_at: Utc::now(),
             since_hours: 24,

@@ -54,6 +54,7 @@ lại hoặc thử lại mà không chọn mục đó. Không tắt chức năng
 - Với tiến trình `TrueZombie` (`Z`), gửi `SIGCHLD` cho tiến trình cha trước khi hỏi người dùng về việc xử lý cha/PGID.
 - **ProBalance-Lite (`probalance.rs`)**: Tắt mặc định, kẹp `target_nice` trong `5..=19`, **không bao giờ tăng mức ưu tiên** (`target_nice < current_nice` bị từ chối).
 - **App Sleep (`sleep_mode.rs`)**: Lưu trạng thái `app_sleep_state` vào `SCHEMA_V11` và kiểm tra danh sách PID được bảo vệ trước khi gửi `SIGSTOP`/`SIGCONT` (`NtSuspendProcess`/`NtResumeProcess`).
+- **Thao tác Tiến trình Trực tiếp & Xuất Ảnh chụp Giám sát (`QuitProcess`, `ExportMonitorSnapshot`)**: Các nút `Thoát (SIGTERM)` / `Buộc dừng (SIGKILL)` trên GUI và TUI dùng chung rào chắn `is_protected_system_pid` (chặn PID `0`/`1`, tiến trình `broomie`, shell/terminal, luồng nhân, âm thanh và trình quản lý cửa sổ), vô hiệu hóa thao tác khi `read_only == true` và luôn yêu cầu hộp thoại xác nhận tường minh. Xuất ảnh chụp giám sát (`JSON`/`Markdown`) chuẩn hóa đường dẫn đích và không ghi lên dữ liệu hệ thống.
 
 ---
 

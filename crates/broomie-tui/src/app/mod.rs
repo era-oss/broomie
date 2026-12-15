@@ -24,6 +24,7 @@ pub use runtime::{
     tui_ui_tick_interval,
 };
 pub(crate) use state::agent_node_or_descendant_matches;
+pub(crate) use state::windowed_history_u64;
 pub use state::{
     APPS_SUBVIEWS, ActiveTuiTask, AgentsSubView, AiModelListRow, AppSortBy, AppState,
     AuditModeFilter, AuditOutcomeFilter, BasketPathStatus, BusyOp, CargoSweepOption,
@@ -32,15 +33,16 @@ pub use state::{
     DASHBOARD_ACTIONS_COUNT, DevEcosystem, DevInfraRow, DevSortBy, DevSubView, DiskSubView,
     DomainFilterMode, DomainSortBy, DupeListRow, ElevationModal, ElevationTarget, ExtensionFilter,
     FocusPane, GitHygieneRow, LARGE_FILE_THRESHOLDS_MB, LargeAgeFilter, LargeFileCategory,
-    LargeSortBy, LogFilter, LogSessionFilter, LogsJobsOverlayTab, MediaDupeListRow, MonitorSubView,
-    OPTIMIZE_SUBVIEWS, OrphanConfidenceFilter, OrphanSortBy, PaletteCommand, ProcessSort,
-    PromptAction, PromptModal, RadarSubView, RecoverabilityFilter, RecoverySubView,
-    RecoveryVirtualTreeRow, RunningAppsBlockerModal, SETTINGS_COUNT, SettingsGroup, SettingsRow,
-    SidebarGroup, SpaceLensViewMode, SshPermFixSummary, StatusBanner, StatusLevel, TabId,
-    ToolsSubView, TrashUndoBanner, TuiBottomJobSource, TuiBottomProgressView, TuiEffect,
-    UiModelLabelExt, UninstallLeftoverChoice, UninstallReviewState, UpgradeManagerFilter,
-    clamp_index, classify_cloud_provider, classify_dev_ecosystem, cleaner_category_rank,
-    default_disk_root, format_elapsed_compact, is_dev_package_manager, is_personal_remnant_path,
-    is_user_cache_clean_item, media_category_from_label, sanitize_drive_image_stem,
-    take_post_event_commands,
+    LargeSortBy, LogFilter, LogSessionFilter, LogsJobsOverlayTab, MediaDupeListRow, MonitorPreset,
+    MonitorRefreshCadence, MonitorSubView, MonitorTimeWindow, OPTIMIZE_SUBVIEWS,
+    OrphanConfidenceFilter, OrphanSortBy, PaletteCommand, ProcessQuickFilter, ProcessSort,
+    ProcessViewMode, PromptAction, PromptModal, RadarSubView, RecoverabilityFilter,
+    RecoverySubView, RecoveryVirtualTreeRow, RunningAppsBlockerModal, SETTINGS_COUNT,
+    SettingsGroup, SettingsRow, SidebarGroup, SortDirection, SpaceLensViewMode, SshPermFixSummary,
+    StatusBanner, StatusLevel, TabId, ToolsSubView, TrashUndoBanner, TuiBottomJobSource,
+    TuiBottomProgressView, TuiEffect, UiModelLabelExt, UninstallLeftoverChoice,
+    UninstallReviewState, UpgradeManagerFilter, clamp_index, classify_cloud_provider,
+    classify_dev_ecosystem, cleaner_category_rank, default_disk_root, format_elapsed_compact,
+    is_dev_package_manager, is_personal_remnant_path, is_user_cache_clean_item,
+    media_category_from_label, sanitize_drive_image_stem, take_post_event_commands,
 };

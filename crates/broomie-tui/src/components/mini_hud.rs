@@ -11,8 +11,8 @@ use crate::app::{
     TabId, ToolsSubView, format_elapsed_compact,
 };
 use crate::components::widgets::{
-    Glyphs, LayoutTier, format_bytes_for, format_compact_bytes, format_os_label, glyphs,
-    health_grade_style, icon_set_name, take_display_prefix, truncate_display,
+    Glyphs, format_bytes_for, format_compact_bytes, format_os_label, glyphs, health_grade_style,
+    icon_set_name, take_display_prefix, truncate_display,
 };
 use crate::i18n::{tr, tr_fmt, tr_plural_fmt};
 use crate::theme::{ThemePalette, theme_name};
@@ -1915,54 +1915,56 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
             },
             TabId::Monitor => match state.monitor_subview {
                 MonitorSubView::Overview => {
-                    if state.last_layout_tier == LayoutTier::Compact {
+                    if state.active_view_has_inspector() {
                         vec![
-                            ("o", "key.sort"),
                             ("w", "key.hw_net"),
+                            ("Space", "gui.monitor.paused"),
+                            ("o/O", "key.sort"),
                             ("h/l", "key.subview"),
                             ("j/k", "key.scroll"),
                             ("r", "key.refresh"),
-                            ("/", "key.filter"),
-                            ("p", "monitor.preset_hint"),
                             ("X", "tui_m.key.export_svg"),
                             ("Ctrl+P", "key.palette"),
                         ]
                     } else {
                         vec![
-                            ("o", "key.sort"),
-                            ("h/l", "key.subview"),
-                            ("j/k", "key.scroll"),
-                            ("r", "key.refresh"),
-                            ("/", "key.filter"),
+                            ("Space", "gui.monitor.paused"),
+                            ("T", "monitor.window_hint"),
+                            ("C", "monitor.cadence_hint"),
+                            ("J", "monitor.export_json_btn"),
                             ("p", "monitor.preset_hint"),
+                            ("h/l", "key.subview"),
                             ("X", "tui_m.key.export_svg"),
                             ("Ctrl+P", "key.palette"),
                         ]
                     }
                 }
-                MonitorSubView::Bandwidth => vec![
-                    ("p", "monitor.preset_hint"),
-                    ("h/l", "key.subview"),
-                    ("j/k", "key.scroll"),
-                    ("w", "key.inspector"),
-                    ("r", "key.refresh"),
-                    ("/", "key.filter"),
+                MonitorSubView::Processes => vec![
+                    ("Space", "gui.monitor.paused"),
+                    ("t", "monitor.view_tree"),
+                    ("i/Enter", "monitor.inspector_title"),
+                    ("o/O", "key.sort"),
+                    ("F", "monitor.filter_hint_key"),
+                    ("x/K", "monitor.quit_btn"),
+                    ("n/z/f", "app_group.action_renice"),
+                    ("y", "monitor.copy_cmd_btn"),
                 ],
-                MonitorSubView::Sensors | MonitorSubView::Boot => vec![
-                    ("p", "monitor.preset_hint"),
+                MonitorSubView::Hardware => vec![
+                    ("C", "monitor.cadence_hint"),
                     ("h/l", "key.subview"),
                     ("j/k", "key.scroll"),
                     ("r", "key.refresh"),
                     ("Ctrl+P", "key.palette"),
                 ],
-                MonitorSubView::NetworkIntel => vec![
+                MonitorSubView::Network => vec![
                     ("W", "net_tm.scrub_label"),
                     ("B", "anomalies.silent_mode_toggle"),
                     ("v", "pcap.export_btn"),
                     ("h/l", "key.subview"),
+                    ("j/k", "key.scroll"),
                     ("r", "key.refresh"),
                 ],
-                MonitorSubView::TriggersLocks => vec![
+                MonitorSubView::Automation => vec![
                     ("n", "triggers.add_btn"),
                     ("e", "triggers.evaluate_btn"),
                     ("F", "locks.inspect_btn"),

@@ -52,12 +52,12 @@ impl AppState {
                     return ActionDispatch::HandledSkipUpdateFlush(effects);
                 }
                 if self.active_tab == TabId::Monitor {
-                    if self.monitor_subview == MonitorSubView::NetworkIntel {
+                    if self.monitor_subview == MonitorSubView::Network {
                         self.network_anomaly_focused = !self.network_anomaly_focused;
                         self.focus_pane = FocusPane::Master;
                         return ActionDispatch::HandledSkipUpdateFlush(effects);
                     }
-                    if self.monitor_subview == MonitorSubView::TriggersLocks {
+                    if self.monitor_subview == MonitorSubView::Automation {
                         self.triggers_locks_focus = (self.triggers_locks_focus + 1) % 3;
                         self.focus_pane = FocusPane::Master;
                         return ActionDispatch::HandledSkipUpdateFlush(effects);
@@ -112,15 +112,23 @@ impl AppState {
                     self.inspector_max_scroll = None;
                 }
             }
-            Action::MoveUp => self.move_selection(-1),
-            Action::MoveDown => self.move_selection(1),
+            Action::MoveUp => {
+                self.move_selection(-1);
+                self.maybe_dispatch_process_inspect(&mut effects);
+            }
+            Action::MoveDown => {
+                self.move_selection(1);
+                self.maybe_dispatch_process_inspect(&mut effects);
+            }
             Action::PageUp => {
                 let step = (self.list_body_area.height as isize).max(1);
                 self.move_selection(-step);
+                self.maybe_dispatch_process_inspect(&mut effects);
             }
             Action::PageDown => {
                 let step = (self.list_body_area.height as isize).max(1);
                 self.move_selection(step);
+                self.maybe_dispatch_process_inspect(&mut effects);
             }
             Action::MoveLeft => effects.extend(self.switch_subview(-1)),
             Action::MoveRight => effects.extend(self.switch_subview(1)),
@@ -421,7 +429,7 @@ impl AppState {
                             .min(fw_len - 1);
                     }
                 } else if self.active_tab == TabId::Monitor
-                    && self.monitor_subview == MonitorSubView::NetworkIntel
+                    && self.monitor_subview == MonitorSubView::Network
                     && rect_contains(self.network_anomaly_body_area, col, row)
                 {
                     self.network_anomaly_focused = true;
@@ -436,7 +444,7 @@ impl AppState {
                             .min(anom_len - 1);
                     }
                 } else if self.active_tab == TabId::Monitor
-                    && self.monitor_subview == MonitorSubView::TriggersLocks
+                    && self.monitor_subview == MonitorSubView::Automation
                     && rect_contains(self.sleep_body_area, col, row)
                 {
                     self.triggers_locks_focus = 1;
@@ -451,7 +459,7 @@ impl AppState {
                             .min(len - 1);
                     }
                 } else if self.active_tab == TabId::Monitor
-                    && self.monitor_subview == MonitorSubView::TriggersLocks
+                    && self.monitor_subview == MonitorSubView::Automation
                     && rect_contains(self.locks_body_area, col, row)
                 {
                     self.triggers_locks_focus = 2;
@@ -478,14 +486,14 @@ impl AppState {
                         let offset = self.flight_list_state.offset();
                         self.set_selection_index(offset.saturating_add(rel));
                     } else if self.active_tab == TabId::Monitor
-                        && self.monitor_subview == MonitorSubView::NetworkIntel
+                        && self.monitor_subview == MonitorSubView::Network
                     {
                         self.network_anomaly_focused = false;
                         let rel = row.saturating_sub(self.list_body_area.y) as usize;
                         let offset = self.network_timeline_list_state.offset();
                         self.set_selection_index(offset.saturating_add(rel));
                     } else if self.active_tab == TabId::Monitor
-                        && self.monitor_subview == MonitorSubView::TriggersLocks
+                        && self.monitor_subview == MonitorSubView::Automation
                     {
                         self.triggers_locks_focus = 0;
                         let rel = row.saturating_sub(self.list_body_area.y) as usize;
@@ -580,7 +588,7 @@ impl AppState {
                         self.firewall_selected = shift_index(self.firewall_selected, step, fw_len);
                     }
                 } else if self.active_tab == TabId::Monitor
-                    && self.monitor_subview == MonitorSubView::NetworkIntel
+                    && self.monitor_subview == MonitorSubView::Network
                     && rect_contains(self.network_anomaly_body_area, col, row)
                 {
                     self.network_anomaly_focused = true;
@@ -590,7 +598,7 @@ impl AppState {
                             shift_index(self.network_anomaly_selected, step, anom_len);
                     }
                 } else if self.active_tab == TabId::Monitor
-                    && self.monitor_subview == MonitorSubView::TriggersLocks
+                    && self.monitor_subview == MonitorSubView::Automation
                     && rect_contains(self.sleep_body_area, col, row)
                 {
                     self.triggers_locks_focus = 1;
@@ -599,7 +607,7 @@ impl AppState {
                         self.app_sleep_selected = shift_index(self.app_sleep_selected, step, len);
                     }
                 } else if self.active_tab == TabId::Monitor
-                    && self.monitor_subview == MonitorSubView::TriggersLocks
+                    && self.monitor_subview == MonitorSubView::Automation
                     && rect_contains(self.locks_body_area, col, row)
                 {
                     self.triggers_locks_focus = 2;
@@ -617,11 +625,11 @@ impl AppState {
                     {
                         self.flight_firewall_focused = false;
                     } else if self.active_tab == TabId::Monitor
-                        && self.monitor_subview == MonitorSubView::NetworkIntel
+                        && self.monitor_subview == MonitorSubView::Network
                     {
                         self.network_anomaly_focused = false;
                     } else if self.active_tab == TabId::Monitor
-                        && self.monitor_subview == MonitorSubView::TriggersLocks
+                        && self.monitor_subview == MonitorSubView::Automation
                     {
                         self.triggers_locks_focus = 0;
                     }
@@ -914,34 +922,54 @@ impl AppState {
             }
             TabId::Monitor => match self.monitor_subview {
                 MonitorSubView::Overview => {
-                    if self.monitor_app_groups_mode {
+                    let hot_len = self.top_hot_processes(5).len();
+                    if hot_len > 0 {
+                        self.monitor_selected = shift_index(self.monitor_selected, delta, hot_len);
+                    } else {
+                        self.scroll_inspector(delta);
+                    }
+                }
+                MonitorSubView::Processes => {
+                    if self.process_inspector_open && self.focus_pane == FocusPane::Inspector {
+                        self.scroll_inspector(delta);
+                    } else if self.monitor_app_groups_mode
+                        || self.process_view_mode == crate::app::ProcessViewMode::GroupedApps
+                    {
                         let len = self.filtered_aggregated_apps().len();
                         self.aggregated_apps_selected =
                             shift_index(self.aggregated_apps_selected, delta, len);
+                    } else if self.process_view_mode == crate::app::ProcessViewMode::Tree {
+                        let len = self.process_tree_rows().len();
+                        self.monitor_selected = shift_index(self.monitor_selected, delta, len);
                     } else {
                         let len = self.filtered_top_processes().len();
                         self.monitor_selected = shift_index(self.monitor_selected, delta, len);
                     }
                 }
-                MonitorSubView::Bandwidth => {
-                    let len = self.filtered_bandwidth_processes().len();
-                    self.bandwidth_selected = shift_index(self.bandwidth_selected, delta, len);
-                }
-                MonitorSubView::NetworkIntel => {
+                MonitorSubView::Network => {
                     let anom_len = self.network_anomalies.len();
                     let bucket_len = self
                         .network_timeline
                         .as_ref()
                         .map_or(0, |t| t.buckets.len());
-                    if (self.network_anomaly_focused || bucket_len == 0) && anom_len > 0 {
+                    let bw_len = self.filtered_bandwidth_processes().len();
+                    if (self.network_anomaly_focused || (bucket_len == 0 && bw_len == 0))
+                        && anom_len > 0
+                    {
                         self.network_anomaly_selected =
                             shift_index(self.network_anomaly_selected, delta, anom_len);
+                    } else if bw_len > 0 && !self.network_anomaly_focused && bucket_len == 0 {
+                        self.bandwidth_selected =
+                            shift_index(self.bandwidth_selected, delta, bw_len);
                     } else if bucket_len > 0 {
                         self.network_timeline_scrub_idx =
                             shift_index(self.network_timeline_scrub_idx, delta, bucket_len);
+                    } else {
+                        self.bandwidth_selected =
+                            shift_index(self.bandwidth_selected, delta, bw_len);
                     }
                 }
-                MonitorSubView::TriggersLocks => {
+                MonitorSubView::Automation => {
                     let trig_len = self.trigger_rules.len();
                     let sleep_len = self.app_sleep_states.len();
                     let lock_len = self
@@ -973,10 +1001,10 @@ impl AppState {
                             self.file_lock_selected =
                                 shift_index(self.file_lock_selected, delta, lock_len);
                         }
-                        _ => {}
+                        _ => self.scroll_inspector(delta),
                     }
                 }
-                MonitorSubView::Sensors | MonitorSubView::Boot => {
+                MonitorSubView::Hardware => {
                     self.scroll_inspector(delta);
                 }
             },
@@ -1083,16 +1111,18 @@ impl AppState {
                 DiskSubView::Insights => self.disk_insights_list_state.offset(),
             },
             TabId::Monitor => match self.monitor_subview {
-                MonitorSubView::Overview => {
-                    if self.monitor_app_groups_mode {
+                MonitorSubView::Overview => 0,
+                MonitorSubView::Processes => {
+                    if self.monitor_app_groups_mode
+                        || self.process_view_mode == crate::app::ProcessViewMode::GroupedApps
+                    {
                         self.monitor_apps_table_state.offset()
                     } else {
                         self.monitor_table_state.offset()
                     }
                 }
-                MonitorSubView::Bandwidth => self.monitor_bandwidth_table_state.offset(),
-                MonitorSubView::Sensors | MonitorSubView::Boot => 0,
-                MonitorSubView::NetworkIntel => {
+                MonitorSubView::Hardware => 0,
+                MonitorSubView::Network => {
                     let bucket_len = self
                         .network_timeline
                         .as_ref()
@@ -1101,11 +1131,13 @@ impl AppState {
                         && !self.network_anomalies.is_empty()
                     {
                         self.network_anomaly_list_state.offset()
-                    } else {
+                    } else if bucket_len > 0 {
                         self.network_timeline_list_state.offset()
+                    } else {
+                        self.monitor_bandwidth_table_state.offset()
                     }
                 }
-                MonitorSubView::TriggersLocks => match self.triggers_locks_focus {
+                MonitorSubView::Automation => match self.triggers_locks_focus {
                     1 => self.app_sleep_list_state.offset(),
                     2 => self.file_lock_list_state.offset(),
                     _ => self.trigger_rules_list_state.offset(),
@@ -1516,10 +1548,23 @@ impl AppState {
             }
             TabId::Monitor => match self.monitor_subview {
                 MonitorSubView::Overview => {
-                    if self.monitor_app_groups_mode {
+                    let len = self.top_hot_processes(5).len();
+                    if len > 0 {
+                        self.monitor_selected = index.min(len - 1);
+                    }
+                }
+                MonitorSubView::Processes => {
+                    if self.monitor_app_groups_mode
+                        || self.process_view_mode == crate::app::ProcessViewMode::GroupedApps
+                    {
                         let len = self.filtered_aggregated_apps().len();
                         if len > 0 {
                             self.aggregated_apps_selected = index.min(len - 1);
+                        }
+                    } else if self.process_view_mode == crate::app::ProcessViewMode::Tree {
+                        let len = self.process_tree_rows().len();
+                        if len > 0 {
+                            self.monitor_selected = index.min(len - 1);
                         }
                     } else {
                         let len = self.filtered_top_processes().len();
@@ -1528,25 +1573,24 @@ impl AppState {
                         }
                     }
                 }
-                MonitorSubView::Bandwidth => {
-                    let len = self.filtered_bandwidth_processes().len();
-                    if len > 0 {
-                        self.bandwidth_selected = index.min(len - 1);
-                    }
-                }
-                MonitorSubView::NetworkIntel => {
+                MonitorSubView::Network => {
                     let anom_len = self.network_anomalies.len();
                     let bucket_len = self
                         .network_timeline
                         .as_ref()
                         .map_or(0, |t| t.buckets.len());
-                    if (self.network_anomaly_focused || bucket_len == 0) && anom_len > 0 {
+                    let bw_len = self.filtered_bandwidth_processes().len();
+                    if (self.network_anomaly_focused || (bucket_len == 0 && bw_len == 0))
+                        && anom_len > 0
+                    {
                         self.network_anomaly_selected = index.min(anom_len - 1);
+                    } else if bw_len > 0 && !self.network_anomaly_focused && bucket_len == 0 {
+                        self.bandwidth_selected = index.min(bw_len - 1);
                     } else if bucket_len > 0 {
                         self.network_timeline_scrub_idx = index.min(bucket_len - 1);
                     }
                 }
-                MonitorSubView::TriggersLocks => {
+                MonitorSubView::Automation => {
                     let trig_len = self.trigger_rules.len();
                     let sleep_len = self.app_sleep_states.len();
                     let lock_len = self
@@ -1575,7 +1619,7 @@ impl AppState {
                         _ => {}
                     }
                 }
-                MonitorSubView::Sensors | MonitorSubView::Boot => {}
+                MonitorSubView::Hardware => {}
             },
             TabId::Recovery => match self.recovery_subview {
                 RecoverySubView::TrashUndo => {
@@ -1845,5 +1889,27 @@ impl AppState {
             self.disk_subview = DiskSubView::Tree;
             self.clamp_selections();
         }
+    }
+
+    pub(super) fn maybe_dispatch_process_inspect(&mut self, effects: &mut Vec<TuiEffect>) {
+        if self.active_tab != TabId::Monitor
+            || self.monitor_subview != MonitorSubView::Processes
+            || !self.process_inspector_open
+            || self.focus_pane != FocusPane::Master
+        {
+            return;
+        }
+        let Some((pid, _, _)) = self.selected_monitor_process_identity() else {
+            return;
+        };
+        if self.selected_process_pid != Some(pid) {
+            self.selected_process_pid = Some(pid);
+            self.selected_process_detail = None;
+            self.selected_process_cpu_history.clear();
+            self.selected_process_ram_history.clear();
+        }
+        effects.push(TuiEffect::DispatchCore(CoreCommand::InspectProcessDetail {
+            pid,
+        }));
     }
 }

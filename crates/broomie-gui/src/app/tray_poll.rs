@@ -40,7 +40,7 @@ const JOBS_DRAWER_TICK_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) fn live_section_poll_interval(gui: &GuiState) -> Duration {
     match gui.section {
         GuiSection::Dashboard => DASHBOARD_POLL_INTERVAL,
-        GuiSection::Monitor => LIVE_POLL_INTERVAL,
+        GuiSection::Monitor => gui.monitor_cadence.duration(),
         GuiSection::Agents => {
             let has_active_agents = gui.agents.as_ref().is_some_and(|a| a.active_count > 0);
             if has_active_agents {
@@ -58,7 +58,7 @@ pub(crate) fn live_section_poll_commands(gui: &GuiState) -> Vec<CoreCommand> {
         GuiSection::Dashboard => vec![CoreCommand::SampleResourcesLite],
         GuiSection::Monitor => {
             let mut cmds = vec![CoreCommand::SampleResources];
-            if gui.monitor_subview == MonitorSubView::NetworkBoot {
+            if gui.monitor_subview == MonitorSubView::Network {
                 cmds.push(CoreCommand::SampleProcessNetwork { top: 10 });
             }
             cmds
@@ -1214,6 +1214,18 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
                 SpawnPolicy::IgnoreIfRunning,
                 &[],
             );
+            if s.gui.section == GuiSection::Monitor
+                && s.gui.monitor_subview == MonitorSubView::Processes
+                && s.gui.widgets.inspector_pane.is_open()
+                && let Some(pid) = s.gui.selected_process_pid
+            {
+                let _ = s.tasks.try_spawn_commands(
+                    TaskSlot::MonitorProcessInspect,
+                    vec![CoreCommand::InspectProcessDetail { pid }],
+                    SpawnPolicy::IgnoreIfRunning,
+                    &[],
+                );
+            }
             s.sync_task_state();
         }
         tx.wake_after(poll_interval);
@@ -1244,6 +1256,18 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
                 SpawnPolicy::IgnoreIfRunning,
                 &[],
             );
+            if s.gui.section == GuiSection::Monitor
+                && s.gui.monitor_subview == MonitorSubView::Processes
+                && s.gui.widgets.inspector_pane.is_open()
+                && let Some(pid) = s.gui.selected_process_pid
+            {
+                let _ = s.tasks.try_spawn_commands(
+                    TaskSlot::MonitorProcessInspect,
+                    vec![CoreCommand::InspectProcessDetail { pid }],
+                    SpawnPolicy::IgnoreIfRunning,
+                    &[],
+                );
+            }
             s.sync_task_state();
         }
         tx.wake_after(TRAY_POLL_INTERVAL);

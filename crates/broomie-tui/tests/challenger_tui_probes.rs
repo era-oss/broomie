@@ -138,9 +138,10 @@ fn render_every_tab_subview_and_modal(state: &mut AppState, sizes: &[(u16, u16)]
                 TabId::Monitor => {
                     for sub in [
                         MonitorSubView::Overview,
-                        MonitorSubView::Bandwidth,
-                        MonitorSubView::Sensors,
-                        MonitorSubView::Boot,
+                        MonitorSubView::Processes,
+                        MonitorSubView::Hardware,
+                        MonitorSubView::Network,
+                        MonitorSubView::Automation,
                     ] {
                         state.monitor_subview = sub;
                         draw_at_size(state, w, h);

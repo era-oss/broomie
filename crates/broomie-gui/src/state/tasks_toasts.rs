@@ -28,6 +28,8 @@ pub enum TaskSlot {
     MonitorInit,
     MonitorTick,
     MonitorProbe,
+    MonitorProcessInspect,
+    MonitorExport,
     CleanerScan,
     SmartCareScan,
     DevScan,
@@ -78,6 +80,8 @@ impl TaskSlot {
             Self::MonitorInit => "monitor-init",
             Self::MonitorTick => "monitor-tick",
             Self::MonitorProbe => "monitor-probe",
+            Self::MonitorProcessInspect => "monitor-process-inspect",
+            Self::MonitorExport => "monitor-export",
             Self::CleanerScan => "cleaner-scan",
             Self::SmartCareScan => "smart-care-scan",
             Self::DevScan => "dev-scan",
@@ -128,6 +132,8 @@ impl TaskSlot {
             Self::MonitorInit => tr(lang, "gui.state.monitor_telemetry_refresh"),
             Self::MonitorTick => tr(lang, "gui.state.live_telemetry_poll"),
             Self::MonitorProbe => tr(lang, "gui.state.monitor_network_probe"),
+            Self::MonitorProcessInspect => tr(lang, "gui.state.monitor_process_inspect"),
+            Self::MonitorExport => tr(lang, "gui.state.monitor_export"),
             Self::CleanerScan => tr(lang, "gui.state.cleaner_privacy_scan"),
             Self::SmartCareScan => tr(lang, "dash.smart_care_label"),
             Self::DevScan => tr(lang, "gui.state.developer_cleanup_scan"),
@@ -180,6 +186,7 @@ impl TaskSlot {
                 | Self::MonitorInit
                 | Self::MonitorTick
                 | Self::MonitorProbe
+                | Self::MonitorProcessInspect
                 | Self::CleanerScan
                 | Self::SmartCareScan
                 | Self::DevScan
@@ -232,6 +239,7 @@ impl TaskSlot {
             self,
             Self::MonitorInit
                 | Self::MonitorProbe
+                | Self::MonitorProcessInspect
                 | Self::Startup
                 | Self::DaemonJobs
                 | Self::BasketRisk
@@ -266,7 +274,11 @@ impl TaskSlot {
             Self::Radar => Some(GuiSection::JunkRadar),
             Self::Apps | Self::Persistence => Some(GuiSection::AppsStartup),
             Self::Optimize | Self::Privacy => Some(GuiSection::Optimize),
-            Self::MonitorInit | Self::MonitorProbe | Self::MonitorTick => Some(GuiSection::Monitor),
+            Self::MonitorInit
+            | Self::MonitorProbe
+            | Self::MonitorProcessInspect
+            | Self::MonitorExport
+            | Self::MonitorTick => Some(GuiSection::Monitor),
             Self::Startup => Some(GuiSection::Settings),
             Self::DaemonJobs => Some(GuiSection::Logs),
             Self::BasketRisk
@@ -289,7 +301,10 @@ impl TaskSlot {
     /// Returns `true` when this slot is silent and must never surface on the bottom progress bar.
     #[must_use]
     pub const fn is_silent_on_bottom_bar(self) -> bool {
-        matches!(self, Self::MonitorTick | Self::MediaThumbnails)
+        matches!(
+            self,
+            Self::MonitorTick | Self::MonitorProcessInspect | Self::MediaThumbnails
+        )
     }
 }
 

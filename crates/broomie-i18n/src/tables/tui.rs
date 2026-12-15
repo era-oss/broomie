@@ -320,7 +320,6 @@ crate::i18n_table! {
     "tui.disk.large" => { en: "Large", vi: "Lớn/Cũ" },
     "tui.radar.ack" => { en: "Ack", vi: "Đã xem" },
     "tui.radar.new" => { en: "New", vi: "Mới" },
-    "tui.monitor.bandwidth" => { en: "Bandwidth", vi: "Băng thông" },
     "tui.monitor.sensors" => { en: "Sensors", vi: "Cảm biến" },
     "tui.recovery.deep_scan" => { en: "Deep Scan", vi: "Quét sâu" },
     "tui.recovery.imaging" => { en: "Imaging", vi: "Ảnh đĩa" },

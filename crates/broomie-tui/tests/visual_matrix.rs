@@ -621,9 +621,10 @@ async fn phase_d_visual_geometry_i18n_and_debug_leak_matrix() {
                     TabId::Monitor => {
                         for sub in [
                             MonitorSubView::Overview,
-                            MonitorSubView::Bandwidth,
-                            MonitorSubView::Sensors,
-                            MonitorSubView::Boot,
+                            MonitorSubView::Processes,
+                            MonitorSubView::Hardware,
+                            MonitorSubView::Network,
+                            MonitorSubView::Automation,
                         ] {
                             pop_state.monitor_subview = sub;
                             let (_buf, txt) = draw_to_string(&mut pop_state, w, h);

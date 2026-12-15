@@ -1,24 +1,47 @@
-use std::cmp::Ordering;
+use std::collections::VecDeque;
 
 use broomie_core::monitor::{
-    ResourceSnapshot, SystemHealthScore, TopProcessEntry, compute_health_score_with_hardware,
+    ProcessTreeRow, ResourceSnapshot, SystemHealthScore, TopProcessEntry,
+    compute_health_score_with_hardware,
 };
 
 use super::GuiState;
 
-/// Maximum number of samples retained for live Monitor sparkline histories.
-pub const MONITOR_HISTORY_CAP: usize = 60;
+/// Maximum number of samples retained for live Monitor sparkline histories (15 minutes @ 1 Hz).
+pub const MONITOR_HISTORY_CAP: usize = 900;
 
-/// Sort criterion for the Top Processes table in Monitor.
-pub use broomie_core::ui_model::ProcessSort;
+/// Maximum number of samples retained for the selected process inspector mini-sparklines.
+pub const PROCESS_DETAIL_HISTORY_CAP: usize = 120;
+
+/// Shared Monitor telemetry sort, cadence, window, view, filter, and preset models.
+pub use broomie_core::ui_model::{
+    MonitorPreset, MonitorRefreshCadence, MonitorTimeWindow, ProcessQuickFilter, ProcessSort,
+    ProcessViewMode, SortDirection, build_process_tree_sorted,
+};
+
+fn push_bounded(buf: &mut VecDeque<f32>, val: f32, cap: usize) {
+    if buf.len() >= cap {
+        buf.pop_front();
+    }
+    buf.push_back(if val.is_finite() { val } else { 0.0 });
+}
+
+/// Returns the tail slice of `hist` covering the selected [`MonitorTimeWindow`].
+#[must_use]
+pub fn windowed_monitor_series(hist: &VecDeque<f32>, window: MonitorTimeWindow) -> VecDeque<f32> {
+    let take = window.sample_count().min(hist.len());
+    let skip = hist.len().saturating_sub(take);
+    hist.iter().skip(skip).copied().collect()
+}
 
 impl GuiState {
-    /// Appends a sampled [`ResourceSnapshot`] into bounded sparkline histories.
+    /// Appends a sampled [`ResourceSnapshot`] into bounded 900-sample sparkline histories.
     pub(crate) fn push_resource_history(&mut self, snapshot: &ResourceSnapshot) {
-        if self.cpu_history.len() >= MONITOR_HISTORY_CAP {
-            self.cpu_history.pop_front();
-        }
-        self.cpu_history.push_back(snapshot.cpu_total_percent);
+        push_bounded(
+            &mut self.cpu_history,
+            snapshot.cpu_total_percent,
+            MONITOR_HISTORY_CAP,
+        );
 
         let mem_pct = if snapshot.mem_total_bytes == 0 {
             0.0
@@ -26,22 +49,73 @@ impl GuiState {
             ((snapshot.mem_used_bytes as f64 / snapshot.mem_total_bytes as f64) * 100.0)
                 .clamp(0.0, 100.0) as f32
         };
-        if self.mem_history.len() >= MONITOR_HISTORY_CAP {
-            self.mem_history.pop_front();
-        }
-        self.mem_history.push_back(mem_pct);
+        push_bounded(&mut self.mem_history, mem_pct, MONITOR_HISTORY_CAP);
+
+        let disk_read_mbs = snapshot
+            .disks
+            .iter()
+            .map(|d| d.read_bytes_per_sec / (1024.0 * 1024.0))
+            .sum::<f64>() as f32;
+        let disk_write_mbs = snapshot
+            .disks
+            .iter()
+            .map(|d| d.write_bytes_per_sec / (1024.0 * 1024.0))
+            .sum::<f64>() as f32;
+        push_bounded(
+            &mut self.disk_read_history,
+            disk_read_mbs.max(0.0),
+            MONITOR_HISTORY_CAP,
+        );
+        push_bounded(
+            &mut self.disk_write_history,
+            disk_write_mbs.max(0.0),
+            MONITOR_HISTORY_CAP,
+        );
 
         let rx_kib = (snapshot.net_rx_bytes_per_sec / 1024.0) as f32;
-        if self.net_rx_history.len() >= MONITOR_HISTORY_CAP {
-            self.net_rx_history.pop_front();
-        }
-        self.net_rx_history.push_back(rx_kib.max(0.0));
+        push_bounded(
+            &mut self.net_rx_history,
+            rx_kib.max(0.0),
+            MONITOR_HISTORY_CAP,
+        );
 
         let tx_kib = (snapshot.net_tx_bytes_per_sec / 1024.0) as f32;
-        if self.net_tx_history.len() >= MONITOR_HISTORY_CAP {
-            self.net_tx_history.pop_front();
+        push_bounded(
+            &mut self.net_tx_history,
+            tx_kib.max(0.0),
+            MONITOR_HISTORY_CAP,
+        );
+
+        push_bounded(
+            &mut self.gpu_history,
+            snapshot.gpu_usage_percent.unwrap_or(0.0).clamp(0.0, 100.0),
+            MONITOR_HISTORY_CAP,
+        );
+        push_bounded(
+            &mut self.cpu_temp_history,
+            snapshot.cpu_temp_celsius.unwrap_or(0.0).max(0.0),
+            MONITOR_HISTORY_CAP,
+        );
+        push_bounded(
+            &mut self.gpu_temp_history,
+            snapshot.gpu_temp_celsius.unwrap_or(0.0).max(0.0),
+            MONITOR_HISTORY_CAP,
+        );
+
+        if let Some(sel_pid) = self.selected_process_pid
+            && let Some(proc_entry) = snapshot.top_processes.iter().find(|p| p.pid == sel_pid)
+        {
+            push_bounded(
+                &mut self.selected_process_cpu_history,
+                proc_entry.cpu_percent,
+                PROCESS_DETAIL_HISTORY_CAP,
+            );
+            push_bounded(
+                &mut self.selected_process_ram_history,
+                (proc_entry.mem_bytes as f64 / (1024.0 * 1024.0)) as f32,
+                PROCESS_DETAIL_HISTORY_CAP,
+            );
         }
-        self.net_tx_history.push_back(tx_kib.max(0.0));
     }
 
     /// Rebuilds cached sorted & filtered process indices on [`GuiState`].
@@ -53,6 +127,8 @@ impl GuiState {
             self.search_query.clone(),
             self.monitor_port_filter.clone(),
             self.process_sort,
+            self.process_sort_dir,
+            self.process_quick_filter,
         );
     }
 
@@ -62,6 +138,55 @@ impl GuiState {
             && self.cached_process_filter_key.1 == self.search_query
             && self.cached_process_filter_key.2 == self.monitor_port_filter
             && self.cached_process_filter_key.3 == self.process_sort
+            && self.cached_process_filter_key.4 == self.process_sort_dir
+            && self.cached_process_filter_key.5 == self.process_quick_filter
+    }
+
+    fn process_matches_active_filters(
+        &self,
+        p: &TopProcessEntry,
+        query: &str,
+        port_filter: Option<u16>,
+    ) -> bool {
+        if let Some(port) = port_filter {
+            let matches_bw = self.process_bandwidth.as_ref().is_some_and(|bw| {
+                bw.processes.iter().any(|bp| {
+                    bp.pid == p.pid && bp.top_hosts.iter().any(|h| h.remote_port == Some(port))
+                })
+            });
+            let matches_net = self.process_network.iter().any(|np| {
+                np.pid == p.pid
+                    && (np.local_ports.contains(&port)
+                        || np.remote_endpoints.iter().any(|ep| {
+                            ep.rsplit(':').next().and_then(|s| s.parse::<u16>().ok()) == Some(port)
+                        }))
+            });
+            if !(matches_bw || matches_net) {
+                return false;
+            }
+        } else if !(query.is_empty()
+            || p.name.to_ascii_lowercase().contains(query)
+            || p.pid.to_string().contains(query))
+        {
+            return false;
+        }
+
+        let net_bps = p.network_bytes_per_sec.or_else(|| {
+            self.process_bandwidth
+                .as_ref()
+                .and_then(|bw| bw.processes.iter().find(|bp| bp.pid == p.pid))
+                .map(|bp| (bp.rx_bytes_per_sec + bp.tx_bytes_per_sec) as f64)
+        });
+        let energy = p.energy_impact_score.or_else(|| {
+            self.resources.as_ref().and_then(|r| {
+                r.process_energy
+                    .iter()
+                    .find(|e| e.pid == p.pid)
+                    .map(|e| e.power_score)
+            })
+        });
+        self.process_quick_filter
+            .matches_process(p.cpu_percent, p.mem_bytes, energy, net_bps)
     }
 
     fn compute_sorted_process_indices(&self) -> Vec<usize> {
@@ -84,47 +209,37 @@ impl GuiState {
             .iter()
             .enumerate()
             .filter_map(|(idx, p)| {
-                if let Some(port) = port_filter {
-                    let matches_bw = self.process_bandwidth.as_ref().is_some_and(|bw| {
-                        bw.processes.iter().any(|bp| {
-                            bp.pid == p.pid
-                                && bp.top_hosts.iter().any(|h| h.remote_port == Some(port))
-                        })
-                    });
-                    let matches_net = self.process_network.iter().any(|np| {
-                        np.pid == p.pid
-                            && (np.local_ports.contains(&port)
-                                || np.remote_endpoints.iter().any(|ep| {
-                                    ep.rsplit(':').next().and_then(|s| s.parse::<u16>().ok())
-                                        == Some(port)
-                                }))
-                    });
-                    return (matches_bw || matches_net).then_some(idx);
-                }
-                (query.is_empty()
-                    || p.name.to_ascii_lowercase().contains(&query)
-                    || p.pid.to_string().contains(&query))
-                .then_some(idx)
+                self.process_matches_active_filters(p, &query, port_filter)
+                    .then_some(idx)
             })
             .collect();
+        let asc = self.process_sort_dir == SortDirection::Asc;
         procs.sort_by(|&ia, &ib| {
             let a = &res.top_processes[ia];
             let b = &res.top_processes[ib];
-            match self.process_sort {
-                ProcessSort::Cpu => b
-                    .cpu_percent
-                    .partial_cmp(&a.cpu_percent)
-                    .unwrap_or(Ordering::Equal)
-                    .then_with(|| b.mem_bytes.cmp(&a.mem_bytes)),
-                ProcessSort::Ram => b
-                    .mem_bytes
-                    .cmp(&a.mem_bytes)
-                    .then_with(|| a.pid.cmp(&b.pid)),
-                ProcessSort::DiskWrite => b
-                    .disk_write_bytes_per_sec
-                    .partial_cmp(&a.disk_write_bytes_per_sec)
-                    .unwrap_or(Ordering::Equal)
-                    .then_with(|| a.pid.cmp(&b.pid)),
+            let primary = match self.process_sort {
+                ProcessSort::Cpu => {
+                    let ord = a.cpu_percent.total_cmp(&b.cpu_percent);
+                    if asc { ord } else { ord.reverse() }
+                }
+                ProcessSort::Ram => {
+                    let ord = a.mem_bytes.cmp(&b.mem_bytes);
+                    if asc { ord } else { ord.reverse() }
+                }
+                ProcessSort::DiskWrite => {
+                    let da = if a.disk_write_bytes_per_sec.is_finite() {
+                        a.disk_write_bytes_per_sec
+                    } else {
+                        0.0
+                    };
+                    let db = if b.disk_write_bytes_per_sec.is_finite() {
+                        b.disk_write_bytes_per_sec
+                    } else {
+                        0.0
+                    };
+                    let ord = da.total_cmp(&db);
+                    if asc { ord } else { ord.reverse() }
+                }
                 ProcessSort::EnergyImpact => {
                     let ea = a
                         .energy_impact_score
@@ -144,26 +259,92 @@ impl GuiState {
                                 .map(|e| e.power_score)
                         })
                         .unwrap_or(0.0);
-                    eb.total_cmp(&ea).then_with(|| a.pid.cmp(&b.pid))
+                    let ord = ea.total_cmp(&eb);
+                    if asc { ord } else { ord.reverse() }
                 }
                 ProcessSort::Network => {
                     let na = a.network_bytes_per_sec.unwrap_or(0.0);
                     let nb = b.network_bytes_per_sec.unwrap_or(0.0);
                     let na_clean = if na.is_finite() { na } else { 0.0 };
                     let nb_clean = if nb.is_finite() { nb } else { 0.0 };
-                    nb_clean
-                        .total_cmp(&na_clean)
-                        .then_with(|| a.pid.cmp(&b.pid))
+                    let ord = na_clean.total_cmp(&nb_clean);
+                    if asc { ord } else { ord.reverse() }
                 }
-                ProcessSort::Pid => a.pid.cmp(&b.pid),
-                ProcessSort::Name => a
-                    .name
-                    .to_ascii_lowercase()
-                    .cmp(&b.name.to_ascii_lowercase())
-                    .then_with(|| a.pid.cmp(&b.pid)),
-            }
+                ProcessSort::Pid => {
+                    let ord = a.pid.cmp(&b.pid);
+                    if asc { ord } else { ord.reverse() }
+                }
+                ProcessSort::Name => {
+                    let ord = a
+                        .name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase());
+                    if asc { ord } else { ord.reverse() }
+                }
+            };
+            primary.then_with(|| a.pid.cmp(&b.pid))
         });
         procs
+    }
+
+    /// Returns flattened collapsible process tree rows matching active filters and sort order.
+    #[must_use]
+    pub fn process_tree_rows(&self) -> Vec<ProcessTreeRow> {
+        let Some(res) = &self.resources else {
+            return Vec::new();
+        };
+        let raw_query = if !self.monitor_port_filter.trim().is_empty() {
+            self.monitor_port_filter.trim()
+        } else {
+            self.search_query.trim()
+        };
+        let query = raw_query.to_ascii_lowercase();
+        let port_filter: Option<u16> = query
+            .strip_prefix(':')
+            .or_else(|| query.strip_prefix("port:"))
+            .and_then(|s| s.trim().parse::<u16>().ok());
+
+        let has_filter = port_filter.is_some()
+            || !query.is_empty()
+            || self.process_quick_filter != ProcessQuickFilter::All;
+        if !has_filter {
+            return build_process_tree_sorted(
+                &res.top_processes,
+                &self.collapsed_process_pids,
+                self.process_sort,
+                self.process_sort_dir,
+            );
+        }
+
+        let filtered: Vec<TopProcessEntry> = res
+            .top_processes
+            .iter()
+            .filter(|p| self.process_matches_active_filters(p, &query, port_filter))
+            .cloned()
+            .collect();
+        build_process_tree_sorted(
+            &filtered,
+            &self.collapsed_process_pids,
+            self.process_sort,
+            self.process_sort_dir,
+        )
+    }
+
+    /// Returns top N hottest processes sorted by CPU descending for Overview hot-list card.
+    #[must_use]
+    pub fn top_hot_processes(&self, limit: usize) -> Vec<&TopProcessEntry> {
+        let Some(res) = &self.resources else {
+            return Vec::new();
+        };
+        let mut refs: Vec<&TopProcessEntry> = res.top_processes.iter().collect();
+        refs.sort_by(|a, b| {
+            b.cpu_percent
+                .total_cmp(&a.cpu_percent)
+                .then_with(|| b.mem_bytes.cmp(&a.mem_bytes))
+                .then_with(|| a.pid.cmp(&b.pid))
+        });
+        refs.truncate(limit);
+        refs
     }
 
     /// Returns count of sorted & filtered processes in `O(1)` when cache is warm.
@@ -204,6 +385,46 @@ impl GuiState {
             .into_iter()
             .filter_map(|idx| res.top_processes.get(idx))
             .collect()
+    }
+
+    /// Returns a protection reason when `pid`/`name` must never be terminated from UI controls.
+    #[must_use]
+    pub fn monitor_process_protected_reason(&self, pid: u32, name: &str) -> Option<String> {
+        if let Some(reason) = broomie_core::process_quit::is_protected_system_pid(pid, &[]) {
+            return Some(reason);
+        }
+        if self
+            .selected_process_detail
+            .as_ref()
+            .is_some_and(|d| d.pid == pid && d.is_protected_system_pid)
+        {
+            return Some(format!("PID {pid} ({name}) is protected"));
+        }
+        let trimmed = name.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            return Some(format!(
+                "kernel thread '{trimmed}' (PID {pid}) is protected"
+            ));
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "systemd"
+                | "init"
+                | "launchd"
+                | "kernel_task"
+                | "kthreadd"
+                | "wininit.exe"
+                | "csrss.exe"
+                | "lsass.exe"
+                | "smss.exe"
+                | "services.exe"
+        ) {
+            return Some(format!(
+                "critical system process '{trimmed}' (PID {pid}) is protected"
+            ));
+        }
+        None
     }
 
     /// Computes a deterministic 0–100 [`SystemHealthScore`] from [`Self::resources`],

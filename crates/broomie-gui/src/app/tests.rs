@@ -2489,7 +2489,7 @@ fn headless_v0_5_0_space_lens_upgrade_ddrescue_partitions_and_telemetry() {
         })));
     });
     rt.update(|s, _tx| {
-        s.monitor_subview = crate::state::MonitorSubView::Processes;
+        s.monitor_subview = crate::state::MonitorSubView::Network;
     });
     rt.frame(0.0);
     assert!(rt.find("monitor-bandwidth-section").is_some());
@@ -2508,7 +2508,7 @@ fn headless_v0_5_0_space_lens_upgrade_ddrescue_partitions_and_telemetry() {
     assert!(rt.find("gpu-proc-0").is_some());
 
     rt.update(|s, _tx| {
-        s.monitor_subview = crate::state::MonitorSubView::NetworkBoot;
+        s.monitor_subview = crate::state::MonitorSubView::Automation;
     });
     rt.frame(0.0);
     assert!(rt.find("monitor-boot-section").is_some());
@@ -12887,7 +12887,7 @@ async fn wave4_gui19_gui26_i18n03_controls_and_guards() {
     rt.update(|s, _tx| {
         s.gui.ui_mode = crate::state::GuiUiMode::Power;
         s.gui.section = GuiSection::Monitor;
-        s.gui.monitor_subview = MonitorSubView::Processes;
+        s.gui.monitor_subview = MonitorSubView::Automation;
         s.gui.triggers_modal_open = true;
     });
     rt.frame(0.0);
@@ -14294,7 +14294,7 @@ fn idle_poll_intervals_commands_fingerprints_and_overlay_sync_throttle() {
     use super::tray_overlay::{TrayOverlayFingerprint, TrayOverlays};
     use super::tray_poll::{
         AGENTS_ACTIVE_POLL_INTERVAL, AGENTS_IDLE_POLL_INTERVAL, DASHBOARD_POLL_INTERVAL,
-        LIVE_POLL_INTERVAL, TRAY_ANALYTICS_INTERVAL, TRAY_POLL_INTERVAL, hidden_tray_poll_commands,
+        TRAY_ANALYTICS_INTERVAL, TRAY_POLL_INTERVAL, hidden_tray_poll_commands,
         live_section_poll_commands, live_section_poll_interval, should_fetch_tray_analytics,
     };
     use crate::state::MonitorSubView;
@@ -14313,13 +14313,22 @@ fn idle_poll_intervals_commands_fingerprints_and_overlay_sync_throttle() {
     assert_eq!(dash_cmds.len(), 1);
     assert!(matches!(dash_cmds[0], CoreCommand::SampleResourcesLite));
 
-    // 2. Monitor polls SampleResources every 2s and only adds SampleProcessNetwork on NetworkBoot.
+    // 2. Monitor polls at configured cadence (0.5s/1s/2s/5s) and only adds SampleProcessNetwork on Network.
     gui.section = GuiSection::Monitor;
-    assert_eq!(live_section_poll_interval(&gui), LIVE_POLL_INTERVAL);
+    assert_eq!(
+        live_section_poll_interval(&gui),
+        gui.monitor_cadence.duration()
+    );
+    for cad in crate::state::MonitorRefreshCadence::ALL {
+        gui.monitor_cadence = cad;
+        assert_eq!(live_section_poll_interval(&gui), cad.duration());
+    }
+    gui.monitor_cadence = crate::state::MonitorRefreshCadence::Sec1;
     for sv in [
         MonitorSubView::Overview,
         MonitorSubView::Processes,
         MonitorSubView::Hardware,
+        MonitorSubView::Automation,
     ] {
         gui.monitor_subview = sv;
         let cmds = live_section_poll_commands(&gui);
@@ -14330,7 +14339,7 @@ fn idle_poll_intervals_commands_fingerprints_and_overlay_sync_throttle() {
         );
         assert!(matches!(cmds[0], CoreCommand::SampleResources));
     }
-    gui.monitor_subview = MonitorSubView::NetworkBoot;
+    gui.monitor_subview = MonitorSubView::Network;
     let net_cmds = live_section_poll_commands(&gui);
     assert_eq!(net_cmds.len(), 2);
     assert!(matches!(net_cmds[0], CoreCommand::SampleResources));
@@ -14472,4 +14481,367 @@ fn idle_poll_intervals_commands_fingerprints_and_overlay_sync_throttle() {
         fp1, fp3,
         "meaningful integer % CPU change must update fingerprint"
     );
+}
+
+#[tokio::test]
+async fn wave5b_unified_five_tab_monitor_tree_cadence_inspector_quit_guards_fans_and_export() {
+    use std::time::Duration;
+
+    use broomie_core::MonitorExportFormat;
+    use broomie_core::monitor::{
+        CoreClusterKind, DeepSensorsSnapshot, DiskStats, FanSensorReading, GpuDeviceTelemetry,
+        HardwareHealthSnapshot, MemoryComposition, ResourceSnapshot, ThermalThrottleState,
+        TopProcessEntry,
+    };
+    use chrono::Utc;
+
+    use super::dispatch::dispatch_live;
+    use super::tray_poll;
+    use crate::state::{
+        GuiAction, MonitorPreset, MonitorRefreshCadence, MonitorSubView, ProcessQuickFilter,
+        ProcessSort, ProcessViewMode, SortDirection,
+    };
+
+    // 1. Unified 5-tab IA + 14 sidebar sections invariant + Standard/Power visibility
+    assert_eq!(GuiSection::ALL.len(), 14);
+    assert_eq!(MonitorSubView::ALL.len(), 5);
+    assert_eq!(
+        MonitorSubView::visible_list(crate::state::GuiUiMode::Standard),
+        &[
+            MonitorSubView::Overview,
+            MonitorSubView::Processes,
+            MonitorSubView::Hardware,
+            MonitorSubView::Network,
+        ]
+    );
+    assert_eq!(
+        MonitorSubView::visible_list(crate::state::GuiUiMode::Power).len(),
+        5
+    );
+
+    let (mut rt, cmds, notify) = new_capturing_live_app();
+    let base_time = Utc::now();
+    let sample_res = ResourceSnapshot {
+        captured_at: base_time,
+        cpu_total_percent: 64.5,
+        cpu_per_core: vec![78.0, 62.0, 22.0, 18.0],
+        load_avg: [2.4, 1.9, 1.4],
+        mem_total_bytes: 32 * 1024 * 1024 * 1024,
+        mem_used_bytes: 22 * 1024 * 1024 * 1024,
+        mem_available_bytes: 10 * 1024 * 1024 * 1024,
+        swap_total_bytes: 8 * 1024 * 1024 * 1024,
+        swap_used_bytes: 5 * 1024 * 1024 * 1024, // >50% triggers Swap KPI CTA
+        net_rx_bytes_per_sec: 512_000.0,
+        net_tx_bytes_per_sec: 128_000.0,
+        net_total_rx_bytes: 1_000_000,
+        net_total_tx_bytes: 500_000,
+        disks: vec![DiskStats {
+            name: "nvme0n1".to_string(),
+            mount_point: PathBuf::from("/"),
+            total_bytes: 500_000_000_000,
+            available_bytes: 120_000_000_000,
+            read_bytes_per_sec: 64_000_000.0,
+            write_bytes_per_sec: 48_000_000.0, // >50 MB/s total triggers Disk I/O CTA
+        }],
+        top_processes: vec![
+            TopProcessEntry {
+                pid: 1,
+                name: "systemd".to_string(),
+                cpu_percent: 0.4,
+                mem_bytes: 32 * 1024 * 1024,
+                disk_write_bytes_per_sec: 0.0,
+                energy_impact_score: Some(0.2),
+                ppid: None,
+                disk_read_bytes_per_sec: 0.0,
+                network_bytes_per_sec: None,
+            },
+            TopProcessEntry {
+                pid: 2001,
+                name: "cargo-build".to_string(),
+                cpu_percent: 58.0,
+                mem_bytes: 4 * 1024 * 1024 * 1024,
+                disk_write_bytes_per_sec: 12_000_000.0,
+                energy_impact_score: Some(41.5),
+                ppid: Some(1),
+                disk_read_bytes_per_sec: 2_000_000.0,
+                network_bytes_per_sec: Some(4096.0),
+            },
+            TopProcessEntry {
+                pid: 2002,
+                name: "rustc".to_string(),
+                cpu_percent: 32.0,
+                mem_bytes: 2 * 1024 * 1024 * 1024,
+                disk_write_bytes_per_sec: 4_000_000.0,
+                energy_impact_score: Some(25.0),
+                ppid: Some(2001),
+                disk_read_bytes_per_sec: 500_000.0,
+                network_bytes_per_sec: None,
+            },
+        ],
+        process_energy: Vec::new(),
+        cpu_temp_celsius: Some(88.0), // >=85C triggers thermal KPI CTA
+        gpu_temp_celsius: Some(61.0),
+        gpu_usage_percent: Some(34.0),
+        memory_composition: Some(MemoryComposition {
+            active_bytes: 14 * 1024 * 1024 * 1024,
+            wired_bytes: 4 * 1024 * 1024 * 1024,
+            compressed_bytes: 2 * 1024 * 1024 * 1024,
+            cached_reclaimable_bytes: 4 * 1024 * 1024 * 1024,
+            free_bytes: 8 * 1024 * 1024 * 1024,
+            swap_used_bytes: 5 * 1024 * 1024 * 1024,
+            swap_total_bytes: 8 * 1024 * 1024 * 1024,
+        }),
+        cpu_core_clusters: vec![
+            CoreClusterKind::Performance,
+            CoreClusterKind::Performance,
+            CoreClusterKind::Efficiency,
+            CoreClusterKind::Efficiency,
+        ],
+    };
+
+    rt.update(|s, _tx| {
+        s.gui.ui_mode = crate::state::GuiUiMode::Power;
+        s.gui.section = GuiSection::Monitor;
+        s.gui.monitor_subview = MonitorSubView::Overview;
+        s.gui.backend_read_only = false;
+        s.gui
+            .apply_event(CoreEvent::ResourceTick(Box::new(sample_res.clone())));
+        s.gui
+            .apply_event(CoreEvent::HardwareHealthReady(HardwareHealthSnapshot {
+                battery: None,
+                smart_disks: Vec::new(),
+                bluetooth_batteries: Vec::new(),
+            }));
+        s.gui
+            .apply_event(CoreEvent::DeepSensorsReady(Box::new(DeepSensorsSnapshot {
+                captured_at: base_time,
+                platform: "linux".to_string(),
+                apple_silicon: None,
+                linux_psi: None,
+                gpus: vec![GpuDeviceTelemetry {
+                    card: "card0".to_string(),
+                    vendor: "AMD".to_string(),
+                    busy_percent: Some(34.0),
+                    vram_used_bytes: Some(2 * 1024 * 1024 * 1024),
+                    vram_total_bytes: Some(16 * 1024 * 1024 * 1024),
+                    temp_celsius: Some(61.0),
+                    fan_percent: Some(45),
+                    fan_rpm: Some(1650),
+                    core_clock_mhz: Some(2150),
+                    mem_clock_mhz: Some(1000),
+                    power_watts: Some(142.0),
+                }],
+                process_gpu_usage: Vec::new(),
+                npu: None,
+                notes: Vec::new(),
+                fans: vec![FanSensorReading {
+                    label: "CPU Fan".to_string(),
+                    rpm: 2400,
+                    min_rpm: Some(600),
+                    max_rpm: Some(4800),
+                    target_rpm: Some(2600),
+                    percent: Some(50.0),
+                }],
+                thermal_throttle: ThermalThrottleState::Serious,
+                fanless_hint: false,
+            })));
+    });
+    rt.frame(0.0);
+    assert!(rt.find("monitor-top-hot-processes").is_some());
+    assert!(rt.find("monitor-kpi-swap-alert").is_some());
+    assert!(rt.find("monitor-kpi-disk-alert").is_some());
+    assert!(rt.find("monitor-kpi-hw-alert").is_some());
+
+    // 2. KPI CTA jumps straight to Processes sorted by RAM Desc
+    rt.update(|s, tx| {
+        dispatch_live(s, tx, GuiAction::MonitorJumpProcessesByRam);
+    });
+    assert_eq!(rt.state.gui.monitor_subview, MonitorSubView::Processes);
+    assert_eq!(rt.state.gui.process_sort, ProcessSort::Ram);
+    assert_eq!(rt.state.gui.process_sort_dir, SortDirection::Desc);
+
+    // 3. Cadence + Pause/Freeze + Network gate preservation in tray_poll
+    rt.update(|s, tx| {
+        dispatch_live(
+            s,
+            tx,
+            GuiAction::SetMonitorRefreshCadence(MonitorRefreshCadence::Ms500),
+        );
+    });
+    assert_eq!(
+        tray_poll::live_section_poll_interval(&rt.state.gui),
+        Duration::from_millis(500)
+    );
+    rt.update(|s, _| {
+        s.gui.monitor_subview = MonitorSubView::Processes;
+    });
+    let proc_cmds = tray_poll::live_section_poll_commands(&rt.state.gui);
+    assert!(
+        !proc_cmds
+            .iter()
+            .any(|c| matches!(c, CoreCommand::SampleProcessNetwork { .. })),
+        "SampleProcessNetwork must stay gated off Processes tab"
+    );
+    rt.update(|s, _| {
+        s.gui.monitor_subview = MonitorSubView::Network;
+    });
+    let net_cmds = tray_poll::live_section_poll_commands(&rt.state.gui);
+    assert!(
+        net_cmds
+            .iter()
+            .any(|c| matches!(c, CoreCommand::SampleProcessNetwork { .. })),
+        "SampleProcessNetwork must run on MonitorSubView::Network"
+    );
+
+    // 4. Process Tree collapse/expand + SortDirection + QuickFilter
+    rt.update(|s, tx| {
+        s.gui.monitor_subview = MonitorSubView::Processes;
+        dispatch_live(s, tx, GuiAction::SetProcessViewMode(ProcessViewMode::Tree));
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.gui.process_tree_rows().len(), 3);
+    rt.update(|s, tx| {
+        dispatch_live(s, tx, GuiAction::ToggleProcessTreeBranch(2001));
+    });
+    assert_eq!(rt.state.gui.process_tree_rows().len(), 2);
+
+    rt.update(|s, tx| {
+        dispatch_live(
+            s,
+            tx,
+            GuiAction::SetProcessQuickFilter(ProcessQuickFilter::HighCpu),
+        );
+        dispatch_live(s, tx, GuiAction::ToggleProcessSortDirection);
+    });
+    assert_eq!(rt.state.gui.process_sort_dir, SortDirection::Asc);
+
+    // 5. Deep Process Inspector + Protected-PID & ReadOnly Quit/Kill guards + Jump to File Locksmith
+    rt.update(|s, tx| {
+        dispatch_live(s, tx, GuiAction::SelectMonitorProcess(Some(2001)));
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if cmds
+                .lock()
+                .expect("lock")
+                .iter()
+                .any(|c| matches!(c, CoreCommand::InspectProcessDetail { pid: 2001 }))
+            {
+                break;
+            }
+            notify.notified().await;
+        }
+    })
+    .await
+    .expect("SelectMonitorProcess dispatches InspectProcessDetail");
+
+    // Protected PID 1 must never open Quit confirmation modal
+    rt.update(|s, tx| {
+        dispatch_live(
+            s,
+            tx,
+            GuiAction::RequestQuitMonitorProcess {
+                pid: 1,
+                name: "systemd".to_string(),
+                force: false,
+            },
+        );
+    });
+    assert!(rt.state.gui.confirm_modal.is_none());
+
+    // Unprotected PID 2001 in writable mode opens Confirm modal and executes QuitProcess
+    rt.update(|s, tx| {
+        dispatch_live(
+            s,
+            tx,
+            GuiAction::RequestQuitMonitorProcess {
+                pid: 2001,
+                name: "cargo-build".to_string(),
+                force: false,
+            },
+        );
+    });
+    assert!(matches!(
+        rt.state.gui.confirm_modal.as_ref().map(|m| &m.action),
+        Some(GuiConfirmAction::QuitMonitorProcess {
+            pid: 2001,
+            force: false,
+            ..
+        })
+    ));
+    rt.update(|s, tx| {
+        dispatch_live(s, tx, GuiAction::ConfirmModalExecute);
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if cmds.lock().expect("lock").iter().any(|c| {
+                matches!(
+                    c,
+                    CoreCommand::QuitProcess {
+                        pid: 2001,
+                        force: false
+                    }
+                )
+            }) {
+                break;
+            }
+            notify.notified().await;
+        }
+    })
+    .await
+    .expect("ConfirmModalExecute dispatches QuitProcess");
+
+    rt.update(|s, tx| {
+        dispatch_live(
+            s,
+            tx,
+            GuiAction::JumpToFileLocksmithWithProcess {
+                pid: 2001,
+                name: "cargo-build".to_string(),
+                path: Some("/usr/bin/cargo".to_string()),
+            },
+        );
+    });
+    assert_eq!(rt.state.gui.monitor_subview, MonitorSubView::Automation);
+    assert_eq!(rt.state.gui.file_lock_inspect_path, "/usr/bin/cargo");
+
+    // 6. Hardware Fans/Throttle + Unified Presets + Export Monitor Snapshot
+    rt.update(|s, tx| {
+        s.gui.monitor_subview = MonitorSubView::Hardware;
+        dispatch_live(
+            s,
+            tx,
+            GuiAction::ApplyMonitorPreset(MonitorPreset::ThermalBattery),
+        );
+    });
+    assert_eq!(rt.state.gui.process_sort, ProcessSort::EnergyImpact);
+    rt.frame(0.0);
+
+    rt.update(|s, tx| {
+        dispatch_live(
+            s,
+            tx,
+            GuiAction::ExportMonitorSnapshot {
+                format: MonitorExportFormat::Json,
+            },
+        );
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if cmds.lock().expect("lock").iter().any(|c| {
+                matches!(
+                    c,
+                    CoreCommand::ExportMonitorSnapshot {
+                        format: MonitorExportFormat::Json,
+                        ..
+                    }
+                )
+            }) {
+                break;
+            }
+            notify.notified().await;
+        }
+    })
+    .await
+    .expect("ExportMonitorSnapshot dispatches CoreCommand");
 }

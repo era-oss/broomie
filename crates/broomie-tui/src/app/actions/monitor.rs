@@ -6,8 +6,9 @@ use crate::action::Action;
 use crate::i18n::{tr, tr_fmt, tr_plural_fmt};
 
 use crate::app::state::{
-    AppState, BusyOp, ConfirmAction, ConfirmModal, FocusPane, MonitorSubView, ProcessSort,
-    PromptAction, PromptModal, StatusLevel, TabId, ToolsSubView, TuiEffect, clamp_index,
+    AppState, BusyOp, ConfirmAction, ConfirmModal, FocusPane, MonitorPreset, MonitorSubView,
+    ProcessQuickFilter, ProcessSort, ProcessViewMode, PromptAction, PromptModal, SortDirection,
+    StatusLevel, TabId, ToolsSubView, TuiEffect, clamp_index,
 };
 
 use super::ActionDispatch;
@@ -18,11 +19,212 @@ impl AppState {
         match action {
             Action::SortProcesses => {
                 self.process_sort = match self.process_sort {
-                    ProcessSort::Cpu => ProcessSort::Memory,
-                    ProcessSort::Memory => ProcessSort::Pid,
-                    ProcessSort::Pid => ProcessSort::Cpu,
+                    ProcessSort::Cpu => ProcessSort::Ram,
+                    ProcessSort::Ram => ProcessSort::DiskWrite,
+                    ProcessSort::DiskWrite => ProcessSort::EnergyImpact,
+                    ProcessSort::EnergyImpact => ProcessSort::Network,
+                    ProcessSort::Network => ProcessSort::Pid,
+                    ProcessSort::Pid => ProcessSort::Name,
+                    ProcessSort::Name => ProcessSort::Cpu,
+                };
+                self.process_sort_dir = self.process_sort.default_direction();
+                self.monitor_selected = 0;
+            }
+            Action::ToggleMonitorProcessSortDir => {
+                self.process_sort_dir = self.process_sort_dir.flipped();
+                self.monitor_selected = 0;
+            }
+            Action::ToggleMonitorPaused => {
+                self.monitor_paused = !self.monitor_paused;
+                self.set_banner_only(
+                    StatusLevel::Info,
+                    tr(
+                        self.language,
+                        if self.monitor_paused {
+                            "gui.monitor.live_paused"
+                        } else {
+                            "gui.monitor.live_resumed"
+                        },
+                    )
+                    .to_string(),
+                );
+            }
+            Action::ToggleMonitorProcessTreeMode => {
+                self.monitor_app_groups_mode = false;
+                self.process_view_mode = match self.process_view_mode {
+                    ProcessViewMode::Tree => ProcessViewMode::Flat,
+                    ProcessViewMode::Flat | ProcessViewMode::GroupedApps => ProcessViewMode::Tree,
                 };
                 self.monitor_selected = 0;
+                self.mark_dirty_and_clamp_selections();
+            }
+            Action::CycleMonitorTimeWindow => {
+                self.monitor_window = self.monitor_window.next();
+            }
+            Action::CycleMonitorRefreshCadence => {
+                self.monitor_cadence = self.monitor_cadence.next();
+            }
+            Action::CycleProcessQuickFilter => {
+                self.process_quick_filter = self.process_quick_filter.next();
+                self.monitor_selected = 0;
+                self.mark_dirty_and_clamp_selections();
+            }
+            Action::ToggleMonitorProcessInspector => {
+                self.process_inspector_open = !self.process_inspector_open;
+                if self.process_inspector_open
+                    && let Some((pid, _, _)) = self.selected_monitor_process_identity()
+                {
+                    if self.selected_process_pid != Some(pid) {
+                        self.selected_process_pid = Some(pid);
+                        self.selected_process_detail = None;
+                        self.selected_process_cpu_history.clear();
+                        self.selected_process_ram_history.clear();
+                    }
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::InspectProcessDetail {
+                        pid,
+                    }));
+                }
+            }
+            Action::RequestQuitMonitorProcess { force } => {
+                if self.backend_read_only {
+                    self.set_banner(
+                        StatusLevel::Warning,
+                        tr(self.language, "gui.cleaner.read_only_blocked").to_string(),
+                    );
+                } else if let Some((pid, name, _)) = self.selected_monitor_process_identity() {
+                    if let Some(reason) = self.monitor_process_protected_reason(pid, &name) {
+                        self.set_banner(StatusLevel::Warning, reason);
+                    } else {
+                        self.confirm_modal = Some(ConfirmModal {
+                            title: tr(
+                                self.language,
+                                if force {
+                                    "monitor.force_kill_confirm_title"
+                                } else {
+                                    "monitor.quit_confirm_title"
+                                },
+                            )
+                            .to_string(),
+                            message: tr_fmt(
+                                self.language,
+                                "monitor.quit_confirm_msg",
+                                &[
+                                    ("name", &name),
+                                    ("pid", &pid.to_string()),
+                                    ("signal", if force { "SIGKILL" } else { "SIGTERM" }),
+                                ],
+                            ),
+                            action: ConfirmAction::QuitMonitorProcess { pid, name, force },
+                        });
+                    }
+                }
+            }
+            Action::ReniceSelectedMonitorProcess => {
+                if self.backend_read_only {
+                    self.set_banner(
+                        StatusLevel::Warning,
+                        tr(self.language, "gui.cleaner.read_only_blocked").to_string(),
+                    );
+                } else if let Some((pid, name, _)) = self.selected_monitor_process_identity() {
+                    if let Some(reason) = self.monitor_process_protected_reason(pid, &name) {
+                        self.set_banner(StatusLevel::Warning, reason);
+                    } else {
+                        match broomie_core::platform::lower_process_priority_unprivileged(pid, 10) {
+                            Ok(applied) => {
+                                self.set_banner(
+                                    StatusLevel::Success,
+                                    tr_fmt(
+                                        self.language,
+                                        "gui_m.dispatch.renice_applied",
+                                        &[
+                                            ("pid", &pid.to_string()),
+                                            ("nice", &applied.to_string()),
+                                        ],
+                                    ),
+                                );
+                            }
+                            Err(err) => {
+                                self.set_banner(StatusLevel::Warning, format!("PID {pid}: {err}"));
+                            }
+                        }
+                    }
+                }
+            }
+            Action::CopyMonitorProcessCmd => {
+                if let Some((pid, name, _)) = self.selected_monitor_process_identity() {
+                    let cmd = self
+                        .selected_process_detail
+                        .as_ref()
+                        .filter(|d| d.pid == pid && !d.cmdline.is_empty())
+                        .map(|d| d.cmdline.join(" "))
+                        .unwrap_or_else(|| format!("{name} (PID {pid})"));
+                    effects.push(TuiEffect::CopyClipboard(cmd));
+                    self.set_banner(
+                        StatusLevel::Success,
+                        format!("{} PID {pid}", tr(self.language, "monitor.copy_cmd_btn")),
+                    );
+                }
+            }
+            Action::ApplyNamedMonitorPreset(preset) => {
+                self.active_tab = TabId::Monitor;
+                self.named_monitor_preset = Some(preset);
+                let sub = match preset.default_subview() {
+                    broomie_core::ui_model::MonitorSubView::Overview => MonitorSubView::Overview,
+                    broomie_core::ui_model::MonitorSubView::Processes => MonitorSubView::Processes,
+                    broomie_core::ui_model::MonitorSubView::Hardware => MonitorSubView::Hardware,
+                    broomie_core::ui_model::MonitorSubView::Network => MonitorSubView::Network,
+                    broomie_core::ui_model::MonitorSubView::Automation => {
+                        MonitorSubView::Automation
+                    }
+                };
+                if !sub.visible_in(self.ui_mode()) && !self.is_power_mode() {
+                    let lbl = sub.label(self.language);
+                    effects.extend(self.apply_ui_mode_change(UiMode::Power, Some(lbl)));
+                }
+                self.monitor_subview = sub;
+                let (sort, dir) = preset.default_sort();
+                self.process_sort = sort;
+                self.process_sort_dir = dir;
+                self.monitor_window = preset.default_window();
+                if preset == MonitorPreset::DevHeavy {
+                    self.process_view_mode = crate::app::ProcessViewMode::Tree;
+                    self.monitor_app_groups_mode = false;
+                } else if preset == MonitorPreset::Compact {
+                    self.process_view_mode = crate::app::ProcessViewMode::Flat;
+                    self.monitor_app_groups_mode = false;
+                    self.process_inspector_open = false;
+                }
+                self.monitor_selected = 0;
+                effects.extend(self.effects_for_monitor_subview());
+                self.mark_dirty_and_clamp_selections();
+            }
+            Action::ExportMonitorSnapshot(format) => {
+                if self.backend_read_only {
+                    self.set_banner(
+                        StatusLevel::Warning,
+                        tr(self.language, "gui.cleaner.read_only_blocked").to_string(),
+                    );
+                } else {
+                    let path = self.monitor_export_path(format);
+                    self.start_busy(
+                        BusyOp::ExportMonitorSnapshot,
+                        Some(tr(self.language, "gui.monitor.export_snapshot").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(
+                        CoreCommand::ExportMonitorSnapshot { path, format },
+                    ));
+                }
+            }
+            Action::MonitorJumpProcessesByRam => {
+                self.active_tab = TabId::Monitor;
+                self.monitor_subview = MonitorSubView::Processes;
+                self.monitor_app_groups_mode = false;
+                self.process_view_mode = ProcessViewMode::Flat;
+                self.process_sort = ProcessSort::Ram;
+                self.process_sort_dir = SortDirection::Desc;
+                self.process_quick_filter = ProcessQuickFilter::All;
+                self.monitor_selected = 0;
+                self.mark_dirty_and_clamp_selections();
             }
             Action::SelectMonitorSubView(sub) => {
                 if !sub.visible_in(self.ui_mode()) && !self.is_power_mode() {
@@ -51,22 +253,29 @@ impl AppState {
                         0 => {
                             self.monitor_subview = MonitorSubView::Overview;
                             self.monitor_app_groups_mode = false;
+                            self.process_view_mode = ProcessViewMode::Flat;
                             self.monitor_include_bg_services = true;
                             self.process_sort = ProcessSort::Cpu;
+                            self.process_sort_dir = SortDirection::Desc;
                         }
                         1 => {
                             self.monitor_subview = MonitorSubView::Overview;
                             self.monitor_app_groups_mode = false;
+                            self.process_view_mode = ProcessViewMode::Flat;
                             self.process_sort = ProcessSort::Cpu;
+                            self.process_sort_dir = SortDirection::Desc;
                         }
                         2 => {
-                            self.monitor_subview = MonitorSubView::Overview;
+                            self.monitor_subview = MonitorSubView::Processes;
                             self.monitor_app_groups_mode = false;
-                            self.process_sort = ProcessSort::Memory;
+                            self.process_view_mode = ProcessViewMode::Flat;
+                            self.process_sort = ProcessSort::Ram;
+                            self.process_sort_dir = SortDirection::Desc;
                         }
                         3 => {
-                            self.monitor_subview = MonitorSubView::Overview;
+                            self.monitor_subview = MonitorSubView::Processes;
                             self.monitor_app_groups_mode = true;
+                            self.process_view_mode = ProcessViewMode::GroupedApps;
                             self.monitor_include_bg_services = false;
                             effects.push(TuiEffect::DispatchCore(
                                 CoreCommand::SampleAggregatedApps {
@@ -75,8 +284,9 @@ impl AppState {
                             ));
                         }
                         4 => {
-                            self.monitor_subview = MonitorSubView::Overview;
+                            self.monitor_subview = MonitorSubView::Processes;
                             self.monitor_app_groups_mode = true;
+                            self.process_view_mode = ProcessViewMode::GroupedApps;
                             self.monitor_include_bg_services = true;
                             effects.push(TuiEffect::DispatchCore(
                                 CoreCommand::SampleAggregatedApps {
@@ -85,23 +295,36 @@ impl AppState {
                             ));
                         }
                         5 => {
-                            self.monitor_subview = MonitorSubView::Bandwidth;
+                            self.monitor_subview = MonitorSubView::Network;
+                            self.process_sort = ProcessSort::Network;
+                            self.process_sort_dir = SortDirection::Desc;
                             effects.extend(self.effects_for_monitor_subview());
                         }
                         6 => {
-                            self.monitor_subview = MonitorSubView::Sensors;
-                            effects.extend(self.effects_for_monitor_subview());
+                            self.monitor_subview = MonitorSubView::Processes;
+                            self.monitor_app_groups_mode = false;
+                            self.process_view_mode = ProcessViewMode::Tree;
+                            self.process_sort = ProcessSort::Cpu;
+                            self.process_sort_dir = SortDirection::Desc;
                         }
                         7 => {
-                            self.monitor_subview = MonitorSubView::Boot;
+                            self.monitor_subview = MonitorSubView::Hardware;
                             effects.extend(self.effects_for_monitor_subview());
                         }
                         8 => {
-                            self.monitor_subview = MonitorSubView::NetworkIntel;
+                            if !self.is_power_mode() {
+                                let lbl = MonitorSubView::Network.label(self.language);
+                                effects.extend(self.apply_ui_mode_change(UiMode::Power, Some(lbl)));
+                            }
+                            self.monitor_subview = MonitorSubView::Network;
                             effects.extend(self.effects_for_monitor_subview());
                         }
                         9 => {
-                            self.monitor_subview = MonitorSubView::TriggersLocks;
+                            if !self.is_power_mode() {
+                                let lbl = MonitorSubView::Automation.label(self.language);
+                                effects.extend(self.apply_ui_mode_change(UiMode::Power, Some(lbl)));
+                            }
+                            self.monitor_subview = MonitorSubView::Automation;
                             effects.extend(self.effects_for_monitor_subview());
                         }
                         _ => {}
@@ -125,7 +348,13 @@ impl AppState {
             }
             Action::ToggleMonitorAppGroups => {
                 if self.active_tab == TabId::Monitor {
+                    self.monitor_subview = MonitorSubView::Processes;
                     self.monitor_app_groups_mode = !self.monitor_app_groups_mode;
+                    self.process_view_mode = if self.monitor_app_groups_mode {
+                        ProcessViewMode::GroupedApps
+                    } else {
+                        ProcessViewMode::Flat
+                    };
                     if self.monitor_app_groups_mode {
                         effects.push(TuiEffect::DispatchCore(CoreCommand::SampleAggregatedApps {
                             include_background_services: self.monitor_include_bg_services,
@@ -173,11 +402,39 @@ impl AppState {
                         })
                 };
                 if let Some(target_path) = maybe_path.filter(|p| p.exists()) {
-                    self.monitor_subview = MonitorSubView::TriggersLocks;
+                    if !self.is_power_mode() {
+                        let lbl = MonitorSubView::Automation.label(self.language);
+                        effects.extend(self.apply_ui_mode_change(UiMode::Power, Some(lbl)));
+                    }
+                    self.monitor_subview = MonitorSubView::Automation;
+                    self.triggers_locks_focus = 2;
                     self.start_busy(BusyOp::FileLocks, None);
                     effects.push(TuiEffect::DispatchCore(CoreCommand::InspectFileLocks {
                         target_paths: vec![target_path],
                     }));
+                } else if let Some((pid, name, exe_opt)) = self.selected_monitor_process_identity()
+                {
+                    if !self.is_power_mode() {
+                        let lbl = MonitorSubView::Automation.label(self.language);
+                        effects.extend(self.apply_ui_mode_change(UiMode::Power, Some(lbl)));
+                    }
+                    self.monitor_subview = MonitorSubView::Automation;
+                    self.triggers_locks_focus = 2;
+                    let seed = exe_opt.unwrap_or_else(|| format!("{name} (PID {pid})"));
+                    if std::path::Path::new(&seed).exists() {
+                        self.start_busy(BusyOp::FileLocks, None);
+                        effects.push(TuiEffect::DispatchCore(CoreCommand::InspectFileLocks {
+                            target_paths: vec![PathBuf::from(&seed)],
+                        }));
+                    } else {
+                        self.prompt_modal = Some(PromptModal::new(
+                            tr(self.language, "locks.title"),
+                            tr(self.language, "locks.path_placeholder"),
+                            seed,
+                            false,
+                            PromptAction::InspectFileLocksPath,
+                        ));
+                    }
                 } else {
                     let seed = self
                         .focused_clean_item()
@@ -272,7 +529,10 @@ impl AppState {
             }
             Action::WakeSelectedApp => {
                 if self.active_tab == TabId::Monitor
-                    && self.monitor_subview == MonitorSubView::TriggersLocks
+                    && matches!(
+                        self.monitor_subview,
+                        MonitorSubView::Automation | MonitorSubView::Processes
+                    )
                 {
                     if let Some(app_id) = self
                         .app_sleep_states
@@ -545,51 +805,72 @@ impl AppState {
 
     pub(super) fn effects_for_monitor_subview(&mut self) -> Vec<TuiEffect> {
         match self.monitor_subview {
-            MonitorSubView::Overview => {
-                if self.monitor_app_groups_mode {
-                    vec![TuiEffect::DispatchCore(CoreCommand::SampleAggregatedApps {
+            MonitorSubView::Overview => Vec::new(),
+            MonitorSubView::Processes => {
+                let mut cmds = Vec::new();
+                if self.monitor_app_groups_mode
+                    || self.process_view_mode == ProcessViewMode::GroupedApps
+                {
+                    cmds.push(TuiEffect::DispatchCore(CoreCommand::SampleAggregatedApps {
                         include_background_services: self.monitor_include_bg_services,
-                    })]
+                    }));
+                }
+                if self.process_inspector_open
+                    && let Some((pid, _, _)) = self.selected_monitor_process_identity()
+                {
+                    self.selected_process_pid = Some(pid);
+                    cmds.push(TuiEffect::DispatchCore(CoreCommand::InspectProcessDetail {
+                        pid,
+                    }));
+                }
+                cmds
+            }
+            MonitorSubView::Hardware => {
+                if self.deep_sensors.is_none() {
+                    vec![TuiEffect::DispatchCore(CoreCommand::SampleDeepSensors)]
                 } else {
                     Vec::new()
                 }
             }
-            MonitorSubView::Bandwidth if self.process_bandwidth.is_none() => {
-                vec![TuiEffect::DispatchCore(
-                    CoreCommand::SampleProcessBandwidth {
-                        enable_packet_probe: Some(self.config.enable_packet_bandwidth_probe),
-                    },
-                )]
-            }
-            MonitorSubView::Sensors if self.deep_sensors.is_none() => {
-                vec![TuiEffect::DispatchCore(CoreCommand::SampleDeepSensors)]
-            }
-            MonitorSubView::Boot if self.boot_profile.is_none() => {
-                vec![TuiEffect::DispatchCore(CoreCommand::ProfileBootTime)]
-            }
-            MonitorSubView::NetworkIntel => {
-                vec![
-                    TuiEffect::DispatchCore(CoreCommand::SampleNetworkTimeline {
-                        since_hours: self.network_timeline_hours,
-                        bucket_secs: if self.network_timeline_hours <= 24 {
-                            300
-                        } else {
-                            3600
+            MonitorSubView::Network => {
+                let mut cmds = vec![TuiEffect::DispatchCore(CoreCommand::SampleProcessNetwork {
+                    top: 10,
+                })];
+                if self.process_bandwidth.is_none() {
+                    cmds.push(TuiEffect::DispatchCore(
+                        CoreCommand::SampleProcessBandwidth {
+                            enable_packet_probe: Some(self.config.enable_packet_bandwidth_probe),
                         },
-                        process_filter: None,
-                        country_filter: None,
-                    }),
-                    TuiEffect::DispatchCore(CoreCommand::SampleNetworkAnomalies),
-                ]
+                    ));
+                }
+                if self.is_power_mode() {
+                    cmds.push(TuiEffect::DispatchCore(
+                        CoreCommand::SampleNetworkTimeline {
+                            since_hours: self.network_timeline_hours,
+                            bucket_secs: if self.network_timeline_hours <= 24 {
+                                300
+                            } else {
+                                3600
+                            },
+                            process_filter: None,
+                            country_filter: None,
+                        },
+                    ));
+                    cmds.push(TuiEffect::DispatchCore(CoreCommand::SampleNetworkAnomalies));
+                }
+                cmds
             }
-            MonitorSubView::TriggersLocks => {
-                vec![
+            MonitorSubView::Automation => {
+                let mut cmds = vec![
                     TuiEffect::DispatchCore(CoreCommand::ListTriggerRules),
                     TuiEffect::DispatchCore(CoreCommand::EvaluateTriggersNow),
                     TuiEffect::DispatchCore(CoreCommand::ListAppSleepStates),
-                ]
+                ];
+                if self.boot_profile.is_none() {
+                    cmds.push(TuiEffect::DispatchCore(CoreCommand::ProfileBootTime));
+                }
+                cmds
             }
-            _ => Vec::new(),
         }
     }
 }

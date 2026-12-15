@@ -67,7 +67,6 @@ key.apply	Anwenden
 key.copy	Kopieren
 key.bars_tree	Balken/Baum
 key.media_mode	Medien/Exakt
-key.hw_net	HW/Netz
 key.procs	Prozesse
 key.sentinel	Sentinel
 palette.scan_smart	Smart-Cleaner-Scan ausführen
@@ -2478,7 +2477,6 @@ tui.dev.links	Links
 tui.disk.large	Groß
 tui.radar.ack	Bestätigt
 tui.radar.new	Neu
-tui.monitor.bandwidth	Bandbreite
 tui.monitor.sensors	Sensoren
 tui.recovery.deep_scan	Tiefenscan
 tui.recovery.imaging	Imaging
@@ -2779,12 +2777,6 @@ tui_m.subview_usage_cost	Nutzung & Kosten
 tui_m.subview_mcp_security	MCP-Sicherheit
 tui_m.subview_flight_recorder	Flugschreiber
 tui_m.subview_proposals	Vorschläge
-tui_m.subview_overview	Übersicht
-tui_m.subview_bandwidth	Bandbreite
-tui_m.subview_sensors	Sensoren
-tui_m.subview_boot	Systemstart
-tui_m.subview_net_intel	Netzwerk-Analyse
-tui_m.subview_triggers_locks	Auslöser & Sperren
 tui_m.subview_optimize	Optimieren
 tui_m.subview_persistence	Persistenz
 tui_m.subview_secrets	Geheimnisse
@@ -2910,7 +2902,6 @@ tui_m.dev_image_id_line	Image-ID: {id}
 tui_m.dev_driver_line	Treiber: {driver}
 tui_m.dev_ai_quant_line	Quant: {q}
 tui_m.dev_ai_blob_line	Blob: {name}
-tui_m.monitor_sub_boot	Systemstart
 tui_m.boot_phase_firmware	Firmware
 tui_m.boot_phase_loader	Bootloader
 tui_m.boot_phase_kernel	Kernel
@@ -3490,7 +3481,6 @@ gui.logs.copied_raw_diagnostic_detail_to	Rohe Diagnosedetails in Zwischenablage 
 gui.logs.opening_prefilled_github_issue_in	Öffne vorausgefülltes GitHub-Issue im Browser...
 gui.logs.open_github_issue_prefilled	GitHub-Issue öffnen (Vorausgefüllt)
 gui.monitor.now	Jetzt
-gui.monitor.live_2s	Live · 2s
 gui.monitor.auto_poll	Auto-Abruf
 gui.monitor.memory_usage	Speicherauslastung (%)
 gui.opt.filter_rules_or_causes	Regeln oder Ursachen filtern...
@@ -3890,9 +3880,7 @@ gui.state.appearance	Darstellung
 gui.state.smart_care_rules	Smart Care & Regeln
 gui.state.daemon_startup	Daemon & Autostart
 gui.state.permissions	Berechtigungen
-gui.state.processes_bandwidth	Prozesse & Bandbreite
 gui.state.hardware_sensors	Hardware & Sensoren
-gui.state.sockets_boot	Sockets & Systemstart
 gui.state.config	Konfig
 gui.state.data	Daten
 gui.state.log	Protokoll
@@ -6746,3 +6734,89 @@ docker.tui_countdown_ready	[Enter] Volume-Prune ausführen (Countdown beendet)
 docker.tui_volume_ack_checkbox	Ich habe die obigen ungenutzten Volumes geprüft und stimme dem dauerhaften Löschen zu
 docker.tui_mode_dry_run	Probelauf
 docker.tui_mode_cli_prune	CLI-Prune
+gui.monitor.export_snapshot	Monitor-Schnappschuss exportieren
+gui.monitor.live_cadence	Live · {cadence}
+gui.monitor.live_paused	Überwachung pausiert
+gui.monitor.live_resumed	Live-Überwachung fortgesetzt
+gui.state.monitor_export	Monitor-Schnappschuss-Export
+gui.state.monitor_process_inspect	Prozess-Inspektor
+monitor.cadence_hint	Intervall
+monitor.chart.disk_io	Festplatte Lesen / Schreiben (MB/s)
+monitor.chart.gpu	GPU-Auslastung (%)
+monitor.chart.thermals	CPU- / GPU-Temperatur (°C)
+monitor.cluster.e_cores	E-Kerne
+monitor.cluster.p_cores	P-Kerne
+monitor.cluster.std_cores	Kerne
+monitor.col_energy	Energie
+monitor.col_network	Netz/s
+monitor.copy_cmd_btn	Befehl kopieren
+monitor.copy_pid_btn	PID kopieren
+monitor.cta.hardware	Hardware
+monitor.cta.inspect_ram	RAM prüfen
+monitor.cta.junk_radar	Müll-Radar
+monitor.export_json_btn	JSON exportieren
+monitor.export_md_btn	Markdown exportieren
+monitor.export_success	{format}-Schnappschuss ({size}) nach {path} exportiert
+monitor.exporting_status	{format}-Monitor-Schnappschuss wird exportiert...
+monitor.fanless_hint	Lüfterloses passives Kühldesign erkannt
+monitor.fans_empty	Keine Lüfter-Drehzahlsensoren von der Firmware gemeldet
+monitor.fans_title	Lüfter & Thermik
+monitor.filter.all	Alle
+monitor.filter.high_cpu	Hohe CPU
+monitor.filter.high_energy	Hohe Energie
+monitor.filter.high_ram	Hoher RAM
+monitor.filter.networked	Mit Netzwerk
+monitor.filter_hint_key	Filter
+monitor.force_kill_btn	Sofort beenden (SIGKILL)
+monitor.force_kill_confirm_title	Sofortiges Beenden bestätigen (SIGKILL)
+monitor.hot_processes_title	Top 5 aktive Prozesse
+monitor.hot_view_all	Alle Prozesse anzeigen
+monitor.inspect_btn	Prüfen
+monitor.inspect_selected_btn	Auswahl prüfen
+monitor.inspector_cmdline	Befehlszeile
+monitor.inspector_cwd	Arbeitsverzeichnis
+monitor.inspector_empty_desc	Wählen Sie einen Prozess, um Befehlszeile, ausführbare Datei, offene Dateien, Netzwerk-Endpunkte und CPU/RAM-Verlauf anzuzeigen.
+monitor.inspector_empty_title	Kein Prozess ausgewählt
+monitor.inspector_exe	Ausführbare Datei
+monitor.inspector_live_sparkline	Live-CPU-/RAM-Verlauf
+monitor.inspector_loading	Detaillierte Prozessdaten werden erfasst...
+monitor.inspector_remotes	Remote-Endpunkte
+monitor.inspector_threads_fds	Threads / FDs
+monitor.inspector_title	Prozess-Inspektor
+monitor.inspector_uptime	Laufzeit
+monitor.inspector_user	Benutzer
+monitor.jump_locks_status	File Locksmith vorausgefüllt: {target}
+monitor.kpi.disk_io	Datenträger-E/A
+monitor.kpi.disk_io_high	Hohe Datenträger-E/A
+monitor.kpi.health_thermal	Thermik & SMART
+monitor.kpi.hw_warning	Hardware-Warnung
+monitor.kpi.swap_warn	Swap {pct}% hoch
+monitor.mem_comp.active	Aktiv
+monitor.mem_comp.cached	Zwischenspeicher
+monitor.mem_comp.compressed	Komprimiert
+monitor.mem_comp.free	Frei
+monitor.mem_comp.title	Speicherzusammensetzung
+monitor.mem_comp.wired	Reserviert
+monitor.preset.compact	Kompakt
+monitor.preset.dev_heavy	Dev intensiv
+monitor.preset.network_debug	Netzwerk-Debug
+monitor.preset.thermal_battery	Thermik/Akku
+monitor.protected_pid_badge	Geschützte System-PID
+monitor.quit_btn	Beenden (SIGTERM)
+monitor.quit_confirm_msg	{signal} an {name} (PID {pid}) senden?
+monitor.quit_confirm_title	Prozessbeendigung bestätigen
+monitor.sort_dir_asc	▲ Aufst.
+monitor.sort_dir_desc	▼ Abst.
+monitor.tab.automation_boot	Automation & Boot
+monitor.tab.network	Netzwerk
+monitor.tab.processes	Prozesse
+monitor.throttle.critical	Thermische Drosselung: Kritisch
+monitor.throttle.fair	Thermik: Mäßig
+monitor.throttle.nominal	Thermik: Normal
+monitor.throttle.serious	Thermische Drosselung: Hoch
+monitor.throttle.unknown	Thermik: Unbekannt
+monitor.tree_children_subtree	{count} Unter · CPU {cpu}% · {ram}
+monitor.view_flat	Flach
+monitor.view_tree	Prozessbaum
+monitor.window_hint	Zeitfenster
+key.hw_net	HW/Netz

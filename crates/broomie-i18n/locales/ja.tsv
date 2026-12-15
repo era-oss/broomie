@@ -67,7 +67,6 @@ key.apply	適用
 key.copy	コピー
 key.bars_tree	バー/ツリー
 key.media_mode	メディア/完全一致
-key.hw_net	HW/ネット
 key.procs	プロセス
 key.sentinel	Sentinel
 palette.scan_smart	スマートクリーナースキャンを実行
@@ -2478,7 +2477,6 @@ tui.dev.links	リンク
 tui.disk.large	大容量
 tui.radar.ack	確認済み
 tui.radar.new	新規
-tui.monitor.bandwidth	帯域幅
 tui.monitor.sensors	センサー
 tui.recovery.deep_scan	ディープスキャン
 tui.recovery.imaging	イメージング
@@ -2779,12 +2777,6 @@ tui_m.subview_usage_cost	使用量＆コスト
 tui_m.subview_mcp_security	MCP セキュリティ
 tui_m.subview_flight_recorder	フライトレコーダー
 tui_m.subview_proposals	提案
-tui_m.subview_overview	概要
-tui_m.subview_bandwidth	帯域幅
-tui_m.subview_sensors	センサー
-tui_m.subview_boot	起動
-tui_m.subview_net_intel	ネットワーク分析
-tui_m.subview_triggers_locks	トリガーとロック
 tui_m.subview_optimize	最適化
 tui_m.subview_persistence	永続化
 tui_m.subview_secrets	シークレット
@@ -2910,7 +2902,6 @@ tui_m.dev_image_id_line	イメージ ID: {id}
 tui_m.dev_driver_line	ドライバー: {driver}
 tui_m.dev_ai_quant_line	量子化: {q}
 tui_m.dev_ai_blob_line	Blob: {name}
-tui_m.monitor_sub_boot	起動
 tui_m.boot_phase_firmware	ファームウェア
 tui_m.boot_phase_loader	ローダー
 tui_m.boot_phase_kernel	カーネル
@@ -3490,7 +3481,6 @@ gui.logs.copied_raw_diagnostic_detail_to	生の診断詳細をクリップボー
 gui.logs.opening_prefilled_github_issue_in	事前入力済みの GitHub Issue をブラウザで開いています...
 gui.logs.open_github_issue_prefilled	GitHub Issue を開く（自動入力済み）
 gui.monitor.now	現在
-gui.monitor.live_2s	ライブ · 2秒
 gui.monitor.auto_poll	自動ポーリング
 gui.monitor.memory_usage	メモリ使用率 (%)
 gui.opt.filter_rules_or_causes	ルールや原因で絞り込み...
@@ -3890,9 +3880,7 @@ gui.state.appearance	外観
 gui.state.smart_care_rules	スマートケアとルール
 gui.state.daemon_startup	デーモンと起動
 gui.state.permissions	権限
-gui.state.processes_bandwidth	プロセスと帯域幅
 gui.state.hardware_sensors	ハードウェアとセンサー
-gui.state.sockets_boot	ソケットと起動
 gui.state.config	設定
 gui.state.data	データ
 gui.state.log	ログ
@@ -6746,3 +6734,89 @@ docker.tui_countdown_ready	[Enter] ボリューム削除を実行（カウント
 docker.tui_volume_ack_checkbox	上記の未使用ボリュームを確認し、完全削除に同意します
 docker.tui_mode_dry_run	ドライラン
 docker.tui_mode_cli_prune	CLI 削除
+gui.monitor.export_snapshot	モニタースナップショットを出力
+gui.monitor.live_cadence	ライブ · {cadence}
+gui.monitor.live_paused	監視を一時停止中
+gui.monitor.live_resumed	ライブ監視を再開しました
+gui.state.monitor_export	モニタースナップショット書き出し
+gui.state.monitor_process_inspect	プロセスインスペクター
+monitor.cadence_hint	更新間隔
+monitor.chart.disk_io	ディスク読込 / 書込 (MB/s)
+monitor.chart.gpu	GPU 使用率 (%)
+monitor.chart.thermals	CPU / GPU 温度 (°C)
+monitor.cluster.e_cores	Eコア
+monitor.cluster.p_cores	Pコア
+monitor.cluster.std_cores	コア
+monitor.col_energy	電力
+monitor.col_network	通信/秒
+monitor.copy_cmd_btn	コマンドをコピー
+monitor.copy_pid_btn	PIDをコピー
+monitor.cta.hardware	ハードウェア
+monitor.cta.inspect_ram	RAMを確認
+monitor.cta.junk_radar	ジャンクレーダー
+monitor.export_json_btn	JSONを出力
+monitor.export_md_btn	Markdownを出力
+monitor.export_success	{format} スナップショット ({size}) を {path} に出力しました
+monitor.exporting_status	{format} モニタースナップショットを出力中...
+monitor.fanless_hint	ファンレスのパッシブ冷却設計を検出
+monitor.fans_empty	ファームウェアからファンRPMセンサーが報告されていません
+monitor.fans_title	冷却ファンと温度状態
+monitor.filter.all	すべて
+monitor.filter.high_cpu	高CPU
+monitor.filter.high_energy	高電力
+monitor.filter.high_ram	高RAM
+monitor.filter.networked	通信あり
+monitor.filter_hint_key	フィルター
+monitor.force_kill_btn	強制終了 (SIGKILL)
+monitor.force_kill_confirm_title	強制終了の確認 (SIGKILL)
+monitor.hot_processes_title	上位5件の負荷プロセス
+monitor.hot_view_all	全プロセスを表示
+monitor.inspect_btn	詳細
+monitor.inspect_selected_btn	選択項目を調査
+monitor.inspector_cmdline	コマンドライン
+monitor.inspector_cwd	作業ディレクトリ
+monitor.inspector_empty_desc	プロセスを選択すると、コマンドライン、実行ファイル、開いているファイル、通信先、ライブCPU/RAM履歴を表示します。
+monitor.inspector_empty_title	プロセス未選択
+monitor.inspector_exe	実行ファイル
+monitor.inspector_live_sparkline	ライブ CPU / RAM 履歴
+monitor.inspector_loading	詳細プロセスメトリクスを取得中...
+monitor.inspector_remotes	リモート接続先
+monitor.inspector_threads_fds	スレッド / FD
+monitor.inspector_title	プロセス詳細
+monitor.inspector_uptime	稼働時間
+monitor.inspector_user	ユーザー
+monitor.jump_locks_status	ファイルロック検索に {target} を設定しました
+monitor.kpi.disk_io	ディスク I/O
+monitor.kpi.disk_io_high	高ディスク I/O
+monitor.kpi.health_thermal	温度と SMART
+monitor.kpi.hw_warning	ハードウェア警告
+monitor.kpi.swap_warn	スワップ {pct}% 高負荷
+monitor.mem_comp.active	アクティブ
+monitor.mem_comp.cached	キャッシュ
+monitor.mem_comp.compressed	圧縮済み
+monitor.mem_comp.free	空き
+monitor.mem_comp.title	メモリ構成
+monitor.mem_comp.wired	固定メモリ
+monitor.preset.compact	コンパクト
+monitor.preset.dev_heavy	開発高負荷
+monitor.preset.network_debug	通信デバッグ
+monitor.preset.thermal_battery	温度・バッテリー
+monitor.protected_pid_badge	保護されたシステム PID
+monitor.quit_btn	終了 (SIGTERM)
+monitor.quit_confirm_msg	{name} (PID {pid}) に {signal} を送信しますか？
+monitor.quit_confirm_title	プロセス終了の確認
+monitor.sort_dir_asc	▲ 昇順
+monitor.sort_dir_desc	▼ 降順
+monitor.tab.automation_boot	自動化と起動
+monitor.tab.network	ネットワーク
+monitor.tab.processes	プロセス
+monitor.throttle.critical	サーマルスロットリング: 重大
+monitor.throttle.fair	温度状態: やや高め
+monitor.throttle.nominal	温度状態: 正常
+monitor.throttle.serious	サーマルスロットリング: 発生
+monitor.throttle.unknown	温度状態: 不明
+monitor.tree_children_subtree	{count} 子 · CPU {cpu}% · {ram}
+monitor.view_flat	フラット
+monitor.view_tree	プロセスツリー
+monitor.window_hint	表示範囲
+key.hw_net	HW/通信

@@ -954,6 +954,30 @@ impl AppState {
                                 dry_run: false,
                             }));
                         }
+                        ConfirmAction::QuitMonitorProcess {
+                            pid,
+                            name: _,
+                            force,
+                        } => {
+                            self.start_busy(
+                                BusyOp::QuitProcess,
+                                Some(
+                                    tr(
+                                        self.language,
+                                        if force {
+                                            "monitor.force_kill_btn"
+                                        } else {
+                                            "monitor.quit_btn"
+                                        },
+                                    )
+                                    .to_string(),
+                                ),
+                            );
+                            effects.push(TuiEffect::DispatchCore(CoreCommand::QuitProcess {
+                                pid,
+                                force,
+                            }));
+                        }
                         ConfirmAction::RunBatchSilentUninstall { items, dry_run } => {
                             self.start_busy(
                                 BusyOp::BatchUninstall,

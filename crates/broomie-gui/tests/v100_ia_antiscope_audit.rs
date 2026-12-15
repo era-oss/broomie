@@ -89,8 +89,8 @@ fn v100_five_group_sidebar_ia_invariants_and_clean_recovery_separation() {
     );
     assert_eq!(
         MonitorSubView::ALL.len(),
-        4,
-        "Monitor must preserve 4 sub-views"
+        5,
+        "Monitor must use the unified 5 sub-views (Overview, Processes, Hardware, Network, Automation)"
     );
 
     // CleanStorage and SafetyRecovery must remain strictly separate sidebar groups.

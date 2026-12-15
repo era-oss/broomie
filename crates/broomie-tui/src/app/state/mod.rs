@@ -23,11 +23,11 @@ use broomie_core::monitor::{
     AgentQuotaReport, AgentTreeSnapshot, AgentUsageReport, AggregatedAppGroup, BackupHealthReport,
     BootProfileReport, CausalForensicsGraph, DeepSensorsSnapshot, DiskForecastReport,
     EcmpTracerouteReport, HardwareHealthSnapshot, JunkReport, McpFirewallReport,
-    NetworkAnomalyAlert, NetworkTimelineReport, PcapInspectReport, PoolHealthReport,
-    ProBalancePassReport, ProcessBandwidthSnapshot, ProcessSocketSummary, ReapReport,
-    ResourceSnapshot, SentinelStatus, SmartCareContextEvaluation, SmartHealthGrade,
-    SmartPredictiveReport, SmartStoryReport, SmartTrendDelta, SsdTrimAndBenchmarkReport,
-    TimerStatus, TriggerAlertEvent,
+    MonitorExportFormat, NetworkAnomalyAlert, NetworkTimelineReport, PcapInspectReport,
+    PoolHealthReport, ProBalancePassReport, ProcessBandwidthSnapshot, ProcessDetailSnapshot,
+    ProcessSocketSummary, ReapReport, ResourceSnapshot, SentinelStatus, SmartCareContextEvaluation,
+    SmartHealthGrade, SmartPredictiveReport, SmartStoryReport, SmartTrendDelta,
+    SsdTrimAndBenchmarkReport, TimerStatus, TriggerAlertEvent,
 };
 use broomie_core::platform::{
     ElevationPassword, FileLockReport, MountedVolumeInfo, PickedWindowTarget, PlatformProfile,
@@ -115,7 +115,11 @@ pub use modals::{
 };
 
 pub(in crate::app) use monitor::push_bounded;
-pub use monitor::{MonitorSubView, ProcessSort};
+pub use monitor::{
+    MONITOR_HISTORY_CAP, MonitorPreset, MonitorRefreshCadence, MonitorSubView, MonitorTimeWindow,
+    PROCESS_DETAIL_HISTORY_CAP, ProcessQuickFilter, ProcessSort, ProcessViewMode, SortDirection,
+    windowed_history_u64,
+};
 
 pub use palette::{CommandPaletteState, PaletteCommand};
 
@@ -385,6 +389,25 @@ pub struct AppState {
     pub mem_history: Vec<u64>,
     pub net_rx_history: Vec<u64>,
     pub net_tx_history: Vec<u64>,
+    pub disk_read_history: Vec<u64>,
+    pub disk_write_history: Vec<u64>,
+    pub gpu_history: Vec<u64>,
+    pub cpu_temp_history: Vec<u64>,
+    pub gpu_temp_history: Vec<u64>,
+    pub monitor_paused: bool,
+    pub monitor_window: MonitorTimeWindow,
+    pub monitor_cadence: MonitorRefreshCadence,
+    pub process_sort_dir: SortDirection,
+    pub process_view_mode: ProcessViewMode,
+    pub process_quick_filter: ProcessQuickFilter,
+    pub collapsed_process_pids: HashSet<u32>,
+    pub process_inspector_open: bool,
+    pub selected_process_pid: Option<u32>,
+    pub selected_process_detail: Option<ProcessDetailSnapshot>,
+    pub selected_process_cpu_history: Vec<u64>,
+    pub selected_process_ram_history: Vec<u64>,
+    pub last_monitor_snapshot_export: Option<(PathBuf, MonitorExportFormat, u64)>,
+    pub named_monitor_preset: Option<MonitorPreset>,
     pub monitor_selected: usize,
     pub monitor_table_state: TableState,
     // v0.13.0 Monitor state
@@ -1092,6 +1115,25 @@ impl AppState {
             mem_history: Vec::new(),
             net_rx_history: Vec::new(),
             net_tx_history: Vec::new(),
+            disk_read_history: Vec::new(),
+            disk_write_history: Vec::new(),
+            gpu_history: Vec::new(),
+            cpu_temp_history: Vec::new(),
+            gpu_temp_history: Vec::new(),
+            monitor_paused: false,
+            monitor_window: MonitorTimeWindow::OneMin,
+            monitor_cadence: MonitorRefreshCadence::Sec1,
+            process_sort_dir: SortDirection::Desc,
+            process_view_mode: ProcessViewMode::Flat,
+            process_quick_filter: ProcessQuickFilter::All,
+            collapsed_process_pids: HashSet::new(),
+            process_inspector_open: false,
+            selected_process_pid: None,
+            selected_process_detail: None,
+            selected_process_cpu_history: Vec::new(),
+            selected_process_ram_history: Vec::new(),
+            last_monitor_snapshot_export: None,
+            named_monitor_preset: None,
             monitor_selected: 0,
             monitor_table_state: TableState::default(),
             monitor_preset_mode: false,
@@ -1802,8 +1844,12 @@ impl AppState {
                 self.dev_infra_selected = clamp_index(self.dev_infra_selected, len);
             }
         }
-        let monitor_len = if self.monitor_app_groups_mode {
+        let monitor_len = if self.monitor_app_groups_mode
+            || self.process_view_mode == ProcessViewMode::GroupedApps
+        {
             self.filtered_aggregated_apps().len()
+        } else if self.process_view_mode == ProcessViewMode::Tree {
+            self.process_tree_rows().len()
         } else {
             self.filtered_top_processes().len()
         };

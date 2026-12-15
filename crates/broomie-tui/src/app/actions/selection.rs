@@ -13,8 +13,8 @@ use crate::i18n::{tr, tr_args, tr_fmt, tr_plural_fmt};
 
 use crate::app::state::{
     AgentsSubView, AppState, BusyOp, CleanerSubView, ConfirmAction, DevSubView, DiskSubView,
-    DupeListRow, FocusPane, GitHygieneRow, MediaDupeListRow, RadarSubView, RecoverySubView,
-    SpaceLensViewMode, StatusLevel, TabId, ToolsSubView, TuiEffect, clamp_index,
+    DupeListRow, FocusPane, GitHygieneRow, MediaDupeListRow, MonitorSubView, RadarSubView,
+    RecoverySubView, SpaceLensViewMode, StatusLevel, TabId, ToolsSubView, TuiEffect, clamp_index,
     find_relative_breadcrumb,
 };
 
@@ -271,6 +271,66 @@ impl AppState {
             }
             _ if self.showing_junk_radar() && self.radar_subview == RadarSubView::Sentinel => {
                 self.request_clean_sentinel_leftovers()
+            }
+            TabId::Monitor => {
+                if self.monitor_subview == MonitorSubView::Overview {
+                    let hot = self.top_hot_processes(5);
+                    if let Some(p) = hot.get(clamp_index(self.monitor_selected, hot.len())) {
+                        let pid = p.pid;
+                        self.monitor_subview = crate::app::MonitorSubView::Processes;
+                        if self.selected_process_pid != Some(pid) {
+                            self.selected_process_pid = Some(pid);
+                            self.selected_process_detail = None;
+                            self.selected_process_cpu_history.clear();
+                            self.selected_process_ram_history.clear();
+                        }
+                        self.process_inspector_open = true;
+                        return vec![TuiEffect::DispatchCore(CoreCommand::InspectProcessDetail {
+                            pid,
+                        })];
+                    }
+                    Vec::new()
+                } else if self.monitor_subview == crate::app::MonitorSubView::Processes {
+                    if !self.monitor_app_groups_mode
+                        && self.process_view_mode == crate::app::ProcessViewMode::Tree
+                    {
+                        let rows = self.process_tree_rows();
+                        if let Some(row) = rows.get(clamp_index(self.monitor_selected, rows.len()))
+                        {
+                            let pid = row.pid;
+                            if row.has_children {
+                                if !self.collapsed_process_pids.remove(&pid) {
+                                    self.collapsed_process_pids.insert(pid);
+                                }
+                                return Vec::new();
+                            }
+                            if self.selected_process_pid != Some(pid) {
+                                self.selected_process_pid = Some(pid);
+                                self.selected_process_detail = None;
+                                self.selected_process_cpu_history.clear();
+                                self.selected_process_ram_history.clear();
+                            }
+                            self.process_inspector_open = true;
+                            return vec![TuiEffect::DispatchCore(
+                                CoreCommand::InspectProcessDetail { pid },
+                            )];
+                        }
+                    } else if let Some((pid, _, _)) = self.selected_monitor_process_identity() {
+                        if self.selected_process_pid != Some(pid) {
+                            self.selected_process_pid = Some(pid);
+                            self.selected_process_detail = None;
+                            self.selected_process_cpu_history.clear();
+                            self.selected_process_ram_history.clear();
+                        }
+                        self.process_inspector_open = true;
+                        return vec![TuiEffect::DispatchCore(CoreCommand::InspectProcessDetail {
+                            pid,
+                        })];
+                    }
+                    Vec::new()
+                } else {
+                    Vec::new()
+                }
             }
             TabId::Agents => match self.agents_subview {
                 AgentsSubView::McpSecurity => self.apply_action(Action::PinMcpBaseline),

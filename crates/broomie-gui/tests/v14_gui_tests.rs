@@ -48,7 +48,7 @@ fn v14_ia_invariants_preserved() {
     );
     assert_eq!(RecoverySubTab::ALL.len(), 6);
     assert_eq!(SettingsTab::ALL.len(), 7);
-    assert_eq!(MonitorSubView::ALL.len(), 4);
+    assert_eq!(MonitorSubView::ALL.len(), 5);
 }
 
 #[test]
@@ -768,10 +768,13 @@ mod rune_ui_tests {
             assert!(rt.find("monitor-bluetooth-batteries").is_some());
             assert!(rt.find("monitor-bt-battery-0").is_some());
 
-            rt.update(|s, _tx| s.monitor_subview = MonitorSubView::NetworkBoot);
+            rt.update(|s, _tx| s.monitor_subview = MonitorSubView::Network);
             rt.frame(0.0);
             assert!(rt.find("monitor-ecmp-card").is_some());
             assert!(rt.find("monitor-ecmp-summary").is_some());
+
+            rt.update(|s, _tx| s.monitor_subview = MonitorSubView::Automation);
+            rt.frame(0.0);
             assert!(rt.find("monitor-prometheus-card").is_some());
             assert!(rt.find("monitor-prometheus-preview-box").is_some());
         }
@@ -1592,8 +1595,8 @@ mod rune_ui_tests {
                 audit.debug_leak_texts
             );
 
-            // 2. Monitor Processes (DiskDaysRemaining Trigger selector)
-            rt.update(|s, _tx| s.monitor_subview = MonitorSubView::Processes);
+            // 2. Monitor Automation (DiskDaysRemaining Trigger selector)
+            rt.update(|s, _tx| s.monitor_subview = MonitorSubView::Automation);
             rt.frame(0.0);
             assert!(rt.find("monitor-triggers-card").is_some());
             assert!(rt.find("trigger-draft-metric").is_some());
@@ -1615,8 +1618,8 @@ mod rune_ui_tests {
                 audit.debug_leak_texts
             );
 
-            // 4. Monitor NetworkBoot (Fleet Overview)
-            rt.update(|s, _tx| s.monitor_subview = MonitorSubView::NetworkBoot);
+            // 4. Monitor Automation (Fleet Overview)
+            rt.update(|s, _tx| s.monitor_subview = MonitorSubView::Automation);
             rt.frame(0.0);
             assert!(rt.find("disk-fleet-overview-card").is_some());
             assert!(rt.find("fleet-node-0").is_some());

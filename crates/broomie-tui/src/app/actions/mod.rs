@@ -1768,10 +1768,21 @@ impl AppState {
         match self.active_tab {
             TabId::Monitor => match self.monitor_subview {
                 MonitorSubView::Overview => {
-                    if self.monitor_app_groups_mode {
+                    let hot = self.top_hot_processes(5);
+                    hot.get(clamp_index(self.monitor_selected, hot.len()))
+                        .map(|p| (ExplainerKind::Process, p.name.clone()))
+                }
+                MonitorSubView::Processes => {
+                    if self.monitor_app_groups_mode
+                        || self.process_view_mode == crate::app::ProcessViewMode::GroupedApps
+                    {
                         let apps = self.filtered_aggregated_apps();
                         apps.get(clamp_index(self.aggregated_apps_selected, apps.len()))
                             .map(|g| (ExplainerKind::Process, g.display_name.clone()))
+                    } else if self.process_view_mode == crate::app::ProcessViewMode::Tree {
+                        let rows = self.process_tree_rows();
+                        rows.get(clamp_index(self.monitor_selected, rows.len()))
+                            .map(|r| (ExplainerKind::Process, r.entry.name.clone()))
                     } else {
                         let procs = self.filtered_top_processes();
                         procs
@@ -1779,7 +1790,7 @@ impl AppState {
                             .map(|p| (ExplainerKind::Process, p.name.clone()))
                     }
                 }
-                MonitorSubView::Bandwidth => {
+                MonitorSubView::Network => {
                     let procs = self.filtered_bandwidth_processes();
                     procs
                         .get(clamp_index(self.bandwidth_selected, procs.len()))

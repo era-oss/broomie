@@ -201,12 +201,12 @@ fn v13_monitor_presets_p_plus_digits_and_alt_digits_preserve_global_tabs() {
     let act_alt_8 = map_key_event(alt_key(KeyCode::Char('8')), &state);
     assert_eq!(act_alt_8, Action::MonitorPreset(8));
     state.apply_action(act_alt_8);
-    assert_eq!(state.monitor_subview, MonitorSubView::NetworkIntel);
+    assert_eq!(state.monitor_subview, MonitorSubView::Network);
 
     let act_alt_9 = map_key_event(alt_key(KeyCode::Char('9')), &state);
     assert_eq!(act_alt_9, Action::MonitorPreset(9));
     state.apply_action(act_alt_9);
-    assert_eq!(state.monitor_subview, MonitorSubView::TriggersLocks);
+    assert_eq!(state.monitor_subview, MonitorSubView::Automation);
 }
 
 #[test]
@@ -329,7 +329,7 @@ fn v13_monitor_port_filter_app_groups_npu_network_intel_and_triggers_render_en_v
         thermal_throttle: broomie_core::monitor::ThermalThrottleState::Unknown,
         fanless_hint: false,
     })));
-    state.apply_action(Action::SelectMonitorSubView(MonitorSubView::Sensors));
+    state.apply_action(Action::SelectMonitorSubView(MonitorSubView::Hardware));
     let txt_npu = draw_to_string(&mut state, 140, 40);
     assert!(
         txt_npu.contains("Ryzen AI XDNA2") && txt_npu.contains("42.5%"),
@@ -393,13 +393,14 @@ fn v13_monitor_port_filter_app_groups_npu_network_intel_and_triggers_render_en_v
         },
     )));
 
+    state.config.ui_mode = broomie_core::UiMode::Power;
     for lang in [Language::En, Language::Vi] {
         state.language = lang;
-        state.apply_action(Action::SelectMonitorSubView(MonitorSubView::NetworkIntel));
+        state.apply_action(Action::SelectMonitorSubView(MonitorSubView::Network));
         let net_txt = draw_to_string(&mut state, 140, 40);
         assert!(net_txt.contains("198.51.100.1:443"));
 
-        state.apply_action(Action::SelectMonitorSubView(MonitorSubView::TriggersLocks));
+        state.apply_action(Action::SelectMonitorSubView(MonitorSubView::Automation));
         let trig_txt = draw_to_string(&mut state, 140, 40);
         assert!(trig_txt.contains("High CPU"));
     }

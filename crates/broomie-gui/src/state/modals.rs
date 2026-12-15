@@ -324,6 +324,11 @@ pub enum GuiConfirmAction {
         command_template: String,
         target_path: PathBuf,
     },
+    QuitMonitorProcess {
+        pid: u32,
+        name: String,
+        force: bool,
+    },
 }
 
 /// Structured line entry inside [`DryRunDiffPreview`].
@@ -2130,5 +2135,35 @@ pub fn build_run_custom_disk_hook_confirm_modal(
             command_template,
             target_path,
         },
+    }
+}
+
+/// Builds a confirmation modal gating graceful (`SIGTERM`) or forced (`SIGKILL`) process termination.
+pub fn build_quit_monitor_process_confirm_modal(
+    lang: Language,
+    pid: u32,
+    name: String,
+    force: bool,
+) -> GuiConfirmModal {
+    let pid_str = pid.to_string();
+    let signal_label = if force { "SIGKILL" } else { "SIGTERM" };
+    GuiConfirmModal {
+        title: if force {
+            tr(lang, "monitor.force_kill_confirm_title").to_string()
+        } else {
+            tr(lang, "monitor.quit_confirm_title").to_string()
+        },
+        message: tr_fmt(
+            lang,
+            "monitor.quit_confirm_msg",
+            &[("name", &name), ("pid", &pid_str), ("signal", signal_label)],
+        ),
+        is_danger: true,
+        requires_checkbox: force,
+        danger_acknowledged: false,
+        item_count: 1,
+        total_bytes: 0,
+        mode: None,
+        action: GuiConfirmAction::QuitMonitorProcess { pid, name, force },
     }
 }

@@ -411,7 +411,6 @@ crate::i18n_table! {
     "gui.logs.opening_prefilled_github_issue_in" => { en: "Opening prefilled GitHub issue in browser...", vi: "Đang mở trang tạo GitHub Issue điền sẵn..." },
     "gui.logs.open_github_issue_prefilled" => { en: "Open GitHub Issue (Prefilled)", vi: "Mở GitHub Issue (Điền sẵn)" },
     "gui.monitor.now" => { en: "Now", vi: "Hiện tại" },
-    "gui.monitor.live_2s" => { en: "Live · 2s", vi: "Trực tiếp · 2s" },
     "gui.monitor.auto_poll" => { en: "Auto-poll", vi: "Tự cập nhật" },
     "gui.monitor.memory_usage" => { en: "Memory Usage (%)", vi: "Mức dùng RAM (%)" },
     "gui.opt.filter_rules_or_causes" => { en: "Filter rules or causes...", vi: "Lọc quy tắc hoặc nguyên nhân..." },

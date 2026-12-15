@@ -271,9 +271,10 @@ fn challenger_tui_monitor_presets_esc_braille_and_en_vi_sanity() {
         state.language = lang;
         for sv in [
             MonitorSubView::Overview,
-            MonitorSubView::Sensors,
-            MonitorSubView::NetworkIntel,
-            MonitorSubView::TriggersLocks,
+            MonitorSubView::Processes,
+            MonitorSubView::Hardware,
+            MonitorSubView::Network,
+            MonitorSubView::Automation,
         ] {
             state.apply_action(Action::SelectMonitorSubView(sv));
             let rendered = draw_text(&mut state, 120, 36);

@@ -132,8 +132,8 @@ Every Stage A, B, and C recovery engine enforces fail-closed invariants:
   broomie network anomalies
   broomie network pcap-export ./flows.pcap --max-packets 500
   ```
-- **Bluetooth Peripheral Batteries & Energy Impact (`PowerScore`)**:
-  Reported automatically in `broomie status --json` and `broomie-gui` (`Live → Monitor → Hardware & Sensors` and `Processes & Bandwidth`), operating strictly read-only without elevated privileges.
+- **Bluetooth Peripheral Batteries, Fans & Energy Impact (`PowerScore`)**:
+  Reported automatically in `broomie status --json` and `broomie-gui` / `broomie` TUI (`Monitor → Hardware & Sensors` and `Processes` across all 5 unified Monitor tabs, with JSON/Markdown snapshot export), operating strictly read-only without elevated privileges.
 
 ## Related Guides
 

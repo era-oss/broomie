@@ -474,8 +474,8 @@ fn m1c_monitor_network_intel_triggers_locks_and_boot_scroll() {
     state.config.ui_mode = UiMode::Power;
     state.active_tab = TabId::Monitor;
 
-    // 1. NetworkIntel two-pane decoupling
-    state.monitor_subview = MonitorSubView::NetworkIntel;
+    // 1. Network (Bandwidth + NetworkIntel) two-pane decoupling
+    state.monitor_subview = MonitorSubView::Network;
     state.network_timeline = Some(NetworkTimelineReport {
         generated_at: Utc::now(),
         since_hours: 24,
@@ -524,8 +524,8 @@ fn m1c_monitor_network_intel_triggers_locks_and_boot_scroll() {
     state.apply_action(Action::MoveDown);
     assert_eq!(state.network_anomaly_selected, 1);
 
-    // 2. TriggersLocks 3-pane cycling
-    state.monitor_subview = MonitorSubView::TriggersLocks;
+    // 2. Automation 3-pane cycling
+    state.monitor_subview = MonitorSubView::Automation;
     state.trigger_rules = (0..3)
         .map(|i| TriggerRuleRecord {
             id: format!("rule-{i}"),
@@ -596,8 +596,12 @@ fn m1c_monitor_network_intel_triggers_locks_and_boot_scroll() {
     assert_eq!(state.triggers_locks_focus, 1);
     assert_eq!(state.app_sleep_selected, 2);
 
-    // 3. MonitorSubView::Boot inspector_max_scroll + MoveDown
-    state.monitor_subview = MonitorSubView::Boot;
+    // 3. Automation Boot profiler inspector_max_scroll + MoveDown
+    state.trigger_rules.clear();
+    state.app_sleep_states.clear();
+    state.file_lock_report = None;
+    state.triggers_locks_focus = 0;
+    state.monitor_subview = MonitorSubView::Automation;
     state.boot_profile = Some(BootProfileReport {
         platform: "linux".to_string(),
         total_boot_ms: 12000,

@@ -111,6 +111,11 @@ pub enum ConfirmAction {
         pids: Vec<u32>,
         unit_names: Vec<String>,
     },
+    QuitMonitorProcess {
+        pid: u32,
+        name: String,
+        force: bool,
+    },
     RunBatchSilentUninstall {
         items: Vec<BatchUninstallItem>,
         dry_run: bool,
@@ -678,6 +683,18 @@ impl PartialEq for ConfirmAction {
                     unit_names: ub,
                 },
             ) => aa == ab && da == db && pa == pb && ua == ub,
+            (
+                Self::QuitMonitorProcess {
+                    pid: pa,
+                    name: na,
+                    force: fa,
+                },
+                Self::QuitMonitorProcess {
+                    pid: pb,
+                    name: nb,
+                    force: fb,
+                },
+            ) => pa == pb && na == nb && fa == fb,
             (
                 Self::RunBatchSilentUninstall {
                     items: ia,

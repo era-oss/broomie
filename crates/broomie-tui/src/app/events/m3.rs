@@ -256,6 +256,66 @@ impl AppState {
                 );
                 EventOutcome::Handled
             }
+            CoreEvent::ProcessDetailReady(detail) => {
+                if self.selected_process_pid.is_none()
+                    || self.selected_process_pid == Some(detail.pid)
+                {
+                    self.selected_process_pid = Some(detail.pid);
+                    if self.selected_process_cpu_history.is_empty() {
+                        self.selected_process_cpu_history
+                            .push(detail.cpu_percent.round().max(0.0) as u64);
+                        self.selected_process_ram_history
+                            .push((detail.mem_bytes / (1024 * 1024)).max(1));
+                    }
+                    self.selected_process_detail = Some(*detail);
+                }
+                EventOutcome::Handled
+            }
+            CoreEvent::ProcessQuitResult {
+                pid: _,
+                force: _,
+                succeeded,
+                message,
+            } => {
+                self.finish_busy(crate::app::state::BusyOp::QuitProcess);
+                self.set_banner(
+                    if succeeded {
+                        StatusLevel::Success
+                    } else {
+                        StatusLevel::Error
+                    },
+                    message,
+                );
+                EventOutcome::Handled
+            }
+            CoreEvent::MonitorSnapshotExported {
+                path,
+                format,
+                bytes_written,
+            } => {
+                self.finish_busy(crate::app::state::BusyOp::ExportMonitorSnapshot);
+                let fmt_str = match format {
+                    broomie_core::MonitorExportFormat::Json => "JSON",
+                    broomie_core::MonitorExportFormat::Markdown => "Markdown",
+                };
+                let size_str =
+                    crate::components::widgets::format_bytes_for(self.language, bytes_written);
+                let path_str = path.display().to_string();
+                self.last_monitor_snapshot_export = Some((path, format, bytes_written));
+                self.set_banner(
+                    StatusLevel::Success,
+                    tr_fmt(
+                        self.language,
+                        "monitor.export_success",
+                        &[
+                            ("format", fmt_str),
+                            ("size", &size_str),
+                            ("path", &path_str),
+                        ],
+                    ),
+                );
+                EventOutcome::Handled
+            }
             other => EventOutcome::Unhandled(Box::new(other)),
         }
     }

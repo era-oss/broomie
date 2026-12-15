@@ -38,6 +38,7 @@ item, resolve the detection there, then rescan or retry without that item. Keep 
 - For `TrueZombie` (`Z`) processes, sends `SIGCHLD` to the parent first or performs a user-confirmed parent/PGID kill instead of meaningless `SIGKILL` on the defunct PID.
 - **ProBalance-Lite (`probalance.rs`)**: Opt-in (`enabled: false` default), clamps `target_nice` strictly to `5..=19`, **never boosts priority** (`target_nice < current_nice` is rejected), and requires sustained CPU hogging above threshold.
 - **Reversible App Sleep (`sleep_mode.rs`)**: Persists `app_sleep_state` in `SCHEMA_V11` and verifies protected-PID exclusion before issuing `SIGSTOP`/`SIGCONT` (`NtSuspendProcess`/`NtResumeProcess`).
+- **System Monitor Direct Process Actions & Export (`QuitProcess`, `ExportMonitorSnapshot`)**: GUI and TUI `Quit (SIGTERM)` / `Force Kill (SIGKILL)` actions reuse `ProcessInspector` + `is_protected_system_pid` (blocking PIDs `0`/`1`, self/shell/terminal, kernel threads, audio daemons, and compositors), disable destructive buttons in `read_only` mode, and always require an explicit confirmation modal. Monitor snapshot exports (`JSON`/`Markdown`) sanitize output paths and enforce safe non-clobber writes without touching telemetry or recovery sources.
 
 ## 5. Data Recovery Safety Guardrails
 

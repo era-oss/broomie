@@ -2139,9 +2139,17 @@ async fn phase_a_hybrid_rail_keycap_bar_icon_set_focus_and_keybinding_fixes() {
         Action::SortProcesses
     );
     state.apply_action(Action::SortProcesses);
-    assert_eq!(state.process_sort, ProcessSort::Memory);
+    assert_eq!(state.process_sort, ProcessSort::Ram);
+    state.apply_action(Action::SortProcesses);
+    assert_eq!(state.process_sort, ProcessSort::DiskWrite);
+    state.apply_action(Action::SortProcesses);
+    assert_eq!(state.process_sort, ProcessSort::EnergyImpact);
+    state.apply_action(Action::SortProcesses);
+    assert_eq!(state.process_sort, ProcessSort::Network);
     state.apply_action(Action::SortProcesses);
     assert_eq!(state.process_sort, ProcessSort::Pid);
+    state.apply_action(Action::SortProcesses);
+    assert_eq!(state.process_sort, ProcessSort::Name);
     state.apply_action(Action::SortProcesses);
     assert_eq!(state.process_sort, ProcessSort::Cpu);
 
@@ -2644,11 +2652,17 @@ async fn phase_c_monitor_80x24_processes_sort_and_scroll() {
     );
     assert_eq!(sort_act, Action::SortProcesses);
     state.apply_action(sort_act);
-    assert_eq!(state.process_sort, broomie_tui::ProcessSort::Memory);
+    assert_eq!(state.process_sort, broomie_tui::ProcessSort::Ram);
     assert_eq!(state.filtered_top_processes()[0].pid, 420);
     let (_buf_ram, txt_ram) = draw_to_string(&mut state, 80, 24);
     assert!(txt_ram.contains("RAM ▼"));
 
+    state.apply_action(Action::SortProcesses);
+    assert_eq!(state.process_sort, broomie_tui::ProcessSort::DiskWrite);
+    state.apply_action(Action::SortProcesses);
+    assert_eq!(state.process_sort, broomie_tui::ProcessSort::EnergyImpact);
+    state.apply_action(Action::SortProcesses);
+    assert_eq!(state.process_sort, broomie_tui::ProcessSort::Network);
     state.apply_action(Action::SortProcesses);
     assert_eq!(state.process_sort, broomie_tui::ProcessSort::Pid);
     assert_eq!(state.filtered_top_processes()[0].pid, 105);
@@ -7349,7 +7363,7 @@ async fn v0_5_0_f20_bandwidth_deep_sensors_and_boot_gantt() {
     state.active_tab = TabId::Monitor;
 
     // 1. Live Process Bandwidth view: KernelZeroDriver badge + PacketProbe badge + remote hosts.
-    state.apply_action(Action::SelectMonitorSubView(MonitorSubView::Bandwidth));
+    state.apply_action(Action::SelectMonitorSubView(MonitorSubView::Network));
     dispatch_into_state(
         &backend,
         &mut state,
@@ -7372,7 +7386,7 @@ async fn v0_5_0_f20_bandwidth_deep_sensors_and_boot_gantt() {
     assert!(bw2_txt.contains("Packet Probe (CAP_NET_RAW)"));
 
     // 2. Deep Sensors view: Linux PSI + GPU/VRAM AND Apple Silicon rootless branch.
-    state.apply_action(Action::SelectMonitorSubView(MonitorSubView::Sensors));
+    state.apply_action(Action::SelectMonitorSubView(MonitorSubView::Hardware));
     dispatch_into_state(&backend, &mut state, CoreCommand::SampleDeepSensors).await;
     let (_b_sen1, sen1_txt) = draw_to_string(&mut state, 120, 32);
     assert!(sen1_txt.contains("Deep Hardware Sensors & Pressure"));
@@ -7402,7 +7416,7 @@ async fn v0_5_0_f20_bandwidth_deep_sensors_and_boot_gantt() {
     assert!(sen2_txt.contains("Apple Silicon Rootless Sensors"));
 
     // 3. Boot-Time Gantt Profiler at compact 80x24 terminal.
-    state.apply_action(Action::SelectMonitorSubView(MonitorSubView::Boot));
+    state.apply_action(Action::SelectMonitorSubView(MonitorSubView::Automation));
     dispatch_into_state(&backend, &mut state, CoreCommand::ProfileBootTime).await;
     let (_b_boot, boot_txt) = draw_to_string(&mut state, 80, 24);
     assert!(boot_txt.contains("Boot-Time Gantt"));
@@ -11207,7 +11221,7 @@ async fn tui_v13_monitor_preset_mode_and_recovery_quarantine_subview_order() {
     assert_eq!(act_8, Action::MonitorPreset(8));
     state.apply_action(act_8);
     assert!(!state.monitor_preset_mode);
-    assert_eq!(state.monitor_subview, MonitorSubView::NetworkIntel);
+    assert_eq!(state.monitor_subview, MonitorSubView::Network);
 
     // Recovery subview cycling includes Quarantine Vault cleanly after Standard subviews.
     state.apply_action(Action::SelectTab(TabId::Recovery));
@@ -11393,7 +11407,7 @@ async fn ui_mode_toggle_persists_expands_subviews_and_bounces_on_standard() {
     assert_eq!(state.config.ui_mode, broomie_core::UiMode::Standard);
     assert_eq!(broomie_tui::TabId::ALL.len(), 13);
 
-    // 1. Standard mode hides Power subviews (`Recovery 3`, `Monitor 3`, `Agents 2`, `DevCaches 3`).
+    // 1. Standard mode hides Power subviews (`Recovery 3`, `Monitor 4`, `Agents 2`, `DevCaches 3`).
     assert_eq!(
         RecoverySubView::ALL
             .iter()
@@ -11406,7 +11420,7 @@ async fn ui_mode_toggle_persists_expands_subviews_and_bounces_on_standard() {
             .iter()
             .filter(|v| v.visible_in(state.config.ui_mode))
             .count(),
-        3
+        4
     );
     assert_eq!(
         AgentsSubView::ALL
@@ -11977,9 +11991,9 @@ async fn wave3_datasets_git_opt_wsl_sanitize_media_elf_secret_adv_bundle_verify_
         TuiEffect::DispatchCore(CoreCommand::CompactWslVhdx { .. })
     )));
 
-    // 5. Monitor `trigger_alerts` rendering in `TriggersLocks`
+    // 5. Monitor `trigger_alerts` rendering in `Automation`
     state.apply_action(Action::SelectTab(TabId::Monitor));
-    state.monitor_subview = MonitorSubView::TriggersLocks;
+    state.monitor_subview = MonitorSubView::Automation;
     state.trigger_alerts.push(TriggerAlertEvent {
         id: "alert-1".to_string(),
         rule_id: "rule-1".to_string(),
@@ -13480,4 +13494,304 @@ async fn docker_phase2_apple_container_nerdctl_finch_filter_and_volume_modal() {
     assert!(txt80.contains("apple-sandbox-state"));
     assert!(txt80.contains("[ ] [Space]"));
     assert!(txt80.contains("Wait "));
+}
+
+#[tokio::test]
+async fn wave5b_tui_five_tab_monitor_tree_pause_cadence_inspector_fans_presets_and_export() {
+    use broomie_core::monitor::{
+        CoreClusterKind, DeepSensorsSnapshot, FanSensorReading, GpuDeviceTelemetry,
+        MemoryComposition, ThermalThrottleState, TopProcessEntry,
+    };
+    use broomie_core::{MonitorExportFormat, UiMode};
+    use broomie_tui::{
+        ConfirmAction, MonitorPreset, MonitorRefreshCadence, MonitorTimeWindow, ProcessQuickFilter,
+        ProcessViewMode, SortDirection,
+    };
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    assert_eq!(TabId::ALL.len(), 13);
+    assert_eq!(MonitorSubView::ALL.len(), 5);
+    assert_eq!(MonitorSubView::visible_list(UiMode::Standard).len(), 4);
+    assert_eq!(MonitorSubView::visible_list(UiMode::Power).len(), 5);
+
+    let (backend, mut state) = populated_mock_state().await;
+    state.config.ui_mode = UiMode::Power;
+    state.apply_action(Action::SelectTab(TabId::Monitor));
+    state.monitor_subview = MonitorSubView::Overview;
+
+    // 1. Enrich resource tick for 900-sample ring buffer, P/E clusters, MemoryComposition, and KPI triggers
+    let mut res = state.resources.clone().expect("populated resources");
+    res.cpu_core_clusters = vec![
+        CoreClusterKind::Performance,
+        CoreClusterKind::Performance,
+        CoreClusterKind::Efficiency,
+        CoreClusterKind::Efficiency,
+    ];
+    res.swap_total_bytes = 8 * 1024 * 1024 * 1024;
+    res.swap_used_bytes = 5 * 1024 * 1024 * 1024;
+    res.cpu_temp_celsius = Some(89.0);
+    res.memory_composition = Some(MemoryComposition {
+        active_bytes: 6 * 1024 * 1024 * 1024,
+        wired_bytes: 2 * 1024 * 1024 * 1024,
+        compressed_bytes: 1024 * 1024 * 1024,
+        cached_reclaimable_bytes: 2 * 1024 * 1024 * 1024,
+        free_bytes: 5 * 1024 * 1024 * 1024,
+        swap_used_bytes: 5 * 1024 * 1024 * 1024,
+        swap_total_bytes: 8 * 1024 * 1024 * 1024,
+    });
+    res.top_processes = vec![
+        TopProcessEntry {
+            pid: 1,
+            name: "systemd".to_string(),
+            cpu_percent: 0.3,
+            mem_bytes: 16 * 1024 * 1024,
+            disk_write_bytes_per_sec: 0.0,
+            energy_impact_score: Some(0.1),
+            ppid: None,
+            disk_read_bytes_per_sec: 0.0,
+            network_bytes_per_sec: None,
+        },
+        TopProcessEntry {
+            pid: 420,
+            name: "cargo".to_string(),
+            cpu_percent: 48.0,
+            mem_bytes: 2 * 1024 * 1024 * 1024,
+            disk_write_bytes_per_sec: 8_000_000.0,
+            energy_impact_score: Some(36.0),
+            ppid: Some(1),
+            disk_read_bytes_per_sec: 1_000_000.0,
+            network_bytes_per_sec: Some(2048.0),
+        },
+        TopProcessEntry {
+            pid: 105,
+            name: "rustc".to_string(),
+            cpu_percent: 42.0,
+            mem_bytes: 1024 * 1024 * 1024,
+            disk_write_bytes_per_sec: 2_000_000.0,
+            energy_impact_score: Some(30.0),
+            ppid: Some(420),
+            disk_read_bytes_per_sec: 500_000.0,
+            network_bytes_per_sec: None,
+        },
+    ];
+    for _ in 0..5 {
+        state.apply_event(CoreEvent::ResourceTick(Box::new(res.clone())));
+    }
+
+    let (_buf140, ov_txt) = draw_to_string(&mut state, 140, 40);
+    assert!(
+        ov_txt
+            .chars()
+            .any(|c| ('\u{2800}'..='\u{28FF}').contains(&c)),
+        "Overview must render high-res Unicode Braille charts"
+    );
+    assert!(ov_txt.contains("P(2)") && ov_txt.contains("E(2)"));
+    assert!(ov_txt.contains("Memory Composition"));
+    assert!(ov_txt.contains("Swap") || ov_txt.contains("Temp"));
+
+    // 2. Pause/Cadence/Window controls
+    state.apply_action(map_key_event(
+        KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+        &state,
+    ));
+    assert!(state.monitor_paused);
+    state.apply_action(map_key_event(
+        KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+        &state,
+    ));
+    assert!(!state.monitor_paused);
+
+    state.apply_action(map_key_event(
+        KeyEvent::new(KeyCode::Char('C'), KeyModifiers::SHIFT),
+        &state,
+    ));
+    assert_eq!(state.monitor_cadence, MonitorRefreshCadence::Sec2);
+    state.apply_action(map_key_event(
+        KeyEvent::new(KeyCode::Char('T'), KeyModifiers::SHIFT),
+        &state,
+    ));
+    assert_eq!(state.monitor_window, MonitorTimeWindow::FiveMin);
+
+    // 3. Processes sub-tab: Tree view + collapse/expand + Sort+Asc/Desc + QuickFilter + Inspector + Quit guard
+    state.apply_action(Action::SelectMonitorSubView(MonitorSubView::Processes));
+    assert_eq!(state.monitor_subview, MonitorSubView::Processes);
+    state.apply_action(map_key_event(
+        KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE),
+        &state,
+    ));
+    assert_eq!(state.process_view_mode, ProcessViewMode::Tree);
+    let (_bt, tree_txt) = draw_to_string(&mut state, 140, 40);
+    assert!(tree_txt.contains("cargo") && tree_txt.contains("rustc"));
+
+    state.monitor_selected = 1; // cargo (parent of rustc)
+    state.apply_action(map_key_event(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &state,
+    ));
+    assert_eq!(state.process_tree_rows().len(), 2);
+
+    state.apply_action(map_key_event(
+        KeyEvent::new(KeyCode::Char('O'), KeyModifiers::SHIFT),
+        &state,
+    ));
+    assert_eq!(state.process_sort_dir, SortDirection::Asc);
+    state.apply_action(map_key_event(
+        KeyEvent::new(KeyCode::Char('F'), KeyModifiers::SHIFT),
+        &state,
+    ));
+    assert_eq!(state.process_quick_filter, ProcessQuickFilter::HighCpu);
+
+    // Clear filter so protected PID 1 is selectable
+    while state.process_quick_filter != ProcessQuickFilter::All {
+        state.apply_action(Action::CycleProcessQuickFilter);
+    }
+    while state.process_view_mode != ProcessViewMode::Flat {
+        state.apply_action(Action::ToggleMonitorProcessTreeMode);
+    }
+    let systemd_idx = state
+        .filtered_top_processes()
+        .iter()
+        .position(|p| p.pid == 1)
+        .expect("PID 1 in flat list");
+    state.monitor_selected = systemd_idx;
+    state.apply_action(map_key_event(
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+        &state,
+    ));
+    assert!(
+        state.confirm_modal.is_none(),
+        "protected PID 1 must never open Quit confirmation modal"
+    );
+
+    let cargo_idx = state
+        .filtered_top_processes()
+        .iter()
+        .position(|p| p.pid == 420)
+        .expect("PID 420 in flat list");
+    state.monitor_selected = cargo_idx;
+    let insp_eff = state.apply_action(map_key_event(
+        KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE),
+        &state,
+    ));
+    assert!(state.process_inspector_open);
+    assert!(insp_eff.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::InspectProcessDetail { pid: 420 })
+    )));
+    let inspect_backend: std::sync::Arc<dyn broomie_core::CoreBackend> = std::sync::Arc::new(
+        broomie_core::MockCoreBackend::new().with_mock_processes(vec![
+            broomie_core::platform::ProcessInfo {
+                pid: 420,
+                ppid: Some(1),
+                pgid: Some(420),
+                name: "cargo".to_string(),
+                cmd: vec!["cargo".to_string(), "test".to_string()],
+                exe: Some(std::path::PathBuf::from("/usr/bin/cargo")),
+                cwd: Some(std::path::PathBuf::from("/workspace")),
+                status: broomie_core::platform::process::ProcessStatus::Running,
+                cpu_percent: 48.0,
+                memory_bytes: 2 * 1024 * 1024 * 1024,
+                written_bytes: 8_000_000,
+                start_time_secs: 100,
+                run_time_secs: 42,
+                listening_ports: vec![9090],
+            },
+        ]),
+    );
+    for eff in insp_eff {
+        if let TuiEffect::DispatchCore(cmd) = eff {
+            dispatch_into_state(&inspect_backend, &mut state, cmd).await;
+        }
+    }
+    let _ = &backend;
+    let (_bi, insp_txt) = draw_to_string(&mut state, 140, 40);
+    assert!(insp_txt.contains("cargo (PID 420)"));
+
+    state.apply_action(map_key_event(
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+        &state,
+    ));
+    assert!(matches!(
+        state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(ConfirmAction::QuitMonitorProcess {
+            pid: 420,
+            force: false,
+            ..
+        })
+    ));
+    let quit_eff = state.apply_action(Action::Confirm);
+    assert!(quit_eff.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::QuitProcess {
+            pid: 420,
+            force: false
+        })
+    )));
+
+    // 4. Hardware Fans, Throttle & Extended GPU rendering
+    state.apply_action(Action::SelectMonitorSubView(MonitorSubView::Hardware));
+    state.apply_event(CoreEvent::DeepSensorsReady(Box::new(DeepSensorsSnapshot {
+        captured_at: Utc::now(),
+        platform: "linux".to_string(),
+        apple_silicon: None,
+        linux_psi: None,
+        gpus: vec![GpuDeviceTelemetry {
+            card: "card0".to_string(),
+            vendor: "NVIDIA".to_string(),
+            busy_percent: Some(55.0),
+            vram_used_bytes: Some(3 * 1024 * 1024 * 1024),
+            vram_total_bytes: Some(8 * 1024 * 1024 * 1024),
+            temp_celsius: Some(67.0),
+            fan_percent: Some(62),
+            fan_rpm: Some(1980),
+            core_clock_mhz: Some(2450),
+            mem_clock_mhz: Some(7000),
+            power_watts: Some(185.0),
+        }],
+        process_gpu_usage: Vec::new(),
+        npu: None,
+        notes: Vec::new(),
+        fans: vec![FanSensorReading {
+            label: "Exhaust Fan".to_string(),
+            rpm: 2100,
+            min_rpm: None,
+            max_rpm: None,
+            target_rpm: Some(2400),
+            percent: Some(54.0),
+        }],
+        thermal_throttle: ThermalThrottleState::Serious,
+        fanless_hint: false,
+    })));
+    let (_bh, hw_txt) = draw_to_string(&mut state, 140, 40);
+    assert!(hw_txt.contains("Exhaust Fan") && hw_txt.contains("2100 RPM"));
+    assert!(hw_txt.contains("Serious") || hw_txt.contains("Nghiêm trọng"));
+    assert!(hw_txt.contains("185W") && hw_txt.contains("2450/7000MHz"));
+
+    // 5. Named Preset + Snapshot Export (`[J]` JSON + `[Ctrl+E]` Markdown)
+    state.apply_action(Action::ApplyNamedMonitorPreset(MonitorPreset::DevHeavy));
+    assert_eq!(state.monitor_subview, MonitorSubView::Processes);
+    assert_eq!(state.process_view_mode, ProcessViewMode::Tree);
+
+    let json_eff = state.apply_action(map_key_event(
+        KeyEvent::new(KeyCode::Char('J'), KeyModifiers::SHIFT),
+        &state,
+    ));
+    assert!(json_eff.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::ExportMonitorSnapshot {
+            format: MonitorExportFormat::Json,
+            ..
+        })
+    )));
+    let md_eff = state.apply_action(map_key_event(
+        KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL),
+        &state,
+    ));
+    assert!(md_eff.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::ExportMonitorSnapshot {
+            format: MonitorExportFormat::Markdown,
+            ..
+        })
+    )));
 }

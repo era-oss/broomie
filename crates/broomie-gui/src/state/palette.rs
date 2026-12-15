@@ -409,30 +409,33 @@ impl SettingsTab {
     }
 }
 
-/// Sub-tabs inside the Monitor workspace (eliminating the 9-card endless scroll).
+/// Unified 5-sub-tab Monitor workspace layout (1:1 parity with core and TUI).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MonitorSubView {
     #[default]
     Overview,
     Processes,
     Hardware,
-    NetworkBoot,
+    Network,
+    Automation,
 }
 
 impl MonitorSubView {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Overview,
         Self::Processes,
         Self::Hardware,
-        Self::NetworkBoot,
+        Self::Network,
+        Self::Automation,
     ];
 
     pub fn i18n_key(self) -> &'static str {
         match self {
             Self::Overview => "nav.section.overview",
-            Self::Processes => "gui.state.processes_bandwidth",
+            Self::Processes => "monitor.tab.processes",
             Self::Hardware => "gui.state.hardware_sensors",
-            Self::NetworkBoot => "gui.state.sockets_boot",
+            Self::Network => "monitor.tab.network",
+            Self::Automation => "monitor.tab.automation_boot",
         }
     }
 
@@ -442,12 +445,32 @@ impl MonitorSubView {
 
     #[must_use]
     pub const fn is_power_only(self) -> bool {
-        matches!(self, Self::NetworkBoot)
+        matches!(self, Self::Automation)
     }
 
     #[must_use]
     pub const fn visible_in(self, mode: GuiUiMode) -> bool {
         !self.is_power_only() || mode.is_power()
+    }
+
+    #[must_use]
+    pub const fn from_core(core: broomie_core::ui_model::MonitorSubView) -> Self {
+        match core {
+            broomie_core::ui_model::MonitorSubView::Overview => Self::Overview,
+            broomie_core::ui_model::MonitorSubView::Processes => Self::Processes,
+            broomie_core::ui_model::MonitorSubView::Hardware => Self::Hardware,
+            broomie_core::ui_model::MonitorSubView::Network => Self::Network,
+            broomie_core::ui_model::MonitorSubView::Automation => Self::Automation,
+        }
+    }
+
+    #[must_use]
+    pub fn visible_list(mode: GuiUiMode) -> Vec<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .filter(|v| v.visible_in(mode))
+            .collect()
     }
 }
 
@@ -456,7 +479,10 @@ impl MonitorSubView {
 pub enum MonitorChartKind {
     Cpu,
     Memory,
+    DiskIo,
     Network,
+    Gpu,
+    Thermals,
     CpuCore,
 }
 
@@ -579,6 +605,7 @@ impl GuiSection {
             Self::Cleaner
                 | Self::DevCaches
                 | Self::Disk
+                | Self::Monitor
                 | Self::Recovery
                 | Self::Agents
                 | Self::AppsStartup

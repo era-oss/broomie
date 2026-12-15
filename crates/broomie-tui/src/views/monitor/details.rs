@@ -397,18 +397,31 @@ pub(super) fn render_top_processes(frame: &mut Frame<'_>, area: Rect, state: &mu
             };
             let pwr_suffix = p
                 .energy_impact_score
-                .map(|s| format!(" · {s:.1}"))
+                .map(|s| format!(" ⚡{s:.0}"))
                 .unwrap_or_default();
-            Row::new(vec![
+            let net_total = p.network_bytes_per_sec.unwrap_or(0.0);
+            let prot_mark = if state
+                .monitor_process_protected_reason(p.pid, &p.name)
+                .is_some()
+            {
+                "🛡 "
+            } else {
+                ""
+            };
+            let mut cells = vec![
                 Cell::from(p.pid.to_string()),
-                Cell::from(p.name.clone()),
+                Cell::from(format!("{prot_mark}{}", p.name)),
                 Cell::from(Span::styled(
                     format!("{:.1}%{pwr_suffix}", p.cpu_percent),
                     cpu_style,
                 )),
                 Cell::from(format_bytes_for(state.language, p.mem_bytes)),
                 Cell::from(format_rate_for(state.language, p.disk_write_bytes_per_sec)),
-            ])
+            ];
+            if area.width >= 68 {
+                cells.push(Cell::from(format_rate_for(state.language, net_total)));
+            }
+            Row::new(cells)
         })
         .collect();
     let materialized_count = rows.len();
@@ -418,47 +431,56 @@ pub(super) fn render_top_processes(frame: &mut Frame<'_>, area: Rect, state: &mu
     let active_hdr_style = Style::default()
         .fg(palette.accent)
         .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
-    let pid_hdr = if state.process_sort == ProcessSort::Pid {
-        Cell::from(Span::styled("PID ▲", active_hdr_style))
-    } else {
-        Cell::from(Span::styled("PID", palette.title_style()))
+    let ind = state.process_sort_dir.indicator();
+    let hdr_cell = |sort_variant: ProcessSort, label: String| {
+        if state.process_sort == sort_variant {
+            Cell::from(Span::styled(format!("{label} {ind}"), active_hdr_style))
+        } else {
+            Cell::from(Span::styled(label, palette.title_style()))
+        }
     };
-    let cpu_hdr = if state.process_sort == ProcessSort::Cpu {
-        Cell::from(Span::styled("CPU ▼", active_hdr_style))
+    let pid_hdr = hdr_cell(ProcessSort::Pid, "PID".to_string());
+    let name_hdr = hdr_cell(
+        ProcessSort::Name,
+        tr(state.language, "monitor.col_process").to_string(),
+    );
+    let cpu_label = if state.process_sort == ProcessSort::EnergyImpact {
+        format!("CPU/{}", tr(state.language, "monitor.col_energy"))
     } else {
-        Cell::from(Span::styled("CPU%", palette.title_style()))
+        "CPU".to_string()
     };
-    let ram_hdr = if state.process_sort == ProcessSort::Memory {
-        Cell::from(Span::styled("RAM ▼", active_hdr_style))
+    let cpu_hdr = if state.process_sort == ProcessSort::EnergyImpact {
+        Cell::from(Span::styled(format!("{cpu_label} {ind}"), active_hdr_style))
     } else {
-        Cell::from(Span::styled("RAM", palette.title_style()))
+        hdr_cell(ProcessSort::Cpu, cpu_label)
     };
+    let ram_hdr = hdr_cell(ProcessSort::Ram, "RAM".to_string());
+    let disk_hdr = hdr_cell(
+        ProcessSort::DiskWrite,
+        tr(state.language, "monitor.col_disk_write").to_string(),
+    );
+    let net_hdr = hdr_cell(
+        ProcessSort::Network,
+        tr(state.language, "monitor.col_network").to_string(),
+    );
 
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Length(8),
-            Constraint::Min(14),
-            Constraint::Length(9),
-            Constraint::Length(12),
-            Constraint::Length(14),
-        ],
-    )
-    .header(Row::new(vec![
-        pid_hdr,
-        Cell::from(Span::styled(
-            tr(state.language, "monitor.col_process"),
-            palette.title_style(),
-        )),
-        cpu_hdr,
-        ram_hdr,
-        Cell::from(Span::styled(
-            tr(state.language, "monitor.col_disk_write"),
-            palette.title_style(),
-        )),
-    ]))
-    .row_highlight_style(palette.highlight_style())
-    .highlight_symbol("▶ ");
+    let mut header_cells = vec![pid_hdr, name_hdr, cpu_hdr, ram_hdr, disk_hdr];
+    let mut widths = vec![
+        Constraint::Length(7),
+        Constraint::Min(14),
+        Constraint::Length(10),
+        Constraint::Length(10),
+        Constraint::Length(11),
+    ];
+    if area.width >= 68 {
+        header_cells.push(net_hdr);
+        widths.push(Constraint::Length(11));
+    }
+
+    let table = Table::new(rows, widths)
+        .header(Row::new(header_cells))
+        .row_highlight_style(palette.highlight_style())
+        .highlight_symbol("▶ ");
 
     let mut table_state = std::mem::take(&mut state.monitor_table_state);
     render_windowed_table(
@@ -848,6 +870,65 @@ pub(super) fn render_sensors_view(frame: &mut Frame<'_>, area: Rect, state: &mut
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     if let Some(snap) = &state.deep_sensors {
+        // Cooling Fans & Thermal Throttle State (Wave 5B)
+        lines.push(Line::from(Span::styled(
+            tr(lang, "monitor.fans_title"),
+            palette.title_style(),
+        )));
+        let (throttle_lbl, throttle_color) = match snap.thermal_throttle {
+            broomie_core::monitor::ThermalThrottleState::Nominal => {
+                (tr(lang, "monitor.throttle.nominal"), palette.success)
+            }
+            broomie_core::monitor::ThermalThrottleState::Fair => {
+                (tr(lang, "monitor.throttle.fair"), palette.info)
+            }
+            broomie_core::monitor::ThermalThrottleState::Serious => {
+                (tr(lang, "monitor.throttle.serious"), palette.warning)
+            }
+            broomie_core::monitor::ThermalThrottleState::Critical => {
+                (tr(lang, "monitor.throttle.critical"), palette.danger)
+            }
+            broomie_core::monitor::ThermalThrottleState::Unknown => {
+                (tr(lang, "monitor.throttle.unknown"), palette.fg_muted)
+            }
+        };
+        lines.push(Line::from(vec![
+            Span::styled("  Throttle: ", palette.muted_style()),
+            Span::styled(
+                throttle_lbl,
+                Style::default()
+                    .fg(throttle_color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        if snap.fans.is_empty() {
+            let empty_msg = if snap.fanless_hint {
+                tr(lang, "monitor.fanless_hint")
+            } else {
+                tr(lang, "monitor.fans_empty")
+            };
+            lines.push(Line::from(Span::styled(
+                format!("  {empty_msg}"),
+                palette.muted_style(),
+            )));
+        } else {
+            for fan in &snap.fans {
+                let target = fan
+                    .target_rpm
+                    .map(|t| format!(" -> {t} RPM"))
+                    .unwrap_or_default();
+                let pct = fan
+                    .percent
+                    .map(|p| format!(" ({p:.0}%)"))
+                    .unwrap_or_default();
+                lines.push(Line::from(format!(
+                    "  {}: {} RPM{pct}{target}",
+                    fan.label, fan.rpm
+                )));
+            }
+        }
+        lines.push(Line::from(""));
+
         if let Some(apple) = &snap.apple_silicon {
             lines.push(Line::from(Span::styled(
                 tr(lang, "telemetry.sensors.apple_silicon"),
@@ -945,8 +1026,23 @@ pub(super) fn render_sensors_view(frame: &mut Frame<'_>, area: Rect, state: &mut
                     .temp_celsius
                     .map(|t| format!(" · {t:.1}°C"))
                     .unwrap_or_default();
+                let fan = match (gpu.fan_percent, gpu.fan_rpm) {
+                    (Some(p), Some(r)) => format!(" · Fan {p}%/{r}RPM"),
+                    (Some(p), None) => format!(" · Fan {p}%"),
+                    (None, Some(r)) => format!(" · Fan {r}RPM"),
+                    (None, None) => String::new(),
+                };
+                let clocks = match (gpu.core_clock_mhz, gpu.mem_clock_mhz) {
+                    (Some(c), Some(m)) => format!(" · {c}/{m}MHz"),
+                    (Some(c), None) => format!(" · {c}MHz"),
+                    _ => String::new(),
+                };
+                let pwr = gpu
+                    .power_watts
+                    .map(|w| format!(" · {w:.0}W"))
+                    .unwrap_or_default();
                 lines.push(Line::from(format!(
-                    "  {} ({}) — {}: {busy} · VRAM: {vram}{temp}",
+                    "  {} ({}) — {}: {busy} · VRAM: {vram}{temp}{fan}{clocks}{pwr}",
                     gpu.card,
                     gpu.vendor,
                     tr(lang, "tui.monitor.busy_label"),
@@ -1174,6 +1270,71 @@ pub(super) fn render_boot_view(frame: &mut Frame<'_>, area: Rect, state: &mut Ap
     crate::views::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
+pub(super) fn render_braille_dual_canvas(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    series_a: &[u64],
+    series_b: Option<&[u64]>,
+    fixed_max_y: Option<f64>,
+    color_a: Color,
+    color_b: Color,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let to_samples = |h: &[u64]| -> Vec<f64> {
+        if h.is_empty() {
+            vec![0.0, 0.0]
+        } else if h.len() == 1 {
+            vec![h[0] as f64, h[0] as f64]
+        } else {
+            h.iter().map(|&v| v as f64).collect()
+        }
+    };
+    let samples_a = to_samples(series_a);
+    let samples_b = series_b.map(to_samples);
+    let auto_max = samples_a
+        .iter()
+        .copied()
+        .chain(samples_b.iter().flatten().copied())
+        .fold(1.0f64, f64::max)
+        .max(1.0);
+    let max_y = fixed_max_y.unwrap_or(auto_max);
+    let max_len = samples_a
+        .len()
+        .max(samples_b.as_ref().map_or(0, Vec::len))
+        .saturating_sub(1)
+        .max(1);
+    let max_x = max_len as f64;
+    let canvas = Canvas::default()
+        .marker(Marker::Braille)
+        .x_bounds([0.0, max_x])
+        .y_bounds([0.0, max_y])
+        .paint(|ctx| {
+            if let Some(sb) = &samples_b {
+                for (idx, win) in sb.windows(2).enumerate() {
+                    ctx.draw(&CanvasLine {
+                        x1: idx as f64,
+                        y1: win[0].clamp(0.0, max_y),
+                        x2: (idx + 1) as f64,
+                        y2: win[1].clamp(0.0, max_y),
+                        color: color_b,
+                    });
+                }
+            }
+            for (idx, win) in samples_a.windows(2).enumerate() {
+                ctx.draw(&CanvasLine {
+                    x1: idx as f64,
+                    y1: win[0].clamp(0.0, max_y),
+                    x2: (idx + 1) as f64,
+                    y2: win[1].clamp(0.0, max_y),
+                    color: color_a,
+                });
+            }
+        });
+    frame.render_widget(canvas, area);
+}
+
 pub(super) fn render_braille_canvas(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -1181,45 +1342,25 @@ pub(super) fn render_braille_canvas(
     fixed_max_y: Option<f64>,
     line_color: Color,
 ) {
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-    let samples: Vec<f64> = if history.is_empty() {
-        vec![0.0, 0.0]
-    } else if history.len() == 1 {
-        vec![history[0] as f64, history[0] as f64]
-    } else {
-        history.iter().map(|&v| v as f64).collect()
-    };
-    let max_y =
-        fixed_max_y.unwrap_or_else(|| samples.iter().copied().fold(1.0f64, f64::max).max(1.0));
-    let max_x = (samples.len().saturating_sub(1)).max(1) as f64;
-    let canvas = Canvas::default()
-        .marker(Marker::Braille)
-        .x_bounds([0.0, max_x])
-        .y_bounds([0.0, max_y])
-        .paint(|ctx| {
-            for (idx, win) in samples.windows(2).enumerate() {
-                ctx.draw(&CanvasLine {
-                    x1: idx as f64,
-                    y1: win[0].clamp(0.0, max_y),
-                    x2: (idx + 1) as f64,
-                    y2: win[1].clamp(0.0, max_y),
-                    color: line_color,
-                });
-            }
-        });
-    frame.render_widget(canvas, area);
+    render_braille_dual_canvas(
+        frame,
+        area,
+        history,
+        None,
+        fixed_max_y,
+        line_color,
+        line_color,
+    );
 }
 
-pub(super) fn render_braille_history_card(
+pub(super) fn render_braille_dual_history_card(
     frame: &mut Frame<'_>,
     area: Rect,
     title: &str,
     subtitle: &str,
-    history: &[u64],
+    primary: (&[u64], Color),
+    secondary: Option<(&[u64], Color)>,
     fixed_max_y: Option<f64>,
-    line_color: Color,
     palette: &ThemePalette,
 ) {
     if area.width < 4 || area.height < 3 {
@@ -1237,7 +1378,42 @@ pub(super) fn render_braille_history_card(
         )));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    render_braille_canvas(frame, inner, history, fixed_max_y, line_color);
+    let (series_a, color_a) = primary;
+    let (series_b, color_b) = match secondary {
+        Some((s, c)) => (Some(s), c),
+        None => (None, color_a),
+    };
+    render_braille_dual_canvas(
+        frame,
+        inner,
+        series_a,
+        series_b,
+        fixed_max_y,
+        color_a,
+        color_b,
+    );
+}
+
+pub(super) fn render_braille_history_card(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    title: &str,
+    subtitle: &str,
+    history: &[u64],
+    fixed_max_y: Option<f64>,
+    line_color: Color,
+    palette: &ThemePalette,
+) {
+    render_braille_dual_history_card(
+        frame,
+        area,
+        title,
+        subtitle,
+        (history, line_color),
+        None,
+        fixed_max_y,
+        palette,
+    );
 }
 
 pub(super) fn render_aggregated_apps(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
@@ -1372,4 +1548,467 @@ pub(super) fn render_aggregated_apps(frame: &mut Frame<'_>, area: Rect, state: &
         &mut ts,
     );
     state.monitor_apps_table_state = ts;
+}
+
+pub(super) fn render_processes_view(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let palette = state.palette();
+    let lang = state.language;
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(4)])
+        .split(area);
+
+    // Controls strip: View mode (Flat|Tree|Apps) + Sort+Dir + Filter + Pause/Cadence
+    let mode_lbl = match state.process_view_mode {
+        crate::app::ProcessViewMode::Flat => tr(lang, "monitor.view_flat"),
+        crate::app::ProcessViewMode::Tree => tr(lang, "monitor.view_tree"),
+        crate::app::ProcessViewMode::GroupedApps => tr(lang, "app_group.view_apps"),
+    };
+    let sort_lbl = format!(
+        "{:?} {}",
+        state.process_sort,
+        state.process_sort_dir.indicator()
+    );
+    let filter_lbl = tr(lang, state.process_quick_filter.label_key());
+    let live_lbl = if state.monitor_paused {
+        format!("⏸ {}", tr(lang, "gui.monitor.paused"))
+    } else {
+        format!("Live {}", state.monitor_cadence.label())
+    };
+    let hdr_line = Line::from(vec![
+        Span::styled(format!(" [{mode_lbl}] "), palette.pill_secondary_style()),
+        Span::raw(" "),
+        Span::styled(
+            format!("[F] {filter_lbl}"),
+            Style::default().fg(palette.accent),
+        ),
+        Span::styled("  │  ", palette.subtle_border_style()),
+        Span::styled(format!("[o/O] {sort_lbl}"), palette.muted_style()),
+        Span::styled("  │  ", palette.subtle_border_style()),
+        Span::styled(format!("[Space] {live_lbl}"), palette.muted_style()),
+        Span::styled("  │  ", palette.subtle_border_style()),
+        Span::styled(
+            format!("[i] {}", tr(lang, "monitor.inspect_btn")),
+            if state.process_inspector_open {
+                Style::default()
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                palette.muted_style()
+            },
+        ),
+    ]);
+    frame.render_widget(
+        Paragraph::new(hdr_line).style(palette.base_style()),
+        rows[0],
+    );
+
+    let body = rows[1];
+    let show_inspector = state.process_inspector_open && body.width >= 90;
+    let (main_area, insp_area_opt) = if show_inspector {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
+            .split(body);
+        (cols[0], Some(cols[1]))
+    } else {
+        (body, None)
+    };
+
+    match state.process_view_mode {
+        crate::app::ProcessViewMode::Tree => render_process_tree(frame, main_area, state),
+        crate::app::ProcessViewMode::GroupedApps => render_aggregated_apps(frame, main_area, state),
+        crate::app::ProcessViewMode::Flat => render_top_processes(frame, main_area, state),
+    }
+
+    if let Some(insp_area) = insp_area_opt {
+        render_process_inspector_drawer(frame, insp_area, state);
+    }
+}
+
+pub(super) fn render_process_tree(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let palette = state.palette();
+    let lang = state.language;
+    let focused = state.focus_pane == FocusPane::Master;
+    let border_style = if focused {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let rows_data = state.process_tree_rows();
+    let row_count = rows_data.len();
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(vec![
+            Span::styled(
+                format!(" {} ({row_count}) ", tr(lang, "monitor.view_tree")),
+                palette.title_style(),
+            ),
+            Span::styled(" [Enter/t] ", palette.muted_style()),
+        ]));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        state.list_body_area = Rect::default();
+        return;
+    }
+
+    let selected = clamp_index(state.monitor_selected, row_count);
+    if row_count == 0 {
+        state.list_body_area = Rect::default();
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                tr(lang, "monitor.no_telemetry"),
+                palette.muted_style(),
+            )),
+            inner,
+        );
+        return;
+    }
+
+    let list_body_rect = Rect::new(
+        inner.x,
+        inner.y.saturating_add(1),
+        inner.width,
+        inner.height.saturating_sub(1),
+    );
+    state.list_body_area = list_body_rect;
+    let (start, end) = compute_viewport_window(
+        Some(selected),
+        state.monitor_table_state.offset(),
+        list_body_rect.height as usize,
+        row_count,
+    );
+
+    let rows: Vec<Row<'_>> = rows_data[start..end]
+        .iter()
+        .map(|node| {
+            let indent = "  ".repeat(node.depth.min(5));
+            let glyph = if node.child_count == 0 {
+                "•"
+            } else if node.is_collapsed {
+                "▶"
+            } else {
+                "▼"
+            };
+            let prot = if state
+                .monitor_process_protected_reason(node.entry.pid, &node.entry.name)
+                .is_some()
+            {
+                "🛡 "
+            } else {
+                ""
+            };
+            let sub_hint = if node.child_count > 0 {
+                format!(
+                    " [{} sub · {:.1}%]",
+                    node.child_count, node.subtree_cpu_percent
+                )
+            } else {
+                String::new()
+            };
+            Row::new(vec![
+                Cell::from(node.entry.pid.to_string()),
+                Cell::from(format!(
+                    "{indent}{glyph} {prot}{}{sub_hint}",
+                    node.entry.name
+                )),
+                Cell::from(format!("{:.1}%", node.entry.cpu_percent)),
+                Cell::from(format_bytes_for(lang, node.entry.mem_bytes)),
+                Cell::from(format_rate_for(lang, node.entry.disk_write_bytes_per_sec)),
+            ])
+        })
+        .collect();
+    let materialized = rows.len();
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(7),
+            Constraint::Min(18),
+            Constraint::Length(8),
+            Constraint::Length(10),
+            Constraint::Length(11),
+        ],
+    )
+    .header(
+        Row::new(vec![
+            "PID",
+            tr(lang, "monitor.col_process"),
+            "CPU%",
+            "RAM",
+            tr(lang, "monitor.col_disk_write"),
+        ])
+        .style(palette.title_style()),
+    )
+    .row_highlight_style(palette.highlight_style())
+    .highlight_symbol("▶ ");
+    let mut ts = std::mem::take(&mut state.monitor_table_state);
+    render_windowed_table(
+        frame,
+        inner,
+        table,
+        materialized,
+        start,
+        Some(selected),
+        &mut ts,
+    );
+    state.monitor_table_state = ts;
+}
+
+pub(super) fn render_process_inspector_drawer(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let palette = state.palette();
+    let lang = state.language;
+    let focused = state.focus_pane == FocusPane::Inspector;
+    let border_style = if focused {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(" {} ", tr(lang, "monitor.inspector_title")),
+            palette.title_style(),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let Some((pid, proc_name, _)) = state.selected_monitor_process_identity() else {
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                tr(lang, "monitor.inspector_empty_title"),
+                palette.muted_style(),
+            )),
+            inner,
+        );
+        return;
+    };
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(5), Constraint::Length(4)])
+        .split(inner);
+
+    let mut lines: Vec<Line<'static>> = vec![Line::from(vec![Span::styled(
+        format!("{proc_name} (PID {pid})"),
+        Style::default()
+            .fg(palette.accent)
+            .add_modifier(Modifier::BOLD),
+    )])];
+
+    if let Some(reason) = state.monitor_process_protected_reason(pid, &proc_name) {
+        lines.push(Line::from(Span::styled(
+            format!("🛡 {}: {reason}", tr(lang, "monitor.protected_pid_badge")),
+            Style::default()
+                .fg(palette.warning)
+                .add_modifier(Modifier::BOLD),
+        )));
+    } else if state.backend_read_only {
+        lines.push(Line::from(Span::styled(
+            "🛡 Read-only mode: process signal actions disabled",
+            Style::default().fg(palette.warning),
+        )));
+    }
+
+    if let Some(detail) = state
+        .selected_process_detail
+        .as_ref()
+        .filter(|d| d.pid == pid)
+    {
+        if let Some(user) = &detail.user {
+            lines.push(Line::from(format!(
+                "{}: {user}",
+                tr(lang, "monitor.inspector_user")
+            )));
+        }
+        lines.push(Line::from(format!(
+            "{}: {}s · ppid {}",
+            tr(lang, "monitor.inspector_uptime"),
+            detail.uptime_secs,
+            detail
+                .ppid
+                .map_or_else(|| "—".to_string(), |p| p.to_string())
+        )));
+        let threads = detail
+            .thread_count
+            .map_or_else(|| "—".to_string(), |t| t.to_string());
+        let fds = detail
+            .open_fd_count
+            .map_or_else(|| "—".to_string(), |f| f.to_string());
+        lines.push(Line::from(format!(
+            "{}: {threads} / {fds}",
+            tr(lang, "monitor.inspector_threads_fds")
+        )));
+        if let Some(exe) = &detail.exe_path {
+            lines.push(Line::from(format!(
+                "{}: {}",
+                tr(lang, "monitor.inspector_exe"),
+                truncate_display(&exe.display().to_string(), inner.width as usize - 6)
+            )));
+        }
+        if let Some(cwd) = &detail.cwd {
+            lines.push(Line::from(format!(
+                "{}: {}",
+                tr(lang, "monitor.inspector_cwd"),
+                truncate_display(&cwd.display().to_string(), inner.width as usize - 6)
+            )));
+        }
+        if !detail.listening_ports.is_empty() {
+            let ports: Vec<String> = detail
+                .listening_ports
+                .iter()
+                .take(6)
+                .map(|p| p.to_string())
+                .collect();
+            lines.push(Line::from(format!("Ports: :{}", ports.join(", :"))));
+        }
+        if !detail.remote_endpoints.is_empty() {
+            lines.push(Line::from(format!(
+                "{}: {}",
+                tr(lang, "monitor.inspector_remotes"),
+                detail
+                    .remote_endpoints
+                    .iter()
+                    .take(3)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+        if !detail.cmdline.is_empty() {
+            lines.push(Line::from(format!(
+                "{}: {}",
+                tr(lang, "monitor.inspector_cmdline"),
+                truncate_display(&detail.cmdline.join(" "), inner.width as usize - 6)
+            )));
+        }
+    } else {
+        lines.push(Line::from(Span::styled(
+            tr(lang, "monitor.inspector_loading"),
+            palette.muted_style(),
+        )));
+    }
+
+    lines.push(Line::from(Span::styled(
+        "[x] Quit  [K] ForceKill  [u/z] Sleep/Wake  [n] Renice  [L] Locks  [y] Copy",
+        palette.muted_style(),
+    )));
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .style(palette.base_style()),
+        rows[0],
+    );
+
+    // Mini per-PID Braille CPU/RAM sparkline at bottom of drawer
+    let spark_cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(rows[1]);
+    render_braille_history_card(
+        frame,
+        spark_cols[0],
+        "PID CPU%",
+        &state
+            .selected_process_cpu_history
+            .last()
+            .map_or_else(|| "—".to_string(), |v| format!("{v}%")),
+        &state.selected_process_cpu_history,
+        Some(100.0),
+        palette.accent,
+        &palette,
+    );
+    render_braille_history_card(
+        frame,
+        spark_cols[1],
+        "PID RAM MB",
+        &state
+            .selected_process_ram_history
+            .last()
+            .map_or_else(|| "—".to_string(), |v| format!("{v} MB")),
+        &state.selected_process_ram_history,
+        None,
+        palette.info,
+        &palette,
+    );
+}
+
+pub(super) fn render_hardware_view(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let palette = state.palette();
+    let lang = state.language;
+    if area.width < 105 {
+        render_sensors_view(frame, area, state);
+        return;
+    }
+
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(46), Constraint::Percentage(54)])
+        .split(area);
+
+    // Left: Battery, Bluetooth devices, SMART predictive/classic drives, Storage Pools, Disk Forecast & Homelab Fleet
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(palette.border_style())
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(
+            format!(" {} ", tr(lang, "gui.state.hardware_sensors")),
+            palette.title_style(),
+        )));
+    let inner = block.inner(cols[0]);
+    frame.render_widget(block, cols[0]);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if let Some(hw) = state.hardware_health.as_ref() {
+        if let Some(bat) = hw.battery.as_ref() {
+            lines.push(super::format_battery_line(bat, lang, &palette));
+        }
+        for disk in &hw.smart_disks {
+            lines.push(super::format_smart_disk_line(disk, lang, &palette));
+        }
+    }
+    for (idx, report) in state.predictive_smart_reports.iter().enumerate() {
+        let trend = state.predictive_smart_trends.get(idx);
+        lines.push(super::format_predictive_smart_compact_line(
+            report, trend, lang, &palette,
+        ));
+    }
+    lines.push(Line::from(""));
+    super::intel_triggers::append_bluetooth_batteries_lines(&mut lines, state, &palette);
+    super::intel_triggers::append_smart_story_and_homelab_lines(&mut lines, state, &palette);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .style(palette.base_style()),
+        inner,
+    );
+
+    // Right: Deep Sensors (Cooling Fans, Thermal Throttle, Apple Silicon, PSI, GPUs, NPU)
+    render_sensors_view(frame, cols[1], state);
+}
+
+pub(super) fn render_network_view(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    if state.is_power_mode() {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
+            .split(area);
+        render_bandwidth_view(frame, rows[0], state);
+        super::intel_triggers::render_network_intel_view(frame, rows[1], state);
+    } else {
+        render_bandwidth_view(frame, area, state);
+    }
 }

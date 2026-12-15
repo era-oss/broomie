@@ -247,7 +247,7 @@ fn command_palette_all_12_deep_links_route_to_exact_section_and_subview() {
                 assert_eq!(rt.state.recovery.sub_tab, RecoverySubTab::Vault);
             }
             CommandPaletteDeepLink::BootProfile => {
-                assert_eq!(rt.state.monitor_subview, MonitorSubView::NetworkBoot);
+                assert_eq!(rt.state.monitor_subview, MonitorSubView::Automation);
             }
             CommandPaletteDeepLink::Permissions => {
                 assert_eq!(rt.state.settings_tab, SettingsTab::Permissions);

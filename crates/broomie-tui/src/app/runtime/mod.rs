@@ -24,7 +24,6 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use tokio::sync::mpsc;
-use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
 use crate::action::{Action, map_key_event, map_mouse_event};
@@ -818,8 +817,8 @@ pub async fn run_tui_with_language(
         spawn_daemon_jobs_poll_unconditional(&backend, &mut daemon_jobs_in_flight, &daemon_poll_tx);
     }
 
-    let mut resource_tick = tokio::time::interval(Duration::from_secs(2));
-    resource_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut next_resource_tick = tokio::time::Instant::now() + state.monitor_cadence.duration();
+    let mut last_resource_cadence = state.monitor_cadence;
     let mut next_ui_tick = tokio::time::Instant::now() + tui_ui_tick_interval(&state);
     let mut next_daemon_poll = tokio::time::Instant::now() + DAEMON_JOBS_POLL_INTERVAL;
 
@@ -1440,6 +1439,13 @@ pub async fn run_tui_with_language(
         if next_ui_tick > desired_tick {
             next_ui_tick = desired_tick;
         }
+        if last_resource_cadence != state.monitor_cadence {
+            last_resource_cadence = state.monitor_cadence;
+            let desired_res = tokio::time::Instant::now() + state.monitor_cadence.duration();
+            if next_resource_tick > desired_res {
+                next_resource_tick = desired_res;
+            }
+        }
         let daemon_poll_due = !daemon_jobs_in_flight
             && should_poll_daemon_jobs(&state)
             && backend.daemon_control().is_some();
@@ -1847,8 +1853,41 @@ pub async fn run_tui_with_language(
                 state.apply_clipboard_result(&clip_res.cmd, clip_res.result);
                 needs_redraw = true;
             }
-            _ = resource_tick.tick() => {
-                tracker.spawn(backend.clone(), CoreCommand::SampleResources, core_tx.clone());
+            _ = tokio::time::sleep_until(next_resource_tick) => {
+                let cadence_dur = if state.active_tab == TabId::Monitor {
+                    state.monitor_cadence.duration()
+                } else {
+                    Duration::from_secs(5)
+                };
+                next_resource_tick = tokio::time::Instant::now() + cadence_dur;
+                if state.active_tab == TabId::Monitor {
+                    if !state.monitor_paused {
+                        tracker.spawn(backend.clone(), CoreCommand::SampleResources, core_tx.clone());
+                        if state.monitor_subview == crate::app::MonitorSubView::Network {
+                            tracker.spawn(
+                                backend.clone(),
+                                CoreCommand::SampleProcessNetwork { top: 10 },
+                                core_tx.clone(),
+                            );
+                        }
+                        if state.monitor_subview == crate::app::MonitorSubView::Processes
+                            && state.process_inspector_open
+                            && let Some(pid) = state.selected_process_pid
+                        {
+                            tracker.spawn(
+                                backend.clone(),
+                                CoreCommand::InspectProcessDetail { pid },
+                                core_tx.clone(),
+                            );
+                        }
+                    }
+                } else if state.active_tab == TabId::Dashboard {
+                    tracker.spawn(
+                        backend.clone(),
+                        CoreCommand::SampleResourcesLite,
+                        core_tx.clone(),
+                    );
+                }
             }
             _ = tokio::time::sleep_until(next_daemon_poll), if daemon_poll_due => {
                 maybe_spawn_daemon_jobs_poll(

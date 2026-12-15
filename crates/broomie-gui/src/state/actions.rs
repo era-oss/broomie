@@ -30,7 +30,10 @@ use super::disk::{
 };
 use super::logs::{GuiLogFilter, GuiLogSessionFilter};
 use super::modals::CommandPaletteAction;
-use super::monitor::ProcessSort;
+use super::monitor::{
+    MonitorPreset, MonitorRefreshCadence, MonitorTimeWindow, ProcessQuickFilter, ProcessSort,
+    ProcessViewMode, SortDirection,
+};
 use super::permissions::PermissionId;
 use super::radar::{RadarSubView, RadarWindow};
 use super::recovery::{RecoveryInspectorTarget, RecoverySubTab, RecoveryViewMode};
@@ -41,6 +44,7 @@ use super::{
     GuiListKind, GuiSection, GuiUiMode, MonitorChartKind, MonitorSubView, RmaExportFormat,
     SettingsTab, TaskSlot,
 };
+use broomie_core::monitor::MonitorExportFormat;
 
 /// Unified action enum dispatched by all 12 views, global overlays, keyboard shortcuts, and tray.
 #[derive(Debug, Clone)]
@@ -328,6 +332,29 @@ pub enum GuiAction {
     RefreshDeepSensors,
     RefreshBootProfile,
     SetProcessSort(ProcessSort),
+    ToggleProcessSortDirection,
+    SetProcessSortDirection(SortDirection),
+    SetProcessViewMode(ProcessViewMode),
+    SetProcessQuickFilter(ProcessQuickFilter),
+    ToggleProcessTreeBranch(u32),
+    SetMonitorTimeWindow(MonitorTimeWindow),
+    SetMonitorRefreshCadence(MonitorRefreshCadence),
+    SelectMonitorProcess(Option<u32>),
+    RequestQuitMonitorProcess {
+        pid: u32,
+        name: String,
+        force: bool,
+    },
+    JumpToFileLocksmithWithProcess {
+        pid: u32,
+        name: String,
+        path: Option<String>,
+    },
+    ApplyMonitorPreset(MonitorPreset),
+    ExportMonitorSnapshot {
+        format: MonitorExportFormat,
+    },
+    MonitorJumpProcessesByRam,
 
     // Coding Agents
     ToggleAgentsAnomaliesOnly,

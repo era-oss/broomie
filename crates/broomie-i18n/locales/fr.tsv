@@ -2429,7 +2429,6 @@ key.apply	Appliquer
 key.copy	Copie
 key.bars_tree	Barres/Arbre
 key.media_mode	Média/Exact
-key.hw_net	Mat./Rés.
 key.procs	Proc.
 key.sentinel	Sentinel
 palette.scan_smart	Lancer l'analyse Smart Cleaner
@@ -3974,9 +3973,7 @@ gui.state.appearance	Apparence
 gui.state.smart_care_rules	Smart Care et règles
 gui.state.daemon_startup	Démon et démarrage
 gui.state.permissions	Permissions
-gui.state.processes_bandwidth	Processus et bande passante
 gui.state.hardware_sensors	Matériel et capteurs
-gui.state.sockets_boot	Sockets et démarrage
 gui.state.config	Config
 gui.state.data	Données
 gui.state.log	Journal
@@ -4524,7 +4521,6 @@ gui.logs.copied_raw_diagnostic_detail_to	Détail de diagnostic brut copié dans 
 gui.logs.opening_prefilled_github_issue_in	Ouverture d'un ticket GitHub pré-rempli dans le navigateur...
 gui.logs.open_github_issue_prefilled	Ouvrir un ticket GitHub (pré-rempli)
 gui.monitor.now	Maintenant
-gui.monitor.live_2s	Direct · 2 s
 gui.monitor.auto_poll	Sondage auto
 gui.monitor.memory_usage	Utilisation mémoire (%)
 gui.opt.filter_rules_or_causes	Filtrer les règles ou causes...
@@ -6007,7 +6003,6 @@ tui.dev.links	Liens
 tui.disk.large	Volumineux
 tui.radar.ack	Acq.
 tui.radar.new	Nouv.
-tui.monitor.bandwidth	Bande pass.
 tui.monitor.sensors	Capteurs
 tui.recovery.deep_scan	Analyse appr.
 tui.recovery.imaging	Imagerie
@@ -6308,12 +6303,6 @@ tui_m.subview_usage_cost	Utilisation et coûts
 tui_m.subview_mcp_security	Sécurité MCP
 tui_m.subview_flight_recorder	Enregistreur de vol
 tui_m.subview_proposals	Propositions
-tui_m.subview_overview	Vue d'ensemble
-tui_m.subview_bandwidth	Bande pass.
-tui_m.subview_sensors	Capteurs
-tui_m.subview_boot	Démarrage
-tui_m.subview_net_intel	Intel réseau
-tui_m.subview_triggers_locks	Déclencheurs et verrous
 tui_m.subview_optimize	Optimiser
 tui_m.subview_persistence	Persistance
 tui_m.subview_secrets	Secrets
@@ -6439,7 +6428,6 @@ tui_m.dev_image_id_line	ID d'image : {id}
 tui_m.dev_driver_line	Pilote : {driver}
 tui_m.dev_ai_quant_line	Quant : {q}
 tui_m.dev_ai_blob_line	Blob : {name}
-tui_m.monitor_sub_boot	Démarrage
 tui_m.boot_phase_firmware	Firmware
 tui_m.boot_phase_loader	Chargeur
 tui_m.boot_phase_kernel	Noyau
@@ -6747,3 +6735,89 @@ docker.tui_countdown_ready	[Entrée] Exécuter la purge des Volumes (délai éco
 docker.tui_volume_ack_checkbox	J'ai vérifié les volumes inutilisés ci-dessus et j'accepte leur suppression définitive
 docker.tui_mode_dry_run	Simulation
 docker.tui_mode_cli_prune	CLI Prune
+gui.monitor.export_snapshot	Exporter l'instantané du moniteur
+gui.monitor.live_cadence	Direct · {cadence}
+gui.monitor.live_paused	Surveillance en pause
+gui.monitor.live_resumed	Surveillance en direct reprise
+gui.state.monitor_export	Export d'instantané moniteur
+gui.state.monitor_process_inspect	Inspecteur de processus
+monitor.cadence_hint	Cadence
+monitor.chart.disk_io	Disque Lecture / Écriture (Mo/s)
+monitor.chart.gpu	Utilisation GPU (%)
+monitor.chart.thermals	Temp. CPU / GPU (°C)
+monitor.cluster.e_cores	Cœurs E
+monitor.cluster.p_cores	Cœurs P
+monitor.cluster.std_cores	Cœurs
+monitor.col_energy	Énergie
+monitor.col_network	Réseau/s
+monitor.copy_cmd_btn	Copier cmd
+monitor.copy_pid_btn	Copier PID
+monitor.cta.hardware	Matériel
+monitor.cta.inspect_ram	Inspecter RAM
+monitor.cta.junk_radar	Radar indésirables
+monitor.export_json_btn	Exporter JSON
+monitor.export_md_btn	Exporter Markdown
+monitor.export_success	Instantané {format} ({size}) exporté vers {path}
+monitor.exporting_status	Exportation de l'instantané moniteur {format}...
+monitor.fanless_hint	Conception passive sans ventilateur détectée
+monitor.fans_empty	Aucun capteur RPM de ventilateur exposé par le firmware
+monitor.fans_title	Ventilateurs et thermie
+monitor.filter.all	Tous
+monitor.filter.high_cpu	CPU élevée
+monitor.filter.high_energy	Énergie élevée
+monitor.filter.high_ram	RAM élevée
+monitor.filter.networked	Avec réseau
+monitor.filter_hint_key	Filtre
+monitor.force_kill_btn	Forcer l'arrêt (SIGKILL)
+monitor.force_kill_confirm_title	Confirmer l'arrêt forcé (SIGKILL)
+monitor.hot_processes_title	Top 5 processus actifs
+monitor.hot_view_all	Voir tous les processus
+monitor.inspect_btn	Inspecter
+monitor.inspect_selected_btn	Inspecter la sélection
+monitor.inspector_cmdline	Ligne de commande
+monitor.inspector_cwd	Répertoire courant
+monitor.inspector_empty_desc	Sélectionnez un processus pour afficher sa commande, son exécutable, ses fichiers ouverts, ses connexions et son historique CPU/RAM.
+monitor.inspector_empty_title	Aucun processus sélectionné
+monitor.inspector_exe	Exécutable
+monitor.inspector_live_sparkline	Historique CPU / RAM en direct
+monitor.inspector_loading	Collecte des métriques détaillées du processus...
+monitor.inspector_remotes	Hôtes distants
+monitor.inspector_threads_fds	Threads / FDs
+monitor.inspector_title	Inspecteur de processus
+monitor.inspector_uptime	Durée d'exécution
+monitor.inspector_user	Utilisateur
+monitor.jump_locks_status	File Locksmith prérempli : {target}
+monitor.kpi.disk_io	E/S disque
+monitor.kpi.disk_io_high	E/S disque élevée
+monitor.kpi.health_thermal	Thermie et SMART
+monitor.kpi.hw_warning	Alerte matérielle
+monitor.kpi.swap_warn	Swap {pct}% élevé
+monitor.mem_comp.active	Active
+monitor.mem_comp.cached	En cache
+monitor.mem_comp.compressed	Compressée
+monitor.mem_comp.free	Libre
+monitor.mem_comp.title	Répartition mémoire
+monitor.mem_comp.wired	Résidente
+monitor.preset.compact	Compact
+monitor.preset.dev_heavy	Dev intensif
+monitor.preset.network_debug	Débogage réseau
+monitor.preset.thermal_battery	Thermie/Batterie
+monitor.protected_pid_badge	PID système protégé
+monitor.quit_btn	Quitter (SIGTERM)
+monitor.quit_confirm_msg	Envoyer {signal} à {name} (PID {pid}) ?
+monitor.quit_confirm_title	Confirmer la fermeture du processus
+monitor.sort_dir_asc	▲ Croiss.
+monitor.sort_dir_desc	▼ Décroiss.
+monitor.tab.automation_boot	Automatisation & Démarrage
+monitor.tab.network	Réseau
+monitor.tab.processes	Processus
+monitor.throttle.critical	Limitation thermique : Critique
+monitor.throttle.fair	Thermie : Modérée
+monitor.throttle.nominal	Thermie : Nominale
+monitor.throttle.serious	Limitation thermique : Sérieuse
+monitor.throttle.unknown	Thermie : Inconnue
+monitor.tree_children_subtree	{count} enf. · CPU {cpu}% · {ram}
+monitor.view_flat	À plat
+monitor.view_tree	Arbre des processus
+monitor.window_hint	Fenêtre
+key.hw_net	Mat/Réseau

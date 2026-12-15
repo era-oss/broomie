@@ -363,6 +363,19 @@ pub enum Action {
     PolicyEnvelopeDryRunSelected,
     PolicyEnvelopeRevokeSelected,
     ExportViewSvg,
+    ToggleMonitorPaused,
+    ToggleMonitorProcessSortDir,
+    ToggleMonitorProcessTreeMode,
+    CycleMonitorTimeWindow,
+    CycleMonitorRefreshCadence,
+    CycleProcessQuickFilter,
+    ToggleMonitorProcessInspector,
+    RequestQuitMonitorProcess { force: bool },
+    ReniceSelectedMonitorProcess,
+    CopyMonitorProcessCmd,
+    ApplyNamedMonitorPreset(crate::app::MonitorPreset),
+    ExportMonitorSnapshot(broomie_core::MonitorExportFormat),
+    MonitorJumpProcessesByRam,
     MouseClick(u16, u16),
     MouseScroll(i16),
     MouseScrollAt { delta: i16, col: u16, row: u16 },
@@ -690,6 +703,55 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         return Action::MonitorPreset((c as u8) - b'0');
     }
 
+    if state.active_tab == TabId::Monitor && !in_radar {
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('e' | 'E'))
+        {
+            return Action::ExportMonitorSnapshot(broomie_core::MonitorExportFormat::Markdown);
+        }
+        if key.modifiers == KeyModifiers::NONE && key.code == KeyCode::Char(' ') {
+            return Action::ToggleMonitorPaused;
+        }
+        if key.modifiers == KeyModifiers::NONE
+            && key.code == KeyCode::Char('t')
+            && state.monitor_subview == MonitorSubView::Processes
+        {
+            return Action::ToggleMonitorProcessTreeMode;
+        }
+        if key.code == KeyCode::Char('T') && key.modifiers == KeyModifiers::SHIFT {
+            return Action::CycleMonitorTimeWindow;
+        }
+        if key.code == KeyCode::Char('C') && key.modifiers == KeyModifiers::SHIFT {
+            return Action::CycleMonitorRefreshCadence;
+        }
+        if key.code == KeyCode::Char('O') && key.modifiers == KeyModifiers::SHIFT {
+            return Action::ToggleMonitorProcessSortDir;
+        }
+        if key.code == KeyCode::Char('J') && key.modifiers == KeyModifiers::SHIFT {
+            return Action::ExportMonitorSnapshot(broomie_core::MonitorExportFormat::Json);
+        }
+        if state.monitor_subview == MonitorSubView::Processes {
+            match key.code {
+                KeyCode::Char('i') if key.modifiers == KeyModifiers::NONE => {
+                    return Action::ToggleMonitorProcessInspector;
+                }
+                KeyCode::Char('F') if key.modifiers == KeyModifiers::SHIFT => {
+                    return Action::CycleProcessQuickFilter;
+                }
+                KeyCode::Char('x') if key.modifiers == KeyModifiers::NONE => {
+                    return Action::RequestQuitMonitorProcess { force: false };
+                }
+                KeyCode::Char('K') if key.modifiers == KeyModifiers::SHIFT => {
+                    return Action::RequestQuitMonitorProcess { force: true };
+                }
+                KeyCode::Char('n') if key.modifiers == KeyModifiers::NONE => {
+                    return Action::ReniceSelectedMonitorProcess;
+                }
+                _ => {}
+            }
+        }
+    }
+
     match key.code {
         KeyCode::Char('q') => Action::Quit,
         KeyCode::Char('?') => Action::ToggleHelp,
@@ -779,7 +841,7 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
             if is_tools && state.tools_subview == ToolsSubView::Upgrades {
                 Action::ExportMachineBundle
             } else if state.active_tab == TabId::Monitor
-                && state.monitor_subview == MonitorSubView::TriggersLocks
+                && state.monitor_subview == MonitorSubView::Automation
             {
                 Action::EvaluateTriggersNow
             } else {
@@ -793,6 +855,10 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
                 Action::CopyOptimizationCmd
             } else if in_update {
                 Action::CopyReleaseUrl
+            } else if state.active_tab == TabId::Monitor
+                && state.monitor_subview == MonitorSubView::Processes
+            {
+                Action::CopyMonitorProcessCmd
             } else {
                 Action::CopyElevationCmd
             }
@@ -1219,9 +1285,7 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
             if state.active_tab == TabId::Monitor
                 && matches!(
                     state.monitor_subview,
-                    MonitorSubView::Overview
-                        | MonitorSubView::Bandwidth
-                        | MonitorSubView::NetworkIntel
+                    MonitorSubView::Overview | MonitorSubView::Processes | MonitorSubView::Network
                 ) =>
         {
             Action::ExplainSelectedItem
@@ -1234,7 +1298,10 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         }
         KeyCode::Char('u')
             if state.active_tab == TabId::Monitor
-                && state.monitor_subview == MonitorSubView::TriggersLocks =>
+                && matches!(
+                    state.monitor_subview,
+                    MonitorSubView::Automation | MonitorSubView::Processes
+                ) =>
         {
             Action::WakeSelectedApp
         }
@@ -1243,58 +1310,49 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         }
         KeyCode::Char('W')
             if state.active_tab == TabId::Monitor
-                && state.monitor_subview == MonitorSubView::NetworkIntel =>
+                && state.monitor_subview == MonitorSubView::Network =>
         {
             Action::CycleNetworkTimelineWindow
         }
         KeyCode::Char('v')
             if state.active_tab == TabId::Monitor
-                && matches!(
-                    state.monitor_subview,
-                    MonitorSubView::NetworkIntel | MonitorSubView::Bandwidth
-                ) =>
+                && state.monitor_subview == MonitorSubView::Network =>
         {
             Action::PromptExportNetworkPcap
         }
         KeyCode::Char('V')
             if state.active_tab == TabId::Monitor
-                && matches!(
-                    state.monitor_subview,
-                    MonitorSubView::NetworkIntel | MonitorSubView::Bandwidth
-                ) =>
+                && state.monitor_subview == MonitorSubView::Network =>
         {
             Action::PromptInspectNetworkPcap
         }
         KeyCode::Char('B')
             if state.active_tab == TabId::Monitor
-                && matches!(
-                    state.monitor_subview,
-                    MonitorSubView::NetworkIntel | MonitorSubView::Bandwidth
-                ) =>
+                && state.monitor_subview == MonitorSubView::Network =>
         {
             Action::ToggleNetworkSilentMode
         }
         KeyCode::Char('B')
             if state.active_tab == TabId::Monitor
-                && state.monitor_subview == MonitorSubView::TriggersLocks =>
+                && state.monitor_subview == MonitorSubView::Automation =>
         {
             Action::ToggleProBalance
         }
         KeyCode::Char('F')
             if state.active_tab == TabId::Monitor
-                && state.monitor_subview == MonitorSubView::TriggersLocks =>
+                && state.monitor_subview == MonitorSubView::Automation =>
         {
             Action::PromptInspectFileLocks
         }
         KeyCode::Char('n')
             if state.active_tab == TabId::Monitor
-                && state.monitor_subview == MonitorSubView::TriggersLocks =>
+                && state.monitor_subview == MonitorSubView::Automation =>
         {
             Action::PromptAddTriggerRule
         }
         KeyCode::Char('x')
             if state.active_tab == TabId::Monitor
-                && state.monitor_subview == MonitorSubView::TriggersLocks =>
+                && state.monitor_subview == MonitorSubView::Automation =>
         {
             Action::DeleteSelectedTriggerRule
         }
