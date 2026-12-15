@@ -160,7 +160,10 @@ pub(super) fn reconcile_standard_mode_invariants(gui: &mut GuiState) -> Option<&
     if gui.deletion_mode == DeletionMode::Shred {
         gui.deletion_mode = DeletionMode::Trash;
     }
-    if gui.dev_deletion_mode == DeletionMode::Shred {
+    if matches!(
+        gui.dev_deletion_mode,
+        DeletionMode::Shred | DeletionMode::Trash
+    ) {
         gui.dev_deletion_mode = DeletionMode::Permanent;
     }
     if gui.git_worktree_deletion_mode == DeletionMode::Shred {
@@ -246,9 +249,9 @@ pub(super) fn apply_command_palette_deep_link(
         crate::state::CommandPaletteDeepLink::BootProfile => {
             auto_promote_to_power_for_target(
                 gui,
-                tr(lang, crate::state::MonitorSubView::NetworkBoot.i18n_key()),
+                tr(lang, crate::state::MonitorSubView::Automation.i18n_key()),
             );
-            gui.monitor_subview = crate::state::MonitorSubView::NetworkBoot;
+            gui.monitor_subview = crate::state::MonitorSubView::Automation;
             GuiSection::Monitor
         }
         crate::state::CommandPaletteDeepLink::Permissions => {
@@ -340,14 +343,14 @@ pub(super) fn apply_command_palette_v13_deep_link(
         crate::state::CommandPaletteV13DeepLink::NetworkTimeMachine => {
             auto_promote_to_power_for_target(
                 gui,
-                tr(lang, crate::state::MonitorSubView::NetworkBoot.i18n_key()),
+                tr(lang, crate::state::MonitorSubView::Network.i18n_key()),
             );
-            gui.monitor_subview = crate::state::MonitorSubView::NetworkBoot;
+            gui.monitor_subview = crate::state::MonitorSubView::Network;
             GuiSection::Monitor
         }
         crate::state::CommandPaletteV13DeepLink::TriggerRules => {
             auto_promote_to_power_for_target(gui, tr(lang, "triggers.title"));
-            gui.monitor_subview = crate::state::MonitorSubView::Processes;
+            gui.monitor_subview = crate::state::MonitorSubView::Automation;
             gui.triggers_modal_open = true;
             GuiSection::Monitor
         }
@@ -484,6 +487,7 @@ pub(super) fn keyboard_nav_len(gui: &GuiState) -> usize {
         },
         GuiSection::DevCaches => match gui.dev_caches_subview {
             DevCachesSubView::DevCaches => gui.visual_dev_cache_items().len(),
+            DevCachesSubView::Docker => gui.filtered_docker_clean_items().len(),
             DevCachesSubView::AiModels => gui.sorted_ai_models().len(),
             DevCachesSubView::AgentStorage => gui.sorted_agent_storage_entries().len(),
             DevCachesSubView::GitHygiene => gui.sorted_git_worktrees().len(),
@@ -506,6 +510,13 @@ pub(super) fn keyboard_nav_len(gui: &GuiState) -> usize {
         GuiSection::AppsStartup if gui.apps_subview == AppsSubView::Uninstaller => {
             gui.filtered_installed_apps().len()
         }
+        GuiSection::Monitor if gui.monitor_subview == crate::state::MonitorSubView::Processes => {
+            match gui.process_view_mode {
+                crate::state::ProcessViewMode::Flat => gui.sorted_processes_len(),
+                crate::state::ProcessViewMode::Tree => gui.process_tree_rows().len(),
+                crate::state::ProcessViewMode::GroupedApps => gui.aggregated_apps.len(),
+            }
+        }
         GuiSection::Agents => gui.cached_filtered_agent_indices.len(),
         GuiSection::Logs => gui.filtered_diagnostics().len(),
         _ => 0,
@@ -513,6 +524,20 @@ pub(super) fn keyboard_nav_len(gui: &GuiState) -> usize {
 }
 
 pub(super) fn apply_keyboard_nav_toggle(gui: &mut GuiState) {
+    if gui.section == GuiSection::Monitor {
+        gui.monitor_live = !gui.monitor_live;
+        let lang = gui.active_lang();
+        gui.status_message = tr(
+            lang,
+            if gui.monitor_live {
+                "gui.monitor.live_resumed"
+            } else {
+                "gui.monitor.live_paused"
+            },
+        )
+        .to_string();
+        return;
+    }
     let len = keyboard_nav_len(gui);
     if len == 0 {
         return;
@@ -553,6 +578,15 @@ pub(super) fn apply_keyboard_nav_toggle(gui: &mut GuiState) {
         GuiSection::DevCaches => match gui.dev_caches_subview {
             DevCachesSubView::DevCaches => {
                 if let Some(id) = gui.visual_dev_cache_items().get(idx).map(|i| i.id.clone()) {
+                    gui.toggle_item_selection(&id);
+                }
+            }
+            DevCachesSubView::Docker => {
+                if let Some(id) = gui
+                    .filtered_docker_clean_items()
+                    .get(idx)
+                    .map(|i| i.id.clone())
+                {
                     gui.toggle_item_selection(&id);
                 }
             }
@@ -670,6 +704,16 @@ pub(super) fn apply_keyboard_nav_activate(gui: &mut GuiState) -> Option<PathBuf>
                     gui.widgets.inspector_pane.set_open(true);
                 }
             }
+            DevCachesSubView::Docker => {
+                if let Some(id) = gui
+                    .filtered_docker_clean_items()
+                    .get(idx)
+                    .map(|i| i.id.clone())
+                {
+                    gui.selected_dev_item_id = Some(id);
+                    gui.widgets.inspector_pane.set_open(true);
+                }
+            }
             DevCachesSubView::AiModels => {
                 if let Some(id) = gui.sorted_ai_models().get(idx).map(|m| m.id.clone()) {
                     gui.selected_dev_item_id = Some(id);
@@ -776,6 +820,27 @@ pub(super) fn apply_keyboard_nav_activate(gui: &mut GuiState) -> Option<PathBuf>
                 .map(|a| a.identifier.clone())
             {
                 gui.selected_app_id = Some(id);
+                gui.widgets.inspector_pane.set_open(true);
+            }
+        }
+        GuiSection::Monitor if gui.monitor_subview == crate::state::MonitorSubView::Processes => {
+            let pid_opt = match gui.process_view_mode {
+                crate::state::ProcessViewMode::Flat => gui.sorted_process_at(idx).map(|p| p.pid),
+                crate::state::ProcessViewMode::Tree => {
+                    gui.process_tree_rows().get(idx).map(|r| r.pid)
+                }
+                crate::state::ProcessViewMode::GroupedApps => gui
+                    .aggregated_apps
+                    .get(idx)
+                    .and_then(|g| g.pids.first().copied()),
+            };
+            if let Some(pid) = pid_opt {
+                if gui.selected_process_pid != Some(pid) {
+                    gui.selected_process_pid = Some(pid);
+                    gui.selected_process_detail = None;
+                    gui.selected_process_cpu_history.clear();
+                    gui.selected_process_ram_history.clear();
+                }
                 gui.widgets.inspector_pane.set_open(true);
             }
         }
@@ -1010,12 +1075,16 @@ pub(super) fn try_dispatch_live(
         GuiAction::Navigate(section) => {
             if section == GuiSection::Disk {
                 if !spawn_disk_section_tasks(s, false) {
+                    if !s.tasks.slots.contains_key(&TaskSlot::DiskTree) {
+                        clean::maybe_refresh_trash_totals_bg(s);
+                    }
                     s.sync_task_state();
                     s.gui.busy = !s.gui.running_tasks.is_empty();
                     s.sync_tray_menu();
                     schedule_toast_prune(&s.gui, tx);
                     return DispatchOutcome::EarlyReturn;
                 }
+                clean::maybe_refresh_trash_totals_bg(s);
                 s.gui.active_slot_count = s.tasks.active_count();
                 s.sync_task_state();
                 s.gui.busy = !s.gui.running_tasks.is_empty();
@@ -1028,6 +1097,7 @@ pub(super) fn try_dispatch_live(
                 s.maybe_spawn_automatic_update_check(Instant::now());
             }
             if !s.gui.section_needs_refresh(section) {
+                clean::maybe_refresh_trash_totals_bg(s);
                 s.sync_task_state();
                 s.gui.busy = !s.gui.running_tasks.is_empty();
                 s.sync_tray_menu();
@@ -1035,8 +1105,13 @@ pub(super) fn try_dispatch_live(
                 return DispatchOutcome::EarlyReturn;
             }
             let (slot, cmds) = build_section_commands(&s.gui, &s.home_dir, section);
-            if !cmds.is_empty() {
-                let _ = s.try_spawn_scan(slot, cmds, false);
+            let spawn_outcome = if !cmds.is_empty() {
+                Some(s.try_spawn_scan(slot, cmds, false))
+            } else {
+                None
+            };
+            if spawn_outcome != Some(SpawnOutcome::AlreadyRunning) {
+                clean::maybe_refresh_trash_totals_bg(s);
             }
             if section == GuiSection::Settings {
                 s.refresh_daemon_jobs_async();
@@ -1212,13 +1287,29 @@ pub(super) fn try_dispatch_live(
                 }
                 CommandPaletteAction::SampleProcessBandwidth => {
                     dispatch_live(s, tx, GuiAction::Navigate(GuiSection::Monitor));
+                    dispatch_live(
+                        s,
+                        tx,
+                        GuiAction::SetMonitorSubView(crate::state::MonitorSubView::Network),
+                    );
                     dispatch_live(s, tx, GuiAction::RefreshProcessBandwidth);
                 }
                 CommandPaletteAction::SampleDeepSensors => {
                     dispatch_live(s, tx, GuiAction::Navigate(GuiSection::Monitor));
+                    dispatch_live(
+                        s,
+                        tx,
+                        GuiAction::SetMonitorSubView(crate::state::MonitorSubView::Hardware),
+                    );
                     dispatch_live(s, tx, GuiAction::RefreshDeepSensors);
                 }
                 CommandPaletteAction::ProfileBootTime => {
+                    let target_lbl = tr(
+                        s.gui.active_lang(),
+                        crate::state::MonitorSubView::Automation.i18n_key(),
+                    );
+                    auto_promote_to_power_for_target(&mut s.gui, target_lbl);
+                    s.gui.monitor_subview = crate::state::MonitorSubView::Automation;
                     dispatch_live(s, tx, GuiAction::Navigate(GuiSection::Monitor));
                     dispatch_live(s, tx, GuiAction::RefreshBootProfile);
                 }
@@ -1351,7 +1442,18 @@ pub(super) fn try_dispatch_live(
                         unlocked_session_id: s.gui.recovery.active_unlocked_session_id.clone(),
                     },
                 );
+            } else if s.gui.section == GuiSection::Monitor
+                && s.gui.monitor_subview == crate::state::MonitorSubView::Processes
+                && let Some(pid) = s.gui.selected_process_pid
+            {
+                s.spawn_command(
+                    TaskSlot::MonitorProcessInspect,
+                    CoreCommand::InspectProcessDetail { pid },
+                );
             }
+        }
+        GuiAction::SetMonitorRefreshCadence(_) if s.gui.monitor_live => {
+            tx.wake_after(s.gui.monitor_cadence.duration());
         }
         GuiAction::CommandPaletteActivate => {
             let entries =

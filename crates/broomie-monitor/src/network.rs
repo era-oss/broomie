@@ -6,7 +6,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 use std::time::Instant;
 
-use broomie_platform::ProcessInspector;
+use broomie_platform::{ProcessInfo, ProcessInspector};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -435,25 +435,23 @@ pub fn parse_windows_netstat_ano(raw: &str) -> Vec<ProcessSocketSummary> {
     summaries
 }
 
-/// Samples live per-process network connections/sockets and returns the top `top` processes
-/// ranked by `tcp_established + tcp_listen + udp_sockets` descending.
+/// Samples live per-process network connections/sockets using a caller-provided process list
+/// and returns the top `top` processes ranked by `tcp_established + tcp_listen + udp_sockets`
+/// descending.
 ///
+/// Reuses `processes` directly without invoking [`ProcessInspector::list_processes`] again.
 /// Strictly read-only and degrades gracefully on `EPERM` or unsupported environments.
-pub fn sample_process_network_connections(
-    inspector: &dyn ProcessInspector,
+pub fn sample_process_network_connections_with_processes(
+    processes: &[ProcessInfo],
     top: usize,
 ) -> Vec<ProcessSocketSummary> {
-    if top == 0 {
+    if top == 0 || processes.is_empty() {
         return Vec::new();
     }
 
-    let Ok(processes) = inspector.list_processes() else {
-        return Vec::new();
-    };
-
     let pid_to_name: HashMap<u32, String> = processes
-        .into_iter()
-        .map(|proc_info| (proc_info.pid, proc_info.name))
+        .iter()
+        .map(|proc_info| (proc_info.pid, proc_info.name.clone()))
         .collect();
     if pid_to_name.is_empty() {
         return Vec::new();
@@ -477,6 +475,174 @@ pub fn sample_process_network_connections(
     sort_summaries(&mut summaries);
     summaries.truncate(top);
     summaries
+}
+
+/// Samples live per-process network connections/sockets and returns the top `top` processes
+/// ranked by `tcp_established + tcp_listen + udp_sockets` descending.
+///
+/// Strictly read-only and degrades gracefully on `EPERM` or unsupported environments.
+pub fn sample_process_network_connections(
+    inspector: &dyn ProcessInspector,
+    top: usize,
+) -> Vec<ProcessSocketSummary> {
+    if top == 0 {
+        return Vec::new();
+    }
+
+    let Ok(processes) = inspector.list_processes() else {
+        return Vec::new();
+    };
+
+    sample_process_network_connections_with_processes(&processes, top)
+}
+
+/// Samples `(listening_ports, remote_endpoints)` for a single process `pid` on demand.
+///
+/// Strictly read-only, bounded to the single target PID, and degrades gracefully on `EPERM` or
+/// unsupported platforms.
+pub fn sample_single_process_endpoints(pid: u32, process_name: &str) -> (Vec<u16>, Vec<String>) {
+    if pid == 0 {
+        return (Vec::new(), Vec::new());
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::collections::HashSet;
+        use std::fs;
+
+        let _ = process_name;
+        let mut inode_map: HashMap<u64, CompactProcSocket> = HashMap::new();
+        for (path, is_ipv6, is_udp) in [
+            ("/proc/net/tcp", false, false),
+            ("/proc/net/tcp6", true, false),
+            ("/proc/net/udp", false, true),
+            ("/proc/net/udp6", true, true),
+        ] {
+            if let Ok(raw) = fs::read_to_string(path) {
+                parse_proc_net_inodes(&raw, is_ipv6, is_udp, &mut inode_map);
+            }
+        }
+        if inode_map.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fd")) else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut seen_inodes = HashSet::new();
+        let mut listening = BTreeSet::new();
+        let mut remotes = BTreeSet::new();
+        for entry in entries.flatten() {
+            let Ok(target) = fs::read_link(entry.path()) else {
+                continue;
+            };
+            let target_str = target.to_string_lossy();
+            let Some(inode_str) = target_str
+                .strip_prefix("socket:[")
+                .and_then(|s| s.strip_suffix(']'))
+            else {
+                continue;
+            };
+            let Ok(inode) = inode_str.parse::<u64>() else {
+                continue;
+            };
+            if !seen_inodes.insert(inode) {
+                continue;
+            }
+            let Some(sock) = inode_map.get(&inode) else {
+                continue;
+            };
+            if sock.protocol == SocketProtocol::Tcp
+                && sock.state == SocketState::Listen
+                && sock.local_port > 0
+            {
+                listening.insert(sock.local_port);
+            }
+            if let Some((ref remote_ip, remote_port)) = sock.remote_addr {
+                let endpoint = if sock.is_ipv6 {
+                    format!("[{remote_ip}]:{remote_port}")
+                } else {
+                    format!("{remote_ip}:{remote_port}")
+                };
+                remotes.insert(endpoint);
+            }
+        }
+        (
+            listening.into_iter().collect(),
+            remotes.into_iter().collect(),
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut single_map = HashMap::with_capacity(1);
+        single_map.insert(pid, process_name.to_string());
+        let libproc_endpoints = collect_macos_libproc_endpoints(&single_map);
+        if let Some(eps) = libproc_endpoints.get(&pid) {
+            let mut listening = BTreeSet::new();
+            let mut remotes = BTreeSet::new();
+            for ep in eps {
+                if ep.protocol == SocketProtocol::Tcp
+                    && ep.state == SocketState::Listen
+                    && ep.local_port > 0
+                {
+                    listening.insert(ep.local_port);
+                }
+                if let (Some(host), Some(port)) = (ep.remote_host.as_deref(), ep.remote_port)
+                    && !is_unspecified_remote_host(host)
+                    && port > 0
+                {
+                    let formatted = if ep.is_ipv6 {
+                        format!("[{host}]:{port}")
+                    } else {
+                        format!("{host}:{port}")
+                    };
+                    remotes.insert(formatted);
+                }
+            }
+            return (
+                listening.into_iter().collect(),
+                remotes.into_iter().collect(),
+            );
+        }
+        (Vec::new(), Vec::new())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = process_name;
+        let mut tcp_rows = query_windows_extended_tcp_table(false).unwrap_or_default();
+        if let Some(v6) = query_windows_extended_tcp_table(true) {
+            tcp_rows.extend(v6);
+        }
+        let mut listening = BTreeSet::new();
+        let mut remotes = BTreeSet::new();
+        for row in tcp_rows {
+            if row.pid != pid {
+                continue;
+            }
+            if row.state == SocketState::Listen && row.local_port > 0 {
+                listening.insert(row.local_port);
+            }
+            if !is_unspecified_remote_host(&row.remote_addr) && row.remote_port > 0 {
+                let endpoint = if row.is_ipv6 {
+                    format!("[{}]:{}", row.remote_addr, row.remote_port)
+                } else {
+                    format!("{}:{}", row.remote_addr, row.remote_port)
+                };
+                remotes.insert(endpoint);
+            }
+        }
+        (
+            listening.into_iter().collect(),
+            remotes.into_iter().collect(),
+        )
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (pid, process_name);
+        (Vec::new(), Vec::new())
+    }
 }
 
 #[cfg(target_os = "linux")]

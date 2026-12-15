@@ -32,6 +32,14 @@ use crate::system::{
 };
 use crate::traits::{CleanItem, CleanMethod, CleanerModule, ScanContext, ScanFilter};
 
+tokio::task_local! {
+    static SWEEP_DAYS_OVERRIDE: Option<u64>;
+}
+
+pub(crate) fn current_sweep_days_override() -> Option<u64> {
+    SWEEP_DAYS_OVERRIDE.try_with(|v| *v).ok().flatten()
+}
+
 /// Registry of built-in and rule-driven [`CleanerModule`] implementations.
 #[derive(Default)]
 pub struct CleanerRegistry {
@@ -157,6 +165,30 @@ impl CleanerRegistry {
         filter: &ScanFilter,
         cancel: &CancellationToken,
     ) -> Result<Vec<CleanItem>, CleanerError> {
+        self.scan_all_inner(ctx, filter, cancel).await
+    }
+
+    /// Scans all matching and supported modules under `ctx` and `filter`, forwarding an optional
+    /// `--sweep-days` override to `HomeProjectScanner` so Rust `target/` directories are walked
+    /// once rather than re-scanned afterward.
+    pub async fn scan_all_with_sweep_days(
+        &self,
+        ctx: &ScanContext<'_>,
+        filter: &ScanFilter,
+        sweep_days: Option<u64>,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<CleanItem>, CleanerError> {
+        SWEEP_DAYS_OVERRIDE
+            .scope(sweep_days, self.scan_all_inner(ctx, filter, cancel))
+            .await
+    }
+
+    async fn scan_all_inner(
+        &self,
+        ctx: &ScanContext<'_>,
+        filter: &ScanFilter,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<CleanItem>, CleanerError> {
         let selected = self.matching_modules(ctx.profile, filter);
         let caching_inspector = CachingProcessInspector::new(ctx.inspector);
         let cached_ctx = ScanContext {
@@ -186,6 +218,7 @@ impl CleanerRegistry {
 
         let mut all_items = Vec::new();
         let mut seen_file_delete_paths: Vec<PathBuf> = Vec::new();
+        let mut seen_sweep_paths: Vec<PathBuf> = Vec::new();
 
         // Phase 1: specialized built-ins (including SdkRetentionCleaner & AgentStorageCleaner) run
         // first so their age-gated / Keep-Latest-N items deterministically win deduplication.
@@ -196,6 +229,7 @@ impl CleanerRegistry {
             cancel,
             &governed_roots,
             &mut seen_file_delete_paths,
+            &mut seen_sweep_paths,
             &mut all_items,
         )
         .await?;
@@ -208,6 +242,7 @@ impl CleanerRegistry {
             cancel,
             &governed_roots,
             &mut seen_file_delete_paths,
+            &mut seen_sweep_paths,
             &mut all_items,
         )
         .await?;
@@ -221,6 +256,7 @@ impl CleanerRegistry {
             cancel,
             &governed_roots,
             &mut seen_file_delete_paths,
+            &mut seen_sweep_paths,
             &mut all_items,
         )
         .await?;
@@ -258,6 +294,7 @@ async fn run_scan_phase(
     cancel: &CancellationToken,
     governed_roots: &[(String, PathBuf)],
     seen_file_delete_paths: &mut Vec<PathBuf>,
+    seen_sweep_paths: &mut Vec<PathBuf>,
     all_items: &mut Vec<CleanItem>,
 ) -> Result<(), CleanerError> {
     if modules.is_empty() {
@@ -343,6 +380,16 @@ async fn run_scan_phase(
                 .any(|(owner_id, root)| *owner_id != item.cleaner_id && paths_overlap(&norm, root));
             if blocked_by_governed {
                 return false;
+            }
+            if item.cleaner_id == "dev.rust.sweep" {
+                if seen_sweep_paths
+                    .iter()
+                    .any(|existing| paths_overlap(&norm, existing))
+                {
+                    return false;
+                }
+                seen_sweep_paths.push(norm);
+                return true;
             }
             if seen_file_delete_paths
                 .iter()

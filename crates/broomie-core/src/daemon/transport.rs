@@ -725,21 +725,21 @@ pub fn spawn_detached_daemon_with_headless(
     if embed_sentinel {
         cmd.arg("--embed-sentinel");
     }
-    spawn_daemon_process(cmd, endpoint)
+    spawn_daemon_process(cmd, endpoint).map(|_| ())
 }
 
-pub(super) fn spawn_detached_gui_daemon(
+pub(super) fn spawn_detached_gui_daemon_pid(
     exe: &Path,
     endpoint: &DaemonEndpoint,
     idle_timeout_secs: Option<u64>,
-) -> Result<(), BroomieError> {
+) -> Result<u32, BroomieError> {
     let mut cmd = Command::new(exe);
     cmd.arg(GUI_DAEMON_CHILD_ARG)
         .arg(idle_timeout_secs.unwrap_or_default().to_string());
     spawn_daemon_process(cmd, endpoint)
 }
 
-fn spawn_daemon_process(mut cmd: Command, endpoint: &DaemonEndpoint) -> Result<(), BroomieError> {
+fn spawn_daemon_process(mut cmd: Command, endpoint: &DaemonEndpoint) -> Result<u32, BroomieError> {
     cmd.env(BROOMIE_DAEMON_CHILD_ENV, "1");
     cmd.env(BROOMIE_DAEMON_SOCKET_ENV, &endpoint.socket_path);
     cmd.stdin(Stdio::null());
@@ -769,13 +769,14 @@ fn spawn_daemon_process(mut cmd: Command, endpoint: &DaemonEndpoint) -> Result<(
         // (e.g. when `broomie daemon start` is invoked via `Command::output()`), which
         // would otherwise keep the caller's pipe open until the daemon exits.
         let _stdio_guard = windows_platform::StdioInheritGuard::suppress();
-        let _child = cmd.spawn()?;
-        Ok(())
+        let child = cmd.spawn()?;
+        Ok(child.id())
     }
 
     #[cfg(not(target_os = "windows"))]
     {
         let mut child = cmd.spawn()?;
+        let pid = child.id();
         // Reap the exited daemon process asynchronously so short-lived CLI/GUI/TUI invocations
         // that outlive a stopped or replaced daemon do not leave `[broomie] <defunct>` zombies.
         if let Err(err) = std::thread::Builder::new()
@@ -788,7 +789,7 @@ fn spawn_daemon_process(mut cmd: Command, endpoint: &DaemonEndpoint) -> Result<(
         {
             tracing::warn!(error = %err, "failed to spawn daemon reaper thread");
         }
-        Ok(())
+        Ok(pid)
     }
 }
 

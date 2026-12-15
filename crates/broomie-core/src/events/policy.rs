@@ -214,6 +214,7 @@ impl CoreCommand {
                 CommandPolicy::read_only(CommandDomain::Recovery)
             }
             Self::SampleResources
+            | Self::SampleResourcesLite
             | Self::ListSentinelEvents { .. }
             | Self::SentinelStatus
             | Self::GenerateJunkReport { .. }
@@ -299,6 +300,10 @@ impl CoreCommand {
             | Self::InspectPolicyEnvelopes
             | Self::EvaluatePolicyEnvelopeDryRun { .. } => {
                 CommandPolicy::read_only(CommandDomain::System)
+            }
+            Self::InspectProcessDetail { .. } => CommandPolicy::read_only(CommandDomain::Monitor),
+            Self::QuitProcess { .. } | Self::ExportMonitorSnapshot { .. } => {
+                CommandPolicy::mutating(CommandDomain::Monitor)
             }
             Self::SyncCommunityRulePack { .. }
             | Self::RunCiClean(_)
@@ -565,6 +570,10 @@ impl CoreCommand {
                 ("broomie_storage::audit", "Audit -> RecordElevatedAudit")
             }
             Self::SampleResources => ("broomie_monitor::resources", "Monitor -> SampleResources"),
+            Self::SampleResourcesLite => (
+                "broomie_monitor::resources",
+                "Monitor -> SampleResourcesLite",
+            ),
             Self::ScanAgents => ("broomie_monitor::agents", "Coding Agents -> ScanAgents"),
             Self::ReapAgents { .. } => ("broomie_monitor::agents", "Coding Agents -> ReapAgents"),
             Self::ScanDisk { .. } => (
@@ -1391,6 +1400,15 @@ impl CoreCommand {
             Self::RevokePolicyEnvelope { .. } => (
                 "broomie_core::policy_envelope",
                 "System / Policy Envelope -> RevokePolicyEnvelope",
+            ),
+            Self::InspectProcessDetail { .. } => (
+                "broomie_monitor::resources",
+                "Monitor -> InspectProcessDetail",
+            ),
+            Self::QuitProcess { .. } => ("broomie_core::process_quit", "Monitor -> QuitProcess"),
+            Self::ExportMonitorSnapshot { .. } => (
+                "broomie_monitor::export",
+                "Monitor -> ExportMonitorSnapshot",
             ),
         }
     }

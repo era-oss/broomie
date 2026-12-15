@@ -1,5 +1,5 @@
 .\" Generated deterministically by `broomie manpage`
-.TH BROOMIE 1 "" "broomie 1.3.0" "User Commands"
+.TH BROOMIE 1 "" "broomie 1.4.0" "User Commands"
 .SH NAME
 broomie \- Cross\-platform system/dev cleaner, resource monitor, agent reaper, and junk radar
 .SH SYNOPSIS
@@ -213,7 +213,10 @@ Clean reclaimable items (moves to Trash by default unless \-\-permanent or \-\-s
 Simulate cleaning without modifying files or running destructive commands
 .TP
 \fB\-\-permanent\fR
-Permanently delete files instead of moving them to Trash
+Permanently delete files instead of moving them to Trash (default for `\-\-profile dev`)
+.TP
+\fB\-\-trash\fR
+Move files to OS Trash instead of permanently deleting (overrides `\-\-profile dev` Permanent default)
 .TP
 \fB\-\-shred\fR
 Overwrite regular files before permanently deleting them
@@ -275,10 +278,13 @@ Also inspect detected Rust project target/ directories for stale incremental art
 Include [Recent] projects in addition to [Stale] projects
 .TP
 \fB\-\-clean\fR
-Clean selected developer items (Trash by default, or DryRun with \-\-dry\-run)
+Clean selected developer items (Permanent by default, DryRun with \-\-dry\-run, or Trash with \-\-trash)
 .TP
 \fB\-\-dry\-run\fR
 Simulate cleaning without deleting any files
+.TP
+\fB\-\-trash\fR
+Move cleaned items to OS Trash instead of permanently deleting them
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip confirmation prompt when \-\-clean is used interactively
@@ -310,10 +316,13 @@ Inspect or safely clean AI coding agent storage bloat (Cursor, Claude, Cline, Ro
 .RS
 .TP
 \fB\-\-clean\fR
-Clean or vacuum safe AI coding agent storage items (moves to Trash or vacuums SQLite)
+Clean or vacuum safe AI coding agent storage items (Permanent by default or vacuums SQLite; Trash with \-\-trash)
 .TP
 \fB\-\-dry\-run\fR
 Simulate cleaning without modifying files or databases
+.TP
+\fB\-\-trash\fR
+Move cleaned items to OS Trash instead of permanently deleting them
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Skip interactive confirmation prompt when \-\-clean is used

@@ -1114,6 +1114,8 @@ mod tests {
             cpu_temp_celsius: None,
             gpu_temp_celsius: None,
             gpu_usage_percent: None,
+            memory_composition: None,
+            cpu_core_clusters: Vec::new(),
         };
         let reports = vec![SmartPredictiveReport {
             device_id: "/dev/nvme0".into(),

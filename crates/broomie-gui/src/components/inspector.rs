@@ -5,7 +5,7 @@
 
 use broomie_core::cleaners::RiskLevel;
 use broomie_core::{DeletionMode, Language};
-use broomie_i18n::tr;
+use broomie_i18n::{tr, tr_fmt};
 use rune::{
     Anim, Color, El, Icon, Shadow, Spring, TextStyle, Tx, col, el, icon, row, spacer, text,
 };
@@ -14,7 +14,9 @@ use rune_kit::{
     RollingText, State, glyphs,
 };
 
-use crate::state::{GuiAction, format_risk_level_localized};
+use crate::state::{
+    GuiAction, GuiState, TaskSlot, format_bytes_localized, format_risk_level_localized,
+};
 use crate::theme::BroomieTheme;
 
 /// Applies Broomie Design System 2.0 card elevation styling to `base`:
@@ -528,6 +530,93 @@ pub fn hub_tabs_bar<S: 'static>(
         .map(|(label, active, action)| HubTabItem::new(label, *active, action.clone()))
         .collect();
     hub_tabs_bar_with_badges(theme, key, &items, trailing, reduced_motion, dispatch)
+}
+
+/// Renders a compact secondary `Outline` pill showing known OS Trash size and opening the
+/// Empty Trash confirmation dialog on Trash-capable clean views.
+pub fn empty_trash_header_pill<S: 'static>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let lang = state.active_lang();
+    let (trash_count, trash_bytes) = state.os_trash_totals();
+    let pending_bytes = state.post_clean_trash_pending_bytes;
+    let display_bytes = if trash_count > 0 {
+        trash_bytes
+    } else {
+        pending_bytes
+    };
+    let scanning = state.recovery_trash_scanning && !state.recovery.loaded_once;
+    let emptying = state
+        .running_tasks
+        .iter()
+        .any(|t| t.slot == TaskSlot::RecoveryEmptyTrash);
+    let known_empty = state.recovery.loaded_once
+        && !state.recovery_trash_reload_needed
+        && trash_count == 0
+        && pending_bytes == 0
+        && state.recovery.trash_permission_notices.is_empty();
+    let label = if scanning {
+        tr(lang, "recovery.trash.empty_pill_scanning").to_string()
+    } else {
+        tr_fmt(
+            lang,
+            "recovery.trash.empty_pill_size",
+            &[("size", &format_bytes_localized(lang, display_bytes))],
+        )
+    };
+    Button::new(label)
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Mini)
+        .disabled(state.backend_read_only || emptying || (!scanning && known_empty))
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::RequestEmptyTrash);
+        })
+        .build(k)
+        .key("empty-trash-quick-pill")
+}
+
+/// Renders the shared post-clean "Moved to OS Trash -> [Empty Trash]" callout banner when
+/// `state.post_clean_trash_pending_bytes > 0`.
+pub fn render_trash_pending_callout<S: 'static>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> Option<El> {
+    if state.post_clean_trash_pending_bytes == 0 {
+        return None;
+    }
+    let k = &theme.kit;
+    let lang = state.active_lang();
+    let pending_msg = tr_fmt(
+        lang,
+        "cleaner.trash_pending_notice",
+        &[(
+            "size",
+            &format_bytes_localized(lang, state.post_clean_trash_pending_bytes),
+        )],
+    );
+    let empty_cta = Button::new(tr(lang, "cleaner.trash_pending_empty_cta"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Mini)
+        .disabled(state.backend_read_only)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::RequestEmptyTrash);
+        })
+        .build(k)
+        .key("cleaner-trash-pending-empty-btn");
+    Some(callout_banner(
+        theme,
+        "cleaner-trash-pending-banner",
+        tr(lang, "delete_mode.trash"),
+        pending_msg,
+        k.c.warning.fg,
+        k.c.warning.bg,
+        k.c.warning.border,
+        vec![empty_cta],
+    ))
 }
 
 /// Visual size preset for unified [`MetricTile`] KPI cards.
@@ -1414,7 +1503,7 @@ pub fn deletion_mode_bar_for_mode<S: 'static>(
     show_shred: bool,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
-    render_deletion_mode_bar(theme, lang, current, true, show_shred, dispatch)
+    render_deletion_mode_bar(theme, lang, current, true, true, show_shred, dispatch)
 }
 
 /// Renders the shared 4-way Deletion Mode selector bar (`Dry-Run`, `Trash`, `Permanent`, `Shred`)
@@ -1425,7 +1514,7 @@ pub fn deletion_mode_bar<S: 'static>(
     current: DeletionMode,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
-    render_deletion_mode_bar(theme, lang, current, true, true, dispatch)
+    render_deletion_mode_bar(theme, lang, current, true, true, true, dispatch)
 }
 
 /// Renders the Developer Cleanup Deletion Mode selector bar with optional `Shred` disclosure.
@@ -1436,7 +1525,7 @@ pub fn dev_deletion_mode_bar_for_mode<S: 'static>(
     show_shred: bool,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
-    render_deletion_mode_bar(theme, lang, current, false, show_shred, dispatch)
+    render_deletion_mode_bar(theme, lang, current, false, false, show_shred, dispatch)
 }
 
 /// Renders the Developer Cleanup Deletion Mode selector bar where `Permanent` is the calm
@@ -1447,7 +1536,7 @@ pub fn dev_deletion_mode_bar<S: 'static>(
     current: DeletionMode,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
-    render_deletion_mode_bar(theme, lang, current, false, true, dispatch)
+    render_deletion_mode_bar(theme, lang, current, false, false, true, dispatch)
 }
 
 /// Compact shrink-wrapped deletion-mode pill strip suitable for embedding inside [`StickyActionDock`].
@@ -1480,12 +1569,116 @@ pub fn deletion_mode_pills_compact_keyed<S: 'static>(
     show_shred: bool,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
+    deletion_mode_pills_compact_inner(
+        theme,
+        lang,
+        key,
+        current,
+        auto_reset_to_trash,
+        true,
+        show_shred,
+        dispatch,
+    )
+}
+
+/// Compact deletion-mode pill strip for regenerable developer/AI caches (`Dry-Run | Permanent`,
+/// plus Power `Shred`), omitting `Trash`.
+pub fn dev_deletion_mode_pills_compact_keyed<S: 'static>(
+    theme: &BroomieTheme,
+    lang: Language,
+    key: &str,
+    current: DeletionMode,
+    show_shred: bool,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    deletion_mode_pills_compact_inner(
+        theme, lang, key, current, false, false, show_shred, dispatch,
+    )
+}
+
+/// Compact mode selector for Docker & Containers (`Dry-Run | Execute CLI Prune`), strictly hiding
+/// `Trash` and `Shred` because daemon prunes bypass OS Trash.
+pub fn docker_deletion_mode_pills_compact_keyed<S: 'static>(
+    theme: &BroomieTheme,
+    lang: Language,
+    key: &str,
+    current: DeletionMode,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
     let k = &theme.kit;
-    let mut modes = vec![
-        (DeletionMode::DryRun, tr(lang, "delete_mode.dry_run")),
-        (DeletionMode::Trash, tr(lang, "delete_mode.trash")),
-        (DeletionMode::Permanent, tr(lang, "delete_mode.permanent")),
+    let effective = if current == DeletionMode::DryRun {
+        DeletionMode::DryRun
+    } else {
+        DeletionMode::Permanent
+    };
+    let modes = [
+        (
+            DeletionMode::DryRun,
+            tr(lang, "delete_mode.dry_run"),
+            "docker-mode-dry-run",
+        ),
+        (
+            DeletionMode::Permanent,
+            tr(lang, "docker.mode_cli_prune"),
+            "docker-mode-cli-prune",
+        ),
     ];
+
+    let mut pills = row()
+        .key(key.to_string())
+        .shrink()
+        .min_w(0.0)
+        .gap(3.0)
+        .padding(2.0)
+        .radius(k.radius.md)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_weak)
+        .flex_wrap();
+
+    for (mode, label, pill_key) in modes {
+        let active = mode == effective;
+        let variant = if active {
+            ButtonVariant::Submit
+        } else {
+            ButtonVariant::Ghost
+        };
+        pills = pills.child(
+            Button::new(label)
+                .variant(variant)
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetDeletionMode(mode));
+                })
+                .build(k)
+                .key(pill_key),
+        );
+    }
+    pills
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deletion_mode_pills_compact_inner<S: 'static>(
+    theme: &BroomieTheme,
+    lang: Language,
+    key: &str,
+    current: DeletionMode,
+    auto_reset_to_trash: bool,
+    allow_trash: bool,
+    show_shred: bool,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let effective_current = if !allow_trash && current == DeletionMode::Trash {
+        DeletionMode::Permanent
+    } else {
+        current
+    };
+    let mut modes = Vec::with_capacity(4);
+    modes.push((DeletionMode::DryRun, tr(lang, "delete_mode.dry_run")));
+    if allow_trash {
+        modes.push((DeletionMode::Trash, tr(lang, "delete_mode.trash")));
+    }
+    modes.push((DeletionMode::Permanent, tr(lang, "delete_mode.permanent")));
     if show_shred {
         modes.push((DeletionMode::Shred, tr(lang, "delete_mode.shred")));
     }
@@ -1502,7 +1695,7 @@ pub fn deletion_mode_pills_compact_keyed<S: 'static>(
         .flex_wrap();
 
     for (mode, label) in modes {
-        let active = mode == current;
+        let active = mode == effective_current;
         let variant = if active {
             if mode == DeletionMode::Shred
                 || (auto_reset_to_trash && mode == DeletionMode::Permanent)
@@ -1532,15 +1725,22 @@ fn render_deletion_mode_bar<S: 'static>(
     lang: Language,
     current: DeletionMode,
     auto_reset_to_trash: bool,
+    allow_trash: bool,
     show_shred: bool,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
-    let mut modes = vec![
-        (DeletionMode::DryRun, tr(lang, "delete_mode.dry_run")),
-        (DeletionMode::Trash, tr(lang, "delete_mode.trash")),
-        (DeletionMode::Permanent, tr(lang, "delete_mode.permanent")),
-    ];
+    let effective_current = if !allow_trash && current == DeletionMode::Trash {
+        DeletionMode::Permanent
+    } else {
+        current
+    };
+    let mut modes = Vec::with_capacity(4);
+    modes.push((DeletionMode::DryRun, tr(lang, "delete_mode.dry_run")));
+    if allow_trash {
+        modes.push((DeletionMode::Trash, tr(lang, "delete_mode.trash")));
+    }
+    modes.push((DeletionMode::Permanent, tr(lang, "delete_mode.permanent")));
     if show_shred {
         modes.push((DeletionMode::Shred, tr(lang, "delete_mode.shred")));
     }
@@ -1556,7 +1756,7 @@ fn render_deletion_mode_bar<S: 'static>(
         .flex_wrap();
 
     for (mode, label) in modes {
-        let active = mode == current;
+        let active = mode == effective_current;
         let variant = if active {
             if mode == DeletionMode::Shred
                 || (auto_reset_to_trash && mode == DeletionMode::Permanent)

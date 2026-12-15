@@ -182,6 +182,14 @@ pub(in crate::app) fn execute_confirmed_action_with_basket_flag(
                 CoreCommand::ReapAgents { action, dry_run },
             );
         }
+        GuiConfirmAction::QuitMonitorProcess {
+            pid,
+            name: _,
+            force,
+        } => {
+            s.gui.busy = true;
+            s.spawn_command(TaskSlot::Mutation, CoreCommand::QuitProcess { pid, force });
+        }
         GuiConfirmAction::UninstallApp {
             app_identifier,
             remnants_only,
@@ -1106,6 +1114,12 @@ pub(super) fn try_dispatch_headless(
         GuiAction::ConfirmModalExecute => {
             let lang = gui.active_lang();
             if let Some(modal) = gui.confirm_modal.take() {
+                if matches!(modal.action, GuiConfirmAction::EmptyTrash)
+                    && gui.recovery_trash_scanning
+                {
+                    gui.confirm_modal = Some(modal);
+                    return DispatchOutcome::EarlyReturn;
+                }
                 if modal.requires_checkbox && !modal.danger_acknowledged {
                     gui.confirm_modal = Some(modal);
                     return DispatchOutcome::EarlyReturn;
@@ -1120,7 +1134,10 @@ pub(super) fn try_dispatch_headless(
                         tr(lang, "gui_m.dispatch.admin_elevation_required").to_string();
                     return DispatchOutcome::EarlyReturn;
                 }
-                if GuiState::is_irreversible_confirm_action(&modal.action) {
+                if GuiState::is_irreversible_confirm_action(&modal.action)
+                    && !(matches!(modal.action, GuiConfirmAction::EmptyTrash)
+                        && modal.mode == Some(DeletionMode::DryRun))
+                {
                     let label = match &modal.action {
                         GuiConfirmAction::EmptyTrash => {
                             tr(lang, "recovery.empty_trash").to_string()
@@ -1555,9 +1572,26 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                     return DispatchOutcome::EarlyReturn;
                 }
             }
+            if matches!(modal.action, GuiConfirmAction::EmptyTrash) && s.gui.recovery_trash_scanning
+            {
+                s.gui.confirm_modal = Some(modal);
+                return DispatchOutcome::EarlyReturn;
+            }
             if modal.requires_checkbox && !modal.danger_acknowledged {
                 s.gui.confirm_modal = Some(modal);
                 return DispatchOutcome::EarlyReturn;
+            }
+            if matches!(modal.action, GuiConfirmAction::EmptyTrash)
+                && modal.mode == Some(DeletionMode::DryRun)
+            {
+                s.gui.busy = true;
+                s.gui.status_message =
+                    tr(s.gui.active_lang(), "recovery.trash.emptying_in_progress").to_string();
+                s.spawn_command(
+                    TaskSlot::RecoveryEmptyTrash,
+                    CoreCommand::EmptyTrash { dry_run: true },
+                );
+                return DispatchOutcome::Handled;
             }
             let allow_nested_project_markers = s
                 .gui

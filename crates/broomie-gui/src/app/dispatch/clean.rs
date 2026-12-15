@@ -426,7 +426,7 @@ pub(crate) fn handle_request_clean_media_duplicates(gui: &mut GuiState) {
 
 pub(in crate::app) fn handle_request_clean_section(gui: &mut GuiState, section: GuiSection) {
     let mode = if section == GuiSection::DevCaches {
-        gui.dev_deletion_mode
+        gui.active_dev_deletion_mode()
     } else {
         gui.deletion_mode
     };
@@ -446,7 +446,13 @@ pub(in crate::app) fn handle_request_empty_trash(gui: &mut GuiState) {
         );
         return;
     }
-    if gui.recovery.loaded_once && gui.recovery.trash_items.is_empty() {
+    let needs_preflight = !gui.recovery.loaded_once || gui.recovery_trash_reload_needed;
+    let (item_count, total_bytes) = gui.os_trash_totals();
+    if !needs_preflight
+        && item_count == 0
+        && gui.post_clean_trash_pending_bytes == 0
+        && gui.recovery.trash_permission_notices.is_empty()
+    {
         let msg = tr(lang, "recovery.trash.empty_already").to_string();
         gui.status_message = msg.clone();
         gui.push_toast(
@@ -457,20 +463,66 @@ pub(in crate::app) fn handle_request_empty_trash(gui: &mut GuiState) {
         );
         return;
     }
-    let item_count = gui.recovery.trash_items.len();
-    let total_bytes = if item_count > 0 {
-        gui.recovery
-            .trash_items
-            .iter()
-            .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes))
-    } else {
-        gui.post_clean_trash_pending_bytes
-    };
-    gui.confirm_modal = Some(build_empty_trash_confirm_modal(
+    let effective_mode =
+        if gui.is_trash_capable_view() && gui.active_deletion_mode() == DeletionMode::DryRun {
+            DeletionMode::DryRun
+        } else {
+            DeletionMode::Permanent
+        };
+    if needs_preflight {
+        gui.recovery_trash_scanning = true;
+    }
+    let mut modal = build_empty_trash_confirm_modal(
         lang,
         item_count,
         total_bytes,
-    ));
+        gui.post_clean_trash_pending_bytes,
+        effective_mode,
+        needs_preflight,
+    );
+    if !needs_preflight && !gui.recovery.trash_permission_notices.is_empty() {
+        modal.message.push_str("\n\n");
+        modal.message.push_str(
+            &gui.recovery
+                .trash_permission_notices
+                .iter()
+                .map(|n| n.hint.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+    }
+    gui.confirm_modal = Some(modal);
+}
+
+pub(in crate::app) fn request_empty_trash_live(s: &mut RuneAppState) {
+    handle_request_empty_trash(&mut s.gui);
+    if s.gui.recovery_trash_scanning && !s.tasks.slots.contains_key(&TaskSlot::RecoveryMeta) {
+        let _ = s.try_spawn_scan_cmd(
+            TaskSlot::RecoveryMeta,
+            CoreCommand::ScanTrashAndAuditUndo,
+            true,
+        );
+    }
+}
+
+pub(in crate::app) fn maybe_refresh_trash_totals_bg(s: &mut RuneAppState) {
+    let needs_initial_trash_load =
+        !s.gui.recovery.loaded_once && s.gui.section_needs_refresh(GuiSection::Recovery);
+    if s.gui.is_trash_capable_view()
+        && (needs_initial_trash_load || s.gui.recovery_trash_reload_needed)
+        && !s.gui.recovery_trash_scanning
+        && !s.tasks.slots.contains_key(&TaskSlot::RecoveryMeta)
+    {
+        s.gui.recovery_trash_scanning = true;
+        if s.try_spawn_scan_cmd(
+            TaskSlot::RecoveryMeta,
+            CoreCommand::ScanTrashAndAuditUndo,
+            false,
+        ) != SpawnOutcome::Spawned
+        {
+            s.gui.recovery_trash_scanning = false;
+        }
+    }
 }
 
 pub(in crate::app) fn next_dry_run_toggle_mode(gui: &GuiState) -> DeletionMode {
@@ -770,7 +822,7 @@ pub(super) fn try_dispatch_headless(gui: &mut GuiState, action: GuiAction) -> Di
         }
         GuiAction::RequestCleanAiOrphans => {
             let items = gui.ai_model_orphan_clean_items();
-            let mode = gui.dev_deletion_mode;
+            let mode = gui.effective_dev_cache_deletion_mode();
             if items.is_empty() {
                 gui.status_message =
                     tr(gui.active_lang(), "gui_m.dispatch.no_ai_orphans").to_string();
@@ -789,7 +841,7 @@ pub(super) fn try_dispatch_headless(gui: &mut GuiState, action: GuiAction) -> Di
         }
         GuiAction::RequestCleanAgentStorage => {
             let items = gui.selected_agent_storage_clean_items();
-            let mode = gui.dev_deletion_mode;
+            let mode = gui.effective_dev_cache_deletion_mode();
             if items.is_empty() {
                 gui.status_message =
                     tr(gui.active_lang(), "gui_m.dispatch.no_agent_storage").to_string();
@@ -1559,7 +1611,7 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
         }
         GuiAction::RequestCleanAiOrphans => {
             let items = s.gui.ai_model_orphan_clean_items();
-            let mode = s.gui.dev_deletion_mode;
+            let mode = s.gui.effective_dev_cache_deletion_mode();
             if items.is_empty() {
                 s.gui.status_message =
                     tr(s.gui.active_lang(), "gui_m.dispatch.no_ai_orphans").to_string();
@@ -1588,7 +1640,7 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
         }
         GuiAction::RequestCleanAgentStorage => {
             let items = s.gui.selected_agent_storage_clean_items();
-            let mode = s.gui.dev_deletion_mode;
+            let mode = s.gui.effective_dev_cache_deletion_mode();
             if items.is_empty() {
                 let msg = "No agent storage entries selected".to_string();
                 s.gui.status_message = msg.clone();
@@ -2041,6 +2093,21 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                     expected_sha256: (!sha.is_empty()).then(|| sha.to_string()),
                 },
             );
+        }
+        GuiAction::SetDevCachesSubView(sv) => {
+            if sv == DevCachesSubView::Docker && s.gui.dev_infra.is_none() {
+                let _ = s.try_spawn_scan_cmd(TaskSlot::DevInfra, CoreCommand::ScanDevInfra, false);
+            }
+            maybe_refresh_trash_totals_bg(s);
+        }
+        GuiAction::OpenDevInfraFromDocker => {
+            if s.gui.dev_infra.is_none() {
+                let _ = s.try_spawn_scan_cmd(TaskSlot::DevInfra, CoreCommand::ScanDevInfra, false);
+            }
+            maybe_refresh_trash_totals_bg(s);
+        }
+        GuiAction::SetCleanerSubView(_) | GuiAction::SetAppsSubView(_) => {
+            maybe_refresh_trash_totals_bg(s);
         }
         other => return DispatchOutcome::Unhandled(other),
     }

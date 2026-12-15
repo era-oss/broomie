@@ -55,6 +55,7 @@ impl AppState {
                         self.remind_later_update_popup();
                     } else {
                         self.confirm_modal = None;
+                        self.docker_volume_confirm = None;
                         self.pending_confirm_elevated_permanent = false;
                         self.uninstall_review = None;
                         self.basket_risk_review = None;
@@ -128,7 +129,36 @@ impl AppState {
                         StatusLevel::Warning,
                         tr(self.language, "update.bg_pause_hint"),
                     );
+                } else if self
+                    .confirm_modal
+                    .as_ref()
+                    .is_some_and(|m| m.action == ConfirmAction::RecoveryEmptyTrash)
+                    && (self.empty_trash_confirm.scanning
+                        || (!self.empty_trash_confirm.dry_run
+                            && !self.empty_trash_confirm.acknowledged))
+                {
+                    let msg_key = if self.empty_trash_confirm.scanning {
+                        "recovery.trash.scanning_preflight"
+                    } else {
+                        "tui.modal.empty_trash_ack_required"
+                    };
+                    self.set_banner(StatusLevel::Warning, tr(self.language, msg_key));
+                } else if let Some(msg) = self.docker_volume_confirm.as_ref().and_then(|v| {
+                    if !v.acknowledged {
+                        Some(tr(self.language, "docker.tui_volume_ack_checkbox").to_string())
+                    } else if v.remaining_secs() > 0 {
+                        Some(tr_fmt(
+                            self.language,
+                            "docker.tui_countdown_wait",
+                            &[("secs", &v.remaining_secs().to_string())],
+                        ))
+                    } else {
+                        None
+                    }
+                }) {
+                    self.set_banner(StatusLevel::Warning, msg);
                 } else if let Some(modal) = self.confirm_modal.take() {
+                    self.docker_volume_confirm = None;
                     let allow_permanent_for_elevated =
                         std::mem::take(&mut self.pending_confirm_elevated_permanent);
                     match modal.action {
@@ -366,12 +396,15 @@ impl AppState {
                                 self.set_banner_only(StatusLevel::Warning, msg.clone());
                                 self.push_toast(StatusLevel::Warning, "recovery", msg);
                             } else {
+                                let dry_run = self.empty_trash_confirm.dry_run;
                                 let label =
                                     tr(self.language, "recovery.trash.emptying_in_progress")
                                         .to_string();
                                 self.start_busy(BusyOp::RecoveryEmptyTrash, Some(label));
-                                let cmd = CoreCommand::EmptyTrash { dry_run: false };
-                                self.pending_locksmith_command = Some(cmd.clone());
+                                let cmd = CoreCommand::EmptyTrash { dry_run };
+                                if !dry_run {
+                                    self.pending_locksmith_command = Some(cmd.clone());
+                                }
                                 effects.push(TuiEffect::DispatchCore(cmd));
                             }
                         }
@@ -531,7 +564,7 @@ impl AppState {
                             self.start_busy(BusyOp::Clean, Some(label));
                             effects.push(TuiEffect::DispatchCore(CoreCommand::CleanItems {
                                 items,
-                                mode: self.dev_deletion_mode,
+                                mode: self.effective_dev_cache_deletion_mode(),
                                 allow_active: false,
                             }));
                         }
@@ -919,6 +952,30 @@ impl AppState {
                                 pids,
                                 unit_names,
                                 dry_run: false,
+                            }));
+                        }
+                        ConfirmAction::QuitMonitorProcess {
+                            pid,
+                            name: _,
+                            force,
+                        } => {
+                            self.start_busy(
+                                BusyOp::QuitProcess,
+                                Some(
+                                    tr(
+                                        self.language,
+                                        if force {
+                                            "monitor.force_kill_btn"
+                                        } else {
+                                            "monitor.quit_btn"
+                                        },
+                                    )
+                                    .to_string(),
+                                ),
+                            );
+                            effects.push(TuiEffect::DispatchCore(CoreCommand::QuitProcess {
+                                pid,
+                                force,
                             }));
                         }
                         ConfirmAction::RunBatchSilentUninstall { items, dry_run } => {
@@ -1315,7 +1372,7 @@ impl AppState {
             }
             Action::CopyElevationCmd => {
                 if self.elevation_modal.is_none()
-                    && matches!(self.active_tab, TabId::AppsUpgrades | TabId::SystemSettings)
+                    && self.active_tab == TabId::Optimize
                     && self.tools_subview == ToolsSubView::Optimize
                 {
                     effects.extend(self.copy_selected_optimization());
@@ -1394,9 +1451,7 @@ impl AppState {
             }
             Action::OpenUpdateNotesFromModal => {
                 self.remind_later_update_popup();
-                self.active_tab = TabId::SystemSettings;
-                self.tools_subview = ToolsSubView::Update;
-                self.last_system_subview = ToolsSubView::Update;
+                self.active_tab = TabId::Update;
                 self.focus_pane = FocusPane::Master;
                 self.inspector_scroll = 0;
                 self.inspector_max_scroll = None;
@@ -1737,12 +1792,12 @@ impl AppState {
             }
             self.disk_include_readonly_mounts = false;
             if !self.tools_subview.visible_in(mode) {
-                if self.active_tab == TabId::AppsUpgrades {
+                if self.active_tab == TabId::Apps {
                     self.tools_subview = ToolsSubView::Apps;
                     self.last_apps_subview = ToolsSubView::Apps;
                 } else {
-                    self.tools_subview = ToolsSubView::Update;
-                    self.last_system_subview = ToolsSubView::Update;
+                    self.tools_subview = ToolsSubView::Optimize;
+                    self.last_optimize_subview = ToolsSubView::Optimize;
                 }
                 bounced.push(tr(self.language, "tui_m.bounce_tools"));
             }
@@ -1750,7 +1805,10 @@ impl AppState {
                 self.cleaner_deletion_mode = DeletionMode::Trash;
                 bounced.push(tr(self.language, "tui_m.mode_shred_short_plain"));
             }
-            if self.dev_deletion_mode == DeletionMode::Shred {
+            if matches!(
+                self.dev_deletion_mode,
+                DeletionMode::Shred | DeletionMode::Trash
+            ) {
                 self.dev_deletion_mode = DeletionMode::Permanent;
             }
         }
@@ -1790,7 +1848,7 @@ impl AppState {
         let mut effects = vec![TuiEffect::DispatchCore(CoreCommand::SaveConfig(
             self.config.clone(),
         ))];
-        if mode.is_power() && self.tools_subview == ToolsSubView::Settings {
+        if mode.is_power() && self.active_tab == TabId::Settings {
             effects.push(TuiEffect::DispatchCore(CoreCommand::ListDatasetStatuses));
         }
         effects

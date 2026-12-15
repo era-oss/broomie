@@ -24,7 +24,6 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use tokio::sync::mpsc;
-use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
 use crate::action::{Action, map_key_event, map_mouse_event};
@@ -89,6 +88,9 @@ pub fn render_app(frame: &mut Frame<'_>, state: &mut AppState) {
     );
 
     state.tab_bar_areas.clear();
+    state.brand_area = Rect::default();
+    state.logs_rail_area = Rect::default();
+    state.recovery_unlock_power_area = Rect::default();
     state.list_body_area = Rect::default();
     state.inspector_area = Rect::default();
     state.modal_popup_area = Rect::default();
@@ -198,11 +200,15 @@ fn render_active_tab(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         TabId::Dashboard => views::dashboard::render(frame, area, state),
         TabId::Cleaner => views::cleaner::render(frame, area, state),
         TabId::DevCaches => views::dev_caches::render(frame, area, state),
-        TabId::Disk | TabId::Dupes => views::disk::render(frame, area, state),
+        TabId::Disk => views::disk::render(frame, area, state),
+        TabId::Apps | TabId::Optimize => views::tools::render(frame, area, state),
         TabId::Recovery => views::recovery::render(frame, area, state),
         TabId::Monitor => views::monitor::render(frame, area, state),
         TabId::Agents => views::agents::render(frame, area, state),
-        TabId::AppsUpgrades | TabId::SystemSettings => views::tools::render(frame, area, state),
+        TabId::JunkRadar => views::junk_radar::render(frame, area, state),
+        TabId::Settings => views::tools::render_settings_tab(frame, area, state),
+        TabId::Update => views::update::render(frame, area, state),
+        TabId::About => views::about::render(frame, area, state),
     }
 }
 
@@ -693,6 +699,9 @@ pub(in crate::app::runtime) enum AsyncUiMsg {
 /// jobs, or toast/completion animations are active (unless `reduced_motion` suppresses spinner
 /// ticks), and relaxed (`750ms`) when completely idle or under reduced motion.
 pub fn tui_ui_tick_interval(state: &AppState) -> Duration {
+    if state.docker_volume_confirm_active() {
+        return FAST_UI_TICK;
+    }
     if state.effective_reduced_motion() {
         return IDLE_UI_TICK;
     }
@@ -808,8 +817,8 @@ pub async fn run_tui_with_language(
         spawn_daemon_jobs_poll_unconditional(&backend, &mut daemon_jobs_in_flight, &daemon_poll_tx);
     }
 
-    let mut resource_tick = tokio::time::interval(Duration::from_secs(2));
-    resource_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut next_resource_tick = tokio::time::Instant::now() + state.monitor_cadence.duration();
+    let mut last_resource_cadence = state.monitor_cadence;
     let mut next_ui_tick = tokio::time::Instant::now() + tui_ui_tick_interval(&state);
     let mut next_daemon_poll = tokio::time::Instant::now() + DAEMON_JOBS_POLL_INTERVAL;
 
@@ -1430,6 +1439,13 @@ pub async fn run_tui_with_language(
         if next_ui_tick > desired_tick {
             next_ui_tick = desired_tick;
         }
+        if last_resource_cadence != state.monitor_cadence {
+            last_resource_cadence = state.monitor_cadence;
+            let desired_res = tokio::time::Instant::now() + state.monitor_cadence.duration();
+            if next_resource_tick > desired_res {
+                next_resource_tick = desired_res;
+            }
+        }
         let daemon_poll_due = !daemon_jobs_in_flight
             && should_poll_daemon_jobs(&state)
             && backend.daemon_control().is_some();
@@ -1837,8 +1853,41 @@ pub async fn run_tui_with_language(
                 state.apply_clipboard_result(&clip_res.cmd, clip_res.result);
                 needs_redraw = true;
             }
-            _ = resource_tick.tick() => {
-                tracker.spawn(backend.clone(), CoreCommand::SampleResources, core_tx.clone());
+            _ = tokio::time::sleep_until(next_resource_tick) => {
+                let cadence_dur = if state.active_tab == TabId::Monitor {
+                    state.monitor_cadence.duration()
+                } else {
+                    Duration::from_secs(5)
+                };
+                next_resource_tick = tokio::time::Instant::now() + cadence_dur;
+                if state.active_tab == TabId::Monitor {
+                    if !state.monitor_paused {
+                        tracker.spawn(backend.clone(), CoreCommand::SampleResources, core_tx.clone());
+                        if state.monitor_subview == crate::app::MonitorSubView::Network {
+                            tracker.spawn(
+                                backend.clone(),
+                                CoreCommand::SampleProcessNetwork { top: 10 },
+                                core_tx.clone(),
+                            );
+                        }
+                        if state.monitor_subview == crate::app::MonitorSubView::Processes
+                            && state.process_inspector_open
+                            && let Some(pid) = state.selected_process_pid
+                        {
+                            tracker.spawn(
+                                backend.clone(),
+                                CoreCommand::InspectProcessDetail { pid },
+                                core_tx.clone(),
+                            );
+                        }
+                    }
+                } else if state.active_tab == TabId::Dashboard {
+                    tracker.spawn(
+                        backend.clone(),
+                        CoreCommand::SampleResourcesLite,
+                        core_tx.clone(),
+                    );
+                }
             }
             _ = tokio::time::sleep_until(next_daemon_poll), if daemon_poll_due => {
                 maybe_spawn_daemon_jobs_poll(
@@ -1885,6 +1934,13 @@ pub async fn run_tui_with_language(
     }
     guard.restore();
     drop(clipboard_worker);
+    drop(
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::task::spawn_blocking(broomie_core::flush_pending_staging_drains),
+        )
+        .await,
+    );
     if let Some(applied) = state.pending_restart_after_update.take() {
         execute_tui_post_quit_restart(&backend, &applied).await?;
     }

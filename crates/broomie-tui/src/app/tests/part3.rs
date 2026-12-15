@@ -29,9 +29,9 @@ fn tui03_tui04_keybindings_and_footer_hints_match_actions() {
     let mock = MockCoreBackend::new();
     let mut state = AppState::new(mock.profile(), mock.config(), mock.paths(), None);
 
-    // Monitor -> NetworkIntel advertised hints map to real actions
+    // Monitor -> Network advertised hints map to real actions
     state.active_tab = TabId::Monitor;
-    state.monitor_subview = MonitorSubView::NetworkIntel;
+    state.monitor_subview = MonitorSubView::Network;
     let net_hints = footer_hints_for_state(&state);
     assert!(net_hints.iter().any(|(k, _)| *k == "W"));
     assert!(net_hints.iter().any(|(k, _)| *k == "B"));
@@ -58,8 +58,8 @@ fn tui03_tui04_keybindings_and_footer_hints_match_actions() {
         Action::PromptExportNetworkPcap
     );
 
-    // Monitor -> TriggersLocks advertised hints + ProBalance/Lock bindings
-    state.monitor_subview = MonitorSubView::TriggersLocks;
+    // Monitor -> Automation advertised hints + ProBalance/Lock bindings
+    state.monitor_subview = MonitorSubView::Automation;
     let trig_hints = footer_hints_for_state(&state);
     assert!(trig_hints.iter().any(|(k, _)| *k == "F"));
     assert!(trig_hints.iter().any(|(k, _)| *k == "u"));
@@ -94,7 +94,7 @@ fn tui03_tui04_keybindings_and_footer_hints_match_actions() {
     );
 
     // Apps -> Q/C/z/Z & ClearBatchUninstallQueue
-    state.active_tab = TabId::AppsUpgrades;
+    state.active_tab = TabId::Apps;
     state.tools_subview = ToolsSubView::Apps;
     assert_eq!(
         map_key_event(
@@ -922,7 +922,7 @@ fn fix_tui_review_p2_bundle_verify_update_card_wsl_and_mode_gating() {
         mock.profile(),
         mock.config(),
         mock.paths(),
-        Some(TabId::SystemSettings),
+        Some(TabId::Settings),
     );
 
     // P2 #5: VerifyMachineBundlePath stores real user-submitted path in last_bundle_verify.
@@ -987,8 +987,7 @@ fn fix_tui_review_p2_bundle_verify_update_card_wsl_and_mode_gating() {
         method: UpdateMethod::ExternalPackageManager,
         ..UpdateApplyResult::default()
     });
-    state.active_tab = TabId::SystemSettings;
-    state.tools_subview = ToolsSubView::Update;
+    state.active_tab = TabId::Update;
     let upd_out = render_text(&mut state);
     assert!(
         upd_out.contains("broomie-gui-v0.15.0-aarch64-apple-darwin.dmg"),
@@ -1906,17 +1905,17 @@ fn m4_wave4c_forecast_pools_fleet_space_lens_nix_en_and_vi() {
     for lang in [Language::En, Language::Vi] {
         state.language = lang;
 
-        // Monitor -> Sensors (Forecast + Pool Care + Fleet)
+        // Monitor -> Hardware (Forecast + Pool Care + Fleet)
         state.active_tab = TabId::Monitor;
-        state.monitor_subview = MonitorSubView::Sensors;
+        state.monitor_subview = MonitorSubView::Hardware;
         let sensors_out = render_text_sized(&mut state, 140, 120);
         assert!(sensors_out.contains("/var/log/journal"));
         assert!(sensors_out.contains("tank"));
         assert!(sensors_out.contains("nas-01"));
         assert!(sensors_out.contains("edge-02"));
 
-        // Monitor -> TriggersLocks (DiskDaysRemaining localized label)
-        state.monitor_subview = MonitorSubView::TriggersLocks;
+        // Monitor -> Automation (DiskDaysRemaining localized label)
+        state.monitor_subview = MonitorSubView::Automation;
         let trig_out = render_text_sized(&mut state, 140, 40);
         assert!(trig_out.contains("Low ETA"));
         assert!(trig_out.contains(tr(lang, "tui_m.triggers.disk_days_remaining")));

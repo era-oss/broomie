@@ -46,6 +46,7 @@ fn rich_gui_state(lang: Language) -> GuiState {
                 mem_bytes: 2_100_000_000,
                 disk_write_bytes_per_sec: 0.0,
                 energy_impact_score: None,
+                ..Default::default()
             },
             TopProcessEntry {
                 pid: 4102,
@@ -54,12 +55,15 @@ fn rich_gui_state(lang: Language) -> GuiState {
                 mem_bytes: 950_000_000,
                 disk_write_bytes_per_sec: 0.0,
                 energy_impact_score: None,
+                ..Default::default()
             },
         ],
         cpu_temp_celsius: Some(61.5),
         gpu_temp_celsius: Some(54.0),
         gpu_usage_percent: Some(12.0),
         process_energy: Vec::new(),
+        memory_composition: None,
+        cpu_core_clusters: Vec::new(),
     });
     state.cpu_history.extend([25.0, 31.0, 37.0, 42.5]);
     state.mem_history.extend([48.0, 49.0, 50.0, 50.0]);

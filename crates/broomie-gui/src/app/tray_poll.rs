@@ -21,16 +21,73 @@ use super::tasks::{
 use crate::state::{
     AppsSubView, DevCachesSubView, DiskSubView, DupesMode, FilePickTarget, FolderPickTarget,
     GUI_LIST_PAGE_SIZE, GuiAction, GuiListKind, GuiSection, GuiState, GuiToastLevel,
-    RecoverySubTab, SpaceLensViewMode, format_tray_menu_summary, format_tray_tooltip, now_epoch_ms,
+    MonitorSubView, RecoverySubTab, SpaceLensViewMode, format_tray_menu_summary,
+    format_tray_tooltip, now_epoch_ms,
 };
 use crate::widgets::GuiHost;
 
 const EMBEDDED_TRAY_PNG: &[u8] = include_bytes!("../../../../assets/icons/broomie-128.png");
 pub const DATASET_PACK_EXTENSIONS: &[&str] = &["mmdb", "ini", "toml", "bin"];
 pub(super) const LIVE_POLL_INTERVAL: Duration = Duration::from_secs(2);
-pub(super) const TRAY_POLL_INTERVAL: Duration = Duration::from_secs(15);
+pub(super) const DASHBOARD_POLL_INTERVAL: Duration = Duration::from_secs(5);
+pub(super) const AGENTS_ACTIVE_POLL_INTERVAL: Duration = Duration::from_secs(5);
+pub(super) const AGENTS_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(10);
+pub(super) const TRAY_POLL_INTERVAL: Duration = Duration::from_secs(60);
+pub(super) const TRAY_ANALYTICS_INTERVAL: Duration = Duration::from_secs(600);
 const JOBS_DRAWER_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const JOBS_DRAWER_TICK_INTERVAL: Duration = Duration::from_secs(1);
+
+pub(crate) fn live_section_poll_interval(gui: &GuiState) -> Duration {
+    match gui.section {
+        GuiSection::Dashboard => DASHBOARD_POLL_INTERVAL,
+        GuiSection::Monitor => gui.monitor_cadence.duration(),
+        GuiSection::Agents => {
+            let has_active_agents = gui.agents.as_ref().is_some_and(|a| a.active_count > 0);
+            if has_active_agents {
+                AGENTS_ACTIVE_POLL_INTERVAL
+            } else {
+                AGENTS_IDLE_POLL_INTERVAL
+            }
+        }
+        _ => LIVE_POLL_INTERVAL,
+    }
+}
+
+pub(crate) fn live_section_poll_commands(gui: &GuiState) -> Vec<CoreCommand> {
+    match gui.section {
+        GuiSection::Dashboard => vec![CoreCommand::SampleResourcesLite],
+        GuiSection::Monitor => {
+            let mut cmds = vec![CoreCommand::SampleResources];
+            if gui.monitor_subview == MonitorSubView::Network {
+                cmds.push(CoreCommand::SampleProcessNetwork { top: 10 });
+            }
+            cmds
+        }
+        GuiSection::Agents => vec![CoreCommand::ScanAgents],
+        _ => vec![CoreCommand::SampleResourcesLite],
+    }
+}
+
+pub(crate) fn should_fetch_tray_analytics(gui: &GuiState, now: Instant) -> bool {
+    gui.space_reclaimed_analytics.is_none()
+        || gui.tray_analytics_dirty
+        || gui
+            .last_space_reclaimed_fetch
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= TRAY_ANALYTICS_INTERVAL)
+}
+
+pub(crate) fn hidden_tray_poll_commands(include_analytics: bool) -> Vec<CoreCommand> {
+    let mut cmds = vec![
+        CoreCommand::SampleResourcesLite,
+        CoreCommand::EvaluateSmartCareContext {
+            policy_override: None,
+        },
+    ];
+    if include_analytics {
+        cmds.push(CoreCommand::GetSpaceReclaimedAnalytics { days: 30 });
+    }
+    cmds
+}
 
 /// Returns `true` when `err` indicates the shared daemon IPC connection closed or broke.
 pub(crate) fn is_daemon_ipc_disconnect_error(err: &BroomieError) -> bool {
@@ -225,6 +282,30 @@ impl GuiHost for RuneAppState {
 }
 
 impl RuneAppState {
+    pub(super) fn cleanup_for_quit(&mut self) {
+        self.gui.clear_session_elevation_password();
+        self.gui.widgets.clear_password();
+        self.tray_overlays.close_all(&mut self.gui);
+        self.tray = None;
+        self.last_tray_fingerprint = None;
+    }
+
+    pub(super) fn restore_window_on_reopen(
+        &mut self,
+        has_visible_windows: bool,
+        tx: &mut Tx,
+    ) -> bool {
+        self.tray_overlays.hide_popover(&mut self.gui);
+        if !has_visible_windows || !self.window_visible {
+            self.app_handle.open();
+            self.app_handle.focus();
+            self.window_visible = true;
+            self.sync_tray_menu();
+            tx.wake_after(live_section_poll_interval(&self.gui));
+        }
+        false
+    }
+
     pub(super) fn sync_task_state(&mut self) {
         self.tasks.set_lang(self.gui.active_lang());
         sync_task_state(&mut self.gui, &self.tasks);
@@ -454,6 +535,21 @@ impl RuneAppState {
                     false,
                 );
             }
+            DevCachesSubView::Docker => {
+                let _ = self.try_spawn_scan_cmd(
+                    TaskSlot::DevScan,
+                    CoreCommand::ScanCleaners {
+                        profile: ScanProfile::Dev,
+                        filter: None,
+                        idle_days_override: Some(self.gui.dev_idle_days),
+                        include_recent_projects: self.gui.dev_include_recent,
+                        sweep_days: self.gui.dev_sweep_days.days(),
+                    },
+                    false,
+                );
+                let _ =
+                    self.try_spawn_scan_cmd(TaskSlot::DevInfra, CoreCommand::ScanDevInfra, false);
+            }
             DevCachesSubView::AiModels => {
                 let _ = self.try_spawn_scan_cmd(
                     TaskSlot::DevAiModels,
@@ -642,11 +738,7 @@ impl RuneAppState {
                         dispatch_live(self, tx, GuiAction::Navigate(GuiSection::Update));
                     }
                     "quit" => {
-                        self.gui.clear_session_elevation_password();
-                        self.gui.widgets.clear_password();
-                        self.tray_overlays.close_all(&mut self.gui);
-                        self.tray = None;
-                        self.last_tray_fingerprint = None;
+                        self.cleanup_for_quit();
                         tx.quit();
                     }
                     _ => {}
@@ -1112,25 +1204,31 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
         GuiSection::Dashboard | GuiSection::Monitor | GuiSection::Agents
     );
     if s.window_visible && s.gui.monitor_live && is_live_section {
-        if now.duration_since(s.last_live_poll) >= LIVE_POLL_INTERVAL {
+        let poll_interval = live_section_poll_interval(&s.gui);
+        if now.duration_since(s.last_live_poll) >= poll_interval {
             s.last_live_poll = now;
-            let cmds = match s.gui.section {
-                GuiSection::Monitor => vec![
-                    CoreCommand::SampleResources,
-                    CoreCommand::SampleProcessNetwork { top: 10 },
-                ],
-                GuiSection::Agents => vec![CoreCommand::ScanAgents],
-                _ => vec![CoreCommand::SampleResources],
-            };
+            let cmds = live_section_poll_commands(&s.gui);
             let _ = s.tasks.try_spawn_commands(
                 TaskSlot::MonitorTick,
                 cmds,
                 SpawnPolicy::IgnoreIfRunning,
                 &[],
             );
+            if s.gui.section == GuiSection::Monitor
+                && s.gui.monitor_subview == MonitorSubView::Processes
+                && s.gui.widgets.inspector_pane.is_open()
+                && let Some(pid) = s.gui.selected_process_pid
+            {
+                let _ = s.tasks.try_spawn_commands(
+                    TaskSlot::MonitorProcessInspect,
+                    vec![CoreCommand::InspectProcessDetail { pid }],
+                    SpawnPolicy::IgnoreIfRunning,
+                    &[],
+                );
+            }
             s.sync_task_state();
         }
-        tx.wake_after(LIVE_POLL_INTERVAL);
+        tx.wake_after(poll_interval);
     } else if s.gui.tray_popover_open || s.gui.config.tray_floating_widget_enabled {
         if now.duration_since(s.last_live_poll) >= LIVE_POLL_INTERVAL {
             s.last_live_poll = now;
@@ -1146,18 +1244,30 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
     } else if !s.window_visible && s.tray.is_some() {
         if now.duration_since(s.last_tray_poll) >= TRAY_POLL_INTERVAL {
             s.last_tray_poll = now;
+            let include_analytics = should_fetch_tray_analytics(&s.gui, now);
+            let cmds = hidden_tray_poll_commands(include_analytics);
+            if include_analytics {
+                s.gui.last_space_reclaimed_fetch = Some(now);
+                s.gui.tray_analytics_dirty = false;
+            }
             let _ = s.tasks.try_spawn_commands(
                 TaskSlot::MonitorTick,
-                vec![
-                    CoreCommand::SampleResources,
-                    CoreCommand::GetSpaceReclaimedAnalytics { days: 30 },
-                    CoreCommand::EvaluateSmartCareContext {
-                        policy_override: None,
-                    },
-                ],
+                cmds,
                 SpawnPolicy::IgnoreIfRunning,
                 &[],
             );
+            if s.gui.section == GuiSection::Monitor
+                && s.gui.monitor_subview == MonitorSubView::Processes
+                && s.gui.widgets.inspector_pane.is_open()
+                && let Some(pid) = s.gui.selected_process_pid
+            {
+                let _ = s.tasks.try_spawn_commands(
+                    TaskSlot::MonitorProcessInspect,
+                    vec![CoreCommand::InspectProcessDetail { pid }],
+                    SpawnPolicy::IgnoreIfRunning,
+                    &[],
+                );
+            }
             s.sync_task_state();
         }
         tx.wake_after(TRAY_POLL_INTERVAL);
@@ -1165,7 +1275,9 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
 
     changed |= s.maybe_spawn_automatic_update_check(now);
 
-    s.tray_overlays.sync_from_gui(&s.gui);
+    if s.tray_overlays.should_sync_in_poll(&s.gui) {
+        s.tray_overlays.sync_from_gui(&s.gui);
+    }
 
     let res_fp = s.gui.resources_fingerprint();
     if res_fp != s.gui.last_resources_fp {

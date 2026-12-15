@@ -81,6 +81,18 @@ fn is_safe_pkg_token(s: &str) -> bool {
         })
 }
 
+/// Validates a Docker `--context` identifier against strict character and path rules.
+pub fn is_valid_docker_context_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with(['-', '.', '_'])
+        && !name.contains("..")
+        && !has_unsafe_control_or_nul(name)
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
 fn is_valid_cln01_windows_powershell_script(script: &str) -> bool {
     const EXACT_CLEAR_FN: &str = "$rp=[System.IO.FileAttributes]::ReparsePoint;$ro=[System.IO.FileAttributes]::ReadOnly;\
 $grantAcl={param([string]$ip) & icacls $ip /setowner '*S-1-5-32-544' /L /C /Q | Out-Null; & icacls $ip /grant '*S-1-5-32-544:(F)' /L /C /Q | Out-Null};\
@@ -674,26 +686,61 @@ pub(super) fn validate_allowlisted_cli_command(
                 })
             }
         }
-        "docker" | "podman" | "nerdctl" => {
-            let valid_prune = matches!(
+        "container" => {
+            if matches!(
                 arg_refs.as_slice(),
-                [
-                    "system" | "builder" | "image" | "container" | "volume",
-                    "prune",
-                    "-f"
-                ] | [
-                    "system" | "builder" | "image" | "container" | "volume",
-                    "prune",
-                    "-a",
-                    "-f"
-                ]
-            );
-            let valid_buildx = stem == "docker"
-                && arg_refs.len() >= 4
-                && arg_refs[0] == "buildx"
-                && arg_refs[1] == "rm"
-                && arg_refs[2] == "-f"
-                && arg_refs[3..].iter().all(|b| {
+                ["prune"]
+                    | ["image", "prune"]
+                    | ["image", "prune", "--all"]
+                    | ["image", "prune", "-a"]
+                    | ["volume", "prune"]
+            ) {
+                Ok(())
+            } else {
+                Err(SafetyError::InvalidPath {
+                    path: item.path.clone(),
+                    reason: format!("unsupported container args: {}", args.join(" ")),
+                })
+            }
+        }
+        "docker" | "podman" | "nerdctl" | "finch" => {
+            let (context_valid, effective_args): (bool, &[&str]) =
+                if stem == "docker" && arg_refs.first() == Some(&"--context") {
+                    match arg_refs.as_slice() {
+                        ["--context", ctx_name, rest @ ..] => {
+                            (is_valid_docker_context_name(ctx_name), rest)
+                        }
+                        _ => (false, &[]),
+                    }
+                } else {
+                    (true, arg_refs.as_slice())
+                };
+            let valid_prune = context_valid
+                && matches!(
+                    effective_args,
+                    [
+                        "system" | "builder" | "image" | "container" | "volume" | "network",
+                        "prune",
+                        "-f" | "--force"
+                    ] | [
+                        "system" | "builder" | "image" | "container" | "volume" | "network",
+                        "prune",
+                        "-a" | "--all",
+                        "-f" | "--force"
+                    ] | [
+                        "system" | "builder" | "image" | "container" | "volume" | "network",
+                        "prune",
+                        "-f" | "--force",
+                        "-a" | "--all"
+                    ]
+                );
+            let valid_buildx = context_valid
+                && stem == "docker"
+                && effective_args.len() >= 4
+                && effective_args[0] == "buildx"
+                && effective_args[1] == "rm"
+                && effective_args[2] == "-f"
+                && effective_args[3..].iter().all(|b| {
                     !b.is_empty()
                         && !b.starts_with('-')
                         && b.chars()
@@ -1041,10 +1088,16 @@ fn is_virtual_container_path(program: &str, path: &Path) -> bool {
     let is_container_cli = bin.eq_ignore_ascii_case("docker")
         || bin.eq_ignore_ascii_case("docker.exe")
         || bin.eq_ignore_ascii_case("podman")
-        || bin.eq_ignore_ascii_case("podman.exe");
+        || bin.eq_ignore_ascii_case("podman.exe")
+        || bin.eq_ignore_ascii_case("nerdctl")
+        || bin.eq_ignore_ascii_case("nerdctl.exe")
+        || bin.eq_ignore_ascii_case("finch")
+        || bin.eq_ignore_ascii_case("finch.exe")
+        || bin.eq_ignore_ascii_case("container");
     is_container_cli
         || path == Path::new("/var/lib/docker")
         || path == Path::new("/var/lib/containers")
+        || path == Path::new("/var/lib/containerd")
 }
 
 pub(super) fn parse_reclaimed_bytes_from_cli_stdout(stdout: &str) -> Option<u64> {
@@ -1476,29 +1529,34 @@ impl SafetyGuard {
 
         let fallback_res = match mode {
             DeletionMode::Trash => self
-                .safe_trash_target_with_policy(
+                .safe_trash_target_with_policy_inner(
                     &item.path,
                     item.allowed_root.as_deref(),
                     policy,
                     active_swaps,
+                    true,
                 )
                 .map(|()| "Trashed".to_string()),
             DeletionMode::Permanent => self
-                .safe_remove_target_with_policy(
+                .safe_remove_target_with_policy_inner(
                     &item.path,
                     item.allowed_root.as_deref(),
                     false,
                     policy,
                     active_swaps,
+                    true,
+                    StagingPolicy::SyncOnly,
                 )
                 .map(|()| "Deleted".to_string()),
             DeletionMode::Shred => self
-                .safe_remove_target_with_policy(
+                .safe_remove_target_with_policy_inner(
                     &item.path,
                     item.allowed_root.as_deref(),
                     true,
                     policy,
                     active_swaps,
+                    true,
+                    StagingPolicy::SyncOnly,
                 )
                 .map(|()| "Deleted".to_string()),
             DeletionMode::DryRun => unreachable!("DryRun returns before executing CleanMethod"),
@@ -1731,32 +1789,32 @@ pub(super) fn terminate_child(child: &mut std::process::Child) {
 type CachedProcessSnapshot = (Vec<ProcessInfo>, HashSet<u32>);
 
 pub(super) struct BatchProcessSnapshot {
-    snapshot: Option<Result<CachedProcessSnapshot, String>>,
+    snapshot: std::sync::OnceLock<Result<CachedProcessSnapshot, String>>,
 }
 
 impl BatchProcessSnapshot {
     pub(super) fn new() -> Self {
-        Self { snapshot: None }
+        Self {
+            snapshot: std::sync::OnceLock::new(),
+        }
     }
 
     pub(super) fn get_or_probe_procs(
-        &mut self,
+        &self,
         inspector: &dyn ProcessInspector,
     ) -> Result<(&[ProcessInfo], &HashSet<u32>), &str> {
-        if self.snapshot.is_none() {
-            let probed = inspector
+        let res = self.snapshot.get_or_init(|| {
+            inspector
                 .list_processes_light()
                 .map(|procs| {
                     let pids: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
                     (procs, pids)
                 })
-                .map_err(|err| err.to_string());
-            self.snapshot = Some(probed);
-        }
-        match self.snapshot.as_ref() {
-            Some(Ok((procs, pids))) => Ok((procs.as_slice(), pids)),
-            Some(Err(reason)) => Err(reason.as_str()),
-            None => unreachable!("initialized above"),
+                .map_err(|err| err.to_string())
+        });
+        match res {
+            Ok((procs, pids)) => Ok((procs.as_slice(), pids)),
+            Err(reason) => Err(reason.as_str()),
         }
     }
 }
@@ -1826,6 +1884,13 @@ pub(super) fn append_operations_log(path: &Path, audits: &[AuditRecord]) {
             tracing::warn!(?path, %err, "failed writing audit line to operations.log");
             break;
         }
+    }
+}
+
+impl SafetyGuard {
+    /// Appends safety-audited operation records to `operations.log` in the state directory.
+    pub(crate) fn record_operations_log(&self, audits: &[AuditRecord]) {
+        append_operations_log(&self.paths.state_dir.join("operations.log"), audits);
     }
 }
 

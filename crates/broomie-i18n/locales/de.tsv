@@ -6,7 +6,6 @@ tab.disk	Datenträger
 tab.monitor	Monitor
 tab.agents	Agenten
 tab.junk_radar	Junk-Radar
-tab.tools	Werkzeuge
 tab.recovery	Wiederherstellung
 tab.logs	Protokolle
 tab.update	Update
@@ -68,7 +67,6 @@ key.apply	Anwenden
 key.copy	Kopieren
 key.bars_tree	Balken/Baum
 key.media_mode	Medien/Exakt
-key.hw_net	HW/Netz
 key.procs	Prozesse
 key.sentinel	Sentinel
 palette.scan_smart	Smart-Cleaner-Scan ausführen
@@ -90,14 +88,14 @@ palette.radar_timer_install	Junk-Radar-Hintergrund-Timer installieren
 palette.radar_timer_uninstall	Junk-Radar-Hintergrund-Timer deinstallieren
 palette.config_save	Konfiguration speichern
 palette.ui_theme	Farbdesign wechseln
-palette.ui_lang	Sprache wechseln (EN / VI)
+palette.ui_lang	Sprache wechseln
 palette.ui_icons	Symbolsatz wechseln (NerdFont / Unicode / ASCII)
 palette.ui_focus	Fokus zwischen Liste und Detailansicht wechseln
 palette.ui_help	Hilfe-Overlay umschalten
 palette.sentinel_toggle	Sentinel-Überwachung umschalten (Opt-in)
 palette.autostart_toggle	Systemstart umschalten
 palette.cycle_theme	Farbdesign wechseln
-palette.toggle_lang	Sprache umschalten (EN / VI)
+palette.toggle_lang	Sprache umschalten
 help.nav_cycle	  Tab / Shift+Tab  Nächster / Vorheriger Tab
 help.nav_move	  j / k / Up / Dn  Auswahl bewegen (oder Details scrollen, wenn fokussiert)
 help.nav_subview	  h / l / Lt / Rt  Unteransicht wechseln oder Baumknoten auf-/zuklappen
@@ -158,8 +156,7 @@ help.tab_dashboard	  j/k / Enter / s  Schnellaktion wählen / Ausführen / Schne
 help.tab_monitor	  o / j/k / r / /  Sortieren (CPU/RAM/PID) / Scrollen / Aktualisieren / Filtern  [w] HW/Netz (<100w)
 help.tab_agents	  x/X/z/R  Sanft/Baum/Eltern/Waisen  [h/l] Einklappen  [w] Details
 help.tab_radar	  n / i / u / h/l  Schnappschuss / Timer ein / Timer aus / Unteransicht  [w] Details
-help.tab_tools	  h/l / Enter / W / S  Unteransicht / Ausführen / Sentinel / Konfig speichern  [w] Details
-help.tab_update	  Enter / u / r / y  Update anwenden / Aktualisieren (12h Cache) / URL kopieren
+help.tab_update	  Enter/u / r / c / A / X  Anwenden / Aktualisieren / Kanal / Auto / Zurücksetzen  [y] URL
 status.ready	Bereit
 status.scanning	Scanne...
 status.cleaning	Bereinige...
@@ -358,13 +355,7 @@ ui_mode.toast_auto_promoted_detail	Zum Öffnen von {target} in den Power-Modus g
 ui_mode.settings_summary_standard	Aktiver Umfang: Kernbereinigung · Speicherlupe (Treemap & Sunburst) · Papierkorb/Tresor/Schnappschüsse · Systemzustand
 ui_mode.settings_summary_power	Im Power-Modus freigeschaltet: +2 Einstellungs-Tabs (Datasets, System-Helfer) · +3 Forensik-Wiederherstellungs-Tabs · Schreddern & Freien Speicher überschreiben · Miller/Flach/Hooks/Btrfs · Locksmith/ECMP/Prometheus · ProBalance & Flight Recorder
 ui_mode.power_workbench_title	Power-Werkbank
-tab.dupes	Duplikate
-tab.short.dupes	Duplikate
 tab.short.recovery	Wiederh.
-tab.apps_upgrades	Apps & Upgrades
-tab.short.apps_upgrades	Apps
-tab.system_settings	System & Einstellungen
-tab.short.system_settings	System
 tab.logs_jobs	Protokolle & Jobs
 tab.short.logs_jobs	Protokolle
 overlay.logs_jobs.title	Fehlerprotokolle & Hintergrundjobs ([L] / F9)
@@ -1522,7 +1513,7 @@ recovery.trash.empty	Keine wiederherstellbaren Elemente im Papierkorb.
 recovery.trash.empty_btn	Papierkorb leeren
 recovery.trash.empty_btn_danger	Papierkorb dauerhaft leeren
 recovery.trash.empty_confirm_title	OS-Papierkorb leeren?
-recovery.trash.empty_danger_warning	GEFAHR: Das Leeren des OS-Papierkorbs vernichtet alle darin befindlichen Elemente dauerhaft und kann nicht rückgängig gemacht werden!
+recovery.trash.empty_danger_warning	GEFAHR: ALLE Dateien im OS-Papierkorb – einschließlich außerhalb von Broomie gelöschter Elemente – werden dauerhaft vernichtet und können nicht wiederhergestellt werden!
 recovery.trash.empty_confirm_checkbox	Ich verstehe, dass Elemente im OS-Papierkorb dauerhaft gelöscht werden
 recovery.trash.empty_already	OS-Papierkorb ist bereits leer.
 recovery.trash.emptying_in_progress	Leere OS-Papierkorb...
@@ -1754,7 +1745,6 @@ tools.settings	Einstellungen & Vorgaben
 tools.sub_apps	Apps & Reste
 tools.sub_startup	Autostart
 tools.sub_optimize	Optimieren
-tools.sub_settings	Einstellungen
 tools.optimize_title	Systemoptimierungen
 tools.optimize_inspector	Optimierungs-Inspektor
 tools.optimize_empty	Noch kein Optimierungsscan ausgeführt. Drücke [s] zum Scannen.
@@ -1872,7 +1862,7 @@ update.fresh_badge	Live geprüft
 update.cooldown_notice	Innerhalb der letzten 12 Stunden bereits geprüft — zeige zwischengespeichertes Ergebnis. Klicke auf „Nach Updates suchen“ für Live-Abruf.
 update.release_notes	Versionshinweise
 update.sha256_verified_note	Mit SHA-256-Prüfsumme verifiziert, atomare Installation mit automatischem Rollback bei Fehler, anschließend Neustart.
-update.open_tab_hint	[0] für Update drücken
+update.open_tab_hint	Update über Seitenleiste oder [Ctrl+P] öffnen
 update.apply_confirm_title	Broomie aktualisieren
 update.force_confirm_title	Erzwungenes Update bestätigen
 update.apply_btn	Jetzt aktualisieren
@@ -2487,18 +2477,9 @@ tui.dev.links	Links
 tui.disk.large	Groß
 tui.radar.ack	Bestätigt
 tui.radar.new	Neu
-tui.monitor.bandwidth	Bandbreite
 tui.monitor.sensors	Sensoren
 tui.recovery.deep_scan	Tiefenscan
 tui.recovery.imaging	Imaging
-tui.recovery.ladder	Stufen: 
-tui.recovery.safety	 Sicherheit: 
-tui.recovery.1_trash	1 Papierkorb
-tui.recovery.2_vault	2 Tresor
-tui.recovery.3_snap	3 Schnappsch.
-tui.recovery.4_scan	4 Scan
-tui.recovery.3_snapshots	3 Schnappschüsse
-tui.recovery.4_deep_scan	4 Tiefenscan
 tui.recovery.restore_dest	Wiederherstellungsziel: 
 tui.recovery.provider	Anbieter: 
 tui.recovery.root	Wurzel: 
@@ -2621,7 +2602,6 @@ tui.agents.mcp_summary_crit_high	Krit:{crit} Hoch:{high}
 tui.agents.mcp_summary_rest	 · Mit:{med} Niedr:{low} · {servers} Server · {skills} Skills
 tui.ui_mode.badge_std	STD
 tui.ui_mode.badge_pwr	PWR
-tui.recovery.unlock_power_hint	[F8] für Power-Modus drücken, um Tiefenscan, Laufwerks-Imaging & Quarantäne freizuschalten.
 tui.recovery.virtual_tree_badge	[v] Baum
 tui.recovery.flat_list_badge	[v] Liste
 tui.update.restart_pill	✓ Neustart v{ver}
@@ -2671,7 +2651,7 @@ tui_m.help_jobs_overlay	  [j/k] Jobs navigieren  [x] Job abbrechen  [X] Daemon b
 tui_m.help_tab_disk	  [Enter/Bksp] Öffnen  [a/B/X] Korb vormerken/bereinigen/leeren  [b/c] Balken/Farbe  [h/l] Unteransicht (Baum/Groß/Korb/Erkenntnisse)
 tui_m.help_tab_dupes	  [m] Medien/Exakt  [Space/c] Auswählen/Papierkorb  [f/H] Reflink/Hardlink  [w] Defekte & Erweiterungs-Hygiene
 tui_m.help_tab_recovery	  [ / ] Unteransicht  [u] 1-Klick-Rückgängig  [E] Papierkorb leeren  [Space/c] Auswählen/Exportieren  [s/m/p] Scannen/Modus/Vorschau
-tui_m.help_nav_tabs	  1 - 9, 0 / R      Zwischen 10 Tabs wechseln (L/F9: Protokolle & Jobs / Aktive Jobs)
+tui_m.help_nav_tabs	  1 - 9, 0 / , / R  Zwischen 13 Tabs in 5 Gruppen wechseln (L/F9: Protokolle & Jobs)
 tui_m.help_ops_logs_jobs	  Protokolle/Jobs  [L/F9] Overlay (F9->Jobs falls aktiv)  [Tab] Protokolle/Jobs  [f/o] Filter  [y/Y] Bericht/Alle  [e] Speichern  [x] Leeren/Abbr.  [d] Hinweise
 tui_m.overlay_footer_logs	 [Tab] Protokolle/Jobs  [f/o] Filter  [y/Y] Kopieren  [e] Speichern  [x] Leeren  [Esc/L] Schließen 
 tui_m.overlay_footer_jobs	 [Tab] Protokolle/Jobs  [j/k] Navigieren  [x] Job abbrechen  [X] Daemon stoppen  [r] Aktualisieren  [Esc/L] Schließen 
@@ -2797,18 +2777,10 @@ tui_m.subview_usage_cost	Nutzung & Kosten
 tui_m.subview_mcp_security	MCP-Sicherheit
 tui_m.subview_flight_recorder	Flugschreiber
 tui_m.subview_proposals	Vorschläge
-tui_m.subview_junk_radar	Junk-Radar
-tui_m.subview_overview	Übersicht
-tui_m.subview_bandwidth	Bandbreite
-tui_m.subview_sensors	Sensoren
-tui_m.subview_boot	Systemstart
-tui_m.subview_net_intel	Netzwerk-Analyse
-tui_m.subview_triggers_locks	Auslöser & Sperren
 tui_m.subview_optimize	Optimieren
 tui_m.subview_persistence	Persistenz
 tui_m.subview_secrets	Geheimnisse
 tui_m.subview_privacy	Datenschutz
-tui_m.subview_upgrades	Upgrades
 tui_m.subview_orphans	Verwaist
 tui_m.subview_extensions	Erweiterungen
 tui_m.subview_permissions	Berechtigungen
@@ -2930,7 +2902,6 @@ tui_m.dev_image_id_line	Image-ID: {id}
 tui_m.dev_driver_line	Treiber: {driver}
 tui_m.dev_ai_quant_line	Quant: {q}
 tui_m.dev_ai_blob_line	Blob: {name}
-tui_m.monitor_sub_boot	Systemstart
 tui_m.boot_phase_firmware	Firmware
 tui_m.boot_phase_loader	Bootloader
 tui_m.boot_phase_kernel	Kernel
@@ -2967,8 +2938,6 @@ tui_m.pkg_lens_root_summary	  {root} ({mgr} · {files})
 tui_m.disk_cloud_lbl	Cloud
 tui_m.rec_sub_snapshots	Schnappschüsse
 tui_m.rec_sel_prefix	{count} ausgew. · 
-tui_m.rec_ladder_1_trash	1 Papierkorb
-tui_m.rec_ladder_2_vault	2 Tresor
 tui_m.rec_empty_trash_btn_empty	[E] {empty} (Leer)
 tui_m.rec_ddrescue_alloc_fill	{lbl}: {thermal} · AllocOnly: {alloc} · Füllung: `{fill}`
 tui_m.rec_ddrescue_stats	+Gerettet: {rescued} / {total}  ·  -Defekt: {bad}  ·  *Trim: {trim}  ·  /Scrape: {scrape}  ·  ?Unversucht: {untried}
@@ -3200,7 +3169,10 @@ gui.monitor.per_core	Auslastung pro Kern
 gui.monitor.sort_cpu	Sortierung: CPU
 gui.monitor.sort_ram	Sortierung: RAM
 gui.monitor.sort_disk	Sortierung: Datenträger-Schreiben
+gui.monitor.sort_energy	Sortierung: Energie
+gui.monitor.sort_network	Sortierung: Netzwerk
 gui.monitor.sort_pid	Sortierung: PID
+gui.monitor.sort_name	Sortierung: Name
 gui.monitor.col_pid	PID
 gui.monitor.col_cpu	CPU %
 gui.monitor.col_ram	RAM
@@ -3509,7 +3481,6 @@ gui.logs.copied_raw_diagnostic_detail_to	Rohe Diagnosedetails in Zwischenablage 
 gui.logs.opening_prefilled_github_issue_in	Öffne vorausgefülltes GitHub-Issue im Browser...
 gui.logs.open_github_issue_prefilled	GitHub-Issue öffnen (Vorausgefüllt)
 gui.monitor.now	Jetzt
-gui.monitor.live_2s	Live · 2s
 gui.monitor.auto_poll	Auto-Abruf
 gui.monitor.memory_usage	Speicherauslastung (%)
 gui.opt.filter_rules_or_causes	Regeln oder Ursachen filtern...
@@ -3909,9 +3880,7 @@ gui.state.appearance	Darstellung
 gui.state.smart_care_rules	Smart Care & Regeln
 gui.state.daemon_startup	Daemon & Autostart
 gui.state.permissions	Berechtigungen
-gui.state.processes_bandwidth	Prozesse & Bandbreite
 gui.state.hardware_sensors	Hardware & Sensoren
-gui.state.sockets_boot	Sockets & Systemstart
 gui.state.config	Konfig
 gui.state.data	Daten
 gui.state.log	Protokoll
@@ -6703,3 +6672,151 @@ about.repo_copied	Repository-URL kopiert
 update.prefs_and_verify	Update-Einstellungen & Verifizierung
 recovery.unlock_power_btn	Power-Wiederherstellung freischalten
 gui.tools_menu	Werkzeuge
+tab.short.apps	Apps
+tab.short.optimize	Opt
+tab.short.settings	Einst
+tab.short.update	Upd
+tab.short.about	Info
+palette.tab_apps	Zu Apps & Deinstallation wechseln
+palette.tab_optimize	Zu Optimieren & Datenschutz wechseln
+palette.tab_recovery	Zu Wiederherstellung wechseln
+palette.tab_settings	Zu Einstellungen wechseln
+palette.tab_about	Zu Info wechseln
+help.tab_apps	  h/l / Enter / x/u  Unteransicht / Ausführen / Deinstallieren / Reste prüfen  [w] Details
+help.tab_optimize	  h/l / Enter / D  Unteransicht / Ausführen / Probelauf  [Tab] Modus  [w] Details
+help.tab_settings	  Enter / Space / S / h/l  Umschalten / Konfig speichern / Gruppe aufklappen  [w] Details
+help.tab_about	  y / u / ?        Systeminfo kopieren / Nach Updates suchen / Tastenkürzel
+recovery.trash.external_notice	Beim Leeren des OS-Papierkorbs werden ALLE darin befindlichen Elemente gelöscht, auch außerhalb von Broomie gelöschte Dateien.
+recovery.trash.broomie_pending_line	Von Broomie in dieser Sitzung in den Papierkorb verschoben: {size}
+recovery.trash.scanning_preflight	OS-Papierkorb wird gescannt, um alle aktuellen Elemente (auch außerhalb von Broomie gelöschte) zu zählen...
+recovery.trash.empty_pill_size	Papierkorb leeren · {size}
+recovery.trash.empty_pill_scanning	Papierkorb leeren · Scan...
+recovery.trash.empty_dry_run_title	Leeren des OS-Papierkorbs als Probelauf?
+recovery.trash.empty_dry_run_note	Probelauf aktiv: Elemente im OS-Papierkorb werden gezählt und zusammengefasst, ohne Dateien zu löschen.
+recovery.trash.empty_dry_run_btn	Papierkorb-Probelauf
+tui.trash.footer_pill	[{key}] Korb {size}
+tui.modal.empty_trash_ack_required	[Space] Endgültiges Löschen zuerst bestätigen
+tui.modal.empty_trash_dry_run_confirm	[Enter/y] Papierkorb-Probelauf (Vorschau)
+docker.title	Docker & Container
+docker.empty_title	Noch keine Container-Artefakte gescannt
+docker.empty_desc	Scannen Sie Developer Cleanup, während Docker Desktop, OrbStack, Kiri, Colima, Rancher Desktop oder Podman läuft, um Build-Cache, Images, Netzwerke und Volumes zu prüfen.
+docker.scan_btn	Container scannen
+docker.runtime_filter	Laufzeit
+docker.runtime_all	Alle Laufzeiten
+docker.tier1_title	Stufe 1 — Sicher (Neu generierbar)
+docker.tier1_desc	Wird beim nächsten Build automatisch neu erstellt. In Sicher wählen enthalten.
+docker.tier2_title	Stufe 2 — Moderat (Neubau erforderlich)
+docker.tier2_desc	Erfordert erneutes Laden von Images oder Erstellen gestoppter Container. Alle auswählen stoppt bei Stufe 2.
+docker.tier3_title	Stufe 3 — KRITISCH / UNWIDERRUFLICHER DATENVERLUST (Volumes)
+docker.tier3_desc	Volumes umgehen den OS-Papierkorb und löschen nicht eingehängte Datenbank- oder Sandbox-Daten dauerhaft. Nur explizit per Kontrollkästchen wählen.
+docker.badge_safe	Sicher
+docker.badge_moderate	Moderat
+docker.badge_danger	GEFAHR
+docker.badge_preserves_volumes	Erhält Volumes
+docker.badge_agent_sandbox	Agent-Sandbox
+docker.unused_volumes_hdr	Ungenutzte Volumes (Links = 0)
+docker.unused_volumes_more	+{count} weitere ungenutzt
+docker.select_safe	Sichere wählen
+docker.select_all_safe_mod	Alle wählen (Stufe 1–2)
+docker.mode_cli_prune	CLI-Prune ausführen
+docker.vm_card_title	Container-VM-Speicherabbilder
+docker.vm_card_summary	VM-Images: {count} · {physical} belegt (Sparse-Limit {apparent})
+docker.vm_card_empty	Komprimierung für Docker.raw, OrbStack disk.img, Kiri, Colima/Lima, Rancher Desktop, Podman Machine oder Finch unter DevInfra prüfen.
+docker.vm_card_link	VM-Komprimierung öffnen
+docker.modal_cli_bypass_trash	Container-CLI-Prune läuft direkt über den Daemon und umgeht den OS-Papierkorb.
+docker.modal_commands_hdr	Auszuführende CLI-Befehle
+docker.modal_volume_danger_title	KRITISCH: Unwiderruflichen Volume-Prune bestätigen
+docker.modal_volume_danger_banner	GEFAHR: Das Löschen von Container-Volumes zerstört nicht eingehängte Datenbanken, Uploads und Agent-Sandboxen dauerhaft ohne OS-Papierkorb. Ein 5-Sekunden-Sicherheits-Countdown ist Pflicht.
+docker.modal_volume_list_hdr	Betroffene ungenutzte Volumes (Links = 0)
+docker.modal_volume_unverified_warn	WARNUNG: Einzelne Volume-Namen/-Größen konnten von diesem Daemon nicht abgefragt werden. Prüfen Sie vor dem dauerhaften Löschen manuell mit `docker volume ls`.
+docker.tui_countdown_wait	{secs}s warten · unwiderruflichen Volume-Verlust bestätigen
+docker.tui_countdown_ready	[Enter] Volume-Prune ausführen (Countdown beendet)
+docker.tui_volume_ack_checkbox	Ich habe die obigen ungenutzten Volumes geprüft und stimme dem dauerhaften Löschen zu
+docker.tui_mode_dry_run	Probelauf
+docker.tui_mode_cli_prune	CLI-Prune
+gui.monitor.export_snapshot	Monitor-Schnappschuss exportieren
+gui.monitor.live_cadence	Live · {cadence}
+gui.monitor.live_paused	Überwachung pausiert
+gui.monitor.live_resumed	Live-Überwachung fortgesetzt
+gui.state.monitor_export	Monitor-Schnappschuss-Export
+gui.state.monitor_process_inspect	Prozess-Inspektor
+monitor.cadence_hint	Intervall
+monitor.chart.disk_io	Festplatte Lesen / Schreiben (MB/s)
+monitor.chart.gpu	GPU-Auslastung (%)
+monitor.chart.thermals	CPU- / GPU-Temperatur (°C)
+monitor.cluster.e_cores	E-Kerne
+monitor.cluster.p_cores	P-Kerne
+monitor.cluster.std_cores	Kerne
+monitor.col_energy	Energie
+monitor.col_network	Netz/s
+monitor.copy_cmd_btn	Befehl kopieren
+monitor.copy_pid_btn	PID kopieren
+monitor.cta.hardware	Hardware
+monitor.cta.inspect_ram	RAM prüfen
+monitor.cta.junk_radar	Müll-Radar
+monitor.export_json_btn	JSON exportieren
+monitor.export_md_btn	Markdown exportieren
+monitor.export_success	{format}-Schnappschuss ({size}) nach {path} exportiert
+monitor.exporting_status	{format}-Monitor-Schnappschuss wird exportiert...
+monitor.fanless_hint	Lüfterloses passives Kühldesign erkannt
+monitor.fans_empty	Keine Lüfter-Drehzahlsensoren von der Firmware gemeldet
+monitor.fans_title	Lüfter & Thermik
+monitor.filter.all	Alle
+monitor.filter.high_cpu	Hohe CPU
+monitor.filter.high_energy	Hohe Energie
+monitor.filter.high_ram	Hoher RAM
+monitor.filter.networked	Mit Netzwerk
+monitor.filter_hint_key	Filter
+monitor.force_kill_btn	Sofort beenden (SIGKILL)
+monitor.force_kill_confirm_title	Sofortiges Beenden bestätigen (SIGKILL)
+monitor.hot_processes_title	Top 5 aktive Prozesse
+monitor.hot_view_all	Alle Prozesse anzeigen
+monitor.inspect_btn	Prüfen
+monitor.inspect_selected_btn	Auswahl prüfen
+monitor.inspector_cmdline	Befehlszeile
+monitor.inspector_cwd	Arbeitsverzeichnis
+monitor.inspector_empty_desc	Wählen Sie einen Prozess, um Befehlszeile, ausführbare Datei, offene Dateien, Netzwerk-Endpunkte und CPU/RAM-Verlauf anzuzeigen.
+monitor.inspector_empty_title	Kein Prozess ausgewählt
+monitor.inspector_exe	Ausführbare Datei
+monitor.inspector_live_sparkline	Live-CPU-/RAM-Verlauf
+monitor.inspector_loading	Detaillierte Prozessdaten werden erfasst...
+monitor.inspector_remotes	Remote-Endpunkte
+monitor.inspector_threads_fds	Threads / FDs
+monitor.inspector_title	Prozess-Inspektor
+monitor.inspector_uptime	Laufzeit
+monitor.inspector_user	Benutzer
+monitor.jump_locks_status	File Locksmith vorausgefüllt: {target}
+monitor.kpi.disk_io	Datenträger-E/A
+monitor.kpi.disk_io_high	Hohe Datenträger-E/A
+monitor.kpi.health_thermal	Thermik & SMART
+monitor.kpi.hw_warning	Hardware-Warnung
+monitor.kpi.swap_warn	Swap {pct}% hoch
+monitor.mem_comp.active	Aktiv
+monitor.mem_comp.cached	Zwischenspeicher
+monitor.mem_comp.compressed	Komprimiert
+monitor.mem_comp.free	Frei
+monitor.mem_comp.title	Speicherzusammensetzung
+monitor.mem_comp.wired	Reserviert
+monitor.preset.compact	Kompakt
+monitor.preset.dev_heavy	Dev intensiv
+monitor.preset.network_debug	Netzwerk-Debug
+monitor.preset.thermal_battery	Thermik/Akku
+monitor.protected_pid_badge	Geschützte System-PID
+monitor.quit_btn	Beenden (SIGTERM)
+monitor.quit_confirm_msg	{signal} an {name} (PID {pid}) senden?
+monitor.quit_confirm_title	Prozessbeendigung bestätigen
+monitor.sort_dir_asc	▲ Aufst.
+monitor.sort_dir_desc	▼ Abst.
+monitor.tab.automation_boot	Automation & Boot
+monitor.tab.network	Netzwerk
+monitor.tab.processes	Prozesse
+monitor.throttle.critical	Thermische Drosselung: Kritisch
+monitor.throttle.fair	Thermik: Mäßig
+monitor.throttle.nominal	Thermik: Normal
+monitor.throttle.serious	Thermische Drosselung: Hoch
+monitor.throttle.unknown	Thermik: Unbekannt
+monitor.tree_children_subtree	{count} Unter · CPU {cpu}% · {ram}
+monitor.view_flat	Flach
+monitor.view_tree	Prozessbaum
+monitor.window_hint	Zeitfenster
+key.hw_net	HW/Netz

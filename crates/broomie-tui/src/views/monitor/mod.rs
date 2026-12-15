@@ -9,7 +9,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Gauge, Paragraph, Wrap};
 
-use crate::app::{AppState, FocusPane, MonitorSubView};
+use crate::app::{AppState, FocusPane, MonitorSubView, windowed_history_u64};
 use crate::components::widgets::{
     LayoutTier, format_bytes_for, format_compact_bytes, format_health_grade_label, format_rate_for,
     fractional_bar, glyphs, health_grade_style, render_subview_strip, truncate_display,
@@ -22,13 +22,12 @@ mod details;
 pub(crate) mod intel_triggers;
 
 use details::{
-    render_aggregated_apps, render_bandwidth_view, render_boot_view, render_braille_canvas,
-    render_braille_history_card, render_compact_hw_net_detail, render_sensors_view,
-    render_top_processes,
+    render_aggregated_apps, render_braille_canvas, render_braille_history_card,
+    render_compact_hw_net_detail, render_top_processes,
 };
 use intel_triggers::{
     append_bluetooth_batteries_lines, append_energy_impact_lines,
-    append_smart_story_and_homelab_lines, render_network_intel_view, render_triggers_locks_view,
+    append_smart_story_and_homelab_lines,
 };
 
 /// RAM/Swap/Sensors, Network sparkline, Disk Space & I/O bars, and scrollable/sortable Top Processes.
@@ -45,88 +44,136 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Min(3)])
             .split(area);
-        let (lbl_overview, lbl_bw, lbl_sensors, lbl_boot, lbl_net_intel, lbl_triggers, lbl_radar) =
-            if area.width >= 150 {
-                (
-                    tr(state.language, "nav.group.overview"),
-                    tr(state.language, "telemetry.bandwidth.title"),
-                    tr(state.language, "telemetry.sensors.title"),
-                    tr(state.language, "telemetry.boot.title"),
-                    tr(state.language, "net_tm.title"),
-                    tr(state.language, "triggers.tab_label"),
-                    tr(state.language, "tab.junk_radar"),
-                )
+        let (lbl_overview, lbl_processes, lbl_hardware, lbl_network, lbl_automation) = (
+            tr(state.language, "nav.group.overview"),
+            tr(state.language, "monitor.tab.processes"),
+            if area.width >= 115 {
+                tr(state.language, "gui.state.hardware_sensors")
             } else {
-                (
-                    tr(state.language, "nav.group.overview"),
-                    tr(state.language, "tui.monitor.bandwidth"),
-                    tr(state.language, "tui.monitor.sensors"),
-                    tr(state.language, "tui_m.monitor_sub_boot"),
-                    tr(state.language, "hud.net"),
-                    tr(state.language, "triggers.tab_label"),
-                    tr(state.language, "tab.short.junk_radar"),
-                )
-            };
+                tr(state.language, "tui.monitor.sensors")
+            },
+            tr(state.language, "monitor.tab.network"),
+            if area.width >= 115 {
+                tr(state.language, "monitor.tab.automation_boot")
+            } else {
+                tr(state.language, "triggers.tab_label")
+            },
+        );
         let visible = MonitorSubView::visible_list(state.ui_mode());
         let sub_labels: Vec<&str> = visible
             .iter()
             .map(|s| match s {
                 MonitorSubView::Overview => lbl_overview,
-                MonitorSubView::Bandwidth => lbl_bw,
-                MonitorSubView::Sensors => lbl_sensors,
-                MonitorSubView::Boot => lbl_boot,
-                MonitorSubView::NetworkIntel => lbl_net_intel,
-                MonitorSubView::TriggersLocks => lbl_triggers,
-                MonitorSubView::JunkRadar => lbl_radar,
+                MonitorSubView::Processes => lbl_processes,
+                MonitorSubView::Hardware => lbl_hardware,
+                MonitorSubView::Network => lbl_network,
+                MonitorSubView::Automation => lbl_automation,
             })
             .collect();
         let active_idx = visible
             .iter()
             .position(|&s| s == state.monitor_subview)
             .unwrap_or(0);
+        let live_pill = if state.monitor_paused {
+            format!("⏸ {}", tr(state.language, "gui.monitor.paused"))
+        } else {
+            format!(
+                "{} · {}",
+                state.monitor_cadence.label(),
+                state.monitor_window.label()
+            )
+        };
         let right_badge = if state.monitor_preset_mode {
             Some(Span::styled(
                 format!(" {} ", tr(state.language, "monitor.preset_mode_banner")),
                 palette.pill_warning_style(),
             ))
+        } else if state.monitor_paused {
+            Some(Span::styled(
+                format!(" {live_pill} "),
+                palette.pill_warning_style(),
+            ))
         } else {
             match state.monitor_subview {
                 MonitorSubView::Overview => {
-                    let mode_lbl = if state.monitor_app_groups_mode {
-                        tr(state.language, "app_group.view_apps")
-                    } else {
-                        tr(state.language, "app_group.view_processes")
+                    let mode_lbl = match state.process_view_mode {
+                        crate::app::ProcessViewMode::Flat => {
+                            tr(state.language, "monitor.view_flat")
+                        }
+                        crate::app::ProcessViewMode::Tree => {
+                            tr(state.language, "monitor.view_tree")
+                        }
+                        crate::app::ProcessViewMode::GroupedApps => {
+                            tr(state.language, "app_group.view_apps")
+                        }
                     };
                     Some(Span::styled(
-                        format!(" #{} · {mode_lbl} ", state.active_monitor_preset),
+                        format!(
+                            " #{} · {mode_lbl} · {live_pill} ",
+                            state.active_monitor_preset
+                        ),
                         palette.pill_secondary_style(),
                     ))
                 }
-                MonitorSubView::Bandwidth => state.process_bandwidth.as_ref().map(|bw| {
-                    let mode_lbl = match bw.capture_mode {
-                        BandwidthCaptureMode::KernelZeroDriver => {
-                            tr(state.language, "telemetry.bandwidth.zero_driver")
+                MonitorSubView::Processes => {
+                    let mode_lbl = match state.process_view_mode {
+                        crate::app::ProcessViewMode::Flat => {
+                            tr(state.language, "monitor.view_flat")
                         }
-                        BandwidthCaptureMode::LinuxPacketCapNetRaw => {
-                            tr(state.language, "telemetry.bandwidth.cap_net_raw")
+                        crate::app::ProcessViewMode::Tree => {
+                            tr(state.language, "monitor.view_tree")
                         }
-                        BandwidthCaptureMode::Unavailable => {
-                            tr(state.language, "helper.status_unavailable")
+                        crate::app::ProcessViewMode::GroupedApps => {
+                            tr(state.language, "app_group.view_apps")
                         }
                     };
-                    Span::styled(format!(" {mode_lbl} "), palette.pill_secondary_style())
+                    let filter_lbl = tr(state.language, state.process_quick_filter.label_key());
+                    Some(Span::styled(
+                        format!(" {mode_lbl} · {filter_lbl} · {live_pill} "),
+                        palette.pill_secondary_style(),
+                    ))
+                }
+                MonitorSubView::Hardware => state.deep_sensors.as_ref().map(|ds| {
+                    let (t_lbl, t_style) = match ds.thermal_throttle {
+                        broomie_core::monitor::ThermalThrottleState::Critical => (
+                            tr(state.language, "monitor.throttle.critical"),
+                            palette.pill_warning_style(),
+                        ),
+                        broomie_core::monitor::ThermalThrottleState::Serious => (
+                            tr(state.language, "monitor.throttle.serious"),
+                            palette.pill_warning_style(),
+                        ),
+                        _ => (
+                            tr(state.language, "monitor.throttle.nominal"),
+                            palette.pill_secondary_style(),
+                        ),
+                    };
+                    Span::styled(format!(" {t_lbl} "), t_style)
                 }),
-                MonitorSubView::NetworkIntel => {
+                MonitorSubView::Network => {
                     if state.config.network_silent_mode {
                         Some(Span::styled(
                             format!(" {} ", tr(state.language, "anomalies.suppressed_badge")),
                             palette.pill_warning_style(),
                         ))
                     } else {
-                        None
+                        state.process_bandwidth.as_ref().map(|bw| {
+                            let mode_lbl = match bw.capture_mode {
+                                BandwidthCaptureMode::KernelZeroDriver => {
+                                    tr(state.language, "telemetry.bandwidth.zero_driver")
+                                }
+                                BandwidthCaptureMode::LinuxPacketCapNetRaw => {
+                                    tr(state.language, "telemetry.bandwidth.cap_net_raw")
+                                }
+                                BandwidthCaptureMode::Unavailable => {
+                                    tr(state.language, "helper.status_unavailable")
+                                }
+                            };
+                            Span::styled(format!(" {mode_lbl} "), palette.pill_secondary_style())
+                        })
                     }
                 }
-                MonitorSubView::TriggersLocks => {
+                MonitorSubView::Automation => {
                     let badge = if state.config.probalance_policy.enabled {
                         let cnt = state
                             .last_probalance_report
@@ -145,7 +192,6 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                         },
                     ))
                 }
-                _ => None,
             }
         };
         let mut subview_areas = std::mem::take(&mut state.subview_bar_areas);
@@ -166,12 +212,12 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
 
     match state.monitor_subview {
         MonitorSubView::Overview => render_overview(frame, body_area, state),
-        MonitorSubView::Bandwidth => render_bandwidth_view(frame, body_area, state),
-        MonitorSubView::Sensors => render_sensors_view(frame, body_area, state),
-        MonitorSubView::Boot => render_boot_view(frame, body_area, state),
-        MonitorSubView::NetworkIntel => render_network_intel_view(frame, body_area, state),
-        MonitorSubView::TriggersLocks => render_triggers_locks_view(frame, body_area, state),
-        MonitorSubView::JunkRadar => crate::views::junk_radar::render(frame, body_area, state),
+        MonitorSubView::Processes => details::render_processes_view(frame, body_area, state),
+        MonitorSubView::Hardware => details::render_hardware_view(frame, body_area, state),
+        MonitorSubView::Network => details::render_network_view(frame, body_area, state),
+        MonitorSubView::Automation => {
+            intel_triggers::render_automation_view(frame, body_area, state)
+        }
     }
 }
 
@@ -194,10 +240,14 @@ pub(super) fn render_overview(frame: &mut Frame<'_>, area: Rect, state: &mut App
         return;
     }
 
+    let spacious_charts = area.width >= 115 && area.height >= 28;
     let (top_h, mid_h, min_proc_h) = if area.height < 25 {
         (6u16, 5u16, 6u16)
     } else if area.height == 25 {
         (8u16, 5u16, 6u16)
+    } else if spacious_charts {
+        let top_rows = if area.height >= 33 { 9u16 } else { 8u16 };
+        (top_rows, 10u16, 7u16)
     } else {
         (8u16, 6u16, 8u16)
     };
@@ -238,103 +288,257 @@ pub(super) fn render_overview(frame: &mut Frame<'_>, area: Rect, state: &mut App
     render_cpu_panel(frame, top_cols[0], state);
     render_mem_temp_panel(frame, top_cols[1], state);
 
-    // Middle: Network RX/TX sparkline | Disk space & I/O
-    let mid_cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(mid_area);
+    if area.width >= 115 && area.height >= 28 {
+        let win = state.monitor_window;
+        let disk_r_hist = windowed_history_u64(&state.disk_read_history, win);
+        let disk_w_hist = windowed_history_u64(&state.disk_write_history, win);
+        let net_rx_hist = windowed_history_u64(&state.net_rx_history, win);
+        let net_tx_hist = windowed_history_u64(&state.net_tx_history, win);
+        let gpu_hist = windowed_history_u64(&state.gpu_history, win);
+        let cpu_t_hist = windowed_history_u64(&state.cpu_temp_history, win);
+        let gpu_t_hist = windowed_history_u64(&state.gpu_temp_history, win);
 
-    let net_rx_label = state
-        .resources
-        .as_ref()
-        .map(|r| {
-            format!(
-                "↓ {} ({})",
-                format_rate_for(state.language, r.net_rx_bytes_per_sec),
-                format_compact_bytes(r.net_total_rx_bytes),
-            )
-        })
-        .unwrap_or_else(|| tr(state.language, "dash.sampling").to_string());
-    let net_tx_label = state
-        .resources
-        .as_ref()
-        .map(|r| {
-            format!(
-                "↑ {} ({})",
-                format_rate_for(state.language, r.net_tx_bytes_per_sec),
-                format_compact_bytes(r.net_total_tx_bytes),
-            )
-        })
-        .unwrap_or_else(|| tr(state.language, "dash.sampling").to_string());
-    if mid_cols[0].height >= 6 {
-        let net_split = Layout::default()
+        let disk_r_mb = state.resources.as_ref().map_or(0.0, |r| {
+            r.disks.iter().map(|d| d.read_bytes_per_sec).sum::<f64>() / 1_048_576.0
+        });
+        let disk_w_mb = state.resources.as_ref().map_or(0.0, |r| {
+            r.disks.iter().map(|d| d.write_bytes_per_sec).sum::<f64>() / 1_048_576.0
+        });
+        let net_rx_lbl = state.resources.as_ref().map_or_else(
+            || "—".to_string(),
+            |r| {
+                format!(
+                    "↓{} ↑{}",
+                    format_rate_for(state.language, r.net_rx_bytes_per_sec),
+                    format_rate_for(state.language, r.net_tx_bytes_per_sec)
+                )
+            },
+        );
+        let gpu_lbl = state
+            .resources
+            .as_ref()
+            .and_then(|r| r.gpu_usage_percent)
+            .map_or_else(|| "—".to_string(), |g| format!("{g:.0}%"));
+        let therm_lbl = state.resources.as_ref().map_or_else(
+            || "—".to_string(),
+            |r| {
+                let c = r
+                    .cpu_temp_celsius
+                    .map_or_else(|| "—".to_string(), |v| format!("{v:.1}°C"));
+                let g = r
+                    .gpu_temp_celsius
+                    .map_or_else(|| "—".to_string(), |v| format!("{v:.1}°C"));
+                format!("CPU {c} / GPU {g}")
+            },
+        );
+
+        let chart_rows = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-            .split(mid_cols[0]);
-        render_braille_history_card(
+            .split(mid_area);
+        let row1_cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(chart_rows[0]);
+        let row2_cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(chart_rows[1]);
+
+        details::render_braille_dual_history_card(
             frame,
-            net_split[0],
-            &format!("{} RX ↓", tr(state.language, "monitor.network")),
-            &net_rx_label,
-            &state.net_rx_history,
+            row1_cols[0],
+            &format!(
+                "{} ({})",
+                tr(state.language, "monitor.chart.disk_io"),
+                state.monitor_window.label()
+            ),
+            &format!("R {disk_r_mb:.1} / W {disk_w_mb:.1} MB/s"),
+            (disk_r_hist, palette.accent),
+            Some((disk_w_hist, palette.warning)),
             None,
-            palette.accent_secondary,
             &palette,
         );
-        render_braille_history_card(
+        details::render_braille_dual_history_card(
             frame,
-            net_split[1],
-            &format!("{} TX ↑", tr(state.language, "monitor.network")),
-            &net_tx_label,
-            &state.net_tx_history,
+            row1_cols[1],
+            &format!(
+                "{} RX/TX ({})",
+                tr(state.language, "monitor.network"),
+                state.monitor_window.label()
+            ),
+            &net_rx_lbl,
+            (net_rx_hist, palette.accent_secondary),
+            Some((net_tx_hist, palette.info)),
             None,
-            palette.info,
+            &palette,
+        );
+        details::render_braille_history_card(
+            frame,
+            row2_cols[0],
+            &format!(
+                "{} ({})",
+                tr(state.language, "monitor.chart.gpu"),
+                state.monitor_window.label()
+            ),
+            &gpu_lbl,
+            gpu_hist,
+            Some(100.0),
+            palette.accent,
+            &palette,
+        );
+        details::render_braille_dual_history_card(
+            frame,
+            row2_cols[1],
+            &format!(
+                "{} ({})",
+                tr(state.language, "monitor.chart.thermals"),
+                state.monitor_window.label()
+            ),
+            &therm_lbl,
+            (cpu_t_hist, palette.warning),
+            Some((gpu_t_hist, palette.danger)),
+            Some(105.0),
             &palette,
         );
     } else {
-        let net_cols = Layout::default()
+        // Middle: Network RX/TX sparkline | Disk space & I/O
+        let mid_cols = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-            .split(mid_cols[0]);
-        render_braille_history_card(
-            frame,
-            net_cols[0],
-            "RX ↓",
-            &net_rx_label,
-            &state.net_rx_history,
-            None,
-            palette.accent_secondary,
-            &palette,
-        );
-        render_braille_history_card(
-            frame,
-            net_cols[1],
-            "TX ↑",
-            &net_tx_label,
-            &state.net_tx_history,
-            None,
-            palette.info,
-            &palette,
-        );
+            .split(mid_area);
+        let win = state.monitor_window;
+        let net_rx_hist = windowed_history_u64(&state.net_rx_history, win);
+        let net_tx_hist = windowed_history_u64(&state.net_tx_history, win);
+
+        let net_rx_label = state
+            .resources
+            .as_ref()
+            .map(|r| {
+                format!(
+                    "↓ {} ({})",
+                    format_rate_for(state.language, r.net_rx_bytes_per_sec),
+                    format_compact_bytes(r.net_total_rx_bytes),
+                )
+            })
+            .unwrap_or_else(|| tr(state.language, "dash.sampling").to_string());
+        let net_tx_label = state
+            .resources
+            .as_ref()
+            .map(|r| {
+                format!(
+                    "↑ {} ({})",
+                    format_rate_for(state.language, r.net_tx_bytes_per_sec),
+                    format_compact_bytes(r.net_total_tx_bytes),
+                )
+            })
+            .unwrap_or_else(|| tr(state.language, "dash.sampling").to_string());
+        if mid_cols[0].height >= 6 {
+            let net_split = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+                .split(mid_cols[0]);
+            render_braille_history_card(
+                frame,
+                net_split[0],
+                &format!("{} RX ↓", tr(state.language, "monitor.network")),
+                &net_rx_label,
+                net_rx_hist,
+                None,
+                palette.accent_secondary,
+                &palette,
+            );
+            render_braille_history_card(
+                frame,
+                net_split[1],
+                &format!("{} TX ↑", tr(state.language, "monitor.network")),
+                &net_tx_label,
+                net_tx_hist,
+                None,
+                palette.info,
+                &palette,
+            );
+        } else {
+            let net_cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+                .split(mid_cols[0]);
+            render_braille_history_card(
+                frame,
+                net_cols[0],
+                "RX ↓",
+                &net_rx_label,
+                net_rx_hist,
+                None,
+                palette.accent_secondary,
+                &palette,
+            );
+            render_braille_history_card(
+                frame,
+                net_cols[1],
+                "TX ↑",
+                &net_tx_label,
+                net_tx_hist,
+                None,
+                palette.info,
+                &palette,
+            );
+        }
+
+        render_disk_io_panel(frame, mid_cols[1], state);
     }
 
-    render_disk_io_panel(frame, mid_cols[1], state);
-
-    // Bottom: Scrollable & Sortable Top Processes (or Aggregated Apps) + Top Networked Processes
+    // Bottom: Scrollable & Sortable Top Processes (or Aggregated Apps) + SMART/Disk or Top Networked Processes
     let show_net_procs = state.last_layout_tier.shows_inspector()
         && (bot_area.width >= 115 || bot_area.height >= 11);
     if show_net_procs {
         if bot_area.width >= 115 {
-            let bot_cols = Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
-                .split(bot_area);
-            if state.monitor_app_groups_mode {
-                render_aggregated_apps(frame, bot_cols[0], state);
+            if spacious_charts {
+                if bot_area.height >= 10 {
+                    let bot_cols = Layout::default()
+                        .direction(Direction::Horizontal)
+                        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+                        .split(bot_area);
+                    if state.monitor_app_groups_mode {
+                        render_aggregated_apps(frame, bot_cols[0], state);
+                    } else {
+                        render_top_processes(frame, bot_cols[0], state);
+                    }
+                    let right_stack = Layout::default()
+                        .direction(Direction::Vertical)
+                        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+                        .split(bot_cols[1]);
+                    render_disk_io_panel(frame, right_stack[0], state);
+                    render_networked_processes(frame, right_stack[1], state);
+                } else {
+                    let bot_cols = Layout::default()
+                        .direction(Direction::Horizontal)
+                        .constraints([
+                            Constraint::Percentage(44),
+                            Constraint::Percentage(29),
+                            Constraint::Percentage(27),
+                        ])
+                        .split(bot_area);
+                    if state.monitor_app_groups_mode {
+                        render_aggregated_apps(frame, bot_cols[0], state);
+                    } else {
+                        render_top_processes(frame, bot_cols[0], state);
+                    }
+                    render_disk_io_panel(frame, bot_cols[1], state);
+                    render_networked_processes(frame, bot_cols[2], state);
+                }
             } else {
-                render_top_processes(frame, bot_cols[0], state);
+                let bot_cols = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
+                    .split(bot_area);
+                if state.monitor_app_groups_mode {
+                    render_aggregated_apps(frame, bot_cols[0], state);
+                } else {
+                    render_top_processes(frame, bot_cols[0], state);
+                }
+                render_networked_processes(frame, bot_cols[1], state);
             }
-            render_networked_processes(frame, bot_cols[1], state);
         } else {
             let net_h = if bot_area.height >= 15 { 7u16 } else { 5u16 };
             let bot_rows = Layout::default()
@@ -362,8 +566,22 @@ pub(super) fn render_health_header(frame: &mut Frame<'_>, area: Rect, state: &Ap
     let palette = state.palette();
     let mut spans = Vec::new();
     if state.resources.is_some() {
-        let live_lbl = tr(state.language, "tui.monitor.live");
-        spans.push(Span::styled(live_lbl, palette.pill_success_style()));
+        let (live_lbl, live_style) = if state.monitor_paused {
+            (
+                format!("⏸ {}", tr(state.language, "gui.monitor.paused")),
+                palette.pill_warning_style(),
+            )
+        } else {
+            (
+                format!(
+                    "{} {}",
+                    tr(state.language, "tui.monitor.live"),
+                    state.monitor_cadence.label()
+                ),
+                palette.pill_success_style(),
+            )
+        };
+        spans.push(Span::styled(live_lbl, live_style));
         spans.push(Span::raw(" "));
     }
     if let Some(health) = state.system_health_score() {
@@ -377,6 +595,48 @@ pub(super) fn render_health_header(frame: &mut Frame<'_>, area: Rect, state: &Ap
             format!("{}/100 ({grade_lbl})", health.score),
             h_style,
         ));
+        // Inline threshold KPIs + jump hints (Wave 5B)
+        let mut ctas: Vec<(&'static str, String, Style)> = Vec::new();
+        if let Some(res) = state.resources.as_ref() {
+            if res.swap_total_bytes > 0 {
+                let swap_pct = (res.swap_used_bytes as f64 / res.swap_total_bytes as f64) * 100.0;
+                if swap_pct >= 50.0 {
+                    ctas.push((
+                        "Processes",
+                        format!("⚠ Swap {swap_pct:.0}%→[Processes]"),
+                        Style::default()
+                            .fg(palette.warning)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                }
+            }
+            let disk_mb: f64 = res
+                .disks
+                .iter()
+                .map(|d| d.read_bytes_per_sec + d.write_bytes_per_sec)
+                .sum::<f64>()
+                / 1_048_576.0;
+            if disk_mb >= 50.0 {
+                ctas.push((
+                    "Radar",
+                    format!("⚠ Disk {disk_mb:.0}MB/s→[Radar]"),
+                    Style::default()
+                        .fg(palette.warning)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+            let hot_cpu = res.cpu_temp_celsius.is_some_and(|t| t >= 85.0);
+            let hot_gpu = res.gpu_temp_celsius.is_some_and(|t| t >= 85.0);
+            if hot_cpu || hot_gpu {
+                ctas.push((
+                    "Hardware",
+                    "🔥 Temp≥85°C→[HW]".to_string(),
+                    Style::default()
+                        .fg(palette.danger)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+        }
         if let Some((dev, _prev, new_grade, _reasons)) = state.smart_transition_alerts.last() {
             let g = glyphs(state.icon_set);
             let grade_lbl = match new_grade {
@@ -431,6 +691,17 @@ pub(super) fn render_health_header(frame: &mut Frame<'_>, area: Rect, state: &Ap
                     .fg(palette.danger)
                     .add_modifier(Modifier::BOLD),
             ));
+        } else if !ctas.is_empty() {
+            spans.push(Span::styled("  │  ", palette.subtle_border_style()));
+            let used_w: usize = spans.iter().map(Span::width).sum();
+            let avail = (area.width as usize).saturating_sub(used_w + 1);
+            let joined: String = ctas
+                .iter()
+                .map(|(_, s, _)| s.as_str())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let trimmed = truncate_display(&joined, avail);
+            spans.push(Span::styled(trimmed, ctas[0].2));
         } else if let Some(warn) = health.warnings.first() {
             let g = glyphs(state.icon_set);
             let warn_style = if health.grade == HealthGrade::Critical {
@@ -475,8 +746,33 @@ pub(super) fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, state: &AppSta
         .resources
         .as_ref()
         .map(|r| {
+            let mut cluster_suffix = String::new();
+            let mut p_sum = 0.0f32;
+            let mut p_cnt = 0usize;
+            let mut e_sum = 0.0f32;
+            let mut e_cnt = 0usize;
+            for (idx, kind) in r.cpu_core_clusters.iter().enumerate() {
+                let util = r.cpu_per_core.get(idx).copied().unwrap_or(0.0);
+                match kind {
+                    broomie_core::monitor::CoreClusterKind::Performance => {
+                        p_sum += util;
+                        p_cnt += 1;
+                    }
+                    broomie_core::monitor::CoreClusterKind::Efficiency => {
+                        e_sum += util;
+                        e_cnt += 1;
+                    }
+                    broomie_core::monitor::CoreClusterKind::Standard => {}
+                }
+            }
+            if p_cnt > 0 {
+                cluster_suffix.push_str(&format!(" · P({p_cnt}):{:.0}%", p_sum / p_cnt as f32));
+            }
+            if e_cnt > 0 {
+                cluster_suffix.push_str(&format!(" · E({e_cnt}):{:.0}%", e_sum / e_cnt as f32));
+            }
             format!(
-                " {} — {:.1}% ({} {cores_unit}) ",
+                " {} — {:.1}% ({} {cores_unit}{cluster_suffix}) ",
                 tr(state.language, "monitor.cpu_cores"),
                 r.cpu_total_percent,
                 r.cpu_per_core.len()
@@ -526,13 +822,8 @@ pub(super) fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, state: &AppSta
             inner,
         );
         if let Some(graph_area) = braille_cpu_area {
-            render_braille_canvas(
-                frame,
-                graph_area,
-                &state.cpu_history,
-                Some(100.0),
-                palette.accent,
-            );
+            let cpu_hist = windowed_history_u64(&state.cpu_history, state.monitor_window);
+            render_braille_canvas(frame, graph_area, cpu_hist, Some(100.0), palette.accent);
         }
         return;
     }
@@ -661,13 +952,8 @@ pub(super) fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, state: &AppSta
 
     frame.render_widget(Paragraph::new(lines), inner);
     if let Some(graph_area) = braille_cpu_area {
-        render_braille_canvas(
-            frame,
-            graph_area,
-            &state.cpu_history,
-            Some(100.0),
-            palette.accent,
-        );
+        let cpu_hist = windowed_history_u64(&state.cpu_history, state.monitor_window);
+        render_braille_canvas(frame, graph_area, cpu_hist, Some(100.0), palette.accent);
     }
 }
 
@@ -803,6 +1089,29 @@ pub(super) fn render_mem_temp_panel(frame: &mut Frame<'_>, area: Rect, state: &A
         {
             sensor_lines.push(format_battery_line(bat, state.language, &palette));
         }
+        if chunks[2].height >= 3
+            && let Some(mc) = &res.memory_composition
+        {
+            let act_s = format_compact_bytes(mc.active_bytes);
+            let wir_s = format_compact_bytes(mc.wired_bytes);
+            let cmp_s = format_compact_bytes(mc.compressed_bytes);
+            let cch_s = format_compact_bytes(mc.cached_reclaimable_bytes);
+            let free_s = format_compact_bytes(mc.free_bytes);
+            sensor_lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{}: ", tr(state.language, "monitor.mem_comp.title")),
+                    palette.muted_style(),
+                ),
+                Span::styled(format!("Act {act_s} "), Style::default().fg(palette.accent)),
+                Span::styled(
+                    format!("Wir {wir_s} "),
+                    Style::default().fg(palette.warning),
+                ),
+                Span::styled(format!("Cmp {cmp_s} "), Style::default().fg(palette.danger)),
+                Span::styled(format!("Cch {cch_s} "), Style::default().fg(palette.info)),
+                Span::styled(format!("Free {free_s}"), palette.muted_style()),
+            ]));
+        }
         let inner_w = chunks[2].width.max(1);
         let text_rows: u16 = sensor_lines
             .iter()
@@ -823,13 +1132,8 @@ pub(super) fn render_mem_temp_panel(frame: &mut Frame<'_>, area: Rect, state: &A
                     .style(palette.base_style()),
                 split[0],
             );
-            render_braille_canvas(
-                frame,
-                split[1],
-                &state.mem_history,
-                Some(100.0),
-                palette.info,
-            );
+            let mem_hist = windowed_history_u64(&state.mem_history, state.monitor_window);
+            render_braille_canvas(frame, split[1], mem_hist, Some(100.0), palette.info);
         } else {
             frame.render_widget(
                 Paragraph::new(sensor_lines)

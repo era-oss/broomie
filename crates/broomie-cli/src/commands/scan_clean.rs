@@ -309,15 +309,18 @@ pub async fn run_clean(
     out: &mut dyn Write,
 ) -> miette::Result<()> {
     let pre_mutation_override = resolve_pre_mutation_mode(args.snapshot, args.no_snapshot)?;
-    let mut mode = if args.dry_run {
-        DeletionMode::DryRun
+    let explicit_mode = if args.dry_run {
+        Some(DeletionMode::DryRun)
     } else if args.shred {
-        DeletionMode::Shred
+        Some(DeletionMode::Shred)
     } else if args.permanent {
-        DeletionMode::Permanent
+        Some(DeletionMode::Permanent)
+    } else if args.trash {
+        Some(DeletionMode::Trash)
     } else {
-        DeletionMode::Trash
+        None
     };
+    let mut mode = explicit_mode.unwrap_or(DeletionMode::Trash);
 
     if args.paths_from.is_some() && (args.apply_plan.is_some() || args.external.is_some()) {
         return Err(CliExitError::usage(
@@ -416,7 +419,7 @@ pub async fn run_clean(
         let plan: CleanupPlan = serde_json::from_slice(&raw_bytes).into_diagnostic()?;
         verify_cleanup_plan(&plan, args.verify_sha256.as_deref()).map_err(miette::Report::new)?;
 
-        if !args.dry_run && !args.shred && !args.permanent {
+        if explicit_mode.is_none() {
             mode = plan.deletion_mode;
         }
 
@@ -468,6 +471,9 @@ pub async fn run_clean(
             None if has_only => ScanProfile::Deep,
             None => backend.config().default_profile,
         };
+        if explicit_mode.is_none() && profile == ScanProfile::Dev {
+            mode = DeletionMode::Permanent;
+        }
 
         let categories_for_explicit_profile = args
             .profile
@@ -540,17 +546,7 @@ pub async fn run_clean(
 
     if let Some(ref raw_script_path) = args.emit_script {
         let script_path = resolve_cwd_path(raw_script_path.clone())?;
-        let script_mode = if args.shred {
-            DeletionMode::Shred
-        } else if args.permanent {
-            DeletionMode::Permanent
-        } else if args.apply_plan.is_some() {
-            mode
-        } else if args.dry_run {
-            DeletionMode::DryRun
-        } else {
-            DeletionMode::Trash
-        };
+        let script_mode = mode;
         let eval = evaluate_dry_run_with_safety(backend, selected_items, allow_elevated_dry_run)?;
         let actions = clean_items_to_script_actions(&eval.scriptable_items, script_mode);
         let format = script_format_for_path(&script_path);
@@ -820,8 +816,10 @@ pub async fn run_dev(
 
     let mode = if args.dry_run {
         DeletionMode::DryRun
-    } else {
+    } else if args.trash {
         DeletionMode::Trash
+    } else {
+        DeletionMode::Permanent
     };
 
     let selected_target_dirs: HashSet<PathBuf> = summary

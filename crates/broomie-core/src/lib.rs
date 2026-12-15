@@ -62,6 +62,7 @@ pub use ci_clean::{
     query_mount_free_bytes, resolve_ci_categories, run_ci_clean_with,
 };
 
+pub use broomie_monitor::{MonitorExportFormat, MonitorSnapshotExport, ProcessDetailSnapshot};
 pub use broomie_platform::permissions::SystemPermissionsSnapshot;
 pub use broomie_recovery::{
     PreMutationRollbackResult, PreMutationSnapshotProvider, SnapshotPruneReport, SnapshotRef,
@@ -79,12 +80,13 @@ pub use daemon::{
     BackgroundJobState, CORE_BUILD_FINGERPRINT, ClientFrame, ClientKind, DAEMON_PROTOCOL_VERSION,
     DEFAULT_DAEMON_IDLE_TIMEOUT_SECS, DaemonClientConfig, DaemonCoreBackend, DaemonEndpoint,
     DaemonLock, DaemonServer, DaemonServerConfig, DaemonStatusInfo, DaemonUpdatePrepOutcome,
-    MAX_DAEMON_FRAME_BYTES, RecoveryTimings, SafeNdjsonEnvelope, ServerFrame, build_id,
-    check_daemon_busy_for_self_update, connect_existing, connect_or_fallback, connect_or_spawn,
-    daemon_protocol_schema, ensure_daemon_pid_stopped, ensure_secure_socket_dir,
-    extract_safe_ndjson_envelope, force_stop_running_daemon, init_startup_exe,
-    is_idempotent_retryable_command, prepare_daemon_for_self_update, resolve_daemon_endpoint,
-    resolve_daemon_spawn_exe, resolve_daemon_spawn_exe_with, spawn_detached_daemon,
+    GuiDaemonQuitAction, MAX_DAEMON_FRAME_BYTES, RecoveryTimings, SafeNdjsonEnvelope, ServerFrame,
+    build_id, check_daemon_busy_for_self_update, connect_existing, connect_or_fallback,
+    connect_or_spawn, daemon_protocol_schema, ensure_daemon_pid_stopped, ensure_secure_socket_dir,
+    evaluate_gui_daemon_teardown_policy, extract_safe_ndjson_envelope, force_stop_running_daemon,
+    init_startup_exe, is_idempotent_retryable_command, prepare_daemon_for_self_update,
+    resolve_daemon_endpoint, resolve_daemon_spawn_exe, resolve_daemon_spawn_exe_with,
+    shutdown_gui_managed_daemon_on_quit, spawn_detached_daemon,
     spawn_detached_daemon_with_headless, startup_exe,
 };
 pub use diagnostics::{
@@ -199,7 +201,8 @@ pub use pre_mutation::{
 pub use process_quit::{
     ActiveCleanBlockersReport, BlockingProcessGroup, BlockingProcessInstance, BlockingProcessKind,
     DEFAULT_QUIT_GRACE_TIMEOUT, QuitBlockingReport, QuitProcessTarget,
-    inspect_active_clean_blockers, quit_blocking_processes,
+    inspect_active_clean_blockers, is_protected_system_pid, quit_blocking_processes,
+    quit_single_process,
 };
 pub use proposal::{
     CanonicalProposalPayload, PROPOSAL_DEFAULT_TTL_SECS, PROPOSAL_ED25519_KEY_FILENAME,
@@ -223,7 +226,8 @@ pub use remote_upgrade::{
 pub use safety::{
     BasketItemRiskReport, CleanBatchModeBreakdown, SafetyGuard, classify_clean_batch_modes,
     clean_item_from_basket_item, clean_item_from_duplicate_path, clean_item_from_hygiene_path,
-    clean_item_from_large_file, clean_item_from_remnant, write_clean_report_ledger,
+    clean_item_from_large_file, clean_item_from_remnant, flush_pending_staging_drains,
+    write_clean_report_ledger,
 };
 pub use script_emit::{
     ScriptAction, ScriptFormat, clean_items_to_script_actions, emit_script, escape_posix_arg,

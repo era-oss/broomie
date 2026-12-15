@@ -55,6 +55,7 @@ use crate::upgrade::UniversalUpgradeApplyResult;
 #[allow(clippy::large_enum_variant)]
 pub enum MonitorCommand {
     SampleResources,
+    SampleResourcesLite,
     ListSentinelEvents {
         limit: usize,
     },
@@ -123,12 +124,24 @@ pub enum MonitorCommand {
         device_id: Option<String>,
     },
     AuditBackups,
+    InspectProcessDetail {
+        pid: u32,
+    },
+    QuitProcess {
+        pid: u32,
+        force: bool,
+    },
+    ExportMonitorSnapshot {
+        path: PathBuf,
+        format: MonitorExportFormat,
+    },
 }
 
 impl From<MonitorCommand> for CoreCommand {
     fn from(cmd: MonitorCommand) -> Self {
         match cmd {
             MonitorCommand::SampleResources => Self::SampleResources,
+            MonitorCommand::SampleResourcesLite => Self::SampleResourcesLite,
             MonitorCommand::ListSentinelEvents { limit } => Self::ListSentinelEvents { limit },
             MonitorCommand::SentinelStatus => Self::SentinelStatus,
             MonitorCommand::InstallSentinelService => Self::InstallSentinelService,
@@ -201,6 +214,11 @@ impl From<MonitorCommand> for CoreCommand {
                 device_id,
             },
             MonitorCommand::AuditBackups => Self::AuditBackups,
+            MonitorCommand::InspectProcessDetail { pid } => Self::InspectProcessDetail { pid },
+            MonitorCommand::QuitProcess { pid, force } => Self::QuitProcess { pid, force },
+            MonitorCommand::ExportMonitorSnapshot { path, format } => {
+                Self::ExportMonitorSnapshot { path, format }
+            }
         }
     }
 }
@@ -211,6 +229,7 @@ impl TryFrom<CoreCommand> for MonitorCommand {
     fn try_from(cmd: CoreCommand) -> Result<Self, Self::Error> {
         match cmd {
             CoreCommand::SampleResources => Ok(Self::SampleResources),
+            CoreCommand::SampleResourcesLite => Ok(Self::SampleResourcesLite),
             CoreCommand::ListSentinelEvents { limit } => Ok(Self::ListSentinelEvents { limit }),
             CoreCommand::SentinelStatus => Ok(Self::SentinelStatus),
             CoreCommand::InstallSentinelService => Ok(Self::InstallSentinelService),
@@ -283,6 +302,11 @@ impl TryFrom<CoreCommand> for MonitorCommand {
                 device_id,
             }),
             CoreCommand::AuditBackups => Ok(Self::AuditBackups),
+            CoreCommand::InspectProcessDetail { pid } => Ok(Self::InspectProcessDetail { pid }),
+            CoreCommand::QuitProcess { pid, force } => Ok(Self::QuitProcess { pid, force }),
+            CoreCommand::ExportMonitorSnapshot { path, format } => {
+                Ok(Self::ExportMonitorSnapshot { path, format })
+            }
             other => Err(other),
         }
     }
@@ -338,6 +362,18 @@ pub enum MonitorEvent {
         device_count: usize,
     },
     BackupsAudited(Box<BackupHealthReport>),
+    ProcessDetailReady(Box<ProcessDetailSnapshot>),
+    ProcessQuitResult {
+        pid: u32,
+        force: bool,
+        succeeded: bool,
+        message: String,
+    },
+    MonitorSnapshotExported {
+        path: PathBuf,
+        format: MonitorExportFormat,
+        bytes_written: u64,
+    },
 }
 
 impl From<MonitorEvent> for CoreEvent {
@@ -397,6 +433,27 @@ impl From<MonitorEvent> for CoreEvent {
                 device_count,
             },
             MonitorEvent::BackupsAudited(v0) => Self::BackupsAudited(v0),
+            MonitorEvent::ProcessDetailReady(v0) => Self::ProcessDetailReady(v0),
+            MonitorEvent::ProcessQuitResult {
+                pid,
+                force,
+                succeeded,
+                message,
+            } => Self::ProcessQuitResult {
+                pid,
+                force,
+                succeeded,
+                message,
+            },
+            MonitorEvent::MonitorSnapshotExported {
+                path,
+                format,
+                bytes_written,
+            } => Self::MonitorSnapshotExported {
+                path,
+                format,
+                bytes_written,
+            },
         }
     }
 }
@@ -460,6 +517,27 @@ impl TryFrom<CoreEvent> for MonitorEvent {
                 device_count,
             }),
             CoreEvent::BackupsAudited(v0) => Ok(Self::BackupsAudited(v0)),
+            CoreEvent::ProcessDetailReady(v0) => Ok(Self::ProcessDetailReady(v0)),
+            CoreEvent::ProcessQuitResult {
+                pid,
+                force,
+                succeeded,
+                message,
+            } => Ok(Self::ProcessQuitResult {
+                pid,
+                force,
+                succeeded,
+                message,
+            }),
+            CoreEvent::MonitorSnapshotExported {
+                path,
+                format,
+                bytes_written,
+            } => Ok(Self::MonitorSnapshotExported {
+                path,
+                format,
+                bytes_written,
+            }),
             other => Err(other),
         }
     }

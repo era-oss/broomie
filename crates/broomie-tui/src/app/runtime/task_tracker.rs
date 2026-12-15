@@ -232,6 +232,9 @@ pub enum TaskKind {
     SignPolicyEnvelope,
     EvaluatePolicyEnvelopeDryRun,
     RevokePolicyEnvelope,
+    InspectProcessDetail,
+    QuitProcess,
+    ExportMonitorSnapshot,
 }
 
 impl TaskKind {
@@ -244,7 +247,7 @@ impl TaskKind {
             CoreCommand::ListInstalledApps => Self::ToolsInstalledApps,
             CoreCommand::ScanOrphanedAppData => Self::ToolsOrphans,
             CoreCommand::ScanOutdatedPackages => Self::ToolsOutdated,
-            CoreCommand::SampleResources => Self::Resources,
+            CoreCommand::SampleResources | CoreCommand::SampleResourcesLite => Self::Resources,
             CoreCommand::SampleHardwareHealth => Self::HardwareHealth,
             CoreCommand::SampleProcessNetwork { .. } => Self::ProcessNetwork,
             CoreCommand::ScanCleaners { .. } => Self::CleanerScan,
@@ -473,6 +476,9 @@ impl TaskKind {
             CoreCommand::SignPolicyEnvelope(_) => Self::SignPolicyEnvelope,
             CoreCommand::EvaluatePolicyEnvelopeDryRun { .. } => Self::EvaluatePolicyEnvelopeDryRun,
             CoreCommand::RevokePolicyEnvelope { .. } => Self::RevokePolicyEnvelope,
+            CoreCommand::InspectProcessDetail { .. } => Self::InspectProcessDetail,
+            CoreCommand::QuitProcess { .. } => Self::QuitProcess,
+            CoreCommand::ExportMonitorSnapshot { .. } => Self::ExportMonitorSnapshot,
         }
     }
 
@@ -828,7 +834,10 @@ impl TaskKind {
             | Self::InspectPolicyEnvelopes
             | Self::SignPolicyEnvelope
             | Self::EvaluatePolicyEnvelopeDryRun
-            | Self::RevokePolicyEnvelope => None,
+            | Self::RevokePolicyEnvelope
+            | Self::InspectProcessDetail
+            | Self::QuitProcess
+            | Self::ExportMonitorSnapshot => None,
         }
     }
 }

@@ -31,7 +31,9 @@ use rune_kit::{Button, ButtonVariant, ControlSize};
 
 use crate::components::inspector::HubTabItem;
 #[cfg(feature = "rune-ui")]
-use crate::components::inspector::{hub_tabs_bar_with_badges, status_pill};
+use crate::components::inspector::{
+    empty_trash_header_pill, hub_tabs_bar_with_badges, status_pill,
+};
 use crate::state::{
     DiskSubView, DiskUiLocalState, FolderPickTarget, GuiAction, GuiState, LargeFileCategory,
 };
@@ -214,43 +216,49 @@ pub fn render<S: GuiHost>(
         } else {
             state.disk_root.display().to_string()
         };
+        let mut trailing_row = row()
+            .min_w(0.0)
+            .shrink()
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .child(
+                Button::new(tr(lang, "picker.choose_folder"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::PickFolder(FolderPickTarget::DiskRoot));
+                    })
+                    .build(k),
+            )
+            .child(
+                Button::new(tr(lang, "jobs.run_in_bg"))
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .disabled(!matches!(
+                        state.runtime_info.mode,
+                        broomie_core::BackendMode::Daemon { .. }
+                    ))
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SubmitDiskBackgroundJob);
+                    })
+                    .build(k),
+            );
+        if matches!(
+            state.disk_subview,
+            DiskSubView::LargeOld | DiskSubView::Duplicates | DiskSubView::Basket
+        ) {
+            trailing_row = trailing_row.child(empty_trash_header_pill(state, theme, dispatch));
+        }
         Some(
-            row()
-                .min_w(0.0)
-                .shrink()
-                .gap(8.0)
-                .center_y()
-                .flex_wrap()
-                .child(
-                    Button::new(tr(lang, "picker.choose_folder"))
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::PickFolder(FolderPickTarget::DiskRoot));
-                        })
-                        .build(k),
-                )
-                .child(
-                    Button::new(tr(lang, "jobs.run_in_bg"))
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .disabled(!matches!(
-                            state.runtime_info.mode,
-                            broomie_core::BackendMode::Daemon { .. }
-                        ))
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::SubmitDiskBackgroundJob);
-                        })
-                        .build(k),
-                )
-                .child(
-                    el().min_w(0.0).shrink().max_w(260.0).child(
-                        text(format!("{}: {root_label}", tr(lang, "picker.current_root")))
-                            .font(k.ty.small)
-                            .color(k.c.text_muted)
-                            .truncate(),
-                    ),
+            trailing_row.child(
+                el().min_w(0.0).shrink().max_w(260.0).child(
+                    text(format!("{}: {root_label}", tr(lang, "picker.current_root")))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .truncate(),
                 ),
+            ),
         )
     };
 

@@ -109,6 +109,69 @@ pub(in crate::app) fn apply_v13_sync_action(gui: &mut GuiState, action: &GuiActi
         }
         GuiAction::SetMonitorAppsView(v) => {
             gui.monitor_apps_view = *v;
+            gui.process_view_mode = if *v {
+                crate::state::ProcessViewMode::GroupedApps
+            } else {
+                crate::state::ProcessViewMode::Flat
+            };
+        }
+        GuiAction::RequestQuitMonitorProcess { pid, name, force } => {
+            let lang = gui.active_lang();
+            if gui.backend_read_only {
+                let msg = tr(lang, "gui.cleaner.read_only_blocked").to_string();
+                gui.status_message = msg.clone();
+                gui.push_toast(
+                    GuiToastLevel::Warn,
+                    tr(
+                        lang,
+                        if *force {
+                            "monitor.force_kill_btn"
+                        } else {
+                            "monitor.quit_btn"
+                        },
+                    ),
+                    msg,
+                    None,
+                );
+            } else if let Some(reason) = gui.monitor_process_protected_reason(*pid, name) {
+                gui.status_message = reason.clone();
+                gui.push_toast(
+                    GuiToastLevel::Warn,
+                    tr(lang, "monitor.protected_pid_badge"),
+                    reason,
+                    None,
+                );
+            } else {
+                gui.confirm_modal = Some(crate::state::build_quit_monitor_process_confirm_modal(
+                    lang,
+                    *pid,
+                    name.clone(),
+                    *force,
+                ));
+            }
+        }
+        GuiAction::JumpToFileLocksmithWithProcess { pid, name, path } => {
+            let lang = gui.active_lang();
+            super::auto_promote_to_power_for_target(
+                gui,
+                tr(lang, crate::state::MonitorSubView::Automation.i18n_key()),
+            );
+            gui.monitor_subview = crate::state::MonitorSubView::Automation;
+            gui.file_lock_inspect_path = path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("{name} (PID {pid})"));
+            #[cfg(feature = "rune-ui")]
+            {
+                gui.v13_edits.file_lock_path.text = gui.file_lock_inspect_path.clone();
+            }
+            gui.status_message = tr_fmt(
+                lang,
+                "monitor.jump_locks_status",
+                &[("target", &gui.file_lock_inspect_path)],
+            );
         }
         GuiAction::ToggleMonitorShowBgServices => {
             gui.monitor_show_bg_services = !gui.monitor_show_bg_services;
@@ -485,6 +548,26 @@ pub(super) fn try_dispatch_headless(gui: &mut GuiState, action: GuiAction) -> Di
         GuiAction::RenderPrometheusMetrics => {
             gui.status_message = tr(gui.active_lang(), "prometheus.preview_btn").to_string();
         }
+        GuiAction::ExportMonitorSnapshot { format } => {
+            let lang = gui.active_lang();
+            if gui.backend_read_only {
+                let msg = tr(lang, "gui.cleaner.read_only_blocked").to_string();
+                gui.status_message = msg.clone();
+                gui.push_toast(
+                    GuiToastLevel::Warn,
+                    tr(lang, "gui.monitor.export_snapshot"),
+                    msg,
+                    None,
+                );
+            } else {
+                let fmt_str = match format {
+                    broomie_core::MonitorExportFormat::Json => "JSON",
+                    broomie_core::MonitorExportFormat::Markdown => "Markdown",
+                };
+                gui.status_message =
+                    tr_fmt(lang, "monitor.exporting_status", &[("format", fmt_str)]);
+            }
+        }
         other => return DispatchOutcome::Unhandled(other),
     }
     DispatchOutcome::Handled
@@ -641,6 +724,11 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
         }
         GuiAction::SetMonitorAppsView(v) => {
             s.gui.monitor_apps_view = v;
+            s.gui.process_view_mode = if v {
+                crate::state::ProcessViewMode::GroupedApps
+            } else {
+                crate::state::ProcessViewMode::Flat
+            };
             if v {
                 let inc = s.gui.monitor_show_bg_services;
                 let _ = s.try_spawn_scan_cmd(
@@ -649,6 +737,94 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                         include_background_services: inc,
                     },
                     false,
+                );
+            }
+        }
+        GuiAction::SetProcessViewMode(mode) => {
+            if mode == crate::state::ProcessViewMode::GroupedApps
+                && s.gui.aggregated_apps.is_empty()
+            {
+                let inc = s.gui.monitor_show_bg_services;
+                let _ = s.try_spawn_scan_cmd(
+                    TaskSlot::MonitorProbe,
+                    CoreCommand::SampleAggregatedApps {
+                        include_background_services: inc,
+                    },
+                    false,
+                );
+            }
+        }
+        GuiAction::SetMonitorSubView(sub) => match sub {
+            crate::state::MonitorSubView::Hardware if s.gui.deep_sensors.is_none() => {
+                let _ = s.try_spawn_scan_cmd(
+                    TaskSlot::MonitorInit,
+                    CoreCommand::SampleDeepSensors,
+                    false,
+                );
+            }
+            crate::state::MonitorSubView::Network if s.gui.process_bandwidth.is_none() => {
+                let _ = s.try_spawn_scan_cmd(
+                    TaskSlot::MonitorProbe,
+                    CoreCommand::SampleProcessBandwidth {
+                        enable_packet_probe: None,
+                    },
+                    false,
+                );
+            }
+            crate::state::MonitorSubView::Automation if s.gui.boot_profile.is_none() => {
+                let _ = s.try_spawn_scan_cmd(
+                    TaskSlot::MonitorInit,
+                    CoreCommand::ProfileBootTime,
+                    false,
+                );
+            }
+            _ => {}
+        },
+        GuiAction::SelectMonitorProcess(Some(pid)) => {
+            s.spawn_command(
+                TaskSlot::MonitorProcessInspect,
+                CoreCommand::InspectProcessDetail { pid },
+            );
+        }
+        GuiAction::JumpToFileLocksmithWithProcess {
+            pid: _,
+            name: _,
+            path: Some(p),
+        } if !p.trim().is_empty() => {
+            s.spawn_command(
+                TaskSlot::Startup,
+                CoreCommand::InspectFileLocks {
+                    target_paths: vec![std::path::PathBuf::from(p)],
+                },
+            );
+        }
+        GuiAction::ExportMonitorSnapshot { format } => {
+            let lang = s.gui.active_lang();
+            if s.gui.backend_read_only {
+                let msg = tr(lang, "gui.cleaner.read_only_blocked").to_string();
+                s.gui.status_message = msg.clone();
+                s.gui.push_toast(
+                    GuiToastLevel::Warn,
+                    tr(lang, "gui.monitor.export_snapshot"),
+                    msg,
+                    None,
+                );
+            } else {
+                let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+                let ext = match format {
+                    broomie_core::MonitorExportFormat::Json => "json",
+                    broomie_core::MonitorExportFormat::Markdown => "md",
+                };
+                let dest = s
+                    .backend
+                    .paths()
+                    .data_dir
+                    .join("exports")
+                    .join(format!("broomie-monitor-{ts}.{ext}"));
+                s.gui.busy = true;
+                s.spawn_command(
+                    TaskSlot::MonitorExport,
+                    CoreCommand::ExportMonitorSnapshot { path: dest, format },
                 );
             }
         }

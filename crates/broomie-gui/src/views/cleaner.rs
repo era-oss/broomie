@@ -30,9 +30,7 @@ use rune_kit::{
     MenuItem, RollingText, Switch, TextInput, glyphs,
 };
 
-use crate::components::celebration::{
-    PostCleanImpact, render_post_clean_impact_card, should_show_post_clean_impact,
-};
+use crate::components::celebration::render_section_post_clean_impact;
 use crate::components::filter_bar::{
     ActiveFilterChip, FilterSegmentOption, FilterToolbar, SortMenuOption, active_filter_chips_bar,
     filter_count_label, filter_popover_chip_grid, filter_popover_footer, filter_popover_section,
@@ -42,8 +40,8 @@ use crate::components::filter_bar::{
 use crate::components::inspector::{
     HubTabItem, InteractiveRow, StickyActionDock, active_pids_badge, apply_card_surface,
     callout_banner, copyable_command_box_localized, deletion_mode_pills_compact_keyed,
-    hub_tabs_bar_with_badges, kv_row, neutral_badge, risk_badge, section_card, status_pill,
-    unified_empty_state,
+    empty_trash_header_pill, hub_tabs_bar_with_badges, kv_row, neutral_badge,
+    render_trash_pending_callout, risk_badge, section_card, status_pill, unified_empty_state,
 };
 use crate::components::skeleton::skeleton_table_rows;
 use crate::state::cleaner::format_selection_summary;
@@ -197,35 +195,16 @@ fn format_cleanup_plan_json(plan: &CleanupPlan) -> String {
 fn render_cleaner_impact_card<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
-    lang: Language,
+    _lang: Language,
     reduced_motion: bool,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> Option<El> {
-    if state.post_clean_impact_dismissed {
-        return None;
-    }
-    let summary = state
-        .clean_summary
-        .as_ref()
-        .filter(|s| should_show_post_clean_impact(s))?;
-    let health_delta = state
-        .last_health_score_before_clean
-        .zip(state.health_score().map(|h| h.score));
-    let can_undo_trash = summary.mode == DeletionMode::Trash
-        && !summary.session_id.is_empty()
-        && summary.trashed_totals().0 > 0;
-
-    render_post_clean_impact_card(
+    render_section_post_clean_impact(
+        state,
         theme,
-        lang,
         "cleaner-post-clean-impact",
-        &PostCleanImpact {
-            summary,
-            health_delta,
-            can_undo_trash,
-            reduced_motion,
-        },
-        GuiAction::DismissPostCleanImpact,
+        state.clean_summary.as_ref(),
+        reduced_motion,
         dispatch,
     )
 }
@@ -300,7 +279,7 @@ pub fn render<S: GuiHost>(
         theme,
         "cleaner-subview-tabs",
         &subview_tabs,
-        None,
+        Some(empty_trash_header_pill(state, theme, dispatch)),
         reduced_motion,
         dispatch,
     );
@@ -359,7 +338,7 @@ pub fn render<S: GuiHost>(
             );
         }
         CleanerSubView::PrivacyHygiene => {
-            return col()
+            let mut hygiene_col = col()
                 .key("view-cleaner")
                 .w_full()
                 .min_w(0.0)
@@ -370,8 +349,16 @@ pub fn render<S: GuiHost>(
                         .w_full()
                         .min_w(0.0)
                         .child(tier1_bar),
-                )
-                .child(render_privacy_hygiene_section(state, theme, dispatch));
+                );
+            if let Some(trash_banner) = render_trash_pending_callout(state, theme, dispatch) {
+                hygiene_col = hygiene_col.child(trash_banner);
+            }
+            if let Some(impact) =
+                render_cleaner_impact_card(state, theme, lang, reduced_motion, dispatch)
+            {
+                hygiene_col = hygiene_col.child(impact);
+            }
+            return hygiene_col.child(render_privacy_hygiene_section(state, theme, dispatch));
         }
         CleanerSubView::CachesJunk | CleanerSubView::UserCache => {}
     }
@@ -893,34 +880,8 @@ pub fn render<S: GuiHost>(
         root_col = root_col.child(banner);
     }
 
-    if state.post_clean_trash_pending_bytes > 0 {
-        let pending_msg = tr_fmt(
-            lang,
-            "cleaner.trash_pending_notice",
-            &[(
-                "size",
-                &format_bytes_localized(lang, state.post_clean_trash_pending_bytes),
-            )],
-        );
-        let empty_cta = Button::new(tr(lang, "cleaner.trash_pending_empty_cta"))
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Mini)
-            .disabled(state.backend_read_only)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::RequestEmptyTrash);
-            })
-            .build(k)
-            .key("cleaner-trash-pending-empty-btn");
-        root_col = root_col.child(callout_banner(
-            theme,
-            "cleaner-trash-pending-banner",
-            tr(lang, "delete_mode.trash"),
-            pending_msg,
-            k.c.warning.fg,
-            k.c.warning.bg,
-            k.c.warning.border,
-            vec![empty_cta],
-        ));
+    if let Some(trash_banner) = render_trash_pending_callout(state, theme, dispatch) {
+        root_col = root_col.child(trash_banner);
     }
 
     if let Some(impact) = render_cleaner_impact_card(state, theme, lang, reduced_motion, dispatch) {

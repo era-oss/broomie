@@ -631,32 +631,90 @@ impl GuiState {
     pub fn resources_fingerprint(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
+        let detailed = self.section == GuiSection::Monitor;
+        detailed.hash(&mut h);
         if let Some(r) = &self.resources {
-            ((r.cpu_total_percent * 10.0) as i64).hash(&mut h);
-            r.mem_used_bytes.hash(&mut h);
-            r.swap_used_bytes.hash(&mut h);
-            r.net_rx_bytes_per_sec.to_bits().hash(&mut h);
-            r.net_tx_bytes_per_sec.to_bits().hash(&mut h);
-            r.load_avg[0].to_bits().hash(&mut h);
-            r.top_processes.len().hash(&mut h);
-            for p in r.top_processes.iter().take(12) {
-                p.pid.hash(&mut h);
-                ((p.cpu_percent * 10.0) as i64).hash(&mut h);
-                p.mem_bytes.hash(&mut h);
-            }
-            r.disks.len().hash(&mut h);
-            for d in &r.disks {
-                d.read_bytes_per_sec.to_bits().hash(&mut h);
-                d.write_bytes_per_sec.to_bits().hash(&mut h);
+            if detailed {
+                ((r.cpu_total_percent * 10.0) as i64).hash(&mut h);
+                r.mem_used_bytes.hash(&mut h);
+                r.swap_used_bytes.hash(&mut h);
+                r.net_rx_bytes_per_sec.to_bits().hash(&mut h);
+                r.net_tx_bytes_per_sec.to_bits().hash(&mut h);
+                r.load_avg[0].to_bits().hash(&mut h);
+                r.top_processes.len().hash(&mut h);
+                for p in r.top_processes.iter().take(12) {
+                    p.pid.hash(&mut h);
+                    ((p.cpu_percent * 10.0) as i64).hash(&mut h);
+                    p.mem_bytes.hash(&mut h);
+                }
+                r.disks.len().hash(&mut h);
+                for d in &r.disks {
+                    d.read_bytes_per_sec.to_bits().hash(&mut h);
+                    d.write_bytes_per_sec.to_bits().hash(&mut h);
+                }
+            } else {
+                // Quantize Dashboard/background telemetry to integer % CPU/RAM/Swap and coarse
+                // network buckets so 0.1% jitter does not force full UI redraws every tick.
+                let cpu_pct = if r.cpu_total_percent.is_finite() {
+                    r.cpu_total_percent.round() as i64
+                } else {
+                    0
+                };
+                let mem_pct = if r.mem_total_bytes > 0 {
+                    ((r.mem_used_bytes as f64 / r.mem_total_bytes as f64) * 100.0).round() as u64
+                } else {
+                    0
+                };
+                let swap_pct = if r.swap_total_bytes > 0 {
+                    ((r.swap_used_bytes as f64 / r.swap_total_bytes as f64) * 100.0).round() as u64
+                } else {
+                    0
+                };
+                let rx_bucket = if r.net_rx_bytes_per_sec.is_finite() {
+                    (r.net_rx_bytes_per_sec.max(0.0) / (64.0 * 1024.0)).round() as u64
+                } else {
+                    0
+                };
+                let tx_bucket = if r.net_tx_bytes_per_sec.is_finite() {
+                    (r.net_tx_bytes_per_sec.max(0.0) / (64.0 * 1024.0)).round() as u64
+                } else {
+                    0
+                };
+                let load_q = if r.load_avg[0].is_finite() {
+                    r.load_avg[0].max(0.0).round() as u64
+                } else {
+                    0
+                };
+                cpu_pct.hash(&mut h);
+                mem_pct.hash(&mut h);
+                swap_pct.hash(&mut h);
+                rx_bucket.hash(&mut h);
+                tx_bucket.hash(&mut h);
+                load_q.hash(&mut h);
+                r.disks.len().hash(&mut h);
+                for d in r.disks.iter().take(3) {
+                    let used = d.total_bytes.saturating_sub(d.available_bytes);
+                    let pct = if d.total_bytes > 0 {
+                        ((used as f64 / d.total_bytes as f64) * 100.0).round() as u64
+                    } else {
+                        0
+                    };
+                    pct.hash(&mut h);
+                }
             }
         }
-        self.cpu_history.len().hash(&mut h);
-        if let Some(last) = self.cpu_history.back() {
-            last.to_bits().hash(&mut h);
-        }
-        self.mem_history.len().hash(&mut h);
-        if let Some(last) = self.mem_history.back() {
-            last.to_bits().hash(&mut h);
+        if detailed {
+            self.cpu_history.len().hash(&mut h);
+            if let Some(last) = self.cpu_history.back() {
+                last.to_bits().hash(&mut h);
+            }
+            self.mem_history.len().hash(&mut h);
+            if let Some(last) = self.mem_history.back() {
+                last.to_bits().hash(&mut h);
+            }
+        } else {
+            self.cpu_history.is_empty().hash(&mut h);
+            self.mem_history.is_empty().hash(&mut h);
         }
         self.deep_sensors
             .as_ref()

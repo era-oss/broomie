@@ -5,7 +5,7 @@ use broomie_tui::app::SETTINGS_COUNT;
 use broomie_tui::theme::ThemePalette;
 use broomie_tui::{
     Action, AgentsSubView, AppState, DiskSubView, LogsJobsOverlayTab, SettingsGroup, SettingsRow,
-    TabId, ToolsSubView, map_key_event, render_app,
+    TabId, map_key_event, render_app,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
@@ -25,26 +25,26 @@ fn draw(state: &mut AppState, w: u16, h: u16) {
 }
 
 #[test]
-fn ten_tabs_monitor_preserved_dupes_direct_and_recovery_shortcuts() {
-    assert_eq!(TabId::ALL.len(), 10);
-    assert_eq!(TabId::Monitor.index(), 6);
+fn thirteen_tabs_monitor_preserved_dupes_absorbed_and_recovery_shortcuts() {
+    assert_eq!(TabId::ALL.len(), 13);
+    assert_eq!(TabId::Monitor.index(), 7);
 
     let mock = MockCoreBackend::new();
     let mut state = AppState::new(mock.profile(), mock.config(), mock.paths(), None);
     assert_eq!(state.active_tab, TabId::Dashboard);
 
-    // 1..=9, 0 map deterministically to all 10 tabs.
+    // 1..=9, 0 map deterministically to the 10 primary shortcut-bound tabs.
     let expected_keys = [
         ('1', TabId::Dashboard),
         ('2', TabId::Cleaner),
         ('3', TabId::DevCaches),
         ('4', TabId::Disk),
-        ('5', TabId::Dupes),
-        ('6', TabId::Recovery),
-        ('7', TabId::Monitor),
-        ('8', TabId::Agents),
-        ('9', TabId::AppsUpgrades),
-        ('0', TabId::SystemSettings),
+        ('5', TabId::Apps),
+        ('6', TabId::Optimize),
+        ('7', TabId::Recovery),
+        ('8', TabId::Monitor),
+        ('9', TabId::Agents),
+        ('0', TabId::Settings),
     ];
     for (ch, expected_tab) in expected_keys {
         let act = map_key_event(key(KeyCode::Char(ch)), &state);
@@ -57,6 +57,16 @@ fn ten_tabs_monitor_preserved_dupes_direct_and_recovery_shortcuts() {
         assert_eq!(state.active_tab, expected_tab);
     }
 
+    // ',' (outside Recovery Imaging) and Alt+',' also open Settings directly.
+    assert_eq!(
+        map_key_event(key(KeyCode::Char(',')), &state),
+        Action::SelectTab(TabId::Settings)
+    );
+    assert_eq!(
+        map_key_event(KeyEvent::new(KeyCode::Char(','), KeyModifiers::ALT), &state),
+        Action::SelectTab(TabId::Settings)
+    );
+
     // Startup directly on TabId::Monitor works (used by `broomie monitor`).
     let mut mon_state = AppState::new(
         mock.profile(),
@@ -65,7 +75,7 @@ fn ten_tabs_monitor_preserved_dupes_direct_and_recovery_shortcuts() {
         Some(TabId::Monitor),
     );
     assert_eq!(mon_state.active_tab, TabId::Monitor);
-    // Global '7' -> TabId::Monitor still works; 'p' enables Monitor 0-9 presets and Alt+0..9 work directly.
+    // Global '8' -> TabId::Monitor still works; 'p' enables Monitor 0-9 presets and Alt+0..9 work directly.
     assert_eq!(
         map_key_event(key(KeyCode::Char('1')), &mon_state),
         Action::SelectTab(TabId::Dashboard)
@@ -90,19 +100,15 @@ fn ten_tabs_monitor_preserved_dupes_direct_and_recovery_shortcuts() {
         Action::MonitorPreset(0)
     );
 
-    // [5] Dupes enters Duplicates directly even when disk_subview was Tree/LargeOld.
+    // [4] Disk preserves active subview (including DiskSubView::Duplicates absorbed into Disk).
     state.apply_action(Action::SelectTab(TabId::Disk));
-    state.disk_subview = DiskSubView::LargeOld;
-    state.apply_action(map_key_event(key(KeyCode::Char('5')), &state));
-    assert_eq!(state.active_tab, TabId::Dupes);
-    assert_eq!(state.disk_subview, DiskSubView::Duplicates);
-
-    // Returning to [4] Disk leaves Duplicates back to Tree.
+    state.disk_subview = DiskSubView::Duplicates;
+    state.apply_action(Action::SelectTab(TabId::Dashboard));
     state.apply_action(map_key_event(key(KeyCode::Char('4')), &state));
     assert_eq!(state.active_tab, TabId::Disk);
-    assert_eq!(state.disk_subview, DiskSubView::Tree);
+    assert_eq!(state.disk_subview, DiskSubView::Duplicates);
 
-    // [6] opens Recovery from any tab (including Agents); [R] opens Recovery from non-Agents tabs.
+    // [7] opens Recovery from any tab (including Agents); [R] opens Recovery from non-Agents tabs.
     state.apply_action(Action::SelectTab(TabId::Dashboard));
     assert_eq!(
         map_key_event(key(KeyCode::Char('R')), &state),
@@ -115,10 +121,10 @@ fn ten_tabs_monitor_preserved_dupes_direct_and_recovery_shortcuts() {
         Action::ReapAllOrphans
     );
     assert_eq!(
-        map_key_event(key(KeyCode::Char('6')), &state),
+        map_key_event(key(KeyCode::Char('7')), &state),
         Action::SelectTab(TabId::Recovery)
     );
-    state.apply_action(map_key_event(key(KeyCode::Char('6')), &state));
+    state.apply_action(map_key_event(key(KeyCode::Char('7')), &state));
     assert_eq!(state.active_tab, TabId::Recovery);
 }
 
@@ -176,10 +182,9 @@ fn four_settings_groups_partition_all_38_settings_and_render_in_en_and_vi() {
         mock.profile(),
         mock.config(),
         mock.paths(),
-        Some(TabId::SystemSettings),
+        Some(TabId::Settings),
     );
     state.config.ui_mode = broomie_core::UiMode::Power;
-    state.tools_subview = ToolsSubView::Settings;
 
     // Expand all 4 groups in Power mode and verify visible row count is 4 headers + 46 settings = 50.
     state.settings_expanded_groups = [true, true, true, true];

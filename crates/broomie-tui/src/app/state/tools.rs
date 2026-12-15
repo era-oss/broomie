@@ -6,6 +6,9 @@ use broomie_core::analyzer::{
     PersistenceEntry, RemnantConfidence, SecretHygieneFinding, StartupEntry, UpgradePlanItem,
     official_uninstaller_warning,
 };
+use broomie_core::cleaners::dev::docker::{
+    DockerRiskTier, docker_risk_tier, extract_docker_runtime_label,
+};
 use broomie_core::cleaners::{AgentStorageEntry, AgentStorageKind, CleanItem, CleanerCategory};
 use broomie_core::platform::TrustStatus;
 use broomie_core::recovery::ConflictPolicy;
@@ -367,6 +370,7 @@ pub fn classify_dev_ecosystem(item: &CleanItem) -> DevEcosystem {
 pub enum DevSubView {
     #[default]
     Caches,
+    Docker,
     AiModels,
     AgentStorage,
     GitHygiene,
@@ -374,8 +378,9 @@ pub enum DevSubView {
 }
 
 impl DevSubView {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Caches,
+        Self::Docker,
         Self::AiModels,
         Self::AgentStorage,
         Self::GitHygiene,
@@ -386,7 +391,10 @@ impl DevSubView {
         match mode {
             UiMode::Power => true,
             UiMode::Standard => {
-                matches!(self, Self::Caches | Self::AiModels | Self::AgentStorage)
+                matches!(
+                    self,
+                    Self::Caches | Self::Docker | Self::AiModels | Self::AgentStorage
+                )
             }
         }
     }
@@ -398,6 +406,10 @@ impl DevSubView {
             .filter(|v| v.visible_in(mode))
             .collect()
     }
+}
+
+fn is_docker_item(item: &CleanItem) -> bool {
+    item.cleaner_id == "dev.docker" || item.id.starts_with("dev.docker:")
 }
 
 /// Flattened row inside `DevSubView::AiModels`.
@@ -428,7 +440,7 @@ pub enum DevInfraRow {
     NixGcRoot(usize),
 }
 
-/// Active subview within Tab `[9] Apps & Upgrades` or `[0] System & Settings`.
+/// Active subview within `[5] Apps & Uninstaller` or `[6] Optimize`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolsSubView {
     Apps,
@@ -437,12 +449,10 @@ pub enum ToolsSubView {
     Persistence,
     Secrets,
     Privacy,
-    Settings,
     Upgrades,
     Orphans,
     Extensions,
     Permissions,
-    Update,
 }
 
 impl ToolsSubView {
@@ -463,37 +473,33 @@ impl ToolsSubView {
             Self::Persistence => tr(lang, "tui_m.subview_persistence"),
             Self::Secrets => tr(lang, "tui_m.subview_secrets"),
             Self::Privacy => tr(lang, "tui_m.subview_privacy"),
-            Self::Settings => tr(lang, "tools.sub_settings"),
-            Self::Upgrades => tr(lang, "tui_m.subview_upgrades"),
+            Self::Upgrades => tr(lang, "gui.apps.tab_outdated"),
             Self::Orphans => tr(lang, "tui_m.subview_orphans"),
             Self::Extensions => tr(lang, "tui_m.subview_extensions"),
             Self::Permissions => tr(lang, "tui_m.subview_permissions"),
-            Self::Update => tr(lang, "tab.update"),
         }
     }
 }
 
-/// Ordered subviews for `[9] Apps & Upgrades`.
-pub const APPS_UPGRADES_SUBVIEWS: [ToolsSubView; 5] = [
+/// Ordered subviews for `[5] Apps & Uninstaller`.
+pub const APPS_SUBVIEWS: [ToolsSubView; 6] = [
     ToolsSubView::Apps,
     ToolsSubView::Orphans,
     ToolsSubView::Upgrades,
-    ToolsSubView::Extensions,
     ToolsSubView::Startup,
+    ToolsSubView::Extensions,
+    ToolsSubView::Persistence,
 ];
 
-/// Ordered subviews for `[0] System & Settings`.
-pub const SYSTEM_SETTINGS_SUBVIEWS: [ToolsSubView; 7] = [
+/// Ordered subviews for `[6] Optimize`.
+pub const OPTIMIZE_SUBVIEWS: [ToolsSubView; 4] = [
     ToolsSubView::Optimize,
-    ToolsSubView::Persistence,
     ToolsSubView::Secrets,
     ToolsSubView::Privacy,
     ToolsSubView::Permissions,
-    ToolsSubView::Settings,
-    ToolsSubView::Update,
 ];
 
-/// Collapsible groups in `[0] System & Settings -> Settings` covering all 48 setting IDs.
+/// Collapsible groups in `[0] Settings` covering all 48 setting IDs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsGroup {
     GeneralAppearance = 0,
@@ -689,16 +695,16 @@ pub(super) fn agent_storage_kind_rank(kind: AgentStorageKind) -> u8 {
 }
 
 impl AppState {
-    /// Ordered subviews for `[9] Apps & Upgrades` or `[0] System & Settings`.
+    /// Ordered subviews for `[5] Apps & Uninstaller` or `[6] Optimize`.
     pub fn active_tools_subviews(&self) -> &'static [ToolsSubView] {
-        if self.active_tab == TabId::AppsUpgrades {
-            &APPS_UPGRADES_SUBVIEWS
-        } else {
-            &SYSTEM_SETTINGS_SUBVIEWS
+        match self.active_tab {
+            TabId::Apps => &APPS_SUBVIEWS,
+            TabId::Optimize => &OPTIMIZE_SUBVIEWS,
+            _ => &[],
         }
     }
 
-    /// Ordered subviews visible in the current [`UiMode`] for `[9]` or `[0]`.
+    /// Ordered subviews visible in the current [`UiMode`] for `[5]` or `[6]`.
     pub fn visible_tools_subviews(&self) -> Vec<ToolsSubView> {
         let mode = self.ui_mode();
         self.active_tools_subviews()
@@ -1532,12 +1538,13 @@ impl AppState {
             .items
             .iter()
             .filter(|i| {
-                matches!(
-                    i.category,
-                    CleanerCategory::DevGlobal
-                        | CleanerCategory::AiAgent
-                        | CleanerCategory::DevProject
-                )
+                !is_docker_item(i)
+                    && matches!(
+                        i.category,
+                        CleanerCategory::DevGlobal
+                            | CleanerCategory::AiAgent
+                            | CleanerCategory::DevProject
+                    )
             })
             .filter(|item| {
                 let matches_eco = eco_filter.is_none_or(|eco| classify_dev_ecosystem(item) == eco);
@@ -1588,14 +1595,82 @@ impl AppState {
             .items
             .iter()
             .filter(|item| {
-                matches!(
-                    item.category,
-                    CleanerCategory::DevGlobal
-                        | CleanerCategory::DevProject
-                        | CleanerCategory::AiAgent
-                )
+                !is_docker_item(item)
+                    && matches!(
+                        item.category,
+                        CleanerCategory::DevGlobal
+                            | CleanerCategory::DevProject
+                            | CleanerCategory::AiAgent
+                    )
             })
             .count()
+    }
+
+    pub fn docker_runtime_labels(&self) -> Vec<String> {
+        let Some(summary) = &self.scan_summary else {
+            return Vec::new();
+        };
+        let mut labels: Vec<String> = Vec::new();
+        for item in summary.items.iter().filter(|i| is_docker_item(i)) {
+            let rt = extract_docker_runtime_label(item);
+            if !labels.contains(&rt) {
+                labels.push(rt);
+            }
+        }
+        labels.sort();
+        labels
+    }
+
+    pub fn docker_items(&self) -> Vec<&CleanItem> {
+        let Some(summary) = &self.scan_summary else {
+            return Vec::new();
+        };
+        let needle = self.search_input.value().trim().to_ascii_lowercase();
+        let rt_filter = self.docker_runtime_filter.as_deref();
+        let mut items: Vec<&CleanItem> = summary
+            .items
+            .iter()
+            .filter(|i| is_docker_item(i))
+            .filter(|item| {
+                let matches_rt = rt_filter
+                    .is_none_or(|rt| extract_docker_runtime_label(item).eq_ignore_ascii_case(rt));
+                let matches_search = needle.is_empty()
+                    || item.label.to_ascii_lowercase().contains(&needle)
+                    || extract_docker_runtime_label(item)
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+                    || item.id.to_ascii_lowercase().contains(&needle);
+                matches_rt && matches_search
+            })
+            .collect();
+        items.sort_by(|a, b| {
+            docker_risk_tier(a)
+                .cmp(&docker_risk_tier(b))
+                .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+                .then_with(|| a.label.cmp(&b.label))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        items
+    }
+
+    pub fn docker_total_count(&self) -> usize {
+        self.scan_summary.as_ref().map_or(0, |s| {
+            s.items.iter().filter(|item| is_docker_item(item)).count()
+        })
+    }
+
+    pub fn docker_items_by_tier(&self) -> (Vec<&CleanItem>, Vec<&CleanItem>, Vec<&CleanItem>) {
+        let mut t1 = Vec::new();
+        let mut t2 = Vec::new();
+        let mut t3 = Vec::new();
+        for item in self.docker_items() {
+            match docker_risk_tier(item) {
+                DockerRiskTier::Safe => t1.push(item),
+                DockerRiskTier::Moderate => t2.push(item),
+                DockerRiskTier::DangerVolumes => t3.push(item),
+            }
+        }
+        (t1, t2, t3)
     }
 
     pub fn filtered_installed_apps(&self) -> Vec<&InstalledApp> {

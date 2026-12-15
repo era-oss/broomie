@@ -39,11 +39,14 @@ fn base_healthy_snapshot() -> ResourceSnapshot {
             mem_bytes: 256 * 1024 * 1024,
             disk_write_bytes_per_sec: 1024.0,
             energy_impact_score: None,
+            ..Default::default()
         }],
         process_energy: Vec::new(),
         cpu_temp_celsius: Some(52.0),
         gpu_temp_celsius: Some(46.0),
         gpu_usage_percent: Some(5.0),
+        memory_composition: None,
+        cpu_core_clusters: Vec::new(),
     }
 }
 
@@ -296,11 +299,14 @@ fn zero_total_and_non_finite_edge_cases_never_panic() {
             mem_bytes: 0,
             disk_write_bytes_per_sec: f64::NAN,
             energy_impact_score: None,
+            ..Default::default()
         }],
         process_energy: Vec::new(),
         cpu_temp_celsius: Some(f32::NAN),
         gpu_temp_celsius: Some(f32::INFINITY),
         gpu_usage_percent: Some(f32::NEG_INFINITY),
+        memory_composition: None,
+        cpu_core_clusters: Vec::new(),
     };
 
     let health = snap.health_score(0);

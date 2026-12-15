@@ -747,7 +747,7 @@ async fn structured_error_traceability_records_module_feature_and_detail() {
         mock.profile(),
         mock.config(),
         mock.paths(),
-        Some(TabId::AppsUpgrades),
+        Some(TabId::Apps),
     );
     let root_cancel = CancellationToken::new();
     let mut tracker = TaskTracker::new(root_cancel.clone());
@@ -779,7 +779,7 @@ async fn structured_error_traceability_records_module_feature_and_detail() {
     let detail = entry.detail.as_deref().expect("detail must be populated");
     assert!(detail.contains("module=broomie_analyzer::upgrade"));
     assert!(detail.contains("feature=Apps / Universal Upgrade -> PlanUniversalUpgrade"));
-    assert!(detail.contains("tab=AppsUpgrades"));
+    assert!(detail.contains("tab=Apps"));
     assert!(detail.contains("task=PlanUniversalUpgrade"));
     assert!(detail.contains("backend=Standalone"));
 
@@ -1013,7 +1013,7 @@ fn uninstaller_auto_reload_triggers_on_live_completion_but_not_dry_run() {
         mock.profile(),
         mock.config(),
         mock.paths(),
-        Some(TabId::AppsUpgrades),
+        Some(TabId::Apps),
     );
     state.tools_subview = ToolsSubView::Apps;
 
@@ -1327,7 +1327,7 @@ fn part2_tools_apps_review_orphans_extensions_upgrades_hygiene_settings_and_perm
         backend.profile(),
         backend.config(),
         backend.paths(),
-        Some(TabId::AppsUpgrades),
+        Some(TabId::Apps),
     );
     state.tools_subview = ToolsSubView::Apps;
     state.installed_apps = vec![InstalledApp {
@@ -1470,6 +1470,7 @@ fn part2_tools_apps_review_orphans_extensions_upgrades_hygiene_settings_and_perm
     )));
 
     // Auto-Hygiene + macOS gating
+    state.active_tab = TabId::Optimize;
     state.tools_subview = ToolsSubView::Optimize;
     let hyg_eff = state.apply_action(Action::RunHygieneProfile { dry_run: true });
     assert!(hyg_eff.iter().any(|e| matches!(
@@ -1501,8 +1502,7 @@ fn part2_tools_apps_review_orphans_extensions_upgrades_hygiene_settings_and_perm
     // Expanded Settings (47 across 4 collapsible groups) + Permissions subview
     assert_eq!(SETTINGS_COUNT, 48);
     state.config.ui_mode = broomie_core::UiMode::Power;
-    state.active_tab = TabId::SystemSettings;
-    state.tools_subview = ToolsSubView::Settings;
+    state.active_tab = TabId::Settings;
     state.expand_and_select_setting(32);
     let d_eff = state.apply_action(Action::EnterItem);
     assert!(
@@ -1536,6 +1536,7 @@ fn part2_tools_apps_review_orphans_extensions_upgrades_hygiene_settings_and_perm
         state.config.elevation_preference,
         broomie_core::ElevationPreference::Auto
     );
+    state.active_tab = TabId::Optimize;
     state.tools_subview = ToolsSubView::Permissions;
     let p_eff = state.apply_action(Action::EnterItem);
     assert!(
@@ -1637,14 +1638,15 @@ fn part2_disk_agents_monitor_radar_and_recovery_full_parity() {
             cpu_temp_celsius: None,
             gpu_temp_celsius: None,
             gpu_usage_percent: None,
+            memory_composition: None,
+            cpu_core_clusters: Vec::new(),
         },
     )));
     assert_eq!(state.net_tx_history.last().copied(), Some(6));
 
     state.config.ui_mode = broomie_core::UiMode::Power;
-    state.agents_subview = AgentsSubView::JunkRadar;
     state.radar_subview = RadarSubView::Audit;
-    let radar_eff = state.apply_action(Action::SelectTab(TabId::Agents));
+    let radar_eff = state.apply_action(Action::SelectTab(TabId::JunkRadar));
     assert!(
         radar_eff
             .iter()
@@ -1874,7 +1876,9 @@ fn pass1_confirm_modal_copy_matches_deletion_mode_across_tabs_and_languages() {
                     .confirm_modal
                     .as_ref()
                     .expect("TriggerClean should open confirm modal");
-                if tab == TabId::DevCaches && mode == DeletionMode::Permanent {
+                if tab == TabId::DevCaches
+                    && matches!(mode, DeletionMode::Permanent | DeletionMode::Trash)
+                {
                     let dev_needle = if lang == Language::En {
                         "Permanently delete"
                     } else {

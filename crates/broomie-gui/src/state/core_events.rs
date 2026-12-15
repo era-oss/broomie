@@ -104,6 +104,7 @@ impl GuiState {
                 self.apply_basket_clean_completed(&summary);
                 self.apply_clean_completed_event(summary);
                 if mutated {
+                    self.tray_analytics_dirty = true;
                     self.mark_section_dirty(GuiSection::Cleaner);
                     self.mark_section_dirty(GuiSection::DevCaches);
                     self.mark_section_dirty(GuiSection::Disk);
@@ -594,6 +595,7 @@ impl GuiState {
                     .unwrap_or_else(|| result.insight_id.clone());
                 let lang = self.active_lang();
                 if result.succeeded {
+                    self.tray_analytics_dirty = true;
                     self.disk_rescan_needed = true;
                     self.large_files_scanned_root = None;
                     self.large_files_scanned_min_age = None;
@@ -1110,6 +1112,7 @@ impl GuiState {
                 if !res.dry_run && res.clean_summary.mode != DeletionMode::DryRun {
                     if res.clean_summary.succeeded_count > 0 {
                         self.recovery.loaded_once = false;
+                        self.tray_analytics_dirty = true;
                     }
                     if res.clean_summary.mode == DeletionMode::Trash
                         && res.clean_summary.freed_bytes > 0
@@ -1252,6 +1255,13 @@ impl GuiState {
                 if summary.mode != DeletionMode::DryRun {
                     if summary.succeeded_count > 0 {
                         self.recovery.loaded_once = false;
+                    }
+                    let (_, trashed_bytes) = summary.trashed_totals();
+                    if summary.mode == DeletionMode::Trash && trashed_bytes > 0 {
+                        self.post_clean_trash_pending_bytes = self
+                            .post_clean_trash_pending_bytes
+                            .saturating_add(trashed_bytes);
+                        self.recovery_trash_reload_needed = true;
                     }
                     self.hygiene_last_runs
                         .insert(profile_name.clone(), chrono::Utc::now().to_rfc3339());
@@ -1790,8 +1800,58 @@ impl GuiState {
                     self.post_clean_trash_pending_bytes = 0;
                 }
                 self.recovery.loaded_once = true;
+                self.recovery_trash_reload_needed = false;
+                self.recovery_trash_scanning = false;
                 self.mark_section_loaded(GuiSection::Recovery);
                 self.busy = false;
+                if let Some(modal) = &self.confirm_modal
+                    && matches!(modal.action, GuiConfirmAction::EmptyTrash)
+                {
+                    let is_dry_run = modal.mode == Some(DeletionMode::DryRun);
+                    let (item_count, total_bytes) = self.os_trash_totals();
+                    if !is_dry_run
+                        && item_count == 0
+                        && self.post_clean_trash_pending_bytes == 0
+                        && self.recovery.trash_permission_notices.is_empty()
+                    {
+                        self.confirm_modal = None;
+                        let msg = tr(lang, "recovery.trash.empty_already").to_string();
+                        self.status_message = msg.clone();
+                        self.push_toast(
+                            GuiToastLevel::Info,
+                            tr(lang, "recovery.trash.empty_btn"),
+                            msg,
+                            None,
+                        );
+                    } else {
+                        let mode = if is_dry_run {
+                            DeletionMode::DryRun
+                        } else {
+                            DeletionMode::Permanent
+                        };
+                        let mut refreshed = build_empty_trash_confirm_modal(
+                            lang,
+                            item_count,
+                            total_bytes,
+                            self.post_clean_trash_pending_bytes,
+                            mode,
+                            false,
+                        );
+                        if !self.recovery.trash_permission_notices.is_empty() {
+                            refreshed.message.push_str("\n\n");
+                            refreshed.message.push_str(
+                                &self
+                                    .recovery
+                                    .trash_permission_notices
+                                    .iter()
+                                    .map(|n| n.hint.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join("\n"),
+                            );
+                        }
+                        self.confirm_modal = Some(refreshed);
+                    }
+                }
             }
             CoreEvent::SnapshotsReady(snaps) => {
                 let lang = self.active_lang();

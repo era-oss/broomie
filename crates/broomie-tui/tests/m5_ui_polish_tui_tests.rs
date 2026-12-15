@@ -6,7 +6,7 @@ use std::time::Duration;
 use broomie_core::analyzer::DiskTreeNode;
 use broomie_core::platform::StandardPaths;
 use broomie_core::{CoreBackend, CoreCommand, MockCoreBackend};
-use broomie_tui::app::{ToolsSubView, tui_ui_tick_interval};
+use broomie_tui::app::tui_ui_tick_interval;
 use broomie_tui::export::{load_tui_prefs, reduced_motion_from_env_with};
 use broomie_tui::{Action, AppState, DiskSubView, StatusLevel, TabId, map_key_event, render_app};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -64,9 +64,8 @@ fn tui_reduced_motion_toggle_persists_and_freezes_spinner_ticks() {
     assert!(state.is_busy);
     assert_eq!(tui_ui_tick_interval(&state), Duration::from_millis(150));
 
-    // Toggle setting #46 (Reduce Motion) inside SystemSettings -> Settings
-    state.apply_action(Action::SelectTab(TabId::SystemSettings));
-    state.apply_action(Action::SelectToolsSubView(ToolsSubView::Settings));
+    // Toggle setting #46 (Reduce Motion) inside Settings
+    state.apply_action(Action::SelectTab(TabId::Settings));
     state.expand_and_select_setting(46);
     let _eff = state.apply_action(Action::EnterItem);
     assert!(state.reduced_motion);
@@ -217,8 +216,7 @@ fn tui_policy_envelopes_overlay_and_seven_language_cycle() {
     let mut state = AppState::new(backend.profile(), backend.config(), paths, None);
 
     // Cycle language across all 7 languages in Settings (#1).
-    state.apply_action(Action::SelectTab(TabId::SystemSettings));
-    state.apply_action(Action::SelectToolsSubView(ToolsSubView::Settings));
+    state.apply_action(Action::SelectTab(TabId::Settings));
     state.expand_and_select_setting(1);
     for expected in [
         Language::Vi,

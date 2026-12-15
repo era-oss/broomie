@@ -623,7 +623,7 @@ fn render_rules<S: GuiHost>(
     res_out
 }
 
-fn render_probalance_card<S: GuiHost>(
+pub(crate) fn render_probalance_card<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     lang: Language,

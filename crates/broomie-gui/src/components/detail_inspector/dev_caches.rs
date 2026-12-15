@@ -868,11 +868,20 @@ pub(super) fn render_dev_caches_inspector<S: GuiHost>(
             }
             return render_dev_subview_empty(theme, lang, GuiAction::ScanDevInfra, dispatch);
         }
+        DevCachesSubView::Docker => {
+            if state.selected_docker_inspect_item().is_none() {
+                return render_dev_subview_empty(theme, lang, GuiAction::ScanDevCaches, dispatch);
+            }
+        }
         DevCachesSubView::DevCaches => {}
     }
 
-    // 2. Primary Dev Cache CleanItem inspector (Toolchain caches & $HOME Project artifacts)
-    let Some(item) = state.selected_dev_cache_item() else {
+    // 2. Primary Dev Cache CleanItem inspector (Toolchain caches, Docker items & $HOME Project artifacts)
+    let Some(item) = (if state.dev_caches_subview == DevCachesSubView::Docker {
+        state.selected_docker_inspect_item()
+    } else {
+        state.selected_dev_cache_item()
+    }) else {
         return col()
             .key("dev-inspector-empty")
             .w_full()

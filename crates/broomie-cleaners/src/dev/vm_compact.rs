@@ -24,6 +24,10 @@ pub enum VmDiskKind {
     LimaDisk,
     AppleContainerDisk,
     DockerSandboxDisk,
+    KiriDisk,
+    RancherDesktopDisk,
+    PodmanMachineDisk,
+    FinchDisk,
 }
 
 /// Extended VM / container disk runtime classification for [`VmDiskInventory`].
@@ -36,6 +40,10 @@ pub enum VmDiskRuntime {
     Lima,
     AppleContainer,
     DockerSandbox,
+    Kiri,
+    RancherDesktop,
+    PodmanMachine,
+    Finch,
 }
 
 /// Guided, non-destructive disk compaction plan for a VM virtual disk image.
@@ -126,10 +134,20 @@ fn strip_ini_comment(line: &str) -> &str {
     &line[..cut]
 }
 
-/// Discovers WSL2, Docker Desktop, OrbStack, Lima, Apple `container`, and Docker Sandboxes
-/// (`sbx`) virtual disk images under `paths` without mutating filesystem state, reporting
-/// apparent vs physical disk usage.
+/// Discovers WSL2, Docker Desktop, OrbStack, Lima, Kiri, Rancher Desktop, Podman Machine,
+/// Apple `container`, and Docker Sandboxes (`sbx`) virtual disk images under `paths` without
+/// mutating filesystem state, reporting apparent vs physical disk usage.
 pub fn discover_vm_disk_images(paths: &StandardPaths) -> Vec<VmDiskImage> {
+    let kiri_data_dir = std::env::var_os("KIRI_DATA_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    discover_vm_disk_images_with_extra_kiri_dir(paths, kiri_data_dir.as_deref())
+}
+
+fn discover_vm_disk_images_with_extra_kiri_dir(
+    paths: &StandardPaths,
+    extra_kiri_dir: Option<&Path>,
+) -> Vec<VmDiskImage> {
     let wslconfig_path = paths.home.join(".wslconfig");
     let wsl_sparse_state = std::fs::read_to_string(&wslconfig_path)
         .ok()
@@ -210,13 +228,71 @@ pub fn discover_vm_disk_images(paths: &StandardPaths) -> Vec<VmDiskImage> {
             "%LOCALAPPDATA%/Docker/sandboxes",
             VmDiskKind::DockerSandboxDisk,
         ),
+        ("~/Library/Application Support/Kiri", VmDiskKind::KiriDisk),
+        ("~/.kiri", VmDiskKind::KiriDisk),
+        (
+            "~/Library/Application Support/rancher-desktop/lima",
+            VmDiskKind::RancherDesktopDisk,
+        ),
+        (
+            "~/.local/share/rancher-desktop/lima",
+            VmDiskKind::RancherDesktopDisk,
+        ),
+        (
+            "$XDG_DATA_HOME/rancher-desktop/lima",
+            VmDiskKind::RancherDesktopDisk,
+        ),
+        (
+            "~/.local/share/containers/podman/machine/applehv",
+            VmDiskKind::PodmanMachineDisk,
+        ),
+        (
+            "~/.local/share/containers/podman/machine/libkrun",
+            VmDiskKind::PodmanMachineDisk,
+        ),
+        (
+            "~/.local/share/containers/podman/machine/qemu",
+            VmDiskKind::PodmanMachineDisk,
+        ),
+        (
+            "~/.local/share/containers/podman/machine/wsl",
+            VmDiskKind::PodmanMachineDisk,
+        ),
+        (
+            "$XDG_DATA_HOME/containers/podman/machine/applehv",
+            VmDiskKind::PodmanMachineDisk,
+        ),
+        (
+            "$XDG_DATA_HOME/containers/podman/machine/libkrun",
+            VmDiskKind::PodmanMachineDisk,
+        ),
+        (
+            "$XDG_DATA_HOME/containers/podman/machine/qemu",
+            VmDiskKind::PodmanMachineDisk,
+        ),
+        (
+            "$XDG_DATA_HOME/containers/podman/machine/wsl",
+            VmDiskKind::PodmanMachineDisk,
+        ),
+        ("~/.finch/lima", VmDiskKind::FinchDisk),
+        ("~/.finch", VmDiskKind::FinchDisk),
     ];
 
     for &(tmpl, kind) in microvm_roots {
         let Some(root) = paths.expand_template(tmpl) else {
             continue;
         };
-        discover_microvm_disks_in_root(&root, kind, &mut seen, &mut images);
+        discover_microvm_disks_in_root(&root, kind, wsl_sparse_state, &mut seen, &mut images);
+    }
+
+    if let Some(kiri_root) = extra_kiri_dir {
+        discover_microvm_disks_in_root(
+            kiri_root,
+            VmDiskKind::KiriDisk,
+            wsl_sparse_state,
+            &mut seen,
+            &mut images,
+        );
     }
 
     images.sort_by(|a, b| a.path.cmp(&b.path));
@@ -240,11 +316,22 @@ fn push_vm_disk_image(
     let physical_bytes = physical_file_bytes(path, &meta);
     let sparse_vhd_enabled = match kind {
         VmDiskKind::Wsl2Vhdx | VmDiskKind::DockerDesktopVhdx => wsl_sparse_state,
+        VmDiskKind::PodmanMachineDisk
+            if path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("vhdx")) =>
+        {
+            wsl_sparse_state
+        }
         VmDiskKind::DockerDesktopRaw
         | VmDiskKind::OrbStackDisk
         | VmDiskKind::LimaDisk
         | VmDiskKind::AppleContainerDisk
-        | VmDiskKind::DockerSandboxDisk => None,
+        | VmDiskKind::DockerSandboxDisk
+        | VmDiskKind::KiriDisk
+        | VmDiskKind::RancherDesktopDisk
+        | VmDiskKind::PodmanMachineDisk
+        | VmDiskKind::FinchDisk => None,
     };
 
     images.push(VmDiskImage {
@@ -266,6 +353,7 @@ fn is_microvm_disk_filename(name: &str) -> bool {
         || lower.ends_with(".vhdx")
         || lower.ends_with(".vmdk")
         || lower.ends_with(".ext4")
+        || lower.ends_with(".sparseimage")
         || lower == "diffdisk"
         || lower == "disk"
 }
@@ -273,6 +361,7 @@ fn is_microvm_disk_filename(name: &str) -> bool {
 fn discover_microvm_disks_in_root(
     root: &Path,
     kind: VmDiskKind,
+    wsl_sparse_state: Option<bool>,
     seen: &mut HashSet<PathBuf>,
     images: &mut Vec<VmDiskImage>,
 ) {
@@ -299,7 +388,7 @@ fn discover_microvm_disks_in_root(
             continue;
         }
         if seen.insert(path.clone()) {
-            push_vm_disk_image(&path, kind, None, images);
+            push_vm_disk_image(&path, kind, wsl_sparse_state, images);
         }
     }
 }
@@ -382,6 +471,27 @@ fn build_vm_disk_label(kind: VmDiskKind, path: &Path) -> String {
         VmDiskKind::DockerSandboxDisk => {
             let instance = parent_name.unwrap_or(file_name);
             format!("Docker Sandbox (sbx) MicroVM Disk ({instance})")
+        }
+        VmDiskKind::KiriDisk => format!("Kiri VM Disk ({file_name})"),
+        VmDiskKind::RancherDesktopDisk => {
+            let instance = parent_name.unwrap_or_else(|| "0".to_string());
+            format!("Rancher Desktop VM Disk ({instance})")
+        }
+        VmDiskKind::PodmanMachineDisk => {
+            if matches!(
+                parent_name.as_deref(),
+                Some("applehv" | "libkrun" | "qemu" | "wsl")
+            ) {
+                let backend = parent_name.unwrap_or_else(|| "machine".to_string());
+                format!("Podman Machine Disk ({backend}: {file_name})")
+            } else {
+                let instance = parent_name.unwrap_or(file_name);
+                format!("Podman Machine Disk ({instance})")
+            }
+        }
+        VmDiskKind::FinchDisk => {
+            let instance = parent_name.unwrap_or_else(|| "finch".to_string());
+            format!("Finch VM Disk ({instance})")
         }
     }
 }
@@ -607,6 +717,10 @@ pub fn scan_vm_disk_inventory(paths: &StandardPaths) -> VmDiskInventory {
             VmDiskKind::LimaDisk => VmDiskRuntime::Lima,
             VmDiskKind::AppleContainerDisk => VmDiskRuntime::AppleContainer,
             VmDiskKind::DockerSandboxDisk => VmDiskRuntime::DockerSandbox,
+            VmDiskKind::KiriDisk => VmDiskRuntime::Kiri,
+            VmDiskKind::RancherDesktopDisk => VmDiskRuntime::RancherDesktop,
+            VmDiskKind::PodmanMachineDisk => VmDiskRuntime::PodmanMachine,
+            VmDiskKind::FinchDisk => VmDiskRuntime::Finch,
         };
         let compaction_plan = build_compaction_plan(runtime, Some(img.kind), &img.path);
         let reclaimable_estimate_bytes = 0;
@@ -675,7 +789,7 @@ pub fn scan_vm_disk_inventory(paths: &StandardPaths) -> VmDiskInventory {
     if disks.iter().any(|d| {
         matches!(
             d.runtime,
-            VmDiskRuntime::Wsl2 | VmDiskRuntime::DockerDesktop
+            VmDiskRuntime::Wsl2 | VmDiskRuntime::DockerDesktop | VmDiskRuntime::PodmanMachine
         ) && d
             .path
             .extension()
@@ -834,6 +948,71 @@ fn build_compaction_plan(
                 note: "Stop and remove unused Docker Sandboxes (sbx) MicroVMs via `docker sandbox` or `sbx` CLI to reclaim overlay/rootfs disk images.".to_string(),
             }
         }
+        (VmDiskRuntime::Kiri, _) => VmCompactionPlan {
+            tool: "kiri / docker --context kiri".to_string(),
+            commands: vec![
+                "docker --context kiri system prune -af".to_string(),
+                format!("kiri stop  # compact sparse disk at {sh_p}"),
+            ],
+            requires_shutdown: true,
+            note: "Prune unused layers inside Kiri first, then stop Kiri so sparse VM disk blocks can settle.".to_string(),
+        },
+        (VmDiskRuntime::RancherDesktop, _) => {
+            let fmt = detect_qemu_image_format(path);
+            VmCompactionPlan {
+                tool: "rdctl / qemu-img".to_string(),
+                commands: vec![
+                    "docker --context rancher-desktop system prune -af".to_string(),
+                    "rdctl shutdown".to_string(),
+                    format!("qemu-img convert -O {fmt} {sh_p} {sh_compacted} && mv {sh_compacted} {sh_p}"),
+                ],
+                requires_shutdown: true,
+                note: "Prune unused container artifacts, run `rdctl shutdown`, and compact the Lima disk with qemu-img.".to_string(),
+            }
+        }
+        (VmDiskRuntime::PodmanMachine, _) => {
+            let is_vhdx = path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("vhdx"));
+            if is_vhdx {
+                VmCompactionPlan {
+                    tool: "podman machine / Optimize-VHD".to_string(),
+                    commands: vec![
+                        "podman system prune -af".to_string(),
+                        "podman machine stop".to_string(),
+                        format!("Optimize-VHD -Path {ps_p} -Mode Full"),
+                    ],
+                    requires_shutdown: true,
+                    note: "Prune unused Podman data, stop Podman Machine, and compact the WSL2 VHDX image as Administrator.".to_string(),
+                }
+            } else {
+                let fmt = detect_qemu_image_format(path);
+                VmCompactionPlan {
+                    tool: "podman machine / qemu-img".to_string(),
+                    commands: vec![
+                        "podman system prune -af".to_string(),
+                        "podman machine ssh -- sudo fstrim -av".to_string(),
+                        "podman machine stop".to_string(),
+                        format!("qemu-img convert -O {fmt} {sh_p} {sh_compacted} && mv {sh_compacted} {sh_p}"),
+                    ],
+                    requires_shutdown: true,
+                    note: "Trim free blocks inside Podman Machine, run `podman machine stop`, and compact the disk image with qemu-img.".to_string(),
+                }
+            }
+        }
+        (VmDiskRuntime::Finch, _) => {
+            let fmt = detect_qemu_image_format(path);
+            VmCompactionPlan {
+                tool: "finch / qemu-img".to_string(),
+                commands: vec![
+                    "finch system prune -a -f".to_string(),
+                    "finch vm stop".to_string(),
+                    format!("qemu-img convert -O {fmt} {sh_p} {sh_compacted} && mv {sh_compacted} {sh_p}"),
+                ],
+                requires_shutdown: true,
+                note: "Prune unused Finch container layers, run `finch vm stop`, and compact the Lima backing disk with qemu-img.".to_string(),
+            }
+        }
     }
 }
 
@@ -928,5 +1107,161 @@ mod tests {
         assert_eq!(VmCompactCleaner.meta().id, "dev.vm_compact");
         let items = VmCompactCleaner.scan(&ctx, &cancel).await.expect("scan");
         assert!(items.is_empty());
+    }
+
+    #[test]
+    fn discovers_kiri_rancher_desktop_and_podman_machine_vm_disks() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().to_path_buf();
+        let mut paths = StandardPaths::for_home(home.clone());
+        paths.data_dir = home.join(".local/share");
+
+        let kiri_home = home.join(".kiri/disk.img");
+        let kiri_mac = home.join("Library/Application Support/Kiri/vm/rootfs.raw");
+        let kiri_env_dir = tmp.path().join("custom_kiri_data");
+        let kiri_env_img = kiri_env_dir.join("storage.img");
+        let rd_mac = home.join("Library/Application Support/rancher-desktop/lima/0/diffdisk");
+        let rd_linux = home.join(".local/share/rancher-desktop/lima/0/diffdisk");
+        let podman_applehv = home.join(
+            ".local/share/containers/podman/machine/applehv/podman-machine-default-arm64.raw",
+        );
+        let podman_libkrun =
+            home.join(".local/share/containers/podman/machine/libkrun/podman-machine-default.raw");
+        let podman_qemu =
+            home.join(".local/share/containers/podman/machine/qemu/fedora-coreos.qcow2");
+        let podman_wsl = home
+            .join(".local/share/containers/podman/machine/wsl/podman-machine-default/ext4.vhdx");
+        let finch_lima = home.join(".finch/lima/data/_disks/finch/diffdisk");
+
+        for p in [
+            &kiri_home,
+            &kiri_mac,
+            &kiri_env_img,
+            &rd_mac,
+            &rd_linux,
+            &podman_applehv,
+            &podman_libkrun,
+            &podman_qemu,
+            &podman_wsl,
+            &finch_lima,
+        ] {
+            std::fs::create_dir_all(p.parent().unwrap()).expect("mkdir");
+            std::fs::write(p, b"sparse-vm-disk").expect("write");
+        }
+
+        let discovered = discover_vm_disk_images_with_extra_kiri_dir(&paths, Some(&kiri_env_dir));
+        for p in [
+            &kiri_home,
+            &kiri_mac,
+            &kiri_env_img,
+            &rd_mac,
+            &rd_linux,
+            &podman_applehv,
+            &podman_libkrun,
+            &podman_qemu,
+            &podman_wsl,
+            &finch_lima,
+        ] {
+            assert!(
+                discovered.iter().any(|d| d.path == *p),
+                "expected discovered disk at {}",
+                p.display()
+            );
+        }
+
+        assert!(
+            discovered
+                .iter()
+                .filter(|d| d.kind == VmDiskKind::KiriDisk)
+                .count()
+                >= 3
+        );
+        assert!(
+            discovered
+                .iter()
+                .filter(|d| d.kind == VmDiskKind::RancherDesktopDisk)
+                .count()
+                >= 2
+        );
+        assert!(
+            discovered
+                .iter()
+                .filter(|d| d.kind == VmDiskKind::PodmanMachineDisk)
+                .count()
+                >= 4
+        );
+        assert!(
+            discovered
+                .iter()
+                .any(|d| d.kind == VmDiskKind::FinchDisk && d.path == finch_lima)
+        );
+
+        let inv = scan_vm_disk_inventory(&paths);
+        assert!(inv.disks.iter().any(|d| d.runtime == VmDiskRuntime::Kiri));
+        assert!(
+            inv.disks
+                .iter()
+                .any(|d| d.runtime == VmDiskRuntime::RancherDesktop)
+        );
+        assert!(
+            inv.disks
+                .iter()
+                .any(|d| d.runtime == VmDiskRuntime::PodmanMachine)
+        );
+        assert!(inv.disks.iter().any(|d| d.runtime == VmDiskRuntime::Finch));
+
+        let finch_plan = build_compaction_plan(
+            VmDiskRuntime::Finch,
+            Some(VmDiskKind::FinchDisk),
+            &finch_lima,
+        );
+        assert!(
+            finch_plan
+                .commands
+                .iter()
+                .any(|c| c.contains("finch vm stop"))
+        );
+
+        let kiri_plan =
+            build_compaction_plan(VmDiskRuntime::Kiri, Some(VmDiskKind::KiriDisk), &kiri_home);
+        assert!(
+            kiri_plan
+                .commands
+                .iter()
+                .any(|c| c.contains("--context kiri"))
+        );
+        let rd_plan = build_compaction_plan(
+            VmDiskRuntime::RancherDesktop,
+            Some(VmDiskKind::RancherDesktopDisk),
+            &rd_linux,
+        );
+        assert!(
+            rd_plan
+                .commands
+                .iter()
+                .any(|c| c.contains("rdctl shutdown"))
+        );
+        let podman_unix_plan = build_compaction_plan(
+            VmDiskRuntime::PodmanMachine,
+            Some(VmDiskKind::PodmanMachineDisk),
+            &podman_applehv,
+        );
+        assert!(
+            podman_unix_plan
+                .commands
+                .iter()
+                .any(|c| c.contains("podman machine stop"))
+        );
+        let podman_wsl_plan = build_compaction_plan(
+            VmDiskRuntime::PodmanMachine,
+            Some(VmDiskKind::PodmanMachineDisk),
+            &podman_wsl,
+        );
+        assert!(
+            podman_wsl_plan
+                .commands
+                .iter()
+                .any(|c| c.contains("Optimize-VHD"))
+        );
     }
 }

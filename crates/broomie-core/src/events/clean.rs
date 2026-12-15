@@ -843,6 +843,7 @@ pub fn scan_dedup_key(cmd: &CoreCommand) -> Option<&'static str> {
         CoreCommand::GenerateJunkReport { .. } => Some("scan.junk_radar"),
         CoreCommand::BuildCausalForensicsGraph { .. } => Some("scan.causal_forensics"),
         CoreCommand::SampleResources => Some("scan.resources"),
+        CoreCommand::SampleResourcesLite => Some("scan.resources_lite"),
         CoreCommand::SampleProcessNetwork { .. } => Some("scan.process_network"),
         CoreCommand::SampleProcessBandwidth { .. } => Some("scan.process_bandwidth"),
         CoreCommand::SampleAggregatedApps { .. } => Some("scan.aggregated_apps"),

@@ -19,7 +19,7 @@ use broomie_core::{
 };
 use broomie_tui::{
     Action, AppState, ConfirmAction, ConfirmModal, DevSubView, PromptAction, RadarSubView,
-    RecoverySubView, TabId, ToolsSubView, TuiEffect, map_key_event, render_app,
+    RecoverySubView, TabId, TuiEffect, map_key_event, render_app,
 };
 use chrono::Utc;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -70,8 +70,7 @@ fn mk_state() -> AppState {
 #[test]
 fn m3_tui_normal_apply_update_routes_via_local_backend_and_supports_update_restart() {
     let mut state = mk_state();
-    state.active_tab = TabId::SystemSettings;
-    state.tools_subview = ToolsSubView::Update;
+    state.active_tab = TabId::Update;
     state.update_check = Some(UpdateCheckResult {
         current_version: env!("CARGO_PKG_VERSION").to_string(),
         latest_version: "9.9.9".to_string(),
@@ -149,8 +148,7 @@ fn m3_tui_normal_apply_update_routes_via_local_backend_and_supports_update_resta
 #[test]
 fn m3_tui_byok_llm_overlay_workflow_and_settings_row_43() {
     let mut state = mk_state();
-    state.active_tab = TabId::SystemSettings;
-    state.tools_subview = ToolsSubView::Settings;
+    state.active_tab = TabId::Settings;
     // Expand all settings groups in Power mode and jump to row id 43 (External AI).
     state.config.ui_mode = broomie_core::UiMode::Power;
     state.settings_expanded_groups = [true, true, true, true];
@@ -274,8 +272,7 @@ fn m3_tui_track_ab_surfaces_audit_backup_vram_cow_and_quotas() {
     );
 
     // JunkRadar -> Audit renders BLAKE3 Chain badge + `[V]` verify + `[X]` snapshot rollback.
-    state.active_tab = TabId::Agents;
-    state.agents_subview = broomie_tui::AgentsSubView::JunkRadar;
+    state.active_tab = TabId::JunkRadar;
     state.radar_subview = RadarSubView::Audit;
     state.audit_logs.push(AuditRecord {
         id: Some(9),

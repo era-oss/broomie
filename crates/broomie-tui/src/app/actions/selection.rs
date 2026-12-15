@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 
-use broomie_core::cleaners::dev::docker::conflicting_prune_item_ids;
+use broomie_core::cleaners::dev::docker::{
+    DockerRiskTier, conflicting_prune_ids_for, docker_risk_tier,
+};
 use broomie_core::cleaners::{
     CleanItem, CleanMethod, CleanerCategory, ProjectActivityStatus, RiskLevel,
 };
@@ -11,8 +13,8 @@ use crate::i18n::{tr, tr_args, tr_fmt, tr_plural_fmt};
 
 use crate::app::state::{
     AgentsSubView, AppState, BusyOp, CleanerSubView, ConfirmAction, DevSubView, DiskSubView,
-    DupeListRow, FocusPane, GitHygieneRow, MediaDupeListRow, RadarSubView, RecoverySubView,
-    SpaceLensViewMode, StatusLevel, TabId, ToolsSubView, TuiEffect, clamp_index,
+    DupeListRow, FocusPane, GitHygieneRow, MediaDupeListRow, MonitorSubView, RadarSubView,
+    RecoverySubView, SpaceLensViewMode, StatusLevel, TabId, ToolsSubView, TuiEffect, clamp_index,
     find_relative_breadcrumb,
 };
 
@@ -30,13 +32,16 @@ impl AppState {
                 effects.extend(self.toggle_current_selection());
             }
             Action::SelectSafe => {
-                if matches!(self.active_tab, TabId::AppsUpgrades | TabId::SystemSettings)
+                if self.active_tab == TabId::Optimize
                     && self.tools_subview == ToolsSubView::Optimize
                 {
                     effects.extend(self.request_apply_selected_optimization());
                 } else {
                     self.select_safe_items();
                 }
+            }
+            Action::SelectAllDockerSafeModerate => {
+                self.select_all_docker_safe_moderate();
             }
             other => return ActionDispatch::Unhandled(other),
         }
@@ -79,10 +84,7 @@ impl AppState {
                         }
                     }
                     3 => {
-                        self.switch_to_tab(TabId::Disk);
-                        self.focus_pane = FocusPane::Master;
-                        self.inspector_scroll = 0;
-                        self.inspector_max_scroll = None;
+                        self.switch_to_disk_tree_for_analysis();
                         self.trigger_tab_scan()
                     }
                     4 => {
@@ -165,7 +167,7 @@ impl AppState {
                 }
                 Vec::new()
             }
-            TabId::Disk | TabId::Dupes
+            TabId::Disk
                 if self.disk_subview == DiskSubView::Duplicates
                     && self.focus_pane == FocusPane::Master =>
             {
@@ -196,23 +198,15 @@ impl AppState {
             TabId::DevCaches if self.dev_subview == DevSubView::AiModels => {
                 self.request_dedupe_ai_models_reflink()
             }
-            TabId::AppsUpgrades | TabId::SystemSettings
-                if self.tools_subview == ToolsSubView::Secrets =>
-            {
+            TabId::Optimize if self.tools_subview == ToolsSubView::Secrets => {
                 self.request_fix_ssh_key_permissions();
                 Vec::new()
             }
-            TabId::AppsUpgrades | TabId::SystemSettings
-                if self.tools_subview == ToolsSubView::Privacy =>
-            {
+            TabId::Optimize if self.tools_subview == ToolsSubView::Privacy => {
                 self.request_scrub_file_metadata();
                 Vec::new()
             }
-            TabId::AppsUpgrades | TabId::SystemSettings
-                if self.tools_subview == ToolsSubView::Settings =>
-            {
-                self.activate_selected_setting()
-            }
+            TabId::Settings => self.activate_selected_setting(),
             TabId::Disk if self.disk_subview == DiskSubView::Basket => {
                 let items = self.collector_basket.items();
                 let idx = clamp_index(self.disk_basket_selected, items.len());
@@ -230,29 +224,19 @@ impl AppState {
                 }
                 Vec::new()
             }
-            TabId::AppsUpgrades | TabId::SystemSettings
-                if self.tools_subview == ToolsSubView::Startup =>
-            {
+            TabId::Apps if self.tools_subview == ToolsSubView::Startup => {
                 self.toggle_selected_startup()
             }
-            TabId::AppsUpgrades | TabId::SystemSettings
-                if self.tools_subview == ToolsSubView::Optimize =>
-            {
+            TabId::Optimize if self.tools_subview == ToolsSubView::Optimize => {
                 self.request_apply_selected_optimization()
             }
-            TabId::AppsUpgrades | TabId::SystemSettings
-                if self.tools_subview == ToolsSubView::Upgrades =>
-            {
+            TabId::Apps if self.tools_subview == ToolsSubView::Upgrades => {
                 self.request_apply_universal_upgrade()
             }
-            TabId::AppsUpgrades | TabId::SystemSettings
-                if self.tools_subview == ToolsSubView::Orphans =>
-            {
+            TabId::Apps | TabId::Optimize if self.tools_subview == ToolsSubView::Orphans => {
                 self.request_clean_orphaned_app_data()
             }
-            TabId::AppsUpgrades | TabId::SystemSettings
-                if self.tools_subview == ToolsSubView::Permissions =>
-            {
+            TabId::Apps | TabId::Optimize if self.tools_subview == ToolsSubView::Permissions => {
                 if let Some(entry) = self
                     .system_permissions
                     .entries
@@ -267,9 +251,7 @@ impl AppState {
                     Vec::new()
                 }
             }
-            TabId::AppsUpgrades | TabId::SystemSettings
-                if self.tools_subview == ToolsSubView::Apps =>
-            {
+            TabId::Apps | TabId::Optimize if self.tools_subview == ToolsSubView::Apps => {
                 if let Some(app) = self.selected_installed_app().cloned() {
                     let matched: Vec<_> = self
                         .correlate_app_remnants(Some(&app))
@@ -289,6 +271,66 @@ impl AppState {
             }
             _ if self.showing_junk_radar() && self.radar_subview == RadarSubView::Sentinel => {
                 self.request_clean_sentinel_leftovers()
+            }
+            TabId::Monitor => {
+                if self.monitor_subview == MonitorSubView::Overview {
+                    let hot = self.top_hot_processes(5);
+                    if let Some(p) = hot.get(clamp_index(self.monitor_selected, hot.len())) {
+                        let pid = p.pid;
+                        self.monitor_subview = crate::app::MonitorSubView::Processes;
+                        if self.selected_process_pid != Some(pid) {
+                            self.selected_process_pid = Some(pid);
+                            self.selected_process_detail = None;
+                            self.selected_process_cpu_history.clear();
+                            self.selected_process_ram_history.clear();
+                        }
+                        self.process_inspector_open = true;
+                        return vec![TuiEffect::DispatchCore(CoreCommand::InspectProcessDetail {
+                            pid,
+                        })];
+                    }
+                    Vec::new()
+                } else if self.monitor_subview == crate::app::MonitorSubView::Processes {
+                    if !self.monitor_app_groups_mode
+                        && self.process_view_mode == crate::app::ProcessViewMode::Tree
+                    {
+                        let rows = self.process_tree_rows();
+                        if let Some(row) = rows.get(clamp_index(self.monitor_selected, rows.len()))
+                        {
+                            let pid = row.pid;
+                            if row.has_children {
+                                if !self.collapsed_process_pids.remove(&pid) {
+                                    self.collapsed_process_pids.insert(pid);
+                                }
+                                return Vec::new();
+                            }
+                            if self.selected_process_pid != Some(pid) {
+                                self.selected_process_pid = Some(pid);
+                                self.selected_process_detail = None;
+                                self.selected_process_cpu_history.clear();
+                                self.selected_process_ram_history.clear();
+                            }
+                            self.process_inspector_open = true;
+                            return vec![TuiEffect::DispatchCore(
+                                CoreCommand::InspectProcessDetail { pid },
+                            )];
+                        }
+                    } else if let Some((pid, _, _)) = self.selected_monitor_process_identity() {
+                        if self.selected_process_pid != Some(pid) {
+                            self.selected_process_pid = Some(pid);
+                            self.selected_process_detail = None;
+                            self.selected_process_cpu_history.clear();
+                            self.selected_process_ram_history.clear();
+                        }
+                        self.process_inspector_open = true;
+                        return vec![TuiEffect::DispatchCore(CoreCommand::InspectProcessDetail {
+                            pid,
+                        })];
+                    }
+                    Vec::new()
+                } else {
+                    Vec::new()
+                }
             }
             TabId::Agents => match self.agents_subview {
                 AgentsSubView::McpSecurity => self.apply_action(Action::PinMcpBaseline),
@@ -448,6 +490,22 @@ impl AppState {
     }
 
     pub(super) fn toggle_current_selection(&mut self) -> Vec<TuiEffect> {
+        if self
+            .confirm_modal
+            .as_ref()
+            .is_some_and(|m| m.action == ConfirmAction::RecoveryEmptyTrash)
+        {
+            if !self.empty_trash_confirm.dry_run && !self.empty_trash_confirm.scanning {
+                self.empty_trash_confirm.acknowledged = !self.empty_trash_confirm.acknowledged;
+            }
+            return Vec::new();
+        }
+        if self.confirm_modal.is_some()
+            && let Some(confirm) = &mut self.docker_volume_confirm
+        {
+            confirm.acknowledged = !confirm.acknowledged;
+            return Vec::new();
+        }
         if self.confirm_modal.as_ref().is_some_and(|m| {
             matches!(
                 m.action,
@@ -545,6 +603,14 @@ impl AppState {
                     }
                     Vec::new()
                 }
+                DevSubView::Docker => {
+                    let items: Vec<CleanItem> = self.docker_items().into_iter().cloned().collect();
+                    let idx = clamp_index(self.docker_selected, items.len());
+                    if let Some(item) = items.get(idx) {
+                        self.toggle_item_id(&item.id);
+                    }
+                    Vec::new()
+                }
                 DevSubView::AgentStorage => {
                     let ids: Vec<String> = self
                         .filtered_agent_storage_entries()
@@ -576,7 +642,7 @@ impl AppState {
                 }
                 _ => Vec::new(),
             },
-            TabId::Disk | TabId::Dupes if self.disk_subview == DiskSubView::LargeOld => {
+            TabId::Disk if self.disk_subview == DiskSubView::LargeOld => {
                 let paths: Vec<PathBuf> = self
                     .filtered_large_files()
                     .into_iter()
@@ -590,7 +656,7 @@ impl AppState {
                 }
                 Vec::new()
             }
-            TabId::Disk | TabId::Dupes if self.disk_subview == DiskSubView::Duplicates => {
+            TabId::Disk if self.disk_subview == DiskSubView::Duplicates => {
                 if self.focus_pane == FocusPane::Inspector {
                     let entries: Vec<PathBuf> = self
                         .hygiene_entries()
@@ -702,24 +768,16 @@ impl AppState {
                 }
                 Vec::new()
             }
-            TabId::AppsUpgrades | TabId::SystemSettings
-                if self.tools_subview == ToolsSubView::Startup =>
-            {
+            TabId::Apps | TabId::Optimize if self.tools_subview == ToolsSubView::Startup => {
                 self.toggle_selected_startup()
             }
-            TabId::AppsUpgrades | TabId::SystemSettings
-                if self.tools_subview == ToolsSubView::Optimize =>
-            {
+            TabId::Apps | TabId::Optimize if self.tools_subview == ToolsSubView::Optimize => {
                 self.request_apply_selected_optimization()
             }
-            TabId::AppsUpgrades | TabId::SystemSettings
-                if self.tools_subview == ToolsSubView::Upgrades =>
-            {
+            TabId::Apps | TabId::Optimize if self.tools_subview == ToolsSubView::Upgrades => {
                 self.request_apply_universal_upgrade()
             }
-            TabId::AppsUpgrades | TabId::SystemSettings
-                if self.tools_subview == ToolsSubView::Orphans =>
-            {
+            TabId::Apps | TabId::Optimize if self.tools_subview == ToolsSubView::Orphans => {
                 let ids: Vec<String> = self
                     .filtered_orphaned_app_data()
                     .into_iter()
@@ -733,11 +791,7 @@ impl AppState {
                 }
                 Vec::new()
             }
-            TabId::AppsUpgrades | TabId::SystemSettings
-                if self.tools_subview == ToolsSubView::Settings =>
-            {
-                self.activate_selected_setting()
-            }
+            TabId::Settings => self.activate_selected_setting(),
             TabId::Recovery => match self.recovery_subview {
                 RecoverySubView::TrashUndo => {
                     let filtered = self.filtered_recovery_trash_items();
@@ -819,8 +873,8 @@ impl AppState {
     }
 
     pub(in crate::app) fn select_item_id(&mut self, id: &str) {
-        for conflict in conflicting_prune_item_ids(id) {
-            self.selected_item_ids.remove(*conflict);
+        for conflict in conflicting_prune_ids_for(id) {
+            self.selected_item_ids.remove(&conflict);
         }
         self.selected_item_ids.insert(id.to_string());
     }
@@ -941,7 +995,7 @@ impl AppState {
             self.set_banner(StatusLevel::Success, msg);
             return;
         }
-        if matches!(self.active_tab, TabId::AppsUpgrades | TabId::SystemSettings)
+        if matches!(self.active_tab, TabId::Apps | TabId::Optimize)
             && self.tools_subview == ToolsSubView::Orphans
         {
             let before = self.selected_orphan_ids.len();
@@ -964,9 +1018,7 @@ impl AppState {
             self.set_banner(StatusLevel::Success, msg);
             return;
         }
-        if matches!(self.active_tab, TabId::Disk | TabId::Dupes)
-            && self.disk_subview == DiskSubView::LargeOld
-        {
+        if self.active_tab == TabId::Disk && self.disk_subview == DiskSubView::LargeOld {
             let guard = SafetyGuard::new(&self.paths, self.profile.privilege);
             let candidates: Vec<PathBuf> = self
                 .filtered_large_files()
@@ -1013,6 +1065,37 @@ impl AppState {
             self.set_banner(StatusLevel::Success, msg);
             return;
         }
+        if self.active_tab == TabId::DevCaches && self.dev_subview == DevSubView::Docker {
+            let items: Vec<CleanItem> = self.docker_items().into_iter().cloned().collect();
+            let before = self.selected_item_ids.len();
+            let mut to_select = Vec::new();
+            for item in &items {
+                if item.requires_elevation.is_some() || !item.active_pids.is_empty() {
+                    continue;
+                }
+                if docker_risk_tier(item) != DockerRiskTier::Safe {
+                    continue;
+                }
+                let conflicts = conflicting_prune_ids_for(&item.id)
+                    .iter()
+                    .any(|c| self.selected_item_ids.contains(c));
+                if !conflicts {
+                    to_select.push(item.id.clone());
+                }
+            }
+            for id in to_select {
+                let conflicts = conflicting_prune_ids_for(&id)
+                    .iter()
+                    .any(|c| self.selected_item_ids.contains(c));
+                if !conflicts {
+                    self.select_item_id(&id);
+                }
+            }
+            let added = self.selected_item_ids.len().saturating_sub(before);
+            let msg = tr_plural_fmt(self.language, "tui_p.selected_safe_stale_items", added, &[]);
+            self.set_banner(StatusLevel::Success, msg);
+            return;
+        }
         let scoped: Vec<CleanItem> = match self.active_tab {
             TabId::DevCaches => self.dev_items().into_iter().cloned().collect(),
             TabId::Cleaner => self.cleaner_items().into_iter().cloned().collect(),
@@ -1030,9 +1113,9 @@ impl AppState {
                 continue;
             }
             // Do not silently override an explicit Full Prune selection (docker/podman)
-            let conflicts_with_selected = conflicting_prune_item_ids(&item.id)
+            let conflicts_with_selected = conflicting_prune_ids_for(&item.id)
                 .iter()
-                .any(|c| self.selected_item_ids.contains(*c));
+                .any(|c| self.selected_item_ids.contains(c));
             if conflicts_with_selected {
                 continue;
             }
@@ -1049,11 +1132,38 @@ impl AppState {
         }
         for id in to_select {
             // Re-check conflict in case a prior item in the same batch selected a conflicting ID
-            let conflicts = conflicting_prune_item_ids(&id)
+            let conflicts = conflicting_prune_ids_for(&id)
                 .iter()
-                .any(|c| self.selected_item_ids.contains(*c));
+                .any(|c| self.selected_item_ids.contains(c));
             if !conflicts {
                 self.select_item_id(&id);
+            }
+        }
+        let added = self.selected_item_ids.len().saturating_sub(before);
+        let msg = tr_plural_fmt(self.language, "tui_p.selected_safe_stale_items", added, &[]);
+        self.set_banner(StatusLevel::Success, msg);
+    }
+
+    /// Selects Tier 1 Safe + Tier 2 Moderate Docker/Podman prunes in the current view;
+    /// NEVER selects Tier 3 Volumes (explicit per-checkbox opt-in only).
+    pub(super) fn select_all_docker_safe_moderate(&mut self) {
+        if self.active_tab != TabId::DevCaches || self.dev_subview != DevSubView::Docker {
+            return;
+        }
+        let items: Vec<CleanItem> = self.docker_items().into_iter().cloned().collect();
+        let before = self.selected_item_ids.len();
+        for item in &items {
+            if item.requires_elevation.is_some() || !item.active_pids.is_empty() {
+                continue;
+            }
+            if docker_risk_tier(item) == DockerRiskTier::DangerVolumes {
+                continue;
+            }
+            let conflicts = conflicting_prune_ids_for(&item.id)
+                .iter()
+                .any(|c| self.selected_item_ids.contains(c));
+            if !conflicts {
+                self.select_item_id(&item.id);
             }
         }
         let added = self.selected_item_ids.len().saturating_sub(before);

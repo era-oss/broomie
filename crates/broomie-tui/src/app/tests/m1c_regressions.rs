@@ -77,7 +77,7 @@ fn buffer_text(buf: &ratatui::buffer::Buffer) -> String {
 #[test]
 fn m1c_permissions_probe_dispatches_core_command_and_applies_event_snapshot() {
     let mut state = test_state(Language::En);
-    state.active_tab = TabId::SystemSettings;
+    state.active_tab = TabId::Optimize;
     let effects = state.apply_action(Action::SelectToolsSubView(ToolsSubView::Permissions));
     assert!(
         effects.iter().any(|eff| matches!(
@@ -365,7 +365,7 @@ fn m1c_modal_mouse_clicks_palette_help_confirm_uninstall_and_elevation() {
 fn m1c_decoupled_tools_and_flight_firewall_cursors_and_hit_areas() {
     let mut state = test_state(Language::En);
     state.config.ui_mode = UiMode::Power;
-    state.active_tab = TabId::AppsUpgrades;
+    state.active_tab = TabId::Apps;
     state.installed_apps = (0..5)
         .map(|i| InstalledApp {
             name: format!("App {i}"),
@@ -474,8 +474,8 @@ fn m1c_monitor_network_intel_triggers_locks_and_boot_scroll() {
     state.config.ui_mode = UiMode::Power;
     state.active_tab = TabId::Monitor;
 
-    // 1. NetworkIntel two-pane decoupling
-    state.monitor_subview = MonitorSubView::NetworkIntel;
+    // 1. Network (Bandwidth + NetworkIntel) two-pane decoupling
+    state.monitor_subview = MonitorSubView::Network;
     state.network_timeline = Some(NetworkTimelineReport {
         generated_at: Utc::now(),
         since_hours: 24,
@@ -524,8 +524,8 @@ fn m1c_monitor_network_intel_triggers_locks_and_boot_scroll() {
     state.apply_action(Action::MoveDown);
     assert_eq!(state.network_anomaly_selected, 1);
 
-    // 2. TriggersLocks 3-pane cycling
-    state.monitor_subview = MonitorSubView::TriggersLocks;
+    // 2. Automation 3-pane cycling
+    state.monitor_subview = MonitorSubView::Automation;
     state.trigger_rules = (0..3)
         .map(|i| TriggerRuleRecord {
             id: format!("rule-{i}"),
@@ -596,8 +596,12 @@ fn m1c_monitor_network_intel_triggers_locks_and_boot_scroll() {
     assert_eq!(state.triggers_locks_focus, 1);
     assert_eq!(state.app_sleep_selected, 2);
 
-    // 3. MonitorSubView::Boot inspector_max_scroll + MoveDown
-    state.monitor_subview = MonitorSubView::Boot;
+    // 3. Automation Boot profiler inspector_max_scroll + MoveDown
+    state.trigger_rules.clear();
+    state.app_sleep_states.clear();
+    state.file_lock_report = None;
+    state.triggers_locks_focus = 0;
+    state.monitor_subview = MonitorSubView::Automation;
     state.boot_profile = Some(BootProfileReport {
         platform: "linux".to_string(),
         total_boot_ms: 12000,
@@ -775,13 +779,13 @@ fn m1c_recovery_filter_limit_busy_power_mode_and_palette_sort_size_uniqueness() 
     state.config.ui_mode = UiMode::Standard;
     state.apply_action(Action::OpenPermissionsFromDisk);
     assert_eq!(state.ui_mode(), UiMode::Standard);
-    assert_eq!(state.active_tab, TabId::SystemSettings);
+    assert_eq!(state.active_tab, TabId::Optimize);
     assert_eq!(state.tools_subview, ToolsSubView::Permissions);
 
     state.config.ui_mode = UiMode::Standard;
     state.apply_action(Action::AuditPrivacyPermissions);
     assert_eq!(state.ui_mode(), UiMode::Standard);
-    assert_eq!(state.active_tab, TabId::SystemSettings);
+    assert_eq!(state.active_tab, TabId::Optimize);
     assert_eq!(state.tools_subview, ToolsSubView::Privacy);
 
     // 4. Unique "cleaner.sort_size" command palette entry

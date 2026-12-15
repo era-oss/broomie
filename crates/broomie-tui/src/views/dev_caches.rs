@@ -1,6 +1,11 @@
+use broomie_core::cleaners::dev::docker::{
+    DockerRiskTier, deduplicate_overlapping_prune_items, docker_risk_tier,
+    extract_docker_runtime_label, extract_unused_volumes_from_clean_items,
+    is_docker_system_prune_item,
+};
 use broomie_core::cleaners::{
-    AgentStorageKind, AndroidGradleKind, CleanItem, ContainerRuntimeKind, NixGcRootPinKind,
-    ProjectActivityStatus, ToolchainStoreKind, VmDiskRuntime, XcodeArtifactKind,
+    AgentStorageKind, AndroidGradleKind, CleanItem, CleanMethod, ContainerRuntimeKind,
+    NixGcRootPinKind, ProjectActivityStatus, ToolchainStoreKind, VmDiskRuntime, XcodeArtifactKind,
 };
 use broomie_core::{DeletionMode, Language};
 use ratatui::Frame;
@@ -43,6 +48,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         .iter()
         .map(|s| match s {
             DevSubView::Caches => tr(state.language, "tui.dev.caches"),
+            DevSubView::Docker => tr(state.language, "docker.title"),
             DevSubView::AiModels => tr(state.language, "tui.dev.ai_models"),
             DevSubView::AgentStorage => tr(state.language, "tui_m.dev_sub_agents_data"),
             DevSubView::GitHygiene => tr(state.language, "tui.dev.git_hygiene"),
@@ -82,6 +88,27 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                         ("mode", mode_lbl),
                     ],
                 ),
+                badge_style,
+            ))
+        }
+        DevSubView::Docker => {
+            let rt_lbl = state
+                .docker_runtime_filter
+                .as_deref()
+                .unwrap_or_else(|| tr(state.language, "docker.runtime_all"));
+            let active_mode = state.active_deletion_mode();
+            let mode_lbl = if active_mode == DeletionMode::DryRun {
+                tr(state.language, "docker.tui_mode_dry_run")
+            } else {
+                tr(state.language, "docker.tui_mode_cli_prune")
+            };
+            let badge_style = if active_mode == DeletionMode::DryRun {
+                palette.pill_accent_style()
+            } else {
+                palette.pill_warning_style()
+            };
+            Some(Span::styled(
+                format!(" [f] {rt_lbl} · [T] {mode_lbl} "),
                 badge_style,
             ))
         }
@@ -202,6 +229,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
 fn render_master_for_subview(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     match state.dev_subview {
         DevSubView::Caches => render_list_pane(frame, area, state),
+        DevSubView::Docker => render_docker_master(frame, area, state),
         DevSubView::AiModels => render_ai_models_master(frame, area, state),
         DevSubView::AgentStorage => render_agent_storage_master(frame, area, state),
         DevSubView::GitHygiene => render_git_hygiene_master(frame, area, state),
@@ -217,6 +245,7 @@ fn render_inspector_for_subview(
 ) {
     match state.dev_subview {
         DevSubView::Caches => render_inspector_pane(frame, area, state, compact_fullscreen),
+        DevSubView::Docker => render_docker_inspector(frame, area, state, compact_fullscreen),
         DevSubView::AiModels => render_ai_models_inspector(frame, area, state, compact_fullscreen),
         DevSubView::AgentStorage => {
             render_agent_storage_inspector(frame, area, state, compact_fullscreen)
@@ -650,6 +679,629 @@ fn render_inspector_pane(
             ),
             Span::raw(notes.clone()),
         ]));
+    }
+
+    super::render_inspector_paragraph(frame, inner, lines, state, None);
+}
+
+#[derive(Clone)]
+struct DockerUnusedVolSummary {
+    runtime: String,
+    name: String,
+    driver: String,
+    size_bytes: u64,
+    is_agent_sandbox: bool,
+}
+
+fn collect_docker_unused_volumes(state: &AppState) -> Vec<DockerUnusedVolSummary> {
+    let rt_filter = state.docker_runtime_filter.as_deref();
+    if let Some(inv) = &state.dev_infra
+        && !inv.containers.volumes.is_empty()
+    {
+        let mut out = Vec::new();
+        for vol in inv.containers.volumes.iter().filter(|v| v.links == 0) {
+            let rt = vol.runtime_label.as_deref().unwrap_or("Docker").to_string();
+            if rt_filter.is_some_and(|f| !rt.eq_ignore_ascii_case(f)) {
+                continue;
+            }
+            let is_agent_sandbox = vol.name.to_ascii_lowercase().contains("agent")
+                || vol.name.to_ascii_lowercase().contains("sandbox")
+                || vol.name.to_ascii_lowercase().contains("kiri")
+                || vol.name.to_ascii_lowercase().contains("claude");
+            out.push(DockerUnusedVolSummary {
+                runtime: rt,
+                name: vol.name.clone(),
+                driver: vol.driver.clone(),
+                size_bytes: vol.size_bytes,
+                is_agent_sandbox,
+            });
+        }
+        return out;
+    }
+
+    let docker_owned: Vec<CleanItem> = state.docker_items().into_iter().cloned().collect();
+    let (vols, _) = extract_unused_volumes_from_clean_items(
+        &docker_owned,
+        state.dev_infra.as_ref().map(|i| &i.containers),
+    );
+    vols.into_iter()
+        .map(|vol| {
+            let name_lc = vol.name.to_ascii_lowercase();
+            let is_agent_sandbox = name_lc.contains("agent")
+                || name_lc.contains("sandbox")
+                || name_lc.contains("kiri")
+                || name_lc.contains("claude");
+            DockerUnusedVolSummary {
+                runtime: vol.runtime_label.unwrap_or_else(|| "Docker".to_string()),
+                name: vol.name,
+                driver: vol.driver,
+                size_bytes: vol.size_bytes,
+                is_agent_sandbox,
+            }
+        })
+        .collect()
+}
+
+fn docker_tier_header_line<'a>(
+    tier: DockerRiskTier,
+    state: &AppState,
+    palette: &ThemePalette,
+) -> ListItem<'a> {
+    let (title_key, desc_key, color) = match tier {
+        DockerRiskTier::Safe => ("docker.tier1_title", "docker.tier1_desc", palette.success),
+        DockerRiskTier::Moderate => ("docker.tier2_title", "docker.tier2_desc", palette.warning),
+        DockerRiskTier::DangerVolumes => {
+            ("docker.tier3_title", "docker.tier3_desc", palette.danger)
+        }
+    };
+    ListItem::new(Line::from(vec![
+        Span::styled(
+            format!("── {} ", tr(state.language, title_key)),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("({})", tr(state.language, desc_key)),
+            palette.muted_style(),
+        ),
+    ]))
+}
+
+fn build_docker_row<'a>(
+    item: &CleanItem,
+    max_size: u64,
+    content_w: usize,
+    state: &AppState,
+    palette: &ThemePalette,
+) -> ListItem<'a> {
+    let selected = state.selected_item_ids.contains(&item.id);
+    let check_span = checkbox_span_with(
+        selected,
+        item.requires_elevation.is_some(),
+        state.icon_set,
+        palette,
+    );
+    let rt_tag = format!("[{}] ", extract_docker_runtime_label(item));
+    let rt_w = display_width(&rt_tag);
+
+    let tier = docker_risk_tier(item);
+    let (tier_lbl, tier_style) = match tier {
+        DockerRiskTier::Safe => (
+            tr(state.language, "docker.badge_safe"),
+            palette.pill_success_style(),
+        ),
+        DockerRiskTier::Moderate => (
+            tr(state.language, "docker.badge_moderate"),
+            palette.pill_warning_style(),
+        ),
+        DockerRiskTier::DangerVolumes => (
+            tr(state.language, "docker.badge_danger"),
+            palette.pill_danger_style(),
+        ),
+    };
+    let show_tier = content_w >= 68;
+    let tier_span = show_tier.then(|| Span::styled(format!(" {tier_lbl} "), tier_style));
+    let tier_col_w = tier_span.as_ref().map_or(0, |s| s.width() + 1);
+
+    let preserves_vol = is_docker_system_prune_item(&item.id) && content_w >= 92;
+    let preserves_lbl = tr(state.language, "docker.badge_preserves_volumes");
+    let preserves_span = preserves_vol.then(|| {
+        Span::styled(
+            format!(" [{preserves_lbl}]"),
+            Style::default().fg(palette.success),
+        )
+    });
+    let preserves_w = preserves_span.as_ref().map_or(0, |s| s.width());
+
+    let bar_w = if content_w >= 88 { 6usize } else { 0usize };
+    let size_str = format!("{:>9}", format_bytes_for(state.language, item.size_bytes));
+    let ratio = if max_size > 0 {
+        (item.size_bytes as f64 / max_size as f64).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let bar_str = fractional_bar(ratio, bar_w, state.icon_set);
+    let right_w = 1 + display_width(&size_str) + if bar_w > 0 { 1 + bar_w } else { 0 };
+
+    let fixed_left_w = check_span.width() + rt_w + tier_col_w + preserves_w;
+    let label_avail = content_w
+        .saturating_sub(fixed_left_w)
+        .saturating_sub(right_w)
+        .max(6);
+    let label_trim = truncate_display(&item.label, label_avail);
+    let label_pad = content_w.saturating_sub(fixed_left_w + display_width(&label_trim) + right_w);
+
+    let mut spans = vec![
+        check_span,
+        Span::styled(
+            rt_tag,
+            Style::default()
+                .fg(palette.info)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if let Some(t_span) = tier_span {
+        spans.push(t_span);
+        spans.push(Span::raw(" "));
+    }
+    let label_style = if tier == DockerRiskTier::DangerVolumes {
+        Style::default().fg(palette.danger)
+    } else {
+        Style::default().fg(palette.fg)
+    };
+    spans.push(Span::styled(label_trim, label_style));
+    if let Some(p_span) = preserves_span {
+        spans.push(p_span);
+    }
+    if label_pad > 0 {
+        spans.push(Span::raw(" ".repeat(label_pad)));
+    }
+    spans.push(Span::raw(" "));
+    spans.push(Span::styled(size_str, palette.muted_style()));
+    if bar_w > 0 {
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(bar_str, Style::default().fg(palette.accent)));
+    }
+    ListItem::new(Line::from(spans))
+}
+
+fn render_docker_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let palette = state.palette();
+    let searching = state.search_active || !state.search_input.value().is_empty();
+    let total_count = state.docker_total_count();
+
+    let (items_len, sel_count, sel_bytes, list_items, row_map, item_to_row) = {
+        let items = state.docker_items();
+        let items_len = items.len();
+        let mut selected_owned: Vec<CleanItem> = items
+            .iter()
+            .filter(|i| state.selected_item_ids.contains(&i.id))
+            .copied()
+            .cloned()
+            .collect();
+        deduplicate_overlapping_prune_items(&mut selected_owned);
+        let sel_count = selected_owned.len();
+        let sel_bytes = selected_owned
+            .iter()
+            .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
+        let max_size = items.iter().map(|i| i.size_bytes).max().unwrap_or(1).max(1);
+
+        let inner_w = area.width.saturating_sub(2) as usize;
+        let content_w = inner_w.saturating_sub(2);
+
+        let mut list_items = Vec::new();
+        let mut row_map: Vec<Option<usize>> = Vec::new();
+        let mut item_to_row: Vec<usize> = vec![0; items_len];
+        let mut prev_tier: Option<DockerRiskTier> = None;
+
+        for (item_idx, item) in items.iter().enumerate() {
+            let tier = docker_risk_tier(item);
+            if prev_tier != Some(tier) {
+                row_map.push(None);
+                list_items.push(docker_tier_header_line(tier, state, &palette));
+                prev_tier = Some(tier);
+            }
+            item_to_row[item_idx] = list_items.len();
+            row_map.push(Some(item_idx));
+            list_items.push(build_docker_row(item, max_size, content_w, state, &palette));
+        }
+
+        (
+            items_len,
+            sel_count,
+            sel_bytes,
+            list_items,
+            row_map,
+            item_to_row,
+        )
+    };
+    state.docker_row_map = row_map;
+
+    let rt_lbl = state
+        .docker_runtime_filter
+        .as_deref()
+        .unwrap_or_else(|| tr(state.language, "docker.runtime_all"));
+    let title = format!(
+        " {} · [f] {rt_lbl} ({items_len}) · {}: {sel_count} ({}) ",
+        tr(state.language, "docker.title"),
+        tr(state.language, "cleaner.selected"),
+        format_bytes_for(state.language, sel_bytes),
+    );
+    let border_style = if state.focus_pane == FocusPane::Master {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(title, palette.title_style())));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width == 0 || inner.height == 0 {
+        state.list_body_area = Rect::default();
+        return;
+    }
+
+    let runtimes = state.docker_runtime_labels();
+    let body_area = if inner.height >= 4 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+        let mut pill_spans = vec![
+            Span::styled(
+                format!("{}: ", tr(state.language, "docker.runtime_filter")),
+                palette.muted_style(),
+            ),
+            Span::styled(
+                format!(" {} ", tr(state.language, "docker.runtime_all")),
+                if state.docker_runtime_filter.is_none() {
+                    palette.pill_accent_style()
+                } else {
+                    palette.pill_secondary_style()
+                },
+            ),
+        ];
+        for rt in &runtimes {
+            let active = state
+                .docker_runtime_filter
+                .as_deref()
+                .is_some_and(|f| f.eq_ignore_ascii_case(rt));
+            pill_spans.push(Span::raw(" "));
+            pill_spans.push(Span::styled(
+                format!(" {rt} "),
+                if active {
+                    palette.pill_accent_style()
+                } else {
+                    palette.pill_secondary_style()
+                },
+            ));
+        }
+        frame.render_widget(Paragraph::new(Line::from(pill_spans)), chunks[0]);
+        chunks[1]
+    } else {
+        inner
+    };
+
+    let after_search_area = if searching && body_area.height >= 2 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(body_area);
+        render_inline_search_bar(
+            frame,
+            chunks[0],
+            state.search_input.value(),
+            state.search_active,
+            items_len,
+            total_count,
+            state.icon_set,
+            state.language,
+            &palette,
+        );
+        chunks[1]
+    } else {
+        body_area
+    };
+
+    let unused_vols = collect_docker_unused_volumes(state);
+    let (list_area, preview_area) = if !unused_vols.is_empty() && after_search_area.height >= 10 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(5), Constraint::Length(2)])
+            .split(after_search_area);
+        (chunks[0], Some(chunks[1]))
+    } else {
+        (after_search_area, None)
+    };
+
+    if items_len == 0 {
+        state.list_body_area = Rect::default();
+        state.dev_docker_list_state.select(None);
+        frame.render_widget(
+            Paragraph::new(format!(
+                "{}\n{}",
+                tr(state.language, "docker.empty_title"),
+                tr(state.language, "docker.empty_desc")
+            ))
+            .style(palette.muted_style())
+            .wrap(Wrap { trim: false }),
+            list_area,
+        );
+    } else {
+        state.list_body_area = list_area;
+        let selected_idx = state.docker_selected.min(items_len - 1);
+        let visual_row = item_to_row.get(selected_idx).copied().unwrap_or(0);
+        let total_visual = list_items.len();
+        let (start, end) = compute_viewport_window(
+            Some(visual_row),
+            state.dev_docker_list_state.offset(),
+            list_area.height as usize,
+            total_visual,
+        );
+        let windowed_items: Vec<ListItem<'_>> = list_items
+            .into_iter()
+            .skip(start)
+            .take(end.saturating_sub(start))
+            .collect();
+        let mut list_state = std::mem::take(&mut state.dev_docker_list_state);
+        render_windowed_list(
+            frame,
+            list_area,
+            windowed_items,
+            start,
+            Some(visual_row),
+            &mut list_state,
+            palette.highlight_style(),
+            "▶ ",
+        );
+        state.dev_docker_list_state = list_state;
+    }
+
+    if let Some(p_area) = preview_area {
+        let hdr = format!(
+            "! {} ({}):",
+            tr(state.language, "docker.unused_volumes_hdr"),
+            unused_vols.len()
+        );
+        let first = &unused_vols[0];
+        let sandbox = if first.is_agent_sandbox {
+            format!(" [{}]", tr(state.language, "docker.badge_agent_sandbox"))
+        } else {
+            String::new()
+        };
+        let extra = if unused_vols.len() > 1 {
+            format!(
+                " · {}",
+                tr_fmt(
+                    state.language,
+                    "docker.unused_volumes_more",
+                    &[("count", &(unused_vols.len() - 1).to_string())],
+                )
+            )
+        } else {
+            String::new()
+        };
+        let lines = vec![
+            Line::from(Span::styled(
+                hdr,
+                Style::default()
+                    .fg(palette.danger)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(vec![
+                Span::raw("  • "),
+                Span::styled(
+                    format!("[{}]", first.runtime),
+                    Style::default()
+                        .fg(palette.info)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(format!(
+                    " {} ({}){sandbox}{extra}",
+                    first.name,
+                    format_bytes_for(state.language, first.size_bytes)
+                )),
+            ]),
+        ];
+        frame.render_widget(Paragraph::new(lines), p_area);
+    }
+}
+
+fn render_docker_inspector(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &mut AppState,
+    compact_fullscreen: bool,
+) {
+    let palette = state.palette();
+    let is_focused = state.focus_pane == FocusPane::Inspector;
+    let border_style = if is_focused {
+        palette.focused_border_style()
+    } else {
+        palette.border_style()
+    };
+    let title = if compact_fullscreen {
+        format!(
+            " {} · {} ",
+            tr(state.language, "docker.title"),
+            tr(state.language, "cleaner.back_list_hint")
+        )
+    } else {
+        format!(" {} ", tr(state.language, "docker.title"))
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .style(palette.base_style())
+        .title(Line::from(Span::styled(title, palette.title_style())));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let items = state.docker_items();
+    let mut lines = Vec::new();
+    if let Some(item) = items
+        .get(state.docker_selected.min(items.len().saturating_sub(1)))
+        .copied()
+    {
+        let rt = extract_docker_runtime_label(item);
+        let tier = docker_risk_tier(item);
+        let (tier_key, tier_color) = match tier {
+            DockerRiskTier::Safe => ("docker.badge_safe", palette.success),
+            DockerRiskTier::Moderate => ("docker.badge_moderate", palette.warning),
+            DockerRiskTier::DangerVolumes => ("docker.badge_danger", palette.danger),
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("[{rt}] "),
+                Style::default()
+                    .fg(palette.info)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(item.label.clone(), palette.title_style()),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(" {} ", tr(state.language, tier_key)),
+                Style::default().fg(tier_color).add_modifier(Modifier::BOLD),
+            ),
+            if is_docker_system_prune_item(&item.id) {
+                Span::styled(
+                    format!(
+                        "  [{}]",
+                        tr(state.language, "docker.badge_preserves_volumes")
+                    ),
+                    Style::default().fg(palette.success),
+                )
+            } else {
+                Span::raw("")
+            },
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{}: ", tr(state.language, "cleaner.size")),
+                palette.muted_style(),
+            ),
+            Span::raw(format_bytes_for(state.language, item.size_bytes)),
+        ]));
+        if let CleanMethod::CliCommand { program, args } = &item.method {
+            lines.push(Line::from(Span::styled(
+                tr(state.language, "docker.modal_commands_hdr"),
+                palette.muted_style(),
+            )));
+            lines.push(Line::from(Span::styled(
+                format!("  $ {program} {}", args.join(" ")),
+                Style::default().fg(palette.accent),
+            )));
+        }
+        if let Some(notes) = &item.notes {
+            lines.push(Line::from(Span::styled(
+                notes.clone(),
+                palette.muted_style(),
+            )));
+        }
+    } else {
+        lines.push(Line::from(Span::styled(
+            tr(state.language, "docker.empty_title"),
+            palette.muted_style(),
+        )));
+    }
+
+    lines.push(Line::from(""));
+    let unused_vols = collect_docker_unused_volumes(state);
+    lines.push(Line::from(Span::styled(
+        format!(
+            "{} ({})",
+            tr(state.language, "docker.unused_volumes_hdr"),
+            unused_vols.len()
+        ),
+        if unused_vols.is_empty() {
+            palette.muted_style().add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(palette.danger)
+                .add_modifier(Modifier::BOLD)
+        },
+    )));
+    for vol in unused_vols.iter().take(6) {
+        let sandbox = if vol.is_agent_sandbox {
+            format!(" [{}]", tr(state.language, "docker.badge_agent_sandbox"))
+        } else {
+            String::new()
+        };
+        lines.push(Line::from(vec![
+            Span::raw("  • "),
+            Span::styled(
+                format!("[{}]", vol.runtime),
+                Style::default()
+                    .fg(palette.info)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(format!(
+                " {} ({}, {}){sandbox}",
+                vol.name,
+                vol.driver,
+                format_bytes_for(state.language, vol.size_bytes)
+            )),
+        ]));
+    }
+    if unused_vols.len() > 6 {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  {}",
+                tr_fmt(
+                    state.language,
+                    "docker.unused_volumes_more",
+                    &[("count", &(unused_vols.len() - 6).to_string())],
+                )
+            ),
+            palette.muted_style(),
+        )));
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        tr(state.language, "docker.vm_card_title"),
+        palette.title_style(),
+    )));
+    if let Some(inv) = &state.dev_infra
+        && !inv.vm_disks.disks.is_empty()
+    {
+        lines.push(Line::from(tr_fmt(
+            state.language,
+            "docker.vm_card_summary",
+            &[
+                ("count", &inv.vm_disks.disks.len().to_string()),
+                (
+                    "physical",
+                    &format_bytes_for(state.language, inv.vm_disks.total_physical_bytes),
+                ),
+                (
+                    "apparent",
+                    &format_bytes_for(state.language, inv.vm_disks.total_apparent_bytes),
+                ),
+            ],
+        )));
+        lines.push(Line::from(Span::styled(
+            format!("[V] {}", tr(state.language, "docker.vm_card_link")),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            tr(state.language, "docker.vm_card_empty"),
+            palette.muted_style(),
+        )));
     }
 
     super::render_inspector_paragraph(frame, inner, lines, state, None);
@@ -1800,6 +2452,9 @@ fn format_container_runtime(kind: ContainerRuntimeKind) -> &'static str {
     match kind {
         ContainerRuntimeKind::Docker => "Docker",
         ContainerRuntimeKind::Podman => "Podman",
+        ContainerRuntimeKind::AppleContainer => "Apple container",
+        ContainerRuntimeKind::Nerdctl => "nerdctl / containerd",
+        ContainerRuntimeKind::Finch => "Finch",
     }
 }
 
@@ -1812,6 +2467,10 @@ fn format_vm_runtime(kind: VmDiskRuntime) -> &'static str {
         VmDiskRuntime::Lima => "Lima",
         VmDiskRuntime::AppleContainer => "Apple Container",
         VmDiskRuntime::DockerSandbox => "Docker Sandbox",
+        VmDiskRuntime::Kiri => "Kiri",
+        VmDiskRuntime::RancherDesktop => "Rancher Desktop",
+        VmDiskRuntime::PodmanMachine => "Podman Machine",
+        VmDiskRuntime::Finch => "Finch",
     }
 }
 

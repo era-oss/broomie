@@ -13,8 +13,9 @@ use crate::components::widgets::format_bytes_for;
 use crate::i18n::{tr, tr_args, tr_fmt, tr_plural_fmt};
 
 use crate::app::state::{
-    AppState, BusyOp, ConfirmAction, ConfirmModal, FocusPane, PromptAction, PromptModal,
-    RecoverySubView, StatusLevel, TabId, TuiEffect, clamp_index, sanitize_drive_image_stem,
+    AppState, BusyOp, ConfirmAction, ConfirmModal, EmptyTrashConfirmState, FocusPane, PromptAction,
+    PromptModal, RecoverySubView, StatusLevel, TabId, TuiEffect, clamp_index,
+    sanitize_drive_image_stem,
 };
 
 use super::ActionDispatch;
@@ -76,7 +77,8 @@ impl AppState {
                     self.push_toast(StatusLevel::Warning, "recovery", msg);
                     return ActionDispatch::HandledSkipUpdateFlush(effects);
                 }
-                if self.recovery_trash_scanned
+                let needs_preflight = !self.recovery_trash_scanned || self.trash_reload_needed;
+                if !needs_preflight
                     && self.recovery_trash_items.is_empty()
                     && self.recovery_trash_permission_notices.is_empty()
                     && self.post_clean_trash_pending_bytes == 0
@@ -86,37 +88,25 @@ impl AppState {
                     self.push_toast(StatusLevel::Info, "recovery", msg);
                     return ActionDispatch::HandledSkipUpdateFlush(effects);
                 }
-                let item_count = self.recovery_trash_items.len();
-                let total_bytes: u64 = self
-                    .recovery_trash_items
-                    .iter()
-                    .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
-                let size_str = format_bytes_for(
-                    self.language,
-                    total_bytes.max(self.post_clean_trash_pending_bytes),
-                );
-                let title = tr(self.language, "tui_m.empty_os_trash_title").to_string();
-                let message = if item_count > 0 {
-                    tr_plural_fmt(
-                        self.language,
-                        "tui_p.empty_trash_confirm_count",
-                        item_count,
-                        &[("size", &size_str)],
-                    )
-                } else if self.post_clean_trash_pending_bytes > 0 {
-                    tr_fmt(
-                        self.language,
-                        "tui_m.empty_trash_confirm_pending",
-                        &[("size", &size_str)],
-                    )
-                } else {
-                    tr(self.language, "tui_m.empty_trash_confirm_generic").to_string()
+                let dry_run = self.active_empty_trash_dry_run();
+                self.empty_trash_confirm = EmptyTrashConfirmState {
+                    scanning: needs_preflight,
+                    dry_run,
+                    acknowledged: dry_run,
                 };
+                let (title, message) = self.build_empty_trash_modal_text(needs_preflight, dry_run);
                 self.confirm_modal = Some(ConfirmModal {
                     title,
                     message,
                     action: ConfirmAction::RecoveryEmptyTrash,
                 });
+                if needs_preflight
+                    && !self.is_scan_active(BusyOp::RecoveryTrash, Some("scan.recovery_trash"))
+                {
+                    let scan_label = tr(self.language, "status.scanning").to_string();
+                    self.start_busy(BusyOp::RecoveryTrash, Some(scan_label));
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::ScanTrashAndAuditUndo));
+                }
             }
             Action::RecoveryToggleScanMode => {
                 self.recovery_scan_mode = match self.recovery_scan_mode {

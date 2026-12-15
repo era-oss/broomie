@@ -14,8 +14,9 @@ use crate::components::widgets::{format_bytes_for, format_pids_label};
 use crate::i18n::{tr, tr_fmt, tr_plural_fmt};
 
 use crate::app::state::{
-    AppState, BusyOp, ConfirmAction, ConfirmModal, RecoverySubView, StatusLevel, TabId,
-    clamp_index, push_bounded, sync_agent_tree_open_state,
+    AppState, BusyOp, ConfirmAction, ConfirmModal, MONITOR_HISTORY_CAP, PROCESS_DETAIL_HISTORY_CAP,
+    ProcessViewMode, RecoverySubView, StatusLevel, TabId, clamp_index, push_bounded,
+    sync_agent_tree_open_state,
 };
 
 impl AppState {
@@ -24,8 +25,8 @@ impl AppState {
             CoreEvent::ResourceTick(snap) => {
                 push_bounded(
                     &mut self.cpu_history,
-                    snap.cpu_total_percent.round() as u64,
-                    48,
+                    snap.cpu_total_percent.round().max(0.0) as u64,
+                    MONITOR_HISTORY_CAP,
                 );
                 let mem_pct = if snap.mem_total_bytes > 0 {
                     ((snap.mem_used_bytes as f64 / snap.mem_total_bytes as f64) * 100.0).round()
@@ -33,21 +34,77 @@ impl AppState {
                 } else {
                     0
                 };
-                push_bounded(&mut self.mem_history, mem_pct.min(100), 48);
+                push_bounded(&mut self.mem_history, mem_pct.min(100), MONITOR_HISTORY_CAP);
                 push_bounded(
                     &mut self.net_rx_history,
-                    (snap.net_rx_bytes_per_sec / 1024.0).round() as u64,
-                    48,
+                    (snap.net_rx_bytes_per_sec / 1024.0).round().max(0.0) as u64,
+                    MONITOR_HISTORY_CAP,
                 );
                 push_bounded(
                     &mut self.net_tx_history,
-                    (snap.net_tx_bytes_per_sec / 1024.0).round() as u64,
-                    48,
+                    (snap.net_tx_bytes_per_sec / 1024.0).round().max(0.0) as u64,
+                    MONITOR_HISTORY_CAP,
                 );
+                let disk_r_kib: f64 = snap
+                    .disks
+                    .iter()
+                    .map(|d| d.read_bytes_per_sec / 1024.0)
+                    .sum();
+                let disk_w_kib: f64 = snap
+                    .disks
+                    .iter()
+                    .map(|d| d.write_bytes_per_sec / 1024.0)
+                    .sum();
+                push_bounded(
+                    &mut self.disk_read_history,
+                    disk_r_kib.round().max(0.0) as u64,
+                    MONITOR_HISTORY_CAP,
+                );
+                push_bounded(
+                    &mut self.disk_write_history,
+                    disk_w_kib.round().max(0.0) as u64,
+                    MONITOR_HISTORY_CAP,
+                );
+                push_bounded(
+                    &mut self.gpu_history,
+                    snap.gpu_usage_percent
+                        .unwrap_or(0.0)
+                        .round()
+                        .clamp(0.0, 100.0) as u64,
+                    MONITOR_HISTORY_CAP,
+                );
+                push_bounded(
+                    &mut self.cpu_temp_history,
+                    snap.cpu_temp_celsius.unwrap_or(0.0).round().max(0.0) as u64,
+                    MONITOR_HISTORY_CAP,
+                );
+                push_bounded(
+                    &mut self.gpu_temp_history,
+                    snap.gpu_temp_celsius.unwrap_or(0.0).round().max(0.0) as u64,
+                    MONITOR_HISTORY_CAP,
+                );
+                if let Some(sel_pid) = self.selected_process_pid
+                    && let Some(p) = snap.top_processes.iter().find(|p| p.pid == sel_pid)
+                {
+                    push_bounded(
+                        &mut self.selected_process_cpu_history,
+                        p.cpu_percent.round().max(0.0) as u64,
+                        PROCESS_DETAIL_HISTORY_CAP,
+                    );
+                    push_bounded(
+                        &mut self.selected_process_ram_history,
+                        (p.mem_bytes / (1024 * 1024)).max(1),
+                        PROCESS_DETAIL_HISTORY_CAP,
+                    );
+                }
                 self.resources = Some(*snap);
                 if self.active_tab == TabId::Monitor {
-                    let monitor_len = if self.monitor_app_groups_mode {
+                    let monitor_len = if self.monitor_app_groups_mode
+                        || self.process_view_mode == ProcessViewMode::GroupedApps
+                    {
                         self.filtered_aggregated_apps().len()
+                    } else if self.process_view_mode == ProcessViewMode::Tree {
+                        self.process_tree_rows().len()
                     } else {
                         self.filtered_top_processes().len()
                     };
@@ -173,12 +230,42 @@ impl AppState {
             } => {
                 self.finish_busy(BusyOp::RecoveryTrash);
                 self.recovery_trash_scanned = true;
+                self.trash_reload_needed = false;
+                self.empty_trash_confirm.scanning = false;
                 let valid_ids: HashSet<&str> = items.iter().map(|i| i.id.as_str()).collect();
                 self.recovery_selected_trash_ids
                     .retain(|id| valid_ids.contains(id.as_str()));
                 self.recovery_undo_sessions = sessions;
                 self.recovery_trash_items = items;
                 self.recovery_trash_permission_notices = permission_notices;
+                if self.recovery_trash_items.is_empty()
+                    && self.recovery_trash_permission_notices.is_empty()
+                {
+                    self.post_clean_trash_pending_bytes = 0;
+                }
+                if self
+                    .confirm_modal
+                    .as_ref()
+                    .is_some_and(|m| m.action == ConfirmAction::RecoveryEmptyTrash)
+                {
+                    let dry_run = self.empty_trash_confirm.dry_run;
+                    if !dry_run
+                        && self.recovery_trash_items.is_empty()
+                        && self.recovery_trash_permission_notices.is_empty()
+                        && self.post_clean_trash_pending_bytes == 0
+                    {
+                        self.confirm_modal = None;
+                        let msg = tr(self.language, "tui_m.os_trash_already_empty").to_string();
+                        self.set_banner_only(StatusLevel::Info, msg.clone());
+                        self.push_toast(StatusLevel::Info, "recovery", msg);
+                    } else {
+                        let (title, message) = self.build_empty_trash_modal_text(false, dry_run);
+                        if let Some(modal) = &mut self.confirm_modal {
+                            modal.title = title;
+                            modal.message = message;
+                        }
+                    }
+                }
                 let mut take_banner_for_quick_undo = false;
                 if let Some(banner) = &mut self.active_undo_banner
                     && let Some(matched) = self

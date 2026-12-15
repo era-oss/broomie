@@ -34,6 +34,7 @@ mod executor;
 mod guards;
 mod path_policy;
 mod script_ledger;
+mod staging;
 
 #[cfg(test)]
 mod tests;
@@ -47,13 +48,85 @@ pub(in crate::safety) use path_policy::*;
 #[allow(unused_imports)]
 pub(in crate::safety) use script_ledger::*;
 pub use script_ledger::{
-    cli_command_supports_safe_dir_fallback, validate_git_optimize_args, write_clean_report_ledger,
+    cli_command_supports_safe_dir_fallback, is_valid_docker_context_name,
+    validate_git_optimize_args, write_clean_report_ledger,
 };
 pub(crate) use script_ledger::{
     is_cli_tool_unavailable, run_bounded_cli_command, sanitize_cli_shim_error,
 };
+pub(crate) use staging::StagingPolicy;
+#[allow(unused_imports)]
+pub(in crate::safety) use staging::*;
+pub use staging::{STAGING_DIR_PREFIX, flush_pending_staging_drains};
 
 pub(super) static SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+static SAFETY_CLEAN_POOL: std::sync::OnceLock<Option<std::sync::Arc<rayon::ThreadPool>>> =
+    std::sync::OnceLock::new();
+#[cfg(unix)]
+pub(super) static ACTIVE_PARALLEL_DIR_FDS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(unix)]
+pub(super) const MAX_PARALLEL_DIR_FDS: usize = 96;
+
+thread_local! {
+    static IN_SAFETY_CLEAN_POOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn shared_safety_clean_pool() -> Option<&'static std::sync::Arc<rayon::ThreadPool>> {
+    SAFETY_CLEAN_POOL
+        .get_or_init(|| {
+            #[cfg(target_os = "macos")]
+            let threads = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(4, 6));
+            #[cfg(target_os = "windows")]
+            let threads = 4usize;
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            let threads = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(4, 8));
+
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .thread_name(|idx| format!("broomie-safety-{idx}"))
+                .start_handler(|_| IN_SAFETY_CLEAN_POOL.with(|c| c.set(true)))
+                .exit_handler(|_| IN_SAFETY_CLEAN_POOL.with(|c| c.set(false)))
+                .build()
+                .map(std::sync::Arc::new)
+                .ok()
+        })
+        .as_ref()
+}
+
+pub(super) fn run_in_safety_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    if IN_SAFETY_CLEAN_POOL.with(|c| c.get()) {
+        return f();
+    }
+    if let Some(pool) = shared_safety_clean_pool() {
+        pool.install(f)
+    } else {
+        f()
+    }
+}
+
+#[cfg(unix)]
+pub(super) struct ParallelDirFdGuard;
+
+#[cfg(unix)]
+impl ParallelDirFdGuard {
+    pub(super) fn try_acquire() -> Option<Self> {
+        let cur = ACTIVE_PARALLEL_DIR_FDS.load(Ordering::Relaxed);
+        if cur >= MAX_PARALLEL_DIR_FDS {
+            return None;
+        }
+        ACTIVE_PARALLEL_DIR_FDS.fetch_add(1, Ordering::Relaxed);
+        Some(Self)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ParallelDirFdGuard {
+    fn drop(&mut self) {
+        ACTIVE_PARALLEL_DIR_FDS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 thread_local! {
     pub(super) static WHITELIST_SNAPSHOT: std::cell::RefCell<Option<std::sync::Arc<Vec<String>>>> =
@@ -167,6 +240,8 @@ pub struct SafetyGuard {
     pub(super) paths: StandardPaths,
     #[cfg(test)]
     pub(super) test_cloud_placeholders: HashSet<PathBuf>,
+    #[cfg(test)]
+    pub(super) test_force_staging_exdev: bool,
 }
 
 impl SafetyGuard {
@@ -282,7 +357,15 @@ impl SafetyGuard {
             paths: paths.clone(),
             #[cfg(test)]
             test_cloud_placeholders: HashSet::new(),
+            #[cfg(test)]
+            test_force_staging_exdev: false,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_force_staging_exdev(mut self, force: bool) -> Self {
+        self.test_force_staging_exdev = force;
+        self
     }
 
     #[cfg(test)]
@@ -535,15 +618,14 @@ pub(super) fn remove_symlink(path: &Path) -> std::io::Result<()> {
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
-        if let Ok(meta) = std::fs::symlink_metadata(path)
-            && (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0
-        {
-            return std::fs::remove_dir(path);
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            let is_dir = (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            return win32_fast_delete_entry(path, is_dir);
         }
-        match std::fs::remove_file(path) {
+        match win32_fast_delete_entry(path, false) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-                std::fs::remove_dir(path)
+                win32_fast_delete_entry(path, true)
             }
             Err(err) => Err(err),
         }
@@ -1497,8 +1579,132 @@ pub(super) fn relax_readonly_validated_tree_fallback(path: &Path) -> Result<(), 
     Ok(())
 }
 
+#[cfg(windows)]
+pub(super) fn win32_fast_delete_entry(
+    path: &Path,
+    is_dir_or_reparse_dir: bool,
+) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
+        GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, DELETE, FILE_DISPOSITION_FLAG_DELETE,
+        FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+        FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FileDispositionInfo, FileDispositionInfoEx, OPEN_EXISTING, SetFileInformationByHandle,
+    };
+
+    struct WinHandle(HANDLE);
+    impl Drop for WinHandle {
+        fn drop(&mut self) {
+            if self.0 != INVALID_HANDLE_VALUE && !self.0.is_null() {
+                // SAFETY: `self.0` is an open handle returned by `CreateFileW`.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let flags = FILE_FLAG_OPEN_REPARSE_POINT
+        | if is_dir_or_reparse_dir {
+            FILE_FLAG_BACKUP_SEMANTICS
+        } else {
+            0
+        };
+    let share_mode = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+    let open_handle = || -> std::io::Result<WinHandle> {
+        // SAFETY: `wide` is NUL-terminated UTF-16 and all optional pointers are null.
+        let h = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                DELETE,
+                share_mode,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                flags,
+                std::ptr::null_mut(),
+            )
+        };
+        if h == INVALID_HANDLE_VALUE || h.is_null() {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(WinHandle(h))
+        }
+    };
+
+    let handle = open_handle()?;
+    let disp_ex = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE
+            | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+            | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    };
+    // SAFETY: `handle.0` is valid and `disp_ex` matches `FileDispositionInfoEx` size/layout.
+    let ok_ex = unsafe {
+        SetFileInformationByHandle(
+            handle.0,
+            FileDispositionInfoEx,
+            (&raw const disp_ex).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+        )
+    };
+    if ok_ex != 0 {
+        return Ok(());
+    }
+    // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code.
+    let err_ex = unsafe { GetLastError() };
+    if err_ex != ERROR_INVALID_PARAMETER && err_ex != ERROR_NOT_SUPPORTED {
+        return Err(std::io::Error::from_raw_os_error(err_ex as i32));
+    }
+
+    let disp = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    // SAFETY: `handle.0` is valid and `disp` matches `FileDispositionInfo` size/layout.
+    let ok_legacy = unsafe {
+        SetFileInformationByHandle(
+            handle.0,
+            FileDispositionInfo,
+            (&raw const disp).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if ok_legacy != 0 {
+        return Ok(());
+    }
+    // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code.
+    let err_legacy = unsafe { GetLastError() };
+    if err_legacy == ERROR_ACCESS_DENIED && clear_readonly_if_non_symlink(path) {
+        drop(handle);
+        let retry_handle = open_handle()?;
+        // SAFETY: `retry_handle.0` is valid and `disp` matches `FileDispositionInfo`.
+        let ok_retry = unsafe {
+            SetFileInformationByHandle(
+                retry_handle.0,
+                FileDispositionInfo,
+                (&raw const disp).cast(),
+                std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        };
+        if ok_retry != 0 {
+            return Ok(());
+        }
+        return Err(std::io::Error::last_os_error());
+    }
+    Err(std::io::Error::from_raw_os_error(err_legacy as i32))
+}
+
 #[cfg(not(unix))]
 pub(super) fn remove_file_clearing_readonly(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        win32_fast_delete_entry(path, false)
+    }
+    #[cfg(not(windows))]
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(err)
@@ -1513,6 +1719,11 @@ pub(super) fn remove_file_clearing_readonly(path: &Path) -> std::io::Result<()> 
 
 #[cfg(not(unix))]
 pub(super) fn remove_dir_clearing_readonly(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        win32_fast_delete_entry(path, true)
+    }
+    #[cfg(not(windows))]
     match std::fs::remove_dir(path) {
         Ok(()) => Ok(()),
         Err(err)
@@ -1558,7 +1769,6 @@ pub(in crate::safety) fn relax_readonly_validated_dir_unix(
     dir: nix::dir::Dir,
     dir_path: &mut PathBuf,
     validated: &ValidatedDir,
-    arena: &ValidatedArena,
     expected_dev: u64,
     expected_ino: u64,
 ) -> Result<(), SafetyError> {
@@ -1587,7 +1797,7 @@ pub(in crate::safety) fn relax_readonly_validated_dir_unix(
         if !sub.tree.needs_writable && !sub.tree.has_readonly_subtree {
             continue;
         }
-        let name_cstr = arena.get_cstr(sub.name);
+        let name_cstr = validated.get_cstr(sub.name);
         let sub_dir = match Dir::openat(
             dir.as_fd(),
             name_cstr,
@@ -1611,7 +1821,7 @@ pub(in crate::safety) fn relax_readonly_validated_dir_unix(
             }
         };
         dir_path.push(OsStr::from_bytes(name_cstr.to_bytes()));
-        relax_readonly_validated_dir_unix(sub_dir, dir_path, &sub.tree, arena, sub.dev, sub.ino)?;
+        relax_readonly_validated_dir_unix(sub_dir, dir_path, &sub.tree, sub.dev, sub.ino)?;
         dir_path.pop();
     }
 
@@ -1619,7 +1829,7 @@ pub(in crate::safety) fn relax_readonly_validated_dir_unix(
         if !leaf.needs_writable {
             continue;
         }
-        let name_cstr = arena.get_cstr(leaf.name);
+        let name_cstr = validated.get_cstr(leaf.name);
         let child_path = dir_path.join(OsStr::from_bytes(name_cstr.to_bytes()));
         match openat(
             dir.as_fd(),
@@ -1736,26 +1946,81 @@ pub(super) fn unlinkat_with_readonly_dir_retry(
 }
 
 #[cfg(unix)]
+fn unlink_validated_subdir_unix(
+    parent_fd: std::os::fd::BorrowedFd<'_>,
+    sub: &ValidatedSubdir,
+    name_cstr: &std::ffi::CStr,
+    child_path: &mut PathBuf,
+    shred: bool,
+    cancel: &CancellationToken,
+) -> Result<bool, SafetyError> {
+    use std::os::fd::AsFd;
+
+    use nix::errno::Errno;
+    use nix::fcntl::{OFlag, openat};
+    use nix::sys::stat::{Mode, fstat};
+    use nix::unistd::UnlinkatFlags;
+
+    let sub_fd = match openat(
+        parent_fd,
+        name_cstr,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(d) => d,
+        Err(Errno::ENOENT) => return Ok(true),
+        Err(Errno::EMFILE | Errno::ENFILE) => return Ok(false),
+        Err(err) => {
+            return Err(SafetyError::Io {
+                path: child_path.clone(),
+                source: std::io::Error::from(err),
+            });
+        }
+    };
+    let sub_stat = fstat(sub_fd.as_fd()).map_err(|err| SafetyError::Io {
+        path: child_path.clone(),
+        source: std::io::Error::from(err),
+    })?;
+    #[allow(clippy::unnecessary_cast)]
+    if (sub_stat.st_dev as u64) != sub.dev || (sub_stat.st_ino as u64) != sub.ino {
+        return Err(SafetyError::InvalidPath {
+            path: child_path.clone(),
+            reason: "subdirectory changed between pre-validation and removal".to_string(),
+        });
+    }
+    unlink_validated_dir_unix(sub_fd, child_path, &sub.tree, shred, cancel)?;
+    if let Err(err) =
+        unlinkat_with_readonly_dir_retry(parent_fd, name_cstr, UnlinkatFlags::RemoveDir)
+    {
+        return Err(SafetyError::Io {
+            path: child_path.clone(),
+            source: std::io::Error::from(err),
+        });
+    }
+    Ok(true)
+}
+
+#[cfg(unix)]
 pub(in crate::safety) fn unlink_validated_dir_unix(
-    dir: nix::dir::Dir,
+    dir: std::os::fd::OwnedFd,
     dir_path: &mut PathBuf,
     validated: &ValidatedDir,
-    arena: &ValidatedArena,
     shred: bool,
+    cancel: &CancellationToken,
 ) -> Result<(), SafetyError> {
     use std::ffi::OsStr;
     use std::os::fd::AsFd;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
 
-    use nix::dir::Dir;
     use nix::errno::Errno;
     use nix::fcntl::{OFlag, openat};
-    use nix::sys::stat::{Mode, fstat};
+    use nix::sys::stat::Mode;
     use nix::unistd::UnlinkatFlags;
+    use rayon::prelude::*;
 
     for leaf in &validated.leaves {
-        let name_cstr = arena.get_cstr(leaf.name);
+        let name_cstr = validated.get_cstr(leaf.name);
         if shred && leaf.is_reg {
             let child_path = dir_path.join(OsStr::from_bytes(name_cstr.to_bytes()));
             if leaf.is_dataless {
@@ -1830,48 +2095,109 @@ pub(in crate::safety) fn unlink_validated_dir_unix(
         }
     }
 
-    for sub in &validated.subdirs {
-        let name_cstr = arena.get_cstr(sub.name);
-        let sub_dir = match Dir::openat(
-            dir.as_fd(),
-            name_cstr,
-            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(d) => d,
-            Err(Errno::ENOENT) => continue,
-            Err(err) => {
+    if validated.subdirs.is_empty() {
+        return Ok(());
+    }
+
+    let can_parallel = validated.subdirs.len() >= 2
+        && !cancel.is_cancelled()
+        && ACTIVE_PARALLEL_DIR_FDS.load(Ordering::Relaxed) < MAX_PARALLEL_DIR_FDS;
+
+    if can_parallel {
+        let parent_fd = std::sync::Arc::new(dir);
+        let base_dir_path = dir_path.clone();
+        let emfile_fallback = std::sync::Mutex::new(Vec::<usize>::new());
+        let first_err = run_in_safety_pool(|| {
+            validated.subdirs.par_iter().enumerate().try_for_each(
+                |(idx, sub)| -> Result<(), SafetyError> {
+                    if cancel.is_cancelled() {
+                        return Ok(());
+                    }
+                    let Some(_fd_guard) = ParallelDirFdGuard::try_acquire() else {
+                        emfile_fallback
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(idx);
+                        return Ok(());
+                    };
+                    let name_cstr = validated.get_cstr(sub.name);
+                    let mut child_path =
+                        base_dir_path.join(OsStr::from_bytes(name_cstr.to_bytes()));
+                    if !unlink_validated_subdir_unix(
+                        parent_fd.as_fd(),
+                        sub,
+                        name_cstr,
+                        &mut child_path,
+                        shred,
+                        cancel,
+                    )? {
+                        emfile_fallback
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(idx);
+                    }
+                    Ok(())
+                },
+            )
+        });
+        first_err?;
+        let mut leftover = emfile_fallback
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        leftover.sort_unstable();
+        for idx in leftover {
+            let sub = &validated.subdirs[idx];
+            let name_cstr = validated.get_cstr(sub.name);
+            dir_path.push(OsStr::from_bytes(name_cstr.to_bytes()));
+            if !unlink_validated_subdir_unix(
+                parent_fd.as_fd(),
+                sub,
+                name_cstr,
+                dir_path,
+                shred,
+                cancel,
+            )? {
                 return Err(SafetyError::Io {
-                    path: dir_path.join(OsStr::from_bytes(name_cstr.to_bytes())),
-                    source: std::io::Error::from(err),
+                    path: dir_path.clone(),
+                    source: std::io::Error::from(Errno::EMFILE),
                 });
             }
-        };
-        dir_path.push(OsStr::from_bytes(name_cstr.to_bytes()));
-        let sub_stat = fstat(sub_dir.as_fd()).map_err(|err| SafetyError::Io {
-            path: dir_path.clone(),
-            source: std::io::Error::from(err),
-        })?;
-        #[allow(clippy::unnecessary_cast)]
-        if (sub_stat.st_dev as u64) != sub.dev || (sub_stat.st_ino as u64) != sub.ino {
-            return Err(SafetyError::InvalidPath {
-                path: dir_path.clone(),
-                reason: "subdirectory changed between pre-validation and removal".to_string(),
-            });
+            dir_path.pop();
         }
-        unlink_validated_dir_unix(sub_dir, dir_path, &sub.tree, arena, shred)?;
-        if let Err(err) =
-            unlinkat_with_readonly_dir_retry(dir.as_fd(), name_cstr, UnlinkatFlags::RemoveDir)
-        {
+        return Ok(());
+    }
+
+    for sub in &validated.subdirs {
+        let name_cstr = validated.get_cstr(sub.name);
+        dir_path.push(OsStr::from_bytes(name_cstr.to_bytes()));
+        if !unlink_validated_subdir_unix(dir.as_fd(), sub, name_cstr, dir_path, shred, cancel)? {
             return Err(SafetyError::Io {
                 path: dir_path.clone(),
-                source: std::io::Error::from(err),
+                source: std::io::Error::from(Errno::EMFILE),
             });
         }
         dir_path.pop();
     }
 
     Ok(())
+}
+
+#[cfg(unix)]
+pub(super) fn collect_dir_entry_cstrs_from_fd(
+    fd: &std::os::fd::OwnedFd,
+    dir_path: &Path,
+    names_buf: &mut Vec<u8>,
+    name_entries: &mut Vec<(usize, usize, Option<nix::dir::Type>)>,
+) -> Result<(), SafetyError> {
+    let dup_fd = fd.try_clone().map_err(|source| SafetyError::Io {
+        path: dir_path.to_path_buf(),
+        source,
+    })?;
+    let mut dir = nix::dir::Dir::from_fd(dup_fd).map_err(|err| SafetyError::Io {
+        path: dir_path.to_path_buf(),
+        source: std::io::Error::from(err),
+    })?;
+    collect_dir_entry_cstrs_into(&mut dir, dir_path, names_buf, name_entries)
 }
 
 #[cfg(unix)]

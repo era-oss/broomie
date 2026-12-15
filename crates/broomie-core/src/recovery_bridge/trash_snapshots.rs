@@ -103,8 +103,6 @@ pub(super) async fn execute_real_trash_snapshot_command(
     let _ = (
         paths,
         &storage,
-        read_only,
-        guard,
         &inspector,
         helper_opt_in_enabled,
         &config_nsrl_bloom_path,
@@ -135,12 +133,17 @@ pub(super) async fn execute_real_trash_snapshot_command(
         }
 
         CoreCommand::EmptyTrash { dry_run } => {
+            if !dry_run && read_only {
+                return Err(BroomieError::ReadOnly(
+                    "Read-only mode blocks CoreCommand::EmptyTrash".to_string(),
+                ));
+            }
             let is_real_home = paths.is_real_home();
             let trash_dirs = paths.trash_dirs.clone();
             let storage_for_audit = storage.clone();
 
-            let summary = match tokio::task::spawn_blocking(
-                move || -> Result<EmptyTrashSummary, BroomieError> {
+            let (summary, ops_audit) = match tokio::task::spawn_blocking(
+                move || -> Result<(EmptyTrashSummary, Option<AuditRecord>), BroomieError> {
                     let mut summary = if is_real_home {
                         #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
                         let mut direct = empty_trash(dry_run)?;
@@ -174,7 +177,7 @@ pub(super) async fn execute_real_trash_snapshot_command(
                         empty_isolated_test_trash_dirs(&trash_dirs, dry_run)?
                     };
 
-                    if !dry_run && let Some(db) = storage_for_audit.as_deref() {
+                    let ops_audit = if !dry_run {
                         let target_path = summary
                             .trash_roots
                             .first()
@@ -203,20 +206,25 @@ pub(super) async fn execute_real_trash_snapshot_command(
                             outcome: outcome.to_string(),
                             error_msg,
                         };
-                        if let Err(err) = db.record_audit(&record) {
+                        if let Some(db) = storage_for_audit.as_deref()
+                            && let Err(err) = db.record_audit(&record)
+                        {
                             tracing::warn!(%err, "failed to record empty trash audit entry");
                         }
-                    }
+                        Some(record)
+                    } else {
+                        None
+                    };
 
                     // Keep response compact yet deterministic.
                     summary.errors.shrink_to_fit();
-                    Ok(summary)
+                    Ok((summary, ops_audit))
                 },
             )
             .await
             .map_err(|e| BroomieError::Other(format!("empty trash join error: {e}")))?
             {
-                Ok(summary) => summary,
+                Ok(pair) => pair,
                 Err(err) => {
                     let err_str = err.to_string();
                     crate::engine::v13::maybe_emit_failure_locks(
@@ -242,6 +250,9 @@ pub(super) async fn execute_real_trash_snapshot_command(
             let lock_err_msgs: Vec<String> =
                 summary.errors.iter().map(|e| e.error.clone()).collect();
 
+            if let Some(record) = ops_audit {
+                guard.record_operations_log(std::slice::from_ref(&record));
+            }
             emit_event(events, CoreEvent::TrashEmptied(summary)).await;
             if !lock_err_paths.is_empty() {
                 let lock_err_refs: Vec<&str> = lock_err_msgs.iter().map(String::as_str).collect();

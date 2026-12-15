@@ -29,7 +29,7 @@ impl AppState {
         let mut effects = Vec::new();
         match action {
             Action::InspectVolumeSpaceBreakdown => {
-                self.switch_to_tab(TabId::Disk);
+                self.switch_to_disk_tree_for_analysis();
                 if self.guard_scan_not_active(
                     BusyOp::VolumeSpaceBreakdown,
                     Some("scan.volume_breakdown"),
@@ -200,9 +200,7 @@ impl AppState {
                 }
             }
             Action::ToggleMediaDupeMode => {
-                if matches!(self.active_tab, TabId::Disk | TabId::Dupes)
-                    && self.disk_subview == DiskSubView::Duplicates
-                {
+                if self.active_tab == TabId::Disk && self.disk_subview == DiskSubView::Duplicates {
                     self.media_dupe_mode = !self.media_dupe_mode;
                     self.media_cursor = 0;
                     self.media_page = 0;
@@ -225,7 +223,7 @@ impl AppState {
                 }
             }
             Action::SelectMediaSimilars => {
-                if matches!(self.active_tab, TabId::Disk | TabId::Dupes)
+                if self.active_tab == TabId::Disk
                     && self.disk_subview == DiskSubView::Duplicates
                     && self.media_dupe_mode
                 {
@@ -233,7 +231,7 @@ impl AppState {
                 }
             }
             Action::CycleMediaSelectStrategy => {
-                if matches!(self.active_tab, TabId::Disk | TabId::Dupes)
+                if self.active_tab == TabId::Disk
                     && self.disk_subview == DiskSubView::Duplicates
                     && self.media_dupe_mode
                 {
@@ -252,7 +250,7 @@ impl AppState {
                 }
             }
             Action::MediaPrevPage => {
-                if matches!(self.active_tab, TabId::Disk | TabId::Dupes)
+                if self.active_tab == TabId::Disk
                     && self.disk_subview == DiskSubView::Duplicates
                     && self.media_dupe_mode
                 {
@@ -262,7 +260,7 @@ impl AppState {
                 }
             }
             Action::MediaNextPage => {
-                if matches!(self.active_tab, TabId::Disk | TabId::Dupes)
+                if self.active_tab == TabId::Disk
                     && self.disk_subview == DiskSubView::Duplicates
                     && self.media_dupe_mode
                 {
@@ -1190,6 +1188,7 @@ impl AppState {
                 }
             }
         }
+        self.maybe_append_lazy_trash_scan(&mut effects);
         effects
     }
 

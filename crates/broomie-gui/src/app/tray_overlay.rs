@@ -210,15 +210,22 @@ impl Default for TrayPopoverSnapshot {
 pub(crate) fn extract_fan_rpm(gui: &GuiState) -> Option<u32> {
     gui.fan_rpm.or_else(|| {
         gui.deep_sensors.as_ref().and_then(|ds| {
-            ds.notes.iter().find_map(|note| {
-                let lower = note.to_ascii_lowercase();
-                let rpm_idx = lower.find("rpm")?;
-                let before = note[..rpm_idx].trim_end();
-                before
-                    .rsplit(|c: char| !c.is_ascii_digit())
-                    .find(|s| !s.is_empty())
-                    .and_then(|digits| digits.parse::<u32>().ok())
-            })
+            ds.fans
+                .iter()
+                .filter(|f| f.rpm > 0)
+                .map(|f| f.rpm)
+                .max()
+                .or_else(|| {
+                    ds.notes.iter().find_map(|note| {
+                        let lower = note.to_ascii_lowercase();
+                        let rpm_idx = lower.find("rpm")?;
+                        let before = note[..rpm_idx].trim_end();
+                        before
+                            .rsplit(|c: char| !c.is_ascii_digit())
+                            .find(|s| !s.is_empty())
+                            .and_then(|digits| digits.parse::<u32>().ok())
+                    })
+                })
         })
     })
 }
@@ -1476,6 +1483,17 @@ pub struct TrayOverlays {
 }
 
 impl TrayOverlays {
+    /// Returns `true` when any overlay is currently active or just transitioned to closed and needs
+    /// one final sync to hide/update native overlay handles.
+    pub fn should_sync_in_poll(&self, gui: &GuiState) -> bool {
+        gui.tray_popover_open
+            || gui.config.tray_floating_widget_enabled
+            || gui.screen_clean_active
+            || self.last_overlay_fingerprint.is_some_and(|prev| {
+                prev.popover_open || prev.floating_enabled || prev.screen_clean_active
+            })
+    }
+
     pub fn ensure_prewarmed(&mut self, app_handle: &AppHandle<RuneAppState>, gui: &GuiState) {
         if self.popover.is_none() {
             let init_state = TrayPopoverState::from_gui(gui)

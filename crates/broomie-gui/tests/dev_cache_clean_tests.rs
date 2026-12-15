@@ -115,9 +115,9 @@ fn dev_caches_post_clean_report_displays_paths_commands_freed_bytes_and_survives
         true,
     );
     let item_docker = make_dev_item(
-        "dev.docker:docker_builder_prune",
-        "dev.docker",
-        "Docker BuildKit Cache",
+        "dev.vm_compact:docker_builder_prune",
+        "dev.vm_compact",
+        "Container VM Cache",
         "/var/lib/docker",
         10_000_000,
         CleanMethod::CliCommand {
@@ -1483,6 +1483,78 @@ fn dev_caches_default_permanent_uses_calm_modal_while_git_worktrees_stay_trash_a
 }
 
 #[test]
+fn dev_caches_ai_models_and_agent_storage_omit_trash_pill_and_coerce_mode_off_trash() {
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let adapter = GuiAdapter::new(backend);
+    let mut state = adapter.initial_state();
+    // Simulate a legacy/injected `Trash` mode and verify coercion + rendered pills omit `Trash`.
+    state.dev_deletion_mode = DeletionMode::Trash;
+    assert_eq!(
+        state.effective_dev_cache_deletion_mode(),
+        DeletionMode::Permanent
+    );
+    state.section = GuiSection::DevCaches;
+    assert_eq!(state.active_dev_deletion_mode(), DeletionMode::Permanent);
+
+    let mut rt = new_headless_runtime(state, (1280.0, 900.0));
+    let bar_labels_within = |rt: &Runtime<broomie_gui::GuiState>| -> Vec<String> {
+        let bar = rt
+            .elements()
+            .into_iter()
+            .find(|el| el.key.as_deref() == Some("dev-deletion-mode-bar"))
+            .expect("dev-deletion-mode-bar rendered");
+        rt.elements()
+            .into_iter()
+            .filter(|el| {
+                el.rect[0] >= bar.rect[0] - 1.0
+                    && el.rect[0] + el.rect[2] <= bar.rect[0] + bar.rect[2] + 1.0
+                    && el.rect[1] >= bar.rect[1] - 1.0
+                    && el.rect[1] + el.rect[3] <= bar.rect[1] + bar.rect[3] + 1.0
+            })
+            .filter_map(|el| el.text.or(el.label))
+            .collect()
+    };
+
+    for subview in [
+        DevCachesSubView::DevCaches,
+        DevCachesSubView::AiModels,
+        DevCachesSubView::AgentStorage,
+    ] {
+        rt.update(|s, tx| {
+            GuiHost::dispatch_action(s, tx, GuiAction::SetDevCachesSubView(subview));
+            GuiHost::dispatch_action(s, tx, GuiAction::SetDeletionMode(DeletionMode::Trash));
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.dev_deletion_mode, DeletionMode::Permanent);
+        let pill_texts = bar_labels_within(&rt);
+        assert!(
+            pill_texts.iter().any(|t| t == "Dry-Run"),
+            "missing Dry-Run pill on {subview:?}: {pill_texts:?}"
+        );
+        assert!(
+            pill_texts.iter().any(|t| t == "Permanent"),
+            "missing Permanent pill on {subview:?}: {pill_texts:?}"
+        );
+        assert!(
+            !pill_texts.iter().any(|t| t == "Trash"),
+            "Trash pill must not be rendered on {subview:?}: {pill_texts:?}"
+        );
+    }
+
+    // GitHygiene strictly preserves Trash.
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(
+            s,
+            tx,
+            GuiAction::SetDevCachesSubView(DevCachesSubView::GitHygiene),
+        );
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.git_worktree_deletion_mode, DeletionMode::Trash);
+    assert_eq!(rt.state.active_dev_deletion_mode(), DeletionMode::Trash);
+}
+
+#[test]
 fn dev_caches_grouping_by_ecosystem_project_scope_flat_collapse_and_group_select() {
     use broomie_core::cleaners::ProjectActivityStatus;
     use broomie_gui::state::DevGroupBy;
@@ -1849,4 +1921,478 @@ fn git_hygiene_empty_worktrees_single_remove_inspector_and_repo_optimize_ui() {
         rt.state.dev_clean_rescan_needed,
         Some(DevCachesSubView::GitHygiene)
     );
+}
+
+#[test]
+fn docker_subtab_renders_3_tiers_runtime_pills_excludes_volumes_from_select_all_and_enforces_volume_danger()
+ {
+    use broomie_core::DevInfraInventory;
+    use broomie_core::cleaners::dev::docker::{
+        ContainerInventory, ContainerVolumeInfo, DockerDfBreakdown, build_docker_items_for_context,
+        build_docker_network_prune_item, build_podman_items,
+    };
+    use broomie_gui::state::GuiState;
+
+    fn click_btn<S: GuiHost>(rt: &mut rune::Runtime<S>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing key {key}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+    }
+
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let adapter = GuiAdapter::new(backend);
+    let mut state = adapter.initial_state();
+    state.section = GuiSection::DevCaches;
+    state.dev_caches_subview = DevCachesSubView::Docker;
+    state.ui_mode = broomie_gui::state::GuiUiMode::Standard;
+
+    // Docker subview must be ordered right after DevCaches and visible in Standard + Power modes.
+    assert_eq!(DevCachesSubView::ALL[1], DevCachesSubView::Docker);
+    assert!(DevCachesSubView::Docker.visible_in(broomie_gui::state::GuiUiMode::Standard));
+    assert!(DevCachesSubView::Docker.visible_in(broomie_gui::state::GuiUiMode::Power));
+
+    let orb_bd = DockerDfBreakdown {
+        images_bytes: 500_000_000,
+        containers_bytes: 120_000_000,
+        volumes_bytes: 350_000_000,
+        build_cache_bytes: 200_000_000,
+        other_bytes: 0,
+    };
+    let kiri_vols = vec![ContainerVolumeInfo {
+        name: "openhands-runtime-vol".to_string(),
+        driver: "local".to_string(),
+        size_bytes: 350_000_000,
+        links: 0,
+        dangling: true,
+        runtime_label: Some("OrbStack".to_string()),
+    }];
+    let mut items = build_docker_items_for_context(
+        Some("orbstack"),
+        Some("orbstack"),
+        "OrbStack",
+        &orb_bd,
+        40_000_000,
+        &kiri_vols,
+        true,
+    );
+    if let Some(net) = build_docker_network_prune_item(
+        Some("orbstack"),
+        Some("orbstack"),
+        "OrbStack",
+        &["stale_net".to_string()],
+    ) {
+        items.push(net);
+    }
+    let podman_bd = DockerDfBreakdown {
+        images_bytes: 100_000_000,
+        containers_bytes: 50_000_000,
+        volumes_bytes: 25_000_000,
+        build_cache_bytes: 0,
+        other_bytes: 0,
+    };
+    items.extend(build_podman_items(
+        PathBuf::from("/var/lib/containers"),
+        &podman_bd,
+    ));
+    let cargo = make_dev_item(
+        "dev.rust:cargo",
+        "dev.rust",
+        "Cargo Cache",
+        "/tmp/cargo",
+        10_000_000,
+        CleanMethod::FileDelete,
+        true,
+    );
+    items.push(cargo.clone());
+
+    state.apply_event(CoreEvent::ScanCompleted(ScanSummary {
+        profile: ScanProfile::Dev,
+        items,
+        total_bytes: 0,
+        selected_bytes: 0,
+        duration_ms: 5,
+    }));
+
+    // Verify `dev.docker` is filtered out of `dev_cache_items()` into `docker_clean_items()`.
+    assert_eq!(state.dev_cache_items().len(), 1);
+    assert_eq!(state.dev_cache_items()[0].id, cargo.id);
+    assert!(state.docker_clean_items().len() >= 11);
+
+    let mut rt = new_headless_runtime(state, (1280.0, 920.0));
+    rt.frame(0.0);
+    rt.frame(0.05);
+
+    // 3 explicit tier cards + runtime pills + VM summary card + strictly `Dry-Run | Execute CLI Prune`
+    assert!(rt.find("docker-runtime-pills").is_some());
+    assert!(rt.find("docker-tier1-card").is_some());
+    assert!(rt.find("docker-tier2-card").is_some());
+    assert!(rt.find("docker-tier3-danger-card").is_some());
+    assert!(rt.find("docker-inline-unused-volumes").is_some());
+    assert!(rt.find("docker-vm-summary-card").is_some());
+    assert!(rt.find("docker-mode-dry-run").is_some());
+    assert!(rt.find("docker-mode-cli-prune").is_some());
+    assert!(rt.find("empty-trash-quick-pill").is_none());
+
+    let labels = collect_a11y_labels(&rt);
+    assert!(labels.iter().any(|l| l.contains("Preserves Volumes")));
+    assert!(labels.iter().any(|l| l.contains("openhands-runtime-vol")));
+
+    // Select Safe -> ONLY Tier 1 Safe selected
+    click_btn(&mut rt, "docker-select-safe-btn");
+    assert!(
+        rt.state
+            .is_item_selected("dev.docker:ctx:orbstack:docker_builder_prune")
+    );
+    assert!(
+        rt.state
+            .is_item_selected("dev.docker:ctx:orbstack:docker_dangling_image_prune")
+    );
+    assert!(
+        !rt.state
+            .is_item_selected("dev.docker:ctx:orbstack:docker_network_prune")
+    );
+    assert!(
+        !rt.state
+            .is_item_selected("dev.docker:ctx:orbstack:docker_volume_prune")
+    );
+
+    // Select All (Tier 1–2) -> MUST exclude Tier 3 Volumes!
+    click_btn(&mut rt, "docker-select-all-btn");
+    assert!(
+        !rt.state
+            .is_item_selected("dev.docker:ctx:orbstack:docker_volume_prune")
+    );
+    assert!(!rt.state.is_item_selected("dev.docker:podman_volume_prune"));
+
+    // Filter runtime pill to Podman -> hides OrbStack items
+    click_btn(&mut rt, "docker-runtime-pill-1");
+    assert!(
+        rt.state
+            .filtered_docker_clean_items()
+            .iter()
+            .all(|i| broomie_core::cleaners::extract_docker_runtime_label(i) == "Podman")
+    );
+    click_btn(&mut rt, "docker-runtime-pill-all");
+
+    // Clear and explicitly opt into Volume prune -> Danger modal even in `Permanent` OR `Trash`!
+    click_btn(&mut rt, "docker-clear-selection-btn");
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(
+            s,
+            tx,
+            GuiAction::ToggleCleanItem("dev.docker:ctx:orbstack:docker_volume_prune".into()),
+        );
+        GuiHost::dispatch_action(s, tx, GuiAction::SetDeletionMode(DeletionMode::Permanent));
+        GuiHost::dispatch_action(s, tx, GuiAction::RequestCleanDevCaches);
+    });
+    rt.frame(0.0);
+
+    let modal = rt
+        .state
+        .confirm_modal
+        .as_ref()
+        .expect("volume confirm modal");
+    assert!(
+        modal.is_danger,
+        "volume prune in Permanent mode must set is_danger = true"
+    );
+    assert!(
+        modal.requires_checkbox,
+        "volume prune must require danger checkbox"
+    );
+    assert!(rt.find("confirm-docker-runtime-badges").is_some());
+    assert!(rt.find("confirm-docker-unused-volumes-list").is_some());
+    assert!(GuiState::is_irreversible_confirm_action(&modal.action));
+
+    // Even if `mode` was somehow `DeletionMode::Trash`, Danger + checkbox + 5s countdown MUST still fire!
+    let trash_vol_action = GuiConfirmAction::CleanItems {
+        section: GuiSection::DevCaches,
+        items: vec![
+            rt.state
+                .docker_clean_items()
+                .into_iter()
+                .find(|i| i.id == "dev.docker:ctx:orbstack:docker_volume_prune")
+                .unwrap()
+                .clone(),
+        ],
+        mode: DeletionMode::Trash,
+    };
+    assert!(GuiState::is_irreversible_confirm_action(&trash_vol_action));
+    let trash_modal = broomie_gui::state::build_clean_items_confirm_modal(
+        broomie_core::Language::En,
+        match &trash_vol_action {
+            GuiConfirmAction::CleanItems { items, .. } => items.clone(),
+            _ => unreachable!(),
+        },
+        DeletionMode::Trash,
+        trash_vol_action,
+        broomie_core::platform::PrivilegeLevel::User,
+    );
+    assert!(trash_modal.is_danger);
+    assert!(trash_modal.requires_checkbox);
+
+    // Cancel and verify DryRun skips danger checkbox while still opening CLI preview modal
+    click_btn(&mut rt, "confirm-cancel-btn");
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(s, tx, GuiAction::RequestDryRunDevCaches);
+    });
+    rt.frame(0.0);
+    let dry_modal = rt
+        .state
+        .confirm_modal
+        .as_ref()
+        .expect("dry-run confirm modal");
+    assert!(!dry_modal.is_danger);
+    assert!(!dry_modal.requires_checkbox);
+    assert!(rt.find("confirm-clean-items-list").is_some());
+
+    // Clicking volume item without queryable details shows explicit warning card in modal
+    click_btn(&mut rt, "confirm-cancel-btn");
+    let unverified_vol = make_dev_item(
+        "dev.docker:ctx:kiri:docker_volume_prune",
+        "dev.docker",
+        "[Kiri] Unused Volumes (volume prune)",
+        "/var/lib/docker",
+        12_345_678,
+        CleanMethod::CliCommand {
+            program: "docker".into(),
+            args: vec![
+                "--context".into(),
+                "kiri".into(),
+                "volume".into(),
+                "prune".into(),
+                "-f".into(),
+            ],
+        },
+        false,
+    );
+    rt.update(|s, tx| {
+        s.dev_infra = Some(DevInfraInventory {
+            containers: ContainerInventory::default(),
+            ..Default::default()
+        });
+        s.confirm_modal = Some(broomie_gui::state::build_clean_items_confirm_modal(
+            broomie_core::Language::En,
+            vec![unverified_vol.clone()],
+            DeletionMode::Permanent,
+            GuiConfirmAction::CleanItems {
+                section: GuiSection::DevCaches,
+                items: vec![unverified_vol],
+                mode: DeletionMode::Permanent,
+            },
+            broomie_core::platform::PrivilegeLevel::User,
+        ));
+        let _ = tx;
+    });
+    rt.frame(0.0);
+    assert!(rt.find("confirm-docker-volume-unverified-warn").is_some());
+}
+
+#[test]
+fn dev_caches_docker_phase2_apple_container_nerdctl_finch_tiers_and_volume_danger() {
+    use broomie_core::DevInfraInventory;
+    use broomie_core::cleaners::dev::docker::{
+        APPLE_CONTAINER_DANGLING_IMAGE_PRUNE_ID, APPLE_CONTAINER_PRUNE_ID,
+        APPLE_CONTAINER_VOLUME_PRUNE_ID, DockerDfBreakdown, FINCH_BUILDER_PRUNE_ID,
+        FINCH_SYSTEM_PRUNE_ID, FINCH_VOLUME_PRUNE_ID, NERDCTL_NETWORK_PRUNE_ID,
+        NERDCTL_VOLUME_PRUNE_ID, build_apple_container_items_with_volumes,
+        build_finch_items_with_volumes, build_nerdctl_items_with_volumes,
+        build_nerdctl_network_prune_item, extract_docker_runtime_label,
+    };
+    use broomie_core::cleaners::dev::vm_compact::{
+        VmCompactionPlan, VmDiskEntry, VmDiskInventory, VmDiskKind, VmDiskRuntime,
+    };
+    use broomie_core::cleaners::{ContainerInventory, ContainerRuntimeKind, ContainerVolumeInfo};
+    use broomie_gui::state::GuiState;
+
+    fn click_btn<S: GuiHost>(rt: &mut rune::Runtime<S>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing key {key}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+    }
+
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let adapter = GuiAdapter::new(backend);
+    let mut state = adapter.initial_state();
+    state.section = GuiSection::DevCaches;
+    state.dev_caches_subview = DevCachesSubView::Docker;
+
+    let apple_vols = vec![ContainerVolumeInfo {
+        name: "apple-agent-vol".to_string(),
+        driver: "local".to_string(),
+        size_bytes: 250_000_000,
+        links: 0,
+        dangling: true,
+        runtime_label: Some("Apple container".to_string()),
+    }];
+    let finch_vols = vec![ContainerVolumeInfo {
+        name: "finch-db-vol".to_string(),
+        driver: "local".to_string(),
+        size_bytes: 400_000_000,
+        links: 0,
+        dangling: true,
+        runtime_label: Some("Finch".to_string()),
+    }];
+    let mut merged_vols = apple_vols.clone();
+    merged_vols.extend(finch_vols.clone());
+
+    state.dev_infra = Some(DevInfraInventory {
+        containers: ContainerInventory {
+            runtime: Some(ContainerRuntimeKind::AppleContainer),
+            runtime_label: Some("Apple container, nerdctl / containerd, Finch".to_string()),
+            volumes: merged_vols,
+            ..Default::default()
+        },
+        vm_disks: VmDiskInventory {
+            disks: vec![VmDiskEntry {
+                id: "finch-vm-1".to_string(),
+                runtime: VmDiskRuntime::Finch,
+                legacy_kind: Some(VmDiskKind::FinchDisk),
+                label: "Finch VM Disk (finch)".to_string(),
+                path: PathBuf::from("/Users/dev/.finch/lima/data/_disks/finch/diffdisk"),
+                apparent_bytes: 20_000_000_000,
+                physical_bytes: 4_000_000_000,
+                reclaimable_estimate_bytes: 1_500_000_000,
+                sparse_vhd_enabled: None,
+                compaction_plan: VmCompactionPlan {
+                    tool: "finch / qemu-img".to_string(),
+                    commands: vec!["finch vm stop".to_string()],
+                    requires_shutdown: true,
+                    note: "Compact Finch Lima disk".to_string(),
+                },
+            }],
+            total_physical_bytes: 4_000_000_000,
+            total_apparent_bytes: 20_000_000_000,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    let bd = DockerDfBreakdown {
+        images_bytes: 300_000_000,
+        containers_bytes: 120_000_000,
+        volumes_bytes: 250_000_000,
+        build_cache_bytes: 90_000_000,
+        other_bytes: 0,
+    };
+    let mut items = build_apple_container_items_with_volumes(
+        PathBuf::from("/tmp/apple-container"),
+        &bd,
+        45_000_000,
+        &apple_vols,
+        true,
+    );
+    items.extend(build_nerdctl_items_with_volumes(
+        PathBuf::from("/var/lib/containerd"),
+        &bd,
+        30_000_000,
+        &[],
+        true,
+    ));
+    if let Some(net) =
+        build_nerdctl_network_prune_item(PathBuf::from("/var/lib/containerd"), &["net-a".into()])
+    {
+        items.push(net);
+    }
+    items.extend(build_finch_items_with_volumes(
+        PathBuf::from("/Users/dev/.finch"),
+        &bd,
+        50_000_000,
+        &finch_vols,
+        true,
+    ));
+
+    state.apply_event(CoreEvent::ScanCompleted(ScanSummary {
+        profile: ScanProfile::Dev,
+        items,
+        total_bytes: 0,
+        selected_bytes: 0,
+        duration_ms: 4,
+    }));
+
+    let rt_names: Vec<String> = state
+        .docker_runtime_labels()
+        .into_iter()
+        .map(|(l, _, _)| l)
+        .collect();
+    assert_eq!(
+        rt_names,
+        vec![
+            "Apple container".to_string(),
+            "Finch".to_string(),
+            "nerdctl / containerd".to_string(),
+        ]
+    );
+
+    let mut rt = new_headless_runtime(state, (1280.0, 920.0));
+    rt.frame(0.0);
+    rt.frame(0.05);
+
+    assert!(rt.find("docker-runtime-pills").is_some());
+    assert!(rt.find("docker-vm-summary-card").is_some());
+
+    // Select Safe -> Tier 1 Safe across Apple container + nerdctl + Finch
+    click_btn(&mut rt, "docker-select-safe-btn");
+    assert!(
+        rt.state
+            .is_item_selected(APPLE_CONTAINER_DANGLING_IMAGE_PRUNE_ID)
+    );
+    assert!(rt.state.is_item_selected(FINCH_BUILDER_PRUNE_ID));
+    assert!(!rt.state.is_item_selected(APPLE_CONTAINER_PRUNE_ID));
+    assert!(!rt.state.is_item_selected(APPLE_CONTAINER_VOLUME_PRUNE_ID));
+
+    // Select All (Tier 1-2) -> covers Tier 1-2 without conflicting overlaps, excludes Tier 3 Volumes
+    click_btn(&mut rt, "docker-clear-selection-btn");
+    click_btn(&mut rt, "docker-select-all-btn");
+    assert!(rt.state.are_all_safe_mod_docker_items_selected());
+    assert!(rt.state.is_item_selected(APPLE_CONTAINER_PRUNE_ID));
+    assert!(
+        rt.state.is_item_selected(NERDCTL_NETWORK_PRUNE_ID)
+            || rt.state.is_item_selected("dev.docker:nerdctl_system_prune")
+    );
+    assert!(
+        rt.state.is_item_selected(FINCH_SYSTEM_PRUNE_ID)
+            ^ rt.state
+                .is_item_selected("dev.docker:finch_container_prune")
+    );
+    assert!(!rt.state.is_item_selected(APPLE_CONTAINER_VOLUME_PRUNE_ID));
+    assert!(!rt.state.is_item_selected(NERDCTL_VOLUME_PRUNE_ID));
+    assert!(!rt.state.is_item_selected(FINCH_VOLUME_PRUNE_ID));
+
+    // Filter runtime pill 0 ("Apple container")
+    click_btn(&mut rt, "docker-runtime-pill-0");
+    assert!(
+        rt.state
+            .filtered_docker_clean_items()
+            .iter()
+            .all(|i| extract_docker_runtime_label(i) == "Apple container")
+    );
+    click_btn(&mut rt, "docker-runtime-pill-all");
+
+    // Opt into Apple container Volume prune -> enforces Danger modal + volume list + checkbox + 5s countdown
+    click_btn(&mut rt, "docker-clear-selection-btn");
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(
+            s,
+            tx,
+            GuiAction::ToggleCleanItem(APPLE_CONTAINER_VOLUME_PRUNE_ID.into()),
+        );
+        GuiHost::dispatch_action(s, tx, GuiAction::SetDeletionMode(DeletionMode::Permanent));
+        GuiHost::dispatch_action(s, tx, GuiAction::RequestCleanDevCaches);
+    });
+    rt.frame(0.0);
+
+    let modal = rt
+        .state
+        .confirm_modal
+        .as_ref()
+        .expect("apple container volume modal");
+    assert!(modal.is_danger);
+    assert!(modal.requires_checkbox);
+    assert!(GuiState::is_irreversible_confirm_action(&modal.action));
+    assert!(rt.find("confirm-docker-unused-volumes-list").is_some());
+    let modal_labels = collect_a11y_labels(&rt);
+    assert!(modal_labels.iter().any(|l| l.contains("apple-agent-vol")));
 }

@@ -472,7 +472,7 @@ impl AppState {
             }
             PromptAction::InspectFileLocksPath => {
                 if !raw.is_empty() {
-                    self.monitor_subview = MonitorSubView::TriggersLocks;
+                    self.monitor_subview = MonitorSubView::Automation;
                     self.start_busy(BusyOp::FileLocks, None);
                     effects.push(TuiEffect::DispatchCore(CoreCommand::InspectFileLocks {
                         target_paths: vec![PathBuf::from(&raw)],

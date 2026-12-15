@@ -1545,6 +1545,7 @@ fn v0_4_0_dev_caches_subviews_render_and_dispatch() {
             },
             containers: ContainerInventory {
                 runtime: None,
+                runtime_label: None,
                 breakdown: DockerDfBreakdown::default(),
                 images_reclaimable_bytes: 100,
                 containers_reclaimable_bytes: 200,
@@ -2433,6 +2434,7 @@ fn headless_v0_5_0_space_lens_upgrade_ddrescue_partitions_and_telemetry() {
                 vram_used_bytes: Some(2 * 1024 * 1024 * 1024),
                 vram_total_bytes: Some(8 * 1024 * 1024 * 1024),
                 temp_celsius: Some(55.0),
+                ..Default::default()
             }],
             process_gpu_usage: vec![ProcessGpuUsage {
                 pid: 1001,
@@ -2445,6 +2447,9 @@ fn headless_v0_5_0_space_lens_upgrade_ddrescue_partitions_and_telemetry() {
             }],
             npu: None,
             notes: Vec::new(),
+            fans: Vec::new(),
+            thermal_throttle: broomie_core::monitor::ThermalThrottleState::Unknown,
+            fanless_hint: false,
         })));
         s.apply_event(CoreEvent::BootProfileReady(Box::new(BootProfileReport {
             platform: "linux".into(),
@@ -2484,7 +2489,7 @@ fn headless_v0_5_0_space_lens_upgrade_ddrescue_partitions_and_telemetry() {
         })));
     });
     rt.update(|s, _tx| {
-        s.monitor_subview = crate::state::MonitorSubView::Processes;
+        s.monitor_subview = crate::state::MonitorSubView::Network;
     });
     rt.frame(0.0);
     assert!(rt.find("monitor-bandwidth-section").is_some());
@@ -2503,7 +2508,7 @@ fn headless_v0_5_0_space_lens_upgrade_ddrescue_partitions_and_telemetry() {
     assert!(rt.find("gpu-proc-0").is_some());
 
     rt.update(|s, _tx| {
-        s.monitor_subview = crate::state::MonitorSubView::NetworkBoot;
+        s.monitor_subview = crate::state::MonitorSubView::Automation;
     });
     rt.frame(0.0);
     assert!(rt.find("monitor-boot-section").is_some());
@@ -6109,6 +6114,8 @@ async fn shared_state_hooks_and_live_dispatch() {
             gpu_temp_celsius: None,
             gpu_usage_percent: None,
             process_energy: Vec::new(),
+            memory_composition: None,
+            cpu_core_clusters: Vec::new(),
         })));
     }
     assert_eq!(gui.mem_history.len(), MONITOR_HISTORY_CAP);
@@ -7024,6 +7031,312 @@ async fn empty_trash_command_palette_modal_dispatch_and_auto_reload() {
             .any(|c| matches!(c, CoreCommand::SampleResources)),
         "expected dashboard resource refresh, got {reloaded:?}"
     );
+
+    live_rt.update(|s, _tx| {
+        s.tasks.cancel_all();
+    });
+}
+
+#[tokio::test]
+#[allow(clippy::expect_used)]
+async fn wave3_empty_trash_preflight_scan_live_refresh_and_dry_run_preview() {
+    use std::sync::atomic::AtomicU64;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use broomie_core::recovery::TrashItem;
+    use broomie_core::{
+        BroomieConfig, BroomieError, CoreBackend, CoreCommand, CoreEvent, DeletionMode, Language,
+        MockCoreBackend,
+    };
+    use rune::{App, AppSpec, Env, Runtime};
+    use tokio::sync::{Notify, mpsc};
+    use tokio_util::sync::CancellationToken;
+
+    use super::RuneAppState;
+    use super::dispatch::{dispatch_headless, dispatch_live};
+    use super::tasks::{GuiTaskManager, handle_slot_post_completion};
+    use crate::state::{
+        AppsSubView, CleanerSubView, DevCachesSubView, DiskSubView, GuiAction, GuiConfirmAction,
+        GuiSection, GuiState, TaskSlot,
+    };
+
+    struct RecordingEmptyTrashBackend {
+        inner: MockCoreBackend,
+        recorded: Arc<Mutex<Vec<CoreCommand>>>,
+        notify: Arc<Notify>,
+    }
+
+    impl CoreBackend for RecordingEmptyTrashBackend {
+        fn profile(&self) -> broomie_core::platform::PlatformProfile {
+            self.inner.profile()
+        }
+        fn paths(&self) -> broomie_core::platform::StandardPaths {
+            self.inner.paths()
+        }
+        fn config(&self) -> BroomieConfig {
+            self.inner.config()
+        }
+        fn runtime_info(&self) -> broomie_core::BackendRuntimeInfo {
+            self.inner.runtime_info()
+        }
+        fn execute<'life0, 'async_trait>(
+            &'life0 self,
+            cmd: CoreCommand,
+            _events: mpsc::Sender<CoreEvent>,
+            _cancel: CancellationToken,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), BroomieError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.recorded.lock().expect("lock").push(cmd);
+            self.notify.notify_waiters();
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let notify = Arc::new(Notify::new());
+    let backend: Arc<dyn CoreBackend> = Arc::new(RecordingEmptyTrashBackend {
+        inner: MockCoreBackend::new(),
+        recorded: Arc::clone(&recorded),
+        notify: Arc::clone(&notify),
+    });
+    let mut state = GuiState::from_backend(backend.as_ref());
+    state.config.lang = Language::En;
+    // Deliberately unloaded (`loaded_once == false`) with pending Broomie bytes.
+    state.recovery.loaded_once = false;
+    state.post_clean_trash_pending_bytes = 1024;
+
+    let app = App::new(AppSpec::new(
+        "test-wave3-empty-trash",
+        (1240.0, 820.0),
+        || unreachable!(),
+        view_app_state,
+    ));
+    let app_handle = app.handle();
+    let rt_handle = tokio::runtime::Handle::current();
+    let home = backend.paths().home;
+    let app_state = RuneAppState {
+        gui: state,
+        backend: Arc::clone(&backend),
+        rt_handle: rt_handle.clone(),
+        tasks: GuiTaskManager::new(
+            rt_handle,
+            backend,
+            app_handle.clone(),
+            Arc::new(AtomicU64::new(0)),
+        ),
+        home_dir: home,
+        tray: None,
+        tray_rx: None,
+        last_tray_fingerprint: None,
+        window_visible: false,
+        popup_menu: None,
+        field_menu: None,
+        last_live_poll: Instant::now(),
+        last_tray_poll: Instant::now(),
+        last_auto_fetched_snapshot: None,
+        last_auto_fetched_source: None,
+        force_update_detaching_gen: None,
+        force_update_prep_gen: 0,
+        quitting_for_update: false,
+        app_handle,
+        tray_overlays: Default::default(),
+    };
+    let mut live_rt = Runtime::new(
+        app_state,
+        view_app_state,
+        (1240.0, 820.0),
+        Env::new(true, 1.0),
+    );
+    live_rt.frame(0.0);
+
+    // 1. Pre-flight scan triggers when unloaded instead of showing 0 items / 0 B.
+    live_rt.update(|s, tx| {
+        dispatch_live(s, tx, GuiAction::RequestEmptyTrash);
+    });
+    assert!(live_rt.state.gui.recovery_trash_scanning);
+    let scanning_modal = live_rt
+        .state
+        .gui
+        .confirm_modal
+        .as_ref()
+        .expect("pre-flight empty trash modal");
+    assert!(matches!(
+        scanning_modal.action,
+        GuiConfirmAction::EmptyTrash
+    ));
+    assert!(!scanning_modal.message.contains("0 items"));
+    assert!(!scanning_modal.message.contains("{bytes}"));
+
+    tokio::time::timeout(Duration::from_secs(2), notify.notified())
+        .await
+        .expect("pre-flight ScanTrashAndAuditUndo queued");
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(
+        recorded
+            .lock()
+            .expect("lock")
+            .iter()
+            .any(|c| matches!(c, CoreCommand::ScanTrashAndAuditUndo))
+    );
+
+    // Executing while still scanning must be blocked cleanly.
+    live_rt.update(|s, tx| {
+        dispatch_live(s, tx, GuiAction::SetConfirmDangerAck(true));
+        dispatch_live(s, tx, GuiAction::ConfirmModalExecute);
+    });
+    assert!(live_rt.state.gui.confirm_modal.is_some());
+
+    // 2. TrashUndoReady with external OS Trash items updates open modal live with formatted bytes & external warning.
+    live_rt.update(|s, _tx| {
+        s.gui.apply_event(CoreEvent::TrashUndoReady {
+            sessions: Vec::new(),
+            items: vec![
+                TrashItem {
+                    id: "finder-ext-1".to_string(),
+                    name: "finder-item.zip".to_string(),
+                    trash_path: PathBuf::from("/tmp/mock-trash/files/finder-item.zip"),
+                    metadata_path: None,
+                    original_path: Some(PathBuf::from("/Users/test/Desktop/finder-item.zip")),
+                    deleted_at: None,
+                    size_bytes: 3072,
+                    is_dir: false,
+                    source_trash_dir: PathBuf::from("/tmp/mock-trash"),
+                },
+                TrashItem {
+                    id: "broomie-item-1".to_string(),
+                    name: "cache.bin".to_string(),
+                    trash_path: PathBuf::from("/tmp/mock-trash/files/cache.bin"),
+                    metadata_path: None,
+                    original_path: Some(PathBuf::from("/tmp/cache.bin")),
+                    deleted_at: None,
+                    size_bytes: 1024,
+                    is_dir: false,
+                    source_trash_dir: PathBuf::from("/tmp/mock-trash"),
+                },
+            ],
+            permission_notices: Vec::new(),
+        });
+    });
+    assert!(!live_rt.state.gui.recovery_trash_scanning);
+    let refreshed = live_rt
+        .state
+        .gui
+        .confirm_modal
+        .as_ref()
+        .expect("live-refreshed empty trash modal");
+    assert_eq!(refreshed.item_count, 2);
+    assert_eq!(refreshed.total_bytes, 4096);
+    assert!(!refreshed.message.contains("{bytes}"));
+    assert!(refreshed.message.contains("2 items"));
+    assert!(refreshed.message.contains("outside Broomie"));
+    assert!(refreshed.message.contains("1.0 KiB"));
+    assert!(refreshed.requires_checkbox);
+    assert!(!refreshed.danger_acknowledged);
+
+    // 3. DryRun deletion mode on a Trash-capable screen runs CoreCommand::EmptyTrash { dry_run: true }
+    //    without 5-second countdown or danger checkbox gate.
+    live_rt.update(|s, tx| {
+        s.gui.confirm_modal = None;
+        s.gui.section = GuiSection::Cleaner;
+        s.gui.cleaner_subview = CleanerSubView::CachesJunk;
+        s.gui.deletion_mode = DeletionMode::DryRun;
+        dispatch_live(s, tx, GuiAction::RequestEmptyTrash);
+    });
+    let dry_modal = live_rt
+        .state
+        .gui
+        .confirm_modal
+        .as_ref()
+        .expect("DryRun empty trash modal");
+    assert!(!dry_modal.is_danger);
+    assert!(!dry_modal.requires_checkbox);
+    assert_eq!(dry_modal.mode, Some(DeletionMode::DryRun));
+
+    recorded.lock().expect("lock").clear();
+    live_rt.update(|s, tx| {
+        dispatch_live(s, tx, GuiAction::ConfirmModalExecute);
+    });
+    assert!(live_rt.state.gui.pending_irreversible_countdown.is_none());
+    tokio::time::timeout(Duration::from_secs(2), notify.notified())
+        .await
+        .expect("DryRun EmptyTrash dispatched");
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(
+        recorded
+            .lock()
+            .expect("lock")
+            .iter()
+            .any(|c| matches!(c, CoreCommand::EmptyTrash { dry_run: true }))
+    );
+
+    // 4. Lazy reload after Trash-mode clean mutation & visiting Trash-capable screens.
+    recorded.lock().expect("lock").clear();
+    live_rt.update(|s, _tx| {
+        s.tasks.cancel_all();
+        s.gui.recovery.loaded_once = true;
+        s.gui.recovery_trash_reload_needed = true;
+        s.gui.section = GuiSection::Disk;
+        s.gui.disk_subview = DiskSubView::LargeOld;
+        handle_slot_post_completion(s, TaskSlot::Mutation, false, false);
+    });
+    tokio::time::timeout(Duration::from_secs(2), notify.notified())
+        .await
+        .expect("post-mutation trash rescan queued");
+
+    // 5. Verify Permanent-only views report `is_trash_capable_view() == false` while Trash views report true.
+    let mut headless = GuiState::from_backend(&MockCoreBackend::new());
+    headless.section = GuiSection::DevCaches;
+    for perm in [
+        DevCachesSubView::DevCaches,
+        DevCachesSubView::Docker,
+        DevCachesSubView::AiModels,
+        DevCachesSubView::AgentStorage,
+    ] {
+        headless.dev_caches_subview = perm;
+        assert!(
+            !headless.is_trash_capable_view(),
+            "{perm:?} must not expose Empty Trash"
+        );
+    }
+    headless.dev_caches_subview = DevCachesSubView::GitHygiene;
+    assert!(headless.is_trash_capable_view());
+    headless.section = GuiSection::AppsStartup;
+    headless.apps_subview = AppsSubView::Uninstaller;
+    assert!(headless.is_trash_capable_view());
+    headless.apps_subview = AppsSubView::Orphans;
+    assert!(headless.is_trash_capable_view());
+    headless.apps_subview = AppsSubView::Startup;
+    assert!(!headless.is_trash_capable_view());
+
+    // Headless ConfirmModalExecute with DryRun skips countdown cleanly.
+    headless.section = GuiSection::Cleaner;
+    headless.deletion_mode = DeletionMode::DryRun;
+    headless.recovery.loaded_once = true;
+    headless.recovery.trash_items = vec![TrashItem {
+        id: "t1".to_string(),
+        name: "f".to_string(),
+        trash_path: PathBuf::from("/tmp/f"),
+        metadata_path: None,
+        original_path: None,
+        deleted_at: None,
+        size_bytes: 512,
+        is_dir: false,
+        source_trash_dir: PathBuf::from("/tmp"),
+    }];
+    let mut tx_dummy = rune::Tx::default();
+    dispatch_headless(&mut headless, &mut tx_dummy, GuiAction::RequestEmptyTrash);
+    assert_eq!(
+        headless.confirm_modal.as_ref().and_then(|m| m.mode),
+        Some(DeletionMode::DryRun)
+    );
+    dispatch_headless(&mut headless, &mut tx_dummy, GuiAction::ConfirmModalExecute);
+    assert!(headless.pending_irreversible_countdown.is_none());
 
     live_rt.update(|s, _tx| {
         s.tasks.cancel_all();
@@ -9587,6 +9900,8 @@ async fn live_preclean_running_apps_modal_quit_force_quit_skip_and_active_badges
     rt.update(|s, tx| {
         dispatch_live(s, tx, GuiAction::RunningAppsSkipRunningAndClean);
         assert!(s.gui.running_apps_modal.is_none());
+        assert!(s.gui.pending_irreversible_countdown.is_some());
+        dispatch_live(s, tx, GuiAction::FlushIrreversibleCountdownNow);
         assert!(s.tasks.slots.contains_key(&TaskSlot::Mutation));
     });
     let skip_clean_cmd = wait_for_cmd(&recorded_cmds, &cmd_notify, |c| {
@@ -12572,7 +12887,7 @@ async fn wave4_gui19_gui26_i18n03_controls_and_guards() {
     rt.update(|s, _tx| {
         s.gui.ui_mode = crate::state::GuiUiMode::Power;
         s.gui.section = GuiSection::Monitor;
-        s.gui.monitor_subview = MonitorSubView::Processes;
+        s.gui.monitor_subview = MonitorSubView::Automation;
         s.gui.triggers_modal_open = true;
     });
     rt.frame(0.0);
@@ -13611,11 +13926,14 @@ fn kill_process_pid_confirm_modal_displays_process_name_and_pid_without_debug_ou
             mem_bytes: 512 * 1_024 * 1_024,
             disk_write_bytes_per_sec: 0.0,
             energy_impact_score: None,
+            ..Default::default()
         }],
         cpu_temp_celsius: None,
         gpu_temp_celsius: None,
         gpu_usage_percent: None,
         process_energy: Vec::new(),
+        memory_composition: None,
+        cpu_core_clusters: Vec::new(),
     })));
 
     let mut rt = headless_key_runtime(gui);
@@ -13967,4 +14285,563 @@ async fn elevated_mac_app_uninstall_in_trash_mode_prompts_and_sets_allow_permane
     })
     .await
     .expect("consented elevated UninstallApp dispatched");
+}
+
+#[test]
+fn idle_poll_intervals_commands_fingerprints_and_overlay_sync_throttle() {
+    use std::time::{Duration, Instant};
+
+    use super::tray_overlay::{TrayOverlayFingerprint, TrayOverlays};
+    use super::tray_poll::{
+        AGENTS_ACTIVE_POLL_INTERVAL, AGENTS_IDLE_POLL_INTERVAL, DASHBOARD_POLL_INTERVAL,
+        TRAY_ANALYTICS_INTERVAL, TRAY_POLL_INTERVAL, hidden_tray_poll_commands,
+        live_section_poll_commands, live_section_poll_interval, should_fetch_tray_analytics,
+    };
+    use crate::state::MonitorSubView;
+    use broomie_core::monitor::{AgentTreeSnapshot, ResourceSnapshot};
+    use broomie_core::storage::{CleanerReclaimedBucket, SpaceReclaimedAnalytics};
+    use chrono::Utc;
+
+    let backend = MockCoreBackend::new();
+    let mut gui = GuiState::new(backend.profile(), backend.config());
+
+    // 1. Dashboard polls SampleResourcesLite every 5s.
+    gui.section = GuiSection::Dashboard;
+    assert_eq!(live_section_poll_interval(&gui), DASHBOARD_POLL_INTERVAL);
+    assert_eq!(DASHBOARD_POLL_INTERVAL, Duration::from_secs(5));
+    let dash_cmds = live_section_poll_commands(&gui);
+    assert_eq!(dash_cmds.len(), 1);
+    assert!(matches!(dash_cmds[0], CoreCommand::SampleResourcesLite));
+
+    // 2. Monitor polls at configured cadence (0.5s/1s/2s/5s) and only adds SampleProcessNetwork on Network.
+    gui.section = GuiSection::Monitor;
+    assert_eq!(
+        live_section_poll_interval(&gui),
+        gui.monitor_cadence.duration()
+    );
+    for cad in crate::state::MonitorRefreshCadence::ALL {
+        gui.monitor_cadence = cad;
+        assert_eq!(live_section_poll_interval(&gui), cad.duration());
+    }
+    gui.monitor_cadence = crate::state::MonitorRefreshCadence::Sec1;
+    for sv in [
+        MonitorSubView::Overview,
+        MonitorSubView::Processes,
+        MonitorSubView::Hardware,
+        MonitorSubView::Automation,
+    ] {
+        gui.monitor_subview = sv;
+        let cmds = live_section_poll_commands(&gui);
+        assert_eq!(
+            cmds.len(),
+            1,
+            "subview {sv:?} must not poll SampleProcessNetwork"
+        );
+        assert!(matches!(cmds[0], CoreCommand::SampleResources));
+    }
+    gui.monitor_subview = MonitorSubView::Network;
+    let net_cmds = live_section_poll_commands(&gui);
+    assert_eq!(net_cmds.len(), 2);
+    assert!(matches!(net_cmds[0], CoreCommand::SampleResources));
+    assert!(matches!(
+        net_cmds[1],
+        CoreCommand::SampleProcessNetwork { top: 10 }
+    ));
+
+    // 3. Agents polls ScanAgents every 5s when active, 10s when no active agents.
+    gui.section = GuiSection::Agents;
+    assert_eq!(live_section_poll_interval(&gui), AGENTS_IDLE_POLL_INTERVAL);
+    assert_eq!(AGENTS_IDLE_POLL_INTERVAL, Duration::from_secs(10));
+    gui.agents = Some(AgentTreeSnapshot {
+        captured_at: Utc::now(),
+        total_agents: 2,
+        active_count: 1,
+        zombie_count: 0,
+        orphan_count: 0,
+        runaway_count: 0,
+        roots: Vec::new(),
+        duplicate_mcp_alerts: Vec::new(),
+    });
+    assert_eq!(
+        live_section_poll_interval(&gui),
+        AGENTS_ACTIVE_POLL_INTERVAL
+    );
+    assert_eq!(AGENTS_ACTIVE_POLL_INTERVAL, Duration::from_secs(5));
+    let agent_cmds = live_section_poll_commands(&gui);
+    assert_eq!(agent_cmds.len(), 1);
+    assert!(matches!(agent_cmds[0], CoreCommand::ScanAgents));
+
+    // 4. Hidden tray interval is 60s, uses SampleResourcesLite, and fetches analytics lazily.
+    assert_eq!(TRAY_POLL_INTERVAL, Duration::from_secs(60));
+    let now = Instant::now();
+    assert!(should_fetch_tray_analytics(&gui, now));
+    gui.apply_event(CoreEvent::SpaceReclaimedAnalyticsReady(Box::new(
+        SpaceReclaimedAnalytics {
+            days: 30,
+            total_bytes: 1024,
+            total_items: 1,
+            daily: Vec::new(),
+            by_cleaner: vec![CleanerReclaimedBucket {
+                cleaner_id: "test".to_string(),
+                bytes: 1024,
+                item_count: 1,
+            }],
+        },
+    )));
+    assert!(!should_fetch_tray_analytics(
+        &gui,
+        Instant::now() + Duration::from_secs(60)
+    ));
+    assert!(should_fetch_tray_analytics(
+        &gui,
+        Instant::now() + TRAY_ANALYTICS_INTERVAL + Duration::from_secs(1)
+    ));
+    gui.tray_analytics_dirty = true;
+    assert!(should_fetch_tray_analytics(&gui, Instant::now()));
+
+    let tray_lite_cmds = hidden_tray_poll_commands(false);
+    assert_eq!(tray_lite_cmds.len(), 2);
+    assert!(matches!(
+        tray_lite_cmds[0],
+        CoreCommand::SampleResourcesLite
+    ));
+    assert!(matches!(
+        tray_lite_cmds[1],
+        CoreCommand::EvaluateSmartCareContext { .. }
+    ));
+    let tray_full_cmds = hidden_tray_poll_commands(true);
+    assert_eq!(tray_full_cmds.len(), 3);
+    assert!(matches!(
+        tray_full_cmds[2],
+        CoreCommand::GetSpaceReclaimedAnalytics { days: 30 }
+    ));
+
+    // 5. Overlay poll sync skips when all overlays are closed unless one just closed.
+    let mut overlays = TrayOverlays::default();
+    gui.tray_popover_open = false;
+    gui.config.tray_floating_widget_enabled = false;
+    gui.screen_clean_active = false;
+    assert!(!overlays.should_sync_in_poll(&gui));
+
+    gui.tray_popover_open = true;
+    assert!(overlays.should_sync_in_poll(&gui));
+    overlays.last_overlay_fingerprint = Some(TrayOverlayFingerprint::from_gui(&gui));
+    gui.tray_popover_open = false;
+    assert!(
+        overlays.should_sync_in_poll(&gui),
+        "must sync once when an overlay just transitioned to closed"
+    );
+    overlays.last_overlay_fingerprint = Some(TrayOverlayFingerprint::from_gui(&gui));
+    assert!(!overlays.should_sync_in_poll(&gui));
+
+    // 6. Dashboard resources_fingerprint quantizes 0.1% jitter.
+    gui.section = GuiSection::Dashboard;
+    let base_snap = ResourceSnapshot {
+        captured_at: Utc::now(),
+        cpu_total_percent: 12.1,
+        cpu_per_core: vec![12.1],
+        load_avg: [0.31, 0.28, 0.25],
+        mem_total_bytes: 16 * 1024 * 1024 * 1024,
+        mem_used_bytes: 8 * 1024 * 1024 * 1024,
+        mem_available_bytes: 8 * 1024 * 1024 * 1024,
+        swap_total_bytes: 0,
+        swap_used_bytes: 0,
+        net_rx_bytes_per_sec: 1200.0,
+        net_tx_bytes_per_sec: 400.0,
+        net_total_rx_bytes: 0,
+        net_total_tx_bytes: 0,
+        disks: Vec::new(),
+        top_processes: Vec::new(),
+        process_energy: Vec::new(),
+        cpu_temp_celsius: None,
+        gpu_temp_celsius: None,
+        gpu_usage_percent: None,
+        memory_composition: None,
+        cpu_core_clusters: Vec::new(),
+    };
+    gui.apply_event(CoreEvent::ResourceTick(Box::new(base_snap.clone())));
+    let fp1 = gui.resources_fingerprint();
+
+    let mut jitter_snap = base_snap;
+    jitter_snap.cpu_total_percent = 12.3;
+    jitter_snap.mem_used_bytes += 4096;
+    jitter_snap.net_rx_bytes_per_sec = 2500.0;
+    jitter_snap.load_avg[0] = 0.39;
+    gui.apply_event(CoreEvent::ResourceTick(Box::new(jitter_snap.clone())));
+    let fp2 = gui.resources_fingerprint();
+    assert_eq!(
+        fp1, fp2,
+        "sub-1% jitter on Dashboard must not change fingerprint"
+    );
+
+    jitter_snap.cpu_total_percent = 18.0;
+    gui.apply_event(CoreEvent::ResourceTick(Box::new(jitter_snap)));
+    let fp3 = gui.resources_fingerprint();
+    assert_ne!(
+        fp1, fp3,
+        "meaningful integer % CPU change must update fingerprint"
+    );
+}
+
+#[tokio::test]
+async fn wave5b_unified_five_tab_monitor_tree_cadence_inspector_quit_guards_fans_and_export() {
+    use std::time::Duration;
+
+    use broomie_core::MonitorExportFormat;
+    use broomie_core::monitor::{
+        CoreClusterKind, DeepSensorsSnapshot, DiskStats, FanSensorReading, GpuDeviceTelemetry,
+        HardwareHealthSnapshot, MemoryComposition, ResourceSnapshot, ThermalThrottleState,
+        TopProcessEntry,
+    };
+    use chrono::Utc;
+
+    use super::dispatch::dispatch_live;
+    use super::tray_poll;
+    use crate::state::{
+        GuiAction, MonitorPreset, MonitorRefreshCadence, MonitorSubView, ProcessQuickFilter,
+        ProcessSort, ProcessViewMode, SortDirection,
+    };
+
+    // 1. Unified 5-tab IA + 14 sidebar sections invariant + Standard/Power visibility
+    assert_eq!(GuiSection::ALL.len(), 14);
+    assert_eq!(MonitorSubView::ALL.len(), 5);
+    assert_eq!(
+        MonitorSubView::visible_list(crate::state::GuiUiMode::Standard),
+        &[
+            MonitorSubView::Overview,
+            MonitorSubView::Processes,
+            MonitorSubView::Hardware,
+            MonitorSubView::Network,
+        ]
+    );
+    assert_eq!(
+        MonitorSubView::visible_list(crate::state::GuiUiMode::Power).len(),
+        5
+    );
+
+    let (mut rt, cmds, notify) = new_capturing_live_app();
+    let base_time = Utc::now();
+    let sample_res = ResourceSnapshot {
+        captured_at: base_time,
+        cpu_total_percent: 64.5,
+        cpu_per_core: vec![78.0, 62.0, 22.0, 18.0],
+        load_avg: [2.4, 1.9, 1.4],
+        mem_total_bytes: 32 * 1024 * 1024 * 1024,
+        mem_used_bytes: 22 * 1024 * 1024 * 1024,
+        mem_available_bytes: 10 * 1024 * 1024 * 1024,
+        swap_total_bytes: 8 * 1024 * 1024 * 1024,
+        swap_used_bytes: 5 * 1024 * 1024 * 1024, // >50% triggers Swap KPI CTA
+        net_rx_bytes_per_sec: 512_000.0,
+        net_tx_bytes_per_sec: 128_000.0,
+        net_total_rx_bytes: 1_000_000,
+        net_total_tx_bytes: 500_000,
+        disks: vec![DiskStats {
+            name: "nvme0n1".to_string(),
+            mount_point: PathBuf::from("/"),
+            total_bytes: 500_000_000_000,
+            available_bytes: 120_000_000_000,
+            read_bytes_per_sec: 64_000_000.0,
+            write_bytes_per_sec: 48_000_000.0, // >50 MB/s total triggers Disk I/O CTA
+        }],
+        top_processes: vec![
+            TopProcessEntry {
+                pid: 1,
+                name: "systemd".to_string(),
+                cpu_percent: 0.4,
+                mem_bytes: 32 * 1024 * 1024,
+                disk_write_bytes_per_sec: 0.0,
+                energy_impact_score: Some(0.2),
+                ppid: None,
+                disk_read_bytes_per_sec: 0.0,
+                network_bytes_per_sec: None,
+            },
+            TopProcessEntry {
+                pid: 2001,
+                name: "cargo-build".to_string(),
+                cpu_percent: 58.0,
+                mem_bytes: 4 * 1024 * 1024 * 1024,
+                disk_write_bytes_per_sec: 12_000_000.0,
+                energy_impact_score: Some(41.5),
+                ppid: Some(1),
+                disk_read_bytes_per_sec: 2_000_000.0,
+                network_bytes_per_sec: Some(4096.0),
+            },
+            TopProcessEntry {
+                pid: 2002,
+                name: "rustc".to_string(),
+                cpu_percent: 32.0,
+                mem_bytes: 2 * 1024 * 1024 * 1024,
+                disk_write_bytes_per_sec: 4_000_000.0,
+                energy_impact_score: Some(25.0),
+                ppid: Some(2001),
+                disk_read_bytes_per_sec: 500_000.0,
+                network_bytes_per_sec: None,
+            },
+        ],
+        process_energy: Vec::new(),
+        cpu_temp_celsius: Some(88.0), // >=85C triggers thermal KPI CTA
+        gpu_temp_celsius: Some(61.0),
+        gpu_usage_percent: Some(34.0),
+        memory_composition: Some(MemoryComposition {
+            active_bytes: 14 * 1024 * 1024 * 1024,
+            wired_bytes: 4 * 1024 * 1024 * 1024,
+            compressed_bytes: 2 * 1024 * 1024 * 1024,
+            cached_reclaimable_bytes: 4 * 1024 * 1024 * 1024,
+            free_bytes: 8 * 1024 * 1024 * 1024,
+            swap_used_bytes: 5 * 1024 * 1024 * 1024,
+            swap_total_bytes: 8 * 1024 * 1024 * 1024,
+        }),
+        cpu_core_clusters: vec![
+            CoreClusterKind::Performance,
+            CoreClusterKind::Performance,
+            CoreClusterKind::Efficiency,
+            CoreClusterKind::Efficiency,
+        ],
+    };
+
+    rt.update(|s, _tx| {
+        s.gui.ui_mode = crate::state::GuiUiMode::Power;
+        s.gui.section = GuiSection::Monitor;
+        s.gui.monitor_subview = MonitorSubView::Overview;
+        s.gui.backend_read_only = false;
+        s.gui
+            .apply_event(CoreEvent::ResourceTick(Box::new(sample_res.clone())));
+        s.gui
+            .apply_event(CoreEvent::HardwareHealthReady(HardwareHealthSnapshot {
+                battery: None,
+                smart_disks: Vec::new(),
+                bluetooth_batteries: Vec::new(),
+            }));
+        s.gui
+            .apply_event(CoreEvent::DeepSensorsReady(Box::new(DeepSensorsSnapshot {
+                captured_at: base_time,
+                platform: "linux".to_string(),
+                apple_silicon: None,
+                linux_psi: None,
+                gpus: vec![GpuDeviceTelemetry {
+                    card: "card0".to_string(),
+                    vendor: "AMD".to_string(),
+                    busy_percent: Some(34.0),
+                    vram_used_bytes: Some(2 * 1024 * 1024 * 1024),
+                    vram_total_bytes: Some(16 * 1024 * 1024 * 1024),
+                    temp_celsius: Some(61.0),
+                    fan_percent: Some(45),
+                    fan_rpm: Some(1650),
+                    core_clock_mhz: Some(2150),
+                    mem_clock_mhz: Some(1000),
+                    power_watts: Some(142.0),
+                }],
+                process_gpu_usage: Vec::new(),
+                npu: None,
+                notes: Vec::new(),
+                fans: vec![FanSensorReading {
+                    label: "CPU Fan".to_string(),
+                    rpm: 2400,
+                    min_rpm: Some(600),
+                    max_rpm: Some(4800),
+                    target_rpm: Some(2600),
+                    percent: Some(50.0),
+                }],
+                thermal_throttle: ThermalThrottleState::Serious,
+                fanless_hint: false,
+            })));
+    });
+    rt.frame(0.0);
+    assert!(rt.find("monitor-top-hot-processes").is_some());
+    assert!(rt.find("monitor-kpi-swap-alert").is_some());
+    assert!(rt.find("monitor-kpi-disk-alert").is_some());
+    assert!(rt.find("monitor-kpi-hw-alert").is_some());
+
+    // 2. KPI CTA jumps straight to Processes sorted by RAM Desc
+    rt.update(|s, tx| {
+        dispatch_live(s, tx, GuiAction::MonitorJumpProcessesByRam);
+    });
+    assert_eq!(rt.state.gui.monitor_subview, MonitorSubView::Processes);
+    assert_eq!(rt.state.gui.process_sort, ProcessSort::Ram);
+    assert_eq!(rt.state.gui.process_sort_dir, SortDirection::Desc);
+
+    // 3. Cadence + Pause/Freeze + Network gate preservation in tray_poll
+    rt.update(|s, tx| {
+        dispatch_live(
+            s,
+            tx,
+            GuiAction::SetMonitorRefreshCadence(MonitorRefreshCadence::Ms500),
+        );
+    });
+    assert_eq!(
+        tray_poll::live_section_poll_interval(&rt.state.gui),
+        Duration::from_millis(500)
+    );
+    rt.update(|s, _| {
+        s.gui.monitor_subview = MonitorSubView::Processes;
+    });
+    let proc_cmds = tray_poll::live_section_poll_commands(&rt.state.gui);
+    assert!(
+        !proc_cmds
+            .iter()
+            .any(|c| matches!(c, CoreCommand::SampleProcessNetwork { .. })),
+        "SampleProcessNetwork must stay gated off Processes tab"
+    );
+    rt.update(|s, _| {
+        s.gui.monitor_subview = MonitorSubView::Network;
+    });
+    let net_cmds = tray_poll::live_section_poll_commands(&rt.state.gui);
+    assert!(
+        net_cmds
+            .iter()
+            .any(|c| matches!(c, CoreCommand::SampleProcessNetwork { .. })),
+        "SampleProcessNetwork must run on MonitorSubView::Network"
+    );
+
+    // 4. Process Tree collapse/expand + SortDirection + QuickFilter
+    rt.update(|s, tx| {
+        s.gui.monitor_subview = MonitorSubView::Processes;
+        dispatch_live(s, tx, GuiAction::SetProcessViewMode(ProcessViewMode::Tree));
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.gui.process_tree_rows().len(), 3);
+    rt.update(|s, tx| {
+        dispatch_live(s, tx, GuiAction::ToggleProcessTreeBranch(2001));
+    });
+    assert_eq!(rt.state.gui.process_tree_rows().len(), 2);
+
+    rt.update(|s, tx| {
+        dispatch_live(
+            s,
+            tx,
+            GuiAction::SetProcessQuickFilter(ProcessQuickFilter::HighCpu),
+        );
+        dispatch_live(s, tx, GuiAction::ToggleProcessSortDirection);
+    });
+    assert_eq!(rt.state.gui.process_sort_dir, SortDirection::Asc);
+
+    // 5. Deep Process Inspector + Protected-PID & ReadOnly Quit/Kill guards + Jump to File Locksmith
+    rt.update(|s, tx| {
+        dispatch_live(s, tx, GuiAction::SelectMonitorProcess(Some(2001)));
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if cmds
+                .lock()
+                .expect("lock")
+                .iter()
+                .any(|c| matches!(c, CoreCommand::InspectProcessDetail { pid: 2001 }))
+            {
+                break;
+            }
+            notify.notified().await;
+        }
+    })
+    .await
+    .expect("SelectMonitorProcess dispatches InspectProcessDetail");
+
+    // Protected PID 1 must never open Quit confirmation modal
+    rt.update(|s, tx| {
+        dispatch_live(
+            s,
+            tx,
+            GuiAction::RequestQuitMonitorProcess {
+                pid: 1,
+                name: "systemd".to_string(),
+                force: false,
+            },
+        );
+    });
+    assert!(rt.state.gui.confirm_modal.is_none());
+
+    // Unprotected PID 2001 in writable mode opens Confirm modal and executes QuitProcess
+    rt.update(|s, tx| {
+        dispatch_live(
+            s,
+            tx,
+            GuiAction::RequestQuitMonitorProcess {
+                pid: 2001,
+                name: "cargo-build".to_string(),
+                force: false,
+            },
+        );
+    });
+    assert!(matches!(
+        rt.state.gui.confirm_modal.as_ref().map(|m| &m.action),
+        Some(GuiConfirmAction::QuitMonitorProcess {
+            pid: 2001,
+            force: false,
+            ..
+        })
+    ));
+    rt.update(|s, tx| {
+        dispatch_live(s, tx, GuiAction::ConfirmModalExecute);
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if cmds.lock().expect("lock").iter().any(|c| {
+                matches!(
+                    c,
+                    CoreCommand::QuitProcess {
+                        pid: 2001,
+                        force: false
+                    }
+                )
+            }) {
+                break;
+            }
+            notify.notified().await;
+        }
+    })
+    .await
+    .expect("ConfirmModalExecute dispatches QuitProcess");
+
+    rt.update(|s, tx| {
+        dispatch_live(
+            s,
+            tx,
+            GuiAction::JumpToFileLocksmithWithProcess {
+                pid: 2001,
+                name: "cargo-build".to_string(),
+                path: Some("/usr/bin/cargo".to_string()),
+            },
+        );
+    });
+    assert_eq!(rt.state.gui.monitor_subview, MonitorSubView::Automation);
+    assert_eq!(rt.state.gui.file_lock_inspect_path, "/usr/bin/cargo");
+
+    // 6. Hardware Fans/Throttle + Unified Presets + Export Monitor Snapshot
+    rt.update(|s, tx| {
+        s.gui.monitor_subview = MonitorSubView::Hardware;
+        dispatch_live(
+            s,
+            tx,
+            GuiAction::ApplyMonitorPreset(MonitorPreset::ThermalBattery),
+        );
+    });
+    assert_eq!(rt.state.gui.process_sort, ProcessSort::EnergyImpact);
+    rt.frame(0.0);
+
+    rt.update(|s, tx| {
+        dispatch_live(
+            s,
+            tx,
+            GuiAction::ExportMonitorSnapshot {
+                format: MonitorExportFormat::Json,
+            },
+        );
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if cmds.lock().expect("lock").iter().any(|c| {
+                matches!(
+                    c,
+                    CoreCommand::ExportMonitorSnapshot {
+                        format: MonitorExportFormat::Json,
+                        ..
+                    }
+                )
+            }) {
+                break;
+            }
+            notify.notified().await;
+        }
+    })
+    .await
+    .expect("ExportMonitorSnapshot dispatches CoreCommand");
 }

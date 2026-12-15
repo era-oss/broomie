@@ -11,6 +11,7 @@ mod cmd;
 pub mod context_guard;
 pub mod ecmp;
 pub mod error;
+pub mod export;
 pub mod forecast;
 pub mod hardware;
 pub mod health;
@@ -90,6 +91,10 @@ pub use ecmp::{
     run_ecmp_traceroute, run_ecmp_traceroute_with_runner,
 };
 pub use error::MonitorError;
+pub use export::{
+    EXPORT_TOP_PROCESS_LIMIT, MonitorExportFormat, MonitorSnapshotExport, format_monitor_snapshot,
+    format_monitor_snapshot_json, format_monitor_snapshot_markdown,
+};
 pub use forecast::{
     BuyDaysReclaimEstimate, DirGrowthCulprit, DiskForecastPoint, DiskForecastReport,
     ForecastConfidence, VolumeForecast, compute_disk_forecast,
@@ -130,6 +135,7 @@ pub use network::{
     parse_linux_ss_tcp_info, parse_lsof_network_output, parse_macos_nettop_csv,
     parse_proc_net_table, parse_remote_endpoint_host_port, parse_windows_net_tcp_json,
     parse_windows_netstat_ano, sample_process_bandwidth, sample_process_network_connections,
+    sample_process_network_connections_with_processes, sample_single_process_endpoints,
 };
 pub use network_anomalies::{
     AlertSeverity, LanNeighborEntry, NetworkAnomalyAlert, NetworkAnomalyDetector,
@@ -175,18 +181,28 @@ pub use prometheus::{
     serve_prometheus_metrics_with_config,
 };
 pub use resources::{
-    DiskStats, EnergyImpactTier, ProcessEnergyImpact, ProcessEnergyInput, ResourceMonitor,
-    ResourceRefreshStats, ResourceSampleCadence, ResourceSnapshot, TopProcessEntry,
-    compute_process_energy_impacts, compute_process_energy_score,
+    CoreClusterKind, DiskStats, EnergyImpactTier, MemoryComposition, ProcessDetailSnapshot,
+    ProcessEnergyImpact, ProcessEnergyInput, ProcessTreeRow, ProcessTreeSort, ProcessTreeSortBy,
+    ProcessTreeSortDir, ResourceMonitor, ResourceRefreshStats, ResourceSampleCadence,
+    ResourceSnapshot, TopProcessEntry, build_process_tree, compute_process_energy_impacts,
+    compute_process_energy_score, enrich_top_processes_with_bandwidth, inspect_process_detail,
+    parse_linux_cpu_clusters, parse_linux_meminfo_composition, parse_linux_proc_status_threads,
+    parse_macos_perflevel_clusters, parse_macos_vm_stat_composition,
+    parse_windows_memory_composition,
 };
 pub use sensors::{
-    AppleSiliconSensors, DeepSensorsSnapshot, GpuDeviceTelemetry, LinuxPsiMetrics, NpuTelemetry,
-    ParsedDrmFdinfo, PdhGpuEngineInstance, PdhGpuUtilizationSummary, ProcessGpuUsage,
-    PsiMetricLine, PsiResourceMetrics, ThermalSensorReading, aggregate_pdh_gpu_utilization,
-    build_macos_ane_npu_telemetry, build_windows_npu_from_pdh, parse_linux_accel_npu_sysfs,
-    parse_linux_fdinfo_drm, parse_linux_proc_status_ctxt_switches, parse_linux_psi_file,
-    parse_macos_ioreg_apple_silicon, parse_macos_memory_pressure, parse_pdh_gpu_engine_instance,
-    sample_deep_sensors,
+    AppleSiliconSensors, DeepSensorsSnapshot, FanSensorReading, GpuDeviceTelemetry,
+    LinuxHwmonGpuTelemetry, LinuxPsiMetrics, NpuTelemetry, ParsedDrmFdinfo, PdhGpuEngineInstance,
+    PdhGpuUtilizationSummary, ProcessGpuUsage, PsiMetricLine, PsiResourceMetrics,
+    ThermalSensorReading, ThermalThrottleState, aggregate_pdh_gpu_utilization,
+    build_macos_ane_npu_telemetry, build_windows_npu_from_pdh, decode_smc_numeric_bytes,
+    detect_macos_fanless_hint, merge_nvidia_smi_into_gpus, parse_amd_pp_dpm_active_mhz,
+    parse_linux_accel_npu_sysfs, parse_linux_fdinfo_drm, parse_linux_hwmon_fan_reading,
+    parse_linux_proc_status_ctxt_switches, parse_linux_psi_file,
+    parse_linux_thermal_throttle_counts, parse_macos_ioreg_apple_silicon, parse_macos_ioreg_fans,
+    parse_macos_memory_pressure, parse_macos_thermal_pressure, parse_nvidia_smi_compute_apps_csv,
+    parse_nvidia_smi_gpu_csv, parse_pdh_gpu_engine_instance, parse_windows_fan_cim_json,
+    parse_windows_thermal_zone_json, sample_deep_sensors,
 };
 pub use sentinel::{
     SentinelCandidate, SentinelStatus, SentinelTriggerKind, classify_sentinel_fs_event,

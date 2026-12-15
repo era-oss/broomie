@@ -324,6 +324,11 @@ pub enum GuiConfirmAction {
         command_template: String,
         target_path: PathBuf,
     },
+    QuitMonitorProcess {
+        pid: u32,
+        name: String,
+        force: bool,
+    },
 }
 
 /// Structured line entry inside [`DryRunDiffPreview`].
@@ -1108,19 +1113,41 @@ pub fn build_clean_items_confirm_modal(
     let total_bytes: u64 = items
         .iter()
         .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
-    let is_dev_caches_permanent = matches!(
-        &action,
-        GuiConfirmAction::CleanItems {
-            section: GuiSection::DevCaches,
-            ..
-        }
-    ) && mode == DeletionMode::Permanent;
+    let has_docker_items = items
+        .iter()
+        .any(|i| i.cleaner_id == "dev.docker" || i.id.starts_with("dev.docker:"));
+    let has_volume_prune = items
+        .iter()
+        .any(broomie_core::cleaners::clean_item_is_volume_prune);
+    let is_volume_danger = mode != DeletionMode::DryRun && has_volume_prune;
+    let is_dev_caches_permanent = !is_volume_danger
+        && matches!(
+            &action,
+            GuiConfirmAction::CleanItems {
+                section: GuiSection::DevCaches,
+                ..
+            }
+        )
+        && mode == DeletionMode::Permanent;
     let breakdown = broomie_core::classify_clean_batch_modes(&items, privilege);
     let is_elevated_trash_permanent =
-        mode == DeletionMode::Trash && breakdown.elevated_permanent_count > 0;
-    let is_danger =
-        !is_dev_caches_permanent && matches!(mode, DeletionMode::Permanent | DeletionMode::Shred);
-    let (title, message) = if is_dev_caches_permanent {
+        !has_docker_items && mode == DeletionMode::Trash && breakdown.elevated_permanent_count > 0;
+    let is_danger = is_volume_danger
+        || (!is_dev_caches_permanent
+            && matches!(mode, DeletionMode::Permanent | DeletionMode::Shred));
+    let (title, mut message) = if is_volume_danger {
+        let size_s = format_bytes_localized(lang, total_bytes);
+        let mode_s = tr(lang, "docker.mode_cli_prune");
+        (
+            tr(lang, "docker.modal_volume_danger_title").to_string(),
+            tr_plural_fmt(
+                lang,
+                "gui_p.exec_selected_items",
+                items.len(),
+                &[("mode", mode_s), ("bytes", &size_s)],
+            ),
+        )
+    } else if is_dev_caches_permanent {
         let size_s = format_bytes_localized(lang, total_bytes);
         (
             tr(lang, "delete_mode.dev_permanent_title").to_string(),
@@ -1165,7 +1192,11 @@ pub fn build_clean_items_confirm_modal(
             prompt,
         )
     } else {
-        let mode_s = format_deletion_mode_localized(lang, mode);
+        let mode_s = if has_docker_items && mode != DeletionMode::DryRun {
+            tr(lang, "docker.mode_cli_prune")
+        } else {
+            format_deletion_mode_localized(lang, mode)
+        };
         let size_s = format_bytes_localized(lang, total_bytes);
         (
             tr(lang, "gui.modal.confirm_clean_title").to_string(),
@@ -1177,6 +1208,12 @@ pub fn build_clean_items_confirm_modal(
             ),
         )
     };
+    if has_docker_items && mode != DeletionMode::DryRun {
+        let bypass_note = tr(lang, "docker.modal_cli_bypass_trash");
+        if !message.contains(bypass_note) {
+            message = format!("{message}\n{bypass_note}");
+        }
+    }
     GuiConfirmModal {
         title,
         message,
@@ -1233,31 +1270,71 @@ pub fn build_run_hygiene_confirm_modal(
     }
 }
 
-/// Builds the mandatory Danger confirmation modal for emptying the OS Trash.
+/// Builds the confirmation modal for emptying the OS Trash (or previewing in Dry Run mode).
 pub fn build_empty_trash_confirm_modal(
     lang: Language,
     item_count: usize,
     total_bytes: u64,
+    broomie_pending_bytes: u64,
+    active_mode: DeletionMode,
+    scanning: bool,
 ) -> GuiConfirmModal {
-    let message = if item_count > 0 {
-        tr_plural_fmt(
+    let is_dry_run = active_mode == DeletionMode::DryRun;
+    let display_bytes = if item_count > 0 {
+        total_bytes
+    } else {
+        total_bytes.max(broomie_pending_bytes)
+    };
+    let mut parts: Vec<String> = Vec::new();
+    if scanning {
+        parts.push(tr(lang, "recovery.trash.scanning_preflight").to_string());
+    } else if item_count > 0 {
+        parts.push(tr_plural_fmt(
             lang,
             "gui_p.empty_trash_confirm",
             item_count,
-            &[("size", &format_bytes_localized(lang, total_bytes))],
-        )
+            &[("bytes", &format_bytes_localized(lang, display_bytes))],
+        ));
+    } else if broomie_pending_bytes > 0 {
+        parts.push(tr_fmt(
+            lang,
+            "cleaner.trash_pending_notice",
+            &[("size", &format_bytes_localized(lang, broomie_pending_bytes))],
+        ));
     } else {
-        tr(lang, "gui.modal.permanently_delete_all_items_current").to_string()
-    };
+        parts.push(tr(lang, "gui.modal.permanently_delete_all_items_current").to_string());
+    }
+    if broomie_pending_bytes > 0 && (scanning || item_count > 0) {
+        parts.push(tr_fmt(
+            lang,
+            "recovery.trash.broomie_pending_line",
+            &[("size", &format_bytes_localized(lang, broomie_pending_bytes))],
+        ));
+    }
+    if !scanning && (item_count > 0 || broomie_pending_bytes > 0) {
+        parts.push(tr(lang, "recovery.trash.external_notice").to_string());
+    }
     GuiConfirmModal {
-        title: tr(lang, "recovery.trash.empty_confirm_title").to_string(),
-        message,
-        is_danger: true,
-        requires_checkbox: true,
-        danger_acknowledged: false,
-        item_count,
-        total_bytes,
-        mode: None,
+        title: tr(
+            lang,
+            if is_dry_run {
+                "recovery.trash.empty_dry_run_title"
+            } else {
+                "recovery.trash.empty_confirm_title"
+            },
+        )
+        .to_string(),
+        message: parts.join("\n\n"),
+        is_danger: !is_dry_run,
+        requires_checkbox: !is_dry_run,
+        danger_acknowledged: is_dry_run,
+        item_count: if scanning { 0 } else { item_count },
+        total_bytes: if scanning { 0 } else { display_bytes },
+        mode: Some(if is_dry_run {
+            DeletionMode::DryRun
+        } else {
+            DeletionMode::Permanent
+        }),
         action: GuiConfirmAction::EmptyTrash,
     }
 }
@@ -2058,5 +2135,35 @@ pub fn build_run_custom_disk_hook_confirm_modal(
             command_template,
             target_path,
         },
+    }
+}
+
+/// Builds a confirmation modal gating graceful (`SIGTERM`) or forced (`SIGKILL`) process termination.
+pub fn build_quit_monitor_process_confirm_modal(
+    lang: Language,
+    pid: u32,
+    name: String,
+    force: bool,
+) -> GuiConfirmModal {
+    let pid_str = pid.to_string();
+    let signal_label = if force { "SIGKILL" } else { "SIGTERM" };
+    GuiConfirmModal {
+        title: if force {
+            tr(lang, "monitor.force_kill_confirm_title").to_string()
+        } else {
+            tr(lang, "monitor.quit_confirm_title").to_string()
+        },
+        message: tr_fmt(
+            lang,
+            "monitor.quit_confirm_msg",
+            &[("name", &name), ("pid", &pid_str), ("signal", signal_label)],
+        ),
+        is_danger: true,
+        requires_checkbox: force,
+        danger_acknowledged: false,
+        item_count: 1,
+        total_bytes: 0,
+        mode: None,
+        action: GuiConfirmAction::QuitMonitorProcess { pid, name, force },
     }
 }

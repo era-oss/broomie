@@ -737,6 +737,8 @@ mod tests {
                 cpu_temp_celsius: Some(54.0),
                 gpu_temp_celsius: None,
                 gpu_usage_percent: None,
+                memory_composition: None,
+                cpu_core_clusters: Vec::new(),
             }),
             agent_usage: Some(AgentUsageReport {
                 totals: UsageTokenTotals {

@@ -411,6 +411,7 @@ impl AppState {
                 self.cleaner_selected = 0;
                 self.os_trace_selected = 0;
                 self.dev_selected = 0;
+                self.docker_selected = 0;
                 self.ai_model_selected = 0;
                 self.agent_storage_selected = 0;
                 self.git_hygiene_selected = 0;
@@ -457,8 +458,23 @@ impl AppState {
         }
     }
 
+    pub(in crate::app) fn maybe_append_lazy_trash_scan(&mut self, eff: &mut Vec<TuiEffect>) {
+        if self.trash_empty_shortcut_for_view().is_some()
+            && (!self.recovery_trash_scanned || self.trash_reload_needed)
+            && !self.is_scan_active(BusyOp::RecoveryTrash, Some("scan.recovery_trash"))
+            && !eff.iter().any(|e| {
+                matches!(
+                    e,
+                    TuiEffect::DispatchCore(CoreCommand::ScanTrashAndAuditUndo)
+                )
+            })
+        {
+            eff.push(TuiEffect::DispatchCore(CoreCommand::ScanTrashAndAuditUndo));
+        }
+    }
+
     pub(in crate::app) fn effects_for_tab_entry(&mut self) -> Vec<TuiEffect> {
-        match self.active_tab {
+        let mut eff = match self.active_tab {
             TabId::Dashboard => {
                 let mut eff = vec![
                     TuiEffect::DispatchCore(CoreCommand::SampleResources),
@@ -548,12 +564,9 @@ impl AppState {
                 }
                 eff
             }
-            TabId::Disk | TabId::Dupes => {
+            TabId::Disk => {
                 if self.mounted_volumes.is_empty() {
                     self.mounted_volumes = list_mounted_volumes();
-                }
-                if self.active_tab == TabId::Dupes {
-                    self.disk_subview = DiskSubView::Duplicates;
                 }
                 let root = self.disk_root.clone();
                 let tree_is_fresh = self.disk_tree.is_some()
@@ -562,7 +575,7 @@ impl AppState {
                 let large_is_fresh = !self.disk_rescan_needed
                     && self.large_files_scanned_root.as_deref() == Some(root.as_path());
 
-                if tree_is_fresh || self.active_tab == TabId::Dupes {
+                if tree_is_fresh || self.disk_subview == DiskSubView::Duplicates {
                     let mut effects = Vec::new();
                     match self.disk_subview {
                         DiskSubView::Tree | DiskSubView::Basket => {
@@ -677,62 +690,87 @@ impl AppState {
                 }
                 eff
             }
-            TabId::AppsUpgrades => {
-                if self.is_scan_active(BusyOp::ToolsApps, Some("scan.app_remnants")) {
-                    return Vec::new();
+            TabId::Apps => {
+                let mut eff = if self.is_scan_active(BusyOp::ToolsApps, Some("scan.app_remnants")) {
+                    Vec::new()
+                } else {
+                    self.start_busy(BusyOp::ToolsApps, None);
+                    self.start_busy(BusyOp::ToolsOrphans, None);
+                    self.start_busy(BusyOp::ToolsOutdated, None);
+                    self.start_busy(BusyOp::ToolsStartup, None);
+                    vec![
+                        TuiEffect::DispatchCore(CoreCommand::FindAppRemnants { app_filter: None }),
+                        TuiEffect::DispatchCore(CoreCommand::ScanOrphanedAppData),
+                        TuiEffect::DispatchCore(CoreCommand::ScanOutdatedPackages),
+                        TuiEffect::DispatchCore(CoreCommand::ListStartup),
+                        TuiEffect::DispatchCore(CoreCommand::ListBrowserExtensions),
+                        TuiEffect::DispatchCore(CoreCommand::InspectBrowserDomainStorage),
+                        TuiEffect::DispatchCore(CoreCommand::ListInstallTraces { limit: 50 }),
+                    ]
+                };
+                eff.extend(self.effects_for_tools_subview());
+                eff
+            }
+            TabId::Optimize => {
+                let mut eff = Vec::new();
+                if !self.is_scan_active(BusyOp::Optimizations, Some("scan.optimizations")) {
+                    self.start_busy(BusyOp::Optimizations, None);
+                    eff.push(TuiEffect::DispatchCore(CoreCommand::ScanOptimizations));
                 }
-                self.start_busy(BusyOp::ToolsApps, None);
-                self.start_busy(BusyOp::ToolsOrphans, None);
-                self.start_busy(BusyOp::ToolsOutdated, None);
-                self.start_busy(BusyOp::ToolsStartup, None);
+                eff.extend(self.effects_for_tools_subview());
+                eff
+            }
+            TabId::JunkRadar => self.trigger_junk_radar_scan(None, false),
+            TabId::Settings => {
+                let mut eff = vec![TuiEffect::RefreshDaemonJobs];
+                if !self.is_scan_active(BusyOp::SentinelStatus, None) {
+                    self.start_busy(BusyOp::SentinelStatus, None);
+                    eff.push(TuiEffect::DispatchCore(CoreCommand::SentinelStatus));
+                }
+                if !self.is_scan_active(BusyOp::SentinelEvents, None) {
+                    self.start_busy(BusyOp::SentinelEvents, None);
+                    eff.push(TuiEffect::DispatchCore(CoreCommand::ListSentinelEvents {
+                        limit: 20,
+                    }));
+                }
+                if !self.is_scan_active(BusyOp::AutoStartStatus, None) {
+                    self.start_busy(BusyOp::AutoStartStatus, None);
+                    eff.push(TuiEffect::DispatchCore(CoreCommand::GetAutoStartStatus));
+                }
+                if self.is_power_mode() && self.dataset_statuses.is_empty() {
+                    eff.push(TuiEffect::DispatchCore(CoreCommand::ListDatasetStatuses));
+                }
+                if self.helper_status.is_none() && !self.is_scan_active(BusyOp::HelperStatus, None)
+                {
+                    self.start_busy(BusyOp::HelperStatus, None);
+                    eff.push(TuiEffect::DispatchCore(CoreCommand::GetHelperStatus));
+                }
+                if let Some(probe) = self.start_passwordless_probe_if_needed() {
+                    eff.push(probe);
+                }
+                eff
+            }
+            TabId::Update => {
+                if self.is_scan_active(BusyOp::UpdateCheck, Some("scan.update_check"))
+                    || self.is_busy_op_active(BusyOp::UpdateApply)
+                {
+                    return vec![TuiEffect::SilentRefreshDaemonJobs];
+                }
+                self.update_silent_auto_check = false;
+                self.update_manual_recheck = false;
+                let label = tr(self.language, "update.checking").to_string();
+                self.start_busy(BusyOp::UpdateCheck, Some(label));
                 vec![
-                    TuiEffect::DispatchCore(CoreCommand::FindAppRemnants { app_filter: None }),
-                    TuiEffect::DispatchCore(CoreCommand::ScanOrphanedAppData),
-                    TuiEffect::DispatchCore(CoreCommand::ScanOutdatedPackages),
-                    TuiEffect::DispatchCore(CoreCommand::ListStartup),
-                    TuiEffect::DispatchCore(CoreCommand::ListBrowserExtensions),
-                    TuiEffect::DispatchCore(CoreCommand::InspectBrowserDomainStorage),
-                    TuiEffect::DispatchCore(CoreCommand::ListInstallTraces { limit: 50 }),
+                    TuiEffect::SilentRefreshDaemonJobs,
+                    TuiEffect::DispatchCore(CoreCommand::CheckUpdate {
+                        repo: DEFAULT_UPDATE_REPO.to_string(),
+                        target_package: UpdatePackage::Cli,
+                        force: false,
+                        current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                    }),
                 ]
             }
-            TabId::SystemSettings => {
-                if self.tools_subview == ToolsSubView::Update {
-                    if self.is_scan_active(BusyOp::UpdateCheck, Some("scan.update_check"))
-                        || self.is_busy_op_active(BusyOp::UpdateApply)
-                    {
-                        return Vec::new();
-                    }
-                    self.update_silent_auto_check = false;
-                    self.update_manual_recheck = false;
-                    let label = tr(self.language, "update.checking").to_string();
-                    self.start_busy(BusyOp::UpdateCheck, Some(label));
-                    vec![
-                        TuiEffect::SilentRefreshDaemonJobs,
-                        TuiEffect::DispatchCore(CoreCommand::CheckUpdate {
-                            repo: DEFAULT_UPDATE_REPO.to_string(),
-                            target_package: UpdatePackage::Cli,
-                            force: false,
-                            current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-                        }),
-                    ]
-                } else {
-                    let mut eff = Vec::new();
-                    if !self.is_scan_active(BusyOp::Optimizations, Some("scan.optimizations")) {
-                        self.start_busy(BusyOp::SentinelStatus, None);
-                        self.start_busy(BusyOp::SentinelEvents, None);
-                        self.start_busy(BusyOp::AutoStartStatus, None);
-                        self.start_busy(BusyOp::Optimizations, None);
-                        eff.extend([
-                            TuiEffect::DispatchCore(CoreCommand::SentinelStatus),
-                            TuiEffect::DispatchCore(CoreCommand::ListSentinelEvents { limit: 20 }),
-                            TuiEffect::DispatchCore(CoreCommand::GetAutoStartStatus),
-                            TuiEffect::DispatchCore(CoreCommand::ScanOptimizations),
-                        ]);
-                    }
-                    eff.extend(self.effects_for_tools_subview());
-                    eff
-                }
-            }
+            TabId::About => Vec::new(),
             TabId::Recovery => {
                 let mut eff = self.effects_for_recovery_subview();
                 if self.backup_health.is_none() {
@@ -740,7 +778,9 @@ impl AppState {
                 }
                 eff
             }
-        }
+        };
+        self.maybe_append_lazy_trash_scan(&mut eff);
+        eff
     }
 
     pub(super) fn trigger_tab_scan(&mut self) -> Vec<TuiEffect> {
@@ -889,6 +929,34 @@ impl AppState {
                         sweep_days: self.cargo_sweep_option.days(),
                     })]
                 }
+                DevSubView::Docker => {
+                    let mut eff = Vec::new();
+                    if self.guard_scan_not_active(BusyOp::CleanerScan, Some("scan.dev_caches")) {
+                        self.start_busy(BusyOp::CleanerScan, Some(scan_label.clone()));
+                        eff.push(TuiEffect::DispatchCore(CoreCommand::ScanCleaners {
+                            profile: ScanProfile::Dev,
+                            filter: Some(ScanFilter {
+                                categories: Some(vec![
+                                    CleanerCategory::DevGlobal,
+                                    CleanerCategory::DevProject,
+                                    CleanerCategory::AiAgent,
+                                ]),
+                                only_ids: None,
+                                include_elevation_locked: true,
+                            }),
+                            idle_days_override: self.cleaner_idle_days_override,
+                            include_recent_projects: self.include_recent_projects,
+                            sweep_days: self.cargo_sweep_option.days(),
+                        }));
+                    } else if notify_if_busy {
+                        self.notify_scan_already_running();
+                    }
+                    if self.guard_scan_not_active(BusyOp::DevInfra, Some("scan.dev_infra")) {
+                        self.start_busy(BusyOp::DevInfra, Some(scan_label));
+                        eff.push(TuiEffect::DispatchCore(CoreCommand::ScanDevInfra));
+                    }
+                    eff
+                }
                 DevSubView::AiModels => {
                     if self.is_scan_active(BusyOp::AiModels, Some("scan.ai_models")) {
                         if notify_if_busy {
@@ -940,12 +1008,8 @@ impl AppState {
                     eff
                 }
             },
-            TabId::Disk | TabId::Dupes => {
-                let effective_subview = if self.active_tab == TabId::Dupes {
-                    DiskSubView::Duplicates
-                } else {
-                    self.disk_subview
-                };
+            TabId::Disk => {
+                let effective_subview = self.disk_subview;
                 let already_running = match effective_subview {
                     DiskSubView::Tree | DiskSubView::Basket => {
                         self.is_scan_active(BusyOp::DiskTree, Some("scan.disk_tree"))
@@ -1066,28 +1130,22 @@ impl AppState {
                 ));
                 effects
             }
-            TabId::Monitor => {
-                if self.monitor_subview == MonitorSubView::JunkRadar {
-                    self.trigger_junk_radar_scan(Some(scan_label), notify_if_busy)
-                } else {
-                    vec![
-                        TuiEffect::DispatchCore(CoreCommand::SampleResources),
-                        TuiEffect::DispatchCore(CoreCommand::SampleHardwareHealth),
-                        TuiEffect::DispatchCore(CoreCommand::SamplePredictiveSmart),
-                        TuiEffect::DispatchCore(CoreCommand::SampleProcessNetwork { top: 10 }),
-                        TuiEffect::DispatchCore(CoreCommand::SampleProcessBandwidth {
-                            enable_packet_probe: Some(self.config.enable_packet_bandwidth_probe),
-                        }),
-                        TuiEffect::DispatchCore(CoreCommand::SampleDeepSensors),
-                        TuiEffect::DispatchCore(CoreCommand::ProfileBootTime),
-                        TuiEffect::DispatchCore(CoreCommand::ForecastDiskExhaustion {
-                            mount: None,
-                            lookback_days: None,
-                        }),
-                        TuiEffect::DispatchCore(CoreCommand::InspectStoragePools),
-                    ]
-                }
-            }
+            TabId::Monitor => vec![
+                TuiEffect::DispatchCore(CoreCommand::SampleResources),
+                TuiEffect::DispatchCore(CoreCommand::SampleHardwareHealth),
+                TuiEffect::DispatchCore(CoreCommand::SamplePredictiveSmart),
+                TuiEffect::DispatchCore(CoreCommand::SampleProcessNetwork { top: 10 }),
+                TuiEffect::DispatchCore(CoreCommand::SampleProcessBandwidth {
+                    enable_packet_probe: Some(self.config.enable_packet_bandwidth_probe),
+                }),
+                TuiEffect::DispatchCore(CoreCommand::SampleDeepSensors),
+                TuiEffect::DispatchCore(CoreCommand::ProfileBootTime),
+                TuiEffect::DispatchCore(CoreCommand::ForecastDiskExhaustion {
+                    mount: None,
+                    lookback_days: None,
+                }),
+                TuiEffect::DispatchCore(CoreCommand::InspectStoragePools),
+            ],
             TabId::Agents => {
                 if self.agents_catalog_open {
                     if self.is_scan_active(BusyOp::AgentsScan, Some("scan.agents")) {
@@ -1181,35 +1239,56 @@ impl AppState {
                                 )]
                             }
                         }
-                        AgentsSubView::JunkRadar => {
-                            self.trigger_junk_radar_scan(Some(scan_label), notify_if_busy)
-                        }
                     }
                 }
             }
-            TabId::AppsUpgrades | TabId::SystemSettings => match self.tools_subview {
-                ToolsSubView::Update => {
-                    if self.is_scan_active(BusyOp::UpdateCheck, Some("scan.update_check"))
-                        || self.is_busy_op_active(BusyOp::UpdateApply)
-                    {
-                        if notify_if_busy {
-                            self.notify_scan_already_running();
-                        }
-                        return Vec::new();
+            TabId::JunkRadar => self.trigger_junk_radar_scan(Some(scan_label), notify_if_busy),
+            TabId::Update => {
+                if self.is_scan_active(BusyOp::UpdateCheck, Some("scan.update_check"))
+                    || self.is_busy_op_active(BusyOp::UpdateApply)
+                {
+                    if notify_if_busy {
+                        self.notify_scan_already_running();
                     }
-                    self.update_manual_recheck = true;
-                    let label = tr(self.language, "update.checking").to_string();
-                    self.start_busy(BusyOp::UpdateCheck, Some(label));
-                    vec![
-                        TuiEffect::SilentRefreshDaemonJobs,
-                        TuiEffect::DispatchCore(CoreCommand::CheckUpdate {
-                            repo: DEFAULT_UPDATE_REPO.to_string(),
-                            target_package: UpdatePackage::Cli,
-                            force: true,
-                            current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-                        }),
-                    ]
+                    return Vec::new();
                 }
+                self.update_manual_recheck = true;
+                let label = tr(self.language, "update.checking").to_string();
+                self.start_busy(BusyOp::UpdateCheck, Some(label));
+                vec![
+                    TuiEffect::SilentRefreshDaemonJobs,
+                    TuiEffect::DispatchCore(CoreCommand::CheckUpdate {
+                        repo: DEFAULT_UPDATE_REPO.to_string(),
+                        target_package: UpdatePackage::Cli,
+                        force: true,
+                        current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                    }),
+                ]
+            }
+            TabId::About => Vec::new(),
+            TabId::Settings => {
+                let mut eff = vec![
+                    TuiEffect::RefreshDaemonJobs,
+                    TuiEffect::DispatchCore(CoreCommand::SentinelStatus),
+                    TuiEffect::DispatchCore(CoreCommand::ListSentinelEvents { limit: 20 }),
+                    TuiEffect::DispatchCore(CoreCommand::GetAutoStartStatus),
+                ];
+                self.start_busy(BusyOp::SentinelStatus, Some(scan_label.clone()));
+                self.start_busy(BusyOp::SentinelEvents, Some(scan_label.clone()));
+                self.start_busy(BusyOp::AutoStartStatus, Some(scan_label));
+                if self.is_power_mode() {
+                    eff.push(TuiEffect::DispatchCore(CoreCommand::ListDatasetStatuses));
+                }
+                if !self.is_scan_active(BusyOp::HelperStatus, None) {
+                    self.start_busy(BusyOp::HelperStatus, None);
+                    eff.push(TuiEffect::DispatchCore(CoreCommand::GetHelperStatus));
+                }
+                if let Some(probe) = self.start_passwordless_probe_if_needed() {
+                    eff.push(probe);
+                }
+                eff
+            }
+            TabId::Apps | TabId::Optimize => match self.tools_subview {
                 ToolsSubView::Permissions => {
                     vec![TuiEffect::DispatchCore(CoreCommand::ProbeSystemPermissions)]
                 }
@@ -1238,16 +1317,6 @@ impl AppState {
                         return Vec::new();
                     }
                     let mut eff = Vec::new();
-                    if self.active_tab == TabId::SystemSettings {
-                        self.start_busy(BusyOp::SentinelStatus, Some(scan_label.clone()));
-                        self.start_busy(BusyOp::SentinelEvents, Some(scan_label.clone()));
-                        self.start_busy(BusyOp::AutoStartStatus, Some(scan_label.clone()));
-                        eff.push(TuiEffect::DispatchCore(CoreCommand::SentinelStatus));
-                        eff.push(TuiEffect::DispatchCore(CoreCommand::ListSentinelEvents {
-                            limit: 20,
-                        }));
-                        eff.push(TuiEffect::DispatchCore(CoreCommand::GetAutoStartStatus));
-                    }
                     match self.tools_subview {
                         ToolsSubView::Optimize => {
                             self.start_busy(BusyOp::Optimizations, Some(scan_label));
@@ -1297,46 +1366,25 @@ impl AppState {
                     ]
                 }
                 _ => {
-                    if self.active_tab == TabId::AppsUpgrades {
-                        if self.is_scan_active(BusyOp::ToolsApps, Some("scan.app_remnants")) {
-                            if notify_if_busy {
-                                self.notify_scan_already_running();
-                            }
-                            return Vec::new();
+                    if self.is_scan_active(BusyOp::ToolsApps, Some("scan.app_remnants")) {
+                        if notify_if_busy {
+                            self.notify_scan_already_running();
                         }
-                        self.start_busy(BusyOp::ToolsApps, Some(scan_label.clone()));
-                        self.start_busy(BusyOp::ToolsOrphans, Some(scan_label.clone()));
-                        self.start_busy(BusyOp::ToolsOutdated, Some(scan_label.clone()));
-                        self.start_busy(BusyOp::ToolsStartup, Some(scan_label));
-                        vec![
-                            TuiEffect::DispatchCore(CoreCommand::FindAppRemnants {
-                                app_filter: None,
-                            }),
-                            TuiEffect::DispatchCore(CoreCommand::ScanOrphanedAppData),
-                            TuiEffect::DispatchCore(CoreCommand::ScanOutdatedPackages),
-                            TuiEffect::DispatchCore(CoreCommand::ListStartup),
-                            TuiEffect::DispatchCore(CoreCommand::ListBrowserExtensions),
-                            TuiEffect::DispatchCore(CoreCommand::InspectBrowserDomainStorage),
-                            TuiEffect::DispatchCore(CoreCommand::ListInstallTraces { limit: 50 }),
-                        ]
-                    } else {
-                        if self.is_scan_active(BusyOp::Optimizations, Some("scan.optimizations")) {
-                            if notify_if_busy {
-                                self.notify_scan_already_running();
-                            }
-                            return Vec::new();
-                        }
-                        self.start_busy(BusyOp::SentinelStatus, Some(scan_label.clone()));
-                        self.start_busy(BusyOp::SentinelEvents, Some(scan_label.clone()));
-                        self.start_busy(BusyOp::AutoStartStatus, Some(scan_label.clone()));
-                        self.start_busy(BusyOp::Optimizations, Some(scan_label));
-                        vec![
-                            TuiEffect::DispatchCore(CoreCommand::SentinelStatus),
-                            TuiEffect::DispatchCore(CoreCommand::ListSentinelEvents { limit: 20 }),
-                            TuiEffect::DispatchCore(CoreCommand::GetAutoStartStatus),
-                            TuiEffect::DispatchCore(CoreCommand::ScanOptimizations),
-                        ]
+                        return Vec::new();
                     }
+                    self.start_busy(BusyOp::ToolsApps, Some(scan_label.clone()));
+                    self.start_busy(BusyOp::ToolsOrphans, Some(scan_label.clone()));
+                    self.start_busy(BusyOp::ToolsOutdated, Some(scan_label.clone()));
+                    self.start_busy(BusyOp::ToolsStartup, Some(scan_label));
+                    vec![
+                        TuiEffect::DispatchCore(CoreCommand::FindAppRemnants { app_filter: None }),
+                        TuiEffect::DispatchCore(CoreCommand::ScanOrphanedAppData),
+                        TuiEffect::DispatchCore(CoreCommand::ScanOutdatedPackages),
+                        TuiEffect::DispatchCore(CoreCommand::ListStartup),
+                        TuiEffect::DispatchCore(CoreCommand::ListBrowserExtensions),
+                        TuiEffect::DispatchCore(CoreCommand::InspectBrowserDomainStorage),
+                        TuiEffect::DispatchCore(CoreCommand::ListInstallTraces { limit: 50 }),
+                    ]
                 }
             },
             TabId::Recovery => match self.recovery_subview {
@@ -1720,10 +1768,21 @@ impl AppState {
         match self.active_tab {
             TabId::Monitor => match self.monitor_subview {
                 MonitorSubView::Overview => {
-                    if self.monitor_app_groups_mode {
+                    let hot = self.top_hot_processes(5);
+                    hot.get(clamp_index(self.monitor_selected, hot.len()))
+                        .map(|p| (ExplainerKind::Process, p.name.clone()))
+                }
+                MonitorSubView::Processes => {
+                    if self.monitor_app_groups_mode
+                        || self.process_view_mode == crate::app::ProcessViewMode::GroupedApps
+                    {
                         let apps = self.filtered_aggregated_apps();
                         apps.get(clamp_index(self.aggregated_apps_selected, apps.len()))
                             .map(|g| (ExplainerKind::Process, g.display_name.clone()))
+                    } else if self.process_view_mode == crate::app::ProcessViewMode::Tree {
+                        let rows = self.process_tree_rows();
+                        rows.get(clamp_index(self.monitor_selected, rows.len()))
+                            .map(|r| (ExplainerKind::Process, r.entry.name.clone()))
                     } else {
                         let procs = self.filtered_top_processes();
                         procs
@@ -1731,7 +1790,7 @@ impl AppState {
                             .map(|p| (ExplainerKind::Process, p.name.clone()))
                     }
                 }
-                MonitorSubView::Bandwidth => {
+                MonitorSubView::Network => {
                     let procs = self.filtered_bandwidth_processes();
                     procs
                         .get(clamp_index(self.bandwidth_selected, procs.len()))
@@ -1742,7 +1801,7 @@ impl AppState {
             TabId::Cleaner => self
                 .focused_clean_item()
                 .map(|i| (ExplainerKind::Cleaner, i.cleaner_id.clone())),
-            TabId::AppsUpgrades | TabId::SystemSettings => match self.tools_subview {
+            TabId::Apps | TabId::Optimize => match self.tools_subview {
                 ToolsSubView::Startup => {
                     let items = self.filtered_startup_entries();
                     items

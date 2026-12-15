@@ -22,11 +22,11 @@ use crate::daemon::protocol::{
 use crate::daemon::transport::ensure_secure_socket_dir;
 use crate::daemon::transport::{
     DaemonEndpoint, DaemonLock, DaemonStream, connect_stream, remove_stale_socket_if_dead,
-    resolve_daemon_endpoint, spawn_detached_daemon, spawn_detached_gui_daemon,
+    resolve_daemon_endpoint, spawn_detached_daemon, spawn_detached_gui_daemon_pid,
 };
 use crate::daemon::{
-    BROOMIE_DAEMON_CHILD_ENV, BROOMIE_NO_DAEMON_ENV, DEFAULT_DAEMON_IDLE_TIMEOUT_SECS, build_id,
-    startup_exe,
+    BROOMIE_DAEMON_CHILD_ENV, BROOMIE_NO_DAEMON_ENV, DEFAULT_DAEMON_IDLE_TIMEOUT_SECS,
+    GUI_DAEMON_CHILD_ARG, build_id, startup_exe,
 };
 use crate::engine::RealCoreBackend;
 use crate::error::BroomieError;
@@ -212,6 +212,7 @@ struct RecoveryPolicy {
     expected_build_id: String,
     allow_local_fallback: bool,
     spawner: Option<SharedDaemonSpawner>,
+    spawned_gui_daemon_pid: Option<Arc<AtomicU32>>,
 }
 
 impl RecoveryPolicy {
@@ -223,6 +224,7 @@ impl RecoveryPolicy {
             expected_build_id: build_id,
             allow_local_fallback: false,
             spawner: None,
+            spawned_gui_daemon_pid: None,
         }
     }
 }
@@ -1782,6 +1784,28 @@ impl DaemonSessionManager {
     fn daemon_pid(&self) -> Option<u32> {
         self.current_connected().map(|c| c.daemon_pid)
     }
+
+    fn is_gui_managed_child(&self) -> bool {
+        let Some(pid) = self.daemon_pid() else {
+            return false;
+        };
+        if pid == 0 {
+            return false;
+        }
+        if self
+            .policy
+            .spawned_gui_daemon_pid
+            .as_ref()
+            .is_some_and(|tracked| tracked.load(Ordering::Acquire) == pid)
+        {
+            return true;
+        }
+        broomie_platform::SysProcessBackend::new()
+            .inspect_process_light(pid)
+            .ok()
+            .flatten()
+            .is_some_and(|info| info.cmd.iter().any(|arg| arg == GUI_DAEMON_CHILD_ARG))
+    }
 }
 
 struct SharedDaemonControl(Arc<DaemonSessionManager>);
@@ -1831,6 +1855,10 @@ impl DaemonControl for SharedDaemonControl {
 
     fn daemon_pid(&self) -> Option<u32> {
         self.0.daemon_pid()
+    }
+
+    fn is_gui_managed_child(&self) -> bool {
+        self.0.is_gui_managed_child()
     }
 }
 
@@ -2282,6 +2310,10 @@ impl DaemonControl for DaemonCoreBackend {
 
     fn daemon_pid(&self) -> Option<u32> {
         self.session.daemon_pid()
+    }
+
+    fn is_gui_managed_child(&self) -> bool {
+        self.session.is_gui_managed_child()
     }
 }
 
@@ -3100,6 +3132,101 @@ pub async fn ensure_daemon_pid_stopped(
     Ok(())
 }
 
+/// Decision returned by [`evaluate_gui_daemon_teardown_policy`] when `broomie-gui` quits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuiDaemonQuitAction {
+    /// Connected daemon is an ephemeral GUI-managed `--broomie-daemon-child` with no other
+    /// connected clients or active jobs; cleanly shut it down and wait briefly for exit.
+    ShutdownAndWait,
+    /// Connected daemon is not a GUI-managed `--broomie-daemon-child` (e.g. external CLI/LaunchAgent).
+    KeepRunningNotGuiChild,
+    /// Connected daemon is persistent (`--no-idle-exit` / `--headless` / LaunchAgent).
+    KeepRunningPersistent,
+    /// Connected daemon has an embedded Sentinel watcher.
+    KeepRunningEmbeddedSentinel,
+    /// Connected daemon still serves other active clients (`connected_clients > 1`).
+    KeepRunningOtherClients,
+    /// Connected daemon has active background jobs (`active_jobs > 0`).
+    KeepRunningActiveJobs,
+    /// Daemon status could not be queried within the quit timeout.
+    KeepRunningStatusUnavailable,
+}
+
+/// Evaluates whether `broomie-gui` should shut down its connected daemon when the GUI quits
+/// (including macOS `Quit & Reopen` / `NSApplication::terminate:` / non-tray window close).
+#[must_use]
+pub fn evaluate_gui_daemon_teardown_policy(
+    is_gui_managed_child: bool,
+    status: &DaemonStatusInfo,
+) -> GuiDaemonQuitAction {
+    if !is_gui_managed_child {
+        return GuiDaemonQuitAction::KeepRunningNotGuiChild;
+    }
+    if status.sentinel_embedded {
+        return GuiDaemonQuitAction::KeepRunningEmbeddedSentinel;
+    }
+    if status.persistent {
+        return GuiDaemonQuitAction::KeepRunningPersistent;
+    }
+    if status.connected_clients > 1 {
+        return GuiDaemonQuitAction::KeepRunningOtherClients;
+    }
+    if status.active_jobs > 0 {
+        return GuiDaemonQuitAction::KeepRunningActiveJobs;
+    }
+    GuiDaemonQuitAction::ShutdownAndWait
+}
+
+/// Cleanly shuts down a GUI-managed ephemeral `--broomie-daemon-child` on GUI exit and waits up
+/// to `wait_timeout` for process & socket teardown, leaving external/persistent or shared daemons
+/// untouched.
+pub async fn shutdown_gui_managed_daemon_on_quit(
+    ctrl: Arc<dyn DaemonControl>,
+    wait_timeout: Duration,
+) -> GuiDaemonQuitAction {
+    if !ctrl.is_gui_managed_child() {
+        return GuiDaemonQuitAction::KeepRunningNotGuiChild;
+    }
+    let Ok(Ok(status)) =
+        tokio::time::timeout(Duration::from_millis(200), ctrl.daemon_status()).await
+    else {
+        return GuiDaemonQuitAction::KeepRunningStatusUnavailable;
+    };
+    let action = evaluate_gui_daemon_teardown_policy(true, &status);
+    if action != GuiDaemonQuitAction::ShutdownAndWait {
+        return action;
+    }
+
+    let pid = ctrl.daemon_pid().unwrap_or(status.pid);
+    let endpoint = ctrl.daemon_endpoint();
+    match tokio::time::timeout(
+        Duration::from_millis(250),
+        ctrl.request_shutdown(true, false),
+    )
+    .await
+    {
+        Ok(Ok((true, _))) => {
+            drop(ctrl);
+            let inspector = broomie_platform::SysProcessBackend::new();
+            wait_for_daemon_exit(endpoint.as_ref(), pid, Some(&inspector), wait_timeout).await;
+            if let Some(ep) = endpoint.as_ref() {
+                remove_stale_socket_if_dead(ep);
+            }
+        }
+        Ok(Ok((false, reason))) => {
+            tracing::debug!(%reason, "ephemeral GUI daemon refused graceful quit shutdown");
+            return GuiDaemonQuitAction::KeepRunningActiveJobs;
+        }
+        Ok(Err(err)) => {
+            tracing::debug!(%err, "ephemeral GUI daemon shutdown RPC failed during quit");
+        }
+        Err(_) => {
+            tracing::debug!("ephemeral GUI daemon shutdown RPC timed out during quit");
+        }
+    }
+    GuiDaemonQuitAction::ShutdownAndWait
+}
+
 /// Force-stops any Broomie daemon listening on `endpoint`, cancelling active daemon jobs.
 pub async fn force_stop_running_daemon(
     endpoint: &DaemonEndpoint,
@@ -3269,6 +3396,7 @@ where
             expected_build_id: expected_build_id.to_string(),
             allow_local_fallback: false,
             spawner: None,
+            spawned_gui_daemon_pid: None,
         },
     ))
 }
@@ -3305,6 +3433,23 @@ async fn connect_or_spawn_with_policy(
     allow_local_fallback: bool,
     spawner: Option<SharedDaemonSpawner>,
 ) -> Result<DaemonCoreBackend, BroomieError> {
+    connect_or_spawn_with_policy_and_tracked_pid(
+        config,
+        expected_build_id,
+        allow_local_fallback,
+        spawner,
+        None,
+    )
+    .await
+}
+
+async fn connect_or_spawn_with_policy_and_tracked_pid(
+    config: DaemonClientConfig,
+    expected_build_id: &str,
+    allow_local_fallback: bool,
+    spawner: Option<SharedDaemonSpawner>,
+    spawned_gui_daemon_pid: Option<Arc<AtomicU32>>,
+) -> Result<DaemonCoreBackend, BroomieError> {
     let raw = connect_or_spawn_handshake(&config, expected_build_id, |ep| match &spawner {
         Some(sp) => sp(ep),
         None => default_spawn_daemon(&config, ep),
@@ -3317,6 +3462,7 @@ async fn connect_or_spawn_with_policy(
             expected_build_id: expected_build_id.to_string(),
             allow_local_fallback,
             spawner,
+            spawned_gui_daemon_pid,
         },
     ))
 }
@@ -3571,11 +3717,14 @@ async fn connect_or_fallback_impl(
     client_kind: ClientKind,
     allow_gui_daemon: bool,
 ) -> Result<Arc<dyn CoreBackend>, BroomieError> {
+    let allow_async_staging = matches!(client_kind, ClientKind::Gui | ClientKind::Tui);
     if standalone
         || env_flag_enabled(BROOMIE_NO_DAEMON_ENV)
         || env_flag_enabled(BROOMIE_DAEMON_CHILD_ENV)
     {
-        return Ok(Arc::new(RealCoreBackend::new()?));
+        return Ok(Arc::new(
+            RealCoreBackend::new()?.with_async_staging(allow_async_staging),
+        ));
     }
 
     let paths = StandardPaths::resolve()?;
@@ -3591,7 +3740,9 @@ async fn connect_or_fallback_impl(
                 %err,
                 "failed to resolve daemon endpoint; falling back to standalone backend"
             );
-            return Ok(Arc::new(RealCoreBackend::new_with_paths(paths)?));
+            return Ok(Arc::new(
+                RealCoreBackend::new_with_paths(paths)?.with_async_staging(allow_async_staging),
+            ));
         }
     };
 
@@ -3610,13 +3761,30 @@ async fn connect_or_fallback_impl(
         connect_timeout: Duration::from_secs(3),
     };
 
+    let spawned_gui_daemon_pid: Option<Arc<AtomicU32>> =
+        allow_gui_daemon.then(|| Arc::new(AtomicU32::new(0)));
     let spawner: SharedDaemonSpawner = if allow_gui_daemon {
         let current = startup_exe();
-        Arc::new(move |endpoint| spawn_detached_gui_daemon(&current, endpoint, idle_timeout_secs))
+        let tracked = spawned_gui_daemon_pid.clone();
+        Arc::new(move |endpoint| {
+            let pid = spawn_detached_gui_daemon_pid(&current, endpoint, idle_timeout_secs)?;
+            if let Some(ref cell) = tracked {
+                cell.store(pid, Ordering::Release);
+            }
+            Ok(())
+        })
     } else {
         make_default_spawner(&client_cfg)
     };
-    match connect_or_spawn_with_policy(client_cfg, build_id(), true, Some(spawner)).await {
+    match connect_or_spawn_with_policy_and_tracked_pid(
+        client_cfg,
+        build_id(),
+        true,
+        Some(spawner),
+        spawned_gui_daemon_pid,
+    )
+    .await
+    {
         Ok(backend) => Ok(Arc::new(backend)),
         Err(err) => {
             if matches!(err, BroomieError::DaemonBuildMismatch { .. }) {
@@ -3636,7 +3804,9 @@ async fn connect_or_fallback_impl(
                     "daemon unavailable; falling back to local standalone backend"
                 );
             }
-            Ok(Arc::new(RealCoreBackend::new_with_paths(paths)?))
+            Ok(Arc::new(
+                RealCoreBackend::new_with_paths(paths)?.with_async_staging(allow_async_staging),
+            ))
         }
     }
 }
@@ -3652,13 +3822,12 @@ pub async fn connect_or_fallback_with_paths(
 ) -> Result<Arc<dyn CoreBackend>, BroomieError> {
     let profile = PlatformProfile::detect();
     let cfg = BroomieConfig::load_or_default(&paths)?;
+    let allow_async_staging = matches!(client_kind, ClientKind::Gui | ClientKind::Tui);
     let make_local = || -> Result<Arc<dyn CoreBackend>, BroomieError> {
-        Ok(Arc::new(RealCoreBackend::with_context(
-            profile.clone(),
-            paths.clone(),
-            cfg.clone(),
-            None,
-        )?))
+        Ok(Arc::new(
+            RealCoreBackend::with_context(profile.clone(), paths.clone(), cfg.clone(), None)?
+                .with_async_staging(allow_async_staging),
+        ))
     };
 
     if standalone || no_daemon_env {
@@ -4034,5 +4203,161 @@ mod tests {
 
         assert_eq!(config_lock.read().expect("read").keep_latest_sdk_count, 19);
         assert_eq!(local.config().keep_latest_sdk_count, 19);
+    }
+
+    #[allow(clippy::expect_used)]
+    #[test]
+    fn gui_daemon_teardown_policy_only_stops_single_client_ephemeral_gui_child() {
+        let ephemeral_gui_child = DaemonStatusInfo {
+            pid: 4242,
+            binary_version: "1.3.0".to_string(),
+            build_id: "build-test".to_string(),
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            uptime_secs: 12,
+            persistent: false,
+            idle_timeout_secs: Some(300),
+            connected_clients: 1,
+            active_commands: 0,
+            active_jobs: 0,
+            total_jobs: 0,
+            sentinel_embedded: false,
+            socket_path: "/tmp/broomie-test/daemon.sock".to_string(),
+            warm_telemetry_ready: true,
+        };
+
+        assert_eq!(
+            evaluate_gui_daemon_teardown_policy(true, &ephemeral_gui_child),
+            GuiDaemonQuitAction::ShutdownAndWait
+        );
+        // External CLI/LaunchAgent daemon (not GUI child) must never be killed on GUI quit.
+        assert_eq!(
+            evaluate_gui_daemon_teardown_policy(false, &ephemeral_gui_child),
+            GuiDaemonQuitAction::KeepRunningNotGuiChild
+        );
+
+        let mut persistent_status = ephemeral_gui_child.clone();
+        persistent_status.persistent = true;
+        persistent_status.idle_timeout_secs = None;
+        assert_eq!(
+            evaluate_gui_daemon_teardown_policy(true, &persistent_status),
+            GuiDaemonQuitAction::KeepRunningPersistent
+        );
+
+        let mut sentinel_status = ephemeral_gui_child.clone();
+        sentinel_status.sentinel_embedded = true;
+        assert_eq!(
+            evaluate_gui_daemon_teardown_policy(true, &sentinel_status),
+            GuiDaemonQuitAction::KeepRunningEmbeddedSentinel
+        );
+
+        let mut multi_client_status = ephemeral_gui_child.clone();
+        multi_client_status.connected_clients = 2;
+        assert_eq!(
+            evaluate_gui_daemon_teardown_policy(true, &multi_client_status),
+            GuiDaemonQuitAction::KeepRunningOtherClients
+        );
+
+        let mut active_job_status = ephemeral_gui_child;
+        active_job_status.active_jobs = 1;
+        assert_eq!(
+            evaluate_gui_daemon_teardown_policy(true, &active_job_status),
+            GuiDaemonQuitAction::KeepRunningActiveJobs
+        );
+    }
+
+    #[allow(clippy::expect_used)]
+    #[tokio::test]
+    async fn shutdown_gui_managed_daemon_on_quit_executes_policy_cleanly() {
+        struct FakeDaemonCtrl {
+            gui_child: bool,
+            status: DaemonStatusInfo,
+            shutdown_calls: Arc<StdMutex<Vec<(bool, bool)>>>,
+        }
+
+        #[async_trait]
+        impl DaemonControl for FakeDaemonCtrl {
+            async fn daemon_status(&self) -> Result<DaemonStatusInfo, BroomieError> {
+                Ok(self.status.clone())
+            }
+            async fn list_background_jobs(&self) -> Result<Vec<BackgroundJobInfo>, BroomieError> {
+                Ok(Vec::new())
+            }
+            async fn submit_background_job(
+                &self,
+                _label: String,
+                _cmd: CoreCommand,
+            ) -> Result<BackgroundJobInfo, BroomieError> {
+                Err(BroomieError::Other("unused".to_string()))
+            }
+            async fn attach_background_job(
+                &self,
+                _job_id: String,
+                _events: mpsc::Sender<CoreEvent>,
+                _cancel: CancellationToken,
+            ) -> Result<BackgroundJobInfo, BroomieError> {
+                Err(BroomieError::Other("unused".to_string()))
+            }
+            async fn cancel_background_job(&self, _job_id: String) -> Result<bool, BroomieError> {
+                Ok(false)
+            }
+            async fn request_shutdown(
+                &self,
+                graceful: bool,
+                force: bool,
+            ) -> Result<(bool, String), BroomieError> {
+                self.shutdown_calls
+                    .lock()
+                    .expect("lock")
+                    .push((graceful, force));
+                Ok((true, "shutting down".to_string()))
+            }
+            fn daemon_pid(&self) -> Option<u32> {
+                Some(self.status.pid)
+            }
+            fn is_gui_managed_child(&self) -> bool {
+                self.gui_child
+            }
+        }
+
+        let base_status = DaemonStatusInfo {
+            pid: 0,
+            binary_version: "1.3.0".to_string(),
+            build_id: "b".to_string(),
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            uptime_secs: 5,
+            persistent: false,
+            idle_timeout_secs: Some(300),
+            connected_clients: 1,
+            active_commands: 0,
+            active_jobs: 0,
+            total_jobs: 0,
+            sentinel_embedded: false,
+            socket_path: String::new(),
+            warm_telemetry_ready: true,
+        };
+
+        let calls_keep = Arc::new(StdMutex::new(Vec::new()));
+        let external_ctrl: Arc<dyn DaemonControl> = Arc::new(FakeDaemonCtrl {
+            gui_child: false,
+            status: base_status.clone(),
+            shutdown_calls: Arc::clone(&calls_keep),
+        });
+        assert_eq!(
+            shutdown_gui_managed_daemon_on_quit(external_ctrl, Duration::from_millis(50)).await,
+            GuiDaemonQuitAction::KeepRunningNotGuiChild
+        );
+        assert!(calls_keep.lock().expect("lock").is_empty());
+
+        let calls_stop = Arc::new(StdMutex::new(Vec::new()));
+        let child_ctrl: Arc<dyn DaemonControl> = Arc::new(FakeDaemonCtrl {
+            gui_child: true,
+            status: base_status,
+            shutdown_calls: Arc::clone(&calls_stop),
+        });
+        assert_eq!(
+            shutdown_gui_managed_daemon_on_quit(child_ctrl, Duration::from_millis(50)).await,
+            GuiDaemonQuitAction::ShutdownAndWait
+        );
+        assert_eq!(*calls_stop.lock().expect("lock"), vec![(true, false)]);
     }
 }

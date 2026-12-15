@@ -49,7 +49,10 @@ pub use tools_optimize::{app_uninstall_item_preview, parse_virustotal_file_json}
 #[cfg(any(test, feature = "test-support"))]
 pub use v13::{is_lock_related_error_message, maybe_emit_failure_locks};
 
-pub(super) type MonitorReq = tokio::sync::oneshot::Sender<Result<ResourceSnapshot, BroomieError>>;
+pub(super) struct MonitorReq {
+    pub(super) lite: bool,
+    pub(super) reply: tokio::sync::oneshot::Sender<Result<ResourceSnapshot, BroomieError>>,
+}
 
 pub(super) struct CachedDiskScanMetrics {
     pub(super) root: PathBuf,
@@ -183,6 +186,7 @@ pub struct RealCoreBackend {
     pub(super) pre_mutation_runner:
         Option<Arc<dyn broomie_recovery::PreMutationCommandRunner + Send + Sync>>,
     pub(super) allow_live_host_hygiene_cli: bool,
+    pub(super) async_staging: bool,
     pub(super) guard: SafetyGuard,
     pub(super) daemon_endpoint_override: Option<DaemonEndpoint>,
     pub(super) probe_daemon_on_update: bool,
@@ -200,6 +204,7 @@ pub struct RealCoreBackend {
 impl Drop for RealCoreBackend {
     fn drop(&mut self) {
         self.shutdown_process_write_batcher();
+        crate::safety::flush_pending_staging_drains();
         v14::clear_all_unlocked_volumes(&self.unlocked_volumes);
     }
 }
@@ -328,6 +333,8 @@ impl RealCoreBackend {
         let mut backend = Self::with_context(profile, paths, config, storage)?;
         backend.storage_newer_schema_blocked = blocked;
         backend.probe_daemon_on_update = !no_daemon;
+        // Sweep orphaned `.broomie-staging-*` dirs ONLY on writable startup (never read-only MCP).
+        let _ = backend.guard.sweep_orphan_staging_dirs();
         Ok(backend)
     }
 
@@ -382,6 +389,7 @@ impl RealCoreBackend {
             timer_runner: Arc::new(OsTimerCommandRunner),
             pre_mutation_runner: None,
             allow_live_host_hygiene_cli,
+            async_staging: false,
             guard,
             daemon_endpoint_override: None,
             probe_daemon_on_update: false,
@@ -401,6 +409,12 @@ impl RealCoreBackend {
     pub fn with_daemon_endpoint(mut self, endpoint: DaemonEndpoint) -> Self {
         self.daemon_endpoint_override = Some(endpoint);
         self.probe_daemon_on_update = true;
+        self
+    }
+
+    /// Enables same-filesystem atomic rename-to-staging + background drain on interactive cleans.
+    pub fn with_async_staging(mut self, enabled: bool) -> Self {
+        self.async_staging = enabled;
         self
     }
 
@@ -654,6 +668,7 @@ const fn real_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::CleanItemsElevated { .. }
         | CoreCommand::RecordElevatedAudit { .. }
         | CoreCommand::SampleResources
+        | CoreCommand::SampleResourcesLite
         | CoreCommand::ScanAgents
         | CoreCommand::ReapAgents { .. }
         | CoreCommand::ScanDisk { .. }
@@ -849,6 +864,9 @@ const fn real_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::SignPolicyEnvelope(_)
         | CoreCommand::EvaluatePolicyEnvelopeDryRun { .. }
         | CoreCommand::RevokePolicyEnvelope { .. }
+        | CoreCommand::InspectProcessDetail { .. }
+        | CoreCommand::QuitProcess { .. }
+        | CoreCommand::ExportMonitorSnapshot { .. }
         | CoreCommand::ScanTrashAndAuditUndo
         | CoreCommand::RestoreTrashItems { .. }
         | CoreCommand::EmptyTrash { .. }
@@ -956,6 +974,7 @@ impl RealCoreBackend {
             } => self.cmd_record_elevated_audit(*item, outcome, error).await,
 
             CoreCommand::SampleResources => self.cmd_sample_resources(events).await,
+            CoreCommand::SampleResourcesLite => self.cmd_sample_resources_lite(events).await,
             CoreCommand::ScanAgents => self.cmd_scan_agents(events).await,
             CoreCommand::ReapAgents { action, dry_run } => {
                 self.cmd_reap_agents(action, dry_run, events).await
@@ -1966,6 +1985,16 @@ impl RealCoreBackend {
             }
             CoreCommand::RevokePolicyEnvelope { envelope_id } => {
                 self.cmd_revoke_policy_envelope(envelope_id, events).await
+            }
+            CoreCommand::InspectProcessDetail { pid } => {
+                self.cmd_inspect_process_detail(pid, events, cancel).await
+            }
+            CoreCommand::QuitProcess { pid, force } => {
+                self.cmd_quit_process(pid, force, events, cancel).await
+            }
+            CoreCommand::ExportMonitorSnapshot { path, format } => {
+                self.cmd_export_monitor_snapshot(path, format, events, cancel)
+                    .await
             }
 
             cmd @ (CoreCommand::ScanTrashAndAuditUndo

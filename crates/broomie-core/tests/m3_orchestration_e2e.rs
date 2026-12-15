@@ -761,6 +761,9 @@ async fn track_ab_commands_backup_health_vram_fit_and_two_tier_headless_quota_ti
         process_gpu_usage: Vec::new(),
         npu: None,
         notes: Vec::new(),
+        fans: Vec::new(),
+        thermal_throttle: broomie_monitor::ThermalThrottleState::Unknown,
+        fanless_hint: false,
     };
     let unified_report =
         assess_ai_models_vram_from_parts(&models, &apple_sensors, Some(16 * 1024 * 1024 * 1024));
@@ -783,10 +786,14 @@ async fn track_ab_commands_backup_health_vram_fit_and_two_tier_headless_quota_ti
             vram_used_bytes: None,
             vram_total_bytes: Some(128),
             temp_celsius: None,
+            ..Default::default()
         }],
         process_gpu_usage: Vec::new(),
         npu: None,
         notes: Vec::new(),
+        fans: Vec::new(),
+        thermal_throttle: broomie_monitor::ThermalThrottleState::Unknown,
+        fanless_hint: false,
     };
     let tiny_report = assess_ai_models_vram_from_parts(&models, &small_gpu_sensors, Some(256));
     assert_eq!(

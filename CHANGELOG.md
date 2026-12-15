@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0](https://github.com/era-oss/broomie/releases/tag/v1.4.0) - 2026-12-15
+
+### Added
+
+- **5-Group TUI Sync**: Align `broomie-tui` (`TabId::ALL.len() == 13` + `[L]`/`F9` `Logs`/`Jobs` overlay) with the Desktop GUI 5-group Sidebar IA (`Overview`, `Clean & Storage`, `Apps & Tune`, `Safety & Recovery`, `Monitor & AI`, `App & System`), adding dedicated `About` and `Update` views, responsive `80×24` rail collapse, and 7-language i18n parity.
+- **Empty Trash Quick-Action**: Add one-click `Empty Trash` across GUI and TUI (`Recovery` & cleaner contexts) with pre-flight item/size enumeration, protected-root `SafetyGuard` validation, and explicit confirmation modal.
+- **Docker & Containers Sub-Tab**: Add dedicated `Docker & Containers` views in GUI and TUI with multi-context runtime discovery (`docker`, `podman`, Apple `container`, `nerdctl`, `finch`), container/image/build-cache/network/volume breakdown, and strict named confirmation before deleting volumes.
+- **Unified 5-Tab System Monitor & Deep Sensors**: Align GUI and TUI System Monitor to 5 sub-tabs (`Overview`, `Processes`, `Hardware & Sensors`, `Network`, `Automation & Boot`), adding 900-sample `1m|5m|15m` multi-metric charts, Apple Silicon P/E core clusters, `MemoryComposition` breakdown, collapsible `ProcessTree`, `0.5s|1s|2s|5s` pause/cadence controls, on-demand Deep Process Inspector + guarded `Quit`/`Force Kill`, cooling fan RPM / `ThermalThrottleState` / `fanless_hint` probes, extended NVIDIA & AMD GPU telemetry, presets, and `JSON`/`Markdown` monitor snapshot export.
+
+### Performance
+
+- **4-Tier Dev Cleanup Engine**: Enforce `Permanent` deletion by default for dev cleanup (`--profile dev`, `broomie dev --clean`, `agent-storage --clean`) with explicit `--trash` opt-in, parallel safe directory unlinking, and non-blocking atomic staging drain.
+
+### Fixed
+
+- **macOS Quit & Reopen & Idle CPU**: Repair macOS GUI child daemon teardown / Dock reopen lifecycle and add state fingerprinting + view-scoped polling so idle GUI/daemon CPU stays under `1%`; clean up `README.md`.
+
 ## [1.3.0](https://github.com/era-oss/broomie/releases/tag/v1.3.0) - 2026-12-14
 
 ### Changed

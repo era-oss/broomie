@@ -239,6 +239,7 @@ impl CleanerModule for HomeProjectScanner {
         let active_service_dirs = collect_active_service_working_dirs(ctx.paths);
         let idle_threshold = ctx.idle_days_threshold;
         let include_recent = ctx.include_recent_projects;
+        let sweep_days_override = crate::registry::current_sweep_days_override();
         let progress_tx = ctx.progress_tx.clone();
         let cancel_bg = cancel.clone();
 
@@ -430,12 +431,15 @@ impl CleanerModule for HomeProjectScanner {
                         });
                     }
 
+                    let collect_sweep = !selected_by_default || sweep_days_override.is_some();
+                    let sweep_max_age_days =
+                        sweep_days_override.unwrap_or(DEFAULT_CARGO_SWEEP_MAX_AGE_DAYS);
                     let (size_bytes, file_count, sweep_items) = if art.is_rust_target {
                         let (sb, fc, sweep) = measure_target_and_sweep_items(
                             &art.project_dir,
                             &art.artifact_path,
-                            !selected_by_default,
-                            DEFAULT_CARGO_SWEEP_MAX_AGE_DAYS,
+                            collect_sweep,
+                            sweep_max_age_days,
                             &cancel_bg,
                         )?;
                         if sb > 0 || fc > 0 {
@@ -520,7 +524,7 @@ impl CleanerModule for HomeProjectScanner {
                         notes,
                     }];
 
-                    if art.is_rust_target && !selected_by_default {
+                    if art.is_rust_target && collect_sweep {
                         for mut sweep_item in sweep_items {
                             if is_excluded(&sweep_item.path, &excludes)
                                 || is_protected_cleaner_target(&sweep_item.path)
@@ -588,8 +592,7 @@ fn collect_project_artifacts(
     excludes: &[String],
     cancel: &CancellationToken,
 ) -> Result<Vec<DetectedArtifact>, CleanerError> {
-    // Never spin up a parallel jwalk pool if already executing inside a Rayon worker thread.
-    if rayon::current_thread_index().is_some() {
+    if crate::fs_util::in_jwalk_pool() {
         return collect_project_artifacts_with_parallelism(
             root,
             home,
@@ -599,17 +602,12 @@ fn collect_project_artifacts(
         );
     }
 
-    let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
-    let parallelism = match rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .thread_name(|idx| format!("broomie-projscan-{idx}"))
-        .build()
-    {
-        Ok(pool) => jwalk::Parallelism::RayonExistingPool {
-            pool: Arc::new(pool),
-            busy_timeout: Some(std::time::Duration::from_secs(5)),
+    let parallelism = match crate::fs_util::shared_jwalk_pool() {
+        Some(pool) => jwalk::Parallelism::RayonExistingPool {
+            pool: Arc::clone(pool),
+            busy_timeout: None,
         },
-        Err(_) => jwalk::Parallelism::Serial,
+        None => jwalk::Parallelism::Serial,
     };
 
     match collect_project_artifacts_with_parallelism(root, home, excludes, cancel, parallelism) {

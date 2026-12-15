@@ -2174,6 +2174,41 @@ async fn phase0_new_core_commands_and_cargo_sweep_parity() {
         "newly written incremental file must not be swept with 3650d threshold"
     );
 
+    // Zero-day threshold collects stale incremental artifacts in one pass alongside `dev.projects`
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    let zero_sweep_evs = dispatch(
+        &backend,
+        CoreCommand::ScanCleaners {
+            profile: ScanProfile::Dev,
+            filter: None,
+            idle_days_override: None,
+            include_recent_projects: true,
+            sweep_days: Some(0),
+        },
+    )
+    .await;
+    let zero_sweep_summary = zero_sweep_evs
+        .iter()
+        .find_map(|e| match e {
+            CoreEvent::ScanCompleted(s) => Some(s),
+            _ => None,
+        })
+        .expect("ScanCompleted zero sweep");
+    assert!(
+        zero_sweep_summary
+            .items
+            .iter()
+            .any(|i| i.cleaner_id == "dev.projects" && i.path == rust_proj.join("target")),
+        "expected dev.projects Rust target item"
+    );
+    assert!(
+        zero_sweep_summary
+            .items
+            .iter()
+            .any(|i| i.cleaner_id == "dev.rust.sweep" && i.path == inc_dir.join("old.bin")),
+        "sweep_days=0 must emit dev.rust.sweep item in single pass"
+    );
+
     // MockCoreBackend parity for all new commands
     let mock = MockCoreBackend::new();
     assert!(matches!(

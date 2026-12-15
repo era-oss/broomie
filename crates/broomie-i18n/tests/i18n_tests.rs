@@ -484,15 +484,23 @@ fn v0_10_0_five_group_sidebar_and_tui_consolidation_keys_present_in_both_languag
         "ui_mode.power",
         "ui_mode.standard_desc",
         "ui_mode.power_desc",
-        "tab.dupes",
-        "tab.short.dupes",
+        "tab.short.apps",
+        "tab.short.optimize",
+        "tab.short.settings",
+        "tab.short.update",
+        "tab.short.about",
         "tab.short.recovery",
-        "tab.apps_upgrades",
-        "tab.short.apps_upgrades",
-        "tab.system_settings",
-        "tab.short.system_settings",
         "tab.logs_jobs",
         "tab.short.logs_jobs",
+        "palette.tab_apps",
+        "palette.tab_optimize",
+        "palette.tab_recovery",
+        "palette.tab_settings",
+        "palette.tab_about",
+        "help.tab_apps",
+        "help.tab_optimize",
+        "help.tab_settings",
+        "help.tab_about",
         "overlay.logs_jobs.title",
         "overlay.logs_jobs.hint",
         "hud.open_logs_jobs",
@@ -1335,7 +1343,7 @@ fn v1_0_1_sync_and_parity_keys_present_in_both_languages() {
         // TUI parity sync (Waves 1, 2 & 3)
         "tui.ui_mode.badge_std",
         "tui.ui_mode.badge_pwr",
-        "tui.recovery.unlock_power_hint",
+        "recovery.unlock_power_btn",
         "tui.recovery.virtual_tree_badge",
         "tui.recovery.flat_list_badge",
         "tui.update.restart_pill",
@@ -2446,4 +2454,88 @@ fn five_group_sidebar_about_and_view_polish_keys_across_all_7_languages() {
     );
     assert!(tr(Language::En, "gui.shortcuts.hub_switch").contains("1..9"));
     assert!(tr(Language::Vi, "gui.shortcuts.hub_switch").contains("1..9"));
+}
+
+#[test]
+fn docker_containers_7lang_parity_and_placeholders() {
+    let keys = [
+        "docker.title",
+        "docker.empty_title",
+        "docker.empty_desc",
+        "docker.scan_btn",
+        "docker.runtime_filter",
+        "docker.runtime_all",
+        "docker.tier1_title",
+        "docker.tier1_desc",
+        "docker.tier2_title",
+        "docker.tier2_desc",
+        "docker.tier3_title",
+        "docker.tier3_desc",
+        "docker.badge_safe",
+        "docker.badge_moderate",
+        "docker.badge_danger",
+        "docker.badge_preserves_volumes",
+        "docker.badge_agent_sandbox",
+        "docker.unused_volumes_hdr",
+        "docker.unused_volumes_more",
+        "docker.select_safe",
+        "docker.select_all_safe_mod",
+        "docker.mode_cli_prune",
+        "docker.vm_card_title",
+        "docker.vm_card_summary",
+        "docker.vm_card_empty",
+        "docker.vm_card_link",
+        "docker.modal_cli_bypass_trash",
+        "docker.modal_commands_hdr",
+        "docker.modal_volume_danger_title",
+        "docker.modal_volume_danger_banner",
+        "docker.modal_volume_list_hdr",
+        "docker.modal_volume_unverified_warn",
+        "docker.tui_countdown_wait",
+        "docker.tui_countdown_ready",
+        "docker.tui_volume_ack_checkbox",
+        "docker.tui_mode_dry_run",
+        "docker.tui_mode_cli_prune",
+    ];
+    let langs = [
+        Language::En,
+        Language::Vi,
+        Language::Ja,
+        Language::ZhCn,
+        Language::De,
+        Language::Fr,
+        Language::Es,
+    ];
+    let all: HashSet<&str> = ALL_KEYS.iter().copied().collect();
+    for key in keys {
+        assert!(all.contains(key), "missing key: {key}");
+        for lang in langs {
+            let val = tr(lang, key);
+            assert!(
+                !val.trim().is_empty(),
+                "empty translation {key} in {lang:?}"
+            );
+        }
+    }
+    assert!(tr_fmt(Language::En, "docker.tui_countdown_wait", &[("secs", "4")]).contains('4'));
+    assert!(
+        tr_fmt(
+            Language::Vi,
+            "docker.unused_volumes_more",
+            &[("count", "3")]
+        )
+        .contains('3')
+    );
+    assert!(
+        tr_fmt(
+            Language::Ja,
+            "docker.vm_card_summary",
+            &[
+                ("count", "2"),
+                ("physical", "4 GiB"),
+                ("apparent", "16 GiB")
+            ]
+        )
+        .contains("4 GiB")
+    );
 }

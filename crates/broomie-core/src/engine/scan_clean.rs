@@ -3,9 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use broomie_analyzer::find_empty_and_broken;
-use broomie_cleaners::dev::docker::{
-    DOCKER_SYSTEM_PRUNE_ID, PODMAN_SYSTEM_PRUNE_ID, conflicting_prune_item_ids,
-};
+use broomie_cleaners::dev::docker::{conflicting_prune_ids_for, is_docker_system_prune_item};
 use broomie_cleaners::fs_util::{is_excluded, measure_path};
 use broomie_cleaners::privacy::{
     inspect_file_metadata, scan_os_activity_traces, scrub_file_metadata,
@@ -100,6 +98,26 @@ impl RealCoreBackend {
         events: &mpsc::Sender<CoreEvent>,
         cancel: &CancellationToken,
     ) -> Result<CleanSummary, BroomieError> {
+        self.run_clean_with_progress_and_staging(
+            items,
+            mode,
+            allow_active,
+            self.async_staging,
+            events,
+            cancel,
+        )
+        .await
+    }
+
+    pub(super) async fn run_clean_with_progress_and_staging(
+        &self,
+        items: Vec<CleanItem>,
+        mode: DeletionMode,
+        allow_active: bool,
+        interactive_staging: bool,
+        events: &mpsc::Sender<CoreEvent>,
+        cancel: &CancellationToken,
+    ) -> Result<CleanSummary, BroomieError> {
         let guard = self.guard.clone();
         let pre_mutation_guard = self.pre_mutation_guard();
         let inspector = self.inspector.clone();
@@ -107,11 +125,20 @@ impl RealCoreBackend {
         let cancel_bg = cancel.clone();
         let progress_tx = super::CoalescingProgressSender::spawn(events.clone());
         let progress_handle = progress_tx.handle();
+        let staging = if mode == DeletionMode::Permanent
+            && (self.async_staging || interactive_staging)
+            && std::env::var_os("CI").is_none()
+            && std::env::var_os("GITHUB_ACTIONS").is_none()
+        {
+            crate::safety::StagingPolicy::AsyncIfEligible { item_bytes_hint: 0 }
+        } else {
+            crate::safety::StagingPolicy::SyncOnly
+        };
 
         let res = tokio::task::spawn_blocking(move || {
             let plan = PreMutationPlan::for_clean_items(&items, mode);
             let snap_outcome = pre_mutation_guard.protect(&plan)?;
-            guard.execute_clean_with_progress_and_snapshot(
+            guard.execute_clean_with_progress_and_staging(
                 &items,
                 mode,
                 allow_active,
@@ -126,6 +153,7 @@ impl RealCoreBackend {
                     });
                 }),
                 snap_outcome.snapshot_ref_json.as_deref(),
+                staging,
             )
         })
         .await
@@ -182,7 +210,7 @@ impl RealCoreBackend {
                 progress_tx: Some(prog_tx),
             };
             self.registry
-                .scan_all(&ctx, &effective_filter, &cancel)
+                .scan_all_with_sweep_days(&ctx, &effective_filter, sweep_days, &cancel)
                 .await?
         };
 
@@ -191,8 +219,39 @@ impl RealCoreBackend {
         }
 
         if let Some(max_age_days) = sweep_days {
-            let rust_roots = collect_rust_roots_with_active_pids(&items);
-            items.retain(|i| i.cleaner_id != "dev.rust.sweep");
+            // `HomeProjectScanner` (`dev.projects`) already walked each discovered Rust project's
+            // `target/` once with `max_age_days` when `sweep_days` was forwarded above; only run
+            // `cargo_sweep_items_for_target` on any Rust roots discovered outside `dev.projects`.
+            let already_swept_roots: HashSet<PathBuf> = items
+                .iter()
+                .filter(|item| {
+                    item.cleaner_id == "dev.projects"
+                        && item.category == CleanerCategory::DevProject
+                        && item.path.file_name().and_then(|n| n.to_str()) == Some("target")
+                })
+                .filter_map(|item| {
+                    item.path
+                        .parent()
+                        .filter(|root| root.join("Cargo.toml").is_file())
+                        .map(Path::to_path_buf)
+                })
+                .collect();
+
+            let mut rust_roots = collect_rust_roots_with_active_pids(&items);
+            rust_roots.retain(|(root, _)| !already_swept_roots.contains(root));
+            items.retain(|i| {
+                if i.cleaner_id != "dev.rust.sweep" {
+                    return true;
+                }
+                let from_already_swept = i
+                    .allowed_root
+                    .as_ref()
+                    .and_then(|target| target.parent())
+                    .is_some_and(|root| already_swept_roots.contains(root));
+                from_already_swept
+                    && !self.guard.is_protected_path(&i.path)
+                    && !is_excluded(&i.path, &effective_excludes)
+            });
             if !rust_roots.is_empty() {
                 let guard = self.guard.clone();
                 let excludes = effective_excludes.clone();
@@ -265,10 +324,37 @@ impl RealCoreBackend {
         events: mpsc::Sender<CoreEvent>,
         cancel: CancellationToken,
     ) -> Result<(), BroomieError> {
+        self.cmd_clean_items_with_staging(
+            items,
+            mode,
+            allow_active,
+            self.async_staging,
+            events,
+            cancel,
+        )
+        .await
+    }
+
+    pub(crate) async fn cmd_clean_items_with_staging(
+        &self,
+        items: Vec<CleanItem>,
+        mode: DeletionMode,
+        allow_active: bool,
+        interactive_staging: bool,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
         let item_paths: Vec<PathBuf> = items.iter().map(|i| i.path.clone()).collect();
         let helper_opt_in = self.read_config().helper_opt_in_enabled;
         let summary = match self
-            .run_clean_with_progress(items, mode, allow_active, &events, &cancel)
+            .run_clean_with_progress_and_staging(
+                items,
+                mode,
+                allow_active,
+                interactive_staging,
+                &events,
+                &cancel,
+            )
             .await
         {
             Ok(summary) => summary,
@@ -1929,10 +2015,10 @@ fn validate_git_optimize_root(
 }
 
 pub(crate) fn compute_scan_totals(items: &[CleanItem]) -> (u64, u64) {
-    let mut covered_ids: HashSet<&str> = HashSet::new();
-    for full_id in [DOCKER_SYSTEM_PRUNE_ID, PODMAN_SYSTEM_PRUNE_ID] {
-        if items.iter().any(|i| i.id == full_id) {
-            for &id in conflicting_prune_item_ids(full_id) {
+    let mut covered_ids: HashSet<String> = HashSet::new();
+    for item in items {
+        if is_docker_system_prune_item(&item.id) {
+            for id in conflicting_prune_ids_for(&item.id) {
                 covered_ids.insert(id);
             }
         }

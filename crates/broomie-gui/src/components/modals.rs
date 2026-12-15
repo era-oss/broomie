@@ -1,6 +1,10 @@
 //! Global overlay modals: ConfirmModal, ElevationModal, CommandPalette, BackgroundJobsDrawer,
 //! and Linux in-window PopupMenu / FieldMenu fallbacks.
 
+use broomie_core::cleaners::dev::docker::{
+    classify_agent_sandbox_tag, clean_item_is_volume_prune, extract_docker_runtime_label,
+    extract_unused_volumes_from_clean_items,
+};
 use broomie_core::cleaners::{GitRepoOptimizePreset, plan_git_repo_optimize_commands};
 use broomie_core::platform::{OsKind, PrivilegeLevel};
 use broomie_core::{
@@ -173,23 +177,33 @@ fn mount_confirm_modal<S: GuiHost>(
         col().w_full().min_w(0.0).gap(12.0)
     };
 
-    let is_dev_caches_permanent = matches!(
+    let has_volume_prune_danger = matches!(
         &modal.action,
-        GuiConfirmAction::CleanItems {
-            section: GuiSection::DevCaches,
-            mode: DeletionMode::Permanent,
-            ..
-        }
-    ) || matches!(
-        &modal.action,
-        GuiConfirmAction::RunHygieneProfile { .. } if modal.mode == Some(DeletionMode::Permanent)
+        GuiConfirmAction::CleanItems { items, mode, .. }
+            if *mode != DeletionMode::DryRun && items.iter().any(clean_item_is_volume_prune)
     );
-    let show_destructive_mode_banner = (!is_dev_caches_permanent
-        && modal.is_danger
-        && matches!(
-            modal.mode,
-            Some(DeletionMode::Permanent | DeletionMode::Shred)
-        ))
+    let is_dev_caches_permanent = !has_volume_prune_danger
+        && (matches!(
+            &modal.action,
+            GuiConfirmAction::CleanItems {
+                section: GuiSection::DevCaches,
+                mode: DeletionMode::Permanent,
+                ..
+            }
+        ) || matches!(
+            &modal.action,
+            GuiConfirmAction::RunHygieneProfile { .. } if modal.mode == Some(DeletionMode::Permanent)
+        ));
+    let is_empty_trash_dry_run = matches!(modal.action, GuiConfirmAction::EmptyTrash)
+        && modal.mode == Some(DeletionMode::DryRun);
+    let show_destructive_mode_banner = has_volume_prune_danger
+        || (!is_dev_caches_permanent
+            && !is_empty_trash_dry_run
+            && modal.is_danger
+            && matches!(
+                modal.mode,
+                Some(DeletionMode::Permanent | DeletionMode::Shred)
+            ))
         || (modal.is_danger
             && modal.mode.is_none()
             && matches!(
@@ -201,7 +215,9 @@ fn mount_confirm_modal<S: GuiHost>(
                     | GuiConfirmAction::EmptyTrash
             ));
     if show_destructive_mode_banner {
-        let warning_key = if matches!(modal.action, GuiConfirmAction::EmptyTrash) {
+        let warning_key = if has_volume_prune_danger {
+            "docker.modal_volume_danger_banner"
+        } else if matches!(modal.action, GuiConfirmAction::EmptyTrash) {
             "recovery.trash.empty_danger_warning"
         } else if modal.mode == Some(DeletionMode::Shred) {
             "delete_mode.shred_warning"
@@ -220,6 +236,24 @@ fn mount_confirm_modal<S: GuiHost>(
                     text(tr(lang, warning_key))
                         .font(k.ty.ui_medium)
                         .color(k.c.danger.fg)
+                        .wrap()
+                        .w_full(),
+                ),
+        );
+    } else if is_empty_trash_dry_run {
+        content = content.child(
+            row()
+                .key("confirm-empty-trash-dry-run-note")
+                .w_full()
+                .padding(10.0)
+                .gap(8.0)
+                .radius(k.radius.sm)
+                .fill(k.c.info.bg)
+                .border(1.0, k.c.info.border)
+                .child(
+                    text(tr(lang, "recovery.trash.empty_dry_run_note"))
+                        .font(k.ty.ui_medium)
+                        .color(k.c.info.fg)
                         .wrap()
                         .w_full(),
                 ),
@@ -1224,14 +1258,67 @@ fn mount_confirm_modal<S: GuiHost>(
     } = &modal.action
         && !items.is_empty()
     {
+        let has_docker_items = items
+            .iter()
+            .any(|i| i.cleaner_id == "dev.docker" || i.id.starts_with("dev.docker:"));
+        if has_docker_items {
+            let mut runtime_badges: Vec<String> = Vec::new();
+            for item in items
+                .iter()
+                .filter(|i| i.cleaner_id == "dev.docker" || i.id.starts_with("dev.docker:"))
+            {
+                let rt = extract_docker_runtime_label(item);
+                if !runtime_badges.contains(&rt) {
+                    runtime_badges.push(rt);
+                }
+            }
+            if !runtime_badges.is_empty() {
+                let mut rt_strip = row()
+                    .key("confirm-docker-runtime-badges")
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .center_y()
+                    .flex_wrap();
+                for rt in runtime_badges {
+                    rt_strip = rt_strip.child(neutral_badge(theme, rt));
+                }
+                content = content.child(rt_strip);
+            }
+            content = content.child(
+                text(tr(lang, "docker.modal_commands_hdr"))
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_muted),
+            );
+        }
+
         let mut list = col().w_full().min_w(0.0).gap(6.0);
         for (idx, item) in items.iter().take(40).enumerate() {
+            let is_docker_item =
+                item.cleaner_id == "dev.docker" || item.id.starts_with("dev.docker:");
             let detail = match &item.method {
                 broomie_core::cleaners::CleanMethod::CliCommand { program, args } => {
                     format!("$ {program} {}", args.join(" "))
                 }
                 _ => item.path.display().to_string(),
             };
+            let mut item_hdr = row().w_full().min_w(0.0).gap(8.0).center_y();
+            if is_docker_item {
+                item_hdr = item_hdr.child(neutral_badge(theme, extract_docker_runtime_label(item)));
+            }
+            item_hdr = item_hdr
+                .child(
+                    text(&item.label)
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base)
+                        .wrap()
+                        .grow(1.0),
+                )
+                .child(
+                    text(format_bytes_localized(lang, item.size_bytes))
+                        .font(k.ty.mono)
+                        .color(k.c.text_accent),
+                );
             list = list.child(
                 col()
                     .key(format!("confirm-dev-item-{idx}"))
@@ -1241,25 +1328,7 @@ fn mount_confirm_modal<S: GuiHost>(
                     .gap(2.0)
                     .radius(k.radius.xs)
                     .fill(k.c.layer_01)
-                    .child(
-                        row()
-                            .w_full()
-                            .min_w(0.0)
-                            .gap(8.0)
-                            .center_y()
-                            .child(
-                                text(&item.label)
-                                    .font(k.ty.small_medium)
-                                    .color(k.c.text_base)
-                                    .wrap()
-                                    .grow(1.0),
-                            )
-                            .child(
-                                text(format_bytes_localized(lang, item.size_bytes))
-                                    .font(k.ty.mono)
-                                    .color(k.c.text_accent),
-                            ),
-                    )
+                    .child(item_hdr)
                     .child(
                         text(detail)
                             .font(k.ty.mono)
@@ -1307,6 +1376,102 @@ fn mount_confirm_modal<S: GuiHost>(
                         .scroll_bar_styled(modal_scroll_style(k)),
                 ),
         );
+
+        if items.iter().any(clean_item_is_volume_prune) {
+            let (unused_vols, details_known) = extract_unused_volumes_from_clean_items(
+                items,
+                state.dev_infra.as_ref().map(|d| &d.containers),
+            );
+            if !unused_vols.is_empty() {
+                let mut vol_list = col().w_full().min_w(0.0).gap(4.0);
+                for (v_idx, vol) in unused_vols.iter().enumerate() {
+                    let rt_badge = vol
+                        .runtime_label
+                        .clone()
+                        .unwrap_or_else(|| "Docker".to_string());
+                    let is_sandbox = classify_agent_sandbox_tag(&vol.name).is_some();
+                    let mut vrow = row()
+                        .key(format!("confirm-docker-vol-{v_idx}"))
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .center_y()
+                        .child(neutral_badge(theme, rt_badge))
+                        .child(
+                            text(format!("{} ({})", vol.name, vol.driver))
+                                .font(k.ty.mono)
+                                .color(k.c.text_base)
+                                .wrap()
+                                .grow(1.0),
+                        );
+                    if is_sandbox {
+                        vrow = vrow.child(status_pill(
+                            theme,
+                            tr(lang, "docker.badge_agent_sandbox"),
+                            k.c.warning.fg,
+                            k.c.warning.bg,
+                            k.c.warning.border,
+                        ));
+                    }
+                    vrow = vrow.child(
+                        text(format_bytes_localized(lang, vol.size_bytes))
+                            .font(k.ty.mono)
+                            .color(k.c.danger.fg),
+                    );
+                    vol_list = vol_list.child(vrow);
+                }
+                content = content.child(
+                    col()
+                        .key("confirm-docker-unused-volumes-card")
+                        .w_full()
+                        .min_w(0.0)
+                        .shrink()
+                        .min_h(0.0)
+                        .padding(8.0)
+                        .gap(6.0)
+                        .radius(k.radius.sm)
+                        .fill(k.c.danger.bg)
+                        .border(1.0, k.c.danger.border)
+                        .child(
+                            text(tr(lang, "docker.modal_volume_list_hdr"))
+                                .font(k.ty.small_medium)
+                                .color(k.c.danger.fg),
+                        )
+                        .child(
+                            col()
+                                .key("confirm-docker-unused-volumes-list")
+                                .w_full()
+                                .min_w(0.0)
+                                .shrink()
+                                .min_h(0.0)
+                                .max_h(140.0)
+                                .pr(12.0)
+                                .scroll(ScrollSpec {
+                                    stick_bottom: false,
+                                })
+                                .child(vol_list)
+                                .scroll_bar_styled(modal_scroll_style(k)),
+                        ),
+                );
+            } else if !details_known || unused_vols.is_empty() {
+                content = content.child(
+                    row()
+                        .key("confirm-docker-volume-unverified-warn")
+                        .w_full()
+                        .padding(8.0)
+                        .radius(k.radius.sm)
+                        .fill(k.c.danger.bg)
+                        .border(1.0, k.c.danger.border)
+                        .child(
+                            text(tr(lang, "docker.modal_volume_unverified_warn"))
+                                .font(k.ty.small_medium)
+                                .color(k.c.danger.fg)
+                                .wrap()
+                                .w_full(),
+                        ),
+                );
+            }
+        }
     }
 
     if let Some(diff) = modal.dry_run_diff_preview() {
@@ -1635,16 +1800,33 @@ fn mount_confirm_modal<S: GuiHost>(
                         if !r.is_ready_for(items) || r.all_hard_blocked(items)
                 )
         });
+    let empty_trash_blocked = matches!(modal.action, GuiConfirmAction::EmptyTrash)
+        && (state.recovery_trash_scanning
+            || (modal.mode != Some(DeletionMode::DryRun)
+                && state.recovery.loaded_once
+                && !state.recovery_trash_reload_needed
+                && modal.item_count == 0
+                && modal.total_bytes == 0
+                && state.post_clean_trash_pending_bytes == 0
+                && state.recovery.trash_permission_notices.is_empty()));
     let can_execute = (!modal.requires_checkbox || modal.danger_acknowledged)
         && !uninstall_blocked_by_scan
         && !normal_update_blocked
-        && !basket_blocked;
+        && !basket_blocked
+        && !empty_trash_blocked;
     let exec_label = if is_uninstall_review {
         tr(lang, "gui.apps.uninstall_confirm_btn")
     } else if matches!(modal.action, GuiConfirmAction::CloseLocksAndRetry { .. }) {
         tr(lang, "locks.modal_confirm_btn")
     } else if matches!(modal.action, GuiConfirmAction::EmptyTrash) {
-        tr(lang, "recovery.trash.empty_btn_danger")
+        tr(
+            lang,
+            if modal.mode == Some(DeletionMode::DryRun) {
+                "recovery.trash.empty_dry_run_btn"
+            } else {
+                "recovery.trash.empty_btn_danger"
+            },
+        )
     } else if update_force {
         tr(lang, "update.force_btn")
     } else if update_modal {

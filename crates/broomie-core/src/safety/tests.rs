@@ -2236,3 +2236,640 @@ fn trash_permission_denied_unknown_error_is_classified_with_guidance() {
         "expected actionable permission guidance, got: {formatted}"
     );
 }
+
+fn make_file_clean_item(id: &str, path: PathBuf, allowed_root: PathBuf, size: u64) -> CleanItem {
+    CleanItem {
+        id: id.to_string(),
+        cleaner_id: "test.parallel".to_string(),
+        label: id.to_string(),
+        path,
+        allowed_root: Some(allowed_root),
+        size_bytes: size,
+        file_count: 1,
+        category: CleanerCategory::DevProject,
+        risk: RiskLevel::Safe,
+        method: CleanMethod::FileDelete,
+        selected_by_default: true,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
+        notes: None,
+    }
+}
+
+#[test]
+fn parallel_unlink_cleans_large_node_modules_and_target_trees_and_reports_progress() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let proj_a = home.join("projects/app_a");
+    let node_modules = proj_a.join("node_modules");
+    let proj_b = home.join("projects/app_b");
+    let rust_target = proj_b.join("target");
+    std::fs::create_dir_all(&node_modules).expect("mkdir node_modules");
+    std::fs::create_dir_all(&rust_target).expect("mkdir target");
+
+    let mut total_files = 0u64;
+    for dir_idx in 0..12usize {
+        let pkg_dir = node_modules.join(format!("pkg-{dir_idx}/dist/sub"));
+        std::fs::create_dir_all(&pkg_dir).expect("mkdir pkg");
+        for f_idx in 0..10usize {
+            let p = pkg_dir.join(format!("file-{f_idx}.js"));
+            std::fs::write(&p, b"export const x = 1;\n").expect("write js");
+            if f_idx == 0 {
+                let mut perms = std::fs::metadata(&p).expect("meta").permissions();
+                perms.set_readonly(true);
+                std::fs::set_permissions(&p, perms).expect("set readonly");
+            }
+            total_files += 1;
+        }
+    }
+    for dir_idx in 0..8usize {
+        let obj_dir = rust_target.join(format!("debug/deps/crate_{dir_idx}"));
+        std::fs::create_dir_all(&obj_dir).expect("mkdir deps");
+        for f_idx in 0..12usize {
+            std::fs::write(obj_dir.join(format!("obj_{f_idx}.rlib")), vec![7u8; 64])
+                .expect("write rlib");
+            total_files += 1;
+        }
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("file-1.js", node_modules.join("pkg-0/dist/sub/link.js"))
+            .expect("safe relative symlink inside node_modules");
+    }
+    assert!(total_files > 200);
+
+    let paths = StandardPaths::for_home(home);
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let inspector = MockProcessBackend::default();
+    let cancel = CancellationToken::new();
+    let seen_progress = std::sync::Mutex::new(Vec::<(usize, usize, u64)>::new());
+
+    let items = vec![
+        make_file_clean_item("nm", node_modules.clone(), proj_a, 10_000),
+        make_file_clean_item("tgt", rust_target.clone(), proj_b, 20_000),
+    ];
+    let summary = guard
+        .execute_clean_with_progress_and_staging(
+            &items,
+            DeletionMode::Permanent,
+            false,
+            &inspector,
+            None,
+            &cancel,
+            Some(&|done, total, freed| {
+                seen_progress
+                    .lock()
+                    .expect("lock progress")
+                    .push((done, total, freed));
+            }),
+            None,
+            StagingPolicy::SyncOnly,
+        )
+        .expect("parallel permanent clean");
+
+    assert_eq!(summary.succeeded_count, 2);
+    assert_eq!(summary.failed_count, 0);
+    assert_eq!(summary.freed_bytes, 30_000);
+    assert!(!node_modules.exists());
+    assert!(!rust_target.exists());
+    let progress = seen_progress.into_inner().expect("progress vec");
+    assert_eq!(progress.len(), 2);
+    assert_eq!(progress[0].0, 1);
+    assert_eq!(progress[1], (2, 2, 30_000));
+    let log = std::fs::read_to_string(paths.state_dir.join("operations.log")).expect("ops log");
+    assert!(log.contains("node_modules"));
+    assert!(log.contains("target"));
+}
+
+#[cfg(unix)]
+#[test]
+fn parallel_unlink_blocks_protected_symlink_and_git_under_concurrency() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let ssh_dir = home.join(".ssh");
+    let ssh_key = ssh_dir.join("id_ed25519");
+    std::fs::create_dir_all(&ssh_dir).expect("mkdir .ssh");
+    std::fs::write(&ssh_key, b"PRIVATE-KEY").expect("write ssh key");
+
+    let safe_cache = home.join(".cache/safe_parallel_sibling");
+    std::fs::create_dir_all(safe_cache.join("a")).expect("mkdir safe_a");
+    std::fs::create_dir_all(safe_cache.join("b")).expect("mkdir safe_b");
+    std::fs::write(safe_cache.join("a/ok.bin"), b"ok").expect("write safe");
+
+    let unsafe_dir = home.join(".cache/unsafe_symlink_trap");
+    std::fs::create_dir_all(unsafe_dir.join("sub1")).expect("mkdir sub1");
+    std::fs::create_dir_all(unsafe_dir.join("sub2")).expect("mkdir sub2");
+    std::fs::write(unsafe_dir.join("sub1/victim.bin"), b"stay").expect("write victim");
+    std::os::unix::fs::symlink(&ssh_key, unsafe_dir.join("sub2/escape"))
+        .expect("symlink to protected .ssh");
+
+    let git_trap = home.join("projects/git_marker_trap");
+    std::fs::create_dir_all(git_trap.join("nested/.git")).expect("mkdir .git");
+    std::fs::write(git_trap.join("nested/.git/HEAD"), b"ref: refs/heads/main\n")
+        .expect("write HEAD");
+
+    let paths = StandardPaths::for_home(home.clone());
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let inspector = MockProcessBackend::default();
+    let cancel = CancellationToken::new();
+
+    let items = vec![
+        make_file_clean_item("safe", safe_cache.clone(), home.join(".cache"), 64),
+        make_file_clean_item("unsafe_sym", unsafe_dir.clone(), home.join(".cache"), 64),
+        make_file_clean_item("unsafe_git", git_trap.clone(), home.join("projects"), 64),
+    ];
+    let summary = guard
+        .execute_clean_with_progress_and_staging(
+            &items,
+            DeletionMode::Permanent,
+            false,
+            &inspector,
+            None,
+            &cancel,
+            None,
+            None,
+            StagingPolicy::SyncOnly,
+        )
+        .expect("mixed batch summarizes safe success + failed traps");
+
+    assert_eq!(summary.succeeded_count, 1);
+    assert_eq!(summary.failed_count, 2);
+    assert!(!safe_cache.exists());
+    assert!(unsafe_dir.join("sub1/victim.bin").exists());
+    assert!(git_trap.join("nested/.git/HEAD").exists());
+    assert!(ssh_key.exists());
+}
+
+#[test]
+fn atomic_staging_async_drain_exdev_fallback_and_orphan_sweep() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let target_async = home.join("projects/fast_app/node_modules");
+    std::fs::create_dir_all(target_async.join("pkg/sub")).expect("mkdir async");
+    for i in 0..32usize {
+        std::fs::write(target_async.join(format!("pkg/sub/f{i}.js")), vec![1u8; 32])
+            .expect("write js");
+    }
+
+    let paths = StandardPaths::for_home(home.clone());
+    std::fs::create_dir_all(&paths.state_dir).expect("mkdir state_dir");
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let inspector = MockProcessBackend::default();
+    let cancel = CancellationToken::new();
+
+    // 1. Same-FS atomic rename-to-staging returns immediately with target gone, and background
+    //    drain finishes cleanly on flush.
+    let item_async = make_file_clean_item(
+        "async",
+        target_async.clone(),
+        home.join("projects/fast_app"),
+        1024,
+    );
+    let summary_async = guard
+        .execute_clean_with_progress_and_staging(
+            &[item_async],
+            DeletionMode::Permanent,
+            false,
+            &inspector,
+            None,
+            &cancel,
+            None,
+            None,
+            StagingPolicy::AsyncIfEligible {
+                item_bytes_hint: 1024,
+            },
+        )
+        .expect("async staged clean");
+    assert_eq!(summary_async.succeeded_count, 1);
+    assert!(
+        !target_async.exists(),
+        "original directory must disappear immediately after atomic rename-to-staging"
+    );
+    flush_pending_staging_drains();
+    let leftover_staging: Vec<_> = std::fs::read_dir(&paths.state_dir)
+        .expect("read state_dir")
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(STAGING_DIR_PREFIX)
+        })
+        .collect();
+    assert!(
+        leftover_staging.is_empty(),
+        "staging directories must be empty/removed after background drain flush: {leftover_staging:?}"
+    );
+
+    // 2. EXDEV / fallback simulation seamlessly drains synchronously via direct parallel unlink.
+    let target_exdev = home.join("projects/exdev_app/node_modules");
+    std::fs::create_dir_all(target_exdev.join("sub")).expect("mkdir exdev");
+    std::fs::write(target_exdev.join("sub/mod.js"), b"fallback").expect("write exdev");
+    let guard_exdev = guard.clone().with_test_force_staging_exdev(true);
+    let item_exdev = make_file_clean_item(
+        "exdev",
+        target_exdev.clone(),
+        home.join("projects/exdev_app"),
+        64,
+    );
+    let summary_exdev = guard_exdev
+        .execute_clean_with_progress_and_staging(
+            &[item_exdev],
+            DeletionMode::Permanent,
+            false,
+            &inspector,
+            None,
+            &cancel,
+            None,
+            None,
+            StagingPolicy::AsyncIfEligible {
+                item_bytes_hint: 64,
+            },
+        )
+        .expect("exdev fallback clean");
+    assert_eq!(summary_exdev.succeeded_count, 1);
+    assert!(!target_exdev.exists());
+
+    // 3. Startup orphan sweep removes dead-PID staging dirs via SafetyGuard while skipping live PIDs
+    //    and blocking protected `.git` markers; read-only backend startup never sweeps.
+    let dead_staging = paths
+        .state_dir
+        .join(format!("{STAGING_DIR_PREFIX}99999999/0/stale"));
+    std::fs::create_dir_all(&dead_staging).expect("mkdir dead staging");
+    std::fs::write(dead_staging.join("old.bin"), b"stale").expect("write stale");
+
+    let live_staging = paths
+        .state_dir
+        .join(format!("{STAGING_DIR_PREFIX}{}/0/live", std::process::id()));
+    std::fs::create_dir_all(&live_staging).expect("mkdir live staging");
+    std::fs::write(live_staging.join("keep.bin"), b"live").expect("write live");
+
+    let git_trap_staging = paths
+        .state_dir
+        .join(format!("{STAGING_DIR_PREFIX}99999998/0/trap"));
+    std::fs::create_dir_all(git_trap_staging.join(".git")).expect("mkdir git trap");
+    std::fs::write(
+        git_trap_staging.join(".git/HEAD"),
+        b"ref: refs/heads/main\n",
+    )
+    .expect("write HEAD");
+
+    let ro_backend =
+        crate::RealCoreBackend::new_read_only_with_paths(paths.clone()).expect("ro backend");
+    drop(ro_backend);
+    assert!(
+        dead_staging.exists(),
+        "read-only MCP startup must never sweep or modify staging directories"
+    );
+
+    let swept = guard.sweep_orphan_staging_dirs();
+    assert!(swept >= 1, "expected dead-PID staging dir to be swept");
+    assert!(
+        !dead_staging.exists(),
+        "dead-PID staging entry must be removed"
+    );
+    assert!(
+        live_staging.join("keep.bin").exists(),
+        "live-PID staging must be preserved"
+    );
+    assert!(
+        git_trap_staging.join(".git/HEAD").exists(),
+        "SafetyGuard must refuse deleting staging dir containing .git marker"
+    );
+}
+
+#[test]
+fn builtin_weekly_dev_hygiene_profile_defaults_to_permanent_delete() {
+    let profiles = crate::config::default_hygiene_profiles();
+    let weekly_dev = profiles
+        .iter()
+        .find(|p| p.name == "weekly-dev")
+        .expect("weekly-dev builtin profile");
+    assert!(weekly_dev.categories.contains(&CleanerCategory::DevGlobal));
+    assert!(weekly_dev.categories.contains(&CleanerCategory::DevProject));
+    assert!(weekly_dev.categories.contains(&CleanerCategory::AiAgent));
+    assert!(weekly_dev.permanent_delete);
+}
+
+#[test]
+fn container_cli_allowlist_permits_network_prune_and_strict_docker_context() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+
+    let docker_item = CleanItem {
+        id: "dev.docker:ctx:orbstack:docker_network_prune".to_string(),
+        cleaner_id: "dev.docker".to_string(),
+        label: "[OrbStack] Unused networks".to_string(),
+        path: PathBuf::from("/var/lib/docker"),
+        allowed_root: None,
+        size_bytes: 0,
+        file_count: 1,
+        category: CleanerCategory::DevGlobal,
+        risk: RiskLevel::Moderate,
+        method: CleanMethod::CliCommand {
+            program: "docker".to_string(),
+            args: vec![
+                "--context".into(),
+                "orbstack".into(),
+                "network".into(),
+                "prune".into(),
+                "-f".into(),
+            ],
+        },
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
+        notes: None,
+    };
+
+    // Network prune allowed across docker, podman, nerdctl.
+    for prog in ["docker", "podman", "nerdctl"] {
+        assert!(
+            super::script_ledger::validate_cli_command(
+                &guard,
+                &docker_item,
+                prog,
+                &["network".into(), "prune".into(), "-f".into()],
+            )
+            .is_ok(),
+            "{prog} network prune -f should be allowed"
+        );
+        assert!(
+            super::script_ledger::validate_cli_command(
+                &guard,
+                &docker_item,
+                prog,
+                &["network".into(), "prune".into(), "-a".into(), "-f".into()],
+            )
+            .is_ok(),
+            "{prog} network prune -a -f should be allowed"
+        );
+    }
+
+    // Valid Docker contexts allowed for prune and buildx rm -f.
+    for ctx in [
+        "desktop-linux",
+        "orbstack",
+        "kiri",
+        "colima",
+        "rancher-desktop",
+        "prod.v2_ctx",
+    ] {
+        for sub in [
+            "system",
+            "builder",
+            "image",
+            "container",
+            "volume",
+            "network",
+        ] {
+            assert!(
+                super::script_ledger::validate_cli_command(
+                    &guard,
+                    &docker_item,
+                    "docker",
+                    &[
+                        "--context".into(),
+                        ctx.into(),
+                        sub.into(),
+                        "prune".into(),
+                        "-f".into(),
+                    ],
+                )
+                .is_ok(),
+                "docker --context {ctx} {sub} prune -f should be allowed"
+            );
+        }
+        assert!(
+            super::script_ledger::validate_cli_command(
+                &guard,
+                &docker_item,
+                "docker",
+                &[
+                    "--context".into(),
+                    ctx.into(),
+                    "buildx".into(),
+                    "rm".into(),
+                    "-f".into(),
+                    "stale-builder".into(),
+                ],
+            )
+            .is_ok(),
+            "docker --context {ctx} buildx rm -f should be allowed"
+        );
+    }
+
+    // Reject invalid / flag-like / traversal / injection context names and non-docker --context.
+    let long_ctx = "a".repeat(129);
+    for bad_ctx in [
+        "",
+        "-foo",
+        ".hidden",
+        "_leading",
+        "foo..bar",
+        "foo/bar",
+        "foo\\bar",
+        "foo bar",
+        "foo;rm",
+        "foo$(id)",
+        "foo`id`",
+        "foo\nbar",
+        long_ctx.as_str(),
+    ] {
+        assert!(
+            !super::script_ledger::is_valid_docker_context_name(bad_ctx),
+            "context '{bad_ctx}' must be rejected"
+        );
+        assert!(
+            super::script_ledger::validate_cli_command(
+                &guard,
+                &docker_item,
+                "docker",
+                &[
+                    "--context".into(),
+                    bad_ctx.into(),
+                    "system".into(),
+                    "prune".into(),
+                    "-f".into(),
+                ],
+            )
+            .is_err(),
+            "docker --context '{bad_ctx}' must be rejected"
+        );
+        assert!(
+            super::script_ledger::validate_cli_command(
+                &guard,
+                &docker_item,
+                "docker",
+                &[
+                    "--context".into(),
+                    bad_ctx.into(),
+                    "buildx".into(),
+                    "rm".into(),
+                    "-f".into(),
+                    "builder1".into(),
+                ],
+            )
+            .is_err(),
+            "docker --context '{bad_ctx}' buildx rm must be rejected"
+        );
+    }
+
+    // Reject duplicate --context flags, misplaced --context, and --context on podman/nerdctl.
+    assert!(
+        super::script_ledger::validate_cli_command(
+            &guard,
+            &docker_item,
+            "docker",
+            &[
+                "--context".into(),
+                "orbstack".into(),
+                "--context".into(),
+                "kiri".into(),
+                "system".into(),
+                "prune".into(),
+                "-f".into(),
+            ],
+        )
+        .is_err()
+    );
+    assert!(
+        super::script_ledger::validate_cli_command(
+            &guard,
+            &docker_item,
+            "docker",
+            &[
+                "system".into(),
+                "prune".into(),
+                "--context".into(),
+                "orbstack".into(),
+                "-f".into(),
+            ],
+        )
+        .is_err()
+    );
+    for prog in ["podman", "nerdctl", "finch"] {
+        assert!(
+            super::script_ledger::validate_cli_command(
+                &guard,
+                &docker_item,
+                prog,
+                &[
+                    "--context".into(),
+                    "orbstack".into(),
+                    "network".into(),
+                    "prune".into(),
+                    "-f".into(),
+                ],
+            )
+            .is_err(),
+            "{prog} --context must be rejected"
+        );
+    }
+}
+
+#[test]
+fn non_docker_oci_cli_allowlist_apple_container_nerdctl_and_finch() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let oci_item = CleanItem {
+        id: "dev.docker:apple_container_prune".to_string(),
+        cleaner_id: "dev.docker".to_string(),
+        label: "OCI Runtime Prune".to_string(),
+        path: PathBuf::from("/var/lib/containerd"),
+        allowed_root: None,
+        size_bytes: 0,
+        file_count: 1,
+        category: CleanerCategory::DevGlobal,
+        risk: RiskLevel::Moderate,
+        method: CleanMethod::FileDelete,
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
+        notes: None,
+    };
+
+    // Apple `container` strictly allowlisted prune forms.
+    for ok_args in [
+        vec!["prune"],
+        vec!["image", "prune"],
+        vec!["image", "prune", "--all"],
+        vec!["image", "prune", "-a"],
+        vec!["volume", "prune"],
+    ] {
+        let args: Vec<String> = ok_args.into_iter().map(str::to_string).collect();
+        assert!(
+            super::script_ledger::validate_cli_command(&guard, &oci_item, "container", &args)
+                .is_ok(),
+            "container {args:?} should be allowed"
+        );
+    }
+
+    for bad_args in [
+        vec!["system", "prune", "-f"],
+        vec!["volume", "prune", "--all"],
+        vec!["volume", "prune", "-f"],
+        vec!["prune", "--all"],
+        vec!["run", "alpine"],
+        vec!["exec", "c1", "sh"],
+        vec!["image", "prune", "--all", "--extra"],
+        vec!["--context", "orbstack", "prune"],
+    ] {
+        let args: Vec<String> = bad_args.into_iter().map(str::to_string).collect();
+        assert!(
+            super::script_ledger::validate_cli_command(&guard, &oci_item, "container", &args)
+                .is_err(),
+            "container {args:?} must be rejected"
+        );
+    }
+
+    // nerdctl & finch prune forms (including --all / --force variants).
+    for prog in ["nerdctl", "finch"] {
+        for sub in [
+            "system",
+            "builder",
+            "image",
+            "container",
+            "volume",
+            "network",
+        ] {
+            for flags in [
+                vec!["-f"],
+                vec!["--force"],
+                vec!["-a", "-f"],
+                vec!["--all", "--force"],
+            ] {
+                let mut args = vec![sub.to_string(), "prune".to_string()];
+                args.extend(flags.into_iter().map(str::to_string));
+                assert!(
+                    super::script_ledger::validate_cli_command(&guard, &oci_item, prog, &args)
+                        .is_ok(),
+                    "{prog} {args:?} should be allowed"
+                );
+            }
+        }
+        for bad_args in [
+            vec!["system", "prune"],
+            vec!["system", "prune", "--volumes", "-f"],
+            vec!["run", "--rm", "alpine"],
+            vec!["buildx", "rm", "-f", "builder1"],
+            vec!["volume", "rm", "vol1"],
+        ] {
+            let args: Vec<String> = bad_args.into_iter().map(str::to_string).collect();
+            assert!(
+                super::script_ledger::validate_cli_command(&guard, &oci_item, prog, &args).is_err(),
+                "{prog} {args:?} must be rejected"
+            );
+        }
+    }
+}

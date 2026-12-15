@@ -425,6 +425,7 @@ impl GuiTaskManager {
                 if !matches!(
                     &cmd,
                     CoreCommand::SampleResources
+                        | CoreCommand::SampleResourcesLite
                         | CoreCommand::SampleDeepSensors
                         | CoreCommand::LoadMediaThumbnail { .. }
                 ) {
@@ -447,7 +448,9 @@ impl GuiTaskManager {
                 let wants_thumb_decode = matches!(&cmd, CoreCommand::LoadMediaThumbnail { .. });
                 let wants_fan_sample = matches!(
                     &cmd,
-                    CoreCommand::SampleResources | CoreCommand::SampleDeepSensors
+                    CoreCommand::SampleResources
+                        | CoreCommand::SampleResourcesLite
+                        | CoreCommand::SampleDeepSensors
                 );
                 type DecodedThumbnailQueue = Arc<Mutex<VecDeque<(PathBuf, u32, u32, Vec<u8>)>>>;
                 let decoded_thumbs: DecodedThumbnailQueue =
@@ -978,6 +981,7 @@ pub(super) fn handle_slot_post_completion(
         );
     }
     if slot == TaskSlot::RecoveryMeta {
+        s.gui.recovery_trash_scanning = false;
         s.maybe_auto_fetch_recovery_details();
     }
     if slot == TaskSlot::DiskInsightCleanup
@@ -1012,24 +1016,32 @@ pub(super) fn handle_slot_post_completion(
             );
         }
     }
-    if slot == TaskSlot::RecoveryEmptyTrash && s.gui.recovery_trash_reload_needed {
+    if matches!(slot, TaskSlot::RecoveryEmptyTrash | TaskSlot::Mutation)
+        && s.gui.recovery_trash_reload_needed
+    {
         s.gui.recovery_trash_reload_needed = false;
-        let _ = s.try_spawn_scan_cmd(
+        s.gui.recovery_trash_scanning = true;
+        if s.try_spawn_scan_cmd(
             TaskSlot::RecoveryMeta,
             CoreCommand::ScanTrashAndAuditUndo,
             false,
-        );
-        let _ = s.try_spawn_scan(
-            TaskSlot::DashboardInit,
-            vec![
-                CoreCommand::SampleResources,
-                CoreCommand::GetSpaceReclaimedAnalytics { days: 30 },
-                CoreCommand::EvaluateSmartCareContext {
-                    policy_override: None,
-                },
-            ],
-            false,
-        );
+        ) != SpawnOutcome::Spawned
+        {
+            s.gui.recovery_trash_scanning = false;
+        }
+        if slot == TaskSlot::RecoveryEmptyTrash {
+            let _ = s.try_spawn_scan(
+                TaskSlot::DashboardInit,
+                vec![
+                    CoreCommand::SampleResources,
+                    CoreCommand::GetSpaceReclaimedAnalytics { days: 30 },
+                    CoreCommand::EvaluateSmartCareContext {
+                        policy_override: None,
+                    },
+                ],
+                false,
+            );
+        }
     }
     if slot == TaskSlot::Mutation && s.gui.apps_reload_needed {
         s.gui.apps_reload_needed = false;
@@ -1264,6 +1276,9 @@ pub(crate) fn on_slot_cancelled(gui: &mut GuiState, slot: TaskSlot) {
         }
         TaskSlot::RecoveryExport => {
             gui.recovery.exporting = false;
+        }
+        TaskSlot::RecoveryMeta => {
+            gui.recovery_trash_scanning = false;
         }
         TaskSlot::RecoveryEmptyTrash => {
             gui.recovery_trash_reload_needed = false;

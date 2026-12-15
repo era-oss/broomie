@@ -1,6 +1,6 @@
 # Broomie CLI Reference
 
-Invoking `broomie` with no subcommand launches the interactive **10-tab + `Logs`/`Jobs` overlay** TUI. Providing a subcommand runs the scriptable CLI backed by the shared per-user daemon (or in-process with `--standalone` / `BROOMIE_NO_DAEMON=1`).
+Invoking `broomie` with no subcommand launches the interactive **5-Group / 13-Section + `Logs`/`Jobs` overlay** TUI. Providing a subcommand runs the scriptable CLI backed by the shared per-user daemon (or in-process with `--standalone` / `BROOMIE_NO_DAEMON=1`).
 
 ---
 
@@ -97,7 +97,7 @@ Import CleanerML XML definitions, community TOML packs, or `Winapp2.ini` packs.
 
 ### `broomie scan` & `broomie clean`
 - `broomie scan [--profile quick|dev|deep] [--detach]`
-- `broomie clean [--dry-run] [--permanent | --shred] [--only <ID,...>] [--profile quick|dev|deep] [-y] [--elevate] [--password-stdin] [--paths-from <FILE|-> [-0|--null]] [--external <PATH>] [--report-file <PATH>] [--apply-plan <FILE> [--verify-sha256 <HEX>]] [--emit-script <PATH>] [--snapshot | --no-snapshot]`
+- `broomie clean [--dry-run] [--permanent | --trash | --shred] [--only <ID,...>] [--profile quick|dev|deep] [-y] [--elevate] [--password-stdin] [--paths-from <FILE|-> [-0|--null]] [--external <PATH>] [--report-file <PATH>] [--apply-plan <FILE> [--verify-sha256 <HEX>]] [--emit-script <PATH>] [--snapshot | --no-snapshot]` *(defaults to `Trash` for `quick`/`deep` and `Permanent` for `--profile dev` unless `--trash` is passed)*
 
 ### `broomie plan`
 Generate deterministic `CleanupPlan` payloads (consumed by `broomie clean --apply-plan`) or verify/apply `SignedCleanupProposal` handoffs (`broomie://plan/<hash>` or proposal JSON files).
@@ -119,9 +119,9 @@ Scan or clean downloaded OS installer packages (`.dmg`, `.pkg`, `.deb`, `.AppIma
 
 ### `broomie dev`
 Scan and clean developer toolchains, `$HOME` project build artifacts, AI models, agent storage, Git bloat, and CoW worktrees.
-- `broomie dev [--idle-days <N>] [--sweep-days <DAYS>] [--all] [--clean] [--dry-run] [-y]`
+- `broomie dev [--idle-days <N>] [--sweep-days <DAYS>] [--all] [--clean] [--dry-run] [--trash] [-y]` *(deletes regenerable build/toolchain caches permanently by default; pass `--trash` to move to OS Trash)*
 - `broomie dev models [--vram-fit | --dedupe [--action reflink] [--dry-run] [-y]]` — Local AI/LLM models (Ollama, HuggingFace, LM Studio, llama.cpp, vLLM), orphan blobs, GGUF VRAM/Unified-Memory fit advisor, and zero-copy CoW reflink weight deduplication.
-- `broomie dev agent-storage [--clean] [--dry-run] [-y]` — Coding-agent storage & safe SQLite `VACUUM`.
+- `broomie dev agent-storage [--clean] [--dry-run] [--trash] [-y]` — Coding-agent storage (`Permanent` by default when `--clean` is set; `--trash` opt-in) & safe SQLite `VACUUM`.
 - `broomie dev git [--root <DIR>...] [--optimize [--preset standard-safe|deep-repack|lfs-prune] [--dry-run] [-y]]` — Inspect `.git/objects` bloat & orphaned worktrees, or opt-in optimize repos safely.
 - `broomie dev infra` — Xcode, Android/Gradle, toolchain stores, containers, VM disks.
 - `broomie dev worktree-dedupe [--repo <PATH>] [--dry-run] [-y]` — CoW-reflink deduplicate identical `node_modules`, `.venv`, and `target` files across sibling worktrees (never falls back to hardlinks).
@@ -174,7 +174,7 @@ Zero-port SSH homelab fleet status, proposal collection, and inventory import (`
 - `broomie fleet import-tailscale [--inventory <PATH>]` — Import Tailscale peers from `tailscale status --json`.
 
 ### `broomie monitor`
-Launch the TUI directly on `[7] Monitor`, or inspect open file handles/locks headlessly (`File Locksmith`):
+Launch the TUI directly on `[8] Monitor`, or inspect open file handles/locks headlessly (`File Locksmith`):
 - `broomie monitor [--locks <PATH...>]`
 
 ### `broomie network`

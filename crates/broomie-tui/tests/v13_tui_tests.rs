@@ -91,6 +91,8 @@ fn sample_resources_with_procs(
         disks: Vec::new(),
         top_processes: procs,
         process_energy: Vec::new(),
+        memory_composition: None,
+        cpu_core_clusters: Vec::new(),
     }
 }
 
@@ -115,6 +117,7 @@ fn v13_monitor_braille_graphs_render_unicode_braille_cells() {
                     mem_bytes: 128 * 1024 * 1024,
                     disk_write_bytes_per_sec: 1024.0,
                     energy_impact_score: None,
+                    ..Default::default()
                 }],
             ),
         )));
@@ -141,10 +144,10 @@ fn v13_monitor_braille_graphs_render_unicode_braille_cells() {
 fn v13_monitor_presets_p_plus_digits_and_alt_digits_preserve_global_tabs() {
     let (_mock, mut state) = new_mock_state();
 
-    // Global '7' selects Monitor tab, and '1'..'0' stay global tab keys when preset mode is OFF.
-    let act_7 = map_key_event(key(KeyCode::Char('7')), &state);
-    assert_eq!(act_7, Action::SelectTab(TabId::Monitor));
-    state.apply_action(act_7);
+    // Global '8' selects Monitor tab, and '1'..'0' stay global tab keys when preset mode is OFF.
+    let act_8 = map_key_event(key(KeyCode::Char('8')), &state);
+    assert_eq!(act_8, Action::SelectTab(TabId::Monitor));
+    state.apply_action(act_8);
     assert_eq!(state.active_tab, TabId::Monitor);
     assert!(!state.monitor_preset_mode);
     assert_eq!(
@@ -198,12 +201,12 @@ fn v13_monitor_presets_p_plus_digits_and_alt_digits_preserve_global_tabs() {
     let act_alt_8 = map_key_event(alt_key(KeyCode::Char('8')), &state);
     assert_eq!(act_alt_8, Action::MonitorPreset(8));
     state.apply_action(act_alt_8);
-    assert_eq!(state.monitor_subview, MonitorSubView::NetworkIntel);
+    assert_eq!(state.monitor_subview, MonitorSubView::Network);
 
     let act_alt_9 = map_key_event(alt_key(KeyCode::Char('9')), &state);
     assert_eq!(act_alt_9, Action::MonitorPreset(9));
     state.apply_action(act_alt_9);
-    assert_eq!(state.monitor_subview, MonitorSubView::TriggersLocks);
+    assert_eq!(state.monitor_subview, MonitorSubView::Automation);
 }
 
 #[test]
@@ -224,6 +227,7 @@ fn v13_monitor_port_filter_app_groups_npu_network_intel_and_triggers_render_en_v
                     mem_bytes: 64 * 1024 * 1024,
                     disk_write_bytes_per_sec: 0.0,
                     energy_impact_score: None,
+                    ..Default::default()
                 },
                 TopProcessEntry {
                     pid: 202,
@@ -232,6 +236,7 @@ fn v13_monitor_port_filter_app_groups_npu_network_intel_and_triggers_render_en_v
                     mem_bytes: 256 * 1024 * 1024,
                     disk_write_bytes_per_sec: 2048.0,
                     energy_impact_score: None,
+                    ..Default::default()
                 },
             ],
         ),
@@ -320,8 +325,11 @@ fn v13_monitor_port_filter_app_groups_npu_network_intel_and_triggers_render_en_v
             note: None,
         }),
         notes: Vec::new(),
+        fans: Vec::new(),
+        thermal_throttle: broomie_core::monitor::ThermalThrottleState::Unknown,
+        fanless_hint: false,
     })));
-    state.apply_action(Action::SelectMonitorSubView(MonitorSubView::Sensors));
+    state.apply_action(Action::SelectMonitorSubView(MonitorSubView::Hardware));
     let txt_npu = draw_to_string(&mut state, 140, 40);
     assert!(
         txt_npu.contains("Ryzen AI XDNA2") && txt_npu.contains("42.5%"),
@@ -385,13 +393,14 @@ fn v13_monitor_port_filter_app_groups_npu_network_intel_and_triggers_render_en_v
         },
     )));
 
+    state.config.ui_mode = broomie_core::UiMode::Power;
     for lang in [Language::En, Language::Vi] {
         state.language = lang;
-        state.apply_action(Action::SelectMonitorSubView(MonitorSubView::NetworkIntel));
+        state.apply_action(Action::SelectMonitorSubView(MonitorSubView::Network));
         let net_txt = draw_to_string(&mut state, 140, 40);
         assert!(net_txt.contains("198.51.100.1:443"));
 
-        state.apply_action(Action::SelectMonitorSubView(MonitorSubView::TriggersLocks));
+        state.apply_action(Action::SelectMonitorSubView(MonitorSubView::Automation));
         let trig_txt = draw_to_string(&mut state, 140, 40);
         assert!(trig_txt.contains("High CPU"));
     }
@@ -488,7 +497,7 @@ fn v13_remnant_definite_app_sleep_outdated_semver_and_quarantine_vault() {
     let (_mock, mut state) = new_mock_state();
 
     // 1. RemnantConfidence::Definite sorting + filter + BCU 4-tier counts
-    state.apply_action(Action::SelectTab(TabId::AppsUpgrades));
+    state.apply_action(Action::SelectTab(TabId::Apps));
     state.apply_action(Action::SelectToolsSubView(ToolsSubView::Orphans));
     state.apply_event(CoreEvent::OrphanedAppDataReady(vec![
         OrphanedAppEntry {

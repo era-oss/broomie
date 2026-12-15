@@ -20,7 +20,7 @@ pub mod tasks_toasts;
 pub mod ui_prefs;
 mod v14_events;
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -47,10 +47,11 @@ use broomie_core::monitor::{
     AgentQuotaReport, AgentTreeSnapshot, AgentUsageReport, AggregatedAppGroup, BackupHealthReport,
     BootProfileReport, CausalForensicsGraph, DeepSensorsSnapshot, DiskForecastReport,
     EcmpTracerouteReport, HardwareHealthSnapshot, JunkReport, McpFirewallReport,
-    NetworkAnomalyAlert, NetworkTimelineReport, PcapInspectReport, PoolHealthReport,
-    ProBalancePassReport, ProcessBandwidthSnapshot, ProcessSocketSummary, ReapReport,
-    ResourceSnapshot, SentinelStatus, SmartCareContextEvaluation, SmartPredictiveReport,
-    SmartStoryReport, SmartTrendDelta, SsdTrimAndBenchmarkReport, TimerStatus, TriggerAlertEvent,
+    MonitorExportFormat, NetworkAnomalyAlert, NetworkTimelineReport, PcapInspectReport,
+    PoolHealthReport, ProBalancePassReport, ProcessBandwidthSnapshot, ProcessDetailSnapshot,
+    ProcessSocketSummary, ReapReport, ResourceSnapshot, SentinelStatus, SmartCareContextEvaluation,
+    SmartPredictiveReport, SmartStoryReport, SmartTrendDelta, SsdTrimAndBenchmarkReport,
+    TimerStatus, TriggerAlertEvent,
 };
 use broomie_core::platform::{
     CloudProvider, ElevationPassword, FileLockReport, MountedVolumeInfo, PickedWindowTarget,
@@ -115,14 +116,19 @@ pub use modals::{
     build_forensics_remediate_confirm_modal, build_install_helper_confirm_modal,
     build_migrate_mcp_secret_confirm_modal, build_mp4_repair_streaming_confirm_modal,
     build_purge_quarantine_confirm_modal, build_quarantine_file_confirm_modal,
-    build_remote_upgrade_confirm_modal, build_restore_quarantine_confirm_modal,
-    build_rewind_flight_confirm_modal, build_run_custom_disk_hook_confirm_modal,
-    build_run_hygiene_confirm_modal, build_sleep_app_confirm_modal, build_smart_care_confirm_modal,
+    build_quit_monitor_process_confirm_modal, build_remote_upgrade_confirm_modal,
+    build_restore_quarantine_confirm_modal, build_rewind_flight_confirm_modal,
+    build_run_custom_disk_hook_confirm_modal, build_run_hygiene_confirm_modal,
+    build_sleep_app_confirm_modal, build_smart_care_confirm_modal,
     build_snapper_rollback_confirm_modal, build_touchid_confirm_modal,
     build_uninstall_helper_confirm_modal, build_winapp2_import_confirm_modal,
     build_wipe_free_space_confirm_modal,
 };
-pub use monitor::{MONITOR_HISTORY_CAP, ProcessSort};
+pub use monitor::{
+    MONITOR_HISTORY_CAP, MonitorPreset, MonitorRefreshCadence, MonitorTimeWindow,
+    PROCESS_DETAIL_HISTORY_CAP, ProcessQuickFilter, ProcessSort, ProcessViewMode, SortDirection,
+    windowed_monitor_series,
+};
 pub use permissions::{
     MACOS_SETTINGS_FULL_DISK_ACCESS, MacosSignatureProbeInfo, MacosSigningKindSummary,
     PermissionEntry, PermissionHostProbe, PermissionId, PermissionRequirement, PermissionStatus,
@@ -231,6 +237,8 @@ pub struct GuiState {
     pub post_clean_trash_pending_bytes: u64,
     /// Triggers auto-reload of Recovery Trash & metrics after emptying Trash.
     pub recovery_trash_reload_needed: bool,
+    /// True while a pre-flight or lazy background OS Trash scan is running.
+    pub recovery_trash_scanning: bool,
     pub confirm_modal: Option<GuiConfirmModal>,
     pub running_apps_modal: Option<GuiRunningAppsModal>,
     pub pending_blocker_check: Option<(GuiConfirmAction, bool)>,
@@ -298,6 +306,7 @@ pub struct GuiState {
     // v0.4.0 Dev, Persistence, Privacy & Plan State
     pub dev_caches_subview: DevCachesSubView,
     pub dev_ecosystem_filter: DevEcosystem,
+    pub docker_runtime_filter: Option<String>,
     pub dev_group_by: DevGroupBy,
     pub collapsed_dev_groups: BTreeSet<String>,
     pub dev_sort_by: DevSortBy,
@@ -365,13 +374,40 @@ pub struct GuiState {
     pub mem_history: VecDeque<f32>,
     pub net_rx_history: VecDeque<f32>,
     pub net_tx_history: VecDeque<f32>,
+    pub disk_read_history: VecDeque<f32>,
+    pub disk_write_history: VecDeque<f32>,
+    pub gpu_history: VecDeque<f32>,
+    pub cpu_temp_history: VecDeque<f32>,
+    pub gpu_temp_history: VecDeque<f32>,
     pub monitor_live: bool,
+    pub monitor_window: MonitorTimeWindow,
+    pub monitor_cadence: MonitorRefreshCadence,
+    pub process_view_mode: ProcessViewMode,
     pub process_sort: ProcessSort,
+    pub process_sort_dir: SortDirection,
+    pub process_quick_filter: ProcessQuickFilter,
+    pub collapsed_process_pids: HashSet<u32>,
+    pub selected_process_pid: Option<u32>,
+    pub selected_process_detail: Option<ProcessDetailSnapshot>,
+    pub selected_process_cpu_history: VecDeque<f32>,
+    pub selected_process_ram_history: VecDeque<f32>,
+    pub last_monitor_snapshot_export: Option<(PathBuf, MonitorExportFormat, u64)>,
+    pub active_monitor_preset: Option<MonitorPreset>,
     pub cached_sorted_process_indices: Vec<usize>,
-    pub cached_process_filter_key: (usize, String, String, ProcessSort),
+    pub cached_process_filter_key: (
+        usize,
+        String,
+        String,
+        ProcessSort,
+        SortDirection,
+        ProcessQuickFilter,
+    ),
     pub monitor_cpu_chart_hover: Option<usize>,
     pub monitor_mem_chart_hover: Option<usize>,
     pub monitor_net_chart_hover: Option<usize>,
+    pub monitor_disk_chart_hover: Option<usize>,
+    pub monitor_gpu_chart_hover: Option<usize>,
+    pub monitor_thermals_chart_hover: Option<usize>,
     pub monitor_cpu_core_hover: Option<usize>,
 
     // Coding Agents
@@ -649,6 +685,8 @@ pub struct GuiState {
     pub tray_popover_open: bool,
     pub tray_notifications_enabled: bool,
     pub tray_notification_tracker: notifications::TrayNotificationTracker,
+    pub tray_analytics_dirty: bool,
+    pub last_space_reclaimed_fetch: Option<std::time::Instant>,
     pub screen_clean_active: bool,
     pub file_lock_report: Option<Box<FileLockReport>>,
     pub file_lock_inspect_path: String,
@@ -840,6 +878,7 @@ impl GuiState {
             git_worktree_deletion_mode: DeletionMode::Trash,
             post_clean_trash_pending_bytes: 0,
             recovery_trash_reload_needed: false,
+            recovery_trash_scanning: false,
             confirm_modal: None,
             running_apps_modal: None,
             pending_blocker_check: None,
@@ -903,6 +942,7 @@ impl GuiState {
             selected_browser_domain: None,
             dev_caches_subview: DevCachesSubView::DevCaches,
             dev_ecosystem_filter: DevEcosystem::All,
+            docker_runtime_filter: None,
             dev_group_by: DevGroupBy::default(),
             collapsed_dev_groups: BTreeSet::new(),
             dev_sort_by: DevSortBy::default(),
@@ -966,13 +1006,40 @@ impl GuiState {
             mem_history: VecDeque::with_capacity(MONITOR_HISTORY_CAP),
             net_rx_history: VecDeque::with_capacity(MONITOR_HISTORY_CAP),
             net_tx_history: VecDeque::with_capacity(MONITOR_HISTORY_CAP),
+            disk_read_history: VecDeque::with_capacity(MONITOR_HISTORY_CAP),
+            disk_write_history: VecDeque::with_capacity(MONITOR_HISTORY_CAP),
+            gpu_history: VecDeque::with_capacity(MONITOR_HISTORY_CAP),
+            cpu_temp_history: VecDeque::with_capacity(MONITOR_HISTORY_CAP),
+            gpu_temp_history: VecDeque::with_capacity(MONITOR_HISTORY_CAP),
             monitor_live: true,
+            monitor_window: MonitorTimeWindow::OneMin,
+            monitor_cadence: MonitorRefreshCadence::Sec1,
+            process_view_mode: ProcessViewMode::Flat,
             process_sort: ProcessSort::Cpu,
+            process_sort_dir: SortDirection::Desc,
+            process_quick_filter: ProcessQuickFilter::All,
+            collapsed_process_pids: HashSet::new(),
+            selected_process_pid: None,
+            selected_process_detail: None,
+            selected_process_cpu_history: VecDeque::with_capacity(PROCESS_DETAIL_HISTORY_CAP),
+            selected_process_ram_history: VecDeque::with_capacity(PROCESS_DETAIL_HISTORY_CAP),
+            last_monitor_snapshot_export: None,
+            active_monitor_preset: None,
             cached_sorted_process_indices: Vec::new(),
-            cached_process_filter_key: (0, String::new(), String::new(), ProcessSort::Cpu),
+            cached_process_filter_key: (
+                0,
+                String::new(),
+                String::new(),
+                ProcessSort::Cpu,
+                SortDirection::Desc,
+                ProcessQuickFilter::All,
+            ),
             monitor_cpu_chart_hover: None,
             monitor_mem_chart_hover: None,
             monitor_net_chart_hover: None,
+            monitor_disk_chart_hover: None,
+            monitor_gpu_chart_hover: None,
+            monitor_thermals_chart_hover: None,
             monitor_cpu_core_hover: None,
             agents_subview: AgentsSubView::LiveTree,
             supported_agents_catalog_open: false,
@@ -1231,6 +1298,8 @@ impl GuiState {
             tray_popover_open: false,
             tray_notifications_enabled: true,
             tray_notification_tracker: notifications::TrayNotificationTracker::default(),
+            tray_analytics_dirty: false,
+            last_space_reclaimed_fetch: None,
             screen_clean_active: false,
             file_lock_report: None,
             file_lock_inspect_path: String::new(),
@@ -1337,6 +1406,34 @@ impl GuiState {
             v13_edits: Box::default(),
             #[cfg(feature = "rune-ui")]
             v14_edits: Box::default(),
+        }
+    }
+
+    /// Returns `(item_count, total_bytes)` currently known in OS Trash.
+    pub fn os_trash_totals(&self) -> (usize, u64) {
+        let count = self.recovery.trash_items.len();
+        let bytes = self
+            .recovery
+            .trash_items
+            .iter()
+            .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+        (count, bytes)
+    }
+
+    /// Returns `true` when the currently visible GUI section/subview supports Trash-mode cleaning.
+    pub fn is_trash_capable_view(&self) -> bool {
+        match self.section {
+            GuiSection::Cleaner => true,
+            GuiSection::Disk => matches!(
+                self.disk_subview,
+                DiskSubView::LargeOld | DiskSubView::Duplicates | DiskSubView::Basket
+            ),
+            GuiSection::AppsStartup => matches!(
+                self.apps_subview,
+                AppsSubView::Uninstaller | AppsSubView::Orphans
+            ),
+            GuiSection::DevCaches => self.dev_caches_subview == DevCachesSubView::GitHygiene,
+            _ => false,
         }
     }
 }

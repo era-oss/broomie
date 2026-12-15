@@ -908,7 +908,7 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
             }
         }
         GuiAction::RequestEmptyTrash => {
-            handle_request_empty_trash(&mut s.gui);
+            super::clean::request_empty_trash_live(s);
         }
         GuiAction::SetRecoverySubTab(
             RecoverySubTab::Snapshots | RecoverySubTab::DeepScan | RecoverySubTab::Imaging,

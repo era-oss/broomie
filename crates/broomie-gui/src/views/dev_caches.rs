@@ -33,8 +33,9 @@ use crate::components::filter_bar::{
 use crate::components::inspector::{
     HubTabItem, InteractiveRow, MetricTileSize, StickyActionDock, active_pids_badge,
     apply_card_surface, bento_card_hero, callout_banner, copyable_command_box_localized,
-    deletion_mode_pills_compact_keyed, hub_tabs_bar_with_badges, kv_row, metric_tile_v2,
-    neutral_badge, risk_badge, section_card, status_pill,
+    dev_deletion_mode_pills_compact_keyed, empty_trash_header_pill, hub_tabs_bar_with_badges,
+    kv_row, metric_tile_v2, neutral_badge, render_trash_pending_callout, risk_badge, section_card,
+    status_pill,
 };
 use crate::components::skeleton::skeleton_table_rows;
 use crate::state::cleaner::format_selection_summary;
@@ -99,6 +100,7 @@ pub fn render<S: GuiHost>(
     let reduced_motion = cx.is_reduced_motion();
 
     let dev_count = state.dev_cache_items().len();
+    let docker_count = state.docker_clean_items().len();
     let ai_count = state
         .ai_models
         .as_ref()
@@ -125,6 +127,7 @@ pub fn render<S: GuiHost>(
         .map(|sv| {
             let count = match sv {
                 DevCachesSubView::DevCaches => dev_count,
+                DevCachesSubView::Docker => docker_count,
                 DevCachesSubView::AiModels => ai_count,
                 DevCachesSubView::AgentStorage => agent_storage_count,
                 DevCachesSubView::GitHygiene => git_count,
@@ -142,6 +145,9 @@ pub fn render<S: GuiHost>(
         })
         .collect();
 
+    let trailing_trash = (state.dev_caches_subview == DevCachesSubView::GitHygiene)
+        .then(|| empty_trash_header_pill(state, theme, dispatch));
+
     let subview_bar = el()
         .key("dev-caches-subview-bar")
         .w_full()
@@ -150,7 +156,7 @@ pub fn render<S: GuiHost>(
             theme,
             "dev-caches-subview-tabs",
             &tab_specs,
-            None,
+            trailing_trash,
             reduced_motion,
             dispatch,
         ));
@@ -158,6 +164,9 @@ pub fn render<S: GuiHost>(
     let body = match state.dev_caches_subview {
         DevCachesSubView::DevCaches => {
             render_dev_caches_tab(state, theme, reduced_motion, layer, dispatch)
+        }
+        DevCachesSubView::Docker => {
+            super::dev_caches_docker::render_dev_docker_tab(state, theme, reduced_motion, dispatch)
         }
         DevCachesSubView::AiModels => {
             render_ai_models_tab(state, theme, reduced_motion, layer, dispatch)
@@ -399,7 +408,7 @@ fn format_clean_method_preview(item: &CleanItem) -> Option<String> {
     }
 }
 
-fn render_dev_post_clean_impact<S: GuiHost>(
+pub(super) fn render_dev_post_clean_impact<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     lang: Language,
@@ -1215,12 +1224,11 @@ fn render_dev_caches_tab<S: GuiHost>(
             .reduced_motion(reduced_motion)
             .build(k),
         )
-        .center(deletion_mode_pills_compact_keyed(
+        .center(dev_deletion_mode_pills_compact_keyed(
             theme,
             lang,
             "dev-deletion-mode-bar",
-            state.dev_deletion_mode,
-            false,
+            state.effective_dev_cache_deletion_mode(),
             state.ui_mode.is_power(),
             dispatch,
         ))
@@ -1381,12 +1389,11 @@ fn render_ai_models_tab<S: GuiHost>(
                 ],
             ),
         ))
-        .center(deletion_mode_pills_compact_keyed(
+        .center(dev_deletion_mode_pills_compact_keyed(
             theme,
             lang,
             "dev-deletion-mode-bar",
-            state.dev_deletion_mode,
-            false,
+            state.effective_dev_cache_deletion_mode(),
             state.ui_mode.is_power(),
             dispatch,
         ))
@@ -1964,12 +1971,11 @@ fn render_agent_storage_tab<S: GuiHost>(
             .reduced_motion(reduced_motion)
             .build(k),
         )
-        .center(deletion_mode_pills_compact_keyed(
+        .center(dev_deletion_mode_pills_compact_keyed(
             theme,
             lang,
             "dev-deletion-mode-bar",
-            state.dev_deletion_mode,
-            false,
+            state.effective_dev_cache_deletion_mode(),
             state.ui_mode.is_power(),
             dispatch,
         ))
@@ -2423,6 +2429,9 @@ fn render_git_hygiene_tab<S: GuiHost>(
         .gap(12.0)
         .child(ft.build(theme));
 
+    if let Some(trash_banner) = render_trash_pending_callout(state, theme, dispatch) {
+        out = out.child(trash_banner);
+    }
     if let Some(impact) = render_dev_post_clean_impact(state, theme, lang, reduced_motion, dispatch)
     {
         out = out.child(impact);
@@ -4412,7 +4421,7 @@ fn render_dev_item_rows<S: GuiHost>(
     rows_col
 }
 
-fn render_dev_clean_report_card<S: GuiHost>(
+pub(super) fn render_dev_clean_report_card<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     dispatch: fn(&mut S, &mut Tx, GuiAction),

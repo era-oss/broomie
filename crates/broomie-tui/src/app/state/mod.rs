@@ -23,11 +23,11 @@ use broomie_core::monitor::{
     AgentQuotaReport, AgentTreeSnapshot, AgentUsageReport, AggregatedAppGroup, BackupHealthReport,
     BootProfileReport, CausalForensicsGraph, DeepSensorsSnapshot, DiskForecastReport,
     EcmpTracerouteReport, HardwareHealthSnapshot, JunkReport, McpFirewallReport,
-    NetworkAnomalyAlert, NetworkTimelineReport, PcapInspectReport, PoolHealthReport,
-    ProBalancePassReport, ProcessBandwidthSnapshot, ProcessSocketSummary, ReapReport,
-    ResourceSnapshot, SentinelStatus, SmartCareContextEvaluation, SmartHealthGrade,
-    SmartPredictiveReport, SmartStoryReport, SmartTrendDelta, SsdTrimAndBenchmarkReport,
-    TimerStatus, TriggerAlertEvent,
+    MonitorExportFormat, NetworkAnomalyAlert, NetworkTimelineReport, PcapInspectReport,
+    PoolHealthReport, ProBalancePassReport, ProcessBandwidthSnapshot, ProcessDetailSnapshot,
+    ProcessSocketSummary, ReapReport, ResourceSnapshot, SentinelStatus, SmartCareContextEvaluation,
+    SmartHealthGrade, SmartPredictiveReport, SmartStoryReport, SmartTrendDelta,
+    SsdTrimAndBenchmarkReport, TimerStatus, TriggerAlertEvent,
 };
 use broomie_core::platform::{
     ElevationPassword, FileLockReport, MountedVolumeInfo, PickedWindowTarget, PlatformProfile,
@@ -109,18 +109,23 @@ pub use disk::{
 pub(in crate::app) use disk::{compute_dedup_scan_totals, find_relative_breadcrumb};
 
 pub use modals::{
-    ConfirmAction, ConfirmModal, ElevationModal, ElevationTarget, LogsJobsOverlayTab, PromptAction,
-    PromptModal, RunningAppsBlockerModal, StatusBanner, StatusLevel,
+    ConfirmAction, ConfirmModal, DockerVolumeConfirmState, ElevationModal, ElevationTarget,
+    LogsJobsOverlayTab, PromptAction, PromptModal, RunningAppsBlockerModal, StatusBanner,
+    StatusLevel,
 };
 
 pub(in crate::app) use monitor::push_bounded;
-pub use monitor::{MonitorSubView, ProcessSort};
+pub use monitor::{
+    MONITOR_HISTORY_CAP, MonitorPreset, MonitorRefreshCadence, MonitorSubView, MonitorTimeWindow,
+    PROCESS_DETAIL_HISTORY_CAP, ProcessQuickFilter, ProcessSort, ProcessViewMode, SortDirection,
+    windowed_history_u64,
+};
 
 pub use palette::{CommandPaletteState, PaletteCommand};
 
 pub use recovery::{
-    RecoverabilityFilter, RecoverySubView, RecoveryVirtualTreeRow, TrashUndoBanner,
-    media_category_from_label, sanitize_drive_image_stem,
+    EmptyTrashConfirmState, RecoverabilityFilter, RecoverySubView, RecoveryVirtualTreeRow,
+    TrashUndoBanner, media_category_from_label, sanitize_drive_image_stem,
 };
 
 pub use tasks::{
@@ -130,8 +135,8 @@ pub use tasks::{
 
 pub(in crate::app) use tools::take_post_event_dev_sweep_refresh;
 pub use tools::{
-    APPS_UPGRADES_SUBVIEWS, AiModelListRow, DevEcosystem, DevInfraRow, DevSubView, ExtensionFilter,
-    GitHygieneRow, OrphanConfidenceFilter, SYSTEM_SETTINGS_SUBVIEWS, SettingsGroup, SettingsRow,
+    APPS_SUBVIEWS, AiModelListRow, DevEcosystem, DevInfraRow, DevSubView, ExtensionFilter,
+    GitHygieneRow, OPTIMIZE_SUBVIEWS, OrphanConfidenceFilter, SettingsGroup, SettingsRow,
     ToolsSubView, UpgradeManagerFilter, classify_dev_ecosystem, is_dev_package_manager,
     is_personal_remnant_path, take_post_event_commands,
 };
@@ -151,47 +156,121 @@ pub const SETTINGS_COUNT: usize = 48;
 /// Number of interactive Quick Actions on `1: Dashboard`.
 pub const DASHBOARD_ACTIONS_COUNT: usize = 5;
 
-/// Identifies the 10 top-level tabs of `broomie-tui` aligned with the 6-Hub IA.
+/// Sidebar section groups mirroring `broomie-gui` v1.3.0 5-group IA.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SidebarGroup {
+    CleanStorage,
+    AppsTune,
+    SafetyRecovery,
+    MonitorAi,
+    AppSystem,
+}
+
+impl SidebarGroup {
+    pub const ALL: [Self; 5] = [
+        Self::CleanStorage,
+        Self::AppsTune,
+        Self::SafetyRecovery,
+        Self::MonitorAi,
+        Self::AppSystem,
+    ];
+
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::CleanStorage => "nav.group.clean_storage",
+            Self::AppsTune => "nav.group.apps_tune",
+            Self::SafetyRecovery => "nav.group.safety_recovery",
+            Self::MonitorAi => "nav.group.monitor_ai",
+            Self::AppSystem => "nav.group.app_system",
+        }
+    }
+
+    pub fn label(self, lang: Language) -> &'static str {
+        crate::i18n::tr(lang, self.i18n_key())
+    }
+}
+
+/// Identifies the 13 top-level sections of `broomie-tui` aligned with `broomie-gui` 5-group IA.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TabId {
     Dashboard,
     Cleaner,
     DevCaches,
     Disk,
-    Dupes,
+    Apps,
+    Optimize,
     Recovery,
     Monitor,
     Agents,
-    AppsUpgrades,
-    SystemSettings,
+    JunkRadar,
+    Settings,
+    Update,
+    About,
 }
 
 impl TabId {
-    pub const ALL: [TabId; 10] = [
+    pub const ALL: [TabId; 13] = [
         TabId::Dashboard,
         TabId::Cleaner,
         TabId::DevCaches,
         TabId::Disk,
-        TabId::Dupes,
+        TabId::Apps,
+        TabId::Optimize,
         TabId::Recovery,
         TabId::Monitor,
         TabId::Agents,
-        TabId::AppsUpgrades,
-        TabId::SystemSettings,
+        TabId::JunkRadar,
+        TabId::Settings,
+        TabId::Update,
+        TabId::About,
     ];
 
-    pub fn index(self) -> usize {
+    pub const fn index(self) -> usize {
         match self {
             TabId::Dashboard => 0,
             TabId::Cleaner => 1,
             TabId::DevCaches => 2,
             TabId::Disk => 3,
-            TabId::Dupes => 4,
-            TabId::Recovery => 5,
-            TabId::Monitor => 6,
-            TabId::Agents => 7,
-            TabId::AppsUpgrades => 8,
-            TabId::SystemSettings => 9,
+            TabId::Apps => 4,
+            TabId::Optimize => 5,
+            TabId::Recovery => 6,
+            TabId::Monitor => 7,
+            TabId::Agents => 8,
+            TabId::JunkRadar => 9,
+            TabId::Settings => 10,
+            TabId::Update => 11,
+            TabId::About => 12,
+        }
+    }
+
+    pub const fn number(self) -> usize {
+        self.index() + 1
+    }
+
+    pub const fn shortcut_key(self) -> Option<char> {
+        match self {
+            TabId::Dashboard => Some('1'),
+            TabId::Cleaner => Some('2'),
+            TabId::DevCaches => Some('3'),
+            TabId::Disk => Some('4'),
+            TabId::Apps => Some('5'),
+            TabId::Optimize => Some('6'),
+            TabId::Recovery => Some('7'),
+            TabId::Monitor => Some('8'),
+            TabId::Agents => Some('9'),
+            TabId::Settings => Some('0'),
+            TabId::JunkRadar | TabId::Update | TabId::About => None,
+        }
+    }
+
+    pub const fn group(self) -> Option<SidebarGroup> {
+        match self {
+            TabId::Dashboard => None,
+            TabId::Cleaner | TabId::DevCaches | TabId::Disk => Some(SidebarGroup::CleanStorage),
+            TabId::Apps | TabId::Optimize => Some(SidebarGroup::AppsTune),
+            TabId::Recovery => Some(SidebarGroup::SafetyRecovery),
+            TabId::Monitor | TabId::Agents | TabId::JunkRadar => Some(SidebarGroup::MonitorAi),
+            TabId::Settings | TabId::Update | TabId::About => Some(SidebarGroup::AppSystem),
         }
     }
 
@@ -208,13 +287,16 @@ impl TabId {
             TabId::Dashboard => "tab.dashboard",
             TabId::Cleaner => "tab.cleaner",
             TabId::DevCaches => "tab.dev_caches",
-            TabId::Disk => "tab.disk",
-            TabId::Dupes => "tab.dupes",
+            TabId::Disk => "nav.section.space_lens_disk",
+            TabId::Apps => "nav.section.apps_uninstaller",
+            TabId::Optimize => "nav.section.optimize_short",
             TabId::Recovery => "tab.recovery",
             TabId::Monitor => "tab.monitor",
             TabId::Agents => "tab.agents",
-            TabId::AppsUpgrades => "tab.apps_upgrades",
-            TabId::SystemSettings => "tab.system_settings",
+            TabId::JunkRadar => "tab.junk_radar",
+            TabId::Settings => "nav.section.settings",
+            TabId::Update => "tab.update",
+            TabId::About => "nav.section.about",
         }
     }
 }
@@ -307,6 +389,25 @@ pub struct AppState {
     pub mem_history: Vec<u64>,
     pub net_rx_history: Vec<u64>,
     pub net_tx_history: Vec<u64>,
+    pub disk_read_history: Vec<u64>,
+    pub disk_write_history: Vec<u64>,
+    pub gpu_history: Vec<u64>,
+    pub cpu_temp_history: Vec<u64>,
+    pub gpu_temp_history: Vec<u64>,
+    pub monitor_paused: bool,
+    pub monitor_window: MonitorTimeWindow,
+    pub monitor_cadence: MonitorRefreshCadence,
+    pub process_sort_dir: SortDirection,
+    pub process_view_mode: ProcessViewMode,
+    pub process_quick_filter: ProcessQuickFilter,
+    pub collapsed_process_pids: HashSet<u32>,
+    pub process_inspector_open: bool,
+    pub selected_process_pid: Option<u32>,
+    pub selected_process_detail: Option<ProcessDetailSnapshot>,
+    pub selected_process_cpu_history: Vec<u64>,
+    pub selected_process_ram_history: Vec<u64>,
+    pub last_monitor_snapshot_export: Option<(PathBuf, MonitorExportFormat, u64)>,
+    pub named_monitor_preset: Option<MonitorPreset>,
     pub monitor_selected: usize,
     pub monitor_table_state: TableState,
     // v0.13.0 Monitor state
@@ -416,6 +517,7 @@ pub struct AppState {
     pub last_plan_verification: Option<String>,
     pub dev_subview: DevSubView,
     pub dev_ecosystem_filter: Option<DevEcosystem>,
+    pub docker_runtime_filter: Option<String>,
     pub dev_sort_by: DevSortBy,
     pub dev_sort_desc: bool,
     pub selected_worktree_ids: BTreeSet<String>,
@@ -449,6 +551,8 @@ pub struct AppState {
     pub cloud_selected: usize,
     pub dev_selected: usize,
     pub dev_row_map: Vec<Option<usize>>,
+    pub docker_selected: usize,
+    pub docker_row_map: Vec<Option<usize>>,
     pub ai_model_selected: usize,
     pub agent_storage_selected: usize,
     pub selected_agent_storage_ids: HashSet<String>,
@@ -580,7 +684,7 @@ pub struct AppState {
     pub optimizations: Option<OptimizationReport>,
     pub tools_subview: ToolsSubView,
     pub last_apps_subview: ToolsSubView,
-    pub last_system_subview: ToolsSubView,
+    pub last_optimize_subview: ToolsSubView,
     pub tools_selected: usize,
     pub tools_apps_selected: usize,
     pub tools_startup_selected: usize,
@@ -639,6 +743,9 @@ pub struct AppState {
     pub(in crate::app) next_task_order: u64,
 
     pub tab_bar_areas: Vec<(TabId, Rect)>,
+    pub brand_area: Rect,
+    pub logs_rail_area: Rect,
+    pub recovery_unlock_power_area: Rect,
     pub subview_bar_areas: Vec<(usize, Rect)>,
     pub radar_subview_bar_areas: Vec<(usize, Rect)>,
     pub logs_action_areas: Vec<(Action, Rect)>,
@@ -656,6 +763,7 @@ pub struct AppState {
     pub cleaner_cloud_list_state: ListState,
     pub dev_table_state: TableState,
     pub dev_list_state: ListState,
+    pub dev_docker_list_state: ListState,
     pub dev_ai_models_list_state: ListState,
     pub dev_agent_storage_list_state: ListState,
     pub dev_git_hygiene_list_state: ListState,
@@ -691,6 +799,8 @@ pub struct AppState {
     pub recovery_trash_items: Vec<TrashItem>,
     pub recovery_trash_permission_notices: Vec<TrashPermissionNotice>,
     pub recovery_trash_scanned: bool,
+    pub empty_trash_confirm: EmptyTrashConfirmState,
+    pub docker_volume_confirm: Option<DockerVolumeConfirmState>,
     pub recovery_last_empty_trash: Option<EmptyTrashSummary>,
     pub recovery_trash_selected: usize,
     pub recovery_selected_trash_ids: HashSet<String>,
@@ -1005,6 +1115,25 @@ impl AppState {
             mem_history: Vec::new(),
             net_rx_history: Vec::new(),
             net_tx_history: Vec::new(),
+            disk_read_history: Vec::new(),
+            disk_write_history: Vec::new(),
+            gpu_history: Vec::new(),
+            cpu_temp_history: Vec::new(),
+            gpu_temp_history: Vec::new(),
+            monitor_paused: false,
+            monitor_window: MonitorTimeWindow::OneMin,
+            monitor_cadence: MonitorRefreshCadence::Sec1,
+            process_sort_dir: SortDirection::Desc,
+            process_view_mode: ProcessViewMode::Flat,
+            process_quick_filter: ProcessQuickFilter::All,
+            collapsed_process_pids: HashSet::new(),
+            process_inspector_open: false,
+            selected_process_pid: None,
+            selected_process_detail: None,
+            selected_process_cpu_history: Vec::new(),
+            selected_process_ram_history: Vec::new(),
+            last_monitor_snapshot_export: None,
+            named_monitor_preset: None,
             monitor_selected: 0,
             monitor_table_state: TableState::default(),
             monitor_preset_mode: false,
@@ -1111,6 +1240,7 @@ impl AppState {
             last_plan_verification: None,
             dev_subview: DevSubView::Caches,
             dev_ecosystem_filter: None,
+            docker_runtime_filter: None,
             dev_sort_by: DevSortBy::Size,
             dev_sort_desc: true,
             selected_worktree_ids: BTreeSet::new(),
@@ -1144,6 +1274,8 @@ impl AppState {
             cloud_selected: 0,
             dev_selected: 0,
             dev_row_map: Vec::new(),
+            docker_selected: 0,
+            docker_row_map: Vec::new(),
             ai_model_selected: 0,
             agent_storage_selected: 0,
             selected_agent_storage_ids: HashSet::new(),
@@ -1272,7 +1404,7 @@ impl AppState {
             optimizations: None,
             tools_subview: ToolsSubView::Apps,
             last_apps_subview: ToolsSubView::Apps,
-            last_system_subview: ToolsSubView::Optimize,
+            last_optimize_subview: ToolsSubView::Optimize,
             tools_selected: 0,
             tools_apps_selected: 0,
             tools_startup_selected: 0,
@@ -1328,6 +1460,9 @@ impl AppState {
             bottom_progress_area: Rect::default(),
             next_task_order: 0,
             tab_bar_areas: Vec::new(),
+            brand_area: Rect::default(),
+            logs_rail_area: Rect::default(),
+            recovery_unlock_power_area: Rect::default(),
             subview_bar_areas: Vec::new(),
             radar_subview_bar_areas: Vec::new(),
             logs_action_areas: Vec::new(),
@@ -1344,6 +1479,7 @@ impl AppState {
             cleaner_cloud_list_state: ListState::default(),
             dev_table_state: TableState::default(),
             dev_list_state: ListState::default(),
+            dev_docker_list_state: ListState::default(),
             dev_ai_models_list_state: ListState::default(),
             dev_agent_storage_list_state: ListState::default(),
             dev_git_hygiene_list_state: ListState::default(),
@@ -1378,6 +1514,8 @@ impl AppState {
             recovery_trash_items: Vec::new(),
             recovery_trash_permission_notices: Vec::new(),
             recovery_trash_scanned: false,
+            empty_trash_confirm: EmptyTrashConfirmState::default(),
+            docker_volume_confirm: None,
             recovery_last_empty_trash: None,
             recovery_trash_selected: 0,
             recovery_selected_trash_ids: HashSet::new(),
@@ -1555,15 +1693,14 @@ impl AppState {
         self.show_logs_jobs_overlay && self.logs_jobs_tab == LogsJobsOverlayTab::Logs
     }
 
-    /// Returns `true` when Junk Radar is currently visible under Monitor or Agents.
+    /// Returns `true` when `[Junk Radar]` is currently active.
     pub fn showing_junk_radar(&self) -> bool {
-        (self.active_tab == TabId::Monitor && self.monitor_subview == MonitorSubView::JunkRadar)
-            || (self.active_tab == TabId::Agents && self.agents_subview == AgentsSubView::JunkRadar)
+        self.active_tab == TabId::JunkRadar
     }
 
-    /// Returns `true` when `[0] System & Settings -> Update` is currently visible.
+    /// Returns `true` when `[Update]` is currently active.
     pub fn showing_update_view(&self) -> bool {
-        self.active_tab == TabId::SystemSettings && self.tools_subview == ToolsSubView::Update
+        self.active_tab == TabId::Update
     }
 
     /// Active progressive disclosure mode (`Standard` or `Power`).
@@ -1583,18 +1720,18 @@ impl AppState {
             return true;
         }
         match self.active_tab {
-            TabId::Dashboard => false,
+            TabId::Dashboard | TabId::Settings | TabId::Update | TabId::About => false,
             TabId::Cleaner
             | TabId::DevCaches
             | TabId::Disk
-            | TabId::Dupes
+            | TabId::Recovery
             | TabId::Agents
-            | TabId::Recovery => true,
+            | TabId::JunkRadar => true,
             TabId::Monitor => {
                 self.last_layout_tier == LayoutTier::Compact
                     || self.monitor_subview != MonitorSubView::Overview
             }
-            TabId::AppsUpgrades | TabId::SystemSettings => matches!(
+            TabId::Apps | TabId::Optimize => matches!(
                 self.tools_subview,
                 ToolsSubView::Apps
                     | ToolsSubView::Upgrades
@@ -1605,7 +1742,6 @@ impl AppState {
                     | ToolsSubView::Secrets
                     | ToolsSubView::Privacy
                     | ToolsSubView::Permissions
-                    | ToolsSubView::Update
             ),
         }
     }
@@ -1687,6 +1823,10 @@ impl AppState {
                 let dev_len = self.dev_items().len();
                 self.dev_selected = clamp_index(self.dev_selected, dev_len);
             }
+            DevSubView::Docker => {
+                let docker_len = self.docker_items().len();
+                self.docker_selected = clamp_index(self.docker_selected, docker_len);
+            }
             DevSubView::AiModels => {
                 let len = self.ai_model_rows().len();
                 self.ai_model_selected = clamp_index(self.ai_model_selected, len);
@@ -1704,8 +1844,12 @@ impl AppState {
                 self.dev_infra_selected = clamp_index(self.dev_infra_selected, len);
             }
         }
-        let monitor_len = if self.monitor_app_groups_mode {
+        let monitor_len = if self.monitor_app_groups_mode
+            || self.process_view_mode == ProcessViewMode::GroupedApps
+        {
             self.filtered_aggregated_apps().len()
+        } else if self.process_view_mode == ProcessViewMode::Tree {
+            self.process_tree_rows().len()
         } else {
             self.filtered_top_processes().len()
         };
@@ -1807,8 +1951,6 @@ impl AppState {
             ToolsSubView::Persistence => self.filtered_persistence_entries().len(),
             ToolsSubView::Secrets => self.filtered_secret_findings().len(),
             ToolsSubView::Privacy => self.filtered_privacy_permissions().len(),
-            ToolsSubView::Settings => settings_len,
-            ToolsSubView::Update => 0,
         };
         self.tools_apps_selected = clamp_index(
             self.tools_apps_selected,
@@ -1826,6 +1968,7 @@ impl AppState {
             self.tools_upgrades_selected,
             self.filtered_upgrade_items().len(),
         );
+        self.settings_selected = clamp_index(self.settings_selected, settings_len);
         match self.tools_subview {
             ToolsSubView::Persistence => {
                 self.persistence_selected = clamp_index(self.persistence_selected, tools_len);
@@ -1844,9 +1987,6 @@ impl AppState {
             }
             ToolsSubView::Permissions => {
                 self.permissions_selected = clamp_index(self.permissions_selected, tools_len);
-            }
-            ToolsSubView::Settings => {
-                self.settings_selected = clamp_index(self.settings_selected, settings_len);
             }
             _ => {
                 self.tools_selected = clamp_index(self.tools_selected, tools_len);

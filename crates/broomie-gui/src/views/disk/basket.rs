@@ -4,8 +4,10 @@ use broomie_i18n::{tr, tr_args, tr_fmt, tr_plural_fmt};
 use rune::{El, ScrollSpec, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, RollingText, ScrollBar, glyphs};
 
+use crate::components::celebration::render_section_post_clean_impact;
 use crate::components::inspector::{
-    StickyActionDock, bento_card, deletion_mode_bar_for_mode, neutral_badge, status_pill,
+    StickyActionDock, bento_card, deletion_mode_bar_for_mode, neutral_badge,
+    render_trash_pending_callout, status_pill,
 };
 use crate::state::{DiskSubView, GuiAction, GuiState, format_bytes_localized};
 use crate::theme::BroomieTheme;
@@ -504,6 +506,24 @@ pub(super) fn render_collector_basket_tab<S: GuiHost>(
 
     if let Some(banner) = render_basket_clean_summary_banner(state, theme, dispatch) {
         body = body.child(banner);
+    }
+    if let Some(trash_banner) = render_trash_pending_callout(state, theme, dispatch) {
+        body = body.child(trash_banner);
+    }
+    if state.post_clean_trash_pending_bytes > 0
+        && let Some(impact) = render_section_post_clean_impact(
+            state,
+            theme,
+            "disk-post-clean-impact",
+            state
+                .basket_clean_summary
+                .as_ref()
+                .or(state.clean_summary.as_ref()),
+            reduced_motion,
+            dispatch,
+        )
+    {
+        body = body.child(impact);
     }
 
     if state.collector_basket.is_empty() {

@@ -1729,6 +1729,8 @@ mod tests {
                 cpu_temp_celsius: None,
                 gpu_temp_celsius: None,
                 gpu_usage_percent: None,
+                memory_composition: None,
+                cpu_core_clusters: Vec::new(),
             }),
             agent_usage: Some(AgentUsageReport {
                 totals: UsageTokenTotals {
@@ -1982,6 +1984,8 @@ mod tests {
                     cpu_temp_celsius: Some(58.0),
                     gpu_temp_celsius: None,
                     gpu_usage_percent: None,
+                    memory_composition: None,
+                    cpu_core_clusters: Vec::new(),
                 }),
                 hardware: None,
                 smart_reports: Vec::new(),
@@ -2022,10 +2026,14 @@ mod tests {
                         vram_used_bytes: Some(4 * gib),
                         vram_total_bytes: Some(16 * gib),
                         temp_celsius: Some(62.5),
+                        ..Default::default()
                     }],
                     process_gpu_usage: Vec::new(),
                     npu: None,
                     notes: Vec::new(),
+                    fans: Vec::new(),
+                    thermal_throttle: crate::sensors::ThermalThrottleState::Unknown,
+                    fanless_hint: false,
                 }),
                 agent_usage: Some(AgentUsageReport {
                     totals: UsageTokenTotals {

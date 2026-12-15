@@ -2,9 +2,9 @@
 
 <img src="assets/icons/broomie.svg" width="96" alt="Broomie" />
 
-# Broomie `v1.3.0`
+# Broomie `v1.4.0`
 
-**Cross-platform Rust system & developer-cache cleaner, Pro 4-tier data recovery suite, live resource & homelab monitor, coding-agent command center, Space Lens 3.0 analyzer, and strictly read-only MCP server — with a native GPU Desktop GUI, 10-tab TUI, and scriptable CLI.**
+**Cross-platform Rust system & developer-cache cleaner, Pro 4-tier data recovery suite, live resource & homelab monitor, coding-agent command center, Space Lens 3.0 analyzer, and strictly read-only MCP server — with a native GPU Desktop GUI, 5-group TUI, and scriptable CLI.**
 
 [![CI](https://github.com/era-oss/broomie/actions/workflows/ci.yml/badge.svg)](https://github.com/era-oss/broomie/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/era-oss/broomie)](https://github.com/era-oss/broomie/releases/latest)
@@ -13,6 +13,8 @@
 [![Platforms](https://img.shields.io/badge/platforms-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-informational)](#installation)
 
 [Interfaces](#interfaces-at-a-glance) · [Features](#features) · [Install](#installation) · [Quick Start](#quick-start) · [Safety](#safety-first) · [Architecture](#workspace-architecture) · [Docs](#documentation)
+
+**English** | [Tiếng Việt](docs/vi/README.md) · *7-language in-app UI (`EN / VI / DE / ES / FR / JA / zh-CN`)*
 
 </div>
 
@@ -25,7 +27,7 @@ Broomie pairs a UI-agnostic 13-crate Rust Edition 2024 core (`broomie-core`) wit
 | Interface / Service | Binary | Built With | Highlights |
 | :--- | :--- | :--- | :--- |
 | **Desktop GUI** | `broomie-gui` | `anomalyco/rune` + `rune-kit` | Native GPU app · **5-Group Sidebar IA** (14 sections: `Overview` + 5 groups `Clean & Storage`, `Apps & Tune`, `Safety & Recovery`, `Monitor & AI`, `App & System` incl. dedicated `Apps & Uninstaller`, `Update`, `About` + pinned `Activity & Logs` footer, keeping `Clean` & `Recovery` strictly separate) · **Ambient Tray Popover** (`< 80 ms`) + Floating Mini-Widget + **15s Screen Clean** · 8 themes (`Adaptive`, `StudioLight`, `Catppuccin`, `TokyoNight`, `Gruvbox`, `Dracula`, `Nord`, `HighContrast`) · 7 languages (EN/VI/JA/zh-CN/DE/FR/ES) |
-| **Terminal UI** | `broomie` | `ratatui` + `crossterm` | **10-tab + `Logs`/`Jobs` overlay** TUI · Vim & mouse nav · Unicode Braille graphs (`'p'` / `Alt+0..9` presets) · `80×24` compact Monitor · Command Palette · 8 themes · 7 languages (EN/VI/JA/zh-CN/DE/FR/ES) |
+| **Terminal UI** | `broomie` | `ratatui` + `crossterm` | **5-Group / 13-Section + `Logs`/`Jobs` overlay** TUI aligned with Desktop GUI (`Overview` + 5 groups incl. `Apps & Uninstaller`, `Optimize`, isolated `Recovery`, `Monitor & AI`, `Settings`, `Update`, `About`) · Vim & mouse nav · Unicode Braille graphs (`'p'` / `Alt+0..9` presets) · `80×24` adaptive bar · Command Palette · 8 themes · 7 languages (EN/VI/JA/zh-CN/DE/FR/ES) |
 | **CLI** | `broomie <cmd>` | `clap` | Full scriptable CLI (`care`, `clean`, `dev`, `analyze`, `dupes`, `agents`, `recover`, `vault`, `network`, `quarantine`, `sleep`, `triggers`, `hygiene-deep`, `smart`, `upgrade`, `plan`, `secret-run`, `helper`, `completions`, `manpage`) · `--json` · `--dry-run` · `--emit-script` · `--detach` |
 | **MCP Server** | `broomie mcp` | stdio JSON-RPC 2.0 | **60 strictly read-only** inspection, health, analytics, AI-agent, security-audit, signed-proposal & recovery-discovery tools · zero `broomie-helper` dependency · zero disk writes |
 | **Opt-In Helper** | `broomie-helper` | Unix socket / Named Pipe | 100% opt-in minimal-privilege service · `SO_PEERCRED`/`LOCAL_PEERCRED` & Windows SID SDDL peer auth · strictly **4 typed RPCs** + `Ping` · Linux CO-RE eBPF with automatic `UserSpaceFallback` |
@@ -38,10 +40,10 @@ Broomie pairs a UI-agnostic 13-crate Rust Edition 2024 core (`broomie-core`) wit
 
 - **5-Group Sidebar IA — 14 Sections (`Overview` + 5 Named Groups + Pinned `Activity & Logs` Footer)** (`Clean & Storage` and `Safety & Recovery` are strictly isolated, with all 13 sidebar items kept stable across `Standard` and `Power` modes and zero secondary `hub-section-tabs` row):
   - **Overview** *(top anchor)*: `Dashboard` (0–100 Health Score radial gauge with integrated `Export SVG`/`PNG`, Smart Care 1-Click, Space-Reclaimed Analytics trends, Context-Aware Smart Care deferral & low-disk alerts, live KPIs, Start with System).
-  - **Clean & Storage**: `System & Privacy` (System, Browser, App, Privacy, OS Traces, Installers, External Volume picker, `Winapp2.ini` & CleanerML packs, `--emit-script`, Export Report) · `Dev & AI Caches` (toolchains, local AI/LLM models, coding-agent storage & SQLite `VACUUM`, Git Worktree CoW Reflink, Containers/VMs/K8s/Android, `$HOME` artifacts, Rust `cargo sweep`, Deep Hygiene Pack) · `Space Lens & Disk` (**Space Lens 3.0** with 4 views — `Treemap`, `Sunburst`, `MillerColumns`, `FlatFiles` — plus `Allocated` vs `Apparent` byte basis, Volume Space Reconciler, `ncdu2` Zstd snapshots & diffs, Package-Aware Linux Lens, Large/Old files, Collector Basket, **Media Dupes 2.0** with zero auto-select for similars, difference badges & adaptive learning, Broken Files & Bad Extensions).
+  - **Clean & Storage**: `System & Privacy` (System, Browser, App, Privacy, OS Traces, Installers, External Volume picker, `Winapp2.ini` & CleanerML packs, `--emit-script`, Export Report) · `Dev & AI Caches` (toolchains, local AI/LLM models, coding-agent storage & SQLite `VACUUM`, Git Worktree CoW Reflink, multi-context **Docker & Containers** across `docker`/`podman`/Apple `container`/`nerdctl`/`finch` with strict volume confirmation, VMs/K8s/Android, `$HOME` artifacts, Rust `cargo sweep`, Deep Hygiene Pack, fast Permanent-default dev cleanup with `--trash` opt-in) · `Space Lens & Disk` (**Space Lens 3.0** with 4 views — `Treemap`, `Sunburst`, `MillerColumns`, `FlatFiles` — plus `Allocated` vs `Apparent` byte basis, Volume Space Reconciler, `ncdu2` Zstd snapshots & diffs, Package-Aware Linux Lens, Large/Old files, Collector Basket, **Media Dupes 2.0** with zero auto-select for similars, difference badges & adaptive learning, Broken Files & Bad Extensions).
   - **Apps & Tune**: `Apps & Uninstaller` (Uninstaller 2.0 with 300+ blueprints, 4-tier BCU confidence, batch queue, `--reset`, `--force`, Install Trace Snapshots, Orphaned App Data, App & Package Updates & `--remote` SSH cascading upgrades, Machine Bundle export/diff/verify, Browser Extensions, Persistence Audit, Startup Manager) · `Optimize` (36-rule optimizer, Secret Hygiene 2.0, Privacy/Permissions, local PUP scanner, Auto-Hygiene timers, System Doctor, macOS Touch ID & Universal App Slimmer).
   - **Safety & Recovery**: Dedicated 6-sub-tab `Recovery` section (`Trash & Undo`, `CoW Vault`, `Snapshots` incl. `snapper diff`/rollback, plus Power-mode `Quarantine` `.bqv`, `Deep Scan` Stages A/B/C with 79+ format carver + external `carving_rules.toml` + `untrunc` + MACB + keyword search + NSRL + ACR camera stitcher + Virtual RAID + in-RAM Unlock, and `Disk Imaging` with `ddrescue -m`/thermal pause/DriveDx SMART/RMA PDF/Emergency Evacuation — strictly separate from Clean).
-  - **Monitor & AI**: `System Monitor` (4 sub-views: `Overview`, `Processes & Bandwidth`, `Hardware & Sensors` incl. Bluetooth batteries & Energy Impact `PowerScore`, `Sockets & Boot` incl. Network Time Machine + GeoIP `.mmdb` + Anomaly Alerts + Silent Mode + ECMP + Prometheus `/metrics`, plus Causal Forensics, Trigger Rules, App Sleep & ProBalance-Lite) · `Coding Agents` (AI Command Center 2.0: 40+ harnesses, `ccusage` token/USD telemetry, Duplicate MCP Storm detector, MCP Supply-Chain Security 2.0 & Behavioral Firewall, Agent Flight Recorder, `broomie secret-run` Keychain migration) · `Junk Radar` (disk writers, directory growth, read-only Sentinel, SQLite audit logs).
+  - **Monitor & AI**: `System Monitor` (unified 5 sub-tabs across GUI & TUI: `Overview` with 900-sample `1m|5m|15m` CPU/RAM/Disk/Net/GPU/Thermals charts + P/E core clusters + `MemoryComposition` bar + KPI jump CTAs, `Processes` with collapsible Process Tree + `0.5s|1s|2s|5s` pause/cadence + 7-way sort/Asc-Desc + Deep Process Inspector & guarded Quit/Force Kill, `Hardware & Sensors` with Cooling Fans/`ThermalThrottleState`/fanless hint/extended GPU telemetry/Bluetooth/NPU/S.M.A.R.T., `Network` with Time Machine + GeoIP `.mmdb` + Anomaly Alerts + Silent Mode + PCAP + ECMP, and Power-only `Automation & Boot` with Trigger Rules/ProBalance-Lite/File Locksmith/Boot Gantt/Prometheus `/metrics`, plus JSON/Markdown snapshot export & presets) · `Coding Agents` (AI Command Center 2.0: 40+ harnesses, `ccusage` token/USD telemetry, Duplicate MCP Storm detector, MCP Supply-Chain Security 2.0 & Behavioral Firewall, Agent Flight Recorder, `broomie secret-run` Keychain migration) · `Junk Radar` (disk writers, directory growth, read-only Sentinel, SQLite audit logs).
   - **App & System**: `Settings` (7 tabs: Appearance, Cleaning & Vault, Smart Care & Rules, Daemon & Startup, Permissions, plus Power-mode Datasets & System Helper) · `Update` (dedicated Software Updates view with Release Notes, SHA-256 verification, instant-save auto-check preference, and 12h cooldown metadata) · `About` (Brand Hero, Copy System Info, safety & privacy guarantees, license & source repository).
   - **Pinned Footer**: `Activity & Logs`, `Standard | Power` mode toggle, and `Standalone / Daemon` background jobs drawer trigger.
 - **Ambient Tray Popover & Screen Clean Mode**:
@@ -106,12 +108,12 @@ See [MCP & Helper Guide](docs/mcp-and-helper-guide.md) for schemas, bounds, and 
 
 ## Installation
 
-### Quick Install Script (Latest `v1.3.0` Release)
+### Quick Install Script (Latest `v1.4.0` Release)
 
 Installs the latest GitHub Release with automatic OS/architecture detection and mandatory SHA-256 verification:
 
 ```bash
-# Linux & macOS — CLI + 10-tab TUI (broomie; default when no component flag is given)
+# Linux & macOS — CLI + 5-group TUI (broomie; default when no component flag is given)
 curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh
 
 # Linux & macOS — Desktop GUI (broomie-gui)
@@ -121,7 +123,7 @@ curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/instal
 curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh -s -- --helper
 
 # Combine component flags, pin a specific version, or choose a custom directory
-curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh -s -- --cli --helper --version v1.3.0 --dir /usr/local/bin
+curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh -s -- --cli --helper --version v1.4.0 --dir /usr/local/bin
 ```
 
 ```powershell
@@ -166,7 +168,7 @@ sudo apt-get update && sudo apt-get install -y --no-install-recommends \
 Then build the binaries:
 
 ```bash
-# Lightweight CLI + 10-tab TUI
+# Lightweight CLI + 5-group TUI
 cargo build --release -p broomie-cli
 
 # Native GPU Desktop GUI
@@ -183,12 +185,12 @@ cargo build --release -p broomie-helper
 ## Quick Start
 
 ```bash
-broomie                                             # Launch the 10-tab + overlay TUI
+broomie                                             # Launch the 5-Group / 13-Section + overlay TUI
 broomie-gui                                         # Launch the 5-Group Sidebar Desktop GUI
 ```
 
 <details open>
-<summary><strong>Essential v1.3.0 Workflows</strong></summary>
+<summary><strong>Essential v1.4.0 Workflows</strong></summary>
 
 ```bash
 # Smart Care, Script Export & Hygiene
@@ -264,7 +266,7 @@ Broomie is an acyclic **13-crate** Rust Edition 2024 workspace (`resolver = "3"`
 | [`broomie-core`](crates/broomie-core) | Layer 2 | UI-agnostic `CoreCommand`/`CoreEvent` bus, `SafetyGuard`, `--emit-script`, `SignedCleanupProposal`, App Sleep, remote upgrade, Emergency Evacuation, daemon & shared build fingerprint |
 | [`broomie-i18n`](crates/broomie-i18n) | Layer 2.5 | Shared 7-language (`EN`/`VI`/`JA`/`zh-CN`/`DE`/`FR`/`ES`) localization with 100% key parity |
 | [`broomie-mcp`](crates/broomie-mcp) | Layer 3 | Strictly read-only stdio JSON-RPC 2.0 server (**60 tools**, zero `broomie-helper` dependency) |
-| [`broomie-tui`](crates/broomie-tui) | Layer 3 | **10-tab + overlay** `ratatui` TUI with Unicode Braille graphs, command palette & 8 themes |
+| [`broomie-tui`](crates/broomie-tui) | Layer 3 | **5-Group / 13-Section + overlay** `ratatui` TUI with Unicode Braille graphs, command palette & 8 themes |
 | [`broomie-gui`](crates/broomie-gui) | Layer 3 | Native GPU **5-Group Sidebar** desktop UI (`anomalyco/rune` + `rune-kit`) + Ambient Tray Popover & 15s Screen Clean |
 | [`broomie-cli`](crates/broomie-cli) | Layer 3 | `broomie` binary (default TUI + full CLI subcommands + `mcp` + `secret-run` + `completions` + `manpage`) |
 
@@ -272,7 +274,6 @@ Broomie is an acyclic **13-crate** Rust Edition 2024 workspace (`resolver = "3"`
 
 ## Documentation
 
-### English Guides
 - [Architecture Overview](docs/architecture.md)
 - [Safety Model](docs/safety-model.md)
 - [CLI Reference](docs/cli-reference.md)
@@ -281,13 +282,7 @@ Broomie is an acyclic **13-crate** Rust Edition 2024 workspace (`resolver = "3"`
 - [Release Benchmarks & Cross-OS Verification Matrix](docs/benchmarks.md)
 - [Writing a Cleaner](docs/writing-a-cleaner.md)
 
-### Tài liệu Tiếng Việt (Vietnamese)
-- [Tổng quan Broomie](docs/vi/README.md)
-- [Kiến trúc hệ thống](docs/vi/architecture.md)
-- [Mô hình an toàn](docs/vi/safety-model.md)
-- [Tham chiếu CLI](docs/vi/cli-reference.md)
-- [Hướng dẫn MCP & Helper](docs/vi/mcp-and-helper-guide.md)
-- [Hướng dẫn Phục hồi Dữ liệu & Homelab](docs/vi/recovery-and-homelab-guide.md)
+Localized documentation: [Tiếng Việt (`docs/vi/`)](docs/vi/README.md) · In-app UI supports 7 languages (`EN / VI / DE / ES / FR / JA / zh-CN`).
 
 ---
 

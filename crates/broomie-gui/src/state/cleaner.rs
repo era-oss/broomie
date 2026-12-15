@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use broomie_core::cleaners::dev::docker::{
-    conflicting_prune_item_ids, deduplicate_overlapping_prune_items,
+    DockerRiskTier, clean_item_is_volume_prune, conflicting_prune_ids_for,
+    deduplicate_overlapping_prune_items, docker_risk_tier, extract_docker_runtime_label,
 };
 use broomie_core::cleaners::fs_util::make_item_id;
 use broomie_core::cleaners::privacy::os_traces_to_clean_items;
@@ -183,6 +184,7 @@ pub use broomie_core::ui_model::CargoSweepOption;
 pub enum DevCachesSubView {
     #[default]
     DevCaches,
+    Docker,
     AiModels,
     AgentStorage,
     GitHygiene,
@@ -190,8 +192,9 @@ pub enum DevCachesSubView {
 }
 
 impl DevCachesSubView {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::DevCaches,
+        Self::Docker,
         Self::AiModels,
         Self::AgentStorage,
         Self::GitHygiene,
@@ -201,6 +204,7 @@ impl DevCachesSubView {
     pub const fn i18n_key(self) -> &'static str {
         match self {
             Self::DevCaches => "nav.section.dev_caches",
+            Self::Docker => "docker.title",
             Self::AiModels => "ai_models.title",
             Self::AgentStorage => "agent_storage.title",
             Self::GitHygiene => "git_hygiene.title",
@@ -992,7 +996,8 @@ impl GuiState {
             .collect()
     }
 
-    /// Returns items belonging to developer caches and AI agent caches.
+    /// Returns items belonging to developer caches and AI agent caches (excluding `dev.docker`,
+    /// which lives in the dedicated `Docker & Containers` sub-tab).
     pub fn dev_cache_items(&self) -> Vec<&CleanItem> {
         self.scan_summary
             .as_ref()
@@ -1000,10 +1005,103 @@ impl GuiState {
                 summary
                     .items
                     .iter()
-                    .filter(|item| is_dev_category(item.category))
+                    .filter(|item| is_dev_category(item.category) && !is_docker_clean_item(item))
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Returns all Docker / Podman container prune items discovered under `dev.docker`.
+    pub fn docker_clean_items(&self) -> Vec<&CleanItem> {
+        self.scan_summary
+            .as_ref()
+            .map(|summary| {
+                summary
+                    .items
+                    .iter()
+                    .filter(|item| is_docker_clean_item(item))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Distinct runtime labels (`OrbStack`, `Kiri`, `Docker Desktop`, `Colima`, `Rancher Desktop`, `Podman`)
+    /// with item counts and deduplicated byte totals.
+    pub fn docker_runtime_labels(&self) -> Vec<(String, usize, u64)> {
+        let mut grouped: BTreeMap<String, Vec<&CleanItem>> = BTreeMap::new();
+        for item in self.docker_clean_items() {
+            grouped
+                .entry(extract_docker_runtime_label(item))
+                .or_default()
+                .push(item);
+        }
+        grouped
+            .into_iter()
+            .map(|(rt, items)| (rt, items.len(), deduplicated_bytes(&items)))
+            .collect()
+    }
+
+    /// Returns container cleanup items matching [`Self::docker_runtime_filter`] and [`Self::search_query`],
+    /// ordered by tier (`Safe -> Moderate -> DangerVolumes`), descending size, then label.
+    pub fn filtered_docker_clean_items(&self) -> Vec<&CleanItem> {
+        let query = self.search_query.trim().to_ascii_lowercase();
+        let rt_filter = self.docker_runtime_filter.as_deref();
+        let mut items: Vec<&CleanItem> = self
+            .docker_clean_items()
+            .into_iter()
+            .filter(|item| {
+                if let Some(target_rt) = rt_filter
+                    && !extract_docker_runtime_label(item).eq_ignore_ascii_case(target_rt)
+                {
+                    return false;
+                }
+                if query.is_empty() {
+                    return true;
+                }
+                let rt = extract_docker_runtime_label(item);
+                let hay = format!("{} {} {} {}", item.label, item.path.display(), item.id, rt)
+                    .to_ascii_lowercase();
+                hay.contains(&query)
+            })
+            .collect();
+        items.sort_by(|a, b| {
+            docker_risk_tier(a)
+                .cmp(&docker_risk_tier(b))
+                .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+                .then_with(|| a.label.cmp(&b.label))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        items
+    }
+
+    /// Splits filtered Docker/Container items into Tier 1 (Safe), Tier 2 (Moderate), and Tier 3 (DangerVolumes).
+    pub fn docker_items_by_tier(&self) -> (Vec<&CleanItem>, Vec<&CleanItem>, Vec<&CleanItem>) {
+        let mut tier1 = Vec::new();
+        let mut tier2 = Vec::new();
+        let mut tier3 = Vec::new();
+        for item in self.filtered_docker_clean_items() {
+            match docker_risk_tier(item) {
+                DockerRiskTier::Safe => tier1.push(item),
+                DockerRiskTier::Moderate => tier2.push(item),
+                DockerRiskTier::DangerVolumes => tier3.push(item),
+            }
+        }
+        (tier1, tier2, tier3)
+    }
+
+    /// Returns the container item currently focused for the Global Right Inspector on `Docker & Containers`.
+    pub fn selected_docker_inspect_item(&self) -> Option<&CleanItem> {
+        let items = self.filtered_docker_clean_items();
+        if let Some(id) = self.selected_dev_item_id.as_deref()
+            && let Some(found) = items.iter().copied().find(|i| i.id == id)
+        {
+            return Some(found);
+        }
+        items
+            .iter()
+            .copied()
+            .find(|i| self.selected_clean_ids.contains(&i.id))
+            .or_else(|| items.first().copied())
     }
 
     /// Returns filtered Developer Cleanup items matching the active ecosystem filter and search
@@ -1369,9 +1467,9 @@ impl GuiState {
         for item in &incoming.items {
             if !prev_ids.contains(&item.id)
                 && item.selected_by_default
-                && !conflicting_prune_item_ids(&item.id)
+                && !conflicting_prune_ids_for(&item.id)
                     .iter()
-                    .any(|conflict| self.selected_clean_ids.contains(*conflict))
+                    .any(|conflict| self.selected_clean_ids.contains(conflict))
             {
                 self.selected_clean_ids.insert(item.id.clone());
             }
@@ -1385,8 +1483,8 @@ impl GuiState {
     /// Toggles selection of `item_id`, enforcing Docker/Podman Full-vs-Granular mutual exclusion.
     pub fn toggle_item_selection(&mut self, item_id: &str) {
         if !self.selected_clean_ids.remove(item_id) {
-            for &conflict in conflicting_prune_item_ids(item_id) {
-                self.selected_clean_ids.remove(conflict);
+            for conflict in conflicting_prune_ids_for(item_id) {
+                self.selected_clean_ids.remove(&conflict);
             }
             self.selected_clean_ids.insert(item_id.to_string());
         }
@@ -1397,9 +1495,9 @@ impl GuiState {
 
     fn select_ids_respecting_conflicts(&mut self, ids: Vec<String>) {
         for id in ids {
-            if !conflicting_prune_item_ids(&id)
+            if !conflicting_prune_ids_for(&id)
                 .iter()
-                .any(|c| self.selected_clean_ids.contains(*c))
+                .any(|c| self.selected_clean_ids.contains(c))
             {
                 self.selected_clean_ids.insert(id);
             }
@@ -1721,7 +1819,7 @@ impl GuiState {
         }
     }
 
-    /// Clears all selected items across Dev Caches.
+    /// Clears all selected items across Dev Caches (excluding Docker).
     pub fn clear_dev_cache_selection(&mut self) {
         let dev_ids: BTreeSet<String> = self
             .dev_cache_items()
@@ -1729,6 +1827,73 @@ impl GuiState {
             .map(|item| item.id.clone())
             .collect();
         self.deselect_ids(&dev_ids);
+    }
+
+    /// Returns item counts and deduplicated byte totals for the Docker & Containers sub-tab.
+    pub fn docker_selection_stats(&self) -> CleanSelectionStats {
+        compute_selection_stats(
+            &self.docker_clean_items(),
+            &self.filtered_docker_clean_items(),
+            &self.selected_clean_ids,
+        )
+    }
+
+    /// Returns `true` when every Tier 1 + Tier 2 item visible in Docker & Containers is selected
+    /// (never requires Tier 3 Volumes, which are opt-in only).
+    pub fn are_all_safe_mod_docker_items_selected(&self) -> bool {
+        let safe_mod: Vec<&CleanItem> = self
+            .filtered_docker_clean_items()
+            .into_iter()
+            .filter(|item| !clean_item_is_volume_prune(item))
+            .collect();
+        are_all_selectable_selected(&safe_mod, &self.selected_clean_ids)
+    }
+
+    /// Selects ONLY Tier 1 (Safe) items in Docker & Containers, never Tier 2 or Tier 3 Volumes.
+    pub fn select_safe_docker_items(&mut self) {
+        let safe_ids: Vec<String> = self
+            .filtered_docker_clean_items()
+            .into_iter()
+            .filter(|item| docker_risk_tier(item) == DockerRiskTier::Safe)
+            .map(|item| item.id.clone())
+            .collect();
+        self.select_ids_respecting_conflicts(safe_ids);
+    }
+
+    /// Selects Tier 1 (Safe) + Tier 2 (Moderate) items in Docker & Containers; NEVER selects Tier 3 Volumes.
+    pub fn select_all_docker_items(&mut self) {
+        let ids: Vec<String> = self
+            .filtered_docker_clean_items()
+            .into_iter()
+            .filter(|item| docker_risk_tier(item) != DockerRiskTier::DangerVolumes)
+            .map(|item| item.id.clone())
+            .collect();
+        self.select_ids_respecting_conflicts(ids);
+    }
+
+    /// Toggles Tier 1 + Tier 2 selection in Docker & Containers (never touches Tier 3 Volumes when selecting all).
+    pub fn toggle_select_all_docker_items(&mut self) {
+        if self.are_all_safe_mod_docker_items_selected() {
+            let safe_mod_ids: BTreeSet<String> = self
+                .filtered_docker_clean_items()
+                .into_iter()
+                .filter(|item| docker_risk_tier(item) != DockerRiskTier::DangerVolumes)
+                .map(|item| item.id.clone())
+                .collect();
+            self.deselect_ids(&safe_mod_ids);
+        } else {
+            self.select_all_docker_items();
+        }
+    }
+
+    /// Clears all selected items in Docker & Containers (Tier 1, 2, and 3).
+    pub fn clear_docker_selection(&mut self) {
+        let ids: BTreeSet<String> = self
+            .docker_clean_items()
+            .into_iter()
+            .map(|item| item.id.clone())
+            .collect();
+        self.deselect_ids(&ids);
     }
 
     /// Toggles selection of an external volume clean item ID.
@@ -1860,12 +2025,18 @@ impl GuiState {
                 .filter(|item| self.is_item_selected(&item.id))
                 .cloned()
                 .collect(),
-            GuiSection::DevCaches => self
-                .dev_cache_items()
-                .into_iter()
-                .filter(|item| self.is_item_selected(&item.id))
-                .cloned()
-                .collect(),
+            GuiSection::DevCaches => {
+                let items_src = if self.dev_caches_subview == DevCachesSubView::Docker {
+                    self.docker_clean_items()
+                } else {
+                    self.dev_cache_items()
+                };
+                items_src
+                    .into_iter()
+                    .filter(|item| self.is_item_selected(&item.id))
+                    .cloned()
+                    .collect()
+            }
             GuiSection::Disk => self.selected_large_file_clean_items(),
             GuiSection::Dashboard
             | GuiSection::Monitor
@@ -3743,9 +3914,9 @@ fn are_all_selectable_selected(items: &[&CleanItem], selected_ids: &BTreeSet<Str
     !items.is_empty()
         && items.iter().all(|item| {
             selected_ids.contains(&item.id)
-                || conflicting_prune_item_ids(&item.id)
+                || conflicting_prune_ids_for(&item.id)
                     .iter()
-                    .any(|conflict| selected_ids.contains(*conflict))
+                    .any(|conflict| selected_ids.contains(conflict))
         })
 }
 
@@ -3911,7 +4082,11 @@ pub(crate) fn is_dev_category(category: CleanerCategory) -> bool {
     )
 }
 
-pub(crate) fn is_dev_related_item(item: &CleanItem) -> bool {
+pub(crate) fn is_docker_clean_item(item: &CleanItem) -> bool {
+    item.cleaner_id == "dev.docker" || item.id.starts_with("dev.docker:")
+}
+
+fn is_dev_related_item(item: &CleanItem) -> bool {
     is_dev_category(item.category)
         || item.cleaner_id.starts_with("dev.")
         || item.cleaner_id.starts_with("ai.")
@@ -3938,6 +4113,13 @@ fn infer_dev_subview_from_outcomes(
             || o.item_id.starts_with("dev.git_hygiene:")
     }) {
         return DevCachesSubView::GitHygiene;
+    }
+    if summary.outcomes.iter().any(|o| {
+        meta.get(&o.item_id)
+            .is_some_and(|m| m.cleaner_id == "dev.docker")
+            || o.item_id.starts_with("dev.docker:")
+    }) {
+        return DevCachesSubView::Docker;
     }
     if summary.outcomes.iter().any(|o| {
         meta.get(&o.item_id)
@@ -4564,9 +4746,9 @@ mod tests {
             ),
             (
                 "docker1",
-                "dev.docker",
-                "Docker Build Cache",
-                "/var/lib/docker",
+                "dev.vm_compact",
+                "Lima & OrbStack Disk Cache",
+                "/h/.orbstack/disk.img",
                 600,
             ),
             (
@@ -4979,8 +5161,8 @@ mod tests {
                 ),
                 mk_item(
                     "dev:docker",
-                    "dev.docker",
-                    "Docker BuildKit",
+                    "dev.vm_compact",
+                    "Docker VM Disk",
                     "/var/lib/docker",
                     800,
                     12,

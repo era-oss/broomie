@@ -59,19 +59,21 @@ impl LayoutTier {
 /// Fixed-width icon glyph set for tabs, status indicators, and checkboxes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Glyphs {
-    // 10 tabs + overlay/subviews
+    // 13 sections + overlay/subviews
     pub dashboard: &'static str,
     pub cleaner: &'static str,
     pub dev: &'static str,
     pub disk: &'static str,
-    pub dupes: &'static str,
+    pub apps: &'static str,
+    pub optimize: &'static str,
+    pub recovery: &'static str,
     pub monitor: &'static str,
     pub agents: &'static str,
     pub radar: &'static str,
-    pub tools: &'static str,
-    pub logs: &'static str,
+    pub settings: &'static str,
     pub update: &'static str,
-    pub recovery: &'static str,
+    pub about: &'static str,
+    pub logs: &'static str,
     // Status & UI
     pub ok: &'static str,
     pub warn: &'static str,
@@ -98,14 +100,16 @@ const NERD_FONT_GLYPHS: Glyphs = Glyphs {
     cleaner: "󰃢",
     dev: "󰆧",
     disk: "󰋊",
-    dupes: "󰆏",
+    apps: "󰀻",
+    optimize: "󰓅",
+    recovery: "󰁯",
     monitor: "󰍛",
     agents: "󰚩",
     radar: "󰐷",
-    tools: "󰒓",
-    logs: "󰌱",
+    settings: "󰒓",
     update: "󰚰",
-    recovery: "󰁯",
+    about: "󰋼",
+    logs: "󰌱",
     ok: "✓",
     warn: "▲",
     error: "✖",
@@ -130,14 +134,16 @@ const UNICODE_SAFE_GLYPHS: Glyphs = Glyphs {
     cleaner: "✦",
     dev: "⌘",
     disk: "◔",
-    dupes: "⧉",
+    apps: "⊞",
+    optimize: "✧",
+    recovery: "↺",
     monitor: "▤",
     agents: "◎",
     radar: "◉",
-    tools: "⚙",
-    logs: "≡",
+    settings: "⚙",
     update: "⬆",
-    recovery: "↺",
+    about: "ⓘ",
+    logs: "≡",
     ok: "✓",
     warn: "▲",
     error: "✖",
@@ -162,14 +168,16 @@ const ASCII_GLYPHS: Glyphs = Glyphs {
     cleaner: "*",
     dev: ">",
     disk: "%",
-    dupes: "=",
+    apps: "A",
+    optimize: "+",
+    recovery: "&",
     monitor: "=",
     agents: "@",
     radar: "~",
-    tools: "+",
-    logs: "!",
+    settings: ":",
     update: "^",
-    recovery: "&",
+    about: "?",
+    logs: "!",
     ok: "+",
     warn: "!",
     error: "x",
@@ -1000,6 +1008,25 @@ pub(crate) fn truncate_display(s: &str, max_width: usize) -> String {
         used += w;
     }
     out.push('…');
+    out
+}
+
+/// Returns the longest character prefix of `s` that fits within `max_width` display columns
+/// without appending an ellipsis (used for compact micro tab tags).
+pub(crate) fn take_display_prefix(s: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + w > max_width {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
     out
 }
 

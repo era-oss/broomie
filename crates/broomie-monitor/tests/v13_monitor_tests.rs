@@ -94,6 +94,8 @@ fn trigger_engine_covers_all_variants_sustained_windows_cooldown_and_safe_hooks(
         cpu_temp_celsius: Some(88.0),
         gpu_temp_celsius: None,
         gpu_usage_percent: None,
+        memory_composition: None,
+        cpu_core_clusters: Vec::new(),
     };
     let hw = HardwareHealthSnapshot {
         battery: None,
@@ -291,6 +293,9 @@ fn app_aggregation_rolls_up_cross_os_groups_and_joins_resources() {
         }],
         npu: None,
         notes: Vec::new(),
+        fans: Vec::new(),
+        thermal_throttle: broomie_monitor::ThermalThrottleState::Unknown,
+        fanless_hint: false,
     };
 
     let classifier = |p: &ProcessInfo| -> ProcessGroupKey {

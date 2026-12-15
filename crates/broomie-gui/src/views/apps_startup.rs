@@ -17,6 +17,7 @@ use rune_kit::{
     glyphs,
 };
 
+use crate::components::celebration::render_section_post_clean_impact;
 use crate::components::filter_bar::{
     ActiveFilterChip, FilterMenuOption, FilterSegmentOption, FilterToolbar, SortMenuOption,
     active_filter_chips_bar, filter_count_label, filter_dropdown_menu, filter_popover_chip_grid,
@@ -26,8 +27,9 @@ use crate::components::filter_bar::{
 };
 use crate::components::inspector::{
     HubTabItem, InteractiveRow, MetricTileSize, StickyActionDock, apply_card_surface,
-    callout_banner, empty_state, h_divider, hub_tabs_bar_with_badges, kv_row, metric_tile_v2,
-    neutral_badge, section_card, status_pill, unified_empty_state,
+    callout_banner, empty_state, empty_trash_header_pill, h_divider, hub_tabs_bar_with_badges,
+    kv_row, metric_tile_v2, neutral_badge, render_trash_pending_callout, section_card, status_pill,
+    unified_empty_state,
 };
 use crate::components::skeleton::skeleton_table_rows;
 use crate::state::tools::is_dev_package_manager;
@@ -114,6 +116,12 @@ pub fn render<S: GuiHost>(
         })
         .collect();
 
+    let trailing_trash = matches!(
+        state.apps_subview,
+        AppsSubView::Uninstaller | AppsSubView::Orphans
+    )
+    .then(|| empty_trash_header_pill(state, theme, dispatch));
+
     let header = el()
         .key("apps-summary")
         .w_full()
@@ -122,7 +130,7 @@ pub fn render<S: GuiHost>(
             theme,
             "apps-subview-tabs",
             &tab_items,
-            None,
+            trailing_trash,
             reduced_motion,
             dispatch,
         ));
@@ -935,6 +943,21 @@ fn render_uninstaller<S: GuiHost>(
         .child(render_apps_dropzone_banner(state, theme, lang));
     if let Some(active_bar) = render_uninstaller_v13_bar(state, theme, lang, dispatch) {
         root_col = root_col.child(active_bar);
+    }
+    if let Some(trash_banner) = render_trash_pending_callout(state, theme, dispatch) {
+        root_col = root_col.child(trash_banner);
+    }
+    if state.post_clean_trash_pending_bytes > 0
+        && let Some(impact) = render_section_post_clean_impact(
+            state,
+            theme,
+            "apps-post-clean-impact",
+            state.clean_summary.as_ref(),
+            reduced_motion,
+            dispatch,
+        )
+    {
+        root_col = root_col.child(impact);
     }
     root_col
         .child(table_section)
@@ -2259,12 +2282,28 @@ fn render_orphans<S: GuiHost>(
         .build(theme)
         .role("region");
 
-    col()
+    let mut orphans_col = col()
         .w_full()
         .min_w(0.0)
         .min_h(0.0)
         .gap(12.0)
-        .child(render_orphans_banner(theme, lang))
+        .child(render_orphans_banner(theme, lang));
+    if let Some(trash_banner) = render_trash_pending_callout(state, theme, dispatch) {
+        orphans_col = orphans_col.child(trash_banner);
+    }
+    if state.post_clean_trash_pending_bytes > 0
+        && let Some(impact) = render_section_post_clean_impact(
+            state,
+            theme,
+            "apps-post-clean-impact",
+            state.clean_summary.as_ref(),
+            reduced_motion,
+            dispatch,
+        )
+    {
+        orphans_col = orphans_col.child(impact);
+    }
+    orphans_col
         .child(kpi_strip)
         .child(controls_card)
         .child(list_section)

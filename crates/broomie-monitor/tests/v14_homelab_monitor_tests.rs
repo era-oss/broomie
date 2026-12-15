@@ -50,6 +50,8 @@ fn sample_prometheus_snapshot() -> PrometheusMetricsSnapshot {
             cpu_temp_celsius: Some(54.5),
             gpu_temp_celsius: None,
             gpu_usage_percent: None,
+            memory_composition: None,
+            cpu_core_clusters: Vec::new(),
         }),
         hardware: Some(HardwareHealthSnapshot {
             battery: None,
@@ -99,6 +101,9 @@ fn sample_prometheus_snapshot() -> PrometheusMetricsSnapshot {
                 note: None,
             }),
             notes: Vec::new(),
+            fans: Vec::new(),
+            thermal_throttle: broomie_monitor::ThermalThrottleState::Unknown,
+            fanless_hint: false,
         }),
         agent_usage: Some(AgentUsageReport {
             totals: UsageTokenTotals {

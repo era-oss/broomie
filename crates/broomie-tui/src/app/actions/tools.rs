@@ -15,9 +15,9 @@ use crate::components::widgets::format_bytes_for;
 use crate::i18n::{tr, tr_args, tr_fmt, tr_plural_fmt};
 
 use crate::app::state::{
-    APPS_UPGRADES_SUBVIEWS, AiModelListRow, AppSortBy, AppState, BusyOp, ConfirmAction,
-    ConfirmModal, DevSubView, FocusPane, GitHygieneRow, OrphanConfidenceFilter, OrphanSortBy,
-    PromptAction, PromptModal, StatusLevel, TabId, ToolsSubView, TuiEffect, UiModelLabelExt,
+    APPS_SUBVIEWS, AiModelListRow, AppSortBy, AppState, BusyOp, ConfirmAction, ConfirmModal,
+    DevSubView, FocusPane, GitHygieneRow, OrphanConfidenceFilter, OrphanSortBy, PromptAction,
+    PromptModal, StatusLevel, TabId, ToolsSubView, TuiEffect, UiModelLabelExt,
     UpgradeManagerFilter, clamp_index,
 };
 
@@ -57,7 +57,7 @@ impl AppState {
                 self.set_orphan_confidence_filter(conf);
             }
             Action::OpenUpgradesSubView => {
-                self.active_tab = TabId::AppsUpgrades;
+                self.active_tab = TabId::Apps;
                 self.switch_tools_subview(ToolsSubView::Upgrades);
                 self.last_apps_subview = ToolsSubView::Upgrades;
                 self.focus_pane = FocusPane::Master;
@@ -84,7 +84,7 @@ impl AppState {
                 }
             }
             Action::PlanUniversalUpgrade => {
-                self.active_tab = TabId::AppsUpgrades;
+                self.active_tab = TabId::Apps;
                 self.tools_subview = ToolsSubView::Upgrades;
                 self.last_apps_subview = ToolsSubView::Upgrades;
                 self.focus_pane = FocusPane::Master;
@@ -110,7 +110,7 @@ impl AppState {
                 }
             }
             Action::ApplyUniversalUpgrade => {
-                self.active_tab = TabId::AppsUpgrades;
+                self.active_tab = TabId::Apps;
                 self.tools_subview = ToolsSubView::Upgrades;
                 self.last_apps_subview = ToolsSubView::Upgrades;
                 effects.extend(self.request_apply_universal_upgrade());
@@ -131,12 +131,12 @@ impl AppState {
                     let sub_label = sub.label(self.language);
                     effects.extend(self.apply_ui_mode_change(UiMode::Power, Some(sub_label)));
                 }
-                if APPS_UPGRADES_SUBVIEWS.contains(&sub) {
-                    self.active_tab = TabId::AppsUpgrades;
+                if APPS_SUBVIEWS.contains(&sub) {
+                    self.active_tab = TabId::Apps;
                     self.last_apps_subview = sub;
                 } else {
-                    self.active_tab = TabId::SystemSettings;
-                    self.last_system_subview = sub;
+                    self.active_tab = TabId::Optimize;
+                    self.last_optimize_subview = sub;
                 }
                 self.switch_tools_subview(sub);
                 self.focus_pane = FocusPane::Master;
@@ -144,14 +144,6 @@ impl AppState {
                 self.inspector_max_scroll = None;
                 self.clamp_selections();
                 self.record_nav_breadcrumb();
-                if self.showing_update_view()
-                    && matches!(
-                        self.confirm_modal.as_ref().map(|m| &m.action),
-                        Some(ConfirmAction::UpdateAvailablePrompt)
-                    )
-                {
-                    self.remind_later_update_popup();
-                }
                 effects.extend(self.effects_for_tools_subview());
             }
             Action::CopyOptimizationCmd => {
@@ -304,9 +296,9 @@ impl AppState {
                 }
             }
             Action::AuditPersistence => {
-                self.active_tab = TabId::SystemSettings;
+                self.active_tab = TabId::Apps;
                 self.tools_subview = ToolsSubView::Persistence;
-                self.last_system_subview = ToolsSubView::Persistence;
+                self.last_apps_subview = ToolsSubView::Persistence;
                 if self.guard_scan_not_active(BusyOp::PersistenceAudit, Some("scan.persistence")) {
                     self.start_busy(
                         BusyOp::PersistenceAudit,
@@ -331,9 +323,9 @@ impl AppState {
                 }
             }
             Action::AuditSecretHygiene => {
-                self.active_tab = TabId::SystemSettings;
+                self.active_tab = TabId::Optimize;
                 self.tools_subview = ToolsSubView::Secrets;
-                self.last_system_subview = ToolsSubView::Secrets;
+                self.last_optimize_subview = ToolsSubView::Secrets;
                 if self.guard_scan_not_active(BusyOp::SecretHygiene, Some("scan.secret_hygiene")) {
                     self.start_busy(
                         BusyOp::SecretHygiene,
@@ -348,7 +340,7 @@ impl AppState {
                 self.request_fix_ssh_key_permissions();
             }
             Action::CaptureInstallBaseline => {
-                self.active_tab = TabId::AppsUpgrades;
+                self.active_tab = TabId::Apps;
                 self.tools_subview = ToolsSubView::Apps;
                 self.last_apps_subview = ToolsSubView::Apps;
                 let label = tr(self.language, "install_trace.capture_before").to_string();
@@ -361,7 +353,7 @@ impl AppState {
                 ));
             }
             Action::DiffInstallTrace => {
-                self.active_tab = TabId::AppsUpgrades;
+                self.active_tab = TabId::Apps;
                 self.tools_subview = ToolsSubView::Apps;
                 self.last_apps_subview = ToolsSubView::Apps;
                 if let Some(before) = self.install_baseline.clone() {
@@ -388,7 +380,7 @@ impl AppState {
                 self.request_delete_install_trace();
             }
             Action::OpenInstallTraces => {
-                self.active_tab = TabId::AppsUpgrades;
+                self.active_tab = TabId::Apps;
                 self.tools_subview = ToolsSubView::Apps;
                 self.last_apps_subview = ToolsSubView::Apps;
                 self.focus_pane = FocusPane::Inspector;
@@ -428,7 +420,7 @@ impl AppState {
                 }
             }
             Action::InspectPackageDiskOwnership => {
-                self.switch_to_tab(TabId::Disk);
+                self.switch_to_disk_tree_for_analysis();
                 if self.guard_scan_not_active(BusyOp::PackageOwnership, Some("scan.pkg_ownership"))
                 {
                     let root = self
@@ -448,10 +440,20 @@ impl AppState {
                 }
             }
             Action::CycleDeletionMode => {
-                let allow_shred = self.is_power_mode();
+                let allow_shred = self.is_power_mode()
+                    && !(self.active_tab == TabId::DevCaches
+                        && self.dev_subview == DevSubView::Docker);
+                let skip_trash = self.active_tab == TabId::DevCaches
+                    && self.dev_subview != DevSubView::GitHygiene;
                 let target_mode = self.active_deletion_mode_mut();
                 *target_mode = match *target_mode {
-                    DeletionMode::DryRun => DeletionMode::Trash,
+                    DeletionMode::DryRun => {
+                        if skip_trash {
+                            DeletionMode::Permanent
+                        } else {
+                            DeletionMode::Trash
+                        }
+                    }
                     DeletionMode::Trash => DeletionMode::Permanent,
                     DeletionMode::Permanent => {
                         if allow_shred {
@@ -897,17 +899,17 @@ impl AppState {
                 }
             }
             Action::ToggleDevCacheSweepSchedule => {
-                self.active_tab = TabId::SystemSettings;
+                self.active_tab = TabId::Optimize;
                 self.tools_subview = ToolsSubView::Optimize;
-                self.last_system_subview = ToolsSubView::Optimize;
+                self.last_optimize_subview = ToolsSubView::Optimize;
                 if let Some(prof) = self.select_dev_cache_sweep_profile(&mut effects) {
                     effects.extend(self.toggle_hygiene_profile_timer(&prof));
                 }
             }
             Action::RunDevCacheSweep { dry_run } => {
-                self.active_tab = TabId::SystemSettings;
+                self.active_tab = TabId::Optimize;
                 self.tools_subview = ToolsSubView::Optimize;
-                self.last_system_subview = ToolsSubView::Optimize;
+                self.last_optimize_subview = ToolsSubView::Optimize;
                 if let Some(prof) = self.select_dev_cache_sweep_profile(&mut effects) {
                     effects.extend(self.prompt_run_hygiene_profile(&prof, dry_run));
                 }
@@ -1178,9 +1180,9 @@ impl AppState {
                 }
             }
             Action::AuditSecretHygieneAdvanced => {
-                self.active_tab = TabId::SystemSettings;
+                self.active_tab = TabId::Optimize;
                 self.tools_subview = ToolsSubView::Secrets;
-                self.last_system_subview = ToolsSubView::Secrets;
+                self.last_optimize_subview = ToolsSubView::Secrets;
                 if self.guard_scan_not_active(BusyOp::SecretHygiene, Some("scan.secret_hygiene")) {
                     self.start_busy(
                         BusyOp::SecretHygiene,
@@ -1374,7 +1376,7 @@ impl AppState {
 
     pub(super) fn effects_for_tools_subview(&mut self) -> Vec<TuiEffect> {
         let scan_label = tr(self.language, "status.scanning").to_string();
-        match self.tools_subview {
+        let mut eff = match self.tools_subview {
             ToolsSubView::Persistence
                 if self.persistence_audit.is_none()
                     && !self.is_scan_active(BusyOp::PersistenceAudit, Some("scan.persistence")) =>
@@ -1445,23 +1447,10 @@ impl AppState {
             ToolsSubView::Permissions => {
                 vec![TuiEffect::DispatchCore(CoreCommand::ProbeSystemPermissions)]
             }
-            ToolsSubView::Settings => {
-                let mut effects = vec![TuiEffect::RefreshDaemonJobs];
-                if self.is_power_mode() && self.dataset_statuses.is_empty() {
-                    effects.push(TuiEffect::DispatchCore(CoreCommand::ListDatasetStatuses));
-                }
-                if self.helper_status.is_none() && !self.is_scan_active(BusyOp::HelperStatus, None)
-                {
-                    self.start_busy(BusyOp::HelperStatus, None);
-                    effects.push(TuiEffect::DispatchCore(CoreCommand::GetHelperStatus));
-                }
-                if let Some(probe) = self.start_passwordless_probe_if_needed() {
-                    effects.push(probe);
-                }
-                effects
-            }
             _ => Vec::new(),
-        }
+        };
+        self.maybe_append_lazy_trash_scan(&mut eff);
+        eff
     }
 
     pub(super) fn request_apply_universal_upgrade(&mut self) -> Vec<TuiEffect> {

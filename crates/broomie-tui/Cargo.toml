@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
-description = "Ratatui 10-tab + overlay terminal user interface for broomie"
+description = "Ratatui 5-group / 13-section + overlay terminal user interface for broomie"
 
 [lints]
 workspace = true

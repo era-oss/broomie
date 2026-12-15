@@ -22,10 +22,11 @@ use broomie_monitor::{
     AgentQuotaReport, AgentTreeSnapshot, AgentUsageReport, AggregatedAppGroup, BackupHealthReport,
     BootProfileReport, CausalForensicsGraph, DeepSensorsSnapshot, DiskForecastReport,
     EcmpProbeConfig, EcmpTracerouteReport, HardwareHealthSnapshot, JunkReport, McpFirewallReport,
-    NetworkAnomalyAlert, NetworkTimelineReport, PcapInspectReport, PoolHealthReport,
-    ProBalancePassReport, ProcessBandwidthSnapshot, ProcessSocketSummary, ReapAction, ReapReport,
-    ResourceSnapshot, SentinelStatus, SmartHealthGrade, SmartPredictiveReport, SmartStoryReport,
-    SmartTrendDelta, SsdTrimAndBenchmarkReport, TimerStatus, TriggerAlertEvent,
+    MonitorExportFormat, NetworkAnomalyAlert, NetworkTimelineReport, PcapInspectReport,
+    PoolHealthReport, ProBalancePassReport, ProcessBandwidthSnapshot, ProcessDetailSnapshot,
+    ProcessSocketSummary, ReapAction, ReapReport, ResourceSnapshot, SentinelStatus,
+    SmartHealthGrade, SmartPredictiveReport, SmartStoryReport, SmartTrendDelta,
+    SsdTrimAndBenchmarkReport, TimerStatus, TriggerAlertEvent,
 };
 use broomie_platform::{
     ElevationCredential, FileLockReport, PickedWindowTarget, PlatformProfile, StandardPaths,
@@ -145,6 +146,7 @@ pub enum CoreCommand {
         error: Option<String>,
     },
     SampleResources,
+    SampleResourcesLite,
     ScanAgents,
     ReapAgents {
         action: ReapAction,
@@ -1000,6 +1002,18 @@ pub enum CoreCommand {
     RevokePolicyEnvelope {
         envelope_id: String,
     },
+    // Wave 5A Monitor deep process inspector, safe process quit & snapshot export
+    InspectProcessDetail {
+        pid: u32,
+    },
+    QuitProcess {
+        pid: u32,
+        force: bool,
+    },
+    ExportMonitorSnapshot {
+        path: PathBuf,
+        format: MonitorExportFormat,
+    },
 }
 
 /// Asynchronous events emitted by a [`CoreBackend`] in response to [`CoreCommand`].
@@ -1407,6 +1421,19 @@ pub enum CoreEvent {
     PolicyEnvelopeRevoked {
         envelope_id: String,
     },
+    // Wave 5A Monitor deep process inspector, safe process quit & snapshot export
+    ProcessDetailReady(Box<ProcessDetailSnapshot>),
+    ProcessQuitResult {
+        pid: u32,
+        force: bool,
+        succeeded: bool,
+        message: String,
+    },
+    MonitorSnapshotExported {
+        path: PathBuf,
+        format: MonitorExportFormat,
+        bytes_written: u64,
+    },
     Error(String),
     SystemPermissionsProbed(broomie_platform::permissions::SystemPermissionsSnapshot),
 }
@@ -1442,6 +1469,12 @@ pub trait DaemonControl: Send + Sync {
     /// Returns the OS process ID of the connected daemon when known.
     fn daemon_pid(&self) -> Option<u32> {
         None
+    }
+
+    /// Returns `true` when the connected daemon is a GUI-managed `--broomie-daemon-child`
+    /// helper process (rather than an external CLI/service daemon).
+    fn is_gui_managed_child(&self) -> bool {
+        false
     }
 }
 

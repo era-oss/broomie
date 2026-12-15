@@ -7,6 +7,7 @@ mod agents_disk;
 mod apps_orphans;
 mod cleaner_domain_opt;
 mod dev_caches;
+mod monitor;
 mod recovery;
 
 use broomie_core::Language;
@@ -56,6 +57,10 @@ pub fn render_inspector<S: GuiHost>(
         GuiSection::Disk => (
             tr(lang, "gui.detail.collector_basket"),
             agents_disk::render_disk_basket_inspector(state, theme, lang, dispatch),
+        ),
+        GuiSection::Monitor => (
+            tr(lang, "monitor.inspector_title"),
+            monitor::render_monitor_inspector(state, theme, lang, dispatch),
         ),
         GuiSection::Recovery => (
             tr(lang, "recovery.inspector.title"),

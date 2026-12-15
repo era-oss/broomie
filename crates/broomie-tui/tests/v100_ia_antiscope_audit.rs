@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use broomie_core::{CoreBackend, Language, MockCoreBackend};
 use broomie_tui::app::SETTINGS_COUNT;
 use broomie_tui::{
-    APPS_UPGRADES_SUBVIEWS, Action, AppState, LogsJobsOverlayTab, SYSTEM_SETTINGS_SUBVIEWS,
-    SettingsGroup, SettingsRow, TabId, ToolsSubView, map_key_event, render_app, tr,
+    APPS_SUBVIEWS, Action, AppState, LogsJobsOverlayTab, OPTIMIZE_SUBVIEWS, SettingsGroup,
+    SettingsRow, SidebarGroup, TabId, map_key_event, render_app, tr,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
@@ -93,27 +93,39 @@ fn code_without_line_comment(line: &str) -> &str {
 }
 
 #[test]
-fn v100_tui_10_tab_plus_overlay_and_settings_invariants() {
-    assert_eq!(TabId::ALL.len(), 10, "TUI must preserve 10 top-level tabs");
+fn v100_tui_5_group_13_tab_plus_overlay_and_settings_invariants() {
+    assert_eq!(
+        TabId::ALL.len(),
+        13,
+        "TUI must preserve 13 sidebar sections"
+    );
+    assert_eq!(
+        SidebarGroup::ALL.len(),
+        5,
+        "TUI must preserve 5 sidebar groups"
+    );
 
     let expected_tabs = [
         TabId::Dashboard,
         TabId::Cleaner,
         TabId::DevCaches,
         TabId::Disk,
-        TabId::Dupes,
+        TabId::Apps,
+        TabId::Optimize,
         TabId::Recovery,
         TabId::Monitor,
         TabId::Agents,
-        TabId::AppsUpgrades,
-        TabId::SystemSettings,
+        TabId::JunkRadar,
+        TabId::Settings,
+        TabId::Update,
+        TabId::About,
     ];
     assert_eq!(TabId::ALL, expected_tabs);
 
-    // Strictly separate Cleaner vs Recovery tabs (Cleaner at index 1 / key '2', Recovery at index 5 / key '6').
+    // Strictly separate Cleaner vs Recovery tabs (Cleaner at index 1 / key '2', Recovery at index 6 / key '7'/'R').
     assert_ne!(TabId::Cleaner, TabId::Recovery);
     assert_eq!(TabId::Cleaner.index(), 1);
-    assert_eq!(TabId::Recovery.index(), 5);
+    assert_eq!(TabId::Recovery.index(), 6);
 
     let mut state = new_mock_state(Language::En);
     assert_eq!(
@@ -121,11 +133,34 @@ fn v100_tui_10_tab_plus_overlay_and_settings_invariants() {
         Action::SelectTab(TabId::Cleaner)
     );
     assert_eq!(
-        map_key_event(key(KeyCode::Char('6')), &state),
+        map_key_event(key(KeyCode::Char('7')), &state),
         Action::SelectTab(TabId::Recovery)
     );
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT),
+            &state
+        ),
+        Action::SelectTab(TabId::Recovery)
+    );
+    assert_eq!(
+        map_key_event(key(KeyCode::Char('5')), &state),
+        Action::SelectTab(TabId::Apps)
+    );
+    assert_eq!(
+        map_key_event(key(KeyCode::Char('6')), &state),
+        Action::SelectTab(TabId::Optimize)
+    );
+    assert_eq!(
+        map_key_event(key(KeyCode::Char('0')), &state),
+        Action::SelectTab(TabId::Settings)
+    );
+    assert_eq!(
+        map_key_event(key(KeyCode::Char(',')), &state),
+        Action::SelectTab(TabId::Settings)
+    );
 
-    // Verify all 10 tab indices are contiguous 0..10 and next/prev cycle cleanly.
+    // Verify all 13 section indices are contiguous 0..13 and next/prev cycle cleanly.
     for (expected_idx, &tab) in TabId::ALL.iter().enumerate() {
         assert_eq!(tab.index(), expected_idx);
         assert_eq!(tab.next().prev(), tab);
@@ -136,8 +171,16 @@ fn v100_tui_10_tab_plus_overlay_and_settings_invariants() {
             assert_ne!(label, tab.i18n_key());
         }
     }
+    for group in SidebarGroup::ALL {
+        assert!(TabId::ALL.iter().any(|tab| tab.group() == Some(group)));
+        for lang in [Language::En, Language::Vi] {
+            let label = tr(lang, group.i18n_key());
+            assert!(!label.trim().is_empty());
+            assert_ne!(label, group.i18n_key());
+        }
+    }
 
-    // Logs & Jobs must live in the dedicated overlay (not as an 11th top-level tab).
+    // Logs & Jobs must live in the dedicated overlay (not in TabId::ALL).
     assert!(!state.show_logs_jobs_overlay);
     assert_eq!(
         map_key_event(key(KeyCode::Char('L')), &state),
@@ -154,15 +197,13 @@ fn v100_tui_10_tab_plus_overlay_and_settings_invariants() {
     state.apply_action(Action::ToggleLogsJobsOverlay);
     assert!(!state.show_logs_jobs_overlay);
 
-    // Subviews alignment between [9] Apps & Upgrades (5) and [0] System & Settings (7).
-    assert_eq!(APPS_UPGRADES_SUBVIEWS.len(), 5);
-    assert_eq!(SYSTEM_SETTINGS_SUBVIEWS.len(), 7);
-    assert!(SYSTEM_SETTINGS_SUBVIEWS.contains(&ToolsSubView::Update));
-    assert!(SYSTEM_SETTINGS_SUBVIEWS.contains(&ToolsSubView::Settings));
-    for sv in APPS_UPGRADES_SUBVIEWS {
+    // Subviews alignment between [5] Apps & Uninstaller (6) and [6] Optimize (4).
+    assert_eq!(APPS_SUBVIEWS.len(), 6);
+    assert_eq!(OPTIMIZE_SUBVIEWS.len(), 4);
+    for sv in APPS_SUBVIEWS {
         assert!(
-            !SYSTEM_SETTINGS_SUBVIEWS.contains(&sv),
-            "subview {sv:?} must not appear in both [9] and [0]"
+            !OPTIMIZE_SUBVIEWS.contains(&sv),
+            "subview {sv:?} must not appear in both [5] Apps and [6] Optimize"
         );
     }
 
@@ -202,11 +243,10 @@ fn v100_tui_10_tab_plus_overlay_and_settings_invariants() {
 }
 
 #[test]
-fn v100_tui_update_about_renders_1_0_0_and_all_10_tabs_plus_overlay_en_vi() {
+fn v100_tui_update_about_renders_1_3_and_all_13_tabs_plus_overlay_en_vi() {
     for lang in [Language::En, Language::Vi] {
         let mut state = new_mock_state(lang);
-        state.apply_action(Action::SelectTab(TabId::SystemSettings));
-        state.tools_subview = ToolsSubView::Update;
+        state.apply_action(Action::SelectTab(TabId::Update));
         state.update_check = None;
         assert!(state.showing_update_view());
 
@@ -215,22 +255,45 @@ fn v100_tui_update_about_renders_1_0_0_and_all_10_tabs_plus_overlay_en_vi() {
         let rendered = draw_to_string(&mut state, 120, 36);
         assert!(
             rendered.contains(&expected_tag),
-            "[{lang:?}] Update/About view must render `{expected_tag}`, got:\n{rendered}"
+            "[{lang:?}] Update view must render `{expected_tag}`, got:\n{rendered}"
         );
         assert!(
             rendered.contains(expected_version),
-            "[{lang:?}] Update/About view must render `{expected_version}`"
+            "[{lang:?}] Update view must render `{expected_version}`"
+        );
+        assert!(
+            !rendered.contains("Unknown") && !rendered.contains("Không rõ"),
+            "[{lang:?}] Update view must not render Unknown/Không rõ:\n{rendered}"
+        );
+
+        // Standalone About tab renders version & system info cleanly without Unknown leaks.
+        state.apply_action(Action::SelectTab(TabId::About));
+        let about_rendered = draw_to_string(&mut state, 120, 36);
+        assert!(about_rendered.contains(&expected_tag));
+        assert!(
+            !about_rendered.contains("Unknown") && !about_rendered.contains("Không rõ"),
+            "[{lang:?}] About view must not render Unknown/Không rõ:\n{about_rendered}"
         );
 
         // Render narrow terminal width as well without panic.
-        let narrow = draw_to_string(&mut state, 90, 28);
+        let narrow = draw_to_string(&mut state, 80, 24);
         assert!(narrow.contains(&expected_tag));
 
-        // Verify key top-level tabs + Logs/Jobs overlay render cleanly in both EN and VI.
-        for tab in [TabId::Dashboard, TabId::Cleaner, TabId::Recovery] {
+        // Verify all 13 tabs + Logs/Jobs overlay render cleanly in both EN and VI.
+        for tab in TabId::ALL {
             state.apply_action(Action::SelectTab(tab));
             let frame_text = draw_to_string(&mut state, 120, 36);
             assert!(!frame_text.trim().is_empty());
+        }
+
+        // Settings & Recovery must also avoid Unknown/Không rõ label leaks.
+        for tab in [TabId::Settings, TabId::Recovery] {
+            state.apply_action(Action::SelectTab(tab));
+            let frame_text = draw_to_string(&mut state, 120, 36);
+            assert!(
+                !frame_text.contains("Unknown") && !frame_text.contains("Không rõ"),
+                "[{lang:?}] {tab:?} leaked Unknown/Không rõ:\n{frame_text}"
+            );
         }
 
         state.apply_action(Action::ToggleLogsJobsOverlay);
@@ -250,8 +313,8 @@ fn v100_tui_antiscope_v1x_deferral_and_i18n_audit() {
         Err(err) => panic!("failed to read {}: {err}", cargo_toml_path.display()),
     };
     assert!(
-        cargo_toml.contains("10-tab + overlay"),
-        "broomie-tui/Cargo.toml description must reflect 10-tab + overlay IA"
+        cargo_toml.contains("5-group / 13-section + overlay"),
+        "broomie-tui/Cargo.toml description must reflect 5-group / 13-section + overlay IA"
     );
 
     let mut files = Vec::new();

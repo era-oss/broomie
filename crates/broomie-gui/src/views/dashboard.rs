@@ -2183,14 +2183,14 @@ fn render_power_workbench_ribbon<S: GuiHost>(
                 .key("dashboard-power-jump-deepscan"),
         )
         .child(
-            Button::new(tr(lang, "gui.state.sockets_boot"))
+            Button::new(tr(lang, "monitor.tab.network"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Mini)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
-                        GuiAction::SetMonitorSubView(crate::state::MonitorSubView::NetworkBoot),
+                        GuiAction::SetMonitorSubView(crate::state::MonitorSubView::Network),
                     );
                     dispatch(s, tx, GuiAction::Navigate(GuiSection::Monitor));
                 })

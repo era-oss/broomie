@@ -208,10 +208,8 @@ impl AppState {
                                 .iter()
                                 .all(|o| o.item_id.starts_with("app.official_uninstaller:"));
                         let is_apps_batch = !only_official_guidance
-                            && ((matches!(
-                                self.active_tab,
-                                TabId::AppsUpgrades | TabId::SystemSettings
-                            ) && self.tools_subview == ToolsSubView::Apps)
+                            && ((self.active_tab == TabId::Apps
+                                && self.tools_subview == ToolsSubView::Apps)
                                 || summary.outcomes.iter().any(|o| {
                                     (o.item_id.starts_with("app.")
                                         && !o.item_id.starts_with("app.official_uninstaller:"))
@@ -585,6 +583,7 @@ impl AppState {
                     self.post_clean_trash_pending_bytes = self
                         .post_clean_trash_pending_bytes
                         .saturating_add(res.clean_summary.freed_bytes);
+                    self.trash_reload_needed = true;
                 }
                 let trash_note = if moved_to_trash {
                     tr(self.language, "tui_m.smart_care_moved_to_trash_note")
@@ -667,10 +666,8 @@ impl AppState {
                                 .iter()
                                 .all(|o| o.item_id.starts_with("app.official_uninstaller:"));
                         let is_apps_batch = !only_official_guidance
-                            && ((matches!(
-                                self.active_tab,
-                                TabId::AppsUpgrades | TabId::SystemSettings
-                            ) && self.tools_subview == ToolsSubView::Apps)
+                            && ((self.active_tab == TabId::Apps
+                                && self.tools_subview == ToolsSubView::Apps)
                                 || summary.outcomes.iter().any(|o| {
                                     (o.item_id.starts_with("app.")
                                         && !o.item_id.starts_with("app.official_uninstaller:"))

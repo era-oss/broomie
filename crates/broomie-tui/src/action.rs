@@ -107,6 +107,9 @@ pub enum Action {
     DryRunSelectedOptimization,
     CopyReleaseUrl,
     ApplyUpdate,
+    ToggleAutoCheckUpdates,
+    ResetSkippedUpdateVersion,
+    CopySystemInfo,
     ForceUpdate,
     ConfirmForceUpdate,
     SkipUpdateVersion,
@@ -169,6 +172,8 @@ pub enum Action {
     EvaluateSmartCareContext,
     InspectPackageDiskOwnership,
     CycleDeletionMode,
+    CycleDockerRuntimeFilter,
+    SelectAllDockerSafeModerate,
     DryRunCleanupPlan,
     ExportCleanReportMarkdown,
     PromptExportCleanupPlan,
@@ -358,6 +363,19 @@ pub enum Action {
     PolicyEnvelopeDryRunSelected,
     PolicyEnvelopeRevokeSelected,
     ExportViewSvg,
+    ToggleMonitorPaused,
+    ToggleMonitorProcessSortDir,
+    ToggleMonitorProcessTreeMode,
+    CycleMonitorTimeWindow,
+    CycleMonitorRefreshCadence,
+    CycleProcessQuickFilter,
+    ToggleMonitorProcessInspector,
+    RequestQuitMonitorProcess { force: bool },
+    ReniceSelectedMonitorProcess,
+    CopyMonitorProcessCmd,
+    ApplyNamedMonitorPreset(crate::app::MonitorPreset),
+    ExportMonitorSnapshot(broomie_core::MonitorExportFormat),
+    MonitorJumpProcessesByRam,
     MouseClick(u16, u16),
     MouseScroll(i16),
     MouseScrollAt { delta: i16, col: u16, row: u16 },
@@ -516,6 +534,7 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
                 modal.action,
                 crate::app::ConfirmAction::CleanCollectorBasket { .. }
                     | crate::app::ConfirmAction::CleanLargeFiles { .. }
+                    | crate::app::ConfirmAction::RecoveryEmptyTrash
             )
             && key.code == KeyCode::Char(' ')
         {
@@ -555,6 +574,13 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
             && matches!(key.code, KeyCode::Char('m') | KeyCode::Char('M')))
     {
         return Action::ToggleUiMode;
+    }
+
+    if key.modifiers.contains(KeyModifiers::ALT)
+        && matches!(key.code, KeyCode::Char('e') | KeyCode::Char('E'))
+        && state.trash_empty_shortcut_for_view().is_some()
+    {
+        return Action::RecoveryEmptyTrash;
     }
 
     if (key.code == KeyCode::Char('z') && key.modifiers.contains(KeyModifiers::CONTROL))
@@ -642,13 +668,16 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         };
     }
 
-    let is_disk = matches!(state.active_tab, TabId::Disk | TabId::Dupes);
-    let is_tools = matches!(
-        state.active_tab,
-        TabId::AppsUpgrades | TabId::SystemSettings
-    );
-    let in_radar = state.showing_junk_radar();
-    let in_update = state.showing_update_view();
+    let is_disk = state.active_tab == TabId::Disk;
+    let is_tools = matches!(state.active_tab, TabId::Apps | TabId::Optimize);
+    let in_settings = state.active_tab == TabId::Settings;
+    let in_radar = state.active_tab == TabId::JunkRadar;
+    let in_update = state.active_tab == TabId::Update;
+    let in_about = state.active_tab == TabId::About;
+
+    if key.modifiers.contains(KeyModifiers::ALT) && matches!(key.code, KeyCode::Char(',')) {
+        return Action::SelectTab(TabId::Settings);
+    }
 
     // Monitor preset mode (`p` + `0..9`, or `Esc` to cancel) without breaking global `0..9` tab switching
     if state.active_tab == TabId::Monitor && state.monitor_preset_mode {
@@ -674,6 +703,55 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         return Action::MonitorPreset((c as u8) - b'0');
     }
 
+    if state.active_tab == TabId::Monitor && !in_radar {
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('e' | 'E'))
+        {
+            return Action::ExportMonitorSnapshot(broomie_core::MonitorExportFormat::Markdown);
+        }
+        if key.modifiers == KeyModifiers::NONE && key.code == KeyCode::Char(' ') {
+            return Action::ToggleMonitorPaused;
+        }
+        if key.modifiers == KeyModifiers::NONE
+            && key.code == KeyCode::Char('t')
+            && state.monitor_subview == MonitorSubView::Processes
+        {
+            return Action::ToggleMonitorProcessTreeMode;
+        }
+        if key.code == KeyCode::Char('T') && key.modifiers == KeyModifiers::SHIFT {
+            return Action::CycleMonitorTimeWindow;
+        }
+        if key.code == KeyCode::Char('C') && key.modifiers == KeyModifiers::SHIFT {
+            return Action::CycleMonitorRefreshCadence;
+        }
+        if key.code == KeyCode::Char('O') && key.modifiers == KeyModifiers::SHIFT {
+            return Action::ToggleMonitorProcessSortDir;
+        }
+        if key.code == KeyCode::Char('J') && key.modifiers == KeyModifiers::SHIFT {
+            return Action::ExportMonitorSnapshot(broomie_core::MonitorExportFormat::Json);
+        }
+        if state.monitor_subview == MonitorSubView::Processes {
+            match key.code {
+                KeyCode::Char('i') if key.modifiers == KeyModifiers::NONE => {
+                    return Action::ToggleMonitorProcessInspector;
+                }
+                KeyCode::Char('F') if key.modifiers == KeyModifiers::SHIFT => {
+                    return Action::CycleProcessQuickFilter;
+                }
+                KeyCode::Char('x') if key.modifiers == KeyModifiers::NONE => {
+                    return Action::RequestQuitMonitorProcess { force: false };
+                }
+                KeyCode::Char('K') if key.modifiers == KeyModifiers::SHIFT => {
+                    return Action::RequestQuitMonitorProcess { force: true };
+                }
+                KeyCode::Char('n') if key.modifiers == KeyModifiers::NONE => {
+                    return Action::ReniceSelectedMonitorProcess;
+                }
+                _ => {}
+            }
+        }
+    }
+
     match key.code {
         KeyCode::Char('q') => Action::Quit,
         KeyCode::Char('?') => Action::ToggleHelp,
@@ -684,12 +762,18 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         KeyCode::Char('2') => Action::SelectTab(TabId::Cleaner),
         KeyCode::Char('3') => Action::SelectTab(TabId::DevCaches),
         KeyCode::Char('4') => Action::SelectTab(TabId::Disk),
-        KeyCode::Char('5') => Action::SelectTab(TabId::Dupes),
-        KeyCode::Char('6') => Action::SelectTab(TabId::Recovery),
-        KeyCode::Char('7') => Action::SelectTab(TabId::Monitor),
-        KeyCode::Char('8') => Action::SelectTab(TabId::Agents),
-        KeyCode::Char('9') => Action::SelectTab(TabId::AppsUpgrades),
-        KeyCode::Char('0') => Action::SelectTab(TabId::SystemSettings),
+        KeyCode::Char('5') => Action::SelectTab(TabId::Apps),
+        KeyCode::Char('6') => Action::SelectTab(TabId::Optimize),
+        KeyCode::Char('7') => Action::SelectTab(TabId::Recovery),
+        KeyCode::Char('8') => Action::SelectTab(TabId::Monitor),
+        KeyCode::Char('9') => Action::SelectTab(TabId::Agents),
+        KeyCode::Char('0') => Action::SelectTab(TabId::Settings),
+        KeyCode::Char(',')
+            if !(state.active_tab == TabId::Recovery
+                && state.recovery_subview == RecoverySubView::SessionsImaging) =>
+        {
+            Action::SelectTab(TabId::Settings)
+        }
         KeyCode::Char('R') if in_update => Action::UpdateAndRestart,
         KeyCode::Char('R') if state.active_tab != TabId::Agents => {
             Action::SelectTab(TabId::Recovery)
@@ -745,6 +829,7 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         }
         KeyCode::Char('s') | KeyCode::Char('r') => Action::TriggerScan,
         KeyCode::Char('c') if in_update => Action::CycleUpdateChannel,
+        KeyCode::Char('c') if in_about => Action::CopySystemInfo,
         KeyCode::Char('c') => {
             if is_disk && state.disk_subview == DiskSubView::Tree {
                 Action::CycleDiskColorMode
@@ -756,7 +841,7 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
             if is_tools && state.tools_subview == ToolsSubView::Upgrades {
                 Action::ExportMachineBundle
             } else if state.active_tab == TabId::Monitor
-                && state.monitor_subview == MonitorSubView::TriggersLocks
+                && state.monitor_subview == MonitorSubView::Automation
             {
                 Action::EvaluateTriggersNow
             } else {
@@ -764,10 +849,16 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
             }
         }
         KeyCode::Char('y') => {
-            if is_tools && state.tools_subview == ToolsSubView::Optimize {
+            if in_about {
+                Action::CopySystemInfo
+            } else if is_tools && state.tools_subview == ToolsSubView::Optimize {
                 Action::CopyOptimizationCmd
             } else if in_update {
                 Action::CopyReleaseUrl
+            } else if state.active_tab == TabId::Monitor
+                && state.monitor_subview == MonitorSubView::Processes
+            {
+                Action::CopyMonitorProcessCmd
             } else {
                 Action::CopyElevationCmd
             }
@@ -807,6 +898,15 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         KeyCode::Char('B') if is_disk => Action::BasketConfirmClean,
         KeyCode::Char('X') if is_disk && state.disk_subview == DiskSubView::Tree => {
             Action::ExportViewSvg
+        }
+        KeyCode::Char('X')
+            if is_disk
+                && matches!(
+                    state.disk_subview,
+                    DiskSubView::LargeOld | DiskSubView::Duplicates
+                ) =>
+        {
+            Action::RecoveryEmptyTrash
         }
         KeyCode::Char('X') if is_disk => Action::BasketClear,
         KeyCode::Char('X')
@@ -852,7 +952,9 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         KeyCode::Char('I') => Action::CycleIconSet,
         KeyCode::Char('w') => Action::ToggleFocusPane,
         KeyCode::Char('W')
-            if (is_tools && state.tools_subview != ToolsSubView::Upgrades) || in_radar =>
+            if (is_tools && state.tools_subview != ToolsSubView::Upgrades)
+                || in_radar
+                || state.active_tab == TabId::Settings =>
         {
             Action::ToggleSentinelService
         }
@@ -956,21 +1058,13 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         KeyCode::Char('D') if is_tools && state.tools_subview == ToolsSubView::Optimize => {
             Action::DryRunSelectedOptimization
         }
-        KeyCode::Char('x') if is_tools && state.tools_subview == ToolsSubView::Settings => {
-            Action::CancelSelectedDaemonJob
-        }
-        KeyCode::Char('X') if is_tools && state.tools_subview == ToolsSubView::Settings => {
-            Action::RequestDaemonShutdown
-        }
+        KeyCode::Char('x') if in_settings => Action::CancelSelectedDaemonJob,
+        KeyCode::Char('X') if in_settings => Action::RequestDaemonShutdown,
         KeyCode::Char('g') if is_tools && state.tools_subview == ToolsSubView::Permissions => {
             Action::GrantSelectedPermission
         }
         KeyCode::Char('K')
-            if is_tools
-                && matches!(
-                    state.tools_subview,
-                    ToolsSubView::Settings | ToolsSubView::Permissions
-                ) =>
+            if in_settings || (is_tools && state.tools_subview == ToolsSubView::Permissions) =>
         {
             Action::ClearSessionElevationPassword
         }
@@ -989,6 +1083,12 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         KeyCode::Char('Y') if state.active_tab == TabId::Cleaner => Action::PromptImportWinapp2Ini,
         KeyCode::Char('W') if state.active_tab == TabId::Cleaner => Action::PromptWipeFreeSpace,
         KeyCode::Char('Z') if state.active_tab == TabId::Cleaner => Action::ScanPupThreats,
+        KeyCode::Char('X')
+            if state.active_tab == TabId::DevCaches
+                && state.dev_subview == DevSubView::GitHygiene =>
+        {
+            Action::RecoveryEmptyTrash
+        }
         KeyCode::Char('X')
             if state.active_tab == TabId::Cleaner || state.active_tab == TabId::DevCaches =>
         {
@@ -1123,6 +1223,21 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
             Action::CycleDevEcosystemFilter
         }
         KeyCode::Char('f')
+            if state.active_tab == TabId::DevCaches && state.dev_subview == DevSubView::Docker =>
+        {
+            Action::CycleDockerRuntimeFilter
+        }
+        KeyCode::Char('A')
+            if state.active_tab == TabId::DevCaches && state.dev_subview == DevSubView::Docker =>
+        {
+            Action::SelectAllDockerSafeModerate
+        }
+        KeyCode::Char('V')
+            if state.active_tab == TabId::DevCaches && state.dev_subview == DevSubView::Docker =>
+        {
+            Action::ScanDevInfra
+        }
+        KeyCode::Char('f')
             if state.active_tab == TabId::DevCaches
                 && state.dev_subview == DevSubView::AiModels =>
         {
@@ -1170,9 +1285,7 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
             if state.active_tab == TabId::Monitor
                 && matches!(
                     state.monitor_subview,
-                    MonitorSubView::Overview
-                        | MonitorSubView::Bandwidth
-                        | MonitorSubView::NetworkIntel
+                    MonitorSubView::Overview | MonitorSubView::Processes | MonitorSubView::Network
                 ) =>
         {
             Action::ExplainSelectedItem
@@ -1185,7 +1298,10 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         }
         KeyCode::Char('u')
             if state.active_tab == TabId::Monitor
-                && state.monitor_subview == MonitorSubView::TriggersLocks =>
+                && matches!(
+                    state.monitor_subview,
+                    MonitorSubView::Automation | MonitorSubView::Processes
+                ) =>
         {
             Action::WakeSelectedApp
         }
@@ -1194,58 +1310,49 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         }
         KeyCode::Char('W')
             if state.active_tab == TabId::Monitor
-                && state.monitor_subview == MonitorSubView::NetworkIntel =>
+                && state.monitor_subview == MonitorSubView::Network =>
         {
             Action::CycleNetworkTimelineWindow
         }
         KeyCode::Char('v')
             if state.active_tab == TabId::Monitor
-                && matches!(
-                    state.monitor_subview,
-                    MonitorSubView::NetworkIntel | MonitorSubView::Bandwidth
-                ) =>
+                && state.monitor_subview == MonitorSubView::Network =>
         {
             Action::PromptExportNetworkPcap
         }
         KeyCode::Char('V')
             if state.active_tab == TabId::Monitor
-                && matches!(
-                    state.monitor_subview,
-                    MonitorSubView::NetworkIntel | MonitorSubView::Bandwidth
-                ) =>
+                && state.monitor_subview == MonitorSubView::Network =>
         {
             Action::PromptInspectNetworkPcap
         }
         KeyCode::Char('B')
             if state.active_tab == TabId::Monitor
-                && matches!(
-                    state.monitor_subview,
-                    MonitorSubView::NetworkIntel | MonitorSubView::Bandwidth
-                ) =>
+                && state.monitor_subview == MonitorSubView::Network =>
         {
             Action::ToggleNetworkSilentMode
         }
         KeyCode::Char('B')
             if state.active_tab == TabId::Monitor
-                && state.monitor_subview == MonitorSubView::TriggersLocks =>
+                && state.monitor_subview == MonitorSubView::Automation =>
         {
             Action::ToggleProBalance
         }
         KeyCode::Char('F')
             if state.active_tab == TabId::Monitor
-                && state.monitor_subview == MonitorSubView::TriggersLocks =>
+                && state.monitor_subview == MonitorSubView::Automation =>
         {
             Action::PromptInspectFileLocks
         }
         KeyCode::Char('n')
             if state.active_tab == TabId::Monitor
-                && state.monitor_subview == MonitorSubView::TriggersLocks =>
+                && state.monitor_subview == MonitorSubView::Automation =>
         {
             Action::PromptAddTriggerRule
         }
         KeyCode::Char('x')
             if state.active_tab == TabId::Monitor
-                && state.monitor_subview == MonitorSubView::TriggersLocks =>
+                && state.monitor_subview == MonitorSubView::Automation =>
         {
             Action::DeleteSelectedTriggerRule
         }
@@ -1266,6 +1373,18 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         }
         KeyCode::Char('D') if is_tools && state.tools_subview == ToolsSubView::Apps => {
             Action::DiffInstallTrace
+        }
+        KeyCode::Char('X')
+            if state.active_tab == TabId::Apps && state.tools_subview == ToolsSubView::Orphans =>
+        {
+            Action::RecoveryEmptyTrash
+        }
+        KeyCode::Char('X')
+            if state.active_tab == TabId::Apps
+                && state.tools_subview == ToolsSubView::Apps
+                && state.install_traces.is_empty() =>
+        {
+            Action::RecoveryEmptyTrash
         }
         KeyCode::Char('X') if is_tools && state.tools_subview == ToolsSubView::Apps => {
             Action::DeleteSelectedInstallTrace
@@ -1336,18 +1455,10 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         }
 
         // System Helper controls in Settings (`H` refresh status, `i` install, `u` uninstall, `D` dry-run install)
-        KeyCode::Char('H') if is_tools && state.tools_subview == ToolsSubView::Settings => {
-            Action::RefreshHelperStatus
-        }
-        KeyCode::Char('i') if is_tools && state.tools_subview == ToolsSubView::Settings => {
-            Action::InstallHelperService
-        }
-        KeyCode::Char('u') if is_tools && state.tools_subview == ToolsSubView::Settings => {
-            Action::UninstallHelperService
-        }
-        KeyCode::Char('D') if is_tools && state.tools_subview == ToolsSubView::Settings => {
-            Action::DryRunHelperInstall
-        }
+        KeyCode::Char('H') if in_settings => Action::RefreshHelperStatus,
+        KeyCode::Char('i') if in_settings => Action::InstallHelperService,
+        KeyCode::Char('u') if in_settings => Action::UninstallHelperService,
+        KeyCode::Char('D') if in_settings => Action::DryRunHelperInstall,
 
         // Agents-specific keys (`g` 41-agent catalog across Agents subviews; live-tree reap keys; Command Center 2.0 subviews)
         KeyCode::Char('p')
@@ -1471,14 +1582,26 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         KeyCode::Char('x') if in_radar && state.radar_subview == RadarSubView::Sentinel => {
             Action::CleanSentinelLeftovers
         }
+        KeyCode::Char('u') if in_about => Action::SelectTab(TabId::Update),
         KeyCode::Char('u') if in_update => Action::ApplyUpdate,
         KeyCode::Char('F') if in_update => Action::ForceUpdate,
         KeyCode::Char('x') if in_update => Action::SkipUpdateVersion,
+        KeyCode::Char('A') if in_update => Action::ToggleAutoCheckUpdates,
+        KeyCode::Char('X') if in_update => Action::ResetSkippedUpdateVersion,
         KeyCode::Char('V') if in_radar && state.radar_subview == RadarSubView::Audit => {
             Action::VerifyAuditChain
         }
+        KeyCode::Char('X')
+            if state.active_tab == TabId::Agents
+                && state.agents_subview == AgentsSubView::Proposals =>
+        {
+            Action::RecoveryEmptyTrash
+        }
         KeyCode::Char('X') if in_radar && state.radar_subview == RadarSubView::Audit => {
             Action::RollbackAuditSnapshot
+        }
+        KeyCode::Char('X') if in_radar && state.radar_subview != RadarSubView::Audit => {
+            Action::RecoveryEmptyTrash
         }
         KeyCode::Char('V')
             if state.active_tab == TabId::Recovery
@@ -1499,9 +1622,7 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         {
             Action::CyclePreMutationMode
         }
-        KeyCode::Char('P') if is_tools && state.tools_subview == ToolsSubView::Settings => {
-            Action::CyclePreMutationMode
-        }
+        KeyCode::Char('P') if in_settings => Action::CyclePreMutationMode,
         KeyCode::Char('B') if state.active_tab == TabId::Dashboard => Action::RefreshBackupAudit,
         KeyCode::Char('F')
             if state.active_tab == TabId::Recovery

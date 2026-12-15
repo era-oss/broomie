@@ -6,7 +6,6 @@ tab.disk	ディスク
 tab.monitor	モニター
 tab.agents	エージェント
 tab.junk_radar	ジャンクレーダー
-tab.tools	ツール
 tab.recovery	リカバリ
 tab.logs	ログ
 tab.update	更新
@@ -68,7 +67,6 @@ key.apply	適用
 key.copy	コピー
 key.bars_tree	バー/ツリー
 key.media_mode	メディア/完全一致
-key.hw_net	HW/ネット
 key.procs	プロセス
 key.sentinel	Sentinel
 palette.scan_smart	スマートクリーナースキャンを実行
@@ -90,21 +88,21 @@ palette.radar_timer_install	ジャンクレーダーのバックグラウンド�
 palette.radar_timer_uninstall	ジャンクレーダーのバックグラウンドタイマーをアンインストール
 palette.config_save	設定を保存
 palette.ui_theme	カラーテーマを切り替え
-palette.ui_lang	言語を切り替え (EN / VI)
+palette.ui_lang	言語を切り替え
 palette.ui_icons	アイコンセットを切り替え (NerdFont / Unicode / ASCII)
 palette.ui_focus	マスター / インスペクターのフォーカスを切り替え
 palette.ui_help	ヘルプオーバーレイを表示/非表示
 palette.sentinel_toggle	Sentinel ウォッチャーを切り替え（オプトイン）
 palette.autostart_toggle	システム起動時の自動開始を切り替え
 palette.cycle_theme	カラーテーマを切り替え
-palette.toggle_lang	言語を切り替え (EN / VI)
+palette.toggle_lang	表示言語を切り替え
 help.nav_cycle	  Tab / Shift+Tab  次 / 前のタブ
 help.nav_move	  j / k / Up / Dn  選択を移動（フォーカス時はインスペクターをスクロール）
 help.nav_subview	  h / l / Lt / Rt  サブビュー切り替え、またはツリーノードの折りたたみ/展開
 help.nav_focus	  w                マスター一覧とインスペクターペインのフォーカス切り替え
 help.nav_palette	  Ctrl+P           コマンドパレットを開く
 help.nav_search	  /                現在のビューの項目をインラインフィルター
-help.nav_prefs	  t / L / I / S    テーマ / EN-VI / アイコンセット / 設定保存を切り替え
+help.nav_prefs	  t / L / I / S    テーマ / 言語 / アイコン / 設定保存を切り替え
 help.nav_help	  ?                ヘルプオーバーレイを表示/非表示
 help.nav_quit	  q / Ctrl+C       安全に終了（ターミナルを復元）
 help.sec_ops	クリーンアップ・管理者権限・モニター・レーダー・エージェント
@@ -158,8 +156,7 @@ help.tab_dashboard	  j/k / Enter / s  クイックアクション選択 / 実行
 help.tab_monitor	  o / j/k / r / /  並び替え (CPU/RAM/PID) / スクロール / 再読み込み / フィルター  [w] HW/ネット (<100w)
 help.tab_agents	  x/X/z/R  安全終了/ツリー強制終了/親/孤立プロセス  [h/l] 折りたたみ  [w] インスペクター
 help.tab_radar	  n / i / u / h/l  スナップショット取得 / タイマー有効 / タイマー無効 / サブビュー  [w] 詳細
-help.tab_tools	  h/l / Enter / W / S  サブビュー / 実行 / Sentinel / 設定保存  [w] インスペクター
-help.tab_update	  Enter / u / r / y  更新適用 / 再読み込み（12時間キャッシュ） / URL コピー
+help.tab_update	  Enter/u / r / c / A / X  適用 / 更新確認 / チャンネル / 自動 / スキップ解除  [y] URL
 status.ready	準備完了
 status.scanning	スキャン中...
 status.cleaning	クリーンアップ中...
@@ -358,13 +355,7 @@ ui_mode.toast_auto_promoted_detail	{target} を開くためパワーモードに
 ui_mode.settings_summary_standard	有効な範囲: コアクリーンアップ · スペースレンズ (Treemap & Sunburst) · ゴミ箱/ボールト/スナップショット · システム健全性
 ui_mode.settings_summary_power	パワーモードで解放: +2 設定タブ (データセット, システムヘルパー) · +3 リカバリフォレンジックタブ · シュレッド＆空き領域消去 · Miller/Flat/Hooks/Btrfs · Locksmith/ECMP/Prometheus · ProBalance＆フライトレコーダー
 ui_mode.power_workbench_title	パワーワークベンチ
-tab.dupes	重複
-tab.short.dupes	重複
 tab.short.recovery	リカバリ
-tab.apps_upgrades	アプリ＆アップグレード
-tab.short.apps_upgrades	アプリ
-tab.system_settings	システム＆設定
-tab.short.system_settings	システム
 tab.logs_jobs	ログ＆ジョブ
 tab.short.logs_jobs	ログ
 overlay.logs_jobs.title	エラーログ＆バックグラウンドジョブ ([L] / F9)
@@ -1522,7 +1513,7 @@ recovery.trash.empty	ゴミ箱に復元可能な項目はありません。
 recovery.trash.empty_btn	ゴミ箱を空にする
 recovery.trash.empty_btn_danger	ゴミ箱を完全に空にする
 recovery.trash.empty_confirm_title	OS のゴミ箱を空にしますか？
-recovery.trash.empty_danger_warning	危険: OS のゴミ箱を空にすると、ゴミ箱内のすべての項目が完全に破棄され、元に戻せなくなります！
+recovery.trash.empty_danger_warning	危険: OS のゴミ箱内のすべてのファイル（Broomie 以外で削除した項目を含む）が完全に破棄され、元に戻せなくなります！
 recovery.trash.empty_confirm_checkbox	OS のゴミ箱内の項目が完全に削除されることを理解しました
 recovery.trash.empty_already	OS のゴミ箱はすでに空です。
 recovery.trash.emptying_in_progress	OS のゴミ箱を空にしています...
@@ -1754,7 +1745,6 @@ tools.settings	設定＆環境設定
 tools.sub_apps	アプリ＆残存物
 tools.sub_startup	スタートアップ
 tools.sub_optimize	最適化
-tools.sub_settings	設定
 tools.optimize_title	システム最適化
 tools.optimize_inspector	最適化インスペクター
 tools.optimize_empty	最適化スキャンはまだ実行されていません。[s] を押してスキャンしてください。
@@ -1872,7 +1862,7 @@ update.fresh_badge	ライブ確認済み
 update.cooldown_notice	直近 12 時間以内に確認済みのためキャッシュ結果を表示しています。ライブ取得するには「更新を確認」をクリックしてください。
 update.release_notes	リリースノート
 update.sha256_verified_note	SHA-256 チェックサムで検証し、失敗時は自動ロールバック付きの原子インストール後、再起動します。
-update.open_tab_hint	[0] で更新を開く
+update.open_tab_hint	サイドバーまたは [Ctrl+P] から更新を開く
 update.apply_confirm_title	Broomie を更新
 update.force_confirm_title	強制更新の確認
 update.apply_btn	今すぐ更新
@@ -2487,18 +2477,9 @@ tui.dev.links	リンク
 tui.disk.large	大容量
 tui.radar.ack	確認済み
 tui.radar.new	新規
-tui.monitor.bandwidth	帯域幅
 tui.monitor.sensors	センサー
 tui.recovery.deep_scan	ディープスキャン
 tui.recovery.imaging	イメージング
-tui.recovery.ladder	ラダー: 
-tui.recovery.safety	 安全性: 
-tui.recovery.1_trash	1 ゴミ箱
-tui.recovery.2_vault	2 ボールト
-tui.recovery.3_snap	3 スナップ
-tui.recovery.4_scan	4 スキャン
-tui.recovery.3_snapshots	3 スナップショット
-tui.recovery.4_deep_scan	4 ディープスキャン
 tui.recovery.restore_dest	復元先: 
 tui.recovery.provider	プロバイダー: 
 tui.recovery.root	ルート: 
@@ -2621,7 +2602,6 @@ tui.agents.mcp_summary_crit_high	重大:{crit} 高:{high}
 tui.agents.mcp_summary_rest	 · 中:{med} 低:{low} · {servers} サーバー · {skills} スキル
 tui.ui_mode.badge_std	標準
 tui.ui_mode.badge_pwr	パワー
-tui.recovery.unlock_power_hint	[F8] でパワーモードに切り替えると、ディープスキャン、ドライブイメージング、隔離機能が解放されます。
 tui.recovery.virtual_tree_badge	[v] ツリー
 tui.recovery.flat_list_badge	[v] 一覧
 tui.update.restart_pill	✓ 再起動 v{ver}
@@ -2671,7 +2651,7 @@ tui_m.help_jobs_overlay	  [j/k] ジョブ選択  [x] キャンセル  [X] デー
 tui_m.help_tab_disk	  [Enter/Bksp] 詳細へ  [a/B/X] バスケット追加/実行/クリア  [b/c] バー/色  [h/l] サブビュー (ツリー/大容量/バスケット/インサイト)
 tui_m.help_tab_dupes	  [m] メディア/完全一致  [Space/c] 選択/ゴミ箱  [f/H] Reflink/Hardlink  [w] 破損＆拡張子ハイジーン
 tui_m.help_tab_recovery	  [ / ] サブビュー  [u] 1クリック元に戻す  [E] ゴミ箱を空に  [Space/c] 選択/出力  [s/m/p] スキャン/モード/プレビュー
-tui_m.help_nav_tabs	  1 - 9, 0 / R      10タブ間を切り替え (L/F9: ログとジョブ / アクティブジョブ)
+tui_m.help_nav_tabs	  1 - 9, 0 / , / R  5グループの13タブを切り替え (L/F9: ログとジョブ)
 tui_m.help_ops_logs_jobs	  ログとジョブ      [L/F9] オーバーレイ (稼働中があれば F9->ジョブ)  [Tab] ログ/ジョブ  [f/o] フィルター  [y/Y] レポート/全件  [e] 保存  [x] クリア/中止  [d] トースト
 tui_m.overlay_footer_logs	 [Tab] ログ/ジョブ  [f/o] フィルター  [y/Y] コピー  [e] 保存  [x] クリア  [Esc/L] 閉じる 
 tui_m.overlay_footer_jobs	 [Tab] ログ/ジョブ  [j/k] 移動  [x] ジョブ中止  [X] デーモン終了  [r] 更新  [Esc/L] 閉じる 
@@ -2797,18 +2777,10 @@ tui_m.subview_usage_cost	使用量＆コスト
 tui_m.subview_mcp_security	MCP セキュリティ
 tui_m.subview_flight_recorder	フライトレコーダー
 tui_m.subview_proposals	提案
-tui_m.subview_junk_radar	ジャンクレーダー
-tui_m.subview_overview	概要
-tui_m.subview_bandwidth	帯域幅
-tui_m.subview_sensors	センサー
-tui_m.subview_boot	起動
-tui_m.subview_net_intel	ネットワーク分析
-tui_m.subview_triggers_locks	トリガーとロック
 tui_m.subview_optimize	最適化
 tui_m.subview_persistence	永続化
 tui_m.subview_secrets	シークレット
 tui_m.subview_privacy	プライバシー
-tui_m.subview_upgrades	アップグレード
 tui_m.subview_orphans	孤立プロセス
 tui_m.subview_extensions	拡張機能
 tui_m.subview_permissions	権限
@@ -2930,7 +2902,6 @@ tui_m.dev_image_id_line	イメージ ID: {id}
 tui_m.dev_driver_line	ドライバー: {driver}
 tui_m.dev_ai_quant_line	量子化: {q}
 tui_m.dev_ai_blob_line	Blob: {name}
-tui_m.monitor_sub_boot	起動
 tui_m.boot_phase_firmware	ファームウェア
 tui_m.boot_phase_loader	ローダー
 tui_m.boot_phase_kernel	カーネル
@@ -2967,8 +2938,6 @@ tui_m.pkg_lens_root_summary	  {root} ({mgr} · {files})
 tui_m.disk_cloud_lbl	クラウド
 tui_m.rec_sub_snapshots	スナップショット
 tui_m.rec_sel_prefix	{count} 件選択 · 
-tui_m.rec_ladder_1_trash	1 ゴミ箱
-tui_m.rec_ladder_2_vault	2 ボールト
 tui_m.rec_empty_trash_btn_empty	[E] {empty} (空にする)
 tui_m.rec_ddrescue_alloc_fill	{lbl}: {thermal} · AllocOnly: {alloc} · 埋め文字: `{fill}`
 tui_m.rec_ddrescue_stats	+救出: {rescued} / {total}  ·  -不良: {bad}  ·  *トリム: {trim}  ·  /スクレープ: {scrape}  ·  ?未試行: {untried}
@@ -3200,7 +3169,10 @@ gui.monitor.per_core	コア別使用率
 gui.monitor.sort_cpu	並び順: CPU
 gui.monitor.sort_ram	並び順: RAM
 gui.monitor.sort_disk	並び順: ディスク書き込み
+gui.monitor.sort_energy	並び順: エネルギー
+gui.monitor.sort_network	並び順: ネットワーク
 gui.monitor.sort_pid	並び順: PID
+gui.monitor.sort_name	並び順: 名前
 gui.monitor.col_pid	PID
 gui.monitor.col_cpu	CPU %
 gui.monitor.col_ram	RAM
@@ -3509,7 +3481,6 @@ gui.logs.copied_raw_diagnostic_detail_to	生の診断詳細をクリップボー
 gui.logs.opening_prefilled_github_issue_in	事前入力済みの GitHub Issue をブラウザで開いています...
 gui.logs.open_github_issue_prefilled	GitHub Issue を開く（自動入力済み）
 gui.monitor.now	現在
-gui.monitor.live_2s	ライブ · 2秒
 gui.monitor.auto_poll	自動ポーリング
 gui.monitor.memory_usage	メモリ使用率 (%)
 gui.opt.filter_rules_or_causes	ルールや原因で絞り込み...
@@ -3909,9 +3880,7 @@ gui.state.appearance	外観
 gui.state.smart_care_rules	スマートケアとルール
 gui.state.daemon_startup	デーモンと起動
 gui.state.permissions	権限
-gui.state.processes_bandwidth	プロセスと帯域幅
 gui.state.hardware_sensors	ハードウェアとセンサー
-gui.state.sockets_boot	ソケットと起動
 gui.state.config	設定
 gui.state.data	データ
 gui.state.log	ログ
@@ -6703,3 +6672,151 @@ about.repo_copied	リポジトリ URL をコピーしました
 update.prefs_and_verify	更新設定＆検証
 recovery.unlock_power_btn	パワーリカバリを解放
 gui.tools_menu	ツール
+tab.short.apps	アプリ
+tab.short.optimize	最適
+tab.short.settings	設定
+tab.short.update	更新
+tab.short.about	情報
+palette.tab_apps	アプリ＆アンインストーラーへ移動
+palette.tab_optimize	最適化＆プライバシーへ移動
+palette.tab_recovery	リカバリへ移動
+palette.tab_settings	設定へ移動
+palette.tab_about	製品情報へ移動
+help.tab_apps	  h/l / Enter / x/u  サブビュー / 実行 / 削除 / 残留データ確認  [w] 詳細
+help.tab_optimize	  h/l / Enter / D  サブビュー / 実行 / ドライラン  [Tab] モード切替  [w] 詳細
+help.tab_settings	  Enter / Space / S / h/l  設定切替 / 設定保存 / グループ開閉  [w] 詳細
+help.tab_about	  y / u / ?        システム情報をコピー / 更新を確認 / ショートカット
+recovery.trash.external_notice	OS のゴミ箱を空にすると、Broomie 以外で削除したファイルを含め、ゴミ箱内のすべての項目が削除されます。
+recovery.trash.broomie_pending_line	このセッションで Broomie がゴミ箱へ移動した容量: {size}
+recovery.trash.scanning_preflight	OS のゴミ箱内の全項目（Broomie 以外で削除した項目を含む）をスキャンしています...
+recovery.trash.empty_pill_size	ゴミ箱を空にする · {size}
+recovery.trash.empty_pill_scanning	ゴミ箱を空にする · スキャン中...
+recovery.trash.empty_dry_run_title	OS のゴミ箱を空にするプレビューを実行しますか？
+recovery.trash.empty_dry_run_note	ドライランプレビュー有効: ファイルを一切削除せず、OS のゴミ箱内の項目を集計・要約します。
+recovery.trash.empty_dry_run_btn	ゴミ箱空化プレビュー
+tui.trash.footer_pill	[{key}] ゴミ箱 {size}
+tui.modal.empty_trash_ack_required	[Space] 先に完全削除への同意を切り替えてください
+tui.modal.empty_trash_dry_run_confirm	[Enter/y] ゴミ箱空化をプレビュー (ドライラン)
+docker.title	Docker とコンテナ
+docker.empty_title	コンテナ関連項目はまだスキャンされていません
+docker.empty_desc	Docker Desktop、OrbStack、Kiri、Colima、Rancher Desktop、Podman 稼働中に開発者クリーンアップをスキャンし、ビルドキャッシュ・イメージ・ネットワーク・ボリュームを確認します。
+docker.scan_btn	コンテナをスキャン
+docker.runtime_filter	ランタイム
+docker.runtime_all	すべてのランタイム
+docker.tier1_title	ティア 1 — 安全（再生成可能）
+docker.tier1_desc	次回のビルド時に自動再生成されます。「安全な項目を選択」に含まれます。
+docker.tier2_title	ティア 2 — 中程度（再ビルドが必要）
+docker.tier2_desc	イメージ再取得または停止中コンテナの再作成が必要です。「すべて選択」はティア 2 までで止まります。
+docker.tier3_title	ティア 3 — 重大 / 復元不可のデータ損失（ボリューム）
+docker.tier3_desc	ボリュームは OS ゴミ箱を経由せず、未マウントの DB やサンドボックスデータを完全に消去します。個別チェックでのみ選択可能です。
+docker.badge_safe	安全
+docker.badge_moderate	中程度
+docker.badge_danger	危険
+docker.badge_preserves_volumes	ボリューム保持
+docker.badge_agent_sandbox	Agent サンドボックス
+docker.unused_volumes_hdr	未使用ボリューム（リンク数 = 0）
+docker.unused_volumes_more	他 +{count} 件の未使用ボリューム
+docker.select_safe	安全な項目を選択
+docker.select_all_safe_mod	すべて選択 (ティア 1–2)
+docker.mode_cli_prune	CLI Prune を実行
+docker.vm_card_title	コンテナ VM 仮想ディスク
+docker.vm_card_summary	VM ディスク {count} 件 · 使用量 {physical}（スパース上限 {apparent}）
+docker.vm_card_empty	DevInfra で Docker.raw、OrbStack disk.img、Kiri、Colima/Lima、Rancher Desktop、Podman Machine、Finch のディスク圧縮を確認できます。
+docker.vm_card_link	VM 圧縮画面を開く
+docker.modal_cli_bypass_trash	コンテナ CLI 削除はデーモンへ直接実行され、OS のゴミ箱を経由しません。
+docker.modal_commands_hdr	実行される CLI コマンド
+docker.modal_volume_danger_title	重大警告: 復元不可のボリューム削除を確認
+docker.modal_volume_danger_banner	危険: ボリュームの削除は OS ゴミ箱を経由せず、未マウントのデータベースやアップロード、Agent サンドボックスを永久に破壊します。5 秒の安全カウントダウンが必須です。
+docker.modal_volume_list_hdr	影響を受ける未使用ボリューム（リンク数 = 0）
+docker.modal_volume_unverified_warn	警告: このデーモンから各ボリューム名とサイズを取得できませんでした。完全削除を確定する前に `docker volume ls` で手動確認してください。
+docker.tui_countdown_wait	{secs}秒待機 · 復元不可のボリューム削除を確認
+docker.tui_countdown_ready	[Enter] ボリューム削除を実行（カウントダウン完了）
+docker.tui_volume_ack_checkbox	上記の未使用ボリュームを確認し、完全削除に同意します
+docker.tui_mode_dry_run	ドライラン
+docker.tui_mode_cli_prune	CLI 削除
+gui.monitor.export_snapshot	モニタースナップショットを出力
+gui.monitor.live_cadence	ライブ · {cadence}
+gui.monitor.live_paused	監視を一時停止中
+gui.monitor.live_resumed	ライブ監視を再開しました
+gui.state.monitor_export	モニタースナップショット書き出し
+gui.state.monitor_process_inspect	プロセスインスペクター
+monitor.cadence_hint	更新間隔
+monitor.chart.disk_io	ディスク読込 / 書込 (MB/s)
+monitor.chart.gpu	GPU 使用率 (%)
+monitor.chart.thermals	CPU / GPU 温度 (°C)
+monitor.cluster.e_cores	Eコア
+monitor.cluster.p_cores	Pコア
+monitor.cluster.std_cores	コア
+monitor.col_energy	電力
+monitor.col_network	通信/秒
+monitor.copy_cmd_btn	コマンドをコピー
+monitor.copy_pid_btn	PIDをコピー
+monitor.cta.hardware	ハードウェア
+monitor.cta.inspect_ram	RAMを確認
+monitor.cta.junk_radar	ジャンクレーダー
+monitor.export_json_btn	JSONを出力
+monitor.export_md_btn	Markdownを出力
+monitor.export_success	{format} スナップショット ({size}) を {path} に出力しました
+monitor.exporting_status	{format} モニタースナップショットを出力中...
+monitor.fanless_hint	ファンレスのパッシブ冷却設計を検出
+monitor.fans_empty	ファームウェアからファンRPMセンサーが報告されていません
+monitor.fans_title	冷却ファンと温度状態
+monitor.filter.all	すべて
+monitor.filter.high_cpu	高CPU
+monitor.filter.high_energy	高電力
+monitor.filter.high_ram	高RAM
+monitor.filter.networked	通信あり
+monitor.filter_hint_key	フィルター
+monitor.force_kill_btn	強制終了 (SIGKILL)
+monitor.force_kill_confirm_title	強制終了の確認 (SIGKILL)
+monitor.hot_processes_title	上位5件の負荷プロセス
+monitor.hot_view_all	全プロセスを表示
+monitor.inspect_btn	詳細
+monitor.inspect_selected_btn	選択項目を調査
+monitor.inspector_cmdline	コマンドライン
+monitor.inspector_cwd	作業ディレクトリ
+monitor.inspector_empty_desc	プロセスを選択すると、コマンドライン、実行ファイル、開いているファイル、通信先、ライブCPU/RAM履歴を表示します。
+monitor.inspector_empty_title	プロセス未選択
+monitor.inspector_exe	実行ファイル
+monitor.inspector_live_sparkline	ライブ CPU / RAM 履歴
+monitor.inspector_loading	詳細プロセスメトリクスを取得中...
+monitor.inspector_remotes	リモート接続先
+monitor.inspector_threads_fds	スレッド / FD
+monitor.inspector_title	プロセス詳細
+monitor.inspector_uptime	稼働時間
+monitor.inspector_user	ユーザー
+monitor.jump_locks_status	ファイルロック検索に {target} を設定しました
+monitor.kpi.disk_io	ディスク I/O
+monitor.kpi.disk_io_high	高ディスク I/O
+monitor.kpi.health_thermal	温度と SMART
+monitor.kpi.hw_warning	ハードウェア警告
+monitor.kpi.swap_warn	スワップ {pct}% 高負荷
+monitor.mem_comp.active	アクティブ
+monitor.mem_comp.cached	キャッシュ
+monitor.mem_comp.compressed	圧縮済み
+monitor.mem_comp.free	空き
+monitor.mem_comp.title	メモリ構成
+monitor.mem_comp.wired	固定メモリ
+monitor.preset.compact	コンパクト
+monitor.preset.dev_heavy	開発高負荷
+monitor.preset.network_debug	通信デバッグ
+monitor.preset.thermal_battery	温度・バッテリー
+monitor.protected_pid_badge	保護されたシステム PID
+monitor.quit_btn	終了 (SIGTERM)
+monitor.quit_confirm_msg	{name} (PID {pid}) に {signal} を送信しますか？
+monitor.quit_confirm_title	プロセス終了の確認
+monitor.sort_dir_asc	▲ 昇順
+monitor.sort_dir_desc	▼ 降順
+monitor.tab.automation_boot	自動化と起動
+monitor.tab.network	ネットワーク
+monitor.tab.processes	プロセス
+monitor.throttle.critical	サーマルスロットリング: 重大
+monitor.throttle.fair	温度状態: やや高め
+monitor.throttle.nominal	温度状態: 正常
+monitor.throttle.serious	サーマルスロットリング: 発生
+monitor.throttle.unknown	温度状態: 不明
+monitor.tree_children_subtree	{count} 子 · CPU {cpu}% · {ram}
+monitor.view_flat	フラット
+monitor.view_tree	プロセスツリー
+monitor.window_hint	表示範囲
+key.hw_net	HW/通信

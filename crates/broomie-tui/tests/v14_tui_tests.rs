@@ -278,6 +278,7 @@ fn v14_smart_failure_transition_alert_auto_surfaces_evacuation_banner_en_vi() {
         "SmartFailureTransitionAlert must surface device id in status banner: {banner}"
     );
 
+    state.config.ui_mode = broomie_core::UiMode::Power;
     for lang in [Language::En, Language::Vi] {
         state.language = lang;
         state.apply_action(Action::SelectTab(TabId::Monitor));
@@ -510,6 +511,7 @@ fn v14_homelab_monitor_and_disk_remote_ssh_render_en_vi() {
             mem_bytes: 512 * 1024 * 1024,
             disk_write_bytes_per_sec: 4096.0,
             energy_impact_score: Some(52.3),
+            ..Default::default()
         }],
         process_energy: vec![ProcessEnergyImpact {
             pid: 4242,
@@ -521,6 +523,8 @@ fn v14_homelab_monitor_and_disk_remote_ssh_render_en_vi() {
             gpu_busy_percent: None,
             impact_tier: EnergyImpactTier::High,
         }],
+        memory_composition: None,
+        cpu_core_clusters: Vec::new(),
     })));
     state.apply_event(CoreEvent::SmartStoryAndBenchmarkReady {
         stories: vec![SmartStoryReport {
@@ -613,16 +617,17 @@ fn v14_homelab_monitor_and_disk_remote_ssh_render_en_vi() {
             if target_uri == "ssh://admin@nas.local:/volume1/media"
     )));
 
+    state.config.ui_mode = broomie_core::UiMode::Power;
     for lang in [Language::En, Language::Vi] {
         state.language = lang;
         state.apply_action(Action::SelectTab(TabId::Monitor));
-        state.monitor_subview = MonitorSubView::Sensors;
+        state.monitor_subview = MonitorSubView::Hardware;
         let sensors_txt = draw_to_string(&mut state, 140, 40);
         assert!(sensors_txt.contains("Keychron K2 Pro"));
         assert!(sensors_txt.contains("52.3"));
         assert!(sensors_txt.contains("WD Black SN850X"));
 
-        state.monitor_subview = MonitorSubView::NetworkIntel;
+        state.monitor_subview = MonitorSubView::Network;
         let net_txt = draw_to_string(&mut state, 140, 40);
         assert!(net_txt.contains("1.1.1.1"));
 
@@ -924,7 +929,7 @@ fn tui02_tui05_tui06_mouse_routing_dry_run_sync_and_windowing() {
     state.apply_action(Action::Cancel);
 
     // TUI-06: UninstallReview scrolls to focused leftover item
-    state.apply_action(Action::SelectTab(TabId::AppsUpgrades));
+    state.apply_action(Action::SelectTab(TabId::Apps));
     let app = InstalledApp {
         name: "ScrollApp".to_string(),
         identifier: "com.test.scroll".to_string(),
