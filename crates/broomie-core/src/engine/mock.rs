@@ -868,7 +868,10 @@ impl MockCoreBackend {
                     cpu_percent: 14.2,
                     mem_bytes: 720 * 1024 * 1024,
                     disk_write_bytes_per_sec: 120_000.0,
-                    energy_impact_score: None,
+                    energy_impact_score: Some(18.4),
+                    ppid: Some(1),
+                    disk_read_bytes_per_sec: 64_000.0,
+                    network_bytes_per_sec: Some(2_048.0),
                 },
                 TopProcessEntry {
                     pid: 3110,
@@ -876,13 +879,26 @@ impl MockCoreBackend {
                     cpu_percent: 6.4,
                     mem_bytes: 290 * 1024 * 1024,
                     disk_write_bytes_per_sec: 48_000.0,
-                    energy_impact_score: None,
+                    energy_impact_score: Some(11.2),
+                    ppid: Some(1200),
+                    disk_read_bytes_per_sec: 18_000.0,
+                    network_bytes_per_sec: Some(12_400.0),
                 },
             ],
             cpu_temp_celsius: Some(52.4),
             gpu_temp_celsius: Some(46.0),
             gpu_usage_percent: Some(11.0),
             process_energy: Vec::new(),
+            memory_composition: Some(broomie_monitor::MemoryComposition {
+                active_bytes: 7 * 1024 * 1024 * 1024,
+                wired_bytes: 2 * 1024 * 1024 * 1024,
+                compressed_bytes: 512 * 1024 * 1024,
+                cached_reclaimable_bytes: 4 * 1024 * 1024 * 1024,
+                free_bytes: 5 * 1024 * 1024 * 1024,
+                swap_used_bytes: 512 * 1024 * 1024,
+                swap_total_bytes: 8 * 1024 * 1024 * 1024,
+            }),
+            cpu_core_clusters: vec![broomie_monitor::CoreClusterKind::Standard; 8],
         }
     }
 
@@ -1533,7 +1549,10 @@ const fn mock_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::InspectPolicyEnvelopes
         | CoreCommand::SignPolicyEnvelope(_)
         | CoreCommand::EvaluatePolicyEnvelopeDryRun { .. }
-        | CoreCommand::RevokePolicyEnvelope { .. } => 8,
+        | CoreCommand::RevokePolicyEnvelope { .. }
+        | CoreCommand::InspectProcessDetail { .. }
+        | CoreCommand::QuitProcess { .. }
+        | CoreCommand::ExportMonitorSnapshot { .. } => 8,
     }
 }
 
@@ -4868,6 +4887,11 @@ impl MockCoreBackend {
                         vram_used_bytes: Some(1_536 * 1024 * 1024),
                         vram_total_bytes: Some(8_192 * 1024 * 1024),
                         temp_celsius: Some(54.0),
+                        fan_percent: Some(32),
+                        fan_rpm: Some(1280),
+                        core_clock_mhz: Some(1850),
+                        mem_clock_mhz: Some(1000),
+                        power_watts: Some(42.5),
                     }],
                     process_gpu_usage: vec![ProcessGpuUsage {
                         pid: 1204,
@@ -4880,6 +4904,16 @@ impl MockCoreBackend {
                     }],
                     npu: None,
                     notes: Vec::new(),
+                    fans: vec![broomie_monitor::FanSensorReading {
+                        label: "Chassis Fan 1".to_string(),
+                        rpm: 1180,
+                        min_rpm: Some(400),
+                        max_rpm: Some(2400),
+                        target_rpm: Some(1200),
+                        percent: Some(39.0),
+                    }],
+                    thermal_throttle: broomie_monitor::ThermalThrottleState::Nominal,
+                    fanless_hint: false,
                 };
                 RealCoreBackend::emit(&events, CoreEvent::DeepSensorsReady(Box::new(snapshot)))
                     .await;
@@ -7305,6 +7339,179 @@ impl MockCoreBackend {
                     &events,
                     CoreEvent::PolicyEnvelopeRevoked {
                         envelope_id: valid_id,
+                    },
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::InspectProcessDetail { pid } => {
+                if pid == 0 {
+                    return Err(BroomieError::NotFound(
+                        "process PID 0 does not exist".to_string(),
+                    ));
+                }
+                let live = self.process_backend.inspect_process_light(pid)?;
+                let detail = if let Some(info) = live {
+                    broomie_monitor::inspect_process_detail(pid, self.process_backend.as_ref())?
+                        .unwrap_or(broomie_monitor::ProcessDetailSnapshot {
+                            pid,
+                            ppid: info.ppid,
+                            name: info.name,
+                            cmdline: info.cmd,
+                            exe_path: info.exe,
+                            cwd: info.cwd,
+                            user: None,
+                            uptime_secs: info.run_time_secs,
+                            cpu_percent: info.cpu_percent,
+                            mem_bytes: info.memory_bytes,
+                            thread_count: Some(4),
+                            open_fd_count: Some(24),
+                            disk_read_bytes_per_sec: 0.0,
+                            disk_write_bytes_per_sec: 0.0,
+                            listening_ports: Vec::new(),
+                            remote_endpoints: Vec::new(),
+                            is_protected_system_pid: pid <= 1,
+                        })
+                } else if let Some(entry) = self
+                    .fixture_resources()
+                    .top_processes
+                    .into_iter()
+                    .find(|p| p.pid == pid)
+                {
+                    broomie_monitor::ProcessDetailSnapshot {
+                        pid: entry.pid,
+                        ppid: entry.ppid,
+                        name: entry.name.clone(),
+                        cmdline: vec![entry.name],
+                        exe_path: Some(PathBuf::from("/usr/bin/mock-proc")),
+                        cwd: Some(self.paths.home.clone()),
+                        user: None,
+                        uptime_secs: 640,
+                        cpu_percent: entry.cpu_percent,
+                        mem_bytes: entry.mem_bytes,
+                        thread_count: Some(8),
+                        open_fd_count: Some(42),
+                        disk_read_bytes_per_sec: entry.disk_read_bytes_per_sec,
+                        disk_write_bytes_per_sec: entry.disk_write_bytes_per_sec,
+                        listening_ports: Vec::new(),
+                        remote_endpoints: vec!["127.0.0.1:443".to_string()],
+                        is_protected_system_pid: pid <= 1,
+                    }
+                } else {
+                    return Err(BroomieError::NotFound(format!(
+                        "process PID {pid} not found in mock backend"
+                    )));
+                };
+                RealCoreBackend::emit(&events, CoreEvent::ProcessDetailReady(Box::new(detail)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::QuitProcess { pid, force } => {
+                if self.read_only {
+                    return Err(BroomieError::ReadOnly(
+                        "cannot quit process in read-only mode".to_string(),
+                    ));
+                }
+                let procs = self.process_backend.list_processes_light()?;
+                let (succeeded, proc_name, message) = if let Some(reason) =
+                    crate::process_quit::is_protected_system_pid(pid, &procs)
+                {
+                    let name = procs
+                        .iter()
+                        .find(|p| p.pid == pid)
+                        .map(|p| p.name.clone())
+                        .unwrap_or_else(|| format!("pid:{pid}"));
+                    (false, name, format!("Refused to quit PID {pid}: {reason}"))
+                } else if procs.iter().any(|p| p.pid == pid) {
+                    crate::process_quit::quit_single_process(
+                        self.process_backend.as_ref(),
+                        self.process_backend.as_ref(),
+                        pid,
+                        force,
+                        Duration::from_millis(20),
+                    )
+                    .await?
+                } else if let Some(entry) = self
+                    .fixture_resources()
+                    .top_processes
+                    .into_iter()
+                    .find(|p| p.pid == pid)
+                {
+                    (
+                        true,
+                        entry.name.clone(),
+                        if force {
+                            format!("Mock forced quit PID {pid} ({})", entry.name)
+                        } else {
+                            format!("Mock gracefully quit PID {pid} ({})", entry.name)
+                        },
+                    )
+                } else {
+                    (
+                        false,
+                        format!("pid:{pid}"),
+                        format!("Mock process PID {pid} not found"),
+                    )
+                };
+
+                if let Ok(mut logs) = self.audit_logs.write() {
+                    logs.push(AuditRecord {
+                        id: None,
+                        session_id: "mock-monitor-quit".to_string(),
+                        timestamp: Utc::now(),
+                        cleaner_id: "monitor.quit_process".to_string(),
+                        path: format!("pid:{pid} ({proc_name})"),
+                        size_bytes: 0,
+                        deletion_mode: if force {
+                            "ForceKill".to_string()
+                        } else {
+                            "GracefulTerm".to_string()
+                        },
+                        risk_level: "Caution".to_string(),
+                        outcome: if succeeded {
+                            "Succeeded".to_string()
+                        } else {
+                            "Blocked".to_string()
+                        },
+                        error_msg: (!succeeded).then(|| message.clone()),
+                    });
+                }
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::ProcessQuitResult {
+                        pid,
+                        force,
+                        succeeded,
+                        message,
+                    },
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::ExportMonitorSnapshot { path, format } => {
+                if self.read_only {
+                    return Err(BroomieError::ReadOnly(
+                        "cannot export monitor snapshot in read-only mode".to_string(),
+                    ));
+                }
+                let guard = crate::safety::SafetyGuard::new(&self.paths, self.profile.privilege);
+                let validated_path = guard.validate_recovery_target(&path)?;
+                let resources = self.fixture_resources();
+                let health = broomie_monitor::compute_health_score(&resources, 0);
+                let bundle = broomie_monitor::MonitorSnapshotExport {
+                    exported_at: Utc::now(),
+                    health,
+                    resources,
+                    deep_sensors: None,
+                    smart_reports: Vec::new(),
+                };
+                let formatted = broomie_monitor::format_monitor_snapshot(&bundle, format)?;
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::MonitorSnapshotExported {
+                        path: validated_path,
+                        format,
+                        bytes_written: formatted.len() as u64,
                     },
                 )
                 .await;

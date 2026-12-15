@@ -3178,7 +3178,10 @@ gui.monitor.per_core	Auslastung pro Kern
 gui.monitor.sort_cpu	Sortierung: CPU
 gui.monitor.sort_ram	Sortierung: RAM
 gui.monitor.sort_disk	Sortierung: Datenträger-Schreiben
+gui.monitor.sort_energy	Sortierung: Energie
+gui.monitor.sort_network	Sortierung: Netzwerk
 gui.monitor.sort_pid	Sortierung: PID
+gui.monitor.sort_name	Sortierung: Name
 gui.monitor.col_pid	PID
 gui.monitor.col_cpu	CPU %
 gui.monitor.col_ram	RAM

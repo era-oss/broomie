@@ -3179,7 +3179,10 @@ gui.monitor.per_core	Utilización por núcleo
 gui.monitor.sort_cpu	Orden: CPU
 gui.monitor.sort_ram	Orden: RAM
 gui.monitor.sort_disk	Orden: Escritura en disco
+gui.monitor.sort_energy	Orden: Energía
+gui.monitor.sort_network	Orden: Red
 gui.monitor.sort_pid	Orden: PID
+gui.monitor.sort_name	Orden: Nombre
 gui.monitor.col_pid	PID
 gui.monitor.col_cpu	CPU %
 gui.monitor.col_ram	RAM

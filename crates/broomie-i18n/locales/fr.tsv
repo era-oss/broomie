@@ -4212,7 +4212,10 @@ gui.monitor.per_core	Utilisation par cœur
 gui.monitor.sort_cpu	Tri : CPU
 gui.monitor.sort_ram	Tri : RAM
 gui.monitor.sort_disk	Tri : Écriture disque
+gui.monitor.sort_energy	Tri : Énergie
+gui.monitor.sort_network	Tri : Réseau
 gui.monitor.sort_pid	Tri : PID
+gui.monitor.sort_name	Tri : Nom
 gui.monitor.col_pid	PID
 gui.monitor.col_cpu	CPU %
 gui.monitor.col_ram	RAM

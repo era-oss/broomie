@@ -301,6 +301,10 @@ impl CoreCommand {
             | Self::EvaluatePolicyEnvelopeDryRun { .. } => {
                 CommandPolicy::read_only(CommandDomain::System)
             }
+            Self::InspectProcessDetail { .. } => CommandPolicy::read_only(CommandDomain::Monitor),
+            Self::QuitProcess { .. } | Self::ExportMonitorSnapshot { .. } => {
+                CommandPolicy::mutating(CommandDomain::Monitor)
+            }
             Self::SyncCommunityRulePack { .. }
             | Self::RunCiClean(_)
             | Self::SignPolicyEnvelope(_)
@@ -1396,6 +1400,15 @@ impl CoreCommand {
             Self::RevokePolicyEnvelope { .. } => (
                 "broomie_core::policy_envelope",
                 "System / Policy Envelope -> RevokePolicyEnvelope",
+            ),
+            Self::InspectProcessDetail { .. } => (
+                "broomie_monitor::resources",
+                "Monitor -> InspectProcessDetail",
+            ),
+            Self::QuitProcess { .. } => ("broomie_core::process_quit", "Monitor -> QuitProcess"),
+            Self::ExportMonitorSnapshot { .. } => (
+                "broomie_monitor::export",
+                "Monitor -> ExportMonitorSnapshot",
             ),
         }
     }

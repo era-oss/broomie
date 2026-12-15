@@ -62,6 +62,7 @@ pub use ci_clean::{
     query_mount_free_bytes, resolve_ci_categories, run_ci_clean_with,
 };
 
+pub use broomie_monitor::{MonitorExportFormat, MonitorSnapshotExport, ProcessDetailSnapshot};
 pub use broomie_platform::permissions::SystemPermissionsSnapshot;
 pub use broomie_recovery::{
     PreMutationRollbackResult, PreMutationSnapshotProvider, SnapshotPruneReport, SnapshotRef,
@@ -200,7 +201,8 @@ pub use pre_mutation::{
 pub use process_quit::{
     ActiveCleanBlockersReport, BlockingProcessGroup, BlockingProcessInstance, BlockingProcessKind,
     DEFAULT_QUIT_GRACE_TIMEOUT, QuitBlockingReport, QuitProcessTarget,
-    inspect_active_clean_blockers, quit_blocking_processes,
+    inspect_active_clean_blockers, is_protected_system_pid, quit_blocking_processes,
+    quit_single_process,
 };
 pub use proposal::{
     CanonicalProposalPayload, PROPOSAL_DEFAULT_TTL_SECS, PROPOSAL_ED25519_KEY_FILENAME,

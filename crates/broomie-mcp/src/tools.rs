@@ -6267,6 +6267,8 @@ mod tests {
             cpu_temp_celsius: Some(88.0),
             gpu_temp_celsius: Some(86.0),
             gpu_usage_percent: None,
+            memory_composition: None,
+            cpu_core_clusters: Vec::new(),
         };
 
         let alerts = compute_health_alerts(&unhealthy);

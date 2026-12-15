@@ -1,18 +1,22 @@
-#[cfg(target_os = "linux")]
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use broomie_platform::{
+    ProcessInspector, compute_protected_ancestors, is_critical_session_process,
+    is_critical_sleep_target,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sysinfo::{
     Components, CpuRefreshKind, Disks, Gpus, MemoryRefreshKind, Networks, ProcessRefreshKind,
-    RefreshKind, System,
+    ProcessesToUpdate, RefreshKind, System, UpdateKind, Users,
 };
 
 use crate::error::MonitorError;
+use crate::network::{ProcessBandwidthSnapshot, sample_single_process_endpoints};
 
 const TOP_PROCESS_LIMIT: usize = 10;
 #[cfg(target_os = "linux")]
@@ -263,8 +267,46 @@ pub struct DiskStats {
     pub write_bytes_per_sec: f64,
 }
 
+/// Breakdown of physical and virtual memory usage by kernel/OS role.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryComposition {
+    /// Actively used working-set / anonymous memory in bytes.
+    #[serde(default)]
+    pub active_bytes: u64,
+    /// Kernel non-pageable / wired memory in bytes.
+    #[serde(default)]
+    pub wired_bytes: u64,
+    /// Memory held in OS swap/page compression (macOS VM compressor, Linux zswap/zram).
+    #[serde(default)]
+    pub compressed_bytes: u64,
+    /// Reclaimable page/buffer/slab cache in bytes.
+    #[serde(default)]
+    pub cached_reclaimable_bytes: u64,
+    /// Immediately free memory in bytes.
+    #[serde(default)]
+    pub free_bytes: u64,
+    /// Used swap space in bytes.
+    #[serde(default)]
+    pub swap_used_bytes: u64,
+    /// Total configured swap space in bytes.
+    #[serde(default)]
+    pub swap_total_bytes: u64,
+}
+
+/// Heterogeneous CPU core cluster classification (e.g. Apple Silicon P/E cores, Intel hybrid).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CoreClusterKind {
+    /// High-performance ("P") core.
+    Performance,
+    /// Power-efficient ("E") core.
+    Efficiency,
+    /// Homogeneous or unclassified logical core.
+    #[default]
+    Standard,
+}
+
 /// Top resource-consuming process summary.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TopProcessEntry {
     /// Process identifier.
     pub pid: u32,
@@ -279,6 +321,15 @@ pub struct TopProcessEntry {
     /// Composite energy impact score (`PowerScore`), if computed.
     #[serde(default)]
     pub energy_impact_score: Option<f32>,
+    /// Parent process identifier, if known.
+    #[serde(default)]
+    pub ppid: Option<u32>,
+    /// Disk read rate in bytes per second since previous sample.
+    #[serde(default)]
+    pub disk_read_bytes_per_sec: f64,
+    /// Optional per-process network throughput (RX + TX bytes/sec) when available.
+    #[serde(default)]
+    pub network_bytes_per_sec: Option<f64>,
 }
 
 /// Point-in-time host resource telemetry snapshot.
@@ -323,6 +374,125 @@ pub struct ResourceSnapshot {
     pub gpu_temp_celsius: Option<f32>,
     /// Best-effort GPU utilization percentage.
     pub gpu_usage_percent: Option<f32>,
+    /// Detailed breakdown of physical/compressed/cached memory composition, if available.
+    #[serde(default)]
+    pub memory_composition: Option<MemoryComposition>,
+    /// Per-logical-core cluster classification (`Performance`, `Efficiency`, or `Standard`).
+    #[serde(default)]
+    pub cpu_core_clusters: Vec<CoreClusterKind>,
+}
+
+/// Sort column for [`build_process_tree`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ProcessTreeSortBy {
+    #[default]
+    Cpu,
+    Ram,
+    DiskWrite,
+    EnergyImpact,
+    Network,
+    Pid,
+    Name,
+}
+
+/// Sort direction for [`build_process_tree`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ProcessTreeSortDir {
+    #[default]
+    Desc,
+    Asc,
+}
+
+/// Combined sort key and direction passed to [`build_process_tree`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct ProcessTreeSort {
+    pub by: ProcessTreeSortBy,
+    pub dir: ProcessTreeSortDir,
+}
+
+impl ProcessTreeSort {
+    /// Creates a new [`ProcessTreeSort`].
+    #[must_use]
+    pub const fn new(by: ProcessTreeSortBy, dir: ProcessTreeSortDir) -> Self {
+        Self { by, dir }
+    }
+}
+
+/// Flattened, indented row emitted by [`build_process_tree`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcessTreeRow {
+    /// Process identifier.
+    pub pid: u32,
+    /// Parent process identifier (if known).
+    pub ppid: Option<u32>,
+    /// Underlying [`TopProcessEntry`] telemetry for this process.
+    pub entry: TopProcessEntry,
+    /// Indentation depth (`0` for root rows).
+    pub depth: usize,
+    /// `true` when this node has one or more direct children present in the input slice.
+    pub has_children: bool,
+    /// Number of direct children under this node.
+    pub child_count: usize,
+    /// `true` when `pid` was in `collapsed_pids` (children are omitted from output).
+    pub is_collapsed: bool,
+    /// Sum of `cpu_percent` across this node and its entire descendant subtree.
+    pub subtree_cpu_percent: f32,
+    /// Sum of `mem_bytes` across this node and its entire descendant subtree.
+    pub subtree_mem_bytes: u64,
+}
+
+/// Deep on-demand single-process telemetry inspected via `InspectProcessDetail`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProcessDetailSnapshot {
+    /// Process identifier.
+    pub pid: u32,
+    /// Parent process identifier, if known.
+    #[serde(default)]
+    pub ppid: Option<u32>,
+    /// Short executable/process name.
+    pub name: String,
+    /// Command-line `argv` tokens.
+    #[serde(default)]
+    pub cmdline: Vec<String>,
+    /// Executable binary path, if readable.
+    #[serde(default)]
+    pub exe_path: Option<PathBuf>,
+    /// Current working directory, if readable.
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
+    /// Owning username, if resolvable.
+    #[serde(default)]
+    pub user: Option<String>,
+    /// Process uptime in seconds.
+    #[serde(default)]
+    pub uptime_secs: u64,
+    /// Instantaneous CPU utilization percentage.
+    #[serde(default)]
+    pub cpu_percent: f32,
+    /// Resident memory usage in bytes.
+    #[serde(default)]
+    pub mem_bytes: u64,
+    /// OS thread count, if exposed.
+    #[serde(default)]
+    pub thread_count: Option<u32>,
+    /// Open file descriptor / handle count, if exposed.
+    #[serde(default)]
+    pub open_fd_count: Option<u32>,
+    /// Disk read throughput in bytes/sec.
+    #[serde(default)]
+    pub disk_read_bytes_per_sec: f64,
+    /// Disk write throughput in bytes/sec.
+    #[serde(default)]
+    pub disk_write_bytes_per_sec: f64,
+    /// TCP ports currently bound in `LISTEN` state by this process.
+    #[serde(default)]
+    pub listening_ports: Vec<u16>,
+    /// Remote `ip:port` endpoints currently associated with this process.
+    #[serde(default)]
+    pub remote_endpoints: Vec<String>,
+    /// `true` when terminating this PID is blocked (PID 0/1, self, ancestor, kernel/compositor/system).
+    #[serde(default)]
+    pub is_protected_system_pid: bool,
 }
 
 /// Stateful host resource telemetry collector backed by `sysinfo`.
@@ -339,6 +509,7 @@ pub struct ResourceMonitor {
     cached_disks: Vec<DiskStats>,
     cached_temps: (Option<f32>, Option<f32>),
     cached_gpu_usage: Option<f32>,
+    cached_core_clusters: Vec<CoreClusterKind>,
     #[cfg(target_os = "linux")]
     prev_ctxt_switches: HashMap<u32, u64>,
     #[cfg(target_os = "linux")]
@@ -416,6 +587,7 @@ impl ResourceMonitor {
         }
 
         let cached_disks = collect_disks_from_sysinfo(&disks, None);
+        let cached_core_clusters = detect_cpu_core_clusters(system.cpus().len());
         let mut monitor = Self {
             system,
             disks,
@@ -429,6 +601,7 @@ impl ResourceMonitor {
             cached_disks,
             cached_temps: (None, None),
             cached_gpu_usage: None,
+            cached_core_clusters,
             #[cfg(target_os = "linux")]
             prev_ctxt_switches: HashMap::new(),
             #[cfg(target_os = "linux")]
@@ -559,7 +732,7 @@ impl ResourceMonitor {
         }
 
         let cpu_total_percent = self.system.global_cpu_usage();
-        let cpu_per_core = self.system.cpus().iter().map(|c| c.usage()).collect();
+        let cpu_per_core: Vec<f32> = self.system.cpus().iter().map(|c| c.usage()).collect();
         let load_avg = System::load_average()
             .map(|la| [la.one, la.five, la.fifteen])
             .unwrap_or([0.0; 3]);
@@ -569,6 +742,15 @@ impl ResourceMonitor {
         let mem_available_bytes = self.system.available_memory();
         let swap_total_bytes = self.system.total_swap();
         let swap_used_bytes = self.system.used_swap();
+        let memory_composition = collect_memory_composition(
+            mem_total_bytes,
+            mem_used_bytes,
+            mem_available_bytes,
+            swap_used_bytes,
+            swap_total_bytes,
+        );
+        let cpu_core_clusters =
+            normalize_core_clusters(&self.cached_core_clusters, cpu_per_core.len());
 
         let (net_rx_bytes, net_tx_bytes, net_total_rx_bytes, net_total_tx_bytes) =
             self.collect_network_totals();
@@ -606,6 +788,8 @@ impl ResourceMonitor {
             cpu_temp_celsius,
             gpu_temp_celsius,
             gpu_usage_percent,
+            memory_composition,
+            cpu_core_clusters,
         }
     }
 
@@ -675,9 +859,11 @@ impl ResourceMonitor {
     ) -> (Vec<TopProcessEntry>, Vec<ProcessEnergyImpact>) {
         struct RawProc {
             pid: u32,
+            ppid: Option<u32>,
             name: String,
             cpu_percent: f32,
             mem_bytes: u64,
+            disk_read_bytes_per_sec: f64,
             disk_write_bytes_per_sec: f64,
             disk_io_bytes_per_sec: f64,
         }
@@ -688,13 +874,16 @@ impl ResourceMonitor {
             .values()
             .map(|proc| {
                 let io = proc.disk_usage();
+                let read_rate = io.read_bytes as f64 / dt_secs;
                 let write_rate = io.written_bytes as f64 / dt_secs;
                 let total_io_rate = io.read_bytes.saturating_add(io.written_bytes) as f64 / dt_secs;
                 RawProc {
                     pid: proc.pid().as_u32(),
+                    ppid: proc.parent().map(|p| p.as_u32()),
                     name: proc.name().to_string_lossy().into_owned(),
                     cpu_percent: proc.cpu_usage(),
                     mem_bytes: proc.memory(),
+                    disk_read_bytes_per_sec: read_rate,
                     disk_write_bytes_per_sec: write_rate,
                     disk_io_bytes_per_sec: total_io_rate,
                 }
@@ -788,6 +977,9 @@ impl ResourceMonitor {
                     mem_bytes: p.mem_bytes,
                     disk_write_bytes_per_sec: p.disk_write_bytes_per_sec,
                     energy_impact_score: Some(score),
+                    ppid: p.ppid,
+                    disk_read_bytes_per_sec: p.disk_read_bytes_per_sec,
+                    network_bytes_per_sec: None,
                 }
             })
             .collect();
@@ -1269,6 +1461,1097 @@ fn filter_and_dedup_disks(candidates: Vec<DiskCandidate>) -> Vec<DiskStats> {
     by_device
 }
 
+/// Parses Linux `/proc/meminfo` text into [`MemoryComposition`].
+///
+/// Maps `Active` -> `active_bytes`, `SUnreclaim + KernelStack + PageTables` -> `wired_bytes`,
+/// `Zswapped` (or `Zswap`) -> `compressed_bytes`, `(Buffers + Cached - Shmem) + SReclaimable` ->
+/// `cached_reclaimable_bytes`, `MemFree` -> `free_bytes`, and `SwapTotal - SwapFree` -> `swap_used_bytes`.
+#[must_use]
+pub fn parse_linux_meminfo_composition(raw: &str) -> Option<MemoryComposition> {
+    let mut mem_total = 0u64;
+    let mut mem_free = 0u64;
+    let mut buffers = 0u64;
+    let mut cached = 0u64;
+    let mut active = None;
+    let mut swap_total = 0u64;
+    let mut swap_free = 0u64;
+    let mut slab = 0u64;
+    let mut sreclaimable = 0u64;
+    let mut sunreclaim = None;
+    let mut kernel_stack = 0u64;
+    let mut page_tables = 0u64;
+    let mut shmem = 0u64;
+    let mut zswap = 0u64;
+    let mut zswapped = None;
+
+    for line in raw.lines() {
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        let Some(num_str) = parts.next() else {
+            continue;
+        };
+        let Ok(val) = num_str.parse::<u64>() else {
+            continue;
+        };
+        let unit = parts.next().unwrap_or("");
+        let bytes = if unit.eq_ignore_ascii_case("kb") || unit.eq_ignore_ascii_case("kib") {
+            val.saturating_mul(1024)
+        } else if unit.eq_ignore_ascii_case("mb") || unit.eq_ignore_ascii_case("mib") {
+            val.saturating_mul(1024 * 1024)
+        } else {
+            val
+        };
+
+        match key.trim() {
+            "MemTotal" => mem_total = bytes,
+            "MemFree" => mem_free = bytes,
+            "Buffers" => buffers = bytes,
+            "Cached" => cached = bytes,
+            "Active" => active = Some(bytes),
+            "SwapTotal" => swap_total = bytes,
+            "SwapFree" => swap_free = bytes,
+            "Slab" => slab = bytes,
+            "SReclaimable" => sreclaimable = bytes,
+            "SUnreclaim" => sunreclaim = Some(bytes),
+            "KernelStack" => kernel_stack = bytes,
+            "PageTables" => page_tables = bytes,
+            "Shmem" => shmem = bytes,
+            "Zswap" => zswap = bytes,
+            "Zswapped" => zswapped = Some(bytes),
+            _ => {}
+        }
+    }
+
+    if mem_total == 0 {
+        return None;
+    }
+
+    let unreclaimable_slab = sunreclaim.unwrap_or_else(|| slab.saturating_sub(sreclaimable));
+    let wired_bytes = unreclaimable_slab
+        .saturating_add(kernel_stack)
+        .saturating_add(page_tables);
+    let cached_reclaimable_bytes = buffers
+        .saturating_add(cached.saturating_sub(shmem))
+        .saturating_add(sreclaimable);
+    let compressed_bytes = zswapped.unwrap_or(zswap);
+    let active_bytes = active.unwrap_or_else(|| {
+        mem_total
+            .saturating_sub(mem_free)
+            .saturating_sub(cached_reclaimable_bytes)
+            .saturating_sub(wired_bytes)
+    });
+
+    Some(MemoryComposition {
+        active_bytes,
+        wired_bytes,
+        compressed_bytes,
+        cached_reclaimable_bytes,
+        free_bytes: mem_free,
+        swap_used_bytes: swap_total.saturating_sub(swap_free),
+        swap_total_bytes: swap_total,
+    })
+}
+
+/// Parses macOS `vm_stat` text output into [`MemoryComposition`].
+#[must_use]
+pub fn parse_macos_vm_stat_composition(
+    raw: &str,
+    swap_used_bytes: u64,
+    swap_total_bytes: u64,
+) -> Option<MemoryComposition> {
+    let mut page_size: u64 = 4096;
+    let mut pages_free = None;
+    let mut pages_active = None;
+    let mut pages_inactive = 0u64;
+    let mut pages_wired = None;
+    let mut pages_purgeable = 0u64;
+    let mut pages_file_backed = None;
+    let mut pages_compressor = 0u64;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.contains("page size of")
+            && let Some(start) = trimmed.find("page size of")
+        {
+            let rest = &trimmed[start + "page size of".len()..];
+            if let Some(ps) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|tok| tok.parse::<u64>().ok())
+                && ps > 0
+            {
+                page_size = ps;
+            }
+            continue;
+        }
+
+        let Some((key, val_raw)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let num_str: String = val_raw
+            .trim()
+            .trim_end_matches('.')
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        let Ok(pages) = num_str.parse::<u64>() else {
+            continue;
+        };
+
+        let key_lower = key.trim().trim_matches('"').to_ascii_lowercase();
+        match key_lower.as_str() {
+            "pages free" => pages_free = Some(pages),
+            "pages active" => pages_active = Some(pages),
+            "pages inactive" => pages_inactive = pages,
+            "pages wired down" => pages_wired = Some(pages),
+            "pages purgeable" => pages_purgeable = pages,
+            "file-backed pages" => pages_file_backed = Some(pages),
+            "pages occupied by compressor" => pages_compressor = pages,
+            _ => {}
+        }
+    }
+
+    if pages_free.is_none() && pages_active.is_none() && pages_wired.is_none() {
+        return None;
+    }
+
+    let cached_pages = match pages_file_backed {
+        Some(fb) => fb.saturating_add(pages_purgeable),
+        None => pages_inactive.saturating_add(pages_purgeable),
+    };
+
+    Some(MemoryComposition {
+        active_bytes: pages_active.unwrap_or(0).saturating_mul(page_size),
+        wired_bytes: pages_wired.unwrap_or(0).saturating_mul(page_size),
+        compressed_bytes: pages_compressor.saturating_mul(page_size),
+        cached_reclaimable_bytes: cached_pages.saturating_mul(page_size),
+        free_bytes: pages_free.unwrap_or(0).saturating_mul(page_size),
+        swap_used_bytes,
+        swap_total_bytes,
+    })
+}
+
+/// Derives [`MemoryComposition`] from Windows `PERFORMANCE_INFORMATION` / `sysinfo` counters.
+#[must_use]
+pub fn parse_windows_memory_composition(
+    total_bytes: u64,
+    available_bytes: u64,
+    kernel_nonpaged_bytes: Option<u64>,
+    system_cache_bytes: Option<u64>,
+    swap_used_bytes: u64,
+    swap_total_bytes: u64,
+) -> Option<MemoryComposition> {
+    if total_bytes == 0 {
+        return None;
+    }
+    let wired_bytes = kernel_nonpaged_bytes.unwrap_or(0).min(total_bytes);
+    let cached_reclaimable_bytes = system_cache_bytes.unwrap_or(0).min(total_bytes);
+    let used_bytes = total_bytes.saturating_sub(available_bytes);
+    let active_bytes = used_bytes.saturating_sub(wired_bytes);
+
+    Some(MemoryComposition {
+        active_bytes,
+        wired_bytes,
+        compressed_bytes: 0,
+        cached_reclaimable_bytes,
+        free_bytes: available_bytes,
+        swap_used_bytes,
+        swap_total_bytes,
+    })
+}
+
+fn collect_memory_composition(
+    mem_total_bytes: u64,
+    _mem_used_bytes: u64,
+    mem_available_bytes: u64,
+    swap_used_bytes: u64,
+    swap_total_bytes: u64,
+) -> Option<MemoryComposition> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (
+            mem_total_bytes,
+            mem_available_bytes,
+            swap_used_bytes,
+            swap_total_bytes,
+        );
+        let raw = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let mut comp = parse_linux_meminfo_composition(&raw)?;
+        if comp.compressed_bytes == 0 {
+            comp.compressed_bytes = read_linux_zram_compressed_bytes();
+        }
+        Some(comp)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (mem_total_bytes, mem_available_bytes);
+        if let Some(comp) = collect_macos_host_statistics64(swap_used_bytes, swap_total_bytes) {
+            return Some(comp);
+        }
+        let raw =
+            crate::cmd::run_command_bounded("vm_stat", &[], Duration::from_millis(250), 16 * 1024)?;
+        parse_macos_vm_stat_composition(&raw, swap_used_bytes, swap_total_bytes)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some((tot, avail, nonpaged, sys_cache)) = query_windows_performance_memory() {
+            return parse_windows_memory_composition(
+                tot.max(mem_total_bytes),
+                avail,
+                Some(nonpaged),
+                Some(sys_cache),
+                swap_used_bytes,
+                swap_total_bytes,
+            );
+        }
+        parse_windows_memory_composition(
+            mem_total_bytes,
+            mem_available_bytes,
+            None,
+            None,
+            swap_used_bytes,
+            swap_total_bytes,
+        )
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (
+            mem_total_bytes,
+            mem_available_bytes,
+            swap_used_bytes,
+            swap_total_bytes,
+        );
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_zram_compressed_bytes() -> u64 {
+    let Ok(entries) = std::fs::read_dir("/sys/block") else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("zram") {
+            continue;
+        }
+        if let Ok(raw) = std::fs::read_to_string(entry.path().join("mm_stat"))
+            && let Some(compr_col) = raw.split_whitespace().nth(1)
+            && let Ok(compr_bytes) = compr_col.parse::<u64>()
+        {
+            total = total.saturating_add(compr_bytes);
+        }
+    }
+    total
+}
+
+#[cfg(target_os = "macos")]
+fn collect_macos_host_statistics64(
+    swap_used_bytes: u64,
+    swap_total_bytes: u64,
+) -> Option<MemoryComposition> {
+    // SAFETY: `vm_statistics64` is a plain C struct zero-initialized before passing to Mach `host_statistics64`.
+    let mut vm_stat: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
+    let mut count = libc::HOST_VM_INFO64_COUNT;
+    // SAFETY: `mach_host_self()` returns the host name port; `vm_stat` is `HOST_VM_INFO64_COUNT` ints.
+    let rc = unsafe {
+        libc::host_statistics64(
+            libc::mach_host_self(),
+            libc::HOST_VM_INFO64,
+            std::ptr::addr_of_mut!(vm_stat).cast::<libc::integer_t>(),
+            &mut count,
+        )
+    };
+    if rc != libc::KERN_SUCCESS {
+        return None;
+    }
+    // SAFETY: `_SC_PAGESIZE` is a standard POSIX sysconf query.
+    let raw_page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let page_size = u64::try_from(raw_page)
+        .ok()
+        .filter(|&p| p > 0)
+        .unwrap_or(4096);
+
+    let active_pages = u64::from(vm_stat.active_count);
+    let wired_pages = u64::from(vm_stat.wire_count);
+    let compressed_pages = u64::from(vm_stat.compressor_page_count);
+    let cached_pages =
+        u64::from(vm_stat.external_page_count).saturating_add(u64::from(vm_stat.purgeable_count));
+    let free_pages = u64::from(vm_stat.free_count);
+
+    Some(MemoryComposition {
+        active_bytes: active_pages.saturating_mul(page_size),
+        wired_bytes: wired_pages.saturating_mul(page_size),
+        compressed_bytes: compressed_pages.saturating_mul(page_size),
+        cached_reclaimable_bytes: cached_pages.saturating_mul(page_size),
+        free_bytes: free_pages.saturating_mul(page_size),
+        swap_used_bytes,
+        swap_total_bytes,
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn query_windows_performance_memory() -> Option<(u64, u64, u64, u64)> {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetPerformanceInfo, PERFORMANCE_INFORMATION,
+    };
+
+    let mut info = PERFORMANCE_INFORMATION {
+        cb: u32::try_from(std::mem::size_of::<PERFORMANCE_INFORMATION>()).unwrap_or(0),
+        ..Default::default()
+    };
+    // SAFETY: `info` is stack-allocated with `cb` set to its exact byte size.
+    if unsafe { K32GetPerformanceInfo(&mut info, info.cb) } == 0 {
+        return None;
+    }
+    let page_size = u64::try_from(info.PageSize).ok().filter(|&p| p > 0)?;
+    let total = (info.PhysicalTotal as u64).saturating_mul(page_size);
+    let avail = (info.PhysicalAvailable as u64).saturating_mul(page_size);
+    let nonpaged = (info.KernelNonpaged as u64).saturating_mul(page_size);
+    let sys_cache = (info.SystemCache as u64).saturating_mul(page_size);
+    Some((total, avail, nonpaged, sys_cache))
+}
+
+/// Parses macOS `hw.perflevel*` metadata `(name, logical_cpu_count)` into per-core clusters.
+#[must_use]
+pub fn parse_macos_perflevel_clusters(
+    perflevels: &[(&str, usize)],
+    total_logical_cpus: usize,
+) -> Vec<CoreClusterKind> {
+    if total_logical_cpus == 0 {
+        return Vec::new();
+    }
+    if perflevels.len() <= 1 {
+        return vec![CoreClusterKind::Standard; total_logical_cpus];
+    }
+
+    let mut has_perf = false;
+    let mut has_eff = false;
+    let mut out = Vec::with_capacity(total_logical_cpus);
+    for &(name, count) in perflevels {
+        let lower = name.trim().to_ascii_lowercase();
+        let kind = if lower.contains("perf") || lower.starts_with('p') {
+            has_perf = true;
+            CoreClusterKind::Performance
+        } else if lower.contains("eff") || lower.starts_with('e') {
+            has_eff = true;
+            CoreClusterKind::Efficiency
+        } else {
+            CoreClusterKind::Standard
+        };
+        for _ in 0..count {
+            if out.len() >= total_logical_cpus {
+                break;
+            }
+            out.push(kind);
+        }
+    }
+
+    if !(has_perf && has_eff) {
+        return vec![CoreClusterKind::Standard; total_logical_cpus];
+    }
+
+    while out.len() < total_logical_cpus {
+        out.push(CoreClusterKind::Standard);
+    }
+    out
+}
+
+/// Parses Linux per-core topology (`cpu_capacity`, `topology/core_type`, `cpuinfo_max_freq`)
+/// into per-logical-core [`CoreClusterKind`] labels.
+#[must_use]
+pub fn parse_linux_cpu_clusters(
+    core_capacities: &[Option<u32>],
+    core_types: &[Option<&str>],
+    max_freqs_khz: &[Option<u64>],
+) -> Vec<CoreClusterKind> {
+    let n = core_capacities
+        .len()
+        .max(core_types.len())
+        .max(max_freqs_khz.len());
+    if n == 0 {
+        return Vec::new();
+    }
+
+    if !core_types.is_empty() {
+        let has_core = core_types
+            .iter()
+            .flatten()
+            .any(|t| t.to_ascii_lowercase().contains("core"));
+        let has_atom = core_types
+            .iter()
+            .flatten()
+            .any(|t| t.to_ascii_lowercase().contains("atom"));
+        if has_core && has_atom {
+            return (0..n)
+                .map(|i| match core_types.get(i).and_then(|v| *v) {
+                    Some(t) if t.to_ascii_lowercase().contains("atom") => {
+                        CoreClusterKind::Efficiency
+                    }
+                    Some(t) if t.to_ascii_lowercase().contains("core") => {
+                        CoreClusterKind::Performance
+                    }
+                    _ => CoreClusterKind::Standard,
+                })
+                .collect();
+        }
+    }
+
+    if core_capacities.len() == n && core_capacities.iter().all(Option::is_some) {
+        let mut min_cap = u32::MAX;
+        let mut max_cap = 0u32;
+        for cap in core_capacities.iter().flatten() {
+            min_cap = min_cap.min(*cap);
+            max_cap = max_cap.max(*cap);
+        }
+        if max_cap > min_cap && min_cap > 0 {
+            let threshold = min_cap + (max_cap - min_cap) / 2;
+            return core_capacities
+                .iter()
+                .map(|c| match c {
+                    Some(v) if *v > threshold => CoreClusterKind::Performance,
+                    Some(_) => CoreClusterKind::Efficiency,
+                    None => CoreClusterKind::Standard,
+                })
+                .collect();
+        }
+    }
+
+    if max_freqs_khz.len() == n && max_freqs_khz.iter().all(Option::is_some) {
+        let mut min_f = u64::MAX;
+        let mut max_f = 0u64;
+        for f in max_freqs_khz.iter().flatten() {
+            min_f = min_f.min(*f);
+            max_f = max_f.max(*f);
+        }
+        if max_f > 0 && min_f.saturating_mul(10) < max_f.saturating_mul(9) {
+            let threshold = min_f + (max_f - min_f) / 2;
+            return max_freqs_khz
+                .iter()
+                .map(|f| match f {
+                    Some(v) if *v > threshold => CoreClusterKind::Performance,
+                    Some(_) => CoreClusterKind::Efficiency,
+                    None => CoreClusterKind::Standard,
+                })
+                .collect();
+        }
+    }
+
+    vec![CoreClusterKind::Standard; n]
+}
+
+fn normalize_core_clusters(
+    cached: &[CoreClusterKind],
+    logical_cpu_count: usize,
+) -> Vec<CoreClusterKind> {
+    if logical_cpu_count == 0 {
+        return Vec::new();
+    }
+    if cached.len() == logical_cpu_count {
+        return cached.to_vec();
+    }
+    let mut out = cached.to_vec();
+    out.resize(logical_cpu_count, CoreClusterKind::Standard);
+    out
+}
+
+fn detect_cpu_core_clusters(logical_cpu_count: usize) -> Vec<CoreClusterKind> {
+    if logical_cpu_count == 0 {
+        return Vec::new();
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(clusters) = detect_macos_perflevel_clusters(logical_cpu_count) {
+            return clusters;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut capacities = Vec::with_capacity(logical_cpu_count);
+        let mut types = Vec::with_capacity(logical_cpu_count);
+        let mut freqs = Vec::with_capacity(logical_cpu_count);
+        for cpu_idx in 0..logical_cpu_count {
+            let base = format!("/sys/devices/system/cpu/cpu{cpu_idx}");
+            let cap = std::fs::read_to_string(format!("{base}/cpu_capacity"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok());
+            let core_type = std::fs::read_to_string(format!("{base}/topology/core_type"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let freq = std::fs::read_to_string(format!("{base}/cpufreq/cpuinfo_max_freq"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            capacities.push(cap);
+            types.push(core_type);
+            freqs.push(freq);
+        }
+        let type_refs: Vec<Option<&str>> = types.iter().map(|s| s.as_deref()).collect();
+        parse_linux_cpu_clusters(&capacities, &type_refs, &freqs)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        vec![CoreClusterKind::Standard; logical_cpu_count]
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_perflevel_clusters(total_logical_cpus: usize) -> Option<Vec<CoreClusterKind>> {
+    use std::ffi::CString;
+
+    let mut nperflevels: u32 = 0;
+    let mut len = std::mem::size_of::<u32>();
+    // SAFETY: `hw.nperflevels` is a static NUL-terminated sysctl name writing at most `len` bytes.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"hw.nperflevels".as_ptr(),
+            std::ptr::addr_of_mut!(nperflevels).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || nperflevels <= 1 {
+        return None;
+    }
+
+    let mut owned: Vec<(String, usize)> = Vec::new();
+    for idx in 0..nperflevels.min(8) {
+        let name_key = CString::new(format!("hw.perflevel{idx}.name")).ok()?;
+        let mut name_buf = [0u8; 64];
+        let mut name_len = name_buf.len();
+        // SAFETY: `name_key` is NUL-terminated and `name_buf` is valid for `name_len` bytes.
+        let name_rc = unsafe {
+            libc::sysctlbyname(
+                name_key.as_ptr(),
+                name_buf.as_mut_ptr().cast(),
+                &mut name_len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        let level_name = if name_rc == 0 && name_len > 0 {
+            let end = name_buf[..name_len.min(name_buf.len())]
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(name_len.min(name_buf.len()));
+            String::from_utf8_lossy(&name_buf[..end]).trim().to_string()
+        } else {
+            format!("level{idx}")
+        };
+
+        let cpu_key = CString::new(format!("hw.perflevel{idx}.logicalcpu")).ok()?;
+        let mut cpu_count: u32 = 0;
+        let mut cpu_len = std::mem::size_of::<u32>();
+        // SAFETY: `cpu_key` is NUL-terminated and `cpu_count` is `u32`.
+        let cpu_rc = unsafe {
+            libc::sysctlbyname(
+                cpu_key.as_ptr(),
+                std::ptr::addr_of_mut!(cpu_count).cast(),
+                &mut cpu_len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if cpu_rc == 0 && cpu_count > 0 {
+            owned.push((level_name, cpu_count as usize));
+        }
+    }
+
+    if owned.is_empty() {
+        return None;
+    }
+    let refs: Vec<(&str, usize)> = owned.iter().map(|(n, c)| (n.as_str(), *c)).collect();
+    Some(parse_macos_perflevel_clusters(&refs, total_logical_cpus))
+}
+
+/// Enriches [`TopProcessEntry::network_bytes_per_sec`] from a [`ProcessBandwidthSnapshot`].
+pub fn enrich_top_processes_with_bandwidth(
+    procs: &mut [TopProcessEntry],
+    bandwidth: &ProcessBandwidthSnapshot,
+) {
+    if procs.is_empty() || bandwidth.processes.is_empty() {
+        return;
+    }
+    let rates_by_pid: HashMap<u32, f64> = bandwidth
+        .processes
+        .iter()
+        .map(|p| {
+            (
+                p.pid,
+                p.rx_bytes_per_sec.saturating_add(p.tx_bytes_per_sec) as f64,
+            )
+        })
+        .collect();
+    for entry in procs {
+        if let Some(&rate) = rates_by_pid.get(&entry.pid) {
+            entry.network_bytes_per_sec = Some(rate);
+        }
+    }
+}
+
+fn compare_top_process_entries(
+    a: &TopProcessEntry,
+    b: &TopProcessEntry,
+    sort: ProcessTreeSort,
+) -> std::cmp::Ordering {
+    let f32_clean = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let f64_clean = |v: f64| if v.is_finite() { v } else { 0.0 };
+
+    let ord = match sort.by {
+        ProcessTreeSortBy::Cpu => f32_clean(a.cpu_percent)
+            .total_cmp(&f32_clean(b.cpu_percent))
+            .then_with(|| a.mem_bytes.cmp(&b.mem_bytes)),
+        ProcessTreeSortBy::Ram => a.mem_bytes.cmp(&b.mem_bytes),
+        ProcessTreeSortBy::DiskWrite => {
+            f64_clean(a.disk_write_bytes_per_sec).total_cmp(&f64_clean(b.disk_write_bytes_per_sec))
+        }
+        ProcessTreeSortBy::EnergyImpact => f32_clean(a.energy_impact_score.unwrap_or(0.0))
+            .total_cmp(&f32_clean(b.energy_impact_score.unwrap_or(0.0))),
+        ProcessTreeSortBy::Network => f64_clean(a.network_bytes_per_sec.unwrap_or(0.0))
+            .total_cmp(&f64_clean(b.network_bytes_per_sec.unwrap_or(0.0))),
+        ProcessTreeSortBy::Pid => a.pid.cmp(&b.pid),
+        ProcessTreeSortBy::Name => a
+            .name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.name.cmp(&b.name)),
+    };
+
+    let directed = match sort.dir {
+        ProcessTreeSortDir::Asc => ord,
+        ProcessTreeSortDir::Desc => ord.reverse(),
+    };
+    directed.then_with(|| a.pid.cmp(&b.pid))
+}
+
+/// Builds a deterministic, cycle-safe flattened process tree from `procs`.
+///
+/// Orphans (missing or external `ppid`) become roots at `depth == 0`. Cycles in `ppid` links are
+/// broken deterministically at the smallest PID in each cycle so every process appears once without
+/// infinite recursion. Collapsed nodes omit descendants while still exposing `has_children`,
+/// `child_count`, `subtree_cpu_percent`, and `subtree_mem_bytes`.
+#[must_use]
+pub fn build_process_tree(
+    procs: &[TopProcessEntry],
+    collapsed_pids: &HashSet<u32>,
+    sort: ProcessTreeSort,
+) -> Vec<ProcessTreeRow> {
+    if procs.is_empty() {
+        return Vec::new();
+    }
+
+    let mut entry_by_pid: BTreeMap<u32, TopProcessEntry> = BTreeMap::new();
+    for p in procs {
+        entry_by_pid.entry(p.pid).or_insert_with(|| p.clone());
+    }
+
+    let mut effective_parent: BTreeMap<u32, Option<u32>> = BTreeMap::new();
+    for (&pid, entry) in &entry_by_pid {
+        let parent = entry
+            .ppid
+            .filter(|&ppid| ppid != pid && entry_by_pid.contains_key(&ppid));
+        effective_parent.insert(pid, parent);
+    }
+
+    // Break any cycle deterministically by promoting the minimum PID in the cycle to a root.
+    let mut verified_acyclic: HashSet<u32> = HashSet::with_capacity(entry_by_pid.len());
+    let all_pids: Vec<u32> = entry_by_pid.keys().copied().collect();
+    for start_pid in all_pids {
+        if verified_acyclic.contains(&start_pid) {
+            continue;
+        }
+        let mut path = Vec::new();
+        let mut path_idx: HashMap<u32, usize> = HashMap::new();
+        let mut cur = Some(start_pid);
+        while let Some(pid) = cur {
+            if verified_acyclic.contains(&pid) {
+                for &node in &path {
+                    verified_acyclic.insert(node);
+                }
+                break;
+            }
+            if let Some(&cycle_start) = path_idx.get(&pid) {
+                let min_cycle_pid = path[cycle_start..].iter().copied().min().unwrap_or(pid);
+                effective_parent.insert(min_cycle_pid, None);
+                // Re-walk cleanly on next iteration or mark tail verified.
+                for &node in &path[..cycle_start] {
+                    let _ = node;
+                }
+                path.clear();
+                path_idx.clear();
+                cur = Some(start_pid);
+                continue;
+            }
+            path_idx.insert(pid, path.len());
+            path.push(pid);
+            cur = effective_parent.get(&pid).copied().flatten();
+        }
+        for node in path {
+            verified_acyclic.insert(node);
+        }
+    }
+
+    let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut roots: Vec<u32> = Vec::new();
+    for (&pid, &parent) in &effective_parent {
+        match parent {
+            Some(ppid) => children_map.entry(ppid).or_default().push(pid),
+            None => roots.push(pid),
+        }
+    }
+
+    roots.sort_by(|&a, &b| compare_top_process_entries(&entry_by_pid[&a], &entry_by_pid[&b], sort));
+    for children in children_map.values_mut() {
+        children.sort_by(|&a, &b| {
+            compare_top_process_entries(&entry_by_pid[&a], &entry_by_pid[&b], sort)
+        });
+    }
+
+    // Compute subtree CPU/RAM totals iteratively in post-order (safe against arbitrary depth).
+    let mut post_order: Vec<u32> = Vec::with_capacity(entry_by_pid.len());
+    let mut post_stack: Vec<(u32, bool)> = roots.iter().rev().map(|&p| (p, false)).collect();
+    let mut seen_post = HashSet::with_capacity(entry_by_pid.len());
+    while let Some((pid, expanded)) = post_stack.pop() {
+        if expanded {
+            post_order.push(pid);
+            continue;
+        }
+        if !seen_post.insert(pid) {
+            continue;
+        }
+        post_stack.push((pid, true));
+        if let Some(children) = children_map.get(&pid) {
+            for &child in children.iter().rev() {
+                if !seen_post.contains(&child) {
+                    post_stack.push((child, false));
+                }
+            }
+        }
+    }
+
+    let mut subtree_cpu: HashMap<u32, f32> = HashMap::with_capacity(entry_by_pid.len());
+    let mut subtree_mem: HashMap<u32, u64> = HashMap::with_capacity(entry_by_pid.len());
+    for pid in post_order {
+        let entry = &entry_by_pid[&pid];
+        let mut cpu_sum = if entry.cpu_percent.is_finite() && entry.cpu_percent > 0.0 {
+            entry.cpu_percent
+        } else {
+            0.0
+        };
+        let mut mem_sum = entry.mem_bytes;
+        if let Some(children) = children_map.get(&pid) {
+            for &child in children {
+                cpu_sum += subtree_cpu.get(&child).copied().unwrap_or(0.0);
+                mem_sum = mem_sum.saturating_add(subtree_mem.get(&child).copied().unwrap_or(0));
+            }
+        }
+        subtree_cpu.insert(pid, cpu_sum);
+        subtree_mem.insert(pid, mem_sum);
+    }
+
+    // Emit flattened visible rows in iterative DFS order.
+    let mut rows = Vec::with_capacity(entry_by_pid.len());
+    let mut dfs_stack: Vec<(u32, usize)> = roots.into_iter().rev().map(|p| (p, 0usize)).collect();
+    let mut emitted = HashSet::with_capacity(entry_by_pid.len());
+
+    while let Some((pid, depth)) = dfs_stack.pop() {
+        if !emitted.insert(pid) {
+            continue;
+        }
+        let entry = entry_by_pid[&pid].clone();
+        let children = children_map.get(&pid);
+        let child_count = children.map_or(0, Vec::len);
+        let has_children = child_count > 0;
+        let is_collapsed = collapsed_pids.contains(&pid);
+
+        rows.push(ProcessTreeRow {
+            pid,
+            ppid: entry.ppid,
+            entry,
+            depth,
+            has_children,
+            child_count,
+            is_collapsed,
+            subtree_cpu_percent: subtree_cpu.get(&pid).copied().unwrap_or(0.0),
+            subtree_mem_bytes: subtree_mem.get(&pid).copied().unwrap_or(0),
+        });
+
+        if !is_collapsed && let Some(kids) = children {
+            for &child in kids.iter().rev() {
+                if !emitted.contains(&child) {
+                    dfs_stack.push((child, depth.saturating_add(1)));
+                }
+            }
+        }
+    }
+
+    rows
+}
+
+/// Parses Linux `/proc/<pid>/status` `Threads:` count.
+#[must_use]
+pub fn parse_linux_proc_status_threads(raw: &str) -> Option<u32> {
+    for line in raw.lines() {
+        if let Some((key, val)) = line.split_once(':')
+            && key.trim() == "Threads"
+        {
+            return val.trim().parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+/// On-demand deep inspection of a single process (`pid`), returning `Ok(None)` when not running.
+///
+/// Zero idle overhead: runs ONLY when invoked by `CoreCommand::InspectProcessDetail`.
+pub fn inspect_process_detail(
+    pid: u32,
+    inspector: &dyn ProcessInspector,
+) -> Result<Option<ProcessDetailSnapshot>, MonitorError> {
+    if pid == 0 {
+        return Ok(None);
+    }
+
+    let proc_info = inspector
+        .inspect_process_light(pid)
+        .map_err(|e| MonitorError::Sysinfo(e.to_string()))?;
+    let Some(proc_info) = proc_info else {
+        return Ok(None);
+    };
+
+    let procs = inspector.list_processes_light().unwrap_or_default();
+    let protected_ancestors = compute_protected_ancestors(inspector.current_pid(), &procs);
+    let is_protected_system_pid = pid <= 1
+        || protected_ancestors.contains(&pid)
+        || is_critical_session_process(&proc_info)
+        || is_critical_sleep_target(&proc_info);
+
+    let mut cpu_percent = proc_info.cpu_percent;
+    let mut mem_bytes = proc_info.memory_bytes;
+    let mut uptime_secs = proc_info.run_time_secs;
+    let mut cmdline = proc_info.cmd.clone();
+    let mut exe_path = proc_info.exe.clone();
+    let mut cwd = proc_info.cwd.clone();
+    let mut user: Option<String> = None;
+    let mut disk_read_bytes_per_sec = 0.0f64;
+    let mut disk_write_bytes_per_sec = 0.0f64;
+
+    // Best-effort live OS enrichment for user, thread count, open FDs, and short-window I/O + CPU.
+    if let Ok(mut sys) = System::new() {
+        let sys_pid = sysinfo::Pid::from_u32(pid);
+        let refresh = ProcessRefreshKind::nothing()
+            .with_cpu()
+            .with_memory()
+            .with_disk_usage()
+            .with_user(UpdateKind::Always)
+            .with_cmd(UpdateKind::Always)
+            .with_exe(UpdateKind::Always)
+            .with_cwd(UpdateKind::Always);
+        if sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[sys_pid]), false, refresh) > 0
+        {
+            let t0 = Instant::now();
+            std::thread::sleep(Duration::from_millis(60));
+            let dt = t0.elapsed().as_secs_f64().max(0.001);
+            let _ = sys.refresh_processes_specifics(
+                ProcessesToUpdate::Some(&[sys_pid]),
+                false,
+                ProcessRefreshKind::nothing()
+                    .with_cpu()
+                    .with_memory()
+                    .with_disk_usage(),
+            );
+            if let Some(live) = sys.process(sys_pid) {
+                if live.cpu_usage().is_finite() && live.cpu_usage() > 0.0 {
+                    cpu_percent = live.cpu_usage();
+                }
+                if live.memory() > 0 {
+                    mem_bytes = live.memory();
+                }
+                if live.run_time() > 0 {
+                    uptime_secs = live.run_time();
+                }
+                if cmdline.is_empty() && !live.cmd().is_empty() {
+                    cmdline = live
+                        .cmd()
+                        .iter()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .collect();
+                }
+                if exe_path.is_none() {
+                    exe_path = live.exe().map(PathBuf::from);
+                }
+                if cwd.is_none() {
+                    cwd = live.cwd().map(PathBuf::from);
+                }
+                let io = live.disk_usage();
+                disk_read_bytes_per_sec = io.read_bytes as f64 / dt;
+                disk_write_bytes_per_sec = io.written_bytes as f64 / dt;
+
+                if let Some(uid) = live.user_id()
+                    && let Ok(users) = Users::new_with_refreshed_list()
+                    && let Some(found) = users.iter().find(|u| u.id() == uid)
+                {
+                    user = Some(found.name().to_string());
+                }
+            }
+        }
+    }
+
+    let (thread_count, open_fd_count) = collect_os_thread_and_fd_counts(pid);
+    let (mut listening_ports, remote_endpoints) =
+        sample_single_process_endpoints(pid, &proc_info.name);
+    if listening_ports.is_empty() && !proc_info.listening_ports.is_empty() {
+        listening_ports = proc_info.listening_ports.clone();
+        listening_ports.sort_unstable();
+        listening_ports.dedup();
+    }
+
+    Ok(Some(ProcessDetailSnapshot {
+        pid,
+        ppid: proc_info.ppid,
+        name: proc_info.name,
+        cmdline,
+        exe_path,
+        cwd,
+        user,
+        uptime_secs,
+        cpu_percent,
+        mem_bytes,
+        thread_count,
+        open_fd_count,
+        disk_read_bytes_per_sec,
+        disk_write_bytes_per_sec,
+        listening_ports,
+        remote_endpoints,
+        is_protected_system_pid,
+    }))
+}
+
+fn collect_os_thread_and_fd_counts(pid: u32) -> (Option<u32>, Option<u32>) {
+    #[cfg(target_os = "linux")]
+    {
+        let threads = std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .ok()
+            .and_then(|s| parse_linux_proc_status_threads(&s))
+            .or_else(|| {
+                std::fs::read_dir(format!("/proc/{pid}/task"))
+                    .ok()
+                    .and_then(|d| u32::try_from(d.count()).ok())
+            });
+        let fds = std::fs::read_dir(format!("/proc/{pid}/fd"))
+            .ok()
+            .and_then(|d| u32::try_from(d.count()).ok());
+        (threads, fds)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(raw_pid) = libc::c_int::try_from(pid) else {
+            return (None, None);
+        };
+        if raw_pid <= 0 {
+            return (None, None);
+        }
+        // SAFETY: `proc_taskinfo` is a C POD struct valid when zero-initialized.
+        let mut task_info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+        let task_size = i32::try_from(std::mem::size_of::<libc::proc_taskinfo>()).unwrap_or(0);
+        // SAFETY: `task_info` is writable for `task_size` bytes.
+        let task_rc = unsafe {
+            libc::proc_pidinfo(
+                raw_pid,
+                libc::PROC_PIDTASKINFO,
+                0,
+                std::ptr::addr_of_mut!(task_info).cast::<libc::c_void>(),
+                task_size,
+            )
+        };
+        let threads = (task_rc == task_size && task_info.pti_threadnum >= 0)
+            .then_some(task_info.pti_threadnum as u32);
+
+        // SAFETY: Null buffer queries total byte size of `PROC_PIDLISTFDS` entries.
+        let fd_bytes = unsafe {
+            libc::proc_pidinfo(raw_pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0)
+        };
+        let fd_entry_size = i32::try_from(std::mem::size_of::<libc::proc_fdinfo>()).unwrap_or(8);
+        let fds = (fd_bytes >= 0 && fd_entry_size > 0).then_some((fd_bytes / fd_entry_size) as u32);
+        (threads, fds)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
+        };
+        use windows_sys::Win32::System::Threading::{
+            GetProcessHandleCount, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        let mut threads: Option<u32> = None;
+        // SAFETY: `CreateToolhelp32Snapshot` returns a snapshot handle or `INVALID_HANDLE_VALUE`.
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snap != INVALID_HANDLE_VALUE && !snap.is_null() {
+            let mut pe = PROCESSENTRY32W {
+                dwSize: u32::try_from(std::mem::size_of::<PROCESSENTRY32W>()).unwrap_or(0),
+                ..Default::default()
+            };
+            // SAFETY: `snap` is valid and `pe.dwSize` is initialized.
+            if unsafe { Process32FirstW(snap, &mut pe) } != 0 {
+                loop {
+                    if pe.th32ProcessID == pid {
+                        threads = Some(pe.cntThreads);
+                        break;
+                    }
+                    // SAFETY: `snap` and `pe` remain valid across iteration.
+                    if unsafe { Process32NextW(snap, &mut pe) } == 0 {
+                        break;
+                    }
+                }
+            }
+            // SAFETY: `snap` was returned by `CreateToolhelp32Snapshot`.
+            unsafe {
+                let _ = CloseHandle(snap);
+            }
+        }
+
+        let mut fds: Option<u32> = None;
+        // SAFETY: Opens `pid` read-only with `PROCESS_QUERY_LIMITED_INFORMATION`.
+        let proc_h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if !proc_h.is_null() {
+            let mut count: u32 = 0;
+            // SAFETY: `proc_h` is valid and `count` is stack storage.
+            if unsafe { GetProcessHandleCount(proc_h, &mut count) } != 0 {
+                fds = Some(count);
+            }
+            // SAFETY: `proc_h` was opened by `OpenProcess`.
+            unsafe {
+                let _ = CloseHandle(proc_h);
+            }
+        }
+        (threads, fds)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = pid;
+        (None, None)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1472,5 +2755,256 @@ mod tests {
         assert!(!full.top_processes.is_empty());
         assert_eq!(monitor.refresh_stats().sample_count, 2);
         assert_eq!(monitor.refresh_stats().wakeup_refreshes, 1);
+    }
+
+    #[test]
+    fn meminfo_vm_stat_and_windows_memory_composition_parsers() {
+        let meminfo = "\
+MemTotal:       32768000 kB
+MemFree:         2048000 kB
+MemAvailable:   16384000 kB
+Buffers:          512000 kB
+Cached:          8192000 kB
+Active:         12000000 kB
+SReclaimable:    1024000 kB
+KernelStack:       32000 kB
+PageTables:       128000 kB
+Slab:            1536000 kB
+SUnreclaim:       512000 kB
+SwapTotal:       4194304 kB
+SwapFree:        3145728 kB
+Zswap:             65536 kB
+";
+        let linux_comp = parse_linux_meminfo_composition(meminfo).expect("linux meminfo");
+        assert_eq!(linux_comp.active_bytes, 12_000_000 * 1024);
+        assert_eq!(linux_comp.free_bytes, 2_048_000 * 1024);
+        assert_eq!(
+            linux_comp.cached_reclaimable_bytes,
+            (512_000 + 8_192_000 + 1_024_000) * 1024
+        );
+        assert_eq!(linux_comp.compressed_bytes, 65_536 * 1024);
+        assert_eq!(linux_comp.swap_total_bytes, 4_194_304 * 1024);
+        assert_eq!(linux_comp.swap_used_bytes, (4_194_304 - 3_145_728) * 1024);
+        assert_eq!(linux_comp.wired_bytes, (512_000 + 128_000 + 32_000) * 1024);
+
+        let vm_stat = "\
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                               10000.
+Pages active:                             50000.
+Pages inactive:                           12000.
+Pages speculative:                         2000.
+Pages wired down:                         20000.
+Pages purgeable:                           1000.
+File-backed pages:                        15000.
+Pages occupied by compressor:              5000.
+";
+        let mac_comp =
+            parse_macos_vm_stat_composition(vm_stat, 256 * 1024 * 1024, 2 * 1024 * 1024 * 1024)
+                .expect("mac vm_stat");
+        assert_eq!(mac_comp.active_bytes, 50_000 * 16_384);
+        assert_eq!(mac_comp.wired_bytes, 20_000 * 16_384);
+        assert_eq!(mac_comp.compressed_bytes, 5_000 * 16_384);
+        assert_eq!(mac_comp.cached_reclaimable_bytes, (15_000 + 1_000) * 16_384);
+        assert_eq!(mac_comp.free_bytes, 10_000 * 16_384);
+        assert_eq!(mac_comp.swap_used_bytes, 256 * 1024 * 1024);
+
+        let win_comp = parse_windows_memory_composition(
+            16 * 1024 * 1024 * 1024,
+            6 * 1024 * 1024 * 1024,
+            Some(512 * 1024 * 1024),
+            Some(2 * 1024 * 1024 * 1024),
+            1024 * 1024 * 1024,
+            4 * 1024 * 1024 * 1024,
+        )
+        .expect("win comp");
+        assert_eq!(win_comp.wired_bytes, 512 * 1024 * 1024);
+        assert_eq!(win_comp.cached_reclaimable_bytes, 2 * 1024 * 1024 * 1024);
+        assert_eq!(win_comp.free_bytes, 6 * 1024 * 1024 * 1024);
+        assert_eq!(
+            win_comp.active_bytes,
+            (10 * 1024 * 1024 * 1024) - (512 * 1024 * 1024)
+        );
+    }
+
+    #[test]
+    fn core_cluster_parsers_handle_apple_silicon_intel_hybrid_and_homogeneous() {
+        let apple = parse_macos_perflevel_clusters(&[("Performance", 8), ("Efficiency", 4)], 12);
+        assert_eq!(apple.len(), 12);
+        assert_eq!(
+            apple
+                .iter()
+                .filter(|c| **c == CoreClusterKind::Performance)
+                .count(),
+            8
+        );
+        assert_eq!(
+            apple
+                .iter()
+                .filter(|c| **c == CoreClusterKind::Efficiency)
+                .count(),
+            4
+        );
+
+        let single = parse_macos_perflevel_clusters(&[("Performance", 8)], 8);
+        assert!(single.iter().all(|c| *c == CoreClusterKind::Standard));
+
+        let intel_linux = parse_linux_cpu_clusters(
+            &[Some(1024), Some(1024), Some(512), Some(512)],
+            &[Some("Core"), Some("Core"), Some("Atom"), Some("Atom")],
+            &[
+                Some(5_000_000),
+                Some(5_000_000),
+                Some(3_800_000),
+                Some(3_800_000),
+            ],
+        );
+        assert_eq!(
+            intel_linux,
+            vec![
+                CoreClusterKind::Performance,
+                CoreClusterKind::Performance,
+                CoreClusterKind::Efficiency,
+                CoreClusterKind::Efficiency,
+            ]
+        );
+
+        let uniform = parse_linux_cpu_clusters(
+            &[None, None],
+            &[None, None],
+            &[Some(4_200_000), Some(4_200_000)],
+        );
+        assert_eq!(uniform, vec![CoreClusterKind::Standard; 2]);
+    }
+
+    #[test]
+    fn build_process_tree_builds_hierarchy_subtrees_collapses_and_breaks_cycles() {
+        let procs = vec![
+            TopProcessEntry {
+                pid: 10,
+                ppid: Some(1), // orphan relative to slice -> root depth 0
+                name: "supervisor".to_string(),
+                cpu_percent: 5.0,
+                mem_bytes: 100,
+                disk_write_bytes_per_sec: 10.0,
+                ..Default::default()
+            },
+            TopProcessEntry {
+                pid: 11,
+                ppid: Some(10),
+                name: "worker-a".to_string(),
+                cpu_percent: 25.0,
+                mem_bytes: 300,
+                disk_write_bytes_per_sec: 50.0,
+                ..Default::default()
+            },
+            TopProcessEntry {
+                pid: 12,
+                ppid: Some(11),
+                name: "leaf-a1".to_string(),
+                cpu_percent: 10.0,
+                mem_bytes: 200,
+                disk_write_bytes_per_sec: 5.0,
+                ..Default::default()
+            },
+            // Cycle: 20 <-> 21
+            TopProcessEntry {
+                pid: 20,
+                ppid: Some(21),
+                name: "cycle-a".to_string(),
+                cpu_percent: 2.0,
+                mem_bytes: 50,
+                ..Default::default()
+            },
+            TopProcessEntry {
+                pid: 21,
+                ppid: Some(20),
+                name: "cycle-b".to_string(),
+                cpu_percent: 3.0,
+                mem_bytes: 70,
+                ..Default::default()
+            },
+        ];
+
+        let collapsed = HashSet::new();
+        let rows = build_process_tree(
+            &procs,
+            &collapsed,
+            ProcessTreeSort::new(ProcessTreeSortBy::Cpu, ProcessTreeSortDir::Desc),
+        );
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0].pid, 10);
+        assert_eq!(rows[0].depth, 0);
+        assert!(rows[0].has_children);
+        assert_eq!(rows[0].child_count, 1);
+        assert!((rows[0].subtree_cpu_percent - 40.0).abs() < 0.01);
+        assert_eq!(rows[0].subtree_mem_bytes, 600);
+
+        assert_eq!(rows[1].pid, 11);
+        assert_eq!(rows[1].depth, 1);
+        assert_eq!(rows[2].pid, 12);
+        assert_eq!(rows[2].depth, 2);
+
+        // Cycle root promoted to smallest PID in cycle (20), child 21 under it.
+        assert_eq!(rows[3].pid, 20);
+        assert_eq!(rows[3].depth, 0);
+        assert_eq!(rows[4].pid, 21);
+        assert_eq!(rows[4].depth, 1);
+
+        // Collapsing PID 11 hides leaf 12 while keeping subtree metrics on 11 and 10.
+        let mut collapsed_only_11 = HashSet::new();
+        collapsed_only_11.insert(11);
+        let collapsed_rows = build_process_tree(
+            &procs,
+            &collapsed_only_11,
+            ProcessTreeSort::new(ProcessTreeSortBy::Pid, ProcessTreeSortDir::Asc),
+        );
+        let pids: Vec<u32> = collapsed_rows.iter().map(|r| r.pid).collect();
+        assert_eq!(pids, vec![10, 11, 20, 21]);
+        assert!(collapsed_rows[1].is_collapsed);
+        assert_eq!(collapsed_rows[1].subtree_mem_bytes, 500);
+    }
+
+    #[test]
+    fn inspect_process_detail_handles_self_and_zero_pid_and_serde_defaults() {
+        let inspector = broomie_platform::SysProcessBackend::new();
+        assert!(
+            inspect_process_detail(0, &inspector)
+                .expect("pid 0 ok")
+                .is_none()
+        );
+
+        let self_pid = std::process::id();
+        let detail = inspect_process_detail(self_pid, &inspector)
+            .expect("self inspect")
+            .expect("self process must exist");
+        assert_eq!(detail.pid, self_pid);
+        assert!(detail.is_protected_system_pid);
+        assert!(!detail.name.is_empty());
+
+        // Ensure ResourceSnapshot JSON without Wave 5A fields deserializes cleanly.
+        let legacy_snap_json = r#"{
+            "captured_at": "2026-01-01T00:00:00Z",
+            "cpu_total_percent": 10.0,
+            "cpu_per_core": [10.0],
+            "load_avg": [0.5, 0.4, 0.3],
+            "mem_total_bytes": 1024,
+            "mem_used_bytes": 512,
+            "mem_available_bytes": 512,
+            "swap_total_bytes": 0,
+            "swap_used_bytes": 0,
+            "net_rx_bytes_per_sec": 0.0,
+            "net_tx_bytes_per_sec": 0.0,
+            "net_total_rx_bytes": 0,
+            "net_total_tx_bytes": 0,
+            "disks": [],
+            "top_processes": [],
+            "cpu_temp_celsius": null,
+            "gpu_temp_celsius": null,
+            "gpu_usage_percent": null
+        }"#;
+        let decoded: ResourceSnapshot =
+            serde_json::from_str(legacy_snap_json).expect("legacy ResourceSnapshot");
+        assert!(decoded.memory_composition.is_none());
+        assert!(decoded.cpu_core_clusters.is_empty());
     }
 }

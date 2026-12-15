@@ -480,7 +480,13 @@ fn render_controls_bar<S: GuiHost>(
     if state.monitor_subview == MonitorSubView::Processes {
         let sort_labels: Vec<&str> = ProcessSort::ALL
             .iter()
-            .map(|s| tr(lang, s.i18n_key()))
+            .map(|s| {
+                let full = tr(lang, s.i18n_key());
+                full.split_once(": ")
+                    .or_else(|| full.split_once('：'))
+                    .map(|(_, short)| short.trim())
+                    .unwrap_or(full)
+            })
             .collect();
         let sort_idx = ProcessSort::ALL
             .iter()
@@ -1033,7 +1039,8 @@ fn render_processes_section<S: GuiHost>(
         .column(
             TableColumn::new("name", tr(lang, "monitor.col_process"))
                 .flex(2.2)
-                .min(160.0),
+                .min(160.0)
+                .sortable(),
         )
         .column(
             TableColumn::new("cpu", tr(lang, "gui.monitor.col_cpu"))
@@ -1060,7 +1067,8 @@ fn render_processes_section<S: GuiHost>(
             TableColumn::new("energy", tr(lang, "energy.title"))
                 .width(104.0)
                 .min(82.0)
-                .align(Align::End),
+                .align(Align::End)
+                .sortable(),
         )
         .style(TableStyle {
             row_height: 36.0,
@@ -1117,8 +1125,11 @@ fn render_processes_section<S: GuiHost>(
         .on_sort(move |s: &mut S, col_id: &str, _dir: SortDir, tx: &mut Tx| {
             let sort = match col_id {
                 "pid" => ProcessSort::Pid,
+                "name" => ProcessSort::Name,
                 "ram" => ProcessSort::Ram,
                 "disk" => ProcessSort::DiskWrite,
+                "energy" => ProcessSort::EnergyImpact,
+                "net" => ProcessSort::Network,
                 _ => ProcessSort::Cpu,
             };
             dispatch(s, tx, GuiAction::SetProcessSort(sort));

@@ -510,6 +510,7 @@ fn v14_homelab_monitor_and_disk_remote_ssh_render_en_vi() {
             mem_bytes: 512 * 1024 * 1024,
             disk_write_bytes_per_sec: 4096.0,
             energy_impact_score: Some(52.3),
+            ..Default::default()
         }],
         process_energy: vec![ProcessEnergyImpact {
             pid: 4242,
@@ -521,6 +522,8 @@ fn v14_homelab_monitor_and_disk_remote_ssh_render_en_vi() {
             gpu_busy_percent: None,
             impact_tier: EnergyImpactTier::High,
         }],
+        memory_composition: None,
+        cpu_core_clusters: Vec::new(),
     })));
     state.apply_event(CoreEvent::SmartStoryAndBenchmarkReady {
         stories: vec![SmartStoryReport {

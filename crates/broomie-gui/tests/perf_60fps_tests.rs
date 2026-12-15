@@ -58,6 +58,7 @@ fn build_5k_snapshot() -> ResourceSnapshot {
             mem_bytes: ((5_000 - i) as u64) * 4096,
             disk_write_bytes_per_sec: (i as f64) * 512.0,
             energy_impact_score: None,
+            ..Default::default()
         })
         .collect();
     ResourceSnapshot {
@@ -87,6 +88,8 @@ fn build_5k_snapshot() -> ResourceSnapshot {
         gpu_usage_percent: None,
         top_processes,
         process_energy: Vec::new(),
+        memory_composition: None,
+        cpu_core_clusters: Vec::new(),
     }
 }
 

@@ -2596,6 +2596,7 @@ async fn phase_c_monitor_80x24_processes_sort_and_scroll() {
                 mem_bytes: 900 * 1024 * 1024,
                 disk_write_bytes_per_sec: 1024.0,
                 energy_impact_score: None,
+                ..Default::default()
             },
             broomie_core::monitor::TopProcessEntry {
                 pid: 105,
@@ -2604,6 +2605,7 @@ async fn phase_c_monitor_80x24_processes_sort_and_scroll() {
                 mem_bytes: 120 * 1024 * 1024,
                 disk_write_bytes_per_sec: 4096.0,
                 energy_impact_score: None,
+                ..Default::default()
             },
             broomie_core::monitor::TopProcessEntry {
                 pid: 250,
@@ -2612,6 +2614,7 @@ async fn phase_c_monitor_80x24_processes_sort_and_scroll() {
                 mem_bytes: 400 * 1024 * 1024,
                 disk_write_bytes_per_sec: 2048.0,
                 energy_impact_score: None,
+                ..Default::default()
             },
         ];
     }

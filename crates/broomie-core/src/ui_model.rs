@@ -582,6 +582,36 @@ impl RadarSubView {
     }
 }
 
+/// Sort direction for the Top Processes table and process tree in Monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum SortDirection {
+    /// Largest / highest values first (e.g. CPU%, RAM, Disk, Energy, Network).
+    #[default]
+    Desc,
+    /// Smallest / alphabetical values first (e.g. PID, Name).
+    Asc,
+}
+
+impl SortDirection {
+    /// Toggles between [`SortDirection::Desc`] and [`SortDirection::Asc`].
+    #[must_use]
+    pub const fn flipped(self) -> Self {
+        match self {
+            Self::Desc => Self::Asc,
+            Self::Asc => Self::Desc,
+        }
+    }
+
+    /// Maps into [`broomie_monitor::ProcessTreeSortDir`].
+    #[must_use]
+    pub const fn to_tree_dir(self) -> broomie_monitor::ProcessTreeSortDir {
+        match self {
+            Self::Desc => broomie_monitor::ProcessTreeSortDir::Desc,
+            Self::Asc => broomie_monitor::ProcessTreeSortDir::Asc,
+        }
+    }
+}
+
 /// Sort criterion for the Top Processes table in Monitor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum ProcessSort {
@@ -589,11 +619,53 @@ pub enum ProcessSort {
     Cpu,
     Ram,
     DiskWrite,
+    EnergyImpact,
+    Network,
     Pid,
+    Name,
 }
 
 impl ProcessSort {
-    pub const ALL: [Self; 4] = [Self::Cpu, Self::Ram, Self::DiskWrite, Self::Pid];
+    pub const ALL: [Self; 7] = [
+        Self::Cpu,
+        Self::Ram,
+        Self::DiskWrite,
+        Self::EnergyImpact,
+        Self::Network,
+        Self::Pid,
+        Self::Name,
+    ];
+
+    /// Natural default sort direction for this column.
+    #[must_use]
+    pub const fn default_direction(self) -> SortDirection {
+        match self {
+            Self::Pid | Self::Name => SortDirection::Asc,
+            Self::Cpu | Self::Ram | Self::DiskWrite | Self::EnergyImpact | Self::Network => {
+                SortDirection::Desc
+            }
+        }
+    }
+
+    /// Converts into [`broomie_monitor::ProcessTreeSortBy`].
+    #[must_use]
+    pub const fn to_tree_sort_by(self) -> broomie_monitor::ProcessTreeSortBy {
+        match self {
+            Self::Cpu => broomie_monitor::ProcessTreeSortBy::Cpu,
+            Self::Ram => broomie_monitor::ProcessTreeSortBy::Ram,
+            Self::DiskWrite => broomie_monitor::ProcessTreeSortBy::DiskWrite,
+            Self::EnergyImpact => broomie_monitor::ProcessTreeSortBy::EnergyImpact,
+            Self::Network => broomie_monitor::ProcessTreeSortBy::Network,
+            Self::Pid => broomie_monitor::ProcessTreeSortBy::Pid,
+            Self::Name => broomie_monitor::ProcessTreeSortBy::Name,
+        }
+    }
+
+    /// Converts `(self, dir)` into [`broomie_monitor::ProcessTreeSort`].
+    #[must_use]
+    pub const fn to_tree_sort(self, dir: SortDirection) -> broomie_monitor::ProcessTreeSort {
+        broomie_monitor::ProcessTreeSort::new(self.to_tree_sort_by(), dir.to_tree_dir())
+    }
 
     #[must_use]
     pub const fn i18n_key(self) -> &'static str {
@@ -601,9 +673,23 @@ impl ProcessSort {
             Self::Cpu => "gui.monitor.sort_cpu",
             Self::Ram => "gui.monitor.sort_ram",
             Self::DiskWrite => "gui.monitor.sort_disk",
+            Self::EnergyImpact => "gui.monitor.sort_energy",
+            Self::Network => "gui.monitor.sort_network",
             Self::Pid => "gui.monitor.sort_pid",
+            Self::Name => "gui.monitor.sort_name",
         }
     }
+}
+
+/// Convenience wrapper building a flattened process tree using [`ProcessSort`] and [`SortDirection`].
+#[must_use]
+pub fn build_process_tree_sorted(
+    procs: &[broomie_monitor::TopProcessEntry],
+    collapsed_pids: &std::collections::HashSet<u32>,
+    sort: ProcessSort,
+    dir: SortDirection,
+) -> Vec<broomie_monitor::ProcessTreeRow> {
+    broomie_monitor::build_process_tree(procs, collapsed_pids, sort.to_tree_sort(dir))
 }
 
 /// Sort field for the installed applications list in the Uninstaller.
@@ -1139,5 +1225,12 @@ mod tests {
         );
         assert!(CleanupSortBy::Size.default_desc());
         assert!(OrphanSortBy::Confidence.default_desc());
+        assert_eq!(ProcessSort::ALL.len(), 7);
+        assert_eq!(ProcessSort::Name.default_direction(), SortDirection::Asc);
+        assert_eq!(
+            ProcessSort::EnergyImpact.default_direction(),
+            SortDirection::Desc
+        );
+        assert_eq!(SortDirection::Desc.flipped(), SortDirection::Asc);
     }
 }

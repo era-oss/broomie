@@ -14,17 +14,19 @@ use broomie_helper::{EbpfEventFilter, EbpfEventKind, HelperClient};
 use broomie_monitor::McpTelemetryEventKind;
 use broomie_monitor::{
     AgentReaper, AgentSignatures, AgentTreeSnapshot, BootProfileReport, ClassifierThresholds,
-    DeepSensorsSnapshot, JunkReport, McpCapabilityTag as FirewallMcpCapabilityTag,
-    McpDeclaredCapabilityProfile, McpRuntimeObservation, OsTimerCommandRunner,
-    ProcessBandwidthSnapshot, ReapAction, ReapReport, ResourceMonitor, ResourceSnapshot,
-    SentinelStatus, SmartHealthGrade, SmartPredictiveReport, SmartProtocol, SmartTrendDelta,
-    SystemHealthScore, TimerStatus, apply_smart_trend_to_report, audit_backups,
-    build_causal_forensics_graph, build_junk_report, capture_hot_dir_snapshots,
-    compute_health_score_with_backups, compute_smart_trend, install_radar_timer,
-    install_sentinel_service, profile_boot_time, radar_timer_status, sample_deep_sensors,
-    sample_hardware_health, sample_mcp_firewall, sample_process_network_connections,
-    sample_smart_predictive_reports, scan_agent_tree, scan_agent_usage, sentinel_service_status,
-    uninstall_radar_timer, uninstall_sentinel_service,
+    DeepSensorsSnapshot, EXPORT_TOP_PROCESS_LIMIT, JunkReport,
+    McpCapabilityTag as FirewallMcpCapabilityTag, McpDeclaredCapabilityProfile,
+    McpRuntimeObservation, MonitorExportFormat, MonitorSnapshotExport, OsTimerCommandRunner,
+    ProcessBandwidthSnapshot, ProcessDetailSnapshot, ReapAction, ReapReport, ResourceMonitor,
+    ResourceSnapshot, SentinelStatus, SmartHealthGrade, SmartPredictiveReport, SmartProtocol,
+    SmartTrendDelta, SystemHealthScore, TimerStatus, TopProcessEntry, apply_smart_trend_to_report,
+    audit_backups, build_causal_forensics_graph, build_junk_report, capture_hot_dir_snapshots,
+    compute_health_score_with_backups, compute_health_score_with_smart_reports,
+    compute_process_energy_score, compute_smart_trend, format_monitor_snapshot,
+    inspect_process_detail, install_radar_timer, install_sentinel_service, profile_boot_time,
+    radar_timer_status, sample_deep_sensors, sample_hardware_health, sample_mcp_firewall,
+    sample_process_network_connections, sample_smart_predictive_reports, scan_agent_tree,
+    scan_agent_usage, sentinel_service_status, uninstall_radar_timer, uninstall_sentinel_service,
 };
 use broomie_storage::{AuditRecord, SentinelEventRecord, SmartSampleRecord, StorageDb};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -35,8 +37,9 @@ use crate::diagnostics::{
     DiagnosticEntry, DiagnosticLevel, clear_persisted_logs, global_diagnostics,
     load_logs_cleared_after, read_recent_log_file_after,
 };
-use crate::error::BroomieError;
+use crate::error::{BroomieError, SafetyError};
 use crate::events::CoreEvent;
+use crate::process_quit::{DEFAULT_QUIT_GRACE_TIMEOUT, quit_single_process};
 
 use super::{MonitorReq, RealCoreBackend};
 
@@ -1155,6 +1158,236 @@ impl RealCoreBackend {
         Self::emit(&events, CoreEvent::CausalForensicsReady(Box::new(graph))).await;
         Ok(())
     }
+
+    pub(super) async fn cmd_inspect_process_detail(
+        &self,
+        pid: u32,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let inspector = self.inspector.clone();
+        let detail: Option<ProcessDetailSnapshot> = tokio::task::spawn_blocking(move || {
+            inspect_process_detail(pid, inspector.as_ref()).map_err(BroomieError::from)
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("inspect process detail join error: {e}")))??;
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let detail = detail.ok_or_else(|| {
+            BroomieError::NotFound(format!("process PID {pid} is not currently running"))
+        })?;
+        Self::emit(&events, CoreEvent::ProcessDetailReady(Box::new(detail))).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_quit_process(
+        &self,
+        pid: u32,
+        force: bool,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        if self.read_only {
+            return Err(BroomieError::ReadOnly(
+                "cannot quit process in read-only mode".to_string(),
+            ));
+        }
+
+        let (succeeded, proc_name, message) = quit_single_process(
+            self.inspector.as_ref(),
+            self.signaler.as_ref(),
+            pid,
+            force,
+            DEFAULT_QUIT_GRACE_TIMEOUT,
+        )
+        .await?;
+
+        let record = AuditRecord {
+            id: None,
+            session_id: format!("monitor-quit-{}", Utc::now().timestamp_millis()),
+            timestamp: Utc::now(),
+            cleaner_id: "monitor.quit_process".to_string(),
+            path: format!("pid:{pid} ({proc_name})"),
+            size_bytes: 0,
+            deletion_mode: if force {
+                "ForceKill".to_string()
+            } else {
+                "GracefulTerm".to_string()
+            },
+            risk_level: "Caution".to_string(),
+            outcome: if succeeded {
+                "Succeeded".to_string()
+            } else {
+                "Blocked".to_string()
+            },
+            error_msg: (!succeeded).then(|| message.clone()),
+        };
+
+        self.guard
+            .record_operations_log(std::slice::from_ref(&record));
+        if let Some(storage) = self.storage.clone() {
+            let audit_rec = record;
+            match tokio::task::spawn_blocking(move || storage.record_audit(&audit_rec)).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    tracing::warn!(%err, pid, "failed recording monitor quit audit entry");
+                }
+                Err(err) => {
+                    tracing::warn!(%err, pid, "monitor quit audit task join error");
+                }
+            }
+        }
+
+        Self::emit(
+            &events,
+            CoreEvent::ProcessQuitResult {
+                pid,
+                force,
+                succeeded,
+                message,
+            },
+        )
+        .await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_export_monitor_snapshot(
+        &self,
+        path: std::path::PathBuf,
+        format: MonitorExportFormat,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        if self.read_only {
+            return Err(BroomieError::ReadOnly(
+                "cannot export monitor snapshot in read-only mode".to_string(),
+            ));
+        }
+
+        let validated_path = self.guard.validate_recovery_target(&path)?;
+        let mut resources = self.sample_resources_snapshot().await?;
+        let inspector = self.inspector.clone();
+        let guard = self.guard.clone();
+        let cancel_bg = cancel.clone();
+
+        let (written_path, bytes_written) = tokio::task::spawn_blocking(
+            move || -> Result<(std::path::PathBuf, u64), BroomieError> {
+                if cancel_bg.is_cancelled() {
+                    return Err(BroomieError::Cancelled);
+                }
+
+                // Supplement top_processes up to 30 processes for rich exported snapshots while
+                // leaving periodic ResourceMonitor sampling fast & capped at TOP_PROCESS_LIMIT.
+                if resources.top_processes.len() < EXPORT_TOP_PROCESS_LIMIT
+                    && let Ok(mut live) = inspector.list_processes_light()
+                {
+                    let seen: HashSet<u32> =
+                        resources.top_processes.iter().map(|p| p.pid).collect();
+                    live.retain(|p| !seen.contains(&p.pid));
+                    live.sort_by(|a, b| {
+                        let ac = if a.cpu_percent.is_finite() {
+                            a.cpu_percent
+                        } else {
+                            0.0
+                        };
+                        let bc = if b.cpu_percent.is_finite() {
+                            b.cpu_percent
+                        } else {
+                            0.0
+                        };
+                        bc.total_cmp(&ac)
+                            .then_with(|| b.memory_bytes.cmp(&a.memory_bytes))
+                            .then_with(|| a.pid.cmp(&b.pid))
+                    });
+                    for proc_info in live.into_iter().take(
+                        EXPORT_TOP_PROCESS_LIMIT.saturating_sub(resources.top_processes.len()),
+                    ) {
+                        let (score, _) =
+                            compute_process_energy_score(proc_info.cpu_percent, 0.0, 0.0, None);
+                        resources.top_processes.push(TopProcessEntry {
+                            pid: proc_info.pid,
+                            name: proc_info.name,
+                            cpu_percent: proc_info.cpu_percent,
+                            mem_bytes: proc_info.memory_bytes,
+                            disk_write_bytes_per_sec: 0.0,
+                            energy_impact_score: Some(score),
+                            ppid: proc_info.ppid,
+                            disk_read_bytes_per_sec: 0.0,
+                            network_bytes_per_sec: None,
+                        });
+                    }
+                }
+
+                let hardware = sample_hardware_health();
+                let smart_reports = sample_smart_predictive_reports();
+                let deep_sensors = Some(sample_deep_sensors(inspector.as_ref()));
+                let health = compute_health_score_with_smart_reports(
+                    &resources,
+                    0,
+                    Some(&hardware),
+                    &smart_reports,
+                );
+
+                let bundle = MonitorSnapshotExport {
+                    exported_at: Utc::now(),
+                    health,
+                    resources,
+                    deep_sensors,
+                    smart_reports,
+                };
+                let formatted = format_monitor_snapshot(&bundle, format)?;
+
+                guard.validate_recovery_target(&validated_path)?;
+                if let Ok(meta) = std::fs::symlink_metadata(&validated_path)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(BroomieError::SafetyViolation(SafetyError::SymlinkEscape {
+                        path: validated_path.clone(),
+                        target: std::fs::read_link(&validated_path)
+                            .unwrap_or_else(|_| validated_path.clone()),
+                        allowed_root: validated_path
+                            .parent()
+                            .unwrap_or(&validated_path)
+                            .to_path_buf(),
+                    }));
+                }
+                if let Some(parent) = validated_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                guard.validate_recovery_target(&validated_path)?;
+
+                let payload = formatted.into_bytes();
+                let len = payload.len() as u64;
+                std::fs::write(&validated_path, &payload)?;
+                Ok((validated_path, len))
+            },
+        )
+        .await
+        .map_err(|e| BroomieError::Other(format!("export monitor snapshot join error: {e}")))??;
+
+        Self::emit(
+            &events,
+            CoreEvent::MonitorSnapshotExported {
+                path: written_path,
+                format,
+                bytes_written,
+            },
+        )
+        .await;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1232,5 +1465,270 @@ mod tests {
             db.list_smart_samples("/dev/sda", 10).expect("list").len(),
             2
         );
+    }
+
+    #[tokio::test]
+    async fn wave5a_quit_process_blocks_protected_pids_and_readonly_and_writes_audits() {
+        use crate::config::BroomieConfig;
+        use crate::events::CoreCommand;
+        use broomie_platform::{MockProcessBackend, ProcessInfo, ProcessStatus};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = broomie_platform::StandardPaths::for_home(tmp.path().to_path_buf());
+        std::fs::create_dir_all(&paths.state_dir).expect("mkdir state");
+
+        let db_path = paths.state_dir.join("broomie.db");
+        let db = StorageDb::open(&db_path).expect("open db");
+
+        let self_pid = std::process::id();
+        let mock_proc = Arc::new(MockProcessBackend::new(
+            vec![
+                ProcessInfo {
+                    pid: 1,
+                    ppid: None,
+                    pgid: None,
+                    name: "systemd".to_string(),
+                    cmd: vec!["/sbin/init".to_string()],
+                    exe: None,
+                    cwd: None,
+                    memory_bytes: 1024,
+                    cpu_percent: 0.0,
+                    written_bytes: 0,
+                    run_time_secs: 1000,
+                    start_time_secs: 1,
+                    listening_ports: Vec::new(),
+                    status: ProcessStatus::Running,
+                },
+                ProcessInfo {
+                    pid: self_pid,
+                    ppid: Some(1),
+                    pgid: None,
+                    name: "broomie-test".to_string(),
+                    cmd: vec!["broomie-test".to_string()],
+                    exe: None,
+                    cwd: None,
+                    memory_bytes: 1024,
+                    cpu_percent: 0.1,
+                    written_bytes: 0,
+                    run_time_secs: 10,
+                    start_time_secs: 100,
+                    listening_ports: Vec::new(),
+                    status: ProcessStatus::Running,
+                },
+                ProcessInfo {
+                    pid: 44_444,
+                    ppid: Some(1),
+                    pgid: None,
+                    name: "WindowServer".to_string(),
+                    cmd: vec!["WindowServer".to_string()],
+                    exe: None,
+                    cwd: None,
+                    memory_bytes: 4096,
+                    cpu_percent: 2.0,
+                    written_bytes: 0,
+                    run_time_secs: 500,
+                    start_time_secs: 10,
+                    listening_ports: Vec::new(),
+                    status: ProcessStatus::Running,
+                },
+                ProcessInfo {
+                    pid: 55_555,
+                    ppid: Some(1),
+                    pgid: None,
+                    name: "runaway-worker".to_string(),
+                    cmd: vec!["runaway-worker".to_string()],
+                    exe: None,
+                    cwd: None,
+                    memory_bytes: 8192,
+                    cpu_percent: 88.0,
+                    written_bytes: 0,
+                    run_time_secs: 50,
+                    start_time_secs: 200,
+                    listening_ports: Vec::new(),
+                    status: ProcessStatus::Running,
+                },
+            ],
+            self_pid,
+        ));
+
+        let profile = broomie_platform::PlatformProfile::detect();
+        let backend = RealCoreBackend::with_context(
+            profile.clone(),
+            paths.clone(),
+            BroomieConfig::default(),
+            Some(db),
+        )
+        .expect("backend init")
+        .with_process_backends(mock_proc.clone(), mock_proc.clone());
+
+        // 1. Protected PIDs (0, 1, self, WindowServer) are strictly blocked without signaling.
+        for protected_pid in [0u32, 1, self_pid, 44_444] {
+            let (tx, mut rx) = mpsc::channel(4);
+            backend
+                .cmd_quit_process(protected_pid, true, tx, CancellationToken::new())
+                .await
+                .expect("protected returns blocked result cleanly");
+            match rx.recv().await.expect("event") {
+                CoreEvent::ProcessQuitResult { pid, succeeded, .. } => {
+                    assert_eq!(pid, protected_pid);
+                    assert!(!succeeded, "PID {protected_pid} must be blocked");
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert!(mock_proc.recorded_signals().is_empty());
+
+        // 2. InspectProcessDetail works for live PID (including non-protected and protected) and returns NotFound for missing PID.
+        let (tx, mut rx) = mpsc::channel(4);
+        backend
+            .cmd_inspect_process_detail(55_555, tx, CancellationToken::new())
+            .await
+            .expect("inspect live");
+        match rx.recv().await.expect("event") {
+            CoreEvent::ProcessDetailReady(detail) => {
+                assert_eq!(detail.pid, 55_555);
+                assert_eq!(detail.name, "runaway-worker");
+                assert!(!detail.is_protected_system_pid);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        let (tx, _rx) = mpsc::channel(4);
+        assert!(matches!(
+            backend
+                .cmd_inspect_process_detail(999_999, tx, CancellationToken::new())
+                .await,
+            Err(BroomieError::NotFound(_))
+        ));
+
+        // 3. Non-protected target PID signals and records to both operations.log and SQLite audits.
+        let (tx, mut rx) = mpsc::channel(4);
+        backend
+            .cmd_quit_process(55_555, true, tx, CancellationToken::new())
+            .await
+            .expect("quit non-protected");
+        match rx.recv().await.expect("event") {
+            CoreEvent::ProcessQuitResult {
+                pid,
+                force,
+                succeeded,
+                ..
+            } => {
+                assert_eq!(pid, 55_555);
+                assert!(force);
+                assert!(succeeded);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert_eq!(mock_proc.recorded_signals().len(), 1);
+        let ops_log = std::fs::read_to_string(paths.state_dir.join("operations.log"))
+            .expect("operations.log written");
+        assert!(ops_log.contains("monitor.quit_process"));
+        assert!(ops_log.contains("pid:55555"));
+        let verify_db = StorageDb::open(&db_path).expect("reopen db");
+        let db_audits = verify_db.list_audit_logs(20).expect("list audits");
+        assert!(
+            db_audits
+                .iter()
+                .any(|r| r.cleaner_id == "monitor.quit_process" && r.path.contains("55555"))
+        );
+
+        // Once killed, inspecting PID 55555 returns NotFound.
+        let (tx, _rx) = mpsc::channel(4);
+        assert!(matches!(
+            backend
+                .cmd_inspect_process_detail(55_555, tx, CancellationToken::new())
+                .await,
+            Err(BroomieError::NotFound(_))
+        ));
+
+        // 4. ExportMonitorSnapshot writes JSON to safe paths and rejects protected targets.
+        let out_json = tmp.path().join("monitor-snap.json");
+        let (tx, mut rx) = mpsc::channel(4);
+        backend
+            .cmd_export_monitor_snapshot(
+                out_json.clone(),
+                MonitorExportFormat::Json,
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("export json");
+        match rx.recv().await.expect("event") {
+            CoreEvent::MonitorSnapshotExported {
+                path,
+                format,
+                bytes_written,
+            } => {
+                assert_eq!(format, MonitorExportFormat::Json);
+                assert!(bytes_written > 100);
+                let text = std::fs::read_to_string(&path).expect("read exported json");
+                assert!(text.contains("\"health\""));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let forbidden_path = std::path::PathBuf::from("/etc/broomie-monitor-forbidden.json");
+        let (tx, _rx) = mpsc::channel(4);
+        assert!(
+            backend
+                .cmd_export_monitor_snapshot(
+                    forbidden_path,
+                    MonitorExportFormat::Markdown,
+                    tx,
+                    CancellationToken::new(),
+                )
+                .await
+                .is_err()
+        );
+
+        // 5. Read-only backend blocks both QuitProcess and ExportMonitorSnapshot (and check policy).
+        let ro_backend =
+            RealCoreBackend::with_context(profile, paths, BroomieConfig::default(), None)
+                .expect("ro backend init")
+                .with_read_only(true)
+                .with_process_backends(mock_proc.clone(), mock_proc);
+        let (tx, _rx) = mpsc::channel(4);
+        assert!(matches!(
+            ro_backend
+                .cmd_quit_process(55_555, false, tx, CancellationToken::new())
+                .await,
+            Err(BroomieError::ReadOnly(_))
+        ));
+        let (tx, _rx) = mpsc::channel(4);
+        assert!(matches!(
+            ro_backend
+                .cmd_export_monitor_snapshot(
+                    tmp.path().join("ro.md"),
+                    MonitorExportFormat::Markdown,
+                    tx,
+                    CancellationToken::new(),
+                )
+                .await,
+            Err(BroomieError::ReadOnly(_))
+        ));
+        assert!(matches!(
+            CoreCommand::InspectProcessDetail { pid: 1 }
+                .command_policy()
+                .access_class,
+            crate::events::AccessClass::ReadOnly
+        ));
+        assert!(matches!(
+            CoreCommand::QuitProcess {
+                pid: 1,
+                force: false
+            }
+            .command_policy()
+            .access_class,
+            crate::events::AccessClass::Mutating
+        ));
+        assert!(matches!(
+            CoreCommand::ExportMonitorSnapshot {
+                path: std::path::PathBuf::from("x.json"),
+                format: MonitorExportFormat::Json,
+            }
+            .command_policy()
+            .access_class,
+            crate::events::AccessClass::Mutating
+        ));
     }
 }

@@ -3178,7 +3178,10 @@ gui.monitor.per_core	コア別使用率
 gui.monitor.sort_cpu	並び順: CPU
 gui.monitor.sort_ram	並び順: RAM
 gui.monitor.sort_disk	並び順: ディスク書き込み
+gui.monitor.sort_energy	並び順: エネルギー
+gui.monitor.sort_network	並び順: ネットワーク
 gui.monitor.sort_pid	並び順: PID
+gui.monitor.sort_name	並び順: 名前
 gui.monitor.col_pid	PID
 gui.monitor.col_cpu	CPU %
 gui.monitor.col_ram	RAM

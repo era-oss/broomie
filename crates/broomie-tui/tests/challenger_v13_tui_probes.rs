@@ -150,8 +150,11 @@ fn challenger_tui_confirm_modal_gates_all_destructive_v13_flows() {
                 mem_bytes: 100_000_000,
                 disk_write_bytes_per_sec: 0.0,
                 energy_impact_score: None,
+                ..Default::default()
             }],
             process_energy: Vec::new(),
+            memory_composition: None,
+            cpu_core_clusters: Vec::new(),
         },
     )));
     let eff_sleep = state.apply_action(Action::SleepSelectedApp);
@@ -259,6 +262,8 @@ fn challenger_tui_monitor_presets_esc_braille_and_en_vi_sanity() {
                 disks: Vec::new(),
                 top_processes: Vec::new(),
                 process_energy: Vec::new(),
+                memory_composition: None,
+                cpu_core_clusters: Vec::new(),
             },
         )));
     }

@@ -2434,6 +2434,7 @@ fn headless_v0_5_0_space_lens_upgrade_ddrescue_partitions_and_telemetry() {
                 vram_used_bytes: Some(2 * 1024 * 1024 * 1024),
                 vram_total_bytes: Some(8 * 1024 * 1024 * 1024),
                 temp_celsius: Some(55.0),
+                ..Default::default()
             }],
             process_gpu_usage: vec![ProcessGpuUsage {
                 pid: 1001,
@@ -2446,6 +2447,9 @@ fn headless_v0_5_0_space_lens_upgrade_ddrescue_partitions_and_telemetry() {
             }],
             npu: None,
             notes: Vec::new(),
+            fans: Vec::new(),
+            thermal_throttle: broomie_core::monitor::ThermalThrottleState::Unknown,
+            fanless_hint: false,
         })));
         s.apply_event(CoreEvent::BootProfileReady(Box::new(BootProfileReport {
             platform: "linux".into(),
@@ -6110,6 +6114,8 @@ async fn shared_state_hooks_and_live_dispatch() {
             gpu_temp_celsius: None,
             gpu_usage_percent: None,
             process_energy: Vec::new(),
+            memory_composition: None,
+            cpu_core_clusters: Vec::new(),
         })));
     }
     assert_eq!(gui.mem_history.len(), MONITOR_HISTORY_CAP);
@@ -13920,11 +13926,14 @@ fn kill_process_pid_confirm_modal_displays_process_name_and_pid_without_debug_ou
             mem_bytes: 512 * 1_024 * 1_024,
             disk_write_bytes_per_sec: 0.0,
             energy_impact_score: None,
+            ..Default::default()
         }],
         cpu_temp_celsius: None,
         gpu_temp_celsius: None,
         gpu_usage_percent: None,
         process_energy: Vec::new(),
+        memory_composition: None,
+        cpu_core_clusters: Vec::new(),
     })));
 
     let mut rt = headless_key_runtime(gui);
@@ -14438,6 +14447,8 @@ fn idle_poll_intervals_commands_fingerprints_and_overlay_sync_throttle() {
         cpu_temp_celsius: None,
         gpu_temp_celsius: None,
         gpu_usage_percent: None,
+        memory_composition: None,
+        cpu_core_clusters: Vec::new(),
     };
     gui.apply_event(CoreEvent::ResourceTick(Box::new(base_snap.clone())));
     let fp1 = gui.resources_fingerprint();

@@ -422,6 +422,9 @@ fn monitor_npu_app_groups_net_tm_and_cleaner_explainer_render_en_and_vi() {
                 note: None,
             }),
             notes: Vec::new(),
+            fans: Vec::new(),
+            thermal_throttle: broomie_core::monitor::ThermalThrottleState::Unknown,
+            fanless_hint: false,
         });
         let mut rt_hw = Runtime::new(
             state.clone(),

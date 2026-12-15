@@ -864,6 +864,9 @@ const fn real_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::SignPolicyEnvelope(_)
         | CoreCommand::EvaluatePolicyEnvelopeDryRun { .. }
         | CoreCommand::RevokePolicyEnvelope { .. }
+        | CoreCommand::InspectProcessDetail { .. }
+        | CoreCommand::QuitProcess { .. }
+        | CoreCommand::ExportMonitorSnapshot { .. }
         | CoreCommand::ScanTrashAndAuditUndo
         | CoreCommand::RestoreTrashItems { .. }
         | CoreCommand::EmptyTrash { .. }
@@ -1982,6 +1985,16 @@ impl RealCoreBackend {
             }
             CoreCommand::RevokePolicyEnvelope { envelope_id } => {
                 self.cmd_revoke_policy_envelope(envelope_id, events).await
+            }
+            CoreCommand::InspectProcessDetail { pid } => {
+                self.cmd_inspect_process_detail(pid, events, cancel).await
+            }
+            CoreCommand::QuitProcess { pid, force } => {
+                self.cmd_quit_process(pid, force, events, cancel).await
+            }
+            CoreCommand::ExportMonitorSnapshot { path, format } => {
+                self.cmd_export_monitor_snapshot(path, format, events, cancel)
+                    .await
             }
 
             cmd @ (CoreCommand::ScanTrashAndAuditUndo

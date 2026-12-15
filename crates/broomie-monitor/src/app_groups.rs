@@ -251,6 +251,9 @@ mod tests {
             }],
             npu: None,
             notes: Vec::new(),
+            fans: Vec::new(),
+            thermal_throttle: crate::sensors::ThermalThrottleState::Unknown,
+            fanless_hint: false,
         };
 
         let classifier = |p: &ProcessInfo| -> ProcessGroupKey {

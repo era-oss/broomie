@@ -561,3 +561,151 @@ fn compute_group_display_name(
     }
     proc_info.name.clone()
 }
+
+/// Returns `Some(reason)` if `pid` is protected against interactive termination from Monitor
+/// (PID 0, 1, 2/kernel, self PID, parent daemon/terminal ancestors, compositors, or critical
+/// Broomie/OS system processes).
+#[must_use]
+pub fn is_protected_system_pid(pid: u32, procs: &[ProcessInfo]) -> Option<String> {
+    is_protected_system_pid_for_self(pid, std::process::id(), procs)
+}
+
+fn is_protected_system_pid_for_self(
+    pid: u32,
+    inspector_self_pid: u32,
+    procs: &[ProcessInfo],
+) -> Option<String> {
+    if pid == 0 {
+        return Some("PID 0 (kernel swapper/idle) is protected".to_string());
+    }
+    if pid == 1 {
+        return Some("PID 1 (init/launchd/systemd) is protected".to_string());
+    }
+    if pid == 2 {
+        return Some("PID 2 (kthreadd kernel thread root) is protected".to_string());
+    }
+
+    let self_pid = std::process::id();
+    if pid == self_pid || pid == inspector_self_pid {
+        return Some(format!("self PID {pid} is protected"));
+    }
+
+    #[cfg(unix)]
+    {
+        let parent_pid = std::os::unix::process::parent_id();
+        if pid == parent_pid && parent_pid > 1 {
+            return Some(format!("parent daemon/shell PID {pid} is protected"));
+        }
+    }
+
+    let protected_self = compute_protected_ancestors(self_pid, procs);
+    if protected_self.contains(&pid) {
+        return Some(format!("ancestor process PID {pid} is protected"));
+    }
+    if inspector_self_pid != self_pid {
+        let protected_inspector = compute_protected_ancestors(inspector_self_pid, procs);
+        if protected_inspector.contains(&pid) {
+            return Some(format!("ancestor process PID {pid} is protected"));
+        }
+    }
+
+    if let Some(info) = procs.iter().find(|p| p.pid == pid) {
+        if info.ppid == Some(2) || (info.name.starts_with('[') && info.name.ends_with(']')) {
+            return Some(format!(
+                "kernel thread '{}' (PID {pid}) is protected",
+                info.name
+            ));
+        }
+        if is_critical_session_process(info) || broomie_platform::is_critical_sleep_target(info) {
+            return Some(format!(
+                "critical system/compositor process '{}' (PID {pid}) is protected",
+                info.name
+            ));
+        }
+        let lower = info.name.to_ascii_lowercase();
+        let exe_lower = info
+            .exe
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if lower.starts_with("broomie") || exe_lower.starts_with("broomie") {
+            return Some(format!(
+                "Broomie daemon/helper process '{}' (PID {pid}) is protected",
+                info.name
+            ));
+        }
+    }
+
+    None
+}
+
+/// Safely attempts to terminate a single process (`pid`) using `SIGTERM` (followed by
+/// optional escalation or direct `SIGKILL` when `force == true`), strictly rejecting protected PIDs.
+///
+/// Returns `(succeeded, process_name, message)`.
+pub async fn quit_single_process(
+    inspector: &dyn ProcessInspector,
+    signaler: &dyn ProcessSignaler,
+    pid: u32,
+    force: bool,
+    grace_timeout: Duration,
+) -> Result<(bool, String, String), crate::error::BroomieError> {
+    let procs = inspector.list_processes_light()?;
+    if let Some(reason) = is_protected_system_pid_for_self(pid, inspector.current_pid(), &procs) {
+        let name = procs
+            .iter()
+            .find(|p| p.pid == pid)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| format!("pid:{pid}"));
+        return Ok((false, name, format!("Refused to quit PID {pid}: {reason}")));
+    }
+
+    let Some(live) = procs.iter().find(|p| p.pid == pid).cloned() else {
+        return Ok((
+            false,
+            format!("pid:{pid}"),
+            format!("Process PID {pid} is no longer running"),
+        ));
+    };
+
+    let target = QuitProcessTarget {
+        pid,
+        name: live.name.clone(),
+        start_time_secs: live.start_time_secs,
+    };
+    let report =
+        quit_blocking_processes(&[target], force, grace_timeout, inspector, signaler).await;
+    if report.terminated_pids.contains(&pid) {
+        let mode_label = if force {
+            "Force-killed"
+        } else {
+            "Gracefully terminated"
+        };
+        Ok((
+            true,
+            live.name.clone(),
+            format!("{mode_label} PID {pid} ({})", live.name),
+        ))
+    } else if report.skipped_protected.contains(&pid) {
+        Ok((
+            false,
+            live.name,
+            format!("Refused to quit protected process PID {pid}"),
+        ))
+    } else if let Some((_, msg)) = report.failed.iter().find(|(p, _)| *p == pid) {
+        Ok((false, live.name, msg.clone()))
+    } else if report.still_running.iter().any(|b| b.pid == pid) {
+        Ok((
+            false,
+            live.name,
+            format!("Process PID {pid} did not terminate within grace window"),
+        ))
+    } else {
+        Ok((
+            false,
+            live.name,
+            format!("Process PID {pid} did not terminate"),
+        ))
+    }
+}

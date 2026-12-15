@@ -91,6 +91,8 @@ fn sample_resources_with_procs(
         disks: Vec::new(),
         top_processes: procs,
         process_energy: Vec::new(),
+        memory_composition: None,
+        cpu_core_clusters: Vec::new(),
     }
 }
 
@@ -115,6 +117,7 @@ fn v13_monitor_braille_graphs_render_unicode_braille_cells() {
                     mem_bytes: 128 * 1024 * 1024,
                     disk_write_bytes_per_sec: 1024.0,
                     energy_impact_score: None,
+                    ..Default::default()
                 }],
             ),
         )));
@@ -224,6 +227,7 @@ fn v13_monitor_port_filter_app_groups_npu_network_intel_and_triggers_render_en_v
                     mem_bytes: 64 * 1024 * 1024,
                     disk_write_bytes_per_sec: 0.0,
                     energy_impact_score: None,
+                    ..Default::default()
                 },
                 TopProcessEntry {
                     pid: 202,
@@ -232,6 +236,7 @@ fn v13_monitor_port_filter_app_groups_npu_network_intel_and_triggers_render_en_v
                     mem_bytes: 256 * 1024 * 1024,
                     disk_write_bytes_per_sec: 2048.0,
                     energy_impact_score: None,
+                    ..Default::default()
                 },
             ],
         ),
@@ -320,6 +325,9 @@ fn v13_monitor_port_filter_app_groups_npu_network_intel_and_triggers_render_en_v
             note: None,
         }),
         notes: Vec::new(),
+        fans: Vec::new(),
+        thermal_throttle: broomie_core::monitor::ThermalThrottleState::Unknown,
+        fanless_hint: false,
     })));
     state.apply_action(Action::SelectMonitorSubView(MonitorSubView::Sensors));
     let txt_npu = draw_to_string(&mut state, 140, 40);

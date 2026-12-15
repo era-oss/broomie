@@ -125,7 +125,42 @@ impl GuiState {
                     .partial_cmp(&a.disk_write_bytes_per_sec)
                     .unwrap_or(Ordering::Equal)
                     .then_with(|| a.pid.cmp(&b.pid)),
+                ProcessSort::EnergyImpact => {
+                    let ea = a
+                        .energy_impact_score
+                        .or_else(|| {
+                            res.process_energy
+                                .iter()
+                                .find(|e| e.pid == a.pid)
+                                .map(|e| e.power_score)
+                        })
+                        .unwrap_or(0.0);
+                    let eb = b
+                        .energy_impact_score
+                        .or_else(|| {
+                            res.process_energy
+                                .iter()
+                                .find(|e| e.pid == b.pid)
+                                .map(|e| e.power_score)
+                        })
+                        .unwrap_or(0.0);
+                    eb.total_cmp(&ea).then_with(|| a.pid.cmp(&b.pid))
+                }
+                ProcessSort::Network => {
+                    let na = a.network_bytes_per_sec.unwrap_or(0.0);
+                    let nb = b.network_bytes_per_sec.unwrap_or(0.0);
+                    let na_clean = if na.is_finite() { na } else { 0.0 };
+                    let nb_clean = if nb.is_finite() { nb } else { 0.0 };
+                    nb_clean
+                        .total_cmp(&na_clean)
+                        .then_with(|| a.pid.cmp(&b.pid))
+                }
                 ProcessSort::Pid => a.pid.cmp(&b.pid),
+                ProcessSort::Name => a
+                    .name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+                    .then_with(|| a.pid.cmp(&b.pid)),
             }
         });
         procs

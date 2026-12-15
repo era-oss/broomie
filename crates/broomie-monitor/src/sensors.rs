@@ -3,7 +3,7 @@
 
 #[cfg(target_os = "linux")]
 use std::collections::HashMap;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use std::time::Duration;
 #[cfg(target_os = "macos")]
 use std::time::Instant;
@@ -16,7 +16,7 @@ pub use crate::resources::{
     EnergyImpactTier, ProcessEnergyImpact, ProcessEnergyInput, compute_process_energy_impacts,
 };
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use crate::cmd::run_command_bounded;
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -99,8 +99,45 @@ pub struct LinuxPsiMetrics {
     pub memory: Option<PsiResourceMetrics>,
 }
 
+/// Cooling fan rotational speed and duty-cycle reading.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FanSensorReading {
+    /// Human-readable fan label (e.g. `CPU Fan`, `Chassis Fan 1`, `Left Fan`).
+    pub label: String,
+    /// Current measured rotational speed in RPM.
+    pub rpm: u32,
+    /// Minimum rated fan RPM, if exposed.
+    #[serde(default)]
+    pub min_rpm: Option<u32>,
+    /// Maximum rated fan RPM, if exposed.
+    #[serde(default)]
+    pub max_rpm: Option<u32>,
+    /// Target / desired fan RPM, if exposed.
+    #[serde(default)]
+    pub target_rpm: Option<u32>,
+    /// Fan duty cycle or speed percentage (`0.0..=100.0`).
+    #[serde(default)]
+    pub percent: Option<f32>,
+}
+
+/// Platform thermal throttling pressure classification.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ThermalThrottleState {
+    /// No thermal throttling active; operating within normal thermal headroom.
+    Nominal,
+    /// Light thermal mitigation / elevated fan target without hard frequency capping.
+    Fair,
+    /// Sustained thermal pressure; clock or power throttling active.
+    Serious,
+    /// Severe/critical thermal limit reached; emergency frequency reduction or shutdown risk.
+    Critical,
+    /// Platform did not report thermal pressure state.
+    #[default]
+    Unknown,
+}
+
 /// Device-level GPU utilization, VRAM capacity/usage, and thermal telemetry.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct GpuDeviceTelemetry {
     /// DRM card name or device identifier (e.g. `card0`).
     pub card: String,
@@ -114,6 +151,21 @@ pub struct GpuDeviceTelemetry {
     pub vram_total_bytes: Option<u64>,
     /// GPU junction/edge temperature in degrees Celsius, if exposed.
     pub temp_celsius: Option<f32>,
+    /// GPU fan duty cycle percentage (`0..=100`), if exposed.
+    #[serde(default)]
+    pub fan_percent: Option<u8>,
+    /// GPU fan rotational speed in RPM, if exposed.
+    #[serde(default)]
+    pub fan_rpm: Option<u32>,
+    /// Current GPU graphics/core clock frequency in MHz, if exposed.
+    #[serde(default)]
+    pub core_clock_mhz: Option<u32>,
+    /// Current GPU memory clock frequency in MHz, if exposed.
+    #[serde(default)]
+    pub mem_clock_mhz: Option<u32>,
+    /// Current GPU board/chip power draw in Watts, if exposed.
+    #[serde(default)]
+    pub power_watts: Option<f32>,
 }
 
 /// Per-process GPU engine busyness and memory usage from DRM `fdinfo`.
@@ -184,13 +236,22 @@ pub struct DeepSensorsSnapshot {
     pub linux_psi: Option<LinuxPsiMetrics>,
     /// Detected GPU device telemetry.
     pub gpus: Vec<GpuDeviceTelemetry>,
-    /// Per-process GPU engine & VRAM usage (populated on Linux DRM `fdinfo`).
+    /// Per-process GPU engine & VRAM usage (populated on Linux DRM `fdinfo` / NVIDIA / Windows PDH).
     pub process_gpu_usage: Vec<ProcessGpuUsage>,
     /// Neural Processing Unit / Apple Neural Engine telemetry.
     #[serde(default)]
     pub npu: Option<NpuTelemetry>,
     /// Diagnostic notes about unavailable or partial probes.
     pub notes: Vec<String>,
+    /// Cooling fan RPM and duty-cycle readings across chassis/CPU/GPU fans.
+    #[serde(default)]
+    pub fans: Vec<FanSensorReading>,
+    /// Normalized thermal throttling / thermal pressure state.
+    #[serde(default)]
+    pub thermal_throttle: ThermalThrottleState,
+    /// `true` when hardware is known fanless (e.g. MacBook Air / passive chassis with 0 fans).
+    #[serde(default)]
+    pub fanless_hint: bool,
 }
 
 fn parse_psi_line(tokens: &[&str]) -> Option<PsiMetricLine> {
@@ -685,6 +746,9 @@ pub fn sample_deep_sensors(inspector: &dyn ProcessInspector) -> DeepSensorsSnaps
                 ..Default::default()
             }),
             notes: vec!["Deep platform sensors are not implemented for this OS.".to_string()],
+            fans: Vec::new(),
+            thermal_throttle: ThermalThrottleState::Unknown,
+            fanless_hint: false,
         }
     }
 }
@@ -723,19 +787,198 @@ fn read_sysfs_f32(path: &std::path::Path) -> Option<f32> {
 }
 
 #[cfg(target_os = "linux")]
-fn read_drm_hwmon_temp_celsius(device_dir: &std::path::Path) -> Option<f32> {
+fn read_drm_hwmon_gpu_telemetry(device_dir: &std::path::Path) -> LinuxHwmonGpuTelemetry {
+    let mut telemetry = LinuxHwmonGpuTelemetry::default();
     let hwmon_root = device_dir.join("hwmon");
-    let entries = std::fs::read_dir(hwmon_root).ok()?;
-    for entry in entries.flatten() {
-        let temp_path = entry.path().join("temp1_input");
-        if let Some(millic) = read_sysfs_f32(&temp_path) {
-            let c = millic / 1000.0;
-            if (-50.0..=200.0).contains(&c) {
-                return Some(c);
+    if let Ok(entries) = std::fs::read_dir(hwmon_root) {
+        let mut dirs: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        dirs.sort();
+        for hw_dir in dirs {
+            if telemetry.temp_celsius.is_none()
+                && let Some(millic) = read_sysfs_f32(&hw_dir.join("temp1_input"))
+            {
+                let c = millic / 1000.0;
+                if (-50.0..=200.0).contains(&c) {
+                    telemetry.temp_celsius = Some(c);
+                }
+            }
+            if telemetry.power_watts.is_none()
+                && let Some(uw) = read_sysfs_f32(&hw_dir.join("power1_average"))
+                    .or_else(|| read_sysfs_f32(&hw_dir.join("power1_input")))
+            {
+                let watts = uw / 1_000_000.0;
+                if (0.0..=2000.0).contains(&watts) {
+                    telemetry.power_watts = Some(watts);
+                }
+            }
+            if telemetry.fan_rpm.is_none() {
+                telemetry.fan_rpm =
+                    read_sysfs_u64(&hw_dir.join("fan1_input")).and_then(|v| u32::try_from(v).ok());
+            }
+            if telemetry.fan_percent.is_none() {
+                telemetry.fan_percent = read_sysfs_u64(&hw_dir.join("pwm1"))
+                    .map(|pwm| (((pwm.min(255) as f32) / 255.0) * 100.0).round() as u8)
+                    .or_else(|| {
+                        let rpm = telemetry.fan_rpm?;
+                        let max = read_sysfs_u64(&hw_dir.join("fan1_max"))
+                            .and_then(|v| u32::try_from(v).ok())
+                            .filter(|&m| m > 0)?;
+                        Some(
+                            ((f64::from(rpm) / f64::from(max)) * 100.0)
+                                .clamp(0.0, 100.0)
+                                .round() as u8,
+                        )
+                    });
+            }
+            if telemetry.core_clock_mhz.is_none() {
+                telemetry.core_clock_mhz = read_sysfs_u64(&hw_dir.join("freq1_input"))
+                    .and_then(|hz| u32::try_from(hz / 1_000_000).ok())
+                    .filter(|&mhz| mhz > 0);
+            }
+            if telemetry.mem_clock_mhz.is_none() {
+                telemetry.mem_clock_mhz = read_sysfs_u64(&hw_dir.join("freq2_input"))
+                    .and_then(|hz| u32::try_from(hz / 1_000_000).ok())
+                    .filter(|&mhz| mhz > 0);
             }
         }
     }
-    None
+
+    if telemetry.core_clock_mhz.is_none()
+        && let Ok(sclk_raw) = std::fs::read_to_string(device_dir.join("pp_dpm_sclk"))
+    {
+        telemetry.core_clock_mhz = parse_amd_pp_dpm_active_mhz(&sclk_raw);
+    }
+    if telemetry.mem_clock_mhz.is_none()
+        && let Ok(mclk_raw) = std::fs::read_to_string(device_dir.join("pp_dpm_mclk"))
+    {
+        telemetry.mem_clock_mhz = parse_amd_pp_dpm_active_mhz(&mclk_raw);
+    }
+
+    telemetry
+}
+
+#[cfg(target_os = "linux")]
+fn collect_linux_hwmon_fans() -> Vec<FanSensorReading> {
+    let mut fans = Vec::new();
+    let Ok(hwmons) = std::fs::read_dir("/sys/class/hwmon") else {
+        return fans;
+    };
+    let mut hwmon_paths: Vec<_> = hwmons.flatten().map(|e| e.path()).collect();
+    hwmon_paths.sort();
+
+    for hw_dir in hwmon_paths {
+        let chip_name = std::fs::read_to_string(hw_dir.join("name"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "hwmon".to_string());
+
+        let Ok(entries) = std::fs::read_dir(&hw_dir) else {
+            continue;
+        };
+        let mut indices: Vec<u32> = entries
+            .flatten()
+            .filter_map(|e| {
+                let fname = e.file_name().to_string_lossy().into_owned();
+                fname
+                    .strip_prefix("fan")
+                    .and_then(|rest| rest.strip_suffix("_input"))
+                    .and_then(|num| num.parse::<u32>().ok())
+            })
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
+
+        for idx in indices {
+            let Ok(rpm_raw) = std::fs::read_to_string(hw_dir.join(format!("fan{idx}_input")))
+            else {
+                continue;
+            };
+            let label = std::fs::read_to_string(hw_dir.join(format!("fan{idx}_label"))).ok();
+            let min_raw = std::fs::read_to_string(hw_dir.join(format!("fan{idx}_min"))).ok();
+            let max_raw = std::fs::read_to_string(hw_dir.join(format!("fan{idx}_max"))).ok();
+            let target_raw = std::fs::read_to_string(hw_dir.join(format!("fan{idx}_target"))).ok();
+            let pwm_raw = std::fs::read_to_string(hw_dir.join(format!("pwm{idx}"))).ok();
+            let fallback_name = format!("{chip_name} Fan {idx}");
+            if let Some(reading) = parse_linux_hwmon_fan_reading(
+                label.as_deref(),
+                &fallback_name,
+                &rpm_raw,
+                min_raw.as_deref(),
+                max_raw.as_deref(),
+                target_raw.as_deref(),
+                pwm_raw.as_deref(),
+            ) {
+                fans.push(reading);
+            }
+        }
+    }
+    fans
+}
+
+#[cfg(target_os = "linux")]
+fn collect_linux_thermal_throttle() -> ThermalThrottleState {
+    let mut throttle_counts = Vec::new();
+    let mut active_flags = Vec::new();
+    let mut has_any_sensor = false;
+
+    if let Ok(cpus) = std::fs::read_dir("/sys/devices/system/cpu") {
+        for entry in cpus.flatten().take(128) {
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if !fname.starts_with("cpu") || !fname[3..].bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let tt_dir = entry.path().join("thermal_throttle");
+            if let Some(cnt) = read_sysfs_u64(&tt_dir.join("package_throttle_count")) {
+                has_any_sensor = true;
+                throttle_counts.push(cnt);
+            }
+            if let Some(cnt) = read_sysfs_u64(&tt_dir.join("core_throttle_count")) {
+                has_any_sensor = true;
+                throttle_counts.push(cnt);
+            }
+            if let Some(st) = read_sysfs_u64(&tt_dir.join("package_thermal_status")) {
+                has_any_sensor = true;
+                active_flags.push(st > 0);
+            }
+            if let Some(st) = read_sysfs_u64(&tt_dir.join("core_thermal_status")) {
+                has_any_sensor = true;
+                active_flags.push(st > 0);
+            }
+        }
+    }
+
+    if let Ok(zones) = std::fs::read_dir("/sys/class/thermal") {
+        for entry in zones.flatten().take(64) {
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if !fname.starts_with("thermal_zone") {
+                continue;
+            }
+            let zone_dir = entry.path();
+            if let Some(temp_mc) = read_sysfs_u64(&zone_dir.join("temp")) {
+                has_any_sensor = true;
+                // Check critical/hot trip points if exposed.
+                for trip_idx in 0..8 {
+                    let type_path = zone_dir.join(format!("trip_point_{trip_idx}_type"));
+                    let temp_path = zone_dir.join(format!("trip_point_{trip_idx}_temp"));
+                    if let (Ok(kind), Some(trip_mc)) = (
+                        std::fs::read_to_string(type_path),
+                        read_sysfs_u64(&temp_path),
+                    ) {
+                        let k = kind.trim().to_ascii_lowercase();
+                        if trip_mc > 0 && temp_mc >= trip_mc && (k == "critical" || k == "hot") {
+                            active_flags.push(true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !has_any_sensor {
+        return ThermalThrottleState::Unknown;
+    }
+    parse_linux_thermal_throttle_counts(&throttle_counts, &active_flags)
 }
 
 #[cfg(target_os = "linux")]
@@ -796,7 +1039,7 @@ fn sample_linux_deep_sensors(
             let busy_percent = read_sysfs_f32(&dev_dir.join("gpu_busy_percent"));
             let vram_used_bytes = read_sysfs_u64(&dev_dir.join("mem_info_vram_used"));
             let vram_total_bytes = read_sysfs_u64(&dev_dir.join("mem_info_vram_total"));
-            let temp_celsius = read_drm_hwmon_temp_celsius(&dev_dir);
+            let hw_gpu = read_drm_hwmon_gpu_telemetry(&dev_dir);
 
             gpus.push(GpuDeviceTelemetry {
                 card,
@@ -804,8 +1047,43 @@ fn sample_linux_deep_sensors(
                 busy_percent,
                 vram_used_bytes,
                 vram_total_bytes,
-                temp_celsius,
+                temp_celsius: hw_gpu.temp_celsius,
+                fan_percent: hw_gpu.fan_percent,
+                fan_rpm: hw_gpu.fan_rpm,
+                core_clock_mhz: hw_gpu.core_clock_mhz,
+                mem_clock_mhz: hw_gpu.mem_clock_mhz,
+                power_watts: hw_gpu.power_watts,
             });
+        }
+    }
+
+    let has_nvidia_dev = Path::new("/dev/nvidiactl").exists()
+        || Path::new("/proc/driver/nvidia/version").exists()
+        || gpus.iter().any(|g| g.vendor == "NVIDIA");
+    let mut nvidia_compute_apps = Vec::new();
+    if has_nvidia_dev {
+        if let Some(raw_gpu) = run_command_bounded(
+            "nvidia-smi",
+            &[
+                "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,fan.speed,clocks.gr,clocks.mem",
+                "--format=csv,noheader,nounits",
+            ],
+            Duration::from_millis(450),
+            64 * 1024,
+        ) {
+            let smi_gpus = parse_nvidia_smi_gpu_csv(&raw_gpu);
+            merge_nvidia_smi_into_gpus(&mut gpus, smi_gpus);
+        }
+        if let Some(raw_apps) = run_command_bounded(
+            "nvidia-smi",
+            &[
+                "--query-compute-apps=pid,process_name,used_memory",
+                "--format=csv,noheader,nounits",
+            ],
+            Duration::from_millis(450),
+            64 * 1024,
+        ) {
+            nvidia_compute_apps = parse_nvidia_smi_compute_apps_csv(&raw_apps);
         }
     }
 
@@ -857,17 +1135,30 @@ fn sample_linux_deep_sensors(
             }
         }
         process_gpu_usage = agg.into_values().collect();
-        process_gpu_usage.sort_by(|a, b| {
-            b.vram_bytes
-                .cmp(&a.vram_bytes)
-                .then_with(|| b.busy_ns.cmp(&a.busy_ns))
-                .then_with(|| a.pid.cmp(&b.pid))
-        });
     } else {
         notes.push("Process list unavailable for DRM fdinfo GPU attribution.".to_string());
     }
 
+    for nv_proc in nvidia_compute_apps {
+        if let Some(existing) = process_gpu_usage
+            .iter_mut()
+            .find(|p| p.pid == nv_proc.pid && p.driver == "nvidia")
+        {
+            existing.vram_bytes = existing.vram_bytes.max(nv_proc.vram_bytes);
+        } else {
+            process_gpu_usage.push(nv_proc);
+        }
+    }
+    process_gpu_usage.sort_by(|a, b| {
+        b.vram_bytes
+            .cmp(&a.vram_bytes)
+            .then_with(|| b.busy_ns.cmp(&a.busy_ns))
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+
     let npu = sample_linux_accel_npu();
+    let fans = collect_linux_hwmon_fans();
+    let thermal_throttle = collect_linux_thermal_throttle();
 
     DeepSensorsSnapshot {
         captured_at,
@@ -878,6 +1169,9 @@ fn sample_linux_deep_sensors(
         process_gpu_usage,
         npu: Some(npu),
         notes,
+        fans,
+        thermal_throttle,
+        fanless_hint: false,
     }
 }
 
@@ -992,6 +1286,11 @@ fn sample_macos_deep_sensors(captured_at: DateTime<Utc>, platform: String) -> De
                     vram_used_bytes: None,
                     vram_total_bytes: None,
                     temp_celsius: apple_silicon.gpu_temp_celsius,
+                    fan_percent: None,
+                    fan_rpm: None,
+                    core_clock_mhz: None,
+                    mem_clock_mhz: None,
+                    power_watts: apple_silicon.gpu_power_watts,
                 });
             }
         }
@@ -1000,6 +1299,57 @@ fn sample_macos_deep_sensors(captured_at: DateTime<Utc>, platform: String) -> De
             notes.push(format!("ANE utilization (IOReport): {ane_busy:.1}%"));
         }
     }
+
+    let hw_model = remaining_budget(deadline).and_then(|budget| {
+        run_command_bounded(
+            "sysctl",
+            &["-n", "hw.model"],
+            budget.min(Duration::from_millis(200)),
+            1024,
+        )
+    });
+    let sysctl_thermal = remaining_budget(deadline).and_then(|budget| {
+        run_command_bounded(
+            "sysctl",
+            &["-n", "machdep.xcpm.cpu_thermal_level"],
+            budget.min(Duration::from_millis(200)),
+            1024,
+        )
+        .or_else(|| {
+            run_command_bounded(
+                "sysctl",
+                &["-n", "kern.thermal_level"],
+                budget.min(Duration::from_millis(200)),
+                1024,
+            )
+        })
+    });
+    let pmset_therm = remaining_budget(deadline).and_then(|budget| {
+        run_command_bounded(
+            "pmset",
+            &["-g", "therm"],
+            budget.min(Duration::from_millis(250)),
+            16 * 1024,
+        )
+    });
+    let thermal_throttle =
+        parse_macos_thermal_pressure(sysctl_thermal.as_deref(), pmset_therm.as_deref());
+
+    let (smc_fan_count, mut fans) = query_macos_smc_fans_native();
+    if fans.is_empty()
+        && smc_fan_count != Some(0)
+        && let Some(fan_ioreg) = remaining_budget(deadline).and_then(|budget| {
+            run_command_bounded(
+                "ioreg",
+                &["-rn", "AppleSMC"],
+                budget.min(Duration::from_millis(250)),
+                SENSORS_MAX_CMD_BYTES,
+            )
+        })
+    {
+        fans = parse_macos_ioreg_fans(&fan_ioreg);
+    }
+    let fanless_hint = detect_macos_fanless_hint(hw_model.as_deref(), smc_fan_count, &fans);
 
     let npu = build_macos_ane_npu_telemetry(&apple_silicon, ane_busy_percent);
 
@@ -1012,6 +1362,9 @@ fn sample_macos_deep_sensors(captured_at: DateTime<Utc>, platform: String) -> De
         process_gpu_usage: Vec::new(),
         npu: Some(npu),
         notes,
+        fans,
+        thermal_throttle,
+        fanless_hint,
     }
 }
 
@@ -1092,6 +1445,7 @@ fn sample_windows_deep_sensors(
                         vram_used_bytes: None,
                         vram_total_bytes: vram_total,
                         temp_celsius: None,
+                        ..Default::default()
                     });
                 }
             }
@@ -1103,12 +1457,68 @@ fn sample_windows_deep_sensors(
         }
     }
 
+    let should_try_nvidia_smi = gpus.is_empty()
+        || gpus
+            .iter()
+            .any(|g| g.vendor.contains("NVIDIA") || g.fan_percent.is_none());
+    let mut smi_process_gpu = Vec::new();
+    if should_try_nvidia_smi {
+        if let Some(raw_gpu) = run_command_bounded(
+            "nvidia-smi",
+            &[
+                "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,fan.speed,clocks.gr,clocks.mem",
+                "--format=csv,noheader,nounits",
+            ],
+            Duration::from_millis(450),
+            64 * 1024,
+        ) {
+            merge_nvidia_smi_into_gpus(&mut gpus, parse_nvidia_smi_gpu_csv(&raw_gpu));
+        }
+        if let Some(raw_apps) = run_command_bounded(
+            "nvidia-smi",
+            &[
+                "--query-compute-apps=pid,process_name,used_memory",
+                "--format=csv,noheader,nounits",
+            ],
+            Duration::from_millis(450),
+            64 * 1024,
+        ) {
+            smi_process_gpu = parse_nvidia_smi_compute_apps_csv(&raw_apps);
+        }
+    }
+
+    let mut fans = Vec::new();
+    let mut thermal_throttle = ThermalThrottleState::Unknown;
+    let ps_therm_fan = "@{ fans = @(Get-CimInstance -ClassName Win32_Fan -ErrorAction SilentlyContinue | Select-Object Name,DesiredSpeed,VariableSpeed); zones = @(Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature -ErrorAction SilentlyContinue | Select-Object InstanceName,CurrentTemperature,CriticalTripPoint) } | ConvertTo-Json -Compress -Depth 4";
+    if let Some(raw_tf) = run_command_bounded(
+        "powershell",
+        &["-NoProfile", "-NonInteractive", "-Command", ps_therm_fan],
+        Duration::from_millis(600),
+        64 * 1024,
+    ) && let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_tf.trim())
+    {
+        if let Some(fans_val) = val.get("fans") {
+            fans = parse_windows_fan_cim_json(&fans_val.to_string());
+        }
+        if let Some(zones_val) = val.get("zones") {
+            let (_readings, state) = parse_windows_thermal_zone_json(&zones_val.to_string());
+            thermal_throttle = state;
+        }
+    }
+
     if gpus.is_empty() && notes.is_empty() {
         notes.push("No Windows GPU telemetry entries reported.".to_string());
     }
 
     let npu = build_windows_npu_from_pdh(pdh_gpu.as_ref());
-    let process_gpu_usage = pdh_gpu.map(|p| p.per_pid_usage).unwrap_or_default();
+    let mut process_gpu_usage = pdh_gpu.map(|p| p.per_pid_usage).unwrap_or_default();
+    for nv_proc in smi_process_gpu {
+        if let Some(existing) = process_gpu_usage.iter_mut().find(|p| p.pid == nv_proc.pid) {
+            existing.vram_bytes = existing.vram_bytes.max(nv_proc.vram_bytes);
+        } else {
+            process_gpu_usage.push(nv_proc);
+        }
+    }
 
     DeepSensorsSnapshot {
         captured_at,
@@ -1119,6 +1529,9 @@ fn sample_windows_deep_sensors(
         process_gpu_usage,
         npu: Some(npu),
         notes,
+        fans,
+        thermal_throttle,
+        fanless_hint: false,
     }
 }
 
@@ -1301,6 +1714,7 @@ pub fn parse_macos_ioaccelerator_ioreg(raw: &str) -> Vec<GpuDeviceTelemetry> {
                 vram_used_bytes: *used,
                 vram_total_bytes: *total,
                 temp_celsius: None,
+                ..Default::default()
             });
         }
         *vendor = "Apple".to_string();
@@ -1380,6 +1794,903 @@ pub fn parse_macos_ioaccelerator_ioreg(raw: &str) -> Vec<GpuDeviceTelemetry> {
         &mut cur_vram_total,
     );
     gpus
+}
+
+/// Decoded per-device GPU hwmon / sysfs metrics (used for AMD/DRM Linux cards).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LinuxHwmonGpuTelemetry {
+    pub temp_celsius: Option<f32>,
+    pub power_watts: Option<f32>,
+    pub fan_rpm: Option<u32>,
+    pub fan_percent: Option<u8>,
+    pub core_clock_mhz: Option<u32>,
+    pub mem_clock_mhz: Option<u32>,
+}
+
+/// Parses an active frequency (in MHz) from Linux AMD `pp_dpm_sclk` / `pp_dpm_mclk` sysfs output
+/// (e.g., `"1: 1200Mhz *"`).
+#[must_use]
+pub fn parse_amd_pp_dpm_active_mhz(raw: &str) -> Option<u32> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if !trimmed.contains('*') {
+            continue;
+        }
+        // Format: "2: 2150Mhz *"
+        let after_colon = trimmed
+            .split_once(':')
+            .map(|(_, rhs)| rhs)
+            .unwrap_or(trimmed);
+        let digits: String = after_colon
+            .chars()
+            .skip_while(|c| !c.is_ascii_digit())
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if let Ok(mhz) = digits.parse::<u32>()
+            && mhz > 0
+        {
+            return Some(mhz);
+        }
+    }
+    None
+}
+
+/// Parses Linux `/sys/class/hwmon/hwmon*/fan*_input` + optional label/min/max/target/pwm files.
+#[must_use]
+pub fn parse_linux_hwmon_fan_reading(
+    label: Option<&str>,
+    fallback_name: &str,
+    rpm_raw: &str,
+    min_raw: Option<&str>,
+    max_raw: Option<&str>,
+    target_raw: Option<&str>,
+    pwm_raw: Option<&str>,
+) -> Option<FanSensorReading> {
+    let rpm = rpm_raw.trim().parse::<u32>().ok()?;
+    let min_rpm = min_raw.and_then(|s| s.trim().parse::<u32>().ok());
+    let max_rpm = max_raw
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&v| v > 0);
+    let target_rpm = target_raw.and_then(|s| s.trim().parse::<u32>().ok());
+    let pwm = pwm_raw.and_then(|s| s.trim().parse::<u32>().ok());
+
+    let percent = pwm
+        .map(|p| ((p.min(255) as f32) / 255.0) * 100.0)
+        .or_else(|| {
+            let max = max_rpm?;
+            let min = min_rpm.unwrap_or(0);
+            if max > min && rpm >= min {
+                Some(((rpm - min) as f32 / (max - min) as f32 * 100.0).clamp(0.0, 100.0))
+            } else {
+                Some(((rpm as f32 / max as f32) * 100.0).clamp(0.0, 100.0))
+            }
+        });
+
+    let clean_label = label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_name)
+        .to_string();
+
+    Some(FanSensorReading {
+        label: clean_label,
+        rpm,
+        min_rpm,
+        max_rpm,
+        target_rpm,
+        percent,
+    })
+}
+
+/// Maps Linux CPU `thermal_throttle` counters and active thermal status flags to [`ThermalThrottleState`].
+#[must_use]
+pub fn parse_linux_thermal_throttle_counts(
+    throttle_counts: &[u64],
+    active_flags: &[bool],
+) -> ThermalThrottleState {
+    if active_flags.iter().any(|&flag| flag) {
+        return ThermalThrottleState::Critical;
+    }
+    if throttle_counts.is_empty() && active_flags.is_empty() {
+        return ThermalThrottleState::Unknown;
+    }
+    let total_events: u64 = throttle_counts.iter().copied().sum();
+    match total_events {
+        0 => ThermalThrottleState::Nominal,
+        1..=10 => ThermalThrottleState::Fair,
+        11..=100 => ThermalThrottleState::Serious,
+        _ => ThermalThrottleState::Critical,
+    }
+}
+
+fn parse_smi_opt_field(field: &str) -> Option<f32> {
+    let trimmed = field.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("N/A") || trimmed.starts_with('[') {
+        return None;
+    }
+    trimmed
+        .split_whitespace()
+        .next()
+        .and_then(|num| num.parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+}
+
+/// Parses bounded CSV output from:
+/// `nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,fan.speed,clocks.gr,clocks.mem --format=csv,noheader,nounits`.
+#[must_use]
+pub fn parse_nvidia_smi_gpu_csv(raw: &str) -> Vec<GpuDeviceTelemetry> {
+    let mut gpus = Vec::new();
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split(',').collect();
+        if cols.len() < 5 {
+            continue;
+        }
+        let name = cols[0].trim();
+        let card = if name.is_empty() {
+            format!("nvidia{idx}")
+        } else {
+            format!("nvidia{idx} ({name})")
+        };
+        let busy_percent = parse_smi_opt_field(cols[1]).map(|v| v.clamp(0.0, 100.0));
+        let vram_used_bytes = parse_smi_opt_field(cols[2])
+            .filter(|&v| v >= 0.0)
+            .map(|mib| (f64::from(mib) * 1024.0 * 1024.0).round() as u64);
+        let vram_total_bytes = parse_smi_opt_field(cols[3])
+            .filter(|&v| v > 0.0)
+            .map(|mib| (f64::from(mib) * 1024.0 * 1024.0).round() as u64);
+        let temp_celsius = parse_smi_opt_field(cols[4]);
+        let power_watts = cols.get(5).and_then(|s| parse_smi_opt_field(s));
+        let fan_percent = cols
+            .get(6)
+            .and_then(|s| parse_smi_opt_field(s))
+            .map(|pct| pct.clamp(0.0, 100.0).round() as u8);
+        let core_clock_mhz = cols
+            .get(7)
+            .and_then(|s| parse_smi_opt_field(s))
+            .filter(|&v| v >= 0.0)
+            .map(|v| v.round() as u32);
+        let mem_clock_mhz = cols
+            .get(8)
+            .and_then(|s| parse_smi_opt_field(s))
+            .filter(|&v| v >= 0.0)
+            .map(|v| v.round() as u32);
+
+        gpus.push(GpuDeviceTelemetry {
+            card,
+            vendor: "NVIDIA".to_string(),
+            busy_percent,
+            vram_used_bytes,
+            vram_total_bytes,
+            temp_celsius,
+            fan_percent,
+            fan_rpm: None,
+            core_clock_mhz,
+            mem_clock_mhz,
+            power_watts,
+        });
+    }
+    gpus
+}
+
+/// Parses bounded CSV output from:
+/// `nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader,nounits`.
+#[must_use]
+pub fn parse_nvidia_smi_compute_apps_csv(raw: &str) -> Vec<ProcessGpuUsage> {
+    let mut apps = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split(',').collect();
+        if cols.len() < 3 {
+            continue;
+        }
+        let Ok(pid) = cols[0].trim().parse::<u32>() else {
+            continue;
+        };
+        let process_name = cols[1].trim().to_string();
+        let vram_bytes = parse_smi_opt_field(cols[2])
+            .filter(|&v| v >= 0.0)
+            .map(|mib| (f64::from(mib) * 1024.0 * 1024.0).round() as u64)
+            .unwrap_or(0);
+        if pid == 0 {
+            continue;
+        }
+        apps.push(ProcessGpuUsage {
+            pid,
+            process_name,
+            driver: "nvidia".to_string(),
+            engine: "compute".to_string(),
+            busy_ns: 0,
+            vram_bytes,
+            gtt_bytes: 0,
+        });
+    }
+    apps.sort_by(|a, b| {
+        b.vram_bytes
+            .cmp(&a.vram_bytes)
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+    apps
+}
+
+/// Merges `nvidia-smi` GPU telemetry into an existing list of DRM/DXGI/NVML GPUs.
+pub fn merge_nvidia_smi_into_gpus(
+    gpus: &mut Vec<GpuDeviceTelemetry>,
+    smi_gpus: Vec<GpuDeviceTelemetry>,
+) {
+    let mut matched_indices: Vec<usize> = gpus
+        .iter()
+        .enumerate()
+        .filter_map(|(i, g)| {
+            g.vendor
+                .to_ascii_uppercase()
+                .contains("NVIDIA")
+                .then_some(i)
+        })
+        .collect();
+
+    for (smi_idx, smi) in smi_gpus.into_iter().enumerate() {
+        if let Some(&target_idx) = matched_indices.get(smi_idx) {
+            let existing = &mut gpus[target_idx];
+            if smi.card.contains('(') && !existing.card.contains('(') {
+                existing.card = smi.card;
+            }
+            if existing.busy_percent.is_none() {
+                existing.busy_percent = smi.busy_percent;
+            }
+            if existing.vram_used_bytes.is_none() {
+                existing.vram_used_bytes = smi.vram_used_bytes;
+            }
+            if existing.vram_total_bytes.is_none() {
+                existing.vram_total_bytes = smi.vram_total_bytes;
+            }
+            if existing.temp_celsius.is_none() {
+                existing.temp_celsius = smi.temp_celsius;
+            }
+            if existing.fan_percent.is_none() {
+                existing.fan_percent = smi.fan_percent;
+            }
+            if existing.core_clock_mhz.is_none() {
+                existing.core_clock_mhz = smi.core_clock_mhz;
+            }
+            if existing.mem_clock_mhz.is_none() {
+                existing.mem_clock_mhz = smi.mem_clock_mhz;
+            }
+            if existing.power_watts.is_none() {
+                existing.power_watts = smi.power_watts;
+            }
+        } else {
+            matched_indices.push(gpus.len());
+            gpus.push(smi);
+        }
+    }
+}
+
+/// Parses macOS thermal pressure from `sysctl` (`machdep.xcpm.cpu_thermal_level` /
+/// `kern.thermal_level`) and/or `pmset -g therm` output.
+#[must_use]
+pub fn parse_macos_thermal_pressure(
+    sysctl_level: Option<&str>,
+    pmset_therm: Option<&str>,
+) -> ThermalThrottleState {
+    let mut best = ThermalThrottleState::Unknown;
+
+    let promote = |cur: &mut ThermalThrottleState, next: ThermalThrottleState| {
+        let rank = |s: ThermalThrottleState| match s {
+            ThermalThrottleState::Unknown => 0,
+            ThermalThrottleState::Nominal => 1,
+            ThermalThrottleState::Fair => 2,
+            ThermalThrottleState::Serious => 3,
+            ThermalThrottleState::Critical => 4,
+        };
+        if rank(next) > rank(*cur) {
+            *cur = next;
+        }
+    };
+
+    if let Some(raw) = sysctl_level
+        && let Ok(val) = raw.trim().parse::<i64>()
+    {
+        let mapped = if val <= 0 {
+            ThermalThrottleState::Nominal
+        } else if val <= 25 {
+            ThermalThrottleState::Fair
+        } else if val <= 70 {
+            ThermalThrottleState::Serious
+        } else {
+            ThermalThrottleState::Critical
+        };
+        promote(&mut best, mapped);
+    }
+
+    if let Some(raw) = pmset_therm {
+        let lower = raw.to_ascii_lowercase();
+        if lower.contains("no thermal warning level has been recorded") {
+            promote(&mut best, ThermalThrottleState::Nominal);
+        }
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            let line_lower = trimmed.to_ascii_lowercase();
+            if line_lower.contains("cpu_speed_limit")
+                && let Some((_, rhs)) = line_lower.split_once('=')
+                && let Ok(limit) = rhs.trim().parse::<u32>()
+            {
+                let mapped = match limit {
+                    100.. => ThermalThrottleState::Nominal,
+                    85..=99 => ThermalThrottleState::Fair,
+                    50..=84 => ThermalThrottleState::Serious,
+                    _ => ThermalThrottleState::Critical,
+                };
+                promote(&mut best, mapped);
+            } else if line_lower.contains("thermal") {
+                if line_lower.contains("critical") || line_lower.contains("trapping") {
+                    promote(&mut best, ThermalThrottleState::Critical);
+                } else if line_lower.contains("serious") || line_lower.contains("heavy") {
+                    promote(&mut best, ThermalThrottleState::Serious);
+                } else if line_lower.contains("fair") || line_lower.contains("moderate") {
+                    promote(&mut best, ThermalThrottleState::Fair);
+                } else if line_lower.contains("nominal") {
+                    promote(&mut best, ThermalThrottleState::Nominal);
+                }
+            }
+        }
+    }
+
+    best
+}
+
+/// Parses `ioreg -rn AppleSMC` or diagnostic fan dump lines into [`FanSensorReading`] entries.
+#[must_use]
+pub fn parse_macos_ioreg_fans(raw: &str) -> Vec<FanSensorReading> {
+    let mut fans: Vec<FanSensorReading> = Vec::new();
+    let mut cur_label: Option<String> = None;
+    let mut cur_rpm: Option<u32> = None;
+    let mut cur_min: Option<u32> = None;
+    let mut cur_max: Option<u32> = None;
+    let mut cur_target: Option<u32> = None;
+
+    let flush = |fans: &mut Vec<FanSensorReading>,
+                 label: &mut Option<String>,
+                 rpm: &mut Option<u32>,
+                 min: &mut Option<u32>,
+                 max: &mut Option<u32>,
+                 target: &mut Option<u32>| {
+        if let Some(actual) = rpm.take() {
+            let clean_label = label
+                .take()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("Fan #{}", fans.len()));
+            let min_rpm = min.take();
+            let max_rpm = max.take().filter(|&m| m > 0);
+            let target_rpm = target.take();
+            let percent = max_rpm.map(|mx| {
+                let mn = min_rpm.unwrap_or(0);
+                if mx > mn && actual >= mn {
+                    ((actual - mn) as f32 / (mx - mn) as f32 * 100.0).clamp(0.0, 100.0)
+                } else {
+                    ((actual as f32 / mx as f32) * 100.0).clamp(0.0, 100.0)
+                }
+            });
+            fans.push(FanSensorReading {
+                label: clean_label,
+                rpm: actual,
+                min_rpm,
+                max_rpm,
+                target_rpm,
+                percent,
+            });
+        } else {
+            *label = None;
+            *min = None;
+            *max = None;
+            *target = None;
+        }
+    };
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(after) = trimmed.strip_prefix("+-o ") {
+            flush(
+                &mut fans,
+                &mut cur_label,
+                &mut cur_rpm,
+                &mut cur_min,
+                &mut cur_max,
+                &mut cur_target,
+            );
+            let name = after.split('<').next().unwrap_or(after).trim();
+            if name.to_ascii_lowercase().contains("fan") {
+                cur_label = Some(name.to_string());
+            }
+            continue;
+        }
+        let Some((lhs, rhs)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = lhs.trim().trim_matches('"').to_ascii_lowercase();
+        let val_num = parse_first_f32_token(rhs).map(|v| v.max(0.0).round() as u32);
+        match key.as_str() {
+            "fanlabel" | "name" | "location" => {
+                let v = rhs.trim().trim_matches('"');
+                if !v.is_empty() {
+                    cur_label = Some(v.to_string());
+                }
+            }
+            "actualspeed" | "fanrpm" | "currentspeed" | "f0ac" | "f1ac" => {
+                if let Some(v) = val_num {
+                    cur_rpm = Some(v);
+                }
+            }
+            "minspeed" | "f0mn" | "f1mn" => {
+                cur_min = val_num;
+            }
+            "maxspeed" | "f0mx" | "f1mx" => {
+                cur_max = val_num;
+            }
+            "targetspeed" | "f0tg" | "f1tg" => {
+                cur_target = val_num;
+            }
+            _ => {}
+        }
+    }
+    flush(
+        &mut fans,
+        &mut cur_label,
+        &mut cur_rpm,
+        &mut cur_min,
+        &mut cur_max,
+        &mut cur_target,
+    );
+    fans
+}
+
+/// Determines whether a macOS host should report `fanless_hint = true`.
+#[must_use]
+pub fn detect_macos_fanless_hint(
+    hw_model: Option<&str>,
+    smc_fan_count: Option<u32>,
+    fans: &[FanSensorReading],
+) -> bool {
+    if !fans.is_empty() {
+        return false;
+    }
+    if smc_fan_count == Some(0) {
+        return true;
+    }
+    let Some(model) = hw_model.map(|s| s.trim().to_ascii_lowercase()) else {
+        return false;
+    };
+    model.contains("macbookair")
+        || model.contains("macbook air")
+        || matches!(
+            model.as_str(),
+            "mac14,2"
+                | "mac14,15"
+                | "mac15,12"
+                | "mac15,13"
+                | "mac16,12"
+                | "mac16,13"
+                | "macbook8,1"
+                | "macbook9,1"
+                | "macbook10,1"
+        )
+}
+
+/// Decodes raw AppleSMC key bytes (`flt `, `fpe2`, `ui8 `, `ui16`) into `f32`.
+#[must_use]
+pub fn decode_smc_numeric_bytes(data_type: [u8; 4], bytes: &[u8]) -> Option<f32> {
+    match &data_type {
+        b"flt " if bytes.len() >= 4 => {
+            let val = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            val.is_finite().then_some(val)
+        }
+        b"fpe2" if bytes.len() >= 2 => {
+            Some(f32::from(u16::from_be_bytes([bytes[0], bytes[1]])) / 4.0)
+        }
+        b"ui16" if bytes.len() >= 2 => Some(f32::from(u16::from_be_bytes([bytes[0], bytes[1]]))),
+        b"ui8 " if !bytes.is_empty() => Some(f32::from(bytes[0])),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn query_macos_smc_fans_native() -> (Option<u32>, Vec<FanSensorReading>) {
+    use std::ffi::{CStr, c_char, c_void};
+    use std::sync::OnceLock;
+
+    const KERNEL_INDEX_SMC: u32 = 2;
+    const SMC_CMD_READ_BYTES: u8 = 5;
+    const SMC_CMD_READ_KEYINFO: u8 = 9;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct SmcKeyData {
+        key: u32,
+        vers_and_plimit: [u32; 6],
+        data_size: u32,
+        data_type: u32,
+        data_attributes: u8,
+        _pad_info: [u8; 3],
+        result: u8,
+        status: u8,
+        data8: u8,
+        _pad_res: u8,
+        data32: u32,
+        bytes: [u8; 32],
+    }
+
+    const _: () = assert!(std::mem::size_of::<SmcKeyData>() == 80);
+
+    type CFDictionaryRef = *const c_void;
+    type CFMutableDictionaryRef = *mut c_void;
+
+    struct SmcApis {
+        io_service_matching: unsafe extern "C" fn(*const c_char) -> CFMutableDictionaryRef,
+        io_service_get_matching_service: unsafe extern "C" fn(u32, CFDictionaryRef) -> u32,
+        io_service_open: unsafe extern "C" fn(u32, u32, u32, *mut u32) -> i32,
+        io_service_close: unsafe extern "C" fn(u32) -> i32,
+        io_object_release: unsafe extern "C" fn(u32) -> i32,
+        io_connect_call_struct_method:
+            unsafe extern "C" fn(u32, u32, *const c_void, usize, *mut c_void, *mut usize) -> i32,
+        mach_task_self_val: u32,
+    }
+    // SAFETY: Function pointers and `mach_task_self_val` are immutable once loaded via `dlopen`.
+    unsafe impl Send for SmcApis {}
+    // SAFETY: Same as `Send`.
+    unsafe impl Sync for SmcApis {}
+
+    unsafe fn dlsym_ptr(handle: *mut c_void, name: &CStr) -> Option<*mut c_void> {
+        // SAFETY: `handle` is open and `name` is NUL-terminated.
+        let p = unsafe { libc::dlsym(handle, name.as_ptr()) };
+        (!p.is_null()).then_some(p)
+    }
+
+    static APIS: OnceLock<Option<SmcApis>> = OnceLock::new();
+    let Some(apis) = APIS
+        .get_or_init(|| {
+            // SAFETY: Static Apple system paths opened read-only for dynamic symbol lookup.
+            let iokit = unsafe {
+                libc::dlopen(
+                    c"/System/Library/Frameworks/IOKit.framework/IOKit".as_ptr(),
+                    libc::RTLD_LAZY | libc::RTLD_LOCAL,
+                )
+            };
+            // SAFETY: Static Apple system library path.
+            let sys = unsafe {
+                libc::dlopen(
+                    c"/usr/lib/libSystem.B.dylib".as_ptr(),
+                    libc::RTLD_LAZY | libc::RTLD_LOCAL,
+                )
+            };
+            if iokit.is_null() || sys.is_null() {
+                return None;
+            }
+            // SAFETY: Symbol signatures match Apple IOKit/XNU C ABI.
+            unsafe {
+                let mach_task_self_val = dlsym_ptr(sys, c"mach_task_self_")
+                    .map(|p| *p.cast::<u32>())
+                    .unwrap_or(0);
+                if mach_task_self_val == 0 {
+                    return None;
+                }
+                Some(SmcApis {
+                    io_service_matching: std::mem::transmute::<
+                        *mut c_void,
+                        unsafe extern "C" fn(*const c_char) -> CFMutableDictionaryRef,
+                    >(dlsym_ptr(
+                        iokit,
+                        c"IOServiceMatching",
+                    )?),
+                    io_service_get_matching_service: std::mem::transmute::<
+                        *mut c_void,
+                        unsafe extern "C" fn(u32, CFDictionaryRef) -> u32,
+                    >(dlsym_ptr(
+                        iokit,
+                        c"IOServiceGetMatchingService",
+                    )?),
+                    io_service_open: std::mem::transmute::<
+                        *mut c_void,
+                        unsafe extern "C" fn(u32, u32, u32, *mut u32) -> i32,
+                    >(dlsym_ptr(iokit, c"IOServiceOpen")?),
+                    io_service_close: std::mem::transmute::<
+                        *mut c_void,
+                        unsafe extern "C" fn(u32) -> i32,
+                    >(dlsym_ptr(iokit, c"IOServiceClose")?),
+                    io_object_release: std::mem::transmute::<
+                        *mut c_void,
+                        unsafe extern "C" fn(u32) -> i32,
+                    >(dlsym_ptr(iokit, c"IOObjectRelease")?),
+                    io_connect_call_struct_method: std::mem::transmute::<
+                        *mut c_void,
+                        unsafe extern "C" fn(
+                            u32,
+                            u32,
+                            *const c_void,
+                            usize,
+                            *mut c_void,
+                            *mut usize,
+                        ) -> i32,
+                    >(dlsym_ptr(
+                        iokit,
+                        c"IOConnectCallStructMethod",
+                    )?),
+                    mach_task_self_val,
+                })
+            }
+        })
+        .as_ref()
+    else {
+        return (None, Vec::new());
+    };
+
+    let read_key = |conn: u32, key: [u8; 4]| -> Option<([u8; 4], Vec<u8>)> {
+        let mut info_out = SmcKeyData::default();
+        let mut out_size = std::mem::size_of::<SmcKeyData>();
+        let info_in = SmcKeyData {
+            key: u32::from_be_bytes(key),
+            data8: SMC_CMD_READ_KEYINFO,
+            ..Default::default()
+        };
+        // SAFETY: `conn` is open `AppleSMC` client and structs are 80-byte aligned POD.
+        let rc = unsafe {
+            (apis.io_connect_call_struct_method)(
+                conn,
+                KERNEL_INDEX_SMC,
+                (&info_in as *const SmcKeyData).cast(),
+                std::mem::size_of::<SmcKeyData>(),
+                (&mut info_out as *mut SmcKeyData).cast(),
+                &mut out_size,
+            )
+        };
+        if rc != 0 || info_out.result != 0 || info_out.key_info_len_invalid(info_out.data_size) {
+            return None;
+        }
+        let read_in = SmcKeyData {
+            key: info_in.key,
+            data_size: info_out.data_size,
+            data8: SMC_CMD_READ_BYTES,
+            ..Default::default()
+        };
+        let mut val_out = SmcKeyData::default();
+        let mut val_size = std::mem::size_of::<SmcKeyData>();
+        // SAFETY: `conn` is open `AppleSMC` client and `read_in`/`val_out` are valid stack structs.
+        let rc2 = unsafe {
+            (apis.io_connect_call_struct_method)(
+                conn,
+                KERNEL_INDEX_SMC,
+                (&read_in as *const SmcKeyData).cast(),
+                std::mem::size_of::<SmcKeyData>(),
+                (&mut val_out as *mut SmcKeyData).cast(),
+                &mut val_size,
+            )
+        };
+        if rc2 != 0 {
+            return None;
+        }
+        let len = (info_out.data_size as usize).min(32);
+        Some((
+            info_out.data_type.to_be_bytes(),
+            val_out.bytes[..len].to_vec(),
+        ))
+    };
+
+    // SAFETY: Static C string matching service `"AppleSMC"`.
+    let matching = unsafe { (apis.io_service_matching)(c"AppleSMC".as_ptr()) };
+    if matching.is_null() {
+        return (None, Vec::new());
+    }
+    // SAFETY: Takes ownership of `matching` dictionary.
+    let service = unsafe { (apis.io_service_get_matching_service)(0, matching) };
+    if service == 0 {
+        return (None, Vec::new());
+    }
+    let mut conn: u32 = 0;
+    // SAFETY: Opens read-only user client on `AppleSMC`, released/closed below.
+    let open_rc = unsafe { (apis.io_service_open)(service, apis.mach_task_self_val, 0, &mut conn) };
+    // SAFETY: Releases `io_service_t`.
+    unsafe {
+        let _ = (apis.io_object_release)(service);
+    }
+    if open_rc != 0 || conn == 0 {
+        return (None, Vec::new());
+    }
+
+    let fan_count = read_key(conn, *b"FNum").and_then(|(dt, bytes)| {
+        decode_smc_numeric_bytes(dt, &bytes).map(|v| v.max(0.0).round() as u32)
+    });
+
+    let mut fans = Vec::new();
+    let count = fan_count.unwrap_or(2).min(8);
+    for idx in 0..count {
+        let d = b'0' + (idx as u8);
+        let ac_key = [b'F', d, b'A', b'c'];
+        let Some((dt, bytes)) = read_key(conn, ac_key) else {
+            continue;
+        };
+        let Some(rpm_f) = decode_smc_numeric_bytes(dt, &bytes) else {
+            continue;
+        };
+        let rpm = rpm_f.max(0.0).round() as u32;
+        let min_rpm = read_key(conn, [b'F', d, b'M', b'n'])
+            .and_then(|(t, b)| decode_smc_numeric_bytes(t, &b))
+            .map(|v| v.max(0.0).round() as u32);
+        let max_rpm = read_key(conn, [b'F', d, b'M', b'x'])
+            .and_then(|(t, b)| decode_smc_numeric_bytes(t, &b))
+            .map(|v| v.max(0.0).round() as u32)
+            .filter(|&v| v > 0);
+        let target_rpm = read_key(conn, [b'F', d, b'T', b'g'])
+            .and_then(|(t, b)| decode_smc_numeric_bytes(t, &b))
+            .map(|v| v.max(0.0).round() as u32);
+        let label = read_key(conn, [b'F', d, b'I', b'D'])
+            .and_then(|(_, b)| {
+                let slice = if b.len() > 4 { &b[4..] } else { &b[..] };
+                let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+                let s = String::from_utf8_lossy(&slice[..end]).trim().to_string();
+                (!s.is_empty()).then_some(s)
+            })
+            .unwrap_or_else(|| format!("Fan #{idx}"));
+        let percent = max_rpm.map(|mx| {
+            let mn = min_rpm.unwrap_or(0);
+            if mx > mn && rpm >= mn {
+                ((rpm - mn) as f32 / (mx - mn) as f32 * 100.0).clamp(0.0, 100.0)
+            } else {
+                ((rpm as f32 / mx as f32) * 100.0).clamp(0.0, 100.0)
+            }
+        });
+        fans.push(FanSensorReading {
+            label,
+            rpm,
+            min_rpm,
+            max_rpm,
+            target_rpm,
+            percent,
+        });
+    }
+
+    // SAFETY: Matches `IOServiceOpen`.
+    unsafe {
+        let _ = (apis.io_service_close)(conn);
+    }
+
+    (fan_count, fans)
+}
+
+#[cfg(target_os = "macos")]
+trait SmcSizeCheck {
+    fn key_info_len_invalid(self, sz: u32) -> bool;
+}
+
+#[cfg(target_os = "macos")]
+impl SmcSizeCheck for () {
+    fn key_info_len_invalid(self, sz: u32) -> bool {
+        sz == 0 || sz > 32
+    }
+}
+
+/// Parses Windows `Win32_Fan` PowerShell CIM JSON (`Name`, `DesiredSpeed`, `Rpm`) into [`FanSensorReading`].
+#[must_use]
+pub fn parse_windows_fan_cim_json(raw: &str) -> Vec<FanSensorReading> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.trim()) else {
+        return Vec::new();
+    };
+    let items: Vec<&serde_json::Map<String, serde_json::Value>> = match &val {
+        serde_json::Value::Array(arr) => arr.iter().filter_map(|v| v.as_object()).collect(),
+        serde_json::Value::Object(obj) => vec![obj],
+        _ => Vec::new(),
+    };
+    let mut fans = Vec::new();
+    for (idx, obj) in items.into_iter().enumerate() {
+        let rpm_opt = obj
+            .get("Rpm")
+            .or_else(|| obj.get("DesiredSpeed"))
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0);
+        let Some(rpm) = rpm_opt else {
+            continue;
+        };
+        let label = obj
+            .get("Name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Fan #{}", idx + 1));
+        fans.push(FanSensorReading {
+            label,
+            rpm,
+            min_rpm: None,
+            max_rpm: None,
+            target_rpm: obj
+                .get("DesiredSpeed")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v > 0),
+            percent: None,
+        });
+    }
+    fans
+}
+
+/// Parses Windows `MSAcpi_ThermalZoneTemperature` (`CurrentTemperature` in tenths of Kelvin)
+/// CIM JSON into [`ThermalSensorReading`]s and inferred [`ThermalThrottleState`].
+#[must_use]
+pub fn parse_windows_thermal_zone_json(
+    raw: &str,
+) -> (Vec<ThermalSensorReading>, ThermalThrottleState) {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.trim()) else {
+        return (Vec::new(), ThermalThrottleState::Unknown);
+    };
+    let items: Vec<&serde_json::Map<String, serde_json::Value>> = match &val {
+        serde_json::Value::Array(arr) => arr.iter().filter_map(|v| v.as_object()).collect(),
+        serde_json::Value::Object(obj) => vec![obj],
+        _ => Vec::new(),
+    };
+
+    let mut readings = Vec::new();
+    let mut state = ThermalThrottleState::Unknown;
+
+    for (idx, obj) in items.into_iter().enumerate() {
+        let label = obj
+            .get("InstanceName")
+            .or_else(|| obj.get("Name"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("TZ{idx}"));
+
+        let cur_dk = obj.get("CurrentTemperature").and_then(|v| v.as_u64());
+        let crit_dk = obj.get("CriticalTripPoint").and_then(|v| v.as_u64());
+        let throttle_reasons = obj.get("ThrottleReasons").and_then(|v| v.as_u64());
+
+        if let Some(dk) = cur_dk {
+            let celsius = (dk as f32 / 10.0) - 273.15;
+            if (-40.0..=200.0).contains(&celsius) {
+                readings.push(ThermalSensorReading { label, celsius });
+                let zone_state = if let Some(crit) = crit_dk.filter(|&c| c > 0) {
+                    let crit_c = (crit as f32 / 10.0) - 273.15;
+                    let margin = crit_c - celsius;
+                    if margin <= 2.0 {
+                        ThermalThrottleState::Critical
+                    } else if margin <= 10.0 {
+                        ThermalThrottleState::Serious
+                    } else if margin <= 20.0 {
+                        ThermalThrottleState::Fair
+                    } else {
+                        ThermalThrottleState::Nominal
+                    }
+                } else if celsius >= 95.0 {
+                    ThermalThrottleState::Serious
+                } else {
+                    ThermalThrottleState::Nominal
+                };
+                if matches!(state, ThermalThrottleState::Unknown)
+                    || matches!(zone_state, ThermalThrottleState::Critical)
+                    || (matches!(zone_state, ThermalThrottleState::Serious)
+                        && !matches!(state, ThermalThrottleState::Critical))
+                    || (matches!(zone_state, ThermalThrottleState::Fair)
+                        && matches!(state, ThermalThrottleState::Nominal))
+                {
+                    state = zone_state;
+                }
+            }
+        }
+        if let Some(reasons) = throttle_reasons
+            && reasons > 0
+            && !matches!(state, ThermalThrottleState::Critical)
+        {
+            state = ThermalThrottleState::Serious;
+        }
+    }
+
+    (readings, state)
 }
 
 /// Summary of macOS `IOReport` GPU & ANE utilization and energy telemetry.
@@ -1758,6 +3069,7 @@ fn query_windows_dxgi_gpus() -> Vec<GpuDeviceTelemetry> {
                     .ok()
                     .filter(|&b| b > 0),
                 temp_celsius: None,
+                ..Default::default()
             });
         }
 
@@ -2015,6 +3327,7 @@ fn query_windows_nvml_gpus() -> Option<Vec<GpuDeviceTelemetry>> {
                 vram_used_bytes,
                 vram_total_bytes,
                 temp_celsius,
+                ..Default::default()
             });
         }
     }
@@ -2282,6 +3595,7 @@ fn query_macos_ioaccelerator_native() -> Vec<GpuDeviceTelemetry> {
                 vram_used_bytes,
                 vram_total_bytes,
                 temp_celsius: None,
+                ..Default::default()
             });
             // SAFETY: `props` was retained by `IORegistryEntryCreateCFProperties`.
             unsafe { CFRelease(props) };
@@ -3053,5 +4367,181 @@ mod tests {
         assert_eq!(decode_ioreport_simple_int(4_200_000), Some(4_200_000));
         assert_eq!(decode_ioreport_simple_int(-1), None);
         assert_eq!(decode_ioreport_simple_int(i64::MIN), None);
+    }
+
+    #[test]
+    fn wave5a_nvidia_smi_amd_sysfs_and_merge_parsers() {
+        let smi_csv = "\
+NVIDIA GeForce RTX 4090, 42, 6144, 24576, 58, 185.4, 35, 2520, 10501
+NVIDIA Tesla T4, [N/A], 1024, 15360, 44, [Not Supported], [N/A], 1590, 5000
+";
+        let smi_gpus = parse_nvidia_smi_gpu_csv(smi_csv);
+        assert_eq!(smi_gpus.len(), 2);
+        assert_eq!(smi_gpus[0].vendor, "NVIDIA");
+        assert!(smi_gpus[0].card.contains("RTX 4090"));
+        assert_eq!(smi_gpus[0].busy_percent, Some(42.0));
+        assert_eq!(smi_gpus[0].vram_used_bytes, Some(6144 * 1024 * 1024));
+        assert_eq!(smi_gpus[0].vram_total_bytes, Some(24576 * 1024 * 1024));
+        assert_eq!(smi_gpus[0].temp_celsius, Some(58.0));
+        assert_eq!(smi_gpus[0].power_watts, Some(185.4));
+        assert_eq!(smi_gpus[0].fan_percent, Some(35));
+        assert_eq!(smi_gpus[0].core_clock_mhz, Some(2520));
+        assert_eq!(smi_gpus[0].mem_clock_mhz, Some(10501));
+        assert_eq!(smi_gpus[1].busy_percent, None);
+        assert_eq!(smi_gpus[1].fan_percent, None);
+
+        let apps_csv = "\
+4242, /usr/bin/python3, 4096
+5150, llama-server, 8192
+";
+        let apps = parse_nvidia_smi_compute_apps_csv(apps_csv);
+        assert_eq!(apps.len(), 2);
+        assert_eq!(apps[0].pid, 5150);
+        assert_eq!(apps[0].vram_bytes, 8192 * 1024 * 1024);
+        assert_eq!(apps[0].driver, "nvidia");
+
+        // Merging nvidia-smi enriches an existing NVIDIA DRM/DXGI card in place.
+        let mut cards = vec![GpuDeviceTelemetry {
+            card: "card0".to_string(),
+            vendor: "NVIDIA".to_string(),
+            ..Default::default()
+        }];
+        merge_nvidia_smi_into_gpus(&mut cards, smi_gpus);
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[0].temp_celsius, Some(58.0));
+        assert_eq!(cards[0].fan_percent, Some(35));
+        assert_eq!(cards[0].core_clock_mhz, Some(2520));
+
+        // AMD pp_dpm_sclk active frequency parsing.
+        let sclk = "0: 500Mhz \n1: 1200Mhz\n2: 2350Mhz *\n";
+        assert_eq!(parse_amd_pp_dpm_active_mhz(sclk), Some(2350));
+    }
+
+    #[test]
+    fn wave5a_linux_hwmon_fan_and_thermal_throttle_parsers() {
+        let fan = parse_linux_hwmon_fan_reading(
+            Some("CPU Fan"),
+            "nct6798 Fan 1",
+            "1650\n",
+            Some("400"),
+            Some("2400"),
+            Some("1600"),
+            Some("128"),
+        )
+        .expect("fan reading");
+        assert_eq!(fan.label, "CPU Fan");
+        assert_eq!(fan.rpm, 1650);
+        assert_eq!(fan.min_rpm, Some(400));
+        assert_eq!(fan.max_rpm, Some(2400));
+        assert_eq!(fan.target_rpm, Some(1600));
+        assert!((fan.percent.unwrap() - 50.196).abs() < 0.5);
+
+        assert_eq!(
+            parse_linux_thermal_throttle_counts(&[0, 0], &[false]),
+            ThermalThrottleState::Nominal
+        );
+        assert_eq!(
+            parse_linux_thermal_throttle_counts(&[3], &[false]),
+            ThermalThrottleState::Fair
+        );
+        assert_eq!(
+            parse_linux_thermal_throttle_counts(&[25], &[false]),
+            ThermalThrottleState::Serious
+        );
+        assert_eq!(
+            parse_linux_thermal_throttle_counts(&[0], &[true]),
+            ThermalThrottleState::Critical
+        );
+    }
+
+    #[test]
+    fn wave5a_macos_thermal_fan_fanless_and_smc_decoding() {
+        assert_eq!(
+            parse_macos_thermal_pressure(
+                Some("0"),
+                Some("Note: No thermal warning level has been recorded.")
+            ),
+            ThermalThrottleState::Nominal
+        );
+        assert_eq!(
+            parse_macos_thermal_pressure(Some("45"), Some("CPU_Speed_Limit = 72")),
+            ThermalThrottleState::Serious
+        );
+        assert_eq!(
+            parse_macos_thermal_pressure(None, Some("Thermal level: Critical")),
+            ThermalThrottleState::Critical
+        );
+
+        let ioreg_fans = "\
++-o Fan #0  <class IORegistryEntry>\n\
+    \"FanLabel\" = \"Left Fan\"\n\
+    \"ActualSpeed\" = 2150\n\
+    \"MinSpeed\" = 1200\n\
+    \"MaxSpeed\" = 5200\n\
+    \"TargetSpeed\" = 2200\n\
+";
+        let parsed_fans = parse_macos_ioreg_fans(ioreg_fans);
+        assert_eq!(parsed_fans.len(), 1);
+        assert_eq!(parsed_fans[0].label, "Left Fan");
+        assert_eq!(parsed_fans[0].rpm, 2150);
+        assert_eq!(parsed_fans[0].max_rpm, Some(5200));
+
+        assert!(detect_macos_fanless_hint(Some("Mac14,2"), None, &[]));
+        assert!(detect_macos_fanless_hint(
+            Some("MacBookPro18,1"),
+            Some(0),
+            &[]
+        ));
+        assert!(!detect_macos_fanless_hint(
+            Some("MacBookPro18,1"),
+            Some(2),
+            &parsed_fans
+        ));
+
+        // Intel `fpe2` (2000.0 RPM => 8000 => 0x1F40) and Apple Silicon `flt ` LE f32.
+        assert_eq!(
+            decode_smc_numeric_bytes(*b"fpe2", &[0x1F, 0x40]),
+            Some(2000.0)
+        );
+        assert_eq!(
+            decode_smc_numeric_bytes(*b"flt ", &1850.5f32.to_le_bytes()),
+            Some(1850.5)
+        );
+    }
+
+    #[test]
+    fn wave5a_windows_cim_fan_thermal_zone_and_legacy_snapshot_serde() {
+        let fans_json = r#"[{"Name":"CPU Cooling Fan","DesiredSpeed":1950,"VariableSpeed":true},{"Name":"Empty","DesiredSpeed":0}]"#;
+        let fans = parse_windows_fan_cim_json(fans_json);
+        assert_eq!(fans.len(), 1);
+        assert_eq!(fans[0].label, "CPU Cooling Fan");
+        assert_eq!(fans[0].rpm, 1950);
+
+        let zones_json = r#"{"InstanceName":"ACPI\\ThermalZone\\TZ00_0","CurrentTemperature":3232,"CriticalTripPoint":3782}"#;
+        let (readings, state) = parse_windows_thermal_zone_json(zones_json);
+        assert_eq!(readings.len(), 1);
+        assert!((readings[0].celsius - 50.05).abs() < 0.1);
+        assert_eq!(state, ThermalThrottleState::Nominal);
+
+        let hot_json =
+            r#"[{"InstanceName":"TZ01","CurrentTemperature":3770,"CriticalTripPoint":3782}]"#;
+        let (_, hot_state) = parse_windows_thermal_zone_json(hot_json);
+        assert_eq!(hot_state, ThermalThrottleState::Critical);
+
+        let legacy_deep = r#"{
+            "captured_at": "2026-01-01T00:00:00Z",
+            "platform": "linux",
+            "apple_silicon": null,
+            "linux_psi": null,
+            "gpus": [{"card": "card0", "vendor": "AMD", "busy_percent": 12.0, "vram_used_bytes": null, "vram_total_bytes": null, "temp_celsius": 45.0}],
+            "process_gpu_usage": [],
+            "notes": []
+        }"#;
+        let decoded: DeepSensorsSnapshot = serde_json::from_str(legacy_deep).expect("legacy deep");
+        assert!(decoded.fans.is_empty());
+        assert_eq!(decoded.thermal_throttle, ThermalThrottleState::Unknown);
+        assert!(!decoded.fanless_hint);
+        assert_eq!(decoded.gpus[0].fan_rpm, None);
+        assert_eq!(decoded.gpus[0].core_clock_mhz, None);
     }
 }

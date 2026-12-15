@@ -3179,7 +3179,10 @@ gui.monitor.per_core	单核心利用率
 gui.monitor.sort_cpu	排序：CPU
 gui.monitor.sort_ram	排序：RAM
 gui.monitor.sort_disk	排序：磁盘写入
+gui.monitor.sort_energy	排序：能耗
+gui.monitor.sort_network	排序：网络
 gui.monitor.sort_pid	排序：PID
+gui.monitor.sort_name	排序：名称
 gui.monitor.col_pid	PID
 gui.monitor.col_cpu	CPU %
 gui.monitor.col_ram	RAM

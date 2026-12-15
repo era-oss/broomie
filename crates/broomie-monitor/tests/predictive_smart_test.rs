@@ -44,11 +44,14 @@ fn healthy_snapshot() -> ResourceSnapshot {
             mem_bytes: 64 * 1024 * 1024,
             disk_write_bytes_per_sec: 0.0,
             energy_impact_score: None,
+            ..Default::default()
         }],
         process_energy: Vec::new(),
         cpu_temp_celsius: Some(48.0),
         gpu_temp_celsius: None,
         gpu_usage_percent: None,
+        memory_composition: None,
+        cpu_core_clusters: Vec::new(),
     }
 }
 

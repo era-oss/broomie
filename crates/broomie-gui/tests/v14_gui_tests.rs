@@ -619,6 +619,7 @@ mod rune_ui_tests {
                 mem_bytes: 1_024_000_000,
                 disk_write_bytes_per_sec: 0.0,
                 energy_impact_score: Some(44.2),
+                ..Default::default()
             }],
             cpu_temp_celsius: Some(55.0),
             gpu_temp_celsius: None,
@@ -633,6 +634,8 @@ mod rune_ui_tests {
                 gpu_busy_percent: None,
                 impact_tier: EnergyImpactTier::High,
             }],
+            memory_composition: None,
+            cpu_core_clusters: Vec::new(),
         });
         state.ecmp_report = Some(Box::new(EcmpTracerouteReport {
             target: "1.1.1.1".to_string(),

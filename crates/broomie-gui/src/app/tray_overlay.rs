@@ -210,15 +210,22 @@ impl Default for TrayPopoverSnapshot {
 pub(crate) fn extract_fan_rpm(gui: &GuiState) -> Option<u32> {
     gui.fan_rpm.or_else(|| {
         gui.deep_sensors.as_ref().and_then(|ds| {
-            ds.notes.iter().find_map(|note| {
-                let lower = note.to_ascii_lowercase();
-                let rpm_idx = lower.find("rpm")?;
-                let before = note[..rpm_idx].trim_end();
-                before
-                    .rsplit(|c: char| !c.is_ascii_digit())
-                    .find(|s| !s.is_empty())
-                    .and_then(|digits| digits.parse::<u32>().ok())
-            })
+            ds.fans
+                .iter()
+                .filter(|f| f.rpm > 0)
+                .map(|f| f.rpm)
+                .max()
+                .or_else(|| {
+                    ds.notes.iter().find_map(|note| {
+                        let lower = note.to_ascii_lowercase();
+                        let rpm_idx = lower.find("rpm")?;
+                        let before = note[..rpm_idx].trim_end();
+                        before
+                            .rsplit(|c: char| !c.is_ascii_digit())
+                            .find(|s| !s.is_empty())
+                            .and_then(|digits| digits.parse::<u32>().ok())
+                    })
+                })
         })
     })
 }
