@@ -763,6 +763,7 @@ impl DaemonServer {
             drop(handle.await);
         }
         state.backend.shutdown_process_write_batcher();
+        drop(tokio::task::spawn_blocking(crate::safety::flush_pending_staging_drains).await);
         Ok(())
     }
 }
@@ -1586,6 +1587,8 @@ async fn handle_client_connection(
                 let req_state = Arc::clone(&state);
                 let req_out = out_tx.clone();
                 let req_map = Arc::clone(&in_flight);
+                let interactive_staging =
+                    matches!(client_kind, super::ClientKind::Gui | super::ClientKind::Tui);
                 let cmd_feature = cmd.feature_context().1;
                 let req_span = tracing::info_span!("daemon_req", req_id, cmd = cmd_feature);
 
@@ -1606,6 +1609,7 @@ async fn handle_client_connection(
                             &req_state,
                             req_id,
                             *cmd,
+                            interactive_staging,
                             req_out.clone(),
                             req_cancel,
                         )
@@ -1970,6 +1974,7 @@ async fn execute_command_on_server(
     state: &ServerState,
     req_id: u64,
     cmd: CoreCommand,
+    interactive_staging: bool,
     out_tx: mpsc::Sender<ServerFrame>,
     cancel: CancellationToken,
 ) -> Result<(), BroomieError> {
@@ -2071,7 +2076,20 @@ async fn execute_command_on_server(
                 }
             });
 
-            let res = state.backend.execute(other, ev_tx, cancel).await;
+            let res = if interactive_staging
+                && let CoreCommand::CleanItems {
+                    items,
+                    mode,
+                    allow_active,
+                } = other
+            {
+                state
+                    .backend
+                    .cmd_clean_items_with_staging(items, mode, allow_active, true, ev_tx, cancel)
+                    .await
+            } else {
+                state.backend.execute(other, ev_tx, cancel).await
+            };
             drop(fwd_handle.await);
             if res.is_ok() && notify_loops {
                 state.state_notify.notify_waiters();

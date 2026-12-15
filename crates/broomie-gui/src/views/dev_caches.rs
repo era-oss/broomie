@@ -33,7 +33,7 @@ use crate::components::filter_bar::{
 use crate::components::inspector::{
     HubTabItem, InteractiveRow, MetricTileSize, StickyActionDock, active_pids_badge,
     apply_card_surface, bento_card_hero, callout_banner, copyable_command_box_localized,
-    deletion_mode_pills_compact_keyed, hub_tabs_bar_with_badges, kv_row, metric_tile_v2,
+    dev_deletion_mode_pills_compact_keyed, hub_tabs_bar_with_badges, kv_row, metric_tile_v2,
     neutral_badge, risk_badge, section_card, status_pill,
 };
 use crate::components::skeleton::skeleton_table_rows;
@@ -1215,12 +1215,11 @@ fn render_dev_caches_tab<S: GuiHost>(
             .reduced_motion(reduced_motion)
             .build(k),
         )
-        .center(deletion_mode_pills_compact_keyed(
+        .center(dev_deletion_mode_pills_compact_keyed(
             theme,
             lang,
             "dev-deletion-mode-bar",
-            state.dev_deletion_mode,
-            false,
+            state.effective_dev_cache_deletion_mode(),
             state.ui_mode.is_power(),
             dispatch,
         ))
@@ -1381,12 +1380,11 @@ fn render_ai_models_tab<S: GuiHost>(
                 ],
             ),
         ))
-        .center(deletion_mode_pills_compact_keyed(
+        .center(dev_deletion_mode_pills_compact_keyed(
             theme,
             lang,
             "dev-deletion-mode-bar",
-            state.dev_deletion_mode,
-            false,
+            state.effective_dev_cache_deletion_mode(),
             state.ui_mode.is_power(),
             dispatch,
         ))
@@ -1964,12 +1962,11 @@ fn render_agent_storage_tab<S: GuiHost>(
             .reduced_motion(reduced_motion)
             .build(k),
         )
-        .center(deletion_mode_pills_compact_keyed(
+        .center(dev_deletion_mode_pills_compact_keyed(
             theme,
             lang,
             "dev-deletion-mode-bar",
-            state.dev_deletion_mode,
-            false,
+            state.effective_dev_cache_deletion_mode(),
             state.ui_mode.is_power(),
             dispatch,
         ))

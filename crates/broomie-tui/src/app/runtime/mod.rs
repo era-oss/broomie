@@ -1892,6 +1892,13 @@ pub async fn run_tui_with_language(
     }
     guard.restore();
     drop(clipboard_worker);
+    drop(
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::task::spawn_blocking(broomie_core::flush_pending_staging_drains),
+        )
+        .await,
+    );
     if let Some(applied) = state.pending_restart_after_update.take() {
         execute_tui_post_quit_restart(&backend, &applied).await?;
     }

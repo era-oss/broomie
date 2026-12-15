@@ -160,7 +160,10 @@ pub(super) fn reconcile_standard_mode_invariants(gui: &mut GuiState) -> Option<&
     if gui.deletion_mode == DeletionMode::Shred {
         gui.deletion_mode = DeletionMode::Trash;
     }
-    if gui.dev_deletion_mode == DeletionMode::Shred {
+    if matches!(
+        gui.dev_deletion_mode,
+        DeletionMode::Shred | DeletionMode::Trash
+    ) {
         gui.dev_deletion_mode = DeletionMode::Permanent;
     }
     if gui.git_worktree_deletion_mode == DeletionMode::Shred {

@@ -48,8 +48,9 @@ pub async fn run_dev_subcommand(
         DevSubcommand::AgentStorage {
             clean,
             dry_run,
+            trash,
             yes,
-        } => run_dev_agent_storage(clean, dry_run, yes, json, backend, confirm, out).await,
+        } => run_dev_agent_storage(clean, dry_run, trash, yes, json, backend, confirm, out).await,
         DevSubcommand::Git {
             root,
             optimize,
@@ -476,9 +477,11 @@ pub(crate) fn write_ai_models_human(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_dev_agent_storage(
     clean: bool,
     dry_run: bool,
+    trash: bool,
     yes: bool,
     json: bool,
     backend: &Arc<dyn CoreBackend>,
@@ -511,8 +514,10 @@ async fn run_dev_agent_storage(
 
     let mode = if dry_run {
         DeletionMode::DryRun
-    } else {
+    } else if trash {
         DeletionMode::Trash
+    } else {
+        DeletionMode::Permanent
     };
     let items = agent_storage_to_clean_items(&report);
 

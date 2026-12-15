@@ -7,8 +7,8 @@ Broomie áp dụng cơ chế bảo vệ đóng khi gặp lỗi (**fail-closed**)
 ## 1. Các Chế độ Xóa & Sinh Kịch bản Có thể Kiểm toán
 
 - **`DryRun` & `--emit-script <ĐƯỜNG_DẪN>`**: Liệt kê đối tượng và tính toán dung lượng thu hồi mà không làm thay đổi hệ thống tệp. Tùy chọn `--emit-script` xuất kịch bản `.sh` (POSIX) hoặc `.ps1` (PowerShell) đã thoát ký tự đặc biệt an toàn để người dùng kiểm tra thủ công trước khi tự chạy.
-- **`Trash` (Mặc định)**: Di chuyển tệp và thư mục vào Thùng rác hệ điều hành qua crate `trash`, cho phép hoàn tác dễ dàng.
-- **`Permanent` (`--permanent`)**: Xóa trực tiếp sau khi có xác nhận rõ ràng (và tự động đặt lại về `Trash` sau khi thực thi trên GUI).
+- **`Trash` (Mặc định cho dữ liệu người dùng & bộ đệm chung)**: Di chuyển tệp và thư mục vào Thùng rác hệ điều hành qua crate `trash`, cho phép hoàn tác dễ dàng (luôn giữ cho `Cleaner`, `Disk`, `Apps` và `Git Worktrees`).
+- **`Permanent` (`--permanent`, mặc định cho cache build/dev tái tạo được)**: Xóa trực tiếp qua `SafetyGuard`; là mặc định cho cache dev/build có thể tái tạo (`DevCaches`, `AiModels`, `AgentStorage`, `broomie dev`, `broomie dev agent-storage`, `broomie clean --profile dev`, và hồ sơ `weekly-dev`, kèm `--trash` tùy chọn trên CLI), và bật theo xác nhận cho các mục thông thường.
 - **`Shred` (`--shred`)**: Ghi đè tệp thông thường trước khi xóa vĩnh viễn đối với các mục riêng tư nhạy cảm (đi kèm cảnh báo wear-leveling trên SSD/CoW).
 
 ---
@@ -20,8 +20,8 @@ Broomie áp dụng cơ chế bảo vệ đóng khi gặp lỗi (**fail-closed**)
    - Bên trong thư mục gốc cache tạm thời đã xác thực, chỉ cho phép `.git`/`.env*` ở đúng vị trí phụ thuộc/cache đã biết (ví dụ `.build/checkouts/.../.git`, `.cargo/git/checkouts/.../.git`, `node_modules`, `Pods`, `.nx/cache/<entry>`), nhưng vẫn từ chối tuyệt đối mọi symlink mang tên `.git`/`.env*` hoặc trỏ thoát ra ngoài.
 2. **Xác nhận Rổ thu thập (`Collector Basket`) & Sàn An toàn Không thể Vượt qua**:
    - Quét trước `.git`/`.env*` lồng nhau (`InspectCollectorBasketRisks`) và buộc xác nhận riêng ngay cả ở chế độ `Trash`. Các đường dẫn hệ điều hành, `$HOME`, `.ssh`/`.gnupg`/`.aws`, điểm gắn kết đang hoạt động và symlink thoát ra ngoài không bao giờ được phép vượt qua kể cả khi bật `allow_nested_project_markers`.
-3. **Chống Thoát qua Symlink & Xác thực Đệ quy Trước khi Xóa**:
-   - Gọi `symlink_metadata()` trước khi chạm vào mục tiêu; kiểm tra toàn bộ cây con trước khi thực hiện batch Trash/Permanent/Shred; dùng `fstatat`/`openat(..., O_NOFOLLOW | O_CLOEXEC)` không vượt ranh giới thiết bị `st_dev`.
+3. **Chống Thoát qua Symlink, Xác thực Song song Có giới hạn & Dọn Staging Nguyên tử**:
+   - Gọi `symlink_metadata()` trước khi chạm vào mục tiêu; kiểm tra toàn bộ cây con trước khi thực hiện batch Trash/Permanent/Shred qua nhóm luồng có giới hạn: trên Unix dùng `openat(..., O_NOFOLLOW | O_CLOEXEC)` + `fstat` (`dev`/`ino`) không vượt ranh giới `st_dev`; trên Windows kiểm tra `FILE_ATTRIBUTE_REPARSE_POINT`/khối lượng gốc và xóa bằng `CreateFileW(FILE_FLAG_OPEN_REPARSE_POINT | DELETE)` + `FileDispositionInfoEx`. Trong phiên GUI/TUI ở chế độ `Permanent`, thư mục đã xác thực có thể được đổi tên nguyên tử sang `<state_dir>/.broomie-staging-<pid>/` cùng hệ thống tệp để dọn nền song song (CLI/CI/khác FS `EXDEV`/thiếu dung lượng tự động rơi về xóa song song đồng bộ, và thư mục mồ côi chỉ được quét dọn qua `SafetyGuard` khi khởi động ở chế độ ghi).
 4. **Bảo vệ Tiến trình Đang chạy, SQLite WAL, `whitelist` & Dịch vụ Hệ thống**:
    - Kiểm tra tiến trình 3 trạng thái (`ProcessInspector`, đóng khi kết quả không chắc chắn `ProcessProbeInconclusive`), kiểm tra tệp `-wal`/`-shm` trong cửa sổ 5 giây (`SqliteWalActive`), nạp danh sách loại trừ từ `paths.config_dir.join("whitelist")` qua `StandardPaths`, và bảo vệ `WorkingDirectory` của dịch vụ đang hoạt động cùng thư mục đồng bộ đám mây.
 5. **Nhật ký Kiểm toán SQLite (`SCHEMA_V11`) & `operations.log` Nối thêm**:

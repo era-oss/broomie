@@ -1476,29 +1476,34 @@ impl SafetyGuard {
 
         let fallback_res = match mode {
             DeletionMode::Trash => self
-                .safe_trash_target_with_policy(
+                .safe_trash_target_with_policy_inner(
                     &item.path,
                     item.allowed_root.as_deref(),
                     policy,
                     active_swaps,
+                    true,
                 )
                 .map(|()| "Trashed".to_string()),
             DeletionMode::Permanent => self
-                .safe_remove_target_with_policy(
+                .safe_remove_target_with_policy_inner(
                     &item.path,
                     item.allowed_root.as_deref(),
                     false,
                     policy,
                     active_swaps,
+                    true,
+                    StagingPolicy::SyncOnly,
                 )
                 .map(|()| "Deleted".to_string()),
             DeletionMode::Shred => self
-                .safe_remove_target_with_policy(
+                .safe_remove_target_with_policy_inner(
                     &item.path,
                     item.allowed_root.as_deref(),
                     true,
                     policy,
                     active_swaps,
+                    true,
+                    StagingPolicy::SyncOnly,
                 )
                 .map(|()| "Deleted".to_string()),
             DeletionMode::DryRun => unreachable!("DryRun returns before executing CleanMethod"),
@@ -1731,32 +1736,32 @@ pub(super) fn terminate_child(child: &mut std::process::Child) {
 type CachedProcessSnapshot = (Vec<ProcessInfo>, HashSet<u32>);
 
 pub(super) struct BatchProcessSnapshot {
-    snapshot: Option<Result<CachedProcessSnapshot, String>>,
+    snapshot: std::sync::OnceLock<Result<CachedProcessSnapshot, String>>,
 }
 
 impl BatchProcessSnapshot {
     pub(super) fn new() -> Self {
-        Self { snapshot: None }
+        Self {
+            snapshot: std::sync::OnceLock::new(),
+        }
     }
 
     pub(super) fn get_or_probe_procs(
-        &mut self,
+        &self,
         inspector: &dyn ProcessInspector,
     ) -> Result<(&[ProcessInfo], &HashSet<u32>), &str> {
-        if self.snapshot.is_none() {
-            let probed = inspector
+        let res = self.snapshot.get_or_init(|| {
+            inspector
                 .list_processes_light()
                 .map(|procs| {
                     let pids: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
                     (procs, pids)
                 })
-                .map_err(|err| err.to_string());
-            self.snapshot = Some(probed);
-        }
-        match self.snapshot.as_ref() {
-            Some(Ok((procs, pids))) => Ok((procs.as_slice(), pids)),
-            Some(Err(reason)) => Err(reason.as_str()),
-            None => unreachable!("initialized above"),
+                .map_err(|err| err.to_string())
+        });
+        match res {
+            Ok((procs, pids)) => Ok((procs.as_slice(), pids)),
+            Err(reason) => Err(reason.as_str()),
         }
     }
 }

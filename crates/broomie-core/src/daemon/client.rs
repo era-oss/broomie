@@ -3717,11 +3717,14 @@ async fn connect_or_fallback_impl(
     client_kind: ClientKind,
     allow_gui_daemon: bool,
 ) -> Result<Arc<dyn CoreBackend>, BroomieError> {
+    let allow_async_staging = matches!(client_kind, ClientKind::Gui | ClientKind::Tui);
     if standalone
         || env_flag_enabled(BROOMIE_NO_DAEMON_ENV)
         || env_flag_enabled(BROOMIE_DAEMON_CHILD_ENV)
     {
-        return Ok(Arc::new(RealCoreBackend::new()?));
+        return Ok(Arc::new(
+            RealCoreBackend::new()?.with_async_staging(allow_async_staging),
+        ));
     }
 
     let paths = StandardPaths::resolve()?;
@@ -3737,7 +3740,9 @@ async fn connect_or_fallback_impl(
                 %err,
                 "failed to resolve daemon endpoint; falling back to standalone backend"
             );
-            return Ok(Arc::new(RealCoreBackend::new_with_paths(paths)?));
+            return Ok(Arc::new(
+                RealCoreBackend::new_with_paths(paths)?.with_async_staging(allow_async_staging),
+            ));
         }
     };
 
@@ -3799,7 +3804,9 @@ async fn connect_or_fallback_impl(
                     "daemon unavailable; falling back to local standalone backend"
                 );
             }
-            Ok(Arc::new(RealCoreBackend::new_with_paths(paths)?))
+            Ok(Arc::new(
+                RealCoreBackend::new_with_paths(paths)?.with_async_staging(allow_async_staging),
+            ))
         }
     }
 }
@@ -3815,13 +3822,12 @@ pub async fn connect_or_fallback_with_paths(
 ) -> Result<Arc<dyn CoreBackend>, BroomieError> {
     let profile = PlatformProfile::detect();
     let cfg = BroomieConfig::load_or_default(&paths)?;
+    let allow_async_staging = matches!(client_kind, ClientKind::Gui | ClientKind::Tui);
     let make_local = || -> Result<Arc<dyn CoreBackend>, BroomieError> {
-        Ok(Arc::new(RealCoreBackend::with_context(
-            profile.clone(),
-            paths.clone(),
-            cfg.clone(),
-            None,
-        )?))
+        Ok(Arc::new(
+            RealCoreBackend::with_context(profile.clone(), paths.clone(), cfg.clone(), None)?
+                .with_async_staging(allow_async_staging),
+        ))
     };
 
     if standalone || no_daemon_env {

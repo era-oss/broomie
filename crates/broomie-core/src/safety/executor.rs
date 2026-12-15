@@ -85,6 +85,33 @@ impl SafetyGuard {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_clean_with_progress_and_staging(
+        &self,
+        items: &[CleanItem],
+        mode: DeletionMode,
+        allow_active: bool,
+        inspector: &dyn ProcessInspector,
+        storage: Option<&StorageDb>,
+        cancel: &CancellationToken,
+        progress_cb: Option<&dyn Fn(usize, usize, u64)>,
+        snapshot_ref_json: Option<&str>,
+        staging: StagingPolicy,
+    ) -> Result<CleanSummary, BroomieError> {
+        self.execute_clean_with_session_snapshot_and_staging(
+            items,
+            mode,
+            allow_active,
+            inspector,
+            storage,
+            cancel,
+            progress_cb,
+            snapshot_ref_json,
+            None,
+            staging,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn execute_clean_with_progress_and_snapshot(
         &self,
         items: &[CleanItem],
@@ -122,6 +149,34 @@ impl SafetyGuard {
         snapshot_ref_json: Option<&str>,
         session_id_override: Option<&str>,
     ) -> Result<CleanSummary, BroomieError> {
+        self.execute_clean_with_session_snapshot_and_staging(
+            items,
+            mode,
+            allow_active,
+            inspector,
+            storage,
+            cancel,
+            progress_cb,
+            snapshot_ref_json,
+            session_id_override,
+            StagingPolicy::SyncOnly,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_clean_with_session_snapshot_and_staging(
+        &self,
+        items: &[CleanItem],
+        mode: DeletionMode,
+        allow_active: bool,
+        inspector: &dyn ProcessInspector,
+        storage: Option<&StorageDb>,
+        cancel: &CancellationToken,
+        progress_cb: Option<&dyn Fn(usize, usize, u64)>,
+        snapshot_ref_json: Option<&str>,
+        session_id_override: Option<&str>,
+        staging: StagingPolicy,
+    ) -> Result<CleanSummary, BroomieError> {
         if cancel.is_cancelled() {
             return Err(BroomieError::Cancelled);
         }
@@ -131,48 +186,27 @@ impl SafetyGuard {
             batch.set_session_id(session_id.to_string());
         }
         batch.set_snapshot_ref_json(snapshot_ref_json.map(str::to_string));
-        let mut proc_snapshot = BatchProcessSnapshot::new();
+        let proc_snapshot = BatchProcessSnapshot::new();
         let active_swaps = load_active_linux_swapfiles();
         let mut first_safety_violation: Option<SafetyError> = None;
-        let total = items.len();
 
-        for (idx, item) in items.iter().enumerate() {
-            if cancel.is_cancelled() {
-                drop(batch.flush_audits(storage));
-                return Err(BroomieError::Cancelled);
-            }
-
-            if item.requires_elevation.is_some() && self.privilege == PrivilegeLevel::User {
-                let err_msg = "Requires elevation".to_string();
-                batch.push_audit(item, mode, "Skipped", Some(err_msg.clone()));
-                batch.push_skipped(item, err_msg);
-                if let Some(cb) = progress_cb {
-                    cb(idx + 1, total, batch.freed_bytes);
-                }
-                continue;
-            }
-
-            let policy = self.descendant_policy_for_automated_root(&item.path);
-            if let Err(err) = self.execute_normal_item_with_policy(
-                item,
-                mode,
-                allow_active,
-                inspector,
-                &mut proc_snapshot,
-                cancel,
-                policy,
-                false,
-                &active_swaps,
-                &mut batch,
-                &mut first_safety_violation,
-            ) {
-                drop(batch.flush_audits(storage));
-                return Err(err);
-            }
-
-            if let Some(cb) = progress_cb {
-                cb(idx + 1, total, batch.freed_bytes);
-            }
+        if let Err(err) = self.execute_normal_items_parallel(
+            items,
+            mode,
+            allow_active,
+            inspector,
+            &proc_snapshot,
+            cancel,
+            None,
+            false,
+            staging,
+            &active_swaps,
+            progress_cb,
+            &mut batch,
+            &mut first_safety_violation,
+        ) {
+            drop(batch.flush_audits(storage));
+            return Err(err);
         }
 
         finalize_clean_batch(batch, first_safety_violation, storage)
@@ -209,37 +243,27 @@ impl SafetyGuard {
 
         let clean_items: Vec<CleanItem> = items.iter().map(clean_item_from_basket_item).collect();
         let mut batch = CleanBatchAcc::new(clean_items.len(), mode, &self.paths.state_dir);
-        let mut proc_snapshot = BatchProcessSnapshot::new();
+        let proc_snapshot = BatchProcessSnapshot::new();
         let active_swaps = load_active_linux_swapfiles();
         let mut first_safety_violation: Option<SafetyError> = None;
-        let total = clean_items.len();
 
-        for (idx, item) in clean_items.iter().enumerate() {
-            if cancel.is_cancelled() {
-                drop(batch.flush_audits(storage));
-                return Err(BroomieError::Cancelled);
-            }
-
-            if let Err(err) = self.execute_normal_item_with_policy(
-                item,
-                mode,
-                false,
-                inspector,
-                &mut proc_snapshot,
-                cancel,
-                policy,
-                true,
-                &active_swaps,
-                &mut batch,
-                &mut first_safety_violation,
-            ) {
-                drop(batch.flush_audits(storage));
-                return Err(err);
-            }
-
-            if let Some(cb) = progress_cb {
-                cb(idx + 1, total, batch.freed_bytes);
-            }
+        if let Err(err) = self.execute_normal_items_parallel(
+            &clean_items,
+            mode,
+            false,
+            inspector,
+            &proc_snapshot,
+            cancel,
+            Some(policy),
+            true,
+            StagingPolicy::SyncOnly,
+            &active_swaps,
+            progress_cb,
+            &mut batch,
+            &mut first_safety_violation,
+        ) {
+            drop(batch.flush_audits(storage));
+            return Err(err);
         }
 
         finalize_clean_batch(batch, first_safety_violation, storage)
@@ -451,9 +475,34 @@ impl SafetyGuard {
 
         let mut batch = CleanBatchAcc::new(items.len(), mode, &self.paths.state_dir);
         batch.set_snapshot_ref_json(effective_snapshot_json);
-        let mut proc_snapshot = BatchProcessSnapshot::new();
+        let proc_snapshot = BatchProcessSnapshot::new();
         let mut first_safety_violation: Option<SafetyError> = None;
         let total = items.len();
+
+        if !has_elevated_items {
+            let active_swaps = load_active_linux_swapfiles();
+            if let Err(err) = self.execute_normal_items_parallel(
+                items,
+                mode,
+                allow_active,
+                inspector,
+                &proc_snapshot,
+                cancel,
+                None,
+                false,
+                StagingPolicy::SyncOnly,
+                &active_swaps,
+                progress_cb,
+                &mut batch,
+                &mut first_safety_violation,
+            ) {
+                drop(batch.flush_audits(storage));
+                return Err(err);
+            }
+            return finalize_clean_batch(batch, first_safety_violation, storage);
+        }
+
+        let _whitelist_scope = self.whitelist_scope();
 
         for (idx, item) in items.iter().enumerate() {
             if cancel.is_cancelled() {
@@ -465,7 +514,7 @@ impl SafetyGuard {
                 && self.privilege == PrivilegeLevel::User
             {
                 if let Some(err_msg) =
-                    self.active_skip_reason(item, inspector, allow_active, &mut proc_snapshot)
+                    self.active_skip_reason(item, inspector, allow_active, &proc_snapshot)
                 {
                     batch.push_audit(item, mode, "Skipped", Some(err_msg.clone()));
                     batch.push_skipped(item, err_msg);
@@ -745,7 +794,7 @@ impl SafetyGuard {
                 mode,
                 allow_active,
                 inspector,
-                &mut proc_snapshot,
+                &proc_snapshot,
                 cancel,
                 &mut batch,
                 &mut first_safety_violation,
@@ -763,13 +812,208 @@ impl SafetyGuard {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn execute_normal_items_parallel(
+        &self,
+        items: &[CleanItem],
+        mode: DeletionMode,
+        allow_active: bool,
+        inspector: &dyn ProcessInspector,
+        proc_snapshot: &BatchProcessSnapshot,
+        cancel: &CancellationToken,
+        explicit_policy: Option<DescendantExemptionPolicy>,
+        enforce_basket_hard_floor: bool,
+        staging: StagingPolicy,
+        active_swaps: &HashSet<PathBuf>,
+        progress_cb: Option<&dyn Fn(usize, usize, u64)>,
+        batch: &mut CleanBatchAcc,
+        first_safety_violation: &mut Option<SafetyError>,
+    ) -> Result<(), BroomieError> {
+        use rayon::prelude::*;
+
+        let whitelist_arc = self.whitelist_snapshot_arc();
+        let _root_wl = self.whitelist_scope_with_arc(std::sync::Arc::clone(&whitelist_arc));
+        let total = items.len();
+
+        let can_parallel = items.len() >= 2
+            && !IN_SAFETY_CLEAN_POOL.with(|c| c.get())
+            && shared_safety_clean_pool().is_some();
+
+        if !can_parallel {
+            for (idx, item) in items.iter().enumerate() {
+                if cancel.is_cancelled() {
+                    return Err(BroomieError::Cancelled);
+                }
+                if explicit_policy.is_none()
+                    && item.requires_elevation.is_some()
+                    && self.privilege == PrivilegeLevel::User
+                {
+                    let err_msg = "Requires elevation".to_string();
+                    batch.push_audit(item, mode, "Skipped", Some(err_msg.clone()));
+                    batch.push_skipped(item, err_msg);
+                    if let Some(cb) = progress_cb {
+                        cb(idx + 1, total, batch.freed_bytes);
+                    }
+                    continue;
+                }
+                let policy = explicit_policy
+                    .unwrap_or_else(|| self.descendant_policy_for_automated_root(&item.path));
+                let item_staging = if mode == DeletionMode::Permanent {
+                    match staging {
+                        StagingPolicy::AsyncIfEligible { .. } => StagingPolicy::AsyncIfEligible {
+                            item_bytes_hint: item.size_bytes,
+                        },
+                        StagingPolicy::SyncOnly => StagingPolicy::SyncOnly,
+                    }
+                } else {
+                    StagingPolicy::SyncOnly
+                };
+                self.execute_normal_item_with_policy(
+                    item,
+                    mode,
+                    allow_active,
+                    inspector,
+                    proc_snapshot,
+                    cancel,
+                    policy,
+                    enforce_basket_hard_floor,
+                    item_staging,
+                    None,
+                    active_swaps,
+                    batch,
+                    first_safety_violation,
+                )?;
+                if let Some(cb) = progress_cb {
+                    cb(idx + 1, total, batch.freed_bytes);
+                }
+            }
+            return Ok(());
+        }
+
+        let cli_lock = std::sync::Mutex::new(());
+        let run_one =
+            |item: &CleanItem| -> Result<(CleanBatchAcc, Option<SafetyError>), BroomieError> {
+                if cancel.is_cancelled() {
+                    return Err(BroomieError::Cancelled);
+                }
+                let _wl = self.whitelist_scope_with_arc(std::sync::Arc::clone(&whitelist_arc));
+                let mut slot_batch = CleanBatchAcc {
+                    session_id: batch.session_id.clone(),
+                    mode: batch.mode,
+                    operations_log_path: batch.operations_log_path.clone(),
+                    freed_bytes: 0,
+                    succeeded_count: 0,
+                    failed_count: 0,
+                    skipped_count: 0,
+                    outcomes: Vec::with_capacity(1),
+                    pending_audits: Vec::with_capacity(1),
+                    snapshot_ref_json: batch.snapshot_ref_json.clone(),
+                };
+                if explicit_policy.is_none()
+                    && item.requires_elevation.is_some()
+                    && self.privilege == PrivilegeLevel::User
+                {
+                    let err_msg = "Requires elevation".to_string();
+                    slot_batch.push_audit(item, mode, "Skipped", Some(err_msg.clone()));
+                    slot_batch.push_skipped(item, err_msg);
+                    return Ok((slot_batch, None));
+                }
+                let policy = explicit_policy
+                    .unwrap_or_else(|| self.descendant_policy_for_automated_root(&item.path));
+                let item_staging = if mode == DeletionMode::Permanent {
+                    match staging {
+                        StagingPolicy::AsyncIfEligible { .. } => StagingPolicy::AsyncIfEligible {
+                            item_bytes_hint: item.size_bytes,
+                        },
+                        StagingPolicy::SyncOnly => StagingPolicy::SyncOnly,
+                    }
+                } else {
+                    StagingPolicy::SyncOnly
+                };
+                let mut slot_violation: Option<SafetyError> = None;
+                self.execute_normal_item_with_policy(
+                    item,
+                    mode,
+                    allow_active,
+                    inspector,
+                    proc_snapshot,
+                    cancel,
+                    policy,
+                    enforce_basket_hard_floor,
+                    item_staging,
+                    Some(&cli_lock),
+                    active_swaps,
+                    &mut slot_batch,
+                    &mut slot_violation,
+                )?;
+                Ok((slot_batch, slot_violation))
+            };
+
+        let mut slots: Vec<Result<(CleanBatchAcc, Option<SafetyError>), BroomieError>> = Vec::new();
+        if let Some(pool) = shared_safety_clean_pool() {
+            if let Some(cb) = progress_cb {
+                let (tx, rx) = std::sync::mpsc::channel::<u64>();
+                std::thread::scope(|thread_scope| {
+                    let slots_ref = &mut slots;
+                    let run_one_ref = &run_one;
+                    thread_scope.spawn(move || {
+                        let tx_worker = tx;
+                        let collected: Vec<_> = pool.install(|| {
+                            items
+                                .par_iter()
+                                .map(|item| {
+                                    let res = run_one_ref(item);
+                                    let delta_freed =
+                                        res.as_ref().map(|(slot, _)| slot.freed_bytes).unwrap_or(0);
+                                    let _ = tx_worker.send(delta_freed).ok();
+                                    res
+                                })
+                                .collect()
+                        });
+                        *slots_ref = collected;
+                    });
+                    let mut completed = 0usize;
+                    let mut freed_so_far = batch.freed_bytes;
+                    while let Ok(delta_freed) = rx.recv() {
+                        completed += 1;
+                        freed_so_far = freed_so_far.saturating_add(delta_freed);
+                        cb(completed, total, freed_so_far);
+                    }
+                });
+            } else {
+                slots = pool.install(|| items.par_iter().map(run_one).collect());
+            }
+        }
+
+        for slot_res in slots {
+            match slot_res {
+                Ok((slot, slot_violation)) => {
+                    batch.freed_bytes = batch.freed_bytes.saturating_add(slot.freed_bytes);
+                    batch.succeeded_count += slot.succeeded_count;
+                    batch.failed_count += slot.failed_count;
+                    batch.skipped_count += slot.skipped_count;
+                    batch.outcomes.extend(slot.outcomes);
+                    batch.pending_audits.extend(slot.pending_audits);
+                    if first_safety_violation.is_none()
+                        && let Some(err) = slot_violation
+                    {
+                        *first_safety_violation = Some(err);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn execute_normal_item(
         &self,
         item: &CleanItem,
         mode: DeletionMode,
         allow_active: bool,
         inspector: &dyn ProcessInspector,
-        proc_snapshot: &mut BatchProcessSnapshot,
+        proc_snapshot: &BatchProcessSnapshot,
         cancel: &CancellationToken,
         batch: &mut CleanBatchAcc,
         first_safety_violation: &mut Option<SafetyError>,
@@ -785,6 +1029,8 @@ impl SafetyGuard {
             cancel,
             policy,
             false,
+            StagingPolicy::SyncOnly,
+            None,
             &active_swaps,
             batch,
             first_safety_violation,
@@ -798,10 +1044,12 @@ impl SafetyGuard {
         mode: DeletionMode,
         allow_active: bool,
         inspector: &dyn ProcessInspector,
-        proc_snapshot: &mut BatchProcessSnapshot,
+        proc_snapshot: &BatchProcessSnapshot,
         cancel: &CancellationToken,
         policy: DescendantExemptionPolicy,
         enforce_basket_hard_floor: bool,
+        staging: StagingPolicy,
+        cli_lock: Option<&std::sync::Mutex<()>>,
         active_swaps: &HashSet<PathBuf>,
         batch: &mut CleanBatchAcc,
         first_safety_violation: &mut Option<SafetyError>,
@@ -973,29 +1221,36 @@ impl SafetyGuard {
             CleanMethod::FileDelete => {
                 let file_res = match mode {
                     DeletionMode::Trash => self
-                        .safe_trash_target_with_policy(
+                        .safe_trash_target_with_policy_inner(
                             &item.path,
                             item.allowed_root.as_deref(),
                             policy,
                             active_swaps,
+                            true,
                         )
                         .map(|()| ("Trashed".to_string(), reported_freed)),
                     DeletionMode::Permanent => self
-                        .safe_remove_target_with_policy(
+                        .safe_remove_target_with_policy_and_cancel(
                             &item.path,
                             item.allowed_root.as_deref(),
                             false,
                             policy,
                             active_swaps,
+                            true,
+                            staging,
+                            cancel,
                         )
                         .map(|()| ("Deleted".to_string(), reported_freed)),
                     DeletionMode::Shred => self
-                        .safe_remove_target_with_policy(
+                        .safe_remove_target_with_policy_and_cancel(
                             &item.path,
                             item.allowed_root.as_deref(),
                             true,
                             policy,
                             active_swaps,
+                            true,
+                            StagingPolicy::SyncOnly,
+                            cancel,
                         )
                         .map(|()| ("Deleted".to_string(), reported_freed)),
                     DeletionMode::DryRun => unreachable!("handled above"),
@@ -1036,6 +1291,8 @@ impl SafetyGuard {
             CleanMethod::CliCommand { program, args } => {
                 match validate_cli_command(self, item, program, args) {
                     Ok(()) => {
+                        let _cli_guard = cli_lock
+                            .map(|m| m.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
                         match execute_cli_command_measured(
                             program,
                             args,
@@ -1205,15 +1462,18 @@ impl SafetyGuard {
         Ok(())
     }
 
-    pub(super) fn safe_trash_target_with_policy(
+    pub(super) fn safe_trash_target_with_policy_inner(
         &self,
         target: &Path,
         allowed_root: Option<&Path>,
         policy: DescendantExemptionPolicy,
         active_swaps: &HashSet<PathBuf>,
+        skip_top_validation: bool,
     ) -> Result<(), SafetyError> {
         let _whitelist_scope = self.whitelist_scope();
-        self.validate_path_with_swaps(target, allowed_root, active_swaps)?;
+        if !skip_top_validation {
+            self.validate_path_with_swaps(target, allowed_root, active_swaps)?;
+        }
         let clean_target = normalize_leaf_target(target);
         let meta = std::fs::symlink_metadata(&clean_target).map_err(|source| SafetyError::Io {
             path: target.to_path_buf(),
@@ -1321,16 +1581,47 @@ impl SafetyGuard {
         }
     }
 
-    pub(super) fn safe_remove_target_with_policy(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn safe_remove_target_with_policy_inner(
         &self,
         target: &Path,
         allowed_root: Option<&Path>,
         shred: bool,
         policy: DescendantExemptionPolicy,
         active_swaps: &HashSet<PathBuf>,
+        skip_top_validation: bool,
+        staging: StagingPolicy,
     ) -> Result<(), SafetyError> {
-        let _whitelist_scope = self.whitelist_scope();
-        self.validate_path_with_swaps(target, allowed_root, active_swaps)?;
+        let cancel = CancellationToken::new();
+        self.safe_remove_target_with_policy_and_cancel(
+            target,
+            allowed_root,
+            shred,
+            policy,
+            active_swaps,
+            skip_top_validation,
+            staging,
+            &cancel,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn safe_remove_target_with_policy_and_cancel(
+        &self,
+        target: &Path,
+        allowed_root: Option<&Path>,
+        shred: bool,
+        policy: DescendantExemptionPolicy,
+        active_swaps: &HashSet<PathBuf>,
+        skip_top_validation: bool,
+        staging: StagingPolicy,
+        cancel: &CancellationToken,
+    ) -> Result<(), SafetyError> {
+        let whitelist_arc = self.whitelist_snapshot_arc();
+        let _whitelist_scope = self.whitelist_scope_with_arc(whitelist_arc);
+        if !skip_top_validation {
+            self.validate_path_with_swaps(target, allowed_root, active_swaps)?;
+        }
 
         #[cfg(unix)]
         {
@@ -1340,6 +1631,8 @@ impl SafetyGuard {
                 shred,
                 policy,
                 active_swaps,
+                staging,
+                cancel,
             )
         }
         #[cfg(not(unix))]
@@ -1350,11 +1643,14 @@ impl SafetyGuard {
                 shred,
                 policy,
                 active_swaps,
+                staging,
+                cancel,
             )
         }
     }
 
     #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
     fn safe_remove_target_unix_with_policy(
         &self,
         target: &Path,
@@ -1362,14 +1658,22 @@ impl SafetyGuard {
         shred: bool,
         policy: DescendantExemptionPolicy,
         active_swaps: &HashSet<PathBuf>,
+        staging: StagingPolicy,
+        cancel: &CancellationToken,
     ) -> Result<(), SafetyError> {
         use std::os::fd::AsFd;
         use std::os::unix::fs::MetadataExt;
 
-        use nix::dir::Dir;
-        use nix::fcntl::{AtFlags, OFlag, openat};
+        use nix::fcntl::{AtFlags, OFlag, open, openat};
         use nix::sys::stat::{Mode, SFlag, fstat, fstatat};
         use nix::unistd::{UnlinkatFlags, unlinkat};
+
+        if cancel.is_cancelled() {
+            return Err(SafetyError::Io {
+                path: target.to_path_buf(),
+                source: std::io::Error::from(std::io::ErrorKind::Interrupted),
+            });
+        }
 
         let Some(file_name) = target.file_name() else {
             return Err(SafetyError::InvalidPath {
@@ -1421,7 +1725,7 @@ impl SafetyGuard {
                 allowed_root: allowed_root.unwrap_or(parent_path).to_path_buf(),
             });
         }
-        let parent_dir = Dir::open(
+        let parent_dir = open(
             &canon_parent,
             OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
             Mode::empty(),
@@ -1481,9 +1785,31 @@ impl SafetyGuard {
             const RETRY_BACKOFF_MS: [u64; 4] = [10, 20, 40, 80];
             let open_flags =
                 OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+            let whitelist_arc = self.whitelist_snapshot_arc();
+            let walk = UnixDirWalkCtx {
+                policy,
+                cleanup_root: Some(&resolved_leaf),
+                active_swaps,
+                shred,
+                stat_readonly_leaves: false,
+                has_whitelist: !whitelist_arc.is_empty(),
+                may_match_roots: self.may_contain_protected_roots(&resolved_leaf, active_swaps),
+                cancel,
+                whitelist_arc,
+            };
+            let item_bytes_hint = match staging {
+                StagingPolicy::AsyncIfEligible { item_bytes_hint } => Some(item_bytes_hint),
+                StagingPolicy::SyncOnly => None,
+            };
             for attempt in 0..MAX_DIR_REMOVE_ATTEMPTS {
+                if cancel.is_cancelled() {
+                    return Err(SafetyError::Io {
+                        path: target.to_path_buf(),
+                        source: std::io::Error::from(std::io::ErrorKind::Interrupted),
+                    });
+                }
                 let validate_dir =
-                    match Dir::openat(parent_dir.as_fd(), file_name, open_flags, Mode::empty()) {
+                    match openat(parent_dir.as_fd(), file_name, open_flags, Mode::empty()) {
                         Ok(d) => d,
                         Err(nix::errno::Errno::ENOENT) if attempt > 0 => return Ok(()),
                         Err(err) => {
@@ -1507,36 +1833,48 @@ impl SafetyGuard {
                 // Pre-validate every descendant in a single directory-scan FD pass (using lexical
                 // checks for non-symlinks) before unlinking any entry so Permanent/Shred cleanups
                 // fail atomically without a second readdir/fstatat/canonicalize traversal.
-                let mut arena = ValidatedArena::default();
-                let walk = UnixDirWalkCtx {
-                    policy,
-                    cleanup_root: Some(&resolved_leaf),
-                    active_swaps,
-                    shred,
-                    stat_readonly_leaves: false,
-                    has_whitelist: self.has_active_whitelist(),
-                    may_match_roots: self.may_contain_protected_roots(&resolved_leaf, active_swaps),
-                };
                 let mut walk_buf = resolved_leaf.clone();
                 let validated = self.validate_dir_descendants_unix_inner(
                     validate_dir,
                     &mut walk_buf,
                     &walk,
-                    Some(&mut arena),
+                    true,
                     false,
                 )?;
 
-                let sub_dir =
-                    match Dir::openat(parent_dir.as_fd(), file_name, open_flags, Mode::empty()) {
-                        Ok(d) => d,
-                        Err(nix::errno::Errno::ENOENT) if attempt > 0 => return Ok(()),
-                        Err(err) => {
-                            return Err(SafetyError::Io {
-                                path: target.to_path_buf(),
-                                source: std::io::Error::from(err),
-                            });
-                        }
-                    };
+                let mut validated_opt = Some(validated);
+                if !shred && let Some(bytes_hint) = item_bytes_hint {
+                    match try_stage_and_schedule_drain_unix(
+                        self,
+                        parent_dir.as_fd(),
+                        file_name,
+                        &resolved_leaf,
+                        &validate_stat,
+                        &mut validated_opt,
+                        policy,
+                        active_swaps,
+                        bytes_hint,
+                        cancel,
+                    ) {
+                        StageAttempt::StagedAsync => return Ok(()),
+                        StageAttempt::FallbackDirect => {}
+                    }
+                }
+                let Some(validated) = validated_opt else {
+                    return Ok(());
+                };
+
+                let sub_dir = match openat(parent_dir.as_fd(), file_name, open_flags, Mode::empty())
+                {
+                    Ok(d) => d,
+                    Err(nix::errno::Errno::ENOENT) if attempt > 0 => return Ok(()),
+                    Err(err) => {
+                        return Err(SafetyError::Io {
+                            path: target.to_path_buf(),
+                            source: std::io::Error::from(err),
+                        });
+                    }
+                };
                 let sub_stat = fstat(sub_dir.as_fd()).map_err(|err| SafetyError::Io {
                     path: target.to_path_buf(),
                     source: std::io::Error::from(err),
@@ -1552,7 +1890,7 @@ impl SafetyGuard {
                 }
                 walk_buf.clone_from(&resolved_leaf);
                 let unlink_res =
-                    unlink_validated_dir_unix(sub_dir, &mut walk_buf, &validated, &arena, shred)
+                    unlink_validated_dir_unix(sub_dir, &mut walk_buf, &validated, shred, cancel)
                         .and_then(|()| {
                             unlinkat(parent_dir.as_fd(), file_name, UnlinkatFlags::RemoveDir)
                                 .map_err(|err| SafetyError::Io {
@@ -1657,6 +1995,7 @@ impl SafetyGuard {
     }
 
     #[cfg(not(unix))]
+    #[allow(clippy::too_many_arguments)]
     fn safe_remove_target_fallback_with_policy(
         &self,
         target: &Path,
@@ -1664,8 +2003,17 @@ impl SafetyGuard {
         shred: bool,
         policy: DescendantExemptionPolicy,
         active_swaps: &HashSet<PathBuf>,
+        staging: StagingPolicy,
+        cancel: &CancellationToken,
     ) -> Result<(), SafetyError> {
-        let _whitelist_scope = self.whitelist_scope();
+        if cancel.is_cancelled() {
+            return Err(SafetyError::Io {
+                path: target.to_path_buf(),
+                source: std::io::Error::from(std::io::ErrorKind::Interrupted),
+            });
+        }
+        let whitelist_arc = self.whitelist_snapshot_arc();
+        let _whitelist_scope = self.whitelist_scope_with_arc(whitelist_arc);
         let clean_target = normalize_leaf_target(target);
         if broomie_platform::is_read_only_filesystem(&clean_target) {
             return Err(SafetyError::ProtectedPath {
@@ -1721,14 +2069,36 @@ impl SafetyGuard {
                 Some(&clean_target),
                 active_swaps,
             )?;
-            self.safe_remove_dir_recursive_fallback(
+            #[cfg(windows)]
+            let top_volume = windows_volume_root(&clean_target);
+            #[cfg(not(windows))]
+            let top_volume: Option<String> = None;
+
+            if !shred
+                && let StagingPolicy::AsyncIfEligible { item_bytes_hint } = staging
+                && matches!(
+                    try_stage_and_schedule_drain_fallback(
+                        self,
+                        &clean_target,
+                        top_volume.as_deref(),
+                        policy,
+                        active_swaps,
+                        item_bytes_hint,
+                        cancel,
+                    ),
+                    StageAttempt::StagedAsync
+                )
+            {
+                return Ok(());
+            }
+
+            return self.safe_remove_dir_recursive_fallback(
                 &clean_target,
                 shred,
                 policy,
                 Some(&clean_target),
                 active_swaps,
-            )?;
-            return Ok(());
+            );
         }
 
         if shred
@@ -1737,26 +2107,14 @@ impl SafetyGuard {
         {
             shred_regular_file(&clean_target)?;
         }
-        match std::fs::remove_file(&clean_target) {
-            Ok(()) => Ok(()),
-            Err(source)
-                if source.kind() == std::io::ErrorKind::PermissionDenied
-                    && clear_readonly_if_non_symlink(&clean_target) =>
-            {
-                std::fs::remove_file(&clean_target).map_err(|source| SafetyError::Io {
-                    path: target.to_path_buf(),
-                    source,
-                })
-            }
-            Err(source) => Err(SafetyError::Io {
-                path: target.to_path_buf(),
-                source,
-            }),
-        }
+        remove_file_clearing_readonly(&clean_target).map_err(|source| SafetyError::Io {
+            path: target.to_path_buf(),
+            source,
+        })
     }
 
     #[cfg(not(unix))]
-    fn safe_remove_dir_recursive_fallback(
+    pub(super) fn safe_remove_dir_recursive_fallback(
         &self,
         dir: &Path,
         shred: bool,
@@ -1815,14 +2173,49 @@ impl SafetyGuard {
                     .to_string(),
             });
         }
+        #[cfg(windows)]
+        let top_volume = windows_volume_root(dir);
+        #[cfg(not(windows))]
+        let top_volume: Option<String> = None;
+
+        let whitelist_arc = self.whitelist_snapshot_arc();
+        let ctx = FallbackDeleteCtx {
+            shred,
+            policy,
+            cleanup_root,
+            active_swaps,
+            top_volume: top_volume.as_deref(),
+            has_whitelist: !whitelist_arc.is_empty(),
+            may_match_roots: self.may_contain_protected_roots(dir, active_swaps),
+            whitelist_arc,
+        };
+        let _wl = self.whitelist_scope_with_arc(std::sync::Arc::clone(&ctx.whitelist_arc));
+        self.safe_remove_dir_recursive_fallback_ctx(dir, &dir_meta, &ctx)
+    }
+
+    #[cfg(not(unix))]
+    fn safe_remove_dir_recursive_fallback_ctx(
+        &self,
+        dir: &Path,
+        dir_meta: &std::fs::Metadata,
+        ctx: &FallbackDeleteCtx<'_>,
+    ) -> Result<(), SafetyError> {
+        use rayon::prelude::*;
+
+        #[cfg(not(windows))]
         if dir_meta.permissions().readonly() {
             let _ = clear_readonly_if_non_symlink(dir);
         }
+        #[cfg(windows)]
+        let _ = dir_meta;
 
         let entries = std::fs::read_dir(dir).map_err(|source| SafetyError::Io {
             path: dir.to_path_buf(),
             source,
         })?;
+
+        let mut subdirs: Vec<(PathBuf, std::fs::Metadata)> = Vec::new();
+        let mut files: Vec<PathBuf> = Vec::new();
 
         for entry_res in entries {
             let entry = match entry_res {
@@ -1836,19 +2229,25 @@ impl SafetyGuard {
                 }
             };
             let child = entry.path();
-            if is_active_swapfile(&child, active_swaps) {
+            if ctx.may_match_roots && is_active_swapfile(&child, ctx.active_swaps) {
                 return Err(SafetyError::ProtectedPath {
                     path: child,
                     reason: "active swapfile encountered during recursive removal".to_string(),
                 });
             }
-            if self.is_protected_path_with_policy(&child, policy) {
+            let file_name = entry.file_name();
+            let is_protected = if ctx.may_match_roots {
+                self.is_protected_path_lexical_check(&child, ctx.policy)
+            } else {
+                self.is_protected_descendant_leaf_lexical(&file_name, &child, ctx.policy)
+            };
+            if is_protected {
                 return Err(SafetyError::ProtectedPath {
                     path: child,
                     reason: "protected entry encountered during recursive removal".to_string(),
                 });
             }
-            if self.is_whitelisted_descendant(&child) {
+            if ctx.has_whitelist && self.is_whitelisted_descendant(&child) {
                 return Err(SafetyError::ProtectedPath {
                     path: child,
                     reason: "descendant matches user whitelist entry in <config_dir>/whitelist"
@@ -1856,24 +2255,28 @@ impl SafetyGuard {
                 });
             }
 
-            let meta = match std::fs::symlink_metadata(&child) {
+            let meta = match entry.metadata() {
                 Ok(m) => m,
                 Err(source) if is_not_found_io_err(&source) => continue,
-                Err(source) => {
-                    return Err(SafetyError::Io {
-                        path: child,
-                        source,
-                    });
-                }
+                Err(_) => match std::fs::symlink_metadata(&child) {
+                    Ok(m) => m,
+                    Err(source) if is_not_found_io_err(&source) => continue,
+                    Err(source) => {
+                        return Err(SafetyError::Io {
+                            path: child,
+                            source,
+                        });
+                    }
+                },
             };
 
             if is_link_like(&meta) {
                 if let Err(err) = self.validate_nested_symlink_with_raw(
                     &child,
                     None,
-                    policy,
-                    cleanup_root,
-                    active_swaps,
+                    ctx.policy,
+                    ctx.cleanup_root,
+                    ctx.active_swaps,
                 ) {
                     if is_not_found_safety_error(&err) {
                         continue;
@@ -1889,6 +2292,19 @@ impl SafetyGuard {
                     });
                 }
             } else if meta.file_type().is_dir() {
+                #[cfg(windows)]
+                if ctx.may_match_roots
+                    && let Some(top_vol) = ctx.top_volume
+                    && windows_volume_root(&child)
+                        .is_some_and(|child_vol| !child_vol.eq_ignore_ascii_case(top_vol))
+                {
+                    return Err(SafetyError::ProtectedPath {
+                        path: child,
+                        reason: "cross-mount filesystem boundary encountered during removal"
+                            .to_string(),
+                    });
+                }
+                #[cfg(not(windows))]
                 if is_mountpoint_boundary(&child, &meta) {
                     return Err(SafetyError::ProtectedPath {
                         path: child,
@@ -1896,18 +2312,9 @@ impl SafetyGuard {
                             .to_string(),
                     });
                 }
-                if let Err(err) = self.safe_remove_dir_recursive_fallback_once(
-                    &child,
-                    shred,
-                    policy,
-                    cleanup_root,
-                    active_swaps,
-                ) && !is_not_found_safety_error(&err)
-                {
-                    return Err(err);
-                }
+                subdirs.push((child, meta));
             } else {
-                if shred
+                if ctx.shred
                     && meta.file_type().is_file()
                     && !self.is_cloud_placeholder_metadata_path(&child, &meta)
                     && let Err(err) = shred_regular_file(&child)
@@ -1917,13 +2324,58 @@ impl SafetyGuard {
                     }
                     return Err(err);
                 }
-                if let Err(source) = remove_file_clearing_readonly(&child)
+                files.push(child);
+            }
+        }
+
+        if files.len() >= 16 {
+            run_in_safety_pool(|| {
+                files.par_iter().try_for_each(|child| {
+                    if let Err(source) = remove_file_clearing_readonly(child)
+                        && !is_not_found_io_err(&source)
+                    {
+                        return Err(SafetyError::Io {
+                            path: child.clone(),
+                            source,
+                        });
+                    }
+                    Ok(())
+                })
+            })?;
+        } else {
+            for child in &files {
+                if let Err(source) = remove_file_clearing_readonly(child)
                     && !is_not_found_io_err(&source)
                 {
                     return Err(SafetyError::Io {
-                        path: child,
+                        path: child.clone(),
                         source,
                     });
+                }
+            }
+        }
+
+        if subdirs.len() >= 2 {
+            run_in_safety_pool(|| {
+                subdirs.par_iter().try_for_each(|(child, child_meta)| {
+                    let _wl =
+                        self.whitelist_scope_with_arc(std::sync::Arc::clone(&ctx.whitelist_arc));
+                    if let Err(err) =
+                        self.safe_remove_dir_recursive_fallback_ctx(child, child_meta, ctx)
+                        && !is_not_found_safety_error(&err)
+                    {
+                        return Err(err);
+                    }
+                    Ok(())
+                })
+            })?;
+        } else {
+            for (child, child_meta) in &subdirs {
+                if let Err(err) =
+                    self.safe_remove_dir_recursive_fallback_ctx(child, child_meta, ctx)
+                    && !is_not_found_safety_error(&err)
+                {
+                    return Err(err);
                 }
             }
         }
@@ -1938,4 +2390,16 @@ impl SafetyGuard {
         }
         Ok(())
     }
+}
+
+#[cfg(not(unix))]
+struct FallbackDeleteCtx<'a> {
+    shred: bool,
+    policy: DescendantExemptionPolicy,
+    cleanup_root: Option<&'a Path>,
+    active_swaps: &'a HashSet<PathBuf>,
+    top_volume: Option<&'a str>,
+    has_whitelist: bool,
+    may_match_roots: bool,
+    whitelist_arc: std::sync::Arc<Vec<String>>,
 }

@@ -1,7 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, SystemTime};
 
@@ -28,15 +27,20 @@ pub(crate) fn current_unix_uid() -> Option<u32> {
 }
 
 static JWALK_POOL: OnceLock<Option<Arc<rayon::ThreadPool>>> = OnceLock::new();
-static ACTIVE_PARALLEL_JWALK: AtomicUsize = AtomicUsize::new(0);
 
-fn shared_jwalk_pool() -> Option<&'static Arc<rayon::ThreadPool>> {
+thread_local! {
+    static IN_JWALK_POOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn shared_jwalk_pool() -> Option<&'static Arc<rayon::ThreadPool>> {
     JWALK_POOL
         .get_or_init(|| {
-            let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
+            let threads = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(4, 6));
             rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .thread_name(|idx| format!("broomie-jwalk-{idx}"))
+                .start_handler(|_| IN_JWALK_POOL.with(|c| c.set(true)))
+                .exit_handler(|_| IN_JWALK_POOL.with(|c| c.set(false)))
                 .build()
                 .map(Arc::new)
                 .ok()
@@ -44,30 +48,8 @@ fn shared_jwalk_pool() -> Option<&'static Arc<rayon::ThreadPool>> {
         .as_ref()
 }
 
-struct ParallelWalkLease {
-    acquired: bool,
-}
-
-impl ParallelWalkLease {
-    fn try_acquire() -> Self {
-        // Never use a parallel pool when already inside any Rayon worker thread, and allow at most
-        // one active traversal on the isolated `JWALK_POOL` at a time so concurrent `spawn_blocking`
-        // cleaner tasks never starve each other or contend with the global Rayon pool.
-        let acquired = rayon::current_thread_index().is_none()
-            && shared_jwalk_pool().is_some()
-            && ACTIVE_PARALLEL_JWALK
-                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok();
-        Self { acquired }
-    }
-}
-
-impl Drop for ParallelWalkLease {
-    fn drop(&mut self) {
-        if self.acquired {
-            ACTIVE_PARALLEL_JWALK.store(0, Ordering::Release);
-        }
-    }
+pub(crate) fn in_jwalk_pool() -> bool {
+    IN_JWALK_POOL.with(|c| c.get())
 }
 
 /// Converts a `jwalk` busy-timeout error into `CleanerError::Io(TimedOut)` so
@@ -110,9 +92,10 @@ pub(crate) fn serial_walk_dir_generic<C: ClientState>(path: &Path) -> WalkDirGen
         .skip_hidden(false)
 }
 
-/// Runs a `jwalk` traversal using an isolated bounded pool when uncontended outside Rayon,
-/// falling back immediately to serial traversal when inside Rayon or when another walk holds
-/// the pool, and retrying serially if `jwalk` ever reports `TimedOut` (`is_busy()`).
+/// Runs a `jwalk` traversal on the shared bounded 4–6 thread `JWALK_POOL` so concurrent cleaner
+/// modules and `HomeProjectScanner` tasks scan in parallel without falling back to a single
+/// thread, falling back serially only when invoked re-entrantly from inside `JWALK_POOL` or if
+/// `jwalk` reports `TimedOut` (`is_busy()`).
 pub(crate) fn run_walk_generic_with_serial_fallback<C, T, F>(
     path: &Path,
     mut run: F,
@@ -121,12 +104,10 @@ where
     C: ClientState,
     F: FnMut(WalkDirGeneric<C>) -> Result<T, CleanerError>,
 {
-    let lease = ParallelWalkLease::try_acquire();
-    if !lease.acquired {
+    if IN_JWALK_POOL.with(|c| c.get()) {
         return run(serial_walk_dir_generic::<C>(path));
     }
     let Some(pool) = shared_jwalk_pool() else {
-        drop(lease);
         return run(serial_walk_dir_generic::<C>(path));
     };
     let parallel_walker = WalkDirGeneric::<C>::new(path)
@@ -139,7 +120,6 @@ where
 
     match run(parallel_walker) {
         Err(CleanerError::Io(ref err)) if err.kind() == std::io::ErrorKind::TimedOut => {
-            drop(lease);
             let thread = std::thread::current()
                 .name()
                 .unwrap_or("unnamed")
@@ -2309,7 +2289,7 @@ impl ProtectedScanContext {
         self.is_protected_resolved_path_with_exemptions(path, false, false)
     }
 
-    fn is_protected_resolved_path_with_exemptions(
+    fn is_protected_lexical_with_exemptions(
         &self,
         path: &Path,
         allow_ephemeral_git: bool,
@@ -2336,12 +2316,34 @@ impl ProtectedScanContext {
             return true;
         }
         let lex = normalize_lexical_path(path);
-        if self.matches_protected_roots(&lex)
+        self.matches_protected_roots(&lex)
             || is_protected_cleaner_target(&lex)
             || has_disallowed_segment(&lex)
+    }
+
+    fn is_protected_resolved_path_with_exemptions(
+        &self,
+        path: &Path,
+        allow_ephemeral_git: bool,
+        allow_ephemeral_env: bool,
+    ) -> bool {
+        if self.is_protected_lexical_with_exemptions(path, allow_ephemeral_git, allow_ephemeral_env)
         {
             return true;
         }
+        let has_disallowed_segment = |candidate: &Path| {
+            normal_path_segments(candidate, cfg!(windows))
+                .iter()
+                .any(|seg| {
+                    is_protected_credential_component_name(seg)
+                        || (seg.eq_ignore_ascii_case(".git")
+                            && (!allow_ephemeral_git
+                                || !self.is_ephemeral_cache_git_path(candidate)))
+                        || (is_protected_env_component_name(seg)
+                            && (!allow_ephemeral_env
+                                || !self.is_ephemeral_build_cache_env_path(candidate)))
+                })
+        };
         if let Ok(canon) = std::fs::canonicalize(path) {
             let canon_slash = normalize_slashes_lower(&canon);
             if self.matches_windows_or_case_insensitive_roots(&canon_slash)
@@ -2736,12 +2738,24 @@ where
             {
                 return Ok(None);
             }
-            if is_protected_cleaner_target(&entry_path)
-                || ctx.is_protected_resolved_path_with_exemptions(
+            let is_protected_entry = if ft.is_symlink() || entry_is_reparse {
+                ctx.is_protected_resolved_path_with_exemptions(
                     &entry_path,
                     allow_root_git && !entry_is_reparse,
                     allow_root_env && !entry_is_reparse,
                 )
+            } else {
+                // Ancestor directories from the validated real root were already checked for
+                // symlinks/reparse points and mount boundaries; lexical checks avoid per-file
+                // `canonicalize` syscalls here.
+                ctx.is_protected_lexical_with_exemptions(
+                    &entry_path,
+                    allow_root_git,
+                    allow_root_env,
+                )
+            };
+            if is_protected_cleaner_target(&entry_path)
+                || is_protected_entry
                 || is_container_or_vm_storage_path(&entry_path, ctx.home_dir.as_deref())
             {
                 return Ok(None);
@@ -4502,5 +4516,61 @@ mod tests {
             unwritable_parent.requires_elevation,
             "entry inside 0o555 parent must set requires_elevation=true"
         );
+    }
+
+    #[test]
+    fn shared_jwalk_pool_runs_concurrent_walks_and_lexical_protection_without_single_slot_drop() {
+        use std::sync::{Arc, Barrier};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        let mut dirs = Vec::new();
+        for idx in 0..6usize {
+            let d = home.join(format!(".cache/concurrent-{idx}/nested"));
+            std::fs::create_dir_all(&d).expect("mkdir concurrent");
+            std::fs::write(d.join("payload.bin"), vec![3u8; 4096]).expect("write payload");
+            dirs.push(home.join(format!(".cache/concurrent-{idx}")));
+        }
+        let paths = Arc::new(broomie_platform::StandardPaths::for_home(home.clone()));
+        let ctx = Arc::new(ProtectedScanContext::for_paths(&paths));
+        let cancel = CancellationToken::new();
+
+        // Lexical guard blocks .git/.env/.ssh without needing per-file canonicalize().
+        assert!(ctx.is_protected_lexical_with_exemptions(
+            &home.join(".cache/concurrent-0/.git"),
+            false,
+            false
+        ));
+        assert!(ctx.is_protected_lexical_with_exemptions(
+            &home.join(".cache/concurrent-0/.env"),
+            false,
+            false
+        ));
+        assert!(!ctx.is_protected_lexical_with_exemptions(
+            &home.join(".cache/concurrent-0/nested/payload.bin"),
+            false,
+            false
+        ));
+
+        let barrier = Arc::new(Barrier::new(dirs.len()));
+        let handles: Vec<_> = dirs
+            .into_iter()
+            .map(|dir| {
+                let b = Arc::clone(&barrier);
+                let c = Arc::clone(&ctx);
+                let tok = cancel.clone();
+                std::thread::spawn(move || {
+                    b.wait();
+                    measure_dir_if_safe_for_clean(&dir, &c, &tok)
+                        .expect("measure safe")
+                        .expect("dir measure")
+                })
+            })
+            .collect();
+        for h in handles {
+            let (bytes, files) = h.join().expect("join thread");
+            assert_eq!(files, 1);
+            assert!(bytes > 0);
+        }
     }
 }

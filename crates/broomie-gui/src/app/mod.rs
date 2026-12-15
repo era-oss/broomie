@@ -850,15 +850,29 @@ pub fn run_gui_with_handle(backend: Arc<dyn CoreBackend>, rt_handle: tokio::runt
             Duration::from_millis(800),
             |s: &mut RuneAppState, cleanup, _tx: &mut Tx| {
                 if s.quitting_for_update {
+                    broomie_core::flush_pending_staging_drains();
                     cleanup.finish();
                     return;
                 }
                 let Some(ctrl) = s.backend.daemon_control() else {
-                    cleanup.finish();
+                    s.rt_handle.spawn(async move {
+                        let _cleanup_guard = cleanup;
+                        drop(
+                            tokio::task::spawn_blocking(broomie_core::flush_pending_staging_drains)
+                                .await,
+                        );
+                    });
                     return;
                 };
                 s.rt_handle.spawn(async move {
                     let _cleanup_guard = cleanup;
+                    drop(
+                        tokio::time::timeout(
+                            Duration::from_millis(450),
+                            tokio::task::spawn_blocking(broomie_core::flush_pending_staging_drains),
+                        )
+                        .await,
+                    );
                     if tokio::time::timeout(
                         Duration::from_millis(750),
                         broomie_core::shutdown_gui_managed_daemon_on_quit(

@@ -1483,6 +1483,78 @@ fn dev_caches_default_permanent_uses_calm_modal_while_git_worktrees_stay_trash_a
 }
 
 #[test]
+fn dev_caches_ai_models_and_agent_storage_omit_trash_pill_and_coerce_mode_off_trash() {
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let adapter = GuiAdapter::new(backend);
+    let mut state = adapter.initial_state();
+    // Simulate a legacy/injected `Trash` mode and verify coercion + rendered pills omit `Trash`.
+    state.dev_deletion_mode = DeletionMode::Trash;
+    assert_eq!(
+        state.effective_dev_cache_deletion_mode(),
+        DeletionMode::Permanent
+    );
+    state.section = GuiSection::DevCaches;
+    assert_eq!(state.active_dev_deletion_mode(), DeletionMode::Permanent);
+
+    let mut rt = new_headless_runtime(state, (1280.0, 900.0));
+    let bar_labels_within = |rt: &Runtime<broomie_gui::GuiState>| -> Vec<String> {
+        let bar = rt
+            .elements()
+            .into_iter()
+            .find(|el| el.key.as_deref() == Some("dev-deletion-mode-bar"))
+            .expect("dev-deletion-mode-bar rendered");
+        rt.elements()
+            .into_iter()
+            .filter(|el| {
+                el.rect[0] >= bar.rect[0] - 1.0
+                    && el.rect[0] + el.rect[2] <= bar.rect[0] + bar.rect[2] + 1.0
+                    && el.rect[1] >= bar.rect[1] - 1.0
+                    && el.rect[1] + el.rect[3] <= bar.rect[1] + bar.rect[3] + 1.0
+            })
+            .filter_map(|el| el.text.or(el.label))
+            .collect()
+    };
+
+    for subview in [
+        DevCachesSubView::DevCaches,
+        DevCachesSubView::AiModels,
+        DevCachesSubView::AgentStorage,
+    ] {
+        rt.update(|s, tx| {
+            GuiHost::dispatch_action(s, tx, GuiAction::SetDevCachesSubView(subview));
+            GuiHost::dispatch_action(s, tx, GuiAction::SetDeletionMode(DeletionMode::Trash));
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.dev_deletion_mode, DeletionMode::Permanent);
+        let pill_texts = bar_labels_within(&rt);
+        assert!(
+            pill_texts.iter().any(|t| t == "Dry-Run"),
+            "missing Dry-Run pill on {subview:?}: {pill_texts:?}"
+        );
+        assert!(
+            pill_texts.iter().any(|t| t == "Permanent"),
+            "missing Permanent pill on {subview:?}: {pill_texts:?}"
+        );
+        assert!(
+            !pill_texts.iter().any(|t| t == "Trash"),
+            "Trash pill must not be rendered on {subview:?}: {pill_texts:?}"
+        );
+    }
+
+    // GitHygiene strictly preserves Trash.
+    rt.update(|s, tx| {
+        GuiHost::dispatch_action(
+            s,
+            tx,
+            GuiAction::SetDevCachesSubView(DevCachesSubView::GitHygiene),
+        );
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.git_worktree_deletion_mode, DeletionMode::Trash);
+    assert_eq!(rt.state.active_dev_deletion_mode(), DeletionMode::Trash);
+}
+
+#[test]
 fn dev_caches_grouping_by_ecosystem_project_scope_flat_collapse_and_group_select() {
     use broomie_core::cleaners::ProjectActivityStatus;
     use broomie_gui::state::DevGroupBy;

@@ -426,7 +426,7 @@ pub(crate) fn handle_request_clean_media_duplicates(gui: &mut GuiState) {
 
 pub(in crate::app) fn handle_request_clean_section(gui: &mut GuiState, section: GuiSection) {
     let mode = if section == GuiSection::DevCaches {
-        gui.dev_deletion_mode
+        gui.active_dev_deletion_mode()
     } else {
         gui.deletion_mode
     };
@@ -770,7 +770,7 @@ pub(super) fn try_dispatch_headless(gui: &mut GuiState, action: GuiAction) -> Di
         }
         GuiAction::RequestCleanAiOrphans => {
             let items = gui.ai_model_orphan_clean_items();
-            let mode = gui.dev_deletion_mode;
+            let mode = gui.effective_dev_cache_deletion_mode();
             if items.is_empty() {
                 gui.status_message =
                     tr(gui.active_lang(), "gui_m.dispatch.no_ai_orphans").to_string();
@@ -789,7 +789,7 @@ pub(super) fn try_dispatch_headless(gui: &mut GuiState, action: GuiAction) -> Di
         }
         GuiAction::RequestCleanAgentStorage => {
             let items = gui.selected_agent_storage_clean_items();
-            let mode = gui.dev_deletion_mode;
+            let mode = gui.effective_dev_cache_deletion_mode();
             if items.is_empty() {
                 gui.status_message =
                     tr(gui.active_lang(), "gui_m.dispatch.no_agent_storage").to_string();
@@ -1559,7 +1559,7 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
         }
         GuiAction::RequestCleanAiOrphans => {
             let items = s.gui.ai_model_orphan_clean_items();
-            let mode = s.gui.dev_deletion_mode;
+            let mode = s.gui.effective_dev_cache_deletion_mode();
             if items.is_empty() {
                 s.gui.status_message =
                     tr(s.gui.active_lang(), "gui_m.dispatch.no_ai_orphans").to_string();
@@ -1588,7 +1588,7 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
         }
         GuiAction::RequestCleanAgentStorage => {
             let items = s.gui.selected_agent_storage_clean_items();
-            let mode = s.gui.dev_deletion_mode;
+            let mode = s.gui.effective_dev_cache_deletion_mode();
             if items.is_empty() {
                 let msg = "No agent storage entries selected".to_string();
                 s.gui.status_message = msg.clone();

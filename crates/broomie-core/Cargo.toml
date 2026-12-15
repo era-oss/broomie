@@ -34,6 +34,7 @@ chrono = { workspace = true }
 flate2 = { workspace = true }
 lzma-rust2 = { workspace = true }
 miette = { workspace = true }
+rayon = { workspace = true }
 rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

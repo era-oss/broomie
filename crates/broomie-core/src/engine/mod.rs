@@ -186,6 +186,7 @@ pub struct RealCoreBackend {
     pub(super) pre_mutation_runner:
         Option<Arc<dyn broomie_recovery::PreMutationCommandRunner + Send + Sync>>,
     pub(super) allow_live_host_hygiene_cli: bool,
+    pub(super) async_staging: bool,
     pub(super) guard: SafetyGuard,
     pub(super) daemon_endpoint_override: Option<DaemonEndpoint>,
     pub(super) probe_daemon_on_update: bool,
@@ -203,6 +204,7 @@ pub struct RealCoreBackend {
 impl Drop for RealCoreBackend {
     fn drop(&mut self) {
         self.shutdown_process_write_batcher();
+        crate::safety::flush_pending_staging_drains();
         v14::clear_all_unlocked_volumes(&self.unlocked_volumes);
     }
 }
@@ -331,6 +333,8 @@ impl RealCoreBackend {
         let mut backend = Self::with_context(profile, paths, config, storage)?;
         backend.storage_newer_schema_blocked = blocked;
         backend.probe_daemon_on_update = !no_daemon;
+        // Sweep orphaned `.broomie-staging-*` dirs ONLY on writable startup (never read-only MCP).
+        let _ = backend.guard.sweep_orphan_staging_dirs();
         Ok(backend)
     }
 
@@ -385,6 +389,7 @@ impl RealCoreBackend {
             timer_runner: Arc::new(OsTimerCommandRunner),
             pre_mutation_runner: None,
             allow_live_host_hygiene_cli,
+            async_staging: false,
             guard,
             daemon_endpoint_override: None,
             probe_daemon_on_update: false,
@@ -404,6 +409,12 @@ impl RealCoreBackend {
     pub fn with_daemon_endpoint(mut self, endpoint: DaemonEndpoint) -> Self {
         self.daemon_endpoint_override = Some(endpoint);
         self.probe_daemon_on_update = true;
+        self
+    }
+
+    /// Enables same-filesystem atomic rename-to-staging + background drain on interactive cleans.
+    pub fn with_async_staging(mut self, enabled: bool) -> Self {
+        self.async_staging = enabled;
         self
     }
 

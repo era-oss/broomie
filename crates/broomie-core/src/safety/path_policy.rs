@@ -66,6 +66,36 @@ impl SafetyGuard {
         is_excluded(path, &excludes)
     }
 
+    /// Returns the active whitelist snapshot (creating or reusing the thread-local cache).
+    pub(super) fn whitelist_snapshot_arc(&self) -> std::sync::Arc<Vec<String>> {
+        WHITELIST_SNAPSHOT.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if let Some(existing) = slot.as_ref() {
+                std::sync::Arc::clone(existing)
+            } else {
+                let arc = std::sync::Arc::new(load_plain_whitelist_file(&self.paths));
+                *slot = Some(std::sync::Arc::clone(&arc));
+                arc
+            }
+        })
+    }
+
+    /// Installs an already-loaded whitelist snapshot on the current thread (e.g. a Rayon worker).
+    pub(super) fn whitelist_scope_with_arc(
+        &self,
+        arc: std::sync::Arc<Vec<String>>,
+    ) -> WhitelistScope {
+        WHITELIST_SNAPSHOT.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.is_some() {
+                WhitelistScope { owner: false }
+            } else {
+                *slot = Some(arc);
+                WhitelistScope { owner: true }
+            }
+        })
+    }
+
     /// Loads `<config_dir>/whitelist` once for the duration of a recursive descendant walk on the
     /// current thread (nested scopes reuse the outer snapshot).
     pub(super) fn whitelist_scope(&self) -> WhitelistScope {
@@ -77,15 +107,6 @@ impl SafetyGuard {
                 *slot = Some(std::sync::Arc::new(load_plain_whitelist_file(&self.paths)));
                 WhitelistScope { owner: true }
             }
-        })
-    }
-
-    #[cfg(unix)]
-    pub(super) fn has_active_whitelist(&self) -> bool {
-        WHITELIST_SNAPSHOT.with(|cell| {
-            cell.borrow()
-                .as_ref()
-                .is_none_or(|entries| !entries.is_empty())
         })
     }
 

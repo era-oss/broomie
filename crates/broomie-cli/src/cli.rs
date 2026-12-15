@@ -425,11 +425,14 @@ pub struct CleanArgs {
     /// Simulate cleaning without modifying files or running destructive commands
     #[arg(long)]
     pub dry_run: bool,
-    /// Permanently delete files instead of moving them to Trash
-    #[arg(long, conflicts_with = "shred")]
+    /// Permanently delete files instead of moving them to Trash (default for `--profile dev`)
+    #[arg(long, conflicts_with_all = ["shred", "trash"])]
     pub permanent: bool,
+    /// Move files to OS Trash instead of permanently deleting (overrides `--profile dev` Permanent default)
+    #[arg(long, conflicts_with_all = ["permanent", "shred"])]
+    pub trash: bool,
     /// Overwrite regular files before permanently deleting them
-    #[arg(long, conflicts_with = "permanent")]
+    #[arg(long, conflicts_with_all = ["permanent", "trash"])]
     pub shred: bool,
     /// Clean only items matching these item or cleaner IDs (comma-separated or repeated)
     #[arg(long, value_delimiter = ',')]
@@ -688,12 +691,15 @@ pub struct DevArgs {
     /// Include [Recent] projects in addition to [Stale] projects
     #[arg(long)]
     pub all: bool,
-    /// Clean selected developer items (Trash by default, or DryRun with --dry-run)
+    /// Clean selected developer items (Permanent by default, DryRun with --dry-run, or Trash with --trash)
     #[arg(long)]
     pub clean: bool,
     /// Simulate cleaning without deleting any files
     #[arg(long)]
     pub dry_run: bool,
+    /// Move cleaned items to OS Trash instead of permanently deleting them
+    #[arg(long, conflicts_with = "dry_run")]
+    pub trash: bool,
     /// Skip confirmation prompt when --clean is used interactively
     #[arg(short = 'y', long)]
     pub yes: bool,
@@ -752,12 +758,15 @@ pub enum DevSubcommand {
     Models(DevModelsArgs),
     /// Inspect or safely clean AI coding agent storage bloat (Cursor, Claude, Cline, Roo, Codex, Aider)
     AgentStorage {
-        /// Clean or vacuum safe AI coding agent storage items (moves to Trash or vacuums SQLite)
+        /// Clean or vacuum safe AI coding agent storage items (Permanent by default or vacuums SQLite; Trash with --trash)
         #[arg(long)]
         clean: bool,
         /// Simulate cleaning without modifying files or databases
         #[arg(long)]
         dry_run: bool,
+        /// Move cleaned items to OS Trash instead of permanently deleting them
+        #[arg(long, conflicts_with = "dry_run")]
+        trash: bool,
         /// Skip interactive confirmation prompt when --clean is used
         #[arg(short = 'y', long)]
         yes: bool,

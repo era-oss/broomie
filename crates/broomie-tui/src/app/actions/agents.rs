@@ -710,7 +710,7 @@ impl AppState {
                     message,
                     action: ConfirmAction::CleanExplicitItems {
                         items: vec![item],
-                        mode: DeletionMode::Trash,
+                        mode: DeletionMode::Permanent,
                     },
                 });
                 Vec::new()

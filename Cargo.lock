@@ -720,6 +720,7 @@ dependencies = [
  "lzma-rust2",
  "miette",
  "nix 0.32.0",
+ "rayon",
  "rusqlite",
  "serde",
  "serde_json",

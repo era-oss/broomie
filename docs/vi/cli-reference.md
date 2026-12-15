@@ -85,7 +85,7 @@ Nhập định nghĩa CleanerML XML, gói TOML cộng đồng hoặc gói `Winap
 
 ### `broomie scan` & `broomie clean`
 - `broomie scan [--profile quick|dev|deep] [--detach]`
-- `broomie clean [--dry-run] [--permanent | --shred] [--only <ID,...>] [--profile quick|dev|deep] [-y] [--elevate] [--password-stdin] [--paths-from <FILE|-> [-0|--null]] [--external <PATH>] [--report-file <PATH>] [--apply-plan <FILE> [--verify-sha256 <HEX>]] [--emit-script <PATH>]`
+- `broomie clean [--dry-run] [--permanent | --trash | --shred] [--only <ID,...>] [--profile quick|dev|deep] [-y] [--elevate] [--password-stdin] [--paths-from <FILE|-> [-0|--null]] [--external <PATH>] [--report-file <PATH>] [--apply-plan <FILE> [--verify-sha256 <HEX>]] [--emit-script <PATH>]` *(mặc định `Trash` cho `quick`/`deep`, mặc định `Permanent` cho `--profile dev` trừ khi chỉ định `--trash`)*
 
 ### `broomie plan`
 Sinh payload `CleanupPlan` xác định (được `broomie clean --apply-plan` tiêu thụ) hoặc xác thực/áp dụng bàn giao `SignedCleanupProposal` (`broomie://plan/<hash>` hoặc tệp JSON đề xuất).
@@ -107,9 +107,9 @@ Quét hoặc dọn các gói cài đặt hệ điều hành đã tải (`.dmg`, 
 
 ### `broomie dev`
 Quét và dọn dẹp toolchain lập trình, build artifact dự án trong `$HOME`, mô hình AI cục bộ, bộ nhớ coding agent, phình to `.git` và CoW worktree.
-- `broomie dev [--idle-days <N>] [--sweep-days <DAYS>] [--all] [--clean] [--dry-run] [-y]`
+- `broomie dev [--idle-days <N>] [--sweep-days <DAYS>] [--all] [--clean] [--dry-run] [--trash] [-y]` *(mặc định xóa vĩnh viễn cache dev có thể tạo lại; truyền `--trash` nếu muốn chuyển vào Thùng rác)*
 - `broomie dev models` — Mô hình AI/LLM cục bộ (Ollama, HuggingFace, LM Studio, llama.cpp, vLLM), blob mồ côi & bản trùng lặp giữa các runtime.
-- `broomie dev agent-storage [--clean] [--dry-run] [-y]` — Bộ nhớ lưu trữ của coding agent & nén SQLite `VACUUM` an toàn.
+- `broomie dev agent-storage [--clean] [--dry-run] [--trash] [-y]` — Bộ nhớ lưu trữ của coding agent (mặc định `Permanent` khi dùng `--clean`; tùy chọn `--trash`) & nén SQLite `VACUUM` an toàn.
 - `broomie dev git [--root <DIR>...] [--optimize [--preset standard-safe|deep-repack|lfs-prune] [--dry-run] [-y]]` — Kiểm tra phình to `.git/objects` & worktree mồ côi, hoặc tối ưu repo an toàn theo lựa chọn.
 - `broomie dev infra` — Xcode, Android/Gradle, kho toolchain, container, đĩa máy ảo VM.
 - `broomie dev worktree-dedupe [--repo <PATH>] [--dry-run] [-y]` — Khử trùng lặp bằng CoW-reflink cho `node_modules`, `.venv`, và `target` giống nhau giữa các worktree anh em (không bao giờ hạ cấp sang hardlink).

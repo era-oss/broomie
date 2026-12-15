@@ -1414,7 +1414,7 @@ pub fn deletion_mode_bar_for_mode<S: 'static>(
     show_shred: bool,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
-    render_deletion_mode_bar(theme, lang, current, true, show_shred, dispatch)
+    render_deletion_mode_bar(theme, lang, current, true, true, show_shred, dispatch)
 }
 
 /// Renders the shared 4-way Deletion Mode selector bar (`Dry-Run`, `Trash`, `Permanent`, `Shred`)
@@ -1425,7 +1425,7 @@ pub fn deletion_mode_bar<S: 'static>(
     current: DeletionMode,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
-    render_deletion_mode_bar(theme, lang, current, true, true, dispatch)
+    render_deletion_mode_bar(theme, lang, current, true, true, true, dispatch)
 }
 
 /// Renders the Developer Cleanup Deletion Mode selector bar with optional `Shred` disclosure.
@@ -1436,7 +1436,7 @@ pub fn dev_deletion_mode_bar_for_mode<S: 'static>(
     show_shred: bool,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
-    render_deletion_mode_bar(theme, lang, current, false, show_shred, dispatch)
+    render_deletion_mode_bar(theme, lang, current, false, false, show_shred, dispatch)
 }
 
 /// Renders the Developer Cleanup Deletion Mode selector bar where `Permanent` is the calm
@@ -1447,7 +1447,7 @@ pub fn dev_deletion_mode_bar<S: 'static>(
     current: DeletionMode,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
-    render_deletion_mode_bar(theme, lang, current, false, true, dispatch)
+    render_deletion_mode_bar(theme, lang, current, false, false, true, dispatch)
 }
 
 /// Compact shrink-wrapped deletion-mode pill strip suitable for embedding inside [`StickyActionDock`].
@@ -1480,12 +1480,56 @@ pub fn deletion_mode_pills_compact_keyed<S: 'static>(
     show_shred: bool,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
+    deletion_mode_pills_compact_inner(
+        theme,
+        lang,
+        key,
+        current,
+        auto_reset_to_trash,
+        true,
+        show_shred,
+        dispatch,
+    )
+}
+
+/// Compact deletion-mode pill strip for regenerable developer/AI caches (`Dry-Run | Permanent`,
+/// plus Power `Shred`), omitting `Trash`.
+pub fn dev_deletion_mode_pills_compact_keyed<S: 'static>(
+    theme: &BroomieTheme,
+    lang: Language,
+    key: &str,
+    current: DeletionMode,
+    show_shred: bool,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    deletion_mode_pills_compact_inner(
+        theme, lang, key, current, false, false, show_shred, dispatch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deletion_mode_pills_compact_inner<S: 'static>(
+    theme: &BroomieTheme,
+    lang: Language,
+    key: &str,
+    current: DeletionMode,
+    auto_reset_to_trash: bool,
+    allow_trash: bool,
+    show_shred: bool,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
     let k = &theme.kit;
-    let mut modes = vec![
-        (DeletionMode::DryRun, tr(lang, "delete_mode.dry_run")),
-        (DeletionMode::Trash, tr(lang, "delete_mode.trash")),
-        (DeletionMode::Permanent, tr(lang, "delete_mode.permanent")),
-    ];
+    let effective_current = if !allow_trash && current == DeletionMode::Trash {
+        DeletionMode::Permanent
+    } else {
+        current
+    };
+    let mut modes = Vec::with_capacity(4);
+    modes.push((DeletionMode::DryRun, tr(lang, "delete_mode.dry_run")));
+    if allow_trash {
+        modes.push((DeletionMode::Trash, tr(lang, "delete_mode.trash")));
+    }
+    modes.push((DeletionMode::Permanent, tr(lang, "delete_mode.permanent")));
     if show_shred {
         modes.push((DeletionMode::Shred, tr(lang, "delete_mode.shred")));
     }
@@ -1502,7 +1546,7 @@ pub fn deletion_mode_pills_compact_keyed<S: 'static>(
         .flex_wrap();
 
     for (mode, label) in modes {
-        let active = mode == current;
+        let active = mode == effective_current;
         let variant = if active {
             if mode == DeletionMode::Shred
                 || (auto_reset_to_trash && mode == DeletionMode::Permanent)
@@ -1532,15 +1576,22 @@ fn render_deletion_mode_bar<S: 'static>(
     lang: Language,
     current: DeletionMode,
     auto_reset_to_trash: bool,
+    allow_trash: bool,
     show_shred: bool,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
-    let mut modes = vec![
-        (DeletionMode::DryRun, tr(lang, "delete_mode.dry_run")),
-        (DeletionMode::Trash, tr(lang, "delete_mode.trash")),
-        (DeletionMode::Permanent, tr(lang, "delete_mode.permanent")),
-    ];
+    let effective_current = if !allow_trash && current == DeletionMode::Trash {
+        DeletionMode::Permanent
+    } else {
+        current
+    };
+    let mut modes = Vec::with_capacity(4);
+    modes.push((DeletionMode::DryRun, tr(lang, "delete_mode.dry_run")));
+    if allow_trash {
+        modes.push((DeletionMode::Trash, tr(lang, "delete_mode.trash")));
+    }
+    modes.push((DeletionMode::Permanent, tr(lang, "delete_mode.permanent")));
     if show_shred {
         modes.push((DeletionMode::Shred, tr(lang, "delete_mode.shred")));
     }
@@ -1556,7 +1607,7 @@ fn render_deletion_mode_bar<S: 'static>(
         .flex_wrap();
 
     for (mode, label) in modes {
-        let active = mode == current;
+        let active = mode == effective_current;
         let variant = if active {
             if mode == DeletionMode::Shred
                 || (auto_reset_to_trash && mode == DeletionMode::Permanent)

@@ -9824,6 +9824,34 @@ async fn dev_deletion_mode_defaults_permanent_while_git_worktrees_stay_trash() {
             ..
         })
     ));
+
+    // CycleDeletionMode skips Trash on Caches / AiModels / AgentStorage while preserving Trash on GitHygiene.
+    state.config.ui_mode = broomie_core::UiMode::Standard;
+    for subview in [
+        DevSubView::Caches,
+        DevSubView::AiModels,
+        DevSubView::AgentStorage,
+    ] {
+        state.dev_subview = subview;
+        state.dev_deletion_mode = DeletionMode::Permanent;
+        assert_eq!(state.active_deletion_mode(), DeletionMode::Permanent);
+        state.apply_action(Action::CycleDeletionMode);
+        assert_eq!(
+            state.dev_deletion_mode,
+            DeletionMode::DryRun,
+            "CycleDeletionMode in Standard on {subview:?} must go Permanent -> DryRun (skip Trash)"
+        );
+        state.apply_action(Action::CycleDeletionMode);
+        assert_eq!(
+            state.dev_deletion_mode,
+            DeletionMode::Permanent,
+            "CycleDeletionMode in Standard on {subview:?} must go DryRun -> Permanent (skip Trash)"
+        );
+    }
+    state.dev_subview = DevSubView::GitHygiene;
+    assert_eq!(state.git_worktree_deletion_mode, DeletionMode::Trash);
+    state.apply_action(Action::CycleDeletionMode);
+    assert_eq!(state.git_worktree_deletion_mode, DeletionMode::Permanent);
 }
 
 #[tokio::test]

@@ -986,12 +986,21 @@ impl GuiState {
 }
 
 impl GuiState {
+    /// Returns the deletion mode enforced for regenerable dev/AI caches (`Trash` is coerced to `Permanent`).
+    pub fn effective_dev_cache_deletion_mode(&self) -> DeletionMode {
+        if self.dev_deletion_mode == DeletionMode::Trash {
+            DeletionMode::Permanent
+        } else {
+            self.dev_deletion_mode
+        }
+    }
+
     /// Returns the deletion mode active for the current `DevCaches` subview.
     pub fn active_dev_deletion_mode(&self) -> DeletionMode {
         if self.dev_caches_subview == DevCachesSubView::GitHygiene {
             self.git_worktree_deletion_mode
         } else {
-            self.dev_deletion_mode
+            self.effective_dev_cache_deletion_mode()
         }
     }
 
@@ -1010,7 +1019,11 @@ impl GuiState {
             if self.dev_caches_subview == DevCachesSubView::GitHygiene {
                 self.git_worktree_deletion_mode = mode;
             } else {
-                self.dev_deletion_mode = mode;
+                self.dev_deletion_mode = if mode == DeletionMode::Trash {
+                    DeletionMode::Permanent
+                } else {
+                    mode
+                };
             }
         } else {
             self.deletion_mode = mode;

@@ -486,14 +486,14 @@ fn junk_radar_renders_causal_forensics_summary_and_remediations() {
     let vi = render_to_string(&mut state, 150, 42);
     assert!(vi.contains("cargo spiked"));
 
-    // Even if cleaner_deletion_mode is Permanent, CleanCachePath MUST force DeletionMode::Trash
-    state.cleaner_deletion_mode = DeletionMode::Permanent;
+    // Regenerable cache remediation via CleanCachePath uses DeletionMode::Permanent.
+    state.cleaner_deletion_mode = DeletionMode::Trash;
     let rem_eff = state.apply_action(Action::RemediateCausalSpike);
     assert!(rem_eff.is_empty());
     assert!(matches!(
         state.confirm_modal.as_ref().map(|m| &m.action),
         Some(ConfirmAction::CleanExplicitItems {
-            mode: DeletionMode::Trash,
+            mode: DeletionMode::Permanent,
             ..
         })
     ));
@@ -508,7 +508,7 @@ fn junk_radar_renders_causal_forensics_summary_and_remediations() {
     assert!(matches!(
         state.locksmith_retry_command.take(),
         Some(CoreCommand::CleanItems {
-            mode: DeletionMode::Trash,
+            mode: DeletionMode::Permanent,
             ..
         })
     ));

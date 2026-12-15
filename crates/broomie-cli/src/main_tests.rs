@@ -6859,7 +6859,7 @@ async fn v0_4_0_dev_subcommands_models_agent_storage_git_infra() {
     .await
     .expect("agent-storage clean -y");
     let agent_yes_val: serde_json::Value = serde_json::from_slice(&out_agent_yes).expect("json");
-    assert_eq!(agent_yes_val["mode"], "Trash");
+    assert_eq!(agent_yes_val["mode"], "Permanent");
     let cmds = probe.take_commands();
     assert!(
         cmds.iter()
@@ -14049,4 +14049,63 @@ async fn cli_m4_track_c_and_d_commands_json_human_and_vi_locale() {
     assert!(human_str.contains("LVM Thin Audit (vg=vg0, lv=root, pool=thinpool)"));
     assert!(human_str.contains("[OVERCOMMITTED]"));
     assert!(human_str.contains("Windows Volume Accounting (NTFS)"));
+}
+
+#[tokio::test]
+async fn wave2_dev_and_clean_profile_dev_default_permanent_with_trash_opt_in() {
+    let backend = mock_backend();
+
+    let run_json = |args: &[&str]| {
+        let backend_c = backend.clone();
+        let cli = Cli::try_parse_from(args).expect("parse cli");
+        async move {
+            let mut out = Vec::new();
+            execute_cli_with_confirm(
+                cli,
+                backend_c,
+                &ConfirmPolicy::RefuseNonInteractive,
+                &mut out,
+            )
+            .await
+            .expect("execute cli");
+            serde_json::from_slice::<serde_json::Value>(&out).expect("parse json")
+        }
+    };
+
+    // broomie dev --clean defaults to Permanent, --trash opts into Trash.
+    let dev_perm = run_json(&["broomie", "dev", "--clean", "-y", "--json"]).await;
+    assert_eq!(dev_perm["mode"], "Permanent");
+    let dev_trash = run_json(&["broomie", "dev", "--clean", "--trash", "-y", "--json"]).await;
+    assert_eq!(dev_trash["mode"], "Trash");
+
+    // broomie dev agent-storage --clean defaults Permanent (tested above) and accepts --trash.
+    let agent_trash = run_json(&[
+        "broomie",
+        "dev",
+        "agent-storage",
+        "--clean",
+        "--trash",
+        "-y",
+        "--json",
+    ])
+    .await;
+    assert_eq!(agent_trash["mode"], "Trash");
+
+    // broomie clean --profile dev defaults Permanent while --profile dev --trash opts into Trash,
+    // and --profile quick retains Trash default.
+    let clean_dev_perm = run_json(&["broomie", "clean", "--profile", "dev", "-y", "--json"]).await;
+    assert_eq!(clean_dev_perm["mode"], "Permanent");
+    let clean_dev_trash = run_json(&[
+        "broomie",
+        "clean",
+        "--profile",
+        "dev",
+        "--trash",
+        "-y",
+        "--json",
+    ])
+    .await;
+    assert_eq!(clean_dev_trash["mode"], "Trash");
+    let clean_quick = run_json(&["broomie", "clean", "--profile", "quick", "-y", "--json"]).await;
+    assert_eq!(clean_quick["mode"], "Trash");
 }

@@ -531,7 +531,7 @@ impl AppState {
                             self.start_busy(BusyOp::Clean, Some(label));
                             effects.push(TuiEffect::DispatchCore(CoreCommand::CleanItems {
                                 items,
-                                mode: self.dev_deletion_mode,
+                                mode: self.effective_dev_cache_deletion_mode(),
                                 allow_active: false,
                             }));
                         }
@@ -1748,7 +1748,10 @@ impl AppState {
                 self.cleaner_deletion_mode = DeletionMode::Trash;
                 bounced.push(tr(self.language, "tui_m.mode_shred_short_plain"));
             }
-            if self.dev_deletion_mode == DeletionMode::Shred {
+            if matches!(
+                self.dev_deletion_mode,
+                DeletionMode::Shred | DeletionMode::Trash
+            ) {
                 self.dev_deletion_mode = DeletionMode::Permanent;
             }
         }

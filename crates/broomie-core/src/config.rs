@@ -138,7 +138,7 @@ pub fn default_hygiene_profiles() -> Vec<HygieneProfile> {
         HygieneProfile {
             name: "weekly-dev".to_string(),
             description:
-                "Weekly safe cleanup for global dev toolchains, stale projects, and AI agent caches"
+                "Weekly permanent cleanup for global dev toolchains, stale projects, and AI agent caches"
                     .to_string(),
             enabled: false,
             interval_hours: 168,
@@ -149,7 +149,7 @@ pub fn default_hygiene_profiles() -> Vec<HygieneProfile> {
             ],
             max_bytes_per_run: None,
             dry_run_only: false,
-            permanent_delete: false,
+            permanent_delete: true,
             stale_days: None,
         },
         HygieneProfile {

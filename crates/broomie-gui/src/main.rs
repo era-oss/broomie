@@ -237,7 +237,7 @@ async fn connect_gui_backend(standalone: bool) -> Arc<dyn CoreBackend> {
                 "backend initialization failed; retrying local standalone backend"
             );
             match RealCoreBackend::new() {
-                Ok(local) => Arc::new(local),
+                Ok(local) => Arc::new(local.with_async_staging(true)),
                 Err(local_err) => {
                     eprintln!("broomie-gui failed to initialize core backend: {local_err}");
                     std::process::exit(1);

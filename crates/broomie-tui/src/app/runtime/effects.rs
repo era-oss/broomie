@@ -375,7 +375,7 @@ pub(super) async fn prepare_normal_update_backend_only(
         .await
         .ok()
         .and_then(|res| res.ok())
-        .map(|local| Arc::new(local) as Arc<dyn CoreBackend>)
+        .map(|local| Arc::new(local.with_async_staging(true)) as Arc<dyn CoreBackend>)
 }
 
 pub(super) async fn prepare_force_update_backend_only(
@@ -442,7 +442,7 @@ pub(super) async fn prepare_force_update_backend_only(
             .await
             .ok()?
             .ok()
-            .map(|l| Arc::new(l) as Arc<dyn CoreBackend>)?;
+            .map(|l| Arc::new(l.with_async_staging(true)) as Arc<dyn CoreBackend>)?;
     Some(local)
 }
 
@@ -597,7 +597,7 @@ pub(super) fn spawn_detach_stopped_daemon_backend(
             .await
             .ok()
             .and_then(Result::ok)
-            .map(|l| Arc::new(l) as Arc<dyn CoreBackend>);
+            .map(|l| Arc::new(l.with_async_staging(true)) as Arc<dyn CoreBackend>);
         drop(
             tx.send(AsyncUiMsg::DaemonBackendDetached {
                 local_backend: local,

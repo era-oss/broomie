@@ -11,8 +11,8 @@ impl SafetyGuard {
         inspector: &dyn ProcessInspector,
         allow_active: bool,
     ) -> Result<(), SafetyError> {
-        let mut proc_snapshot = BatchProcessSnapshot::new();
-        self.check_active_process_with_snapshot(item, inspector, allow_active, &mut proc_snapshot)
+        let proc_snapshot = BatchProcessSnapshot::new();
+        self.check_active_process_with_snapshot(item, inspector, allow_active, &proc_snapshot)
     }
 
     pub(super) fn check_active_process_with_snapshot(
@@ -20,7 +20,7 @@ impl SafetyGuard {
         item: &CleanItem,
         inspector: &dyn ProcessInspector,
         allow_active: bool,
-        proc_snapshot: &mut BatchProcessSnapshot,
+        proc_snapshot: &BatchProcessSnapshot,
     ) -> Result<(), SafetyError> {
         if allow_active {
             return Ok(());
@@ -138,7 +138,7 @@ impl SafetyGuard {
         item: &CleanItem,
         inspector: &dyn ProcessInspector,
         allow_active: bool,
-        proc_snapshot: &mut BatchProcessSnapshot,
+        proc_snapshot: &BatchProcessSnapshot,
     ) -> Option<String> {
         match self.check_active_process_with_snapshot(item, inspector, allow_active, proc_snapshot)
         {
@@ -617,11 +617,10 @@ impl SafetyGuard {
         let _whitelist_scope = self.whitelist_scope();
         #[cfg(unix)]
         {
-            use nix::dir::Dir;
-            use nix::fcntl::OFlag;
+            use nix::fcntl::{OFlag, open};
             use nix::sys::stat::Mode;
 
-            let opened = Dir::open(
+            let opened = open(
                 dir,
                 OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
                 Mode::empty(),
@@ -660,7 +659,7 @@ impl SafetyGuard {
         cleanup_root: Option<&Path>,
         active_swaps: &HashSet<PathBuf>,
     ) -> Result<bool, SafetyError> {
-        let mut has_readonly = false;
+        let _whitelist_scope = self.whitelist_scope();
         if broomie_platform::is_read_only_filesystem(dir) {
             return Err(SafetyError::ProtectedPath {
                 path: dir.to_path_buf(),
@@ -678,13 +677,47 @@ impl SafetyGuard {
                     .to_string(),
             });
         }
-        if dir_meta.permissions().readonly() {
-            has_readonly = true;
+        if self.is_protected_path_with_policy(dir, policy) {
+            return Err(SafetyError::ProtectedPath {
+                path: dir.to_path_buf(),
+                reason: "protected entry encountered inside trash target".to_string(),
+            });
         }
+        #[cfg(windows)]
+        let top_volume = windows_volume_root(dir);
+        #[cfg(not(windows))]
+        let top_volume: Option<String> = None;
+
+        let whitelist_arc = self.whitelist_snapshot_arc();
+        let ctx = FallbackDirWalkCtx {
+            policy,
+            cleanup_root,
+            active_swaps,
+            top_volume: top_volume.as_deref(),
+            has_whitelist: !whitelist_arc.is_empty(),
+            may_match_roots: self.may_contain_protected_roots(dir, active_swaps),
+            whitelist_arc,
+        };
+        let mut has_readonly = dir_meta.permissions().readonly();
+        has_readonly |= self.validate_dir_descendants_fallback_inner(dir, &ctx)?;
+        Ok(has_readonly)
+    }
+
+    #[cfg(not(unix))]
+    fn validate_dir_descendants_fallback_inner(
+        &self,
+        dir: &Path,
+        ctx: &FallbackDirWalkCtx<'_>,
+    ) -> Result<bool, SafetyError> {
+        use rayon::prelude::*;
+
+        let mut has_readonly = false;
         let entries = std::fs::read_dir(dir).map_err(|source| SafetyError::Io {
             path: dir.to_path_buf(),
             source,
         })?;
+        let mut subdirs: Vec<PathBuf> = Vec::new();
+
         for entry_res in entries {
             let entry = match entry_res {
                 Ok(e) => e,
@@ -697,68 +730,108 @@ impl SafetyGuard {
                 }
             };
             let child = entry.path();
-            if is_active_swapfile(&child, active_swaps) {
+            if ctx.may_match_roots && is_active_swapfile(&child, ctx.active_swaps) {
                 return Err(SafetyError::ProtectedPath {
                     path: child,
                     reason: "active swapfile encountered inside cleanup target".to_string(),
                 });
             }
-            if self.is_protected_path_with_policy(&child, policy) {
+            let file_name = entry.file_name();
+            let is_protected = if ctx.may_match_roots {
+                self.is_protected_path_lexical_check(&child, ctx.policy)
+            } else {
+                self.is_protected_descendant_leaf_lexical(&file_name, &child, ctx.policy)
+            };
+            if is_protected {
                 return Err(SafetyError::ProtectedPath {
                     path: child,
                     reason: "protected entry encountered inside trash target".to_string(),
                 });
             }
-            if self.is_whitelisted_descendant(&child) {
+            if ctx.has_whitelist && self.is_whitelisted_descendant(&child) {
                 return Err(SafetyError::ProtectedPath {
                     path: child,
                     reason: "descendant matches user whitelist entry in <config_dir>/whitelist"
                         .to_string(),
                 });
             }
-            let meta = match std::fs::symlink_metadata(&child) {
+            let meta = match entry.metadata() {
                 Ok(m) => m,
                 Err(source) if is_not_found_io_err(&source) => continue,
-                Err(source) => {
-                    return Err(SafetyError::Io {
-                        path: child,
-                        source,
-                    });
-                }
+                Err(_) => match std::fs::symlink_metadata(&child) {
+                    Ok(m) => m,
+                    Err(source) if is_not_found_io_err(&source) => continue,
+                    Err(source) => {
+                        return Err(SafetyError::Io {
+                            path: child,
+                            source,
+                        });
+                    }
+                },
             };
             if is_link_like(&meta) {
                 if let Err(err) = self.validate_nested_symlink_with_raw(
                     &child,
                     None,
-                    policy,
-                    cleanup_root,
-                    active_swaps,
+                    ctx.policy,
+                    ctx.cleanup_root,
+                    ctx.active_swaps,
                 ) && !is_not_found_safety_error(&err)
                 {
                     return Err(err);
                 }
             } else if meta.file_type().is_dir() {
-                if is_mountpoint_boundary(&child, &meta) {
+                // Only inspect volume root on anomalies (when top dir may overlap protected roots
+                // or non-Windows fallback platforms). On Windows NTFS, mounted volumes are always
+                // `FILE_ATTRIBUTE_REPARSE_POINT` caught by `is_link_like(&meta)` above.
+                #[cfg(windows)]
+                if ctx.may_match_roots
+                    && let Some(top_vol) = ctx.top_volume
+                    && windows_volume_root(&child)
+                        .is_some_and(|child_vol| !child_vol.eq_ignore_ascii_case(top_vol))
+                {
                     return Err(SafetyError::ProtectedPath {
                         path: child,
                         reason: "cross-mount filesystem boundary encountered during validation"
                             .to_string(),
                     });
                 }
-                match self.validate_dir_descendants_safe_fallback_with_hint(
-                    &child,
-                    policy,
-                    cleanup_root,
-                    active_swaps,
-                ) {
-                    Ok(child_readonly) => {
-                        has_readonly |= child_readonly;
-                    }
+                if meta.permissions().readonly() {
+                    has_readonly = true;
+                }
+                subdirs.push(child);
+            } else if meta.file_type().is_file() && meta.permissions().readonly() {
+                has_readonly = true;
+            }
+        }
+
+        if subdirs.len() >= 2 {
+            let sub_ro = run_in_safety_pool(|| {
+                subdirs
+                    .par_iter()
+                    .try_fold(
+                        || false,
+                        |acc, subdir| -> Result<bool, SafetyError> {
+                            let _wl = self.whitelist_scope_with_arc(std::sync::Arc::clone(
+                                &ctx.whitelist_arc,
+                            ));
+                            match self.validate_dir_descendants_fallback_inner(subdir, ctx) {
+                                Ok(ro) => Ok(acc | ro),
+                                Err(err) if is_not_found_safety_error(&err) => Ok(acc),
+                                Err(err) => Err(err),
+                            }
+                        },
+                    )
+                    .try_reduce(|| false, |a, b| Ok(a | b))
+            })?;
+            has_readonly |= sub_ro;
+        } else {
+            for subdir in &subdirs {
+                match self.validate_dir_descendants_fallback_inner(subdir, ctx) {
+                    Ok(ro) => has_readonly |= ro,
                     Err(err) if is_not_found_safety_error(&err) => {}
                     Err(err) => return Err(err),
                 }
-            } else if meta.file_type().is_file() && meta.permissions().readonly() {
-                has_readonly = true;
             }
         }
         Ok(has_readonly)
@@ -889,7 +962,7 @@ impl SafetyGuard {
         use std::os::unix::fs::MetadataExt;
 
         use nix::dir::Dir;
-        use nix::fcntl::OFlag;
+        use nix::fcntl::{OFlag, openat};
         use nix::sys::stat::{Mode, fstat};
 
         let (parent_dir, parent_stat, file_name, resolved_leaf) = self
@@ -903,7 +976,7 @@ impl SafetyGuard {
 
         let open_flags =
             OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
-        let validate_dir = Dir::openat(
+        let validate_dir = openat(
             parent_dir.as_fd(),
             file_name.as_os_str(),
             open_flags,
@@ -934,22 +1007,25 @@ impl SafetyGuard {
             });
         }
 
-        let mut arena = ValidatedArena::default();
+        let cancel = CancellationToken::new();
+        let whitelist_arc = self.whitelist_snapshot_arc();
         let walk = UnixDirWalkCtx {
             policy,
             cleanup_root: Some(&resolved_leaf),
             active_swaps,
             shred: false,
             stat_readonly_leaves: true,
-            has_whitelist: self.has_active_whitelist(),
+            has_whitelist: !whitelist_arc.is_empty(),
             may_match_roots: self.may_contain_protected_roots(&resolved_leaf, active_swaps),
+            cancel: &cancel,
+            whitelist_arc,
         };
         let mut walk_buf = resolved_leaf.clone();
         let validated = self.validate_dir_descendants_unix_inner(
             validate_dir,
             &mut walk_buf,
             &walk,
-            Some(&mut arena),
+            true,
             true,
         )?;
 
@@ -970,7 +1046,6 @@ impl SafetyGuard {
                 relax_dir,
                 &mut walk_buf,
                 &validated,
-                &arena,
                 validate_stat.st_dev as u64,
                 validate_stat.st_ino as u64,
             )?;
@@ -1048,7 +1123,6 @@ impl SafetyGuard {
         }
     }
 
-    #[cfg(unix)]
     pub(super) fn may_contain_protected_roots(
         &self,
         dir_path: &Path,
@@ -1092,7 +1166,6 @@ impl SafetyGuard {
         false
     }
 
-    #[cfg(unix)]
     pub(super) fn is_protected_descendant_leaf_lexical(
         &self,
         child_name: &std::ffi::OsStr,
@@ -1132,20 +1205,24 @@ impl SafetyGuard {
     #[cfg(unix)]
     pub(super) fn validate_dir_descendants_safe_unix(
         &self,
-        dir: nix::dir::Dir,
+        dir_fd: std::os::fd::OwnedFd,
         dir_path: &Path,
         policy: DescendantExemptionPolicy,
         cleanup_root: Option<&Path>,
         active_swaps: &HashSet<PathBuf>,
     ) -> Result<(), SafetyError> {
+        let cancel = CancellationToken::new();
+        let whitelist_arc = self.whitelist_snapshot_arc();
         let walk = UnixDirWalkCtx {
             policy,
             cleanup_root,
             active_swaps,
             shred: false,
             stat_readonly_leaves: false,
-            has_whitelist: self.has_active_whitelist(),
+            has_whitelist: !whitelist_arc.is_empty(),
             may_match_roots: self.may_contain_protected_roots(dir_path, active_swaps),
+            cancel: &cancel,
+            whitelist_arc,
         };
         if self.is_protected_path_lexical_with_policy(dir_path, policy) {
             return Err(SafetyError::ProtectedPath {
@@ -1154,49 +1231,64 @@ impl SafetyGuard {
             });
         }
         let mut child_buf = dir_path.to_path_buf();
-        let _ = self.validate_dir_descendants_unix_inner(dir, &mut child_buf, &walk, None, true)?;
+        let _ =
+            self.validate_dir_descendants_unix_inner(dir_fd, &mut child_buf, &walk, false, true)?;
         Ok(())
     }
 
     #[cfg(unix)]
     pub(super) fn validate_dir_descendants_unix_inner(
         &self,
-        mut dir: nix::dir::Dir,
+        dir_fd: std::os::fd::OwnedFd,
         dir_buf: &mut PathBuf,
         walk: &UnixDirWalkCtx<'_>,
-        mut arena: Option<&mut ValidatedArena>,
+        build_tree: bool,
         check_rofs: bool,
     ) -> Result<ValidatedDir, SafetyError> {
         use std::ffi::OsStr;
         use std::os::fd::AsFd;
         use std::os::unix::ffi::OsStrExt;
 
-        use nix::dir::{Dir, Type};
+        use nix::dir::Type;
         use nix::errno::Errno;
-        use nix::fcntl::{AtFlags, OFlag, readlinkat};
+        use nix::fcntl::{AtFlags, OFlag, openat, readlinkat};
         use nix::sys::stat::{Mode, SFlag, fstat, fstatat};
+        use rayon::prelude::*;
 
-        if check_rofs && broomie_platform::is_fd_read_only_filesystem(dir.as_fd()) {
+        if walk.cancel.is_cancelled() {
+            return Err(SafetyError::Io {
+                path: dir_buf.clone(),
+                source: std::io::Error::from(std::io::ErrorKind::Interrupted),
+            });
+        }
+        if check_rofs && broomie_platform::is_fd_read_only_filesystem(dir_fd.as_fd()) {
             return Err(SafetyError::ProtectedPath {
                 path: dir_buf.clone(),
                 reason: "target resides on a read-only filesystem".to_string(),
             });
         }
-        let dir_stat = fstat(dir.as_fd()).map_err(|err| SafetyError::Io {
+        let dir_stat = fstat(dir_fd.as_fd()).map_err(|err| SafetyError::Io {
             path: dir_buf.clone(),
             source: std::io::Error::from(err),
         })?;
 
         let mut names_buf: Vec<u8> = Vec::new();
         let mut name_entries: Vec<(usize, usize, Option<Type>)> = Vec::new();
-        collect_dir_entry_cstrs_into(&mut dir, dir_buf, &mut names_buf, &mut name_entries)?;
+        collect_dir_entry_cstrs_from_fd(&dir_fd, dir_buf, &mut names_buf, &mut name_entries)?;
 
         let mut validated = ValidatedDir {
             needs_writable: !Mode::from_bits_truncate(dir_stat.st_mode).contains(Mode::S_IWUSR),
             ..ValidatedDir::default()
         };
+        let mut pending_subdirs: Vec<(usize, usize)> = Vec::new();
 
         for &(start, end, d_type) in &name_entries {
+            if walk.cancel.is_cancelled() {
+                return Err(SafetyError::Io {
+                    path: dir_buf.clone(),
+                    source: std::io::Error::from(std::io::ErrorKind::Interrupted),
+                });
+            }
             let Ok(name_cstr) = std::ffi::CStr::from_bytes_with_nul(&names_buf[start..end]) else {
                 continue;
             };
@@ -1249,9 +1341,9 @@ impl SafetyGuard {
                     }
                     dir_buf.pop();
                 }
-                if let Some(ar) = arena.as_deref_mut() {
+                if build_tree {
                     validated.leaves.push(ValidatedLeaf {
-                        name: ar.push_cstr(name_cstr),
+                        name: (start, end),
                         is_reg: matches!(d_type, Some(Type::File)),
                         is_dataless: false,
                         needs_writable: false,
@@ -1262,7 +1354,7 @@ impl SafetyGuard {
                 continue;
             }
 
-            let st = match fstatat(dir.as_fd(), name_cstr, AtFlags::AT_SYMLINK_NOFOLLOW) {
+            let st = match fstatat(dir_fd.as_fd(), name_cstr, AtFlags::AT_SYMLINK_NOFOLLOW) {
                 Ok(st) => st,
                 Err(Errno::ENOENT) => continue,
                 Err(err) => {
@@ -1284,7 +1376,7 @@ impl SafetyGuard {
                             .to_string(),
                     });
                 }
-                let raw_target = match readlinkat(dir.as_fd(), name_cstr) {
+                let raw_target = match readlinkat(dir_fd.as_fd(), name_cstr) {
                     Ok(t) => t,
                     Err(Errno::ENOENT) => {
                         dir_buf.pop();
@@ -1304,10 +1396,10 @@ impl SafetyGuard {
                     walk.cleanup_root,
                     walk.active_swaps,
                 )?;
-                if let Some(ar) = arena.as_deref_mut() {
+                if build_tree {
                     #[allow(clippy::unnecessary_cast)]
                     validated.leaves.push(ValidatedLeaf {
-                        name: ar.push_cstr(name_cstr),
+                        name: (start, end),
                         is_reg: false,
                         is_dataless: false,
                         needs_writable: false,
@@ -1346,74 +1438,21 @@ impl SafetyGuard {
                         reason: "protected entry encountered inside trash target".to_string(),
                     });
                 }
-                if kind != SFlag::S_IFDIR {
-                    dir_buf.pop();
-                }
-            } else if kind == SFlag::S_IFDIR {
-                dir_buf.push(child_name);
+                dir_buf.pop();
             }
 
             if kind == SFlag::S_IFDIR {
                 #[allow(clippy::unnecessary_cast)]
                 if (st.st_dev as u64) != (dir_stat.st_dev as u64) {
+                    dir_buf.push(child_name);
                     return Err(SafetyError::ProtectedPath {
                         path: dir_buf.clone(),
                         reason: "cross-mount filesystem boundary encountered during validation"
                             .to_string(),
                     });
                 }
-                let sub_dir = match Dir::openat(
-                    dir.as_fd(),
-                    name_cstr,
-                    OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-                    Mode::empty(),
-                ) {
-                    Ok(d) => d,
-                    Err(Errno::ENOENT) => {
-                        dir_buf.pop();
-                        continue;
-                    }
-                    Err(err) => {
-                        return Err(SafetyError::Io {
-                            path: dir_buf.clone(),
-                            source: std::io::Error::from(err),
-                        });
-                    }
-                };
-                let sub_stat = fstat(sub_dir.as_fd()).map_err(|err| SafetyError::Io {
-                    path: dir_buf.clone(),
-                    source: std::io::Error::from(err),
-                })?;
-                #[allow(clippy::unnecessary_cast)]
-                if (sub_stat.st_dev as u64) != (dir_stat.st_dev as u64) {
-                    return Err(SafetyError::ProtectedPath {
-                        path: dir_buf.clone(),
-                        reason: "cross-mount filesystem boundary encountered during validation"
-                            .to_string(),
-                    });
-                }
-                // Same st_dev as already-checked writable parent -> no per-subdir fstatfs needed.
-                let sub_validated = self.validate_dir_descendants_unix_inner(
-                    sub_dir,
-                    dir_buf,
-                    walk,
-                    arena.as_deref_mut(),
-                    false,
-                )?;
-                if let Some(ar) = arena.as_deref_mut() {
-                    if sub_validated.needs_writable || sub_validated.has_readonly_subtree {
-                        validated.has_readonly_subtree = true;
-                    }
-                    #[allow(clippy::unnecessary_cast)]
-                    validated.subdirs.push(ValidatedSubdir {
-                        name: ar.push_cstr(name_cstr),
-                        dev: sub_stat.st_dev as u64,
-                        ino: sub_stat.st_ino as u64,
-                        tree: sub_validated,
-                    });
-                }
-                dir_buf.pop();
-            } else if let Some(ar) = arena.as_deref_mut() {
+                pending_subdirs.push((start, end));
+            } else if build_tree {
                 let is_reg = kind == SFlag::S_IFREG;
                 #[allow(clippy::unnecessary_cast)]
                 let needs_writable = walk.stat_readonly_leaves
@@ -1455,7 +1494,7 @@ impl SafetyGuard {
                 };
                 #[allow(clippy::unnecessary_cast)]
                 validated.leaves.push(ValidatedLeaf {
-                    name: ar.push_cstr(name_cstr),
+                    name: (start, end),
                     is_reg,
                     is_dataless,
                     needs_writable,
@@ -1463,6 +1502,167 @@ impl SafetyGuard {
                     ino: st.st_ino as u64,
                 });
             }
+        }
+
+        let open_subdir_flags =
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+        let validate_one_subdir = |parent_fd: std::os::fd::BorrowedFd<'_>,
+                                   start: usize,
+                                   end: usize,
+                                   sub_buf: &mut PathBuf|
+         -> Result<Option<(bool, ValidatedSubdir)>, SafetyError> {
+            let name_cstr =
+                std::ffi::CStr::from_bytes_with_nul(&names_buf[start..end]).map_err(|_| {
+                    SafetyError::InvalidPath {
+                        path: sub_buf.clone(),
+                        reason: "invalid directory entry name".to_string(),
+                    }
+                })?;
+            let sub_dir = match openat(parent_fd, name_cstr, open_subdir_flags, Mode::empty()) {
+                Ok(d) => d,
+                Err(Errno::ENOENT) => return Ok(None),
+                Err(Errno::EMFILE | Errno::ENFILE) => {
+                    return Ok(Some((false, ValidatedSubdir::empty())));
+                }
+                Err(err) => {
+                    return Err(SafetyError::Io {
+                        path: sub_buf.clone(),
+                        source: std::io::Error::from(err),
+                    });
+                }
+            };
+            let sub_stat = fstat(sub_dir.as_fd()).map_err(|err| SafetyError::Io {
+                path: sub_buf.clone(),
+                source: std::io::Error::from(err),
+            })?;
+            #[allow(clippy::unnecessary_cast)]
+            if (sub_stat.st_dev as u64) != (dir_stat.st_dev as u64) {
+                return Err(SafetyError::ProtectedPath {
+                    path: sub_buf.clone(),
+                    reason: "cross-mount filesystem boundary encountered during validation"
+                        .to_string(),
+                });
+            }
+            let sub_validated = self
+                .validate_dir_descendants_unix_inner(sub_dir, sub_buf, walk, build_tree, false)?;
+            #[allow(clippy::unnecessary_cast)]
+            Ok(Some((
+                true,
+                ValidatedSubdir {
+                    name: (start, end),
+                    dev: sub_stat.st_dev as u64,
+                    ino: sub_stat.st_ino as u64,
+                    tree: sub_validated,
+                },
+            )))
+        };
+
+        if !pending_subdirs.is_empty() {
+            let can_parallel = pending_subdirs.len() >= 2
+                && !walk.cancel.is_cancelled()
+                && ACTIVE_PARALLEL_DIR_FDS.load(Ordering::Relaxed) < MAX_PARALLEL_DIR_FDS;
+
+            if can_parallel {
+                let parent_fd = std::sync::Arc::new(dir_fd);
+                let base_dir_path = dir_buf.clone();
+                enum ParSubOutcome {
+                    Done(Option<ValidatedSubdir>),
+                    EmfileFallback,
+                }
+                let outcomes: Vec<ParSubOutcome> = run_in_safety_pool(|| {
+                    pending_subdirs
+                        .par_iter()
+                        .map(|&(start, end)| -> Result<ParSubOutcome, SafetyError> {
+                            let Some(_fd_guard) = ParallelDirFdGuard::try_acquire() else {
+                                return Ok(ParSubOutcome::EmfileFallback);
+                            };
+                            let _wl = self.whitelist_scope_with_arc(std::sync::Arc::clone(
+                                &walk.whitelist_arc,
+                            ));
+                            let name_bytes =
+                                std::ffi::CStr::from_bytes_with_nul(&names_buf[start..end])
+                                    .map(|c| c.to_bytes())
+                                    .unwrap_or(&[]);
+                            let mut sub_buf = base_dir_path.join(OsStr::from_bytes(name_bytes));
+                            match validate_one_subdir(parent_fd.as_fd(), start, end, &mut sub_buf)?
+                            {
+                                None => Ok(ParSubOutcome::Done(None)),
+                                Some((false, _)) => Ok(ParSubOutcome::EmfileFallback),
+                                Some((true, sub)) => Ok(ParSubOutcome::Done(Some(sub))),
+                            }
+                        })
+                        .collect::<Result<Vec<_>, SafetyError>>()
+                })?;
+
+                for (idx, outcome) in outcomes.into_iter().enumerate() {
+                    let sub_opt = match outcome {
+                        ParSubOutcome::Done(s) => s,
+                        ParSubOutcome::EmfileFallback => {
+                            let (start, end) = pending_subdirs[idx];
+                            let name_bytes =
+                                std::ffi::CStr::from_bytes_with_nul(&names_buf[start..end])
+                                    .map(|c| c.to_bytes())
+                                    .unwrap_or(&[]);
+                            dir_buf.push(OsStr::from_bytes(name_bytes));
+                            let res = match validate_one_subdir(
+                                parent_fd.as_fd(),
+                                start,
+                                end,
+                                dir_buf,
+                            )? {
+                                None => None,
+                                Some((false, _)) => {
+                                    return Err(SafetyError::Io {
+                                        path: dir_buf.clone(),
+                                        source: std::io::Error::from(Errno::EMFILE),
+                                    });
+                                }
+                                Some((true, sub)) => Some(sub),
+                            };
+                            dir_buf.pop();
+                            res
+                        }
+                    };
+                    if let Some(sub) = sub_opt
+                        && build_tree
+                    {
+                        if sub.tree.needs_writable || sub.tree.has_readonly_subtree {
+                            validated.has_readonly_subtree = true;
+                        }
+                        validated.subdirs.push(sub);
+                    }
+                }
+            } else {
+                for (start, end) in pending_subdirs {
+                    let name_bytes = std::ffi::CStr::from_bytes_with_nul(&names_buf[start..end])
+                        .map(|c| c.to_bytes())
+                        .unwrap_or(&[]);
+                    dir_buf.push(OsStr::from_bytes(name_bytes));
+                    let sub_opt = match validate_one_subdir(dir_fd.as_fd(), start, end, dir_buf)? {
+                        None => None,
+                        Some((false, _)) => {
+                            return Err(SafetyError::Io {
+                                path: dir_buf.clone(),
+                                source: std::io::Error::from(Errno::EMFILE),
+                            });
+                        }
+                        Some((true, sub)) => Some(sub),
+                    };
+                    dir_buf.pop();
+                    if let Some(sub) = sub_opt
+                        && build_tree
+                    {
+                        if sub.tree.needs_writable || sub.tree.has_readonly_subtree {
+                            validated.has_readonly_subtree = true;
+                        }
+                        validated.subdirs.push(sub);
+                    }
+                }
+            }
+        }
+
+        if build_tree {
+            validated.names = names_buf;
         }
         Ok(validated)
     }
@@ -1699,24 +1899,16 @@ impl SafetyGuard {
     }
 }
 
-#[cfg(unix)]
-#[derive(Default)]
-pub(super) struct ValidatedArena {
-    names: Vec<u8>,
-}
-
-#[cfg(unix)]
-impl ValidatedArena {
-    pub(super) fn push_cstr(&mut self, name: &std::ffi::CStr) -> (usize, usize) {
-        let start = self.names.len();
-        self.names.extend_from_slice(name.to_bytes_with_nul());
-        let end = self.names.len();
-        (start, end)
-    }
-
-    pub(super) fn get_cstr(&self, range: (usize, usize)) -> &std::ffi::CStr {
-        std::ffi::CStr::from_bytes_with_nul(&self.names[range.0..range.1]).unwrap_or(c"")
-    }
+#[cfg(not(unix))]
+struct FallbackDirWalkCtx<'a> {
+    policy: DescendantExemptionPolicy,
+    cleanup_root: Option<&'a Path>,
+    active_swaps: &'a HashSet<PathBuf>,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    top_volume: Option<&'a str>,
+    has_whitelist: bool,
+    may_match_roots: bool,
+    whitelist_arc: std::sync::Arc<Vec<String>>,
 }
 
 #[cfg(unix)]
@@ -1759,12 +1951,35 @@ pub(super) struct ValidatedSubdir {
 }
 
 #[cfg(unix)]
+impl ValidatedSubdir {
+    fn empty() -> Self {
+        Self {
+            name: (0, 0),
+            dev: 0,
+            ino: 0,
+            tree: ValidatedDir::default(),
+        }
+    }
+}
+
+#[cfg(unix)]
 #[derive(Default)]
 pub(super) struct ValidatedDir {
+    pub(super) names: Vec<u8>,
     pub(super) leaves: Vec<ValidatedLeaf>,
     pub(super) subdirs: Vec<ValidatedSubdir>,
     pub(super) needs_writable: bool,
     pub(super) has_readonly_subtree: bool,
+}
+
+#[cfg(unix)]
+impl ValidatedDir {
+    pub(super) fn get_cstr(&self, range: (usize, usize)) -> &std::ffi::CStr {
+        if range.1 <= range.0 || range.1 > self.names.len() {
+            return c"";
+        }
+        std::ffi::CStr::from_bytes_with_nul(&self.names[range.0..range.1]).unwrap_or(c"")
+    }
 }
 
 #[cfg(unix)]
@@ -1776,4 +1991,6 @@ pub(super) struct UnixDirWalkCtx<'a> {
     pub(super) stat_readonly_leaves: bool,
     pub(super) has_whitelist: bool,
     pub(super) may_match_roots: bool,
+    pub(super) cancel: &'a CancellationToken,
+    pub(super) whitelist_arc: std::sync::Arc<Vec<String>>,
 }

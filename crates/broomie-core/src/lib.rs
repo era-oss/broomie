@@ -224,7 +224,8 @@ pub use remote_upgrade::{
 pub use safety::{
     BasketItemRiskReport, CleanBatchModeBreakdown, SafetyGuard, classify_clean_batch_modes,
     clean_item_from_basket_item, clean_item_from_duplicate_path, clean_item_from_hygiene_path,
-    clean_item_from_large_file, clean_item_from_remnant, write_clean_report_ledger,
+    clean_item_from_large_file, clean_item_from_remnant, flush_pending_staging_drains,
+    write_clean_report_ledger,
 };
 pub use script_emit::{
     ScriptAction, ScriptFormat, clean_items_to_script_actions, emit_script, escape_posix_arg,

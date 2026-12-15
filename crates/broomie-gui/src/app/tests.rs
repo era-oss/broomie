@@ -9587,6 +9587,8 @@ async fn live_preclean_running_apps_modal_quit_force_quit_skip_and_active_badges
     rt.update(|s, tx| {
         dispatch_live(s, tx, GuiAction::RunningAppsSkipRunningAndClean);
         assert!(s.gui.running_apps_modal.is_none());
+        assert!(s.gui.pending_irreversible_countdown.is_some());
+        dispatch_live(s, tx, GuiAction::FlushIrreversibleCountdownNow);
         assert!(s.tasks.slots.contains_key(&TaskSlot::Mutation));
     });
     let skip_clean_cmd = wait_for_cmd(&recorded_cmds, &cmd_notify, |c| {

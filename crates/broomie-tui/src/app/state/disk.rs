@@ -974,12 +974,21 @@ impl AppState {
             .collect()
     }
 
+    /// Returns the deletion mode enforced for regenerable dev/AI caches (`Trash` is coerced to `Permanent`).
+    pub fn effective_dev_cache_deletion_mode(&self) -> DeletionMode {
+        if self.dev_deletion_mode == DeletionMode::Trash {
+            DeletionMode::Permanent
+        } else {
+            self.dev_deletion_mode
+        }
+    }
+
     /// Active deletion mode for the current tab/subview (`DevCaches` defaults to `Permanent`,
     /// `GitHygiene` worktrees default to `Trash`, and `Cleaner`/`Disk`/`Tools` default to `Trash`).
     pub fn active_deletion_mode(&self) -> DeletionMode {
         match (self.active_tab, self.dev_subview) {
             (TabId::DevCaches, DevSubView::GitHygiene) => self.git_worktree_deletion_mode,
-            (TabId::DevCaches, _) => self.dev_deletion_mode,
+            (TabId::DevCaches, _) => self.effective_dev_cache_deletion_mode(),
             _ => self.cleaner_deletion_mode,
         }
     }

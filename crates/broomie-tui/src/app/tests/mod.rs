@@ -1874,7 +1874,9 @@ fn pass1_confirm_modal_copy_matches_deletion_mode_across_tabs_and_languages() {
                     .confirm_modal
                     .as_ref()
                     .expect("TriggerClean should open confirm modal");
-                if tab == TabId::DevCaches && mode == DeletionMode::Permanent {
+                if tab == TabId::DevCaches
+                    && matches!(mode, DeletionMode::Permanent | DeletionMode::Trash)
+                {
                     let dev_needle = if lang == Language::En {
                         "Permanently delete"
                     } else {
