@@ -2754,7 +2754,7 @@ fn container_cli_allowlist_permits_network_prune_and_strict_docker_context() {
         )
         .is_err()
     );
-    for prog in ["podman", "nerdctl"] {
+    for prog in ["podman", "nerdctl", "finch"] {
         assert!(
             super::script_ledger::validate_cli_command(
                 &guard,
@@ -2771,5 +2771,105 @@ fn container_cli_allowlist_permits_network_prune_and_strict_docker_context() {
             .is_err(),
             "{prog} --context must be rejected"
         );
+    }
+}
+
+#[test]
+fn non_docker_oci_cli_allowlist_apple_container_nerdctl_and_finch() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let oci_item = CleanItem {
+        id: "dev.docker:apple_container_prune".to_string(),
+        cleaner_id: "dev.docker".to_string(),
+        label: "OCI Runtime Prune".to_string(),
+        path: PathBuf::from("/var/lib/containerd"),
+        allowed_root: None,
+        size_bytes: 0,
+        file_count: 1,
+        category: CleanerCategory::DevGlobal,
+        risk: RiskLevel::Moderate,
+        method: CleanMethod::FileDelete,
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
+        notes: None,
+    };
+
+    // Apple `container` strictly allowlisted prune forms.
+    for ok_args in [
+        vec!["prune"],
+        vec!["image", "prune"],
+        vec!["image", "prune", "--all"],
+        vec!["image", "prune", "-a"],
+        vec!["volume", "prune"],
+    ] {
+        let args: Vec<String> = ok_args.into_iter().map(str::to_string).collect();
+        assert!(
+            super::script_ledger::validate_cli_command(&guard, &oci_item, "container", &args)
+                .is_ok(),
+            "container {args:?} should be allowed"
+        );
+    }
+
+    for bad_args in [
+        vec!["system", "prune", "-f"],
+        vec!["volume", "prune", "--all"],
+        vec!["volume", "prune", "-f"],
+        vec!["prune", "--all"],
+        vec!["run", "alpine"],
+        vec!["exec", "c1", "sh"],
+        vec!["image", "prune", "--all", "--extra"],
+        vec!["--context", "orbstack", "prune"],
+    ] {
+        let args: Vec<String> = bad_args.into_iter().map(str::to_string).collect();
+        assert!(
+            super::script_ledger::validate_cli_command(&guard, &oci_item, "container", &args)
+                .is_err(),
+            "container {args:?} must be rejected"
+        );
+    }
+
+    // nerdctl & finch prune forms (including --all / --force variants).
+    for prog in ["nerdctl", "finch"] {
+        for sub in [
+            "system",
+            "builder",
+            "image",
+            "container",
+            "volume",
+            "network",
+        ] {
+            for flags in [
+                vec!["-f"],
+                vec!["--force"],
+                vec!["-a", "-f"],
+                vec!["--all", "--force"],
+            ] {
+                let mut args = vec![sub.to_string(), "prune".to_string()];
+                args.extend(flags.into_iter().map(str::to_string));
+                assert!(
+                    super::script_ledger::validate_cli_command(&guard, &oci_item, prog, &args)
+                        .is_ok(),
+                    "{prog} {args:?} should be allowed"
+                );
+            }
+        }
+        for bad_args in [
+            vec!["system", "prune"],
+            vec!["system", "prune", "--volumes", "-f"],
+            vec!["run", "--rm", "alpine"],
+            vec!["buildx", "rm", "-f", "builder1"],
+            vec!["volume", "rm", "vol1"],
+        ] {
+            let args: Vec<String> = bad_args.into_iter().map(str::to_string).collect();
+            assert!(
+                super::script_ledger::validate_cli_command(&guard, &oci_item, prog, &args).is_err(),
+                "{prog} {args:?} must be rejected"
+            );
+        }
     }
 }

@@ -686,7 +686,24 @@ pub(super) fn validate_allowlisted_cli_command(
                 })
             }
         }
-        "docker" | "podman" | "nerdctl" => {
+        "container" => {
+            if matches!(
+                arg_refs.as_slice(),
+                ["prune"]
+                    | ["image", "prune"]
+                    | ["image", "prune", "--all"]
+                    | ["image", "prune", "-a"]
+                    | ["volume", "prune"]
+            ) {
+                Ok(())
+            } else {
+                Err(SafetyError::InvalidPath {
+                    path: item.path.clone(),
+                    reason: format!("unsupported container args: {}", args.join(" ")),
+                })
+            }
+        }
+        "docker" | "podman" | "nerdctl" | "finch" => {
             let (context_valid, effective_args): (bool, &[&str]) =
                 if stem == "docker" && arg_refs.first() == Some(&"--context") {
                     match arg_refs.as_slice() {
@@ -704,12 +721,17 @@ pub(super) fn validate_allowlisted_cli_command(
                     [
                         "system" | "builder" | "image" | "container" | "volume" | "network",
                         "prune",
-                        "-f"
+                        "-f" | "--force"
                     ] | [
                         "system" | "builder" | "image" | "container" | "volume" | "network",
                         "prune",
-                        "-a",
-                        "-f"
+                        "-a" | "--all",
+                        "-f" | "--force"
+                    ] | [
+                        "system" | "builder" | "image" | "container" | "volume" | "network",
+                        "prune",
+                        "-f" | "--force",
+                        "-a" | "--all"
                     ]
                 );
             let valid_buildx = context_valid
@@ -1068,10 +1090,14 @@ fn is_virtual_container_path(program: &str, path: &Path) -> bool {
         || bin.eq_ignore_ascii_case("podman")
         || bin.eq_ignore_ascii_case("podman.exe")
         || bin.eq_ignore_ascii_case("nerdctl")
-        || bin.eq_ignore_ascii_case("nerdctl.exe");
+        || bin.eq_ignore_ascii_case("nerdctl.exe")
+        || bin.eq_ignore_ascii_case("finch")
+        || bin.eq_ignore_ascii_case("finch.exe")
+        || bin.eq_ignore_ascii_case("container");
     is_container_cli
         || path == Path::new("/var/lib/docker")
         || path == Path::new("/var/lib/containers")
+        || path == Path::new("/var/lib/containerd")
 }
 
 pub(super) fn parse_reclaimed_bytes_from_cli_stdout(stdout: &str) -> Option<u64> {

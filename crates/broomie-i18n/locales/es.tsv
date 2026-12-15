@@ -6731,7 +6731,7 @@ docker.select_all_safe_mod	Seleccionar todo (Nivel 1–2)
 docker.mode_cli_prune	Ejecutar CLI Prune
 docker.vm_card_title	Discos de VM de Contenedores
 docker.vm_card_summary	Discos VM: {count} · {physical} asignados (límite sparse {apparent})
-docker.vm_card_empty	Inspecciona compactación de Docker.raw, OrbStack disk.img, Kiri, Colima/Lima, Rancher Desktop o Podman Machine en DevInfra.
+docker.vm_card_empty	Inspecciona compactación de Docker.raw, OrbStack disk.img, Kiri, Colima/Lima, Rancher Desktop, Podman Machine o Finch en DevInfra.
 docker.vm_card_link	Abrir compactación VM
 docker.modal_cli_bypass_trash	La limpieza por CLI se ejecuta directamente en el daemon y omite la Papelera del sistema.
 docker.modal_commands_hdr	Comandos CLI exactos

@@ -6731,7 +6731,7 @@ docker.select_all_safe_mod	全选（第 1–2 级）
 docker.mode_cli_prune	执行 CLI 清理
 docker.vm_card_title	容器虚拟机磁盘映像
 docker.vm_card_summary	{count} 个虚拟机磁盘 · 实际占用 {physical}（稀疏上限 {apparent}）
-docker.vm_card_empty	可在 DevInfra 中查看 Docker.raw、OrbStack disk.img、Kiri、Colima/Lima、Rancher Desktop 或 Podman Machine 磁盘压缩。
+docker.vm_card_empty	可在 DevInfra 中查看 Docker.raw、OrbStack disk.img、Kiri、Colima/Lima、Rancher Desktop、Podman Machine 或 Finch 虚拟机磁盘压缩。
 docker.vm_card_link	打开虚拟机磁盘压缩
 docker.modal_cli_bypass_trash	容器 CLI 清理直接对守护进程执行，会绕过系统回收站。
 docker.modal_commands_hdr	即将执行的 CLI 命令

@@ -6730,7 +6730,7 @@ docker.select_all_safe_mod	すべて選択 (ティア 1–2)
 docker.mode_cli_prune	CLI Prune を実行
 docker.vm_card_title	コンテナ VM 仮想ディスク
 docker.vm_card_summary	VM ディスク {count} 件 · 使用量 {physical}（スパース上限 {apparent}）
-docker.vm_card_empty	DevInfra で Docker.raw、OrbStack disk.img、Kiri、Colima/Lima、Rancher Desktop、Podman Machine のディスク圧縮を確認できます。
+docker.vm_card_empty	DevInfra で Docker.raw、OrbStack disk.img、Kiri、Colima/Lima、Rancher Desktop、Podman Machine、Finch のディスク圧縮を確認できます。
 docker.vm_card_link	VM 圧縮画面を開く
 docker.modal_cli_bypass_trash	コンテナ CLI 削除はデーモンへ直接実行され、OS のゴミ箱を経由しません。
 docker.modal_commands_hdr	実行される CLI コマンド

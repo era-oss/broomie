@@ -27,6 +27,7 @@ pub enum VmDiskKind {
     KiriDisk,
     RancherDesktopDisk,
     PodmanMachineDisk,
+    FinchDisk,
 }
 
 /// Extended VM / container disk runtime classification for [`VmDiskInventory`].
@@ -42,6 +43,7 @@ pub enum VmDiskRuntime {
     Kiri,
     RancherDesktop,
     PodmanMachine,
+    Finch,
 }
 
 /// Guided, non-destructive disk compaction plan for a VM virtual disk image.
@@ -272,6 +274,8 @@ fn discover_vm_disk_images_with_extra_kiri_dir(
             "$XDG_DATA_HOME/containers/podman/machine/wsl",
             VmDiskKind::PodmanMachineDisk,
         ),
+        ("~/.finch/lima", VmDiskKind::FinchDisk),
+        ("~/.finch", VmDiskKind::FinchDisk),
     ];
 
     for &(tmpl, kind) in microvm_roots {
@@ -326,7 +330,8 @@ fn push_vm_disk_image(
         | VmDiskKind::DockerSandboxDisk
         | VmDiskKind::KiriDisk
         | VmDiskKind::RancherDesktopDisk
-        | VmDiskKind::PodmanMachineDisk => None,
+        | VmDiskKind::PodmanMachineDisk
+        | VmDiskKind::FinchDisk => None,
     };
 
     images.push(VmDiskImage {
@@ -483,6 +488,10 @@ fn build_vm_disk_label(kind: VmDiskKind, path: &Path) -> String {
                 let instance = parent_name.unwrap_or(file_name);
                 format!("Podman Machine Disk ({instance})")
             }
+        }
+        VmDiskKind::FinchDisk => {
+            let instance = parent_name.unwrap_or_else(|| "finch".to_string());
+            format!("Finch VM Disk ({instance})")
         }
     }
 }
@@ -711,6 +720,7 @@ pub fn scan_vm_disk_inventory(paths: &StandardPaths) -> VmDiskInventory {
             VmDiskKind::KiriDisk => VmDiskRuntime::Kiri,
             VmDiskKind::RancherDesktopDisk => VmDiskRuntime::RancherDesktop,
             VmDiskKind::PodmanMachineDisk => VmDiskRuntime::PodmanMachine,
+            VmDiskKind::FinchDisk => VmDiskRuntime::Finch,
         };
         let compaction_plan = build_compaction_plan(runtime, Some(img.kind), &img.path);
         let reclaimable_estimate_bytes = 0;
@@ -990,6 +1000,19 @@ fn build_compaction_plan(
                 }
             }
         }
+        (VmDiskRuntime::Finch, _) => {
+            let fmt = detect_qemu_image_format(path);
+            VmCompactionPlan {
+                tool: "finch / qemu-img".to_string(),
+                commands: vec![
+                    "finch system prune -a -f".to_string(),
+                    "finch vm stop".to_string(),
+                    format!("qemu-img convert -O {fmt} {sh_p} {sh_compacted} && mv {sh_compacted} {sh_p}"),
+                ],
+                requires_shutdown: true,
+                note: "Prune unused Finch container layers, run `finch vm stop`, and compact the Lima backing disk with qemu-img.".to_string(),
+            }
+        }
     }
 }
 
@@ -1108,6 +1131,7 @@ mod tests {
             home.join(".local/share/containers/podman/machine/qemu/fedora-coreos.qcow2");
         let podman_wsl = home
             .join(".local/share/containers/podman/machine/wsl/podman-machine-default/ext4.vhdx");
+        let finch_lima = home.join(".finch/lima/data/_disks/finch/diffdisk");
 
         for p in [
             &kiri_home,
@@ -1119,6 +1143,7 @@ mod tests {
             &podman_libkrun,
             &podman_qemu,
             &podman_wsl,
+            &finch_lima,
         ] {
             std::fs::create_dir_all(p.parent().unwrap()).expect("mkdir");
             std::fs::write(p, b"sparse-vm-disk").expect("write");
@@ -1135,6 +1160,7 @@ mod tests {
             &podman_libkrun,
             &podman_qemu,
             &podman_wsl,
+            &finch_lima,
         ] {
             assert!(
                 discovered.iter().any(|d| d.path == *p),
@@ -1164,6 +1190,11 @@ mod tests {
                 .count()
                 >= 4
         );
+        assert!(
+            discovered
+                .iter()
+                .any(|d| d.kind == VmDiskKind::FinchDisk && d.path == finch_lima)
+        );
 
         let inv = scan_vm_disk_inventory(&paths);
         assert!(inv.disks.iter().any(|d| d.runtime == VmDiskRuntime::Kiri));
@@ -1176,6 +1207,19 @@ mod tests {
             inv.disks
                 .iter()
                 .any(|d| d.runtime == VmDiskRuntime::PodmanMachine)
+        );
+        assert!(inv.disks.iter().any(|d| d.runtime == VmDiskRuntime::Finch));
+
+        let finch_plan = build_compaction_plan(
+            VmDiskRuntime::Finch,
+            Some(VmDiskKind::FinchDisk),
+            &finch_lima,
+        );
+        assert!(
+            finch_plan
+                .commands
+                .iter()
+                .any(|c| c.contains("finch vm stop"))
         );
 
         let kiri_plan =

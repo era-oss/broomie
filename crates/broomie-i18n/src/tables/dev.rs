@@ -184,7 +184,7 @@ crate::i18n_table! {
     "docker.mode_cli_prune" => { en: "Execute CLI Prune", vi: "Chạy lệnh CLI dọn" },
     "docker.vm_card_title" => { en: "Container VM Backing Disks", vi: "Đĩa ảo máy chủ Container" },
     "docker.vm_card_summary" => { en: "VM disks: {count} · {physical} allocated (sparse cap {apparent})", vi: "{count} đĩa VM · {physical} đang dùng (trần sparse {apparent})" },
-    "docker.vm_card_empty" => { en: "Inspect Docker.raw, OrbStack disk.img, Kiri, Colima/Lima, Rancher Desktop, or Podman Machine compaction in DevInfra.", vi: "Kiểm tra nén đĩa Docker.raw, OrbStack disk.img, Kiri, Colima/Lima, Rancher Desktop hoặc Podman Machine trong Hạ tầng Dev." },
+    "docker.vm_card_empty" => { en: "Inspect Docker.raw, OrbStack disk.img, Kiri, Colima/Lima, Rancher Desktop, Podman Machine, or Finch VM compaction in DevInfra.", vi: "Kiểm tra nén đĩa Docker.raw, OrbStack disk.img, Kiri, Colima/Lima, Rancher Desktop, Podman Machine hoặc Finch trong Hạ tầng Dev." },
     "docker.vm_card_link" => { en: "Open VM Compaction", vi: "Mở nén đĩa VM" },
     "docker.modal_cli_bypass_trash" => { en: "Container CLI prune runs directly against the runtime daemon and bypasses OS Trash.", vi: "Lệnh CLI dọn container chạy trực tiếp trên daemon và bỏ qua Thùng rác OS." },
     "docker.modal_commands_hdr" => { en: "Exact CLI commands", vi: "Lệnh CLI sẽ thực thi" },

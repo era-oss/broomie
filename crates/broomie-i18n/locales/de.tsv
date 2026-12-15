@@ -6730,7 +6730,7 @@ docker.select_all_safe_mod	Alle wählen (Stufe 1–2)
 docker.mode_cli_prune	CLI-Prune ausführen
 docker.vm_card_title	Container-VM-Speicherabbilder
 docker.vm_card_summary	VM-Images: {count} · {physical} belegt (Sparse-Limit {apparent})
-docker.vm_card_empty	Komprimierung für Docker.raw, OrbStack disk.img, Kiri, Colima/Lima, Rancher Desktop oder Podman Machine unter DevInfra prüfen.
+docker.vm_card_empty	Komprimierung für Docker.raw, OrbStack disk.img, Kiri, Colima/Lima, Rancher Desktop, Podman Machine oder Finch unter DevInfra prüfen.
 docker.vm_card_link	VM-Komprimierung öffnen
 docker.modal_cli_bypass_trash	Container-CLI-Prune läuft direkt über den Daemon und umgeht den OS-Papierkorb.
 docker.modal_commands_hdr	Auszuführende CLI-Befehle

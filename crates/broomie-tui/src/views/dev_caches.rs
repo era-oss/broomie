@@ -2452,6 +2452,9 @@ fn format_container_runtime(kind: ContainerRuntimeKind) -> &'static str {
     match kind {
         ContainerRuntimeKind::Docker => "Docker",
         ContainerRuntimeKind::Podman => "Podman",
+        ContainerRuntimeKind::AppleContainer => "Apple container",
+        ContainerRuntimeKind::Nerdctl => "nerdctl / containerd",
+        ContainerRuntimeKind::Finch => "Finch",
     }
 }
 
@@ -2467,6 +2470,7 @@ fn format_vm_runtime(kind: VmDiskRuntime) -> &'static str {
         VmDiskRuntime::Kiri => "Kiri",
         VmDiskRuntime::RancherDesktop => "Rancher Desktop",
         VmDiskRuntime::PodmanMachine => "Podman Machine",
+        VmDiskRuntime::Finch => "Finch",
     }
 }
 

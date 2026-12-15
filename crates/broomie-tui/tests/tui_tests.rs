@@ -13310,3 +13310,171 @@ async fn docker_subview_3tiers_select_all_filter_and_5s_volume_danger_modal() {
     assert!(txt_u.contains("[ ] [Space]"));
     assert!(txt_u.contains("could not be queried"));
 }
+
+#[tokio::test]
+async fn docker_phase2_apple_container_nerdctl_finch_filter_and_volume_modal() {
+    use broomie_core::cleaners::dev::docker::{
+        APPLE_CONTAINER_DANGLING_IMAGE_PRUNE_ID, APPLE_CONTAINER_PRUNE_ID,
+        APPLE_CONTAINER_VOLUME_PRUNE_ID, DockerDfBreakdown, FINCH_BUILDER_PRUNE_ID,
+        FINCH_SYSTEM_PRUNE_ID, FINCH_VOLUME_PRUNE_ID, NERDCTL_NETWORK_PRUNE_ID,
+        NERDCTL_VOLUME_PRUNE_ID, build_apple_container_items_with_volumes,
+        build_finch_items_with_volumes, build_nerdctl_items_with_volumes,
+        build_nerdctl_network_prune_item,
+    };
+    use broomie_core::cleaners::dev::vm_compact::{
+        VmCompactionPlan, VmDiskEntry, VmDiskInventory, VmDiskKind, VmDiskRuntime,
+    };
+    use broomie_core::cleaners::{ContainerInventory, ContainerRuntimeKind, ContainerVolumeInfo};
+    use broomie_core::{DevInfraInventory, ScanSummary};
+
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let mut state = AppState::new(backend.profile(), backend.config(), backend.paths(), None);
+    state.config.ui_mode = broomie_core::UiMode::Power;
+    state.dismiss_toasts();
+    state.active_tab = TabId::DevCaches;
+    state.dev_subview = DevSubView::Docker;
+
+    let apple_vols = vec![ContainerVolumeInfo {
+        name: "apple-sandbox-state".to_string(),
+        driver: "local".to_string(),
+        size_bytes: 180_000_000,
+        links: 0,
+        dangling: true,
+        runtime_label: Some("Apple container".to_string()),
+    }];
+    let bd = DockerDfBreakdown {
+        images_bytes: 220_000_000,
+        containers_bytes: 90_000_000,
+        volumes_bytes: 180_000_000,
+        build_cache_bytes: 60_000_000,
+        other_bytes: 0,
+    };
+    let mut items = build_apple_container_items_with_volumes(
+        PathBuf::from("/tmp/apple-container"),
+        &bd,
+        25_000_000,
+        &apple_vols,
+        true,
+    );
+    items.extend(build_nerdctl_items_with_volumes(
+        PathBuf::from("/var/lib/containerd"),
+        &bd,
+        20_000_000,
+        &[],
+        true,
+    ));
+    if let Some(net) =
+        build_nerdctl_network_prune_item(PathBuf::from("/var/lib/containerd"), &["cni-old".into()])
+    {
+        items.push(net);
+    }
+    items.extend(build_finch_items_with_volumes(
+        PathBuf::from("/tmp/.finch"),
+        &bd,
+        30_000_000,
+        &[],
+        true,
+    ));
+
+    state.scan_summary = Some(ScanSummary {
+        profile: ScanProfile::Dev,
+        items,
+        total_bytes: 0,
+        selected_bytes: 0,
+        duration_ms: 4,
+    });
+    state.dev_infra = Some(DevInfraInventory {
+        containers: ContainerInventory {
+            runtime: Some(ContainerRuntimeKind::AppleContainer),
+            runtime_label: Some("Apple container".to_string()),
+            volumes: apple_vols,
+            ..ContainerInventory::default()
+        },
+        vm_disks: VmDiskInventory {
+            disks: vec![VmDiskEntry {
+                id: "finch-disk-1".to_string(),
+                runtime: VmDiskRuntime::Finch,
+                legacy_kind: Some(VmDiskKind::FinchDisk),
+                label: "Finch VM Disk (finch)".to_string(),
+                path: backend.paths().home.join(".finch/lima/finch/diffdisk"),
+                apparent_bytes: 10_000_000_000,
+                physical_bytes: 3_000_000_000,
+                reclaimable_estimate_bytes: 900_000_000,
+                sparse_vhd_enabled: None,
+                compaction_plan: VmCompactionPlan {
+                    tool: "finch / qemu-img".to_string(),
+                    commands: vec!["finch vm stop".to_string()],
+                    requires_shutdown: true,
+                    note: "Finch compaction".to_string(),
+                },
+            }],
+            total_physical_bytes: 3_000_000_000,
+            total_apparent_bytes: 10_000_000_000,
+            ..VmDiskInventory::default()
+        },
+        ..DevInfraInventory::default()
+    });
+
+    assert_eq!(
+        state.docker_runtime_labels(),
+        vec![
+            "Apple container".to_string(),
+            "Finch".to_string(),
+            "nerdctl / containerd".to_string(),
+        ]
+    );
+
+    // `a` selects ONLY Tier 1 Safe
+    state.apply_action(Action::SelectSafe);
+    assert!(
+        state
+            .selected_item_ids
+            .contains(APPLE_CONTAINER_DANGLING_IMAGE_PRUNE_ID)
+    );
+    assert!(state.selected_item_ids.contains(FINCH_BUILDER_PRUNE_ID));
+    assert!(!state.selected_item_ids.contains(APPLE_CONTAINER_PRUNE_ID));
+    assert!(
+        !state
+            .selected_item_ids
+            .contains(APPLE_CONTAINER_VOLUME_PRUNE_ID)
+    );
+
+    // `A` selects Tier 1 + Tier 2 across all 3 runtimes (respecting mutual exclusion), excluding Tier 3 Volumes
+    state.selected_item_ids.clear();
+    state.apply_action(Action::SelectAllDockerSafeModerate);
+    assert!(state.selected_item_ids.contains(APPLE_CONTAINER_PRUNE_ID));
+    assert!(
+        state.selected_item_ids.contains(NERDCTL_NETWORK_PRUNE_ID)
+            || state
+                .selected_item_ids
+                .contains("dev.docker:nerdctl_system_prune")
+    );
+    assert!(
+        state.selected_item_ids.contains(FINCH_SYSTEM_PRUNE_ID)
+            ^ state
+                .selected_item_ids
+                .contains("dev.docker:finch_container_prune")
+    );
+    assert!(
+        !state
+            .selected_item_ids
+            .contains(APPLE_CONTAINER_VOLUME_PRUNE_ID)
+    );
+    assert!(!state.selected_item_ids.contains(NERDCTL_VOLUME_PRUNE_ID));
+    assert!(!state.selected_item_ids.contains(FINCH_VOLUME_PRUNE_ID));
+
+    // Apple `container volume prune` triggers Danger modal + unused volume list + checkbox + 5s countdown
+    state.selected_item_ids.clear();
+    state
+        .selected_item_ids
+        .insert(APPLE_CONTAINER_VOLUME_PRUNE_ID.to_string());
+    state.apply_action(Action::TriggerClean);
+    let modal = state.confirm_modal.as_ref().expect("apple volume confirm");
+    assert!(modal.message.contains("container volume prune"));
+    assert!(state.docker_volume_confirm.is_some());
+
+    let (_buf, txt80) = draw_to_string(&mut state, 80, 24);
+    assert!(txt80.contains("apple-sandbox-state"));
+    assert!(txt80.contains("[ ] [Space]"));
+    assert!(txt80.contains("Wait "));
+}

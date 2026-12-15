@@ -43,6 +43,46 @@ pub const PODMAN_VOLUME_PRUNE_ID: &str = "dev.docker:podman_volume_prune";
 /// Item ID for granular Podman unused networks prune (`podman network prune -f`).
 pub const PODMAN_NETWORK_PRUNE_ID: &str = "dev.docker:podman_network_prune";
 
+/// Item ID for Apple `container` stopped containers prune (`container prune`).
+pub const APPLE_CONTAINER_PRUNE_ID: &str = "dev.docker:apple_container_prune";
+/// Item ID for Apple `container` all unused images prune (`container image prune --all`).
+pub const APPLE_CONTAINER_IMAGE_PRUNE_ID: &str = "dev.docker:apple_container_image_prune";
+/// Item ID for Apple `container` dangling images prune (`container image prune`).
+pub const APPLE_CONTAINER_DANGLING_IMAGE_PRUNE_ID: &str =
+    "dev.docker:apple_container_dangling_image_prune";
+/// Item ID for Apple `container` unused volumes prune (`container volume prune`).
+pub const APPLE_CONTAINER_VOLUME_PRUNE_ID: &str = "dev.docker:apple_container_volume_prune";
+
+/// Item ID for full `nerdctl` system prune (`nerdctl system prune -a -f`).
+pub const NERDCTL_SYSTEM_PRUNE_ID: &str = "dev.docker:nerdctl_system_prune";
+/// Item ID for granular `nerdctl` BuildKit cache prune (`nerdctl builder prune -f`).
+pub const NERDCTL_BUILDER_PRUNE_ID: &str = "dev.docker:nerdctl_builder_prune";
+/// Item ID for conservative `nerdctl` dangling images prune (`nerdctl image prune -f`).
+pub const NERDCTL_DANGLING_IMAGE_PRUNE_ID: &str = "dev.docker:nerdctl_dangling_image_prune";
+/// Item ID for granular `nerdctl` unused images prune (`nerdctl image prune -a -f`).
+pub const NERDCTL_IMAGE_PRUNE_ID: &str = "dev.docker:nerdctl_image_prune";
+/// Item ID for granular `nerdctl` stopped containers prune (`nerdctl container prune -f`).
+pub const NERDCTL_CONTAINER_PRUNE_ID: &str = "dev.docker:nerdctl_container_prune";
+/// Item ID for granular `nerdctl` unused networks prune (`nerdctl network prune -f`).
+pub const NERDCTL_NETWORK_PRUNE_ID: &str = "dev.docker:nerdctl_network_prune";
+/// Item ID for granular `nerdctl` unused volumes prune (`nerdctl volume prune -f`).
+pub const NERDCTL_VOLUME_PRUNE_ID: &str = "dev.docker:nerdctl_volume_prune";
+
+/// Item ID for full Finch system prune (`finch system prune -a -f`).
+pub const FINCH_SYSTEM_PRUNE_ID: &str = "dev.docker:finch_system_prune";
+/// Item ID for granular Finch BuildKit cache prune (`finch builder prune -f`).
+pub const FINCH_BUILDER_PRUNE_ID: &str = "dev.docker:finch_builder_prune";
+/// Item ID for conservative Finch dangling images prune (`finch image prune -f`).
+pub const FINCH_DANGLING_IMAGE_PRUNE_ID: &str = "dev.docker:finch_dangling_image_prune";
+/// Item ID for granular Finch unused images prune (`finch image prune -a -f`).
+pub const FINCH_IMAGE_PRUNE_ID: &str = "dev.docker:finch_image_prune";
+/// Item ID for granular Finch stopped containers prune (`finch container prune -f`).
+pub const FINCH_CONTAINER_PRUNE_ID: &str = "dev.docker:finch_container_prune";
+/// Item ID for granular Finch unused networks prune (`finch network prune -f`).
+pub const FINCH_NETWORK_PRUNE_ID: &str = "dev.docker:finch_network_prune";
+/// Item ID for granular Finch unused volumes prune (`finch volume prune -f`).
+pub const FINCH_VOLUME_PRUNE_ID: &str = "dev.docker:finch_volume_prune";
+
 /// Container runtime cleaner (`docker` / `podman` full and granular prune targets).
 pub struct DockerDevCleaner;
 
@@ -61,6 +101,9 @@ pub struct DockerDfBreakdown {
 pub enum ContainerRuntimeKind {
     Docker,
     Podman,
+    AppleContainer,
+    Nerdctl,
+    Finch,
 }
 
 /// Structured container image summary parsed from `docker image ls` / `podman images`.
@@ -166,13 +209,20 @@ pub fn make_docker_context_item_id(context_name: Option<&str>, suffix: &str) -> 
     }
 }
 
-/// Returns `true` when `id` denotes any Docker/Podman volume prune item (legacy or context-scoped).
+/// Returns `true` when `id` denotes any container runtime volume prune item (legacy or context-scoped).
 pub fn is_volume_prune_item(id: &str) -> bool {
     let (_, suffix) = split_docker_item_scope(id);
-    matches!(suffix, "docker_volume_prune" | "podman_volume_prune")
+    matches!(
+        suffix,
+        "docker_volume_prune"
+            | "podman_volume_prune"
+            | "apple_container_volume_prune"
+            | "nerdctl_volume_prune"
+            | "finch_volume_prune"
+    )
 }
 
-/// Returns `true` when `item` executes a Docker/Podman `volume prune` action.
+/// Returns `true` when `item` executes any container `volume prune` action.
 pub fn clean_item_is_volume_prune(item: &CleanItem) -> bool {
     is_volume_prune_item(&item.id)
         || matches!(
@@ -182,10 +232,16 @@ pub fn clean_item_is_volume_prune(item: &CleanItem) -> bool {
         )
 }
 
-/// Returns `true` when `id` denotes a Docker/Podman `system prune` item (legacy or context-scoped).
+/// Returns `true` when `id` denotes a `system prune` item that explicitly preserves volumes.
 pub fn is_docker_system_prune_item(id: &str) -> bool {
     let (_, suffix) = split_docker_item_scope(id);
-    matches!(suffix, "docker_system_prune" | "podman_system_prune")
+    matches!(
+        suffix,
+        "docker_system_prune"
+            | "podman_system_prune"
+            | "nerdctl_system_prune"
+            | "finch_system_prune"
+    )
 }
 
 /// Classifies a container cleanup item into Tier 1 (Safe), Tier 2 (Moderate), or Tier 3 (DangerVolumes).
@@ -195,7 +251,13 @@ pub fn docker_risk_tier(item: &CleanItem) -> DockerRiskTier {
     }
     let (_, suffix) = split_docker_item_scope(&item.id);
     match suffix {
-        "docker_builder_prune" | "docker_dangling_image_prune" => DockerRiskTier::Safe,
+        "docker_builder_prune"
+        | "docker_dangling_image_prune"
+        | "apple_container_dangling_image_prune"
+        | "nerdctl_builder_prune"
+        | "nerdctl_dangling_image_prune"
+        | "finch_builder_prune"
+        | "finch_dangling_image_prune" => DockerRiskTier::Safe,
         "docker_system_prune"
         | "docker_builder_all_prune"
         | "docker_image_prune"
@@ -205,7 +267,17 @@ pub fn docker_risk_tier(item: &CleanItem) -> DockerRiskTier {
         | "podman_system_prune"
         | "podman_image_prune"
         | "podman_container_prune"
-        | "podman_network_prune" => DockerRiskTier::Moderate,
+        | "podman_network_prune"
+        | "apple_container_prune"
+        | "apple_container_image_prune"
+        | "nerdctl_system_prune"
+        | "nerdctl_image_prune"
+        | "nerdctl_container_prune"
+        | "nerdctl_network_prune"
+        | "finch_system_prune"
+        | "finch_image_prune"
+        | "finch_container_prune"
+        | "finch_network_prune" => DockerRiskTier::Moderate,
         _ => match item.risk {
             RiskLevel::Safe => DockerRiskTier::Safe,
             _ => DockerRiskTier::Moderate,
@@ -214,7 +286,7 @@ pub fn docker_risk_tier(item: &CleanItem) -> DockerRiskTier {
 }
 
 /// Extracts the leading `[Runtime]` badge label from a container cleanup item (falling back to
-/// `"Podman"` / `"Docker"` from the ID).
+/// `"Apple container"`, `"nerdctl / containerd"`, `"Finch"`, `"Podman"`, or `"Docker"` from the ID).
 pub fn extract_docker_runtime_label(item: &CleanItem) -> String {
     if let Some(rest) = item.label.strip_prefix('[')
         && let Some((badge, _)) = rest.split_once(']')
@@ -223,7 +295,13 @@ pub fn extract_docker_runtime_label(item: &CleanItem) -> String {
         return badge.trim().to_string();
     }
     let (_, suffix) = split_docker_item_scope(&item.id);
-    if suffix.starts_with("podman_") {
+    if suffix.starts_with("apple_container_") {
+        "Apple container".to_string()
+    } else if suffix.starts_with("nerdctl_") {
+        "nerdctl / containerd".to_string()
+    } else if suffix.starts_with("finch_") {
+        "Finch".to_string()
+    } else if suffix.starts_with("podman_") {
         "Podman".to_string()
     } else {
         "Docker".to_string()
@@ -409,12 +487,14 @@ impl DockerDfBreakdown {
 
     fn add_row(&mut self, kind: &str, bytes: u64) {
         match kind.trim().to_ascii_lowercase().as_str() {
-            "images" => self.images_bytes = self.images_bytes.saturating_add(bytes),
-            "containers" => self.containers_bytes = self.containers_bytes.saturating_add(bytes),
-            "local volumes" | "volumes" => {
+            "image" | "images" => self.images_bytes = self.images_bytes.saturating_add(bytes),
+            "container" | "containers" => {
+                self.containers_bytes = self.containers_bytes.saturating_add(bytes);
+            }
+            "local volume" | "local volumes" | "volume" | "volumes" => {
                 self.volumes_bytes = self.volumes_bytes.saturating_add(bytes);
             }
-            "build cache" => {
+            "build cache" | "buildkit" | "build cache / cache" | "caches" => {
                 self.build_cache_bytes = self.build_cache_bytes.saturating_add(bytes);
             }
             _ => self.other_bytes = self.other_bytes.saturating_add(bytes),
@@ -425,10 +505,18 @@ impl DockerDfBreakdown {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct DockerDfRow {
-    #[serde(default)]
+    #[serde(alias = "reclaimable", default)]
     reclaimable: String,
-    #[serde(rename = "Type", default)]
+    #[serde(
+        rename = "Type",
+        alias = "type",
+        alias = "Kind",
+        alias = "kind",
+        default
+    )]
     kind: String,
+    #[serde(alias = "reclaimableBytes", default)]
+    reclaimable_bytes: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -485,7 +573,10 @@ pub fn parse_docker_system_df_breakdown(output: &str) -> DockerDfBreakdown {
     if let Ok(rows) = serde_json::from_str::<Vec<DockerDfRow>>(trimmed_all) {
         let mut breakdown = DockerDfBreakdown::default();
         for row in rows {
-            breakdown.add_row(&row.kind, parse_human_size(&row.reclaimable));
+            let bytes = row
+                .reclaimable_bytes
+                .unwrap_or_else(|| parse_human_size(&row.reclaimable));
+            breakdown.add_row(&row.kind, bytes);
         }
         return breakdown;
     }
@@ -522,20 +613,286 @@ pub fn parse_docker_system_df_breakdown(output: &str) -> DockerDfBreakdown {
     }
 
     let mut breakdown = DockerDfBreakdown::default();
+    let mut parsed_json_line = false;
     for line in output.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
         if let Ok(row) = serde_json::from_str::<DockerDfRow>(trimmed) {
-            breakdown.add_row(&row.kind, parse_human_size(&row.reclaimable));
+            parsed_json_line = true;
+            let bytes = row
+                .reclaimable_bytes
+                .unwrap_or_else(|| parse_human_size(&row.reclaimable));
+            breakdown.add_row(&row.kind, bytes);
         } else if let Ok(rows) = serde_json::from_str::<Vec<DockerDfRow>>(trimmed) {
+            parsed_json_line = true;
             for row in rows {
-                breakdown.add_row(&row.kind, parse_human_size(&row.reclaimable));
+                let bytes = row
+                    .reclaimable_bytes
+                    .unwrap_or_else(|| parse_human_size(&row.reclaimable));
+                breakdown.add_row(&row.kind, bytes);
             }
         }
     }
+    if parsed_json_line {
+        return breakdown;
+    }
+
+    parse_oci_tabular_system_df(trimmed_all)
+}
+
+/// Parses plain-text OCI `system df` table rows (used by `nerdctl`, `finch`, and `container`).
+pub fn parse_oci_tabular_system_df(output: &str) -> DockerDfBreakdown {
+    let mut breakdown = DockerDfBreakdown::default();
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("type ")
+            || lower.starts_with("type\t")
+            || lower.contains("reclaimable") && lower.contains("active")
+        {
+            continue;
+        }
+        let cells: Vec<&str> = line
+            .split("  ")
+            .flat_map(|s| s.split('\t'))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if cells.len() < 2 {
+            continue;
+        }
+        let kind_cell = cells[0].to_ascii_lowercase();
+        let is_known_kind = matches!(
+            kind_cell.as_str(),
+            "image"
+                | "images"
+                | "container"
+                | "containers"
+                | "local volume"
+                | "local volumes"
+                | "volume"
+                | "volumes"
+                | "build cache"
+                | "buildkit"
+                | "caches"
+        );
+        if !is_known_kind {
+            continue;
+        }
+        let reclaimable_cell = cells.last().copied().unwrap_or_default();
+        let size_token = reclaimable_cell
+            .split('(')
+            .next()
+            .unwrap_or(reclaimable_cell)
+            .trim();
+        breakdown.add_row(&kind_cell, parse_human_size(size_token));
+    }
     breakdown
+}
+
+/// Parses Apple `container system df` JSON (object/array/NDJSON) or tabular output.
+pub fn parse_apple_container_system_df(output: &str) -> DockerDfBreakdown {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return DockerDfBreakdown::default();
+    }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && let Some(obj) = val.as_object()
+    {
+        let mut breakdown = DockerDfBreakdown::default();
+        let extract_reclaimable = |entry: &serde_json::Value| -> u64 {
+            if let Some(n) = entry.get("reclaimableBytes").and_then(|v| v.as_u64()) {
+                return n;
+            }
+            match entry.get("reclaimable") {
+                Some(serde_json::Value::Number(n)) => n.as_u64().unwrap_or(0),
+                Some(serde_json::Value::String(s)) => parse_human_size(s),
+                _ => entry.get("sizeBytes").and_then(|v| v.as_u64()).unwrap_or(0),
+            }
+        };
+        for key in [
+            "images",
+            "containers",
+            "volumes",
+            "buildCache",
+            "build_cache",
+        ] {
+            if let Some(entry) = obj.get(key) {
+                let kind = if key == "buildCache" || key == "build_cache" {
+                    "build cache"
+                } else {
+                    key
+                };
+                breakdown.add_row(kind, extract_reclaimable(entry));
+            }
+        }
+        if breakdown.total_bytes() > 0 {
+            return breakdown;
+        }
+    }
+    parse_docker_system_df_breakdown(trimmed)
+}
+
+#[derive(Debug, Deserialize)]
+struct AppleContainerImageJsonRow {
+    #[serde(alias = "repository", alias = "Repository", default)]
+    name: String,
+    #[serde(alias = "Tag", default)]
+    tag: String,
+    #[serde(
+        alias = "ID",
+        alias = "id",
+        alias = "digest",
+        alias = "Digest",
+        default
+    )]
+    image_id: String,
+    #[serde(alias = "Size", alias = "sizeBytes", default)]
+    size: serde_json::Value,
+    #[serde(default)]
+    dangling: Option<bool>,
+}
+
+/// Parses Apple `container image list` / `ls` JSON or tabular output into [`ContainerImageInfo`].
+pub fn parse_apple_container_images(output: &str) -> Vec<ContainerImageInfo> {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut rows: Vec<AppleContainerImageJsonRow> = Vec::new();
+    if let Ok(arr) = serde_json::from_str::<Vec<AppleContainerImageJsonRow>>(trimmed) {
+        rows = arr;
+    } else {
+        for line in trimmed.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            if let Ok(row) = serde_json::from_str::<AppleContainerImageJsonRow>(line) {
+                rows.push(row);
+            }
+        }
+    }
+    if !rows.is_empty() {
+        return rows
+            .into_iter()
+            .map(|row| {
+                let (repository, tag) = if !row.tag.is_empty() {
+                    (row.name, row.tag)
+                } else if let Some((repo, t)) = row.name.rsplit_once(':')
+                    && !repo.contains('/')
+                {
+                    (repo.to_string(), t.to_string())
+                } else if let Some((repo, t)) = row.name.rsplit_once(':')
+                    && !t.contains('/')
+                {
+                    (repo.to_string(), t.to_string())
+                } else {
+                    (row.name, String::new())
+                };
+                let size_bytes = match row.size {
+                    serde_json::Value::Number(n) => n.as_u64().unwrap_or(0),
+                    serde_json::Value::String(s) => parse_human_size(&s),
+                    _ => 0,
+                };
+                let dangling = row.dangling.unwrap_or_else(|| {
+                    repository.is_empty() || repository == "<none>" || tag == "<none>"
+                });
+                ContainerImageInfo {
+                    repository,
+                    tag,
+                    image_id: row.image_id,
+                    size_bytes,
+                    dangling,
+                    runtime_label: Some("Apple container".to_string()),
+                }
+            })
+            .collect();
+    }
+
+    // Tabular fallback: `NAME  TAG  DIGEST  SIZE` (or `REPOSITORY  TAG  IMAGE ID  SIZE`)
+    let mut out = Vec::new();
+    for line in trimmed.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("name ") || lower.starts_with("repository ") {
+            continue;
+        }
+        let cols: Vec<&str> = line
+            .split("  ")
+            .flat_map(|s| s.split('\t'))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if cols.len() >= 2 {
+            let repo = cols[0].to_string();
+            let tag = cols.get(1).copied().unwrap_or("").to_string();
+            let id = cols.get(2).copied().unwrap_or("").to_string();
+            let size_bytes = cols.last().map(|s| parse_human_size(s)).unwrap_or(0);
+            let dangling = repo == "<none>" || tag == "<none>";
+            out.push(ContainerImageInfo {
+                repository: repo,
+                tag,
+                image_id: id,
+                size_bytes,
+                dangling,
+                runtime_label: Some("Apple container".to_string()),
+            });
+        }
+    }
+    out
+}
+
+/// Parses Apple `container volume list` / `ls` JSON or tabular output and reconciles mounted
+/// container references from `container list --all` output.
+pub fn parse_apple_container_volumes(
+    volume_ls_output: Option<&str>,
+    ps_output: Option<&str>,
+) -> (Vec<ContainerVolumeInfo>, bool) {
+    let Some(raw) = volume_ls_output.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (Vec::new(), false);
+    };
+    let mut volumes = parse_docker_volumes_json(raw);
+    if volumes.is_empty() {
+        for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let lower = line.to_ascii_lowercase();
+            if lower.starts_with("name ") || lower.starts_with("driver ") {
+                continue;
+            }
+            let cols: Vec<&str> = line
+                .split("  ")
+                .flat_map(|s| s.split('\t'))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if let Some(name) = cols.first().filter(|n| !n.is_empty()) {
+                let driver = cols.get(1).copied().unwrap_or("local").to_string();
+                let size_bytes = cols.get(2).map(|s| parse_human_size(s)).unwrap_or(0);
+                volumes.push(ContainerVolumeInfo {
+                    name: (*name).to_string(),
+                    driver,
+                    size_bytes,
+                    links: 0,
+                    dangling: true,
+                    runtime_label: Some("Apple container".to_string()),
+                });
+            }
+        }
+    }
+    for v in &mut volumes {
+        v.runtime_label = Some("Apple container".to_string());
+    }
+    if let Some(ps_raw) = ps_output {
+        let counts = parse_ps_mounted_volume_counts(ps_raw);
+        for v in &mut volumes {
+            let links = counts.get(&v.name).copied().unwrap_or(v.links);
+            v.links = links;
+            v.dangling = links == 0;
+        }
+        return (volumes, true);
+    }
+    let verified = volumes.is_empty();
+    (volumes, verified)
 }
 
 /// Parses `docker system df --format '{{json .}}'` output into total reclaimable bytes.
@@ -834,8 +1191,64 @@ pub fn parse_docker_volumes_json(output: &str) -> Vec<ContainerVolumeInfo> {
         .collect()
 }
 
+fn collect_mounts_from_ps_value(
+    val: &serde_json::Value,
+    container_vols: &mut std::collections::HashSet<String>,
+) {
+    let mounts_val = val
+        .get("Mounts")
+        .or_else(|| val.get("mounts"))
+        .or_else(|| val.get("configuration").and_then(|c| c.get("mounts")));
+    let Some(m) = mounts_val else {
+        return;
+    };
+    if let Some(mounts_str) = m.as_str() {
+        for tok in mounts_str
+            .split(',')
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            if !tok.starts_with('/') && !tok.contains('\\') {
+                container_vols.insert(tok.to_string());
+            }
+        }
+    } else if let Some(mounts_arr) = m.as_array() {
+        for entry in mounts_arr {
+            if let Some(name) = entry
+                .get("Name")
+                .or_else(|| entry.get("name"))
+                .or_else(|| entry.get("Source"))
+                .or_else(|| entry.get("source"))
+                .and_then(|n| n.as_str())
+            {
+                let trimmed = name.trim();
+                if !trimmed.is_empty() && !trimmed.starts_with('/') && !trimmed.contains('\\') {
+                    container_vols.insert(trimmed.to_string());
+                }
+            } else if let Some(s) = entry.as_str() {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() && !trimmed.starts_with('/') && !trimmed.contains('\\') {
+                    container_vols.insert(trimmed.to_string());
+                }
+            }
+        }
+    }
+}
+
 fn parse_ps_mounted_volume_counts(ps_output: &str) -> std::collections::HashMap<String, u64> {
     let mut counts: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    let trimmed_all = ps_output.trim();
+    if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(trimmed_all) {
+        for val in arr {
+            let mut container_vols = std::collections::HashSet::new();
+            collect_mounts_from_ps_value(&val, &mut container_vols);
+            for name in container_vols {
+                *counts.entry(name).or_insert(0) += 1;
+            }
+        }
+        return counts;
+    }
+
     for line in ps_output.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -844,28 +1257,17 @@ fn parse_ps_mounted_volume_counts(ps_output: &str) -> std::collections::HashMap<
         let mut container_vols: std::collections::HashSet<String> =
             std::collections::HashSet::new();
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-            if let Some(mounts_str) = val.get("Mounts").and_then(|m| m.as_str()) {
-                for tok in mounts_str
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|t| !t.is_empty())
-                {
-                    if !tok.starts_with('/') && !tok.contains('\\') {
-                        container_vols.insert(tok.to_string());
+            if let Some(arr) = val.as_array() {
+                for item in arr {
+                    let mut per_ctr = std::collections::HashSet::new();
+                    collect_mounts_from_ps_value(item, &mut per_ctr);
+                    for name in per_ctr {
+                        *counts.entry(name).or_insert(0) += 1;
                     }
                 }
-            } else if let Some(mounts_arr) = val.get("Mounts").and_then(|m| m.as_array()) {
-                for entry in mounts_arr {
-                    if let Some(name) = entry.get("Name").and_then(|n| n.as_str()) {
-                        container_vols.insert(name.trim().to_string());
-                    } else if let Some(s) = entry.as_str()
-                        && !s.trim().is_empty()
-                        && !s.trim().starts_with('/')
-                    {
-                        container_vols.insert(s.trim().to_string());
-                    }
-                }
+                continue;
             }
+            collect_mounts_from_ps_value(&val, &mut container_vols);
         } else {
             for tok in trimmed.split(',').map(str::trim).filter(|t| !t.is_empty()) {
                 if !tok.starts_with('/') && !tok.contains('\\') {
@@ -1293,9 +1695,15 @@ pub fn extract_unused_volumes_from_clean_items(
                     .any(|r| r.eq_ignore_ascii_case(&vol_rt))
             } else if vol.runtime_label.is_some() {
                 selected_runtimes.iter().any(|r| {
+                    let is_other_non_docker = |s: &str| {
+                        matches!(
+                            s,
+                            "Podman" | "Apple container" | "nerdctl / containerd" | "Finch"
+                        )
+                    };
                     r.eq_ignore_ascii_case(&vol_rt)
-                        || (r == "Docker" && vol_rt != "Podman")
-                        || (r != "Podman" && vol_rt == "Docker")
+                        || (r == "Docker" && !is_other_non_docker(&vol_rt))
+                        || (!is_other_non_docker(r) && vol_rt == "Docker")
                 })
             } else {
                 true
@@ -1657,7 +2065,221 @@ pub async fn probe_container_inventory(
         inventories.push(inv);
     }
 
+    if let Some(apple_inv) = probe_apple_container_inventory(cancel).await? {
+        inventories.push(apple_inv);
+    }
+    for spec in [NERDCTL_SPEC, FINCH_SPEC] {
+        if let Some((oci_inv, _, _, _)) = probe_oci_cli_runtime_with_items(&spec, cancel).await? {
+            inventories.push(oci_inv);
+        }
+    }
+
     Ok(merge_container_inventories(inventories))
+}
+
+async fn run_probe_first_stdout(
+    program: &str,
+    candidates: &[&[&str]],
+    cancel: &CancellationToken,
+) -> Result<Option<String>, CleanerError> {
+    for args in candidates {
+        if let Some(out) = run_probe_stdout(program, args, cancel).await? {
+            return Ok(Some(out));
+        }
+    }
+    Ok(None)
+}
+
+async fn probe_apple_container_inventory(
+    cancel: &CancellationToken,
+) -> Result<Option<ContainerInventory>, CleanerError> {
+    if broomie_platform::find_executable_in_enriched_path("container").is_none() {
+        return Ok(None);
+    }
+    let Some(df_out) = run_probe_first_stdout(
+        "container",
+        &[&["system", "df", "--format", "json"], &["system", "df"]],
+        cancel,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+
+    let (images_res, volumes_res, ps_res) = tokio::join!(
+        run_probe_first_stdout(
+            "container",
+            &[&["image", "list", "--format", "json"], &["image", "ls"]],
+            cancel
+        ),
+        run_probe_first_stdout(
+            "container",
+            &[&["volume", "ls", "--format", "json"], &["volume", "ls"]],
+            cancel
+        ),
+        run_probe_first_stdout(
+            "container",
+            &[&["list", "--all", "--format", "json"], &["list", "--all"]],
+            cancel
+        ),
+    );
+    let breakdown = parse_apple_container_system_df(&df_out);
+    let mut images = images_res?
+        .as_deref()
+        .map(parse_apple_container_images)
+        .unwrap_or_default();
+    for img in &mut images {
+        img.runtime_label = Some("Apple container".to_string());
+    }
+    let (volumes, volume_details_verified) =
+        parse_apple_container_volumes(volumes_res?.as_deref(), ps_res?.as_deref());
+    let volumes_reclaimable_bytes = if breakdown.volumes_bytes > 0 {
+        breakdown.volumes_bytes
+    } else {
+        volumes
+            .iter()
+            .filter(|v| v.dangling)
+            .fold(0u64, |acc, v| acc.saturating_add(v.size_bytes))
+    };
+    let mut notes = Vec::new();
+    if !volume_details_verified && volumes_reclaimable_bytes > 0 {
+        notes.push(
+            "Volume details unavailable for Apple container: could not verify individual unused volumes."
+                .to_string(),
+        );
+    }
+    Ok(Some(ContainerInventory {
+        runtime: Some(ContainerRuntimeKind::AppleContainer),
+        runtime_label: Some("Apple container".to_string()),
+        images_reclaimable_bytes: breakdown.images_bytes,
+        containers_reclaimable_bytes: breakdown.containers_bytes,
+        volumes_reclaimable_bytes,
+        buildx_reclaimable_bytes: breakdown.build_cache_bytes,
+        total_reclaimable_bytes: breakdown
+            .system_prune_bytes()
+            .saturating_add(volumes_reclaimable_bytes),
+        breakdown,
+        inactive_buildx_builders: Vec::new(),
+        buildx_builders: Vec::new(),
+        images,
+        volumes,
+        notes,
+    }))
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OciRuntimeSpec {
+    program: &'static str,
+    runtime_kind: ContainerRuntimeKind,
+    runtime_label: &'static str,
+    id_prefix: &'static str,
+    default_root: &'static str,
+}
+
+const NERDCTL_SPEC: OciRuntimeSpec = OciRuntimeSpec {
+    program: "nerdctl",
+    runtime_kind: ContainerRuntimeKind::Nerdctl,
+    runtime_label: "nerdctl / containerd",
+    id_prefix: "nerdctl",
+    default_root: "/var/lib/containerd",
+};
+
+const FINCH_SPEC: OciRuntimeSpec = OciRuntimeSpec {
+    program: "finch",
+    runtime_kind: ContainerRuntimeKind::Finch,
+    runtime_label: "Finch",
+    id_prefix: "finch",
+    default_root: "/var/lib/finch",
+};
+
+async fn probe_oci_cli_runtime_with_items(
+    spec: &OciRuntimeSpec,
+    cancel: &CancellationToken,
+) -> Result<Option<(ContainerInventory, u64, Vec<String>, bool)>, CleanerError> {
+    if broomie_platform::find_executable_in_enriched_path(spec.program).is_none() {
+        return Ok(None);
+    }
+    let Some(df_out) = run_probe_first_stdout(
+        spec.program,
+        &[
+            &["system", "df", "--format", "json"],
+            &["system", "df", "--format", "{{json .}}"],
+            &["system", "df"],
+        ],
+        cancel,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+
+    let (images_res, vol_res, ps_res, net_res) = tokio::join!(
+        run_probe_first_stdout(
+            spec.program,
+            &[
+                &["images", "--format", "json"],
+                &["images", "--format", "{{json .}}"],
+            ],
+            cancel,
+        ),
+        run_probe_first_stdout(
+            spec.program,
+            &[
+                &["volume", "ls", "--format", "json"],
+                &["volume", "ls", "--format", "{{json .}}"],
+                &["volume", "ls"],
+            ],
+            cancel,
+        ),
+        run_probe_first_stdout(
+            spec.program,
+            &[
+                &["ps", "-a", "--format", "json"],
+                &["ps", "-a", "--format", "{{json .}}"],
+            ],
+            cancel,
+        ),
+        run_probe_first_stdout(
+            spec.program,
+            &[
+                &["network", "ls", "--format", "json"],
+                &["network", "ls", "--format", "{{json .}}"],
+            ],
+            cancel,
+        ),
+    );
+    let images_out = images_res?;
+    let vol_out = vol_res?;
+    let ps_out = ps_res?;
+    let net_out = net_res?;
+
+    let mut inv = build_container_inventory_from_outputs_with_context(
+        spec.runtime_kind,
+        Some(spec.runtime_label),
+        &df_out,
+        None,
+        images_out.as_deref(),
+        Some(&df_out),
+        Some((vol_out.as_deref(), ps_out.as_deref())),
+    );
+    let verified = !inv.volumes.is_empty()
+        || (vol_out.is_some()
+            && !inv
+                .notes
+                .iter()
+                .any(|n| n.contains("Volume details unavailable")));
+    let dangling_bytes = images_out
+        .as_deref()
+        .map(|o| parse_dangling_images_bytes(o, inv.breakdown.images_bytes))
+        .unwrap_or(0);
+    let unused_nets = net_out
+        .as_deref()
+        .map(|n| parse_unused_networks(n, ps_out.as_deref()))
+        .unwrap_or_default();
+    if inv.runtime.is_none() {
+        inv.runtime = Some(spec.runtime_kind);
+    }
+    Ok(Some((inv, dangling_bytes, unused_nets, verified)))
 }
 
 fn merge_container_inventories(mut inventories: Vec<ContainerInventory>) -> ContainerInventory {
@@ -1758,6 +2380,32 @@ pub fn conflicting_prune_item_ids(selected_id: &str) -> &'static [&'static str] 
         PODMAN_IMAGE_PRUNE_ID | PODMAN_CONTAINER_PRUNE_ID | PODMAN_NETWORK_PRUNE_ID => {
             &[PODMAN_SYSTEM_PRUNE_ID]
         }
+        APPLE_CONTAINER_IMAGE_PRUNE_ID => &[APPLE_CONTAINER_DANGLING_IMAGE_PRUNE_ID],
+        APPLE_CONTAINER_DANGLING_IMAGE_PRUNE_ID => &[APPLE_CONTAINER_IMAGE_PRUNE_ID],
+        NERDCTL_SYSTEM_PRUNE_ID => &[
+            NERDCTL_BUILDER_PRUNE_ID,
+            NERDCTL_DANGLING_IMAGE_PRUNE_ID,
+            NERDCTL_IMAGE_PRUNE_ID,
+            NERDCTL_CONTAINER_PRUNE_ID,
+            NERDCTL_NETWORK_PRUNE_ID,
+        ],
+        NERDCTL_IMAGE_PRUNE_ID => &[NERDCTL_SYSTEM_PRUNE_ID, NERDCTL_DANGLING_IMAGE_PRUNE_ID],
+        NERDCTL_DANGLING_IMAGE_PRUNE_ID => &[NERDCTL_SYSTEM_PRUNE_ID, NERDCTL_IMAGE_PRUNE_ID],
+        NERDCTL_BUILDER_PRUNE_ID | NERDCTL_CONTAINER_PRUNE_ID | NERDCTL_NETWORK_PRUNE_ID => {
+            &[NERDCTL_SYSTEM_PRUNE_ID]
+        }
+        FINCH_SYSTEM_PRUNE_ID => &[
+            FINCH_BUILDER_PRUNE_ID,
+            FINCH_DANGLING_IMAGE_PRUNE_ID,
+            FINCH_IMAGE_PRUNE_ID,
+            FINCH_CONTAINER_PRUNE_ID,
+            FINCH_NETWORK_PRUNE_ID,
+        ],
+        FINCH_IMAGE_PRUNE_ID => &[FINCH_SYSTEM_PRUNE_ID, FINCH_DANGLING_IMAGE_PRUNE_ID],
+        FINCH_DANGLING_IMAGE_PRUNE_ID => &[FINCH_SYSTEM_PRUNE_ID, FINCH_IMAGE_PRUNE_ID],
+        FINCH_BUILDER_PRUNE_ID | FINCH_CONTAINER_PRUNE_ID | FINCH_NETWORK_PRUNE_ID => {
+            &[FINCH_SYSTEM_PRUNE_ID]
+        }
         _ => &[],
     }
 }
@@ -1782,44 +2430,78 @@ pub fn conflicting_prune_ids_for(selected_id: &str) -> Vec<String> {
 pub fn deduplicate_overlapping_prune_items(items: &mut Vec<CleanItem>) {
     let mut covered_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    // Group flags per context scope (`None` for legacy/Podman, `Some(ctx)` for named Docker contexts).
-    let mut scopes: std::collections::BTreeMap<Option<String>, [bool; 4]> =
+    // Group flags per context scope (`None` for legacy/non-Docker, `Some(ctx)` for named Docker contexts).
+    #[derive(Default)]
+    struct ScopeMask {
+        docker_full: bool,
+        builder_all: bool,
+        image_all: bool,
+        podman_full: bool,
+        apple_img_all: bool,
+        nerdctl_full: bool,
+        nerdctl_img_all: bool,
+        finch_full: bool,
+        finch_img_all: bool,
+    }
+    let mut scopes: std::collections::BTreeMap<Option<String>, ScopeMask> =
         std::collections::BTreeMap::new();
     for item in items.iter() {
         let (ctx, suffix) = split_docker_item_scope(&item.id);
-        let entry = scopes.entry(ctx.map(str::to_string)).or_insert([false; 4]);
+        let entry = scopes.entry(ctx.map(str::to_string)).or_default();
         match suffix {
-            "docker_system_prune" => entry[0] = true,
-            "docker_builder_all_prune" => entry[1] = true,
-            "docker_image_prune" => entry[2] = true,
-            "podman_system_prune" => entry[3] = true,
+            "docker_system_prune" => entry.docker_full = true,
+            "docker_builder_all_prune" => entry.builder_all = true,
+            "docker_image_prune" => entry.image_all = true,
+            "podman_system_prune" => entry.podman_full = true,
+            "apple_container_image_prune" => entry.apple_img_all = true,
+            "nerdctl_system_prune" => entry.nerdctl_full = true,
+            "nerdctl_image_prune" => entry.nerdctl_img_all = true,
+            "finch_system_prune" => entry.finch_full = true,
+            "finch_image_prune" => entry.finch_img_all = true,
             _ => {}
         }
     }
 
-    for (ctx_opt, [docker_full, builder_all, image_all, podman_full]) in &scopes {
+    for (ctx_opt, mask) in &scopes {
         let ctx_ref = ctx_opt.as_deref();
-        if *docker_full {
+        if mask.docker_full {
             for conf in conflicting_prune_item_ids(DOCKER_SYSTEM_PRUNE_ID) {
                 let sfx = conf.strip_prefix("dev.docker:").unwrap_or(conf);
                 covered_ids.insert(make_docker_context_item_id(ctx_ref, sfx));
             }
         } else {
-            if *builder_all {
+            if mask.builder_all {
                 covered_ids.insert(make_docker_context_item_id(ctx_ref, "docker_builder_prune"));
             }
-            if *image_all {
+            if mask.image_all {
                 covered_ids.insert(make_docker_context_item_id(
                     ctx_ref,
                     "docker_dangling_image_prune",
                 ));
             }
         }
-        if *podman_full {
+        if mask.podman_full {
             for conf in conflicting_prune_item_ids(PODMAN_SYSTEM_PRUNE_ID) {
                 let sfx = conf.strip_prefix("dev.docker:").unwrap_or(conf);
                 covered_ids.insert(make_docker_context_item_id(ctx_ref, sfx));
             }
+        }
+        if mask.apple_img_all {
+            covered_ids.insert(APPLE_CONTAINER_DANGLING_IMAGE_PRUNE_ID.to_string());
+        }
+        if mask.nerdctl_full {
+            for conf in conflicting_prune_item_ids(NERDCTL_SYSTEM_PRUNE_ID) {
+                covered_ids.insert((*conf).to_string());
+            }
+        } else if mask.nerdctl_img_all {
+            covered_ids.insert(NERDCTL_DANGLING_IMAGE_PRUNE_ID.to_string());
+        }
+        if mask.finch_full {
+            for conf in conflicting_prune_item_ids(FINCH_SYSTEM_PRUNE_ID) {
+                covered_ids.insert((*conf).to_string());
+            }
+        } else if mask.finch_img_all {
+            covered_ids.insert(FINCH_DANGLING_IMAGE_PRUNE_ID.to_string());
         }
     }
 
@@ -2379,6 +3061,263 @@ pub fn build_podman_network_prune_item(
     Some(item)
 }
 
+/// Builds cleanup items for Apple `container` CLI (`container prune`, `container image prune [--all]`,
+/// and `container volume prune`).
+pub fn build_apple_container_items_with_volumes(
+    path: PathBuf,
+    breakdown: &DockerDfBreakdown,
+    dangling_images_bytes: u64,
+    unused_volumes: &[ContainerVolumeInfo],
+    volume_details_verified: bool,
+) -> Vec<CleanItem> {
+    let vol_note = format_volume_prune_notes(
+        "CRITICAL: executes `container volume prune` (permanently deletes unused Apple container volumes).",
+        unused_volumes,
+        volume_details_verified,
+    );
+    vec![
+        make_cli_item_for_scope(
+            None,
+            "apple_container_dangling_image_prune",
+            Some("Apple container"),
+            "Dangling Images (container image prune)",
+            path.clone(),
+            dangling_images_bytes,
+            RiskLevel::Safe,
+            "container",
+            None,
+            &["image", "prune"],
+            "Conservative prune: executes `container image prune` (untagged dangling images only).",
+        ),
+        make_cli_item_for_scope(
+            None,
+            "apple_container_prune",
+            Some("Apple container"),
+            "Stopped Containers (container prune)",
+            path.clone(),
+            breakdown.containers_bytes,
+            RiskLevel::Moderate,
+            "container",
+            None,
+            &["prune"],
+            "Granular prune: executes `container prune` (stopped Apple container instances only).",
+        ),
+        make_cli_item_for_scope(
+            None,
+            "apple_container_image_prune",
+            Some("Apple container"),
+            "All Unused Images (container image prune --all)",
+            path.clone(),
+            breakdown.images_bytes,
+            RiskLevel::Moderate,
+            "container",
+            None,
+            &["image", "prune", "--all"],
+            "Granular prune: executes `container image prune --all` (all unused images; mutually exclusive with dangling-only image prune).",
+        ),
+        make_cli_item_for_scope(
+            None,
+            "apple_container_volume_prune",
+            Some("Apple container"),
+            "Unused Volumes (container volume prune)",
+            path,
+            breakdown.volumes_bytes,
+            RiskLevel::Caution,
+            "container",
+            None,
+            &["volume", "prune"],
+            &vol_note,
+        ),
+    ]
+}
+
+fn build_oci_runtime_items_with_volumes(
+    spec: OciRuntimeSpec,
+    path: PathBuf,
+    breakdown: &DockerDfBreakdown,
+    dangling_images_bytes: u64,
+    unused_volumes: &[ContainerVolumeInfo],
+    volume_details_verified: bool,
+) -> Vec<CleanItem> {
+    let prog = spec.program;
+    let prefix = spec.id_prefix;
+    let rt_lbl = spec.runtime_label;
+    let vol_note = format_volume_prune_notes(
+        &format!("CRITICAL: executes `{prog} volume prune -f` (unused local volumes)."),
+        unused_volumes,
+        volume_details_verified,
+    );
+    vec![
+        make_cli_item_for_scope(
+            None,
+            &format!("{prefix}_system_prune"),
+            Some(rt_lbl),
+            "Full Prune (Images, Containers & Build Cache)",
+            path.clone(),
+            breakdown.system_prune_bytes(),
+            RiskLevel::Caution,
+            prog,
+            None,
+            &["system", "prune", "-a", "-f"],
+            &format!(
+                "Full prune (preserves volumes): executes `{prog} system prune -a -f`. Mutually exclusive with granular builder/image/container/network prunes."
+            ),
+        ),
+        make_cli_item_for_scope(
+            None,
+            &format!("{prefix}_builder_prune"),
+            Some(rt_lbl),
+            "BuildKit Cache (builder prune)",
+            path.clone(),
+            breakdown.build_cache_bytes,
+            RiskLevel::Safe,
+            prog,
+            None,
+            &["builder", "prune", "-f"],
+            &format!("Conservative prune: executes `{prog} builder prune -f`."),
+        ),
+        make_cli_item_for_scope(
+            None,
+            &format!("{prefix}_dangling_image_prune"),
+            Some(rt_lbl),
+            "Dangling Images (image prune)",
+            path.clone(),
+            dangling_images_bytes,
+            RiskLevel::Safe,
+            prog,
+            None,
+            &["image", "prune", "-f"],
+            &format!("Conservative prune: executes `{prog} image prune -f`."),
+        ),
+        make_cli_item_for_scope(
+            None,
+            &format!("{prefix}_image_prune"),
+            Some(rt_lbl),
+            "Unused Images (image prune -a)",
+            path.clone(),
+            breakdown.images_bytes,
+            RiskLevel::Moderate,
+            prog,
+            None,
+            &["image", "prune", "-a", "-f"],
+            &format!("Granular prune: executes `{prog} image prune -a -f`."),
+        ),
+        make_cli_item_for_scope(
+            None,
+            &format!("{prefix}_container_prune"),
+            Some(rt_lbl),
+            "Stopped Containers (container prune)",
+            path.clone(),
+            breakdown.containers_bytes,
+            RiskLevel::Moderate,
+            prog,
+            None,
+            &["container", "prune", "-f"],
+            &format!("Granular prune: executes `{prog} container prune -f`."),
+        ),
+        make_cli_item_for_scope(
+            None,
+            &format!("{prefix}_volume_prune"),
+            Some(rt_lbl),
+            "Unused Volumes (volume prune)",
+            path,
+            breakdown.volumes_bytes,
+            RiskLevel::Caution,
+            prog,
+            None,
+            &["volume", "prune", "-f"],
+            &vol_note,
+        ),
+    ]
+}
+
+fn build_oci_network_prune_item(
+    spec: OciRuntimeSpec,
+    path: PathBuf,
+    unused_networks: &[String],
+) -> Option<CleanItem> {
+    if unused_networks.is_empty() {
+        return None;
+    }
+    let prog = spec.program;
+    let preview: String = unused_networks
+        .iter()
+        .take(5)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut item = make_cli_item_for_scope(
+        None,
+        &format!("{}_network_prune", spec.id_prefix),
+        Some(spec.runtime_label),
+        &format!("Unused Networks ({})", unused_networks.len()),
+        path,
+        0,
+        RiskLevel::Moderate,
+        prog,
+        None,
+        &["network", "prune", "-f"],
+        &format!(
+            "Granular prune: executes `{prog} network prune -f` ({} unused network(s): {preview}).",
+            unused_networks.len()
+        ),
+    );
+    item.file_count = unused_networks.len() as u64;
+    Some(item)
+}
+
+/// Builds `nerdctl` cleanup items for parsed `nerdctl system df` + optional volume list.
+pub fn build_nerdctl_items_with_volumes(
+    path: PathBuf,
+    breakdown: &DockerDfBreakdown,
+    dangling_images_bytes: u64,
+    unused_volumes: &[ContainerVolumeInfo],
+    volume_details_verified: bool,
+) -> Vec<CleanItem> {
+    build_oci_runtime_items_with_volumes(
+        NERDCTL_SPEC,
+        path,
+        breakdown,
+        dangling_images_bytes,
+        unused_volumes,
+        volume_details_verified,
+    )
+}
+
+/// Builds `nerdctl network prune -f` item when unused networks exist.
+pub fn build_nerdctl_network_prune_item(
+    path: PathBuf,
+    unused_networks: &[String],
+) -> Option<CleanItem> {
+    build_oci_network_prune_item(NERDCTL_SPEC, path, unused_networks)
+}
+
+/// Builds Finch cleanup items for parsed `finch system df` + optional volume list.
+pub fn build_finch_items_with_volumes(
+    path: PathBuf,
+    breakdown: &DockerDfBreakdown,
+    dangling_images_bytes: u64,
+    unused_volumes: &[ContainerVolumeInfo],
+    volume_details_verified: bool,
+) -> Vec<CleanItem> {
+    build_oci_runtime_items_with_volumes(
+        FINCH_SPEC,
+        path,
+        breakdown,
+        dangling_images_bytes,
+        unused_volumes,
+        volume_details_verified,
+    )
+}
+
+/// Builds `finch network prune -f` item when unused networks exist.
+pub fn build_finch_network_prune_item(
+    path: PathBuf,
+    unused_networks: &[String],
+) -> Option<CleanItem> {
+    build_oci_network_prune_item(FINCH_SPEC, path, unused_networks)
+}
+
 #[async_trait]
 impl CleanerModule for DockerDevCleaner {
     fn meta(&self) -> CleanerMeta {
@@ -2394,13 +3333,18 @@ impl CleanerModule for DockerDevCleaner {
     }
 
     fn support_status(&self, profile: &PlatformProfile) -> SupportStatus {
+        let has_oci_cli = broomie_platform::find_executable_in_enriched_path("container").is_some()
+            || broomie_platform::find_executable_in_enriched_path("nerdctl").is_some()
+            || broomie_platform::find_executable_in_enriched_path("finch").is_some();
         if profile.has_toolchain(DevToolchain::Docker)
             || profile.has_toolchain(DevToolchain::Podman)
+            || has_oci_cli
         {
             SupportStatus::Supported
         } else {
             SupportStatus::Unavailable {
-                reason: "Neither docker nor podman detected in PATH".to_string(),
+                reason: "Neither docker, podman, container, nerdctl, nor finch detected in PATH"
+                    .to_string(),
             }
         }
     }
@@ -2541,6 +3485,93 @@ impl CleanerModule for DockerDevCleaner {
                 let unused_nets = parse_unused_networks(&net_raw, ps_out.as_deref());
                 if let Some(net_item) = build_podman_network_prune_item(podman_path, &unused_nets) {
                     items.push(net_item);
+                }
+            }
+        }
+
+        if !items.is_empty() || !cancel.is_cancelled() {
+            let apple_root = ctx
+                .paths
+                .expand_template("~/Library/Application Support/com.apple.container")
+                .unwrap_or_else(|| PathBuf::from("/var/lib/container"));
+            if !is_excluded(&apple_root, ctx.excludes)
+                && let Some(apple_inv) = probe_apple_container_inventory(cancel).await?
+            {
+                let dangling_bytes = apple_inv
+                    .images
+                    .iter()
+                    .filter(|img| img.dangling)
+                    .fold(0u64, |acc, img| acc.saturating_add(img.size_bytes));
+                let unused_vols: Vec<ContainerVolumeInfo> = apple_inv
+                    .volumes
+                    .iter()
+                    .filter(|v| v.links == 0 && v.dangling)
+                    .cloned()
+                    .collect();
+                let verified = !unused_vols.is_empty()
+                    || (!apple_inv.volumes.is_empty()
+                        && !apple_inv
+                            .notes
+                            .iter()
+                            .any(|n| n.contains("Volume details unavailable")));
+                if apple_inv.breakdown.total_bytes() > 0 || !unused_vols.is_empty() {
+                    items.extend(
+                        build_apple_container_items_with_volumes(
+                            apple_root,
+                            &apple_inv.breakdown,
+                            dangling_bytes,
+                            &unused_vols,
+                            verified,
+                        )
+                        .into_iter()
+                        .filter(|item| {
+                            item.size_bytes > 0
+                                || (is_volume_prune_item(&item.id) && !unused_vols.is_empty())
+                        }),
+                    );
+                }
+            }
+
+            for spec in [NERDCTL_SPEC, FINCH_SPEC] {
+                let root = if spec.program == "finch" {
+                    ctx.paths
+                        .expand_template("~/.finch")
+                        .unwrap_or_else(|| PathBuf::from(spec.default_root))
+                } else {
+                    PathBuf::from(spec.default_root)
+                };
+                if is_excluded(&root, ctx.excludes) {
+                    continue;
+                }
+                if let Some((inv, dangling_bytes, unused_nets, verified)) =
+                    probe_oci_cli_runtime_with_items(&spec, cancel).await?
+                {
+                    let unused_vols: Vec<ContainerVolumeInfo> = inv
+                        .volumes
+                        .iter()
+                        .filter(|v| v.links == 0 && v.dangling)
+                        .cloned()
+                        .collect();
+                    if inv.breakdown.total_bytes() > 0 || !unused_vols.is_empty() {
+                        items.extend(
+                            build_oci_runtime_items_with_volumes(
+                                spec,
+                                root.clone(),
+                                &inv.breakdown,
+                                dangling_bytes,
+                                &unused_vols,
+                                verified,
+                            )
+                            .into_iter()
+                            .filter(|item| {
+                                item.size_bytes > 0
+                                    || (is_volume_prune_item(&item.id) && !unused_vols.is_empty())
+                            }),
+                        );
+                    }
+                    if let Some(net_item) = build_oci_network_prune_item(spec, root, &unused_nets) {
+                        items.push(net_item);
+                    }
                 }
             }
         }
@@ -2856,5 +3887,176 @@ mod tests {
         assert_eq!(parsed_vols.len(), 1);
         assert_eq!(parsed_vols[0].name, "sandbox_vol");
         assert_eq!(parsed_vols[0].runtime_label.as_deref(), Some("Kiri"));
+    }
+
+    #[test]
+    fn apple_container_nerdctl_finch_parsers_tiers_and_conflicts() {
+        // 1. Apple `container` JSON + tabular system df / image ls / volume ls parsers
+        let apple_df_json = r#"{
+            "images": {"total": 4, "active": 1, "reclaimableBytes": 1200000},
+            "containers": {"total": 2, "active": 0, "reclaimable": "300KB"},
+            "volumes": {"total": 3, "active": 1, "reclaimable": "500MB"}
+        }"#;
+        let apple_bd = parse_apple_container_system_df(apple_df_json);
+        assert_eq!(apple_bd.images_bytes, 1_200_000);
+        assert_eq!(apple_bd.containers_bytes, 300_000);
+        assert_eq!(apple_bd.volumes_bytes, 500_000_000);
+
+        let apple_imgs = parse_apple_container_images(
+            "NAME              TAG      DIGEST        SIZE\n<none>            <none>   sha256:abcd   120MB\nghcr.io/app/web   latest   sha256:ef01   450MB\n",
+        );
+        assert_eq!(apple_imgs.len(), 2);
+        assert!(apple_imgs[0].dangling);
+        assert_eq!(apple_imgs[0].size_bytes, 120_000_000);
+        assert!(!apple_imgs[1].dangling);
+
+        let (apple_vols, verified) = parse_apple_container_volumes(
+            Some(
+                "NAME           DRIVER   SIZE\nsandbox-vol    local    500MB\nactive-vol     local    100MB\n",
+            ),
+            Some("[{\"Mounts\": [\"active-vol\"]}]"),
+        );
+        assert!(verified);
+        assert_eq!(apple_vols.len(), 2);
+        assert!(apple_vols[0].dangling && apple_vols[0].links == 0);
+        assert!(!apple_vols[1].dangling && apple_vols[1].links == 1);
+
+        let apple_items = build_apple_container_items_with_volumes(
+            PathBuf::from("/tmp/apple-container"),
+            &apple_bd,
+            120_000_000,
+            &apple_vols[..1],
+            true,
+        );
+        assert_eq!(apple_items.len(), 4);
+        assert!(
+            apple_items
+                .iter()
+                .all(|i| extract_docker_runtime_label(i) == "Apple container")
+        );
+        let a_dangling = apple_items
+            .iter()
+            .find(|i| i.id == APPLE_CONTAINER_DANGLING_IMAGE_PRUNE_ID)
+            .unwrap();
+        let a_prune = apple_items
+            .iter()
+            .find(|i| i.id == APPLE_CONTAINER_PRUNE_ID)
+            .unwrap();
+        let a_all_img = apple_items
+            .iter()
+            .find(|i| i.id == APPLE_CONTAINER_IMAGE_PRUNE_ID)
+            .unwrap();
+        let a_vol = apple_items
+            .iter()
+            .find(|i| i.id == APPLE_CONTAINER_VOLUME_PRUNE_ID)
+            .unwrap();
+        assert_eq!(docker_risk_tier(a_dangling), DockerRiskTier::Safe);
+        assert_eq!(docker_risk_tier(a_prune), DockerRiskTier::Moderate);
+        assert_eq!(docker_risk_tier(a_all_img), DockerRiskTier::Moderate);
+        assert_eq!(docker_risk_tier(a_vol), DockerRiskTier::DangerVolumes);
+        assert!(is_volume_prune_item(&a_vol.id));
+        assert!(clean_item_is_volume_prune(a_vol));
+        assert!(
+            conflicting_prune_ids_for(&a_all_img.id)
+                .contains(&APPLE_CONTAINER_DANGLING_IMAGE_PRUNE_ID.to_string())
+        );
+
+        // 2. Tabular `nerdctl` / `finch` system df + item tiers + conflict deduplication
+        let table_df = "\
+TYPE            TOTAL     ACTIVE    SIZE      RECLAIMABLE
+Images          5         2         4.2GB     1.8GB (42%)
+Containers      3         1         120MB     85MB (71%)
+Local Volumes   4         2         2.0GB     900MB (45%)
+Build Cache     12        0         650MB     650MB
+";
+        let oci_bd = parse_docker_system_df_breakdown(table_df);
+        assert_eq!(oci_bd.images_bytes, 1_800_000_000);
+        assert_eq!(oci_bd.containers_bytes, 85_000_000);
+        assert_eq!(oci_bd.volumes_bytes, 900_000_000);
+        assert_eq!(oci_bd.build_cache_bytes, 650_000_000);
+
+        let mut nerdctl_items = build_nerdctl_items_with_volumes(
+            PathBuf::from("/var/lib/containerd"),
+            &oci_bd,
+            200_000_000,
+            &[],
+            true,
+        );
+        if let Some(net) =
+            build_nerdctl_network_prune_item(PathBuf::from("/var/lib/containerd"), &["net1".into()])
+        {
+            nerdctl_items.push(net);
+        }
+        assert!(
+            nerdctl_items
+                .iter()
+                .all(|i| extract_docker_runtime_label(i) == "nerdctl / containerd")
+        );
+        assert_eq!(
+            docker_risk_tier(
+                nerdctl_items
+                    .iter()
+                    .find(|i| i.id == NERDCTL_BUILDER_PRUNE_ID)
+                    .unwrap()
+            ),
+            DockerRiskTier::Safe
+        );
+        assert_eq!(
+            docker_risk_tier(
+                nerdctl_items
+                    .iter()
+                    .find(|i| i.id == NERDCTL_DANGLING_IMAGE_PRUNE_ID)
+                    .unwrap()
+            ),
+            DockerRiskTier::Safe
+        );
+        assert_eq!(
+            docker_risk_tier(
+                nerdctl_items
+                    .iter()
+                    .find(|i| i.id == NERDCTL_SYSTEM_PRUNE_ID)
+                    .unwrap()
+            ),
+            DockerRiskTier::Moderate
+        );
+        assert!(is_docker_system_prune_item(NERDCTL_SYSTEM_PRUNE_ID));
+        assert!(is_volume_prune_item(NERDCTL_VOLUME_PRUNE_ID));
+        assert_eq!(
+            compute_non_overlapping_prune_bytes(&nerdctl_items),
+            oci_bd.total_bytes()
+        );
+
+        let mut finch_items = build_finch_items_with_volumes(
+            PathBuf::from("/tmp/.finch"),
+            &oci_bd,
+            200_000_000,
+            &[],
+            true,
+        );
+        if let Some(net) =
+            build_finch_network_prune_item(PathBuf::from("/tmp/.finch"), &["fnet".into()])
+        {
+            finch_items.push(net);
+        }
+        assert!(
+            finch_items
+                .iter()
+                .all(|i| extract_docker_runtime_label(i) == "Finch")
+        );
+        assert_eq!(
+            docker_risk_tier(
+                finch_items
+                    .iter()
+                    .find(|i| i.id == FINCH_VOLUME_PRUNE_ID)
+                    .unwrap()
+            ),
+            DockerRiskTier::DangerVolumes
+        );
+        assert!(is_volume_prune_item(FINCH_VOLUME_PRUNE_ID));
+        assert!(is_docker_system_prune_item(FINCH_SYSTEM_PRUNE_ID));
+        assert_eq!(
+            compute_non_overlapping_prune_bytes(&finch_items),
+            oci_bd.total_bytes()
+        );
     }
 }
