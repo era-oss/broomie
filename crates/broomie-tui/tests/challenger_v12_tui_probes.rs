@@ -56,12 +56,14 @@ fn challenger_tui_settings_count_38_and_en_vi_render_sanity() {
             AgentsSubView::McpSecurity,
             AgentsSubView::FlightRecorder,
             AgentsSubView::Proposals,
-            AgentsSubView::JunkRadar,
         ] {
             state.apply_action(Action::SelectAgentsSubView(sv));
             let rendered = render_text(&mut state, 140, 42);
             assert!(!rendered.trim().is_empty());
         }
+        state.apply_action(Action::SelectTab(TabId::JunkRadar));
+        let rendered = render_text(&mut state, 140, 42);
+        assert!(!rendered.trim().is_empty());
     }
 }
 

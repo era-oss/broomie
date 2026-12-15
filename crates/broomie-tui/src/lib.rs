@@ -1,4 +1,4 @@
-//! Full 10-tab Ratatui 0.30 terminal user interface for `broomie`.
+//! Full 5-group / 13-section Ratatui 0.30 terminal user interface for `broomie`.
 
 pub mod action;
 pub mod app;
@@ -11,7 +11,7 @@ pub mod views;
 
 pub use action::{Action, map_key_event, map_mouse_event};
 pub use app::{
-    APPS_UPGRADES_SUBVIEWS, ActiveTuiTask, AgentsSubView, AiModelListRow, AppSortBy, AppState,
+    APPS_SUBVIEWS, ActiveTuiTask, AgentsSubView, AiModelListRow, AppSortBy, AppState,
     AuditModeFilter, AuditOutcomeFilter, BasketPathStatus, BusyOp, CargoSweepOption,
     CleanerCategoryFilter, CleanerSubView, CleanupSortBy, CleanupSortOsTracesLabelExt,
     ClipboardWriter, CloudSortBy, CommandPaletteState, CompletedTuiJobNotice, ConfirmAction,
@@ -19,10 +19,10 @@ pub use app::{
     DiskSubView, DomainFilterMode, DomainSortBy, DupeListRow, ElevationModal, ElevationTarget,
     ExtensionFilter, FocusPane, GitHygieneRow, LARGE_FILE_THRESHOLDS_MB, LargeAgeFilter,
     LargeFileCategory, LargeSortBy, LogFilter, LogSessionFilter, LogsJobsOverlayTab,
-    MonitorSubView, OrphanConfidenceFilter, OrphanSortBy, PaletteCommand, PermissionEntry,
-    PermissionId, PermissionRequirement, PermissionStatus, ProcessSort, PromptAction, PromptModal,
-    RadarSubView, RecoverabilityFilter, RecoverySubView, RecoveryVirtualTreeRow,
-    RunningAppsBlockerModal, SYSTEM_SETTINGS_SUBVIEWS, SettingsGroup, SettingsRow,
+    MonitorSubView, OPTIMIZE_SUBVIEWS, OrphanConfidenceFilter, OrphanSortBy, PaletteCommand,
+    PermissionEntry, PermissionId, PermissionRequirement, PermissionStatus, ProcessSort,
+    PromptAction, PromptModal, RadarSubView, RecoverabilityFilter, RecoverySubView,
+    RecoveryVirtualTreeRow, RunningAppsBlockerModal, SettingsGroup, SettingsRow, SidebarGroup,
     SpaceLensViewMode, SshPermFixSummary, StatusBanner, StatusLevel, SystemClipboard,
     SystemPermissionsSnapshot, TabId, TaskKind, TerminalGuard, TerminalOps, ToolsSubView,
     TrashUndoBanner, TuiBottomJobSource, TuiBottomProgressView, TuiEffect, UiModelLabelExt,

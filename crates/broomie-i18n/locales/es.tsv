@@ -7,7 +7,6 @@ tab.disk	Disco
 tab.monitor	Monitor
 tab.agents	Agentes
 tab.junk_radar	Radar de basura
-tab.tools	Herramientas
 tab.recovery	Recuperación
 tab.logs	Registros
 tab.update	Actualización
@@ -91,21 +90,21 @@ palette.radar_timer_install	Instalar temporizador en segundo plano de Radar de b
 palette.radar_timer_uninstall	Desinstalar temporizador en segundo plano de Radar de basura
 palette.config_save	Guardar configuración
 palette.ui_theme	Cambiar tema de color
-palette.ui_lang	Cambiar idioma (EN / VI)
+palette.ui_lang	Cambiar idioma
 palette.ui_icons	Cambiar conjunto de iconos (NerdFont / Unicode / ASCII)
 palette.ui_focus	Alternar foco entre Lista e Inspector
 palette.ui_help	Mostrar/ocultar ayuda
 palette.sentinel_toggle	Activar/desactivar Sentinel Watcher (opcional)
 palette.autostart_toggle	Activar/desactivar inicio con el sistema
 palette.cycle_theme	Cambiar tema de color
-palette.toggle_lang	Cambiar idioma (EN / VI)
+palette.toggle_lang	Alternar idioma
 help.nav_cycle	  Tab / Shift+Tab  Pestaña siguiente / anterior
 help.nav_move	  j / k / Arriba / Abajo  Mover selección (o desplazar Inspector si tiene el foco)
 help.nav_subview	  h / l / Izq / Der  Cambiar subvista o contraer/expandir nodo del árbol
 help.nav_focus	  w                Alternar foco entre Lista principal e Inspector
 help.nav_palette	  Ctrl+P           Abrir paleta de comandos
 help.nav_search	  /                Filtrar en línea los elementos de la vista actual
-help.nav_prefs	  t / L / I / S    Cambiar Tema / EN-VI / Iconos / Guardar config.
+help.nav_prefs	  t / L / I / S    Cambiar Tema / Idioma / Iconos / Guardar config.
 help.nav_help	  ?                Mostrar/ocultar superposición de ayuda
 help.nav_quit	  q / Ctrl+C       Salir limpiamente (restaura el terminal)
 help.sec_ops	Limpieza, elevación, monitor, radar y agentes
@@ -159,8 +158,7 @@ help.tab_dashboard	  j/k / Enter / s  Seleccionar acción rápida / Ejecutar / E
 help.tab_monitor	  o / j/k / r / /  Ordenar (CPU/RAM/PID) / Desplazar / Actualizar / Filtrar  [w] HW/Red (<100w)
 help.tab_agents	  x/X/z/R  Suave/Árbol/Padre/Huérfanos  [h/l] Plegar  [w] Inspector
 help.tab_radar	  n / i / u / h/l  Capturar instantánea / Temp. On / Temp. Off / Subvista  [w] Detalle
-help.tab_tools	  h/l / Enter / W / S  Subvista / Ejecutar / Sentinel / Guardar config.  [w] Inspector
-help.tab_update	  Enter / u / r / y  Aplicar actualización / Actualizar (caché 12h) / Copiar URL
+help.tab_update	  Enter/u / r / c / A / X  Aplicar / Actualizar / Canal / Auto / Restablecer  [y] URL
 status.ready	Listo
 status.scanning	Escaneando...
 status.cleaning	Limpiando...
@@ -359,13 +357,7 @@ ui_mode.toast_auto_promoted_detail	Cambiado a modo Avanzado (Power) para abrir {
 ui_mode.settings_summary_standard	Ámbito activo: Limpieza básica · Space Lens (Treemap y Sunburst) · Papelera/Bóveda/Instantáneas · Salud del sistema
 ui_mode.settings_summary_power	Desbloqueado en Power: +2 pestañas de Ajustes (Conjuntos de datos, Asistente del sistema) · +3 pestañas forenses de Recuperación · Triturar y Borrar espacio libre · Miller/Plano/Hooks/Btrfs · Locksmith/ECMP/Prometheus · ProBalance y Flight Recorder
 ui_mode.power_workbench_title	Mesa de trabajo Power
-tab.dupes	Duplicados
-tab.short.dupes	Duplicados
 tab.short.recovery	Recup.
-tab.apps_upgrades	Apps y mejoras
-tab.short.apps_upgrades	Apps
-tab.system_settings	Sistema y ajustes
-tab.short.system_settings	Sistema
 tab.logs_jobs	Registros y tareas
 tab.short.logs_jobs	Registros
 overlay.logs_jobs.title	Registros de errores y tareas en segundo plano ([L] / F9)
@@ -1755,7 +1747,6 @@ tools.settings	Ajustes y preferencias
 tools.sub_apps	Apps y restos
 tools.sub_startup	Inicio
 tools.sub_optimize	Optimizar
-tools.sub_settings	Ajustes
 tools.optimize_title	Optimizaciones del sistema
 tools.optimize_inspector	Inspector de optimización
 tools.optimize_empty	Aún no se ejecutó ningún escaneo de optimización. Pulsa [s] para escanear.
@@ -1873,7 +1864,7 @@ update.fresh_badge	Comprobado en vivo
 update.cooldown_notice	Ya se comprobó en las últimas 12 horas — mostrando resultado en caché. Haz clic en Buscar actualizaciones para consultar en vivo.
 update.release_notes	Notas de la versión
 update.sha256_verified_note	Verificado con suma de comprobación SHA-256, instalación atómica con reversión automática ante fallos y reinicio.
-update.open_tab_hint	Pulsa [0] para Actualización
+update.open_tab_hint	Abrir Actualización en barra lateral o [Ctrl+P]
 update.apply_confirm_title	Actualizar Broomie
 update.force_confirm_title	Confirmar actualización forzada
 update.apply_btn	Actualizar ahora
@@ -2170,7 +2161,7 @@ logs.cat.daemon	Daemon
 logs.cat.elevation	Elevación
 logs.cat.security	Seguridad
 tui.palette.open_logs_jobs	Abrir superposición de Registros y tareas ([L])
-tui.hud.en	EN
+tui.hud.en	ES
 tui.hud.quit	Salir
 tui.hud.copy_all	Copiar todo
 tui.modal.system_app_protected_guard	PROTECCIÓN DE APP DEL SISTEMA
@@ -2492,14 +2483,6 @@ tui.monitor.bandwidth	Ancho de banda
 tui.monitor.sensors	Sensores
 tui.recovery.deep_scan	Escaneo profundo
 tui.recovery.imaging	Imágenes
-tui.recovery.ladder	Escalera: 
-tui.recovery.safety	 Seguridad: 
-tui.recovery.1_trash	1 Papelera
-tui.recovery.2_vault	2 Bóveda
-tui.recovery.3_snap	3 Inst.
-tui.recovery.4_scan	4 Escaneo
-tui.recovery.3_snapshots	3 Instantáneas
-tui.recovery.4_deep_scan	4 Escaneo profundo
 tui.recovery.restore_dest	Dest. restauración: 
 tui.recovery.provider	Proveedor: 
 tui.recovery.root	Raíz: 
@@ -2622,7 +2605,6 @@ tui.agents.mcp_summary_crit_high	Crít:{crit} Alt:{high}
 tui.agents.mcp_summary_rest	 · Med:{med} Baj:{low} · {servers} servidores · {skills} skills
 tui.ui_mode.badge_std	EST
 tui.ui_mode.badge_pwr	PWR
-tui.recovery.unlock_power_hint	Pulsa [F8] para Modo Power y desbloquear Escaneo profundo, Imágenes de disco y Cuarentena.
 tui.recovery.virtual_tree_badge	[v] Árbol
 tui.recovery.flat_list_badge	[v] Lista
 tui.update.restart_pill	✓ Reiniciar v{ver}
@@ -2672,7 +2654,7 @@ tui_m.help_jobs_overlay	  [j/k] Navegar tareas  [x] Cancelar tarea  [X] Apagar d
 tui_m.help_tab_disk	  [Enter/Bksp] Entrar  [a/B/X] Cesta prep./limp./vac.  [b/c] Barras/Color  [h/l] Subvista (Árbol/Grandes/Cesta/Análisis)
 tui_m.help_tab_dupes	  [m] Media/Exacto  [Espacio/c] Selec./Papelera  [f/H] Reflink/Enlace duro  [w] Higiene rotos y extensiones
 tui_m.help_tab_recovery	  [ / ] Subvista  [u] Deshacer 1 clic  [E] Vaciar Papelera  [Espacio/c] Selec./Exportar  [s/m/p] Escan./Modo/Vista previa
-tui_m.help_nav_tabs	  1 - 9, 0 / R      Cambiar entre 10 pestañas (L/F9: Registros y tareas / Tareas activas)
+tui_m.help_nav_tabs	  1 - 9, 0 / , / R  Cambiar entre 13 pestañas en 5 grupos (L/F9: Registros y tareas)
 tui_m.help_ops_logs_jobs	  Registros y tareas [L/F9] Superp. (F9->Tareas si activas)  [Tab] Reg./Tareas  [f/o] Filtro  [y/Y] Inf./Todo  [e] Guardar  [x] Borrar/Canc.  [d] Avisos
 tui_m.overlay_footer_logs	 [Tab] Registros/Tareas  [f/o] Filtrar  [y/Y] Copiar  [e] Guardar  [x] Borrar  [Esc/L] Cerrar 
 tui_m.overlay_footer_jobs	 [Tab] Registros/Tareas  [j/k] Navegar  [x] Cancelar tarea  [X] Apagar daemon  [r] Actualizar  [Esc/L] Cerrar 
@@ -2798,7 +2780,6 @@ tui_m.subview_usage_cost	Uso y coste
 tui_m.subview_mcp_security	Seguridad MCP
 tui_m.subview_flight_recorder	Registrador de vuelo
 tui_m.subview_proposals	Propuestas
-tui_m.subview_junk_radar	Radar de basura
 tui_m.subview_overview	Resumen
 tui_m.subview_bandwidth	Ancho de banda
 tui_m.subview_sensors	Sensores
@@ -2809,7 +2790,6 @@ tui_m.subview_optimize	Optimizar
 tui_m.subview_persistence	Persistencia
 tui_m.subview_secrets	Secretos
 tui_m.subview_privacy	Privacidad
-tui_m.subview_upgrades	Mejoras
 tui_m.subview_orphans	Huérfanos
 tui_m.subview_extensions	Extensiones
 tui_m.subview_permissions	Permisos
@@ -2968,8 +2948,6 @@ tui_m.pkg_lens_root_summary	  {root} ({mgr} · {files})
 tui_m.disk_cloud_lbl	Nube
 tui_m.rec_sub_snapshots	Instantáneas
 tui_m.rec_sel_prefix	{count} sel · 
-tui_m.rec_ladder_1_trash	1 Papelera
-tui_m.rec_ladder_2_vault	2 Bóveda
 tui_m.rec_empty_trash_btn_empty	[E] {empty} (Vacía)
 tui_m.rec_ddrescue_alloc_fill	{lbl}: {thermal} · SoloAsig: {alloc} · Relleno: `{fill}`
 tui_m.rec_ddrescue_stats	+Rescatados: {rescued} / {total}  ·  -Defectuosos: {bad}  ·  *Recortar: {trim}  ·  /Raspar: {scrape}  ·  ?Sin probar: {untried}
@@ -6704,3 +6682,17 @@ about.repo_copied	URL del repositorio copiada
 update.prefs_and_verify	Ajustes de actualización y verificación
 recovery.unlock_power_btn	Desbloquear recuperación avanzada
 gui.tools_menu	Herramientas
+tab.short.apps	Apps
+tab.short.optimize	Opt
+tab.short.settings	Ajust
+tab.short.update	Act
+tab.short.about	Info
+palette.tab_apps	Ir a Apps y Desinstalador
+palette.tab_optimize	Ir a Optimizar y Privacidad
+palette.tab_recovery	Ir a Recuperación
+palette.tab_settings	Ir a Configuración
+palette.tab_about	Ir a Acerca de
+help.tab_apps	  h/l / Enter / x/u  Subvista / Ejecutar / Desinstalar / Revisar restos  [w] Detalles
+help.tab_optimize	  h/l / Enter / D  Subvista / Ejecutar / Simulación  [Tab] Modo  [w] Detalles
+help.tab_settings	  Enter / Space / S / h/l  Cambiar / Guardar config. / Expandir grupo  [w] Detalles
+help.tab_about	  y / u / ?        Copiar info del sistema / Buscar actualizaciones / Atajos

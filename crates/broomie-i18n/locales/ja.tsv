@@ -6,7 +6,6 @@ tab.disk	ディスク
 tab.monitor	モニター
 tab.agents	エージェント
 tab.junk_radar	ジャンクレーダー
-tab.tools	ツール
 tab.recovery	リカバリ
 tab.logs	ログ
 tab.update	更新
@@ -90,21 +89,21 @@ palette.radar_timer_install	ジャンクレーダーのバックグラウンド�
 palette.radar_timer_uninstall	ジャンクレーダーのバックグラウンドタイマーをアンインストール
 palette.config_save	設定を保存
 palette.ui_theme	カラーテーマを切り替え
-palette.ui_lang	言語を切り替え (EN / VI)
+palette.ui_lang	言語を切り替え
 palette.ui_icons	アイコンセットを切り替え (NerdFont / Unicode / ASCII)
 palette.ui_focus	マスター / インスペクターのフォーカスを切り替え
 palette.ui_help	ヘルプオーバーレイを表示/非表示
 palette.sentinel_toggle	Sentinel ウォッチャーを切り替え（オプトイン）
 palette.autostart_toggle	システム起動時の自動開始を切り替え
 palette.cycle_theme	カラーテーマを切り替え
-palette.toggle_lang	言語を切り替え (EN / VI)
+palette.toggle_lang	表示言語を切り替え
 help.nav_cycle	  Tab / Shift+Tab  次 / 前のタブ
 help.nav_move	  j / k / Up / Dn  選択を移動（フォーカス時はインスペクターをスクロール）
 help.nav_subview	  h / l / Lt / Rt  サブビュー切り替え、またはツリーノードの折りたたみ/展開
 help.nav_focus	  w                マスター一覧とインスペクターペインのフォーカス切り替え
 help.nav_palette	  Ctrl+P           コマンドパレットを開く
 help.nav_search	  /                現在のビューの項目をインラインフィルター
-help.nav_prefs	  t / L / I / S    テーマ / EN-VI / アイコンセット / 設定保存を切り替え
+help.nav_prefs	  t / L / I / S    テーマ / 言語 / アイコン / 設定保存を切り替え
 help.nav_help	  ?                ヘルプオーバーレイを表示/非表示
 help.nav_quit	  q / Ctrl+C       安全に終了（ターミナルを復元）
 help.sec_ops	クリーンアップ・管理者権限・モニター・レーダー・エージェント
@@ -158,8 +157,7 @@ help.tab_dashboard	  j/k / Enter / s  クイックアクション選択 / 実行
 help.tab_monitor	  o / j/k / r / /  並び替え (CPU/RAM/PID) / スクロール / 再読み込み / フィルター  [w] HW/ネット (<100w)
 help.tab_agents	  x/X/z/R  安全終了/ツリー強制終了/親/孤立プロセス  [h/l] 折りたたみ  [w] インスペクター
 help.tab_radar	  n / i / u / h/l  スナップショット取得 / タイマー有効 / タイマー無効 / サブビュー  [w] 詳細
-help.tab_tools	  h/l / Enter / W / S  サブビュー / 実行 / Sentinel / 設定保存  [w] インスペクター
-help.tab_update	  Enter / u / r / y  更新適用 / 再読み込み（12時間キャッシュ） / URL コピー
+help.tab_update	  Enter/u / r / c / A / X  適用 / 更新確認 / チャンネル / 自動 / スキップ解除  [y] URL
 status.ready	準備完了
 status.scanning	スキャン中...
 status.cleaning	クリーンアップ中...
@@ -358,13 +356,7 @@ ui_mode.toast_auto_promoted_detail	{target} を開くためパワーモードに
 ui_mode.settings_summary_standard	有効な範囲: コアクリーンアップ · スペースレンズ (Treemap & Sunburst) · ゴミ箱/ボールト/スナップショット · システム健全性
 ui_mode.settings_summary_power	パワーモードで解放: +2 設定タブ (データセット, システムヘルパー) · +3 リカバリフォレンジックタブ · シュレッド＆空き領域消去 · Miller/Flat/Hooks/Btrfs · Locksmith/ECMP/Prometheus · ProBalance＆フライトレコーダー
 ui_mode.power_workbench_title	パワーワークベンチ
-tab.dupes	重複
-tab.short.dupes	重複
 tab.short.recovery	リカバリ
-tab.apps_upgrades	アプリ＆アップグレード
-tab.short.apps_upgrades	アプリ
-tab.system_settings	システム＆設定
-tab.short.system_settings	システム
 tab.logs_jobs	ログ＆ジョブ
 tab.short.logs_jobs	ログ
 overlay.logs_jobs.title	エラーログ＆バックグラウンドジョブ ([L] / F9)
@@ -1754,7 +1746,6 @@ tools.settings	設定＆環境設定
 tools.sub_apps	アプリ＆残存物
 tools.sub_startup	スタートアップ
 tools.sub_optimize	最適化
-tools.sub_settings	設定
 tools.optimize_title	システム最適化
 tools.optimize_inspector	最適化インスペクター
 tools.optimize_empty	最適化スキャンはまだ実行されていません。[s] を押してスキャンしてください。
@@ -1872,7 +1863,7 @@ update.fresh_badge	ライブ確認済み
 update.cooldown_notice	直近 12 時間以内に確認済みのためキャッシュ結果を表示しています。ライブ取得するには「更新を確認」をクリックしてください。
 update.release_notes	リリースノート
 update.sha256_verified_note	SHA-256 チェックサムで検証し、失敗時は自動ロールバック付きの原子インストール後、再起動します。
-update.open_tab_hint	[0] で更新を開く
+update.open_tab_hint	サイドバーまたは [Ctrl+P] から更新を開く
 update.apply_confirm_title	Broomie を更新
 update.force_confirm_title	強制更新の確認
 update.apply_btn	今すぐ更新
@@ -2491,14 +2482,6 @@ tui.monitor.bandwidth	帯域幅
 tui.monitor.sensors	センサー
 tui.recovery.deep_scan	ディープスキャン
 tui.recovery.imaging	イメージング
-tui.recovery.ladder	ラダー: 
-tui.recovery.safety	 安全性: 
-tui.recovery.1_trash	1 ゴミ箱
-tui.recovery.2_vault	2 ボールト
-tui.recovery.3_snap	3 スナップ
-tui.recovery.4_scan	4 スキャン
-tui.recovery.3_snapshots	3 スナップショット
-tui.recovery.4_deep_scan	4 ディープスキャン
 tui.recovery.restore_dest	復元先: 
 tui.recovery.provider	プロバイダー: 
 tui.recovery.root	ルート: 
@@ -2621,7 +2604,6 @@ tui.agents.mcp_summary_crit_high	重大:{crit} 高:{high}
 tui.agents.mcp_summary_rest	 · 中:{med} 低:{low} · {servers} サーバー · {skills} スキル
 tui.ui_mode.badge_std	標準
 tui.ui_mode.badge_pwr	パワー
-tui.recovery.unlock_power_hint	[F8] でパワーモードに切り替えると、ディープスキャン、ドライブイメージング、隔離機能が解放されます。
 tui.recovery.virtual_tree_badge	[v] ツリー
 tui.recovery.flat_list_badge	[v] 一覧
 tui.update.restart_pill	✓ 再起動 v{ver}
@@ -2671,7 +2653,7 @@ tui_m.help_jobs_overlay	  [j/k] ジョブ選択  [x] キャンセル  [X] デー
 tui_m.help_tab_disk	  [Enter/Bksp] 詳細へ  [a/B/X] バスケット追加/実行/クリア  [b/c] バー/色  [h/l] サブビュー (ツリー/大容量/バスケット/インサイト)
 tui_m.help_tab_dupes	  [m] メディア/完全一致  [Space/c] 選択/ゴミ箱  [f/H] Reflink/Hardlink  [w] 破損＆拡張子ハイジーン
 tui_m.help_tab_recovery	  [ / ] サブビュー  [u] 1クリック元に戻す  [E] ゴミ箱を空に  [Space/c] 選択/出力  [s/m/p] スキャン/モード/プレビュー
-tui_m.help_nav_tabs	  1 - 9, 0 / R      10タブ間を切り替え (L/F9: ログとジョブ / アクティブジョブ)
+tui_m.help_nav_tabs	  1 - 9, 0 / , / R  5グループの13タブを切り替え (L/F9: ログとジョブ)
 tui_m.help_ops_logs_jobs	  ログとジョブ      [L/F9] オーバーレイ (稼働中があれば F9->ジョブ)  [Tab] ログ/ジョブ  [f/o] フィルター  [y/Y] レポート/全件  [e] 保存  [x] クリア/中止  [d] トースト
 tui_m.overlay_footer_logs	 [Tab] ログ/ジョブ  [f/o] フィルター  [y/Y] コピー  [e] 保存  [x] クリア  [Esc/L] 閉じる 
 tui_m.overlay_footer_jobs	 [Tab] ログ/ジョブ  [j/k] 移動  [x] ジョブ中止  [X] デーモン終了  [r] 更新  [Esc/L] 閉じる 
@@ -2797,7 +2779,6 @@ tui_m.subview_usage_cost	使用量＆コスト
 tui_m.subview_mcp_security	MCP セキュリティ
 tui_m.subview_flight_recorder	フライトレコーダー
 tui_m.subview_proposals	提案
-tui_m.subview_junk_radar	ジャンクレーダー
 tui_m.subview_overview	概要
 tui_m.subview_bandwidth	帯域幅
 tui_m.subview_sensors	センサー
@@ -2808,7 +2789,6 @@ tui_m.subview_optimize	最適化
 tui_m.subview_persistence	永続化
 tui_m.subview_secrets	シークレット
 tui_m.subview_privacy	プライバシー
-tui_m.subview_upgrades	アップグレード
 tui_m.subview_orphans	孤立プロセス
 tui_m.subview_extensions	拡張機能
 tui_m.subview_permissions	権限
@@ -2967,8 +2947,6 @@ tui_m.pkg_lens_root_summary	  {root} ({mgr} · {files})
 tui_m.disk_cloud_lbl	クラウド
 tui_m.rec_sub_snapshots	スナップショット
 tui_m.rec_sel_prefix	{count} 件選択 · 
-tui_m.rec_ladder_1_trash	1 ゴミ箱
-tui_m.rec_ladder_2_vault	2 ボールト
 tui_m.rec_empty_trash_btn_empty	[E] {empty} (空にする)
 tui_m.rec_ddrescue_alloc_fill	{lbl}: {thermal} · AllocOnly: {alloc} · 埋め文字: `{fill}`
 tui_m.rec_ddrescue_stats	+救出: {rescued} / {total}  ·  -不良: {bad}  ·  *トリム: {trim}  ·  /スクレープ: {scrape}  ·  ?未試行: {untried}
@@ -6703,3 +6681,17 @@ about.repo_copied	リポジトリ URL をコピーしました
 update.prefs_and_verify	更新設定＆検証
 recovery.unlock_power_btn	パワーリカバリを解放
 gui.tools_menu	ツール
+tab.short.apps	アプリ
+tab.short.optimize	最適
+tab.short.settings	設定
+tab.short.update	更新
+tab.short.about	情報
+palette.tab_apps	アプリ＆アンインストーラーへ移動
+palette.tab_optimize	最適化＆プライバシーへ移動
+palette.tab_recovery	リカバリへ移動
+palette.tab_settings	設定へ移動
+palette.tab_about	製品情報へ移動
+help.tab_apps	  h/l / Enter / x/u  サブビュー / 実行 / 削除 / 残留データ確認  [w] 詳細
+help.tab_optimize	  h/l / Enter / D  サブビュー / 実行 / ドライラン  [Tab] モード切替  [w] 詳細
+help.tab_settings	  Enter / Space / S / h/l  設定切替 / 設定保存 / グループ開閉  [w] 詳細
+help.tab_about	  y / u / ?        システム情報をコピー / 更新を確認 / ショートカット

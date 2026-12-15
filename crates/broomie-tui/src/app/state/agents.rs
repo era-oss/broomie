@@ -11,7 +11,7 @@ use crate::i18n::tr;
 
 use super::*;
 
-/// Active subview within Tab `[8] Agents`.
+/// Active subview within Tab `[9] Agents`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AgentsSubView {
     #[default]
@@ -20,17 +20,15 @@ pub enum AgentsSubView {
     McpSecurity,
     FlightRecorder,
     Proposals,
-    JunkRadar,
 }
 
 impl AgentsSubView {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 5] = [
         Self::Agents,
         Self::UsageCost,
         Self::McpSecurity,
         Self::FlightRecorder,
         Self::Proposals,
-        Self::JunkRadar,
     ];
 
     pub const fn visible_in(self, mode: UiMode) -> bool {
@@ -55,7 +53,6 @@ impl AgentsSubView {
             Self::McpSecurity => tr(lang, "tui_m.subview_mcp_security"),
             Self::FlightRecorder => tr(lang, "tui_m.subview_flight_recorder"),
             Self::Proposals => tr(lang, "tui_m.subview_proposals"),
-            Self::JunkRadar => tr(lang, "tui_m.subview_junk_radar"),
         }
     }
 }

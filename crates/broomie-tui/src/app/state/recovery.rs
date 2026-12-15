@@ -80,33 +80,33 @@ pub struct RecoveryVirtualTreeRow {
     pub candidate_id: Option<u64>,
 }
 
-/// Active subview within Tab `[R] Recovery`.
+/// Active subview within Tab `[7] / [R] Recovery`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoverySubView {
     TrashUndo,
+    Vault,
     Snapshots,
+    Quarantine,
     DeepScan,
     SessionsImaging,
     Partitions,
-    Vault,
-    Quarantine,
 }
 
 impl RecoverySubView {
     pub const ALL: [Self; 7] = [
         Self::TrashUndo,
+        Self::Vault,
         Self::Snapshots,
+        Self::Quarantine,
         Self::DeepScan,
         Self::SessionsImaging,
         Self::Partitions,
-        Self::Vault,
-        Self::Quarantine,
     ];
 
     pub const fn visible_in(self, mode: UiMode) -> bool {
         match mode {
             UiMode::Power => true,
-            UiMode::Standard => matches!(self, Self::TrashUndo | Self::Snapshots | Self::Vault),
+            UiMode::Standard => matches!(self, Self::TrashUndo | Self::Vault | Self::Snapshots),
         }
     }
 

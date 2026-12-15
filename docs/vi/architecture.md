@@ -93,7 +93,7 @@ Các crate Tầng 1 tuyệt đối không phụ thuộc lẫn nhau và không ph
   - `SettingsTab::ALL.len() == 7` (5 tab ở Tiêu chuẩn; thêm `Datasets` và `SystemHelper` ở Nâng cao — với `Update` & `About` được tách thành mục thanh bên độc lập).
   - `MonitorSubView::ALL.len() == 4` (`Overview`, `Processes`, `Hardware`, `NetworkBoot`).
   - Hỗ trợ Tray Live Popover dựng sẵn, Floating Mini-Widget, Chế độ lau màn hình 15s và biểu ngữ Di tản Khẩn cấp tự động.
-- **`broomie-tui`**: Giao diện đầu cuối **10 tab + lớp phủ `Logs`/`Jobs`** (`TabId::ALL.len() == 10`): `[1] Dashboard`, `[2] Cleaner`, `[3] DevCaches`, `[4] Disk`, `[5] Dupes`, `[6] Recovery`/`[R]`, `[7] Monitor`, `[8] Agents`, `[9] Apps & Upgrades`, `[0] System & Settings`, và lớp phủ `[L]`/`F9`.
+- **`broomie-tui`**: Giao diện đầu cuối **5 Nhóm / 13 Mục + lớp phủ `Logs`/`Jobs`** (`TabId::ALL.len() == 13`): `Tổng quan` (`[1] Dashboard`), `Dọn dẹp & Lưu trữ` (`[2] Cleaner`, `[3] DevCaches`, `[4] Disk` gộp Duplicates), `Ứng dụng & Tối ưu` (`[5] Apps` — 6 mục con, `[6] Optimize` — 4 mục con), `An toàn & Khôi phục` (`[7]`/`[R] Recovery`), `Giám sát & AI` (`[8] Monitor`, `[9] Agents`, `JunkRadar`), `Hệ thống & Ứng dụng` (`[0]`/`,`/`Alt+,` `Settings`, `Update`, `About`), và lớp phủ `[L]`/`F9` (tự động chuyển sang thanh 2 hàng gọn ở `80×24`).
 - **`broomie-cli`** (`bin: broomie`): Nhị phân CLI nhẹ dùng cho máy chủ và hệ thống không màn hình (không phụ thuộc `broomie-gui`), tích hợp TUI mặc định, `broomie manpage`, `broomie completions`, `broomie secret-run`, và toàn bộ lệnh con quản trị/khôi phục/homelab.
 
 ---

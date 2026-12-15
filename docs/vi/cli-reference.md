@@ -1,6 +1,6 @@
 # Tham chiếu Dòng lệnh CLI (`broomie`)
 
-Chạy `broomie` không kèm lệnh con sẽ mở giao diện **TUI 10 tab + lớp phủ `Nhật ký` / `Tác vụ`** tương tác. Khi cung cấp lệnh con, `broomie` chạy ở chế độ CLI kịch bản hóa thông qua daemon nền dùng chung theo người dùng (hoặc chạy trực tiếp trong tiến trình với `--standalone` / `BROOMIE_NO_DAEMON=1`).
+Chạy `broomie` không kèm lệnh con sẽ mở giao diện **TUI 5 Nhóm / 13 mục + lớp phủ `Nhật ký` / `Tác vụ`** tương tác đồng bộ với Desktop GUI. Khi cung cấp lệnh con, `broomie` chạy ở chế độ CLI kịch bản hóa thông qua daemon nền dùng chung theo người dùng (hoặc chạy trực tiếp trong tiến trình với `--standalone` / `BROOMIE_NO_DAEMON=1`).
 
 ---
 
@@ -152,7 +152,7 @@ Tìm tệp trùng lặp BLAKE3 chính xác, trùng lặp media cảm nhận, t�
 - `broomie telemetry boot` — Biểu đồ pha thời gian khởi động OS và đường găng tới hạn.
 
 ### `broomie monitor`
-Mở trực tiếp TUI tại tab `[7] Monitor`, hoặc kiểm tra các tay cầm/khóa tệp mở không giao diện (`File Locksmith`):
+Mở trực tiếp TUI tại tab `[8] Monitor`, hoặc kiểm tra các tay cầm/khóa tệp mở không giao diện (`File Locksmith`):
 - `broomie monitor [--locks <PATH...>]`
 
 ### `broomie network`

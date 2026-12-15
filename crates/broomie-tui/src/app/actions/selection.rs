@@ -30,7 +30,7 @@ impl AppState {
                 effects.extend(self.toggle_current_selection());
             }
             Action::SelectSafe => {
-                if matches!(self.active_tab, TabId::AppsUpgrades | TabId::SystemSettings)
+                if self.active_tab == TabId::Optimize
                     && self.tools_subview == ToolsSubView::Optimize
                 {
                     effects.extend(self.request_apply_selected_optimization());
@@ -79,10 +79,7 @@ impl AppState {
                         }
                     }
                     3 => {
-                        self.switch_to_tab(TabId::Disk);
-                        self.focus_pane = FocusPane::Master;
-                        self.inspector_scroll = 0;
-                        self.inspector_max_scroll = None;
+                        self.switch_to_disk_tree_for_analysis();
                         self.trigger_tab_scan()
                     }
                     4 => {
@@ -165,7 +162,7 @@ impl AppState {
                 }
                 Vec::new()
             }
-            TabId::Disk | TabId::Dupes
+            TabId::Disk
                 if self.disk_subview == DiskSubView::Duplicates
                     && self.focus_pane == FocusPane::Master =>
             {
@@ -196,23 +193,15 @@ impl AppState {
             TabId::DevCaches if self.dev_subview == DevSubView::AiModels => {
                 self.request_dedupe_ai_models_reflink()
             }
-            TabId::AppsUpgrades | TabId::SystemSettings
-                if self.tools_subview == ToolsSubView::Secrets =>
-            {
+            TabId::Optimize if self.tools_subview == ToolsSubView::Secrets => {
                 self.request_fix_ssh_key_permissions();
                 Vec::new()
             }
-            TabId::AppsUpgrades | TabId::SystemSettings
-                if self.tools_subview == ToolsSubView::Privacy =>
-            {
+            TabId::Optimize if self.tools_subview == ToolsSubView::Privacy => {
                 self.request_scrub_file_metadata();
                 Vec::new()
             }
-            TabId::AppsUpgrades | TabId::SystemSettings
-                if self.tools_subview == ToolsSubView::Settings =>
-            {
-                self.activate_selected_setting()
-            }
+            TabId::Settings => self.activate_selected_setting(),
             TabId::Disk if self.disk_subview == DiskSubView::Basket => {
                 let items = self.collector_basket.items();
                 let idx = clamp_index(self.disk_basket_selected, items.len());
@@ -230,29 +219,19 @@ impl AppState {
                 }
                 Vec::new()
             }
-            TabId::AppsUpgrades | TabId::SystemSettings
-                if self.tools_subview == ToolsSubView::Startup =>
-            {
+            TabId::Apps if self.tools_subview == ToolsSubView::Startup => {
                 self.toggle_selected_startup()
             }
-            TabId::AppsUpgrades | TabId::SystemSettings
-                if self.tools_subview == ToolsSubView::Optimize =>
-            {
+            TabId::Optimize if self.tools_subview == ToolsSubView::Optimize => {
                 self.request_apply_selected_optimization()
             }
-            TabId::AppsUpgrades | TabId::SystemSettings
-                if self.tools_subview == ToolsSubView::Upgrades =>
-            {
+            TabId::Apps if self.tools_subview == ToolsSubView::Upgrades => {
                 self.request_apply_universal_upgrade()
             }
-            TabId::AppsUpgrades | TabId::SystemSettings
-                if self.tools_subview == ToolsSubView::Orphans =>
-            {
+            TabId::Apps | TabId::Optimize if self.tools_subview == ToolsSubView::Orphans => {
                 self.request_clean_orphaned_app_data()
             }
-            TabId::AppsUpgrades | TabId::SystemSettings
-                if self.tools_subview == ToolsSubView::Permissions =>
-            {
+            TabId::Apps | TabId::Optimize if self.tools_subview == ToolsSubView::Permissions => {
                 if let Some(entry) = self
                     .system_permissions
                     .entries
@@ -267,9 +246,7 @@ impl AppState {
                     Vec::new()
                 }
             }
-            TabId::AppsUpgrades | TabId::SystemSettings
-                if self.tools_subview == ToolsSubView::Apps =>
-            {
+            TabId::Apps | TabId::Optimize if self.tools_subview == ToolsSubView::Apps => {
                 if let Some(app) = self.selected_installed_app().cloned() {
                     let matched: Vec<_> = self
                         .correlate_app_remnants(Some(&app))
@@ -576,7 +553,7 @@ impl AppState {
                 }
                 _ => Vec::new(),
             },
-            TabId::Disk | TabId::Dupes if self.disk_subview == DiskSubView::LargeOld => {
+            TabId::Disk if self.disk_subview == DiskSubView::LargeOld => {
                 let paths: Vec<PathBuf> = self
                     .filtered_large_files()
                     .into_iter()
@@ -590,7 +567,7 @@ impl AppState {
                 }
                 Vec::new()
             }
-            TabId::Disk | TabId::Dupes if self.disk_subview == DiskSubView::Duplicates => {
+            TabId::Disk if self.disk_subview == DiskSubView::Duplicates => {
                 if self.focus_pane == FocusPane::Inspector {
                     let entries: Vec<PathBuf> = self
                         .hygiene_entries()
@@ -702,24 +679,16 @@ impl AppState {
                 }
                 Vec::new()
             }
-            TabId::AppsUpgrades | TabId::SystemSettings
-                if self.tools_subview == ToolsSubView::Startup =>
-            {
+            TabId::Apps | TabId::Optimize if self.tools_subview == ToolsSubView::Startup => {
                 self.toggle_selected_startup()
             }
-            TabId::AppsUpgrades | TabId::SystemSettings
-                if self.tools_subview == ToolsSubView::Optimize =>
-            {
+            TabId::Apps | TabId::Optimize if self.tools_subview == ToolsSubView::Optimize => {
                 self.request_apply_selected_optimization()
             }
-            TabId::AppsUpgrades | TabId::SystemSettings
-                if self.tools_subview == ToolsSubView::Upgrades =>
-            {
+            TabId::Apps | TabId::Optimize if self.tools_subview == ToolsSubView::Upgrades => {
                 self.request_apply_universal_upgrade()
             }
-            TabId::AppsUpgrades | TabId::SystemSettings
-                if self.tools_subview == ToolsSubView::Orphans =>
-            {
+            TabId::Apps | TabId::Optimize if self.tools_subview == ToolsSubView::Orphans => {
                 let ids: Vec<String> = self
                     .filtered_orphaned_app_data()
                     .into_iter()
@@ -733,11 +702,7 @@ impl AppState {
                 }
                 Vec::new()
             }
-            TabId::AppsUpgrades | TabId::SystemSettings
-                if self.tools_subview == ToolsSubView::Settings =>
-            {
-                self.activate_selected_setting()
-            }
+            TabId::Settings => self.activate_selected_setting(),
             TabId::Recovery => match self.recovery_subview {
                 RecoverySubView::TrashUndo => {
                     let filtered = self.filtered_recovery_trash_items();
@@ -941,7 +906,7 @@ impl AppState {
             self.set_banner(StatusLevel::Success, msg);
             return;
         }
-        if matches!(self.active_tab, TabId::AppsUpgrades | TabId::SystemSettings)
+        if matches!(self.active_tab, TabId::Apps | TabId::Optimize)
             && self.tools_subview == ToolsSubView::Orphans
         {
             let before = self.selected_orphan_ids.len();
@@ -964,9 +929,7 @@ impl AppState {
             self.set_banner(StatusLevel::Success, msg);
             return;
         }
-        if matches!(self.active_tab, TabId::Disk | TabId::Dupes)
-            && self.disk_subview == DiskSubView::LargeOld
-        {
+        if self.active_tab == TabId::Disk && self.disk_subview == DiskSubView::LargeOld {
             let guard = SafetyGuard::new(&self.paths, self.profile.privilege);
             let candidates: Vec<PathBuf> = self
                 .filtered_large_files()

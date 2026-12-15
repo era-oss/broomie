@@ -11,7 +11,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Cell, ListItem, Paragraph, Row, Table, Wrap};
 
 use crate::app::{
-    AppState, DiskSubView, FocusPane, LargeFileCategory, LargeSortBy, SpaceLensViewMode, TabId,
+    AppState, DiskSubView, FocusPane, LargeFileCategory, LargeSortBy, SpaceLensViewMode,
 };
 use crate::components::widgets::{
     compute_viewport_window, format_bytes_for, fractional_bar, glyphs, render_inline_search_bar,
@@ -35,7 +35,7 @@ use space_lens::{
     render_space_lens_summary_strip,
 };
 
-/// Renders `[4] Disk` (Tree, Large/Old, Basket, Insights) and `[5] Dupes` (Duplicates & Hygiene).
+/// Renders `[4] Space Lens & Disk`: Tree, Large/Old, Duplicates & Hygiene, Basket, Insights.
 pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     if area.width < 4 || area.height < 4 {
         state.list_body_area = Rect::default();
@@ -65,37 +65,35 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         tr(state.language, "tui_m.disk_sub_basket_short").to_string()
     };
     let insights_lbl = tr(state.language, "tui.disk.insights");
-    let effective_subview = if state.active_tab == TabId::Dupes {
-        DiskSubView::Duplicates
+    let dupes_lbl = if area.width >= 135 {
+        tr(state.language, "disk.sub_dupes")
     } else {
-        state.disk_subview
+        tr(state.language, "key.dupes")
     };
-    let (sub_labels_owned, active_idx): (Vec<&str>, usize) = if state.active_tab == TabId::Dupes {
-        (vec![tr(state.language, "disk.sub_dupes")], 0)
+    let effective_subview = state.disk_subview;
+    let sub_labels_owned: Vec<&str> = if area.width >= 135 {
+        vec![
+            tr(state.language, "disk.sub_tree"),
+            tr(state.language, "disk.sub_large"),
+            dupes_lbl,
+            basket_lbl.as_str(),
+            insights_lbl,
+        ]
     } else {
-        let labels = if area.width >= 115 {
-            vec![
-                tr(state.language, "disk.sub_tree"),
-                tr(state.language, "disk.sub_large"),
-                basket_lbl.as_str(),
-                insights_lbl,
-            ]
-        } else {
-            vec![
-                tr(state.language, "tui_m.disk_sub_tree_short"),
-                tr(state.language, "tui.disk.large"),
-                basket_lbl.as_str(),
-                insights_lbl,
-            ]
-        };
-        let idx = match effective_subview {
-            DiskSubView::Tree => 0,
-            DiskSubView::LargeOld => 1,
-            DiskSubView::Basket => 2,
-            DiskSubView::Insights => 3,
-            DiskSubView::Duplicates => 0,
-        };
-        (labels, idx)
+        vec![
+            tr(state.language, "tui_m.disk_sub_tree_short"),
+            tr(state.language, "tui.disk.large"),
+            dupes_lbl,
+            basket_lbl.as_str(),
+            insights_lbl,
+        ]
+    };
+    let active_idx = match effective_subview {
+        DiskSubView::Tree => 0,
+        DiskSubView::LargeOld => 1,
+        DiskSubView::Duplicates => 2,
+        DiskSubView::Basket => 3,
+        DiskSubView::Insights => 4,
     };
 
     let right_badge = match effective_subview {
@@ -204,7 +202,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 .unwrap_or_else(|| state.disk_root.display().to_string());
             let root_hint = format!("[o] {}", truncate_display(&root_name, 14));
             let vols = state.filtered_mounted_volumes();
-            let vol_hint = if !vols.is_empty() {
+            let vol_hint = if vols.len() > 1 {
                 format!(
                     " │ [K] {} ({}/{})",
                     tr(state.language, "tui.disk.volume_label"),
@@ -283,9 +281,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         &palette,
         &mut subview_areas,
     );
-    if state.active_tab != TabId::Dupes {
-        state.subview_bar_areas = subview_areas;
-    }
+    state.subview_bar_areas = subview_areas;
 
     match effective_subview {
         DiskSubView::Tree => render_disk_tree(frame, rows[1], state),

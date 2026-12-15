@@ -163,7 +163,7 @@ fn challenger_tui_confirm_modal_gates_all_destructive_v13_flows() {
     state.apply_action(Action::Cancel);
 
     // 5. Batch Silent Uninstall Queue (live dry_run=false) requires ConfirmModal
-    state.apply_action(Action::SelectTab(TabId::AppsUpgrades));
+    state.apply_action(Action::SelectTab(TabId::Apps));
     state.apply_action(Action::SelectToolsSubView(ToolsSubView::Apps));
     state.apply_event(CoreEvent::UninstallerReady {
         apps: vec![InstalledApp {
@@ -200,7 +200,7 @@ fn challenger_tui_monitor_presets_esc_braille_and_en_vi_sanity() {
     // Global '0'..'9' remain SelectTab when preset mode is false
     assert_eq!(
         map_key_event(key(KeyCode::Char('0')), &state),
-        Action::SelectTab(TabId::SystemSettings)
+        Action::SelectTab(TabId::Settings)
     );
     assert_eq!(
         map_key_event(key(KeyCode::Char('1')), &state),
@@ -223,7 +223,7 @@ fn challenger_tui_monitor_presets_esc_braille_and_en_vi_sanity() {
     state.apply_action(map_key_event(key(KeyCode::Esc), &state));
     assert!(!state.monitor_preset_mode);
     assert_eq!(
-        map_key_event(key(KeyCode::Char('6')), &state),
+        map_key_event(key(KeyCode::Char('7')), &state),
         Action::SelectTab(TabId::Recovery)
     );
 

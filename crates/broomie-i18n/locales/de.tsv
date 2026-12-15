@@ -6,7 +6,6 @@ tab.disk	Datenträger
 tab.monitor	Monitor
 tab.agents	Agenten
 tab.junk_radar	Junk-Radar
-tab.tools	Werkzeuge
 tab.recovery	Wiederherstellung
 tab.logs	Protokolle
 tab.update	Update
@@ -90,14 +89,14 @@ palette.radar_timer_install	Junk-Radar-Hintergrund-Timer installieren
 palette.radar_timer_uninstall	Junk-Radar-Hintergrund-Timer deinstallieren
 palette.config_save	Konfiguration speichern
 palette.ui_theme	Farbdesign wechseln
-palette.ui_lang	Sprache wechseln (EN / VI)
+palette.ui_lang	Sprache wechseln
 palette.ui_icons	Symbolsatz wechseln (NerdFont / Unicode / ASCII)
 palette.ui_focus	Fokus zwischen Liste und Detailansicht wechseln
 palette.ui_help	Hilfe-Overlay umschalten
 palette.sentinel_toggle	Sentinel-Überwachung umschalten (Opt-in)
 palette.autostart_toggle	Systemstart umschalten
 palette.cycle_theme	Farbdesign wechseln
-palette.toggle_lang	Sprache umschalten (EN / VI)
+palette.toggle_lang	Sprache umschalten
 help.nav_cycle	  Tab / Shift+Tab  Nächster / Vorheriger Tab
 help.nav_move	  j / k / Up / Dn  Auswahl bewegen (oder Details scrollen, wenn fokussiert)
 help.nav_subview	  h / l / Lt / Rt  Unteransicht wechseln oder Baumknoten auf-/zuklappen
@@ -158,8 +157,7 @@ help.tab_dashboard	  j/k / Enter / s  Schnellaktion wählen / Ausführen / Schne
 help.tab_monitor	  o / j/k / r / /  Sortieren (CPU/RAM/PID) / Scrollen / Aktualisieren / Filtern  [w] HW/Netz (<100w)
 help.tab_agents	  x/X/z/R  Sanft/Baum/Eltern/Waisen  [h/l] Einklappen  [w] Details
 help.tab_radar	  n / i / u / h/l  Schnappschuss / Timer ein / Timer aus / Unteransicht  [w] Details
-help.tab_tools	  h/l / Enter / W / S  Unteransicht / Ausführen / Sentinel / Konfig speichern  [w] Details
-help.tab_update	  Enter / u / r / y  Update anwenden / Aktualisieren (12h Cache) / URL kopieren
+help.tab_update	  Enter/u / r / c / A / X  Anwenden / Aktualisieren / Kanal / Auto / Zurücksetzen  [y] URL
 status.ready	Bereit
 status.scanning	Scanne...
 status.cleaning	Bereinige...
@@ -358,13 +356,7 @@ ui_mode.toast_auto_promoted_detail	Zum Öffnen von {target} in den Power-Modus g
 ui_mode.settings_summary_standard	Aktiver Umfang: Kernbereinigung · Speicherlupe (Treemap & Sunburst) · Papierkorb/Tresor/Schnappschüsse · Systemzustand
 ui_mode.settings_summary_power	Im Power-Modus freigeschaltet: +2 Einstellungs-Tabs (Datasets, System-Helfer) · +3 Forensik-Wiederherstellungs-Tabs · Schreddern & Freien Speicher überschreiben · Miller/Flach/Hooks/Btrfs · Locksmith/ECMP/Prometheus · ProBalance & Flight Recorder
 ui_mode.power_workbench_title	Power-Werkbank
-tab.dupes	Duplikate
-tab.short.dupes	Duplikate
 tab.short.recovery	Wiederh.
-tab.apps_upgrades	Apps & Upgrades
-tab.short.apps_upgrades	Apps
-tab.system_settings	System & Einstellungen
-tab.short.system_settings	System
 tab.logs_jobs	Protokolle & Jobs
 tab.short.logs_jobs	Protokolle
 overlay.logs_jobs.title	Fehlerprotokolle & Hintergrundjobs ([L] / F9)
@@ -1754,7 +1746,6 @@ tools.settings	Einstellungen & Vorgaben
 tools.sub_apps	Apps & Reste
 tools.sub_startup	Autostart
 tools.sub_optimize	Optimieren
-tools.sub_settings	Einstellungen
 tools.optimize_title	Systemoptimierungen
 tools.optimize_inspector	Optimierungs-Inspektor
 tools.optimize_empty	Noch kein Optimierungsscan ausgeführt. Drücke [s] zum Scannen.
@@ -1872,7 +1863,7 @@ update.fresh_badge	Live geprüft
 update.cooldown_notice	Innerhalb der letzten 12 Stunden bereits geprüft — zeige zwischengespeichertes Ergebnis. Klicke auf „Nach Updates suchen“ für Live-Abruf.
 update.release_notes	Versionshinweise
 update.sha256_verified_note	Mit SHA-256-Prüfsumme verifiziert, atomare Installation mit automatischem Rollback bei Fehler, anschließend Neustart.
-update.open_tab_hint	[0] für Update drücken
+update.open_tab_hint	Update über Seitenleiste oder [Ctrl+P] öffnen
 update.apply_confirm_title	Broomie aktualisieren
 update.force_confirm_title	Erzwungenes Update bestätigen
 update.apply_btn	Jetzt aktualisieren
@@ -2491,14 +2482,6 @@ tui.monitor.bandwidth	Bandbreite
 tui.monitor.sensors	Sensoren
 tui.recovery.deep_scan	Tiefenscan
 tui.recovery.imaging	Imaging
-tui.recovery.ladder	Stufen: 
-tui.recovery.safety	 Sicherheit: 
-tui.recovery.1_trash	1 Papierkorb
-tui.recovery.2_vault	2 Tresor
-tui.recovery.3_snap	3 Schnappsch.
-tui.recovery.4_scan	4 Scan
-tui.recovery.3_snapshots	3 Schnappschüsse
-tui.recovery.4_deep_scan	4 Tiefenscan
 tui.recovery.restore_dest	Wiederherstellungsziel: 
 tui.recovery.provider	Anbieter: 
 tui.recovery.root	Wurzel: 
@@ -2621,7 +2604,6 @@ tui.agents.mcp_summary_crit_high	Krit:{crit} Hoch:{high}
 tui.agents.mcp_summary_rest	 · Mit:{med} Niedr:{low} · {servers} Server · {skills} Skills
 tui.ui_mode.badge_std	STD
 tui.ui_mode.badge_pwr	PWR
-tui.recovery.unlock_power_hint	[F8] für Power-Modus drücken, um Tiefenscan, Laufwerks-Imaging & Quarantäne freizuschalten.
 tui.recovery.virtual_tree_badge	[v] Baum
 tui.recovery.flat_list_badge	[v] Liste
 tui.update.restart_pill	✓ Neustart v{ver}
@@ -2671,7 +2653,7 @@ tui_m.help_jobs_overlay	  [j/k] Jobs navigieren  [x] Job abbrechen  [X] Daemon b
 tui_m.help_tab_disk	  [Enter/Bksp] Öffnen  [a/B/X] Korb vormerken/bereinigen/leeren  [b/c] Balken/Farbe  [h/l] Unteransicht (Baum/Groß/Korb/Erkenntnisse)
 tui_m.help_tab_dupes	  [m] Medien/Exakt  [Space/c] Auswählen/Papierkorb  [f/H] Reflink/Hardlink  [w] Defekte & Erweiterungs-Hygiene
 tui_m.help_tab_recovery	  [ / ] Unteransicht  [u] 1-Klick-Rückgängig  [E] Papierkorb leeren  [Space/c] Auswählen/Exportieren  [s/m/p] Scannen/Modus/Vorschau
-tui_m.help_nav_tabs	  1 - 9, 0 / R      Zwischen 10 Tabs wechseln (L/F9: Protokolle & Jobs / Aktive Jobs)
+tui_m.help_nav_tabs	  1 - 9, 0 / , / R  Zwischen 13 Tabs in 5 Gruppen wechseln (L/F9: Protokolle & Jobs)
 tui_m.help_ops_logs_jobs	  Protokolle/Jobs  [L/F9] Overlay (F9->Jobs falls aktiv)  [Tab] Protokolle/Jobs  [f/o] Filter  [y/Y] Bericht/Alle  [e] Speichern  [x] Leeren/Abbr.  [d] Hinweise
 tui_m.overlay_footer_logs	 [Tab] Protokolle/Jobs  [f/o] Filter  [y/Y] Kopieren  [e] Speichern  [x] Leeren  [Esc/L] Schließen 
 tui_m.overlay_footer_jobs	 [Tab] Protokolle/Jobs  [j/k] Navigieren  [x] Job abbrechen  [X] Daemon stoppen  [r] Aktualisieren  [Esc/L] Schließen 
@@ -2797,7 +2779,6 @@ tui_m.subview_usage_cost	Nutzung & Kosten
 tui_m.subview_mcp_security	MCP-Sicherheit
 tui_m.subview_flight_recorder	Flugschreiber
 tui_m.subview_proposals	Vorschläge
-tui_m.subview_junk_radar	Junk-Radar
 tui_m.subview_overview	Übersicht
 tui_m.subview_bandwidth	Bandbreite
 tui_m.subview_sensors	Sensoren
@@ -2808,7 +2789,6 @@ tui_m.subview_optimize	Optimieren
 tui_m.subview_persistence	Persistenz
 tui_m.subview_secrets	Geheimnisse
 tui_m.subview_privacy	Datenschutz
-tui_m.subview_upgrades	Upgrades
 tui_m.subview_orphans	Verwaist
 tui_m.subview_extensions	Erweiterungen
 tui_m.subview_permissions	Berechtigungen
@@ -2967,8 +2947,6 @@ tui_m.pkg_lens_root_summary	  {root} ({mgr} · {files})
 tui_m.disk_cloud_lbl	Cloud
 tui_m.rec_sub_snapshots	Schnappschüsse
 tui_m.rec_sel_prefix	{count} ausgew. · 
-tui_m.rec_ladder_1_trash	1 Papierkorb
-tui_m.rec_ladder_2_vault	2 Tresor
 tui_m.rec_empty_trash_btn_empty	[E] {empty} (Leer)
 tui_m.rec_ddrescue_alloc_fill	{lbl}: {thermal} · AllocOnly: {alloc} · Füllung: `{fill}`
 tui_m.rec_ddrescue_stats	+Gerettet: {rescued} / {total}  ·  -Defekt: {bad}  ·  *Trim: {trim}  ·  /Scrape: {scrape}  ·  ?Unversucht: {untried}
@@ -6703,3 +6681,17 @@ about.repo_copied	Repository-URL kopiert
 update.prefs_and_verify	Update-Einstellungen & Verifizierung
 recovery.unlock_power_btn	Power-Wiederherstellung freischalten
 gui.tools_menu	Werkzeuge
+tab.short.apps	Apps
+tab.short.optimize	Opt
+tab.short.settings	Einst
+tab.short.update	Upd
+tab.short.about	Info
+palette.tab_apps	Zu Apps & Deinstallation wechseln
+palette.tab_optimize	Zu Optimieren & Datenschutz wechseln
+palette.tab_recovery	Zu Wiederherstellung wechseln
+palette.tab_settings	Zu Einstellungen wechseln
+palette.tab_about	Zu Info wechseln
+help.tab_apps	  h/l / Enter / x/u  Unteransicht / Ausführen / Deinstallieren / Reste prüfen  [w] Details
+help.tab_optimize	  h/l / Enter / D  Unteransicht / Ausführen / Probelauf  [Tab] Modus  [w] Details
+help.tab_settings	  Enter / Space / S / h/l  Umschalten / Konfig speichern / Gruppe aufklappen  [w] Details
+help.tab_about	  y / u / ?        Systeminfo kopieren / Nach Updates suchen / Tastenkürzel

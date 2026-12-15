@@ -89,6 +89,9 @@ pub fn render_app(frame: &mut Frame<'_>, state: &mut AppState) {
     );
 
     state.tab_bar_areas.clear();
+    state.brand_area = Rect::default();
+    state.logs_rail_area = Rect::default();
+    state.recovery_unlock_power_area = Rect::default();
     state.list_body_area = Rect::default();
     state.inspector_area = Rect::default();
     state.modal_popup_area = Rect::default();
@@ -198,11 +201,15 @@ fn render_active_tab(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         TabId::Dashboard => views::dashboard::render(frame, area, state),
         TabId::Cleaner => views::cleaner::render(frame, area, state),
         TabId::DevCaches => views::dev_caches::render(frame, area, state),
-        TabId::Disk | TabId::Dupes => views::disk::render(frame, area, state),
+        TabId::Disk => views::disk::render(frame, area, state),
+        TabId::Apps | TabId::Optimize => views::tools::render(frame, area, state),
         TabId::Recovery => views::recovery::render(frame, area, state),
         TabId::Monitor => views::monitor::render(frame, area, state),
         TabId::Agents => views::agents::render(frame, area, state),
-        TabId::AppsUpgrades | TabId::SystemSettings => views::tools::render(frame, area, state),
+        TabId::JunkRadar => views::junk_radar::render(frame, area, state),
+        TabId::Settings => views::tools::render_settings_tab(frame, area, state),
+        TabId::Update => views::update::render(frame, area, state),
+        TabId::About => views::about::render(frame, area, state),
     }
 }
 

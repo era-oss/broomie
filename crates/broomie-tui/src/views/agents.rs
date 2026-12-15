@@ -19,15 +19,15 @@ use crate::components::widgets::{
 use crate::i18n::{format_datetime, tr, tr_args, tr_fmt, tr_plural_fmt};
 use crate::theme::ThemePalette;
 
-/// Renders `[8] Agents`: Command Center 2.0 (`Live Tree`, `Usage & Cost`, `MCP Security`,
-/// `Flight & Firewall`, `Proposals`, `Junk Radar`), plus toggleable `[g]` Supported Agents (40+) overlay.
+/// Renders `[9] Agents`: Command Center 2.0 (`Live Tree`, `Usage & Cost`, `MCP Security`,
+/// `Flight & Firewall`, `Proposals`), plus toggleable `[g]` Supported Agents (40+) overlay.
 pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     if area.width < 4 || area.height < 4 {
         state.list_body_area = Rect::default();
         return;
     }
 
-    let body_area = if state.agents_subview == AgentsSubView::JunkRadar || area.height >= 8 {
+    let body_area = if area.height >= 8 {
         let palette = state.palette();
         let rows = Layout::default()
             .direction(Direction::Vertical)
@@ -42,14 +42,13 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 AgentsSubView::McpSecurity => tr(state.language, "agents.tab_mcp_security"),
                 AgentsSubView::FlightRecorder => tr(state.language, "agents.tab_flight_recorder"),
                 AgentsSubView::Proposals => tr(state.language, "agents.tab_proposals"),
-                AgentsSubView::JunkRadar => tr(state.language, "tab.junk_radar"),
             })
             .collect();
         let active_idx = visible
             .iter()
             .position(|&s| s == state.agents_subview)
             .unwrap_or(0);
-        let right_badge = if state.agents_subview != AgentsSubView::JunkRadar {
+        let right_badge = {
             let lbl = if state.agents_catalog_open {
                 format!(
                     " [g] {} ",
@@ -69,8 +68,6 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                     palette.elevated_surface_style()
                 },
             ))
-        } else {
-            None
         };
         let mut subview_areas = std::mem::take(&mut state.subview_bar_areas);
         render_subview_strip(
@@ -87,11 +84,6 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     } else {
         area
     };
-
-    if state.agents_subview == AgentsSubView::JunkRadar {
-        crate::views::junk_radar::render(frame, body_area, state);
-        return;
-    }
 
     let show_split_inspector = state.last_layout_tier.shows_inspector();
     if state.agents_catalog_open {
@@ -143,7 +135,6 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             render_flight_recorder(frame, body_area, state, show_split_inspector)
         }
         AgentsSubView::Proposals => render_proposals(frame, body_area, state, show_split_inspector),
-        AgentsSubView::JunkRadar => {}
     }
 }
 

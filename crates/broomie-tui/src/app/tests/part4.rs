@@ -961,3 +961,134 @@ fn dev_cache_sweep_inspection_returns_effect_instead_of_blocking_apply_action() 
         "ToggleDevCacheSweepSchedule must offload dev sweep inspection via TuiEffect"
     );
 }
+
+#[test]
+fn five_group_ux_about_update_and_settings_shortcuts_work() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    use crate::action::map_key_event;
+
+    let mock = MockCoreBackend::new();
+    let mut state = AppState::new(mock.profile(), mock.config(), mock.paths(), None);
+
+    // 1. 1..=9 & 0 digit keys map cleanly to the 5-group primary tabs.
+    let expected_digits = [
+        ('1', TabId::Dashboard),
+        ('2', TabId::Cleaner),
+        ('3', TabId::DevCaches),
+        ('4', TabId::Disk),
+        ('5', TabId::Apps),
+        ('6', TabId::Optimize),
+        ('7', TabId::Recovery),
+        ('8', TabId::Monitor),
+        ('9', TabId::Agents),
+        ('0', TabId::Settings),
+    ];
+    for (ch, tab) in expected_digits {
+        let ev = KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
+        assert_eq!(map_key_event(ev, &state), Action::SelectTab(tab));
+    }
+
+    // 2. ',' and Alt+, open Settings everywhere except plain ',' inside Recovery::SessionsImaging.
+    let comma = KeyEvent::new(KeyCode::Char(','), KeyModifiers::NONE);
+    let alt_comma = KeyEvent::new(KeyCode::Char(','), KeyModifiers::ALT);
+    assert_eq!(
+        map_key_event(comma, &state),
+        Action::SelectTab(TabId::Settings)
+    );
+    assert_eq!(
+        map_key_event(alt_comma, &state),
+        Action::SelectTab(TabId::Settings)
+    );
+
+    state.active_tab = TabId::Recovery;
+    state.recovery_subview = RecoverySubView::SessionsImaging;
+    assert_eq!(map_key_event(comma, &state), Action::RecoveryHexStep(-1));
+    assert_eq!(
+        map_key_event(alt_comma, &state),
+        Action::SelectTab(TabId::Settings)
+    );
+
+    // 3. 'R' switches to Recovery outside Agents / Update.
+    state.active_tab = TabId::Dashboard;
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT),
+            &state
+        ),
+        Action::SelectTab(TabId::Recovery)
+    );
+
+    // 4. TabId::Update [A] Auto-Check toggle, [X] Clear Skip, and '0' inside UpdateAvailablePrompt.
+    state.apply_action(Action::SelectTab(TabId::Update));
+    assert_eq!(state.active_tab, TabId::Update);
+    let orig_auto = state.config.auto_check_updates;
+    let fx_auto = state.apply_action(Action::ToggleAutoCheckUpdates);
+    assert_eq!(state.config.auto_check_updates, !orig_auto);
+    assert!(
+        fx_auto
+            .iter()
+            .any(|e| matches!(e, TuiEffect::DispatchCore(CoreCommand::SaveConfig(_))))
+    );
+
+    state.config.skipped_update_version = Some("9.9.9".to_string());
+    let fx_clear = state.apply_action(Action::ResetSkippedUpdateVersion);
+    assert!(state.config.skipped_update_version.is_none());
+    assert!(
+        fx_clear
+            .iter()
+            .any(|e| matches!(e, TuiEffect::DispatchCore(CoreCommand::SaveConfig(_))))
+    );
+
+    state.active_tab = TabId::Dashboard;
+    state.confirm_modal = Some(ConfirmModal {
+        title: "Update".into(),
+        message: "Available".into(),
+        action: ConfirmAction::UpdateAvailablePrompt,
+    });
+    let mapped_zero = map_key_event(
+        KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE),
+        &state,
+    );
+    assert_eq!(mapped_zero, Action::OpenUpdateNotesFromModal);
+    state.apply_action(mapped_zero);
+    assert_eq!(state.active_tab, TabId::Update);
+    assert!(state.confirm_modal.is_none());
+
+    // 5. TabId::About: [y]/[c] CopySystemInfo, [u] -> Update, [?] -> help.
+    state.apply_action(Action::SelectTab(TabId::About));
+    assert_eq!(state.active_tab, TabId::About);
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+            &state
+        ),
+        Action::CopySystemInfo
+    );
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &state
+        ),
+        Action::CopySystemInfo
+    );
+    let fx_copy = state.apply_action(Action::CopySystemInfo);
+    assert!(fx_copy.iter().any(|e| matches!(
+        e,
+        TuiEffect::CopyClipboard(text)
+            if text.contains("broomie v") && text.contains(&state.profile.arch)
+    )));
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE),
+            &state
+        ),
+        Action::SelectTab(TabId::Update)
+    );
+    state.show_help = false;
+    state.apply_action(map_key_event(
+        KeyEvent::new(KeyCode::Char('?'), KeyModifiers::SHIFT),
+        &state,
+    ));
+    assert!(state.show_help);
+}

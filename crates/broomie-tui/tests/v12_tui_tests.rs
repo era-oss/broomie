@@ -18,7 +18,7 @@ use broomie_core::{
 use broomie_tui::app::SETTINGS_COUNT;
 use broomie_tui::{
     Action, AgentsSubView, AppState, ConfirmAction, DiskSubView, RadarSubView, SettingsGroup,
-    TabId, ToolsSubView, TuiEffect, map_key_event, render_app,
+    TabId, TuiEffect, map_key_event, render_app,
 };
 use chrono::Utc;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -311,9 +311,9 @@ fn agents_command_center_v2_subviews_and_catalog_overlay_render_and_dispatch() {
     state.language = Language::Vi;
     let _prop_vi = render_to_string(&mut state, 140, 42);
 
-    // JunkRadar subview preserved cleanly
-    let radar_eff = state.apply_action(Action::SelectAgentsSubView(AgentsSubView::JunkRadar));
-    assert_eq!(state.agents_subview, AgentsSubView::JunkRadar);
+    // JunkRadar tab preserved cleanly
+    let radar_eff = state.apply_action(Action::SelectTab(TabId::JunkRadar));
+    assert_eq!(state.active_tab, TabId::JunkRadar);
     assert!(radar_eff.iter().any(|e| matches!(
         e,
         TuiEffect::DispatchCore(CoreCommand::BuildCausalForensicsGraph { .. })
@@ -329,9 +329,8 @@ fn settings_includes_system_helper_row_37_and_handles_helper_actions() {
             .contains(&37)
     );
 
-    let mut state = new_state(TabId::SystemSettings);
+    let mut state = new_state(TabId::Settings);
     state.config.ui_mode = broomie_core::UiMode::Power;
-    state.tools_subview = ToolsSubView::Settings;
     state.expand_and_select_setting(37);
     assert!(!state.config.helper_opt_in_enabled);
 
@@ -432,9 +431,8 @@ fn space_lens_renders_reflink_reclaimable_badge_and_triggers_dedupe() {
 
 #[test]
 fn junk_radar_renders_causal_forensics_summary_and_remediations() {
-    let mut state = new_state(TabId::Agents);
+    let mut state = new_state(TabId::JunkRadar);
     state.config.ui_mode = broomie_core::UiMode::Power;
-    state.agents_subview = AgentsSubView::JunkRadar;
     state.radar_subview = RadarSubView::Writers;
 
     state.apply_event(CoreEvent::CausalForensicsReady(Box::new(

@@ -10,9 +10,9 @@ use broomie_core::{
     OptimizationOutcome, ScanProfile, ThemeKind,
 };
 use broomie_tui::{
-    APPS_UPGRADES_SUBVIEWS, Action, AgentsSubView, AppState, CleanerSubView, ConfirmAction,
-    ConfirmModal, DevSubView, DiskSubView, ElevationModal, ElevationTarget, FocusPane, LayoutTier,
-    LogsJobsOverlayTab, MonitorSubView, RadarSubView, RecoverySubView, SYSTEM_SETTINGS_SUBVIEWS,
+    APPS_SUBVIEWS, Action, AgentsSubView, AppState, CleanerSubView, ConfirmAction, ConfirmModal,
+    DevSubView, DiskSubView, ElevationModal, ElevationTarget, FocusPane, LayoutTier,
+    LogsJobsOverlayTab, MonitorSubView, OPTIMIZE_SUBVIEWS, RadarSubView, RecoverySubView,
     StatusLevel, TabId, ThemePalette, ToolsSubView, TuiEffect, map_key_event, render_app,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -375,32 +375,31 @@ async fn phase_d_visual_geometry_i18n_and_debug_leak_matrix() {
                         }
                     }
                     TabId::Agents => {
-                        for sub_agent in [AgentsSubView::Agents, AgentsSubView::JunkRadar] {
+                        for sub_agent in AgentsSubView::ALL {
                             empty_state.agents_subview = sub_agent;
-                            if sub_agent == AgentsSubView::JunkRadar {
-                                for sub in [
-                                    RadarSubView::Writers,
-                                    RadarSubView::Growth,
-                                    RadarSubView::Audit,
-                                ] {
-                                    empty_state.radar_subview = sub;
-                                    let (_buf, txt) = draw_to_string(&mut empty_state, w, h);
-                                    assert_chrome_geometry(&empty_state, w);
-                                    assert_no_debug_leaks(
-                                        &txt,
-                                        &format!("empty {tab:?}/{sub:?} {lang:?} {w}x{h}"),
-                                    );
-                                }
-                            } else {
-                                let (_buf, txt) = draw_to_string(&mut empty_state, w, h);
-                                assert_chrome_geometry(&empty_state, w);
-                                assert_no_debug_leaks(
-                                    &txt,
-                                    &format!("empty {tab:?} {lang:?} {w}x{h}"),
-                                );
-                            }
+                            let (_buf, txt) = draw_to_string(&mut empty_state, w, h);
+                            assert_chrome_geometry(&empty_state, w);
+                            assert_no_debug_leaks(
+                                &txt,
+                                &format!("empty {tab:?}/{sub_agent:?} {lang:?} {w}x{h}"),
+                            );
                         }
                         empty_state.agents_subview = AgentsSubView::Agents;
+                    }
+                    TabId::JunkRadar => {
+                        for sub in [
+                            RadarSubView::Writers,
+                            RadarSubView::Growth,
+                            RadarSubView::Audit,
+                        ] {
+                            empty_state.radar_subview = sub;
+                            let (_buf, txt) = draw_to_string(&mut empty_state, w, h);
+                            assert_chrome_geometry(&empty_state, w);
+                            assert_no_debug_leaks(
+                                &txt,
+                                &format!("empty {tab:?}/{sub:?} {lang:?} {w}x{h}"),
+                            );
+                        }
                     }
                     TabId::Cleaner => {
                         for sub in [
@@ -436,8 +435,8 @@ async fn phase_d_visual_geometry_i18n_and_debug_leak_matrix() {
                             );
                         }
                     }
-                    TabId::AppsUpgrades => {
-                        for sub in APPS_UPGRADES_SUBVIEWS {
+                    TabId::Apps => {
+                        for sub in APPS_SUBVIEWS {
                             empty_state.tools_subview = sub;
                             let (_buf, txt) = draw_to_string(&mut empty_state, w, h);
                             assert_chrome_geometry(&empty_state, w);
@@ -447,8 +446,8 @@ async fn phase_d_visual_geometry_i18n_and_debug_leak_matrix() {
                             );
                         }
                     }
-                    TabId::SystemSettings => {
-                        for sub in SYSTEM_SETTINGS_SUBVIEWS {
+                    TabId::Optimize => {
+                        for sub in OPTIMIZE_SUBVIEWS {
                             empty_state.tools_subview = sub;
                             let (_buf, txt) = draw_to_string(&mut empty_state, w, h);
                             assert_chrome_geometry(&empty_state, w);
@@ -459,14 +458,7 @@ async fn phase_d_visual_geometry_i18n_and_debug_leak_matrix() {
                         }
                     }
                     TabId::Recovery => {
-                        for sub in [
-                            RecoverySubView::TrashUndo,
-                            RecoverySubView::Snapshots,
-                            RecoverySubView::DeepScan,
-                            RecoverySubView::SessionsImaging,
-                            RecoverySubView::Partitions,
-                            RecoverySubView::Vault,
-                        ] {
+                        for sub in RecoverySubView::ALL {
                             empty_state.recovery_subview = sub;
                             let (_buf, txt) = draw_to_string(&mut empty_state, w, h);
                             assert_chrome_geometry(&empty_state, w);
@@ -531,32 +523,31 @@ async fn phase_d_visual_geometry_i18n_and_debug_leak_matrix() {
                         }
                     }
                     TabId::Agents => {
-                        for sub_agent in [AgentsSubView::Agents, AgentsSubView::JunkRadar] {
+                        for sub_agent in AgentsSubView::ALL {
                             pop_state.agents_subview = sub_agent;
-                            if sub_agent == AgentsSubView::JunkRadar {
-                                for sub in [
-                                    RadarSubView::Writers,
-                                    RadarSubView::Growth,
-                                    RadarSubView::Audit,
-                                ] {
-                                    pop_state.radar_subview = sub;
-                                    let (_buf, txt) = draw_to_string(&mut pop_state, w, h);
-                                    assert_chrome_geometry(&pop_state, w);
-                                    assert_no_debug_leaks(
-                                        &txt,
-                                        &format!("pop {tab:?}/{sub:?} {lang:?} {w}x{h}"),
-                                    );
-                                }
-                            } else {
-                                let (_buf, txt) = draw_to_string(&mut pop_state, w, h);
-                                assert_chrome_geometry(&pop_state, w);
-                                assert_no_debug_leaks(
-                                    &txt,
-                                    &format!("pop {tab:?} {lang:?} {w}x{h}"),
-                                );
-                            }
+                            let (_buf, txt) = draw_to_string(&mut pop_state, w, h);
+                            assert_chrome_geometry(&pop_state, w);
+                            assert_no_debug_leaks(
+                                &txt,
+                                &format!("pop {tab:?}/{sub_agent:?} {lang:?} {w}x{h}"),
+                            );
                         }
                         pop_state.agents_subview = AgentsSubView::Agents;
+                    }
+                    TabId::JunkRadar => {
+                        for sub in [
+                            RadarSubView::Writers,
+                            RadarSubView::Growth,
+                            RadarSubView::Audit,
+                        ] {
+                            pop_state.radar_subview = sub;
+                            let (_buf, txt) = draw_to_string(&mut pop_state, w, h);
+                            assert_chrome_geometry(&pop_state, w);
+                            assert_no_debug_leaks(
+                                &txt,
+                                &format!("pop {tab:?}/{sub:?} {lang:?} {w}x{h}"),
+                            );
+                        }
                     }
                     TabId::Cleaner => {
                         for sub in [
@@ -592,8 +583,8 @@ async fn phase_d_visual_geometry_i18n_and_debug_leak_matrix() {
                             );
                         }
                     }
-                    TabId::AppsUpgrades => {
-                        for sub in APPS_UPGRADES_SUBVIEWS {
+                    TabId::Apps => {
+                        for sub in APPS_SUBVIEWS {
                             pop_state.tools_subview = sub;
                             let (_buf, txt) = draw_to_string(&mut pop_state, w, h);
                             assert_chrome_geometry(&pop_state, w);
@@ -603,8 +594,8 @@ async fn phase_d_visual_geometry_i18n_and_debug_leak_matrix() {
                             );
                         }
                     }
-                    TabId::SystemSettings => {
-                        for sub in SYSTEM_SETTINGS_SUBVIEWS {
+                    TabId::Optimize => {
+                        for sub in OPTIMIZE_SUBVIEWS {
                             pop_state.tools_subview = sub;
                             let (_buf, txt) = draw_to_string(&mut pop_state, w, h);
                             assert_chrome_geometry(&pop_state, w);
@@ -615,14 +606,7 @@ async fn phase_d_visual_geometry_i18n_and_debug_leak_matrix() {
                         }
                     }
                     TabId::Recovery => {
-                        for sub in [
-                            RecoverySubView::TrashUndo,
-                            RecoverySubView::Snapshots,
-                            RecoverySubView::DeepScan,
-                            RecoverySubView::SessionsImaging,
-                            RecoverySubView::Partitions,
-                            RecoverySubView::Vault,
-                        ] {
+                        for sub in RecoverySubView::ALL {
                             pop_state.recovery_subview = sub;
                             let (_buf, txt) = draw_to_string(&mut pop_state, w, h);
                             assert_chrome_geometry(&pop_state, w);
@@ -678,7 +662,7 @@ async fn phase_d_visual_geometry_i18n_and_debug_leak_matrix() {
             }
 
             // Active Modals & Logs/Jobs Overlay across all 3 viewports in both EN & VI
-            pop_state.active_tab = TabId::SystemSettings;
+            pop_state.active_tab = TabId::Optimize;
             pop_state.tools_subview = ToolsSubView::Optimize;
 
             pop_state.show_logs_jobs_overlay = true;
@@ -841,8 +825,8 @@ async fn phase_d_optimize_flow_consent_elevation_retry_and_advisory() {
     run_effects(&backend, &mut state, init_effects).await;
     assert!(state.optimizations.is_some());
 
-    // Navigating to SystemSettings -> Optimize triggers ScanOptimizations & renders 4 mandatory inspector sections
-    let tools_effects = state.apply_action(Action::SelectTab(TabId::SystemSettings));
+    // Navigating to Optimize triggers ScanOptimizations & renders 4 mandatory inspector sections
+    let tools_effects = state.apply_action(Action::SelectTab(TabId::Optimize));
     assert!(
         tools_effects
             .iter()
@@ -1103,19 +1087,19 @@ async fn visual_compact_monitor_hw_net_and_vi_localization_matrix() {
     state.language = Language::Vi;
     state.focus_pane = FocusPane::Master;
 
-    state.active_tab = TabId::AppsUpgrades;
+    state.active_tab = TabId::Apps;
     state.tools_subview = ToolsSubView::Apps;
     let (_b_apps, txt_apps) = draw_to_string(&mut state, 140, 40);
     assert!(txt_apps.contains("Ứng dụng đã cài"));
     assert!(txt_apps.contains("[W] Sentinel"));
-    assert_no_debug_leaks(&txt_apps, "VI AppsUpgrades Apps");
+    assert_no_debug_leaks(&txt_apps, "VI Apps Apps");
 
     state.tools_subview = ToolsSubView::Startup;
     let (_b_st, txt_st) = draw_to_string(&mut state, 140, 40);
     assert!(txt_st.contains("Trạng thái"));
-    assert_no_debug_leaks(&txt_st, "VI AppsUpgrades Startup");
+    assert_no_debug_leaks(&txt_st, "VI Apps Startup");
 
-    state.active_tab = TabId::SystemSettings;
+    state.active_tab = TabId::Optimize;
     state.tools_subview = ToolsSubView::Optimize;
     let (_b_opt, txt_opt) = draw_to_string(&mut state, 140, 40);
     assert!(
@@ -1123,15 +1107,14 @@ async fn visual_compact_monitor_hw_net_and_vi_localization_matrix() {
             || txt_opt.contains("[Tự động]")
             || txt_opt.contains("[Admin]")
     );
-    assert_no_debug_leaks(&txt_opt, "VI SystemSettings Optimize");
+    assert_no_debug_leaks(&txt_opt, "VI Optimize");
 
-    state.active_tab = TabId::Agents;
-    state.agents_subview = AgentsSubView::JunkRadar;
+    state.active_tab = TabId::JunkRadar;
     state.radar_subview = RadarSubView::Writers;
     let (_b_rad, txt_rad) = draw_to_string(&mut state, 140, 40);
     assert!(txt_rad.contains("Hẹn giờ:"));
     assert!(txt_rad.contains("Nhóm"));
-    assert_no_debug_leaks(&txt_rad, "VI Agents/JunkRadar");
+    assert_no_debug_leaks(&txt_rad, "VI JunkRadar");
     state.agents_subview = AgentsSubView::Agents;
 
     state.show_logs_jobs_overlay = true;
@@ -1141,8 +1124,7 @@ async fn visual_compact_monitor_hw_net_and_vi_localization_matrix() {
     assert_no_debug_leaks(&txt_log, "VI Logs Overlay");
     state.show_logs_jobs_overlay = false;
 
-    state.active_tab = TabId::SystemSettings;
-    state.tools_subview = ToolsSubView::Update;
+    state.active_tab = TabId::Update;
     let (_b_upd_vi_80, txt_upd_vi_80) = draw_to_string(&mut state, 80, 24);
     assert_chrome_geometry(&state, 80);
     assert!(txt_upd_vi_80.contains("Cập nhật phần mềm"));
@@ -1153,6 +1135,14 @@ async fn visual_compact_monitor_hw_net_and_vi_localization_matrix() {
     assert_chrome_geometry(&state, 80);
     assert!(txt_upd_en_80.contains("Software Updates"));
     assert_no_debug_leaks(&txt_upd_en_80, "EN Update 80x24");
+
+    for (w, h) in VIEWPORTS {
+        state.active_tab = TabId::About;
+        let (_b_ab, txt_ab) = draw_to_string(&mut state, w, h);
+        assert_chrome_geometry(&state, w);
+        assert!(txt_ab.contains(env!("CARGO_PKG_VERSION")));
+        assert_no_debug_leaks(&txt_ab, &format!("EN About {w}x{h}"));
+    }
     state.language = Language::Vi;
 
     state.active_tab = TabId::Disk;
@@ -1237,13 +1227,10 @@ async fn v0_6_0_visual_matrix_zero_debug_leaks_and_overflow() {
                 (TabId::Dashboard, None, None, None),
                 (TabId::Disk, None, None, Some(DiskSubView::Tree)),
                 (TabId::Agents, None, None, None),
-                (TabId::AppsUpgrades, None, Some(ToolsSubView::Apps), None),
-                (
-                    TabId::SystemSettings,
-                    None,
-                    Some(ToolsSubView::Settings),
-                    None,
-                ),
+                (TabId::Apps, None, Some(ToolsSubView::Apps), None),
+                (TabId::Settings, None, None, None),
+                (TabId::Update, None, None, None),
+                (TabId::About, None, None, None),
                 (TabId::Recovery, Some(RecoverySubView::DeepScan), None, None),
                 (TabId::Recovery, Some(RecoverySubView::Vault), None, None),
             ] {
@@ -1354,7 +1341,7 @@ async fn batch3_and_ui2_visual_matrix_studio_light_and_new_subviews() {
                     None,
                 ),
                 (
-                    TabId::Dupes,
+                    TabId::Disk,
                     None,
                     None,
                     Some(DiskSubView::Duplicates),
@@ -1362,7 +1349,7 @@ async fn batch3_and_ui2_visual_matrix_studio_light_and_new_subviews() {
                     None,
                 ),
                 (
-                    TabId::AppsUpgrades,
+                    TabId::Apps,
                     None,
                     None,
                     None,
@@ -1370,7 +1357,7 @@ async fn batch3_and_ui2_visual_matrix_studio_light_and_new_subviews() {
                     None,
                 ),
                 (
-                    TabId::AppsUpgrades,
+                    TabId::Apps,
                     None,
                     None,
                     None,
@@ -1378,7 +1365,7 @@ async fn batch3_and_ui2_visual_matrix_studio_light_and_new_subviews() {
                     None,
                 ),
                 (
-                    TabId::AppsUpgrades,
+                    TabId::Apps,
                     None,
                     None,
                     None,
@@ -1386,7 +1373,7 @@ async fn batch3_and_ui2_visual_matrix_studio_light_and_new_subviews() {
                     None,
                 ),
                 (
-                    TabId::SystemSettings,
+                    TabId::Optimize,
                     None,
                     None,
                     None,

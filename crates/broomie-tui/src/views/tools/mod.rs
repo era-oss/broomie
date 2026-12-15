@@ -10,8 +10,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Cell, Paragraph, Row, Table, 
 
 use crate::app::permissions::PermissionStatus;
 use crate::app::{
-    APPS_UPGRADES_SUBVIEWS, AppSortBy, AppState, FocusPane, SYSTEM_SETTINGS_SUBVIEWS, TabId,
-    ToolsSubView,
+    APPS_SUBVIEWS, AppSortBy, AppState, FocusPane, OPTIMIZE_SUBVIEWS, TabId, ToolsSubView,
 };
 use crate::components::widgets::{
     compute_viewport_window, format_app_source_label, format_bytes_for, format_remnant_kind_label,
@@ -47,7 +46,6 @@ pub(super) fn tools_subview_label(
         ToolsSubView::Persistence => tr(state.language, "tui.tools.persistence").to_string(),
         ToolsSubView::Secrets => tr(state.language, "tui.tools.secrets").to_string(),
         ToolsSubView::Privacy => tr(state.language, "tui_m.subview_privacy").to_string(),
-        ToolsSubView::Settings => tr(state.language, "tools.sub_settings").to_string(),
         ToolsSubView::Upgrades => upgrades_lbl.to_string(),
         ToolsSubView::Orphans => tr(state.language, "tui_m.subview_orphans").to_string(),
         ToolsSubView::Extensions => {
@@ -64,13 +62,21 @@ pub(super) fn tools_subview_label(
                 tr(state.language, "tui.tools.perms").to_string()
             }
         }
-        ToolsSubView::Update => tr(state.language, "tab.update").to_string(),
     }
 }
 
-/// Renders `[9] Apps & Upgrades` and `[0] System & Settings`: 1-row borderless subview strip,
-/// correlated Installed Apps & App Remnants, Startup Services, 4-group collapsible Settings,
-/// Optimization, Privacy, Permissions, and Updates.
+/// Renders standalone `[0] / [,] Settings` without a redundant subview header strip.
+pub fn render_settings_tab(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    if area.width < 4 || area.height < 4 {
+        state.list_body_area = Rect::default();
+        return;
+    }
+    render_settings(frame, area, state);
+}
+
+/// Renders `[5] Apps & Uninstaller` and `[6] Optimize`: 1-row borderless subview strip,
+/// correlated Installed Apps & App Remnants, Orphans, App & Package Updates, Startup Services,
+/// Extensions, Persistence, Optimization, Secrets, Privacy, and Permissions.
 pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     if area.width < 4 || area.height < 4 {
         state.list_body_area = Rect::default();
@@ -90,20 +96,20 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         tr(state.language, "tools.sub_optimize").to_string()
     };
     let upgrades_lbl = if area.width >= 135 {
-        tr(state.language, "upgrade.title")
+        tr(state.language, "gui.apps.tab_outdated")
     } else {
         tr(state.language, "tui.tools.upgrades")
     };
     let wide = area.width >= 135;
     let mode = state.ui_mode();
-    let active_order: Vec<ToolsSubView> = if state.active_tab == TabId::AppsUpgrades {
-        APPS_UPGRADES_SUBVIEWS
+    let active_order: Vec<ToolsSubView> = if state.active_tab == TabId::Apps {
+        APPS_SUBVIEWS
             .iter()
             .copied()
             .filter(|s| s.visible_in(mode))
             .collect()
     } else {
-        SYSTEM_SETTINGS_SUBVIEWS
+        OPTIMIZE_SUBVIEWS
             .iter()
             .copied()
             .filter(|s| s.visible_in(mode))
@@ -214,12 +220,10 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         ToolsSubView::Persistence => render_persistence(frame, rows[1], state),
         ToolsSubView::Secrets => render_secrets(frame, rows[1], state),
         ToolsSubView::Privacy => render_privacy(frame, rows[1], state),
-        ToolsSubView::Settings => render_settings(frame, rows[1], state),
         ToolsSubView::Upgrades => render_upgrades(frame, rows[1], state),
         ToolsSubView::Orphans => render_orphans(frame, rows[1], state),
         ToolsSubView::Extensions => render_extensions(frame, rows[1], state),
         ToolsSubView::Permissions => render_permissions(frame, rows[1], state),
-        ToolsSubView::Update => crate::views::update::render(frame, rows[1], state),
     }
 }
 

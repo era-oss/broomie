@@ -72,9 +72,7 @@ impl AppState {
                 self.set_dev_ecosystem_filter(eco);
             }
             Action::TriggerClean => {
-                if matches!(self.active_tab, TabId::Disk | TabId::Dupes)
-                    && self.disk_subview == DiskSubView::LargeOld
-                {
+                if self.active_tab == TabId::Disk && self.disk_subview == DiskSubView::LargeOld {
                     let items = self.selected_large_file_basket_items();
                     if items.is_empty() {
                         self.set_banner(
@@ -147,7 +145,7 @@ impl AppState {
                             CoreCommand::InspectCollectorBasketRisks { items },
                         ));
                     }
-                } else if matches!(self.active_tab, TabId::Disk | TabId::Dupes)
+                } else if self.active_tab == TabId::Disk
                     && self.disk_subview == DiskSubView::Duplicates
                 {
                     let items = self.selected_dupes_and_hygiene_clean_items();
@@ -174,11 +172,10 @@ impl AppState {
                             action: ConfirmAction::CleanDuplicatesAndHygiene,
                         });
                     }
-                } else if matches!(self.active_tab, TabId::Disk | TabId::Dupes)
-                    && self.disk_subview == DiskSubView::Basket
+                } else if self.active_tab == TabId::Disk && self.disk_subview == DiskSubView::Basket
                 {
                     effects.extend(self.request_clean_collector_basket());
-                } else if matches!(self.active_tab, TabId::Disk | TabId::Dupes)
+                } else if self.active_tab == TabId::Disk
                     && self.disk_subview == DiskSubView::Insights
                 {
                     effects.extend(self.activate_focused_hidden_insight());
@@ -306,7 +303,7 @@ impl AppState {
                     && self.cleaner_subview == CleanerSubView::External
                 {
                     effects.extend(self.request_clean_external_volume());
-                } else if matches!(self.active_tab, TabId::AppsUpgrades | TabId::SystemSettings)
+                } else if matches!(self.active_tab, TabId::Apps | TabId::Optimize)
                     && self.tools_subview == ToolsSubView::Orphans
                 {
                     effects.extend(self.request_clean_orphaned_app_data());
@@ -648,9 +645,9 @@ impl AppState {
                 effects.extend(self.request_virustotal_lookup());
             }
             Action::AuditPrivacyPermissions => {
-                self.active_tab = TabId::SystemSettings;
+                self.active_tab = TabId::Optimize;
                 self.switch_tools_subview(ToolsSubView::Privacy);
-                self.last_system_subview = ToolsSubView::Privacy;
+                self.last_optimize_subview = ToolsSubView::Privacy;
                 if self.guard_scan_not_active(
                     BusyOp::PrivacyPermissions,
                     Some("scan.privacy_permissions"),
@@ -665,7 +662,7 @@ impl AppState {
                 }
             }
             Action::InspectFileMetadata => {
-                let target_path = if matches!(self.active_tab, TabId::Disk | TabId::Dupes)
+                let target_path = if self.active_tab == TabId::Disk
                     && self.disk_subview == DiskSubView::LargeOld
                 {
                     let files = self.filtered_large_files();

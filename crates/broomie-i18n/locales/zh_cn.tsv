@@ -7,7 +7,6 @@ tab.disk	磁盘
 tab.monitor	监控
 tab.agents	Agent
 tab.junk_radar	垃圾雷达
-tab.tools	工具
 tab.recovery	恢复
 tab.logs	日志
 tab.update	更新
@@ -91,14 +90,14 @@ palette.radar_timer_install	安装垃圾雷达后台定时器
 palette.radar_timer_uninstall	卸载垃圾雷达后台定时器
 palette.config_save	保存配置
 palette.ui_theme	循环切换配色主题
-palette.ui_lang	切换语言 (EN / VI)
+palette.ui_lang	切换界面语言
 palette.ui_icons	循环切换图标集 (NerdFont / Unicode / ASCII)
 palette.ui_focus	切换主面板 / 详情面板焦点
 palette.ui_help	切换帮助浮层
 palette.sentinel_toggle	切换 Sentinel 监控器（可选启用）
 palette.autostart_toggle	切换开机自启
 palette.cycle_theme	循环切换配色主题
-palette.toggle_lang	切换语言 (EN / VI)
+palette.toggle_lang	切换语言
 help.nav_cycle	  Tab / Shift+Tab  下一个 / 上一个标签页
 help.nav_move	  j / k / Up / Dn  移动选择（聚焦时滚动详情面板）
 help.nav_subview	  h / l / Lt / Rt  切换子视图或折叠/展开树节点
@@ -159,8 +158,7 @@ help.tab_dashboard	  j/k / Enter / s  选择快捷操作 / 运行 / 快速智能
 help.tab_monitor	  o / j/k / r / /  排序 (CPU/RAM/PID) / 滚动 / 刷新 / 过滤  [w] 硬件/网络 (<100w)
 help.tab_agents	  x/X/z/R  优雅终止/强制树/父进程/孤立进程  [h/l] 折叠  [w] 详情面板
 help.tab_radar	  n / i / u / h/l  创建快照 / 开启定时器 / 关闭定时器 / 子视图  [w] 详情
-help.tab_tools	  h/l / Enter / W / S  子视图 / 运行 / 哨兵 / 保存配置  [w] 详情面板
-help.tab_update	  Enter / u / r / y  应用更新 / 刷新（12 小时缓存）/ 复制 URL
+help.tab_update	  Enter/u / r / c / A / X  应用 / 刷新 / 频道 / 自动检查 / 重置跳过  [y] URL
 status.ready	就绪
 status.scanning	正在扫描...
 status.cleaning	正在清理...
@@ -359,13 +357,7 @@ ui_mode.toast_auto_promoted_detail	已切换至高级模式以打开 {target}。
 ui_mode.settings_summary_standard	当前范围：核心清理 · 空间透镜（矩形树图与旭日图）· 回收站/保险库/快照 · 系统健康
 ui_mode.settings_summary_power	高级模式已解锁：+2 个设置标签页（数据集、系统辅助程序）· +3 个恢复取证标签页 · 粉碎与擦除可用空间 · Miller/扁平/钩子/Btrfs · Locksmith/ECMP/Prometheus · ProBalance 与飞行记录器
 ui_mode.power_workbench_title	高级工作台
-tab.dupes	重复项
-tab.short.dupes	重复项
 tab.short.recovery	恢复
-tab.apps_upgrades	应用与升级
-tab.short.apps_upgrades	应用
-tab.system_settings	系统与设置
-tab.short.system_settings	系统
 tab.logs_jobs	日志与任务
 tab.short.logs_jobs	日志
 overlay.logs_jobs.title	错误日志与后台任务 ([L] / F9)
@@ -1755,7 +1747,6 @@ tools.settings	设置与偏好
 tools.sub_apps	应用与残留
 tools.sub_startup	启动项
 tools.sub_optimize	优化
-tools.sub_settings	设置
 tools.optimize_title	系统优化
 tools.optimize_inspector	优化详情面板
 tools.optimize_empty	尚未运行优化扫描。按 [s] 扫描。
@@ -1873,7 +1864,7 @@ update.fresh_badge	已实时检查
 update.cooldown_notice	12 小时内已检查过 — 显示缓存结果。点击“检查更新”以实时获取。
 update.release_notes	发布说明
 update.sha256_verified_note	已通过 SHA-256 校验和验证，支持失败自动回滚的原子安装，随后自动重启。
-update.open_tab_hint	按 [0] 进入更新页
+update.open_tab_hint	通过侧边栏或 [Ctrl+P] 打开更新
 update.apply_confirm_title	更新 Broomie
 update.force_confirm_title	确认强制更新
 update.apply_btn	立即更新
@@ -2492,14 +2483,6 @@ tui.monitor.bandwidth	带宽
 tui.monitor.sensors	传感器
 tui.recovery.deep_scan	深度扫描
 tui.recovery.imaging	正在创建镜像
-tui.recovery.ladder	恢复阶梯： 
-tui.recovery.safety	 安全性： 
-tui.recovery.1_trash	1 回收站
-tui.recovery.2_vault	2 保险库
-tui.recovery.3_snap	3 快照
-tui.recovery.4_scan	4 扫描
-tui.recovery.3_snapshots	3 快照
-tui.recovery.4_deep_scan	4 深度扫描
 tui.recovery.restore_dest	恢复目标位置： 
 tui.recovery.provider	提供者： 
 tui.recovery.root	根目录： 
@@ -2622,7 +2605,6 @@ tui.agents.mcp_summary_crit_high	严重:{crit} 高危:{high}
 tui.agents.mcp_summary_rest	 · 中危:{med} 低危:{low} · {servers} 个服务器 · {skills} 个技能
 tui.ui_mode.badge_std	标准
 tui.ui_mode.badge_pwr	高级
-tui.recovery.unlock_power_hint	按 [F8] 进入高级模式以解锁深度扫描、驱动器镜像和隔离区。
 tui.recovery.virtual_tree_badge	[v] 目录树
 tui.recovery.flat_list_badge	[v] 列表
 tui.update.restart_pill	✓ 重启至 v{ver}
@@ -2672,7 +2654,7 @@ tui_m.help_jobs_overlay	  [j/k] 导航任务  [x] 取消任务  [X] 关闭守护
 tui_m.help_tab_disk	  [Enter/Bksp] 深入/返回  [a/B/X] 收集篮暂存/清理/清空  [b/c] 条形图/配色  [h/l] 子视图（树/大文件/收集篮/洞察）
 tui_m.help_tab_dupes	  [m] 媒体/精确  [Space/c] 选择/移至回收站  [f/H] Reflink/硬链接  [w] 损坏文件与扩展名卫生
 tui_m.help_tab_recovery	  [ / ] 子视图  [u] 一键撤销  [E] 清空回收站  [Space/c] 选择/导出  [s/m/p] 扫描/模式/预览
-tui_m.help_nav_tabs	  1 - 9, 0 / R      在 10 个标签页间切换（L/F9：日志与任务 / 活动任务）
+tui_m.help_nav_tabs	  1 - 9, 0 / , / R  在 5 组共 13 个标签页间切换（L/F9：日志与任务）
 tui_m.help_ops_logs_jobs	  日志与任务       [L/F9] 浮层（F9->若有活动任务则跳至任务）  [Tab] 日志/任务  [f/o] 筛选  [y/Y] 报告/全部  [e] 保存  [x] 清空/取消  [d] 提示框
 tui_m.overlay_footer_logs	 [Tab] 日志/任务  [f/o] 筛选  [y/Y] 复制  [e] 保存  [x] 清空  [Esc/L] 关闭 
 tui_m.overlay_footer_jobs	 [Tab] 日志/任务  [j/k] 导航  [x] 取消任务  [X] 关闭守护进程  [r] 刷新  [Esc/L] 关闭 
@@ -2798,7 +2780,6 @@ tui_m.subview_usage_cost	用量与费用
 tui_m.subview_mcp_security	MCP 安全
 tui_m.subview_flight_recorder	飞行记录器
 tui_m.subview_proposals	清理建议
-tui_m.subview_junk_radar	垃圾雷达
 tui_m.subview_overview	概览
 tui_m.subview_bandwidth	带宽
 tui_m.subview_sensors	传感器
@@ -2809,7 +2790,6 @@ tui_m.subview_optimize	优化
 tui_m.subview_persistence	持久化项
 tui_m.subview_secrets	密钥与凭据
 tui_m.subview_privacy	隐私
-tui_m.subview_upgrades	升级
 tui_m.subview_orphans	孤立项
 tui_m.subview_extensions	扩展程序
 tui_m.subview_permissions	权限
@@ -2968,8 +2948,6 @@ tui_m.pkg_lens_root_summary	  {root} ({mgr} · {files})
 tui_m.disk_cloud_lbl	云端
 tui_m.rec_sub_snapshots	快照
 tui_m.rec_sel_prefix	已选 {count} 项 · 
-tui_m.rec_ladder_1_trash	1 回收站
-tui_m.rec_ladder_2_vault	2 保险库
 tui_m.rec_empty_trash_btn_empty	[E] {empty} (清空)
 tui_m.rec_ddrescue_alloc_fill	{lbl}：{thermal} · 仅分配：{alloc} · 填充：`{fill}`
 tui_m.rec_ddrescue_stats	+已挽救：{rescued} / {total}  ·  -坏块：{bad}  ·  *修剪：{trim}  ·  /刮取：{scrape}  ·  ?未尝试：{untried}
@@ -6704,3 +6682,17 @@ about.repo_copied	已复制仓库 URL
 update.prefs_and_verify	更新设置与验证
 recovery.unlock_power_btn	解锁高级恢复
 gui.tools_menu	工具
+tab.short.apps	应用
+tab.short.optimize	优化
+tab.short.settings	设置
+tab.short.update	更新
+tab.short.about	关于
+palette.tab_apps	前往应用与卸载器
+palette.tab_optimize	前往优化与隐私
+palette.tab_recovery	前往恢复
+palette.tab_settings	前往设置
+palette.tab_about	前往关于
+help.tab_apps	  h/l / Enter / x/u  子视图 / 运行 / 强制卸载 / 检查残留  [w] 详情面板
+help.tab_optimize	  h/l / Enter / D  子视图 / 运行 / 空运行  [Tab] 切换模式  [w] 详情面板
+help.tab_settings	  Enter / Space / S / h/l  切换设置 / 保存配置 / 展开分组  [w] 详情面板
+help.tab_about	  y / u / ?        复制系统信息 / 检查更新 / 键盘快捷键

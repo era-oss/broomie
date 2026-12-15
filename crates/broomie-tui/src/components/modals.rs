@@ -1524,29 +1524,26 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
             TabId::Dashboard => tr(state.language, "help.tab_dashboard"),
             TabId::Cleaner => tr(state.language, "tui.modal.o_o_sort_dir_v"),
             TabId::DevCaches => tr(state.language, "tui.modal.o_o_sort_dir_size"),
-            TabId::Disk => tr(state.language, "tui_m.help_tab_disk"),
-            TabId::Dupes => tr(state.language, "tui_m.help_tab_dupes"),
+            TabId::Disk => {
+                if state.disk_subview == crate::app::DiskSubView::Duplicates {
+                    tr(state.language, "tui_m.help_tab_dupes")
+                } else {
+                    tr(state.language, "tui_m.help_tab_disk")
+                }
+            }
             TabId::Recovery => tr(state.language, "tui_m.help_tab_recovery"),
-            TabId::Monitor => {
-                if state.monitor_subview == crate::app::MonitorSubView::JunkRadar {
-                    tr(state.language, "help.tab_radar")
-                } else {
-                    tr(state.language, "help.tab_monitor")
-                }
-            }
-            TabId::Agents => {
-                if state.agents_subview == crate::app::AgentsSubView::JunkRadar {
-                    tr(state.language, "help.tab_radar")
-                } else {
-                    tr(state.language, "help.tab_agents")
-                }
-            }
-            TabId::AppsUpgrades | TabId::SystemSettings => match state.tools_subview {
+            TabId::Monitor => tr(state.language, "help.tab_monitor"),
+            TabId::Agents => tr(state.language, "help.tab_agents"),
+            TabId::JunkRadar => tr(state.language, "help.tab_radar"),
+            TabId::Apps | TabId::Optimize => match state.tools_subview {
                 ToolsSubView::Orphans => tr(state.language, "tui.modal.o_o_sort_dir_size_2"),
                 ToolsSubView::Apps => tr(state.language, "tui.modal.o_o_sort_dir_name"),
-                ToolsSubView::Update => tr(state.language, "help.tab_update"),
-                _ => tr(state.language, "help.tab_tools"),
+                _ if state.active_tab == TabId::Apps => tr(state.language, "help.tab_apps"),
+                _ => tr(state.language, "help.tab_optimize"),
             },
+            TabId::Settings => tr(state.language, "help.tab_settings"),
+            TabId::Update => tr(state.language, "help.tab_update"),
+            TabId::About => tr(state.language, "help.tab_about"),
         };
         (name, line)
     };

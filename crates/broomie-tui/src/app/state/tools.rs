@@ -428,7 +428,7 @@ pub enum DevInfraRow {
     NixGcRoot(usize),
 }
 
-/// Active subview within Tab `[9] Apps & Upgrades` or `[0] System & Settings`.
+/// Active subview within `[5] Apps & Uninstaller` or `[6] Optimize`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolsSubView {
     Apps,
@@ -437,12 +437,10 @@ pub enum ToolsSubView {
     Persistence,
     Secrets,
     Privacy,
-    Settings,
     Upgrades,
     Orphans,
     Extensions,
     Permissions,
-    Update,
 }
 
 impl ToolsSubView {
@@ -463,37 +461,33 @@ impl ToolsSubView {
             Self::Persistence => tr(lang, "tui_m.subview_persistence"),
             Self::Secrets => tr(lang, "tui_m.subview_secrets"),
             Self::Privacy => tr(lang, "tui_m.subview_privacy"),
-            Self::Settings => tr(lang, "tools.sub_settings"),
-            Self::Upgrades => tr(lang, "tui_m.subview_upgrades"),
+            Self::Upgrades => tr(lang, "gui.apps.tab_outdated"),
             Self::Orphans => tr(lang, "tui_m.subview_orphans"),
             Self::Extensions => tr(lang, "tui_m.subview_extensions"),
             Self::Permissions => tr(lang, "tui_m.subview_permissions"),
-            Self::Update => tr(lang, "tab.update"),
         }
     }
 }
 
-/// Ordered subviews for `[9] Apps & Upgrades`.
-pub const APPS_UPGRADES_SUBVIEWS: [ToolsSubView; 5] = [
+/// Ordered subviews for `[5] Apps & Uninstaller`.
+pub const APPS_SUBVIEWS: [ToolsSubView; 6] = [
     ToolsSubView::Apps,
     ToolsSubView::Orphans,
     ToolsSubView::Upgrades,
-    ToolsSubView::Extensions,
     ToolsSubView::Startup,
+    ToolsSubView::Extensions,
+    ToolsSubView::Persistence,
 ];
 
-/// Ordered subviews for `[0] System & Settings`.
-pub const SYSTEM_SETTINGS_SUBVIEWS: [ToolsSubView; 7] = [
+/// Ordered subviews for `[6] Optimize`.
+pub const OPTIMIZE_SUBVIEWS: [ToolsSubView; 4] = [
     ToolsSubView::Optimize,
-    ToolsSubView::Persistence,
     ToolsSubView::Secrets,
     ToolsSubView::Privacy,
     ToolsSubView::Permissions,
-    ToolsSubView::Settings,
-    ToolsSubView::Update,
 ];
 
-/// Collapsible groups in `[0] System & Settings -> Settings` covering all 48 setting IDs.
+/// Collapsible groups in `[0] Settings` covering all 48 setting IDs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsGroup {
     GeneralAppearance = 0,
@@ -689,16 +683,16 @@ pub(super) fn agent_storage_kind_rank(kind: AgentStorageKind) -> u8 {
 }
 
 impl AppState {
-    /// Ordered subviews for `[9] Apps & Upgrades` or `[0] System & Settings`.
+    /// Ordered subviews for `[5] Apps & Uninstaller` or `[6] Optimize`.
     pub fn active_tools_subviews(&self) -> &'static [ToolsSubView] {
-        if self.active_tab == TabId::AppsUpgrades {
-            &APPS_UPGRADES_SUBVIEWS
-        } else {
-            &SYSTEM_SETTINGS_SUBVIEWS
+        match self.active_tab {
+            TabId::Apps => &APPS_SUBVIEWS,
+            TabId::Optimize => &OPTIMIZE_SUBVIEWS,
+            _ => &[],
         }
     }
 
-    /// Ordered subviews visible in the current [`UiMode`] for `[9]` or `[0]`.
+    /// Ordered subviews visible in the current [`UiMode`] for `[5]` or `[6]`.
     pub fn visible_tools_subviews(&self) -> Vec<ToolsSubView> {
         let mode = self.ui_mode();
         self.active_tools_subviews()

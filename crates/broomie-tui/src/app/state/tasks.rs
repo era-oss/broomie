@@ -304,7 +304,7 @@ impl BusyOp {
                     | Self::GitHygiene
                     | Self::DevInfra
             ),
-            TabId::Disk | TabId::Dupes => matches!(
+            TabId::Disk => matches!(
                 self,
                 Self::DiskTree
                     | Self::DiskLargeOld
@@ -320,6 +320,32 @@ impl BusyOp {
                     | Self::FilenameSanitize
                     | Self::MediaElfHygiene
                     | Self::RemoteDiskSsh
+            ),
+            TabId::Apps => matches!(
+                self,
+                Self::ToolsApps
+                    | Self::ToolsInstalledApps
+                    | Self::ToolsOrphans
+                    | Self::ToolsOutdated
+                    | Self::ToolsStartup
+                    | Self::UniversalUpgradePlan
+                    | Self::RemoteUpgradePlan
+                    | Self::InstallBaseline
+                    | Self::InstallDiff
+                    | Self::InstallTraces
+                    | Self::InstallTraceDelete
+                    | Self::BundleVerify
+                    | Self::PersistenceAudit
+                    | Self::UniversalApps
+            ),
+            TabId::Optimize => matches!(
+                self,
+                Self::Optimizations
+                    | Self::SecretHygiene
+                    | Self::PrivacyPermissions
+                    | Self::HygieneTimer
+                    | Self::TouchId
+                    | Self::FileMetadataInspect
             ),
             TabId::Recovery => matches!(
                 self,
@@ -347,12 +373,7 @@ impl BusyOp {
             ),
             TabId::Monitor => matches!(
                 self,
-                Self::Snapshot
-                    | Self::JunkReport
-                    | Self::RadarTimer
-                    | Self::AuditLogs
-                    | Self::CausalForensics
-                    | Self::NetworkTimeline
+                Self::NetworkTimeline
                     | Self::NetworkAnomalies
                     | Self::NetworkPcap
                     | Self::TriggerRules
@@ -365,6 +386,7 @@ impl BusyOp {
                     | Self::RmaDiagnosticExport
                     | Self::EcmpTraceroute
                     | Self::PrometheusMetrics
+                    | Self::PickWindowTarget
             ),
             TabId::Agents => matches!(
                 self,
@@ -378,52 +400,34 @@ impl BusyOp {
                     | Self::FlightRewind
                     | Self::ProposalPropose
                     | Self::ProposalVerify
+            ),
+            TabId::JunkRadar => matches!(
+                self,
+                Self::Snapshot
                     | Self::JunkReport
-                    | Self::CausalForensics
-                    | Self::AuditLogs
-            ),
-            TabId::AppsUpgrades => matches!(
-                self,
-                Self::ToolsApps
-                    | Self::ToolsInstalledApps
-                    | Self::ToolsOrphans
-                    | Self::ToolsOutdated
-                    | Self::ToolsStartup
-                    | Self::UniversalUpgradePlan
-                    | Self::RemoteUpgradePlan
-                    | Self::InstallBaseline
-                    | Self::InstallDiff
-                    | Self::InstallTraces
-                    | Self::InstallTraceDelete
-                    | Self::BundleVerify
-                    | Self::DatasetStatus
-            ),
-            TabId::SystemSettings => matches!(
-                self,
-                Self::SentinelStatus
+                    | Self::RadarTimer
+                    | Self::SentinelStatus
                     | Self::SentinelService
                     | Self::SentinelEvents
                     | Self::SentinelLeftovers
-                    | Self::AutoStartStatus
+                    | Self::AuditLogs
+                    | Self::CausalForensics
+            ),
+            TabId::Settings => matches!(
+                self,
+                Self::AutoStartStatus
                     | Self::AutoStartSet
-                    | Self::Optimizations
-                    | Self::UpdateCheck
                     | Self::DiagnosticLogs
-                    | Self::PersistenceAudit
-                    | Self::SecretHygiene
-                    | Self::PrivacyPermissions
-                    | Self::TouchId
-                    | Self::UniversalApps
-                    | Self::HygieneTimer
+                    | Self::DatasetStatus
                     | Self::HelperStatus
                     | Self::HelperInstall
                     | Self::DaemonControl
                     | Self::Winapp2Import
                     | Self::VirusTotalLookup
-                    | Self::FileMetadataInspect
                     | Self::ExplainEntity
-                    | Self::PickWindowTarget
             ),
+            TabId::Update => matches!(self, Self::UpdateCheck),
+            TabId::About => false,
         }
     }
 
@@ -681,12 +685,11 @@ impl BusyOp {
             | Self::UniversalUpgradeApply
             | Self::RemoteUpgradePlan
             | Self::RemoteUpgradeApply
-            | Self::FleetStatus
-            | Self::FleetProposals
-            | Self::Optimizations
-            | Self::PersistenceAudit
-            | Self::SecretHygiene
-            | Self::PrivacyPermissions => "tab.tools",
+            | Self::PersistenceAudit => "nav.section.apps_uninstaller",
+            Self::FleetStatus | Self::FleetProposals => "tab.monitor",
+            Self::Optimizations | Self::SecretHygiene | Self::PrivacyPermissions => {
+                "nav.section.optimize_short"
+            }
             Self::DiskForecast | Self::StoragePools => "tab.monitor",
             Self::DiagnosticLogs | Self::AuditLogs => "tab.logs",
             Self::DaemonControl => "hud.jobs",
@@ -1085,12 +1088,15 @@ impl AppState {
             TabId::Cleaner => format!("Cleaner -> {:?}", self.cleaner_subview),
             TabId::DevCaches => format!("DevCaches -> {:?}", self.dev_subview),
             TabId::Disk => format!("Storage -> {:?}", self.disk_subview),
-            TabId::Dupes => "Storage -> Duplicates".to_string(),
+            TabId::Apps => format!("Apps -> {:?}", self.tools_subview),
+            TabId::Optimize => format!("Optimize -> {:?}", self.tools_subview),
             TabId::Recovery => format!("Recovery -> {:?}", self.recovery_subview),
             TabId::Monitor => format!("Monitor -> {:?}", self.monitor_subview),
             TabId::Agents => format!("Agents -> {:?}", self.agents_subview),
-            TabId::AppsUpgrades => format!("AppsUpgrades -> {:?}", self.tools_subview),
-            TabId::SystemSettings => format!("SystemSettings -> {:?}", self.tools_subview),
+            TabId::JunkRadar => format!("JunkRadar -> {:?}", self.radar_subview),
+            TabId::Settings => "Settings".to_string(),
+            TabId::Update => "Update".to_string(),
+            TabId::About => "About".to_string(),
         }
     }
 

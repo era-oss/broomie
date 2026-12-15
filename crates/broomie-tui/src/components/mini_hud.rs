@@ -7,12 +7,12 @@ use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
 use crate::app::{
     AgentsSubView, AppState, CleanerSubView, DevSubView, DiskSubView, FocusPane,
-    LogsJobsOverlayTab, MonitorSubView, RadarSubView, RecoverySubView, StatusLevel, TabId,
-    ToolsSubView, format_elapsed_compact,
+    LogsJobsOverlayTab, MonitorSubView, RadarSubView, RecoverySubView, SidebarGroup, StatusLevel,
+    TabId, ToolsSubView, format_elapsed_compact,
 };
 use crate::components::widgets::{
     Glyphs, LayoutTier, format_bytes_for, format_compact_bytes, format_os_label, glyphs,
-    health_grade_style, icon_set_name, truncate_display,
+    health_grade_style, icon_set_name, take_display_prefix, truncate_display,
 };
 use crate::i18n::{tr, tr_fmt, tr_plural_fmt};
 use crate::theme::{ThemePalette, theme_name};
@@ -23,11 +23,15 @@ fn tab_icon(g: &Glyphs, tab: TabId) -> &'static str {
         TabId::Cleaner => g.cleaner,
         TabId::DevCaches => g.dev,
         TabId::Disk => g.disk,
-        TabId::Dupes => g.dupes,
+        TabId::Apps => g.apps,
+        TabId::Optimize => g.optimize,
         TabId::Recovery => g.recovery,
         TabId::Monitor => g.monitor,
         TabId::Agents => g.agents,
-        TabId::AppsUpgrades | TabId::SystemSettings => g.tools,
+        TabId::JunkRadar => g.radar,
+        TabId::Settings => g.settings,
+        TabId::Update => g.update,
+        TabId::About => g.about,
     }
 }
 
@@ -37,12 +41,15 @@ fn tab_short_label(lang: Language, tab: TabId) -> &'static str {
         TabId::Cleaner => tr(lang, "tab.short.cleaner"),
         TabId::DevCaches => tr(lang, "tab.short.dev_caches"),
         TabId::Disk => tr(lang, "tab.short.disk"),
-        TabId::Dupes => tr(lang, "tab.short.dupes"),
+        TabId::Apps => tr(lang, "tab.short.apps"),
+        TabId::Optimize => tr(lang, "tab.short.optimize"),
         TabId::Recovery => tr(lang, "tab.short.recovery"),
         TabId::Monitor => tr(lang, "tab.short.monitor"),
         TabId::Agents => tr(lang, "tab.short.agents"),
-        TabId::AppsUpgrades => tr(lang, "tab.short.apps_upgrades"),
-        TabId::SystemSettings => tr(lang, "tab.short.system_settings"),
+        TabId::JunkRadar => tr(lang, "tab.short.junk_radar"),
+        TabId::Settings => tr(lang, "tab.short.settings"),
+        TabId::Update => tr(lang, "tab.short.update"),
+        TabId::About => tr(lang, "tab.short.about"),
     }
 }
 
@@ -52,12 +59,13 @@ fn tab_key_label(tab: TabId) -> &'static str {
         TabId::Cleaner => "2",
         TabId::DevCaches => "3",
         TabId::Disk => "4",
-        TabId::Dupes => "5",
-        TabId::Recovery => "6",
-        TabId::Monitor => "7",
-        TabId::Agents => "8",
-        TabId::AppsUpgrades => "9",
-        TabId::SystemSettings => "0",
+        TabId::Apps => "5",
+        TabId::Optimize => "6",
+        TabId::Recovery => "7",
+        TabId::Monitor => "8",
+        TabId::Agents => "9",
+        TabId::Settings => "0",
+        TabId::JunkRadar | TabId::Update | TabId::About => "",
     }
 }
 
@@ -74,7 +82,7 @@ fn update_available_pill(state: &AppState) -> Option<(String, bool)> {
     } else {
         "⬆"
     };
-    Some((format!(" {arrow} v{ver} [0] "), false))
+    Some((format!(" {arrow} v{ver} "), false))
 }
 
 fn runtime_badge_text_and_style(
@@ -131,43 +139,55 @@ pub fn render_left_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
         return;
     }
 
-    // Row 0: Brand pill
-    let brand_row = Rect::new(inner.x, inner.y, inner.width, 1);
+    // Row 0: Brand pill (clickable -> About)
+    let mut y = inner.y;
+    let brand_row = Rect::new(inner.x, y, inner.width, 1);
     let brand_w = 9u16.min(inner.width);
+    state.brand_area = Rect::new(brand_row.x, brand_row.y, brand_w, 1);
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             " broomie ",
             palette.pill_accent_style(),
         ))),
-        Rect::new(brand_row.x, brand_row.y, brand_w, 1),
+        state.brand_area,
     );
+    y = y.saturating_add(1);
 
-    // Row 1: OS + arch subtitle (clean human label, no {:?})
-    if inner.height >= 2 {
-        let os_line = truncate_display(
-            &format!(
-                " {} · {}",
-                format_os_label(&state.profile.os),
-                state.profile.arch
-            ),
-            inner.width as usize,
-        );
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(os_line, palette.muted_style()))),
-            Rect::new(inner.x, inner.y + 1, inner.width, 1),
-        );
-    }
-
-    // Row 2: Hairline separator
-    if inner.height >= 3 {
+    let grouped = inner.height >= 26;
+    if grouped {
+        if y < inner.bottom() {
+            let os_line = truncate_display(
+                &format!(
+                    " {} · {}",
+                    format_os_label(&state.profile.os),
+                    state.profile.arch
+                ),
+                inner.width as usize,
+            );
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(os_line, palette.muted_style()))),
+                Rect::new(inner.x, y, inner.width, 1),
+            );
+            y = y.saturating_add(1);
+        }
+        if y < inner.bottom() {
+            let sep = "─".repeat(inner.width as usize);
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(sep, palette.subtle_border_style()))),
+                Rect::new(inner.x, y, inner.width, 1),
+            );
+            y = y.saturating_add(1);
+        }
+    } else if inner.height >= 20 && y < inner.bottom() {
         let sep = "─".repeat(inner.width as usize);
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(sep, palette.subtle_border_style()))),
-            Rect::new(inner.x, inner.y + 2, inner.width, 1),
+            Rect::new(inner.x, y, inner.width, 1),
         );
+        y = y.saturating_add(1);
     }
 
-    // Rows 3..12: 10 stacked navigation tabs with badges
+    // Stacked 5-group navigation rail with single-purpose badges
     let (cleaner_bytes, dev_bytes) = state.rail_summary_bytes();
     let anomalies = state
         .agents
@@ -176,16 +196,46 @@ pub fn render_left_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
         .unwrap_or(0);
     let opt_count = state.optimizations_total_count();
 
-    let footer_rows_reserved: u16 = if inner.height >= 15 { 2 } else { 1 };
+    let footer_rows_reserved: u16 = if inner.height >= 26 {
+        4
+    } else if inner.height >= 18 {
+        3
+    } else {
+        1
+    };
     let max_tab_y = inner.bottom().saturating_sub(footer_rows_reserved);
+    let mut current_group: Option<SidebarGroup> = None;
 
-    for (idx, tab) in TabId::ALL.into_iter().enumerate() {
-        let y = inner.y.saturating_add(3 + idx as u16);
+    for tab in TabId::ALL {
+        let tab_group = tab.group();
+        if grouped && tab_group != current_group {
+            current_group = tab_group;
+            if let Some(grp) = tab_group {
+                if y >= max_tab_y {
+                    break;
+                }
+                let grp_label = truncate_display(
+                    grp.label(state.language),
+                    (inner.width as usize).saturating_sub(1),
+                );
+                frame.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        format!(" {grp_label}"),
+                        Style::default()
+                            .fg(palette.fg_muted)
+                            .add_modifier(Modifier::BOLD),
+                    ))),
+                    Rect::new(inner.x, y, inner.width, 1),
+                );
+                y = y.saturating_add(1);
+            }
+        }
         if y >= max_tab_y {
             break;
         }
         let row_rect = Rect::new(inner.x, y, inner.width, 1);
         state.tab_bar_areas.push((tab, row_rect));
+        y = y.saturating_add(1);
 
         let is_active = tab == state.active_tab;
         let icon = tab_icon(&g, tab);
@@ -218,7 +268,7 @@ pub fn render_left_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
                         .add_modifier(Modifier::BOLD)
                 },
             )),
-            TabId::SystemSettings if opt_count > 0 => Some((
+            TabId::Optimize if opt_count > 0 => Some((
                 format!("*{opt_count}"),
                 if is_active {
                     Style::default().fg(palette.highlight_fg)
@@ -228,7 +278,7 @@ pub fn render_left_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
                         .add_modifier(Modifier::BOLD)
                 },
             )),
-            TabId::SystemSettings
+            TabId::Update
                 if state
                     .update_check
                     .as_ref()
@@ -307,9 +357,10 @@ pub fn render_left_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
         frame.render_widget(Paragraph::new(Line::from(spans)), row_rect);
     }
 
-    // Runtime mode badge below tabs (when vertical space permits)
-    let mut badge_y = inner.y.saturating_add(3 + TabId::ALL.len() as u16);
-    if badge_y + 1 < max_tab_y {
+    // Runtime mode badge & pinned [L] Logs & Jobs row below tabs (when vertical space permits)
+    let footer_limit = inner.bottom().saturating_sub(1);
+    let mut badge_y = y;
+    if badge_y + 1 < footer_limit {
         let sep = "─".repeat(inner.width as usize);
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(sep, palette.subtle_border_style()))),
@@ -317,7 +368,7 @@ pub fn render_left_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
         );
         badge_y = badge_y.saturating_add(1);
     }
-    if badge_y < max_tab_y {
+    if badge_y < footer_limit {
         let mode_label = tr(
             state.language,
             if state.is_power_mode() {
@@ -372,7 +423,7 @@ pub fn render_left_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
             badge_y = badge_y.saturating_add(1);
             if let BackendMode::Daemon { active_jobs, .. } = &state.runtime_info.mode
                 && *active_jobs > 0
-                && badge_y < max_tab_y
+                && badge_y < footer_limit
             {
                 let jobs_line = truncate_display(
                     &format!(
@@ -394,7 +445,7 @@ pub fn render_left_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
             }
         }
         if let Some((upd_pill, is_restart)) = update_available_pill(state)
-            && badge_y < max_tab_y
+            && badge_y < footer_limit
         {
             let pill_trimmed = truncate_display(&upd_pill, avail_w);
             let pill_style = if is_restart {
@@ -411,7 +462,7 @@ pub fn render_left_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
             );
             badge_y = badge_y.saturating_add(1);
         }
-        if badge_y < max_tab_y {
+        if badge_y < footer_limit {
             let err_suffix = if state.unread_error_count > 0 {
                 format!(" {}{}", g.active, state.unread_error_count)
             } else {
@@ -430,13 +481,15 @@ pub fn render_left_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
             } else {
                 palette.muted_style()
             };
+            let logs_rect = Rect::new(inner.x, badge_y, inner.width, 1);
+            state.logs_rail_area = logs_rect;
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(overlay_lbl, overlay_style))),
-                Rect::new(inner.x, badge_y, inner.width, 1),
+                logs_rect,
             );
             badge_y = badge_y.saturating_add(1);
         }
-        if badge_y < max_tab_y
+        if badge_y < footer_limit
             && (state.active_tab == TabId::Monitor
                 || state.monitor_preset_mode
                 || state.active_monitor_preset > 0
@@ -492,6 +545,7 @@ pub fn render_left_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
                 Paragraph::new(Line::from(spans)),
                 Rect::new(inner.x, badge_y, inner.width, 1),
             );
+            badge_y = badge_y.saturating_add(1);
         }
     }
 
@@ -515,7 +569,7 @@ pub fn render_left_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
             Rect::new(inner.x, bottom_y, inner.width, 1),
         );
 
-        if inner.height >= 15 && (state.search_active || !state.search_input.value().is_empty()) {
+        if bottom_y > badge_y && (state.search_active || !state.search_input.value().is_empty()) {
             let search_line = truncate_display(
                 &format!(" {} /{}", g.search, state.search_input.value()),
                 inner.width as usize,
@@ -612,6 +666,7 @@ pub fn render_top_header(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
             info_avail,
         );
         let mut brand_spans = vec![Span::styled(" broomie ", palette.pill_accent_style())];
+        state.brand_area = Rect::new(top_cols[0].x, top_cols[0].y, 9u16.min(top_cols[0].width), 1);
         if !info_text.is_empty() {
             brand_spans.push(Span::raw(" "));
             brand_spans.push(Span::styled(info_text, palette.muted_style()));
@@ -749,13 +804,8 @@ pub fn render_top_header(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
     let tab_badge = |t: TabId| -> &str {
         match t {
             TabId::Agents => agents_badge.as_str(),
-            TabId::SystemSettings => {
-                if update_available {
-                    update_badge.as_str()
-                } else {
-                    tools_badge.as_str()
-                }
-            }
+            TabId::Optimize => tools_badge.as_str(),
+            TabId::Update => update_badge.as_str(),
             _ => "",
         }
     };
@@ -764,12 +814,13 @@ pub fn render_top_header(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
         .iter()
         .map(|t| {
             let suffix = tab_badge(*t);
-            format!(
-                " [{}] {}{} ",
-                tab_key_label(*t),
-                tr(state.language, t.i18n_key()),
-                suffix
-            )
+            let key = tab_key_label(*t);
+            let label = tr(state.language, t.i18n_key());
+            if key.is_empty() {
+                format!(" {label}{suffix} ")
+            } else {
+                format!(" [{key}] {label}{suffix} ")
+            }
         })
         .collect();
     let full_sum_w: usize = full_labels
@@ -782,12 +833,13 @@ pub fn render_top_header(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
         .iter()
         .map(|t| {
             let suffix = tab_badge(*t);
-            format!(
-                "{}:{}{}",
-                tab_key_label(*t),
-                tab_short_label(state.language, *t),
-                suffix
-            )
+            let key = tab_key_label(*t);
+            let short = tab_short_label(state.language, *t);
+            if key.is_empty() {
+                format!("{short}{suffix}")
+            } else {
+                format!("{key}:{short}{suffix}")
+            }
         })
         .collect();
     let short_sum_w: usize = short_labels
@@ -796,14 +848,45 @@ pub fn render_top_header(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
         .sum();
     let short_spaced_w = short_sum_w + TabId::ALL.len().saturating_sub(1);
 
-    let (labels, sep) = if full_spaced_w <= available_width {
-        (full_labels, " ")
-    } else if full_sum_w <= available_width {
-        (full_labels, "")
-    } else if short_spaced_w <= available_width {
-        (short_labels, " ")
+    let micro_labels: Vec<String> = TabId::ALL
+        .iter()
+        .map(|t| {
+            let suffix = tab_badge(*t);
+            let key = tab_key_label(*t);
+            let short = tab_short_label(state.language, *t);
+            let micro = take_display_prefix(short, 2);
+            if key.is_empty() {
+                format!("{micro}{suffix}")
+            } else {
+                format!("{key}:{micro}{suffix}")
+            }
+        })
+        .collect();
+    let micro_sum_w: usize = micro_labels
+        .iter()
+        .map(|s| Span::raw(s.as_str()).width())
+        .sum();
+    let micro_spaced_w = micro_sum_w + TabId::ALL.len().saturating_sub(1);
+
+    let reserved_logs_w = if state.unread_error_count > 0 {
+        Span::raw(format!("L{logs_badge}")).width() + 1
     } else {
+        0
+    };
+    let tab_budget = available_width.saturating_sub(reserved_logs_w);
+
+    let (labels, sep) = if full_spaced_w <= tab_budget {
+        (full_labels, " ")
+    } else if full_sum_w <= tab_budget {
+        (full_labels, "")
+    } else if short_spaced_w <= tab_budget {
+        (short_labels, " ")
+    } else if short_sum_w <= tab_budget {
         (short_labels, "")
+    } else if micro_spaced_w <= available_width {
+        (micro_labels, " ")
+    } else {
+        (micro_labels, "")
     };
 
     let mut tab_spans: Vec<Span<'static>> = Vec::new();
@@ -823,7 +906,7 @@ pub fn render_top_header(frame: &mut Frame<'_>, area: Rect, state: &mut AppState
         cursor_x = cursor_x.saturating_add(disp_w + sep.len() as u16);
 
         let has_alert = tab == TabId::Agents && anomalies > 0;
-        let has_update_alert = tab == TabId::SystemSettings && update_available;
+        let has_update_alert = tab == TabId::Update && update_available;
         let style = if tab == state.active_tab {
             palette.pill_accent_style()
         } else if has_alert {
@@ -1473,7 +1556,7 @@ fn selected_summary_for_tab(state: &AppState) -> (usize, u64) {
             }
             (count, bytes)
         }
-        TabId::Disk | TabId::Dupes if state.disk_subview == DiskSubView::Duplicates => {
+        TabId::Disk if state.disk_subview == DiskSubView::Duplicates => {
             let mut count = state.selected_hygiene_paths.len();
             let mut bytes = 0u64;
             if state.media_dupe_mode {
@@ -1555,9 +1638,7 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
         };
     }
     if state.focus_pane == FocusPane::Inspector {
-        if matches!(state.active_tab, TabId::Disk | TabId::Dupes)
-            && state.disk_subview == DiskSubView::Duplicates
-        {
+        if state.active_tab == TabId::Disk && state.disk_subview == DiskSubView::Duplicates {
             vec![
                 ("Space", "key.select"),
                 ("c", "key.trash"),
@@ -1781,16 +1862,6 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                     hints
                 }
             },
-            TabId::Dupes => vec![
-                ("m", "key.media_mode"),
-                ("Space", "key.select"),
-                ("c", "key.trash"),
-                ("f", "dedupe.action_reflink"),
-                ("H", "dedupe.action_hardlink"),
-                ("w", "key.hygiene"),
-                ("s", "key.scan"),
-                ("L", "tab.logs_jobs"),
-            ],
             TabId::Monitor => match state.monitor_subview {
                 MonitorSubView::Overview => {
                     if state.last_layout_tier == LayoutTier::Compact {
@@ -1848,25 +1919,27 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                     ("P", "probalance.run_pass_btn"),
                     ("h/l", "key.subview"),
                 ],
-                MonitorSubView::JunkRadar => match state.radar_subview {
-                    RadarSubView::Sentinel => vec![
-                        ("x/c", "apps.sentinel_clean_leftovers"),
-                        ("W", "key.sentinel"),
-                        ("[ / ]", "key.subview"),
-                        ("w", "key.inspector"),
-                        ("s", "key.refresh"),
-                    ],
-                    _ => vec![
-                        ("F", "forensics.build_btn"),
-                        ("K", "forensics.remediate_cache_btn"),
-                        ("n", "key.snapshot"),
-                        ("i", "key.timer_on"),
-                        ("u", "key.timer_off"),
-                        ("[ / ]", "key.subview"),
-                        ("w", "key.inspector"),
-                        ("s", "key.refresh"),
-                    ],
-                },
+            },
+            TabId::JunkRadar => match state.radar_subview {
+                RadarSubView::Sentinel => vec![
+                    ("F", "forensics.build_btn"),
+                    ("K", "forensics.remediate_cache_btn"),
+                    ("x/c", "apps.sentinel_clean_leftovers"),
+                    ("W", "key.sentinel"),
+                    ("[ / ]", "key.subview"),
+                    ("w", "key.inspector"),
+                    ("s", "key.refresh"),
+                ],
+                _ => vec![
+                    ("F", "forensics.build_btn"),
+                    ("K", "forensics.remediate_cache_btn"),
+                    ("n", "key.snapshot"),
+                    ("i", "key.timer_on"),
+                    ("u", "key.timer_off"),
+                    ("[ / ]", "key.subview"),
+                    ("w", "key.inspector"),
+                    ("s", "key.refresh"),
+                ],
             },
             TabId::Agents => match state.agents_subview {
                 AgentsSubView::Agents => vec![
@@ -1907,29 +1980,8 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                     ("Enter/p", "proposal.approve_apply_btn"),
                     ("h/l", "key.subview"),
                 ],
-                AgentsSubView::JunkRadar => match state.radar_subview {
-                    RadarSubView::Sentinel => vec![
-                        ("F", "forensics.build_btn"),
-                        ("K", "forensics.remediate_cache_btn"),
-                        ("x/c", "apps.sentinel_clean_leftovers"),
-                        ("W", "key.sentinel"),
-                        ("[ / ]", "key.subview"),
-                        ("w", "key.inspector"),
-                        ("s", "key.refresh"),
-                    ],
-                    _ => vec![
-                        ("F", "forensics.build_btn"),
-                        ("K", "forensics.remediate_cache_btn"),
-                        ("n", "key.snapshot"),
-                        ("i", "key.timer_on"),
-                        ("u", "key.timer_off"),
-                        ("[ / ]", "key.subview"),
-                        ("w", "key.inspector"),
-                        ("s", "key.refresh"),
-                    ],
-                },
             },
-            TabId::AppsUpgrades | TabId::SystemSettings => match state.tools_subview {
+            TabId::Apps | TabId::Optimize => match state.tools_subview {
                 ToolsSubView::Apps => vec![
                     ("Enter", "key.clean"),
                     ("f", "apps.factory_reset"),
@@ -1979,23 +2031,6 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                     ("s", "key.scan"),
                     ("h/l", "key.subview"),
                 ],
-                ToolsSubView::Settings => {
-                    let mut hints = vec![
-                        ("Space/Enter", "key.toggle"),
-                        ("H", "helper.refresh_btn"),
-                        ("i", "helper.install_btn"),
-                        ("u", "helper.uninstall_btn"),
-                        ("S", "key.save"),
-                        ("t", "key.theme"),
-                        ("Alt+L", "key.lang"),
-                        ("I", "key.icons"),
-                        ("L", "tab.logs_jobs"),
-                    ];
-                    if state.has_cached_session_elevation_password() {
-                        hints.push(("K", "elevation.session.lock_btn"));
-                    }
-                    hints
-                }
                 ToolsSubView::Upgrades => vec![
                     ("Enter", "upgrade.apply_ready"),
                     ("p", "upgrade.pinned"),
@@ -2041,31 +2076,56 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                     }
                     hints
                 }
-                ToolsSubView::Update => {
-                    let has_update = state
-                        .update_check
-                        .as_ref()
-                        .is_some_and(|u| u.update_available);
-                    if has_update {
-                        vec![
-                            ("Enter/u", "key.apply"),
-                            ("F", "update.force_btn"),
-                            ("x", "update.skip_version_btn"),
-                            ("r", "key.refresh"),
-                            ("y", "key.copy"),
-                            ("w", "key.inspector"),
-                            ("h/l", "key.subview"),
-                        ]
-                    } else {
-                        vec![
-                            ("r", "key.refresh"),
-                            ("y", "key.copy"),
-                            ("w", "key.inspector"),
-                            ("h/l", "key.subview"),
-                        ]
-                    }
-                }
             },
+            TabId::Settings => {
+                let mut hints = vec![
+                    ("Space/Enter", "key.toggle"),
+                    ("H", "helper.refresh_btn"),
+                    ("i", "helper.install_btn"),
+                    ("u", "helper.uninstall_btn"),
+                    ("S", "key.save"),
+                    ("t", "key.theme"),
+                    ("Alt+L", "key.lang"),
+                    ("I", "key.icons"),
+                    ("L", "tab.logs_jobs"),
+                ];
+                if state.has_cached_session_elevation_password() {
+                    hints.push(("K", "elevation.session.lock_btn"));
+                }
+                hints
+            }
+            TabId::Update => {
+                let has_update = state
+                    .update_check
+                    .as_ref()
+                    .is_some_and(|u| u.update_available);
+                let mut hints = if has_update {
+                    vec![
+                        ("Enter/u", "key.apply"),
+                        ("F", "update.force_btn"),
+                        ("x", "update.skip_version_btn"),
+                    ]
+                } else {
+                    Vec::new()
+                };
+                hints.extend([
+                    ("c", "tui_m.update.channel_label"),
+                    ("A", "settings.auto_check_updates"),
+                    ("r", "key.refresh"),
+                    ("y", "key.copy"),
+                ]);
+                if state.config.skipped_update_version.is_some() {
+                    hints.push(("X", "settings.clear_skipped_version_btn"));
+                }
+                hints
+            }
+            TabId::About => vec![
+                ("y/c", "about.copy_sysinfo_btn"),
+                ("u", "nav.section.update"),
+                ("?", "key.help"),
+                ("j/k", "key.scroll"),
+                ("L", "tab.logs_jobs"),
+            ],
             TabId::Recovery => match state.recovery_subview {
                 RecoverySubView::TrashUndo => vec![
                     ("u", "key.apply"),

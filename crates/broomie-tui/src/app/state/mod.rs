@@ -130,8 +130,8 @@ pub use tasks::{
 
 pub(in crate::app) use tools::take_post_event_dev_sweep_refresh;
 pub use tools::{
-    APPS_UPGRADES_SUBVIEWS, AiModelListRow, DevEcosystem, DevInfraRow, DevSubView, ExtensionFilter,
-    GitHygieneRow, OrphanConfidenceFilter, SYSTEM_SETTINGS_SUBVIEWS, SettingsGroup, SettingsRow,
+    APPS_SUBVIEWS, AiModelListRow, DevEcosystem, DevInfraRow, DevSubView, ExtensionFilter,
+    GitHygieneRow, OPTIMIZE_SUBVIEWS, OrphanConfidenceFilter, SettingsGroup, SettingsRow,
     ToolsSubView, UpgradeManagerFilter, classify_dev_ecosystem, is_dev_package_manager,
     is_personal_remnant_path, take_post_event_commands,
 };
@@ -151,47 +151,121 @@ pub const SETTINGS_COUNT: usize = 48;
 /// Number of interactive Quick Actions on `1: Dashboard`.
 pub const DASHBOARD_ACTIONS_COUNT: usize = 5;
 
-/// Identifies the 10 top-level tabs of `broomie-tui` aligned with the 6-Hub IA.
+/// Sidebar section groups mirroring `broomie-gui` v1.3.0 5-group IA.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SidebarGroup {
+    CleanStorage,
+    AppsTune,
+    SafetyRecovery,
+    MonitorAi,
+    AppSystem,
+}
+
+impl SidebarGroup {
+    pub const ALL: [Self; 5] = [
+        Self::CleanStorage,
+        Self::AppsTune,
+        Self::SafetyRecovery,
+        Self::MonitorAi,
+        Self::AppSystem,
+    ];
+
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::CleanStorage => "nav.group.clean_storage",
+            Self::AppsTune => "nav.group.apps_tune",
+            Self::SafetyRecovery => "nav.group.safety_recovery",
+            Self::MonitorAi => "nav.group.monitor_ai",
+            Self::AppSystem => "nav.group.app_system",
+        }
+    }
+
+    pub fn label(self, lang: Language) -> &'static str {
+        crate::i18n::tr(lang, self.i18n_key())
+    }
+}
+
+/// Identifies the 13 top-level sections of `broomie-tui` aligned with `broomie-gui` 5-group IA.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TabId {
     Dashboard,
     Cleaner,
     DevCaches,
     Disk,
-    Dupes,
+    Apps,
+    Optimize,
     Recovery,
     Monitor,
     Agents,
-    AppsUpgrades,
-    SystemSettings,
+    JunkRadar,
+    Settings,
+    Update,
+    About,
 }
 
 impl TabId {
-    pub const ALL: [TabId; 10] = [
+    pub const ALL: [TabId; 13] = [
         TabId::Dashboard,
         TabId::Cleaner,
         TabId::DevCaches,
         TabId::Disk,
-        TabId::Dupes,
+        TabId::Apps,
+        TabId::Optimize,
         TabId::Recovery,
         TabId::Monitor,
         TabId::Agents,
-        TabId::AppsUpgrades,
-        TabId::SystemSettings,
+        TabId::JunkRadar,
+        TabId::Settings,
+        TabId::Update,
+        TabId::About,
     ];
 
-    pub fn index(self) -> usize {
+    pub const fn index(self) -> usize {
         match self {
             TabId::Dashboard => 0,
             TabId::Cleaner => 1,
             TabId::DevCaches => 2,
             TabId::Disk => 3,
-            TabId::Dupes => 4,
-            TabId::Recovery => 5,
-            TabId::Monitor => 6,
-            TabId::Agents => 7,
-            TabId::AppsUpgrades => 8,
-            TabId::SystemSettings => 9,
+            TabId::Apps => 4,
+            TabId::Optimize => 5,
+            TabId::Recovery => 6,
+            TabId::Monitor => 7,
+            TabId::Agents => 8,
+            TabId::JunkRadar => 9,
+            TabId::Settings => 10,
+            TabId::Update => 11,
+            TabId::About => 12,
+        }
+    }
+
+    pub const fn number(self) -> usize {
+        self.index() + 1
+    }
+
+    pub const fn shortcut_key(self) -> Option<char> {
+        match self {
+            TabId::Dashboard => Some('1'),
+            TabId::Cleaner => Some('2'),
+            TabId::DevCaches => Some('3'),
+            TabId::Disk => Some('4'),
+            TabId::Apps => Some('5'),
+            TabId::Optimize => Some('6'),
+            TabId::Recovery => Some('7'),
+            TabId::Monitor => Some('8'),
+            TabId::Agents => Some('9'),
+            TabId::Settings => Some('0'),
+            TabId::JunkRadar | TabId::Update | TabId::About => None,
+        }
+    }
+
+    pub const fn group(self) -> Option<SidebarGroup> {
+        match self {
+            TabId::Dashboard => None,
+            TabId::Cleaner | TabId::DevCaches | TabId::Disk => Some(SidebarGroup::CleanStorage),
+            TabId::Apps | TabId::Optimize => Some(SidebarGroup::AppsTune),
+            TabId::Recovery => Some(SidebarGroup::SafetyRecovery),
+            TabId::Monitor | TabId::Agents | TabId::JunkRadar => Some(SidebarGroup::MonitorAi),
+            TabId::Settings | TabId::Update | TabId::About => Some(SidebarGroup::AppSystem),
         }
     }
 
@@ -208,13 +282,16 @@ impl TabId {
             TabId::Dashboard => "tab.dashboard",
             TabId::Cleaner => "tab.cleaner",
             TabId::DevCaches => "tab.dev_caches",
-            TabId::Disk => "tab.disk",
-            TabId::Dupes => "tab.dupes",
+            TabId::Disk => "nav.section.space_lens_disk",
+            TabId::Apps => "nav.section.apps_uninstaller",
+            TabId::Optimize => "nav.section.optimize_short",
             TabId::Recovery => "tab.recovery",
             TabId::Monitor => "tab.monitor",
             TabId::Agents => "tab.agents",
-            TabId::AppsUpgrades => "tab.apps_upgrades",
-            TabId::SystemSettings => "tab.system_settings",
+            TabId::JunkRadar => "tab.junk_radar",
+            TabId::Settings => "nav.section.settings",
+            TabId::Update => "tab.update",
+            TabId::About => "nav.section.about",
         }
     }
 }
@@ -580,7 +657,7 @@ pub struct AppState {
     pub optimizations: Option<OptimizationReport>,
     pub tools_subview: ToolsSubView,
     pub last_apps_subview: ToolsSubView,
-    pub last_system_subview: ToolsSubView,
+    pub last_optimize_subview: ToolsSubView,
     pub tools_selected: usize,
     pub tools_apps_selected: usize,
     pub tools_startup_selected: usize,
@@ -639,6 +716,9 @@ pub struct AppState {
     pub(in crate::app) next_task_order: u64,
 
     pub tab_bar_areas: Vec<(TabId, Rect)>,
+    pub brand_area: Rect,
+    pub logs_rail_area: Rect,
+    pub recovery_unlock_power_area: Rect,
     pub subview_bar_areas: Vec<(usize, Rect)>,
     pub radar_subview_bar_areas: Vec<(usize, Rect)>,
     pub logs_action_areas: Vec<(Action, Rect)>,
@@ -1272,7 +1352,7 @@ impl AppState {
             optimizations: None,
             tools_subview: ToolsSubView::Apps,
             last_apps_subview: ToolsSubView::Apps,
-            last_system_subview: ToolsSubView::Optimize,
+            last_optimize_subview: ToolsSubView::Optimize,
             tools_selected: 0,
             tools_apps_selected: 0,
             tools_startup_selected: 0,
@@ -1328,6 +1408,9 @@ impl AppState {
             bottom_progress_area: Rect::default(),
             next_task_order: 0,
             tab_bar_areas: Vec::new(),
+            brand_area: Rect::default(),
+            logs_rail_area: Rect::default(),
+            recovery_unlock_power_area: Rect::default(),
             subview_bar_areas: Vec::new(),
             radar_subview_bar_areas: Vec::new(),
             logs_action_areas: Vec::new(),
@@ -1555,15 +1638,14 @@ impl AppState {
         self.show_logs_jobs_overlay && self.logs_jobs_tab == LogsJobsOverlayTab::Logs
     }
 
-    /// Returns `true` when Junk Radar is currently visible under Monitor or Agents.
+    /// Returns `true` when `[Junk Radar]` is currently active.
     pub fn showing_junk_radar(&self) -> bool {
-        (self.active_tab == TabId::Monitor && self.monitor_subview == MonitorSubView::JunkRadar)
-            || (self.active_tab == TabId::Agents && self.agents_subview == AgentsSubView::JunkRadar)
+        self.active_tab == TabId::JunkRadar
     }
 
-    /// Returns `true` when `[0] System & Settings -> Update` is currently visible.
+    /// Returns `true` when `[Update]` is currently active.
     pub fn showing_update_view(&self) -> bool {
-        self.active_tab == TabId::SystemSettings && self.tools_subview == ToolsSubView::Update
+        self.active_tab == TabId::Update
     }
 
     /// Active progressive disclosure mode (`Standard` or `Power`).
@@ -1583,18 +1665,18 @@ impl AppState {
             return true;
         }
         match self.active_tab {
-            TabId::Dashboard => false,
+            TabId::Dashboard | TabId::Settings | TabId::Update | TabId::About => false,
             TabId::Cleaner
             | TabId::DevCaches
             | TabId::Disk
-            | TabId::Dupes
+            | TabId::Recovery
             | TabId::Agents
-            | TabId::Recovery => true,
+            | TabId::JunkRadar => true,
             TabId::Monitor => {
                 self.last_layout_tier == LayoutTier::Compact
                     || self.monitor_subview != MonitorSubView::Overview
             }
-            TabId::AppsUpgrades | TabId::SystemSettings => matches!(
+            TabId::Apps | TabId::Optimize => matches!(
                 self.tools_subview,
                 ToolsSubView::Apps
                     | ToolsSubView::Upgrades
@@ -1605,7 +1687,6 @@ impl AppState {
                     | ToolsSubView::Secrets
                     | ToolsSubView::Privacy
                     | ToolsSubView::Permissions
-                    | ToolsSubView::Update
             ),
         }
     }
@@ -1807,8 +1888,6 @@ impl AppState {
             ToolsSubView::Persistence => self.filtered_persistence_entries().len(),
             ToolsSubView::Secrets => self.filtered_secret_findings().len(),
             ToolsSubView::Privacy => self.filtered_privacy_permissions().len(),
-            ToolsSubView::Settings => settings_len,
-            ToolsSubView::Update => 0,
         };
         self.tools_apps_selected = clamp_index(
             self.tools_apps_selected,
@@ -1826,6 +1905,7 @@ impl AppState {
             self.tools_upgrades_selected,
             self.filtered_upgrade_items().len(),
         );
+        self.settings_selected = clamp_index(self.settings_selected, settings_len);
         match self.tools_subview {
             ToolsSubView::Persistence => {
                 self.persistence_selected = clamp_index(self.persistence_selected, tools_len);
@@ -1844,9 +1924,6 @@ impl AppState {
             }
             ToolsSubView::Permissions => {
                 self.permissions_selected = clamp_index(self.permissions_selected, tools_len);
-            }
-            ToolsSubView::Settings => {
-                self.settings_selected = clamp_index(self.settings_selected, settings_len);
             }
             _ => {
                 self.tools_selected = clamp_index(self.tools_selected, tools_len);

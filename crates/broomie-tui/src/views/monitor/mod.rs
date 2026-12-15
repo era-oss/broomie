@@ -45,7 +45,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Min(3)])
             .split(area);
-        let (lbl_overview, lbl_bw, lbl_sensors, lbl_boot, lbl_net_intel, lbl_triggers, lbl_radar) =
+        let (lbl_overview, lbl_bw, lbl_sensors, lbl_boot, lbl_net_intel, lbl_triggers) =
             if area.width >= 150 {
                 (
                     tr(state.language, "nav.group.overview"),
@@ -54,7 +54,6 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                     tr(state.language, "telemetry.boot.title"),
                     tr(state.language, "net_tm.title"),
                     tr(state.language, "triggers.tab_label"),
-                    tr(state.language, "tab.junk_radar"),
                 )
             } else {
                 (
@@ -64,7 +63,6 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                     tr(state.language, "tui_m.monitor_sub_boot"),
                     tr(state.language, "hud.net"),
                     tr(state.language, "triggers.tab_label"),
-                    tr(state.language, "tab.short.junk_radar"),
                 )
             };
         let visible = MonitorSubView::visible_list(state.ui_mode());
@@ -77,7 +75,6 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 MonitorSubView::Boot => lbl_boot,
                 MonitorSubView::NetworkIntel => lbl_net_intel,
                 MonitorSubView::TriggersLocks => lbl_triggers,
-                MonitorSubView::JunkRadar => lbl_radar,
             })
             .collect();
         let active_idx = visible
@@ -171,7 +168,6 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         MonitorSubView::Boot => render_boot_view(frame, body_area, state),
         MonitorSubView::NetworkIntel => render_network_intel_view(frame, body_area, state),
         MonitorSubView::TriggersLocks => render_triggers_locks_view(frame, body_area, state),
-        MonitorSubView::JunkRadar => crate::views::junk_radar::render(frame, body_area, state),
     }
 }
 

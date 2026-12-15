@@ -1315,7 +1315,7 @@ impl AppState {
             }
             Action::CopyElevationCmd => {
                 if self.elevation_modal.is_none()
-                    && matches!(self.active_tab, TabId::AppsUpgrades | TabId::SystemSettings)
+                    && self.active_tab == TabId::Optimize
                     && self.tools_subview == ToolsSubView::Optimize
                 {
                     effects.extend(self.copy_selected_optimization());
@@ -1394,9 +1394,7 @@ impl AppState {
             }
             Action::OpenUpdateNotesFromModal => {
                 self.remind_later_update_popup();
-                self.active_tab = TabId::SystemSettings;
-                self.tools_subview = ToolsSubView::Update;
-                self.last_system_subview = ToolsSubView::Update;
+                self.active_tab = TabId::Update;
                 self.focus_pane = FocusPane::Master;
                 self.inspector_scroll = 0;
                 self.inspector_max_scroll = None;
@@ -1737,12 +1735,12 @@ impl AppState {
             }
             self.disk_include_readonly_mounts = false;
             if !self.tools_subview.visible_in(mode) {
-                if self.active_tab == TabId::AppsUpgrades {
+                if self.active_tab == TabId::Apps {
                     self.tools_subview = ToolsSubView::Apps;
                     self.last_apps_subview = ToolsSubView::Apps;
                 } else {
-                    self.tools_subview = ToolsSubView::Update;
-                    self.last_system_subview = ToolsSubView::Update;
+                    self.tools_subview = ToolsSubView::Optimize;
+                    self.last_optimize_subview = ToolsSubView::Optimize;
                 }
                 bounced.push(tr(self.language, "tui_m.bounce_tools"));
             }
@@ -1790,7 +1788,7 @@ impl AppState {
         let mut effects = vec![TuiEffect::DispatchCore(CoreCommand::SaveConfig(
             self.config.clone(),
         ))];
-        if mode.is_power() && self.tools_subview == ToolsSubView::Settings {
+        if mode.is_power() && self.active_tab == TabId::Settings {
             effects.push(TuiEffect::DispatchCore(CoreCommand::ListDatasetStatuses));
         }
         effects

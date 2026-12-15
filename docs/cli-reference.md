@@ -1,6 +1,6 @@
 # Broomie CLI Reference
 
-Invoking `broomie` with no subcommand launches the interactive **10-tab + `Logs`/`Jobs` overlay** TUI. Providing a subcommand runs the scriptable CLI backed by the shared per-user daemon (or in-process with `--standalone` / `BROOMIE_NO_DAEMON=1`).
+Invoking `broomie` with no subcommand launches the interactive **5-Group / 13-Section + `Logs`/`Jobs` overlay** TUI. Providing a subcommand runs the scriptable CLI backed by the shared per-user daemon (or in-process with `--standalone` / `BROOMIE_NO_DAEMON=1`).
 
 ---
 
@@ -174,7 +174,7 @@ Zero-port SSH homelab fleet status, proposal collection, and inventory import (`
 - `broomie fleet import-tailscale [--inventory <PATH>]` — Import Tailscale peers from `tailscale status --json`.
 
 ### `broomie monitor`
-Launch the TUI directly on `[7] Monitor`, or inspect open file handles/locks headlessly (`File Locksmith`):
+Launch the TUI directly on `[8] Monitor`, or inspect open file handles/locks headlessly (`File Locksmith`):
 - `broomie monitor [--locks <PATH...>]`
 
 ### `broomie network`

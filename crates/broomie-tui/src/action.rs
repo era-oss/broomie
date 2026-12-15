@@ -107,6 +107,9 @@ pub enum Action {
     DryRunSelectedOptimization,
     CopyReleaseUrl,
     ApplyUpdate,
+    ToggleAutoCheckUpdates,
+    ResetSkippedUpdateVersion,
+    CopySystemInfo,
     ForceUpdate,
     ConfirmForceUpdate,
     SkipUpdateVersion,
@@ -642,13 +645,16 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         };
     }
 
-    let is_disk = matches!(state.active_tab, TabId::Disk | TabId::Dupes);
-    let is_tools = matches!(
-        state.active_tab,
-        TabId::AppsUpgrades | TabId::SystemSettings
-    );
-    let in_radar = state.showing_junk_radar();
-    let in_update = state.showing_update_view();
+    let is_disk = state.active_tab == TabId::Disk;
+    let is_tools = matches!(state.active_tab, TabId::Apps | TabId::Optimize);
+    let in_settings = state.active_tab == TabId::Settings;
+    let in_radar = state.active_tab == TabId::JunkRadar;
+    let in_update = state.active_tab == TabId::Update;
+    let in_about = state.active_tab == TabId::About;
+
+    if key.modifiers.contains(KeyModifiers::ALT) && matches!(key.code, KeyCode::Char(',')) {
+        return Action::SelectTab(TabId::Settings);
+    }
 
     // Monitor preset mode (`p` + `0..9`, or `Esc` to cancel) without breaking global `0..9` tab switching
     if state.active_tab == TabId::Monitor && state.monitor_preset_mode {
@@ -684,12 +690,18 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         KeyCode::Char('2') => Action::SelectTab(TabId::Cleaner),
         KeyCode::Char('3') => Action::SelectTab(TabId::DevCaches),
         KeyCode::Char('4') => Action::SelectTab(TabId::Disk),
-        KeyCode::Char('5') => Action::SelectTab(TabId::Dupes),
-        KeyCode::Char('6') => Action::SelectTab(TabId::Recovery),
-        KeyCode::Char('7') => Action::SelectTab(TabId::Monitor),
-        KeyCode::Char('8') => Action::SelectTab(TabId::Agents),
-        KeyCode::Char('9') => Action::SelectTab(TabId::AppsUpgrades),
-        KeyCode::Char('0') => Action::SelectTab(TabId::SystemSettings),
+        KeyCode::Char('5') => Action::SelectTab(TabId::Apps),
+        KeyCode::Char('6') => Action::SelectTab(TabId::Optimize),
+        KeyCode::Char('7') => Action::SelectTab(TabId::Recovery),
+        KeyCode::Char('8') => Action::SelectTab(TabId::Monitor),
+        KeyCode::Char('9') => Action::SelectTab(TabId::Agents),
+        KeyCode::Char('0') => Action::SelectTab(TabId::Settings),
+        KeyCode::Char(',')
+            if !(state.active_tab == TabId::Recovery
+                && state.recovery_subview == RecoverySubView::SessionsImaging) =>
+        {
+            Action::SelectTab(TabId::Settings)
+        }
         KeyCode::Char('R') if in_update => Action::UpdateAndRestart,
         KeyCode::Char('R') if state.active_tab != TabId::Agents => {
             Action::SelectTab(TabId::Recovery)
@@ -745,6 +757,7 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         }
         KeyCode::Char('s') | KeyCode::Char('r') => Action::TriggerScan,
         KeyCode::Char('c') if in_update => Action::CycleUpdateChannel,
+        KeyCode::Char('c') if in_about => Action::CopySystemInfo,
         KeyCode::Char('c') => {
             if is_disk && state.disk_subview == DiskSubView::Tree {
                 Action::CycleDiskColorMode
@@ -764,7 +777,9 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
             }
         }
         KeyCode::Char('y') => {
-            if is_tools && state.tools_subview == ToolsSubView::Optimize {
+            if in_about {
+                Action::CopySystemInfo
+            } else if is_tools && state.tools_subview == ToolsSubView::Optimize {
                 Action::CopyOptimizationCmd
             } else if in_update {
                 Action::CopyReleaseUrl
@@ -852,7 +867,9 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         KeyCode::Char('I') => Action::CycleIconSet,
         KeyCode::Char('w') => Action::ToggleFocusPane,
         KeyCode::Char('W')
-            if (is_tools && state.tools_subview != ToolsSubView::Upgrades) || in_radar =>
+            if (is_tools && state.tools_subview != ToolsSubView::Upgrades)
+                || in_radar
+                || state.active_tab == TabId::Settings =>
         {
             Action::ToggleSentinelService
         }
@@ -956,21 +973,13 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         KeyCode::Char('D') if is_tools && state.tools_subview == ToolsSubView::Optimize => {
             Action::DryRunSelectedOptimization
         }
-        KeyCode::Char('x') if is_tools && state.tools_subview == ToolsSubView::Settings => {
-            Action::CancelSelectedDaemonJob
-        }
-        KeyCode::Char('X') if is_tools && state.tools_subview == ToolsSubView::Settings => {
-            Action::RequestDaemonShutdown
-        }
+        KeyCode::Char('x') if in_settings => Action::CancelSelectedDaemonJob,
+        KeyCode::Char('X') if in_settings => Action::RequestDaemonShutdown,
         KeyCode::Char('g') if is_tools && state.tools_subview == ToolsSubView::Permissions => {
             Action::GrantSelectedPermission
         }
         KeyCode::Char('K')
-            if is_tools
-                && matches!(
-                    state.tools_subview,
-                    ToolsSubView::Settings | ToolsSubView::Permissions
-                ) =>
+            if in_settings || (is_tools && state.tools_subview == ToolsSubView::Permissions) =>
         {
             Action::ClearSessionElevationPassword
         }
@@ -1336,18 +1345,10 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         }
 
         // System Helper controls in Settings (`H` refresh status, `i` install, `u` uninstall, `D` dry-run install)
-        KeyCode::Char('H') if is_tools && state.tools_subview == ToolsSubView::Settings => {
-            Action::RefreshHelperStatus
-        }
-        KeyCode::Char('i') if is_tools && state.tools_subview == ToolsSubView::Settings => {
-            Action::InstallHelperService
-        }
-        KeyCode::Char('u') if is_tools && state.tools_subview == ToolsSubView::Settings => {
-            Action::UninstallHelperService
-        }
-        KeyCode::Char('D') if is_tools && state.tools_subview == ToolsSubView::Settings => {
-            Action::DryRunHelperInstall
-        }
+        KeyCode::Char('H') if in_settings => Action::RefreshHelperStatus,
+        KeyCode::Char('i') if in_settings => Action::InstallHelperService,
+        KeyCode::Char('u') if in_settings => Action::UninstallHelperService,
+        KeyCode::Char('D') if in_settings => Action::DryRunHelperInstall,
 
         // Agents-specific keys (`g` 41-agent catalog across Agents subviews; live-tree reap keys; Command Center 2.0 subviews)
         KeyCode::Char('p')
@@ -1471,9 +1472,12 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         KeyCode::Char('x') if in_radar && state.radar_subview == RadarSubView::Sentinel => {
             Action::CleanSentinelLeftovers
         }
+        KeyCode::Char('u') if in_about => Action::SelectTab(TabId::Update),
         KeyCode::Char('u') if in_update => Action::ApplyUpdate,
         KeyCode::Char('F') if in_update => Action::ForceUpdate,
         KeyCode::Char('x') if in_update => Action::SkipUpdateVersion,
+        KeyCode::Char('A') if in_update => Action::ToggleAutoCheckUpdates,
+        KeyCode::Char('X') if in_update => Action::ResetSkippedUpdateVersion,
         KeyCode::Char('V') if in_radar && state.radar_subview == RadarSubView::Audit => {
             Action::VerifyAuditChain
         }
@@ -1499,9 +1503,7 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         {
             Action::CyclePreMutationMode
         }
-        KeyCode::Char('P') if is_tools && state.tools_subview == ToolsSubView::Settings => {
-            Action::CyclePreMutationMode
-        }
+        KeyCode::Char('P') if in_settings => Action::CyclePreMutationMode,
         KeyCode::Char('B') if state.active_tab == TabId::Dashboard => Action::RefreshBackupAudit,
         KeyCode::Char('F')
             if state.active_tab == TabId::Recovery

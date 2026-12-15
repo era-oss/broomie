@@ -141,10 +141,10 @@ fn v13_monitor_braille_graphs_render_unicode_braille_cells() {
 fn v13_monitor_presets_p_plus_digits_and_alt_digits_preserve_global_tabs() {
     let (_mock, mut state) = new_mock_state();
 
-    // Global '7' selects Monitor tab, and '1'..'0' stay global tab keys when preset mode is OFF.
-    let act_7 = map_key_event(key(KeyCode::Char('7')), &state);
-    assert_eq!(act_7, Action::SelectTab(TabId::Monitor));
-    state.apply_action(act_7);
+    // Global '8' selects Monitor tab, and '1'..'0' stay global tab keys when preset mode is OFF.
+    let act_8 = map_key_event(key(KeyCode::Char('8')), &state);
+    assert_eq!(act_8, Action::SelectTab(TabId::Monitor));
+    state.apply_action(act_8);
     assert_eq!(state.active_tab, TabId::Monitor);
     assert!(!state.monitor_preset_mode);
     assert_eq!(
@@ -488,7 +488,7 @@ fn v13_remnant_definite_app_sleep_outdated_semver_and_quarantine_vault() {
     let (_mock, mut state) = new_mock_state();
 
     // 1. RemnantConfidence::Definite sorting + filter + BCU 4-tier counts
-    state.apply_action(Action::SelectTab(TabId::AppsUpgrades));
+    state.apply_action(Action::SelectTab(TabId::Apps));
     state.apply_action(Action::SelectToolsSubView(ToolsSubView::Orphans));
     state.apply_event(CoreEvent::OrphanedAppDataReady(vec![
         OrphanedAppEntry {

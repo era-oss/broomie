@@ -25,7 +25,7 @@ pub use runtime::{
 };
 pub(crate) use state::agent_node_or_descendant_matches;
 pub use state::{
-    APPS_UPGRADES_SUBVIEWS, ActiveTuiTask, AgentsSubView, AiModelListRow, AppSortBy, AppState,
+    APPS_SUBVIEWS, ActiveTuiTask, AgentsSubView, AiModelListRow, AppSortBy, AppState,
     AuditModeFilter, AuditOutcomeFilter, BasketPathStatus, BusyOp, CargoSweepOption,
     CleanerCategoryFilter, CleanerSubView, CleanupSortBy, CleanupSortOsTracesLabelExt, CloudSortBy,
     CommandPaletteState, CompletedTuiJobNotice, ConfirmAction, ConfirmModal,
@@ -33,14 +33,14 @@ pub use state::{
     DomainFilterMode, DomainSortBy, DupeListRow, ElevationModal, ElevationTarget, ExtensionFilter,
     FocusPane, GitHygieneRow, LARGE_FILE_THRESHOLDS_MB, LargeAgeFilter, LargeFileCategory,
     LargeSortBy, LogFilter, LogSessionFilter, LogsJobsOverlayTab, MediaDupeListRow, MonitorSubView,
-    OrphanConfidenceFilter, OrphanSortBy, PaletteCommand, ProcessSort, PromptAction, PromptModal,
-    RadarSubView, RecoverabilityFilter, RecoverySubView, RecoveryVirtualTreeRow,
-    RunningAppsBlockerModal, SETTINGS_COUNT, SYSTEM_SETTINGS_SUBVIEWS, SettingsGroup, SettingsRow,
-    SpaceLensViewMode, SshPermFixSummary, StatusBanner, StatusLevel, TabId, ToolsSubView,
-    TrashUndoBanner, TuiBottomJobSource, TuiBottomProgressView, TuiEffect, UiModelLabelExt,
-    UninstallLeftoverChoice, UninstallReviewState, UpgradeManagerFilter, clamp_index,
-    classify_cloud_provider, classify_dev_ecosystem, cleaner_category_rank, default_disk_root,
-    format_elapsed_compact, is_dev_package_manager, is_personal_remnant_path,
+    OPTIMIZE_SUBVIEWS, OrphanConfidenceFilter, OrphanSortBy, PaletteCommand, ProcessSort,
+    PromptAction, PromptModal, RadarSubView, RecoverabilityFilter, RecoverySubView,
+    RecoveryVirtualTreeRow, RunningAppsBlockerModal, SETTINGS_COUNT, SettingsGroup, SettingsRow,
+    SidebarGroup, SpaceLensViewMode, SshPermFixSummary, StatusBanner, StatusLevel, TabId,
+    ToolsSubView, TrashUndoBanner, TuiBottomJobSource, TuiBottomProgressView, TuiEffect,
+    UiModelLabelExt, UninstallLeftoverChoice, UninstallReviewState, UpgradeManagerFilter,
+    clamp_index, classify_cloud_provider, classify_dev_ecosystem, cleaner_category_rank,
+    default_disk_root, format_elapsed_compact, is_dev_package_manager, is_personal_remnant_path,
     is_user_cache_clean_item, media_category_from_label, sanitize_drive_image_stem,
     take_post_event_commands,
 };

@@ -6,10 +6,10 @@ use ratatui::layout::Position;
 use crate::action::Action;
 
 use crate::app::state::{
-    APPS_UPGRADES_SUBVIEWS, AgentsSubView, AppState, BusyOp, CleanerSubView, ConfirmAction,
+    APPS_SUBVIEWS, AgentsSubView, AppState, BusyOp, CleanerSubView, ConfirmAction,
     DASHBOARD_ACTIONS_COUNT, DevSubView, DiskSubView, FocusPane, LogFilter, LogsJobsOverlayTab,
-    MonitorSubView, RadarSubView, RecoverySubView, SYSTEM_SETTINGS_SUBVIEWS, SpaceLensViewMode,
-    TabId, ToolsSubView, TuiEffect, rect_contains, shift_index, shift_wrap,
+    MonitorSubView, OPTIMIZE_SUBVIEWS, RadarSubView, RecoverySubView, SpaceLensViewMode, TabId,
+    ToolsSubView, TuiEffect, rect_contains, shift_index, shift_wrap,
 };
 
 use super::ActionDispatch;
@@ -76,7 +76,7 @@ impl AppState {
                 self.inspector_scroll = 0;
                 self.inspector_max_scroll = None;
                 if self.focus_pane == FocusPane::Inspector
-                    && matches!(self.active_tab, TabId::Disk | TabId::Dupes)
+                    && self.active_tab == TabId::Disk
                     && self.disk_subview == DiskSubView::Duplicates
                     && self.broken_files.is_none()
                     && !self.is_scan_active(BusyOp::DiskBrokenFiles, Some("scan.broken_files"))
@@ -125,9 +125,7 @@ impl AppState {
             Action::MoveLeft => effects.extend(self.switch_subview(-1)),
             Action::MoveRight => effects.extend(self.switch_subview(1)),
             Action::GoBack => {
-                if matches!(self.active_tab, TabId::Disk | TabId::Dupes)
-                    && self.disk_subview == DiskSubView::Tree
-                {
+                if self.active_tab == TabId::Disk && self.disk_subview == DiskSubView::Tree {
                     self.pop_disk_breadcrumb_rehighlighting_child();
                 } else if self.active_tab == TabId::Recovery
                     && self.recovery_subview == RecoverySubView::Snapshots
@@ -299,6 +297,29 @@ impl AppState {
                         self.apply_action(Action::OpenJobsOverlay),
                     );
                 }
+                if rect_contains(self.brand_area, col, row) {
+                    self.switch_to_tab(TabId::About);
+                    self.record_nav_breadcrumb();
+                    effects.extend(self.effects_for_tab_entry());
+                    return ActionDispatch::HandledSkipUpdateFlush(effects);
+                }
+                if rect_contains(self.logs_rail_area, col, row) {
+                    return ActionDispatch::HandledSkipUpdateFlush(
+                        self.apply_action(Action::ToggleLogsJobsOverlay),
+                    );
+                }
+                if self.active_tab == TabId::Recovery
+                    && !self.is_power_mode()
+                    && rect_contains(self.recovery_unlock_power_area, col, row)
+                {
+                    effects.extend(
+                        self.apply_ui_mode_change(
+                            broomie_core::UiMode::Power,
+                            Some("Power Recovery"),
+                        ),
+                    );
+                    return ActionDispatch::HandledSkipUpdateFlush(effects);
+                }
                 if let Some((tab, _)) = self
                     .tab_bar_areas
                     .iter()
@@ -361,7 +382,7 @@ impl AppState {
                     } else {
                         self.disk_selected = 0;
                     }
-                } else if matches!(self.active_tab, TabId::Disk | TabId::Dupes)
+                } else if self.active_tab == TabId::Disk
                     && self.disk_subview == DiskSubView::Duplicates
                     && rect_contains(self.hygiene_body_area, col, row)
                 {
@@ -505,7 +526,7 @@ impl AppState {
                             self.set_selection_index(item_idx);
                         }
                     } else {
-                        if matches!(self.active_tab, TabId::Disk | TabId::Dupes)
+                        if self.active_tab == TabId::Disk
                             && self.disk_subview == DiskSubView::Duplicates
                         {
                             self.focus_pane = FocusPane::Master;
@@ -754,7 +775,7 @@ impl AppState {
                     self.dev_infra_selected = shift_index(self.dev_infra_selected, delta, len);
                 }
             },
-            TabId::Disk | TabId::Dupes => {
+            TabId::Disk => {
                 if self.disk_subview == DiskSubView::Duplicates && self.media_dupe_mode {
                     let len = self.flattened_media_dupe_rows().len();
                     self.media_cursor = shift_index(self.media_cursor, delta, len);
@@ -776,7 +797,7 @@ impl AppState {
                 }
             }
             TabId::Agents => {
-                if self.agents_catalog_open && self.agents_subview != AgentsSubView::JunkRadar {
+                if self.agents_catalog_open {
                     let len = self.filtered_agent_catalog().len();
                     self.agents_catalog_selected =
                         shift_index(self.agents_catalog_selected, delta, len);
@@ -817,14 +838,14 @@ impl AppState {
                             self.proposal_selected =
                                 shift_index(self.proposal_selected, delta, len);
                         }
-                        AgentsSubView::JunkRadar => {
-                            let len = self.radar_list_len();
-                            self.radar_selected = shift_index(self.radar_selected, delta, len);
-                        }
                     }
                 }
             }
-            TabId::AppsUpgrades | TabId::SystemSettings => match self.tools_subview {
+            TabId::JunkRadar => {
+                let len = self.radar_list_len();
+                self.radar_selected = shift_index(self.radar_selected, delta, len);
+            }
+            TabId::Apps | TabId::Optimize => match self.tools_subview {
                 ToolsSubView::Apps => {
                     let len = self.filtered_installed_apps().len();
                     let next = shift_index(self.tools_selected, delta, len);
@@ -852,10 +873,6 @@ impl AppState {
                     let len = self.filtered_privacy_permissions().len();
                     self.privacy_selected = shift_index(self.privacy_selected, delta, len);
                 }
-                ToolsSubView::Settings => {
-                    let len = self.visible_settings_rows().len();
-                    self.settings_selected = shift_index(self.settings_selected, delta, len);
-                }
                 ToolsSubView::Upgrades => {
                     let len = self.filtered_upgrade_items().len();
                     let next = shift_index(self.tools_selected, delta, len);
@@ -873,20 +890,14 @@ impl AppState {
                     let len = self.system_permissions.entries.len();
                     self.permissions_selected = shift_index(self.permissions_selected, delta, len);
                 }
-                ToolsSubView::Update => {
-                    if delta < 0 {
-                        self.inspector_scroll = self
-                            .inspector_scroll
-                            .saturating_sub(delta.unsigned_abs() as u16);
-                    } else {
-                        let next = self.inspector_scroll.saturating_add(delta as u16);
-                        self.inspector_scroll = match self.inspector_max_scroll {
-                            Some(max) => next.min(max),
-                            None => next,
-                        };
-                    }
-                }
             },
+            TabId::Settings => {
+                let len = self.visible_settings_rows().len();
+                self.settings_selected = shift_index(self.settings_selected, delta, len);
+            }
+            TabId::Update | TabId::About => {
+                self.scroll_inspector(delta);
+            }
             TabId::Monitor => match self.monitor_subview {
                 MonitorSubView::Overview => {
                     if self.monitor_app_groups_mode {
@@ -950,10 +961,6 @@ impl AppState {
                         }
                         _ => {}
                     }
-                }
-                MonitorSubView::JunkRadar => {
-                    let len = self.radar_list_len();
-                    self.radar_selected = shift_index(self.radar_selected, delta, len);
                 }
                 MonitorSubView::Sensors | MonitorSubView::Boot => {
                     self.scroll_inspector(delta);
@@ -1037,7 +1044,7 @@ impl AppState {
                 DevSubView::GitHygiene => self.dev_git_hygiene_list_state.offset(),
                 DevSubView::DevInfra => self.dev_infra_list_state.offset(),
             },
-            TabId::Disk | TabId::Dupes => match self.disk_subview {
+            TabId::Disk => match self.disk_subview {
                 DiskSubView::Tree => {
                     if self.disk_view_mode == SpaceLensViewMode::FlatFiles {
                         self.disk_flat_table_state.offset()
@@ -1069,7 +1076,6 @@ impl AppState {
                     }
                 }
                 MonitorSubView::Bandwidth => self.monitor_bandwidth_table_state.offset(),
-                MonitorSubView::JunkRadar => self.radar_scroll_offset(),
                 MonitorSubView::Sensors | MonitorSubView::Boot => 0,
                 MonitorSubView::NetworkIntel => {
                     let bucket_len = self
@@ -1112,24 +1118,24 @@ impl AppState {
                             }
                         }
                         AgentsSubView::Proposals => self.proposal_list_state.offset(),
-                        AgentsSubView::JunkRadar => self.radar_scroll_offset(),
                     }
                 }
             }
-            TabId::AppsUpgrades | TabId::SystemSettings => match self.tools_subview {
+            TabId::JunkRadar => self.radar_scroll_offset(),
+            TabId::Apps | TabId::Optimize => match self.tools_subview {
                 ToolsSubView::Apps => self.tools_apps_table_state.offset(),
                 ToolsSubView::Startup => self.tools_startup_table_state.offset(),
                 ToolsSubView::Optimize => self.tools_optimize_list_state.offset(),
                 ToolsSubView::Persistence => self.tools_persistence_table_state.offset(),
                 ToolsSubView::Secrets => self.tools_secrets_table_state.offset(),
                 ToolsSubView::Privacy => self.tools_privacy_table_state.offset(),
-                ToolsSubView::Settings => self.tools_settings_list_state.offset(),
                 ToolsSubView::Upgrades => self.tools_upgrades_table_state.offset(),
                 ToolsSubView::Orphans => self.tools_orphans_table_state.offset(),
                 ToolsSubView::Extensions => self.tools_extensions_table_state.offset(),
                 ToolsSubView::Permissions => self.tools_permissions_list_state.offset(),
-                ToolsSubView::Update => 0,
             },
+            TabId::Settings => self.tools_settings_list_state.offset(),
+            TabId::Update | TabId::About => 0,
             TabId::Dashboard => 0,
             TabId::Recovery => match self.recovery_subview {
                 RecoverySubView::DeepScan if !self.recovery_candidates.is_empty() => {
@@ -1173,6 +1179,7 @@ impl AppState {
                 let order = [
                     DiskSubView::Tree,
                     DiskSubView::LargeOld,
+                    DiskSubView::Duplicates,
                     DiskSubView::Basket,
                     DiskSubView::Insights,
                 ];
@@ -1197,9 +1204,21 @@ impl AppState {
                     effects.extend(self.effects_for_monitor_subview());
                 }
             }
-            TabId::AppsUpgrades => {
+            TabId::JunkRadar => {
+                let order = [
+                    RadarSubView::Writers,
+                    RadarSubView::Growth,
+                    RadarSubView::Audit,
+                    RadarSubView::Sentinel,
+                ];
+                if let Some(&sub) = order.get(idx) {
+                    self.radar_subview = sub;
+                    self.radar_selected = 0;
+                }
+            }
+            TabId::Apps => {
                 let mode = self.ui_mode();
-                let order: Vec<_> = APPS_UPGRADES_SUBVIEWS
+                let order: Vec<_> = APPS_SUBVIEWS
                     .iter()
                     .copied()
                     .filter(|s| s.visible_in(mode))
@@ -1210,16 +1229,16 @@ impl AppState {
                     effects.extend(self.effects_for_tools_subview());
                 }
             }
-            TabId::SystemSettings => {
+            TabId::Optimize => {
                 let mode = self.ui_mode();
-                let order: Vec<_> = SYSTEM_SETTINGS_SUBVIEWS
+                let order: Vec<_> = OPTIMIZE_SUBVIEWS
                     .iter()
                     .copied()
                     .filter(|s| s.visible_in(mode))
                     .collect();
                 if let Some(&sub) = order.get(idx) {
                     self.switch_tools_subview(sub);
-                    self.last_system_subview = sub;
+                    self.last_optimize_subview = sub;
                     effects.extend(self.effects_for_tools_subview());
                 }
             }
@@ -1320,7 +1339,7 @@ impl AppState {
                     }
                 }
             },
-            TabId::Disk | TabId::Dupes => {
+            TabId::Disk => {
                 if self.disk_subview == DiskSubView::Duplicates && self.media_dupe_mode {
                     let len = self.flattened_media_dupe_rows().len();
                     if len > 0 {
@@ -1397,16 +1416,10 @@ impl AppState {
                                 self.proposal_selected = index.min(len - 1);
                             }
                         }
-                        AgentsSubView::JunkRadar => {
-                            let len = self.radar_list_len();
-                            if len > 0 {
-                                self.radar_selected = index.min(len - 1);
-                            }
-                        }
                     }
                 }
             }
-            TabId::AppsUpgrades | TabId::SystemSettings => match self.tools_subview {
+            TabId::Apps | TabId::Optimize => match self.tools_subview {
                 ToolsSubView::Apps => {
                     let len = self.filtered_installed_apps().len();
                     if len > 0 {
@@ -1443,12 +1456,6 @@ impl AppState {
                         self.privacy_selected = index.min(len - 1);
                     }
                 }
-                ToolsSubView::Settings => {
-                    let len = self.visible_settings_rows().len();
-                    if len > 0 {
-                        self.settings_selected = index.min(len - 1);
-                    }
-                }
                 ToolsSubView::Upgrades => {
                     let len = self.filtered_upgrade_items().len();
                     if len > 0 {
@@ -1473,8 +1480,19 @@ impl AppState {
                         self.permissions_selected = index.min(len - 1);
                     }
                 }
-                ToolsSubView::Update => {}
             },
+            TabId::Settings => {
+                let len = self.visible_settings_rows().len();
+                if len > 0 {
+                    self.settings_selected = index.min(len - 1);
+                }
+            }
+            TabId::JunkRadar => {
+                let len = self.radar_list_len();
+                if len > 0 {
+                    self.radar_selected = index.min(len - 1);
+                }
+            }
             TabId::Monitor => match self.monitor_subview {
                 MonitorSubView::Overview => {
                     if self.monitor_app_groups_mode {
@@ -1493,12 +1511,6 @@ impl AppState {
                     let len = self.filtered_bandwidth_processes().len();
                     if len > 0 {
                         self.bandwidth_selected = index.min(len - 1);
-                    }
-                }
-                MonitorSubView::JunkRadar => {
-                    let len = self.radar_list_len();
-                    if len > 0 {
-                        self.radar_selected = index.min(len - 1);
                     }
                 }
                 MonitorSubView::NetworkIntel => {
@@ -1656,6 +1668,7 @@ impl AppState {
                 let order = [
                     DiskSubView::Tree,
                     DiskSubView::LargeOld,
+                    DiskSubView::Duplicates,
                     DiskSubView::Basket,
                     DiskSubView::Insights,
                 ];
@@ -1677,9 +1690,23 @@ impl AppState {
                 self.monitor_subview = order[shift_wrap(idx, dir, order.len())];
                 effects.extend(self.effects_for_monitor_subview());
             }
-            TabId::AppsUpgrades => {
+            TabId::JunkRadar => {
+                let order = [
+                    RadarSubView::Writers,
+                    RadarSubView::Growth,
+                    RadarSubView::Audit,
+                    RadarSubView::Sentinel,
+                ];
+                let idx = order
+                    .iter()
+                    .position(|&v| v == self.radar_subview)
+                    .unwrap_or(0);
+                self.radar_subview = order[shift_wrap(idx, dir, order.len())];
+                self.radar_selected = 0;
+            }
+            TabId::Apps => {
                 let mode = self.ui_mode();
-                let order: Vec<_> = APPS_UPGRADES_SUBVIEWS
+                let order: Vec<_> = APPS_SUBVIEWS
                     .iter()
                     .copied()
                     .filter(|s| s.visible_in(mode))
@@ -1693,9 +1720,9 @@ impl AppState {
                 self.last_apps_subview = next;
                 effects.extend(self.effects_for_tools_subview());
             }
-            TabId::SystemSettings => {
+            TabId::Optimize => {
                 let mode = self.ui_mode();
-                let order: Vec<_> = SYSTEM_SETTINGS_SUBVIEWS
+                let order: Vec<_> = OPTIMIZE_SUBVIEWS
                     .iter()
                     .copied()
                     .filter(|s| s.visible_in(mode))
@@ -1706,7 +1733,7 @@ impl AppState {
                     .unwrap_or(0);
                 let next = order[shift_wrap(idx, dir, order.len())];
                 self.switch_tools_subview(next);
-                self.last_system_subview = next;
+                self.last_optimize_subview = next;
                 effects.extend(self.effects_for_tools_subview());
             }
             TabId::Agents => match self.agents_subview {
@@ -1721,20 +1748,6 @@ impl AppState {
                         }
                         self.mark_dirty_and_clamp_selections();
                     }
-                }
-                AgentsSubView::JunkRadar => {
-                    let order = [
-                        RadarSubView::Writers,
-                        RadarSubView::Growth,
-                        RadarSubView::Audit,
-                        RadarSubView::Sentinel,
-                    ];
-                    let idx = order
-                        .iter()
-                        .position(|&v| v == self.radar_subview)
-                        .unwrap_or(0);
-                    self.radar_subview = order[shift_wrap(idx, dir, order.len())];
-                    self.radar_selected = 0;
                 }
                 other => {
                     let order = AgentsSubView::visible_list(self.ui_mode());
@@ -1762,14 +1775,6 @@ impl AppState {
         self.active_tab = tab;
         let mode = self.ui_mode();
         match tab {
-            TabId::Disk => {
-                if self.disk_subview == DiskSubView::Duplicates {
-                    self.disk_subview = DiskSubView::Tree;
-                }
-            }
-            TabId::Dupes => {
-                self.disk_subview = DiskSubView::Duplicates;
-            }
             TabId::DevCaches if !self.dev_subview.visible_in(mode) => {
                 self.dev_subview = DevSubView::Caches;
             }
@@ -1782,8 +1787,8 @@ impl AppState {
             TabId::Recovery if !self.recovery_subview.visible_in(mode) => {
                 self.recovery_subview = RecoverySubView::TrashUndo;
             }
-            TabId::AppsUpgrades
-                if !APPS_UPGRADES_SUBVIEWS.contains(&self.tools_subview)
+            TabId::Apps
+                if !APPS_SUBVIEWS.contains(&self.tools_subview)
                     || !self.tools_subview.visible_in(mode) =>
             {
                 let target = if self.last_apps_subview.visible_in(mode) {
@@ -1793,14 +1798,14 @@ impl AppState {
                 };
                 self.switch_tools_subview(target);
             }
-            TabId::SystemSettings
-                if !SYSTEM_SETTINGS_SUBVIEWS.contains(&self.tools_subview)
+            TabId::Optimize
+                if !OPTIMIZE_SUBVIEWS.contains(&self.tools_subview)
                     || !self.tools_subview.visible_in(mode) =>
             {
-                let target = if self.last_system_subview.visible_in(mode) {
-                    self.last_system_subview
+                let target = if self.last_optimize_subview.visible_in(mode) {
+                    self.last_optimize_subview
                 } else {
-                    ToolsSubView::Update
+                    ToolsSubView::Optimize
                 };
                 self.switch_tools_subview(target);
             }
@@ -1810,5 +1815,13 @@ impl AppState {
         self.inspector_scroll = 0;
         self.inspector_max_scroll = None;
         self.clamp_selections();
+    }
+
+    pub(super) fn switch_to_disk_tree_for_analysis(&mut self) {
+        self.switch_to_tab(TabId::Disk);
+        if self.disk_subview == DiskSubView::Duplicates {
+            self.disk_subview = DiskSubView::Tree;
+            self.clamp_selections();
+        }
     }
 }

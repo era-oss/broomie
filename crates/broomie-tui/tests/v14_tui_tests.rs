@@ -924,7 +924,7 @@ fn tui02_tui05_tui06_mouse_routing_dry_run_sync_and_windowing() {
     state.apply_action(Action::Cancel);
 
     // TUI-06: UninstallReview scrolls to focused leftover item
-    state.apply_action(Action::SelectTab(TabId::AppsUpgrades));
+    state.apply_action(Action::SelectTab(TabId::Apps));
     let app = InstalledApp {
         name: "ScrollApp".to_string(),
         identifier: "com.test.scroll".to_string(),

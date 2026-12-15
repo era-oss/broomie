@@ -208,10 +208,8 @@ impl AppState {
                                 .iter()
                                 .all(|o| o.item_id.starts_with("app.official_uninstaller:"));
                         let is_apps_batch = !only_official_guidance
-                            && ((matches!(
-                                self.active_tab,
-                                TabId::AppsUpgrades | TabId::SystemSettings
-                            ) && self.tools_subview == ToolsSubView::Apps)
+                            && ((self.active_tab == TabId::Apps
+                                && self.tools_subview == ToolsSubView::Apps)
                                 || summary.outcomes.iter().any(|o| {
                                     (o.item_id.starts_with("app.")
                                         && !o.item_id.starts_with("app.official_uninstaller:"))
@@ -667,10 +665,8 @@ impl AppState {
                                 .iter()
                                 .all(|o| o.item_id.starts_with("app.official_uninstaller:"));
                         let is_apps_batch = !only_official_guidance
-                            && ((matches!(
-                                self.active_tab,
-                                TabId::AppsUpgrades | TabId::SystemSettings
-                            ) && self.tools_subview == ToolsSubView::Apps)
+                            && ((self.active_tab == TabId::Apps
+                                && self.tools_subview == ToolsSubView::Apps)
                                 || summary.outcomes.iter().any(|o| {
                                     (o.item_id.starts_with("app.")
                                         && !o.item_id.starts_with("app.official_uninstaller:"))

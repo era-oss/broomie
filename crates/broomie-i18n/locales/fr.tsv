@@ -2368,7 +2368,6 @@ tab.disk	Disque
 tab.monitor	Moniteur
 tab.agents	Agents
 tab.junk_radar	Radar Junk
-tab.tools	Outils
 tab.recovery	Récupération
 tab.logs	Journaux
 tab.update	Mise à jour
@@ -2452,21 +2451,21 @@ palette.radar_timer_install	Installer le minuteur d'arrière-plan Junk Radar
 palette.radar_timer_uninstall	Désinstaller le minuteur d'arrière-plan Junk Radar
 palette.config_save	Enregistrer la configuration
 palette.ui_theme	Changer de thème de couleurs
-palette.ui_lang	Changer de langue (EN / VI)
+palette.ui_lang	Changer de langue
 palette.ui_icons	Changer le jeu d'icônes (NerdFont / Unicode / ASCII)
 palette.ui_focus	Basculer le focus Liste / Inspecteur
 palette.ui_help	Afficher/masquer l'aide
 palette.sentinel_toggle	Activer/désactiver l'observateur Sentinel (Opt-In)
 palette.autostart_toggle	Activer/désactiver le lancement au démarrage
 palette.cycle_theme	Changer de thème de couleurs
-palette.toggle_lang	Basculer la langue (EN / VI)
+palette.toggle_lang	Basculer la langue
 help.nav_cycle	  Tab / Shift+Tab  Onglet suivant / précédent
 help.nav_move	  j / k / Haut/Bas Déplacer la sélection (ou défiler l'inspecteur)
 help.nav_subview	  h / l / G / D    Changer de sous-vue ou plier/déplier un nœud
 help.nav_focus	  w                Basculer le focus entre la liste et l'inspecteur
 help.nav_palette	  Ctrl+P           Ouvrir la palette de commandes
 help.nav_search	  /                Filtrer en ligne les éléments de la vue
-help.nav_prefs	  t / L / I / S    Thème / EN-VI / Icônes / Enregistrer config
+help.nav_prefs	  t / L / I / S    Thème / Langue / Icônes / Enregistrer config
 help.nav_help	  ?                Afficher/masquer l'aide
 help.nav_quit	  q / Ctrl+C       Quitter proprement (restaure le terminal)
 help.sec_ops	Nettoyage, élévation, moniteur, radar et agents
@@ -2520,8 +2519,7 @@ help.tab_dashboard	  j/k / Enter / s  Sélectionner action rapide / Exécuter / 
 help.tab_monitor	  o / j/k / r / /  Trier (CPU/RAM/PID) / Défiler / Actualiser / Filtrer  [w] Mat/Rés (<100w)
 help.tab_agents	  x/X/z/R  Arrêt doux/Arbre/Parent/Orphelins  [h/l] Plier  [w] Inspecteur
 help.tab_radar	  n / i / u / h/l  Instantané / Minuteur On / Minuteur Off / Sous-vue  [w] Détail
-help.tab_tools	  h/l / Enter / W / S  Sous-vue / Exécuter / Sentinel / Enreg. config  [w] Inspecteur
-help.tab_update	  Enter / u / r / y  Appliquer MàJ / Actualiser (cache 12 h) / Copier URL
+help.tab_update	  Enter/u / r / c / A / X  Appliquer / Actualiser / Canal / Auto / Réinitialiser  [y] URL
 status.ready	Prêt
 status.scanning	Analyse en cours...
 status.cleaning	Nettoyage en cours...
@@ -2720,13 +2718,7 @@ ui_mode.toast_auto_promoted_detail	Basculé en mode Expert pour ouvrir {target}.
 ui_mode.settings_summary_standard	Portée active : Nettoyage essentiel · Space Lens (Treemap & Sunburst) · Corbeille/Coffre/Instantanés · Santé système
 ui_mode.settings_summary_power	Déverrouillé en Expert : +2 onglets Paramètres (Jeux de données, Assistant système) · +3 onglets forensiques Récupération · Broyage et effacement espace libre · Miller/À plat/Hooks/Btrfs · Locksmith/ECMP/Prometheus · ProBalance et Enregistreur de vol
 ui_mode.power_workbench_title	Atelier Expert
-tab.dupes	Doublons
-tab.short.dupes	Doublons
 tab.short.recovery	Récup.
-tab.apps_upgrades	Apps et MàJ
-tab.short.apps_upgrades	Applications
-tab.system_settings	Système et réglages
-tab.short.system_settings	Système
 tab.logs_jobs	Journaux et tâches
 tab.short.logs_jobs	Journaux
 overlay.logs_jobs.title	Journaux d'erreurs et tâches d'arrière-plan ([L] / F9)
@@ -5280,7 +5272,6 @@ tools.settings	Paramètres et préférences
 tools.sub_apps	Apps et résidus
 tools.sub_startup	Démarrage
 tools.sub_optimize	Optimiser
-tools.sub_settings	Paramètres
 tools.optimize_title	Optimisations système
 tools.optimize_inspector	Inspecteur d'optimisation
 tools.optimize_empty	Aucune analyse d'optimisation lancée pour l'instant. Appuyez sur [s] pour analyser.
@@ -5398,7 +5389,7 @@ update.fresh_badge	Vérifié en direct
 update.cooldown_notice	Déjà vérifié au cours des 12 dernières heures — affichage du résultat en cache. Cliquez sur Vérifier les mises à jour pour interroger en direct.
 update.release_notes	Notes de version
 update.sha256_verified_note	Vérifié par somme de contrôle SHA-256, installation atomique avec rétablissement automatique en cas d'échec, puis relance.
-update.open_tab_hint	Appuyez sur [0] pour Mise à jour
+update.open_tab_hint	Ouvrir Mise à jour via barre latérale ou [Ctrl+P]
 update.apply_confirm_title	Mettre à jour Broomie
 update.force_confirm_title	Confirmer la mise à jour forcée
 update.apply_btn	Mettre à jour
@@ -5695,7 +5686,7 @@ logs.cat.daemon	Démon
 logs.cat.elevation	Élévation
 logs.cat.security	Sécurité
 tui.palette.open_logs_jobs	Ouvrir Journaux et tâches ([L])
-tui.hud.en	EN
+tui.hud.en	FR
 tui.hud.quit	Quitter
 tui.hud.copy_all	Tout copier
 tui.modal.system_app_protected_guard	PROTECTION APP SYSTÈME ACTIVE
@@ -6017,14 +6008,6 @@ tui.monitor.bandwidth	Bande pass.
 tui.monitor.sensors	Capteurs
 tui.recovery.deep_scan	Analyse appr.
 tui.recovery.imaging	Imagerie
-tui.recovery.ladder	Échelle : 
-tui.recovery.safety	 Sécurité : 
-tui.recovery.1_trash	1 Corbeille
-tui.recovery.2_vault	2 Coffre
-tui.recovery.3_snap	3 Inst.
-tui.recovery.4_scan	4 Analyse
-tui.recovery.3_snapshots	3 Instantanés
-tui.recovery.4_deep_scan	4 Analyse appr.
 tui.recovery.restore_dest	Dest. restauration : 
 tui.recovery.provider	Fournisseur : 
 tui.recovery.root	Racine : 
@@ -6147,7 +6130,6 @@ tui.agents.mcp_summary_crit_high	Crit :{crit} Élevé :{high}
 tui.agents.mcp_summary_rest	 · Moy :{med} Faible :{low} · {servers} serveurs · {skills} comp.
 tui.ui_mode.badge_std	STD
 tui.ui_mode.badge_pwr	EXP
-tui.recovery.unlock_power_hint	Appuyez sur [F8] pour le Mode Expert afin de débloquer Analyse approfondie, Imagerie et Quarantaine.
 tui.recovery.virtual_tree_badge	[v] Arbre
 tui.recovery.flat_list_badge	[v] Liste
 tui.update.restart_pill	✓ Redémarrer v{ver}
@@ -6197,7 +6179,7 @@ tui_m.help_jobs_overlay	  [j/k] Naviguer tâches  [x] Annuler tâche  [X] Arrêt
 tui_m.help_tab_disk	  [Enter/Bksp] Explorer  [a/B/X] Panier prép/nett/vider  [b/c] Barres/Couleur  [h/l] Sous-vue (Arbre/Volum./Panier/Indices)
 tui_m.help_tab_dupes	  [m] Média/Exact  [Espace/c] Sélect/Corbeille  [f/H] Reflink/Lien dur  [w] Hygiène corrompus et extensions
 tui_m.help_tab_recovery	  [ / ] Sous-vue  [u] Annulation 1 clic  [E] Vider Corbeille  [Espace/c] Sélect/Exporter  [s/m/p] Analyse/Mode/Aperçu
-tui_m.help_nav_tabs	  1 - 9, 0 / R      Basculer entre 10 onglets (L/F9 : Journaux et tâches / Tâches actives)
+tui_m.help_nav_tabs	  1 - 9, 0 / , / R  Basculer entre 13 onglets en 5 groupes (L/F9 : Journaux et tâches)
 tui_m.help_ops_logs_jobs	  Journaux/Tâches  [L/F9] Panneau (F9->Tâches si actives)  [Tab] Journaux/Tâches  [f/o] Filtrer  [y/Y] Rapport/Tout  [e] Enreg.  [x] Effacer/Annuler  [d] Toasts
 tui_m.overlay_footer_logs	 [Tab] Journaux/Tâches  [f/o] Filtrer  [y/Y] Copier  [e] Enreg.  [x] Effacer  [Esc/L] Fermer 
 tui_m.overlay_footer_jobs	 [Tab] Journaux/Tâches  [j/k] Naviguer  [x] Annuler tâche  [X] Arrêter démon  [r] Actualiser  [Esc/L] Fermer 
@@ -6323,7 +6305,6 @@ tui_m.subview_usage_cost	Utilisation et coûts
 tui_m.subview_mcp_security	Sécurité MCP
 tui_m.subview_flight_recorder	Enregistreur de vol
 tui_m.subview_proposals	Propositions
-tui_m.subview_junk_radar	Radar Junk
 tui_m.subview_overview	Vue d'ensemble
 tui_m.subview_bandwidth	Bande pass.
 tui_m.subview_sensors	Capteurs
@@ -6334,7 +6315,6 @@ tui_m.subview_optimize	Optimiser
 tui_m.subview_persistence	Persistance
 tui_m.subview_secrets	Secrets
 tui_m.subview_privacy	Confidentialité
-tui_m.subview_upgrades	Mises à niveau
 tui_m.subview_orphans	Orphelins
 tui_m.subview_extensions	Extensions
 tui_m.subview_permissions	Permissions
@@ -6493,8 +6473,6 @@ tui_m.pkg_lens_root_summary	  {root} ({mgr} · {files})
 tui_m.disk_cloud_lbl	Cloud
 tui_m.rec_sub_snapshots	Instantanés
 tui_m.rec_sel_prefix	{count} sél · 
-tui_m.rec_ladder_1_trash	1 Corbeille
-tui_m.rec_ladder_2_vault	2 Coffre
 tui_m.rec_empty_trash_btn_empty	[E] {empty} (Vide)
 tui_m.rec_ddrescue_alloc_fill	{lbl} : {thermal} · AllocUniq : {alloc} · Rempl : `{fill}`
 tui_m.rec_ddrescue_stats	+Sauvés : {rescued} / {total}  ·  -Défectueux : {bad}  ·  *Élagage : {trim}  ·  /Grattage : {scrape}  ·  ?Non essayés : {untried}
@@ -6704,3 +6682,17 @@ about.repo_copied	URL du dépôt copiée
 update.prefs_and_verify	Paramètres de mise à jour et vérification
 recovery.unlock_power_btn	Déverrouiller la récupération Expert
 gui.tools_menu	Outils
+tab.short.apps	Apps
+tab.short.optimize	Opt
+tab.short.settings	Param
+tab.short.update	MàJ
+tab.short.about	Info
+palette.tab_apps	Aller à Apps & Désinstalleur
+palette.tab_optimize	Aller à Optimiser & Confidentialité
+palette.tab_recovery	Aller à Récupération
+palette.tab_settings	Aller à Paramètres
+palette.tab_about	Aller à À propos
+help.tab_apps	  h/l / Entrée / x/u  Sous-vue / Exécuter / Désinstaller / Restes  [w] Inspecteur
+help.tab_optimize	  h/l / Entrée / D  Sous-vue / Exécuter / Simulation  [Tab] Mode  [w] Inspecteur
+help.tab_settings	  Entrée / Espace / S / h/l  Modifier / Enregistrer / Déplier groupe  [w] Inspecteur
+help.tab_about	  y / u / ?        Copier infos système / Vérifier mises à jour / Raccourcis

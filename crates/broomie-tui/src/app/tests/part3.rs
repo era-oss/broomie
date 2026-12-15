@@ -94,7 +94,7 @@ fn tui03_tui04_keybindings_and_footer_hints_match_actions() {
     );
 
     // Apps -> Q/C/z/Z & ClearBatchUninstallQueue
-    state.active_tab = TabId::AppsUpgrades;
+    state.active_tab = TabId::Apps;
     state.tools_subview = ToolsSubView::Apps;
     assert_eq!(
         map_key_event(
@@ -922,7 +922,7 @@ fn fix_tui_review_p2_bundle_verify_update_card_wsl_and_mode_gating() {
         mock.profile(),
         mock.config(),
         mock.paths(),
-        Some(TabId::SystemSettings),
+        Some(TabId::Settings),
     );
 
     // P2 #5: VerifyMachineBundlePath stores real user-submitted path in last_bundle_verify.
@@ -987,8 +987,7 @@ fn fix_tui_review_p2_bundle_verify_update_card_wsl_and_mode_gating() {
         method: UpdateMethod::ExternalPackageManager,
         ..UpdateApplyResult::default()
     });
-    state.active_tab = TabId::SystemSettings;
-    state.tools_subview = ToolsSubView::Update;
+    state.active_tab = TabId::Update;
     let upd_out = render_text(&mut state);
     assert!(
         upd_out.contains("broomie-gui-v0.15.0-aarch64-apple-darwin.dmg"),

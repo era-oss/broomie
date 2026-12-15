@@ -9,12 +9,15 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
 
+use crate::action::Action;
 use crate::app::{AppState, FocusPane};
-use crate::components::widgets::{format_install_packaging_label, glyphs, wrapped_line_count};
+use crate::components::widgets::{
+    display_width, format_install_packaging_label, glyphs, wrapped_line_count,
+};
 use crate::i18n::{format_datetime, tr, tr_fmt};
 
-/// Renders `[0] Update`: version banner with 12h cache status, packaging & SHA-256 card,
-/// and scrollable Release Notes box.
+/// Renders `[Update]`: version banner with 12h cache status, auto-check / skip prefs,
+/// packaging & SHA-256 card, and scrollable Release Notes box.
 pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     if area.width < 4 || area.height < 4 {
         state.list_body_area = Rect::default();
@@ -23,17 +26,19 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     state.list_body_area = Rect::default();
 
     let has_bg = !state.active_background_work_for_update().is_empty();
-    let banner_lines = build_version_banner_lines(state);
+    let (banner_lines, action_pills) = build_version_banner_content(state);
     let inner_w = area.width.saturating_sub(2);
-    let wrapped_inner_h = wrapped_line_count(&banner_lines, inner_w).min(u16::MAX as usize) as u16;
+    let pill_rows = count_pill_rows(&action_pills, inner_w).max(1);
+    let wrapped_inner_h = (wrapped_line_count(&banner_lines, inner_w) + pill_rows as usize)
+        .min(u16::MAX as usize) as u16;
     let min_banner_h = if area.height >= 22 {
-        if has_bg { 8 } else { 7 }
+        if has_bg { 9 } else { 8 }
     } else if has_bg {
         7
     } else {
         6
     };
-    let max_banner_h = area.height.saturating_sub(7).max(area.height / 2);
+    let max_banner_h = area.height.saturating_sub(5).max(area.height / 2);
     let banner_h = wrapped_inner_h
         .saturating_add(2)
         .max(min_banner_h)
@@ -44,7 +49,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         .constraints([Constraint::Length(banner_h), Constraint::Min(4)])
         .split(area);
 
-    render_version_banner(frame, rows[0], state, banner_lines);
+    render_version_banner(frame, rows[0], state, banner_lines, action_pills);
 
     if state.last_layout_tier.shows_inspector() && rows[1].width >= 80 {
         let cols = Layout::default()
@@ -95,7 +100,9 @@ fn format_next_check_duration(
     }
 }
 
-fn build_version_banner_lines(state: &AppState) -> Vec<Line<'static>> {
+fn build_version_banner_content(
+    state: &AppState,
+) -> (Vec<Line<'static>>, Vec<(String, Style, Action)>) {
     let palette = state.palette();
     let g = glyphs(state.icon_set);
     let lang = state.language;
@@ -225,77 +232,105 @@ fn build_version_banner_lines(state: &AppState) -> Vec<Line<'static>> {
     let bg_work = state.active_background_work_for_update();
     let has_bg = !bg_work.is_empty();
 
-    let mut action_spans = Vec::new();
+    let mut action_pills: Vec<(String, Style, Action)> = Vec::new();
     if update_available {
         if let Some((mgr, _, _)) = state.update_install_target.external_manager_info() {
-            action_spans.push(Span::styled(
+            action_pills.push((
                 format!(
                     " [u] {} ({mgr}) ",
                     tr(lang, "update.external_pkg_cmd_label")
                 ),
                 palette.pill_accent_style(),
+                Action::ApplyUpdate,
             ));
-            action_spans.push(Span::raw("  "));
         } else {
-            action_spans.push(Span::styled(
+            action_pills.push((
                 format!(" [Enter/u] {} ", tr(lang, "update.apply_btn")),
                 palette.pill_accent_style(),
+                Action::ApplyUpdate,
             ));
-            action_spans.push(Span::raw("  "));
-            action_spans.push(Span::styled(
+            action_pills.push((
                 format!(" [F] {} ", tr(lang, "update.force_btn")),
                 if has_bg {
                     palette.pill_danger_style()
                 } else {
                     palette.pill_warning_style()
                 },
+                Action::ForceUpdate,
             ));
-            action_spans.push(Span::raw("  "));
         }
-        action_spans.push(Span::styled(
+        action_pills.push((
             format!(" [x] {} ", tr(lang, "update.skip_version_btn")),
             palette.pill_secondary_style(),
+            Action::SkipUpdateVersion,
         ));
-        action_spans.push(Span::raw("  "));
         if state
             .update_install_target
             .external_manager_info()
             .is_none()
         {
-            action_spans.push(Span::styled(
+            action_pills.push((
                 format!(" [R] {} ", tr(lang, "tui_m.update.update_and_restart")),
                 if has_bg {
                     palette.elevated_surface_style()
                 } else {
                     palette.pill_accent_style()
                 },
+                Action::UpdateAndRestart,
             ));
-            action_spans.push(Span::raw("  "));
         }
     } else if state.last_update_apply.is_some() {
-        action_spans.push(Span::styled(
+        action_pills.push((
             format!(" [R] {} ", tr(lang, "tui_m.update.restart_now")),
             palette.pill_accent_style(),
+            Action::UpdateAndRestart,
         ));
-        action_spans.push(Span::raw("  "));
     }
     let ch_lbl = match state.config.update_channel {
         broomie_core::UpdateChannel::Stable => tr(lang, "tui_m.update.channel_stable"),
         broomie_core::UpdateChannel::Beta => tr(lang, "tui_m.update.channel_beta"),
     };
-    action_spans.push(Span::styled(
+    action_pills.push((
         format!(" [c] {}: {ch_lbl} ", tr(lang, "tui_m.update.channel_label")),
         palette.elevated_surface_style(),
+        Action::CycleUpdateChannel,
     ));
-    action_spans.push(Span::raw("  "));
-    action_spans.push(Span::styled(
+    let auto_lbl = if state.config.auto_check_updates {
+        tr(lang, "tui.agents.on")
+    } else {
+        tr(lang, "tui.agents.off")
+    };
+    action_pills.push((
+        format!(
+            " [A] {}: {auto_lbl} ",
+            tr(lang, "settings.auto_check_updates")
+        ),
+        if state.config.auto_check_updates {
+            palette.pill_success_style()
+        } else {
+            palette.elevated_surface_style()
+        },
+        Action::ToggleAutoCheckUpdates,
+    ));
+    if let Some(skipped) = state.config.skipped_update_version.as_deref() {
+        action_pills.push((
+            format!(
+                " [X] {} (v{skipped}) ",
+                tr(lang, "settings.clear_skipped_version_btn")
+            ),
+            palette.pill_warning_style(),
+            Action::ResetSkippedUpdateVersion,
+        ));
+    }
+    action_pills.push((
         format!(" [r] {} ", tr(lang, "update.check_btn")),
         palette.elevated_surface_style(),
+        Action::TriggerScan,
     ));
-    action_spans.push(Span::raw("  "));
-    action_spans.push(Span::styled(
-        tr(lang, "tui.update.y_copy_release_url"),
+    action_pills.push((
+        tr(lang, "tui.update.y_copy_release_url").to_string(),
         palette.elevated_surface_style(),
+        Action::CopyReleaseUrl,
     ));
 
     let mut lines = vec![Line::from(line1_spans), line2, line3];
@@ -318,15 +353,39 @@ fn build_version_banner_lines(state: &AppState) -> Vec<Line<'static>> {
             Span::styled(bg_work.join(" · "), Style::default().fg(palette.warning)),
         ]));
     }
-    lines.push(Line::from(action_spans));
-    lines
+    (lines, action_pills)
+}
+
+fn pill_gap(max_w: u16) -> u16 {
+    if max_w > 78 { 2 } else { 1 }
+}
+
+fn count_pill_rows(pills: &[(String, Style, Action)], max_w: u16) -> u16 {
+    if pills.is_empty() || max_w == 0 {
+        return 0;
+    }
+    let gap_w = pill_gap(max_w);
+    let mut rows = 1u16;
+    let mut col = 0u16;
+    for (label, _, _) in pills {
+        let w = (display_width(label) as u16).min(max_w);
+        let gap = if col > 0 { gap_w } else { 0 };
+        if col > 0 && col + gap + w > max_w {
+            rows = rows.saturating_add(1);
+            col = w;
+        } else {
+            col = col.saturating_add(gap + w);
+        }
+    }
+    rows
 }
 
 fn render_version_banner(
     frame: &mut Frame<'_>,
     area: Rect,
-    state: &AppState,
+    state: &mut AppState,
     banner_lines: Vec<Line<'static>>,
+    action_pills: Vec<(String, Style, Action)>,
 ) {
     let palette = state.palette();
     let block = Block::default()
@@ -343,10 +402,63 @@ fn render_version_banner(
     if inner.width == 0 || inner.height == 0 {
         return;
     }
+    let needed_pill_rows =
+        count_pill_rows(&action_pills, inner.width).min(inner.height.saturating_sub(2));
+    let action_rows = if inner.height >= needed_pill_rows + 2 {
+        needed_pill_rows
+    } else if inner.height >= 2 {
+        1
+    } else {
+        0
+    };
+    let info_area = Rect::new(inner.x, inner.y, inner.width, inner.height - action_rows);
     frame.render_widget(
         Paragraph::new(banner_lines).wrap(Wrap { trim: false }),
-        inner,
+        info_area,
     );
+    if action_rows > 0 {
+        let gap_w = pill_gap(inner.width);
+        let gap_str = if gap_w == 2 { "  " } else { " " };
+        let mut row_idx = 0u16;
+        let mut row_spans: Vec<Span<'static>> = Vec::new();
+        let mut cursor_x = inner.x;
+        let max_x = inner.right();
+        let base_y = inner.bottom().saturating_sub(action_rows);
+        for (label, style, action) in action_pills {
+            let w = display_width(&label) as u16;
+            let gap = if !row_spans.is_empty() { gap_w } else { 0 };
+            if !row_spans.is_empty() && cursor_x + gap + w > max_x {
+                frame.render_widget(
+                    Paragraph::new(Line::from(std::mem::take(&mut row_spans))),
+                    Rect::new(inner.x, base_y + row_idx, inner.width, 1),
+                );
+                row_idx = row_idx.saturating_add(1);
+                if row_idx >= action_rows {
+                    break;
+                }
+                cursor_x = inner.x;
+            }
+            if !row_spans.is_empty() {
+                row_spans.push(Span::raw(gap_str));
+                cursor_x += gap_w;
+            }
+            let visible_w = w.min(max_x.saturating_sub(cursor_x));
+            if visible_w == 0 {
+                continue;
+            }
+            state
+                .view_action_areas
+                .push((action, Rect::new(cursor_x, base_y + row_idx, visible_w, 1)));
+            cursor_x = cursor_x.saturating_add(visible_w);
+            row_spans.push(Span::styled(label, style));
+        }
+        if !row_spans.is_empty() && row_idx < action_rows {
+            frame.render_widget(
+                Paragraph::new(Line::from(row_spans)),
+                Rect::new(inner.x, base_y + row_idx, inner.width, 1),
+            );
+        }
+    }
 }
 
 fn cached_current_exe() -> &'static PathBuf {
@@ -359,7 +471,7 @@ fn render_packaging_card(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let g = glyphs(state.icon_set);
     let lang = state.language;
 
-    let card_title = tr(lang, "tui.update.packaging_sha_256_verification");
+    let card_title = tr(lang, "update.prefs_and_verify");
 
     let block = Block::default()
         .borders(Borders::ALL)
@@ -402,6 +514,12 @@ fn render_packaging_card(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     );
 
     let mut lines = vec![
+        Line::from(Span::styled(
+            tr(lang, "tui.update.packaging_sha_256_verification").trim(),
+            Style::default()
+                .fg(palette.accent_secondary)
+                .add_modifier(Modifier::BOLD),
+        )),
         Line::from(vec![
             Span::styled(format!("{pkg_lbl}: "), palette.muted_style()),
             Span::styled(packaging_label, Style::default().fg(palette.fg)),

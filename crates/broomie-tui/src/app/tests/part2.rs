@@ -125,8 +125,7 @@ fn pass1_vi_prompts_and_mini_hud_hints_match_bindings() {
     // Vietnamese Settings prompt and Recovery prompt localization
     state.language = Language::Vi;
     state.config.ui_mode = broomie_core::UiMode::Power;
-    state.active_tab = TabId::SystemSettings;
-    state.tools_subview = ToolsSubView::Settings;
+    state.active_tab = TabId::Settings;
     state.expand_and_select_setting(15);
     state.apply_action(Action::EnterItem);
     let modal = state.prompt_modal.take().expect("vault quota prompt");
@@ -582,9 +581,8 @@ async fn daemon_busy_tagged_core_error_redirects_without_clobbering_banner_or_do
         backend.profile(),
         backend.config(),
         backend.paths(),
-        Some(TabId::SystemSettings),
+        Some(TabId::Update),
     );
-    state.tools_subview = ToolsSubView::Update;
     let cancel = CancellationToken::new();
     let mut tracker = TaskTracker::new(cancel);
     let (tx, _rx) = mpsc::channel(8);
@@ -700,10 +698,9 @@ async fn prepare_force_update_backend_stops_daemon_before_detaching_to_local() {
         backend.profile(),
         backend.config(),
         backend.paths(),
-        Some(TabId::SystemSettings),
+        Some(TabId::Update),
     )
     .with_runtime_info(backend.runtime_info());
-    state.tools_subview = ToolsSubView::Update;
     assert!(matches!(
         state.runtime_info.mode,
         BackendMode::Daemon { .. }
@@ -890,7 +887,7 @@ fn dev_cache_sweep_profile_schedule_cadence_and_palette_actions() {
     assert_eq!(profiles.len(), 4);
     assert_eq!(profiles[3].name, "dev-cache-sweep");
 
-    state.apply_action(Action::SelectTab(TabId::SystemSettings));
+    state.apply_action(Action::SelectTab(TabId::Optimize));
     state.tools_subview = ToolsSubView::Optimize;
 
     // Cycle to dev-cache-sweep (index 3)
@@ -917,7 +914,7 @@ fn dev_cache_sweep_profile_schedule_cadence_and_palette_actions() {
     // Palette command selects dev-cache-sweep and enables schedule
     state.apply_action(Action::SelectTab(TabId::Dashboard));
     let toggle_eff = state.apply_action(Action::ToggleDevCacheSweepSchedule);
-    assert_eq!(state.active_tab, TabId::SystemSettings);
+    assert_eq!(state.active_tab, TabId::Optimize);
     assert_eq!(state.tools_subview, ToolsSubView::Optimize);
     assert_eq!(state.hygiene_profile_selected, 3);
     assert!(toggle_eff.iter().any(|e| matches!(
@@ -1563,9 +1560,8 @@ async fn tui_settings_auto_check_updates_and_skipped_version_controls() {
         backend.profile(),
         backend.config(),
         backend.paths(),
-        Some(TabId::SystemSettings),
+        Some(TabId::Settings),
     );
-    state.tools_subview = ToolsSubView::Settings;
     assert_eq!(SETTINGS_COUNT, 48);
     assert!(state.config.auto_check_updates);
     assert_eq!(state.config.skipped_update_version, None);

@@ -613,7 +613,6 @@ impl AppState {
                 effects
             }
             AgentsSubView::Proposals => Vec::new(),
-            AgentsSubView::JunkRadar => self.trigger_junk_radar_scan(None, false),
         }
     }
 

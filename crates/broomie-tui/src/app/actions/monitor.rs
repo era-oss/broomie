@@ -7,7 +7,7 @@ use crate::i18n::{tr, tr_fmt, tr_plural_fmt};
 
 use crate::app::state::{
     AppState, BusyOp, ConfirmAction, ConfirmModal, FocusPane, MonitorSubView, ProcessSort,
-    PromptAction, PromptModal, StatusLevel, TabId, TuiEffect, clamp_index,
+    PromptAction, PromptModal, StatusLevel, TabId, ToolsSubView, TuiEffect, clamp_index,
 };
 
 use super::ActionDispatch;
@@ -235,7 +235,8 @@ impl AppState {
                             },
                         });
                     }
-                } else if matches!(self.active_tab, TabId::AppsUpgrades | TabId::SystemSettings)
+                } else if self.active_tab == TabId::Apps
+                    && self.tools_subview == ToolsSubView::Apps
                     && let Some(app) = self.selected_installed_app().cloned()
                 {
                     let needle = app.name.to_ascii_lowercase();
@@ -588,7 +589,6 @@ impl AppState {
                     TuiEffect::DispatchCore(CoreCommand::ListAppSleepStates),
                 ]
             }
-            MonitorSubView::JunkRadar => self.trigger_junk_radar_scan(None, false),
             _ => Vec::new(),
         }
     }

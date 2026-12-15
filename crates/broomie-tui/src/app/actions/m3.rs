@@ -129,6 +129,53 @@ impl AppState {
                     current_version: Some(env!("CARGO_PKG_VERSION").to_string()),
                 }));
             }
+            Action::ToggleAutoCheckUpdates => {
+                self.config.auto_check_updates = !self.config.auto_check_updates;
+                self.config_dirty = true;
+                let state_lbl = if self.config.auto_check_updates {
+                    tr(self.language, "tui.agents.on")
+                } else {
+                    tr(self.language, "tui.agents.off")
+                };
+                self.set_banner(
+                    StatusLevel::Info,
+                    format!(
+                        "{}: {state_lbl}",
+                        tr(self.language, "settings.auto_check_updates")
+                    ),
+                );
+                effects.push(TuiEffect::DispatchCore(CoreCommand::SaveConfig(
+                    self.config.clone(),
+                )));
+            }
+            Action::ResetSkippedUpdateVersion => {
+                if self.config.skipped_update_version.take().is_some() {
+                    self.config_dirty = true;
+                    self.set_banner(
+                        StatusLevel::Info,
+                        format!(
+                            "{}: —",
+                            tr(self.language, "settings.skipped_update_version")
+                        ),
+                    );
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::SaveConfig(
+                        self.config.clone(),
+                    )));
+                }
+            }
+            Action::CopySystemInfo => {
+                let info = crate::views::about::format_system_info_clipboard(self);
+                effects.push(TuiEffect::CopyClipboard(info));
+                self.set_banner_only(
+                    StatusLevel::Success,
+                    tr(self.language, "about.sysinfo_copied"),
+                );
+                self.push_toast(
+                    StatusLevel::Success,
+                    tr(self.language, "nav.section.about"),
+                    tr(self.language, "about.sysinfo_copied"),
+                );
+            }
             Action::CloseLlmOverlay => {
                 if self.llm_overlay_preset_picker {
                     self.llm_overlay_preset_picker = false;

@@ -17,7 +17,7 @@ pub enum ProcessSort {
     Pid,
 }
 
-/// Active subview within Tab `[7] Monitor`.
+/// Active subview within Tab `[8] Monitor`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MonitorSubView {
     #[default]
@@ -27,18 +27,16 @@ pub enum MonitorSubView {
     Boot,
     NetworkIntel,
     TriggersLocks,
-    JunkRadar,
 }
 
 impl MonitorSubView {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 6] = [
         Self::Overview,
         Self::Bandwidth,
         Self::Sensors,
         Self::Boot,
         Self::NetworkIntel,
         Self::TriggersLocks,
-        Self::JunkRadar,
     ];
 
     pub const fn visible_in(self, mode: UiMode) -> bool {
@@ -64,7 +62,6 @@ impl MonitorSubView {
             Self::Boot => tr(lang, "tui_m.subview_boot"),
             Self::NetworkIntel => tr(lang, "tui_m.subview_net_intel"),
             Self::TriggersLocks => tr(lang, "tui_m.subview_triggers_locks"),
-            Self::JunkRadar => tr(lang, "tui_m.subview_junk_radar"),
         }
     }
 }

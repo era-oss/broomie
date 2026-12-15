@@ -11,8 +11,8 @@ use ratatui::widgets::{Block, BorderType, Borders, ListItem, Paragraph, Wrap};
 
 use crate::app::{AppState, FocusPane, RecoverySubView};
 use crate::components::widgets::{
-    checkbox_span_with, compute_viewport_window, format_bytes_for, glyphs,
-    render_inline_search_bar, render_subview_strip, render_windowed_list, truncate_display,
+    checkbox_span_with, compute_viewport_window, display_width, format_bytes_for, glyphs,
+    render_inline_search_bar, render_subview_strip, render_windowed_list,
 };
 use crate::i18n::{format_datetime_secs, tr, tr_fmt, tr_plural_args};
 use crate::theme::ThemePalette;
@@ -188,52 +188,68 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     };
 
     let mut subview_areas = std::mem::take(&mut state.subview_bar_areas);
-    let (ladder_area, power_hint_area, body_area) = if rows[1].height >= 5 {
-        if !state.is_power_mode() && rows[1].height >= 8 {
-            let split = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Length(1),
-                    Constraint::Length(1),
-                    Constraint::Min(3),
-                ])
-                .split(rows[1]);
-            (Some(split[0]), Some(split[1]), split[2])
-        } else {
-            let split = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([Constraint::Length(1), Constraint::Min(3)])
-                .split(rows[1]);
-            (Some(split[0]), None, split[1])
+    let body_area = rows[1];
+    state.recovery_unlock_power_area = Rect::default();
+    let sub_strip_est_w: usize = 7 + sub_labels
+        .iter()
+        .map(|lbl| display_width(lbl) + 3)
+        .sum::<usize>();
+    let effective_right_badge = if !state.is_power_mode() {
+        let unlock_btn = tr(state.language, "recovery.unlock_power_btn");
+        let full_unlock = format!("[F8] {unlock_btn}");
+        let short_unlock = format!("[F8] {}", tr(state.language, "tui.ui_mode.badge_pwr"));
+        match right_badge {
+            Some(span) => {
+                let badge_w = display_width(&span.content);
+                let chosen = [full_unlock.as_str(), short_unlock.as_str()]
+                    .into_iter()
+                    .find(|part| {
+                        let uw = display_width(part) + 2;
+                        sub_strip_est_w + badge_w + uw + 3 <= rows[0].width as usize
+                    });
+                if let Some(unlock_part) = chosen {
+                    let uw = display_width(unlock_part) + 2;
+                    let txt = format!("{}│ {unlock_part} ", span.content);
+                    let style = span.style;
+                    state.recovery_unlock_power_area = Rect::new(
+                        rows[0].right().saturating_sub(uw as u16),
+                        rows[0].y,
+                        uw as u16,
+                        1,
+                    );
+                    Some(Span::styled(txt, style))
+                } else {
+                    Some(span)
+                }
+            }
+            None => {
+                let unlock_part = if sub_strip_est_w + display_width(&full_unlock) + 4
+                    <= rows[0].width as usize
+                {
+                    &full_unlock
+                } else {
+                    &short_unlock
+                };
+                let txt = format!(" {unlock_part} ");
+                let w = display_width(&txt) as u16;
+                state.recovery_unlock_power_area =
+                    Rect::new(rows[0].right().saturating_sub(w), rows[0].y, w, 1);
+                Some(Span::styled(txt, palette.pill_warning_style()))
+            }
         }
     } else {
-        (None, None, rows[1])
+        right_badge
     };
     render_subview_strip(
         frame,
         rows[0],
         &sub_labels,
         active_idx,
-        right_badge,
+        effective_right_badge,
         &palette,
         &mut subview_areas,
     );
     state.subview_bar_areas = subview_areas;
-
-    if let Some(ladder_rect) = ladder_area {
-        render_safety_ladder_strip(frame, ladder_rect, state, &palette);
-    }
-    if let Some(hint_rect) = power_hint_area {
-        let hint_text = truncate_display(
-            tr(state.language, "tui.recovery.unlock_power_hint"),
-            hint_rect.width as usize,
-        );
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(hint_text, palette.muted_style())))
-                .style(palette.surface_style()),
-            hint_rect,
-        );
-    }
 
     match state.recovery_subview {
         RecoverySubView::TrashUndo => render_trash_undo(frame, body_area, state),
@@ -244,63 +260,6 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         RecoverySubView::Vault => render_vault(frame, body_area, state),
         RecoverySubView::Quarantine => render_quarantine(frame, body_area, state),
     }
-}
-
-pub(super) fn render_safety_ladder_strip(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    state: &AppState,
-    palette: &ThemePalette,
-) {
-    if area.width < 12 || area.height == 0 {
-        return;
-    }
-    let active_tier = match state.recovery_subview {
-        RecoverySubView::TrashUndo => 0usize,
-        RecoverySubView::Vault | RecoverySubView::Quarantine => 1usize,
-        RecoverySubView::Snapshots => 2usize,
-        RecoverySubView::DeepScan
-        | RecoverySubView::SessionsImaging
-        | RecoverySubView::Partitions => 3usize,
-    };
-    let narrow = area.width < 76;
-    let prefix = if narrow {
-        tr(state.language, "tui.recovery.ladder")
-    } else {
-        tr(state.language, "tui.recovery.safety")
-    };
-    let tiers: [&str; 4] = if narrow {
-        [
-            tr(state.language, "tui.recovery.1_trash"),
-            tr(state.language, "tui.recovery.2_vault"),
-            tr(state.language, "tui.recovery.3_snap"),
-            tr(state.language, "tui.recovery.4_scan"),
-        ]
-    } else {
-        [
-            tr(state.language, "tui_m.rec_ladder_1_trash"),
-            tr(state.language, "tui_m.rec_ladder_2_vault"),
-            tr(state.language, "tui.recovery.3_snapshots"),
-            tr(state.language, "tui.recovery.4_deep_scan"),
-        ]
-    };
-    let mut spans = vec![Span::styled(prefix, palette.muted_style())];
-    for (idx, lbl) in tiers.iter().enumerate() {
-        if idx > 0 {
-            spans.push(Span::styled(" -> ", palette.subtle_border_style()));
-        }
-        let style = if idx == active_tier {
-            Style::default()
-                .fg(palette.accent)
-                .add_modifier(Modifier::BOLD)
-        } else if idx < active_tier {
-            Style::default().fg(palette.success)
-        } else {
-            palette.muted_style()
-        };
-        spans.push(Span::styled(*lbl, style));
-    }
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 pub(super) fn active_drive_permission_notice(state: &AppState) -> Option<&DrivePermissionNotice> {
