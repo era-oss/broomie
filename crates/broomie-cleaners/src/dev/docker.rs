@@ -3699,18 +3699,21 @@ mod tests {
         #[cfg(not(unix))]
         let symlink_sock = orb_sock.clone();
 
+        let ep1 = serde_json::to_string(&format!("unix://{}", symlink_sock.display()))
+            .expect("json endpoint");
+        let ep2 = serde_json::to_string(&format!("unix://{}", orb_sock.display()))
+            .expect("json endpoint");
         let ndjson = format!(
             concat!(
-                "{{\"Name\":\"default\",\"Description\":\"Current DOCKER_HOST\",\"DockerEndpoint\":\"unix://{}\",\"Current\":true}}\n",
-                "{{\"Name\":\"orbstack\",\"Description\":\"OrbStack\",\"DockerEndpoint\":\"unix://{}\",\"Current\":false}}\n",
+                "{{\"Name\":\"default\",\"Description\":\"Current DOCKER_HOST\",\"DockerEndpoint\":{},\"Current\":true}}\n",
+                "{{\"Name\":\"orbstack\",\"Description\":\"OrbStack\",\"DockerEndpoint\":{},\"Current\":false}}\n",
                 "{{\"Name\":\"kiri\",\"Description\":\"Kiri runtime\",\"DockerEndpoint\":\"unix:///tmp/kiri-test.sock\",\"Current\":false}}\n",
                 "{{\"Name\":\"desktop-linux\",\"Description\":\"Docker Desktop\",\"DockerEndpoint\":\"unix:///tmp/desktop-test.sock\",\"Current\":false}}\n",
                 "{{\"Name\":\"colima\",\"Description\":\"colima\",\"DockerEndpoint\":\"unix:///tmp/colima-test.sock\",\"Current\":false}}\n",
                 "{{\"Name\":\"rancher-desktop\",\"Description\":\"Rancher Desktop\",\"DockerEndpoint\":\"unix:///tmp/rancher-test.sock\",\"Current\":false}}\n",
                 "{{\"Name\":\"-evil;ctx\",\"Description\":\"bad\",\"DockerEndpoint\":\"unix:///tmp/evil.sock\",\"Current\":false}}"
             ),
-            symlink_sock.display(),
-            orb_sock.display()
+            ep1, ep2
         );
 
         let parsed = parse_docker_contexts_json(&ndjson);
