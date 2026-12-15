@@ -692,6 +692,7 @@ pub(super) fn try_dispatch_live(
 ) -> DispatchOutcome {
     match action {
         GuiAction::SetDiskSubView(sv) => {
+            super::clean::maybe_refresh_trash_totals_bg(s);
             if sv == DiskSubView::LargeOld {
                 let root = effective_disk_root(&s.gui, &s.home_dir);
                 if !s.tasks.slots.contains_key(&TaskSlot::LargeFiles)

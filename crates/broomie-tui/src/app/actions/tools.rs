@@ -1374,7 +1374,7 @@ impl AppState {
 
     pub(super) fn effects_for_tools_subview(&mut self) -> Vec<TuiEffect> {
         let scan_label = tr(self.language, "status.scanning").to_string();
-        match self.tools_subview {
+        let mut eff = match self.tools_subview {
             ToolsSubView::Persistence
                 if self.persistence_audit.is_none()
                     && !self.is_scan_active(BusyOp::PersistenceAudit, Some("scan.persistence")) =>
@@ -1446,7 +1446,9 @@ impl AppState {
                 vec![TuiEffect::DispatchCore(CoreCommand::ProbeSystemPermissions)]
             }
             _ => Vec::new(),
-        }
+        };
+        self.maybe_append_lazy_trash_scan(&mut eff);
+        eff
     }
 
     pub(super) fn request_apply_universal_upgrade(&mut self) -> Vec<TuiEffect> {

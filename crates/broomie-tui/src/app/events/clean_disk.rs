@@ -583,6 +583,7 @@ impl AppState {
                     self.post_clean_trash_pending_bytes = self
                         .post_clean_trash_pending_bytes
                         .saturating_add(res.clean_summary.freed_bytes);
+                    self.trash_reload_needed = true;
                 }
                 let trash_note = if moved_to_trash {
                     tr(self.language, "tui_m.smart_care_moved_to_trash_note")

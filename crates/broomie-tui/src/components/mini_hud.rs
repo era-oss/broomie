@@ -1515,6 +1515,24 @@ pub(crate) fn build_footer_right_span(
         ));
     }
 
+    if let Some(shortcut_key) = state.trash_empty_shortcut_for_view() {
+        let trash_bytes = state.visible_trash_pending_bytes();
+        if trash_bytes > 0 {
+            let pill = tr_fmt(
+                state.language,
+                "tui.trash.footer_pill",
+                &[
+                    ("key", shortcut_key),
+                    ("size", &format_compact_bytes(trash_bytes)),
+                ],
+            );
+            return Some(Span::styled(
+                format!(" {pill} "),
+                palette.pill_warning_style(),
+            ));
+        }
+    }
+
     if let Some((upd_pill, is_restart)) = update_available_pill(state) {
         let style = if is_restart {
             palette.pill_success_style()
@@ -1682,6 +1700,7 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                     ("o/O", "key.sort"),
                     ("a", "key.safe"),
                     ("c", "key.clean"),
+                    ("E", "tui.key.empty_trash"),
                     ("h/l", "key.subview"),
                     ("s", "key.scan"),
                     ("w", "key.inspector"),
@@ -1692,6 +1711,7 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                     ("f", "privacy_domains.filter_all"),
                     ("Space", "key.select"),
                     ("c", "privacy_domains.clean_unprotected"),
+                    ("E", "tui.key.empty_trash"),
                     ("h/l", "key.subview"),
                     ("r", "key.refresh"),
                     ("w", "key.inspector"),
@@ -1701,6 +1721,7 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                     ("o/O", "key.sort"),
                     ("a", "key.safe"),
                     ("c", "cloud.clean_selected"),
+                    ("E", "tui.key.empty_trash"),
                     ("h/l", "key.subview"),
                     ("s", "key.scan"),
                     ("w", "key.inspector"),
@@ -1711,6 +1732,7 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                     ("Space", "key.select"),
                     ("a", "key.safe"),
                     ("c", "key.clean"),
+                    ("E", "tui.key.empty_trash"),
                     ("M", "delete_mode.trash"),
                     ("h/l", "key.subview"),
                     ("r", "key.scan"),
@@ -1751,6 +1773,7 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                     ("o/O", "key.sort"),
                     ("a", "git_hygiene.select_all_safe"),
                     ("c", "git_hygiene.remove_selected"),
+                    ("X", "tui.key.empty_trash"),
                     ("g", "git_hygiene.repo.optimize_btn"),
                     ("h/l", "key.subview"),
                     ("s", "key.scan"),
@@ -1808,6 +1831,7 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                     ("Space", "key.select"),
                     ("a", "key.safe"),
                     ("c", "key.trash"),
+                    ("X", "tui.key.empty_trash"),
                     ("m", "key.threshold"),
                     ("f", "cleaner.category"),
                     ("O", "key.sort"),
@@ -1822,6 +1846,7 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                         ("m", "key.media_mode"),
                         ("Space", "key.select"),
                         ("c", "key.trash"),
+                        ("X", "tui.key.empty_trash"),
                         ("f", "dedupe.action_reflink"),
                         ("H", "dedupe.action_hardlink"),
                     ];
@@ -1838,6 +1863,7 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                 DiskSubView::Basket => vec![
                     ("X", "key.clear"),
                     ("B", "space_lens.basket_execute"),
+                    ("Alt+E", "tui.key.empty_trash"),
                     ("j/k", "key.scroll"),
                     ("h/l", "key.subview"),
                     ("w", "key.inspector"),
@@ -1925,7 +1951,19 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                     ("F", "forensics.build_btn"),
                     ("K", "forensics.remediate_cache_btn"),
                     ("x/c", "apps.sentinel_clean_leftovers"),
+                    ("X", "tui.key.empty_trash"),
                     ("W", "key.sentinel"),
+                    ("[ / ]", "key.subview"),
+                    ("w", "key.inspector"),
+                    ("s", "key.refresh"),
+                ],
+                RadarSubView::Audit => vec![
+                    ("F", "forensics.build_btn"),
+                    ("K", "forensics.remediate_cache_btn"),
+                    ("n", "key.snapshot"),
+                    ("Alt+E", "tui.key.empty_trash"),
+                    ("i", "key.timer_on"),
+                    ("u", "key.timer_off"),
                     ("[ / ]", "key.subview"),
                     ("w", "key.inspector"),
                     ("s", "key.refresh"),
@@ -1934,6 +1972,7 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                     ("F", "forensics.build_btn"),
                     ("K", "forensics.remediate_cache_btn"),
                     ("n", "key.snapshot"),
+                    ("X", "tui.key.empty_trash"),
                     ("i", "key.timer_on"),
                     ("u", "key.timer_off"),
                     ("[ / ]", "key.subview"),
@@ -1978,6 +2017,7 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                     ("v", "proposal.verify_btn"),
                     ("D", "proposal.dry_run_btn"),
                     ("Enter/p", "proposal.approve_apply_btn"),
+                    ("X", "tui.key.empty_trash"),
                     ("h/l", "key.subview"),
                 ],
             },
@@ -1988,6 +2028,14 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                     ("x", "apps.forced_uninstall"),
                     ("w", "key.inspector"),
                     ("W", "key.sentinel"),
+                    (
+                        if state.install_traces.is_empty() {
+                            "X"
+                        } else {
+                            "Alt+E"
+                        },
+                        "tui.key.empty_trash",
+                    ),
                     ("o/O", "key.sort"),
                     ("b", "install_trace.capture_before"),
                     ("D", "install_trace.diff_after"),
@@ -2047,6 +2095,7 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                     ("a", "key.safe"),
                     ("f", "cleaner.category"),
                     ("c", "key.clean"),
+                    ("X", "tui.key.empty_trash"),
                     ("h/l", "key.subview"),
                     ("r", "key.scan"),
                     ("w", "key.inspector"),

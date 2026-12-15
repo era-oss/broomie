@@ -1013,12 +1013,16 @@ pub(super) fn try_dispatch_live(
         GuiAction::Navigate(section) => {
             if section == GuiSection::Disk {
                 if !spawn_disk_section_tasks(s, false) {
+                    if !s.tasks.slots.contains_key(&TaskSlot::DiskTree) {
+                        clean::maybe_refresh_trash_totals_bg(s);
+                    }
                     s.sync_task_state();
                     s.gui.busy = !s.gui.running_tasks.is_empty();
                     s.sync_tray_menu();
                     schedule_toast_prune(&s.gui, tx);
                     return DispatchOutcome::EarlyReturn;
                 }
+                clean::maybe_refresh_trash_totals_bg(s);
                 s.gui.active_slot_count = s.tasks.active_count();
                 s.sync_task_state();
                 s.gui.busy = !s.gui.running_tasks.is_empty();
@@ -1031,6 +1035,7 @@ pub(super) fn try_dispatch_live(
                 s.maybe_spawn_automatic_update_check(Instant::now());
             }
             if !s.gui.section_needs_refresh(section) {
+                clean::maybe_refresh_trash_totals_bg(s);
                 s.sync_task_state();
                 s.gui.busy = !s.gui.running_tasks.is_empty();
                 s.sync_tray_menu();
@@ -1038,8 +1043,13 @@ pub(super) fn try_dispatch_live(
                 return DispatchOutcome::EarlyReturn;
             }
             let (slot, cmds) = build_section_commands(&s.gui, &s.home_dir, section);
-            if !cmds.is_empty() {
-                let _ = s.try_spawn_scan(slot, cmds, false);
+            let spawn_outcome = if !cmds.is_empty() {
+                Some(s.try_spawn_scan(slot, cmds, false))
+            } else {
+                None
+            };
+            if spawn_outcome != Some(SpawnOutcome::AlreadyRunning) {
+                clean::maybe_refresh_trash_totals_bg(s);
             }
             if section == GuiSection::Settings {
                 s.refresh_daemon_jobs_async();

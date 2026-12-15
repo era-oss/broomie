@@ -231,6 +231,8 @@ pub struct GuiState {
     pub post_clean_trash_pending_bytes: u64,
     /// Triggers auto-reload of Recovery Trash & metrics after emptying Trash.
     pub recovery_trash_reload_needed: bool,
+    /// True while a pre-flight or lazy background OS Trash scan is running.
+    pub recovery_trash_scanning: bool,
     pub confirm_modal: Option<GuiConfirmModal>,
     pub running_apps_modal: Option<GuiRunningAppsModal>,
     pub pending_blocker_check: Option<(GuiConfirmAction, bool)>,
@@ -842,6 +844,7 @@ impl GuiState {
             git_worktree_deletion_mode: DeletionMode::Trash,
             post_clean_trash_pending_bytes: 0,
             recovery_trash_reload_needed: false,
+            recovery_trash_scanning: false,
             confirm_modal: None,
             running_apps_modal: None,
             pending_blocker_check: None,
@@ -1341,6 +1344,34 @@ impl GuiState {
             v13_edits: Box::default(),
             #[cfg(feature = "rune-ui")]
             v14_edits: Box::default(),
+        }
+    }
+
+    /// Returns `(item_count, total_bytes)` currently known in OS Trash.
+    pub fn os_trash_totals(&self) -> (usize, u64) {
+        let count = self.recovery.trash_items.len();
+        let bytes = self
+            .recovery
+            .trash_items
+            .iter()
+            .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+        (count, bytes)
+    }
+
+    /// Returns `true` when the currently visible GUI section/subview supports Trash-mode cleaning.
+    pub fn is_trash_capable_view(&self) -> bool {
+        match self.section {
+            GuiSection::Cleaner => true,
+            GuiSection::Disk => matches!(
+                self.disk_subview,
+                DiskSubView::LargeOld | DiskSubView::Duplicates | DiskSubView::Basket
+            ),
+            GuiSection::AppsStartup => matches!(
+                self.apps_subview,
+                AppsSubView::Uninstaller | AppsSubView::Orphans
+            ),
+            GuiSection::DevCaches => self.dev_caches_subview == DevCachesSubView::GitHygiene,
+            _ => false,
         }
     }
 }

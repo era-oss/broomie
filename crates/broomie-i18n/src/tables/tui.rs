@@ -470,4 +470,7 @@ crate::i18n_table! {
     "tui.settings.flight_recorder" => { en: "Agent Flight Recorder", vi: "Hộp đen Agent" },
     "tui.settings.mcp_firewall" => { en: "MCP Runtime Firewall", vi: "Tường lửa MCP" },
     "tui.settings.explainer_ai" => { en: "Explainer AI Opt-In", vi: "AI Giải thích (Tùy chọn)" },
+    "tui.trash.footer_pill" => { en: "[{key}] Trash {size}", vi: "[{key}] Rác {size}" },
+    "tui.modal.empty_trash_ack_required" => { en: "[Space] Acknowledge permanent deletion first", vi: "[Space] Xác nhận xóa vĩnh viễn trước" },
+    "tui.modal.empty_trash_dry_run_confirm" => { en: "[Enter/y] Preview Empty Trash (Dry Run)", vi: "[Enter/y] Xem trước dọn Thùng rác (Chạy thử)" },
 }

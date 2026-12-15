@@ -173,12 +173,42 @@ impl AppState {
             } => {
                 self.finish_busy(BusyOp::RecoveryTrash);
                 self.recovery_trash_scanned = true;
+                self.trash_reload_needed = false;
+                self.empty_trash_confirm.scanning = false;
                 let valid_ids: HashSet<&str> = items.iter().map(|i| i.id.as_str()).collect();
                 self.recovery_selected_trash_ids
                     .retain(|id| valid_ids.contains(id.as_str()));
                 self.recovery_undo_sessions = sessions;
                 self.recovery_trash_items = items;
                 self.recovery_trash_permission_notices = permission_notices;
+                if self.recovery_trash_items.is_empty()
+                    && self.recovery_trash_permission_notices.is_empty()
+                {
+                    self.post_clean_trash_pending_bytes = 0;
+                }
+                if self
+                    .confirm_modal
+                    .as_ref()
+                    .is_some_and(|m| m.action == ConfirmAction::RecoveryEmptyTrash)
+                {
+                    let dry_run = self.empty_trash_confirm.dry_run;
+                    if !dry_run
+                        && self.recovery_trash_items.is_empty()
+                        && self.recovery_trash_permission_notices.is_empty()
+                        && self.post_clean_trash_pending_bytes == 0
+                    {
+                        self.confirm_modal = None;
+                        let msg = tr(self.language, "tui_m.os_trash_already_empty").to_string();
+                        self.set_banner_only(StatusLevel::Info, msg.clone());
+                        self.push_toast(StatusLevel::Info, "recovery", msg);
+                    } else {
+                        let (title, message) = self.build_empty_trash_modal_text(false, dry_run);
+                        if let Some(modal) = &mut self.confirm_modal {
+                            modal.title = title;
+                            modal.message = message;
+                        }
+                    }
+                }
                 let mut take_banner_for_quick_undo = false;
                 if let Some(banner) = &mut self.active_undo_banner
                     && let Some(matched) = self

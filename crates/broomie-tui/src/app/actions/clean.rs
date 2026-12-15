@@ -958,7 +958,7 @@ impl AppState {
 
     pub(super) fn effects_for_dev_subview(&mut self) -> Vec<TuiEffect> {
         let scan_label = tr(self.language, "status.scanning").to_string();
-        match self.dev_subview {
+        let mut effects = match self.dev_subview {
             DevSubView::Caches => {
                 if !self.dev_scanned {
                     self.trigger_tab_scan_inner(false)
@@ -1007,7 +1007,9 @@ impl AppState {
                 eff
             }
             _ => Vec::new(),
-        }
+        };
+        self.maybe_append_lazy_trash_scan(&mut effects);
+        effects
     }
 
     pub(super) fn request_clean_dev_subview(&mut self) -> Vec<TuiEffect> {
@@ -1282,6 +1284,7 @@ impl AppState {
             }
             CleanerSubView::External => {}
         }
+        self.maybe_append_lazy_trash_scan(&mut effects);
         effects
     }
 

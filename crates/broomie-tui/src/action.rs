@@ -519,6 +519,7 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
                 modal.action,
                 crate::app::ConfirmAction::CleanCollectorBasket { .. }
                     | crate::app::ConfirmAction::CleanLargeFiles { .. }
+                    | crate::app::ConfirmAction::RecoveryEmptyTrash
             )
             && key.code == KeyCode::Char(' ')
         {
@@ -558,6 +559,13 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
             && matches!(key.code, KeyCode::Char('m') | KeyCode::Char('M')))
     {
         return Action::ToggleUiMode;
+    }
+
+    if key.modifiers.contains(KeyModifiers::ALT)
+        && matches!(key.code, KeyCode::Char('e') | KeyCode::Char('E'))
+        && state.trash_empty_shortcut_for_view().is_some()
+    {
+        return Action::RecoveryEmptyTrash;
     }
 
     if (key.code == KeyCode::Char('z') && key.modifiers.contains(KeyModifiers::CONTROL))
@@ -823,6 +831,15 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         KeyCode::Char('X') if is_disk && state.disk_subview == DiskSubView::Tree => {
             Action::ExportViewSvg
         }
+        KeyCode::Char('X')
+            if is_disk
+                && matches!(
+                    state.disk_subview,
+                    DiskSubView::LargeOld | DiskSubView::Duplicates
+                ) =>
+        {
+            Action::RecoveryEmptyTrash
+        }
         KeyCode::Char('X') if is_disk => Action::BasketClear,
         KeyCode::Char('X')
             if state.active_tab == TabId::Dashboard
@@ -998,6 +1015,12 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         KeyCode::Char('Y') if state.active_tab == TabId::Cleaner => Action::PromptImportWinapp2Ini,
         KeyCode::Char('W') if state.active_tab == TabId::Cleaner => Action::PromptWipeFreeSpace,
         KeyCode::Char('Z') if state.active_tab == TabId::Cleaner => Action::ScanPupThreats,
+        KeyCode::Char('X')
+            if state.active_tab == TabId::DevCaches
+                && state.dev_subview == DevSubView::GitHygiene =>
+        {
+            Action::RecoveryEmptyTrash
+        }
         KeyCode::Char('X')
             if state.active_tab == TabId::Cleaner || state.active_tab == TabId::DevCaches =>
         {
@@ -1276,6 +1299,18 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         KeyCode::Char('D') if is_tools && state.tools_subview == ToolsSubView::Apps => {
             Action::DiffInstallTrace
         }
+        KeyCode::Char('X')
+            if state.active_tab == TabId::Apps && state.tools_subview == ToolsSubView::Orphans =>
+        {
+            Action::RecoveryEmptyTrash
+        }
+        KeyCode::Char('X')
+            if state.active_tab == TabId::Apps
+                && state.tools_subview == ToolsSubView::Apps
+                && state.install_traces.is_empty() =>
+        {
+            Action::RecoveryEmptyTrash
+        }
         KeyCode::Char('X') if is_tools && state.tools_subview == ToolsSubView::Apps => {
             Action::DeleteSelectedInstallTrace
         }
@@ -1481,8 +1516,17 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
         KeyCode::Char('V') if in_radar && state.radar_subview == RadarSubView::Audit => {
             Action::VerifyAuditChain
         }
+        KeyCode::Char('X')
+            if state.active_tab == TabId::Agents
+                && state.agents_subview == AgentsSubView::Proposals =>
+        {
+            Action::RecoveryEmptyTrash
+        }
         KeyCode::Char('X') if in_radar && state.radar_subview == RadarSubView::Audit => {
             Action::RollbackAuditSnapshot
+        }
+        KeyCode::Char('X') if in_radar && state.radar_subview != RadarSubView::Audit => {
+            Action::RecoveryEmptyTrash
         }
         KeyCode::Char('V')
             if state.active_tab == TabId::Recovery

@@ -184,7 +184,10 @@ fn mount_confirm_modal<S: GuiHost>(
         &modal.action,
         GuiConfirmAction::RunHygieneProfile { .. } if modal.mode == Some(DeletionMode::Permanent)
     );
+    let is_empty_trash_dry_run = matches!(modal.action, GuiConfirmAction::EmptyTrash)
+        && modal.mode == Some(DeletionMode::DryRun);
     let show_destructive_mode_banner = (!is_dev_caches_permanent
+        && !is_empty_trash_dry_run
         && modal.is_danger
         && matches!(
             modal.mode,
@@ -220,6 +223,24 @@ fn mount_confirm_modal<S: GuiHost>(
                     text(tr(lang, warning_key))
                         .font(k.ty.ui_medium)
                         .color(k.c.danger.fg)
+                        .wrap()
+                        .w_full(),
+                ),
+        );
+    } else if is_empty_trash_dry_run {
+        content = content.child(
+            row()
+                .key("confirm-empty-trash-dry-run-note")
+                .w_full()
+                .padding(10.0)
+                .gap(8.0)
+                .radius(k.radius.sm)
+                .fill(k.c.info.bg)
+                .border(1.0, k.c.info.border)
+                .child(
+                    text(tr(lang, "recovery.trash.empty_dry_run_note"))
+                        .font(k.ty.ui_medium)
+                        .color(k.c.info.fg)
                         .wrap()
                         .w_full(),
                 ),
@@ -1635,16 +1656,33 @@ fn mount_confirm_modal<S: GuiHost>(
                         if !r.is_ready_for(items) || r.all_hard_blocked(items)
                 )
         });
+    let empty_trash_blocked = matches!(modal.action, GuiConfirmAction::EmptyTrash)
+        && (state.recovery_trash_scanning
+            || (modal.mode != Some(DeletionMode::DryRun)
+                && state.recovery.loaded_once
+                && !state.recovery_trash_reload_needed
+                && modal.item_count == 0
+                && modal.total_bytes == 0
+                && state.post_clean_trash_pending_bytes == 0
+                && state.recovery.trash_permission_notices.is_empty()));
     let can_execute = (!modal.requires_checkbox || modal.danger_acknowledged)
         && !uninstall_blocked_by_scan
         && !normal_update_blocked
-        && !basket_blocked;
+        && !basket_blocked
+        && !empty_trash_blocked;
     let exec_label = if is_uninstall_review {
         tr(lang, "gui.apps.uninstall_confirm_btn")
     } else if matches!(modal.action, GuiConfirmAction::CloseLocksAndRetry { .. }) {
         tr(lang, "locks.modal_confirm_btn")
     } else if matches!(modal.action, GuiConfirmAction::EmptyTrash) {
-        tr(lang, "recovery.trash.empty_btn_danger")
+        tr(
+            lang,
+            if modal.mode == Some(DeletionMode::DryRun) {
+                "recovery.trash.empty_dry_run_btn"
+            } else {
+                "recovery.trash.empty_btn_danger"
+            },
+        )
     } else if update_force {
         tr(lang, "update.force_btn")
     } else if update_modal {

@@ -5,7 +5,7 @@
 
 use broomie_core::cleaners::RiskLevel;
 use broomie_core::{DeletionMode, Language};
-use broomie_i18n::tr;
+use broomie_i18n::{tr, tr_fmt};
 use rune::{
     Anim, Color, El, Icon, Shadow, Spring, TextStyle, Tx, col, el, icon, row, spacer, text,
 };
@@ -14,7 +14,9 @@ use rune_kit::{
     RollingText, State, glyphs,
 };
 
-use crate::state::{GuiAction, format_risk_level_localized};
+use crate::state::{
+    GuiAction, GuiState, TaskSlot, format_bytes_localized, format_risk_level_localized,
+};
 use crate::theme::BroomieTheme;
 
 /// Applies Broomie Design System 2.0 card elevation styling to `base`:
@@ -528,6 +530,93 @@ pub fn hub_tabs_bar<S: 'static>(
         .map(|(label, active, action)| HubTabItem::new(label, *active, action.clone()))
         .collect();
     hub_tabs_bar_with_badges(theme, key, &items, trailing, reduced_motion, dispatch)
+}
+
+/// Renders a compact secondary `Outline` pill showing known OS Trash size and opening the
+/// Empty Trash confirmation dialog on Trash-capable clean views.
+pub fn empty_trash_header_pill<S: 'static>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let lang = state.active_lang();
+    let (trash_count, trash_bytes) = state.os_trash_totals();
+    let pending_bytes = state.post_clean_trash_pending_bytes;
+    let display_bytes = if trash_count > 0 {
+        trash_bytes
+    } else {
+        pending_bytes
+    };
+    let scanning = state.recovery_trash_scanning && !state.recovery.loaded_once;
+    let emptying = state
+        .running_tasks
+        .iter()
+        .any(|t| t.slot == TaskSlot::RecoveryEmptyTrash);
+    let known_empty = state.recovery.loaded_once
+        && !state.recovery_trash_reload_needed
+        && trash_count == 0
+        && pending_bytes == 0
+        && state.recovery.trash_permission_notices.is_empty();
+    let label = if scanning {
+        tr(lang, "recovery.trash.empty_pill_scanning").to_string()
+    } else {
+        tr_fmt(
+            lang,
+            "recovery.trash.empty_pill_size",
+            &[("size", &format_bytes_localized(lang, display_bytes))],
+        )
+    };
+    Button::new(label)
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Mini)
+        .disabled(state.backend_read_only || emptying || (!scanning && known_empty))
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::RequestEmptyTrash);
+        })
+        .build(k)
+        .key("empty-trash-quick-pill")
+}
+
+/// Renders the shared post-clean "Moved to OS Trash -> [Empty Trash]" callout banner when
+/// `state.post_clean_trash_pending_bytes > 0`.
+pub fn render_trash_pending_callout<S: 'static>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> Option<El> {
+    if state.post_clean_trash_pending_bytes == 0 {
+        return None;
+    }
+    let k = &theme.kit;
+    let lang = state.active_lang();
+    let pending_msg = tr_fmt(
+        lang,
+        "cleaner.trash_pending_notice",
+        &[(
+            "size",
+            &format_bytes_localized(lang, state.post_clean_trash_pending_bytes),
+        )],
+    );
+    let empty_cta = Button::new(tr(lang, "cleaner.trash_pending_empty_cta"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Mini)
+        .disabled(state.backend_read_only)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::RequestEmptyTrash);
+        })
+        .build(k)
+        .key("cleaner-trash-pending-empty-btn");
+    Some(callout_banner(
+        theme,
+        "cleaner-trash-pending-banner",
+        tr(lang, "delete_mode.trash"),
+        pending_msg,
+        k.c.warning.fg,
+        k.c.warning.bg,
+        k.c.warning.border,
+        vec![empty_cta],
+    ))
 }
 
 /// Visual size preset for unified [`MetricTile`] KPI cards.

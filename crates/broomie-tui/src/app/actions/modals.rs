@@ -128,6 +128,20 @@ impl AppState {
                         StatusLevel::Warning,
                         tr(self.language, "update.bg_pause_hint"),
                     );
+                } else if self
+                    .confirm_modal
+                    .as_ref()
+                    .is_some_and(|m| m.action == ConfirmAction::RecoveryEmptyTrash)
+                    && (self.empty_trash_confirm.scanning
+                        || (!self.empty_trash_confirm.dry_run
+                            && !self.empty_trash_confirm.acknowledged))
+                {
+                    let msg_key = if self.empty_trash_confirm.scanning {
+                        "recovery.trash.scanning_preflight"
+                    } else {
+                        "tui.modal.empty_trash_ack_required"
+                    };
+                    self.set_banner(StatusLevel::Warning, tr(self.language, msg_key));
                 } else if let Some(modal) = self.confirm_modal.take() {
                     let allow_permanent_for_elevated =
                         std::mem::take(&mut self.pending_confirm_elevated_permanent);
@@ -366,12 +380,15 @@ impl AppState {
                                 self.set_banner_only(StatusLevel::Warning, msg.clone());
                                 self.push_toast(StatusLevel::Warning, "recovery", msg);
                             } else {
+                                let dry_run = self.empty_trash_confirm.dry_run;
                                 let label =
                                     tr(self.language, "recovery.trash.emptying_in_progress")
                                         .to_string();
                                 self.start_busy(BusyOp::RecoveryEmptyTrash, Some(label));
-                                let cmd = CoreCommand::EmptyTrash { dry_run: false };
-                                self.pending_locksmith_command = Some(cmd.clone());
+                                let cmd = CoreCommand::EmptyTrash { dry_run };
+                                if !dry_run {
+                                    self.pending_locksmith_command = Some(cmd.clone());
+                                }
                                 effects.push(TuiEffect::DispatchCore(cmd));
                             }
                         }

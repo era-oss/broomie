@@ -1515,7 +1515,7 @@ recovery.trash.empty	No hay elementos recuperables en la Papelera.
 recovery.trash.empty_btn	Vaciar Papelera
 recovery.trash.empty_btn_danger	Vaciar Papelera permanentemente
 recovery.trash.empty_confirm_title	¿Vaciar Papelera del sistema?
-recovery.trash.empty_danger_warning	PELIGRO: ¡Vaciar la Papelera del sistema destruye permanentemente todos los elementos y no se puede deshacer!
+recovery.trash.empty_danger_warning	PELIGRO: TODOS los archivos en la Papelera del sistema — incluidos los eliminados fuera de Broomie — se destruirán permanentemente y no se pueden deshacer!
 recovery.trash.empty_confirm_checkbox	Entiendo que los elementos de la Papelera se eliminarán permanentemente
 recovery.trash.empty_already	La Papelera del sistema ya está vacía.
 recovery.trash.emptying_in_progress	Vaciando la Papelera del sistema...
@@ -6696,3 +6696,14 @@ help.tab_apps	  h/l / Enter / x/u  Subvista / Ejecutar / Desinstalar / Revisar r
 help.tab_optimize	  h/l / Enter / D  Subvista / Ejecutar / Simulación  [Tab] Modo  [w] Detalles
 help.tab_settings	  Enter / Space / S / h/l  Cambiar / Guardar config. / Expandir grupo  [w] Detalles
 help.tab_about	  y / u / ?        Copiar info del sistema / Buscar actualizaciones / Atajos
+recovery.trash.external_notice	Vaciar la Papelera del sistema elimina TODOS los elementos actuales, incluidos archivos eliminados fuera de Broomie.
+recovery.trash.broomie_pending_line	Movido a la Papelera por Broomie en esta sesión: {size}
+recovery.trash.scanning_preflight	Escaneando la Papelera del sistema para contar todos los elementos actuales (incluidos los eliminados fuera de Broomie)...
+recovery.trash.empty_pill_size	Vaciar Papelera · {size}
+recovery.trash.empty_pill_scanning	Vaciar Papelera · Escaneando...
+recovery.trash.empty_dry_run_title	¿Previsualizar vaciado de la Papelera?
+recovery.trash.empty_dry_run_note	Simulacro activo: los elementos de la Papelera se contarán y resumirán sin eliminar ningún archivo.
+recovery.trash.empty_dry_run_btn	Simular vaciado de Papelera
+tui.trash.footer_pill	[{key}] Papelera {size}
+tui.modal.empty_trash_ack_required	[Space] Confirma primero el borrado permanente
+tui.modal.empty_trash_dry_run_confirm	[Enter/y] Simular vaciado (Simulacro)

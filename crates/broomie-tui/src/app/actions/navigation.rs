@@ -351,6 +351,7 @@ impl AppState {
                         self.radar_subview = sub;
                         self.radar_selected = 0;
                         self.focus_pane = FocusPane::Master;
+                        self.maybe_append_lazy_trash_scan(&mut effects);
                     }
                 } else if let Some(action) = self
                     .view_action_areas
@@ -1703,6 +1704,7 @@ impl AppState {
                     .unwrap_or(0);
                 self.radar_subview = order[shift_wrap(idx, dir, order.len())];
                 self.radar_selected = 0;
+                self.maybe_append_lazy_trash_scan(&mut effects);
             }
             TabId::Apps => {
                 let mode = self.ui_mode();

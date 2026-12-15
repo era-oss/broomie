@@ -6,11 +6,20 @@ use broomie_core::recovery::{
     ScanCategories, TrashItem, VirtualTreeNode,
 };
 use broomie_core::storage::{QuarantineEntryRecord, VaultEntryRecord};
-use broomie_core::{CoreCommand, Language, UiMode};
+use broomie_core::{CoreCommand, DeletionMode, Language, UiMode};
 
+use crate::components::widgets::format_bytes_for;
 use crate::i18n::{tr, tr_fmt, tr_plural_fmt};
 
 use super::*;
+
+/// Interactive confirmation state for `[E]` / `[X]` `RecoveryEmptyTrash` modals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EmptyTrashConfirmState {
+    pub acknowledged: bool,
+    pub scanning: bool,
+    pub dry_run: bool,
+}
 
 /// Recoverability filter on `[R] Recovery -> DeepScan`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -502,5 +511,145 @@ impl AppState {
                     || entry.watched_root.to_ascii_lowercase().contains(&needle)
             })
             .collect()
+    }
+
+    /// Returns `(item_count, total_bytes)` currently scanned in OS Trash.
+    pub fn os_trash_totals(&self) -> (usize, u64) {
+        let count = self.recovery_trash_items.len();
+        let bytes = self
+            .recovery_trash_items
+            .iter()
+            .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+        (count, bytes)
+    }
+
+    /// Returns known OS Trash bytes (falling back to post-clean pending bytes before rescan).
+    pub fn visible_trash_pending_bytes(&self) -> u64 {
+        let (_, trash_bytes) = self.os_trash_totals();
+        trash_bytes.max(self.post_clean_trash_pending_bytes)
+    }
+
+    /// Non-conflicting Empty Trash shortcut keycap label for the active tab/subview, if Trash-capable.
+    pub(crate) fn trash_empty_shortcut_for_view(&self) -> Option<&'static str> {
+        match self.active_tab {
+            TabId::Cleaner => Some("E"),
+            TabId::Recovery if self.recovery_subview == RecoverySubView::TrashUndo => Some("E"),
+            TabId::Disk => match self.disk_subview {
+                DiskSubView::LargeOld | DiskSubView::Duplicates => Some("X"),
+                DiskSubView::Tree | DiskSubView::Basket => Some("Alt+E"),
+                DiskSubView::Insights => None,
+            },
+            TabId::Apps => match self.tools_subview {
+                ToolsSubView::Orphans => Some("X"),
+                ToolsSubView::Apps => {
+                    if self.install_traces.is_empty() {
+                        Some("X")
+                    } else {
+                        Some("Alt+E")
+                    }
+                }
+                _ => None,
+            },
+            TabId::DevCaches if self.dev_subview == DevSubView::GitHygiene => Some("X"),
+            TabId::JunkRadar => match self.radar_subview {
+                RadarSubView::Audit => Some("Alt+E"),
+                RadarSubView::Writers | RadarSubView::Growth | RadarSubView::Sentinel => Some("X"),
+            },
+            TabId::Agents if self.agents_subview == AgentsSubView::Proposals => Some("X"),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when Empty Trash should execute as a non-destructive `DryRun` preview.
+    pub fn active_empty_trash_dry_run(&self) -> bool {
+        if self.active_tab == TabId::Recovery {
+            self.recovery_dry_run
+        } else {
+            self.active_deletion_mode() == DeletionMode::DryRun
+        }
+    }
+
+    /// Builds localized title + body text for `ConfirmAction::RecoveryEmptyTrash`.
+    pub(crate) fn build_empty_trash_modal_text(
+        &self,
+        scanning: bool,
+        dry_run: bool,
+    ) -> (String, String) {
+        let title = tr(
+            self.language,
+            if dry_run {
+                "recovery.trash.empty_dry_run_title"
+            } else {
+                "tui_m.empty_os_trash_title"
+            },
+        )
+        .to_string();
+        if scanning {
+            let mut msg = tr(self.language, "recovery.trash.scanning_preflight").to_string();
+            if self.post_clean_trash_pending_bytes > 0 {
+                let pending_str =
+                    format_bytes_for(self.language, self.post_clean_trash_pending_bytes);
+                msg.push_str("\n\n");
+                msg.push_str(&tr_fmt(
+                    self.language,
+                    "recovery.trash.broomie_pending_line",
+                    &[("size", &pending_str)],
+                ));
+            }
+            return (title, msg);
+        }
+        let (item_count, total_bytes) = self.os_trash_totals();
+        let display_bytes = if item_count > 0 {
+            total_bytes
+        } else {
+            total_bytes.max(self.post_clean_trash_pending_bytes)
+        };
+        let size_str = format_bytes_for(self.language, display_bytes);
+        let mut msg = if item_count > 0 {
+            tr_plural_fmt(
+                self.language,
+                "tui_p.empty_trash_confirm_count",
+                item_count,
+                &[("size", &size_str)],
+            )
+        } else if self.post_clean_trash_pending_bytes > 0 {
+            tr_fmt(
+                self.language,
+                "tui_m.empty_trash_confirm_pending",
+                &[("size", &size_str)],
+            )
+        } else {
+            tr(self.language, "tui_m.empty_trash_confirm_generic").to_string()
+        };
+        if self.post_clean_trash_pending_bytes > 0 {
+            let pending_str = format_bytes_for(self.language, self.post_clean_trash_pending_bytes);
+            msg.push_str("\n\n");
+            msg.push_str(&tr_fmt(
+                self.language,
+                "recovery.trash.broomie_pending_line",
+                &[("size", &pending_str)],
+            ));
+        }
+        msg.push_str("\n\n");
+        msg.push_str(tr(
+            self.language,
+            if dry_run {
+                "recovery.trash.empty_dry_run_note"
+            } else {
+                "recovery.trash.empty_danger_warning"
+            },
+        ));
+        if !self.recovery_trash_permission_notices.is_empty() {
+            msg.push_str("\n\n");
+            msg.push_str(
+                &self
+                    .recovery_trash_permission_notices
+                    .iter()
+                    .map(|n| n.hint.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
+        }
+        (title, msg)
     }
 }

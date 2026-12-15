@@ -25,7 +25,7 @@ Broomie áp dụng cơ chế bảo vệ đóng khi gặp lỗi (**fail-closed**)
 4. **Bảo vệ Tiến trình Đang chạy, SQLite WAL, `whitelist` & Dịch vụ Hệ thống**:
    - Kiểm tra tiến trình 3 trạng thái (`ProcessInspector`, đóng khi kết quả không chắc chắn `ProcessProbeInconclusive`), kiểm tra tệp `-wal`/`-shm` trong cửa sổ 5 giây (`SqliteWalActive`), nạp danh sách loại trừ từ `paths.config_dir.join("whitelist")` qua `StandardPaths`, và bảo vệ `WorkingDirectory` của dịch vụ đang hoạt động cùng thư mục đồng bộ đám mây.
 5. **Nhật ký Kiểm toán SQLite (`SCHEMA_V11`) & `operations.log` Nối thêm**:
-   - Mọi thao tác được ghi vào `telemetry.db` (`audit_logs`) và nối thêm vào `paths.state_dir.join("operations.log")`. Các luồng chỉ đọc dùng `StorageDb::open_read_only` (`query_only = ON`).
+   - Mọi thao tác dọn dẹp (cũng như lệnh `CoreCommand::EmptyTrash` thực thi thật dưới mã `recovery.empty_trash`) đều được ghi vào `telemetry.db` (`audit_logs`) và nối thêm vào `paths.state_dir.join("operations.log")`. Các luồng chỉ đọc dùng `StorageDb::open_read_only` (`query_only = ON`).
 6. **Bộ kiểm lỗi `Winapp2.ini` Nghiêm ngặt & Cấm Dọn Registry**:
    - `transpile_winapp2_ini` hỗ trợ kiểm tra SHA-256, **tuyệt đối không chuyển đổi** `RegKey#` thành trình dọn registry, từ chối mọi mẫu rộng trỏ vào thư mục người dùng (`C:\Users\*`, `%UserProfile%\*.*`, `$HOME/*`, `~/*`, `%UserProfile%\Documents\*`), từ chối đường dẫn UNC (`\\server\share\*`) và `CurDir`, và ép mọi quy tắc đi qua `lint_rule_definition`.
 7. **File Locksmith Tự động & `WipeFreeSpace` Có Giới hạn**:

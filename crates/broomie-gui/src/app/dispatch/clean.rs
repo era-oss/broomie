@@ -446,7 +446,13 @@ pub(in crate::app) fn handle_request_empty_trash(gui: &mut GuiState) {
         );
         return;
     }
-    if gui.recovery.loaded_once && gui.recovery.trash_items.is_empty() {
+    let needs_preflight = !gui.recovery.loaded_once || gui.recovery_trash_reload_needed;
+    let (item_count, total_bytes) = gui.os_trash_totals();
+    if !needs_preflight
+        && item_count == 0
+        && gui.post_clean_trash_pending_bytes == 0
+        && gui.recovery.trash_permission_notices.is_empty()
+    {
         let msg = tr(lang, "recovery.trash.empty_already").to_string();
         gui.status_message = msg.clone();
         gui.push_toast(
@@ -457,20 +463,66 @@ pub(in crate::app) fn handle_request_empty_trash(gui: &mut GuiState) {
         );
         return;
     }
-    let item_count = gui.recovery.trash_items.len();
-    let total_bytes = if item_count > 0 {
-        gui.recovery
-            .trash_items
-            .iter()
-            .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes))
-    } else {
-        gui.post_clean_trash_pending_bytes
-    };
-    gui.confirm_modal = Some(build_empty_trash_confirm_modal(
+    let effective_mode =
+        if gui.is_trash_capable_view() && gui.active_deletion_mode() == DeletionMode::DryRun {
+            DeletionMode::DryRun
+        } else {
+            DeletionMode::Permanent
+        };
+    if needs_preflight {
+        gui.recovery_trash_scanning = true;
+    }
+    let mut modal = build_empty_trash_confirm_modal(
         lang,
         item_count,
         total_bytes,
-    ));
+        gui.post_clean_trash_pending_bytes,
+        effective_mode,
+        needs_preflight,
+    );
+    if !needs_preflight && !gui.recovery.trash_permission_notices.is_empty() {
+        modal.message.push_str("\n\n");
+        modal.message.push_str(
+            &gui.recovery
+                .trash_permission_notices
+                .iter()
+                .map(|n| n.hint.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+    }
+    gui.confirm_modal = Some(modal);
+}
+
+pub(in crate::app) fn request_empty_trash_live(s: &mut RuneAppState) {
+    handle_request_empty_trash(&mut s.gui);
+    if s.gui.recovery_trash_scanning && !s.tasks.slots.contains_key(&TaskSlot::RecoveryMeta) {
+        let _ = s.try_spawn_scan_cmd(
+            TaskSlot::RecoveryMeta,
+            CoreCommand::ScanTrashAndAuditUndo,
+            true,
+        );
+    }
+}
+
+pub(in crate::app) fn maybe_refresh_trash_totals_bg(s: &mut RuneAppState) {
+    let needs_initial_trash_load =
+        !s.gui.recovery.loaded_once && s.gui.section_needs_refresh(GuiSection::Recovery);
+    if s.gui.is_trash_capable_view()
+        && (needs_initial_trash_load || s.gui.recovery_trash_reload_needed)
+        && !s.gui.recovery_trash_scanning
+        && !s.tasks.slots.contains_key(&TaskSlot::RecoveryMeta)
+    {
+        s.gui.recovery_trash_scanning = true;
+        if s.try_spawn_scan_cmd(
+            TaskSlot::RecoveryMeta,
+            CoreCommand::ScanTrashAndAuditUndo,
+            false,
+        ) != SpawnOutcome::Spawned
+        {
+            s.gui.recovery_trash_scanning = false;
+        }
+    }
 }
 
 pub(in crate::app) fn next_dry_run_toggle_mode(gui: &GuiState) -> DeletionMode {
@@ -2041,6 +2093,11 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                     expected_sha256: (!sha.is_empty()).then(|| sha.to_string()),
                 },
             );
+        }
+        GuiAction::SetCleanerSubView(_)
+        | GuiAction::SetAppsSubView(_)
+        | GuiAction::SetDevCachesSubView(_) => {
+            maybe_refresh_trash_totals_bg(s);
         }
         other => return DispatchOutcome::Unhandled(other),
     }

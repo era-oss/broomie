@@ -1188,6 +1188,7 @@ impl AppState {
                 }
             }
         }
+        self.maybe_append_lazy_trash_scan(&mut effects);
         effects
     }
 

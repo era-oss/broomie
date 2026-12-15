@@ -24,6 +24,7 @@ Every Stage A, B, and C recovery engine enforces fail-closed invariants:
   broomie recover trash --search invoice
   broomie recover trash --restore <ID> --dest /mnt/recovery
   ```
+  - **Quick Empty Trash Actions (GUI & TUI)**: Trash-capable clean views (`Cleaner`, `Disk` `Large & Old` / `Duplicates & Media` / `Collector Basket`, `Apps & Startup` `Uninstaller` / `Orphans`, and `DevCaches > Git Hygiene`; plus `JunkRadar` in TUI — omitted on Permanent-only Dev/AI/Agent views) lazily scan OS Trash and surface an `Empty Trash` pill/hint (`[E]` on `Cleaner` / `Recovery`, non-conflicting `[X]` or `[Alt+E]` on clean tabs, keeping `[E]` as `ExportDiskSnapshotNcdu` on `Disk`). Confirmation performs a pre-flight scan when unloaded, warns explicitly that **ALL OS Trash items (including files deleted outside Broomie)** will be permanently destroyed, requires checkbox/`[Space]` confirmation and a 5 s GUI undo bar before live `EmptyTrash` (`operations.log` + SQLite `recovery.empty_trash`), stays blocked in read-only mode, and supports non-destructive `DryRun` preview.
 - **Opt-In CoW Recovery Vault**:
   ```bash
   broomie vault protect ~/Important/contract.pdf

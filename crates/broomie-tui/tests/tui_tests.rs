@@ -5004,9 +5004,23 @@ async fn recovery_tab_subviews_events_rendering_and_safety_modals() {
         .unwrap_or_default();
     assert!(modal_msg.contains("1 item"));
     assert!(modal_msg.contains("cannot be undone"));
-    // Render danger confirm modal without panics/clipping.
+    assert!(modal_msg.contains("outside Broomie"));
+    // Render danger confirm modal without panics/clipping and verify unchecked [Space] gate.
     let (_m_buf, m_txt) = draw_to_string(&mut state, 120, 36);
     assert!(m_txt.contains("Empty Trash Permanently"));
+    assert!(m_txt.contains("[ ] [Space]"));
+
+    let blocked_eff = state.apply_action(Action::Confirm);
+    assert!(blocked_eff.is_empty());
+    assert!(state.confirm_modal.is_some());
+
+    let space_act = map_key_event(
+        KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+        &state,
+    );
+    assert_eq!(space_act, Action::ToggleSelect);
+    state.apply_action(space_act);
+    assert!(state.empty_trash_confirm.acknowledged);
 
     let empty_eff = state.apply_action(Action::Confirm);
     assert!(empty_eff.iter().any(|e| matches!(
@@ -12753,4 +12767,218 @@ async fn mouse_click_and_scroll_respect_modals_and_pane_hit_testing() {
     }));
     assert_eq!(state.hygiene_selected, 1);
     assert_eq!(state.disk_selected, 0);
+}
+
+#[tokio::test]
+async fn wave3_empty_trash_shortcuts_preflight_checkbox_dry_run_and_footer_pill() {
+    let (_backend, mut state) = populated_mock_state().await;
+    let shift_x = KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT);
+    let key_e_upper = KeyEvent::new(KeyCode::Char('E'), KeyModifiers::SHIFT);
+    let alt_e = KeyEvent::new(KeyCode::Char('e'), KeyModifiers::ALT);
+
+    // 1. Shortcuts across Trash-capable tabs vs non-conflicting existing X/E bindings & Permanent-only omission.
+    state.active_tab = TabId::Cleaner;
+    state.cleaner_subview = CleanerSubView::Items;
+    assert_eq!(
+        map_key_event(key_e_upper, &state),
+        Action::RecoveryEmptyTrash
+    );
+    assert_eq!(map_key_event(alt_e, &state), Action::RecoveryEmptyTrash);
+
+    state.active_tab = TabId::Disk;
+    state.disk_subview = DiskSubView::Tree;
+    assert_eq!(
+        map_key_event(key_e_upper, &state),
+        Action::ExportDiskSnapshotNcdu
+    );
+    assert_eq!(map_key_event(shift_x, &state), Action::ExportViewSvg);
+    assert_eq!(map_key_event(alt_e, &state), Action::RecoveryEmptyTrash);
+
+    for sub in [DiskSubView::LargeOld, DiskSubView::Duplicates] {
+        state.disk_subview = sub;
+        assert_eq!(
+            map_key_event(key_e_upper, &state),
+            Action::ExportDiskSnapshotNcdu
+        );
+        assert_eq!(map_key_event(shift_x, &state), Action::RecoveryEmptyTrash);
+        assert_eq!(map_key_event(alt_e, &state), Action::RecoveryEmptyTrash);
+    }
+
+    state.disk_subview = DiskSubView::Basket;
+    assert_eq!(map_key_event(shift_x, &state), Action::BasketClear);
+    assert_eq!(map_key_event(alt_e, &state), Action::RecoveryEmptyTrash);
+
+    state.active_tab = TabId::Apps;
+    state.tools_subview = ToolsSubView::Orphans;
+    assert_eq!(map_key_event(shift_x, &state), Action::RecoveryEmptyTrash);
+    state.tools_subview = ToolsSubView::Apps;
+    state.install_traces.clear();
+    assert_eq!(map_key_event(shift_x, &state), Action::RecoveryEmptyTrash);
+    assert_eq!(map_key_event(alt_e, &state), Action::RecoveryEmptyTrash);
+
+    state.active_tab = TabId::DevCaches;
+    state.dev_subview = DevSubView::GitHygiene;
+    assert_eq!(map_key_event(shift_x, &state), Action::RecoveryEmptyTrash);
+    assert_eq!(map_key_event(alt_e, &state), Action::RecoveryEmptyTrash);
+    for perm in [
+        DevSubView::Caches,
+        DevSubView::AiModels,
+        DevSubView::AgentStorage,
+    ] {
+        state.dev_subview = perm;
+        assert_eq!(
+            map_key_event(shift_x, &state),
+            Action::ExportCleanReportMarkdown
+        );
+    }
+
+    state.active_tab = TabId::JunkRadar;
+    state.radar_subview = RadarSubView::Sentinel;
+    assert_eq!(map_key_event(shift_x, &state), Action::RecoveryEmptyTrash);
+    state.radar_subview = RadarSubView::Audit;
+    assert_eq!(
+        map_key_event(shift_x, &state),
+        Action::RollbackAuditSnapshot
+    );
+    assert_eq!(map_key_event(alt_e, &state), Action::RecoveryEmptyTrash);
+
+    // 2. Footer pill renders `[E] Trash <size>` / `[X] Trash <size>` cleanly at 80x24 without clipping,
+    //    and is omitted on Permanent-only DevCaches subviews.
+    state.post_clean_trash_pending_bytes = 2 * 1024 * 1024;
+    state.status_banner = None;
+    state.active_undo_banner = None;
+    state.selected_item_ids.clear();
+    state.selected_large_paths.clear();
+    state.selected_orphan_ids.clear();
+    state.selected_worktree_ids.clear();
+
+    for (tab, dev_sub, disk_sub, tools_sub, expected_pill) in [
+        (
+            TabId::Cleaner,
+            DevSubView::Caches,
+            DiskSubView::Tree,
+            ToolsSubView::Apps,
+            "[E] Trash",
+        ),
+        (
+            TabId::Disk,
+            DevSubView::Caches,
+            DiskSubView::LargeOld,
+            ToolsSubView::Apps,
+            "[X] Trash",
+        ),
+        (
+            TabId::Apps,
+            DevSubView::Caches,
+            DiskSubView::Tree,
+            ToolsSubView::Orphans,
+            "[X] Trash",
+        ),
+        (
+            TabId::DevCaches,
+            DevSubView::GitHygiene,
+            DiskSubView::Tree,
+            ToolsSubView::Apps,
+            "[X] Trash",
+        ),
+        (
+            TabId::JunkRadar,
+            DevSubView::Caches,
+            DiskSubView::Tree,
+            ToolsSubView::Apps,
+            "[X] Trash",
+        ),
+    ] {
+        state.active_tab = tab;
+        state.dev_subview = dev_sub;
+        state.disk_subview = disk_sub;
+        state.tools_subview = tools_sub;
+        state.radar_subview = RadarSubView::Sentinel;
+        let (_buf80, txt80) = draw_to_string(&mut state, 80, 24);
+        assert!(
+            txt80.contains(expected_pill),
+            "80x24 footer on {tab:?}/{dev_sub:?}/{disk_sub:?}/{tools_sub:?} missing {expected_pill}:\n{txt80}"
+        );
+    }
+
+    // JunkRadar::Audit keeps [X] for RollbackAuditSnapshot and renders [Alt+E] Trash <size>
+    state.active_tab = TabId::JunkRadar;
+    state.radar_subview = RadarSubView::Audit;
+    let (_buf_aud, txt_aud) = draw_to_string(&mut state, 80, 24);
+    assert!(txt_aud.contains("[Alt+E] Trash"));
+
+    for perm_sub in [
+        DevSubView::Caches,
+        DevSubView::AiModels,
+        DevSubView::AgentStorage,
+    ] {
+        state.active_tab = TabId::DevCaches;
+        state.dev_subview = perm_sub;
+        let (_buf_ai, txt_ai) = draw_to_string(&mut state, 80, 24);
+        assert!(!txt_ai.contains("Trash 2M"));
+        assert!(!txt_ai.contains("[X] Trash"));
+        assert!(!txt_ai.contains("[E] Trash"));
+    }
+
+    // 3. Pre-flight scan when `!recovery_trash_scanned`, live update, `[Space]` ack, read-only block, and DryRun preview.
+    state.active_tab = TabId::Disk;
+    state.disk_subview = DiskSubView::LargeOld;
+    state.recovery_trash_scanned = false;
+    state.recovery_trash_items.clear();
+    state.confirm_modal = None;
+    let eff = state.apply_action(Action::RecoveryEmptyTrash);
+    assert!(state.empty_trash_confirm.scanning);
+    assert!(eff.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::ScanTrashAndAuditUndo)
+    )));
+    let modal_msg = state
+        .confirm_modal
+        .as_ref()
+        .map(|m| m.message.clone())
+        .unwrap_or_default();
+    assert!(!modal_msg.contains("0 items"));
+    assert!(state.apply_action(Action::Confirm).is_empty());
+
+    // Live refresh upon TrashUndoReady
+    state.apply_event(CoreEvent::TrashUndoReady {
+        sessions: Vec::new(),
+        items: vec![broomie_core::recovery::TrashItem {
+            id: "ext-1".to_string(),
+            name: "finder.log".to_string(),
+            trash_path: PathBuf::from("/tmp/mock-trash/files/finder.log"),
+            metadata_path: None,
+            original_path: Some(PathBuf::from("/tmp/finder.log")),
+            deleted_at: None,
+            size_bytes: 4096,
+            is_dir: false,
+            source_trash_dir: PathBuf::from("/tmp/mock-trash"),
+        }],
+        permission_notices: Vec::new(),
+    });
+    assert!(!state.empty_trash_confirm.scanning);
+    let refreshed_msg = state
+        .confirm_modal
+        .as_ref()
+        .map(|m| m.message.clone())
+        .unwrap_or_default();
+    assert!(refreshed_msg.contains("1 item"));
+    assert!(refreshed_msg.contains("outside Broomie"));
+
+    // DryRun preview executes EmptyTrash { dry_run: true } without checkbox ack.
+    state.confirm_modal = None;
+    state.cleaner_deletion_mode = DeletionMode::DryRun;
+    state.apply_action(Action::RecoveryEmptyTrash);
+    assert!(state.empty_trash_confirm.dry_run);
+    let dry_eff = state.apply_action(Action::Confirm);
+    assert!(dry_eff.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::EmptyTrash { dry_run: true })
+    )));
+
+    // Read-only blocks RecoveryEmptyTrash
+    state.confirm_modal = None;
+    state.backend_read_only = true;
+    state.apply_action(Action::RecoveryEmptyTrash);
+    assert!(state.confirm_modal.is_none());
 }

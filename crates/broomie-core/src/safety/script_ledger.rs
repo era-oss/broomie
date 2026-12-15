@@ -1834,6 +1834,13 @@ pub(super) fn append_operations_log(path: &Path, audits: &[AuditRecord]) {
     }
 }
 
+impl SafetyGuard {
+    /// Appends safety-audited operation records to `operations.log` in the state directory.
+    pub(crate) fn record_operations_log(&self, audits: &[AuditRecord]) {
+        append_operations_log(&self.paths.state_dir.join("operations.log"), audits);
+    }
+}
+
 pub(super) struct CleanBatchAcc {
     pub(super) session_id: String,
     pub(super) mode: DeletionMode,

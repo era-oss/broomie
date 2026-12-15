@@ -457,8 +457,23 @@ impl AppState {
         }
     }
 
+    pub(in crate::app) fn maybe_append_lazy_trash_scan(&mut self, eff: &mut Vec<TuiEffect>) {
+        if self.trash_empty_shortcut_for_view().is_some()
+            && (!self.recovery_trash_scanned || self.trash_reload_needed)
+            && !self.is_scan_active(BusyOp::RecoveryTrash, Some("scan.recovery_trash"))
+            && !eff.iter().any(|e| {
+                matches!(
+                    e,
+                    TuiEffect::DispatchCore(CoreCommand::ScanTrashAndAuditUndo)
+                )
+            })
+        {
+            eff.push(TuiEffect::DispatchCore(CoreCommand::ScanTrashAndAuditUndo));
+        }
+    }
+
     pub(in crate::app) fn effects_for_tab_entry(&mut self) -> Vec<TuiEffect> {
-        match self.active_tab {
+        let mut eff = match self.active_tab {
             TabId::Dashboard => {
                 let mut eff = vec![
                     TuiEffect::DispatchCore(CoreCommand::SampleResources),
@@ -762,7 +777,9 @@ impl AppState {
                 }
                 eff
             }
-        }
+        };
+        self.maybe_append_lazy_trash_scan(&mut eff);
+        eff
     }
 
     pub(super) fn trigger_tab_scan(&mut self) -> Vec<TuiEffect> {

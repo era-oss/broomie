@@ -6,6 +6,7 @@ use broomie_i18n::{tr, tr_args, tr_fmt};
 use rune::{El, SurfaceFit, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, MenuEntry, MenuItem};
 
+use crate::components::celebration::render_section_post_clean_impact;
 use crate::components::filter_bar::{
     FilterSegmentOption, FilterToolbar, filter_popover_chip_grid, filter_popover_footer,
     filter_popover_section, filter_popover_trigger, filter_segment_track, is_filter_menu_open,
@@ -13,7 +14,7 @@ use crate::components::filter_bar::{
 };
 use crate::components::inspector::{
     StickyActionDock, deletion_mode_pills_compact_keyed, empty_state, kv_row, neutral_badge,
-    risk_badge, section_card, status_pill,
+    render_trash_pending_callout, risk_badge, section_card, status_pill,
 };
 use crate::state::disk::media_smart_strategy_i18n_key;
 use crate::state::{DupesMode, GuiAction, GuiListKind, GuiState, format_bytes_localized};
@@ -988,13 +989,28 @@ pub(super) fn render_dupes_hygiene<S: GuiHost>(
             .role("region")
     };
 
-    col()
+    let mut out = col()
         .w_full()
         .min_w(0.0)
         .min_h(0.0)
         .gap(12.0)
-        .child(mode_bar)
-        .child(dupes_card)
+        .child(mode_bar);
+    if let Some(trash_banner) = render_trash_pending_callout(state, theme, dispatch) {
+        out = out.child(trash_banner);
+    }
+    if state.post_clean_trash_pending_bytes > 0
+        && let Some(impact) = render_section_post_clean_impact(
+            state,
+            theme,
+            "disk-post-clean-impact",
+            state.clean_summary.as_ref(),
+            _reduced_motion,
+            dispatch,
+        )
+    {
+        out = out.child(impact);
+    }
+    out.child(dupes_card)
         .child(broken_card)
         .child(el().w_full().h(76.0).a11y_hidden())
         .child(dupes_dock)

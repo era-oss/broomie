@@ -425,6 +425,16 @@ impl AppState {
     }
 
     pub(super) fn toggle_current_selection(&mut self) -> Vec<TuiEffect> {
+        if self
+            .confirm_modal
+            .as_ref()
+            .is_some_and(|m| m.action == ConfirmAction::RecoveryEmptyTrash)
+        {
+            if !self.empty_trash_confirm.dry_run && !self.empty_trash_confirm.scanning {
+                self.empty_trash_confirm.acknowledged = !self.empty_trash_confirm.acknowledged;
+            }
+            return Vec::new();
+        }
         if self.confirm_modal.as_ref().is_some_and(|m| {
             matches!(
                 m.action,

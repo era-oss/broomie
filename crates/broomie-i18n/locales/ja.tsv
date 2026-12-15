@@ -1514,7 +1514,7 @@ recovery.trash.empty	ゴミ箱に復元可能な項目はありません。
 recovery.trash.empty_btn	ゴミ箱を空にする
 recovery.trash.empty_btn_danger	ゴミ箱を完全に空にする
 recovery.trash.empty_confirm_title	OS のゴミ箱を空にしますか？
-recovery.trash.empty_danger_warning	危険: OS のゴミ箱を空にすると、ゴミ箱内のすべての項目が完全に破棄され、元に戻せなくなります！
+recovery.trash.empty_danger_warning	危険: OS のゴミ箱内のすべてのファイル（Broomie 以外で削除した項目を含む）が完全に破棄され、元に戻せなくなります！
 recovery.trash.empty_confirm_checkbox	OS のゴミ箱内の項目が完全に削除されることを理解しました
 recovery.trash.empty_already	OS のゴミ箱はすでに空です。
 recovery.trash.emptying_in_progress	OS のゴミ箱を空にしています...
@@ -6695,3 +6695,14 @@ help.tab_apps	  h/l / Enter / x/u  サブビュー / 実行 / 削除 / 残留デ
 help.tab_optimize	  h/l / Enter / D  サブビュー / 実行 / ドライラン  [Tab] モード切替  [w] 詳細
 help.tab_settings	  Enter / Space / S / h/l  設定切替 / 設定保存 / グループ開閉  [w] 詳細
 help.tab_about	  y / u / ?        システム情報をコピー / 更新を確認 / ショートカット
+recovery.trash.external_notice	OS のゴミ箱を空にすると、Broomie 以外で削除したファイルを含め、ゴミ箱内のすべての項目が削除されます。
+recovery.trash.broomie_pending_line	このセッションで Broomie がゴミ箱へ移動した容量: {size}
+recovery.trash.scanning_preflight	OS のゴミ箱内の全項目（Broomie 以外で削除した項目を含む）をスキャンしています...
+recovery.trash.empty_pill_size	ゴミ箱を空にする · {size}
+recovery.trash.empty_pill_scanning	ゴミ箱を空にする · スキャン中...
+recovery.trash.empty_dry_run_title	OS のゴミ箱を空にするプレビューを実行しますか？
+recovery.trash.empty_dry_run_note	ドライランプレビュー有効: ファイルを一切削除せず、OS のゴミ箱内の項目を集計・要約します。
+recovery.trash.empty_dry_run_btn	ゴミ箱空化プレビュー
+tui.trash.footer_pill	[{key}] ゴミ箱 {size}
+tui.modal.empty_trash_ack_required	[Space] 先に完全削除への同意を切り替えてください
+tui.modal.empty_trash_dry_run_confirm	[Enter/y] ゴミ箱空化をプレビュー (ドライラン)

@@ -7030,6 +7030,311 @@ async fn empty_trash_command_palette_modal_dispatch_and_auto_reload() {
     });
 }
 
+#[tokio::test]
+#[allow(clippy::expect_used)]
+async fn wave3_empty_trash_preflight_scan_live_refresh_and_dry_run_preview() {
+    use std::sync::atomic::AtomicU64;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use broomie_core::recovery::TrashItem;
+    use broomie_core::{
+        BroomieConfig, BroomieError, CoreBackend, CoreCommand, CoreEvent, DeletionMode, Language,
+        MockCoreBackend,
+    };
+    use rune::{App, AppSpec, Env, Runtime};
+    use tokio::sync::{Notify, mpsc};
+    use tokio_util::sync::CancellationToken;
+
+    use super::RuneAppState;
+    use super::dispatch::{dispatch_headless, dispatch_live};
+    use super::tasks::{GuiTaskManager, handle_slot_post_completion};
+    use crate::state::{
+        AppsSubView, CleanerSubView, DevCachesSubView, DiskSubView, GuiAction, GuiConfirmAction,
+        GuiSection, GuiState, TaskSlot,
+    };
+
+    struct RecordingEmptyTrashBackend {
+        inner: MockCoreBackend,
+        recorded: Arc<Mutex<Vec<CoreCommand>>>,
+        notify: Arc<Notify>,
+    }
+
+    impl CoreBackend for RecordingEmptyTrashBackend {
+        fn profile(&self) -> broomie_core::platform::PlatformProfile {
+            self.inner.profile()
+        }
+        fn paths(&self) -> broomie_core::platform::StandardPaths {
+            self.inner.paths()
+        }
+        fn config(&self) -> BroomieConfig {
+            self.inner.config()
+        }
+        fn runtime_info(&self) -> broomie_core::BackendRuntimeInfo {
+            self.inner.runtime_info()
+        }
+        fn execute<'life0, 'async_trait>(
+            &'life0 self,
+            cmd: CoreCommand,
+            _events: mpsc::Sender<CoreEvent>,
+            _cancel: CancellationToken,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), BroomieError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.recorded.lock().expect("lock").push(cmd);
+            self.notify.notify_waiters();
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let notify = Arc::new(Notify::new());
+    let backend: Arc<dyn CoreBackend> = Arc::new(RecordingEmptyTrashBackend {
+        inner: MockCoreBackend::new(),
+        recorded: Arc::clone(&recorded),
+        notify: Arc::clone(&notify),
+    });
+    let mut state = GuiState::from_backend(backend.as_ref());
+    state.config.lang = Language::En;
+    // Deliberately unloaded (`loaded_once == false`) with pending Broomie bytes.
+    state.recovery.loaded_once = false;
+    state.post_clean_trash_pending_bytes = 1024;
+
+    let app = App::new(AppSpec::new(
+        "test-wave3-empty-trash",
+        (1240.0, 820.0),
+        || unreachable!(),
+        view_app_state,
+    ));
+    let app_handle = app.handle();
+    let rt_handle = tokio::runtime::Handle::current();
+    let home = backend.paths().home;
+    let app_state = RuneAppState {
+        gui: state,
+        backend: Arc::clone(&backend),
+        rt_handle: rt_handle.clone(),
+        tasks: GuiTaskManager::new(
+            rt_handle,
+            backend,
+            app_handle.clone(),
+            Arc::new(AtomicU64::new(0)),
+        ),
+        home_dir: home,
+        tray: None,
+        tray_rx: None,
+        last_tray_fingerprint: None,
+        window_visible: false,
+        popup_menu: None,
+        field_menu: None,
+        last_live_poll: Instant::now(),
+        last_tray_poll: Instant::now(),
+        last_auto_fetched_snapshot: None,
+        last_auto_fetched_source: None,
+        force_update_detaching_gen: None,
+        force_update_prep_gen: 0,
+        quitting_for_update: false,
+        app_handle,
+        tray_overlays: Default::default(),
+    };
+    let mut live_rt = Runtime::new(
+        app_state,
+        view_app_state,
+        (1240.0, 820.0),
+        Env::new(true, 1.0),
+    );
+    live_rt.frame(0.0);
+
+    // 1. Pre-flight scan triggers when unloaded instead of showing 0 items / 0 B.
+    live_rt.update(|s, tx| {
+        dispatch_live(s, tx, GuiAction::RequestEmptyTrash);
+    });
+    assert!(live_rt.state.gui.recovery_trash_scanning);
+    let scanning_modal = live_rt
+        .state
+        .gui
+        .confirm_modal
+        .as_ref()
+        .expect("pre-flight empty trash modal");
+    assert!(matches!(
+        scanning_modal.action,
+        GuiConfirmAction::EmptyTrash
+    ));
+    assert!(!scanning_modal.message.contains("0 items"));
+    assert!(!scanning_modal.message.contains("{bytes}"));
+
+    tokio::time::timeout(Duration::from_secs(2), notify.notified())
+        .await
+        .expect("pre-flight ScanTrashAndAuditUndo queued");
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(
+        recorded
+            .lock()
+            .expect("lock")
+            .iter()
+            .any(|c| matches!(c, CoreCommand::ScanTrashAndAuditUndo))
+    );
+
+    // Executing while still scanning must be blocked cleanly.
+    live_rt.update(|s, tx| {
+        dispatch_live(s, tx, GuiAction::SetConfirmDangerAck(true));
+        dispatch_live(s, tx, GuiAction::ConfirmModalExecute);
+    });
+    assert!(live_rt.state.gui.confirm_modal.is_some());
+
+    // 2. TrashUndoReady with external OS Trash items updates open modal live with formatted bytes & external warning.
+    live_rt.update(|s, _tx| {
+        s.gui.apply_event(CoreEvent::TrashUndoReady {
+            sessions: Vec::new(),
+            items: vec![
+                TrashItem {
+                    id: "finder-ext-1".to_string(),
+                    name: "finder-item.zip".to_string(),
+                    trash_path: PathBuf::from("/tmp/mock-trash/files/finder-item.zip"),
+                    metadata_path: None,
+                    original_path: Some(PathBuf::from("/Users/test/Desktop/finder-item.zip")),
+                    deleted_at: None,
+                    size_bytes: 3072,
+                    is_dir: false,
+                    source_trash_dir: PathBuf::from("/tmp/mock-trash"),
+                },
+                TrashItem {
+                    id: "broomie-item-1".to_string(),
+                    name: "cache.bin".to_string(),
+                    trash_path: PathBuf::from("/tmp/mock-trash/files/cache.bin"),
+                    metadata_path: None,
+                    original_path: Some(PathBuf::from("/tmp/cache.bin")),
+                    deleted_at: None,
+                    size_bytes: 1024,
+                    is_dir: false,
+                    source_trash_dir: PathBuf::from("/tmp/mock-trash"),
+                },
+            ],
+            permission_notices: Vec::new(),
+        });
+    });
+    assert!(!live_rt.state.gui.recovery_trash_scanning);
+    let refreshed = live_rt
+        .state
+        .gui
+        .confirm_modal
+        .as_ref()
+        .expect("live-refreshed empty trash modal");
+    assert_eq!(refreshed.item_count, 2);
+    assert_eq!(refreshed.total_bytes, 4096);
+    assert!(!refreshed.message.contains("{bytes}"));
+    assert!(refreshed.message.contains("2 items"));
+    assert!(refreshed.message.contains("outside Broomie"));
+    assert!(refreshed.message.contains("1.0 KiB"));
+    assert!(refreshed.requires_checkbox);
+    assert!(!refreshed.danger_acknowledged);
+
+    // 3. DryRun deletion mode on a Trash-capable screen runs CoreCommand::EmptyTrash { dry_run: true }
+    //    without 5-second countdown or danger checkbox gate.
+    live_rt.update(|s, tx| {
+        s.gui.confirm_modal = None;
+        s.gui.section = GuiSection::Cleaner;
+        s.gui.cleaner_subview = CleanerSubView::CachesJunk;
+        s.gui.deletion_mode = DeletionMode::DryRun;
+        dispatch_live(s, tx, GuiAction::RequestEmptyTrash);
+    });
+    let dry_modal = live_rt
+        .state
+        .gui
+        .confirm_modal
+        .as_ref()
+        .expect("DryRun empty trash modal");
+    assert!(!dry_modal.is_danger);
+    assert!(!dry_modal.requires_checkbox);
+    assert_eq!(dry_modal.mode, Some(DeletionMode::DryRun));
+
+    recorded.lock().expect("lock").clear();
+    live_rt.update(|s, tx| {
+        dispatch_live(s, tx, GuiAction::ConfirmModalExecute);
+    });
+    assert!(live_rt.state.gui.pending_irreversible_countdown.is_none());
+    tokio::time::timeout(Duration::from_secs(2), notify.notified())
+        .await
+        .expect("DryRun EmptyTrash dispatched");
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(
+        recorded
+            .lock()
+            .expect("lock")
+            .iter()
+            .any(|c| matches!(c, CoreCommand::EmptyTrash { dry_run: true }))
+    );
+
+    // 4. Lazy reload after Trash-mode clean mutation & visiting Trash-capable screens.
+    recorded.lock().expect("lock").clear();
+    live_rt.update(|s, _tx| {
+        s.tasks.cancel_all();
+        s.gui.recovery.loaded_once = true;
+        s.gui.recovery_trash_reload_needed = true;
+        s.gui.section = GuiSection::Disk;
+        s.gui.disk_subview = DiskSubView::LargeOld;
+        handle_slot_post_completion(s, TaskSlot::Mutation, false, false);
+    });
+    tokio::time::timeout(Duration::from_secs(2), notify.notified())
+        .await
+        .expect("post-mutation trash rescan queued");
+
+    // 5. Verify Permanent-only views report `is_trash_capable_view() == false` while Trash views report true.
+    let mut headless = GuiState::from_backend(&MockCoreBackend::new());
+    headless.section = GuiSection::DevCaches;
+    for perm in [
+        DevCachesSubView::DevCaches,
+        DevCachesSubView::AiModels,
+        DevCachesSubView::AgentStorage,
+    ] {
+        headless.dev_caches_subview = perm;
+        assert!(
+            !headless.is_trash_capable_view(),
+            "{perm:?} must not expose Empty Trash"
+        );
+    }
+    headless.dev_caches_subview = DevCachesSubView::GitHygiene;
+    assert!(headless.is_trash_capable_view());
+    headless.section = GuiSection::AppsStartup;
+    headless.apps_subview = AppsSubView::Uninstaller;
+    assert!(headless.is_trash_capable_view());
+    headless.apps_subview = AppsSubView::Orphans;
+    assert!(headless.is_trash_capable_view());
+    headless.apps_subview = AppsSubView::Startup;
+    assert!(!headless.is_trash_capable_view());
+
+    // Headless ConfirmModalExecute with DryRun skips countdown cleanly.
+    headless.section = GuiSection::Cleaner;
+    headless.deletion_mode = DeletionMode::DryRun;
+    headless.recovery.loaded_once = true;
+    headless.recovery.trash_items = vec![TrashItem {
+        id: "t1".to_string(),
+        name: "f".to_string(),
+        trash_path: PathBuf::from("/tmp/f"),
+        metadata_path: None,
+        original_path: None,
+        deleted_at: None,
+        size_bytes: 512,
+        is_dir: false,
+        source_trash_dir: PathBuf::from("/tmp"),
+    }];
+    let mut tx_dummy = rune::Tx::default();
+    dispatch_headless(&mut headless, &mut tx_dummy, GuiAction::RequestEmptyTrash);
+    assert_eq!(
+        headless.confirm_modal.as_ref().and_then(|m| m.mode),
+        Some(DeletionMode::DryRun)
+    );
+    dispatch_headless(&mut headless, &mut tx_dummy, GuiAction::ConfirmModalExecute);
+    assert!(headless.pending_irreversible_countdown.is_none());
+
+    live_rt.update(|s, _tx| {
+        s.tasks.cancel_all();
+    });
+}
+
 #[test]
 fn dev_caches_permanent_default_and_scoped_deletion_modes_persist() {
     use super::dispatch::dispatch_headless;

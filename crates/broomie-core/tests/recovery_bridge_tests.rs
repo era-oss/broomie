@@ -1635,8 +1635,13 @@ async fn real_core_backend_empty_trash_isolated_dry_run_live_audit_and_read_only
         })]
     ));
     assert!(files_dir.join("secret.bin").exists());
+    let ops_log = paths.state_dir.join("operations.log");
+    assert!(
+        !ops_log.exists(),
+        "dry-run EmptyTrash must not write operations.log"
+    );
 
-    // 3. Live EmptyTrash clears isolated trash contents, preserves root dirs, and logs AuditRecord.
+    // 3. Live EmptyTrash clears isolated trash contents, preserves root dirs, and logs AuditRecord + operations.log.
     let live = dispatch(&backend, CoreCommand::EmptyTrash { dry_run: false }).await?;
     assert!(matches!(
         live.as_slice(),
@@ -1662,6 +1667,11 @@ async fn real_core_backend_empty_trash_isolated_dry_run_live_audit_and_read_only
             && rec.outcome == "Emptied"
             && rec.size_bytes == 1024
     }));
+    let ops_content = std::fs::read_to_string(&ops_log)?;
+    assert!(ops_content.contains("cleaner=recovery.empty_trash"));
+    assert!(ops_content.contains("mode=Permanent"));
+    assert!(ops_content.contains("outcome=Emptied"));
+    assert!(ops_content.contains("size=1024"));
 
     Ok(())
 }

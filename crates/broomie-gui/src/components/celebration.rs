@@ -13,7 +13,7 @@ use rune_kit::{
 };
 
 use crate::components::inspector::{apply_card_surface, status_pill};
-use crate::state::{GuiAction, format_deletion_mode_localized};
+use crate::state::{GuiAction, GuiState, format_deletion_mode_localized};
 use crate::theme::BroomieTheme;
 
 static ICON_CHECK_BADGE: Icon = Icon {
@@ -298,7 +298,10 @@ pub fn render_post_clean_impact_card<S: 'static>(
         );
     }
 
-    if summary.mode == DeletionMode::Trash && summary.freed_bytes > 0 {
+    if summary.mode == DeletionMode::Trash
+        && summary.freed_bytes > 0
+        && (summary.outcomes.is_empty() || summary.trashed_totals().0 > 0)
+    {
         actions_row = actions_row.child(
             Button::new(tr(lang, "recovery.trash.empty_btn"))
                 .variant(ButtonVariant::Outline)
@@ -368,6 +371,43 @@ pub fn render_post_clean_impact_card<S: 'static>(
             .radial_gradient([0.08, 0.12], 320.0, [(0.0, glow), (1.0, glow.alpha(0.0))]);
     }
     Some(styled)
+}
+
+/// Shared post-clean celebration card builder across `Cleaner`, `Disk`, `AppsStartup`, and
+/// `DevCaches` sections, preserving dismissal state and health delta.
+pub fn render_section_post_clean_impact<S: 'static>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    key: &str,
+    summary: Option<&CleanSummary>,
+    reduced_motion: bool,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> Option<El> {
+    if state.post_clean_impact_dismissed {
+        return None;
+    }
+    let summary = summary.filter(|s| should_show_post_clean_impact(s))?;
+    let lang = state.active_lang();
+    let health_delta = state
+        .last_health_score_before_clean
+        .zip(state.health_score().map(|h| h.score));
+    let can_undo_trash = summary.mode == DeletionMode::Trash
+        && !summary.session_id.is_empty()
+        && summary.trashed_totals().0 > 0;
+
+    render_post_clean_impact_card(
+        theme,
+        lang,
+        key,
+        &PostCleanImpact {
+            summary,
+            health_delta,
+            can_undo_trash,
+            reduced_motion,
+        },
+        GuiAction::DismissPostCleanImpact,
+        dispatch,
+    )
 }
 
 #[cfg(test)]

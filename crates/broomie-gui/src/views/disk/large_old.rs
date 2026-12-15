@@ -9,6 +9,7 @@ use rune_kit::{
     SortDir, Table, TableColumn, TableStyle, glyphs,
 };
 
+use crate::components::celebration::render_section_post_clean_impact;
 use crate::components::charts::interactive_bar_chart;
 use crate::components::filter_bar::{
     ActiveFilterChip, FilterSegmentOption, FilterToolbar, SortMenuOption, active_filter_chips_bar,
@@ -18,7 +19,7 @@ use crate::components::filter_bar::{
 };
 use crate::components::inspector::{
     StickyActionDock, apply_card_surface, bento_card, deletion_mode_pills_compact, kv_row,
-    status_pill, unified_empty_state,
+    render_trash_pending_callout, status_pill, unified_empty_state,
 };
 use crate::components::skeleton::skeleton_table_rows;
 use crate::state::{
@@ -834,6 +835,21 @@ pub(super) fn render_large_old<S: GuiHost>(
         .min_h(0.0)
         .gap(10.0)
         .child(controls_toolbar);
+    if let Some(trash_banner) = render_trash_pending_callout(state, theme, dispatch) {
+        out = out.child(trash_banner);
+    }
+    if state.post_clean_trash_pending_bytes > 0
+        && let Some(impact) = render_section_post_clean_impact(
+            state,
+            theme,
+            "disk-post-clean-impact",
+            state.clean_summary.as_ref(),
+            reduced_motion,
+            dispatch,
+        )
+    {
+        out = out.child(impact);
+    }
     if !state.large_histogram_collapsed {
         let hist_card = render_large_files_histogram_card(state, theme, lang, dispatch);
         out = out.child(hist_card);

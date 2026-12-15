@@ -33,8 +33,9 @@ use crate::components::filter_bar::{
 use crate::components::inspector::{
     HubTabItem, InteractiveRow, MetricTileSize, StickyActionDock, active_pids_badge,
     apply_card_surface, bento_card_hero, callout_banner, copyable_command_box_localized,
-    dev_deletion_mode_pills_compact_keyed, hub_tabs_bar_with_badges, kv_row, metric_tile_v2,
-    neutral_badge, risk_badge, section_card, status_pill,
+    dev_deletion_mode_pills_compact_keyed, empty_trash_header_pill, hub_tabs_bar_with_badges,
+    kv_row, metric_tile_v2, neutral_badge, render_trash_pending_callout, risk_badge, section_card,
+    status_pill,
 };
 use crate::components::skeleton::skeleton_table_rows;
 use crate::state::cleaner::format_selection_summary;
@@ -142,6 +143,9 @@ pub fn render<S: GuiHost>(
         })
         .collect();
 
+    let trailing_trash = (state.dev_caches_subview == DevCachesSubView::GitHygiene)
+        .then(|| empty_trash_header_pill(state, theme, dispatch));
+
     let subview_bar = el()
         .key("dev-caches-subview-bar")
         .w_full()
@@ -150,7 +154,7 @@ pub fn render<S: GuiHost>(
             theme,
             "dev-caches-subview-tabs",
             &tab_specs,
-            None,
+            trailing_trash,
             reduced_motion,
             dispatch,
         ));
@@ -2420,6 +2424,9 @@ fn render_git_hygiene_tab<S: GuiHost>(
         .gap(12.0)
         .child(ft.build(theme));
 
+    if let Some(trash_banner) = render_trash_pending_callout(state, theme, dispatch) {
+        out = out.child(trash_banner);
+    }
     if let Some(impact) = render_dev_post_clean_impact(state, theme, lang, reduced_motion, dispatch)
     {
         out = out.child(impact);

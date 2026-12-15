@@ -1515,7 +1515,7 @@ recovery.trash.empty	回收站中没有可恢复项目。
 recovery.trash.empty_btn	清空回收站
 recovery.trash.empty_btn_danger	永久清空回收站
 recovery.trash.empty_confirm_title	清空系统回收站？
-recovery.trash.empty_danger_warning	危险：清空系统回收站将永久销毁所有已删除项目，且无法撤销！
+recovery.trash.empty_danger_warning	危险：系统回收站中的所有文件（包括在 Broomie 之外删除的项目）都将被永久销毁，且无法撤销！
 recovery.trash.empty_confirm_checkbox	我了解系统回收站中的项目将被永久删除
 recovery.trash.empty_already	系统回收站已是空的。
 recovery.trash.emptying_in_progress	正在清空系统回收站...
@@ -6696,3 +6696,14 @@ help.tab_apps	  h/l / Enter / x/u  子视图 / 运行 / 强制卸载 / 检查残
 help.tab_optimize	  h/l / Enter / D  子视图 / 运行 / 空运行  [Tab] 切换模式  [w] 详情面板
 help.tab_settings	  Enter / Space / S / h/l  切换设置 / 保存配置 / 展开分组  [w] 详情面板
 help.tab_about	  y / u / ?        复制系统信息 / 检查更新 / 键盘快捷键
+recovery.trash.external_notice	清空系统回收站会删除当前回收站中的所有项目，包括在 Broomie 之外删除的文件。
+recovery.trash.broomie_pending_line	本次会话通过 Broomie 移入回收站：{size}
+recovery.trash.scanning_preflight	正在扫描系统回收站以统计所有当前项目（包括在 Broomie 之外删除的文件）...
+recovery.trash.empty_pill_size	清空回收站 · {size}
+recovery.trash.empty_pill_scanning	清空回收站 · 扫描中...
+recovery.trash.empty_dry_run_title	预览清空系统回收站？
+recovery.trash.empty_dry_run_note	空运行预览已开启：将统计并汇总系统回收站中的项目，不会删除任何文件。
+recovery.trash.empty_dry_run_btn	预览清空回收站
+tui.trash.footer_pill	[{key}] 回收站 {size}
+tui.modal.empty_trash_ack_required	[Space] 请先勾选确认永久删除
+tui.modal.empty_trash_dry_run_confirm	[Enter/y] 预览清空回收站（空运行）

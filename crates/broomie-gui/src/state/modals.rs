@@ -1233,31 +1233,71 @@ pub fn build_run_hygiene_confirm_modal(
     }
 }
 
-/// Builds the mandatory Danger confirmation modal for emptying the OS Trash.
+/// Builds the confirmation modal for emptying the OS Trash (or previewing in Dry Run mode).
 pub fn build_empty_trash_confirm_modal(
     lang: Language,
     item_count: usize,
     total_bytes: u64,
+    broomie_pending_bytes: u64,
+    active_mode: DeletionMode,
+    scanning: bool,
 ) -> GuiConfirmModal {
-    let message = if item_count > 0 {
-        tr_plural_fmt(
+    let is_dry_run = active_mode == DeletionMode::DryRun;
+    let display_bytes = if item_count > 0 {
+        total_bytes
+    } else {
+        total_bytes.max(broomie_pending_bytes)
+    };
+    let mut parts: Vec<String> = Vec::new();
+    if scanning {
+        parts.push(tr(lang, "recovery.trash.scanning_preflight").to_string());
+    } else if item_count > 0 {
+        parts.push(tr_plural_fmt(
             lang,
             "gui_p.empty_trash_confirm",
             item_count,
-            &[("size", &format_bytes_localized(lang, total_bytes))],
-        )
+            &[("bytes", &format_bytes_localized(lang, display_bytes))],
+        ));
+    } else if broomie_pending_bytes > 0 {
+        parts.push(tr_fmt(
+            lang,
+            "cleaner.trash_pending_notice",
+            &[("size", &format_bytes_localized(lang, broomie_pending_bytes))],
+        ));
     } else {
-        tr(lang, "gui.modal.permanently_delete_all_items_current").to_string()
-    };
+        parts.push(tr(lang, "gui.modal.permanently_delete_all_items_current").to_string());
+    }
+    if broomie_pending_bytes > 0 && (scanning || item_count > 0) {
+        parts.push(tr_fmt(
+            lang,
+            "recovery.trash.broomie_pending_line",
+            &[("size", &format_bytes_localized(lang, broomie_pending_bytes))],
+        ));
+    }
+    if !scanning && (item_count > 0 || broomie_pending_bytes > 0) {
+        parts.push(tr(lang, "recovery.trash.external_notice").to_string());
+    }
     GuiConfirmModal {
-        title: tr(lang, "recovery.trash.empty_confirm_title").to_string(),
-        message,
-        is_danger: true,
-        requires_checkbox: true,
-        danger_acknowledged: false,
-        item_count,
-        total_bytes,
-        mode: None,
+        title: tr(
+            lang,
+            if is_dry_run {
+                "recovery.trash.empty_dry_run_title"
+            } else {
+                "recovery.trash.empty_confirm_title"
+            },
+        )
+        .to_string(),
+        message: parts.join("\n\n"),
+        is_danger: !is_dry_run,
+        requires_checkbox: !is_dry_run,
+        danger_acknowledged: is_dry_run,
+        item_count: if scanning { 0 } else { item_count },
+        total_bytes: if scanning { 0 } else { display_bytes },
+        mode: Some(if is_dry_run {
+            DeletionMode::DryRun
+        } else {
+            DeletionMode::Permanent
+        }),
         action: GuiConfirmAction::EmptyTrash,
     }
 }

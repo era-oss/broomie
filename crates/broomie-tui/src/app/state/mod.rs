@@ -119,8 +119,8 @@ pub use monitor::{MonitorSubView, ProcessSort};
 pub use palette::{CommandPaletteState, PaletteCommand};
 
 pub use recovery::{
-    RecoverabilityFilter, RecoverySubView, RecoveryVirtualTreeRow, TrashUndoBanner,
-    media_category_from_label, sanitize_drive_image_stem,
+    EmptyTrashConfirmState, RecoverabilityFilter, RecoverySubView, RecoveryVirtualTreeRow,
+    TrashUndoBanner, media_category_from_label, sanitize_drive_image_stem,
 };
 
 pub use tasks::{
@@ -771,6 +771,7 @@ pub struct AppState {
     pub recovery_trash_items: Vec<TrashItem>,
     pub recovery_trash_permission_notices: Vec<TrashPermissionNotice>,
     pub recovery_trash_scanned: bool,
+    pub empty_trash_confirm: EmptyTrashConfirmState,
     pub recovery_last_empty_trash: Option<EmptyTrashSummary>,
     pub recovery_trash_selected: usize,
     pub recovery_selected_trash_ids: HashSet<String>,
@@ -1461,6 +1462,7 @@ impl AppState {
             recovery_trash_items: Vec::new(),
             recovery_trash_permission_notices: Vec::new(),
             recovery_trash_scanned: false,
+            empty_trash_confirm: EmptyTrashConfirmState::default(),
             recovery_last_empty_trash: None,
             recovery_trash_selected: 0,
             recovery_selected_trash_ids: HashSet::new(),

@@ -333,6 +333,7 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
             | ConfirmAction::ForceApplyUpdate
             | ConfirmAction::UpdateAvailablePrompt
     );
+    let is_empty_trash_modal = matches!(modal.action, ConfirmAction::RecoveryEmptyTrash);
     let has_bg_warning = matches!(modal.action, ConfirmAction::ApplyUpdate)
         && state.has_active_background_for_update();
     let is_basket_modal = matches!(
@@ -349,6 +350,7 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
     } else if matches!(modal.action, ConfirmAction::ApplyOptimization(_))
         || is_update_modal
         || is_basket_modal
+        || is_empty_trash_modal
     {
         adaptive_modal_rect(area, 76, 62, 58, 13)
     } else {
@@ -359,16 +361,18 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
     let is_danger_modal = matches!(
         modal.action,
         ConfirmAction::ForceApplyUpdate
-            | ConfirmAction::RecoveryEmptyTrash
             | ConfirmAction::PurgeQuarantinedFile { .. }
             | ConfirmAction::WipeFreeSpace { .. }
-    ) || matches!(
-        &modal.action,
-        ConfirmAction::RunHygieneProfile {
-            profile_name,
-            dry_run: false,
-        } if profile_name == broomie_core::DEV_CACHE_SWEEP_PROFILE_NAME
-    ) || has_bg_warning
+    ) || (matches!(modal.action, ConfirmAction::RecoveryEmptyTrash)
+        && !state.empty_trash_confirm.dry_run)
+        || matches!(
+            &modal.action,
+            ConfirmAction::RunHygieneProfile {
+                profile_name,
+                dry_run: false,
+            } if profile_name == broomie_core::DEV_CACHE_SWEEP_PROFILE_NAME
+        )
+        || has_bg_warning
         || basket_has_danger;
     let border_color = if is_danger_modal {
         palette.danger
@@ -682,6 +686,34 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
             )));
         }
     }
+    if matches!(modal.action, ConfirmAction::RecoveryEmptyTrash) {
+        body_text.lines.push(Line::from(""));
+        if state.empty_trash_confirm.scanning {
+            body_text.lines.push(Line::from(Span::styled(
+                tr(state.language, "status.scanning"),
+                Style::default().fg(palette.info),
+            )));
+        } else if !state.empty_trash_confirm.dry_run {
+            let box_mark = if state.empty_trash_confirm.acknowledged {
+                "[x]"
+            } else {
+                "[ ]"
+            };
+            body_text.lines.push(Line::from(Span::styled(
+                format!(
+                    "{box_mark} [Space] {}",
+                    tr(state.language, "recovery.trash.empty_confirm_checkbox")
+                ),
+                Style::default()
+                    .fg(if state.empty_trash_confirm.acknowledged {
+                        palette.success
+                    } else {
+                        palette.warning
+                    })
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+    }
     if state.pending_confirm_elevated_permanent {
         body_text.lines.push(Line::from(""));
         body_text.lines.push(Line::from(Span::styled(
@@ -782,21 +814,56 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
             ),
         ],
         ConfirmAction::RecoveryEmptyTrash => {
-            let danger_btn = tr(state.language, "tui.modal.enter_y_empty_trash_permanently");
-            vec![
-                (
-                    Span::styled(format!(" {danger_btn} "), palette.pill_danger_style()),
-                    Some(Action::Confirm),
-                ),
-                (Span::raw("  "), None),
-                (
-                    Span::styled(
-                        format!(" {} ", tr(state.language, "modal.btn_cancel")),
-                        palette.pill_secondary_style(),
+            if state.empty_trash_confirm.dry_run {
+                let dry_btn = tr(state.language, "tui.modal.empty_trash_dry_run_confirm");
+                let ready = !state.empty_trash_confirm.scanning;
+                vec![
+                    (
+                        Span::styled(
+                            format!(" {dry_btn} "),
+                            if ready {
+                                palette.pill_accent_style()
+                            } else {
+                                palette.muted_style()
+                            },
+                        ),
+                        ready.then_some(Action::Confirm),
                     ),
-                    Some(Action::Cancel),
-                ),
-            ]
+                    (Span::raw("  "), None),
+                    (
+                        Span::styled(
+                            format!(" {} ", tr(state.language, "modal.btn_cancel")),
+                            palette.pill_secondary_style(),
+                        ),
+                        Some(Action::Cancel),
+                    ),
+                ]
+            } else {
+                let danger_btn = tr(state.language, "tui.modal.enter_y_empty_trash_permanently");
+                let ready =
+                    !state.empty_trash_confirm.scanning && state.empty_trash_confirm.acknowledged;
+                vec![
+                    (
+                        Span::styled(
+                            format!(" {danger_btn} "),
+                            if ready {
+                                palette.pill_danger_style()
+                            } else {
+                                palette.muted_style()
+                            },
+                        ),
+                        ready.then_some(Action::Confirm),
+                    ),
+                    (Span::raw("  "), None),
+                    (
+                        Span::styled(
+                            format!(" {} ", tr(state.language, "modal.btn_cancel")),
+                            palette.pill_secondary_style(),
+                        ),
+                        Some(Action::Cancel),
+                    ),
+                ]
+            }
         }
         ConfirmAction::CleanCollectorBasket { ref items }
         | ConfirmAction::CleanLargeFiles { ref items } => {

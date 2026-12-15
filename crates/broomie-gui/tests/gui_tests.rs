@@ -10568,3 +10568,231 @@ fn gui_impact_card_hides_undo_for_elevated_only_trash_and_shows_for_mixed_trash(
         );
     }
 }
+
+#[cfg(feature = "rune-ui")]
+#[test]
+fn wave3_empty_trash_pill_visibility_and_post_clean_banner_reuse() {
+    use broomie_core::recovery::TrashItem;
+    use broomie_gui::new_headless_runtime;
+    use broomie_gui::preview::audit_runtime_layout;
+    use broomie_gui::state::{AppsSubView, CleanerSubView, DevCachesSubView, DiskSubView};
+
+    fn is_el_disabled(rt: &rune::Runtime<GuiState>, key: &str) -> bool {
+        !rt.elements()
+            .into_iter()
+            .find(|el| el.key.as_deref() == Some(key))
+            .expect("element present")
+            .focusable
+    }
+
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let trashed_summary = CleanSummary {
+        session_id: "wave3-trash-1".to_string(),
+        mode: DeletionMode::Trash,
+        freed_bytes: 8 * 1024 * 1024,
+        succeeded_count: 1,
+        failed_count: 0,
+        skipped_count: 0,
+        outcomes: vec![CleanItemOutcome {
+            item_id: "trash-item-1".to_string(),
+            path: PathBuf::from("/tmp/wave3-trash.bin"),
+            size_bytes: 8 * 1024 * 1024,
+            outcome: "Trashed".to_string(),
+            error: None,
+        }],
+    };
+    let trash_items = vec![TrashItem {
+        id: "trash-1".to_string(),
+        name: "wave3-trash.bin".to_string(),
+        trash_path: PathBuf::from("/tmp/mock-trash/files/wave3-trash.bin"),
+        metadata_path: None,
+        original_path: Some(PathBuf::from("/tmp/wave3-trash.bin")),
+        deleted_at: None,
+        size_bytes: 8 * 1024 * 1024,
+        is_dir: false,
+        source_trash_dir: PathBuf::from("/tmp/mock-trash"),
+    }];
+
+    // 1. All Trash-capable views show `empty-trash-quick-pill` AND disabled when loaded & empty (`0 B`).
+    let trash_views = [
+        (
+            GuiSection::Cleaner,
+            CleanerSubView::CachesJunk,
+            DiskSubView::LargeOld,
+            AppsSubView::Uninstaller,
+            DevCachesSubView::GitHygiene,
+        ),
+        (
+            GuiSection::Cleaner,
+            CleanerSubView::PrivacyHygiene,
+            DiskSubView::LargeOld,
+            AppsSubView::Uninstaller,
+            DevCachesSubView::GitHygiene,
+        ),
+        (
+            GuiSection::Disk,
+            CleanerSubView::CachesJunk,
+            DiskSubView::LargeOld,
+            AppsSubView::Uninstaller,
+            DevCachesSubView::GitHygiene,
+        ),
+        (
+            GuiSection::Disk,
+            CleanerSubView::CachesJunk,
+            DiskSubView::Duplicates,
+            AppsSubView::Uninstaller,
+            DevCachesSubView::GitHygiene,
+        ),
+        (
+            GuiSection::Disk,
+            CleanerSubView::CachesJunk,
+            DiskSubView::Basket,
+            AppsSubView::Uninstaller,
+            DevCachesSubView::GitHygiene,
+        ),
+        (
+            GuiSection::AppsStartup,
+            CleanerSubView::CachesJunk,
+            DiskSubView::LargeOld,
+            AppsSubView::Uninstaller,
+            DevCachesSubView::GitHygiene,
+        ),
+        (
+            GuiSection::AppsStartup,
+            CleanerSubView::CachesJunk,
+            DiskSubView::LargeOld,
+            AppsSubView::Orphans,
+            DevCachesSubView::GitHygiene,
+        ),
+        (
+            GuiSection::DevCaches,
+            CleanerSubView::CachesJunk,
+            DiskSubView::LargeOld,
+            AppsSubView::Uninstaller,
+            DevCachesSubView::GitHygiene,
+        ),
+    ];
+
+    for (sec, cl_sub, disk_sub, app_sub, dev_sub) in trash_views {
+        let mut empty_st = GuiState::from_backend(backend.as_ref());
+        empty_st.section = sec;
+        empty_st.cleaner_subview = cl_sub;
+        empty_st.disk_subview = disk_sub;
+        empty_st.apps_subview = app_sub;
+        empty_st.dev_caches_subview = dev_sub;
+        empty_st.recovery.loaded_once = true;
+        let mut empty_rt = new_headless_runtime(empty_st, (1280.0, 820.0));
+        empty_rt.frame(0.0);
+        assert!(
+            empty_rt.find("empty-trash-quick-pill").is_some(),
+            "expected empty-trash-quick-pill on ({sec:?}, {cl_sub:?}, {disk_sub:?}, {app_sub:?}, {dev_sub:?})"
+        );
+        assert!(
+            is_el_disabled(&empty_rt, "empty-trash-quick-pill"),
+            "empty-trash-quick-pill should be disabled at 0 B when loaded & empty"
+        );
+    }
+
+    // 2. With post_clean_trash_pending_bytes > 0: Trash-capable views render pill + banner + Celebration CTA
+    //    with zero layout overflow at 1280x820.
+    let expected_impact_ctas = [
+        (
+            GuiSection::Disk,
+            DiskSubView::LargeOld,
+            AppsSubView::Uninstaller,
+            DevCachesSubView::GitHygiene,
+            "disk-post-clean-impact-empty-trash-btn",
+        ),
+        (
+            GuiSection::Disk,
+            DiskSubView::Duplicates,
+            AppsSubView::Uninstaller,
+            DevCachesSubView::GitHygiene,
+            "disk-post-clean-impact-empty-trash-btn",
+        ),
+        (
+            GuiSection::Disk,
+            DiskSubView::Basket,
+            AppsSubView::Uninstaller,
+            DevCachesSubView::GitHygiene,
+            "disk-post-clean-impact-empty-trash-btn",
+        ),
+        (
+            GuiSection::AppsStartup,
+            DiskSubView::LargeOld,
+            AppsSubView::Uninstaller,
+            DevCachesSubView::GitHygiene,
+            "apps-post-clean-impact-empty-trash-btn",
+        ),
+        (
+            GuiSection::AppsStartup,
+            DiskSubView::LargeOld,
+            AppsSubView::Orphans,
+            DevCachesSubView::GitHygiene,
+            "apps-post-clean-impact-empty-trash-btn",
+        ),
+        (
+            GuiSection::DevCaches,
+            DiskSubView::LargeOld,
+            AppsSubView::Uninstaller,
+            DevCachesSubView::GitHygiene,
+            "dev-post-clean-impact-empty-trash-btn",
+        ),
+    ];
+    for (sec, disk_sub, app_sub, dev_sub, impact_btn_key) in expected_impact_ctas {
+        let mut st = GuiState::from_backend(backend.as_ref());
+        st.section = sec;
+        st.disk_subview = disk_sub;
+        st.apps_subview = app_sub;
+        st.dev_caches_subview = dev_sub;
+        st.recovery.loaded_once = true;
+        st.recovery.trash_items = trash_items.clone();
+        st.apply_event(CoreEvent::CleanCompleted(trashed_summary.clone()));
+        if sec == GuiSection::DevCaches {
+            st.dev_clean_report = Some(trashed_summary.clone());
+        }
+        let mut rt = new_headless_runtime(st, (1280.0, 820.0));
+        rt.frame(0.0);
+        rt.frame(0.05);
+        assert!(!is_el_disabled(&rt, "empty-trash-quick-pill"));
+        assert!(
+            rt.find("cleaner-trash-pending-banner").is_some(),
+            "missing cleaner-trash-pending-banner on {sec:?}/{disk_sub:?}/{app_sub:?}/{dev_sub:?}"
+        );
+        assert!(rt.find("cleaner-trash-pending-empty-btn").is_some());
+        assert!(
+            rt.find(impact_btn_key).is_some(),
+            "missing Celebration Empty Trash CTA {impact_btn_key} on {sec:?}/{disk_sub:?}/{app_sub:?}/{dev_sub:?}"
+        );
+        let audit = audit_runtime_layout(&rt, (1280.0, 820.0));
+        assert!(
+            audit.overflow_elements.is_empty(),
+            "layout overflow on {sec:?}/{disk_sub:?}/{app_sub:?}/{dev_sub:?}: {:#?}",
+            audit.overflow_elements
+        );
+    }
+
+    // 3. Permanent-only DevCaches views OMIT `empty-trash-quick-pill` AND `cleaner-trash-pending-banner`.
+    for perm_sub in [
+        DevCachesSubView::DevCaches,
+        DevCachesSubView::AiModels,
+        DevCachesSubView::AgentStorage,
+    ] {
+        let mut st = GuiState::from_backend(backend.as_ref());
+        st.section = GuiSection::DevCaches;
+        st.dev_caches_subview = perm_sub;
+        st.recovery.loaded_once = true;
+        st.recovery.trash_items = trash_items.clone();
+        st.post_clean_trash_pending_bytes = 8 * 1024 * 1024;
+        let mut rt = new_headless_runtime(st, (1280.0, 820.0));
+        rt.frame(0.0);
+        assert!(
+            rt.find("empty-trash-quick-pill").is_none(),
+            "Permanent-only {perm_sub:?} must omit empty-trash-quick-pill"
+        );
+        assert!(
+            rt.find("cleaner-trash-pending-banner").is_none(),
+            "Permanent-only {perm_sub:?} must omit cleaner-trash-pending-banner"
+        );
+    }
+}

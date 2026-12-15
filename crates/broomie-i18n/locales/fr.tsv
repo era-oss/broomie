@@ -5040,7 +5040,7 @@ recovery.trash.empty	Aucun élément récupérable dans la Corbeille.
 recovery.trash.empty_btn	Vider la Corbeille
 recovery.trash.empty_btn_danger	Vider la Corbeille définitivement
 recovery.trash.empty_confirm_title	Vider la Corbeille OS ?
-recovery.trash.empty_danger_warning	DANGER : vider la Corbeille OS détruit définitivement tous les éléments mis en corbeille sans possibilité d'annulation !
+recovery.trash.empty_danger_warning	DANGER : TOUS les fichiers de la Corbeille OS — y compris ceux supprimés hors de Broomie — seront définitivement détruits sans possibilité d'annulation !
 recovery.trash.empty_confirm_checkbox	Je comprends que les éléments de la Corbeille OS seront supprimés définitivement
 recovery.trash.empty_already	La Corbeille OS est déjà vide.
 recovery.trash.emptying_in_progress	Vidage de la Corbeille OS...
@@ -6696,3 +6696,14 @@ help.tab_apps	  h/l / Entrée / x/u  Sous-vue / Exécuter / Désinstaller / Rest
 help.tab_optimize	  h/l / Entrée / D  Sous-vue / Exécuter / Simulation  [Tab] Mode  [w] Inspecteur
 help.tab_settings	  Entrée / Espace / S / h/l  Modifier / Enregistrer / Déplier groupe  [w] Inspecteur
 help.tab_about	  y / u / ?        Copier infos système / Vérifier mises à jour / Raccourcis
+recovery.trash.external_notice	Vider la Corbeille OS supprime TOUS les éléments qu'elle contient, y compris les fichiers supprimés hors de Broomie.
+recovery.trash.broomie_pending_line	Déplacés vers la Corbeille par Broomie durant cette session : {size}
+recovery.trash.scanning_preflight	Analyse de la Corbeille OS en cours pour recenser tous les éléments (y compris hors Broomie)...
+recovery.trash.empty_pill_size	Vider la Corbeille · {size}
+recovery.trash.empty_pill_scanning	Vider Corbeille · Analyse...
+recovery.trash.empty_dry_run_title	Prévisualiser le vidage de la Corbeille OS ?
+recovery.trash.empty_dry_run_note	Simulation active : les éléments de la Corbeille OS seront recensés sans supprimer aucun fichier.
+recovery.trash.empty_dry_run_btn	Simuler le vidage
+tui.trash.footer_pill	[{key}] Corb. {size}
+tui.modal.empty_trash_ack_required	[Space] Confirmez d'abord la suppression définitive
+tui.modal.empty_trash_dry_run_confirm	[Enter/y] Simuler le vidage (Essai)
