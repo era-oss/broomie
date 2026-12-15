@@ -96,7 +96,7 @@ windows-sys = { version = "0.101.0", features = [
 ] }
 trash = "5.4.0"
 blake3 = "1.8.9"
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 chrono = { version = "0.4.45", features = ["serde"] }
 
 # Media analysis & filesystem watching (M3)
