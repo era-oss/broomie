@@ -1108,19 +1108,41 @@ pub fn build_clean_items_confirm_modal(
     let total_bytes: u64 = items
         .iter()
         .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
-    let is_dev_caches_permanent = matches!(
-        &action,
-        GuiConfirmAction::CleanItems {
-            section: GuiSection::DevCaches,
-            ..
-        }
-    ) && mode == DeletionMode::Permanent;
+    let has_docker_items = items
+        .iter()
+        .any(|i| i.cleaner_id == "dev.docker" || i.id.starts_with("dev.docker:"));
+    let has_volume_prune = items
+        .iter()
+        .any(broomie_core::cleaners::clean_item_is_volume_prune);
+    let is_volume_danger = mode != DeletionMode::DryRun && has_volume_prune;
+    let is_dev_caches_permanent = !is_volume_danger
+        && matches!(
+            &action,
+            GuiConfirmAction::CleanItems {
+                section: GuiSection::DevCaches,
+                ..
+            }
+        )
+        && mode == DeletionMode::Permanent;
     let breakdown = broomie_core::classify_clean_batch_modes(&items, privilege);
     let is_elevated_trash_permanent =
-        mode == DeletionMode::Trash && breakdown.elevated_permanent_count > 0;
-    let is_danger =
-        !is_dev_caches_permanent && matches!(mode, DeletionMode::Permanent | DeletionMode::Shred);
-    let (title, message) = if is_dev_caches_permanent {
+        !has_docker_items && mode == DeletionMode::Trash && breakdown.elevated_permanent_count > 0;
+    let is_danger = is_volume_danger
+        || (!is_dev_caches_permanent
+            && matches!(mode, DeletionMode::Permanent | DeletionMode::Shred));
+    let (title, mut message) = if is_volume_danger {
+        let size_s = format_bytes_localized(lang, total_bytes);
+        let mode_s = tr(lang, "docker.mode_cli_prune");
+        (
+            tr(lang, "docker.modal_volume_danger_title").to_string(),
+            tr_plural_fmt(
+                lang,
+                "gui_p.exec_selected_items",
+                items.len(),
+                &[("mode", mode_s), ("bytes", &size_s)],
+            ),
+        )
+    } else if is_dev_caches_permanent {
         let size_s = format_bytes_localized(lang, total_bytes);
         (
             tr(lang, "delete_mode.dev_permanent_title").to_string(),
@@ -1165,7 +1187,11 @@ pub fn build_clean_items_confirm_modal(
             prompt,
         )
     } else {
-        let mode_s = format_deletion_mode_localized(lang, mode);
+        let mode_s = if has_docker_items && mode != DeletionMode::DryRun {
+            tr(lang, "docker.mode_cli_prune")
+        } else {
+            format_deletion_mode_localized(lang, mode)
+        };
         let size_s = format_bytes_localized(lang, total_bytes);
         (
             tr(lang, "gui.modal.confirm_clean_title").to_string(),
@@ -1177,6 +1203,12 @@ pub fn build_clean_items_confirm_modal(
             ),
         )
     };
+    if has_docker_items && mode != DeletionMode::DryRun {
+        let bypass_note = tr(lang, "docker.modal_cli_bypass_trash");
+        if !message.contains(bypass_note) {
+            message = format!("{message}\n{bypass_note}");
+        }
+    }
     GuiConfirmModal {
         title,
         message,

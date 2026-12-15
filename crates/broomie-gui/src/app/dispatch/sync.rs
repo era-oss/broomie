@@ -502,6 +502,26 @@ pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiA
             gui.dev_caches_subview = *sv;
             gui.keyboard_list_cursor = None;
         }
+        GuiAction::SetDockerRuntimeFilter(rt) => {
+            gui.active_filter_menu = None;
+            gui.docker_runtime_filter = rt.clone();
+            gui.keyboard_list_cursor = None;
+        }
+        GuiAction::SelectSafeDockerItems => {
+            gui.select_safe_docker_items();
+        }
+        GuiAction::ToggleSelectAllDockerItems => {
+            gui.toggle_select_all_docker_items();
+        }
+        GuiAction::ClearDockerSelection => {
+            gui.clear_docker_selection();
+        }
+        GuiAction::OpenDevInfraFromDocker => {
+            gui.active_filter_menu = None;
+            gui.ui_mode = crate::state::GuiUiMode::Power;
+            gui.dev_caches_subview = DevCachesSubView::DevInfra;
+            gui.keyboard_list_cursor = None;
+        }
         GuiAction::ToggleAgentStorageEntry(id) => {
             gui.toggle_agent_storage_selection(id);
         }
@@ -521,13 +541,25 @@ pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiA
             gui.dev_sweep_days = *opt;
         }
         GuiAction::SelectSafeStaleDevItems => {
-            gui.select_safe_stale_dev_items();
+            if gui.dev_caches_subview == DevCachesSubView::Docker {
+                gui.select_safe_docker_items();
+            } else {
+                gui.select_safe_stale_dev_items();
+            }
         }
         GuiAction::ToggleSelectAllDevCacheItems => {
-            gui.toggle_select_all_dev_cache_items();
+            if gui.dev_caches_subview == DevCachesSubView::Docker {
+                gui.toggle_select_all_docker_items();
+            } else {
+                gui.toggle_select_all_dev_cache_items();
+            }
         }
         GuiAction::ClearDevCacheSelection => {
-            gui.clear_dev_cache_selection();
+            if gui.dev_caches_subview == DevCachesSubView::Docker {
+                gui.clear_docker_selection();
+            } else {
+                gui.clear_dev_cache_selection();
+            }
         }
         GuiAction::SetDiskSubView(sv) => {
             gui.active_filter_menu = None;

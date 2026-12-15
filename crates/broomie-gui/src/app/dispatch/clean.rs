@@ -2094,9 +2094,19 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                 },
             );
         }
-        GuiAction::SetCleanerSubView(_)
-        | GuiAction::SetAppsSubView(_)
-        | GuiAction::SetDevCachesSubView(_) => {
+        GuiAction::SetDevCachesSubView(sv) => {
+            if sv == DevCachesSubView::Docker && s.gui.dev_infra.is_none() {
+                let _ = s.try_spawn_scan_cmd(TaskSlot::DevInfra, CoreCommand::ScanDevInfra, false);
+            }
+            maybe_refresh_trash_totals_bg(s);
+        }
+        GuiAction::OpenDevInfraFromDocker => {
+            if s.gui.dev_infra.is_none() {
+                let _ = s.try_spawn_scan_cmd(TaskSlot::DevInfra, CoreCommand::ScanDevInfra, false);
+            }
+            maybe_refresh_trash_totals_bg(s);
+        }
+        GuiAction::SetCleanerSubView(_) | GuiAction::SetAppsSubView(_) => {
             maybe_refresh_trash_totals_bg(s);
         }
         other => return DispatchOutcome::Unhandled(other),

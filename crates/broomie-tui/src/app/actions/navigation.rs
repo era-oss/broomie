@@ -526,6 +526,15 @@ impl AppState {
                             self.focus_pane = FocusPane::Master;
                             self.set_selection_index(item_idx);
                         }
+                    } else if self.active_tab == TabId::DevCaches
+                        && self.dev_subview == DevSubView::Docker
+                    {
+                        let rel = row.saturating_sub(self.list_body_area.y) as usize;
+                        let visual_row = self.dev_docker_list_state.offset().saturating_add(rel);
+                        if let Some(Some(item_idx)) = self.docker_row_map.get(visual_row).copied() {
+                            self.focus_pane = FocusPane::Master;
+                            self.set_selection_index(item_idx);
+                        }
                     } else {
                         if self.active_tab == TabId::Disk
                             && self.disk_subview == DiskSubView::Duplicates
@@ -757,6 +766,10 @@ impl AppState {
                 DevSubView::Caches => {
                     let len = self.dev_items().len();
                     self.dev_selected = shift_index(self.dev_selected, delta, len);
+                }
+                DevSubView::Docker => {
+                    let len = self.docker_items().len();
+                    self.docker_selected = shift_index(self.docker_selected, delta, len);
                 }
                 DevSubView::AiModels => {
                     let len = self.ai_model_rows().len();
@@ -1040,6 +1053,7 @@ impl AppState {
             },
             TabId::DevCaches => match self.dev_subview {
                 DevSubView::Caches => self.dev_list_state.offset(),
+                DevSubView::Docker => self.dev_docker_list_state.offset(),
                 DevSubView::AiModels => self.dev_ai_models_list_state.offset(),
                 DevSubView::AgentStorage => self.dev_agent_storage_list_state.offset(),
                 DevSubView::GitHygiene => self.dev_git_hygiene_list_state.offset(),
@@ -1313,6 +1327,12 @@ impl AppState {
                     let len = self.dev_items().len();
                     if len > 0 {
                         self.dev_selected = index.min(len - 1);
+                    }
+                }
+                DevSubView::Docker => {
+                    let len = self.docker_items().len();
+                    if len > 0 {
+                        self.docker_selected = index.min(len - 1);
                     }
                 }
                 DevSubView::AiModels => {

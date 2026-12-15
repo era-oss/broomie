@@ -190,6 +190,11 @@ pub enum GuiAction {
     },
     DismissGitOptimizeSummary,
     ScanDevInfra,
+    SetDockerRuntimeFilter(Option<String>),
+    SelectSafeDockerItems,
+    ToggleSelectAllDockerItems,
+    ClearDockerSelection,
+    OpenDevInfraFromDocker,
 
     // Disk & Space Lens
     SetDiskSubView(DiskSubView),

@@ -9155,6 +9155,7 @@ fn v0_6_0_coding_agents_security_and_dev_parity_formatters() {
     let infra = DevInfraInventory {
         containers: ContainerInventory {
             runtime: Some(ContainerRuntimeKind::Docker),
+            runtime_label: None,
             breakdown: DockerDfBreakdown::default(),
             images_reclaimable_bytes: 0,
             containers_reclaimable_bytes: 0,

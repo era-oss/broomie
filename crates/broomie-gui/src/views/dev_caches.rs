@@ -100,6 +100,7 @@ pub fn render<S: GuiHost>(
     let reduced_motion = cx.is_reduced_motion();
 
     let dev_count = state.dev_cache_items().len();
+    let docker_count = state.docker_clean_items().len();
     let ai_count = state
         .ai_models
         .as_ref()
@@ -126,6 +127,7 @@ pub fn render<S: GuiHost>(
         .map(|sv| {
             let count = match sv {
                 DevCachesSubView::DevCaches => dev_count,
+                DevCachesSubView::Docker => docker_count,
                 DevCachesSubView::AiModels => ai_count,
                 DevCachesSubView::AgentStorage => agent_storage_count,
                 DevCachesSubView::GitHygiene => git_count,
@@ -162,6 +164,9 @@ pub fn render<S: GuiHost>(
     let body = match state.dev_caches_subview {
         DevCachesSubView::DevCaches => {
             render_dev_caches_tab(state, theme, reduced_motion, layer, dispatch)
+        }
+        DevCachesSubView::Docker => {
+            super::dev_caches_docker::render_dev_docker_tab(state, theme, reduced_motion, dispatch)
         }
         DevCachesSubView::AiModels => {
             render_ai_models_tab(state, theme, reduced_motion, layer, dispatch)
@@ -403,7 +408,7 @@ fn format_clean_method_preview(item: &CleanItem) -> Option<String> {
     }
 }
 
-fn render_dev_post_clean_impact<S: GuiHost>(
+pub(super) fn render_dev_post_clean_impact<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     lang: Language,
@@ -4416,7 +4421,7 @@ fn render_dev_item_rows<S: GuiHost>(
     rows_col
 }
 
-fn render_dev_clean_report_card<S: GuiHost>(
+pub(super) fn render_dev_clean_report_card<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     dispatch: fn(&mut S, &mut Tx, GuiAction),

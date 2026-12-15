@@ -55,6 +55,7 @@ impl AppState {
                         self.remind_later_update_popup();
                     } else {
                         self.confirm_modal = None;
+                        self.docker_volume_confirm = None;
                         self.pending_confirm_elevated_permanent = false;
                         self.uninstall_review = None;
                         self.basket_risk_review = None;
@@ -142,7 +143,22 @@ impl AppState {
                         "tui.modal.empty_trash_ack_required"
                     };
                     self.set_banner(StatusLevel::Warning, tr(self.language, msg_key));
+                } else if let Some(msg) = self.docker_volume_confirm.as_ref().and_then(|v| {
+                    if !v.acknowledged {
+                        Some(tr(self.language, "docker.tui_volume_ack_checkbox").to_string())
+                    } else if v.remaining_secs() > 0 {
+                        Some(tr_fmt(
+                            self.language,
+                            "docker.tui_countdown_wait",
+                            &[("secs", &v.remaining_secs().to_string())],
+                        ))
+                    } else {
+                        None
+                    }
+                }) {
+                    self.set_banner(StatusLevel::Warning, msg);
                 } else if let Some(modal) = self.confirm_modal.take() {
+                    self.docker_volume_confirm = None;
                     let allow_permanent_for_elevated =
                         std::mem::take(&mut self.pending_confirm_elevated_permanent);
                     match modal.action {

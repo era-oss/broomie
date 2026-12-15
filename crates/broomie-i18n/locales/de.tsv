@@ -6706,3 +6706,40 @@ recovery.trash.empty_dry_run_btn	Papierkorb-Probelauf
 tui.trash.footer_pill	[{key}] Korb {size}
 tui.modal.empty_trash_ack_required	[Space] Endgültiges Löschen zuerst bestätigen
 tui.modal.empty_trash_dry_run_confirm	[Enter/y] Papierkorb-Probelauf (Vorschau)
+docker.title	Docker & Container
+docker.empty_title	Noch keine Container-Artefakte gescannt
+docker.empty_desc	Scannen Sie Developer Cleanup, während Docker Desktop, OrbStack, Kiri, Colima, Rancher Desktop oder Podman läuft, um Build-Cache, Images, Netzwerke und Volumes zu prüfen.
+docker.scan_btn	Container scannen
+docker.runtime_filter	Laufzeit
+docker.runtime_all	Alle Laufzeiten
+docker.tier1_title	Stufe 1 — Sicher (Neu generierbar)
+docker.tier1_desc	Wird beim nächsten Build automatisch neu erstellt. In Sicher wählen enthalten.
+docker.tier2_title	Stufe 2 — Moderat (Neubau erforderlich)
+docker.tier2_desc	Erfordert erneutes Laden von Images oder Erstellen gestoppter Container. Alle auswählen stoppt bei Stufe 2.
+docker.tier3_title	Stufe 3 — KRITISCH / UNWIDERRUFLICHER DATENVERLUST (Volumes)
+docker.tier3_desc	Volumes umgehen den OS-Papierkorb und löschen nicht eingehängte Datenbank- oder Sandbox-Daten dauerhaft. Nur explizit per Kontrollkästchen wählen.
+docker.badge_safe	Sicher
+docker.badge_moderate	Moderat
+docker.badge_danger	GEFAHR
+docker.badge_preserves_volumes	Erhält Volumes
+docker.badge_agent_sandbox	Agent-Sandbox
+docker.unused_volumes_hdr	Ungenutzte Volumes (Links = 0)
+docker.unused_volumes_more	+{count} weitere ungenutzt
+docker.select_safe	Sichere wählen
+docker.select_all_safe_mod	Alle wählen (Stufe 1–2)
+docker.mode_cli_prune	CLI-Prune ausführen
+docker.vm_card_title	Container-VM-Speicherabbilder
+docker.vm_card_summary	VM-Images: {count} · {physical} belegt (Sparse-Limit {apparent})
+docker.vm_card_empty	Komprimierung für Docker.raw, OrbStack disk.img, Kiri, Colima/Lima, Rancher Desktop oder Podman Machine unter DevInfra prüfen.
+docker.vm_card_link	VM-Komprimierung öffnen
+docker.modal_cli_bypass_trash	Container-CLI-Prune läuft direkt über den Daemon und umgeht den OS-Papierkorb.
+docker.modal_commands_hdr	Auszuführende CLI-Befehle
+docker.modal_volume_danger_title	KRITISCH: Unwiderruflichen Volume-Prune bestätigen
+docker.modal_volume_danger_banner	GEFAHR: Das Löschen von Container-Volumes zerstört nicht eingehängte Datenbanken, Uploads und Agent-Sandboxen dauerhaft ohne OS-Papierkorb. Ein 5-Sekunden-Sicherheits-Countdown ist Pflicht.
+docker.modal_volume_list_hdr	Betroffene ungenutzte Volumes (Links = 0)
+docker.modal_volume_unverified_warn	WARNUNG: Einzelne Volume-Namen/-Größen konnten von diesem Daemon nicht abgefragt werden. Prüfen Sie vor dem dauerhaften Löschen manuell mit `docker volume ls`.
+docker.tui_countdown_wait	{secs}s warten · unwiderruflichen Volume-Verlust bestätigen
+docker.tui_countdown_ready	[Enter] Volume-Prune ausführen (Countdown beendet)
+docker.tui_volume_ack_checkbox	Ich habe die obigen ungenutzten Volumes geprüft und stimme dem dauerhaften Löschen zu
+docker.tui_mode_dry_run	Probelauf
+docker.tui_mode_cli_prune	CLI-Prune

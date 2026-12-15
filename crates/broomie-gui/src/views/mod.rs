@@ -11,6 +11,7 @@ pub mod cleaner;
 pub(crate) mod cleaner_storage;
 pub mod dashboard;
 pub mod dev_caches;
+pub(crate) mod dev_caches_docker;
 pub(crate) mod dev_caches_vram;
 pub mod disk;
 pub mod junk_radar;

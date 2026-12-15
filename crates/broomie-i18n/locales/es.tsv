@@ -6707,3 +6707,40 @@ recovery.trash.empty_dry_run_btn	Simular vaciado de Papelera
 tui.trash.footer_pill	[{key}] Papelera {size}
 tui.modal.empty_trash_ack_required	[Space] Confirma primero el borrado permanente
 tui.modal.empty_trash_dry_run_confirm	[Enter/y] Simular vaciado (Simulacro)
+docker.title	Docker y Contenedores
+docker.empty_title	Aún no se han escaneado artefactos de contenedores
+docker.empty_desc	Escanea Limpieza Developer mientras Docker Desktop, OrbStack, Kiri, Colima, Rancher Desktop o Podman esté activo para revisar caché de compilación, imágenes, redes y volúmenes.
+docker.scan_btn	Escanear Contenedores
+docker.runtime_filter	Entorno
+docker.runtime_all	Todos los entornos
+docker.tier1_title	Nivel 1 — Seguro (Regenerable)
+docker.tier1_desc	Se regenera automáticamente en la próxima compilación. Incluido en Seleccionar seguros.
+docker.tier2_title	Nivel 2 — Moderado (Requiere reconstruir)
+docker.tier2_desc	Requiere descargar imágenes o recrear contenedores detenidos. Seleccionar todo se detiene en el Nivel 2.
+docker.tier3_title	Nivel 3 — CRÍTICO / PÉRDIDA IRREVERSIBLE DE DATOS (Volúmenes)
+docker.tier3_desc	Los volúmenes omiten la Papelera del sistema y borran permanentemente bases de datos o sandboxes desmontados. Solo selección explícita por casilla.
+docker.badge_safe	Seguro
+docker.badge_moderate	Moderado
+docker.badge_danger	PELIGRO
+docker.badge_preserves_volumes	Conserva Volúmenes
+docker.badge_agent_sandbox	Sandbox de Agente
+docker.unused_volumes_hdr	Volúmenes sin usar (enlaces = 0)
+docker.unused_volumes_more	+{count} más sin usar
+docker.select_safe	Seleccionar seguros
+docker.select_all_safe_mod	Seleccionar todo (Nivel 1–2)
+docker.mode_cli_prune	Ejecutar CLI Prune
+docker.vm_card_title	Discos de VM de Contenedores
+docker.vm_card_summary	Discos VM: {count} · {physical} asignados (límite sparse {apparent})
+docker.vm_card_empty	Inspecciona compactación de Docker.raw, OrbStack disk.img, Kiri, Colima/Lima, Rancher Desktop o Podman Machine en DevInfra.
+docker.vm_card_link	Abrir compactación VM
+docker.modal_cli_bypass_trash	La limpieza por CLI se ejecuta directamente en el daemon y omite la Papelera del sistema.
+docker.modal_commands_hdr	Comandos CLI exactos
+docker.modal_volume_danger_title	CRÍTICO: Confirmar borrado irreversible de Volúmenes
+docker.modal_volume_danger_banner	PELIGRO: Purgar volúmenes destruye permanentemente bases de datos, archivos y sandboxes desmontados sin pasar por la Papelera del sistema. Se aplica cuenta atrás obligatoria de 5 segundos.
+docker.modal_volume_list_hdr	Volúmenes sin usar afectados (enlaces = 0)
+docker.modal_volume_unverified_warn	ADVERTENCIA: No se pudieron consultar los nombres/tamaños de volúmenes desde este daemon. Verifica manualmente con `docker volume ls` antes de confirmar el borrado definitivo.
+docker.tui_countdown_wait	Espera {secs}s · confirma pérdida irreversible de volúmenes
+docker.tui_countdown_ready	[Enter] Ejecutar limpieza de volúmenes (cuenta atrás lista)
+docker.tui_volume_ack_checkbox	He verificado los volúmenes anteriores y acepto eliminarlos definitivamente
+docker.tui_mode_dry_run	Simulacro
+docker.tui_mode_cli_prune	CLI Prune

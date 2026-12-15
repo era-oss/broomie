@@ -345,8 +345,11 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
             .basket_risk_review
             .as_ref()
             .is_some_and(|r| r.any_hard_blocked() || r.has_nested_project_markers_or_truncated());
+    let has_docker_volume_confirm = state.docker_volume_confirm.is_some();
     let popup = if has_uninstall_review {
         adaptive_modal_rect(area, 78, 72, 60, 16)
+    } else if has_docker_volume_confirm {
+        adaptive_modal_rect(area, 92, 92, 74, 21)
     } else if matches!(modal.action, ConfirmAction::ApplyOptimization(_))
         || is_update_modal
         || is_basket_modal
@@ -373,7 +376,8 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
             } if profile_name == broomie_core::DEV_CACHE_SWEEP_PROFILE_NAME
         )
         || has_bg_warning
-        || basket_has_danger;
+        || basket_has_danger
+        || has_docker_volume_confirm;
     let border_color = if is_danger_modal {
         palette.danger
     } else if matches!(modal.action, ConfirmAction::UpdateAvailablePrompt) {
@@ -714,6 +718,94 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
             )));
         }
     }
+    if let Some(confirm) = &state.docker_volume_confirm {
+        if area.height > 26 {
+            body_text.lines.push(Line::from(""));
+        }
+        body_text.lines.push(Line::from(Span::styled(
+            format!(
+                "! {}",
+                tr(state.language, "docker.modal_volume_danger_banner")
+            ),
+            Style::default()
+                .fg(palette.danger)
+                .add_modifier(Modifier::BOLD),
+        )));
+        if confirm.unused_volumes.is_empty() {
+            body_text.lines.push(Line::from(Span::styled(
+                format!(
+                    "! {}",
+                    tr(state.language, "docker.modal_volume_unverified_warn")
+                ),
+                Style::default()
+                    .fg(palette.warning)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        } else {
+            body_text.lines.push(Line::from(Span::styled(
+                tr(state.language, "docker.modal_volume_list_hdr"),
+                palette.muted_style(),
+            )));
+            let max_vols = if area.height <= 26 { 2 } else { 4 };
+            for vol in confirm.unused_volumes.iter().take(max_vols) {
+                let name_lc = vol.name.to_ascii_lowercase();
+                let is_agent_sandbox = name_lc.contains("agent")
+                    || name_lc.contains("sandbox")
+                    || name_lc.contains("kiri")
+                    || name_lc.contains("claude");
+                let sandbox = if is_agent_sandbox {
+                    format!(" [{}]", tr(state.language, "docker.badge_agent_sandbox"))
+                } else {
+                    String::new()
+                };
+                let rt = vol.runtime_label.as_deref().unwrap_or("Docker");
+                body_text.lines.push(Line::from(vec![
+                    Span::raw("  • "),
+                    Span::styled(
+                        format!("[{rt}]"),
+                        Style::default()
+                            .fg(palette.info)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(format!(
+                        " {} ({}){sandbox}",
+                        vol.name,
+                        format_bytes_for(state.language, vol.size_bytes)
+                    )),
+                ]));
+            }
+            if confirm.unused_volumes.len() > max_vols {
+                body_text.lines.push(Line::from(Span::styled(
+                    format!(
+                        "  {}",
+                        tr_fmt(
+                            state.language,
+                            "docker.unused_volumes_more",
+                            &[(
+                                "count",
+                                &(confirm.unused_volumes.len() - max_vols).to_string()
+                            )],
+                        )
+                    ),
+                    palette.muted_style(),
+                )));
+            }
+        }
+        let box_mark = if confirm.acknowledged { "[x]" } else { "[ ]" };
+        body_text.lines.push(Line::from(Span::styled(
+            format!(
+                "{box_mark} [Space] {}",
+                tr(state.language, "docker.tui_volume_ack_checkbox")
+            ),
+            Style::default()
+                .fg(if confirm.acknowledged {
+                    palette.success
+                } else {
+                    palette.danger
+                })
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
     if state.pending_confirm_elevated_permanent {
         body_text.lines.push(Line::from(""));
         body_text.lines.push(Line::from(Span::styled(
@@ -974,6 +1066,50 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
                 Some(Action::Cancel),
             ),
         ],
+        ConfirmAction::CleanSelected | ConfirmAction::CleanExplicitItems { .. }
+            if state.docker_volume_confirm.is_some() =>
+        {
+            let (rem, ready) = state
+                .docker_volume_confirm
+                .as_ref()
+                .map_or((0, false), |c| (c.remaining_secs(), c.is_ready()));
+            let confirm_label = if rem > 0 {
+                format!(
+                    " {} ",
+                    tr_fmt(
+                        state.language,
+                        "docker.tui_countdown_wait",
+                        &[("secs", &rem.to_string())],
+                    )
+                )
+            } else {
+                format!(
+                    " [Enter/y] {} ",
+                    tr(state.language, "docker.tui_countdown_ready")
+                )
+            };
+            vec![
+                (
+                    Span::styled(
+                        confirm_label,
+                        if ready {
+                            palette.pill_danger_style()
+                        } else {
+                            palette.muted_style()
+                        },
+                    ),
+                    ready.then_some(Action::Confirm),
+                ),
+                (Span::raw("  "), None),
+                (
+                    Span::styled(
+                        format!(" {} ", tr(state.language, "modal.btn_cancel")),
+                        palette.pill_secondary_style(),
+                    ),
+                    Some(Action::Cancel),
+                ),
+            ]
+        }
         _ => vec![
             (
                 Span::styled(

@@ -6706,3 +6706,40 @@ recovery.trash.empty_dry_run_btn	ゴミ箱空化プレビュー
 tui.trash.footer_pill	[{key}] ゴミ箱 {size}
 tui.modal.empty_trash_ack_required	[Space] 先に完全削除への同意を切り替えてください
 tui.modal.empty_trash_dry_run_confirm	[Enter/y] ゴミ箱空化をプレビュー (ドライラン)
+docker.title	Docker とコンテナ
+docker.empty_title	コンテナ関連項目はまだスキャンされていません
+docker.empty_desc	Docker Desktop、OrbStack、Kiri、Colima、Rancher Desktop、Podman 稼働中に開発者クリーンアップをスキャンし、ビルドキャッシュ・イメージ・ネットワーク・ボリュームを確認します。
+docker.scan_btn	コンテナをスキャン
+docker.runtime_filter	ランタイム
+docker.runtime_all	すべてのランタイム
+docker.tier1_title	ティア 1 — 安全（再生成可能）
+docker.tier1_desc	次回のビルド時に自動再生成されます。「安全な項目を選択」に含まれます。
+docker.tier2_title	ティア 2 — 中程度（再ビルドが必要）
+docker.tier2_desc	イメージ再取得または停止中コンテナの再作成が必要です。「すべて選択」はティア 2 までで止まります。
+docker.tier3_title	ティア 3 — 重大 / 復元不可のデータ損失（ボリューム）
+docker.tier3_desc	ボリュームは OS ゴミ箱を経由せず、未マウントの DB やサンドボックスデータを完全に消去します。個別チェックでのみ選択可能です。
+docker.badge_safe	安全
+docker.badge_moderate	中程度
+docker.badge_danger	危険
+docker.badge_preserves_volumes	ボリューム保持
+docker.badge_agent_sandbox	Agent サンドボックス
+docker.unused_volumes_hdr	未使用ボリューム（リンク数 = 0）
+docker.unused_volumes_more	他 +{count} 件の未使用ボリューム
+docker.select_safe	安全な項目を選択
+docker.select_all_safe_mod	すべて選択 (ティア 1–2)
+docker.mode_cli_prune	CLI Prune を実行
+docker.vm_card_title	コンテナ VM 仮想ディスク
+docker.vm_card_summary	VM ディスク {count} 件 · 使用量 {physical}（スパース上限 {apparent}）
+docker.vm_card_empty	DevInfra で Docker.raw、OrbStack disk.img、Kiri、Colima/Lima、Rancher Desktop、Podman Machine のディスク圧縮を確認できます。
+docker.vm_card_link	VM 圧縮画面を開く
+docker.modal_cli_bypass_trash	コンテナ CLI 削除はデーモンへ直接実行され、OS のゴミ箱を経由しません。
+docker.modal_commands_hdr	実行される CLI コマンド
+docker.modal_volume_danger_title	重大警告: 復元不可のボリューム削除を確認
+docker.modal_volume_danger_banner	危険: ボリュームの削除は OS ゴミ箱を経由せず、未マウントのデータベースやアップロード、Agent サンドボックスを永久に破壊します。5 秒の安全カウントダウンが必須です。
+docker.modal_volume_list_hdr	影響を受ける未使用ボリューム（リンク数 = 0）
+docker.modal_volume_unverified_warn	警告: このデーモンから各ボリューム名とサイズを取得できませんでした。完全削除を確定する前に `docker volume ls` で手動確認してください。
+docker.tui_countdown_wait	{secs}秒待機 · 復元不可のボリューム削除を確認
+docker.tui_countdown_ready	[Enter] ボリューム削除を実行（カウントダウン完了）
+docker.tui_volume_ack_checkbox	上記の未使用ボリュームを確認し、完全削除に同意します
+docker.tui_mode_dry_run	ドライラン
+docker.tui_mode_cli_prune	CLI 削除

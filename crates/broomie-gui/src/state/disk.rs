@@ -2438,12 +2438,19 @@ impl GuiState {
         }
     }
 
-    /// Returns `true` strictly for irreversible flush actions (`Permanent`, `Shred`, `EmptyTrash`).
+    /// Returns `true` strictly for irreversible flush actions (`Permanent`, `Shred`, `EmptyTrash`),
+    /// AND any non-DryRun container volume prune (`is_volume_prune_item`) even if mode was `Trash`.
     pub fn is_irreversible_confirm_action(action: &GuiConfirmAction) -> bool {
         match action {
             GuiConfirmAction::EmptyTrash => true,
-            GuiConfirmAction::CleanItems { mode, .. }
-            | GuiConfirmAction::CleanGitWorktrees { mode, .. }
+            GuiConfirmAction::CleanItems { items, mode, .. } => {
+                matches!(mode, DeletionMode::Permanent | DeletionMode::Shred)
+                    || (*mode != DeletionMode::DryRun
+                        && items
+                            .iter()
+                            .any(broomie_core::cleaners::clean_item_is_volume_prune))
+            }
+            GuiConfirmAction::CleanGitWorktrees { mode, .. }
             | GuiConfirmAction::CleanMediaDuplicates { mode, .. }
             | GuiConfirmAction::CleanExactDuplicates { mode, .. }
             | GuiConfirmAction::CleanHygiene { mode, .. }

@@ -3,9 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use broomie_analyzer::find_empty_and_broken;
-use broomie_cleaners::dev::docker::{
-    DOCKER_SYSTEM_PRUNE_ID, PODMAN_SYSTEM_PRUNE_ID, conflicting_prune_item_ids,
-};
+use broomie_cleaners::dev::docker::{conflicting_prune_ids_for, is_docker_system_prune_item};
 use broomie_cleaners::fs_util::{is_excluded, measure_path};
 use broomie_cleaners::privacy::{
     inspect_file_metadata, scan_os_activity_traces, scrub_file_metadata,
@@ -2017,10 +2015,10 @@ fn validate_git_optimize_root(
 }
 
 pub(crate) fn compute_scan_totals(items: &[CleanItem]) -> (u64, u64) {
-    let mut covered_ids: HashSet<&str> = HashSet::new();
-    for full_id in [DOCKER_SYSTEM_PRUNE_ID, PODMAN_SYSTEM_PRUNE_ID] {
-        if items.iter().any(|i| i.id == full_id) {
-            for &id in conflicting_prune_item_ids(full_id) {
+    let mut covered_ids: HashSet<String> = HashSet::new();
+    for item in items {
+        if is_docker_system_prune_item(&item.id) {
+            for id in conflicting_prune_ids_for(&item.id) {
                 covered_ids.insert(id);
             }
         }

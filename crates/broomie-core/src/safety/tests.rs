@@ -2552,3 +2552,224 @@ fn builtin_weekly_dev_hygiene_profile_defaults_to_permanent_delete() {
     assert!(weekly_dev.categories.contains(&CleanerCategory::AiAgent));
     assert!(weekly_dev.permanent_delete);
 }
+
+#[test]
+fn container_cli_allowlist_permits_network_prune_and_strict_docker_context() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+
+    let docker_item = CleanItem {
+        id: "dev.docker:ctx:orbstack:docker_network_prune".to_string(),
+        cleaner_id: "dev.docker".to_string(),
+        label: "[OrbStack] Unused networks".to_string(),
+        path: PathBuf::from("/var/lib/docker"),
+        allowed_root: None,
+        size_bytes: 0,
+        file_count: 1,
+        category: CleanerCategory::DevGlobal,
+        risk: RiskLevel::Moderate,
+        method: CleanMethod::CliCommand {
+            program: "docker".to_string(),
+            args: vec![
+                "--context".into(),
+                "orbstack".into(),
+                "network".into(),
+                "prune".into(),
+                "-f".into(),
+            ],
+        },
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
+        notes: None,
+    };
+
+    // Network prune allowed across docker, podman, nerdctl.
+    for prog in ["docker", "podman", "nerdctl"] {
+        assert!(
+            super::script_ledger::validate_cli_command(
+                &guard,
+                &docker_item,
+                prog,
+                &["network".into(), "prune".into(), "-f".into()],
+            )
+            .is_ok(),
+            "{prog} network prune -f should be allowed"
+        );
+        assert!(
+            super::script_ledger::validate_cli_command(
+                &guard,
+                &docker_item,
+                prog,
+                &["network".into(), "prune".into(), "-a".into(), "-f".into()],
+            )
+            .is_ok(),
+            "{prog} network prune -a -f should be allowed"
+        );
+    }
+
+    // Valid Docker contexts allowed for prune and buildx rm -f.
+    for ctx in [
+        "desktop-linux",
+        "orbstack",
+        "kiri",
+        "colima",
+        "rancher-desktop",
+        "prod.v2_ctx",
+    ] {
+        for sub in [
+            "system",
+            "builder",
+            "image",
+            "container",
+            "volume",
+            "network",
+        ] {
+            assert!(
+                super::script_ledger::validate_cli_command(
+                    &guard,
+                    &docker_item,
+                    "docker",
+                    &[
+                        "--context".into(),
+                        ctx.into(),
+                        sub.into(),
+                        "prune".into(),
+                        "-f".into(),
+                    ],
+                )
+                .is_ok(),
+                "docker --context {ctx} {sub} prune -f should be allowed"
+            );
+        }
+        assert!(
+            super::script_ledger::validate_cli_command(
+                &guard,
+                &docker_item,
+                "docker",
+                &[
+                    "--context".into(),
+                    ctx.into(),
+                    "buildx".into(),
+                    "rm".into(),
+                    "-f".into(),
+                    "stale-builder".into(),
+                ],
+            )
+            .is_ok(),
+            "docker --context {ctx} buildx rm -f should be allowed"
+        );
+    }
+
+    // Reject invalid / flag-like / traversal / injection context names and non-docker --context.
+    let long_ctx = "a".repeat(129);
+    for bad_ctx in [
+        "",
+        "-foo",
+        ".hidden",
+        "_leading",
+        "foo..bar",
+        "foo/bar",
+        "foo\\bar",
+        "foo bar",
+        "foo;rm",
+        "foo$(id)",
+        "foo`id`",
+        "foo\nbar",
+        long_ctx.as_str(),
+    ] {
+        assert!(
+            !super::script_ledger::is_valid_docker_context_name(bad_ctx),
+            "context '{bad_ctx}' must be rejected"
+        );
+        assert!(
+            super::script_ledger::validate_cli_command(
+                &guard,
+                &docker_item,
+                "docker",
+                &[
+                    "--context".into(),
+                    bad_ctx.into(),
+                    "system".into(),
+                    "prune".into(),
+                    "-f".into(),
+                ],
+            )
+            .is_err(),
+            "docker --context '{bad_ctx}' must be rejected"
+        );
+        assert!(
+            super::script_ledger::validate_cli_command(
+                &guard,
+                &docker_item,
+                "docker",
+                &[
+                    "--context".into(),
+                    bad_ctx.into(),
+                    "buildx".into(),
+                    "rm".into(),
+                    "-f".into(),
+                    "builder1".into(),
+                ],
+            )
+            .is_err(),
+            "docker --context '{bad_ctx}' buildx rm must be rejected"
+        );
+    }
+
+    // Reject duplicate --context flags, misplaced --context, and --context on podman/nerdctl.
+    assert!(
+        super::script_ledger::validate_cli_command(
+            &guard,
+            &docker_item,
+            "docker",
+            &[
+                "--context".into(),
+                "orbstack".into(),
+                "--context".into(),
+                "kiri".into(),
+                "system".into(),
+                "prune".into(),
+                "-f".into(),
+            ],
+        )
+        .is_err()
+    );
+    assert!(
+        super::script_ledger::validate_cli_command(
+            &guard,
+            &docker_item,
+            "docker",
+            &[
+                "system".into(),
+                "prune".into(),
+                "--context".into(),
+                "orbstack".into(),
+                "-f".into(),
+            ],
+        )
+        .is_err()
+    );
+    for prog in ["podman", "nerdctl"] {
+        assert!(
+            super::script_ledger::validate_cli_command(
+                &guard,
+                &docker_item,
+                prog,
+                &[
+                    "--context".into(),
+                    "orbstack".into(),
+                    "network".into(),
+                    "prune".into(),
+                    "-f".into(),
+                ],
+            )
+            .is_err(),
+            "{prog} --context must be rejected"
+        );
+    }
+}

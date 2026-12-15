@@ -109,8 +109,9 @@ pub use disk::{
 pub(in crate::app) use disk::{compute_dedup_scan_totals, find_relative_breadcrumb};
 
 pub use modals::{
-    ConfirmAction, ConfirmModal, ElevationModal, ElevationTarget, LogsJobsOverlayTab, PromptAction,
-    PromptModal, RunningAppsBlockerModal, StatusBanner, StatusLevel,
+    ConfirmAction, ConfirmModal, DockerVolumeConfirmState, ElevationModal, ElevationTarget,
+    LogsJobsOverlayTab, PromptAction, PromptModal, RunningAppsBlockerModal, StatusBanner,
+    StatusLevel,
 };
 
 pub(in crate::app) use monitor::push_bounded;
@@ -493,6 +494,7 @@ pub struct AppState {
     pub last_plan_verification: Option<String>,
     pub dev_subview: DevSubView,
     pub dev_ecosystem_filter: Option<DevEcosystem>,
+    pub docker_runtime_filter: Option<String>,
     pub dev_sort_by: DevSortBy,
     pub dev_sort_desc: bool,
     pub selected_worktree_ids: BTreeSet<String>,
@@ -526,6 +528,8 @@ pub struct AppState {
     pub cloud_selected: usize,
     pub dev_selected: usize,
     pub dev_row_map: Vec<Option<usize>>,
+    pub docker_selected: usize,
+    pub docker_row_map: Vec<Option<usize>>,
     pub ai_model_selected: usize,
     pub agent_storage_selected: usize,
     pub selected_agent_storage_ids: HashSet<String>,
@@ -736,6 +740,7 @@ pub struct AppState {
     pub cleaner_cloud_list_state: ListState,
     pub dev_table_state: TableState,
     pub dev_list_state: ListState,
+    pub dev_docker_list_state: ListState,
     pub dev_ai_models_list_state: ListState,
     pub dev_agent_storage_list_state: ListState,
     pub dev_git_hygiene_list_state: ListState,
@@ -772,6 +777,7 @@ pub struct AppState {
     pub recovery_trash_permission_notices: Vec<TrashPermissionNotice>,
     pub recovery_trash_scanned: bool,
     pub empty_trash_confirm: EmptyTrashConfirmState,
+    pub docker_volume_confirm: Option<DockerVolumeConfirmState>,
     pub recovery_last_empty_trash: Option<EmptyTrashSummary>,
     pub recovery_trash_selected: usize,
     pub recovery_selected_trash_ids: HashSet<String>,
@@ -1192,6 +1198,7 @@ impl AppState {
             last_plan_verification: None,
             dev_subview: DevSubView::Caches,
             dev_ecosystem_filter: None,
+            docker_runtime_filter: None,
             dev_sort_by: DevSortBy::Size,
             dev_sort_desc: true,
             selected_worktree_ids: BTreeSet::new(),
@@ -1225,6 +1232,8 @@ impl AppState {
             cloud_selected: 0,
             dev_selected: 0,
             dev_row_map: Vec::new(),
+            docker_selected: 0,
+            docker_row_map: Vec::new(),
             ai_model_selected: 0,
             agent_storage_selected: 0,
             selected_agent_storage_ids: HashSet::new(),
@@ -1428,6 +1437,7 @@ impl AppState {
             cleaner_cloud_list_state: ListState::default(),
             dev_table_state: TableState::default(),
             dev_list_state: ListState::default(),
+            dev_docker_list_state: ListState::default(),
             dev_ai_models_list_state: ListState::default(),
             dev_agent_storage_list_state: ListState::default(),
             dev_git_hygiene_list_state: ListState::default(),
@@ -1463,6 +1473,7 @@ impl AppState {
             recovery_trash_permission_notices: Vec::new(),
             recovery_trash_scanned: false,
             empty_trash_confirm: EmptyTrashConfirmState::default(),
+            docker_volume_confirm: None,
             recovery_last_empty_trash: None,
             recovery_trash_selected: 0,
             recovery_selected_trash_ids: HashSet::new(),
@@ -1769,6 +1780,10 @@ impl AppState {
             DevSubView::Caches => {
                 let dev_len = self.dev_items().len();
                 self.dev_selected = clamp_index(self.dev_selected, dev_len);
+            }
+            DevSubView::Docker => {
+                let docker_len = self.docker_items().len();
+                self.docker_selected = clamp_index(self.docker_selected, docker_len);
             }
             DevSubView::AiModels => {
                 let len = self.ai_model_rows().len();

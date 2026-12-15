@@ -172,6 +172,8 @@ pub enum Action {
     EvaluateSmartCareContext,
     InspectPackageDiskOwnership,
     CycleDeletionMode,
+    CycleDockerRuntimeFilter,
+    SelectAllDockerSafeModerate,
     DryRunCleanupPlan,
     ExportCleanReportMarkdown,
     PromptExportCleanupPlan,
@@ -1153,6 +1155,21 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
             if state.active_tab == TabId::DevCaches && state.dev_subview == DevSubView::Caches =>
         {
             Action::CycleDevEcosystemFilter
+        }
+        KeyCode::Char('f')
+            if state.active_tab == TabId::DevCaches && state.dev_subview == DevSubView::Docker =>
+        {
+            Action::CycleDockerRuntimeFilter
+        }
+        KeyCode::Char('A')
+            if state.active_tab == TabId::DevCaches && state.dev_subview == DevSubView::Docker =>
+        {
+            Action::SelectAllDockerSafeModerate
+        }
+        KeyCode::Char('V')
+            if state.active_tab == TabId::DevCaches && state.dev_subview == DevSubView::Docker =>
+        {
+            Action::ScanDevInfra
         }
         KeyCode::Char('f')
             if state.active_tab == TabId::DevCaches

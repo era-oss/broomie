@@ -6707,3 +6707,40 @@ recovery.trash.empty_dry_run_btn	预览清空回收站
 tui.trash.footer_pill	[{key}] 回收站 {size}
 tui.modal.empty_trash_ack_required	[Space] 请先勾选确认永久删除
 tui.modal.empty_trash_dry_run_confirm	[Enter/y] 预览清空回收站（空运行）
+docker.title	Docker 与容器
+docker.empty_title	尚未扫描到容器垃圾项
+docker.empty_desc	请在 Docker Desktop、OrbStack、Kiri、Colima、Rancher Desktop 或 Podman 运行时扫描开发者清理，以检查构建缓存、镜像、网络和卷。
+docker.scan_btn	扫描容器
+docker.runtime_filter	运行时
+docker.runtime_all	全部运行时
+docker.tier1_title	第 1 级 — 安全（可自动重建）
+docker.tier1_desc	下次构建时自动重新生成，包含在“选择安全项”中。
+docker.tier2_title	第 2 级 — 中等（需重新构建）
+docker.tier2_desc	需要重新拉取镜像或重建已停止容器。“全选”仅选中至第 2 级，不会包含卷。
+docker.tier3_title	第 3 级 — 严重 / 不可逆数据丢失（数据卷）
+docker.tier3_desc	数据卷会绕过系统回收站并永久擦除未挂载的数据库或沙盒数据，仅支持逐项手动勾选。
+docker.badge_safe	安全
+docker.badge_moderate	中等
+docker.badge_danger	危险
+docker.badge_preserves_volumes	保留数据卷
+docker.badge_agent_sandbox	Agent 沙盒
+docker.unused_volumes_hdr	未使用的数据卷（引用数 = 0）
+docker.unused_volumes_more	另有 +{count} 个未使用数据卷
+docker.select_safe	选择安全项
+docker.select_all_safe_mod	全选（第 1–2 级）
+docker.mode_cli_prune	执行 CLI 清理
+docker.vm_card_title	容器虚拟机磁盘映像
+docker.vm_card_summary	{count} 个虚拟机磁盘 · 实际占用 {physical}（稀疏上限 {apparent}）
+docker.vm_card_empty	可在 DevInfra 中查看 Docker.raw、OrbStack disk.img、Kiri、Colima/Lima、Rancher Desktop 或 Podman Machine 磁盘压缩。
+docker.vm_card_link	打开虚拟机磁盘压缩
+docker.modal_cli_bypass_trash	容器 CLI 清理直接对守护进程执行，会绕过系统回收站。
+docker.modal_commands_hdr	即将执行的 CLI 命令
+docker.modal_volume_danger_title	严重警告：确认不可逆的容器卷清理
+docker.modal_volume_danger_banner	危险：清理容器卷会绕过系统回收站并永久销毁未挂载的数据库、上传文件及 Agent 沙盒数据。强制启用 5 秒安全倒计时。
+docker.modal_volume_list_hdr	受影响的未使用数据卷（引用数 = 0）
+docker.modal_volume_unverified_warn	警告：无法从该守护进程查询单个数据卷名称与大小。确认永久删除前请先运行 `docker volume ls` 手动核查。
+docker.tui_countdown_wait	等待 {secs} 秒 · 确认不可逆卷丢失
+docker.tui_countdown_ready	[Enter] 执行数据卷清理（倒计时已完成）
+docker.tui_volume_ack_checkbox	我已核实上方未使用的数据卷，确认永久删除
+docker.tui_mode_dry_run	空运行
+docker.tui_mode_cli_prune	CLI 清理

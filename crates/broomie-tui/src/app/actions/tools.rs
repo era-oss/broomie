@@ -440,7 +440,9 @@ impl AppState {
                 }
             }
             Action::CycleDeletionMode => {
-                let allow_shred = self.is_power_mode();
+                let allow_shred = self.is_power_mode()
+                    && !(self.active_tab == TabId::DevCaches
+                        && self.dev_subview == DevSubView::Docker);
                 let skip_trash = self.active_tab == TabId::DevCaches
                     && self.dev_subview != DevSubView::GitHygiene;
                 let target_mode = self.active_deletion_mode_mut();

@@ -220,8 +220,8 @@ fn sample_full_cleanup_state(theme: ThemeKind, lang: Language) -> GuiState {
         ),
         mk_clean_item(
             "dev:docker_buildkit",
-            "dev.docker",
-            "Docker BuildKit & Dangling Layers",
+            "dev.vm_compact",
+            "Container VM & Lima Build Cache",
             "/var/lib/docker/buildkit",
             6_400 * 1024 * 1024,
             180,

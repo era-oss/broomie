@@ -535,6 +535,21 @@ impl RuneAppState {
                     false,
                 );
             }
+            DevCachesSubView::Docker => {
+                let _ = self.try_spawn_scan_cmd(
+                    TaskSlot::DevScan,
+                    CoreCommand::ScanCleaners {
+                        profile: ScanProfile::Dev,
+                        filter: None,
+                        idle_days_override: Some(self.gui.dev_idle_days),
+                        include_recent_projects: self.gui.dev_include_recent,
+                        sweep_days: self.gui.dev_sweep_days.days(),
+                    },
+                    false,
+                );
+                let _ =
+                    self.try_spawn_scan_cmd(TaskSlot::DevInfra, CoreCommand::ScanDevInfra, false);
+            }
             DevCachesSubView::AiModels => {
                 let _ = self.try_spawn_scan_cmd(
                     TaskSlot::DevAiModels,

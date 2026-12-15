@@ -1551,6 +1551,20 @@ fn selected_summary_for_tab(state: &AppState) -> (usize, u64) {
         TabId::DevCaches => {
             if state.selected_item_ids.is_empty() {
                 (0, 0)
+            } else if state.dev_subview == DevSubView::Docker {
+                let mut selected_items: Vec<broomie_core::cleaners::CleanItem> = state
+                    .docker_items()
+                    .into_iter()
+                    .filter(|i| state.selected_item_ids.contains(&i.id))
+                    .cloned()
+                    .collect();
+                broomie_core::cleaners::dev::docker::deduplicate_overlapping_prune_items(
+                    &mut selected_items,
+                );
+                let bytes = selected_items
+                    .iter()
+                    .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
+                (selected_items.len(), bytes)
             } else {
                 let mut count = 0usize;
                 let mut bytes = 0u64;
@@ -1750,6 +1764,17 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                     ("h/l", "key.subview"),
                     ("s", "key.scan"),
                     ("w", "key.inspector"),
+                ],
+                DevSubView::Docker => vec![
+                    ("Space", "key.select"),
+                    ("f", "docker.runtime_filter"),
+                    ("a", "docker.select_safe"),
+                    ("A", "docker.select_all_safe_mod"),
+                    ("T", "docker.tui_mode_cli_prune"),
+                    ("c", "key.clean"),
+                    ("V", "docker.vm_card_title"),
+                    ("h/l", "key.subview"),
+                    ("s", "key.scan"),
                 ],
                 DevSubView::AiModels => vec![
                     ("o/O", "key.sort"),

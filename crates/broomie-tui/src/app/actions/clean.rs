@@ -308,7 +308,7 @@ impl AppState {
                 {
                     effects.extend(self.request_clean_orphaned_app_data());
                 } else if self.active_tab == TabId::DevCaches
-                    && self.dev_subview != DevSubView::Caches
+                    && !matches!(self.dev_subview, DevSubView::Caches | DevSubView::Docker)
                 {
                     effects.extend(self.request_clean_dev_subview());
                 } else if !matches!(
@@ -340,6 +340,13 @@ impl AppState {
                             .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
                         let size_str = format_bytes_for(self.language, total_bytes);
                         let all_dehydrate = dehydrate_count == items.len();
+                        let has_docker_items = items.iter().any(|i| {
+                            i.cleaner_id == "dev.docker" || i.id.starts_with("dev.docker:")
+                        });
+                        let docker_has_volume = has_docker_items
+                            && items.iter().any(|i| {
+                                broomie_core::cleaners::dev::docker::clean_item_is_volume_prune(i)
+                            });
                         let elev_trash_warn = if mode == DeletionMode::Trash && elevated_count > 0 {
                             if trash_user_count > 0 {
                                 let elev_clause = tr_plural_fmt(
@@ -372,10 +379,19 @@ impl AppState {
                         };
                         let title = if all_dehydrate {
                             tr(self.language, "cloud.dehydrate").to_string()
+                        } else if has_docker_items
+                            && docker_has_volume
+                            && mode != DeletionMode::DryRun
+                        {
+                            tr(self.language, "docker.modal_volume_danger_title").to_string()
+                        } else if has_docker_items {
+                            tr(self.language, "docker.title").to_string()
                         } else {
                             tr(self.language, "modal.confirm_title").to_string()
                         };
-                        let message = if all_dehydrate {
+                        let message = if has_docker_items {
+                            self.format_docker_confirm_message(&items, mode, total_bytes)
+                        } else if all_dehydrate {
                             match mode {
                                 DeletionMode::DryRun => tr_plural_fmt(
                                     self.language,
@@ -595,9 +611,27 @@ impl AppState {
                 self.inspector_scroll = 0;
                 self.inspector_max_scroll = None;
             }
+            Action::CycleDockerRuntimeFilter => {
+                let saved = {
+                    let items = self.docker_items();
+                    capture_focus_key(&items, self.docker_selected, |i| i.id.clone())
+                };
+                self.cycle_docker_runtime_filter();
+                let items = self.docker_items();
+                self.docker_selected = restore_focus_index(&items, saved, 0, |i| i.id.clone());
+                self.inspector_scroll = 0;
+                self.inspector_max_scroll = None;
+            }
             Action::ToggleShredMode => {
                 if !self.is_power_mode() {
                     self.set_banner(StatusLevel::Info, tr(self.language, "ui_mode.power_desc"));
+                } else if self.active_tab == TabId::DevCaches
+                    && self.dev_subview == DevSubView::Docker
+                {
+                    self.set_banner(
+                        StatusLevel::Info,
+                        tr(self.language, "docker.modal_cli_bypass_trash"),
+                    );
                 } else {
                     let fallback = if self.active_tab == TabId::DevCaches
                         && self.dev_subview != DevSubView::GitHygiene
@@ -909,12 +943,20 @@ impl AppState {
                     .get(clamp_index(self.cleaner_selected, items.len()))
                     .copied()
             }
-            TabId::DevCaches => {
-                let items = self.dev_items();
-                items
-                    .get(clamp_index(self.dev_selected, items.len()))
-                    .copied()
-            }
+            TabId::DevCaches => match self.dev_subview {
+                DevSubView::Docker => {
+                    let items = self.docker_items();
+                    items
+                        .get(clamp_index(self.docker_selected, items.len()))
+                        .copied()
+                }
+                _ => {
+                    let items = self.dev_items();
+                    items
+                        .get(clamp_index(self.dev_selected, items.len()))
+                        .copied()
+                }
+            },
             _ => None,
         }
     }
@@ -940,12 +982,26 @@ impl AppState {
                         .collect()
                 })
                 .unwrap_or_default(),
-            TabId::DevCaches => self
-                .dev_items()
-                .into_iter()
-                .filter(|i| self.selected_item_ids.contains(&i.id))
-                .cloned()
-                .collect(),
+            TabId::DevCaches => {
+                if self.dev_subview == DevSubView::Docker {
+                    let mut items: Vec<CleanItem> = self
+                        .docker_items()
+                        .into_iter()
+                        .filter(|i| self.selected_item_ids.contains(&i.id))
+                        .cloned()
+                        .collect();
+                    broomie_core::cleaners::dev::docker::deduplicate_overlapping_prune_items(
+                        &mut items,
+                    );
+                    items
+                } else {
+                    self.dev_items()
+                        .into_iter()
+                        .filter(|i| self.selected_item_ids.contains(&i.id))
+                        .cloned()
+                        .collect()
+                }
+            }
             TabId::Cleaner => self
                 .cleaner_items()
                 .into_iter()
@@ -965,6 +1021,20 @@ impl AppState {
                 } else {
                     Vec::new()
                 }
+            }
+            DevSubView::Docker => {
+                let mut eff = if !self.dev_scanned {
+                    self.trigger_tab_scan_inner(false)
+                } else {
+                    Vec::new()
+                };
+                if self.dev_infra.is_none()
+                    && self.guard_scan_not_active(BusyOp::DevInfra, Some("scan.dev_infra"))
+                {
+                    self.start_busy(BusyOp::DevInfra, Some(scan_label));
+                    eff.push(TuiEffect::DispatchCore(CoreCommand::ScanDevInfra));
+                }
+                eff
             }
             DevSubView::AiModels
                 if self.ai_models.is_none()
@@ -1014,7 +1084,7 @@ impl AppState {
 
     pub(super) fn request_clean_dev_subview(&mut self) -> Vec<TuiEffect> {
         match self.dev_subview {
-            DevSubView::Caches => Vec::new(),
+            DevSubView::Caches | DevSubView::Docker => Vec::new(),
             DevSubView::AiModels => {
                 let Some(inv) = &self.ai_models else {
                     self.set_banner(StatusLevel::Info, tr(self.language, "ai_models.empty"));
@@ -2020,5 +2090,68 @@ impl AppState {
         self.dev_selected = restore_focus_index(&items, saved, 0, |i| i.id.clone());
         self.inspector_scroll = 0;
         self.inspector_max_scroll = None;
+    }
+
+    pub(super) fn cycle_docker_runtime_filter(&mut self) {
+        let runtimes = self.docker_runtime_labels();
+        if runtimes.is_empty() {
+            self.docker_runtime_filter = None;
+            return;
+        }
+        self.docker_runtime_filter = match &self.docker_runtime_filter {
+            None => Some(runtimes[0].clone()),
+            Some(current) => runtimes
+                .iter()
+                .position(|r| r == current)
+                .and_then(|idx| runtimes.get(idx + 1).cloned()),
+        };
+    }
+
+    fn format_docker_confirm_message(
+        &self,
+        items: &[CleanItem],
+        mode: DeletionMode,
+        total_bytes: u64,
+    ) -> String {
+        let mut runtimes: Vec<String> = Vec::new();
+        let mut cmds: Vec<String> = Vec::new();
+        for item in items {
+            let rt = broomie_core::cleaners::dev::docker::extract_docker_runtime_label(item);
+            if !runtimes.contains(&rt) {
+                runtimes.push(rt);
+            }
+            if let CleanMethod::CliCommand { program, args } = &item.method {
+                cmds.push(format!("  $ {program} {}", args.join(" ")));
+            }
+        }
+        let mut lines = vec![
+            format!(
+                "{}: {}",
+                tr(self.language, "docker.runtime_filter"),
+                runtimes.join(", ")
+            ),
+            format!(
+                "{}: {} · {}",
+                tr(self.language, "dev.inspector.reclaimable"),
+                format_bytes_for(self.language, total_bytes),
+                if mode == DeletionMode::DryRun {
+                    tr(self.language, "docker.tui_mode_dry_run")
+                } else {
+                    tr(self.language, "docker.tui_mode_cli_prune")
+                }
+            ),
+        ];
+        if !cmds.is_empty() {
+            lines.push(tr(self.language, "docker.modal_commands_hdr").to_string());
+            let shown = cmds.len().min(3);
+            lines.extend(cmds.iter().take(shown).cloned());
+            if cmds.len() > shown {
+                lines.push(format!("  ... (+{})", cmds.len() - shown));
+            }
+        }
+        if mode != DeletionMode::DryRun {
+            lines.push(tr(self.language, "docker.modal_cli_bypass_trash").to_string());
+        }
+        lines.join("\n")
     }
 }

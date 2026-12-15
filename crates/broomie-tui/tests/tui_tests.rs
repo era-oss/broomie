@@ -765,37 +765,38 @@ async fn tui_docker_full_and_granular_selection_are_mutually_exclusive() {
         duration_ms: 10,
     });
     state.active_tab = TabId::DevCaches;
+    state.dev_subview = DevSubView::Docker;
 
     let idx_of = |st: &AppState, id: &str| {
-        st.dev_items()
+        st.docker_items()
             .iter()
             .position(|i| i.id == id)
             .expect("docker item present")
     };
 
     // Select Full Prune and Unused Volumes -> both coexist
-    state.dev_selected = idx_of(&state, DOCKER_SYSTEM_PRUNE_ID);
+    state.docker_selected = idx_of(&state, DOCKER_SYSTEM_PRUNE_ID);
     state.apply_action(Action::ToggleSelect);
-    state.dev_selected = idx_of(&state, DOCKER_VOLUME_PRUNE_ID);
+    state.docker_selected = idx_of(&state, DOCKER_VOLUME_PRUNE_ID);
     state.apply_action(Action::ToggleSelect);
     assert!(state.selected_item_ids.contains(DOCKER_SYSTEM_PRUNE_ID));
     assert!(state.selected_item_ids.contains(DOCKER_VOLUME_PRUNE_ID));
 
     // Select granular BuildKit Cache -> automatically unselects Full Prune, keeps Volumes
-    state.dev_selected = idx_of(&state, DOCKER_BUILDER_PRUNE_ID);
+    state.docker_selected = idx_of(&state, DOCKER_BUILDER_PRUNE_ID);
     state.apply_action(Action::ToggleSelect);
     assert!(!state.selected_item_ids.contains(DOCKER_SYSTEM_PRUNE_ID));
     assert!(state.selected_item_ids.contains(DOCKER_BUILDER_PRUNE_ID));
     assert!(state.selected_item_ids.contains(DOCKER_VOLUME_PRUNE_ID));
 
     // Also select Unused Images -> both granular items coexist
-    state.dev_selected = idx_of(&state, DOCKER_IMAGE_PRUNE_ID);
+    state.docker_selected = idx_of(&state, DOCKER_IMAGE_PRUNE_ID);
     state.apply_action(Action::ToggleSelect);
     assert!(state.selected_item_ids.contains(DOCKER_BUILDER_PRUNE_ID));
     assert!(state.selected_item_ids.contains(DOCKER_IMAGE_PRUNE_ID));
 
     // Re-selecting Full Prune -> clears BuildKit & Unused Images, keeps Volumes
-    state.dev_selected = idx_of(&state, DOCKER_SYSTEM_PRUNE_ID);
+    state.docker_selected = idx_of(&state, DOCKER_SYSTEM_PRUNE_ID);
     state.apply_action(Action::ToggleSelect);
     assert!(state.selected_item_ids.contains(DOCKER_SYSTEM_PRUNE_ID));
     assert!(!state.selected_item_ids.contains(DOCKER_BUILDER_PRUNE_ID));
@@ -921,7 +922,7 @@ async fn select_safe_scoped_respects_docker_full_prune_and_dev_elevation_modal()
     });
     items.push(CleanItem {
         id: "dev.locked".to_string(),
-        cleaner_id: "dev.docker".to_string(),
+        cleaner_id: "dev.rust".to_string(),
         label: "Locked Dev Item".to_string(),
         path: PathBuf::from("/var/lib/locked-dev"),
         allowed_root: None,
@@ -963,7 +964,12 @@ async fn select_safe_scoped_respects_docker_full_prune_and_dev_elevation_modal()
     // Select Docker Full Prune manually, then press `a` (SelectSafe):
     // 1) Must NOT select `sys.tmp` (belongs to Cleaner tab, not DevCaches)
     // 2) Must NOT override `DOCKER_SYSTEM_PRUNE_ID` with `DOCKER_BUILDER_PRUNE_ID`
-    state.dev_selected = 0;
+    state.dev_subview = DevSubView::Docker;
+    state.docker_selected = state
+        .docker_items()
+        .iter()
+        .position(|i| i.id == DOCKER_SYSTEM_PRUNE_ID)
+        .unwrap();
     state.apply_action(Action::ToggleSelect);
     assert!(state.selected_item_ids.contains(DOCKER_SYSTEM_PRUNE_ID));
     state.apply_action(Action::SelectSafe);
@@ -972,6 +978,7 @@ async fn select_safe_scoped_respects_docker_full_prune_and_dev_elevation_modal()
     assert!(!state.selected_item_ids.contains("sys.tmp"));
 
     // Pressing Space on elevation-locked DevCaches item toggles selection; pressing `e` opens ElevationModal
+    state.dev_subview = DevSubView::Caches;
     let locked_idx = state
         .dev_items()
         .iter()
@@ -6388,6 +6395,22 @@ async fn v0_4_0_dev_caches_ai_models_agent_storage_git_hygiene_and_dev_infra() {
     state.apply_action(Action::SelectTab(TabId::DevCaches));
     assert_eq!(state.dev_subview, DevSubView::Caches);
 
+    // 0. Cycle to Docker & Containers -> auto-dispatches ScanDevInfra
+    let eff_docker = state.apply_action(Action::MoveRight);
+    assert_eq!(state.dev_subview, DevSubView::Docker);
+    assert!(
+        eff_docker
+            .iter()
+            .any(|e| matches!(e, TuiEffect::DispatchCore(CoreCommand::ScanDevInfra)))
+    );
+    for e in eff_docker {
+        if let TuiEffect::DispatchCore(cmd) = e {
+            dispatch_into_state(&backend, &mut state, cmd).await;
+        }
+    }
+    let (_buf_d, docker_txt) = draw_to_string(&mut state, 145, 42);
+    assert!(docker_txt.contains("Docker & Containers"));
+
     // 1. Cycle to AiModels -> auto-dispatches ScanAiModels
     let eff_ai = state.apply_action(Action::MoveRight);
     assert_eq!(state.dev_subview, DevSubView::AiModels);
@@ -9761,9 +9784,11 @@ async fn dev_deletion_mode_defaults_permanent_while_git_worktrees_stay_trash() {
     assert_eq!(state.git_worktree_deletion_mode, DeletionMode::Trash);
     assert_eq!(state.active_deletion_mode(), DeletionMode::Trash);
 
-    // Switching to DevCaches defaults Caches / AI Models / Agent Storage to Permanent
+    // Switching to DevCaches defaults Caches / Docker / AI Models / Agent Storage to Permanent
     state.apply_action(Action::SelectTab(TabId::DevCaches));
     state.dev_subview = DevSubView::Caches;
+    assert_eq!(state.active_deletion_mode(), DeletionMode::Permanent);
+    state.dev_subview = DevSubView::Docker;
     assert_eq!(state.active_deletion_mode(), DeletionMode::Permanent);
     state.dev_subview = DevSubView::AiModels;
     assert_eq!(state.active_deletion_mode(), DeletionMode::Permanent);
@@ -9839,10 +9864,11 @@ async fn dev_deletion_mode_defaults_permanent_while_git_worktrees_stay_trash() {
         })
     ));
 
-    // CycleDeletionMode skips Trash on Caches / AiModels / AgentStorage while preserving Trash on GitHygiene.
+    // CycleDeletionMode skips Trash on Caches / Docker / AiModels / AgentStorage while preserving Trash on GitHygiene.
     state.config.ui_mode = broomie_core::UiMode::Standard;
     for subview in [
         DevSubView::Caches,
+        DevSubView::Docker,
         DevSubView::AiModels,
         DevSubView::AgentStorage,
     ] {
@@ -11391,7 +11417,7 @@ async fn ui_mode_toggle_persists_expands_subviews_and_bounces_on_standard() {
             .iter()
             .filter(|v| v.visible_in(state.config.ui_mode))
             .count(),
-        3
+        4
     );
 
     let (_b_std, txt_std_wide) = draw_to_string(&mut state, 140, 36);
@@ -12822,6 +12848,7 @@ async fn wave3_empty_trash_shortcuts_preflight_checkbox_dry_run_and_footer_pill(
     assert_eq!(map_key_event(alt_e, &state), Action::RecoveryEmptyTrash);
     for perm in [
         DevSubView::Caches,
+        DevSubView::Docker,
         DevSubView::AiModels,
         DevSubView::AgentStorage,
     ] {
@@ -12909,6 +12936,7 @@ async fn wave3_empty_trash_shortcuts_preflight_checkbox_dry_run_and_footer_pill(
 
     for perm_sub in [
         DevSubView::Caches,
+        DevSubView::Docker,
         DevSubView::AiModels,
         DevSubView::AgentStorage,
     ] {
@@ -12981,4 +13009,304 @@ async fn wave3_empty_trash_shortcuts_preflight_checkbox_dry_run_and_footer_pill(
     state.backend_read_only = true;
     state.apply_action(Action::RecoveryEmptyTrash);
     assert!(state.confirm_modal.is_none());
+}
+
+#[tokio::test]
+async fn docker_subview_3tiers_select_all_filter_and_5s_volume_danger_modal() {
+    use broomie_core::cleaners::dev::docker::{
+        DOCKER_BUILDER_PRUNE_ID, DOCKER_DANGLING_IMAGE_PRUNE_ID, DOCKER_NETWORK_PRUNE_ID,
+        DOCKER_SYSTEM_PRUNE_ID, DOCKER_VOLUME_PRUNE_ID, make_docker_context_item_id,
+    };
+    use broomie_core::cleaners::dev::vm_compact::{
+        VmCompactionPlan, VmDiskEntry, VmDiskInventory, VmDiskKind, VmDiskRuntime,
+    };
+    use broomie_core::cleaners::{
+        CleanItem, CleanMethod, CleanerCategory, ContainerInventory, ContainerRuntimeKind,
+        ContainerVolumeInfo, RiskLevel,
+    };
+    use broomie_core::{DevInfraInventory, ScanSummary};
+
+    let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+    let mut state = AppState::new(backend.profile(), backend.config(), backend.paths(), None);
+    state.config.ui_mode = broomie_core::UiMode::Power;
+    state.dismiss_toasts();
+    state.active_tab = TabId::DevCaches;
+    state.dev_subview = DevSubView::Docker;
+
+    let kiri_builder = make_docker_context_item_id(Some("kiri"), "builder_prune");
+    let kiri_net = make_docker_context_item_id(Some("kiri"), "network_prune");
+    let kiri_vol = make_docker_context_item_id(Some("kiri"), "volume_prune");
+
+    let mk_cmd = |id: &str, label: &str, risk: RiskLevel, bytes: u64, args: &[&str]| CleanItem {
+        id: id.to_string(),
+        cleaner_id: "dev.docker".to_string(),
+        label: label.to_string(),
+        path: PathBuf::from("/var/run/docker.sock"),
+        allowed_root: None,
+        size_bytes: bytes,
+        file_count: 1,
+        category: CleanerCategory::DevGlobal,
+        risk,
+        method: CleanMethod::CliCommand {
+            program: "docker".to_string(),
+            args: args.iter().map(|s| (*s).to_string()).collect(),
+        },
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
+        notes: None,
+    };
+
+    state.scan_summary = Some(ScanSummary {
+        profile: ScanProfile::Dev,
+        items: vec![
+            mk_cmd(
+                DOCKER_DANGLING_IMAGE_PRUNE_ID,
+                "[OrbStack] Docker: Dangling Images",
+                RiskLevel::Safe,
+                150_000_000,
+                &["image", "prune", "-f"],
+            ),
+            mk_cmd(
+                DOCKER_NETWORK_PRUNE_ID,
+                "[OrbStack] Docker: Unused Networks",
+                RiskLevel::Moderate,
+                40_000_000,
+                &["network", "prune", "-f"],
+            ),
+            mk_cmd(
+                DOCKER_SYSTEM_PRUNE_ID,
+                "[OrbStack] Docker: Full System Prune (excludes volumes)",
+                RiskLevel::Caution,
+                500_000_000,
+                &["system", "prune", "-a", "-f"],
+            ),
+            mk_cmd(
+                DOCKER_VOLUME_PRUNE_ID,
+                "[OrbStack] Docker: Unused Volumes (CRITICAL: permanent data loss)",
+                RiskLevel::Caution,
+                900_000_000,
+                &["volume", "prune", "-f"],
+            ),
+            mk_cmd(
+                &kiri_builder,
+                "[Kiri] Docker: BuildKit Cache",
+                RiskLevel::Safe,
+                200_000_000,
+                &["--context", "kiri", "builder", "prune", "-f"],
+            ),
+            mk_cmd(
+                &kiri_net,
+                "[Kiri] Docker: Unused Networks",
+                RiskLevel::Moderate,
+                10_000_000,
+                &["--context", "kiri", "network", "prune", "-f"],
+            ),
+            mk_cmd(
+                &kiri_vol,
+                "[Kiri] Docker: Unused Volumes (CRITICAL: permanent data loss)",
+                RiskLevel::Caution,
+                1_200_000_000,
+                &["--context", "kiri", "volume", "prune", "-f"],
+            ),
+            mk_cmd(
+                DOCKER_BUILDER_PRUNE_ID,
+                "[OrbStack] Docker: BuildKit Cache",
+                RiskLevel::Safe,
+                120_000_000,
+                &["builder", "prune", "-f"],
+            ),
+            CleanItem {
+                id: "dev.rust:cargo".to_string(),
+                cleaner_id: "dev.rust".to_string(),
+                label: "Cargo Cache".to_string(),
+                path: backend.paths().home.join(".cargo"),
+                allowed_root: None,
+                size_bytes: 50_000_000,
+                file_count: 10,
+                category: CleanerCategory::DevGlobal,
+                risk: RiskLevel::Safe,
+                method: CleanMethod::FileDelete,
+                selected_by_default: false,
+                requires_elevation: None,
+                active_pids: Vec::new(),
+                activity: None,
+                guard_process_names: Vec::new(),
+                guard_app_label: None,
+                notes: None,
+            },
+        ],
+        total_bytes: 3_170_000_000,
+        selected_bytes: 0,
+        duration_ms: 5,
+    });
+
+    // dev_items excludes dev.docker, docker_items holds only dev.docker
+    assert_eq!(state.dev_items().len(), 1);
+    assert_eq!(state.dev_items()[0].id, "dev.rust:cargo");
+    assert_eq!(state.docker_items().len(), 8);
+
+    // Populate unused volumes + Kiri VM disk summary
+    state.dev_infra = Some(DevInfraInventory {
+        containers: ContainerInventory {
+            runtime: Some(ContainerRuntimeKind::Docker),
+            runtime_label: Some("OrbStack".to_string()),
+            volumes: vec![
+                ContainerVolumeInfo {
+                    name: "agent-sandbox-state".to_string(),
+                    driver: "local".to_string(),
+                    links: 0,
+                    dangling: true,
+                    size_bytes: 900_000_000,
+                    runtime_label: Some("Kiri".to_string()),
+                },
+                ContainerVolumeInfo {
+                    name: "pgdata-prod".to_string(),
+                    driver: "local".to_string(),
+                    links: 1,
+                    dangling: false,
+                    size_bytes: 2_000_000_000,
+                    runtime_label: Some("OrbStack".to_string()),
+                },
+            ],
+            ..ContainerInventory::default()
+        },
+        vm_disks: VmDiskInventory {
+            disks: vec![VmDiskEntry {
+                id: "kiri-1".to_string(),
+                runtime: VmDiskRuntime::Kiri,
+                legacy_kind: Some(VmDiskKind::KiriDisk),
+                label: "Kiri VM Disk".to_string(),
+                path: backend.paths().home.join(".kiri/disk.img"),
+                physical_bytes: 2_000_000_000,
+                apparent_bytes: 6_000_000_000,
+                reclaimable_estimate_bytes: 1_000_000_000,
+                sparse_vhd_enabled: None,
+                compaction_plan: VmCompactionPlan {
+                    tool: "kiri".to_string(),
+                    commands: vec!["kiri stop".to_string()],
+                    note: "Compact Kiri disk".to_string(),
+                    requires_shutdown: true,
+                },
+            }],
+            total_physical_bytes: 2_000_000_000,
+            total_apparent_bytes: 6_000_000_000,
+            ..VmDiskInventory::default()
+        },
+        ..DevInfraInventory::default()
+    });
+
+    // Mode toggle `[T]` only cycles DryRun <-> Permanent on Docker (never Trash or Shred, even in Power mode)
+    state.apply_action(Action::ToggleShredMode);
+    assert_ne!(state.active_deletion_mode(), DeletionMode::Shred);
+    state.dev_deletion_mode = DeletionMode::Permanent;
+    state.apply_action(Action::CycleDeletionMode);
+    assert_eq!(state.active_deletion_mode(), DeletionMode::DryRun);
+    state.apply_action(Action::CycleDeletionMode);
+    assert_eq!(state.active_deletion_mode(), DeletionMode::Permanent);
+
+    // `[a]` selects ONLY Tier 1 Safe
+    state.apply_action(Action::SelectSafe);
+    assert!(state.selected_item_ids.contains(DOCKER_BUILDER_PRUNE_ID));
+    assert!(
+        state
+            .selected_item_ids
+            .contains(DOCKER_DANGLING_IMAGE_PRUNE_ID)
+    );
+    assert!(state.selected_item_ids.contains(&kiri_builder));
+    assert!(!state.selected_item_ids.contains(DOCKER_NETWORK_PRUNE_ID));
+    assert!(!state.selected_item_ids.contains(DOCKER_VOLUME_PRUNE_ID));
+    assert!(!state.selected_item_ids.contains(&kiri_vol));
+
+    // `[A]` selects Tier 1 + Tier 2, NEVER Tier 3 Volumes
+    state.selected_item_ids.clear();
+    state.apply_action(Action::SelectAllDockerSafeModerate);
+    assert!(state.selected_item_ids.contains(DOCKER_NETWORK_PRUNE_ID));
+    assert!(state.selected_item_ids.contains(&kiri_net));
+    assert!(!state.selected_item_ids.contains(DOCKER_VOLUME_PRUNE_ID));
+    assert!(!state.selected_item_ids.contains(&kiri_vol));
+
+    // Filter `[f]` cycles through runtimes (`Kiri` -> `OrbStack` -> All)
+    let rts = state.docker_runtime_labels();
+    assert_eq!(rts, vec!["Kiri".to_string(), "OrbStack".to_string()]);
+    state.apply_action(Action::CycleDockerRuntimeFilter);
+    assert_eq!(state.docker_runtime_filter.as_deref(), Some("Kiri"));
+    assert_eq!(state.docker_items().len(), 3);
+    state.apply_action(Action::CycleDockerRuntimeFilter);
+    assert_eq!(state.docker_runtime_filter.as_deref(), Some("OrbStack"));
+    state.apply_action(Action::CycleDockerRuntimeFilter);
+    assert!(state.docker_runtime_filter.is_none());
+
+    // Non-volume prune still opens confirmation modal with runtime + CLI command + bypass note
+    state.selected_item_ids.clear();
+    state
+        .selected_item_ids
+        .insert(DOCKER_NETWORK_PRUNE_ID.to_string());
+    state.apply_action(Action::TriggerClean);
+    let net_modal = state.confirm_modal.take().expect("non-volume modal");
+    assert!(net_modal.message.contains("OrbStack"));
+    assert!(net_modal.message.contains("docker network prune -f"));
+    assert!(state.docker_volume_confirm.is_none());
+
+    // Render subview at 145x42 -> 3 tiers + unused volumes + VM disk summary visible
+    let (_buf_w, txt_w) = draw_to_string(&mut state, 145, 42);
+    assert!(txt_w.contains("Tier 1"));
+    assert!(txt_w.contains("Tier 2"));
+    assert!(txt_w.contains("Tier 3"));
+    assert!(txt_w.contains("agent-sandbox-state"));
+    assert!(txt_w.contains("Agent Sandbox"));
+    assert!(txt_w.contains("Container VM Backing Disks"));
+
+    // Select Tier 3 Volume -> opens Danger modal with unused volumes + [Space] checkbox + 5s countdown
+    state.selected_item_ids.clear();
+    state.selected_item_ids.insert(kiri_vol.clone());
+    state.apply_action(Action::TriggerClean);
+    assert!(state.confirm_modal.is_some());
+    assert!(state.docker_volume_confirm.is_some());
+
+    // Draw at 80x24 -> Danger modal must fit cleanly with zero clipping
+    let (_buf_m, txt_m) = draw_to_string(&mut state, 80, 24);
+    assert!(txt_m.contains("agent-sandbox-state"));
+    assert!(txt_m.contains("[ ] [Space]"));
+    assert!(txt_m.contains("Wait "));
+
+    // Pressing Enter before checkbox & 5s countdown must NOT close or execute
+    let blocked1 = state.apply_action(Action::Confirm);
+    assert!(blocked1.is_empty());
+    assert!(state.confirm_modal.is_some());
+
+    // Toggle [Space] -> ticks countdown check next
+    state.apply_action(Action::ToggleSelect);
+    assert!(state.docker_volume_confirm.as_ref().unwrap().acknowledged);
+    let blocked2 = state.apply_action(Action::Confirm);
+    assert!(blocked2.is_empty());
+    assert!(state.confirm_modal.is_some());
+
+    // Simulate elapsed 5s countdown -> `[Enter]` now executes
+    state.docker_volume_confirm.as_mut().unwrap().started_at =
+        std::time::Instant::now() - std::time::Duration::from_secs(6);
+    let (_buf_r, txt_r) = draw_to_string(&mut state, 80, 24);
+    assert!(txt_r.contains("[Enter/y]"));
+    let ready_eff = state.apply_action(Action::Confirm);
+    assert!(state.confirm_modal.is_none());
+    assert!(ready_eff.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::InspectActiveCleanBlockers { .. })
+    )));
+    assert!(state.pending_blocker_clean.is_some());
+    state.pending_blocker_clean = None;
+    state.is_busy = false;
+
+    // When volume inventory is unavailable, volume confirm MUST enforce unverified warning + checkbox + 5s countdown!
+    state.dev_infra = None;
+    state.selected_item_ids.clear();
+    state.selected_item_ids.insert(kiri_vol.clone());
+    state.apply_action(Action::TriggerClean);
+    assert!(state.docker_volume_confirm.is_some());
+    let (_buf_u, txt_u) = draw_to_string(&mut state, 80, 24);
+    assert!(txt_u.contains("[ ] [Space]"));
+    assert!(txt_u.contains("could not be queried"));
 }

@@ -1596,6 +1596,66 @@ pub fn dev_deletion_mode_pills_compact_keyed<S: 'static>(
     )
 }
 
+/// Compact mode selector for Docker & Containers (`Dry-Run | Execute CLI Prune`), strictly hiding
+/// `Trash` and `Shred` because daemon prunes bypass OS Trash.
+pub fn docker_deletion_mode_pills_compact_keyed<S: 'static>(
+    theme: &BroomieTheme,
+    lang: Language,
+    key: &str,
+    current: DeletionMode,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let effective = if current == DeletionMode::DryRun {
+        DeletionMode::DryRun
+    } else {
+        DeletionMode::Permanent
+    };
+    let modes = [
+        (
+            DeletionMode::DryRun,
+            tr(lang, "delete_mode.dry_run"),
+            "docker-mode-dry-run",
+        ),
+        (
+            DeletionMode::Permanent,
+            tr(lang, "docker.mode_cli_prune"),
+            "docker-mode-cli-prune",
+        ),
+    ];
+
+    let mut pills = row()
+        .key(key.to_string())
+        .shrink()
+        .min_w(0.0)
+        .gap(3.0)
+        .padding(2.0)
+        .radius(k.radius.md)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_weak)
+        .flex_wrap();
+
+    for (mode, label, pill_key) in modes {
+        let active = mode == effective;
+        let variant = if active {
+            ButtonVariant::Submit
+        } else {
+            ButtonVariant::Ghost
+        };
+        pills = pills.child(
+            Button::new(label)
+                .variant(variant)
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetDeletionMode(mode));
+                })
+                .build(k)
+                .key(pill_key),
+        );
+    }
+    pills
+}
+
 #[allow(clippy::too_many_arguments)]
 fn deletion_mode_pills_compact_inner<S: 'static>(
     theme: &BroomieTheme,

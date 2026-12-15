@@ -6573,12 +6573,24 @@ fn cleanup_select_all_deselect_all_respects_filters_mutual_exclusion_and_sizes()
     assert!(!state.is_item_selected("sys:journal"));
     assert!(!state.is_item_selected("brw:cookies"));
 
-    // Dev Caches Select All / Deselect All respects Docker Full vs Granular mutual exclusion.
-    state.clear_dev_cache_selection();
-    assert!(!state.are_all_filtered_dev_cache_items_selected());
+    // Dev Caches (DevCaches + Docker) Select All / Deselect All respects Docker Full vs Granular
+    // mutual exclusion and separates `dev.docker` into `DevCachesSubView::Docker`.
+    assert_eq!(state.dev_cache_items().len(), 1);
+    assert_eq!(state.docker_clean_items().len(), 4);
+    assert!(state.are_all_filtered_dev_cache_items_selected());
     state.toggle_select_all_dev_cache_items();
+    assert!(!state.are_all_filtered_dev_cache_items_selected());
+    assert!(!state.is_item_selected("dev:cargo"));
+    state.toggle_select_all_dev_cache_items();
+    assert!(state.are_all_filtered_dev_cache_items_selected());
+    assert!(state.is_item_selected("dev:cargo"));
+
+    state.dev_caches_subview = broomie_gui::state::DevCachesSubView::Docker;
+    state.clear_docker_selection();
+    assert!(!state.are_all_safe_mod_docker_items_selected());
+    state.toggle_select_all_docker_items();
     assert!(
-        state.are_all_filtered_dev_cache_items_selected(),
+        state.are_all_safe_mod_docker_items_selected(),
         "must treat mutually exclusive prune items as fully selected"
     );
     let has_full = state.is_item_selected(DOCKER_SYSTEM_PRUNE_ID);
@@ -6591,16 +6603,17 @@ fn cleanup_select_all_deselect_all_respects_filters_mutual_exclusion_and_sizes()
             && state.is_item_selected(DOCKER_DANGLING_IMAGE_PRUNE_ID))
     );
     assert!(state.is_item_selected("dev:cargo"));
-    let d_stats = state.dev_cache_selection_stats();
+    let d_stats = state.docker_selection_stats();
     assert!(d_stats.visible_selected_bytes > 0);
     assert!(d_stats.visible_selected_bytes <= d_stats.visible_total_bytes);
 
-    // Toggling again deselects all Dev Cache items without disturbing Cleaner selections.
-    state.toggle_select_all_dev_cache_items();
-    assert!(!state.are_all_filtered_dev_cache_items_selected());
-    assert_eq!(state.dev_cache_selection_stats().visible_selected_count, 0);
-    assert_eq!(state.dev_cache_selection_stats().visible_selected_bytes, 0);
+    // Toggling again deselects all Docker items without disturbing Cleaner or DevCaches selections.
+    state.toggle_select_all_docker_items();
+    assert!(!state.are_all_safe_mod_docker_items_selected());
+    assert_eq!(state.docker_selection_stats().visible_selected_count, 0);
+    assert_eq!(state.docker_selection_stats().visible_selected_bytes, 0);
     assert!(state.is_item_selected("sys:cache"));
+    assert!(state.is_item_selected("dev:cargo"));
 
     // External Volume Select All / Deselect All.
     state.external_items = vec![
@@ -10775,6 +10788,7 @@ fn wave3_empty_trash_pill_visibility_and_post_clean_banner_reuse() {
     // 3. Permanent-only DevCaches views OMIT `empty-trash-quick-pill` AND `cleaner-trash-pending-banner`.
     for perm_sub in [
         DevCachesSubView::DevCaches,
+        DevCachesSubView::Docker,
         DevCachesSubView::AiModels,
         DevCachesSubView::AgentStorage,
     ] {

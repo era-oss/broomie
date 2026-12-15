@@ -421,6 +421,7 @@ async fn phase_d_visual_geometry_i18n_and_debug_leak_matrix() {
                     TabId::DevCaches => {
                         for sub in [
                             DevSubView::Caches,
+                            DevSubView::Docker,
                             DevSubView::AiModels,
                             DevSubView::AgentStorage,
                             DevSubView::GitHygiene,
@@ -569,6 +570,7 @@ async fn phase_d_visual_geometry_i18n_and_debug_leak_matrix() {
                     TabId::DevCaches => {
                         for sub in [
                             DevSubView::Caches,
+                            DevSubView::Docker,
                             DevSubView::AiModels,
                             DevSubView::AgentStorage,
                             DevSubView::GitHygiene,

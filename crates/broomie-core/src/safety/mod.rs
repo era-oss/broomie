@@ -48,7 +48,8 @@ pub(in crate::safety) use path_policy::*;
 #[allow(unused_imports)]
 pub(in crate::safety) use script_ledger::*;
 pub use script_ledger::{
-    cli_command_supports_safe_dir_fallback, validate_git_optimize_args, write_clean_report_ledger,
+    cli_command_supports_safe_dir_fallback, is_valid_docker_context_name,
+    validate_git_optimize_args, write_clean_report_ledger,
 };
 pub(crate) use script_ledger::{
     is_cli_tool_unavailable, run_bounded_cli_command, sanitize_cli_shim_error,

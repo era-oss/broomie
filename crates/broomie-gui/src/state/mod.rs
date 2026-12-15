@@ -300,6 +300,7 @@ pub struct GuiState {
     // v0.4.0 Dev, Persistence, Privacy & Plan State
     pub dev_caches_subview: DevCachesSubView,
     pub dev_ecosystem_filter: DevEcosystem,
+    pub docker_runtime_filter: Option<String>,
     pub dev_group_by: DevGroupBy,
     pub collapsed_dev_groups: BTreeSet<String>,
     pub dev_sort_by: DevSortBy,
@@ -908,6 +909,7 @@ impl GuiState {
             selected_browser_domain: None,
             dev_caches_subview: DevCachesSubView::DevCaches,
             dev_ecosystem_filter: DevEcosystem::All,
+            docker_runtime_filter: None,
             dev_group_by: DevGroupBy::default(),
             collapsed_dev_groups: BTreeSet::new(),
             dev_sort_by: DevSortBy::default(),

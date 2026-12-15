@@ -700,6 +700,9 @@ pub(in crate::app::runtime) enum AsyncUiMsg {
 /// jobs, or toast/completion animations are active (unless `reduced_motion` suppresses spinner
 /// ticks), and relaxed (`750ms`) when completely idle or under reduced motion.
 pub fn tui_ui_tick_interval(state: &AppState) -> Duration {
+    if state.docker_volume_confirm_active() {
+        return FAST_UI_TICK;
+    }
     if state.effective_reduced_motion() {
         return IDLE_UI_TICK;
     }

@@ -6707,3 +6707,40 @@ recovery.trash.empty_dry_run_btn	Simuler le vidage
 tui.trash.footer_pill	[{key}] Corb. {size}
 tui.modal.empty_trash_ack_required	[Space] Confirmez d'abord la suppression définitive
 tui.modal.empty_trash_dry_run_confirm	[Enter/y] Simuler le vidage (Essai)
+docker.title	Docker & Conteneurs
+docker.empty_title	Aucun artefact de conteneur analysé
+docker.empty_desc	Analysez Nettoyage Developer pendant que Docker Desktop, OrbStack, Kiri, Colima, Rancher Desktop ou Podman tourne pour inspecter cache de build, images, réseaux et volumes.
+docker.scan_btn	Analyser Conteneurs
+docker.runtime_filter	Runtime
+docker.runtime_all	Tous les runtimes
+docker.tier1_title	Niveau 1 — Sûr (Régénérable)
+docker.tier1_desc	Recréé automatiquement lors du prochain build. Inclus dans Sélection sûre.
+docker.tier2_title	Niveau 2 — Modéré (Rebuild requis)
+docker.tier2_desc	Nécessite de retélécharger les images ou recréer les conteneurs arrêtés. Tout sélectionner s'arrête au Niveau 2.
+docker.tier3_title	Niveau 3 — CRITIQUE / PERTE IRRÉVERSIBLE DE DONNÉES (Volumes)
+docker.tier3_desc	Les volumes contournent la Corbeille OS et suppriment définitivement bases de données ou sandboxes non montées. Sélection manuelle explicite uniquement.
+docker.badge_safe	Sûr
+docker.badge_moderate	Modéré
+docker.badge_danger	DANGER
+docker.badge_preserves_volumes	Préserve Volumes
+docker.badge_agent_sandbox	Sandbox Agent
+docker.unused_volumes_hdr	Volumes inutilisés (liens = 0)
+docker.unused_volumes_more	+{count} autres inutilisés
+docker.select_safe	Sélection sûre
+docker.select_all_safe_mod	Tout sélectionner (Niveau 1–2)
+docker.mode_cli_prune	Exécuter CLI Prune
+docker.vm_card_title	Disques VM des Conteneurs
+docker.vm_card_summary	Disques VM : {count} · {physical} alloués (limite sparse {apparent})
+docker.vm_card_empty	Inspecter la compaction de Docker.raw, OrbStack disk.img, Kiri, Colima/Lima, Rancher Desktop ou Podman Machine dans DevInfra.
+docker.vm_card_link	Ouvrir compaction VM
+docker.modal_cli_bypass_trash	La commande CLI s'exécute directement sur le démon et contourne la Corbeille OS.
+docker.modal_commands_hdr	Commandes CLI exactes
+docker.modal_volume_danger_title	CRITIQUE : Confirmer la purge irréversible des Volumes
+docker.modal_volume_danger_banner	DANGER : Purger des volumes détruit définitivement bases de données, fichiers et sandboxes non montés, sans passer par la Corbeille OS. Compte à rebours de sécurité de 5 s requis.
+docker.modal_volume_list_hdr	Volumes inutilisés affectés (liens = 0)
+docker.modal_volume_unverified_warn	ATTENTION : Impossible d'interroger les noms/tailles individuels des volumes sur ce démon. Vérifiez via `docker volume ls` avant de confirmer la suppression définitive.
+docker.tui_countdown_wait	Patienter {secs}s · confirmer la perte irréversible des volumes
+docker.tui_countdown_ready	[Entrée] Exécuter la purge des Volumes (délai écoulé)
+docker.tui_volume_ack_checkbox	J'ai vérifié les volumes inutilisés ci-dessus et j'accepte leur suppression définitive
+docker.tui_mode_dry_run	Simulation
+docker.tui_mode_cli_prune	CLI Prune

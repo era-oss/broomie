@@ -54,9 +54,16 @@ pub use android_gradle::{
 };
 pub use docker::{
     BuildxBuilderInfo, ContainerImageInfo, ContainerInventory, ContainerRuntimeKind,
-    ContainerVolumeInfo, DockerDevCleaner, DockerDfBreakdown,
-    build_container_inventory_from_outputs, classify_agent_sandbox_tag, parse_buildx_builders,
-    parse_docker_images_json, parse_docker_volumes_json, probe_container_inventory,
+    ContainerVolumeInfo, DOCKER_NETWORK_PRUNE_ID, DockerContextInfo, DockerDevCleaner,
+    DockerDfBreakdown, DockerRiskTier, PODMAN_NETWORK_PRUNE_ID,
+    build_container_inventory_from_outputs, build_container_inventory_from_outputs_with_context,
+    classify_agent_sandbox_tag, classify_docker_context_label, clean_item_is_volume_prune,
+    conflicting_prune_ids_for, deduplicate_docker_contexts, docker_risk_tier,
+    extract_docker_runtime_label, extract_unused_volumes_from_clean_items,
+    format_volume_prune_notes, is_docker_system_prune_item, is_volume_prune_item,
+    make_docker_context_item_id, parse_buildx_builders, parse_docker_contexts_json,
+    parse_docker_images_json, parse_docker_volumes_json, parse_unused_networks,
+    probe_container_inventory, reconcile_docker_volumes,
 };
 pub use gguf::{
     GgufError, GgufMetadata, GgufVramAssessment, HostMemoryBudget, RedundantQuantEntry,

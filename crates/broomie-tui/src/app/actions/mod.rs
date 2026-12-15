@@ -411,6 +411,7 @@ impl AppState {
                 self.cleaner_selected = 0;
                 self.os_trace_selected = 0;
                 self.dev_selected = 0;
+                self.docker_selected = 0;
                 self.ai_model_selected = 0;
                 self.agent_storage_selected = 0;
                 self.git_hygiene_selected = 0;
@@ -927,6 +928,34 @@ impl AppState {
                         include_recent_projects: self.include_recent_projects,
                         sweep_days: self.cargo_sweep_option.days(),
                     })]
+                }
+                DevSubView::Docker => {
+                    let mut eff = Vec::new();
+                    if self.guard_scan_not_active(BusyOp::CleanerScan, Some("scan.dev_caches")) {
+                        self.start_busy(BusyOp::CleanerScan, Some(scan_label.clone()));
+                        eff.push(TuiEffect::DispatchCore(CoreCommand::ScanCleaners {
+                            profile: ScanProfile::Dev,
+                            filter: Some(ScanFilter {
+                                categories: Some(vec![
+                                    CleanerCategory::DevGlobal,
+                                    CleanerCategory::DevProject,
+                                    CleanerCategory::AiAgent,
+                                ]),
+                                only_ids: None,
+                                include_elevation_locked: true,
+                            }),
+                            idle_days_override: self.cleaner_idle_days_override,
+                            include_recent_projects: self.include_recent_projects,
+                            sweep_days: self.cargo_sweep_option.days(),
+                        }));
+                    } else if notify_if_busy {
+                        self.notify_scan_already_running();
+                    }
+                    if self.guard_scan_not_active(BusyOp::DevInfra, Some("scan.dev_infra")) {
+                        self.start_busy(BusyOp::DevInfra, Some(scan_label));
+                        eff.push(TuiEffect::DispatchCore(CoreCommand::ScanDevInfra));
+                    }
+                    eff
                 }
                 DevSubView::AiModels => {
                     if self.is_scan_active(BusyOp::AiModels, Some("scan.ai_models")) {

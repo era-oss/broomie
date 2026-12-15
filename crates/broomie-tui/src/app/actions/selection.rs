@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 
-use broomie_core::cleaners::dev::docker::conflicting_prune_item_ids;
+use broomie_core::cleaners::dev::docker::{
+    DockerRiskTier, conflicting_prune_ids_for, docker_risk_tier,
+};
 use broomie_core::cleaners::{
     CleanItem, CleanMethod, CleanerCategory, ProjectActivityStatus, RiskLevel,
 };
@@ -37,6 +39,9 @@ impl AppState {
                 } else {
                     self.select_safe_items();
                 }
+            }
+            Action::SelectAllDockerSafeModerate => {
+                self.select_all_docker_safe_moderate();
             }
             other => return ActionDispatch::Unhandled(other),
         }
@@ -435,6 +440,12 @@ impl AppState {
             }
             return Vec::new();
         }
+        if self.confirm_modal.is_some()
+            && let Some(confirm) = &mut self.docker_volume_confirm
+        {
+            confirm.acknowledged = !confirm.acknowledged;
+            return Vec::new();
+        }
         if self.confirm_modal.as_ref().is_some_and(|m| {
             matches!(
                 m.action,
@@ -527,6 +538,14 @@ impl AppState {
                 DevSubView::Caches => {
                     let items: Vec<CleanItem> = self.dev_items().into_iter().cloned().collect();
                     let idx = clamp_index(self.dev_selected, items.len());
+                    if let Some(item) = items.get(idx) {
+                        self.toggle_item_id(&item.id);
+                    }
+                    Vec::new()
+                }
+                DevSubView::Docker => {
+                    let items: Vec<CleanItem> = self.docker_items().into_iter().cloned().collect();
+                    let idx = clamp_index(self.docker_selected, items.len());
                     if let Some(item) = items.get(idx) {
                         self.toggle_item_id(&item.id);
                     }
@@ -794,8 +813,8 @@ impl AppState {
     }
 
     pub(in crate::app) fn select_item_id(&mut self, id: &str) {
-        for conflict in conflicting_prune_item_ids(id) {
-            self.selected_item_ids.remove(*conflict);
+        for conflict in conflicting_prune_ids_for(id) {
+            self.selected_item_ids.remove(&conflict);
         }
         self.selected_item_ids.insert(id.to_string());
     }
@@ -986,6 +1005,37 @@ impl AppState {
             self.set_banner(StatusLevel::Success, msg);
             return;
         }
+        if self.active_tab == TabId::DevCaches && self.dev_subview == DevSubView::Docker {
+            let items: Vec<CleanItem> = self.docker_items().into_iter().cloned().collect();
+            let before = self.selected_item_ids.len();
+            let mut to_select = Vec::new();
+            for item in &items {
+                if item.requires_elevation.is_some() || !item.active_pids.is_empty() {
+                    continue;
+                }
+                if docker_risk_tier(item) != DockerRiskTier::Safe {
+                    continue;
+                }
+                let conflicts = conflicting_prune_ids_for(&item.id)
+                    .iter()
+                    .any(|c| self.selected_item_ids.contains(c));
+                if !conflicts {
+                    to_select.push(item.id.clone());
+                }
+            }
+            for id in to_select {
+                let conflicts = conflicting_prune_ids_for(&id)
+                    .iter()
+                    .any(|c| self.selected_item_ids.contains(c));
+                if !conflicts {
+                    self.select_item_id(&id);
+                }
+            }
+            let added = self.selected_item_ids.len().saturating_sub(before);
+            let msg = tr_plural_fmt(self.language, "tui_p.selected_safe_stale_items", added, &[]);
+            self.set_banner(StatusLevel::Success, msg);
+            return;
+        }
         let scoped: Vec<CleanItem> = match self.active_tab {
             TabId::DevCaches => self.dev_items().into_iter().cloned().collect(),
             TabId::Cleaner => self.cleaner_items().into_iter().cloned().collect(),
@@ -1003,9 +1053,9 @@ impl AppState {
                 continue;
             }
             // Do not silently override an explicit Full Prune selection (docker/podman)
-            let conflicts_with_selected = conflicting_prune_item_ids(&item.id)
+            let conflicts_with_selected = conflicting_prune_ids_for(&item.id)
                 .iter()
-                .any(|c| self.selected_item_ids.contains(*c));
+                .any(|c| self.selected_item_ids.contains(c));
             if conflicts_with_selected {
                 continue;
             }
@@ -1022,11 +1072,38 @@ impl AppState {
         }
         for id in to_select {
             // Re-check conflict in case a prior item in the same batch selected a conflicting ID
-            let conflicts = conflicting_prune_item_ids(&id)
+            let conflicts = conflicting_prune_ids_for(&id)
                 .iter()
-                .any(|c| self.selected_item_ids.contains(*c));
+                .any(|c| self.selected_item_ids.contains(c));
             if !conflicts {
                 self.select_item_id(&id);
+            }
+        }
+        let added = self.selected_item_ids.len().saturating_sub(before);
+        let msg = tr_plural_fmt(self.language, "tui_p.selected_safe_stale_items", added, &[]);
+        self.set_banner(StatusLevel::Success, msg);
+    }
+
+    /// Selects Tier 1 Safe + Tier 2 Moderate Docker/Podman prunes in the current view;
+    /// NEVER selects Tier 3 Volumes (explicit per-checkbox opt-in only).
+    pub(super) fn select_all_docker_safe_moderate(&mut self) {
+        if self.active_tab != TabId::DevCaches || self.dev_subview != DevSubView::Docker {
+            return;
+        }
+        let items: Vec<CleanItem> = self.docker_items().into_iter().cloned().collect();
+        let before = self.selected_item_ids.len();
+        for item in &items {
+            if item.requires_elevation.is_some() || !item.active_pids.is_empty() {
+                continue;
+            }
+            if docker_risk_tier(item) == DockerRiskTier::DangerVolumes {
+                continue;
+            }
+            let conflicts = conflicting_prune_ids_for(&item.id)
+                .iter()
+                .any(|c| self.selected_item_ids.contains(c));
+            if !conflicts {
+                self.select_item_id(&item.id);
             }
         }
         let added = self.selected_item_ids.len().saturating_sub(before);

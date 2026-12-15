@@ -1117,6 +1117,31 @@ pub struct ConfirmModal {
     pub action: ConfirmAction,
 }
 
+/// Interactive danger-confirmation state for irreversible Docker/Podman volume prunes (`links == 0`),
+/// requiring `[Space]` acknowledgment plus a 5-second non-blocking countdown before `[Enter]` executes.
+#[derive(Debug, Clone)]
+pub struct DockerVolumeConfirmState {
+    pub started_at: std::time::Instant,
+    pub acknowledged: bool,
+    pub unused_volumes: Vec<broomie_core::cleaners::ContainerVolumeInfo>,
+    pub details_known: bool,
+    pub runtime_badges: Vec<String>,
+}
+
+impl DockerVolumeConfirmState {
+    pub const COUNTDOWN_SECS: u64 = 5;
+
+    pub fn remaining_secs(&self) -> u64 {
+        let elapsed = self.started_at.elapsed().as_secs();
+        Self::COUNTDOWN_SECS.saturating_sub(elapsed)
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.acknowledged
+            && self.started_at.elapsed() >= std::time::Duration::from_secs(Self::COUNTDOWN_SECS)
+    }
+}
+
 /// Pre-clean running-apps blocker dialog state.
 #[derive(Debug, Clone)]
 pub struct RunningAppsBlockerModal {
@@ -1784,6 +1809,59 @@ impl AppState {
         }
     }
 
+    /// Prepares [`Self::docker_volume_confirm`] when `action` executes any non-DryRun volume prune.
+    pub(crate) fn sync_docker_volume_confirm_for_action(&mut self, action: &ConfirmAction) {
+        let (items, mode) = match action {
+            ConfirmAction::CleanSelected => (
+                self.selected_items_for_active_clean_tab(),
+                self.active_deletion_mode(),
+            ),
+            ConfirmAction::CleanExplicitItems { items, mode } => (items.clone(), *mode),
+            _ => {
+                self.docker_volume_confirm = None;
+                return;
+            }
+        };
+        let has_volume = items
+            .iter()
+            .any(broomie_core::cleaners::clean_item_is_volume_prune);
+        if mode != DeletionMode::DryRun && has_volume {
+            let mut runtime_badges: Vec<String> = Vec::new();
+            for item in &items {
+                if item.cleaner_id == "dev.docker" || item.id.starts_with("dev.docker:") {
+                    let rt = broomie_core::cleaners::extract_docker_runtime_label(item);
+                    if !runtime_badges.contains(&rt) {
+                        runtime_badges.push(rt);
+                    }
+                }
+            }
+            let (unused_volumes, details_known) =
+                broomie_core::cleaners::extract_unused_volumes_from_clean_items(
+                    &items,
+                    self.dev_infra.as_ref().map(|d| &d.containers),
+                );
+            self.docker_volume_confirm = Some(DockerVolumeConfirmState {
+                started_at: std::time::Instant::now(),
+                acknowledged: false,
+                unused_volumes,
+                details_known,
+                runtime_badges,
+            });
+        } else {
+            self.docker_volume_confirm = None;
+        }
+    }
+
+    /// Returns `true` while a Docker Volume Danger countdown is ticking inside the open modal.
+    #[must_use]
+    pub fn docker_volume_confirm_active(&self) -> bool {
+        self.confirm_modal.is_some()
+            && self
+                .docker_volume_confirm
+                .as_ref()
+                .is_some_and(|v| v.remaining_secs() > 0)
+    }
+
     /// Opens a [`ConfirmModal`] and kicks off a non-blocking `sudo -n` probe if elevated.
     pub(crate) fn open_confirm_modal(
         &mut self,
@@ -1799,6 +1877,7 @@ impl AppState {
         };
         self.pending_confirm_elevated_permanent = needs_elev && elev_mode == DeletionMode::Trash;
         let needs_probe = needs_elev && self.config.elevation_preference.allows_passwordless_sudo();
+        self.sync_docker_volume_confirm_for_action(&action);
         self.confirm_modal = Some(ConfirmModal {
             title,
             message,

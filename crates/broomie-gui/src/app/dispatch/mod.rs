@@ -487,6 +487,7 @@ pub(super) fn keyboard_nav_len(gui: &GuiState) -> usize {
         },
         GuiSection::DevCaches => match gui.dev_caches_subview {
             DevCachesSubView::DevCaches => gui.visual_dev_cache_items().len(),
+            DevCachesSubView::Docker => gui.filtered_docker_clean_items().len(),
             DevCachesSubView::AiModels => gui.sorted_ai_models().len(),
             DevCachesSubView::AgentStorage => gui.sorted_agent_storage_entries().len(),
             DevCachesSubView::GitHygiene => gui.sorted_git_worktrees().len(),
@@ -556,6 +557,15 @@ pub(super) fn apply_keyboard_nav_toggle(gui: &mut GuiState) {
         GuiSection::DevCaches => match gui.dev_caches_subview {
             DevCachesSubView::DevCaches => {
                 if let Some(id) = gui.visual_dev_cache_items().get(idx).map(|i| i.id.clone()) {
+                    gui.toggle_item_selection(&id);
+                }
+            }
+            DevCachesSubView::Docker => {
+                if let Some(id) = gui
+                    .filtered_docker_clean_items()
+                    .get(idx)
+                    .map(|i| i.id.clone())
+                {
                     gui.toggle_item_selection(&id);
                 }
             }
@@ -669,6 +679,16 @@ pub(super) fn apply_keyboard_nav_activate(gui: &mut GuiState) -> Option<PathBuf>
         GuiSection::DevCaches => match gui.dev_caches_subview {
             DevCachesSubView::DevCaches => {
                 if let Some(id) = gui.visual_dev_cache_items().get(idx).map(|i| i.id.clone()) {
+                    gui.selected_dev_item_id = Some(id);
+                    gui.widgets.inspector_pane.set_open(true);
+                }
+            }
+            DevCachesSubView::Docker => {
+                if let Some(id) = gui
+                    .filtered_docker_clean_items()
+                    .get(idx)
+                    .map(|i| i.id.clone())
+                {
                     gui.selected_dev_item_id = Some(id);
                     gui.widgets.inspector_pane.set_open(true);
                 }

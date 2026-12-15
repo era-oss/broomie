@@ -9,9 +9,7 @@ use broomie_core::analyzer::{
     is_sparse_file_entry,
 };
 use broomie_core::cleaners::CleanItem;
-use broomie_core::cleaners::dev::docker::{
-    DOCKER_SYSTEM_PRUNE_ID, PODMAN_SYSTEM_PRUNE_ID, conflicting_prune_item_ids,
-};
+use broomie_core::cleaners::dev::docker::{conflicting_prune_ids_for, is_docker_system_prune_item};
 use broomie_core::platform::{MountedVolumeInfo, StandardPaths};
 use broomie_core::ui_model::BasketPathStatus;
 use broomie_core::{DeletionMode, Language, UiMode, clean_item_from_hygiene_path};
@@ -248,10 +246,10 @@ pub(in crate::app) fn compute_dedup_scan_totals(
     items: &[CleanItem],
     selected_ids: &HashSet<String>,
 ) -> (u64, u64) {
-    let mut covered_ids: HashSet<&str> = HashSet::new();
-    for full_id in [DOCKER_SYSTEM_PRUNE_ID, PODMAN_SYSTEM_PRUNE_ID] {
-        if items.iter().any(|i| i.id == full_id) {
-            for &id in conflicting_prune_item_ids(full_id) {
+    let mut covered_ids: HashSet<String> = HashSet::new();
+    for item in items {
+        if is_docker_system_prune_item(&item.id) {
+            for id in conflicting_prune_ids_for(&item.id) {
                 covered_ids.insert(id);
             }
         }
@@ -983,11 +981,22 @@ impl AppState {
         }
     }
 
+    /// Returns the deletion mode enforced for Docker CLI prunes (`Dry-Run` or `Permanent` CLI Prune).
+    pub fn effective_docker_deletion_mode(&self) -> DeletionMode {
+        match self.dev_deletion_mode {
+            DeletionMode::DryRun => DeletionMode::DryRun,
+            DeletionMode::Trash | DeletionMode::Permanent | DeletionMode::Shred => {
+                DeletionMode::Permanent
+            }
+        }
+    }
+
     /// Active deletion mode for the current tab/subview (`DevCaches` defaults to `Permanent`,
     /// `GitHygiene` worktrees default to `Trash`, and `Cleaner`/`Disk`/`Tools` default to `Trash`).
     pub fn active_deletion_mode(&self) -> DeletionMode {
         match (self.active_tab, self.dev_subview) {
             (TabId::DevCaches, DevSubView::GitHygiene) => self.git_worktree_deletion_mode,
+            (TabId::DevCaches, DevSubView::Docker) => self.effective_docker_deletion_mode(),
             (TabId::DevCaches, _) => self.effective_dev_cache_deletion_mode(),
             _ => self.cleaner_deletion_mode,
         }

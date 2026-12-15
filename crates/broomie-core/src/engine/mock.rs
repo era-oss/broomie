@@ -4052,6 +4052,7 @@ impl MockCoreBackend {
                     },
                     containers: ContainerInventory {
                         runtime: Some(ContainerRuntimeKind::Docker),
+                        runtime_label: Some("Docker Desktop".to_string()),
                         breakdown: DockerDfBreakdown {
                             images_bytes: 2_400 * 1024 * 1024,
                             containers_bytes: 120 * 1024 * 1024,
@@ -4070,6 +4071,7 @@ impl MockCoreBackend {
                             driver: "docker".to_string(),
                             status: "running".to_string(),
                             is_active: true,
+                            runtime_label: Some("Docker Desktop".to_string()),
                         }],
                         images: vec![ContainerImageInfo {
                             repository: "rust".to_string(),
@@ -4077,6 +4079,7 @@ impl MockCoreBackend {
                             image_id: "sha256:112233445566".to_string(),
                             size_bytes: 920 * 1024 * 1024,
                             dangling: false,
+                            runtime_label: Some("Docker Desktop".to_string()),
                         }],
                         volumes: vec![ContainerVolumeInfo {
                             name: "unused_build_vol".to_string(),
@@ -4084,6 +4087,7 @@ impl MockCoreBackend {
                             size_bytes: 512 * 1024 * 1024,
                             links: 0,
                             dangling: true,
+                            runtime_label: Some("Docker Desktop".to_string()),
                         }],
                         notes: Vec::new(),
                     },

@@ -1545,6 +1545,7 @@ fn v0_4_0_dev_caches_subviews_render_and_dispatch() {
             },
             containers: ContainerInventory {
                 runtime: None,
+                runtime_label: None,
                 breakdown: DockerDfBreakdown::default(),
                 images_reclaimable_bytes: 100,
                 containers_reclaimable_bytes: 200,
@@ -7287,6 +7288,7 @@ async fn wave3_empty_trash_preflight_scan_live_refresh_and_dry_run_preview() {
     headless.section = GuiSection::DevCaches;
     for perm in [
         DevCachesSubView::DevCaches,
+        DevCachesSubView::Docker,
         DevCachesSubView::AiModels,
         DevCachesSubView::AgentStorage,
     ] {

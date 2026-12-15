@@ -995,10 +995,22 @@ impl GuiState {
         }
     }
 
+    /// Returns the deletion mode enforced for Docker CLI prunes (`Dry-Run` or `Permanent` CLI prune).
+    pub fn effective_docker_deletion_mode(&self) -> DeletionMode {
+        match self.dev_deletion_mode {
+            DeletionMode::DryRun => DeletionMode::DryRun,
+            DeletionMode::Trash | DeletionMode::Permanent | DeletionMode::Shred => {
+                DeletionMode::Permanent
+            }
+        }
+    }
+
     /// Returns the deletion mode active for the current `DevCaches` subview.
     pub fn active_dev_deletion_mode(&self) -> DeletionMode {
         if self.dev_caches_subview == DevCachesSubView::GitHygiene {
             self.git_worktree_deletion_mode
+        } else if self.dev_caches_subview == DevCachesSubView::Docker {
+            self.effective_docker_deletion_mode()
         } else {
             self.effective_dev_cache_deletion_mode()
         }
@@ -1018,6 +1030,12 @@ impl GuiState {
         if self.section == GuiSection::DevCaches {
             if self.dev_caches_subview == DevCachesSubView::GitHygiene {
                 self.git_worktree_deletion_mode = mode;
+            } else if self.dev_caches_subview == DevCachesSubView::Docker {
+                self.dev_deletion_mode = if mode == DeletionMode::DryRun {
+                    DeletionMode::DryRun
+                } else {
+                    DeletionMode::Permanent
+                };
             } else {
                 self.dev_deletion_mode = if mode == DeletionMode::Trash {
                     DeletionMode::Permanent
