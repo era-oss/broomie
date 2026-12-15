@@ -1759,13 +1759,27 @@ fn collect_macos_host_statistics64(
     swap_used_bytes: u64,
     swap_total_bytes: u64,
 ) -> Option<MemoryComposition> {
+    static HOST_PORT: std::sync::OnceLock<libc::mach_port_t> = std::sync::OnceLock::new();
+    let host = *HOST_PORT.get_or_init(|| {
+        // SAFETY: `mach_host_self()` returns the Mach host name port; cached once per process
+        // so repeated polling never leaks send rights. `libc` deprecates Mach wrappers in favor
+        // of `mach2`, which we avoid adding to preserve the minimal workspace dependency graph.
+        #[allow(deprecated)]
+        unsafe {
+            libc::mach_host_self()
+        }
+    });
+    if host == 0 {
+        return None;
+    }
+
     // SAFETY: `vm_statistics64` is a plain C struct zero-initialized before passing to Mach `host_statistics64`.
     let mut vm_stat: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
     let mut count = libc::HOST_VM_INFO64_COUNT;
-    // SAFETY: `mach_host_self()` returns the host name port; `vm_stat` is `HOST_VM_INFO64_COUNT` ints.
+    // SAFETY: `host` is a valid host name port; `vm_stat` is `HOST_VM_INFO64_COUNT` ints.
     let rc = unsafe {
         libc::host_statistics64(
-            libc::mach_host_self(),
+            host,
             libc::HOST_VM_INFO64,
             std::ptr::addr_of_mut!(vm_stat).cast::<libc::integer_t>(),
             &mut count,
@@ -1971,9 +1985,8 @@ fn detect_cpu_core_clusters(logical_cpu_count: usize) -> Vec<CoreClusterKind> {
 
     #[cfg(target_os = "macos")]
     {
-        if let Some(clusters) = detect_macos_perflevel_clusters(logical_cpu_count) {
-            return clusters;
-        }
+        detect_macos_perflevel_clusters(logical_cpu_count)
+            .unwrap_or_else(|| vec![CoreClusterKind::Standard; logical_cpu_count])
     }
 
     #[cfg(target_os = "linux")]

@@ -2310,6 +2310,7 @@ fn query_macos_smc_fans_native() -> (Option<u32>, Vec<FanSensorReading>) {
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
+    #[allow(dead_code)]
     struct SmcKeyData {
         key: u32,
         vers_and_plimit: [u32; 6],
@@ -2448,7 +2449,7 @@ fn query_macos_smc_fans_native() -> (Option<u32>, Vec<FanSensorReading>) {
                 &mut out_size,
             )
         };
-        if rc != 0 || info_out.result != 0 || info_out.key_info_len_invalid(info_out.data_size) {
+        if rc != 0 || info_out.result != 0 || info_out.data_size == 0 || info_out.data_size > 32 {
             return None;
         }
         let read_in = SmcKeyData {
@@ -2559,18 +2560,6 @@ fn query_macos_smc_fans_native() -> (Option<u32>, Vec<FanSensorReading>) {
     }
 
     (fan_count, fans)
-}
-
-#[cfg(target_os = "macos")]
-trait SmcSizeCheck {
-    fn key_info_len_invalid(self, sz: u32) -> bool;
-}
-
-#[cfg(target_os = "macos")]
-impl SmcSizeCheck for () {
-    fn key_info_len_invalid(self, sz: u32) -> bool {
-        sz == 0 || sz > 32
-    }
 }
 
 /// Parses Windows `Win32_Fan` PowerShell CIM JSON (`Name`, `DesiredSpeed`, `Rpm`) into [`FanSensorReading`].
