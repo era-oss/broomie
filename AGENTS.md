@@ -9,7 +9,7 @@ Instructions for coding agents working in this repository. Human-facing setup li
 
 `scripts/audit/verify.sh` is the single source of truth and is what CI runs, step for step:
 format, lockfiles, typos, clippy, build, tests, audit, packaging, cargo-dist plan, the headless GUI
-smoke and a Windows-target type-check.
+smoke, and macOS/Windows target type-checks.
 Never commit or push with `--no-verify`. If a gate skipped because a tool is missing, run
 `mise install` and re-run; a `SKIP:` line is not a pass. A gate that cannot run exits 77, so
 `mise run verify` reports the skip in its final line and never claims every gate ran.
@@ -38,7 +38,17 @@ not evidence.
 | Release plan | `bash scripts/audit/dist_plan_check.sh` | `dist plan` drops `broomie-cli`/`broomie-gui` or the Windows ARM64 artifact |
 | GUI smoke | `bash scripts/audit/gui_smoke.sh` | the real GUI binary cannot list scenes, export tree/snapshot, or run 4 s standalone |
 | Lockfiles | `bash scripts/audit/lockfile_check.sh` | `Cargo.lock`/`fuzz/Cargo.lock` is stale, so every later `--locked` command fails |
+| macOS typecheck | `bash scripts/audit/macos_check.sh` (CI job `macOS Target Typecheck`) | a `#[cfg(target_os = "macos")]` / `#[cfg(unix)]` arm or `default-features = false` build fails to compile or trips `-D warnings` |
 | Windows typecheck | `bash scripts/audit/windows_check.sh` (CI job `Windows Target Typecheck`) | a `#[cfg(windows)]` arm fails to compile or trips `-D warnings` |
+
+## Cross-platform rules
+
+- Keep `#[cfg(target_os = ...)]` / `#[cfg(windows)]` / `#[cfg(unix)]` blocks minimal (FFI, OS
+  syscalls, and platform-specific probes only); keep all parsing, normalization, and validation
+  logic in unconditional cross-platform functions tested on every OS.
+- Never interpolate `Path::display()` directly into raw JSON/TOML/YAML test strings (Windows
+  backslashes break string escaping); always use `serde_json::json!` or `serde_json::to_string`,
+  and include Windows-style (`C:\...`) path cases in parser tests.
 
 ## Editing these gates
 

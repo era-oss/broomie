@@ -75,9 +75,37 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          components: rustfmt, clippy
+          components: ${{ runner.os == 'Linux' && 'rustfmt, clippy' || 'clippy' }}
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Configure lld-link for faster MSVC linking (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $llvmBin = 'C:\Program Files\LLVM\bin'
+          $lldExe = Join-Path $llvmBin 'lld-link.exe'
+          if (Test-Path $lldExe) {
+            $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link.exe' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-Host "Using LLVM lld-link at $lldExe"
+          } elseif ($cmd = Get-Command lld-link.exe -ErrorAction SilentlyContinue) {
+            'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link.exe' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-Host "Using PATH lld-link at $($cmd.Source)"
+          } else {
+            $sysroot = (& rustc --print sysroot).Trim()
+            $rustLld = Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe'
+            if (Test-Path $rustLld) {
+              $shimDir = Join-Path $env:RUNNER_TEMP 'lld-bin'
+              New-Item -ItemType Directory -Force -Path $shimDir | Out-Null
+              Copy-Item $rustLld (Join-Path $shimDir 'lld-link.exe') -Force
+              $shimDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link.exe' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+              Write-Host "Using rust-lld shim at $shimDir\lld-link.exe"
+            } else {
+              Write-Host 'lld-link not found; falling back to default MSVC link.exe'
+            }
+          }
 
       - name: Install Linux system dependencies for rune and arboard
         if: runner.os == 'Linux'
@@ -96,38 +124,31 @@ jobs:
             pkg-config
 
       - name: Check Rust formatting (workspace + fuzz)
+        if: runner.os == 'Linux'
         run: |
           cargo fmt --all -- --check
           cargo fmt --manifest-path fuzz/Cargo.toml -- --check
 
-      # `install-action` unpacks a .zip on Windows and needs `unzip` on PATH; the hosted image
-      # intermittently ships without it, which fails the whole job at the tool-install step.
-      # Chocolatey is preinstalled on the hosted images and its `unzip` package ships the binary.
-      - name: Ensure unzip is available (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          if (-not (Get-Command unzip -ErrorAction SilentlyContinue)) {
-            # `choco` already owns a PATH entry, so `unzip` resolves on the next step.
-            choco install unzip -y --no-progress
-          }
-
       - name: Install taplo
+        if: runner.os == 'Linux'
         uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: taplo@0.10.0
 
       - name: Check TOML formatting (every tracked TOML file)
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           git ls-files -z '*.toml' | xargs -0 taplo format --check
 
       - name: Install typos-cli
+        if: runner.os == 'Linux'
         uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: typos-cli@1.53.0
 
       - name: Check typos
+        if: runner.os == 'Linux'
         run: typos
 
       - name: Clippy (workspace, headless GUI, fuzz)
@@ -141,6 +162,18 @@ jobs:
           cargo build --workspace --locked
           cargo build -p broomie-gui --no-default-features --locked
 
+      # `install-action` unpacks a .zip on Windows and needs `unzip` on PATH; the hosted image
+      # intermittently ships without it, which fails the whole job at the tool-install step.
+      # Chocolatey is preinstalled on the hosted images and its `unzip` package ships the binary.
+      - name: Ensure unzip is available (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command unzip -ErrorAction SilentlyContinue)) {
+            # `choco` already owns a PATH entry, so `unzip` resolves on the next step.
+            choco install unzip -y --no-progress
+          }
+
       - name: Install cargo-nextest
         uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
@@ -153,19 +186,23 @@ jobs:
         run: cargo nextest run -p broomie-gui --no-default-features --locked --profile ci
 
       - name: Install cargo-deny
+        if: runner.os == 'Linux'
         uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: cargo-deny@0.22.3
 
       - name: Check cargo-deny
+        if: runner.os == 'Linux'
         run: cargo deny check
 
       - name: Install cargo-audit
+        if: runner.os == 'Linux'
         uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: cargo-audit@0.23.0
 
-      - name: Run cargo-audit (all OSes)
+      - name: Run cargo-audit (Linux)
+        if: runner.os == 'Linux'
         run: |
           cargo audit update-db
           cargo audit --no-fetch
@@ -175,11 +212,13 @@ jobs:
         run: bash scripts/audit/supply_chain_audit.sh
 
       - name: Install cargo-machete
+        if: runner.os == 'Linux'
         uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: cargo-machete@0.10.1
 
       - name: Check unused dependencies with cargo-machete
+        if: runner.os == 'Linux'
         run: cargo machete
 
       - name: Run v1.0.0 GA audit suites (Linux)
@@ -332,6 +371,44 @@ jobs:
       - name: Run Clippy for Windows (workspace and headless GUI)
         run: bash scripts/audit/windows_check.sh --native
 
+  macos-typecheck:
+    # Surface macOS-only compile errors, cfg(target_os = "macos") lints, and feature-matrix
+    # bugs before the native macOS runner finishes.
+    name: macOS Target Typecheck
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: macos-typecheck
+
+      - name: Install Zig (SHA-256 verified)
+        env:
+          VERSION: '0.17.1'
+          SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/zig.tar.xz"
+          curl --proto '=https' --tlsv1.2 --retry 3 -fsSL \
+            "https://ziglang.org/download/${VERSION}/zig-x86_64-linux-${VERSION}.tar.xz" \
+            -o "$archive"
+          echo "$SHA256  $archive" | sha256sum -c -
+          tar -xJf "$archive" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/zig-x86_64-linux-${VERSION}" >> "$GITHUB_PATH"
+
+      - name: Run Clippy for macOS (workspace, headless GUI, and MCP)
+        run: bash scripts/audit/macos_check.sh
+
   dist-plan:
     name: Validate cargo-dist Plan
     needs: preflight
@@ -363,7 +440,7 @@ jobs:
   required:
     name: CI Required
     if: ${{ always() }}
-    needs: [preflight, check, gui-smoke, packaging-smoke, windows-typecheck, dist-plan]
+    needs: [preflight, check, gui-smoke, packaging-smoke, windows-typecheck, macos-typecheck, dist-plan]
     permissions:
       actions: read
     runs-on: ubuntu-latest

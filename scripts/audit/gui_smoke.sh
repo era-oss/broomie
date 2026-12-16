@@ -33,6 +33,98 @@ fi
 # mise and similar shims resolve through $HOME. Resolve the real interpreter before the sandbox
 # rewrites HOME, or the JSON check fails on a machine where a shim shadows the system python3.
 PYTHON_BIN="$(python3 -c 'import sys; print(sys.executable)')"
+HOST_CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}"
+HOST_HOME_CACHE="$HOME/.cache"
+
+# Heal stale cached lavapipe ICD manifests (e.g. a library_path pointing to an old /tmp dir)
+# whenever libvulkan_lvp.so still exists inside the cache directory.
+CACHED_LAVAPIPE_ICD=""
+heal_lavapipe_manifest() {
+  local manifest="$1"
+  [ -f "$manifest" ] || return 0
+  "$PYTHON_BIN" - "$manifest" "${BROOMIE_CI_TOOLS_DIR:-}" \
+    "${HOST_CACHE_HOME}/broomie-ci-tools" "${HOST_HOME_CACHE}/broomie-ci-tools" <<'PY'
+import json
+import os
+import sys
+import tempfile
+
+manifest = sys.argv[1]
+cache_roots = [os.path.dirname(manifest), *[p for p in sys.argv[2:] if p]]
+
+try:
+    with open(manifest, encoding="utf-8") as fh:
+        data = json.load(fh)
+except Exception:
+    sys.exit(0)
+
+icd = data.get("ICD")
+if not isinstance(icd, dict):
+    sys.exit(0)
+
+lib_path = icd.get("library_path")
+if isinstance(lib_path, str) and lib_path and os.path.exists(lib_path):
+    sys.exit(0)
+
+found_lvp = None
+for root in cache_roots:
+    if not root or not os.path.isdir(root):
+        continue
+    preferred = os.path.join(root, "root", "usr", "lib", "libvulkan_lvp.so")
+    if os.path.isfile(preferred):
+        found_lvp = preferred
+        break
+    for dirpath, _, filenames in os.walk(root):
+        if "libvulkan_lvp.so" in filenames:
+            candidate = os.path.join(dirpath, "libvulkan_lvp.so")
+            if os.path.isfile(candidate):
+                found_lvp = candidate
+                break
+    if found_lvp:
+        break
+
+if not found_lvp:
+    sys.exit(0)
+
+icd["library_path"] = found_lvp
+parent = os.path.dirname(manifest) or "."
+fd, tmp_path = tempfile.mkstemp(prefix=".lavapipe.", suffix=".json", dir=parent)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2)
+        fh.write("\n")
+    os.replace(tmp_path, manifest)
+    print(f"gui_smoke: healed lavapipe ICD library_path -> {found_lvp}", file=sys.stderr)
+except Exception:
+    try:
+        os.unlink(tmp_path)
+    except OSError:
+        pass
+PY
+}
+
+for cache_dir in \
+  "${BROOMIE_CI_TOOLS_DIR:-}" \
+  "${HOST_CACHE_HOME}/broomie-ci-tools" \
+  "${HOST_HOME_CACHE}/broomie-ci-tools"; do
+  [ -n "$cache_dir" ] || continue
+  candidate_icd="${cache_dir}/lavapipe.json"
+  if [ -f "$candidate_icd" ]; then
+    heal_lavapipe_manifest "$candidate_icd"
+    if [ -z "$CACHED_LAVAPIPE_ICD" ]; then
+      CACHED_LAVAPIPE_ICD="$candidate_icd"
+    fi
+  fi
+done
+
+for icd_env in "${VK_DRIVER_FILES:-}" "${VK_ICD_FILENAMES:-}"; do
+  [ -n "$icd_env" ] || continue
+  IFS=':' read -r -a icd_entries <<<"$icd_env"
+  for icd_entry in "${icd_entries[@]}"; do
+    [ -n "$icd_entry" ] || continue
+    heal_lavapipe_manifest "$icd_entry"
+  done
+done
 
 SMOKE_DIR="$(mktemp -d)"
 # The GUI/container runtimes can leave `xdg-data/containers/...` entries owned by another
@@ -47,12 +139,26 @@ export XDG_STATE_HOME="$SMOKE_DIR/xdg-state"
 mkdir -p "$BROOMIE_HOME"
 
 if ! run_gui "$GUI_BIN" --list-scenes >"$SMOKE_DIR/scenes.txt" 2>"$SMOKE_DIR/scenes.err"; then
-  if grep -q 'no GPU adapter' "$SMOKE_DIR/scenes.err"; then
+  if grep -q 'no GPU adapter' "$SMOKE_DIR/scenes.err" \
+    && [ -n "$CACHED_LAVAPIPE_ICD" ] \
+    && [ "${VK_DRIVER_FILES:-}" != "$CACHED_LAVAPIPE_ICD" ]; then
+    export VK_DRIVER_FILES="$CACHED_LAVAPIPE_ICD"
+    export VK_ICD_FILENAMES="$CACHED_LAVAPIPE_ICD"
+    if ! run_gui "$GUI_BIN" --list-scenes >"$SMOKE_DIR/scenes.txt" 2>"$SMOKE_DIR/scenes.err"; then
+      if grep -q 'no GPU adapter' "$SMOKE_DIR/scenes.err"; then
+        echo "SKIP: no GPU/Vulkan adapter; install a software Vulkan driver (e.g. vulkan-swrast) for the full smoke" >&2
+        exit 77
+      fi
+      cat "$SMOKE_DIR/scenes.err" >&2
+      exit 1
+    fi
+  elif grep -q 'no GPU adapter' "$SMOKE_DIR/scenes.err"; then
     echo "SKIP: no GPU/Vulkan adapter; install a software Vulkan driver (e.g. vulkan-swrast) for the full smoke" >&2
     exit 77
+  else
+    cat "$SMOKE_DIR/scenes.err" >&2
+    exit 1
   fi
-  cat "$SMOKE_DIR/scenes.err" >&2
-  exit 1
 fi
 grep -qx 'dashboard-dark' "$SMOKE_DIR/scenes.txt"
 

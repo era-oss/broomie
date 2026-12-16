@@ -45,6 +45,34 @@ run_gate() {
   return "$rc"
 }
 
+check_tmp_free_space() {
+  local tmp_dir="${TMPDIR:-/tmp}"
+  local min_mib=1536
+  local min_kib=$((min_mib * 1024))
+  if ! command -v df >/dev/null 2>&1; then
+    skip "df (${tmp_dir} free-space check)"
+    return 0
+  fi
+  if [ ! -d "$tmp_dir" ]; then
+    mkdir -p "$tmp_dir" 2>/dev/null || true
+  fi
+  local avail_kib
+  avail_kib="$(df -Pk "$tmp_dir" 2>/dev/null | awk 'NR==2 && $4 ~ /^[0-9]+$/ { print $4 }')"
+  if [ -z "$avail_kib" ]; then
+    skip "df (${tmp_dir} free-space check)"
+    return 0
+  fi
+  local avail_mib=$((avail_kib / 1024))
+  if [ "$avail_kib" -lt "$min_kib" ]; then
+    echo "error: ${tmp_dir} has only ${avail_mib} MiB free (< ${min_mib} MiB required for nextest/temp artifacts); free space or set TMPDIR to a larger filesystem." >&2
+    exit 1
+  fi
+  echo "tmp free space ok (${tmp_dir}: ${avail_mib} MiB available >= ${min_mib} MiB)."
+}
+
+step 'preflight: temp filesystem free space'
+check_tmp_free_space
+
 step 'format: rust (workspace + fuzz) and TOML'
 cargo fmt --all -- --check
 cargo fmt --manifest-path fuzz/Cargo.toml -- --check
@@ -119,6 +147,9 @@ run_gate scripts/audit/dist_plan_check.sh
 if [ "$full" -eq 1 ]; then
   step 'GUI smoke (headless scene, tree, snapshot, live window)'
   run_gate scripts/audit/gui_smoke.sh
+
+  step 'portability (macOS target type-check)'
+  run_gate scripts/audit/macos_check.sh
 
   # Late on purpose: it is the slowest gate and the one most likely to be skipped on a laptop
   # without docker, and CI's `windows-latest` leg remains the authority.

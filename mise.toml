@@ -14,6 +14,7 @@ rust = "1.100"
 "cargo:cargo-dist" = "0.34.0"
 "cargo:typos-cli" = "1.53.0"
 taplo = "0.10.0"
+zig = "0.17.1"
 just = "latest"
 git-cliff = "2.14.2"
 lefthook = "latest"
@@ -129,11 +130,11 @@ description = "Run the headless broomie-gui scene/tree/snapshot smoke (Xvfb or l
 run = "bash scripts/audit/gui_smoke.sh"
 
 [tasks.verify]
-description = "Full local pre-commit/pre-push gate (format, lint, build, test, audit, packaging, dist plan, GUI smoke, Windows cross-check)"
+description = "Full local pre-commit/pre-push gate (format, lint, build, test, audit, packaging, dist plan, GUI smoke, macOS/Windows cross-checks)"
 run = "bash scripts/audit/verify.sh"
 
 [tasks."verify:fast"]
-description = "Local gate without the GUI smoke and Windows cross-check (CI runs both)"
+description = "Local gate without the GUI smoke and macOS/Windows cross-checks (CI runs all three)"
 run = "bash scripts/audit/verify.sh --fast"
 
 [tasks.changelog]
