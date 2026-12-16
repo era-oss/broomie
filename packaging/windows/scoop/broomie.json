@@ -1,14 +1,14 @@
 {
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Cross-platform system/dev cleaner, resource monitor, coding-agent reaper, native GPU GUI, and read-only recovery suite",
   "homepage": "https://github.com/era-oss/broomie",
   "license": "GPL-3.0-only",
   "architecture": {
     "64bit": {
       "url": [
-        "https://github.com/era-oss/broomie/releases/download/v1.4.0/broomie-cli-x86_64-pc-windows-msvc.zip",
-        "https://github.com/era-oss/broomie/releases/download/v1.4.0/broomie-gui-x86_64-pc-windows-msvc.zip",
-        "https://github.com/era-oss/broomie/releases/download/v1.4.0/broomie-helper-x86_64-pc-windows-msvc.zip"
+        "https://github.com/era-oss/broomie/releases/download/v1.5.0/broomie-cli-x86_64-pc-windows-msvc.zip",
+        "https://github.com/era-oss/broomie/releases/download/v1.5.0/broomie-gui-x86_64-pc-windows-msvc.zip",
+        "https://github.com/era-oss/broomie/releases/download/v1.5.0/broomie-helper-x86_64-pc-windows-msvc.zip"
       ],
       "hash": [
         "0000000000000000000000000000000000000000000000000000000000000000",
@@ -18,9 +18,9 @@
     },
     "arm64": {
       "url": [
-        "https://github.com/era-oss/broomie/releases/download/v1.4.0/broomie-cli-aarch64-pc-windows-msvc.zip",
-        "https://github.com/era-oss/broomie/releases/download/v1.4.0/broomie-gui-aarch64-pc-windows-msvc.zip",
-        "https://github.com/era-oss/broomie/releases/download/v1.4.0/broomie-helper-aarch64-pc-windows-msvc.zip"
+        "https://github.com/era-oss/broomie/releases/download/v1.5.0/broomie-cli-aarch64-pc-windows-msvc.zip",
+        "https://github.com/era-oss/broomie/releases/download/v1.5.0/broomie-gui-aarch64-pc-windows-msvc.zip",
+        "https://github.com/era-oss/broomie/releases/download/v1.5.0/broomie-helper-aarch64-pc-windows-msvc.zip"
       ],
       "hash": [
         "0000000000000000000000000000000000000000000000000000000000000000",

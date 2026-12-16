@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0](https://github.com/era-oss/broomie/releases/tag/v1.5.0) - 2026-12-16
+
+### Changed
+
+- **System Monitor GUI Redesign & 212-Combo Anti-Overlap Audit**: Redesign all 5 `broomie-gui` System Monitor sub-tabs (`Overview`, `Processes`, `Hardware & Sensors`, `Network`, `Automation & Boot`) and the Deep Process Inspector with shared filter-segment/popover primitives, compact header/toolbar/export menus, 7-language (`EN`, `VI`, `JA`, `zh-CN`, `DE`, `FR`, `ES`) localization parity, and `visual_layout_audit` verification confirming zero overlaps and zero overflows across 212 viewport, theme, mode, sub-tab, and popover combinations.
+
+### Added
+
+- **OTLP, Alert Sinks, Live Wi-Fi, Energy Culprits & System Spec**: Surface on-demand OpenTelemetry (`[[otlp]]`) test pushes and secret-redacted `[[alert_sinks]]` (ntfy, Gotify, Slack, Discord, Telegram, webhook) test sends across GUI and TUI, live Wi-Fi SSID/RSSI/channel and on-demand LAN neighbor discovery, service-catalog and `.mmdb` GeoIP/ASN enrichment on remote connections, cached CPU/OS/uptime System Spec strip, disk-runway badge, Top Energy Culprits (`PowerScore` + wakeup rate), and safe sequential read SSD benchmark (`[B]`).
+- **Dev Listening Ports, Sleep Blockers, Battery Telemetry, Process Pinning, Socket Inspector, Timeline & Boot Diff**: Add Dev Listening Ports Explorer (`Copy URL`, `:port` filter jump, confirmation-guarded `Safe Stop`), Active Socket Connection Inspector (`All` | `Listen` | `Established`), live Network Interfaces cards (IPv4/IPv6/gateway/DNS/link speed), OS Sleep Blockers & Wake Assertions (`pmset`/`systemd-inhibit`/`powercfg`) with clickable PID inspection, Battery Watts/ETA/adapter/temperature telemetry, pinned-first `★` process watch & filter (`*`/`M`), live VM page-in/swap-in rates, unified Automation & Alert Timeline linked to `Junk Radar -> Causal Forensics`, and 5-run Boot Profile `+ms/-ms` baseline diff with `SafetyGuard`-validated CSV export (`[X]`).
+
 ## [1.4.0](https://github.com/era-oss/broomie/releases/tag/v1.4.0) - 2026-12-15
 
 ### Added
