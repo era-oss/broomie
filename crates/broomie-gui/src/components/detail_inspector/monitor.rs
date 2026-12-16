@@ -1,6 +1,6 @@
-use broomie_core::monitor::MonitorExportFormat;
+use broomie_core::monitor::{EnrichedRemoteEndpoint, MonitorExportFormat};
 use broomie_core::{ExplainerKind, Language};
-use broomie_i18n::tr;
+use broomie_i18n::{tr, tr_fmt};
 use rune::{El, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Collapsible, ControlSize};
 
@@ -529,6 +529,18 @@ pub(super) fn render_monitor_inspector<S: GuiHost>(
                 ),
                 true,
             ));
+        if let Some(e) = energy_entry {
+            root = root.child(kv_row(
+                theme,
+                tr(lang, "energy.title"),
+                tr_fmt(
+                    lang,
+                    "energy.wakeups",
+                    &[("rate", &format!("{:.0}", e.wakeups_per_sec))],
+                ),
+                true,
+            ));
+        }
 
         let port_count = d.listening_ports.len() + d.remote_endpoints.len();
         let ports_str = if d.listening_ports.is_empty() {
@@ -551,6 +563,52 @@ pub(super) fn render_monitor_inspector<S: GuiHost>(
                 .join(", ")
         };
 
+        let remotes_el = if d.enriched_remotes.is_empty() {
+            kv_stacked(
+                theme,
+                tr(lang, "monitor.inspector_remotes"),
+                remotes_str,
+                true,
+            )
+        } else {
+            let mut list_col = col().w_full().min_w(0.0).gap(4.0).child(
+                text(tr(lang, "monitor.inspector_remotes"))
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_muted),
+            );
+            for (ei, ep) in d.enriched_remotes.iter().take(6).enumerate() {
+                let mut ep_row = row()
+                    .key(format!("monitor-inspector-enriched-ep-{ei}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .center_y()
+                    .flex_wrap()
+                    .child(
+                        text(&ep.endpoint)
+                            .font(theme.ty_mono_num)
+                            .color(k.c.text_base)
+                            .wrap_anywhere()
+                            .shrink()
+                            .min_w(0.0),
+                    );
+                if let Some(svc) = &ep.service_name {
+                    ep_row = ep_row.child(neutral_badge(theme, svc));
+                }
+                if let Some(geo_asn) = format_geo_asn_badge(ep) {
+                    ep_row = ep_row.child(status_pill(
+                        theme,
+                        geo_asn,
+                        k.c.info.fg,
+                        k.c.info.bg,
+                        k.c.info.border,
+                    ));
+                }
+                list_col = list_col.child(ep_row);
+            }
+            list_col
+        };
+
         let mut ports_body = col()
             .w_full()
             .min_w(0.0)
@@ -561,12 +619,7 @@ pub(super) fn render_monitor_inspector<S: GuiHost>(
                 ports_str,
                 true,
             ))
-            .child(kv_stacked(
-                theme,
-                tr(lang, "monitor.inspector_remotes"),
-                remotes_str,
-                true,
-            ));
+            .child(remotes_el);
         if let Some(&first_port) = d.listening_ports.first() {
             let local_url = format!("http://localhost:{first_port}");
             ports_body = ports_body.child(
@@ -681,4 +734,19 @@ pub(super) fn render_monitor_inspector<S: GuiHost>(
     }
 
     root
+}
+
+fn format_geo_asn_badge(ep: &EnrichedRemoteEndpoint) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(cc) = &ep.country_code {
+        parts.push(cc.clone());
+    }
+    if let Some(asn) = ep.asn {
+        parts.push(format!("AS{asn}"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" · "))
+    }
 }

@@ -3669,22 +3669,25 @@ async fn monitor_comprehensive_anti_overlap_and_overflow_audit() {
     use std::path::PathBuf;
 
     use broomie_core::Language;
+    use broomie_core::events::{AlertSinkTestStatus, NetworkContextSnapshot, OtlpPushReport};
     use broomie_core::monitor::{
-        AggregatedAppGroup, AlertSeverity, AppleSiliconSensors, BandwidthCaptureMode,
-        BatteryHealth, BluetoothBatteryDevice, BootPhaseKind, BootPhaseSpan, BootProfileReport,
-        DeepSensorsSnapshot, DirGrowthCulprit, DiskForecastReport, DiskSmartHealth, EcmpHopSummary,
-        EcmpTracerouteReport, FanSensorReading, ForecastConfidence, GpuDeviceTelemetry,
-        HardwareHealthSnapshot, LinuxPsiMetrics, NetworkAnomalyAlert, NetworkAnomalyKind,
-        NetworkAppRollupSummary, NetworkAsnRollupSummary, NetworkCountryRollupSummary,
-        NetworkTimelineBucket, NetworkTimelineReport, NpuTelemetry, PcapInspectReport,
-        PcapPacketSummary, PoolHealthReport, PoolKind, PoolStatus, ProBalancePassReport,
-        ProBalanceRestraintOutcome, ProcessBandwidthEntry, ProcessBandwidthSnapshot,
-        ProcessDetailSnapshot, ProcessGpuUsage, ProcessSocketSummary, PsiMetricLine,
-        PsiResourceMetrics, RemoteHostTraffic, SmartHealthGrade, SmartPredictiveReport,
-        SmartProtocol, SmartTrendDelta, SnapshotRetentionAdvisory, SsdTrimAndBenchmarkReport,
-        StoragePoolInfo, ThermalSensorReading, ThermalThrottleState, TopProcessEntry,
-        TriggerActionKind, TriggerAlertEvent, TriggerComparator, TriggerMetric, VolumeForecast,
-        ZfsArcStats,
+        AggregatedAppGroup, AlertSeverity, AlertSinkConfig, AppleSiliconSensors,
+        BandwidthCaptureMode, BatteryHealth, BluetoothBatteryDevice, BootPhaseKind, BootPhaseSpan,
+        BootProfileReport, DeepSensorsSnapshot, DirGrowthCulprit, DiskForecastReport,
+        DiskSmartHealth, EcmpHopSummary, EcmpTracerouteReport, EnergyImpactTier,
+        EnrichedRemoteEndpoint, FanSensorReading, ForecastConfidence, GpuDeviceTelemetry,
+        HardwareHealthSnapshot, LanNeighborEntry, LinuxPsiMetrics, NetworkAnomalyAlert,
+        NetworkAnomalyKind, NetworkAppRollupSummary, NetworkAsnRollupSummary,
+        NetworkCountryRollupSummary, NetworkTimelineBucket, NetworkTimelineReport, NpuTelemetry,
+        PcapInspectReport, PcapPacketSummary, PoolHealthReport, PoolKind, PoolStatus,
+        ProBalancePassReport, ProBalanceRestraintOutcome, ProcessBandwidthEntry,
+        ProcessBandwidthSnapshot, ProcessDetailSnapshot, ProcessEnergyImpact, ProcessGpuUsage,
+        ProcessSocketSummary, PsiMetricLine, PsiResourceMetrics, RemoteHostTraffic,
+        SmartHealthGrade, SmartPredictiveReport, SmartProtocol, SmartTrendDelta,
+        SnapshotRetentionAdvisory, SsdTrimAndBenchmarkReport, StoragePoolInfo, SystemHardwareSpec,
+        ThermalSensorReading, ThermalThrottleState, TopProcessEntry, TriggerActionKind,
+        TriggerAlertEvent, TriggerComparator, TriggerMetric, VolumeForecast,
+        WifiConnectionObservation, ZfsArcStats,
     };
     use broomie_core::platform::{AppGroupSource, FileLockHolder, FileLockReport};
     use broomie_core::storage::{AppSleepStateRecord, TriggerRuleRecord};
@@ -3733,6 +3736,39 @@ async fn monitor_comprehensive_anti_overlap_and_overflow_audit() {
                 network_bytes_per_sec: Some(820_000.0),
             },
         ];
+        res.process_energy = vec![
+            ProcessEnergyImpact {
+                pid: 4201,
+                name: "com.apple.WebKit.WebContent.VeryLongUnspacedBundleIdentifierProcessName"
+                    .to_string(),
+                power_score: 68.4,
+                cpu_percent: 64.5,
+                wakeups_per_sec: 1_240.0,
+                disk_io_bytes_per_sec: 16_700_000.0,
+                gpu_busy_percent: Some(31.2),
+                impact_tier: EnergyImpactTier::VeryHigh,
+            },
+            ProcessEnergyImpact {
+                pid: 4202,
+                name: "rust-analyzer-proc-macro-srv".to_string(),
+                power_score: 14.2,
+                cpu_percent: 22.1,
+                wakeups_per_sec: 320.0,
+                disk_io_bytes_per_sec: 620_000.0,
+                gpu_busy_percent: None,
+                impact_tier: EnergyImpactTier::Moderate,
+            },
+        ];
+        res.hardware_spec = Some(SystemHardwareSpec {
+            cpu_brand: "Apple M3 Max (Very Long Workstation Model String With Cores)".to_string(),
+            logical_cores: 16,
+            p_cores: 12,
+            e_cores: 4,
+            total_memory_bytes: 68_719_476_736,
+            os_version: Some("macOS 15.2 Sequoia".to_string()),
+            kernel_version: Some("Darwin 24.2.0".to_string()),
+            uptime_secs: 284_390,
+        });
     }
 
     base.selected_process_pid = Some(4201);
@@ -3767,6 +3803,30 @@ async fn monitor_comprehensive_anti_overlap_and_overflow_audit() {
         remote_endpoints: vec![
             "203.0.113.42:443".to_string(),
             "198.51.100.18:8443".to_string(),
+        ],
+        enriched_remotes: vec![
+            EnrichedRemoteEndpoint {
+                endpoint: "203.0.113.42:443".to_string(),
+                remote_host: "203.0.113.42".to_string(),
+                remote_port: Some(443),
+                service_name: Some("HTTPS".to_string()),
+                service_category: Some("Web".to_string()),
+                country_code: Some("US".to_string()),
+                country_name: Some("United States".to_string()),
+                asn: Some(13335),
+                asn_org: Some("Cloudflare".to_string()),
+            },
+            EnrichedRemoteEndpoint {
+                endpoint: "198.51.100.18:8443".to_string(),
+                remote_host: "198.51.100.18".to_string(),
+                remote_port: Some(8443),
+                service_name: Some("HTTPS-Alt".to_string()),
+                service_category: Some("Web".to_string()),
+                country_code: Some("DE".to_string()),
+                country_name: Some("Germany".to_string()),
+                asn: Some(24940),
+                asn_org: Some("Hetzner".to_string()),
+            },
         ],
         is_protected_system_pid: false,
     });
@@ -4065,6 +4125,17 @@ async fn monitor_comprehensive_anti_overlap_and_overflow_audit() {
         udp_sockets: 3,
         local_ports: vec![3000, 8080],
         remote_endpoints: vec!["203.0.113.42:443".to_string()],
+        enriched_remotes: vec![EnrichedRemoteEndpoint {
+            endpoint: "203.0.113.42:443".to_string(),
+            remote_host: "203.0.113.42".to_string(),
+            remote_port: Some(443),
+            service_name: Some("HTTPS".to_string()),
+            service_category: Some("Web".to_string()),
+            country_code: Some("US".to_string()),
+            country_name: Some("United States".to_string()),
+            asn: Some(13335),
+            asn_org: Some("Cloudflare".to_string()),
+        }],
     }];
     base.network_timeline = Some(Box::new(NetworkTimelineReport {
         generated_at: now,
@@ -4294,6 +4365,81 @@ async fn monitor_comprehensive_anti_overlap_and_overflow_audit() {
     base.prometheus_metrics_text = Some(
         "# HELP broomie_cpu_percent Total CPU usage\nbroomie_cpu_percent{host=\"dev-workstation-very-long-hostname\"} 64.5\n".to_string(),
     );
+    base.config.otlp.enabled = true;
+    base.config.otlp.endpoint =
+        "https://collector.very.long.observability.example.com:4318/v1/metrics?token=secret"
+            .to_string();
+    base.config.otlp.service_name = "broomie-workstation".to_string();
+    base.otlp_last_push = Some(OtlpPushReport {
+        succeeded: true,
+        status_code: Some(200),
+        metrics_sent: 24,
+        endpoint: "https://collector.very.long.observability.example.com:4318/v1/metrics"
+            .to_string(),
+        message: "HTTP 200 · 24 metrics pushed".to_string(),
+        pushed_at: now,
+    });
+    base.config.alert_sinks = vec![
+        AlertSinkConfig::Slack {
+            webhook_url: "https://hooks.slack.com/services/T000/B000/SECRET".to_string(),
+        },
+        AlertSinkConfig::Gotify {
+            server_url: "https://gotify.internal.example.com".to_string(),
+            app_token: "super-secret-token".to_string(),
+            priority: Some(5),
+        },
+    ];
+    base.alert_sink_tests = Some((
+        vec![
+            AlertSinkTestStatus {
+                sink_index: 0,
+                sink_kind: "slack".to_string(),
+                redacted_target: "https://hooks.slack.com/…".to_string(),
+                succeeded: true,
+                status_code: Some(200),
+                message: "HTTP 200 OK".to_string(),
+            },
+            AlertSinkTestStatus {
+                sink_index: 1,
+                sink_kind: "gotify".to_string(),
+                redacted_target: "https://gotify.internal.example.com".to_string(),
+                succeeded: false,
+                status_code: Some(503),
+                message: "HTTP 503 Temporarily Unavailable".to_string(),
+            },
+        ],
+        now,
+    ));
+    base.network_context = Some(Box::new(NetworkContextSnapshot {
+        wifi: vec![WifiConnectionObservation {
+            interface: Some("wlan0".to_string()),
+            ssid: "BroomieStudio-Enterprise-6E-SSID".to_string(),
+            bssid: Some("00:11:22:33:44:55".to_string()),
+            security: Some("WPA3-SAE".to_string()),
+            signal_dbm: Some(-49),
+            channel: Some(149),
+            is_connected: true,
+        }],
+        lan_neighbors: vec![
+            LanNeighborEntry {
+                ip: "192.168.1.1".to_string(),
+                mac: "aa:bb:cc:dd:ee:01".to_string(),
+                interface: Some("wlan0".to_string()),
+                state: Some("REACHABLE".to_string()),
+            },
+            LanNeighborEntry {
+                ip: "fe80::1ff:fe23:4567:890a%wlan0".to_string(),
+                mac: "aa:bb:cc:dd:ee:02".to_string(),
+                interface: Some("enp4s0".to_string()),
+                state: Some("STALE".to_string()),
+            },
+        ],
+        sampled_at: now,
+    }));
+    if let Some(bench) = base.ssd_benchmark_report.as_deref_mut() {
+        bench.sequential_read_mb_per_sec = Some(4_820.4);
+        bench.benchmark_skipped_reason = None;
+    }
 
     #[derive(Clone, Copy)]
     struct MonitorMatrixCase(

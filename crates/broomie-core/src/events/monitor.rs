@@ -50,6 +50,53 @@ use crate::update_install::UpdateProgress;
 #[allow(unused_imports)]
 use crate::upgrade::UniversalUpgradeApplyResult;
 
+/// Result returned when executing an on-demand OTLP/HTTP metrics test push.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OtlpPushReport {
+    /// Whether the OTLP collector responded with a 2xx status.
+    pub succeeded: bool,
+    /// Collector HTTP status code when an HTTP response was received.
+    pub status_code: Option<u16>,
+    /// Number of OTLP metric families serialized into the batch.
+    pub metrics_sent: usize,
+    /// Secret-free display summary of the configured OTLP endpoint.
+    pub endpoint: String,
+    /// Human-readable status or error reason (secret-free).
+    pub message: String,
+    /// Timestamp when the push completed.
+    pub pushed_at: DateTime<Utc>,
+}
+
+/// Per-sink outcome returned by an on-demand alert sink test send.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertSinkTestStatus {
+    /// Zero-based index inside `config.alert_sinks`.
+    pub sink_index: usize,
+    /// Sink backend kind (`"ntfy"`, `"gotify"`, `"discord"`, `"telegram"`, `"slack"`, `"generic_webhook"`).
+    pub sink_kind: String,
+    /// Secret-free redacted endpoint/target summary.
+    pub redacted_target: String,
+    /// Whether delivery succeeded (`true` on HTTP 2xx).
+    pub succeeded: bool,
+    /// HTTP status code returned by the sink when available.
+    pub status_code: Option<u16>,
+    /// Concise status/error detail.
+    pub message: String,
+}
+
+/// On-demand live Wi-Fi & LAN neighbor snapshot sampled when inspecting Monitor > Network.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NetworkContextSnapshot {
+    /// Active wireless link observations (SSID, BSSID, security, RSSI dBm, channel).
+    #[serde(default)]
+    pub wifi: Vec<WifiConnectionObservation>,
+    /// Discovered LAN ARP / neighbor cache entries (`IP`, `MAC`, `Interface`).
+    #[serde(default)]
+    pub lan_neighbors: Vec<LanNeighborEntry>,
+    /// Capture timestamp.
+    pub sampled_at: DateTime<Utc>,
+}
+
 /// Monitor-scoped subset of [`CoreCommand`] variants.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)]
@@ -135,6 +182,9 @@ pub enum MonitorCommand {
         path: PathBuf,
         format: MonitorExportFormat,
     },
+    PushOtlpMetricsNow,
+    TestAlertSinksNow,
+    SampleNetworkContext,
 }
 
 impl From<MonitorCommand> for CoreCommand {
@@ -219,6 +269,9 @@ impl From<MonitorCommand> for CoreCommand {
             MonitorCommand::ExportMonitorSnapshot { path, format } => {
                 Self::ExportMonitorSnapshot { path, format }
             }
+            MonitorCommand::PushOtlpMetricsNow => Self::PushOtlpMetricsNow,
+            MonitorCommand::TestAlertSinksNow => Self::TestAlertSinksNow,
+            MonitorCommand::SampleNetworkContext => Self::SampleNetworkContext,
         }
     }
 }
@@ -307,6 +360,9 @@ impl TryFrom<CoreCommand> for MonitorCommand {
             CoreCommand::ExportMonitorSnapshot { path, format } => {
                 Ok(Self::ExportMonitorSnapshot { path, format })
             }
+            CoreCommand::PushOtlpMetricsNow => Ok(Self::PushOtlpMetricsNow),
+            CoreCommand::TestAlertSinksNow => Ok(Self::TestAlertSinksNow),
+            CoreCommand::SampleNetworkContext => Ok(Self::SampleNetworkContext),
             other => Err(other),
         }
     }
@@ -374,6 +430,12 @@ pub enum MonitorEvent {
         format: MonitorExportFormat,
         bytes_written: u64,
     },
+    OtlpPushCompleted(OtlpPushReport),
+    AlertSinksTested {
+        results: Vec<AlertSinkTestStatus>,
+        tested_at: DateTime<Utc>,
+    },
+    NetworkContextReady(Box<NetworkContextSnapshot>),
 }
 
 impl From<MonitorEvent> for CoreEvent {
@@ -454,6 +516,11 @@ impl From<MonitorEvent> for CoreEvent {
                 format,
                 bytes_written,
             },
+            MonitorEvent::OtlpPushCompleted(v0) => Self::OtlpPushCompleted(v0),
+            MonitorEvent::AlertSinksTested { results, tested_at } => {
+                Self::AlertSinksTested { results, tested_at }
+            }
+            MonitorEvent::NetworkContextReady(v0) => Self::NetworkContextReady(v0),
         }
     }
 }
@@ -538,6 +605,11 @@ impl TryFrom<CoreEvent> for MonitorEvent {
                 format,
                 bytes_written,
             }),
+            CoreEvent::OtlpPushCompleted(v0) => Ok(Self::OtlpPushCompleted(v0)),
+            CoreEvent::AlertSinksTested { results, tested_at } => {
+                Ok(Self::AlertSinksTested { results, tested_at })
+            }
+            CoreEvent::NetworkContextReady(v0) => Ok(Self::NetworkContextReady(v0)),
             other => Err(other),
         }
     }

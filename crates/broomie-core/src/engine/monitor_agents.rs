@@ -14,19 +14,21 @@ use broomie_helper::{EbpfEventFilter, EbpfEventKind, HelperClient};
 use broomie_monitor::McpTelemetryEventKind;
 use broomie_monitor::{
     AgentReaper, AgentSignatures, AgentTreeSnapshot, BootProfileReport, ClassifierThresholds,
-    DeepSensorsSnapshot, EXPORT_TOP_PROCESS_LIMIT, JunkReport,
+    DeepSensorsSnapshot, EXPORT_TOP_PROCESS_LIMIT, EnrichedRemoteEndpoint, JunkReport,
     McpCapabilityTag as FirewallMcpCapabilityTag, McpDeclaredCapabilityProfile,
-    McpRuntimeObservation, MonitorExportFormat, MonitorSnapshotExport, OsTimerCommandRunner,
-    ProcessBandwidthSnapshot, ProcessDetailSnapshot, ReapAction, ReapReport, ResourceMonitor,
-    ResourceSnapshot, SentinelStatus, SmartHealthGrade, SmartPredictiveReport, SmartProtocol,
-    SmartTrendDelta, SystemHealthScore, TimerStatus, TopProcessEntry, apply_smart_trend_to_report,
-    audit_backups, build_causal_forensics_graph, build_junk_report, capture_hot_dir_snapshots,
-    compute_health_score_with_backups, compute_health_score_with_smart_reports,
-    compute_process_energy_score, compute_smart_trend, format_monitor_snapshot,
-    inspect_process_detail, install_radar_timer, install_sentinel_service, profile_boot_time,
-    radar_timer_status, sample_deep_sensors, sample_hardware_health, sample_mcp_firewall,
-    sample_process_network_connections, sample_smart_predictive_reports, scan_agent_tree,
-    scan_agent_usage, sentinel_service_status, uninstall_radar_timer, uninstall_sentinel_service,
+    McpRuntimeObservation, MmdbReader, MonitorExportFormat, MonitorSnapshotExport,
+    OsTimerCommandRunner, ProcessBandwidthSnapshot, ProcessDetailSnapshot, ReapAction, ReapReport,
+    ResourceMonitor, ResourceSnapshot, SentinelStatus, ServicePortCatalog, SmartHealthGrade,
+    SmartPredictiveReport, SmartProtocol, SmartTrendDelta, SystemHealthScore, TimerStatus,
+    TopProcessEntry, apply_smart_trend_to_report, audit_backups, build_causal_forensics_graph,
+    build_junk_report, capture_hot_dir_snapshots, compute_health_score_with_backups,
+    compute_health_score_with_smart_reports, compute_process_energy_score, compute_smart_trend,
+    enrich_remote_endpoint, enrich_socket_remote_endpoints, format_monitor_snapshot,
+    inspect_process_detail, install_radar_timer, install_sentinel_service,
+    parse_remote_endpoint_host_port, profile_boot_time, radar_timer_status, sample_deep_sensors,
+    sample_hardware_health, sample_mcp_firewall, sample_process_network_connections,
+    sample_smart_predictive_reports, scan_agent_tree, scan_agent_usage, sentinel_service_status,
+    uninstall_radar_timer, uninstall_sentinel_service,
 };
 use broomie_storage::{AuditRecord, SentinelEventRecord, SmartSampleRecord, StorageDb};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -42,6 +44,38 @@ use crate::events::CoreEvent;
 use crate::process_quit::{DEFAULT_QUIT_GRACE_TIMEOUT, quit_single_process};
 
 use super::{MonitorReq, RealCoreBackend};
+
+fn open_enrichment_context(
+    cfg: &crate::config::BroomieConfig,
+    paths: &broomie_platform::StandardPaths,
+) -> (
+    Option<ServicePortCatalog>,
+    Option<MmdbReader>,
+    Option<MmdbReader>,
+) {
+    let (country_path, asn_path) = super::v13::resolve_mmdb_paths(cfg, paths);
+    let catalog = ServicePortCatalog::embedded().ok();
+    let country_db = country_path
+        .as_deref()
+        .and_then(|p| MmdbReader::open(p).ok());
+    let asn_db = asn_path.as_deref().and_then(|p| MmdbReader::open(p).ok());
+    (catalog, country_db, asn_db)
+}
+
+fn enrich_endpoint_strings(
+    endpoints: &[String],
+    catalog: Option<&ServicePortCatalog>,
+    country_db: Option<&MmdbReader>,
+    asn_db: Option<&MmdbReader>,
+) -> Vec<EnrichedRemoteEndpoint> {
+    endpoints
+        .iter()
+        .map(|ep| {
+            let (host, port) = parse_remote_endpoint_host_port(ep);
+            enrich_remote_endpoint(&host, port, "tcp", catalog, country_db, asn_db)
+        })
+        .collect()
+}
 
 impl RealCoreBackend {
     fn reset_monitor_sender(&self) {
@@ -332,8 +366,20 @@ impl RealCoreBackend {
             return Err(BroomieError::Cancelled);
         }
         let inspector = self.inspector.clone();
+        let cfg = self.read_config();
+        let paths = self.paths.clone();
         let summaries = tokio::task::spawn_blocking(move || {
-            sample_process_network_connections(inspector.as_ref(), top)
+            let mut summaries = sample_process_network_connections(inspector.as_ref(), top);
+            let (catalog, country_db, asn_db) = open_enrichment_context(&cfg, &paths);
+            for summary in &mut summaries {
+                summary.enriched_remotes = enrich_socket_remote_endpoints(
+                    summary,
+                    catalog.as_ref(),
+                    country_db.as_ref(),
+                    asn_db.as_ref(),
+                );
+            }
+            summaries
         })
         .await
         .map_err(|e| BroomieError::Other(format!("sample process network join error: {e}")))?;
@@ -1169,8 +1215,23 @@ impl RealCoreBackend {
             return Err(BroomieError::Cancelled);
         }
         let inspector = self.inspector.clone();
+        let cfg = self.read_config();
+        let paths = self.paths.clone();
         let detail: Option<ProcessDetailSnapshot> = tokio::task::spawn_blocking(move || {
-            inspect_process_detail(pid, inspector.as_ref()).map_err(BroomieError::from)
+            let mut detail =
+                inspect_process_detail(pid, inspector.as_ref()).map_err(BroomieError::from)?;
+            if let Some(ref mut snap) = detail
+                && !snap.remote_endpoints.is_empty()
+            {
+                let (catalog, country_db, asn_db) = open_enrichment_context(&cfg, &paths);
+                snap.enriched_remotes = enrich_endpoint_strings(
+                    &snap.remote_endpoints,
+                    catalog.as_ref(),
+                    country_db.as_ref(),
+                    asn_db.as_ref(),
+                );
+            }
+            Ok::<_, BroomieError>(detail)
         })
         .await
         .map_err(|e| BroomieError::Other(format!("inspect process detail join error: {e}")))??;

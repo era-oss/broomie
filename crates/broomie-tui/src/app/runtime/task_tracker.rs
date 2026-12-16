@@ -235,6 +235,9 @@ pub enum TaskKind {
     InspectProcessDetail,
     QuitProcess,
     ExportMonitorSnapshot,
+    PushOtlpMetricsNow,
+    TestAlertSinksNow,
+    SampleNetworkContext,
 }
 
 impl TaskKind {
@@ -479,6 +482,9 @@ impl TaskKind {
             CoreCommand::InspectProcessDetail { .. } => Self::InspectProcessDetail,
             CoreCommand::QuitProcess { .. } => Self::QuitProcess,
             CoreCommand::ExportMonitorSnapshot { .. } => Self::ExportMonitorSnapshot,
+            CoreCommand::PushOtlpMetricsNow => Self::PushOtlpMetricsNow,
+            CoreCommand::TestAlertSinksNow => Self::TestAlertSinksNow,
+            CoreCommand::SampleNetworkContext => Self::SampleNetworkContext,
         }
     }
 
@@ -580,6 +586,7 @@ impl TaskKind {
                 | Self::ListAppSleepStates
                 | Self::SampleNetworkTimeline
                 | Self::SampleNetworkAnomalies
+                | Self::SampleNetworkContext
                 | Self::InspectNetworkPcap
                 | Self::ExplainEntity
                 | Self::PickWindowTarget
@@ -837,7 +844,10 @@ impl TaskKind {
             | Self::RevokePolicyEnvelope
             | Self::InspectProcessDetail
             | Self::QuitProcess
-            | Self::ExportMonitorSnapshot => None,
+            | Self::ExportMonitorSnapshot
+            | Self::SampleNetworkContext => None,
+            Self::PushOtlpMetricsNow => Some(BusyOp::PushOtlpMetrics),
+            Self::TestAlertSinksNow => Some(BusyOp::TestAlertSinks),
         }
     }
 }

@@ -6855,3 +6855,31 @@ triggers.close_builder_btn	Editor schließen
 triggers.comparator_label	Vergleich
 triggers.metric_label	Metrik
 triggers.new_rule_btn	+ Neue Regel
+alert_sinks.empty	Keine Alarmziele konfiguriert. Füge [[alert_sinks]] in config.toml hinzu.
+alert_sinks.subtitle	Schwellenwertalarme an ntfy, Gotify, Slack, Discord, Telegram oder Webhooks senden.
+alert_sinks.test_btn	Test senden
+alert_sinks.tested_status	Alarmziele getestet: {ok}/{total} erfolgreich
+alert_sinks.title	Benachrichtigungs-Alarmziele
+energy.empty	Noch keine Energieverbrauchsdaten je Prozess verfügbar.
+energy.tier.high	Hoch
+energy.tier.low	Niedrig
+energy.tier.moderate	Mittel
+energy.tier.very_high	Sehr hoch
+monitor.disk_runway_pill	{days}d Reichweite
+monitor.spec_cores_pe	{logical} Kerne ({p}P / {e}E)
+monitor.spec_cores_plain	{logical} Kerne
+network.lan_neighbors_empty	Noch keine LAN-Nachbarn (ARP/NDP) erfasst.
+network.lan_neighbors_title	LAN-Nachbarn
+network.wifi_disconnected	Kein aktives WLAN
+network.wifi_title	Aktives WLAN
+otlp.card_title	OpenTelemetry (OTLP) Export
+otlp.endpoint_label	Endpunkt
+otlp.last_push_label	Letzter Versand
+otlp.push_now_btn	Jetzt testen
+otlp.service_name	Dienstname
+otlp.status_disabled	Deaktiviert (config.toml)
+otlp.status_enabled	Aktiviert
+otlp.subtitle	Optionaler HTTPS-Metrikversand an einen OpenTelemetry Collector.
+smart_story.bench_skipped	Lesetest übersprungen
+smart_story.read_speed	Lesedurchsatz
+smart_story.run_bench_btn	Sicheren Lesetest starten

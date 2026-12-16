@@ -3481,6 +3481,7 @@ async fn m2_monitor_hardware_network_and_tools_orphans_outdated_wiring() {
         udp_sockets: 0,
         local_ports: vec![8080],
         remote_endpoints: vec!["93.184.216.34:443".to_string()],
+        enriched_remotes: Vec::new(),
     }]));
     let (_buf_fail, txt_fail) = draw_to_string(&mut state, 120, 35);
     assert!(txt_fail.contains("7777") && txt_fail.contains("curl"));
@@ -4144,6 +4145,7 @@ async fn inspector_focus_gating_and_compact_monitor_hw_net_toggle() {
         udp_sockets: 2,
         local_ports: vec![8080],
         remote_endpoints: vec!["127.0.0.1:443".to_string()],
+        enriched_remotes: Vec::new(),
     }]));
 
     // 1. Views without an inspector keep focus_pane == Master and never freeze j/k

@@ -56,7 +56,7 @@ pub use agents::{
 };
 pub use alert_sinks::{
     AlertDeliveryPolicy, AlertDeliveryReceipt, AlertNotification, AlertSinkBatchOutcome,
-    AlertSinkConfig, AlertSinkError, NtfyAuth,
+    AlertSinkConfig, AlertSinkError, NtfyAuth, redact_url_for_display,
 };
 #[cfg(feature = "http-client")]
 pub use alert_sinks::{build_sink_http_request, dispatch_alert, dispatch_alert_to_sinks};
@@ -184,9 +184,10 @@ pub use resources::{
     CoreClusterKind, DiskStats, EnergyImpactTier, MemoryComposition, ProcessDetailSnapshot,
     ProcessEnergyImpact, ProcessEnergyInput, ProcessTreeRow, ProcessTreeSort, ProcessTreeSortBy,
     ProcessTreeSortDir, ResourceMonitor, ResourceRefreshStats, ResourceSampleCadence,
-    ResourceSnapshot, TopProcessEntry, build_process_tree, compute_process_energy_impacts,
-    compute_process_energy_score, enrich_top_processes_with_bandwidth, inspect_process_detail,
-    parse_linux_cpu_clusters, parse_linux_meminfo_composition, parse_linux_proc_status_threads,
+    ResourceSnapshot, SystemHardwareSpec, TopProcessEntry, build_process_tree,
+    compute_process_energy_impacts, compute_process_energy_score,
+    enrich_top_processes_with_bandwidth, inspect_process_detail, parse_linux_cpu_clusters,
+    parse_linux_meminfo_composition, parse_linux_proc_status_threads,
     parse_macos_perflevel_clusters, parse_macos_vm_stat_composition,
     parse_windows_memory_composition,
 };

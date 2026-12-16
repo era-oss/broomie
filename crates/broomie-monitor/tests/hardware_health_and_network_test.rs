@@ -58,6 +58,7 @@ fn base_healthy_snapshot() -> ResourceSnapshot {
         gpu_usage_percent: Some(3.0),
         memory_composition: None,
         cpu_core_clusters: Vec::new(),
+        hardware_spec: None,
     }
 }
 
@@ -597,6 +598,7 @@ fn sample_process_network_connections_handles_live_and_failing_inspectors() {
         udp_sockets: 3,
         local_ports: vec![80, 443],
         remote_endpoints: vec!["1.1.1.1:443".to_string()],
+        enriched_remotes: Vec::new(),
     };
     let Ok(encoded) = serde_json::to_string(&sample) else {
         panic!("expected ProcessSocketSummary serialization to succeed");

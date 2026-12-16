@@ -80,6 +80,9 @@ pub struct ProcessSocketSummary {
     pub local_ports: Vec<u16>,
     /// Sorted, deduplicated remote `ip:port` endpoints.
     pub remote_endpoints: Vec<String>,
+    /// Service-port and offline GeoIP/ASN enrichments for `remote_endpoints`.
+    #[serde(default)]
+    pub enriched_remotes: Vec<EnrichedRemoteEndpoint>,
 }
 
 #[derive(Default)]
@@ -102,6 +105,7 @@ impl ProcessAcc {
             udp_sockets: self.udp_sockets,
             local_ports: self.local_ports.into_iter().collect(),
             remote_endpoints: self.remote_endpoints.into_iter().collect(),
+            enriched_remotes: Vec::new(),
         }
     }
 }

@@ -19,8 +19,9 @@ use crate::theme::ThemePalette;
 /// Renders `[5] Monitor`: `80×24`-safe vertical layout with multi-column CPU core meters,
 use super::{
     append_bluetooth_batteries_lines, append_energy_impact_lines,
-    append_smart_story_and_homelab_lines, format_battery_line, format_predictive_smart_sectors,
-    format_smart_disk_line, format_smart_grade, format_smart_protocol,
+    append_smart_story_and_homelab_lines, format_battery_line, format_enriched_remote_summary,
+    format_predictive_smart_sectors, format_smart_disk_line, format_smart_grade,
+    format_smart_protocol, format_system_spec_line,
 };
 
 pub(super) fn render_compact_hw_net_detail(
@@ -267,6 +268,11 @@ pub(super) fn render_compact_hw_net_detail(
             } else {
                 String::new()
             };
+            let remote_part = p
+                .enriched_remotes
+                .first()
+                .map(|ep| format!(" · {}", format_enriched_remote_summary(ep)))
+                .unwrap_or_default();
             let listen_style = if p.tcp_listen > 0 {
                 Style::default().fg(palette.success)
             } else {
@@ -295,9 +301,19 @@ pub(super) fn render_compact_hw_net_detail(
                     ),
                     listen_style,
                 ),
-                Span::styled(udp_part, palette.muted_style()),
+                Span::styled(format!("{udp_part}{remote_part}"), palette.muted_style()),
             ]));
         }
+    }
+
+    if let Some(res) = state.resources.as_ref()
+        && let Some(spec) = format_system_spec_line(res, state.language)
+    {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            spec,
+            Style::default().fg(palette.info),
+        )));
     }
 
     append_energy_impact_lines(&mut lines, state, &palette);
@@ -736,6 +752,40 @@ pub(super) fn render_bandwidth_hosts_panel(
         lines.push(Line::from(""));
     }
 
+    if let Some(ctx) = state.network_context.as_ref() {
+        let wifi_txt = ctx
+            .wifi
+            .iter()
+            .find(|w| w.is_connected)
+            .or_else(|| ctx.wifi.first())
+            .map(|w| {
+                let dbm = w.signal_dbm.map(|d| format!(" {d}dBm")).unwrap_or_default();
+                let ch = w.channel.map(|c| format!(" ch{c}")).unwrap_or_default();
+                let sec = w
+                    .security
+                    .as_deref()
+                    .map(|s| format!(" {s}"))
+                    .unwrap_or_default();
+                format!("{}{dbm}{ch}{sec}", w.ssid)
+            })
+            .unwrap_or_else(|| tr(lang, "network.wifi_disconnected").to_string());
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{}: ", tr(lang, "network.wifi_title")),
+                palette.muted_style(),
+            ),
+            Span::styled(wifi_txt, Style::default().fg(palette.info)),
+            Span::styled(
+                format!(
+                    "  │  {}: {}",
+                    tr(lang, "network.lan_neighbors_title"),
+                    ctx.lan_neighbors.len()
+                ),
+                palette.muted_style(),
+            ),
+        ]));
+    }
+
     if let Some(bw) = &state.process_bandwidth {
         let mode_lbl = match bw.capture_mode {
             BandwidthCaptureMode::KernelZeroDriver => tr(lang, "telemetry.bandwidth.zero_driver"),
@@ -768,9 +818,20 @@ pub(super) fn render_bandwidth_hosts_panel(
             )));
             for h in &proc_entry.top_hosts {
                 let port = h.remote_port.map(|p| format!(":{p}")).unwrap_or_default();
+                let target_ep = format!("{}{port}", h.remote_host);
+                let enriched_tag = state
+                    .process_network
+                    .iter()
+                    .find(|np| np.pid == proc_entry.pid)
+                    .and_then(|np| np.enriched_remotes.iter().find(|e| e.endpoint == target_ep))
+                    .map(|e| format!("  [{}]", format_enriched_remote_summary(e)))
+                    .or_else(|| {
+                        h.remote_port
+                            .and_then(|p| cached_service_label(p).map(|s| format!("  [{s}]")))
+                    })
+                    .unwrap_or_default();
                 lines.push(Line::from(format!(
-                    "  • {}{port}  ↓{} ↑{} ({} {})",
-                    h.remote_host,
+                    "  • {target_ep}{enriched_tag}  ↓{} ↑{} ({} {})",
                     format_rate_for(lang, h.rx_bytes_per_sec as f64),
                     format_rate_for(lang, h.tx_bytes_per_sec as f64),
                     h.connections,
@@ -869,6 +930,15 @@ pub(super) fn render_sensors_view(frame: &mut Frame<'_>, area: Rect, state: &mut
     }
 
     let mut lines: Vec<Line<'static>> = Vec::new();
+    if let Some(res) = state.resources.as_ref()
+        && let Some(spec) = format_system_spec_line(res, lang)
+    {
+        lines.push(Line::from(Span::styled(
+            spec,
+            Style::default().fg(palette.info),
+        )));
+        lines.push(Line::from(""));
+    }
     if let Some(snap) = &state.deep_sensors {
         // Cooling Fans & Thermal Throttle State (Wave 5B)
         lines.push(Line::from(Span::styled(
@@ -1113,6 +1183,16 @@ pub(super) fn render_sensors_view(frame: &mut Frame<'_>, area: Rect, state: &mut
     }
 
     append_bluetooth_batteries_lines(&mut lines, state, &palette);
+    if let Some(res) = state.resources.as_ref()
+        && let Some(spec) = format_system_spec_line(res, state.language)
+    {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            spec,
+            Style::default().fg(palette.info),
+        )));
+    }
+
     append_energy_impact_lines(&mut lines, state, &palette);
     append_smart_story_and_homelab_lines(&mut lines, state, &palette);
 
@@ -1874,7 +1954,39 @@ pub(super) fn render_process_inspector_drawer(frame: &mut Frame<'_>, area: Rect,
                 .collect();
             lines.push(Line::from(format!("Ports: :{}", ports.join(", :"))));
         }
-        if !detail.remote_endpoints.is_empty() {
+        if let Some(e) = state
+            .resources
+            .as_ref()
+            .and_then(|r| r.process_energy.iter().find(|e| e.pid == pid))
+        {
+            lines.push(Line::from(format!(
+                "{}: {} · {}",
+                tr(lang, "monitor.col_energy"),
+                tr_fmt(
+                    lang,
+                    "energy.score",
+                    &[("score", &format!("{:.1}", e.power_score))],
+                ),
+                tr_fmt(
+                    lang,
+                    "energy.wakeups",
+                    &[("rate", &format!("{:.0}", e.wakeups_per_sec))],
+                ),
+            )));
+        }
+        if !detail.enriched_remotes.is_empty() {
+            lines.push(Line::from(format!(
+                "{}: {}",
+                tr(lang, "monitor.inspector_remotes"),
+                detail
+                    .enriched_remotes
+                    .iter()
+                    .take(3)
+                    .map(format_enriched_remote_summary)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        } else if !detail.remote_endpoints.is_empty() {
             lines.push(Line::from(format!(
                 "{}: {}",
                 tr(lang, "monitor.inspector_remotes"),
@@ -1972,6 +2084,14 @@ pub(super) fn render_hardware_view(frame: &mut Frame<'_>, area: Rect, state: &mu
     let inner = block.inner(cols[0]);
     frame.render_widget(block, cols[0]);
     let mut lines: Vec<Line<'static>> = Vec::new();
+    if let Some(res) = state.resources.as_ref()
+        && let Some(spec) = format_system_spec_line(res, lang)
+    {
+        lines.push(Line::from(Span::styled(
+            spec,
+            Style::default().fg(palette.info),
+        )));
+    }
     if let Some(hw) = state.hardware_health.as_ref() {
         if let Some(bat) = hw.battery.as_ref() {
             lines.push(super::format_battery_line(bat, lang, &palette));
@@ -1998,6 +2118,15 @@ pub(super) fn render_hardware_view(frame: &mut Frame<'_>, area: Rect, state: &mu
 
     // Right: Deep Sensors (Cooling Fans, Thermal Throttle, Apple Silicon, PSI, GPUs, NPU)
     render_sensors_view(frame, cols[1], state);
+}
+
+fn cached_service_label(port: u16) -> Option<&'static str> {
+    static CATALOG: std::sync::OnceLock<Option<broomie_core::monitor::ServicePortCatalog>> =
+        std::sync::OnceLock::new();
+    let cat = CATALOG
+        .get_or_init(|| broomie_core::monitor::ServicePortCatalog::embedded().ok())
+        .as_ref()?;
+    cat.lookup(port, "tcp").map(|s| s.service.as_str())
 }
 
 pub(super) fn render_network_view(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {

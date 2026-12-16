@@ -59,6 +59,7 @@ pub(super) fn render_automation_subview<S: GuiHost>(
         AutomationSubTab::TriggersProBalance => {
             root = root
                 .child(render_triggers_panel(state, theme, lang, layer, dispatch))
+                .child(render_alert_sinks_card(state, theme, lang, dispatch))
                 .child(crate::views::optimize::render_probalance_card(
                     state, theme, lang, dispatch,
                 ));
@@ -79,9 +80,11 @@ pub(super) fn render_automation_subview<S: GuiHost>(
             ));
         }
         AutomationSubTab::Exporters => {
-            root = root.child(render_prometheus_metrics_section(
-                state, theme, lang, dispatch,
-            ));
+            root = root
+                .child(render_prometheus_metrics_section(
+                    state, theme, lang, dispatch,
+                ))
+                .child(render_otlp_exporter_section(state, theme, lang, dispatch));
         }
     }
 
@@ -1151,6 +1154,198 @@ pub(super) fn render_prometheus_metrics_section<S: GuiHost>(
         Some(k.c.info.fg),
         None,
         vec![],
+        body,
+    )
+}
+
+fn render_otlp_exporter_section<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let otlp = &state.config.otlp;
+    let endpoint_display = if otlp.endpoint.trim().is_empty() {
+        "—".to_string()
+    } else {
+        broomie_core::monitor::redact_url_for_display(&otlp.endpoint)
+    };
+    let status_badge = status_pill(
+        theme,
+        tr(
+            lang,
+            if otlp.enabled {
+                "otlp.status_enabled"
+            } else {
+                "otlp.status_disabled"
+            },
+        ),
+        if otlp.enabled {
+            k.c.success.fg
+        } else {
+            k.c.text_muted
+        },
+        if otlp.enabled {
+            k.c.success.bg
+        } else {
+            k.c.layer_02
+        },
+        if otlp.enabled {
+            k.c.success.border
+        } else {
+            k.c.border_weak
+        },
+    )
+    .key("monitor-otlp-status-badge");
+
+    let push_btn = Button::new(tr(lang, "otlp.push_now_btn"))
+        .variant(ButtonVariant::Submit)
+        .control_size(ControlSize::Small)
+        .disabled(state.backend_read_only)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::PushOtlpMetricsNow);
+        })
+        .build(k)
+        .key("monitor-otlp-push-btn");
+
+    let mut body = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .child(status_badge)
+                .child(neutral_badge(
+                    theme,
+                    format!("{}s", otlp.push_interval_secs),
+                )),
+        )
+        .child(kv_row(
+            theme,
+            tr(lang, "otlp.endpoint_label"),
+            endpoint_display,
+            true,
+        ))
+        .child(kv_row(
+            theme,
+            tr(lang, "otlp.service_name"),
+            &otlp.service_name,
+            true,
+        ));
+
+    if let Some(last) = &state.otlp_last_push {
+        let receipt_txt = if let Some(code) = last.status_code {
+            format!("HTTP {code} · {} — {}", last.metrics_sent, last.message)
+        } else {
+            last.message.clone()
+        };
+        body = body.child(kv_row(
+            theme,
+            tr(lang, "otlp.last_push_label"),
+            receipt_txt,
+            false,
+        ));
+    }
+
+    section_card(
+        theme,
+        "monitor-otlp-card",
+        tr(lang, "otlp.card_title"),
+        Some(tr(lang, "otlp.subtitle").to_string()),
+        Some(theme.chart_palette[1]),
+        None,
+        vec![push_btn],
+        body,
+    )
+}
+
+fn render_alert_sinks_card<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let sinks = &state.config.alert_sinks;
+    let test_btn = Button::new(tr(lang, "alert_sinks.test_btn"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .disabled(state.backend_read_only || sinks.is_empty())
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::TestAlertSinksNow);
+        })
+        .build(k)
+        .key("monitor-alert-sinks-test-btn");
+
+    let mut body = col().w_full().min_w(0.0).gap(8.0);
+    if sinks.is_empty() {
+        body = body.child(empty_state(
+            theme,
+            "monitor-alert-sinks-empty",
+            tr(lang, "alert_sinks.title"),
+            tr(lang, "alert_sinks.empty"),
+        ));
+    } else {
+        for (si, sink) in sinks.iter().enumerate() {
+            let status_entry = state
+                .alert_sink_tests
+                .as_ref()
+                .and_then(|(res, _)| res.iter().find(|r| r.sink_index == si));
+            let target = sink.redacted_target();
+            let mut row_el = row()
+                .key(format!("monitor-alert-sink-{si}"))
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .py(8.0)
+                .px(10.0)
+                .radius(k.radius.sm)
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_weak)
+                .center_y()
+                .flex_wrap()
+                .child(neutral_badge(theme, sink.kind_name()))
+                .child(
+                    text(target)
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_base)
+                        .wrap_anywhere()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(100.0),
+                );
+            if let Some(res) = status_entry {
+                let tone = if res.succeeded {
+                    k.c.success
+                } else {
+                    k.c.danger
+                };
+                row_el = row_el.child(status_pill(
+                    theme,
+                    res.message.clone(),
+                    tone.fg,
+                    tone.bg,
+                    tone.border,
+                ));
+            }
+            body = body.child(row_el);
+        }
+    }
+
+    section_card(
+        theme,
+        "monitor-alert-sinks-card",
+        tr(lang, "alert_sinks.title"),
+        Some(tr(lang, "alert_sinks.subtitle").to_string()),
+        Some(k.c.warning.fg),
+        None,
+        vec![test_btn],
         body,
     )
 }

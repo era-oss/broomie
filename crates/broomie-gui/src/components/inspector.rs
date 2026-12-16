@@ -774,9 +774,14 @@ impl MetricTile {
                 .reduced_motion(self.reduced_motion)
                 .build(k)
         } else {
-            text(self.value.clone())
+            let v = self.value.clone();
+            text(v.clone())
                 .font(value_font)
                 .color(accent_color)
+                .truncate()
+                .shrink()
+                .min_w(0.0)
+                .help_when_truncated(v)
         };
 
         let mut value_row = row()
@@ -784,7 +789,6 @@ impl MetricTile {
             .min_w(0.0)
             .gap(8.0)
             .center_y()
-            .flex_wrap()
             .child(value_el);
 
         if let Some((delta_label, delta_color)) = self.delta {

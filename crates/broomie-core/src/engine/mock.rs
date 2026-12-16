@@ -48,14 +48,16 @@ use broomie_monitor::{
     BootPhaseSpan, BootProfileReport, CausalEdge, CausalEdgeKind, CausalForensicsGraph, CausalNode,
     CausalNodeKind, DeepSensorsSnapshot, DiskSmartHealth, DiskStats, EcmpFlowPath, EcmpHopSummary,
     EcmpTracerouteReport, GpuDeviceTelemetry, HardwareHealthSnapshot, HarnessUsageSummary,
-    JunkReport, LinuxPsiMetrics, LowDiskAlert, McpAlertSeverity, McpFirewallAlert,
-    McpFirewallReport, McpViolationKind, NetworkTimelineReport, PcapInspectReport,
-    ProBalancePassReport, ProcessBandwidthEntry, ProcessBandwidthSnapshot, ProcessGpuUsage,
-    ProcessSocketSummary, PsiMetricLine, PsiResourceMetrics, ReapAction, ReapReport,
-    RemoteHostTraffic, ResourceSnapshot, RollingQuotaWindow, SentinelStatus,
-    SmartCareContextEvaluation, SmartCareDeferReason, SmartHealthGrade, SmartPredictiveReport,
-    SmartProtocol, SmartStoryReport, SmartTrendDelta, SsdTrimAndBenchmarkReport, TimerStatus,
-    TopProcessEntry, UsageTokenTotals,
+    JunkReport, LanNeighborEntry, LinuxPsiMetrics, LowDiskAlert, McpAlertSeverity,
+    McpFirewallAlert, McpFirewallReport, McpViolationKind, NetworkTimelineReport,
+    PcapInspectReport, ProBalancePassReport, ProcessBandwidthEntry, ProcessBandwidthSnapshot,
+    ProcessGpuUsage, ProcessSocketSummary, PsiMetricLine, PsiResourceMetrics, ReapAction,
+    ReapReport, RemoteHostTraffic, ResourceSnapshot, RollingQuotaWindow, SentinelStatus,
+    ServicePortCatalog, SmartCareContextEvaluation, SmartCareDeferReason, SmartHealthGrade,
+    SmartPredictiveReport, SmartProtocol, SmartStoryReport, SmartTrendDelta,
+    SsdTrimAndBenchmarkReport, SystemHardwareSpec, TimerStatus, TopProcessEntry, UsageTokenTotals,
+    WifiConnectionObservation, enrich_remote_endpoint, enrich_socket_remote_endpoints,
+    parse_remote_endpoint_host_port,
 };
 use broomie_platform::permissions::SystemPermissionsSnapshot;
 use broomie_platform::{
@@ -899,6 +901,16 @@ impl MockCoreBackend {
                 swap_total_bytes: 8 * 1024 * 1024 * 1024,
             }),
             cpu_core_clusters: vec![broomie_monitor::CoreClusterKind::Standard; 8],
+            hardware_spec: Some(SystemHardwareSpec {
+                cpu_brand: "Apple M3 Max (Mock 16-Core)".to_string(),
+                logical_cores: 16,
+                p_cores: 12,
+                e_cores: 4,
+                total_memory_bytes: 16 * 1024 * 1024 * 1024,
+                os_version: Some("BroomieOS 14.2".to_string()),
+                kernel_version: Some("6.8.0-mock".to_string()),
+                uptime_secs: 42_120,
+            }),
         }
     }
 
@@ -1498,6 +1510,7 @@ const fn mock_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::RunProBalancePass { .. }
         | CoreCommand::SampleNetworkTimeline { .. }
         | CoreCommand::SampleNetworkAnomalies
+        | CoreCommand::SampleNetworkContext
         | CoreCommand::ExportNetworkPcap { .. }
         | CoreCommand::InspectNetworkPcap { .. }
         | CoreCommand::ImportWinapp2Ini { .. }
@@ -1552,7 +1565,9 @@ const fn mock_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::RevokePolicyEnvelope { .. }
         | CoreCommand::InspectProcessDetail { .. }
         | CoreCommand::QuitProcess { .. }
-        | CoreCommand::ExportMonitorSnapshot { .. } => 8,
+        | CoreCommand::ExportMonitorSnapshot { .. }
+        | CoreCommand::PushOtlpMetricsNow
+        | CoreCommand::TestAlertSinksNow => 8,
     }
 }
 
@@ -2620,6 +2635,7 @@ impl MockCoreBackend {
                 Ok(())
             }
             CoreCommand::SampleProcessNetwork { top } => {
+                let catalog = ServicePortCatalog::embedded().ok();
                 let mut summaries = vec![
                     ProcessSocketSummary {
                         pid: 4100,
@@ -2632,6 +2648,7 @@ impl MockCoreBackend {
                             "93.184.216.34:443".to_string(),
                             "140.82.121.4:443".to_string(),
                         ],
+                        enriched_remotes: Vec::new(),
                     },
                     ProcessSocketSummary {
                         pid: 4220,
@@ -2641,8 +2658,13 @@ impl MockCoreBackend {
                         udp_sockets: 0,
                         local_ports: vec![3000],
                         remote_endpoints: vec!["127.0.0.1:5432".to_string()],
+                        enriched_remotes: Vec::new(),
                     },
                 ];
+                for s in &mut summaries {
+                    s.enriched_remotes =
+                        enrich_socket_remote_endpoints(s, catalog.as_ref(), None, None);
+                }
                 summaries.truncate(top);
                 RealCoreBackend::emit(&events, CoreEvent::ProcessNetworkReady(summaries)).await;
                 Ok(())
@@ -6255,7 +6277,14 @@ impl MockCoreBackend {
                 Ok(())
             }
             CoreCommand::SampleNetworkAnomalies => {
+                let ctx = mock_network_context();
+                RealCoreBackend::emit(&events, CoreEvent::NetworkContextReady(Box::new(ctx))).await;
                 RealCoreBackend::emit(&events, CoreEvent::NetworkAnomaliesReady(Vec::new())).await;
+                Ok(())
+            }
+            CoreCommand::SampleNetworkContext => {
+                let ctx = mock_network_context();
+                RealCoreBackend::emit(&events, CoreEvent::NetworkContextReady(Box::new(ctx))).await;
                 Ok(())
             }
             CoreCommand::ExportNetworkPcap {
@@ -7351,7 +7380,7 @@ impl MockCoreBackend {
                     ));
                 }
                 let live = self.process_backend.inspect_process_light(pid)?;
-                let detail = if let Some(info) = live {
+                let mut detail = if let Some(info) = live {
                     broomie_monitor::inspect_process_detail(pid, self.process_backend.as_ref())?
                         .unwrap_or(broomie_monitor::ProcessDetailSnapshot {
                             pid,
@@ -7370,6 +7399,7 @@ impl MockCoreBackend {
                             disk_write_bytes_per_sec: 0.0,
                             listening_ports: Vec::new(),
                             remote_endpoints: Vec::new(),
+                            enriched_remotes: Vec::new(),
                             is_protected_system_pid: pid <= 1,
                         })
                 } else if let Some(entry) = self
@@ -7395,6 +7425,7 @@ impl MockCoreBackend {
                         disk_write_bytes_per_sec: entry.disk_write_bytes_per_sec,
                         listening_ports: Vec::new(),
                         remote_endpoints: vec!["127.0.0.1:443".to_string()],
+                        enriched_remotes: Vec::new(),
                         is_protected_system_pid: pid <= 1,
                     }
                 } else {
@@ -7402,6 +7433,17 @@ impl MockCoreBackend {
                         "process PID {pid} not found in mock backend"
                     )));
                 };
+                if detail.enriched_remotes.is_empty() && !detail.remote_endpoints.is_empty() {
+                    let catalog = ServicePortCatalog::embedded().ok();
+                    detail.enriched_remotes = detail
+                        .remote_endpoints
+                        .iter()
+                        .map(|ep| {
+                            let (h, p) = parse_remote_endpoint_host_port(ep);
+                            enrich_remote_endpoint(&h, p, "tcp", catalog.as_ref(), None, None)
+                        })
+                        .collect();
+                }
                 RealCoreBackend::emit(&events, CoreEvent::ProcessDetailReady(Box::new(detail)))
                     .await;
                 Ok(())
@@ -7517,8 +7559,85 @@ impl MockCoreBackend {
                 .await;
                 Ok(())
             }
+            CoreCommand::PushOtlpMetricsNow => {
+                if self.read_only {
+                    return Err(BroomieError::ReadOnly(
+                        "cannot push OTLP metrics in read-only mode".to_string(),
+                    ));
+                }
+                let cfg = self.config.read().map(|c| c.clone()).unwrap_or_default();
+                let endpoint = if cfg.otlp.endpoint.trim().is_empty() {
+                    String::new()
+                } else {
+                    broomie_monitor::redact_url_for_display(&cfg.otlp.endpoint)
+                };
+                let succeeded = cfg.otlp.enabled && !endpoint.is_empty();
+                let report = crate::events::OtlpPushReport {
+                    succeeded,
+                    status_code: succeeded.then_some(200),
+                    metrics_sent: if succeeded { 12 } else { 0 },
+                    endpoint,
+                    message: if succeeded {
+                        "HTTP 200 · 12 metrics pushed (mock)".to_string()
+                    } else if cfg.otlp.endpoint.trim().is_empty() {
+                        "OTLP endpoint is not configured".to_string()
+                    } else {
+                        "OTLP exporter is disabled (opt-in required in config.toml)".to_string()
+                    },
+                    pushed_at: Utc::now(),
+                };
+                RealCoreBackend::emit(&events, CoreEvent::OtlpPushCompleted(report)).await;
+                Ok(())
+            }
+            CoreCommand::TestAlertSinksNow => {
+                if self.read_only {
+                    return Err(BroomieError::ReadOnly(
+                        "cannot send test notifications to alert sinks in read-only mode"
+                            .to_string(),
+                    ));
+                }
+                let cfg = self.config.read().map(|c| c.clone()).unwrap_or_default();
+                let tested_at = Utc::now();
+                let results = cfg
+                    .alert_sinks
+                    .iter()
+                    .enumerate()
+                    .map(|(sink_index, sink)| crate::events::AlertSinkTestStatus {
+                        sink_index,
+                        sink_kind: sink.kind_name().to_string(),
+                        redacted_target: sink.redacted_target(),
+                        succeeded: true,
+                        status_code: Some(200),
+                        message: "HTTP 200 (mock)".to_string(),
+                    })
+                    .collect();
+                RealCoreBackend::emit(&events, CoreEvent::AlertSinksTested { results, tested_at })
+                    .await;
+                Ok(())
+            }
             _ => unreachable!("mock slice 8 received unexpected command"),
         }
+    }
+}
+
+fn mock_network_context() -> crate::events::NetworkContextSnapshot {
+    crate::events::NetworkContextSnapshot {
+        wifi: vec![WifiConnectionObservation {
+            interface: Some("wlan0".to_string()),
+            ssid: "BroomieLab-5G".to_string(),
+            bssid: Some("00:11:22:33:44:55".to_string()),
+            security: Some("WPA3-SAE".to_string()),
+            signal_dbm: Some(-52),
+            channel: Some(149),
+            is_connected: true,
+        }],
+        lan_neighbors: vec![LanNeighborEntry {
+            ip: "192.168.1.1".to_string(),
+            mac: "aa:bb:cc:dd:ee:01".to_string(),
+            interface: Some("wlan0".to_string()),
+            state: Some("REACHABLE".to_string()),
+        }],
+        sampled_at: Utc::now(),
     }
 }
 
@@ -7546,5 +7665,61 @@ mod tests {
             .expect_err("read-only MockCoreBackend must refuse ClearDiagnosticLogs");
         assert!(err.to_string().contains("read-only"));
         assert_eq!(ro_mock.diagnostics.snapshot().len(), initial_count);
+    }
+
+    #[tokio::test]
+    async fn mock_executes_phase3_network_context_otlp_and_alert_sinks() {
+        let mock = MockCoreBackend::new().with_read_only(false);
+        let (tx, mut rx) = mpsc::channel(8);
+        let cancel = CancellationToken::new();
+
+        let mut cfg = mock.config();
+        cfg.otlp.enabled = true;
+        cfg.otlp.endpoint = "https://otel.example.com:4318/v1/metrics?token=secret".to_string();
+        cfg.alert_sinks = vec![broomie_monitor::AlertSinkConfig::Gotify {
+            server_url: "https://gotify.lan".to_string(),
+            app_token: "super-secret".to_string(),
+            priority: None,
+        }];
+        mock.execute(CoreCommand::SaveConfig(cfg), tx.clone(), cancel.clone())
+            .await
+            .expect("SaveConfig");
+        let _ = rx.recv().await;
+
+        mock.execute(
+            CoreCommand::SampleNetworkContext,
+            tx.clone(),
+            cancel.clone(),
+        )
+        .await
+        .expect("SampleNetworkContext");
+        let ev = rx.recv().await.expect("network context");
+        assert!(matches!(
+            ev,
+            CoreEvent::NetworkContextReady(ref ctx)
+                if !ctx.wifi.is_empty() && !ctx.lan_neighbors.is_empty()
+        ));
+
+        mock.execute(CoreCommand::PushOtlpMetricsNow, tx.clone(), cancel.clone())
+            .await
+            .expect("PushOtlpMetricsNow");
+        let ev2 = rx.recv().await.expect("otlp push");
+        assert!(matches!(
+            ev2,
+            CoreEvent::OtlpPushCompleted(ref r)
+                if r.succeeded && r.metrics_sent > 0 && !r.endpoint.contains("secret")
+        ));
+
+        mock.execute(CoreCommand::TestAlertSinksNow, tx, cancel)
+            .await
+            .expect("TestAlertSinksNow");
+        let ev3 = rx.recv().await.expect("alert sinks tested");
+        assert!(matches!(
+            ev3,
+            CoreEvent::AlertSinksTested { ref results, .. }
+                if results.len() == 1
+                    && results[0].succeeded
+                    && !results[0].redacted_target.contains("super-secret")
+        ));
     }
 }

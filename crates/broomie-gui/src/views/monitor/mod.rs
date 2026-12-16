@@ -32,10 +32,11 @@ use crate::components::inspector::{
 };
 use crate::components::skeleton::{skeleton_kpi_row, skeleton_table_rows};
 use crate::state::{
-    GuiAction, GuiListKind, GuiSection, GuiState, MonitorPreset, MonitorRefreshCadence,
-    MonitorSubView, MonitorTimeWindow, ProcessQuickFilter, ProcessSort, ProcessViewMode,
-    SnapshotExportFormat, SnapshotViewKind, SortDirection, format_boot_phase_kind,
-    format_bytes_localized, format_rate_localized, windowed_monitor_series,
+    GuiAction, GuiListKind, GuiSection, GuiState, HardwareSubTab, MonitorPreset,
+    MonitorRefreshCadence, MonitorSubView, MonitorTimeWindow, ProcessQuickFilter, ProcessSort,
+    ProcessViewMode, SnapshotExportFormat, SnapshotViewKind, SortDirection, format_boot_phase_kind,
+    format_bytes_localized, format_elapsed_secs_localized, format_rate_localized,
+    windowed_monitor_series,
 };
 use crate::theme::BroomieTheme;
 use crate::views::pagination_bar_with_page_size;
@@ -160,6 +161,11 @@ pub fn render<S: GuiHost>(
     match state.monitor_subview {
         MonitorSubView::Overview => {
             if let Some(res) = &state.resources {
+                if let Some(spec_strip) =
+                    overview::render_system_spec_strip(theme, lang, res, "monitor-overview-spec")
+                {
+                    root_col = root_col.child(spec_strip);
+                }
                 root_col = root_col
                     .child(overview::render_summary_strip::<S>(
                         state,

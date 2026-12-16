@@ -332,6 +332,35 @@ pub struct TopProcessEntry {
     pub network_bytes_per_sec: Option<f64>,
 }
 
+/// Static and cheap live host specification cached once per [`ResourceMonitor`] instance.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SystemHardwareSpec {
+    /// CPU model / brand string.
+    #[serde(default)]
+    pub cpu_brand: String,
+    /// Total logical CPU threads reported by the OS.
+    #[serde(default)]
+    pub logical_cores: usize,
+    /// Performance thread count when hybrid topology is detected (`0` otherwise).
+    #[serde(default)]
+    pub p_cores: usize,
+    /// Efficiency thread count when hybrid topology is detected (`0` otherwise).
+    #[serde(default)]
+    pub e_cores: usize,
+    /// Total installed physical memory in bytes.
+    #[serde(default)]
+    pub total_memory_bytes: u64,
+    /// Friendly OS name and version string, if exposed.
+    #[serde(default)]
+    pub os_version: Option<String>,
+    /// Kernel release/version string, if exposed.
+    #[serde(default)]
+    pub kernel_version: Option<String>,
+    /// Host uptime in seconds.
+    #[serde(default)]
+    pub uptime_secs: u64,
+}
+
 /// Point-in-time host resource telemetry snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResourceSnapshot {
@@ -380,6 +409,9 @@ pub struct ResourceSnapshot {
     /// Per-logical-core cluster classification (`Performance`, `Efficiency`, or `Standard`).
     #[serde(default)]
     pub cpu_core_clusters: Vec<CoreClusterKind>,
+    /// Cached host hardware spec + live uptime in seconds.
+    #[serde(default)]
+    pub hardware_spec: Option<SystemHardwareSpec>,
 }
 
 /// Sort column for [`build_process_tree`].
@@ -490,6 +522,9 @@ pub struct ProcessDetailSnapshot {
     /// Remote `ip:port` endpoints currently associated with this process.
     #[serde(default)]
     pub remote_endpoints: Vec<String>,
+    /// Service-port and offline GeoIP/ASN enrichments for `remote_endpoints`.
+    #[serde(default)]
+    pub enriched_remotes: Vec<crate::network::EnrichedRemoteEndpoint>,
     /// `true` when terminating this PID is blocked (PID 0/1, self, ancestor, kernel/compositor/system).
     #[serde(default)]
     pub is_protected_system_pid: bool,
@@ -510,6 +545,7 @@ pub struct ResourceMonitor {
     cached_temps: (Option<f32>, Option<f32>),
     cached_gpu_usage: Option<f32>,
     cached_core_clusters: Vec<CoreClusterKind>,
+    cached_static_spec: SystemHardwareSpec,
     #[cfg(target_os = "linux")]
     prev_ctxt_switches: HashMap<u32, u64>,
     #[cfg(target_os = "linux")]
@@ -587,7 +623,39 @@ impl ResourceMonitor {
         }
 
         let cached_disks = collect_disks_from_sysinfo(&disks, None);
-        let cached_core_clusters = detect_cpu_core_clusters(system.cpus().len());
+        let logical_cores = system.cpus().len();
+        let cached_core_clusters = detect_cpu_core_clusters(logical_cores);
+        let p_cores = cached_core_clusters
+            .iter()
+            .filter(|c| **c == CoreClusterKind::Performance)
+            .count();
+        let e_cores = cached_core_clusters
+            .iter()
+            .filter(|c| **c == CoreClusterKind::Efficiency)
+            .count();
+        let cpu_brand = system
+            .cpus()
+            .first()
+            .map(|c| c.brand().trim().to_string())
+            .filter(|b| !b.is_empty())
+            .unwrap_or_else(|| {
+                System::new_with_specifics(
+                    RefreshKind::nothing().with_cpu(CpuRefreshKind::everything()),
+                )
+                .ok()
+                .and_then(|s| s.cpus().first().map(|c| c.brand().trim().to_string()))
+                .unwrap_or_default()
+            });
+        let cached_static_spec = SystemHardwareSpec {
+            cpu_brand,
+            logical_cores,
+            p_cores,
+            e_cores,
+            total_memory_bytes: system.total_memory(),
+            os_version: System::long_os_version().ok(),
+            kernel_version: System::kernel_version().ok(),
+            uptime_secs: System::uptime().unwrap_or(0),
+        };
         let mut monitor = Self {
             system,
             disks,
@@ -602,6 +670,7 @@ impl ResourceMonitor {
             cached_temps: (None, None),
             cached_gpu_usage: None,
             cached_core_clusters,
+            cached_static_spec,
             #[cfg(target_os = "linux")]
             prev_ctxt_switches: HashMap::new(),
             #[cfg(target_os = "linux")]
@@ -765,6 +834,8 @@ impl ResourceMonitor {
         };
         let (cpu_temp_celsius, gpu_temp_celsius) = self.cached_temps;
         let gpu_usage_percent = self.cached_gpu_usage;
+        let mut hardware_spec = self.cached_static_spec.clone();
+        hardware_spec.uptime_secs = System::uptime().unwrap_or(0);
 
         self.stats.sample_count = self.stats.sample_count.saturating_add(1);
 
@@ -790,6 +861,7 @@ impl ResourceMonitor {
             gpu_usage_percent,
             memory_composition,
             cpu_core_clusters,
+            hardware_spec: Some(hardware_spec),
         }
     }
 
@@ -2449,6 +2521,7 @@ pub fn inspect_process_detail(
         disk_write_bytes_per_sec,
         listening_ports,
         remote_endpoints,
+        enriched_remotes: Vec::new(),
         is_protected_system_pid,
     }))
 }
@@ -3019,5 +3092,16 @@ Pages occupied by compressor:              5000.
             serde_json::from_str(legacy_snap_json).expect("legacy ResourceSnapshot");
         assert!(decoded.memory_composition.is_none());
         assert!(decoded.cpu_core_clusters.is_empty());
+        assert!(decoded.hardware_spec.is_none());
+
+        let mut monitor = ResourceMonitor::new().expect("resource monitor");
+        let lite = monitor.sample_lite();
+        let spec = lite
+            .hardware_spec
+            .as_ref()
+            .expect("hardware_spec cached in sample_lite");
+        assert!(spec.logical_cores >= 1);
+        assert!(spec.total_memory_bytes > 0);
+        assert!(!spec.cpu_brand.is_empty());
     }
 }

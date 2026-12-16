@@ -47,6 +47,7 @@ fn base_healthy_snapshot() -> ResourceSnapshot {
         gpu_usage_percent: Some(5.0),
         memory_composition: None,
         cpu_core_clusters: Vec::new(),
+        hardware_spec: None,
     }
 }
 
@@ -307,6 +308,7 @@ fn zero_total_and_non_finite_edge_cases_never_panic() {
         gpu_usage_percent: Some(f32::NEG_INFINITY),
         memory_composition: None,
         cpu_core_clusters: Vec::new(),
+        hardware_spec: None,
     };
 
     let health = snap.health_score(0);

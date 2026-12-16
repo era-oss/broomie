@@ -867,6 +867,9 @@ const fn real_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::InspectProcessDetail { .. }
         | CoreCommand::QuitProcess { .. }
         | CoreCommand::ExportMonitorSnapshot { .. }
+        | CoreCommand::PushOtlpMetricsNow
+        | CoreCommand::TestAlertSinksNow
+        | CoreCommand::SampleNetworkContext
         | CoreCommand::ScanTrashAndAuditUndo
         | CoreCommand::RestoreTrashItems { .. }
         | CoreCommand::EmptyTrash { .. }
@@ -1681,6 +1684,7 @@ impl RealCoreBackend {
                 .await
             }
             CoreCommand::SampleNetworkAnomalies => self.cmd_sample_network_anomalies(events).await,
+            CoreCommand::SampleNetworkContext => self.cmd_sample_network_context(events).await,
             CoreCommand::ExportNetworkPcap {
                 out_path,
                 max_packets,
@@ -1996,6 +2000,8 @@ impl RealCoreBackend {
                 self.cmd_export_monitor_snapshot(path, format, events, cancel)
                     .await
             }
+            CoreCommand::PushOtlpMetricsNow => self.cmd_push_otlp_metrics_now(events, cancel).await,
+            CoreCommand::TestAlertSinksNow => self.cmd_test_alert_sinks_now(events, cancel).await,
 
             cmd @ (CoreCommand::ScanTrashAndAuditUndo
             | CoreCommand::RestoreTrashItems { .. }

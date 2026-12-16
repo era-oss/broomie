@@ -12,8 +12,8 @@ use rune_kit::{Button, ButtonVariant, Cell, ControlSize, Table, TableColumn, Tab
 use super::*;
 use crate::components::filter_bar::{FilterSegmentOption, filter_segment_track};
 use crate::components::inspector::{
-    MetricTile, MetricTileSize, callout_banner, empty_state, kv_row, labeled_progress_bar,
-    neutral_badge, section_card, status_pill,
+    InteractiveRow, MetricTile, MetricTileSize, apply_card_surface, callout_banner, empty_state,
+    kv_row, labeled_progress_bar, neutral_badge, section_card, status_pill,
 };
 use crate::state::{FilePickTarget, GuiSection, HardwareSubTab, RecoverySubTab};
 
@@ -30,8 +30,14 @@ pub(super) fn render_hardware_subview<S: GuiHost>(
         .key("monitor-hardware-root")
         .w_full()
         .min_w(0.0)
-        .gap(12.0)
-        .child(render_summary_strip(state, theme, lang));
+        .gap(12.0);
+    if let Some(res) = state.resources.as_ref()
+        && let Some(spec_strip) =
+            super::overview::render_system_spec_strip(theme, lang, res, "monitor-hw-spec")
+    {
+        root = root.child(spec_strip);
+    }
+    root = root.child(render_summary_strip(state, theme, lang));
 
     let tab_opts: Vec<FilterSegmentOption> = HardwareSubTab::ALL
         .iter()
@@ -79,6 +85,7 @@ pub(super) fn render_hardware_subview<S: GuiHost>(
                 theme,
                 lang,
                 reduced_motion,
+                dispatch,
             ));
         }
         HardwareSubTab::GpuNpu => {
@@ -257,11 +264,12 @@ fn thermal_throttle_badge(k: &rune_kit::Kit, state: ThermalThrottleState) -> (&'
     }
 }
 
-fn render_power_thermals_tab(
+fn render_power_thermals_tab<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     lang: Language,
     reduced_motion: bool,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
     let hw = state.hardware_health.as_ref();
@@ -638,6 +646,8 @@ fn render_power_thermals_tab(
         bat_body,
     ));
 
+    cards.push(render_energy_culprits_card(state, theme, lang, dispatch));
+
     let mut grid = el()
         .key("monitor-sensors-section")
         .w_full()
@@ -961,6 +971,22 @@ fn render_storage_smart_tab<S: GuiHost>(
         })
         .build(k)
         .key("monitor-smart-trim-btn");
+    let bench_btn = Button::new(tr(lang, "smart_story.run_bench_btn"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .disabled(state.backend_read_only)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(
+                s,
+                tx,
+                GuiAction::ProbeSmartStoryAndBenchmark {
+                    run_benchmark: true,
+                    benchmark_dir: None,
+                },
+            );
+        })
+        .build(k)
+        .key("monitor-smart-bench-btn");
     let rma_btn = Button::new(tr(lang, "rma.export_btn"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
@@ -1225,24 +1251,52 @@ fn render_storage_smart_tab<S: GuiHost>(
                 }
             }
 
+            let mut matched_bench = false;
             if let Some(bench) = state.ssd_benchmark_report.as_deref()
                 && bench.device_id == drv.device_id
             {
-                let trim_s = match bench.trim_supported {
-                    Some(true) => "TRIM OK",
-                    Some(false) => "TRIM Off",
-                    None => "TRIM ?",
-                };
-                card_col = card_col.child(kv_row(
-                    theme,
-                    tr(lang, "smart_story.trim_supported"),
-                    format!("{trim_s} — {}", bench.trim_detail),
-                    false,
-                ));
+                matched_bench = true;
+                card_col = append_ssd_benchmark_rows(card_col, theme, lang, bench);
             }
 
             body = body.child(apply_card_surface(
                 card_col.padding(12.0),
+                theme,
+                k.radius.sm,
+            ));
+            let _ = matched_bench;
+        }
+    }
+
+    if let Some(bench) = state.ssd_benchmark_report.as_deref() {
+        let already_shown = state
+            .hardware_health
+            .as_ref()
+            .is_some_and(|h| h.smart_disks.iter().any(|d| d.device == bench.device_id))
+            || state
+                .predictive_smart_reports
+                .iter()
+                .any(|r| r.device_id == bench.device_id);
+        if !already_shown {
+            let bench_col = append_ssd_benchmark_rows(
+                col()
+                    .key("monitor-smart-bench-standalone")
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .child(
+                        text(&bench.device_id)
+                            .font(k.ty.ui_medium)
+                            .color(k.c.text_base)
+                            .truncate()
+                            .w_full(),
+                    ),
+                theme,
+                lang,
+                bench,
+            );
+            body = body.child(apply_card_surface(
+                bench_col.padding(12.0),
                 theme,
                 k.radius.sm,
             ));
@@ -1256,9 +1310,158 @@ fn render_storage_smart_tab<S: GuiHost>(
         Some(tr(lang, "monitor.smart_section").to_string()),
         Some(k.c.info.fg),
         None,
-        vec![refresh_btn, trim_btn, rma_btn],
+        vec![refresh_btn, trim_btn, bench_btn, rma_btn],
         body,
     )
+}
+
+fn render_energy_culprits_card<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let culprits = state
+        .resources
+        .as_ref()
+        .map(|r| r.process_energy.as_slice())
+        .unwrap_or(&[]);
+    let mut body = col().w_full().min_w(0.0).gap(6.0);
+    if culprits.is_empty() {
+        body = body.child(empty_state(
+            theme,
+            "monitor-energy-empty",
+            tr(lang, "energy.title"),
+            tr(lang, "energy.empty"),
+        ));
+    } else {
+        for (i, entry) in culprits.iter().take(6).enumerate() {
+            let (tier_lbl, tier_tone) = match entry.impact_tier {
+                EnergyImpactTier::VeryHigh => (tr(lang, "energy.tier.very_high"), k.c.danger),
+                EnergyImpactTier::High => (tr(lang, "energy.tier.high"), k.c.warning),
+                EnergyImpactTier::Moderate => (tr(lang, "energy.tier.moderate"), k.c.info),
+                EnergyImpactTier::Low => (tr(lang, "energy.tier.low"), k.c.success),
+            };
+            let score_txt = tr_fmt(
+                lang,
+                "energy.score",
+                &[("score", &format!("{:.1}", entry.power_score))],
+            );
+            let wake_txt = tr_fmt(
+                lang,
+                "energy.wakeups",
+                &[("rate", &format!("{:.0}", entry.wakeups_per_sec))],
+            );
+            let detail_line = format!(
+                "{score_txt} · CPU {:.1}% · {wake_txt} · Disk {}",
+                entry.cpu_percent,
+                format_rate_localized(lang, entry.disk_io_bytes_per_sec),
+            );
+            let row_body = col()
+                .w_full()
+                .min_w(0.0)
+                .gap(3.0)
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            text(&entry.name)
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base)
+                                .truncate()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0),
+                        )
+                        .child(
+                            text(format!("PID {}", entry.pid))
+                                .font(theme.ty_mono_num)
+                                .color(k.c.text_muted),
+                        )
+                        .child(status_pill(
+                            theme,
+                            tier_lbl,
+                            tier_tone.fg,
+                            tier_tone.bg,
+                            tier_tone.border,
+                        )),
+                )
+                .child(
+                    text(detail_line)
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full(),
+                );
+            let pid = entry.pid;
+            let row_label = format!("{} (PID {pid})", entry.name);
+            let inspect_btn = Button::new(tr(lang, "monitor.inspect_btn"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Mini)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SelectMonitorProcess(Some(pid)));
+                })
+                .build(k)
+                .key(format!("monitor-energy-inspect-{i}"));
+            body = body.child(
+                InteractiveRow::new(format!("monitor-energy-row-{i}"), row_label, row_body)
+                    .selected(state.selected_process_pid == Some(pid))
+                    .hover_action(inspect_btn)
+                    .build(theme),
+            );
+        }
+    }
+
+    section_card(
+        theme,
+        "monitor-energy-culprits-card",
+        tr(lang, "energy.title"),
+        None,
+        Some(theme.chart_palette[2]),
+        None,
+        vec![],
+        body,
+    )
+}
+
+fn append_ssd_benchmark_rows(
+    mut card_col: El,
+    theme: &BroomieTheme,
+    lang: Language,
+    bench: &broomie_core::monitor::SsdTrimAndBenchmarkReport,
+) -> El {
+    let trim_s = match bench.trim_supported {
+        Some(true) => tr(lang, "smart_story.trim_supported"),
+        Some(false) => tr(lang, "smart_story.trim_unsupported"),
+        None => "TRIM ?",
+    };
+    card_col = card_col.child(kv_row(
+        theme,
+        tr(lang, "smart_story.trim_supported"),
+        format!("{trim_s} — {}", bench.trim_detail),
+        false,
+    ));
+    if let Some(mb_s) = bench.sequential_read_mb_per_sec {
+        card_col = card_col.child(kv_row(
+            theme,
+            tr(lang, "smart_story.read_speed"),
+            format!("{mb_s:.1} MB/s"),
+            true,
+        ));
+    }
+    if let Some(reason) = &bench.benchmark_skipped_reason {
+        card_col = card_col.child(kv_row(
+            theme,
+            tr(lang, "smart_story.bench_skipped"),
+            reason,
+            false,
+        ));
+    }
+    card_col
 }
 
 pub(crate) fn render_disk_forecast_section<S: GuiHost>(

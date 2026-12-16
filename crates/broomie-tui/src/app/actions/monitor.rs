@@ -717,6 +717,60 @@ impl AppState {
                     ));
                 }
             }
+            Action::ProbeSsdReadBenchmark => {
+                if self.backend_read_only {
+                    self.set_banner(
+                        StatusLevel::Warning,
+                        tr(self.language, "gui.cleaner.read_only_blocked"),
+                    );
+                } else if self
+                    .guard_scan_not_active(BusyOp::SmartStoryBenchmark, Some("scan.smart_story"))
+                {
+                    let device_id = self
+                        .predictive_smart_reports
+                        .first()
+                        .map(|r| r.device_id.clone());
+                    self.start_busy(
+                        BusyOp::SmartStoryBenchmark,
+                        Some(tr(self.language, "smart_story.run_bench_btn").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(
+                        CoreCommand::ProbeSmartStoryAndBenchmark {
+                            device_id,
+                            run_benchmark: true,
+                            benchmark_dir: Some(self.paths.home.clone()),
+                        },
+                    ));
+                }
+            }
+            Action::PushOtlpMetricsNow => {
+                if self.backend_read_only {
+                    self.set_banner(
+                        StatusLevel::Warning,
+                        tr(self.language, "gui.cleaner.read_only_blocked"),
+                    );
+                } else if self.guard_scan_not_active(BusyOp::PushOtlpMetrics, None) {
+                    self.start_busy(
+                        BusyOp::PushOtlpMetrics,
+                        Some(tr(self.language, "otlp.card_title").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::PushOtlpMetricsNow));
+                }
+            }
+            Action::TestAlertSinksNow => {
+                if self.backend_read_only {
+                    self.set_banner(
+                        StatusLevel::Warning,
+                        tr(self.language, "gui.cleaner.read_only_blocked"),
+                    );
+                } else if self.guard_scan_not_active(BusyOp::TestAlertSinks, None) {
+                    self.start_busy(
+                        BusyOp::TestAlertSinks,
+                        Some(tr(self.language, "alert_sinks.title").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::TestAlertSinksNow));
+                }
+            }
             Action::PromptExportRmaBundle => {
                 let seed = self
                     .recovery_export_dest
@@ -842,6 +896,9 @@ impl AppState {
                             enable_packet_probe: Some(self.config.enable_packet_bandwidth_probe),
                         },
                     ));
+                }
+                if self.network_context.is_none() {
+                    cmds.push(TuiEffect::DispatchCore(CoreCommand::SampleNetworkContext));
                 }
                 if self.is_power_mode() {
                     cmds.push(TuiEffect::DispatchCore(

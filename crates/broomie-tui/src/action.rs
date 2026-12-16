@@ -376,6 +376,9 @@ pub enum Action {
     ApplyNamedMonitorPreset(crate::app::MonitorPreset),
     ExportMonitorSnapshot(broomie_core::MonitorExportFormat),
     MonitorJumpProcessesByRam,
+    PushOtlpMetricsNow,
+    TestAlertSinksNow,
+    ProbeSsdReadBenchmark,
     MouseClick(u16, u16),
     MouseScroll(i16),
     MouseScrollAt { delta: i16, col: u16, row: u16 },
@@ -725,6 +728,11 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
             return Action::CycleMonitorRefreshCadence;
         }
         if key.code == KeyCode::Char('O') && key.modifiers == KeyModifiers::SHIFT {
+            if state.config.ui_mode.is_power()
+                && state.monitor_subview == MonitorSubView::Automation
+            {
+                return Action::PushOtlpMetricsNow;
+            }
             return Action::ToggleMonitorProcessSortDir;
         }
         if key.code == KeyCode::Char('J') && key.modifiers == KeyModifiers::SHIFT {
@@ -1337,6 +1345,19 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
                 && state.monitor_subview == MonitorSubView::Automation =>
         {
             Action::ToggleProBalance
+        }
+        KeyCode::Char('W')
+            if state.active_tab == TabId::Monitor
+                && state.config.ui_mode.is_power()
+                && state.monitor_subview == MonitorSubView::Automation =>
+        {
+            Action::TestAlertSinksNow
+        }
+        KeyCode::Char('B')
+            if state.active_tab == TabId::Monitor
+                && state.monitor_subview == MonitorSubView::Hardware =>
+        {
+            Action::ProbeSsdReadBenchmark
         }
         KeyCode::Char('F')
             if state.active_tab == TabId::Monitor

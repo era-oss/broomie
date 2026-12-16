@@ -155,6 +155,7 @@ fn challenger_tui_confirm_modal_gates_all_destructive_v13_flows() {
             process_energy: Vec::new(),
             memory_composition: None,
             cpu_core_clusters: Vec::new(),
+            hardware_spec: None,
         },
     )));
     let eff_sleep = state.apply_action(Action::SleepSelectedApp);
@@ -264,6 +265,7 @@ fn challenger_tui_monitor_presets_esc_braille_and_en_vi_sanity() {
                 process_energy: Vec::new(),
                 memory_composition: None,
                 cpu_core_clusters: Vec::new(),
+                hardware_spec: None,
             },
         )));
     }

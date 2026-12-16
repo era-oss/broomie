@@ -229,6 +229,7 @@ impl CoreCommand {
             | Self::ListTriggerRules
             | Self::SampleNetworkTimeline { .. }
             | Self::SampleNetworkAnomalies
+            | Self::SampleNetworkContext
             | Self::InspectNetworkPcap { .. } => CommandPolicy::read_only(CommandDomain::Monitor),
             Self::ScanAgents
             | Self::ScanAgentStorage
@@ -531,6 +532,8 @@ impl CoreCommand {
             | Self::UpsertTriggerRule { .. }
             | Self::DeleteTriggerRule { .. }
             | Self::EvaluateTriggersNow
+            | Self::PushOtlpMetricsNow
+            | Self::TestAlertSinksNow
             | Self::ExportNetworkPcap { .. }
             | Self::ExportRmaDiagnosticBundle { .. } => {
                 CommandPolicy::mutating(CommandDomain::Monitor)
@@ -1409,6 +1412,15 @@ impl CoreCommand {
             Self::ExportMonitorSnapshot { .. } => (
                 "broomie_monitor::export",
                 "Monitor -> ExportMonitorSnapshot",
+            ),
+            Self::PushOtlpMetricsNow => ("broomie_monitor::otlp", "Monitor -> PushOtlpMetricsNow"),
+            Self::TestAlertSinksNow => (
+                "broomie_monitor::alert_sinks",
+                "Monitor -> TestAlertSinksNow",
+            ),
+            Self::SampleNetworkContext => (
+                "broomie_monitor::network_anomalies",
+                "Monitor -> SampleNetworkContext",
             ),
         }
     }

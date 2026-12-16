@@ -1151,6 +1151,7 @@ fn pass1_dashboard_vi_localizes_health_factors_categories_and_env_badges() {
         process_energy: Vec::new(),
         memory_composition: None,
         cpu_core_clusters: Vec::new(),
+        hardware_spec: None,
     });
 
     let rt = assert_clean_layout("dashboard-vi-localized", state, (1280.0, 900.0), true, 1.0);

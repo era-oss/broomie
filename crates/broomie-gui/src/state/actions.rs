@@ -1132,6 +1132,11 @@ pub enum GuiAction {
     RevokePolicyEnvelope {
         envelope_id: String,
     },
+
+    // Monitor Phase 3 (OTLP, Alert Sinks, Live Wi-Fi / LAN Context)
+    PushOtlpMetricsNow,
+    TestAlertSinksNow,
+    SampleNetworkContext,
 }
 
 /// View surface supported by SVG & PNG snapshot export.

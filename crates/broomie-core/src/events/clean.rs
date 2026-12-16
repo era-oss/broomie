@@ -849,6 +849,7 @@ pub fn scan_dedup_key(cmd: &CoreCommand) -> Option<&'static str> {
         CoreCommand::SampleAggregatedApps { .. } => Some("scan.aggregated_apps"),
         CoreCommand::SampleNetworkTimeline { .. } => Some("scan.network_timeline"),
         CoreCommand::SampleNetworkAnomalies => Some("scan.network_anomalies"),
+        CoreCommand::SampleNetworkContext => Some("scan.network_context"),
         CoreCommand::SampleHardwareHealth => Some("scan.hardware_health"),
         CoreCommand::SamplePredictiveSmart => Some("scan.predictive_smart"),
         CoreCommand::SampleDeepSensors => Some("scan.deep_sensors"),

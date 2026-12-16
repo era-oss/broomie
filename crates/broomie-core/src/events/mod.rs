@@ -97,7 +97,9 @@ pub use disk::{AiModelsVramReport, DiskCommand, DiskEvent};
 pub use homelab::{
     CommunityRulePackSyncReport, FleetImportReport, FleetImportSource, HomelabCommand, HomelabEvent,
 };
-pub use monitor::{MonitorCommand, MonitorEvent};
+pub use monitor::{
+    AlertSinkTestStatus, MonitorCommand, MonitorEvent, NetworkContextSnapshot, OtlpPushReport,
+};
 pub use policy::{AccessClass, CommandDomain, CommandPolicy};
 pub use recovery::{RecoveryCommand, RecoveryEvent, RecoverySessionSummary};
 pub use system::{
@@ -1014,6 +1016,9 @@ pub enum CoreCommand {
         path: PathBuf,
         format: MonitorExportFormat,
     },
+    PushOtlpMetricsNow,
+    TestAlertSinksNow,
+    SampleNetworkContext,
 }
 
 /// Asynchronous events emitted by a [`CoreBackend`] in response to [`CoreCommand`].
@@ -1434,6 +1439,12 @@ pub enum CoreEvent {
         format: MonitorExportFormat,
         bytes_written: u64,
     },
+    OtlpPushCompleted(OtlpPushReport),
+    AlertSinksTested {
+        results: Vec<AlertSinkTestStatus>,
+        tested_at: DateTime<Utc>,
+    },
+    NetworkContextReady(Box<NetworkContextSnapshot>),
     Error(String),
     SystemPermissionsProbed(broomie_platform::permissions::SystemPermissionsSnapshot),
 }

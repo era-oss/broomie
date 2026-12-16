@@ -19,6 +19,7 @@ use broomie_core::cleaners::{
     CleanerMlImportReport, CloudStorageSummary, DomainStorageEntry, GitHygieneReport,
     NixGcRootPinReport, Winapp2ImportReport, WipeFreeSpaceReport,
 };
+use broomie_core::events::{AlertSinkTestStatus, NetworkContextSnapshot, OtlpPushReport};
 use broomie_core::monitor::{
     AgentQuotaReport, AgentTreeSnapshot, AgentUsageReport, AggregatedAppGroup, BackupHealthReport,
     BootProfileReport, CausalForensicsGraph, DeepSensorsSnapshot, DiskForecastReport,
@@ -429,6 +430,9 @@ pub struct AppState {
     pub network_anomaly_body_area: Rect,
     pub last_pcap_export: Option<(PathBuf, usize, u64)>,
     pub last_pcap_inspect: Option<PcapInspectReport>,
+    pub network_context: Option<Box<NetworkContextSnapshot>>,
+    pub otlp_last_push: Option<OtlpPushReport>,
+    pub alert_sink_tests: Option<(Vec<AlertSinkTestStatus>, DateTime<Utc>)>,
     pub trigger_rules: Vec<TriggerRuleRecord>,
     pub trigger_rule_selected: usize,
     pub trigger_rules_list_state: ListState,
@@ -1154,6 +1158,9 @@ impl AppState {
             network_anomaly_body_area: Rect::default(),
             last_pcap_export: None,
             last_pcap_inspect: None,
+            network_context: None,
+            otlp_last_push: None,
+            alert_sink_tests: None,
             trigger_rules: Vec::new(),
             trigger_rule_selected: 0,
             trigger_rules_list_state: ListState::default(),

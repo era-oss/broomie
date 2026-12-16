@@ -6856,3 +6856,31 @@ triggers.close_builder_btn	Fermer l'éditeur
 triggers.comparator_label	Comparateur
 triggers.metric_label	Métrique
 triggers.new_rule_btn	+ Nouvelle règle
+alert_sinks.empty	Aucune cible d'alerte configurée. Ajoutez [[alert_sinks]] dans config.toml.
+alert_sinks.subtitle	Envoyez les alertes de seuil vers ntfy, Gotify, Slack, Discord, Telegram ou webhook.
+alert_sinks.test_btn	Tester l'envoi
+alert_sinks.tested_status	Cibles testées : {ok}/{total} réussies
+alert_sinks.title	Cibles de notification d'alerte
+energy.empty	Aucune mesure d'impact énergétique par processus disponible.
+energy.tier.high	Élevé
+energy.tier.low	Faible
+energy.tier.moderate	Modéré
+energy.tier.very_high	Très élevé
+monitor.disk_runway_pill	{days}j restants
+monitor.spec_cores_pe	{logical} cœurs ({p}P / {e}E)
+monitor.spec_cores_plain	{logical} cœurs
+network.lan_neighbors_empty	Aucun voisin LAN (ARP/NDP) détecté pour le moment.
+network.lan_neighbors_title	Voisins LAN
+network.wifi_disconnected	Aucun Wi-Fi actif
+network.wifi_title	Wi-Fi actif
+otlp.card_title	Envoi OpenTelemetry (OTLP)
+otlp.endpoint_label	Point de terminaison
+otlp.last_push_label	Dernier envoi
+otlp.push_now_btn	Tester l'envoi
+otlp.service_name	Nom du service
+otlp.status_disabled	Désactivé (config.toml)
+otlp.status_enabled	Activé
+otlp.subtitle	Envoi HTTPS optionnel de métriques vers un collecteur OpenTelemetry.
+smart_story.bench_skipped	Test de lecture ignoré
+smart_story.read_speed	Débit en lecture
+smart_story.run_bench_btn	Lancer le test de lecture sûr

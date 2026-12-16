@@ -219,6 +219,7 @@ fn mmdb_reader_looks_up_ipv4_ipv6_country_asn_and_enriches_network_endpoints() {
         udp_sockets: 0,
         local_ports: vec![55000],
         remote_endpoints: vec!["93.184.216.34:443".to_string()],
+        enriched_remotes: Vec::new(),
     };
     let sock_enriched =
         enrich_socket_remote_endpoints(&sock_summary, Some(&catalog), Some(&reader), Some(&reader));
@@ -514,6 +515,7 @@ fn network_anomalies_detect_first_seen_evil_twin_lan_and_silent_mode() {
         udp_sockets: 0,
         local_ports: vec![50000],
         remote_endpoints: vec!["1.1.1.1:443".to_string()],
+        enriched_remotes: Vec::new(),
     }];
     assert!(
         detector
@@ -535,6 +537,7 @@ fn network_anomalies_detect_first_seen_evil_twin_lan_and_silent_mode() {
             udp_sockets: 0,
             local_ports: vec![50001],
             remote_endpoints: vec!["203.0.113.99:8443".to_string()],
+            enriched_remotes: Vec::new(),
         },
     ];
     let bin_alerts = detector.detect_first_seen_binaries(&procs1, &socks1, true, now);

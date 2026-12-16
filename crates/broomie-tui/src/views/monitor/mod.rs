@@ -1,7 +1,7 @@
 use broomie_core::Language;
 use broomie_core::monitor::{
-    BandwidthCaptureMode, BatteryHealth, DiskSmartHealth, HealthGrade, SmartHealthGrade,
-    SmartPredictiveReport, SmartProtocol, SmartTrendDelta,
+    BandwidthCaptureMode, BatteryHealth, DiskSmartHealth, EnrichedRemoteEndpoint, HealthGrade,
+    SmartHealthGrade, SmartPredictiveReport, SmartProtocol, SmartTrendDelta,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -720,7 +720,13 @@ pub(super) fn render_health_header(frame: &mut Frame<'_>, area: Rect, state: &Ap
             spans.push(Span::styled("  │  ", palette.subtle_border_style()));
             let used_w: usize = spans.iter().map(Span::width).sum();
             let avail = (area.width as usize).saturating_sub(used_w + 1);
-            let hint_trim = truncate_display(tr(state.language, "monitor.refresh_hint"), avail);
+            let hint_text = state
+                .resources
+                .as_ref()
+                .and_then(|r| format_system_spec_line(r, state.language))
+                .map(|spec| format!("{spec} · {}", tr(state.language, "monitor.refresh_hint")))
+                .unwrap_or_else(|| tr(state.language, "monitor.refresh_hint").to_string());
+            let hint_trim = truncate_display(&hint_text, avail);
             spans.push(Span::styled(hint_trim, palette.muted_style()));
         }
     } else {
@@ -737,6 +743,62 @@ pub(super) fn render_health_header(frame: &mut Frame<'_>, area: Rect, state: &Ap
         Paragraph::new(Line::from(spans)).style(palette.base_style()),
         area,
     );
+}
+
+pub(super) fn format_compact_uptime(secs: u64) -> String {
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3_600;
+    let mins = (secs % 3_600) / 60;
+    if days > 0 {
+        format!("{days}d {hours}h")
+    } else if hours > 0 {
+        format!("{hours}h {mins}m")
+    } else if mins > 0 {
+        format!("{mins}m")
+    } else {
+        format!("{secs}s")
+    }
+}
+
+pub(super) fn format_system_spec_line(
+    res: &broomie_core::monitor::ResourceSnapshot,
+    lang: Language,
+) -> Option<String> {
+    let spec = res.hardware_spec.as_ref()?;
+    let cores = if spec.p_cores > 0 || spec.e_cores > 0 {
+        format!(
+            "{}c ({}P/{}E)",
+            spec.logical_cores, spec.p_cores, spec.e_cores
+        )
+    } else {
+        format!("{}c", spec.logical_cores)
+    };
+    let os = spec.os_version.as_deref().unwrap_or(std::env::consts::OS);
+    Some(format!(
+        "{} · {cores} · {} · {os} · {}: {}",
+        spec.cpu_brand,
+        format_bytes_for(lang, spec.total_memory_bytes),
+        tr(lang, "monitor.inspector_uptime"),
+        format_compact_uptime(spec.uptime_secs),
+    ))
+}
+
+pub(super) fn format_enriched_remote_summary(ep: &EnrichedRemoteEndpoint) -> String {
+    let mut tags: Vec<String> = Vec::new();
+    if let Some(svc) = &ep.service_name {
+        tags.push(svc.clone());
+    }
+    if let Some(cc) = &ep.country_code {
+        tags.push(cc.clone());
+    }
+    if let Some(asn) = ep.asn {
+        tags.push(format!("AS{asn}"));
+    }
+    if tags.is_empty() {
+        ep.endpoint.clone()
+    } else {
+        format!("{} [{}]", ep.endpoint, tags.join(" · "))
+    }
 }
 
 pub(super) fn render_cpu_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
@@ -1368,13 +1430,32 @@ pub(super) fn format_smart_disk_line(
 
 pub(super) fn render_disk_io_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let palette = state.palette();
+    let runway_suffix = state
+        .disk_forecast
+        .as_ref()
+        .and_then(|f| f.min_days_remaining)
+        .map(|d| {
+            format!(
+                " · {}",
+                tr_fmt(
+                    state.language,
+                    "monitor.disk_runway_pill",
+                    &[("days", &(d.round().max(0.0) as u64).to_string())],
+                )
+            )
+        })
+        .unwrap_or_default();
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(palette.border_style())
         .style(palette.base_style())
         .title(Line::from(Span::styled(
-            format!(" {} ", tr(state.language, "monitor.disk_io")),
+            format!(
+                " {}{} ",
+                tr(state.language, "monitor.disk_io"),
+                runway_suffix
+            ),
             palette.title_style(),
         )));
     let inner = block.inner(area);
@@ -1570,6 +1651,11 @@ pub(super) fn render_networked_processes(frame: &mut Frame<'_>, area: Rect, stat
             } else {
                 String::new()
             };
+            let remote_part = p
+                .enriched_remotes
+                .first()
+                .map(|ep| format!(" · {}", format_enriched_remote_summary(ep)))
+                .unwrap_or_default();
             let listen_style = if p.tcp_listen > 0 {
                 Style::default().fg(palette.success)
             } else {
@@ -1598,7 +1684,7 @@ pub(super) fn render_networked_processes(frame: &mut Frame<'_>, area: Rect, stat
                     ),
                     listen_style,
                 ),
-                Span::styled(udp_part, palette.muted_style()),
+                Span::styled(format!("{udp_part}{remote_part}"), palette.muted_style()),
             ])
         })
         .collect();

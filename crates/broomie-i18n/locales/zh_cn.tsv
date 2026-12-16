@@ -6856,3 +6856,31 @@ triggers.close_builder_btn	关闭编辑器
 triggers.comparator_label	比较符
 triggers.metric_label	指标
 triggers.new_rule_btn	+ 新建规则
+alert_sinks.empty	尚未配置告警接收目标。请在 config.toml 中添加 [[alert_sinks]]。
+alert_sinks.subtitle	将阈值告警推送至 ntfy、Gotify、Slack、Discord、Telegram 或 Webhook。
+alert_sinks.test_btn	测试发送
+alert_sinks.tested_status	已测试告警目标：{ok}/{total} 成功
+alert_sinks.title	告警通知接收端
+energy.empty	暂无进程级能耗影响采样数据。
+energy.tier.high	高
+energy.tier.low	低
+energy.tier.moderate	中
+energy.tier.very_high	极高
+monitor.disk_runway_pill	剩余 {days} 天
+monitor.spec_cores_pe	{logical} 核 ({p}P / {e}E)
+monitor.spec_cores_plain	{logical} 核
+network.lan_neighbors_empty	暂未采集到 LAN 邻接设备 (ARP/NDP)。
+network.lan_neighbors_title	LAN 邻接设备
+network.wifi_disconnected	无活动 Wi-Fi
+network.wifi_title	实时 Wi-Fi
+otlp.card_title	OpenTelemetry (OTLP) 推送
+otlp.endpoint_label	端点地址
+otlp.last_push_label	上次推送
+otlp.push_now_btn	立即测试推送
+otlp.service_name	服务名称
+otlp.status_disabled	已禁用 (config.toml)
+otlp.status_enabled	已启用
+otlp.subtitle	按需通过 HTTPS 向 OpenTelemetry Collector 推送指标。
+smart_story.bench_skipped	已跳过读取测速
+smart_story.read_speed	顺序读取速率
+smart_story.run_bench_btn	运行安全读取测速

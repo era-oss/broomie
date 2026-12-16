@@ -220,7 +220,7 @@ fn push_retained_bounded<T>(buf: &mut Vec<T>, item: T) {
     buf.push(item);
 }
 
-fn resolve_mmdb_paths(
+pub(super) fn resolve_mmdb_paths(
     cfg: &BroomieConfig,
     paths: &StandardPaths,
 ) -> (Option<PathBuf>, Option<PathBuf>) {
@@ -1175,34 +1175,65 @@ impl RealCoreBackend {
         &self,
         probe_wifi_and_lan: bool,
     ) -> Result<Vec<NetworkAnomalyAlert>, BroomieError> {
+        let (alerts, _) = self
+            .evaluate_network_anomalies_live_with_context(probe_wifi_and_lan)
+            .await?;
+        Ok(alerts)
+    }
+
+    async fn evaluate_network_anomalies_live_with_context(
+        &self,
+        probe_wifi_and_lan: bool,
+    ) -> Result<
+        (
+            Vec<NetworkAnomalyAlert>,
+            Option<crate::events::NetworkContextSnapshot>,
+        ),
+        BroomieError,
+    > {
         let cfg = self.read_config();
         let inspector = Arc::clone(&self.inspector);
         let detector = Arc::clone(&self.anomaly_detector);
         let cfg_silent = cfg.network_silent_mode;
 
-        tokio::task::spawn_blocking(move || -> Result<Vec<NetworkAnomalyAlert>, BroomieError> {
-            let procs = inspector
-                .list_processes()
-                .map_err(|e| BroomieError::Other(e.to_string()))?;
-            let sockets = sample_process_network_connections_with_processes(&procs, 5000);
-            let (wifi, lan) = if probe_wifi_and_lan {
-                (sample_wifi_observations(), sample_lan_neighbors())
-            } else {
-                (Vec::new(), Vec::new())
-            };
-            let silent_mode = cfg_silent || detect_silent_focus_mode(&procs, cfg_silent);
-            let now = Utc::now();
+        tokio::task::spawn_blocking(
+            move || -> Result<
+                (
+                    Vec<NetworkAnomalyAlert>,
+                    Option<crate::events::NetworkContextSnapshot>,
+                ),
+                BroomieError,
+            > {
+                let procs = inspector
+                    .list_processes()
+                    .map_err(|e| BroomieError::Other(e.to_string()))?;
+                let sockets = sample_process_network_connections_with_processes(&procs, 5000);
+                let (wifi, lan) = if probe_wifi_and_lan {
+                    (sample_wifi_observations(), sample_lan_neighbors())
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                let silent_mode = cfg_silent || detect_silent_focus_mode(&procs, cfg_silent);
+                let now = Utc::now();
 
-            let mut guard = detector.lock().map_err(|_| {
-                BroomieError::Other("network anomaly detector mutex poisoned".to_string())
-            })?;
-            let mut alerts = guard.detect_first_seen_binaries(&procs, &sockets, silent_mode, now);
-            if probe_wifi_and_lan {
-                alerts.extend(guard.evaluate_wifi_observations(&wifi, silent_mode, now));
-                alerts.extend(guard.evaluate_lan_neighbors(&lan, silent_mode, now));
-            }
-            Ok(alerts)
-        })
+                let mut guard = detector.lock().map_err(|_| {
+                    BroomieError::Other("network anomaly detector mutex poisoned".to_string())
+                })?;
+                let mut alerts = guard.detect_first_seen_binaries(&procs, &sockets, silent_mode, now);
+                let ctx = if probe_wifi_and_lan {
+                    alerts.extend(guard.evaluate_wifi_observations(&wifi, silent_mode, now));
+                    alerts.extend(guard.evaluate_lan_neighbors(&lan, silent_mode, now));
+                    Some(crate::events::NetworkContextSnapshot {
+                        wifi,
+                        lan_neighbors: lan,
+                        sampled_at: now,
+                    })
+                } else {
+                    None
+                };
+                Ok((alerts, ctx))
+            },
+        )
         .await
         .map_err(|e| BroomieError::Other(format!("network anomaly scan join error: {e}")))?
     }
@@ -1229,7 +1260,9 @@ impl RealCoreBackend {
         &self,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
-        let live_alerts = self.evaluate_network_anomalies_live(true).await?;
+        let (live_alerts, ctx) = self
+            .evaluate_network_anomalies_live_with_context(true)
+            .await?;
         let mut combined = {
             let mut pending = self.pending_network_anomalies.lock().map_err(|_| {
                 BroomieError::Other("pending network anomalies mutex poisoned".to_string())
@@ -1241,7 +1274,25 @@ impl RealCoreBackend {
                 combined.push(alert);
             }
         }
+        if let Some(ctx) = ctx {
+            Self::emit(&events, CoreEvent::NetworkContextReady(Box::new(ctx))).await;
+        }
         Self::emit(&events, CoreEvent::NetworkAnomaliesReady(combined)).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_sample_network_context(
+        &self,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> Result<(), BroomieError> {
+        let ctx = tokio::task::spawn_blocking(|| crate::events::NetworkContextSnapshot {
+            wifi: sample_wifi_observations(),
+            lan_neighbors: sample_lan_neighbors(),
+            sampled_at: Utc::now(),
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("network context sample join error: {e}")))?;
+        Self::emit(&events, CoreEvent::NetworkContextReady(Box::new(ctx))).await;
         Ok(())
     }
 
@@ -2292,6 +2343,282 @@ fn fetch_public_ip_https_sync() -> Option<String> {
     None
 }
 
+#[cfg(feature = "http-client")]
+struct DisabledOtlpKeychain;
+
+#[cfg(feature = "http-client")]
+impl broomie_platform::KeychainBackend for DisabledOtlpKeychain {
+    fn backend_name(&self) -> &'static str {
+        "disabled"
+    }
+
+    fn is_available(&self) -> bool {
+        false
+    }
+
+    fn get_secret(
+        &self,
+        _service: &str,
+        _key: &str,
+    ) -> Result<Option<zeroize::Zeroizing<String>>, broomie_platform::PlatformError> {
+        Ok(None)
+    }
+
+    fn set_secret(
+        &self,
+        _service: &str,
+        _key: &str,
+        _value: &str,
+    ) -> Result<(), broomie_platform::PlatformError> {
+        Err(broomie_platform::PlatformError::Unsupported(
+            "disabled".to_string(),
+        ))
+    }
+
+    fn delete_secret(
+        &self,
+        _service: &str,
+        _key: &str,
+    ) -> Result<bool, broomie_platform::PlatformError> {
+        Ok(false)
+    }
+}
+
+impl RealCoreBackend {
+    pub(crate) async fn push_otlp_once_report(
+        &self,
+        cancel: &CancellationToken,
+    ) -> crate::events::OtlpPushReport {
+        let cfg = self.read_config();
+        let now = Utc::now();
+        if cfg.otlp.endpoint.trim().is_empty() {
+            return crate::events::OtlpPushReport {
+                succeeded: false,
+                status_code: None,
+                metrics_sent: 0,
+                endpoint: String::new(),
+                message: "OTLP endpoint is not configured".to_string(),
+                pushed_at: now,
+            };
+        }
+        let endpoint = broomie_monitor::redact_url_for_display(&cfg.otlp.endpoint);
+        if !cfg.otlp.enabled {
+            return crate::events::OtlpPushReport {
+                succeeded: false,
+                status_code: None,
+                metrics_sent: 0,
+                endpoint,
+                message: "OTLP exporter is disabled (opt-in required in config.toml)".to_string(),
+                pushed_at: now,
+            };
+        }
+        #[cfg(feature = "http-client")]
+        {
+            let auth_header = if self.paths.is_real_home() {
+                cfg.otlp
+                    .resolve_auth_header(&broomie_platform::OsKeychainBackend)
+            } else {
+                cfg.otlp.resolve_auth_header(&DisabledOtlpKeychain)
+            };
+            let host_name =
+                (!self.profile.hostname.is_empty()).then(|| self.profile.hostname.clone());
+            let otlp_cfg = broomie_monitor::OtlpConfig {
+                enabled: cfg.otlp.enabled,
+                endpoint: cfg.otlp.endpoint.clone(),
+                service_name: cfg.otlp.service_name.clone(),
+                host_name,
+                headers: auth_header.into_iter().collect(),
+                allowed_private_cidrs: cfg.otlp.allowed_private_cidrs.clone(),
+                https_only: cfg.otlp.https_only,
+                ..broomie_monitor::OtlpConfig::default()
+            };
+            let resources = self.sample_resources_snapshot().await.ok();
+            let paths = self.paths.clone();
+            let storage = self.open_ro_storage().ok().flatten();
+            let inspector = Arc::clone(&self.inspector);
+            let cache = Arc::clone(&self.trigger_telemetry_cache);
+            let pending = Arc::clone(&self.pending_trigger_alerts);
+            let cancel_bg = cancel.clone();
+            match tokio::task::spawn_blocking(move || {
+                let snap = super::m4::build_prometheus_extended_snapshot_from_parts(
+                    &paths,
+                    storage.as_deref(),
+                    inspector.as_ref(),
+                    &cache,
+                    &pending,
+                    resources,
+                );
+                broomie_monitor::push_otlp_metrics(&snap, &otlp_cfg, Some(&cancel_bg))
+            })
+            .await
+            {
+                Ok(Ok(receipt)) => crate::events::OtlpPushReport {
+                    succeeded: true,
+                    status_code: Some(receipt.status),
+                    metrics_sent: receipt.metrics_sent,
+                    endpoint,
+                    message: format!(
+                        "HTTP {} · {} metrics pushed",
+                        receipt.status, receipt.metrics_sent
+                    ),
+                    pushed_at: Utc::now(),
+                },
+                Ok(Err(err)) => {
+                    let status_code = match err {
+                        broomie_monitor::OtlpError::HttpStatus { status, .. } => Some(status),
+                        _ => None,
+                    };
+                    crate::events::OtlpPushReport {
+                        succeeded: false,
+                        status_code,
+                        metrics_sent: 0,
+                        endpoint,
+                        message: err.to_string(),
+                        pushed_at: Utc::now(),
+                    }
+                }
+                Err(err) => crate::events::OtlpPushReport {
+                    succeeded: false,
+                    status_code: None,
+                    metrics_sent: 0,
+                    endpoint,
+                    message: format!("OTLP push join error: {err}"),
+                    pushed_at: Utc::now(),
+                },
+            }
+        }
+        #[cfg(not(feature = "http-client"))]
+        {
+            let _ = cancel;
+            crate::events::OtlpPushReport {
+                succeeded: false,
+                status_code: None,
+                metrics_sent: 0,
+                endpoint,
+                message: "HTTP client feature is disabled in this build".to_string(),
+                pushed_at: now,
+            }
+        }
+    }
+
+    pub(super) async fn cmd_push_otlp_metrics_now(
+        &self,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        if self.read_only {
+            return Err(BroomieError::ReadOnly(
+                "cannot push OTLP metrics in read-only mode".to_string(),
+            ));
+        }
+        let report = self.push_otlp_once_report(&cancel).await;
+        Self::emit(&events, CoreEvent::OtlpPushCompleted(report)).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_test_alert_sinks_now(
+        &self,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        if self.read_only {
+            return Err(BroomieError::ReadOnly(
+                "cannot send test notifications to alert sinks in read-only mode".to_string(),
+            ));
+        }
+        let cfg = self.read_config();
+        let tested_at = Utc::now();
+        if cfg.alert_sinks.is_empty() {
+            Self::emit(
+                &events,
+                CoreEvent::AlertSinksTested {
+                    results: Vec::new(),
+                    tested_at,
+                },
+            )
+            .await;
+            return Ok(());
+        }
+        #[cfg(feature = "http-client")]
+        let results = {
+            let hostname =
+                (!self.profile.hostname.is_empty()).then(|| self.profile.hostname.clone());
+            tokio::task::spawn_blocking(move || {
+                let mut alert = broomie_monitor::AlertNotification::new(
+                    "Broomie Test Alert",
+                    "Manual alert sink verification triggered from System Monitor.",
+                    broomie_monitor::AlertSeverity::Info,
+                );
+                alert.host = hostname;
+                alert.source = "monitor_test".to_string();
+                alert.tags = vec!["test".to_string(), "broomie".to_string()];
+                let outcomes = dispatch_alert_to_sinks_for_config(&cfg, &alert);
+                outcomes
+                    .into_iter()
+                    .map(|o| {
+                        let target = cfg
+                            .alert_sinks
+                            .get(o.sink_index)
+                            .map(broomie_monitor::AlertSinkConfig::redacted_target)
+                            .unwrap_or_default();
+                        match o.result {
+                            Ok(receipt) => crate::events::AlertSinkTestStatus {
+                                sink_index: o.sink_index,
+                                sink_kind: o.sink_kind.to_string(),
+                                redacted_target: target,
+                                succeeded: true,
+                                status_code: Some(receipt.status),
+                                message: format!("HTTP {}", receipt.status),
+                            },
+                            Err(err) => {
+                                let status_code = match err {
+                                    broomie_monitor::AlertSinkError::HttpStatus {
+                                        status, ..
+                                    } => Some(status),
+                                    _ => None,
+                                };
+                                crate::events::AlertSinkTestStatus {
+                                    sink_index: o.sink_index,
+                                    sink_kind: o.sink_kind.to_string(),
+                                    redacted_target: target,
+                                    succeeded: false,
+                                    status_code,
+                                    message: err.to_string(),
+                                }
+                            }
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .map_err(|e| BroomieError::Other(format!("alert sink test join error: {e}")))?
+        };
+        #[cfg(not(feature = "http-client"))]
+        let results: Vec<crate::events::AlertSinkTestStatus> = cfg
+            .alert_sinks
+            .iter()
+            .enumerate()
+            .map(|(sink_index, sink)| crate::events::AlertSinkTestStatus {
+                sink_index,
+                sink_kind: sink.kind_name().to_string(),
+                redacted_target: sink.redacted_target(),
+                succeeded: false,
+                status_code: None,
+                message: "HTTP client feature is disabled in this build".to_string(),
+            })
+            .collect();
+
+        Self::emit(&events, CoreEvent::AlertSinksTested { results, tested_at }).await;
+        Ok(())
+    }
+}
+
 pub(crate) fn quarantine_file_with_db(
     path: &Path,
     paths: &StandardPaths,
@@ -2776,5 +3103,42 @@ mod tests {
         assert!(snap.top_processes.is_empty());
         assert!(snap.process_energy.is_empty());
         assert!(snap.mem_total_bytes > 0);
+        assert!(snap.hardware_spec.is_some());
+    }
+
+    #[tokio::test]
+    async fn otlp_push_and_alert_sink_test_commands_report_disabled_when_unconfigured() {
+        use crate::events::{CoreBackend, CoreCommand};
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let backend = RealCoreBackend::with_context(
+            crate::platform::PlatformProfile::detect(),
+            paths,
+            BroomieConfig::default(),
+            None,
+        )
+        .expect("backend");
+        let (tx, mut rx) = mpsc::channel(8);
+        let cancel = CancellationToken::new();
+
+        backend
+            .execute(CoreCommand::PushOtlpMetricsNow, tx.clone(), cancel.clone())
+            .await
+            .expect("PushOtlpMetricsNow succeeds gracefully");
+        let ev1 = rx.recv().await.expect("otlp event");
+        assert!(matches!(
+            ev1,
+            CoreEvent::OtlpPushCompleted(ref r) if !r.succeeded
+        ));
+
+        backend
+            .execute(CoreCommand::TestAlertSinksNow, tx, cancel)
+            .await
+            .expect("TestAlertSinksNow succeeds gracefully");
+        let ev2 = rx.recv().await.expect("alert sinks event");
+        assert!(matches!(
+            ev2,
+            CoreEvent::AlertSinksTested { ref results, .. } if results.is_empty()
+        ));
     }
 }

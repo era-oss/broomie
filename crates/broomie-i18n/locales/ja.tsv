@@ -6855,3 +6855,31 @@ triggers.close_builder_btn	作成を閉じる
 triggers.comparator_label	比較演算子
 triggers.metric_label	メトリクス
 triggers.new_rule_btn	+ 新規ルール
+alert_sinks.empty	アラート送信先が未設定です。config.toml に [[alert_sinks]] を追加してください。
+alert_sinks.subtitle	しきい値アラートを ntfy、Gotify、Slack、Discord、Telegram、Webhook へ送信します。
+alert_sinks.test_btn	テスト送信
+alert_sinks.tested_status	送信先テスト完了: {ok}/{total} 件成功
+alert_sinks.title	通知アラート送信先
+energy.empty	プロセス別エネルギー影響データがまだありません。
+energy.tier.high	高
+energy.tier.low	低
+energy.tier.moderate	中
+energy.tier.very_high	非常に高
+monitor.disk_runway_pill	残り {days}日
+monitor.spec_cores_pe	{logical} コア ({p}P / {e}E)
+monitor.spec_cores_plain	{logical} コア
+network.lan_neighbors_empty	LAN 隣接ホスト (ARP/NDP) がまだ検出されていません。
+network.lan_neighbors_title	LAN 隣接ホスト
+network.wifi_disconnected	有効な Wi-Fi なし
+network.wifi_title	現在の Wi-Fi
+otlp.card_title	OpenTelemetry (OTLP) 送信
+otlp.endpoint_label	エンドポイント
+otlp.last_push_label	前回の送信
+otlp.push_now_btn	テスト送信
+otlp.service_name	サービス名
+otlp.status_disabled	無効 (config.toml)
+otlp.status_enabled	有効
+otlp.subtitle	OpenTelemetry Collector への任意 HTTPS メトリクス送信。
+smart_story.bench_skipped	読み込みベンチマークをスキップ
+smart_story.read_speed	読み込みスループット
+smart_story.run_bench_btn	安全読み込みベンチを実行

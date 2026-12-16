@@ -6856,3 +6856,31 @@ triggers.close_builder_btn	Cerrar editor
 triggers.comparator_label	Comparador
 triggers.metric_label	Métrica
 triggers.new_rule_btn	+ Nueva regla
+alert_sinks.empty	No hay destinos de alerta configurados. Añade [[alert_sinks]] en config.toml.
+alert_sinks.subtitle	Envía alertas de umbral a ntfy, Gotify, Slack, Discord, Telegram o webhooks.
+alert_sinks.test_btn	Probar envío
+alert_sinks.tested_status	Destinos probados: {ok}/{total} exitosos
+alert_sinks.title	Destinos de alerta
+energy.empty	Aún no hay muestras de impacto energético por proceso.
+energy.tier.high	Alto
+energy.tier.low	Bajo
+energy.tier.moderate	Moderado
+energy.tier.very_high	Muy alto
+monitor.disk_runway_pill	{days}d restantes
+monitor.spec_cores_pe	{logical} núcleos ({p}P / {e}E)
+monitor.spec_cores_plain	{logical} núcleos
+network.lan_neighbors_empty	Aún no se detectaron vecinos LAN (ARP/NDP).
+network.lan_neighbors_title	Vecinos LAN
+network.wifi_disconnected	Sin Wi-Fi activo
+network.wifi_title	Wi-Fi activo
+otlp.card_title	Envío OpenTelemetry (OTLP)
+otlp.endpoint_label	Punto final
+otlp.last_push_label	Último envío
+otlp.push_now_btn	Probar envío ahora
+otlp.service_name	Nombre del servicio
+otlp.status_disabled	Deshabilitado (config.toml)
+otlp.status_enabled	Habilitado
+otlp.subtitle	Envío HTTPS opcional de métricas a tu colector OpenTelemetry.
+smart_story.bench_skipped	Prueba de lectura omitida
+smart_story.read_speed	Velocidad de lectura
+smart_story.run_bench_btn	Ejecutar prueba de lectura segura

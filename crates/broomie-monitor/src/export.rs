@@ -708,6 +708,7 @@ mod tests {
                     swap_total_bytes: 4 * 1024 * 1024 * 1024,
                 }),
                 cpu_core_clusters: vec![CoreClusterKind::Performance, CoreClusterKind::Efficiency],
+                hardware_spec: None,
             },
             deep_sensors: Some(DeepSensorsSnapshot {
                 captured_at: ts,

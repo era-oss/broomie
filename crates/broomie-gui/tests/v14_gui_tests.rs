@@ -636,6 +636,7 @@ mod rune_ui_tests {
             }],
             memory_composition: None,
             cpu_core_clusters: Vec::new(),
+            hardware_spec: None,
         });
         state.ecmp_report = Some(Box::new(EcmpTracerouteReport {
             target: "1.1.1.1".to_string(),

@@ -2,7 +2,9 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use broomie_core::monitor::{AlertSeverity, BandwidthCaptureMode, NetworkAnomalyKind};
+use broomie_core::monitor::{
+    AlertSeverity, BandwidthCaptureMode, EnrichedRemoteEndpoint, NetworkAnomalyKind,
+};
 use broomie_i18n::{tr, tr_fmt, tr_plural_fmt};
 use rune::{Align, El, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Cell, ControlSize, Switch, Table, TableColumn, TableStyle};
@@ -84,9 +86,11 @@ pub(super) fn render_network_subview<S: GuiHost>(
             ));
         }
         NetworkSubTab::SecurityAnomalies => {
-            root = root.child(render_network_anomalies_section(
-                state, theme, lang, dispatch,
-            ));
+            root = root
+                .child(render_network_anomalies_section(
+                    state, theme, lang, dispatch,
+                ))
+                .child(render_lan_neighbors_section(state, theme, lang, dispatch));
         }
         NetworkSubTab::Diagnostics => {
             root = root
@@ -157,6 +161,25 @@ fn render_live_traffic_ports<S: GuiHost>(
     if let Some(snap) = bw {
         for entry in &snap.processes {
             let key = (entry.pid, entry.process_name.clone());
+            let first_host = entry.top_hosts.first();
+            let remote_hint = first_host.map(|h| {
+                let addr = match h.remote_port {
+                    Some(p) => format!("{}:{p}", h.remote_host),
+                    None => h.remote_host.clone(),
+                };
+                let mut tags: Vec<String> = Vec::new();
+                if let Some(port) = h.remote_port
+                    && let Some(cat) = cached_services_catalog()
+                    && let Some(svc) = cat.lookup(port, "tcp")
+                {
+                    tags.push(svc.service.clone());
+                }
+                if tags.is_empty() {
+                    addr
+                } else {
+                    format!("{addr} [{}]", tags.join(" · "))
+                }
+            });
             by_key.insert(
                 key,
                 MergedNetRow {
@@ -171,10 +194,7 @@ fn render_live_traffic_ports<S: GuiHost>(
                         &[],
                     )
                     .to_string(),
-                    remote_hint: entry.top_hosts.first().map(|h| match h.remote_port {
-                        Some(p) => format!("{}:{p}", h.remote_host),
-                        None => h.remote_host.clone(),
-                    }),
+                    remote_hint,
                 },
             );
         }
@@ -190,16 +210,19 @@ fn render_live_traffic_ports<S: GuiHost>(
         );
         let key = (np.pid, np.process_name.clone());
         let remote = np
-            .remote_endpoints
+            .enriched_remotes
             .first()
-            .cloned()
+            .map(format_enriched_socket_hint)
+            .or_else(|| np.remote_endpoints.first().cloned())
             .or_else(|| np.local_ports.first().map(|p| format!(":{p}")));
         by_key
             .entry(key)
             .and_modify(|existing| {
                 existing.sockets_label = sock_summary.clone();
-                if existing.remote_hint.is_none() {
-                    existing.remote_hint = remote.clone();
+                if (existing.remote_hint.is_none() || !np.enriched_remotes.is_empty())
+                    && let Some(r) = remote.clone()
+                {
+                    existing.remote_hint = Some(r);
                 }
             })
             .or_insert(MergedNetRow {
@@ -218,6 +241,50 @@ fn render_live_traffic_ports<S: GuiHost>(
         let b_bw = b.rx_bps.unwrap_or(0) + b.tx_bps.unwrap_or(0);
         b_bw.cmp(&a_bw).then_with(|| a.name.cmp(&b.name))
     });
+
+    let active_wifi = state.network_context.as_ref().and_then(|ctx| {
+        ctx.wifi
+            .iter()
+            .find(|w| w.is_connected)
+            .or_else(|| ctx.wifi.first())
+    });
+    let (wifi_val, wifi_detail) = if let Some(wifi) = active_wifi {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(dbm) = wifi.signal_dbm {
+            parts.push(format!("{dbm} dBm"));
+        }
+        if let Some(ch) = wifi.channel {
+            parts.push(format!("ch {ch}"));
+        }
+        if let Some(sec) = &wifi.security {
+            parts.push(sec.clone());
+        }
+        (
+            wifi.ssid.clone(),
+            if parts.is_empty() {
+                wifi.interface
+                    .clone()
+                    .unwrap_or_else(|| "Wi-Fi".to_string())
+            } else {
+                parts.join(" · ")
+            },
+        )
+    } else {
+        (
+            tr(lang, "network.wifi_disconnected").to_string(),
+            state
+                .network_context
+                .as_ref()
+                .map(|ctx| {
+                    format!(
+                        "{}: {}",
+                        tr(lang, "network.lan_neighbors_title"),
+                        ctx.lan_neighbors.len()
+                    )
+                })
+                .unwrap_or_else(|| "—".to_string()),
+        )
+    };
 
     let summary_strip = el()
         .w_full()
@@ -261,6 +328,17 @@ fn render_live_traffic_ports<S: GuiHost>(
                 rows.len().to_string(),
             )
             .detail(mode_lbl)
+            .size(MetricTileSize::Compact)
+            .build(theme),
+        )
+        .child(
+            MetricTile::new(
+                "monitor-net-kpi-wifi",
+                tr(lang, "network.wifi_title"),
+                wifi_val,
+            )
+            .detail(wifi_detail)
+            .accent(k.c.info.fg)
             .size(MetricTileSize::Compact)
             .build(theme),
         );
@@ -1137,6 +1215,112 @@ pub(super) fn render_ecmp_traceroute_section<S: GuiHost>(
         Some(k.c.info.fg),
         None,
         vec![],
+        body,
+    )
+}
+
+fn format_enriched_socket_hint(ep: &EnrichedRemoteEndpoint) -> String {
+    let mut tags: Vec<String> = Vec::new();
+    if let Some(svc) = &ep.service_name {
+        tags.push(svc.clone());
+    }
+    if let Some(cc) = &ep.country_code {
+        tags.push(cc.clone());
+    }
+    if let Some(asn) = ep.asn {
+        tags.push(format!("AS{asn}"));
+    }
+    if tags.is_empty() {
+        ep.endpoint.clone()
+    } else {
+        format!("{} [{}]", ep.endpoint, tags.join(" · "))
+    }
+}
+
+fn render_lan_neighbors_section<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::SampleNetworkContext);
+        })
+        .build(k)
+        .key("net-lan-neighbors-refresh-btn");
+
+    let neighbors = state
+        .network_context
+        .as_ref()
+        .map(|ctx| ctx.lan_neighbors.as_slice())
+        .unwrap_or(&[]);
+
+    let mut body = col().w_full().min_w(0.0).gap(6.0);
+    if neighbors.is_empty() {
+        body = body.child(empty_state(
+            theme,
+            "net-lan-neighbors-empty",
+            tr(lang, "network.lan_neighbors_title"),
+            tr(lang, "network.lan_neighbors_empty"),
+        ));
+    } else {
+        for (ni, nb) in neighbors.iter().take(24).enumerate() {
+            let mut r = row()
+                .key(format!("net-lan-neighbor-{ni}"))
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .py(6.0)
+                .px(10.0)
+                .radius(k.radius.sm)
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_weak)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    text(&nb.ip)
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink()
+                        .min_w(90.0),
+                )
+                .child(
+                    text(&nb.mac)
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_muted)
+                        .truncate()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                );
+            if let Some(iface) = &nb.interface {
+                r = r.child(neutral_badge(theme, iface));
+            }
+            if let Some(st) = &nb.state {
+                r = r.child(neutral_badge(theme, st));
+            }
+            body = body.child(r);
+        }
+    }
+
+    let title = format!(
+        "{} ({})",
+        tr(lang, "network.lan_neighbors_title"),
+        neighbors.len()
+    );
+    section_card(
+        theme,
+        "monitor-net-lan-neighbors-card",
+        title,
+        None,
+        Some(k.c.info.fg),
+        None,
+        vec![refresh_btn],
         body,
     )
 }

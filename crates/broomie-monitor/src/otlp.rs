@@ -739,6 +739,7 @@ mod tests {
                 gpu_usage_percent: None,
                 memory_composition: None,
                 cpu_core_clusters: Vec::new(),
+                hardware_spec: None,
             }),
             agent_usage: Some(AgentUsageReport {
                 totals: UsageTokenTotals {

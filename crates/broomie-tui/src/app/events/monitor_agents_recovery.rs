@@ -1257,6 +1257,41 @@ impl AppState {
                     self.set_banner(StatusLevel::Warning, msg);
                 }
             }
+            CoreEvent::NetworkContextReady(ctx) => {
+                self.network_context = Some(ctx);
+                self.mark_selection_dirty();
+            }
+            CoreEvent::OtlpPushCompleted(report) => {
+                self.finish_busy(BusyOp::PushOtlpMetrics);
+                let level = if report.succeeded {
+                    StatusLevel::Success
+                } else {
+                    StatusLevel::Warning
+                };
+                self.set_banner(level, report.message.clone());
+                self.otlp_last_push = Some(report);
+                self.mark_selection_dirty();
+            }
+            CoreEvent::AlertSinksTested { results, tested_at } => {
+                self.finish_busy(BusyOp::TestAlertSinks);
+                let ok_count = results.iter().filter(|r| r.succeeded).count();
+                let msg = tr_fmt(
+                    self.language,
+                    "alert_sinks.tested_status",
+                    &[
+                        ("ok", &ok_count.to_string()),
+                        ("total", &results.len().to_string()),
+                    ],
+                );
+                let level = if !results.is_empty() && ok_count == results.len() {
+                    StatusLevel::Success
+                } else {
+                    StatusLevel::Warning
+                };
+                self.alert_sink_tests = Some((results, tested_at));
+                self.set_banner(level, msg);
+                self.mark_selection_dirty();
+            }
             CoreEvent::NetworkPcapExported {
                 out_path,
                 packet_count,

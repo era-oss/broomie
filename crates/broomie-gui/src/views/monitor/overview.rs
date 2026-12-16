@@ -1,5 +1,90 @@
 use super::*;
 
+pub(super) fn render_system_spec_strip(
+    theme: &BroomieTheme,
+    lang: Language,
+    res: &ResourceSnapshot,
+    key_prefix: &str,
+) -> Option<El> {
+    let spec = res.hardware_spec.as_ref()?;
+    let k = &theme.kit;
+    let cores_label = if spec.p_cores > 0 || spec.e_cores > 0 {
+        tr_fmt(
+            lang,
+            "monitor.spec_cores_pe",
+            &[
+                ("logical", &spec.logical_cores.to_string()),
+                ("p", &spec.p_cores.to_string()),
+                ("e", &spec.e_cores.to_string()),
+            ],
+        )
+    } else {
+        tr_fmt(
+            lang,
+            "monitor.spec_cores_plain",
+            &[("logical", &spec.logical_cores.to_string())],
+        )
+    };
+    let os_label = match (&spec.os_version, &spec.kernel_version) {
+        (Some(os), Some(kern)) if !kern.is_empty() => format!("{os} ({kern})"),
+        (Some(os), _) => os.clone(),
+        (None, Some(kern)) => kern.clone(),
+        (None, None) => std::env::consts::OS.to_string(),
+    };
+    let uptime_label = format!(
+        "{}: {}",
+        tr(lang, "monitor.inspector_uptime"),
+        format_elapsed_secs_localized(lang, spec.uptime_secs)
+    );
+    let ram_label = format!(
+        "RAM {}",
+        format_bytes_localized(lang, spec.total_memory_bytes)
+    );
+
+    let strip = row()
+        .key(key_prefix.to_string())
+        .w_full()
+        .min_w(0.0)
+        .py(8.0)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            text(&spec.cpu_brand)
+                .key(format!("{key_prefix}-cpu"))
+                .font(k.ty.small_medium)
+                .color(k.c.text_base)
+                .truncate()
+                .grow(1.0)
+                .shrink()
+                .min_w(120.0),
+        )
+        .child(neutral_badge(theme, cores_label).key(format!("{key_prefix}-cores")))
+        .child(neutral_badge(theme, ram_label).key(format!("{key_prefix}-ram")))
+        .child(
+            text(os_label)
+                .key(format!("{key_prefix}-os"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(
+            status_pill(
+                theme,
+                uptime_label,
+                k.c.info.fg,
+                k.c.info.bg,
+                k.c.info.border,
+            )
+            .key(format!("{key_prefix}-uptime")),
+        );
+
+    Some(apply_card_surface(strip, theme, k.radius.md))
+}
+
 pub(super) fn render_summary_strip<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
@@ -189,6 +274,40 @@ pub(super) fn render_summary_strip<S: GuiHost>(
                 k.c.warning.border,
             )
             .key("monitor-kpi-disk-alert"),
+        );
+    }
+    if let Some(days) = state
+        .disk_forecast
+        .as_ref()
+        .and_then(|f| f.min_days_remaining)
+    {
+        let days_whole = days.round().max(0.0) as u64;
+        disk_kpi_col = disk_kpi_col.child(
+            Button::new(tr_fmt(
+                lang,
+                "monitor.disk_runway_pill",
+                &[("days", &days_whole.to_string())],
+            ))
+            .variant(if days <= 14.0 {
+                ButtonVariant::Submit
+            } else {
+                ButtonVariant::Outline
+            })
+            .control_size(ControlSize::Mini)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(
+                    s,
+                    tx,
+                    GuiAction::SetMonitorSubView(MonitorSubView::Hardware),
+                );
+                dispatch(
+                    s,
+                    tx,
+                    GuiAction::SetHardwareSubTab(HardwareSubTab::StorageSmart),
+                );
+            })
+            .build(k)
+            .key("monitor-kpi-disk-runway-pill"),
         );
     }
     let disk_kpi_card = apply_card_surface(disk_kpi_col, theme, k.radius.md);

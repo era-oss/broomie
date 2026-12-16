@@ -226,6 +226,70 @@ impl AlertSinkConfig {
             Self::GenericWebhook { .. } => "generic_webhook",
         }
     }
+
+    /// Returns a secret-free target summary safe for UI, TUI, events, and logs.
+    #[must_use]
+    pub fn redacted_target(&self) -> String {
+        match self {
+            Self::Ntfy { topic_url, .. } => redact_url_for_display(topic_url),
+            Self::Gotify { server_url, .. } => redact_url_for_display(server_url),
+            Self::Discord { webhook_url, .. } | Self::Slack { webhook_url } => {
+                redact_url_host_only(webhook_url)
+            }
+            Self::Telegram {
+                chat_id,
+                api_base_url,
+                ..
+            } => {
+                let host = api_base_url
+                    .as_deref()
+                    .map(redact_url_host_only)
+                    .unwrap_or_else(|| "https://api.telegram.org".to_string());
+                format!("{host} (chat {chat_id})")
+            }
+            Self::GenericWebhook { url, .. } => redact_url_host_only(url),
+        }
+    }
+}
+
+/// Strips URL userinfo, query parameters, and fragments so endpoints can be displayed safely
+/// without leaking embedded tokens or passwords.
+#[must_use]
+pub fn redact_url_for_display(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return "[invalid URL]".to_string();
+    };
+    let no_frag = rest.split('#').next().unwrap_or("");
+    let no_query = no_frag.split('?').next().unwrap_or("");
+    let (authority_and_user, path) = match no_query.find('/') {
+        Some(idx) => (&no_query[..idx], &no_query[idx..]),
+        None => (no_query, ""),
+    };
+    let host_port = authority_and_user
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority_and_user);
+    if host_port.is_empty() {
+        return "[invalid URL]".to_string();
+    }
+    format!("{scheme}://{host_port}{path}")
+}
+
+fn redact_url_host_only(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return "[invalid URL]".to_string();
+    };
+    let authority_and_user = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority_and_user
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority_and_user);
+    if host_port.is_empty() {
+        return "[invalid URL]".to_string();
+    }
+    format!("{scheme}://{host_port}/…")
 }
 
 /// SSRF and transport policy applied to outbound alert deliveries.
@@ -1445,5 +1509,47 @@ mod tests {
         let tg_dbg = format!("{tg:?}");
         assert!(!tg_dbg.contains("secret-bot-token"));
         assert!(tg_dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn redacted_target_and_url_strip_secrets() {
+        assert_eq!(
+            redact_url_for_display(
+                "https://user:pass@otel.example.com:4318/v1/metrics?token=secret#frag"
+            ),
+            "https://otel.example.com:4318/v1/metrics"
+        );
+        let slack = AlertSinkConfig::Slack {
+            webhook_url: "https://hooks.slack.com/services/T000/B000/secret".to_string(),
+        };
+        assert_eq!(slack.redacted_target(), "https://hooks.slack.com/…");
+        assert!(!slack.redacted_target().contains("secret"));
+
+        let discord = AlertSinkConfig::Discord {
+            webhook_url: "https://discord.com/api/webhooks/123456/secret-token".to_string(),
+            username: None,
+            avatar_url: None,
+        };
+        assert_eq!(discord.redacted_target(), "https://discord.com/…");
+        assert!(!discord.redacted_target().contains("secret-token"));
+
+        let tg = AlertSinkConfig::Telegram {
+            bot_token: "999:secret-bot-token".to_string(),
+            chat_id: "-10012345".to_string(),
+            api_base_url: None,
+            disable_notification: false,
+        };
+        assert_eq!(
+            tg.redacted_target(),
+            "https://api.telegram.org (chat -10012345)"
+        );
+        assert!(!tg.redacted_target().contains("secret-bot-token"));
+
+        let gotify = AlertSinkConfig::Gotify {
+            server_url: "https://user:pass@gotify.lan/sub?k=v".to_string(),
+            app_token: "super-secret".to_string(),
+            priority: None,
+        };
+        assert_eq!(gotify.redacted_target(), "https://gotify.lan/sub");
     }
 }

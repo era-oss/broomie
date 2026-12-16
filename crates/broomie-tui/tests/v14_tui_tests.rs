@@ -525,6 +525,7 @@ fn v14_homelab_monitor_and_disk_remote_ssh_render_en_vi() {
         }],
         memory_composition: None,
         cpu_core_clusters: Vec::new(),
+        hardware_spec: None,
     })));
     state.apply_event(CoreEvent::SmartStoryAndBenchmarkReady {
         stories: vec![SmartStoryReport {
@@ -964,4 +965,199 @@ fn tui02_tui05_tui06_mouse_routing_dry_run_sync_and_windowing() {
         modal_txt.contains("remnant-27"),
         "UninstallReview must display scrolled item remnant-27"
     );
+}
+
+#[test]
+fn phase3_monitor_surfaces_otlp_alert_sinks_wifi_energy_and_sys_spec() {
+    use broomie_core::events::{AlertSinkTestStatus, NetworkContextSnapshot, OtlpPushReport};
+    use broomie_core::monitor::{
+        EnrichedRemoteEndpoint, LanNeighborEntry, ProcessDetailSnapshot, SystemHardwareSpec,
+        WifiConnectionObservation,
+    };
+
+    let mut state = new_mock_state();
+    state.config.ui_mode = broomie_core::UiMode::Power;
+    state.backend_read_only = false;
+    state.config.otlp.enabled = true;
+    state.config.otlp.endpoint = "https://otel.example.com:4318/v1/metrics?tok=secret".to_string();
+    state.config.alert_sinks = vec![broomie_core::monitor::AlertSinkConfig::Slack {
+        webhook_url: "https://hooks.slack.com/services/T1/B1/SECRET".to_string(),
+    }];
+
+    state.apply_action(Action::SelectTab(TabId::Monitor));
+    state.apply_event(CoreEvent::ResourceTick(Box::new(ResourceSnapshot {
+        captured_at: Utc::now(),
+        cpu_total_percent: 32.0,
+        cpu_per_core: vec![32.0],
+        load_avg: [1.0, 0.8, 0.6],
+        mem_total_bytes: 32 * 1024 * 1024 * 1024,
+        mem_used_bytes: 16 * 1024 * 1024 * 1024,
+        mem_available_bytes: 16 * 1024 * 1024 * 1024,
+        swap_total_bytes: 0,
+        swap_used_bytes: 0,
+        net_rx_bytes_per_sec: 1024.0,
+        net_tx_bytes_per_sec: 512.0,
+        net_total_rx_bytes: 0,
+        net_total_tx_bytes: 0,
+        disks: Vec::new(),
+        top_processes: vec![TopProcessEntry {
+            pid: 5150,
+            name: "cloud-sync".to_string(),
+            cpu_percent: 14.5,
+            mem_bytes: 256 * 1024 * 1024,
+            disk_write_bytes_per_sec: 8192.0,
+            energy_impact_score: Some(29.0),
+            ..Default::default()
+        }],
+        process_energy: vec![ProcessEnergyImpact {
+            pid: 5150,
+            name: "cloud-sync".to_string(),
+            power_score: 29.0,
+            cpu_percent: 14.5,
+            wakeups_per_sec: 410.0,
+            disk_io_bytes_per_sec: 8192.0,
+            gpu_busy_percent: None,
+            impact_tier: EnergyImpactTier::High,
+        }],
+        cpu_temp_celsius: Some(64.0),
+        gpu_temp_celsius: None,
+        gpu_usage_percent: None,
+        memory_composition: None,
+        cpu_core_clusters: Vec::new(),
+        hardware_spec: Some(SystemHardwareSpec {
+            cpu_brand: "Apple M3 Pro".to_string(),
+            logical_cores: 12,
+            p_cores: 6,
+            e_cores: 6,
+            total_memory_bytes: 32 * 1024 * 1024 * 1024,
+            os_version: Some("macOS 15.2".to_string()),
+            kernel_version: Some("24.2.0".to_string()),
+            uptime_secs: 90_000,
+        }),
+    })));
+
+    // Overview shows CPU brand + uptime strip
+    let ov_txt = draw_to_string(&mut state, 140, 38);
+    assert!(ov_txt.contains("Apple M3 Pro"));
+
+    // Entering Network queues SampleNetworkContext; render shows Wi-Fi SSID & LAN count
+    let net_eff = state.apply_action(Action::SelectMonitorSubView(MonitorSubView::Network));
+    assert!(net_eff.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::SampleNetworkContext)
+    )));
+    state.apply_event(CoreEvent::NetworkContextReady(Box::new(
+        NetworkContextSnapshot {
+            wifi: vec![WifiConnectionObservation {
+                interface: Some("wlan0".to_string()),
+                ssid: "HomeMesh-6E".to_string(),
+                bssid: None,
+                security: Some("WPA3".to_string()),
+                signal_dbm: Some(-48),
+                channel: Some(6),
+                is_connected: true,
+            }],
+            lan_neighbors: vec![LanNeighborEntry {
+                ip: "192.168.1.1".to_string(),
+                mac: "aa:bb:cc:dd:ee:01".to_string(),
+                interface: Some("wlan0".to_string()),
+                state: Some("REACHABLE".to_string()),
+            }],
+            sampled_at: Utc::now(),
+        },
+    )));
+    let net_txt = draw_to_string(&mut state, 130, 36);
+    assert!(net_txt.contains("HomeMesh-6E"));
+
+    // Hardware [B] dispatches run_benchmark=true
+    state.apply_action(Action::SelectMonitorSubView(MonitorSubView::Hardware));
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('B'), KeyModifiers::SHIFT),
+            &state
+        ),
+        Action::ProbeSsdReadBenchmark
+    );
+    let hw_txt = draw_to_string(&mut state, 130, 36);
+    assert!(hw_txt.contains("cloud-sync"));
+    assert!(hw_txt.contains("410"));
+
+    // Automation [O] and [W] dispatch OTLP push & alert sink test, never leaking tokens
+    state.apply_action(Action::SelectMonitorSubView(MonitorSubView::Automation));
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('O'), KeyModifiers::SHIFT),
+            &state
+        ),
+        Action::PushOtlpMetricsNow
+    );
+    assert_eq!(
+        map_key_event(
+            KeyEvent::new(KeyCode::Char('W'), KeyModifiers::SHIFT),
+            &state
+        ),
+        Action::TestAlertSinksNow
+    );
+    state.apply_event(CoreEvent::OtlpPushCompleted(OtlpPushReport {
+        succeeded: true,
+        status_code: Some(200),
+        metrics_sent: 18,
+        endpoint: "https://otel.example.com:4318/v1/metrics".to_string(),
+        message: "HTTP 200 · 18 metrics pushed".to_string(),
+        pushed_at: Utc::now(),
+    }));
+    state.apply_event(CoreEvent::AlertSinksTested {
+        results: vec![AlertSinkTestStatus {
+            sink_index: 0,
+            sink_kind: "slack".to_string(),
+            redacted_target: "https://hooks.slack.com/…".to_string(),
+            succeeded: true,
+            status_code: Some(200),
+            message: "HTTP 200 OK".to_string(),
+        }],
+        tested_at: Utc::now(),
+    });
+    let auto_txt = draw_to_string(&mut state, 130, 36);
+    assert!(auto_txt.contains("HTTP 200"));
+    assert!(!auto_txt.contains("SECRET"));
+    assert!(!auto_txt.contains("tok=secret"));
+
+    // Process detail inspector renders enriched remotes & wakeups
+    state.apply_action(Action::SelectMonitorSubView(MonitorSubView::Processes));
+    state.process_inspector_open = true;
+    state.selected_process_pid = Some(5150);
+    state.apply_event(CoreEvent::ProcessDetailReady(Box::new(
+        ProcessDetailSnapshot {
+            pid: 5150,
+            ppid: Some(1),
+            name: "cloud-sync".to_string(),
+            cmdline: vec!["cloud-sync".to_string()],
+            exe_path: None,
+            cwd: None,
+            user: None,
+            uptime_secs: 600,
+            cpu_percent: 14.5,
+            mem_bytes: 256 * 1024 * 1024,
+            thread_count: Some(8),
+            open_fd_count: Some(32),
+            disk_read_bytes_per_sec: 0.0,
+            disk_write_bytes_per_sec: 8192.0,
+            listening_ports: Vec::new(),
+            remote_endpoints: vec!["1.1.1.1:443".to_string()],
+            enriched_remotes: vec![EnrichedRemoteEndpoint {
+                endpoint: "1.1.1.1:443".to_string(),
+                remote_host: "1.1.1.1".to_string(),
+                remote_port: Some(443),
+                service_name: Some("HTTPS".to_string()),
+                service_category: Some("Web".to_string()),
+                country_code: Some("US".to_string()),
+                country_name: Some("United States".to_string()),
+                asn: Some(13335),
+                asn_org: Some("Cloudflare".to_string()),
+            }],
+            is_protected_system_pid: false,
+        },
+    )));
+    let proc_txt = draw_to_string(&mut state, 140, 36);
+    assert!(proc_txt.contains("HTTPS") && proc_txt.contains("AS13335"));
 }

@@ -6124,6 +6124,7 @@ async fn shared_state_hooks_and_live_dispatch() {
             process_energy: Vec::new(),
             memory_composition: None,
             cpu_core_clusters: Vec::new(),
+            hardware_spec: None,
         })));
     }
     assert_eq!(gui.mem_history.len(), MONITOR_HISTORY_CAP);
@@ -13942,6 +13943,7 @@ fn kill_process_pid_confirm_modal_displays_process_name_and_pid_without_debug_ou
         process_energy: Vec::new(),
         memory_composition: None,
         cpu_core_clusters: Vec::new(),
+        hardware_spec: None,
     })));
 
     let mut rt = headless_key_runtime(gui);
@@ -14466,6 +14468,7 @@ fn idle_poll_intervals_commands_fingerprints_and_overlay_sync_throttle() {
         gpu_usage_percent: None,
         memory_composition: None,
         cpu_core_clusters: Vec::new(),
+        hardware_spec: None,
     };
     gui.apply_event(CoreEvent::ResourceTick(Box::new(base_snap.clone())));
     let fp1 = gui.resources_fingerprint();
@@ -14605,6 +14608,7 @@ async fn wave5b_unified_five_tab_monitor_tree_cadence_inspector_quit_guards_fans
             CoreClusterKind::Efficiency,
             CoreClusterKind::Efficiency,
         ],
+        hardware_spec: None,
     };
 
     rt.update(|s, _tx| {

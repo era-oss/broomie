@@ -550,6 +550,7 @@ fn mcp_firewall_flags_credential_reads_public_sockets_and_shell_spawns() {
                 "127.0.0.1:8080".to_string(),
                 "93.184.216.34:443".to_string(),
             ],
+            enriched_remotes: Vec::new(),
         },
         ProcessSocketSummary {
             pid: 300,
@@ -559,6 +560,7 @@ fn mcp_firewall_flags_credential_reads_public_sockets_and_shell_spawns() {
             udp_sockets: 0,
             local_ports: vec![51235],
             remote_endpoints: vec!["54.239.28.85:443".to_string()],
+            enriched_remotes: Vec::new(),
         },
     ];
 

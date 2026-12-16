@@ -2395,6 +2395,48 @@ impl GuiState {
                 self.prometheus_metrics_text = Some(metrics_text);
                 self.busy = false;
             }
+            CoreEvent::OtlpPushCompleted(report) => {
+                let lang = self.active_lang();
+                self.status_message = report.message.clone();
+                self.push_toast(
+                    if report.succeeded {
+                        GuiToastLevel::Success
+                    } else {
+                        GuiToastLevel::Warn
+                    },
+                    tr(lang, "otlp.card_title"),
+                    report.message.clone(),
+                    (!report.endpoint.is_empty()).then(|| report.endpoint.clone()),
+                );
+                self.otlp_last_push = Some(report);
+                self.busy = false;
+            }
+            CoreEvent::AlertSinksTested { results, tested_at } => {
+                let lang = self.active_lang();
+                let ok_count = results.iter().filter(|r| r.succeeded).count();
+                let total = results.len();
+                let msg = tr_fmt(
+                    lang,
+                    "alert_sinks.tested_status",
+                    &[("ok", &ok_count.to_string()), ("total", &total.to_string())],
+                );
+                self.status_message = msg.clone();
+                self.push_toast(
+                    if total > 0 && ok_count == total {
+                        GuiToastLevel::Success
+                    } else {
+                        GuiToastLevel::Warn
+                    },
+                    tr(lang, "alert_sinks.title"),
+                    msg,
+                    None,
+                );
+                self.alert_sink_tests = Some((results, tested_at));
+                self.busy = false;
+            }
+            CoreEvent::NetworkContextReady(ctx) => {
+                self.network_context = Some(ctx);
+            }
             CoreEvent::NsrlKnownGoodFiltered(report) => {
                 let lang = self.active_lang();
                 self.status_message = tr_plural_fmt(

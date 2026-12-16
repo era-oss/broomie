@@ -43,6 +43,7 @@ use broomie_core::cleaners::{
     GitOptimizeSummary, GitRepoOptimizePreset, NixGcRootPinReport, Winapp2ImportReport,
     WipeFreeSpaceReport,
 };
+use broomie_core::events::{AlertSinkTestStatus, NetworkContextSnapshot, OtlpPushReport};
 use broomie_core::monitor::{
     AgentQuotaReport, AgentTreeSnapshot, AgentUsageReport, AggregatedAppGroup, BackupHealthReport,
     BootProfileReport, CausalForensicsGraph, DeepSensorsSnapshot, DiskForecastReport,
@@ -760,6 +761,9 @@ pub struct GuiState {
     pub ecmp_report: Option<Box<EcmpTracerouteReport>>,
     pub prometheus_bind_draft: String,
     pub prometheus_metrics_text: Option<String>,
+    pub otlp_last_push: Option<OtlpPushReport>,
+    pub alert_sink_tests: Option<(Vec<AlertSinkTestStatus>, DateTime<Utc>)>,
+    pub network_context: Option<Box<NetworkContextSnapshot>>,
 
     // M4 Track C & D state
     pub disk_forecast: Option<Box<DiskForecastReport>>,
@@ -1376,6 +1380,9 @@ impl GuiState {
             ecmp_report: None,
             prometheus_bind_draft,
             prometheus_metrics_text: None,
+            otlp_last_push: None,
+            alert_sink_tests: None,
+            network_context: None,
             disk_forecast: None,
             pool_health: None,
             nix_gc_roots: None,
