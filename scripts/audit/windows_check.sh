@@ -18,7 +18,7 @@ if [ "$(uname -s)" = "Linux" ] && command -v x86_64-w64-mingw32-gcc >/dev/null 2
   exec bash "$0" --native
 fi
 
-IMAGE="${BROOMIE_WIN_CHECK_IMAGE:-rust:1.100-bookworm}"
+IMAGE="${BROOMIE_WIN_CHECK_IMAGE:-rust:1.100.1-bookworm}"
 
 if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
   echo "SKIP: no usable docker daemon on this host (CI runs the real windows-latest leg)" >&2

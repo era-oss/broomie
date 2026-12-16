@@ -38,14 +38,14 @@ broomie-mcp = { path = "crates/broomie-mcp" }
 broomie-tui = { path = "crates/broomie-tui" }
 
 # Serialization & config
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 toml = "1.2.3"
 include_dir = "0.7.4"
 directories = "6.0.0"
 
 # Async & concurrency
-tokio = { version = "1.54.1", default-features = false }
+tokio = { version = "1.54.2", default-features = false }
 tokio-util = "0.7.20"
 async-trait = "0.1.92"
 futures-util = "0.3.34"
@@ -94,10 +94,10 @@ windows-sys = { version = "0.101.0", features = [
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }
-trash = "5.4.0"
+trash = "5.4.2"
 blake3 = "1.8.9"
-rusqlite = { version = "0.43.0", features = ["bundled"] }
-chrono = { version = "0.4.45", features = ["serde"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+chrono = { version = "0.4.46", features = ["serde"] }
 
 # Media analysis & filesystem watching (M3)
 image = { version = "0.25.10", default-features = false, features = [
@@ -114,13 +114,13 @@ notify = "9.0.0"
 infer = "0.22.0"
 crc32fast = "1.5.6"
 flate2 = "1.1.11"
-lzma-rust2 = "0.26.0"
-tar = { version = "0.4.46", default-features = false }
+lzma-rust2 = "0.26.1"
+tar = { version = "0.4.47", default-features = false }
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
 # Errors & observability
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
 thiserror = "2.0.21"
 miette = "7.6.0"
 
@@ -140,7 +140,7 @@ zeroize = "1.9.2"
 ratatui = { version = "0.30.2", features = ["crossterm"] }
 crossterm = "0.29.0"
 tui-tree-widget = "0.24.1"
-tui-input = "0.15.5"
+tui-input = "0.15.6"
 throbber-widgets-tui = "0.11.1"
 arboard = { version = "3.7.0", features = ["wayland-data-control"] }
 clap = { version = "4.6.10", features = ["derive"] }

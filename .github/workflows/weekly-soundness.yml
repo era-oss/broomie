@@ -27,7 +27,9 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.100.1"
 
       - name: Install llvm-tools for the workspace toolchain
         run: rustup component add llvm-tools-preview
@@ -49,9 +51,9 @@ jobs:
             pkg-config
 
       - name: Install cargo-llvm-cov and cargo-nextest
-        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
-          tool: cargo-llvm-cov,cargo-nextest@0.9.152
+          tool: cargo-llvm-cov@0.9.4,cargo-nextest@0.9.154
 
       - name: Generate LCOV coverage report
         run: |
@@ -74,7 +76,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Nightly Rust toolchain with Miri
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: nightly
           components: miri
@@ -110,7 +112,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Nightly Rust toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: nightly
 
@@ -119,12 +121,12 @@ jobs:
           key: fuzz-nightly
 
       - name: Install cargo-binstall
-        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
-          tool: cargo-binstall
+          tool: cargo-binstall@1.30.0
 
       - name: Install cargo-fuzz
-        run: cargo binstall -y cargo-fuzz || cargo install --locked cargo-fuzz
+        run: cargo binstall -y cargo-fuzz@0.13.2 || cargo install --locked cargo-fuzz --version 0.13.2
 
       - name: Run short cargo-fuzz smoke passes across all targets
         run: |
