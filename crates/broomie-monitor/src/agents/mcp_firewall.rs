@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::agents::signatures::AgentRole;
 use crate::agents::tree::{AgentNode, AgentTreeSnapshot};
-use crate::network::{ProcessSocketSummary, sample_process_network_connections};
+use crate::network::{ProcessSocketSummary, sample_process_network_for_pids};
 
 const SHELL_AND_EXFIL_BINARIES: &[&str] = &[
     "sh",
@@ -217,16 +217,16 @@ pub fn sample_mcp_firewall(
         }
     }
 
+    let pid_list: Vec<u32> = subtree_pids.iter().copied().collect();
     let mut fallback_observations = Vec::new();
-    if !subtree_pids.is_empty() {
-        let pid_list: Vec<u32> = subtree_pids.iter().copied().collect();
+    if !pid_list.is_empty() {
         fallback_observations.extend(collect_os_fd_observations(&pid_list));
     }
 
-    let sockets = if subtree_pids.is_empty() {
+    let sockets = if pid_list.is_empty() {
         Vec::new()
     } else {
-        sample_process_network_connections(inspector, 256)
+        sample_process_network_for_pids(&procs, &pid_list)
     };
 
     let mut combined_obs =
@@ -1020,5 +1020,106 @@ mod tests {
                 .iter()
                 .all(|a| a.violation_kind == McpViolationKind::UnexpectedShellSpawn)
         );
+    }
+
+    #[test]
+    fn mon1_sample_mcp_firewall_calls_list_processes_only_once_and_targets_subtree_pids() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingInspector {
+            calls: AtomicUsize,
+            procs: Vec<ProcessInfo>,
+        }
+        impl ProcessInspector for CountingInspector {
+            fn list_processes(&self) -> Result<Vec<ProcessInfo>, broomie_platform::PlatformError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(self.procs.clone())
+            }
+            fn is_process_alive(&self, pid: u32) -> bool {
+                self.procs.iter().any(|p| p.pid == pid)
+            }
+            fn current_pid(&self) -> u32 {
+                std::process::id()
+            }
+            fn protected_ancestor_pids(&self) -> Vec<u32> {
+                Vec::new()
+            }
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("addr").port();
+        let my_pid = std::process::id();
+
+        let my_proc = ProcessInfo {
+            pid: my_pid,
+            ppid: Some(1),
+            pgid: Some(my_pid),
+            name: "test-mcp-server".into(),
+            cmd: vec!["test-mcp-server".into()],
+            exe: None,
+            cwd: None,
+            status: broomie_platform::ProcessStatus::Sleeping,
+            cpu_percent: 0.0,
+            memory_bytes: 1024,
+            written_bytes: 0,
+            start_time_secs: 10,
+            run_time_secs: 5,
+            listening_ports: Vec::new(),
+        };
+        let other_proc = ProcessInfo {
+            pid: my_pid.saturating_add(999_999),
+            ..my_proc.clone()
+        };
+
+        let inspector = CountingInspector {
+            calls: AtomicUsize::new(0),
+            procs: vec![my_proc.clone(), other_proc],
+        };
+        let tree = AgentTreeSnapshot {
+            captured_at: Utc::now(),
+            roots: vec![AgentNode {
+                pid: my_pid,
+                ppid: Some(1),
+                pgid: Some(my_pid),
+                harness_id: "claude-code".into(),
+                name: "test-mcp-server".into(),
+                role: AgentRole::McpServer,
+                state: crate::agents::classifier::AgentState::Active,
+                reason: "running".into(),
+                cwd: None,
+                git_branch: None,
+                is_git_worktree: false,
+                listening_ports: Vec::new(),
+                cpu_percent: 0.0,
+                memory_bytes: 1024,
+                age_secs: 5,
+                start_time_secs: 10,
+                children: Vec::new(),
+            }],
+            total_agents: 1,
+            active_count: 1,
+            zombie_count: 0,
+            orphan_count: 0,
+            runaway_count: 0,
+            duplicate_mcp_alerts: Vec::new(),
+        };
+
+        let _report = sample_mcp_firewall(&inspector, &tree, &[], &[], None);
+        assert_eq!(
+            inspector.calls.load(Ordering::SeqCst),
+            1,
+            "sample_mcp_firewall must list processes only once"
+        );
+
+        let targeted = sample_process_network_for_pids(&inspector.procs, &[my_pid]);
+        assert!(targeted.iter().all(|s| s.pid == my_pid));
+        #[cfg(target_os = "linux")]
+        assert!(
+            targeted
+                .iter()
+                .any(|s| s.pid == my_pid && s.local_ports.contains(&port)),
+            "targeted Linux socket scan must include listening port {port} for PID {my_pid}"
+        );
+        let _ = (listener, port);
     }
 }

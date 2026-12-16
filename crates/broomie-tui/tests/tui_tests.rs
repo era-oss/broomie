@@ -13800,3 +13800,458 @@ async fn wave5b_tui_five_tab_monitor_tree_pause_cadence_inspector_fans_presets_a
         })
     )));
 }
+
+#[test]
+fn agent_storage_age_filter_presets_custom_prompt_sort_bulk_select_and_clean() {
+    use broomie_core::cleaners::{AgentStorageEntry, AgentStorageKind, AgentStorageReport};
+    use broomie_tui::{AgentStorageAgeFilter, AgentStorageSortBy};
+
+    let mock = MockCoreBackend::new();
+    let mut state = AppState::new(
+        mock.profile(),
+        mock.config(),
+        mock.paths(),
+        Some(TabId::DevCaches),
+    );
+    state.dev_subview = DevSubView::AgentStorage;
+
+    let tmp_root = state.paths.home.join(".broomie_test_agent_age");
+    state.agent_storage = Some(AgentStorageReport {
+        entries: vec![
+            AgentStorageEntry {
+                id: "ag:fresh".to_string(),
+                agent_name: "Codex Fresh".to_string(),
+                kind: AgentStorageKind::CodexLogs,
+                path: tmp_root.join(".codex/log/fresh"),
+                size_bytes: 500,
+                item_count: 1,
+                age_days: 3,
+                safe_action_hint: "Trash logs".to_string(),
+                can_vacuum: false,
+                is_selected_by_default: true,
+                active_pids: Vec::new(),
+                guard_process_names: Vec::new(),
+            },
+            AgentStorageEntry {
+                id: "ag:week".to_string(),
+                agent_name: "Aider Week".to_string(),
+                kind: AgentStorageKind::AiderCache,
+                path: tmp_root.join(".cache/aider"),
+                size_bytes: 1_000,
+                item_count: 2,
+                age_days: 10,
+                safe_action_hint: "Trash cache".to_string(),
+                can_vacuum: false,
+                is_selected_by_default: true,
+                active_pids: Vec::new(),
+                guard_process_names: Vec::new(),
+            },
+            AgentStorageEntry {
+                id: "ag:fifteen".to_string(),
+                agent_name: "Cline Checkpoints".to_string(),
+                kind: AgentStorageKind::ClineCheckpoints,
+                path: tmp_root.join("cline/checkpoints/t1"),
+                size_bytes: 2_000,
+                item_count: 4,
+                age_days: 15,
+                safe_action_hint: "Trash checkpoints".to_string(),
+                can_vacuum: false,
+                is_selected_by_default: false,
+                active_pids: Vec::new(),
+                guard_process_names: Vec::new(),
+            },
+            AgentStorageEntry {
+                id: "ag:running".to_string(),
+                agent_name: "Roo Running".to_string(),
+                kind: AgentStorageKind::RooCheckpoints,
+                path: tmp_root.join("roo/checkpoints/t2"),
+                size_bytes: 4_000,
+                item_count: 5,
+                age_days: 45,
+                safe_action_hint: "Trash checkpoints".to_string(),
+                can_vacuum: false,
+                is_selected_by_default: false,
+                active_pids: vec![4242],
+                guard_process_names: vec!["roo".to_string()],
+            },
+            AgentStorageEntry {
+                id: "ag:blocked_db".to_string(),
+                agent_name: "Cursor State".to_string(),
+                kind: AgentStorageKind::CursorStateDb,
+                path: tmp_root.join("Cursor/state.vscdb"),
+                size_bytes: 8_000,
+                item_count: 1,
+                age_days: 100,
+                safe_action_hint: "Protected state DB".to_string(),
+                can_vacuum: false,
+                is_selected_by_default: false,
+                active_pids: Vec::new(),
+                guard_process_names: Vec::new(),
+            },
+            AgentStorageEntry {
+                id: "ag:old_claude".to_string(),
+                agent_name: "Claude Code".to_string(),
+                kind: AgentStorageKind::ClaudeTranscripts,
+                path: state
+                    .paths
+                    .home
+                    .join(".claude/projects/proj-a/old-session.jsonl"),
+                size_bytes: 3_000,
+                item_count: 1,
+                age_days: 95,
+                safe_action_hint: "Trash stale transcript".to_string(),
+                can_vacuum: false,
+                is_selected_by_default: true,
+                active_pids: Vec::new(),
+                guard_process_names: Vec::new(),
+            },
+        ],
+        total_bytes: 18_500,
+        advisories: Vec::new(),
+    });
+
+    // 1. Keybindings `f`, `F`, `A` map properly on AgentStorage.
+    let key_f = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE);
+    let key_shift_f = KeyEvent::new(KeyCode::Char('F'), KeyModifiers::SHIFT);
+    let key_shift_a = KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT);
+    assert_eq!(
+        map_key_event(key_f, &state),
+        Action::CycleAgentStorageAgeFilter
+    );
+    assert_eq!(
+        map_key_event(key_shift_f, &state),
+        Action::PromptAgentStorageCustomAgeDays
+    );
+    assert_eq!(
+        map_key_event(key_shift_a, &state),
+        Action::SelectFilteredAgentStorage
+    );
+
+    // 2. Cycling `f` presets: All -> >7d -> >14d -> >30d -> >90d -> All, clamping cursor.
+    state.agent_storage_selected = 5;
+    assert_eq!(state.filtered_agent_storage_entries().len(), 6);
+
+    state.apply_action(Action::CycleAgentStorageAgeFilter);
+    assert_eq!(state.agent_storage_age_filter, AgentStorageAgeFilter::Days7);
+    assert_eq!(state.filtered_agent_storage_entries().len(), 5);
+    assert!(state.agent_storage_selected < 5);
+
+    state.apply_action(Action::CycleAgentStorageAgeFilter);
+    assert_eq!(
+        state.agent_storage_age_filter,
+        AgentStorageAgeFilter::Days14
+    );
+    assert_eq!(state.filtered_agent_storage_entries().len(), 4);
+
+    state.apply_action(Action::CycleAgentStorageAgeFilter);
+    assert_eq!(
+        state.agent_storage_age_filter,
+        AgentStorageAgeFilter::Days30
+    );
+    assert_eq!(state.filtered_agent_storage_entries().len(), 3);
+
+    state.apply_action(Action::CycleAgentStorageAgeFilter);
+    assert_eq!(
+        state.agent_storage_age_filter,
+        AgentStorageAgeFilter::Days90
+    );
+    assert_eq!(state.filtered_agent_storage_entries().len(), 2);
+
+    state.apply_action(Action::CycleAgentStorageAgeFilter);
+    assert_eq!(state.agent_storage_age_filter, AgentStorageAgeFilter::All);
+    assert_eq!(state.filtered_agent_storage_entries().len(), 6);
+
+    // 3. `o` / `O` Age sorting (Size -> Age desc -> Age asc).
+    assert_eq!(state.agent_storage_sort_by, AgentStorageSortBy::Size);
+    state.apply_action(Action::CycleDevSort);
+    assert_eq!(state.agent_storage_sort_by, AgentStorageSortBy::Age);
+    assert!(state.agent_storage_sort_desc);
+    let by_age_desc: Vec<&str> = state
+        .filtered_agent_storage_entries()
+        .into_iter()
+        .map(|e| e.id.as_str())
+        .collect();
+    assert_eq!(
+        by_age_desc,
+        vec![
+            "ag:blocked_db",
+            "ag:old_claude",
+            "ag:running",
+            "ag:fifteen",
+            "ag:week",
+            "ag:fresh",
+        ]
+    );
+    state.apply_action(Action::ToggleDevSortDir);
+    assert!(!state.agent_storage_sort_desc);
+    assert_eq!(state.filtered_agent_storage_entries()[0].id, "ag:fresh");
+
+    // 4. Custom prompt `F`: invalid input warns; `15` -> `Custom(15)`; `0` -> `All`.
+    state.apply_action(Action::PromptAgentStorageCustomAgeDays);
+    assert!(state.prompt_modal.is_some());
+    for ch in "abc".chars() {
+        state.apply_action(Action::InputEvent(KeyEvent::new(
+            KeyCode::Char(ch),
+            KeyModifiers::NONE,
+        )));
+    }
+    state.apply_action(Action::Confirm);
+    assert_eq!(state.agent_storage_age_filter, AgentStorageAgeFilter::All);
+    assert_eq!(
+        state.status_banner.as_ref().map(|b| b.level),
+        Some(StatusLevel::Warning)
+    );
+
+    state.apply_action(Action::PromptAgentStorageCustomAgeDays);
+    for ch in "15".chars() {
+        state.apply_action(Action::InputEvent(KeyEvent::new(
+            KeyCode::Char(ch),
+            KeyModifiers::NONE,
+        )));
+    }
+    state.apply_action(Action::Confirm);
+    assert_eq!(
+        state.agent_storage_age_filter,
+        AgentStorageAgeFilter::Custom(15)
+    );
+    let filtered_15: Vec<&str> = state
+        .filtered_agent_storage_entries()
+        .into_iter()
+        .map(|e| e.id.as_str())
+        .collect();
+    assert_eq!(filtered_15.len(), 4);
+    assert!(!filtered_15.contains(&"ag:fresh"));
+    assert!(!filtered_15.contains(&"ag:week"));
+
+    // Render with Custom(15) active: shows pill `>15d`, filtered count `(4/6)`, and new key hints.
+    let (_buf, txt) = draw_to_string(&mut state, 145, 42);
+    assert!(
+        txt.contains(">15d"),
+        "expected >15d custom pill in TUI output:\n{txt}"
+    );
+    assert!(
+        txt.contains("(4/6)"),
+        "expected (4/6) filtered count in title:\n{txt}"
+    );
+    assert!(
+        txt.contains("[F]") && txt.contains("[A]"),
+        "expected [F] and [A] footer hints:\n{txt}"
+    );
+
+    // 5. `a` (`SelectSafe`) scopes to filtered entries when filter is active.
+    state.apply_action(Action::SelectSafe);
+    assert!(state.selected_agent_storage_ids.contains("ag:old_claude"));
+    assert!(!state.selected_agent_storage_ids.contains("ag:fresh"));
+    assert!(!state.selected_agent_storage_ids.contains("ag:week"));
+    state.selected_agent_storage_ids.clear();
+
+    // 6. `A` selects all filtered cleanable entries (skips running `ag:running` and blocked `ag:blocked_db`).
+    state.apply_action(Action::SelectFilteredAgentStorage);
+    assert!(state.selected_agent_storage_ids.contains("ag:fifteen"));
+    assert!(state.selected_agent_storage_ids.contains("ag:old_claude"));
+    assert!(!state.selected_agent_storage_ids.contains("ag:running"));
+    assert!(!state.selected_agent_storage_ids.contains("ag:blocked_db"));
+    assert!(!state.selected_agent_storage_ids.contains("ag:fresh"));
+    assert!(!state.selected_agent_storage_ids.contains("ag:week"));
+
+    // Pressing `A` again deselects those filtered entries.
+    state.apply_action(Action::SelectFilteredAgentStorage);
+    assert!(state.selected_agent_storage_ids.is_empty());
+
+    // 7. Re-select with `A` -> press `c` (`TriggerClean`) -> confirm cleans only selected old entries.
+    state.apply_action(Action::SelectFilteredAgentStorage);
+    state.apply_action(Action::TriggerClean);
+    let Some(ConfirmModal {
+        action: ConfirmAction::CleanAgentStorage { items },
+        ..
+    }) = state.confirm_modal.as_ref()
+    else {
+        panic!("expected CleanAgentStorage confirm modal");
+    };
+    let clean_ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(clean_ids.len(), 2);
+    assert!(clean_ids.contains(&"ag:fifteen"));
+    assert!(clean_ids.contains(&"ag:old_claude"));
+    let effects = state.apply_action(Action::Confirm);
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::CleanItems { items, .. }) if items.len() == 2
+    )));
+
+    // 8. Entering `0` in `F` prompt resets filter to `All`.
+    state.apply_action(Action::PromptAgentStorageCustomAgeDays);
+    // Pre-filled with "15": clear via backspace twice then enter "0".
+    state.apply_action(Action::InputEvent(KeyEvent::new(
+        KeyCode::Backspace,
+        KeyModifiers::NONE,
+    )));
+    state.apply_action(Action::InputEvent(KeyEvent::new(
+        KeyCode::Backspace,
+        KeyModifiers::NONE,
+    )));
+    state.apply_action(Action::InputEvent(KeyEvent::new(
+        KeyCode::Char('0'),
+        KeyModifiers::NONE,
+    )));
+    state.apply_action(Action::Confirm);
+    assert_eq!(state.agent_storage_age_filter, AgentStorageAgeFilter::All);
+}
+
+#[test]
+fn agent_storage_clean_ignores_hidden_off_filter_preselected_entries() {
+    use broomie_core::cleaners::{AgentStorageEntry, AgentStorageKind, AgentStorageReport};
+    use broomie_core::{CleanItemOutcome, CleanSummary, DeletionMode};
+    use broomie_tui::AgentStorageAgeFilter;
+
+    let mock = MockCoreBackend::new();
+    let mut state = AppState::new(
+        mock.profile(),
+        mock.config(),
+        mock.paths(),
+        Some(TabId::DevCaches),
+    );
+    state.dev_subview = DevSubView::AgentStorage;
+    let tmp_root = state.paths.home.join(".broomie_test_agent_clean_scope");
+
+    // AgentStorageReady pre-selects both <30d and >30d default entries, plus an older >90d
+    // non-default entry.
+    state.apply_event(CoreEvent::AgentStorageReady(Box::new(AgentStorageReport {
+        entries: vec![
+            AgentStorageEntry {
+                id: "ag:fresh_default".to_string(),
+                agent_name: "Codex".to_string(),
+                kind: AgentStorageKind::CodexLogs,
+                path: tmp_root.join("Codex/logs/fresh.log"),
+                size_bytes: 2_000,
+                item_count: 1,
+                age_days: 5,
+                safe_action_hint: "Trash logs".to_string(),
+                can_vacuum: false,
+                is_selected_by_default: true,
+                active_pids: Vec::new(),
+                guard_process_names: Vec::new(),
+            },
+            AgentStorageEntry {
+                id: "ag:old_default".to_string(),
+                agent_name: "Claude Code".to_string(),
+                kind: AgentStorageKind::ClaudeTranscripts,
+                path: state
+                    .paths
+                    .home
+                    .join(".claude/projects/proj-a/old-session.jsonl"),
+                size_bytes: 4_000,
+                item_count: 1,
+                age_days: 45,
+                safe_action_hint: "Trash stale transcript".to_string(),
+                can_vacuum: false,
+                is_selected_by_default: true,
+                active_pids: Vec::new(),
+                guard_process_names: Vec::new(),
+            },
+            AgentStorageEntry {
+                id: "ag:very_old".to_string(),
+                agent_name: "Cline".to_string(),
+                kind: AgentStorageKind::ClineCheckpoints,
+                path: tmp_root.join("Cline/checkpoints/old"),
+                size_bytes: 1_000,
+                item_count: 1,
+                age_days: 120,
+                safe_action_hint: "Trash checkpoints".to_string(),
+                can_vacuum: false,
+                is_selected_by_default: false,
+                active_pids: Vec::new(),
+                guard_process_names: Vec::new(),
+            },
+        ],
+        total_bytes: 7_000,
+        advisories: Vec::new(),
+    })));
+    assert!(
+        state
+            .selected_agent_storage_ids
+            .contains("ag:fresh_default")
+    );
+    assert!(state.selected_agent_storage_ids.contains("ag:old_default"));
+
+    // 1. Filter to >30d: ag:fresh_default is hidden, ag:old_default is visible & selected.
+    // Pressing [c] must queue ONLY ag:old_default and never the hidden <30d default entry.
+    for _ in 0..3 {
+        state.apply_action(Action::CycleAgentStorageAgeFilter);
+    }
+    assert_eq!(
+        state.agent_storage_age_filter,
+        AgentStorageAgeFilter::Days30
+    );
+    state.apply_action(Action::TriggerClean);
+    let Some(ConfirmModal {
+        action: ConfirmAction::CleanAgentStorage { items },
+        ..
+    }) = state.confirm_modal.as_ref()
+    else {
+        panic!("expected CleanAgentStorage confirm modal");
+    };
+    let queued_ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(queued_ids, vec!["ag:old_default"]);
+
+    // Confirming dispatches CleanItems ONLY for ag:old_default; ag:fresh_default stays untouched.
+    let effects = state.apply_action(Action::Confirm);
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::CleanItems { items, .. })
+            if items.len() == 1 && items[0].id == "ag:old_default"
+    )));
+    state.apply_event(CoreEvent::CleanCompleted(CleanSummary {
+        session_id: "test-agent-storage-scope".to_string(),
+        mode: DeletionMode::Trash,
+        freed_bytes: 4_000,
+        succeeded_count: 1,
+        failed_count: 0,
+        skipped_count: 0,
+        outcomes: vec![CleanItemOutcome {
+            item_id: "ag:old_default".to_string(),
+            path: state
+                .paths
+                .home
+                .join(".claude/projects/proj-a/old-session.jsonl"),
+            size_bytes: 4_000,
+            outcome: "Trashed".to_string(),
+            error: None,
+        }],
+    }));
+    assert!(
+        state
+            .selected_agent_storage_ids
+            .contains("ag:fresh_default")
+    );
+    assert!(!state.selected_agent_storage_ids.contains("ag:old_default"));
+    assert!(
+        state
+            .agent_storage
+            .as_ref()
+            .unwrap()
+            .entries
+            .iter()
+            .any(|e| e.id == "ag:fresh_default")
+    );
+
+    // 2. Filter to >90d: 0 visible selected entries (even though ag:fresh_default is still
+    // selected off-filter!). Pressing [c] must clean the focused >90d entry (ag:very_old),
+    // NOT the hidden <30d entry.
+    state.apply_action(Action::CycleAgentStorageAgeFilter);
+    assert_eq!(
+        state.agent_storage_age_filter,
+        AgentStorageAgeFilter::Days90
+    );
+    assert_eq!(state.filtered_agent_storage_entries().len(), 1);
+    assert_eq!(state.filtered_agent_storage_entries()[0].id, "ag:very_old");
+    state.apply_action(Action::TriggerClean);
+    let Some(ConfirmModal {
+        action: ConfirmAction::CleanAgentStorage { items },
+        ..
+    }) = state.confirm_modal.as_ref()
+    else {
+        panic!("expected CleanAgentStorage confirm modal for focused >90d entry");
+    };
+    let focused_clean_ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(focused_clean_ids, vec!["ag:very_old"]);
+}

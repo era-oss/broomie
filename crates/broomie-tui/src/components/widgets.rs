@@ -399,7 +399,7 @@ pub fn render_sparkline_card(
     area: Rect,
     title: &str,
     summary_text: &str,
-    data: &[u64],
+    data: &std::collections::VecDeque<u64>,
     accent: Color,
     palette: &ThemePalette,
 ) {
@@ -430,15 +430,24 @@ pub fn render_sparkline_card(
     )));
     frame.render_widget(header, chunks[0]);
 
-    let spark_data: Vec<u64> = if data.is_empty() {
-        vec![0]
+    let (front, back) = data.as_slices();
+    if data.is_empty() {
+        let sparkline = Sparkline::default()
+            .data([0])
+            .style(Style::default().fg(accent));
+        frame.render_widget(sparkline, chunks[1]);
+    } else if back.is_empty() {
+        let sparkline = Sparkline::default()
+            .data(front)
+            .style(Style::default().fg(accent));
+        frame.render_widget(sparkline, chunks[1]);
     } else {
-        data.to_vec()
-    };
-    let sparkline = Sparkline::default()
-        .data(&spark_data)
-        .style(Style::default().fg(accent));
-    frame.render_widget(sparkline, chunks[1]);
+        let spark_data: Vec<u64> = front.iter().chain(back.iter()).copied().collect();
+        let sparkline = Sparkline::default()
+            .data(&spark_data)
+            .style(Style::default().fg(accent));
+        frame.render_widget(sparkline, chunks[1]);
+    }
 }
 
 /// Renders a fixed-width checkbox prefix using the active [`IconSet`] so columns never jitter.

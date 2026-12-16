@@ -588,15 +588,39 @@ pub(crate) fn escape_like(input: &str) -> String {
     escaped
 }
 
+fn lower_bytes_fast(bytes: &[u8]) -> String {
+    let mut has_upper = false;
+    let mut is_ascii = true;
+    for &b in bytes {
+        if b >= 0x80 {
+            is_ascii = false;
+            break;
+        }
+        if b.is_ascii_uppercase() {
+            has_upper = true;
+        }
+    }
+    if is_ascii {
+        if !has_upper {
+            return std::str::from_utf8(bytes).unwrap_or_default().to_owned();
+        }
+        let mut buf = bytes.to_vec();
+        buf.make_ascii_lowercase();
+        return String::from_utf8(buf).unwrap_or_default();
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_lowercase(),
+        Err(_) => String::from_utf8_lossy(bytes).to_lowercase(),
+    }
+}
+
 fn unicode_lower_fn(
     ctx: &mut rusqlite::functions::Context<'_>,
 ) -> rusqlite::Result<Option<String>> {
     match ctx.get_raw(0) {
         ValueRef::Null => Ok(None),
         // Invalid UTF-8 bytes in legacy TEXT/BLOB values degrade safely instead of aborting queries.
-        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => {
-            Ok(Some(String::from_utf8_lossy(bytes).to_lowercase()))
-        }
+        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => Ok(Some(lower_bytes_fast(bytes))),
         ValueRef::Integer(i) => Ok(Some(i.to_string())),
         ValueRef::Real(f) => Ok(Some(f.to_string())),
     }

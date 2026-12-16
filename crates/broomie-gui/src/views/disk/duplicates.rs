@@ -420,7 +420,7 @@ pub(super) fn render_dupes_hygiene<S: GuiHost>(
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Mini)
                             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                dispatch(s, tx, GuiAction::LoadVisibleMediaThumbnails);
+                                dispatch(s, tx, GuiAction::RetryVisibleMediaThumbnails);
                             })
                             .build(k)
                             .key("disk-media-load-thumbs-btn"),

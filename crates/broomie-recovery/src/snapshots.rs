@@ -3581,23 +3581,29 @@ fn prune_cow_vault_snapshots(
     report: &mut SnapshotPruneReport,
 ) {
     let mut vault_roots: Vec<PathBuf> = Vec::new();
+    let mut seen_vault_roots: HashSet<PathBuf> = HashSet::new();
+    let mut push_unique_vault_root = |vr: PathBuf| {
+        let dedup_key = fs::canonicalize(&vr).unwrap_or_else(|_| vr.clone());
+        if seen_vault_roots.insert(dedup_key) {
+            vault_roots.push(vr);
+        }
+    };
     if let Some(ref vr) = policy.vault_root
         && let Ok(norm) = lexical_normalize(vr)
     {
-        vault_roots.push(norm);
+        push_unique_vault_root(norm);
     } else if let Some(ref target) = policy.target_root
         && let Ok(vr) = default_cow_vault_root_for(target)
     {
-        vault_roots.push(vr);
+        push_unique_vault_root(vr);
     }
 
     if let Ok(reg) = load_tracked_snapshots(policy.registry_dir.as_deref()) {
         for entry in reg.snapshots {
             if entry.snapshot_ref.provider == PreMutationSnapshotProvider::CowVault
                 && let Ok((_, vr)) = parse_cow_vault_ref_id(&entry.snapshot_ref.id)
-                && !vault_roots.contains(&vr)
             {
-                vault_roots.push(vr);
+                push_unique_vault_root(vr);
             }
         }
     }

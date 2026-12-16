@@ -1,8 +1,9 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use broomie_core::CoreBackend;
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
@@ -17,8 +18,8 @@ use crate::protocol::{
 };
 use crate::resources::{list_resource_templates, list_resources, read_resource};
 use crate::tools::{
-    McpExecutionOptions, McpProgressSink, call_tool_rpc_cancellable_with_options_and_progress,
-    list_tools,
+    McpExecutionOptions, McpProgressSink, cached_tools,
+    call_tool_rpc_cancellable_with_options_and_progress,
 };
 
 /// Maximum byte length accepted for a single incoming JSON-RPC line (2 MiB).
@@ -345,7 +346,7 @@ where
                             let task_options = Arc::clone(&exec_options);
                             join_set.spawn(async move {
                                 let _permit = permit;
-                                let rpc_resp = match task.kind {
+                                let resp_line = match task.kind {
                                     WorkerKind::ToolCall {
                                         name,
                                         arguments,
@@ -364,7 +365,7 @@ where
                                             ),
                                         )
                                         .await;
-                                        tool_outcome_to_rpc_response(task.id, outcome)
+                                        tool_outcome_to_json_line(task.id, outcome)
                                     }
                                     WorkerKind::ResourceRead { uri } => {
                                         let outcome = Box::pin(read_resource(
@@ -374,11 +375,11 @@ where
                                             &task_options,
                                         ))
                                         .await;
-                                        resource_outcome_to_rpc_response(task.id, outcome)
+                                        resource_outcome_to_json_line(task.id, outcome)
                                     }
                                 };
                                 remove_in_flight(&in_flight, &task.id_key, task.invocation_id);
-                                if let Some(line) = rpc_resp.to_json_line()
+                                if let Some(line) = resp_line
                                     && let Err(err) = resp_tx.send(line).await
                                 {
                                     tracing::debug!(%err, "MCP response channel closed before sending result");
@@ -660,7 +661,25 @@ async fn write_response_line<W: AsyncWrite + Unpin>(
 ///
 /// Returns `None` for notifications (such as `notifications/initialized` or any valid request omitting `id`).
 pub async fn handle_json_rpc_line(line: &str, backend: &Arc<dyn CoreBackend>) -> Option<String> {
-    let options = McpExecutionOptions::from_env();
+    handle_json_rpc_line_inner(line, backend, None).await
+}
+
+/// Processes a single JSON-RPC 2.0 request or notification line using pre-loaded execution options.
+///
+/// Returns `None` for notifications (such as `notifications/initialized` or any valid request omitting `id`).
+pub async fn handle_json_rpc_line_with_options(
+    line: &str,
+    backend: &Arc<dyn CoreBackend>,
+    options: &McpExecutionOptions,
+) -> Option<String> {
+    handle_json_rpc_line_inner(line, backend, Some(options)).await
+}
+
+async fn handle_json_rpc_line_inner(
+    line: &str,
+    backend: &Arc<dyn CoreBackend>,
+    options: Option<&McpExecutionOptions>,
+) -> Option<String> {
     match parse_and_route(line) {
         ParsedRequest::ImmediateResponse(resp) => Some(resp),
         ParsedRequest::CancelNotification(_) | ParsedRequest::NoopNotification => None,
@@ -670,68 +689,102 @@ pub async fn handle_json_rpc_line(line: &str, backend: &Arc<dyn CoreBackend>) ->
             arguments,
             ..
         } => {
+            let owned_opts;
+            let exec_opts = match options {
+                Some(opts) => opts,
+                None => {
+                    owned_opts = McpExecutionOptions::from_env();
+                    &owned_opts
+                }
+            };
             let outcome = Box::pin(call_tool_rpc_cancellable_with_options_and_progress(
                 &name,
                 arguments,
                 backend,
                 CancellationToken::new(),
-                &options,
+                exec_opts,
                 None,
             ))
             .await;
-            tool_outcome_to_rpc_response(id, outcome).to_json_line()
+            tool_outcome_to_json_line(id, outcome)
         }
         ParsedRequest::ResourceRead { id, uri, .. } => {
+            let owned_opts;
+            let exec_opts = match options {
+                Some(opts) => opts,
+                None => {
+                    owned_opts = McpExecutionOptions::from_env();
+                    &owned_opts
+                }
+            };
             let outcome = Box::pin(read_resource(
                 &uri,
                 backend,
                 CancellationToken::new(),
-                &options,
+                exec_opts,
             ))
             .await;
-            resource_outcome_to_rpc_response(id, outcome).to_json_line()
+            resource_outcome_to_json_line(id, outcome)
         }
     }
 }
 
-pub(crate) fn tool_outcome_to_rpc_response(
+#[derive(Serialize)]
+struct JsonRpcSuccessBorrowed<'a, T: Serialize> {
+    jsonrpc: &'static str,
+    id: &'a Value,
+    result: &'a T,
+}
+
+fn serialize_success_borrowed<T: Serialize>(
     id: Value,
-    outcome: Result<CallToolResult, McpError>,
-) -> JsonRpcResponse {
-    let call_result = match outcome {
-        Ok(res) => res,
-        Err(McpError::InvalidParams(msg)) => {
-            return JsonRpcResponse::error(id, error_codes::INVALID_PARAMS, msg, None);
-        }
-        Err(McpError::RateLimited { retry_after_ms }) => {
-            return JsonRpcResponse::error(
-                id,
-                error_codes::RATE_LIMITED,
-                format!("Rate limit exceeded; retry after {retry_after_ms}ms"),
-                Some(json!({ "retry_after_ms": retry_after_ms })),
-            );
-        }
-        Err(err) => CallToolResult::err_message(err.to_string()),
+    result: &T,
+    err_ctx: &'static str,
+) -> Option<String> {
+    let envelope = JsonRpcSuccessBorrowed {
+        jsonrpc: "2.0",
+        id: &id,
+        result,
     };
-    match serde_json::to_value(call_result) {
-        Ok(val) => JsonRpcResponse::success(id, val),
+    match serde_json::to_string(&envelope) {
+        Ok(line) => Some(line),
         Err(err) => JsonRpcResponse::error(
             id,
             error_codes::INTERNAL_ERROR,
-            "Failed to serialize tool result",
+            err_ctx,
             Some(Value::String(err.to_string())),
-        ),
+        )
+        .to_json_line(),
     }
 }
 
-pub(crate) fn resource_outcome_to_rpc_response(
+pub(crate) fn tool_outcome_to_json_line(
+    id: Value,
+    outcome: Result<CallToolResult, McpError>,
+) -> Option<String> {
+    let call_result = match outcome {
+        Ok(res) => res,
+        Err(McpError::InvalidParams(msg)) => {
+            return JsonRpcResponse::error(id, error_codes::INVALID_PARAMS, msg, None)
+                .to_json_line();
+        }
+        Err(McpError::RateLimited { retry_after_ms }) => {
+            return rate_limit_error_line(id, retry_after_ms);
+        }
+        Err(err) => CallToolResult::err_message(err.to_string()),
+    };
+    serialize_success_borrowed(id, &call_result, "Failed to serialize tool result")
+}
+
+pub(crate) fn resource_outcome_to_json_line(
     id: Value,
     outcome: Result<ReadResourceResult, McpError>,
-) -> JsonRpcResponse {
+) -> Option<String> {
     let res = match outcome {
         Ok(res) => res,
         Err(McpError::InvalidParams(msg)) => {
-            return JsonRpcResponse::error(id, error_codes::INVALID_PARAMS, msg, None);
+            return JsonRpcResponse::error(id, error_codes::INVALID_PARAMS, msg, None)
+                .to_json_line();
         }
         Err(McpError::ResourceNotFound(uri)) => {
             return JsonRpcResponse::error(
@@ -739,44 +792,38 @@ pub(crate) fn resource_outcome_to_rpc_response(
                 error_codes::RESOURCE_NOT_FOUND,
                 format!("Resource not found: {uri}"),
                 Some(json!({ "uri": uri })),
-            );
+            )
+            .to_json_line();
         }
         Err(McpError::RateLimited { retry_after_ms }) => {
-            return JsonRpcResponse::error(
-                id,
-                error_codes::RATE_LIMITED,
-                format!("Rate limit exceeded; retry after {retry_after_ms}ms"),
-                Some(json!({ "retry_after_ms": retry_after_ms })),
-            );
+            return rate_limit_error_line(id, retry_after_ms);
         }
         Err(err) => {
-            return JsonRpcResponse::error(id, error_codes::INTERNAL_ERROR, err.to_string(), None);
+            return JsonRpcResponse::error(id, error_codes::INTERNAL_ERROR, err.to_string(), None)
+                .to_json_line();
         }
     };
-    match serde_json::to_value(res) {
-        Ok(val) => JsonRpcResponse::success(id, val),
-        Err(err) => JsonRpcResponse::error(
-            id,
-            error_codes::INTERNAL_ERROR,
-            "Failed to serialize resource result",
-            Some(Value::String(err.to_string())),
-        ),
-    }
+    serialize_success_borrowed(id, &res, "Failed to serialize resource result")
+}
+
+pub(crate) fn parse_error_parsed_request(err: &serde_json::Error) -> ParsedRequest {
+    response_or_noop(JsonRpcResponse::error(
+        Value::Null,
+        error_codes::PARSE_ERROR,
+        "Parse error",
+        Some(Value::String(err.to_string())),
+    ))
 }
 
 pub(crate) fn parse_and_route(line: &str) -> ParsedRequest {
     let parsed: Value = match serde_json::from_str(line) {
         Ok(val) => val,
-        Err(err) => {
-            return response_or_noop(JsonRpcResponse::error(
-                Value::Null,
-                error_codes::PARSE_ERROR,
-                "Parse error",
-                Some(Value::String(err.to_string())),
-            ));
-        }
+        Err(err) => return parse_error_parsed_request(&err),
     };
+    route_parsed_value(parsed)
+}
 
+pub(crate) fn route_parsed_value(parsed: Value) -> ParsedRequest {
     let Some(obj) = parsed.as_object() else {
         return response_or_noop(JsonRpcResponse::error(
             Value::Null,
@@ -887,12 +934,27 @@ pub(crate) fn parse_and_route(line: &str) -> ParsedRequest {
             ))
         }
         "ping" => response_or_noop(JsonRpcResponse::success(id, json!({}))),
-        "tools/list" => response_or_noop(JsonRpcResponse::success(
-            id,
-            json!({
-                "tools": list_tools()
-            }),
-        )),
+        "tools/list" => {
+            static TOOLS_RESULT_JSON: OnceLock<String> = OnceLock::new();
+            let cached_result = TOOLS_RESULT_JSON.get_or_init(|| {
+                #[derive(Serialize)]
+                struct ToolsResult<'a> {
+                    tools: &'a [crate::protocol::ToolDefinition],
+                }
+                serde_json::to_string(&ToolsResult {
+                    tools: cached_tools(),
+                })
+                .unwrap_or_else(|_| "{\"tools\":[]}".to_string())
+            });
+            let id_json = serde_json::to_string(&id).unwrap_or_else(|_| "null".to_string());
+            let mut line = String::with_capacity(32 + id_json.len() + cached_result.len());
+            line.push_str("{\"jsonrpc\":\"2.0\",\"id\":");
+            line.push_str(&id_json);
+            line.push_str(",\"result\":");
+            line.push_str(cached_result);
+            line.push('}');
+            ParsedRequest::ImmediateResponse(line)
+        }
         "tools/call" => {
             let Some(params_obj) = params.and_then(Value::as_object) else {
                 return response_or_noop(JsonRpcResponse::error(

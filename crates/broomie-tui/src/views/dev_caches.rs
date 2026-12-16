@@ -16,8 +16,8 @@ use ratatui::widgets::{Block, BorderType, Borders, ListItem, Paragraph, Wrap};
 
 use crate::action::Action;
 use crate::app::{
-    AiModelListRow, AppState, DevEcosystem, DevInfraRow, DevSortBy, DevSubView, FocusPane,
-    GitHygieneRow, UiModelLabelExt, classify_dev_ecosystem,
+    AgentStorageAgeFilter, AiModelListRow, AppState, DevEcosystem, DevInfraRow, DevSortBy,
+    DevSubView, FocusPane, GitHygieneRow, UiModelLabelExt, classify_dev_ecosystem,
 };
 use crate::components::widgets::{
     FilterPillSpec, SortBarSpec, activity_badge, checkbox_span_with, compute_viewport_window,
@@ -144,7 +144,23 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 .as_ref()
                 .map(|rep| rep.total_bytes)
                 .unwrap_or(0);
-            if total > 0 {
+            let filtered_bytes: u64 = state
+                .filtered_agent_storage_entries()
+                .into_iter()
+                .fold(0u64, |acc, e| acc.saturating_add(e.size_bytes));
+            let is_filtered = state.agent_storage_age_filter != AgentStorageAgeFilter::All
+                || !state.search_input.value().trim().is_empty();
+            if is_filtered && total > 0 {
+                Some(Span::styled(
+                    format!(
+                        " [f]{} · {} / {} · [M]{mode_lbl} ",
+                        state.agent_storage_age_filter.pill_label(state.language),
+                        format_bytes_for(state.language, filtered_bytes),
+                        format_bytes_for(state.language, total)
+                    ),
+                    palette.pill_accent_style(),
+                ))
+            } else if total > 0 {
                 Some(Span::styled(
                     format!(
                         " {} · [M]{mode_lbl} ",
@@ -262,7 +278,7 @@ fn render_list_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let searching = state.search_active || !state.search_input.value().is_empty();
     let total_count = state.dev_total_count();
 
-    let (items_len, sel_count, sel_bytes, list_items, row_map, item_to_row) = {
+    let (items_len, sel_count, sel_bytes, max_size) = {
         let items = state.dev_items();
         let items_len = items.len();
         let mut sel_count = 0usize;
@@ -275,30 +291,11 @@ fn render_list_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 sel_bytes = sel_bytes.saturating_add(item.size_bytes);
             }
         }
-
-        let inner_w = area.width.saturating_sub(2) as usize;
-        let content_w = inner_w.saturating_sub(2);
-
-        let mut list_items = Vec::new();
-        let mut row_map: Vec<Option<usize>> = Vec::new();
-        let mut item_to_row: Vec<usize> = vec![0; items_len];
-
-        for (item_idx, item) in items.iter().enumerate() {
-            item_to_row[item_idx] = list_items.len();
-            row_map.push(Some(item_idx));
-            list_items.push(build_dev_row(item, max_size, content_w, state, &palette));
-        }
-
-        (
-            items_len,
-            sel_count,
-            sel_bytes,
-            list_items,
-            row_map,
-            item_to_row,
-        )
+        (items_len, sel_count, sel_bytes, max_size)
     };
-    state.dev_row_map = row_map;
+    let inner_w = area.width.saturating_sub(2) as usize;
+    let content_w = inner_w.saturating_sub(2);
+    state.dev_row_map = (0..items_len).map(Some).collect();
 
     let eco_filter_lbl = match state.dev_ecosystem_filter {
         Some(eco) => tr(state.language, eco.i18n_key()),
@@ -375,19 +372,20 @@ fn render_list_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     } else {
         state.list_body_area = list_area;
         let selected_idx = state.dev_selected.min(items_len - 1);
-        let visual_row = item_to_row.get(selected_idx).copied().unwrap_or(0);
-        let total_visual = list_items.len();
+        let visual_row = selected_idx;
         let (start, end) = compute_viewport_window(
             Some(visual_row),
             state.dev_list_state.offset(),
             list_area.height as usize,
-            total_visual,
+            items_len,
         );
-        let windowed_items: Vec<ListItem<'_>> = list_items
-            .into_iter()
-            .skip(start)
-            .take(end.saturating_sub(start))
-            .collect();
+        let windowed_items: Vec<ListItem<'_>> = {
+            let items = state.dev_items();
+            items[start..end]
+                .iter()
+                .map(|item| build_dev_row(item, max_size, content_w, state, &palette))
+                .collect()
+        };
         let mut list_state = std::mem::take(&mut state.dev_list_state);
         render_windowed_list(
             frame,
@@ -869,7 +867,12 @@ fn render_docker_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
     let searching = state.search_active || !state.search_input.value().is_empty();
     let total_count = state.docker_total_count();
 
-    let (items_len, sel_count, sel_bytes, list_items, row_map, item_to_row) = {
+    enum DockerVisualRow {
+        Header(DockerRiskTier),
+        Item(usize),
+    }
+
+    let (items_len, sel_count, sel_bytes, max_size, visual_rows, row_map, item_to_row) = {
         let items = state.docker_items();
         let items_len = items.len();
         let mut selected_owned: Vec<CleanItem> = items
@@ -885,11 +888,8 @@ fn render_docker_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
             .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
         let max_size = items.iter().map(|i| i.size_bytes).max().unwrap_or(1).max(1);
 
-        let inner_w = area.width.saturating_sub(2) as usize;
-        let content_w = inner_w.saturating_sub(2);
-
-        let mut list_items = Vec::new();
-        let mut row_map: Vec<Option<usize>> = Vec::new();
+        let mut visual_rows = Vec::with_capacity(items_len + 4);
+        let mut row_map: Vec<Option<usize>> = Vec::with_capacity(items_len + 4);
         let mut item_to_row: Vec<usize> = vec![0; items_len];
         let mut prev_tier: Option<DockerRiskTier> = None;
 
@@ -897,23 +897,26 @@ fn render_docker_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
             let tier = docker_risk_tier(item);
             if prev_tier != Some(tier) {
                 row_map.push(None);
-                list_items.push(docker_tier_header_line(tier, state, &palette));
+                visual_rows.push(DockerVisualRow::Header(tier));
                 prev_tier = Some(tier);
             }
-            item_to_row[item_idx] = list_items.len();
+            item_to_row[item_idx] = visual_rows.len();
             row_map.push(Some(item_idx));
-            list_items.push(build_docker_row(item, max_size, content_w, state, &palette));
+            visual_rows.push(DockerVisualRow::Item(item_idx));
         }
 
         (
             items_len,
             sel_count,
             sel_bytes,
-            list_items,
+            max_size,
+            visual_rows,
             row_map,
             item_to_row,
         )
     };
+    let inner_w = area.width.saturating_sub(2) as usize;
+    let content_w = inner_w.saturating_sub(2);
     state.docker_row_map = row_map;
 
     let rt_lbl = state
@@ -1036,18 +1039,27 @@ fn render_docker_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState)
         state.list_body_area = list_area;
         let selected_idx = state.docker_selected.min(items_len - 1);
         let visual_row = item_to_row.get(selected_idx).copied().unwrap_or(0);
-        let total_visual = list_items.len();
+        let total_visual = visual_rows.len();
         let (start, end) = compute_viewport_window(
             Some(visual_row),
             state.dev_docker_list_state.offset(),
             list_area.height as usize,
             total_visual,
         );
-        let windowed_items: Vec<ListItem<'_>> = list_items
-            .into_iter()
-            .skip(start)
-            .take(end.saturating_sub(start))
-            .collect();
+        let windowed_items: Vec<ListItem<'_>> = {
+            let items = state.docker_items();
+            visual_rows[start..end]
+                .iter()
+                .map(|row| match row {
+                    DockerVisualRow::Header(tier) => {
+                        docker_tier_header_line(*tier, state, &palette)
+                    }
+                    DockerVisualRow::Item(idx) => {
+                        build_docker_row(items[*idx], max_size, content_w, state, &palette)
+                    }
+                })
+                .collect()
+        };
         let mut list_state = std::mem::take(&mut state.dev_docker_list_state);
         render_windowed_list(
             frame,
@@ -1759,15 +1771,96 @@ fn format_agent_storage_kind(kind: AgentStorageKind, lang: Language) -> &'static
     }
 }
 
+fn render_agent_storage_filter_and_sort_strip(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &mut AppState,
+    palette: &ThemePalette,
+) {
+    let mut filter_specs: Vec<FilterPillSpec> = AgentStorageAgeFilter::PRESETS
+        .into_iter()
+        .map(|preset| FilterPillSpec {
+            label: preset.pill_label(state.language),
+            active: state.agent_storage_age_filter == preset,
+            action: Action::SetAgentStorageAgeFilter(preset),
+        })
+        .collect();
+    if let AgentStorageAgeFilter::Custom(days) = state.agent_storage_age_filter {
+        filter_specs.push(FilterPillSpec {
+            label: format!(">{days}d"),
+            active: true,
+            action: Action::SetAgentStorageAgeFilter(AgentStorageAgeFilter::Custom(days)),
+        });
+    }
+    let sort_spec = SortBarSpec {
+        cycle_key: "o",
+        sort_label: state
+            .agent_storage_sort_by
+            .label(state.language)
+            .to_string(),
+        desc: state.agent_storage_sort_desc,
+        cycle_action: Action::CycleDevSort,
+        toggle_dir_action: Action::ToggleDevSortDir,
+    };
+    let mut action_areas = std::mem::take(&mut state.view_action_areas);
+    render_filter_and_sort_strip(
+        frame,
+        area,
+        &filter_specs,
+        sort_spec,
+        state.language,
+        palette,
+        &mut action_areas,
+    );
+    state.view_action_areas = action_areas;
+}
+
 fn render_agent_storage_master(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let palette = state.palette();
-    let entries_len = state.filtered_agent_storage_entries().len();
+    let (entries_len, filtered_bytes, sel_filtered_count, sel_filtered_bytes) = {
+        let filtered = state.filtered_agent_storage_entries();
+        let len = filtered.len();
+        let bytes = filtered
+            .iter()
+            .fold(0u64, |acc, e| acc.saturating_add(e.size_bytes));
+        let mut sel_c = 0usize;
+        let mut sel_b = 0u64;
+        for e in &filtered {
+            if state.selected_agent_storage_ids.contains(&e.id) {
+                sel_c += 1;
+                sel_b = sel_b.saturating_add(e.size_bytes);
+            }
+        }
+        (len, bytes, sel_c, sel_b)
+    };
+    let total_entries = state.agent_storage.as_ref().map_or(0, |r| r.entries.len());
     let total_bytes = state.agent_storage.as_ref().map_or(0, |r| r.total_bytes);
-    let title = format!(
-        " {} ({entries_len}) · {} ",
-        tr(state.language, "agent_storage.title"),
-        format_bytes_for(state.language, total_bytes),
-    );
+    let is_filtered = state.agent_storage_age_filter != AgentStorageAgeFilter::All
+        || !state.search_input.value().trim().is_empty();
+    let sel_suffix = if sel_filtered_count > 0 {
+        format!(
+            " · {}: {sel_filtered_count} ({})",
+            tr(state.language, "hud.selected"),
+            format_bytes_for(state.language, sel_filtered_bytes)
+        )
+    } else {
+        String::new()
+    };
+    let title = if is_filtered {
+        format!(
+            " {} ({entries_len}/{total_entries}) · {} / {} · [{}]{sel_suffix} ",
+            tr(state.language, "agent_storage.title"),
+            format_bytes_for(state.language, filtered_bytes),
+            format_bytes_for(state.language, total_bytes),
+            state.agent_storage_age_filter.pill_label(state.language),
+        )
+    } else {
+        format!(
+            " {} ({entries_len}) · {}{sel_suffix} ",
+            tr(state.language, "agent_storage.title"),
+            format_bytes_for(state.language, total_bytes),
+        )
+    };
     let border_style = if state.focus_pane == FocusPane::Master {
         palette.focused_border_style()
     } else {
@@ -1793,7 +1886,7 @@ fn render_agent_storage_master(frame: &mut Frame<'_>, area: Rect, state: &mut Ap
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Min(1)])
             .split(inner);
-        render_dev_sort_only_strip(frame, chunks[0], state, &palette);
+        render_agent_storage_filter_and_sort_strip(frame, chunks[0], state, &palette);
         chunks[1]
     } else {
         inner
@@ -1814,8 +1907,13 @@ fn render_agent_storage_master(frame: &mut Frame<'_>, area: Rect, state: &mut Ap
     if !has_entries {
         state.list_body_area = Rect::default();
         state.dev_agent_storage_list_state.select(None);
+        let empty_key = if total_entries > 0 {
+            "agent_storage.filter_empty"
+        } else {
+            "agent_storage.empty"
+        };
         frame.render_widget(
-            Paragraph::new(tr(state.language, "agent_storage.empty"))
+            Paragraph::new(tr(state.language, empty_key))
                 .style(palette.muted_style())
                 .wrap(Wrap { trim: false }),
             body_area,
@@ -1928,8 +2026,13 @@ fn render_agent_storage_inspector(
         )
         .copied()
     else {
+        let empty_key = if report.entries.is_empty() {
+            "agent_storage.empty"
+        } else {
+            "agent_storage.filter_empty"
+        };
         frame.render_widget(
-            Paragraph::new(tr(state.language, "agent_storage.empty"))
+            Paragraph::new(tr(state.language, empty_key))
                 .style(palette.muted_style())
                 .wrap(Wrap { trim: false }),
             inner,

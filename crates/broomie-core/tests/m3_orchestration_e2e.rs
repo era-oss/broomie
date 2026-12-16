@@ -84,7 +84,7 @@ fn make_clean_item(id: &str, path: PathBuf, size_bytes: u64, risk: RiskLevel) ->
         allowed_root: None,
         size_bytes,
         file_count: 1,
-        category: CleanerCategory::DevProject,
+        category: CleanerCategory::System,
         risk,
         method: CleanMethod::FileDelete,
         selected_by_default: true,
@@ -435,6 +435,337 @@ async fn pre_mutation_guard_smart_default_rollback_fail_closed_and_audit_chain()
     .await
     .expect("NoSnapshot mode must bypass failed snapshot");
     assert!(!guarded_file.exists());
+}
+
+#[tokio::test]
+async fn smart_default_dev_project_clean_skips_auto_cow_vault_and_deletes_multi_thousand_file_target()
+ {
+    let tmp = tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let target_dir = home.join("workspace/demo_crate/target");
+    let deps_dir = target_dir.join("debug/deps");
+    fs::create_dir_all(&deps_dir).expect("mkdir target/debug/deps");
+
+    // Simulate a multi-thousand-file Rust `target/` directory.
+    let file_count = 2_500usize;
+    let mut total_bytes = 0u64;
+    for idx in 0..file_count {
+        let p = deps_dir.join(format!("crate_{idx:04}.rmeta"));
+        let data = b"rust-artifact";
+        fs::write(&p, data).expect("write artifact");
+        total_bytes += data.len() as u64;
+    }
+
+    let paths = StandardPaths::for_home(home.clone());
+    let cfg = BroomieConfig {
+        pre_mutation_policy: PreMutationSnapshotPolicy {
+            mode: PreMutationMode::SmartDefault,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let backend =
+        RealCoreBackend::with_context(PlatformProfile::detect(), paths.clone(), cfg, None)
+            .expect("real backend")
+            .with_pre_mutation_runner(Arc::new(FailingBtrfsRunner));
+
+    let mut dev_item = make_clean_item(
+        "dev-target",
+        target_dir.clone(),
+        total_bytes,
+        RiskLevel::Moderate,
+    );
+    dev_item.category = CleanerCategory::DevProject;
+    dev_item.file_count = file_count as u64;
+
+    let started = std::time::Instant::now();
+    let events = exec_all(
+        &backend,
+        CoreCommand::CleanItems {
+            items: vec![dev_item],
+            mode: DeletionMode::Permanent,
+            allow_active: true,
+        },
+    )
+    .await
+    .expect("SmartDefault DevProject permanent clean must succeed without Auto-CoW-Vault");
+    let elapsed = started.elapsed();
+
+    assert!(
+        matches!(events.last(), Some(CoreEvent::CleanCompleted(summary)) if summary.succeeded_count == 1),
+        "expected CleanCompleted with succeeded_count == 1, got {events:?}"
+    );
+    assert!(
+        !target_dir.exists(),
+        "simulated target/ directory must actually be removed from disk"
+    );
+    let vault_dir = paths.data_dir.join("pre_mutation_vault");
+    assert!(
+        !vault_dir.exists()
+            || fs::read_dir(&vault_dir)
+                .expect("read vault")
+                .next()
+                .is_none(),
+        "Auto-CoW-Vault must remain empty for SmartDefault DevProject/DevGlobal cleans"
+    );
+    assert!(
+        elapsed.as_secs() < 15,
+        "deleting 2,500-file target/ without Auto-CoW-Vault should finish promptly, took {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn smart_default_mixed_multi_root_and_cross_fs_regular_cleaner_deletes_all_items() {
+    let tmp = tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let sibling_cache = tmp.path().join("sibling_cache");
+    let home_caution_dir = home.join(".config/sample_app");
+    fs::create_dir_all(&sibling_cache).expect("mkdir sibling_cache");
+    fs::create_dir_all(&home_caution_dir).expect("mkdir home_caution_dir");
+
+    let home_caution = home_caution_dir.join("session.db");
+    let sibling_file = sibling_cache.join("cache_blob.bin");
+    fs::write(&home_caution, b"precious-user-caution-data").expect("write caution");
+    fs::write(&sibling_file, b"sibling-root-cache").expect("write sibling");
+
+    // When available on Linux, also include a file on a distinct filesystem/ephemeral temp root
+    // relative to a non-`/tmp` vault root if `CARGO_TARGET_DIR` / workspace dir differs from `/tmp`.
+    let paths = StandardPaths::for_home(home.clone());
+    let cfg = BroomieConfig {
+        pre_mutation_policy: PreMutationSnapshotPolicy {
+            mode: PreMutationMode::SmartDefault,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let backend =
+        RealCoreBackend::with_context(PlatformProfile::detect(), paths.clone(), cfg, None)
+            .expect("real backend")
+            .with_pre_mutation_runner(Arc::new(FailingBtrfsRunner));
+
+    let items = vec![
+        make_clean_item("sibling-1", sibling_file.clone(), 18, RiskLevel::Safe),
+        make_clean_item("caution-1", home_caution.clone(), 26, RiskLevel::Caution),
+    ];
+
+    let events = exec_all(
+        &backend,
+        CoreCommand::CleanItems {
+            items,
+            mode: DeletionMode::Permanent,
+            allow_active: true,
+        },
+    )
+    .await
+    .expect("mixed multi-root regular Cleaner batch must succeed instead of failing closed");
+
+    assert!(
+        matches!(events.last(), Some(CoreEvent::CleanCompleted(summary)) if summary.succeeded_count == 2),
+        "expected both items deleted, got {events:?}"
+    );
+    assert!(!sibling_file.exists(), "sibling root item must be deleted");
+    assert!(!home_caution.exists(), "home caution item must be deleted");
+}
+
+#[tokio::test]
+async fn smart_default_clean_with_real_cross_fs_tmp_and_home_root_succeeds() {
+    // Only exercises real cross-device `/tmp` + non-`/tmp` home when they sit on different mounts.
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let Some(target_parent) = manifest_dir.parent().and_then(Path::parent) else {
+        return;
+    };
+    let scratch_base = target_parent.join("target/tmp_cross_fs_test");
+    fs::create_dir_all(&scratch_base).expect("mkdir scratch_base");
+    let home_tmp = tempfile::tempdir_in(&scratch_base).expect("tempdir in workspace target");
+    let os_tmp = tempdir().expect("os tempdir");
+
+    let home = home_tmp.path().join("home");
+    let home_caution_dir = home.join(".cache/app");
+    fs::create_dir_all(&home_caution_dir).expect("mkdir home_caution_dir");
+
+    let tmp_junk = os_tmp.path().join("ephemeral_cleaner_item.tmp");
+    let home_caution = home_caution_dir.join("caution_state.bin");
+    fs::write(&tmp_junk, b"ephemeral-tmp-junk").expect("write tmp_junk");
+    fs::write(&home_caution, b"home-caution-state").expect("write home_caution");
+
+    let paths = StandardPaths::for_home(home.clone());
+    let cfg = BroomieConfig {
+        pre_mutation_policy: PreMutationSnapshotPolicy {
+            mode: PreMutationMode::SmartDefault,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let backend =
+        RealCoreBackend::with_context(PlatformProfile::detect(), paths.clone(), cfg, None)
+            .expect("real backend")
+            .with_pre_mutation_runner(Arc::new(FailingBtrfsRunner));
+
+    let items = vec![
+        make_clean_item("tmp-item", tmp_junk.clone(), 18, RiskLevel::Safe),
+        make_clean_item("home-caution", home_caution.clone(), 18, RiskLevel::Caution),
+    ];
+
+    let events = exec_all(
+        &backend,
+        CoreCommand::CleanItems {
+            items,
+            mode: DeletionMode::Permanent,
+            allow_active: true,
+        },
+    )
+    .await
+    .expect("mixed cross-FS /tmp + $HOME Cleaner batch must delete all items under SmartDefault");
+
+    assert!(
+        matches!(events.last(), Some(CoreEvent::CleanCompleted(summary)) if summary.succeeded_count == 2),
+        "expected both cross-FS items deleted, got {events:?}"
+    );
+    assert!(
+        !tmp_junk.exists(),
+        "/tmp item must be deleted by SafetyGuard"
+    );
+    assert!(
+        !home_caution.exists(),
+        "$HOME caution item must be deleted after Auto-CoW-Vault backup"
+    );
+}
+
+#[tokio::test]
+async fn prune_vault_expired_and_daemon_maintenance_prune_pre_mutation_vault_and_reconcile_registry()
+ {
+    struct FutureRunner(chrono::DateTime<Utc>);
+    impl PreMutationCommandRunner for FutureRunner {
+        fn detect_target_fs(&self, target_root: &Path) -> Result<DetectedTargetFs, RecoveryError> {
+            Ok(DetectedTargetFs {
+                fs_type: "btrfs".to_string(),
+                mount_point: target_root.to_path_buf(),
+                source: "/dev/loop99".to_string(),
+            })
+        }
+        fn run_command(
+            &self,
+            _program: &str,
+            _args: &[String],
+        ) -> Result<SnapshotCommandOutput, RecoveryError> {
+            Err(RecoveryError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "simulated native unavailable",
+            )))
+        }
+        fn create_windows_restore_point(&self, _desc: &str) -> Result<i64, RecoveryError> {
+            Err(RecoveryError::UnsupportedFilesystem("mock".into()))
+        }
+        fn now_utc(&self) -> chrono::DateTime<Utc> {
+            self.0
+        }
+    }
+
+    // 1. PruneVaultExpired works even when SQLite storage is None (0 recovery-vault items),
+    // sweeping orphaned pre_mutation_vault payloads and reconciling dead broomie_snapshots.json refs.
+    let tmp = tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let paths = StandardPaths::for_home(home.clone());
+    let vault_root = paths.data_dir.join("pre_mutation_vault");
+    fs::create_dir_all(&vault_root).expect("mkdir vault_root");
+    let orphan_payload = vault_root.join("vault-legacy-orphan_blob.bin");
+    fs::write(&orphan_payload, vec![0x5Au8; 128]).expect("write orphan payload");
+
+    let dead_ref = SnapshotRef {
+        provider: PreMutationSnapshotProvider::CowVault,
+        id: format!("vault:pmv-missing-1@{}", vault_root.display()),
+        created_at_ms: Utc::now().timestamp_millis() - 100_000,
+        label: "dead-batch".into(),
+        target_root: home.clone(),
+        rollback_supported: true,
+    };
+    broomie_core::recovery::vault::record_cow_vault_tracked_snapshot(
+        &paths.state_dir,
+        &dead_ref,
+        &vault_root,
+    )
+    .expect("seed dead snapshot ref");
+
+    let backend_no_db = RealCoreBackend::with_context(
+        PlatformProfile::detect(),
+        paths.clone(),
+        BroomieConfig::default(),
+        None,
+    )
+    .expect("backend without db")
+    .with_pre_mutation_runner(Arc::new(FutureRunner(
+        Utc::now() + chrono::Duration::hours(2),
+    )));
+
+    let events = exec_all(&backend_no_db, CoreCommand::PruneVaultExpired)
+        .await
+        .expect("PruneVaultExpired must succeed even without SQLite storage");
+    match events.last() {
+        Some(CoreEvent::VaultPruned(summary)) => {
+            assert!(
+                summary.removed_count >= 2,
+                "expected swept orphan + reconciled dead ref, got {summary:?}"
+            );
+            assert_eq!(summary.freed_bytes, 128);
+        }
+        other => panic!("expected CoreEvent::VaultPruned, got {other:?}"),
+    }
+    assert!(!orphan_payload.exists(), "legacy orphan must be removed");
+    let read_registry_ids = || -> Vec<String> {
+        let raw = fs::read_to_string(paths.state_dir.join("broomie_snapshots.json"))
+            .expect("read reconciled registry");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&raw).expect("parse reconciled registry json");
+        parsed["snapshots"]
+            .as_array()
+            .expect("snapshots array")
+            .iter()
+            .filter_map(|entry| entry["snapshot_ref"]["id"].as_str().map(str::to_string))
+            .collect()
+    };
+    let reg_ids = read_registry_ids();
+    assert!(
+        !reg_ids.contains(&dead_ref.id),
+        "dead CowVault ref must be pruned from broomie_snapshots.json: {reg_ids:?}"
+    );
+
+    // 2. Daemon maintenance (`run_db_maintenance_once`) automatically prunes stale pre-mutation
+    // vault artifacts and reconciles `broomie_snapshots.json` even when no clean runs.
+    let orphan_staging = vault_root.join(".staging-aborted-42_tmp.bin");
+    fs::write(&orphan_staging, vec![0xCCu8; 64]).expect("write stale staging");
+    broomie_core::recovery::vault::record_cow_vault_tracked_snapshot(
+        &paths.state_dir,
+        &dead_ref,
+        &vault_root,
+    )
+    .expect("re-seed dead ref");
+
+    let db = StorageDb::open(&paths.broomie_telemetry_db()).expect("open sqlite");
+    let daemon_backend = RealCoreBackend::with_context(
+        PlatformProfile::detect(),
+        paths.clone(),
+        BroomieConfig::default(),
+        Some(db),
+    )
+    .expect("daemon backend")
+    .with_pre_mutation_runner(Arc::new(FutureRunner(
+        Utc::now() + chrono::Duration::hours(2),
+    )));
+
+    let pruned = broomie_core::daemon::server::run_db_maintenance_once(&daemon_backend, 30)
+        .await
+        .expect("daemon maintenance succeeds");
+    assert!(
+        pruned >= 2,
+        "expected daemon maintenance to prune staging orphan + dead ref, got {pruned}"
+    );
+    assert!(!orphan_staging.exists(), "stale staging must be removed");
+    let reg_ids_after_daemon = read_registry_ids();
+    assert!(
+        !reg_ids_after_daemon.contains(&dead_ref.id),
+        "dead CowVault ref must be pruned after daemon maintenance: {reg_ids_after_daemon:?}"
+    );
 }
 
 #[test]

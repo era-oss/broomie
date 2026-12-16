@@ -94,13 +94,10 @@ const AUDIT_LOG_COLUMNS: &str = "id, session_id, timestamp_ms, cleaner_id, path,
 const AUDIT_LEDGER_COLUMNS: &str = "id, session_id, timestamp_ms, cleaner_id, path, size_bytes,
     deletion_mode, risk_level, outcome, error_msg, prev_hash, entry_hash, snapshot_ref";
 
-const INSERT_AUDIT_SQL: &str = "INSERT INTO audit_logs (
-            session_id, timestamp_ms, cleaner_id, path, size_bytes,
-            deletion_mode, risk_level, outcome, error_msg, snapshot_ref
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)";
-
-const UPDATE_AUDIT_HASH_SQL: &str =
-    "UPDATE audit_logs SET prev_hash = ?1, entry_hash = ?2 WHERE id = ?3";
+const INSERT_AUDIT_WITH_HASH_SQL: &str = "INSERT INTO audit_logs (
+            id, session_id, timestamp_ms, cleaner_id, path, size_bytes,
+            deletion_mode, risk_level, outcome, error_msg, prev_hash, entry_hash, snapshot_ref
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)";
 
 #[derive(Debug, Clone)]
 pub(crate) struct AuditChainState {
@@ -251,6 +248,7 @@ pub(crate) fn insert_audits_batch_with_snapshots(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
+    let max_existing_id = latest_row.as_ref().map_or(0, |(id, _)| *id);
 
     let mut prev_hash = match latest_row {
         None => {
@@ -288,27 +286,35 @@ pub(crate) fn insert_audits_batch_with_snapshots(
         }
     };
 
+    let seq_id: i64 = tx
+        .query_row(
+            "SELECT seq FROM sqlite_sequence WHERE name = 'audit_logs'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .or_else(|err| {
+            if is_missing_table_error(&err) {
+                Ok(None)
+            } else {
+                Err(err)
+            }
+        })?
+        .unwrap_or(0);
+    let mut last_id = seq_id
+        .max(max_existing_id)
+        .max(state.head_id)
+        .max(state.anchor_after_id);
+
     let mut ids = Vec::with_capacity(records.len());
-    let mut last_id = state.head_id;
     {
-        let mut insert_stmt = tx.prepare_cached(INSERT_AUDIT_SQL)?;
-        let mut update_stmt = tx.prepare_cached(UPDATE_AUDIT_HASH_SQL)?;
+        let mut insert_stmt = tx.prepare_cached(INSERT_AUDIT_WITH_HASH_SQL)?;
         for (record, snapshot_ref) in records {
+            let id = last_id.checked_add(1).ok_or_else(|| {
+                StorageError::DataCorruption("audit_logs row id overflow".to_string())
+            })?;
             let ts_ms = record.timestamp.timestamp_millis();
             let size_i64 = i64::try_from(record.size_bytes).unwrap_or(i64::MAX);
-            insert_stmt.execute(params![
-                record.session_id,
-                ts_ms,
-                record.cleaner_id,
-                record.path,
-                size_i64,
-                record.deletion_mode,
-                record.risk_level,
-                record.outcome,
-                record.error_msg,
-                *snapshot_ref,
-            ])?;
-            let id = tx.last_insert_rowid();
             let entry_hash = compute_audit_entry_hash(
                 &prev_hash,
                 id,
@@ -323,7 +329,21 @@ pub(crate) fn insert_audits_batch_with_snapshots(
                 record.error_msg.as_deref(),
                 *snapshot_ref,
             );
-            update_stmt.execute(params![prev_hash, entry_hash, id])?;
+            insert_stmt.execute(params![
+                id,
+                record.session_id,
+                ts_ms,
+                record.cleaner_id,
+                record.path,
+                size_i64,
+                record.deletion_mode,
+                record.risk_level,
+                record.outcome,
+                record.error_msg,
+                prev_hash,
+                entry_hash,
+                *snapshot_ref,
+            ])?;
             prev_hash = entry_hash;
             last_id = id;
             ids.push(id);

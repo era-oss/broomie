@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use broomie_core::analyzer::{BasketItem, DedupeAction, LargeOldFilter};
@@ -691,21 +692,7 @@ pub(super) fn try_dispatch_live(
     action: GuiAction,
 ) -> DispatchOutcome {
     match action {
-        GuiAction::SetDiskSubView(sv) => {
-            super::clean::maybe_refresh_trash_totals_bg(s);
-            if sv == DiskSubView::LargeOld {
-                let root = effective_disk_root(&s.gui, &s.home_dir);
-                if !s.tasks.slots.contains_key(&TaskSlot::LargeFiles)
-                    && (s.gui.disk_rescan_needed
-                        || s.gui.large_files_scanned_root.as_deref() != Some(root.as_path()))
-                {
-                    let min_mb = s.gui.large_min_size_mb;
-                    let min_age = s.gui.large_age_filter.min_age_days();
-                    let _ = spawn_large_old_scan(s, root, min_mb, min_age, 50, false);
-                    s.gui.active_slot_count = s.tasks.active_count();
-                }
-            }
-        }
+        GuiAction::SetDiskSubView(_) => {}
         GuiAction::ScanDiskRoot => {
             if spawn_disk_section_tasks(s, true) {
                 s.gui.status_message =
@@ -946,6 +933,7 @@ pub(super) fn try_dispatch_live(
             );
         }
         GuiAction::ScanMediaDuplicates => {
+            s.gui.media_thumbnails_failed.clear();
             let root = if s.gui.disk_root.as_os_str().is_empty() {
                 s.home_dir.clone()
             } else {
@@ -1197,29 +1185,54 @@ pub(super) fn try_dispatch_live(
             let cfg = s.gui.config.clone();
             s.spawn_command(TaskSlot::Mutation, CoreCommand::SaveConfig(cfg));
         }
-        GuiAction::LoadVisibleMediaThumbnails => {
-            if let Some(rep) = s.gui.media_duplicates.clone() {
+        GuiAction::LoadVisibleMediaThumbnails | GuiAction::RetryVisibleMediaThumbnails => {
+            let force_retry = matches!(action, GuiAction::RetryVisibleMediaThumbnails);
+            let visible_paths: Vec<PathBuf> = if let Some(rep) = &s.gui.media_duplicates {
                 let (_, _, m_start, m_end) = s.gui.list_page_window(
                     GuiListKind::DiskMediaDupes,
                     rep.groups.len(),
                     crate::state::GUI_LIST_PAGE_SIZE,
                 );
-                let mut cmds = Vec::new();
-                for grp in &rep.groups[m_start..m_end] {
-                    for item in &grp.items {
-                        if !s.gui.has_or_touch_media_thumbnail(&item.path)
-                            && s.gui.media_thumbnails_requested.insert(item.path.clone())
-                        {
-                            cmds.push(CoreCommand::LoadMediaThumbnail {
-                                path: item.path.clone(),
-                                max_dim: 160,
-                            });
-                        }
-                    }
+                rep.groups[m_start..m_end]
+                    .iter()
+                    .flat_map(|grp| grp.items.iter())
+                    .take(crate::state::MEDIA_THUMBNAIL_CACHE_CAP)
+                    .map(|item| item.path.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if force_retry {
+                for path in &visible_paths {
+                    s.gui.media_thumbnails_failed.remove(path);
                 }
-                if !cmds.is_empty() {
-                    s.spawn_commands(TaskSlot::MediaThumbnails, cmds);
+            }
+            let mut to_touch = Vec::new();
+            let mut requested_paths = Vec::new();
+            let mut seen_req = BTreeSet::new();
+            for path in visible_paths {
+                if s.gui.has_media_thumbnail(&path) {
+                    to_touch.push(path);
+                } else if !s.gui.media_thumbnails_failed.contains(&path)
+                    && !s.gui.media_thumbnails_requested.contains(&path)
+                    && seen_req.insert(path.clone())
+                {
+                    requested_paths.push(path);
                 }
+            }
+            for path in to_touch {
+                s.gui.has_or_touch_media_thumbnail(&path);
+            }
+            if !requested_paths.is_empty() {
+                let cmds: Vec<CoreCommand> = requested_paths
+                    .iter()
+                    .map(|path| CoreCommand::LoadMediaThumbnail {
+                        path: path.clone(),
+                        max_dim: 160,
+                    })
+                    .collect();
+                s.spawn_commands(TaskSlot::MediaThumbnails, cmds);
+                s.gui.media_thumbnails_requested.extend(requested_paths);
             }
         }
         GuiAction::FlushIrreversibleCountdownNow => {

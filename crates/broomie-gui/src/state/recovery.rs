@@ -1,6 +1,9 @@
 //! UI-framework-agnostic state model for the 4-tier Data Recovery & Disk Imaging view.
 
+use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeSet, HashMap};
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 
 use broomie_core::RecoverySessionSummary;
@@ -152,6 +155,47 @@ pub enum RecoveryInspectorTarget {
 pub type SmartTransitionAlert = (String, SmartHealthGrade, SmartHealthGrade, Vec<String>);
 
 /// Complete state for all 4 tiers of `broomie-recovery` in the GUI.
+type CandidateFilterKey = (
+    u64,
+    usize,
+    usize,
+    u64,
+    BTreeSet<MediaCategory>,
+    String,
+    Option<String>,
+    String,
+);
+
+#[derive(Debug, Default)]
+struct CandidateFilterCacheInner {
+    entry: Option<(CandidateFilterKey, Vec<usize>)>,
+    #[cfg(test)]
+    recompute_count: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct CandidateFilterCache {
+    inner: RefCell<CandidateFilterCacheInner>,
+}
+
+impl Clone for CandidateFilterCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl CandidateFilterCache {
+    pub fn invalidate(&self) {
+        let mut inner = self.inner.borrow_mut();
+        inner.entry = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recompute_count(&self) -> u64 {
+        self.inner.borrow().recompute_count
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RecoveryState {
     pub sub_tab: RecoverySubTab,
@@ -195,7 +239,9 @@ pub struct RecoveryState {
     pub scan_progress: Option<RecoveryScanProgress>,
     pub scan_summary: Option<RecoveryScanSummary>,
     pub candidates: Vec<RecoveryCandidate>,
+    pub candidates_version: u64,
     pub candidate_index: HashMap<u64, usize>,
+    pub cached_filtered_candidate_indices: CandidateFilterCache,
     pub virtual_tree: Vec<VirtualTreeNode>,
     pub selected_candidate_ids: BTreeSet<u64>,
     pub focused_candidate_id: Option<u64>,
@@ -337,7 +383,9 @@ impl Default for RecoveryState {
             scan_progress: None,
             scan_summary: None,
             candidates: Vec::new(),
+            candidates_version: 0,
             candidate_index: HashMap::new(),
+            cached_filtered_candidate_indices: CandidateFilterCache::default(),
             virtual_tree: Vec::new(),
             selected_candidate_ids: BTreeSet::new(),
             focused_candidate_id: None,
@@ -510,23 +558,51 @@ impl RecoveryState {
             .collect()
     }
 
-    /// Returns filtered Recovery candidates matching category, recoverability, and search text.
-    pub fn filtered_candidates(&self, global_search: &str) -> Vec<&RecoveryCandidate> {
+    fn candidate_filter_key(&self, global_search: &str) -> CandidateFilterKey {
+        let mut h = DefaultHasher::new();
+        if let Some(first) = self.candidates.first() {
+            first.id.hash(&mut h);
+            first.size_bytes.hash(&mut h);
+            first.original_name.hash(&mut h);
+        }
+        if let Some(last) = self.candidates.last() {
+            last.id.hash(&mut h);
+            last.size_bytes.hash(&mut h);
+            last.original_name.hash(&mut h);
+        }
+        (
+            self.candidates_version,
+            self.candidates.as_ptr() as usize,
+            self.candidates.len(),
+            h.finish(),
+            self.selected_categories.clone(),
+            self.candidate_search.clone(),
+            self.recoverability_filter.clone(),
+            global_search.to_string(),
+        )
+    }
+
+    fn compute_filtered_candidate_indices(&self, global_search: &str) -> Vec<usize> {
         let local_q = self.candidate_search.trim().to_ascii_lowercase();
         let global_q = global_search.trim().to_ascii_lowercase();
+        let has_text_query = !local_q.is_empty() || !global_q.is_empty();
         self.candidates
             .iter()
-            .filter(|c| {
+            .enumerate()
+            .filter_map(|(idx, c)| {
                 if !self.selected_categories.is_empty()
                     && !self.selected_categories.contains(&c.category)
                 {
-                    return false;
+                    return None;
                 }
                 if let Some(rf) = &self.recoverability_filter {
                     let key = recoverability_filter_key(c.recoverability);
                     if key != rf {
-                        return false;
+                        return None;
                     }
+                }
+                if !has_text_query {
+                    return Some(idx);
                 }
                 let name = c
                     .original_name
@@ -543,8 +619,50 @@ impl RecoveryState {
                     || name.contains(&global_q)
                     || vpath.contains(&global_q)
                     || kind.contains(&global_q);
-                matches_local && matches_global
+                (matches_local && matches_global).then_some(idx)
             })
+            .collect()
+    }
+
+    fn ensure_filtered_candidate_indices(&self, global_search: &str) -> Vec<usize> {
+        let key = self.candidate_filter_key(global_search);
+        {
+            let cache = self.cached_filtered_candidate_indices.inner.borrow();
+            if let Some((k, indices)) = &cache.entry
+                && *k == key
+            {
+                return indices.clone();
+            }
+        }
+        let indices = self.compute_filtered_candidate_indices(global_search);
+        let mut cache = self.cached_filtered_candidate_indices.inner.borrow_mut();
+        #[cfg(test)]
+        {
+            cache.recompute_count = cache.recompute_count.saturating_add(1);
+        }
+        cache.entry = Some((key, indices.clone()));
+        indices
+    }
+
+    /// Returns count of filtered Recovery candidates in `O(1)` when cache is warm.
+    pub fn filtered_candidates_len(&self, global_search: &str) -> usize {
+        let key = self.candidate_filter_key(global_search);
+        {
+            let cache = self.cached_filtered_candidate_indices.inner.borrow();
+            if let Some((k, indices)) = &cache.entry
+                && *k == key
+            {
+                return indices.len();
+            }
+        }
+        self.ensure_filtered_candidate_indices(global_search).len()
+    }
+
+    /// Returns filtered Recovery candidates matching category, recoverability, and search text.
+    pub fn filtered_candidates(&self, global_search: &str) -> Vec<&RecoveryCandidate> {
+        self.ensure_filtered_candidate_indices(global_search)
+            .into_iter()
+            .filter_map(|idx| self.candidates.get(idx))
             .collect()
     }
 
@@ -589,6 +707,8 @@ impl RecoveryState {
     pub fn clear_candidates(&mut self) {
         self.candidates.clear();
         self.candidate_index.clear();
+        self.candidates_version = self.candidates_version.wrapping_add(1);
+        self.cached_filtered_candidate_indices.invalidate();
     }
 
     /// Replaces all recovery candidates and rebuilds [`Self::candidate_index`] in `O(N)`.
@@ -599,10 +719,14 @@ impl RecoveryState {
         for (idx, candidate) in self.candidates.iter().enumerate() {
             self.candidate_index.insert(candidate.id, idx);
         }
+        self.candidates_version = self.candidates_version.wrapping_add(1);
+        self.cached_filtered_candidate_indices.invalidate();
     }
 
     /// Inserts or updates a single recovery candidate in `O(1)` amortized time.
     pub fn upsert_candidate(&mut self, candidate: RecoveryCandidate) {
+        self.candidates_version = self.candidates_version.wrapping_add(1);
+        self.cached_filtered_candidate_indices.invalidate();
         if let Some(&idx) = self.candidate_index.get(&candidate.id)
             && let Some(slot) = self.candidates.get_mut(idx)
         {
@@ -974,4 +1098,106 @@ pub fn format_sector_hex_dump(offset: u64, bytes: &[u8]) -> String {
         out.push_str("|\n");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use broomie_core::recovery::{
+        Extent, RecoveryCandidate, RecoveryTier, RecoveryTimestamps, ValidationLevel,
+    };
+
+    fn mk_candidate(
+        id: u64,
+        name: &str,
+        category: MediaCategory,
+        recoverability: Recoverability,
+    ) -> RecoveryCandidate {
+        RecoveryCandidate {
+            id,
+            tier: RecoveryTier::RawCarving,
+            kind: "png".to_string(),
+            category,
+            extension: "png".to_string(),
+            original_name: Some(name.to_string()),
+            virtual_path: Some(format!("/recovered/{name}")),
+            offset: id * 4096,
+            size_bytes: 4096,
+            extents: vec![Extent {
+                offset: id * 4096,
+                length: 4096,
+            }],
+            validation: ValidationLevel::Validated,
+            recoverability,
+            timestamps: RecoveryTimestamps {
+                modified: None,
+                created: None,
+                accessed: None,
+                mft_changed: None,
+            },
+            resident_data: None,
+        }
+    }
+
+    #[test]
+    fn filtered_candidates_cache_hits_and_invalidates_on_mutations() {
+        let mut rec = RecoveryState::default();
+        rec.set_candidates(vec![
+            mk_candidate(1, "Alpha.png", MediaCategory::Image, Recoverability::High),
+            mk_candidate(
+                2,
+                "Report.pdf",
+                MediaCategory::Document,
+                Recoverability::Overwritten,
+            ),
+        ]);
+
+        assert_eq!(rec.filtered_candidates("").len(), 2);
+        assert_eq!(rec.cached_filtered_candidate_indices.recompute_count(), 1);
+        assert_eq!(rec.filtered_candidates_len(""), 2);
+        assert_eq!(rec.filtered_candidates("").len(), 2);
+        assert_eq!(
+            rec.cached_filtered_candidate_indices.recompute_count(),
+            1,
+            "repeated filtered_candidates calls must hit index cache"
+        );
+
+        // Search filter change invalidates cache.
+        rec.candidate_search = "report".to_string();
+        let matched = rec.filtered_candidates("");
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].id, 2);
+        assert_eq!(rec.cached_filtered_candidate_indices.recompute_count(), 2);
+
+        // Global search change invalidates cache.
+        rec.candidate_search.clear();
+        assert_eq!(rec.filtered_candidates("alpha").len(), 1);
+        assert_eq!(rec.cached_filtered_candidate_indices.recompute_count(), 3);
+
+        // Category filter change invalidates cache.
+        rec.selected_categories.insert(MediaCategory::Image);
+        assert_eq!(rec.filtered_candidates("").len(), 1);
+        assert_eq!(rec.cached_filtered_candidate_indices.recompute_count(), 4);
+
+        // Upserting a new candidate invalidates cache.
+        rec.selected_categories.clear();
+        rec.upsert_candidate(mk_candidate(
+            3,
+            "Video.mp4",
+            MediaCategory::Video,
+            Recoverability::High,
+        ));
+        assert_eq!(rec.filtered_candidates("").len(), 3);
+        assert_eq!(rec.cached_filtered_candidate_indices.recompute_count(), 5);
+
+        // Direct Vec push (bypassing upsert_candidate) is still caught by slice signature.
+        rec.candidates.push(mk_candidate(
+            4,
+            "Direct.jpg",
+            MediaCategory::Image,
+            Recoverability::Unverified,
+        ));
+        assert_eq!(rec.filtered_candidates("").len(), 4);
+        assert_eq!(rec.cached_filtered_candidate_indices.recompute_count(), 6);
+    }
 }

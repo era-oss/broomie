@@ -152,10 +152,19 @@ fn find_large_old_dir_parallel(
             let Ok(entry) = entry_res else {
                 continue;
             };
-            let child_path = entry.path();
-            let Ok(meta) = entry.metadata() else {
+            let Ok(ft) = entry.file_type() else {
                 continue;
             };
+            if ft.is_symlink() {
+                continue;
+            }
+            let child_path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&child_path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || is_windows_reparse_point_metadata(&meta) {
+                continue;
+            }
             if meta.is_dir() {
                 if firmlink_policy.is_twin(&child_path)
                     || is_virtual_pseudo_fs_root(&child_path)

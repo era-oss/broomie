@@ -5,9 +5,10 @@
 //! and Trash directories, classifies removal/trash events into [`SentinelCandidate`]
 //! reports for the caller, and sends best-effort desktop notifications.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use broomie_platform::StandardPaths;
@@ -26,6 +27,7 @@ use crate::junk_radar::{OsTimerCommandRunner, TimerCommandRunner};
 
 const DEDUPE_COOLDOWN: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
+const MAX_QUEUED_FS_EVENTS: usize = 512;
 const NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(5);
 
 const SYSTEMD_SENTINEL_SERVICE: &str = "broomie-sentinel.service";
@@ -179,12 +181,16 @@ pub fn classify_sentinel_fs_event(
     }
 }
 
-fn split_path_components(path: &Path) -> Vec<String> {
-    path.to_string_lossy()
-        .split(['/', '\\'])
+fn split_path_components(raw: &str) -> Vec<&str> {
+    raw.split(['/', '\\'])
         .filter(|part| !part.is_empty() && *part != ".")
-        .map(ToString::to_string)
         .collect()
+}
+
+fn ends_with_ascii_ci(haystack: &str, suffix: &str) -> bool {
+    haystack.len() >= suffix.len()
+        && haystack.is_char_boundary(haystack.len() - suffix.len())
+        && haystack[haystack.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
 }
 
 fn is_noise_file_name(name: &str) -> bool {
@@ -197,11 +203,14 @@ fn is_noise_file_name(name: &str) -> bool {
     }
 
     if let Some((_, ext)) = name.rsplit_once('.') {
-        let ext_lower = ext.to_ascii_lowercase();
-        return matches!(
-            ext_lower.as_str(),
-            "tmp" | "swp" | "swo" | "part" | "crdownload" | "trashinfo" | "bak" | "lock"
-        );
+        return ext.eq_ignore_ascii_case("tmp")
+            || ext.eq_ignore_ascii_case("swp")
+            || ext.eq_ignore_ascii_case("swo")
+            || ext.eq_ignore_ascii_case("part")
+            || ext.eq_ignore_ascii_case("crdownload")
+            || ext.eq_ignore_ascii_case("trashinfo")
+            || ext.eq_ignore_ascii_case("bak")
+            || ext.eq_ignore_ascii_case("lock");
     }
 
     false
@@ -231,38 +240,36 @@ fn normalize_desktop_app_name(stem: &str) -> String {
     stem.to_string()
 }
 
-fn is_in_trash(ancestors: &[String]) -> bool {
-    ancestors.iter().any(|c| c == ".Trash")
+fn is_in_trash(ancestors: &[&str]) -> bool {
+    ancestors.contains(&".Trash")
         || ancestors
             .windows(2)
             .any(|w| w[0] == "Trash" && w[1] == "files")
 }
 
-fn is_in_applications_dir(ancestors: &[String]) -> bool {
-    ancestors.iter().any(|c| c == "applications")
+fn is_in_applications_dir(ancestors: &[&str]) -> bool {
+    ancestors.contains(&"applications")
 }
 
-fn is_in_start_menu_programs(ancestors: &[String]) -> bool {
+fn is_in_start_menu_programs(ancestors: &[&str]) -> bool {
     ancestors
         .windows(2)
         .any(|w| w[0].eq_ignore_ascii_case("Start Menu") && w[1].eq_ignore_ascii_case("Programs"))
 }
 
-fn is_in_local_programs(ancestors: &[String]) -> bool {
+fn is_in_local_programs(ancestors: &[&str]) -> bool {
     ancestors.len() >= 2
         && ancestors[ancestors.len() - 2].eq_ignore_ascii_case("Local")
         && ancestors[ancestors.len() - 1].eq_ignore_ascii_case("Programs")
 }
 
-fn is_in_macos_applications(ancestors: &[String]) -> bool {
-    ancestors.iter().any(|c| c == "Applications")
-        && !ancestors
-            .iter()
-            .any(|c| c.to_ascii_lowercase().ends_with(".app"))
+fn is_in_macos_applications(ancestors: &[&str]) -> bool {
+    ancestors.contains(&"Applications") && !ancestors.iter().any(|c| ends_with_ascii_ci(c, ".app"))
 }
 
 fn is_in_install_dir(path: &Path) -> bool {
-    let parts = split_path_components(path);
+    let lossy = path.to_string_lossy();
+    let parts = split_path_components(&lossy);
     if parts.len() < 2 {
         return false;
     }
@@ -274,31 +281,39 @@ fn is_in_install_dir(path: &Path) -> bool {
 }
 
 fn classify_trash_path(path: &Path) -> Option<SentinelCandidate> {
-    let parts = split_path_components(path);
+    let lossy = path.to_string_lossy();
+    let parts = split_path_components(&lossy);
     if parts.len() < 2 {
         return None;
     }
-    let file_name = parts.last()?;
+    let file_name = *parts.last()?;
     let ancestors = &parts[..parts.len() - 1];
 
     if !is_in_trash(ancestors)
         || is_noise_file_name(file_name)
-        || ancestors
-            .iter()
-            .any(|c| c.to_ascii_lowercase().ends_with(".app"))
+        || ancestors.iter().any(|c| ends_with_ascii_ci(c, ".app"))
     {
         return None;
     }
 
     let (stem, ext) = split_stem_and_ext(file_name);
-    let ext_lower = ext.map(str::to_ascii_lowercase);
-    let app_name = match ext_lower.as_deref() {
-        Some("app" | "lnk" | "appimage") => stem.to_string(),
-        Some("desktop") => normalize_desktop_app_name(stem),
-        _ if path.is_dir() && path.join("Contents").join("Info.plist").is_file() => {
+    let app_name = if let Some(ext) = ext {
+        if ext.eq_ignore_ascii_case("app")
+            || ext.eq_ignore_ascii_case("lnk")
+            || ext.eq_ignore_ascii_case("appimage")
+        {
+            stem.to_string()
+        } else if ext.eq_ignore_ascii_case("desktop") {
+            normalize_desktop_app_name(stem)
+        } else if path.is_dir() && path.join("Contents").join("Info.plist").is_file() {
             file_name.to_string()
+        } else {
+            return None;
         }
-        _ => return None,
+    } else if path.is_dir() && path.join("Contents").join("Info.plist").is_file() {
+        file_name.to_string()
+    } else {
+        return None;
     };
 
     Some(SentinelCandidate {
@@ -309,11 +324,12 @@ fn classify_trash_path(path: &Path) -> Option<SentinelCandidate> {
 }
 
 fn classify_removal_path(path: &Path, event_kind: &EventKind) -> Option<SentinelCandidate> {
-    let parts = split_path_components(path);
+    let lossy = path.to_string_lossy();
+    let parts = split_path_components(&lossy);
     if parts.len() < 2 {
         return None;
     }
-    let file_name = parts.last()?;
+    let file_name = *parts.last()?;
     let ancestors = &parts[..parts.len() - 1];
 
     if is_in_trash(ancestors) || is_noise_file_name(file_name) {
@@ -321,74 +337,77 @@ fn classify_removal_path(path: &Path, event_kind: &EventKind) -> Option<Sentinel
     }
 
     let (stem, ext) = split_stem_and_ext(file_name);
-    let ext_lower = ext.map(str::to_ascii_lowercase);
 
-    match ext_lower.as_deref() {
-        Some("app")
-            if !ancestors
-                .iter()
-                .any(|c| c.to_ascii_lowercase().ends_with(".app")) =>
+    if let Some(ext) = ext {
+        if ext.eq_ignore_ascii_case("app")
+            && !ancestors.iter().any(|c| ends_with_ascii_ci(c, ".app"))
         {
-            Some(SentinelCandidate {
+            return Some(SentinelCandidate {
                 app_name: stem.to_string(),
                 trigger_path: path.to_path_buf(),
                 trigger_kind: SentinelTriggerKind::AppRemoved,
-            })
+            });
         }
-        Some("desktop") if is_in_applications_dir(ancestors) => Some(SentinelCandidate {
-            app_name: normalize_desktop_app_name(stem),
-            trigger_path: path.to_path_buf(),
-            trigger_kind: SentinelTriggerKind::DesktopEntryRemoved,
-        }),
-        Some("lnk") if is_in_start_menu_programs(ancestors) => Some(SentinelCandidate {
-            app_name: stem.to_string(),
-            trigger_path: path.to_path_buf(),
-            trigger_kind: SentinelTriggerKind::DesktopEntryRemoved,
-        }),
-        _ if is_in_local_programs(ancestors)
-            && !matches!(event_kind, EventKind::Remove(RemoveKind::File))
-            && matches!(
-                event_kind,
-                EventKind::Remove(RemoveKind::Folder | RemoveKind::Any | RemoveKind::Other)
-                    | EventKind::Modify(ModifyKind::Name(
-                        RenameMode::From | RenameMode::Both | RenameMode::Any
-                    ))
-            )
-            && !matches!(
-                ext_lower.as_deref(),
-                Some(
-                    "exe"
-                        | "msi"
-                        | "dll"
-                        | "lnk"
-                        | "desktop"
-                        | "ini"
-                        | "log"
-                        | "txt"
-                        | "json"
-                        | "xml"
-                )
-            ) =>
-        {
-            Some(SentinelCandidate {
-                app_name: file_name.to_string(),
+        if ext.eq_ignore_ascii_case("desktop") && is_in_applications_dir(ancestors) {
+            return Some(SentinelCandidate {
+                app_name: normalize_desktop_app_name(stem),
                 trigger_path: path.to_path_buf(),
-                trigger_kind: SentinelTriggerKind::AppRemoved,
-            })
+                trigger_kind: SentinelTriggerKind::DesktopEntryRemoved,
+            });
         }
-        _ => None,
+        if ext.eq_ignore_ascii_case("lnk") && is_in_start_menu_programs(ancestors) {
+            return Some(SentinelCandidate {
+                app_name: stem.to_string(),
+                trigger_path: path.to_path_buf(),
+                trigger_kind: SentinelTriggerKind::DesktopEntryRemoved,
+            });
+        }
     }
+
+    let is_ignored_local_file = ext.is_some_and(|e| {
+        e.eq_ignore_ascii_case("exe")
+            || e.eq_ignore_ascii_case("msi")
+            || e.eq_ignore_ascii_case("dll")
+            || e.eq_ignore_ascii_case("lnk")
+            || e.eq_ignore_ascii_case("desktop")
+            || e.eq_ignore_ascii_case("ini")
+            || e.eq_ignore_ascii_case("log")
+            || e.eq_ignore_ascii_case("txt")
+            || e.eq_ignore_ascii_case("json")
+            || e.eq_ignore_ascii_case("xml")
+    });
+    if is_in_local_programs(ancestors)
+        && !matches!(event_kind, EventKind::Remove(RemoveKind::File))
+        && matches!(
+            event_kind,
+            EventKind::Remove(RemoveKind::Folder | RemoveKind::Any | RemoveKind::Other)
+                | EventKind::Modify(ModifyKind::Name(
+                    RenameMode::From | RenameMode::Both | RenameMode::Any
+                ))
+        )
+        && !is_ignored_local_file
+    {
+        return Some(SentinelCandidate {
+            app_name: file_name.to_string(),
+            trigger_path: path.to_path_buf(),
+            trigger_kind: SentinelTriggerKind::AppRemoved,
+        });
+    }
+
+    None
 }
 
 fn watch_mode_for_dir(dir: &Path) -> RecursiveMode {
-    let parts = split_path_components(dir);
-    let is_trash_root = parts.last().is_some_and(|c| c == ".Trash")
+    let lossy = dir.to_string_lossy();
+    let parts = split_path_components(&lossy);
+    let is_trash_root = parts.last().is_some_and(|&c| c == ".Trash")
         || parts
             .windows(2)
             .last()
             .is_some_and(|w| w[0] == "Trash" && w[1] == "files");
     let is_local_programs = is_in_local_programs(&parts);
-    if is_trash_root || is_local_programs {
+    let is_macos_apps_root = parts.last().is_some_and(|&c| c == "Applications");
+    if is_trash_root || is_local_programs || is_macos_apps_root {
         RecursiveMode::NonRecursive
     } else {
         RecursiveMode::Recursive
@@ -506,18 +525,49 @@ fn run_notification_command(
     }
 }
 
+struct SentinelEventQueue {
+    events: VecDeque<notify::Result<notify::Event>>,
+    cancelled: bool,
+}
+
+struct AbortJoinHandleGuard(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortJoinHandleGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 /// Runs the blocking Sentinel filesystem watcher loop until `cancel` is triggered.
 ///
-/// Watches each existing directory in `watch_paths` with [`RecursiveMode::NonRecursive`],
-/// deduplicates bursts for the same `(app_name.to_lowercase(), trigger_kind)` within a
-/// 10-second cooldown window, and invokes `on_candidate` for each unique candidate.
+/// Watches each existing directory in `watch_paths` with [`RecursiveMode::NonRecursive`]
+/// for Trash, `Local\Programs`, and macOS `Applications` roots, deduplicates bursts for the
+/// same `(app_name.to_lowercase(), trigger_kind)` within a 10-second cooldown window, and
+/// invokes `on_candidate` for each unique candidate.
 pub fn run_sentinel_watcher<F>(
     watch_paths: &[PathBuf],
     cancel: &CancellationToken,
+    on_candidate: F,
+) -> Result<(), MonitorError>
+where
+    F: FnMut(SentinelCandidate),
+{
+    run_sentinel_watcher_with_ready(watch_paths, cancel, || {}, on_candidate)
+}
+
+/// Variant of [`run_sentinel_watcher`] that invokes `on_ready` immediately after all OS
+/// directory watches have been registered and before waiting for filesystem events.
+pub fn run_sentinel_watcher_with_ready<F, R>(
+    watch_paths: &[PathBuf],
+    cancel: &CancellationToken,
+    on_ready: R,
     mut on_candidate: F,
 ) -> Result<(), MonitorError>
 where
     F: FnMut(SentinelCandidate),
+    R: FnOnce(),
 {
     if cancel.is_cancelled() {
         return Ok(());
@@ -531,9 +581,25 @@ where
         )));
     }
 
-    let (tx, rx) = std::sync::mpsc::channel();
+    let queue = Arc::new((
+        Mutex::new(SentinelEventQueue {
+            events: VecDeque::new(),
+            cancelled: false,
+        }),
+        Condvar::new(),
+    ));
+    let queue_tx = Arc::clone(&queue);
     let mut watcher = notify::recommended_watcher(move |res| {
-        drop(tx.send(res));
+        if let Ok(mut guard) = queue_tx.0.lock() {
+            if guard.cancelled {
+                return;
+            }
+            if guard.events.len() >= MAX_QUEUED_FS_EVENTS {
+                guard.events.pop_front();
+            }
+            guard.events.push_back(res);
+            queue_tx.1.notify_one();
+        }
     })?;
 
     let mut watched_count = 0usize;
@@ -553,6 +619,26 @@ where
         )));
     }
 
+    on_ready();
+
+    // Wake the condvar immediately when `cancel` fires if a Tokio runtime is available,
+    // avoiding 5 Hz idle polling in daemon/CLI deployments.
+    let mut has_async_cancel_bridge = false;
+    let _cancel_bridge = if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        has_async_cancel_bridge = true;
+        let cancel_clone = cancel.clone();
+        let queue_cancel = Arc::clone(&queue);
+        AbortJoinHandleGuard(Some(handle.spawn(async move {
+            cancel_clone.cancelled().await;
+            if let Ok(mut guard) = queue_cancel.0.lock() {
+                guard.cancelled = true;
+            }
+            queue_cancel.1.notify_all();
+        })))
+    } else {
+        AbortJoinHandleGuard(None)
+    };
+
     let mut last_seen: HashMap<(String, SentinelTriggerKind), Instant> = HashMap::new();
 
     loop {
@@ -560,8 +646,38 @@ where
             break;
         }
 
-        match rx.recv_timeout(POLL_INTERVAL) {
-            Ok(Ok(event)) => {
+        let next_event = {
+            let mut guard = match queue.0.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            while guard.events.is_empty() && !guard.cancelled && !cancel.is_cancelled() {
+                if has_async_cancel_bridge {
+                    guard = match queue.1.wait(guard) {
+                        Ok(g) => g,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                } else {
+                    let (g, _) = match queue.1.wait_timeout(guard, POLL_INTERVAL) {
+                        Ok(pair) => pair,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    guard = g;
+                    break;
+                }
+            }
+            if guard.cancelled || cancel.is_cancelled() {
+                break;
+            }
+            guard.events.pop_front()
+        };
+
+        let Some(event_res) = next_event else {
+            continue;
+        };
+
+        match event_res {
+            Ok(event) => {
                 if let Some(candidate) = classify_sentinel_fs_event(&event.kind, &event.paths) {
                     let key = (candidate.app_name.to_lowercase(), candidate.trigger_kind);
                     let now = Instant::now();
@@ -577,11 +693,9 @@ where
                     }
                 }
             }
-            Ok(Err(err)) => {
+            Err(err) => {
                 tracing::debug!(%err, "sentinel watcher received filesystem error event");
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 
@@ -1294,16 +1408,27 @@ mod tests {
         let received_clone = Arc::clone(&received);
         let watch_dirs = vec![apps_dir.clone()];
 
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let handle = std::thread::spawn(move || {
-            run_sentinel_watcher(&watch_dirs, &cancel_clone, |cand| {
-                if let Ok(mut guard) = received_clone.lock() {
-                    guard.push(cand);
-                }
-            })
+            run_sentinel_watcher_with_ready(
+                &watch_dirs,
+                &cancel_clone,
+                move || {
+                    if ready_tx.send(()).is_err() {
+                        // Receiver already dropped.
+                    }
+                },
+                |cand| {
+                    if let Ok(mut guard) = received_clone.lock() {
+                        guard.push(cand);
+                    }
+                },
+            )
         });
 
-        // Give inotify watcher a brief moment to register before mutating files.
-        std::thread::sleep(Duration::from_millis(120));
+        ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("watcher should register OS watch promptly");
 
         // Remove twice in rapid succession; dedupe must keep only 1 callback.
         std::fs::remove_file(&desktop_file).expect("remove desktop 1");
@@ -1548,10 +1673,15 @@ mod tests {
             .is_none()
         );
 
-        // Watch modes: Trash and Local\Programs are NonRecursive; install/launcher roots are Recursive.
+        // Watch modes: Trash, Local\Programs, and macOS Applications roots are NonRecursive;
+        // nested launcher roots (.desktop / Start Menu\Programs) are Recursive.
         assert_eq!(
             watch_mode_for_dir(Path::new("/Applications")),
-            RecursiveMode::Recursive
+            RecursiveMode::NonRecursive
+        );
+        assert_eq!(
+            watch_mode_for_dir(Path::new("/Users/alice/Applications")),
+            RecursiveMode::NonRecursive
         );
         assert_eq!(
             watch_mode_for_dir(Path::new("/Users/alice/.Trash")),

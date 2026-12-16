@@ -105,6 +105,7 @@ impl GuiState {
                 self.status_message =
                     tr_plural_fmt(lang, "gui_p.core.browser_domains", entries.len(), &[]);
                 self.browser_domains = entries;
+                self.bump_cleaner_data_version();
                 self.prune_domain_selection();
                 self.busy = false;
             }
@@ -198,6 +199,7 @@ impl GuiState {
                     ],
                 );
                 self.ai_models = Some(*inventory);
+                self.bump_cleaner_data_version();
                 self.reset_list_page(GuiListKind::DevAiDuplicates);
                 self.reset_list_page(GuiListKind::DevAiModels);
                 self.reset_list_page(GuiListKind::DevAiOrphans);
@@ -221,6 +223,7 @@ impl GuiState {
                     &[("bytes", &format_bytes_localized(lang, report.total_bytes))],
                 );
                 self.agent_storage = Some(*report);
+                self.bump_cleaner_data_version();
                 self.reset_list_page(GuiListKind::DevAgentStorage);
                 self.busy = false;
             }
@@ -267,6 +270,7 @@ impl GuiState {
                     ],
                 );
                 self.git_hygiene = Some(*report);
+                self.bump_cleaner_data_version();
                 self.reset_list_page(GuiListKind::DevGitWorktrees);
                 self.reset_list_page(GuiListKind::DevGitRepos);
                 self.busy = false;

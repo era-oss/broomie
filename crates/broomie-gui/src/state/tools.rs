@@ -345,8 +345,9 @@ impl GuiState {
                 AppSortBy::Name => {
                     let o = a
                         .name
-                        .to_ascii_lowercase()
-                        .cmp(&b.name.to_ascii_lowercase());
+                        .bytes()
+                        .map(|c| c.to_ascii_lowercase())
+                        .cmp(b.name.bytes().map(|c| c.to_ascii_lowercase()));
                     if desc { o.reverse() } else { o }
                 }
                 AppSortBy::Size => cmp_opt_ord(
@@ -366,8 +367,9 @@ impl GuiState {
             primary
                 .then_with(|| {
                     a.name
-                        .to_ascii_lowercase()
-                        .cmp(&b.name.to_ascii_lowercase())
+                        .bytes()
+                        .map(|c| c.to_ascii_lowercase())
+                        .cmp(b.name.bytes().map(|c| c.to_ascii_lowercase()))
                 })
                 .then_with(|| a.identifier.cmp(&b.identifier))
         });

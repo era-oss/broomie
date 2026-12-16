@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use broomie_core::analyzer::{
     AgeMatrixCell, BadExtensionEntry, BasketItem, BrokenFileEntry, DiskSizeBasis, DiskTreeNode,
@@ -17,6 +18,57 @@ use broomie_core::{DeletionMode, Language, UiMode, clean_item_from_hygiene_path}
 use crate::i18n::{tr, tr_fmt};
 
 use super::*;
+
+/// Structural fingerprint for Space Lens tree + scan extras invalidation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DiskTreeFingerprint {
+    version: u64,
+    has_tree: bool,
+    tree_root_bytes: u64,
+    tree_root_apparent: u64,
+    tree_file_count: u64,
+    tree_dir_count: u64,
+    tree_children_len: usize,
+    tree_children_ptr: usize,
+    extras_present: bool,
+    extras_alloc_flat_len: usize,
+    extras_alloc_flat_ptr: usize,
+    extras_app_flat_len: usize,
+    extras_app_flat_ptr: usize,
+    extras_ext_len: usize,
+    extras_age_len: usize,
+    extras_mime_len: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FlatAnalyticsCacheKey {
+    fingerprint: DiskTreeFingerprint,
+    basis: DiskSizeBasis,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FilteredFlatCacheKey {
+    fingerprint: DiskTreeFingerprint,
+    basis: DiskSizeBasis,
+    search_query: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SpaceLensAnalyticsCache {
+    flat_key: Option<FlatAnalyticsCacheKey>,
+    flat_files: Arc<Vec<FlatFileEntry>>,
+    extensions: Arc<Vec<ExtensionBreakdownEntry>>,
+    filtered_flat_key: Option<FilteredFlatCacheKey>,
+    filtered_flat_indices: Arc<Vec<usize>>,
+    age_mime_key: Option<FlatAnalyticsCacheKey>,
+    age_mime: Arc<(Vec<AgeMatrixCell>, Vec<MimeHistogramEntry>)>,
+    #[cfg(test)]
+    pub(crate) flat_rebuilds: u64,
+    #[cfg(test)]
+    pub(crate) filtered_rebuilds: u64,
+    #[cfg(test)]
+    pub(crate) age_mime_rebuilds: u64,
+}
 
 /// File category filter for `[4] Disk -> Large & Old Files`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -441,13 +493,143 @@ impl AppState {
         }
     }
 
+    /// Bumps [`Self::disk_tree_version`] and clears derived Space Lens analytics caches.
+    pub(in crate::app) fn bump_disk_tree_version(&mut self) {
+        self.disk_tree_version = self.disk_tree_version.wrapping_add(1);
+        *self.space_lens_cache.borrow_mut() = SpaceLensAnalyticsCache::default();
+    }
+
+    fn disk_tree_fingerprint(&self) -> DiskTreeFingerprint {
+        let (
+            has_tree,
+            tree_root_bytes,
+            tree_root_apparent,
+            tree_file_count,
+            tree_dir_count,
+            tree_children_len,
+            tree_children_ptr,
+        ) = match &self.disk_tree {
+            Some(tree) => (
+                true,
+                tree.size_bytes,
+                tree.apparent_bytes,
+                tree.file_count,
+                tree.dir_count,
+                tree.children.len(),
+                tree.children.as_ptr() as usize,
+            ),
+            None => (false, 0, 0, 0, 0, 0, 0),
+        };
+        let (
+            extras_present,
+            extras_alloc_flat_len,
+            extras_alloc_flat_ptr,
+            extras_app_flat_len,
+            extras_app_flat_ptr,
+            extras_ext_len,
+            extras_age_len,
+            extras_mime_len,
+        ) = match &self.disk_scan_extras {
+            Some(e) => (
+                true,
+                e.precompacted_allocated_flat.len(),
+                e.precompacted_allocated_flat.as_ptr() as usize,
+                e.precompacted_apparent_flat.len(),
+                e.precompacted_apparent_flat.as_ptr() as usize,
+                e.precompacted_extensions.len(),
+                e.precompacted_age_matrix.len(),
+                e.precompacted_mime_histogram.len(),
+            ),
+            None => (false, 0, 0, 0, 0, 0, 0, 0),
+        };
+        DiskTreeFingerprint {
+            version: self.disk_tree_version,
+            has_tree,
+            tree_root_bytes,
+            tree_root_apparent,
+            tree_file_count,
+            tree_dir_count,
+            tree_children_len,
+            tree_children_ptr,
+            extras_present,
+            extras_alloc_flat_len,
+            extras_alloc_flat_ptr,
+            extras_app_flat_len,
+            extras_app_flat_ptr,
+            extras_ext_len,
+            extras_age_len,
+            extras_mime_len,
+        }
+    }
+
+    fn ensure_flat_and_ext_cached(
+        &self,
+        cache: &mut SpaceLensAnalyticsCache,
+    ) -> DiskTreeFingerprint {
+        let fingerprint = self.disk_tree_fingerprint();
+        let key = FlatAnalyticsCacheKey {
+            fingerprint,
+            basis: self.disk_size_basis,
+        };
+        if cache.flat_key == Some(key) {
+            return fingerprint;
+        }
+        #[cfg(test)]
+        {
+            cache.flat_rebuilds = cache.flat_rebuilds.saturating_add(1);
+        }
+
+        let pre_flat = self.disk_scan_extras.as_ref().and_then(|extras| {
+            let pre = match self.disk_size_basis {
+                DiskSizeBasis::Allocated => &extras.precompacted_allocated_flat,
+                DiskSizeBasis::Apparent => &extras.precompacted_apparent_flat,
+            };
+            (!pre.is_empty()).then_some(pre)
+        });
+        let pre_ext = (self.disk_size_basis == DiskSizeBasis::Allocated)
+            .then_some(self.disk_scan_extras.as_ref())
+            .flatten()
+            .and_then(|extras| {
+                (!extras.precompacted_extensions.is_empty())
+                    .then_some(&extras.precompacted_extensions)
+            });
+
+        let (flat, ext) = if let (Some(pf), Some(pe)) = (pre_flat, pre_ext) {
+            (pf.clone(), pe.clone())
+        } else if let Some(tree) = &self.disk_tree {
+            let top_n = if pre_flat.is_some() { 0 } else { 500 };
+            let (computed_flat, computed_ext) =
+                build_flat_file_index(tree, self.disk_size_basis, top_n);
+            (
+                pre_flat.cloned().unwrap_or(computed_flat),
+                pre_ext.cloned().unwrap_or(computed_ext),
+            )
+        } else {
+            (
+                pre_flat.cloned().unwrap_or_default(),
+                pre_ext.cloned().unwrap_or_default(),
+            )
+        };
+
+        cache.flat_key = Some(key);
+        cache.flat_files = Arc::new(flat);
+        cache.extensions = Arc::new(ext);
+        // Flat files changed, so any prior filtered index slice is stale.
+        cache.filtered_flat_key = None;
+        fingerprint
+    }
+
     /// Splices a lazily scanned subdirectory [`DiskTreeNode`] into [`Self::disk_tree`] while
     /// preserving [`Self::disk_breadcrumb`].
     pub fn merge_disk_subtree(&mut self, subtree: &DiskTreeNode) -> bool {
         let Some(root) = self.disk_tree.as_mut() else {
             return false;
         };
-        merge_disk_subtree_recursive(root, subtree)
+        let merged = merge_disk_subtree_recursive(root, subtree);
+        if merged {
+            self.bump_disk_tree_version();
+        }
+        merged
     }
 
     pub fn filtered_disk_children(&self) -> Vec<&DiskTreeNode> {
@@ -509,80 +691,121 @@ impl AppState {
         flags
     }
 
+    /// Returns cached global top flat files for the active [`DiskSizeBasis`], preferring
+    /// pre-compacted scan extras when available.
+    pub fn cached_disk_flat_files(&self) -> Arc<Vec<FlatFileEntry>> {
+        let mut cache = self.space_lens_cache.borrow_mut();
+        self.ensure_flat_and_ext_cached(&mut cache);
+        Arc::clone(&cache.flat_files)
+    }
+
+    /// Returns cached `(flat_files, filtered_indices)` for the active [`DiskSizeBasis`] and
+    /// inline search query.
+    pub fn cached_filtered_flat_file_indices(&self) -> (Arc<Vec<FlatFileEntry>>, Arc<Vec<usize>>) {
+        let mut cache = self.space_lens_cache.borrow_mut();
+        let fingerprint = self.ensure_flat_and_ext_cached(&mut cache);
+        let key = FilteredFlatCacheKey {
+            fingerprint,
+            basis: self.disk_size_basis,
+            search_query: self.search_input.value().trim().to_ascii_lowercase(),
+        };
+        if cache.filtered_flat_key.as_ref() != Some(&key) {
+            #[cfg(test)]
+            {
+                cache.filtered_rebuilds = cache.filtered_rebuilds.saturating_add(1);
+            }
+            let indices: Vec<usize> = if key.search_query.is_empty() {
+                (0..cache.flat_files.len()).collect()
+            } else {
+                let needle = key.search_query.as_str();
+                cache
+                    .flat_files
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| {
+                        f.name.to_ascii_lowercase().contains(needle)
+                            || f.path
+                                .to_string_lossy()
+                                .to_ascii_lowercase()
+                                .contains(needle)
+                            || f.extension.to_ascii_lowercase().contains(needle)
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect()
+            };
+            cache.filtered_flat_indices = Arc::new(indices);
+            cache.filtered_flat_key = Some(key);
+        }
+        (
+            Arc::clone(&cache.flat_files),
+            Arc::clone(&cache.filtered_flat_indices),
+        )
+    }
+
+    /// Returns cached aggregated file extension breakdown for the active [`DiskSizeBasis`].
+    pub fn cached_disk_extension_breakdown(&self) -> Arc<Vec<ExtensionBreakdownEntry>> {
+        let mut cache = self.space_lens_cache.borrow_mut();
+        self.ensure_flat_and_ext_cached(&mut cache);
+        Arc::clone(&cache.extensions)
+    }
+
+    /// Returns cached `(age_matrix, mime_histogram)` for the active [`DiskSizeBasis`].
+    pub fn cached_disk_age_and_mime(&self) -> Arc<(Vec<AgeMatrixCell>, Vec<MimeHistogramEntry>)> {
+        let mut cache = self.space_lens_cache.borrow_mut();
+        let key = FlatAnalyticsCacheKey {
+            fingerprint: self.disk_tree_fingerprint(),
+            basis: self.disk_size_basis,
+        };
+        if cache.age_mime_key != Some(key) {
+            #[cfg(test)]
+            {
+                cache.age_mime_rebuilds = cache.age_mime_rebuilds.saturating_add(1);
+            }
+            let val = if self.disk_size_basis == DiskSizeBasis::Allocated
+                && let Some(extras) = &self.disk_scan_extras
+                && (!extras.precompacted_age_matrix.is_empty()
+                    || !extras.precompacted_mime_histogram.is_empty())
+            {
+                (
+                    extras.precompacted_age_matrix.clone(),
+                    extras.precompacted_mime_histogram.clone(),
+                )
+            } else if let Some(tree) = &self.disk_tree {
+                build_age_matrix_and_mime_histogram(tree, self.disk_size_basis)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            cache.age_mime = Arc::new(val);
+            cache.age_mime_key = Some(key);
+        }
+        Arc::clone(&cache.age_mime)
+    }
+
     /// Returns global top flat files for the active [`DiskSizeBasis`], preferring pre-compacted
     /// scan extras when available.
     pub fn disk_flat_files(&self) -> Vec<FlatFileEntry> {
-        if let Some(extras) = &self.disk_scan_extras {
-            let pre = match self.disk_size_basis {
-                DiskSizeBasis::Allocated => &extras.precompacted_allocated_flat,
-                DiskSizeBasis::Apparent => &extras.precompacted_apparent_flat,
-            };
-            if !pre.is_empty() {
-                return pre.clone();
-            }
-        }
-        let Some(tree) = &self.disk_tree else {
-            return Vec::new();
-        };
-        build_flat_file_index(tree, self.disk_size_basis, 500).0
+        self.cached_disk_flat_files().as_ref().clone()
     }
 
     /// Returns [`Self::disk_flat_files`] filtered by the active inline search query.
     pub fn filtered_flat_files(&self) -> Vec<FlatFileEntry> {
-        let files = self.disk_flat_files();
-        let needle = self.search_input.value().trim().to_ascii_lowercase();
-        if needle.is_empty() {
-            files
-        } else {
-            files
-                .into_iter()
-                .filter(|f| {
-                    f.name.to_ascii_lowercase().contains(&needle)
-                        || f.path
-                            .to_string_lossy()
-                            .to_ascii_lowercase()
-                            .contains(&needle)
-                        || f.extension.to_ascii_lowercase().contains(&needle)
-                })
-                .collect()
-        }
+        let (files, indices) = self.cached_filtered_flat_file_indices();
+        indices.iter().map(|&idx| files[idx].clone()).collect()
     }
 
     /// Returns aggregated file extension breakdown for the active [`DiskSizeBasis`].
     pub fn disk_extension_breakdown(&self) -> Vec<ExtensionBreakdownEntry> {
-        if self.disk_size_basis == DiskSizeBasis::Allocated
-            && let Some(extras) = &self.disk_scan_extras
-            && !extras.precompacted_extensions.is_empty()
-        {
-            return extras.precompacted_extensions.clone();
-        }
-        let Some(tree) = &self.disk_tree else {
-            return Vec::new();
-        };
-        build_flat_file_index(tree, self.disk_size_basis, 0).1
+        self.cached_disk_extension_breakdown().as_ref().clone()
     }
 
     /// Returns full-tree `(age_matrix, mime_histogram)` for the active [`DiskSizeBasis`].
     pub fn disk_age_and_mime(&self) -> (Vec<AgeMatrixCell>, Vec<MimeHistogramEntry>) {
-        if self.disk_size_basis == DiskSizeBasis::Allocated
-            && let Some(extras) = &self.disk_scan_extras
-            && (!extras.precompacted_age_matrix.is_empty()
-                || !extras.precompacted_mime_histogram.is_empty())
-        {
-            return (
-                extras.precompacted_age_matrix.clone(),
-                extras.precompacted_mime_histogram.clone(),
-            );
-        }
-        let Some(tree) = &self.disk_tree else {
-            return (Vec::new(), Vec::new());
-        };
-        build_age_matrix_and_mime_histogram(tree, self.disk_size_basis)
+        self.cached_disk_age_and_mime().as_ref().clone()
     }
 
     pub fn disk_tree_total_count(&self) -> usize {
         if self.disk_view_mode == SpaceLensViewMode::FlatFiles {
-            return self.disk_flat_files().len();
+            return self.cached_disk_flat_files().len();
         }
         self.current_disk_node()
             .map_or(0, |node| node.children.len())
@@ -593,7 +816,7 @@ impl AppState {
             return 0;
         }
         if self.disk_view_mode == SpaceLensViewMode::FlatFiles {
-            return self.filtered_flat_files().len();
+            return self.cached_filtered_flat_file_indices().1.len();
         }
         if self.disk_view_mode == SpaceLensViewMode::Tree && self.disk_bar_mode {
             let parent_row = usize::from(!self.disk_breadcrumb.is_empty());

@@ -28,8 +28,9 @@ use crate::error::McpError;
 use crate::protocol::{JsonRpcResponse, MCP_PROTOCOL_VERSION, error_codes};
 use crate::resources::read_resource;
 use crate::server::{
-    McpServerOptions, ParsedRequest, RequestIdKey, TokenBucketRateLimiter, parse_and_route,
-    rate_limit_error_line, resource_outcome_to_rpc_response, tool_outcome_to_rpc_response,
+    McpServerOptions, ParsedRequest, RequestIdKey, TokenBucketRateLimiter,
+    parse_error_parsed_request, rate_limit_error_line, resource_outcome_to_json_line,
+    route_parsed_value, tool_outcome_to_json_line,
 };
 use crate::tools::{McpProgressSink, call_tool_rpc_cancellable_with_options_and_progress};
 
@@ -667,28 +668,32 @@ async fn read_chunked_body(
 ) -> BodyReadOutcome {
     let mut decoded = Vec::new();
     let mut tmp = [0u8; 4096];
+    let mut cursor = 0usize;
     loop {
-        while !buf.windows(2).any(|w| w == b"\r\n") {
-            if buf.len() > MAX_HTTP_HEADER_BYTES {
+        let mut scan_from = 0usize;
+        let crlf_pos = loop {
+            let avail = &buf[cursor..];
+            if let Some(rel) = avail[scan_from..].windows(2).position(|w| w == b"\r\n") {
+                break scan_from + rel;
+            }
+            if avail.len() > MAX_HTTP_HEADER_BYTES {
                 return BodyReadOutcome::BadRequest("chunk header too large");
             }
+            scan_from = avail.len().saturating_sub(1);
             match tokio::time::timeout(CONNECTION_READ_TIMEOUT, stream.read(&mut tmp)).await {
                 Ok(Ok(0)) => return BodyReadOutcome::BadRequest("truncated chunked body"),
                 Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
                 Ok(Err(_)) | Err(_) => return BodyReadOutcome::IoError,
             }
-        }
-        let Some(crlf_pos) = buf.windows(2).position(|w| w == b"\r\n") else {
-            return BodyReadOutcome::BadRequest("missing chunk size CRLF");
         };
-        let Ok(size_line) = std::str::from_utf8(&buf[..crlf_pos]) else {
+        let Ok(size_line) = std::str::from_utf8(&buf[cursor..cursor + crlf_pos]) else {
             return BodyReadOutcome::BadRequest("invalid UTF-8 in chunk size");
         };
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
         let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else {
             return BodyReadOutcome::BadRequest("invalid hex chunk size");
         };
-        buf.drain(..crlf_pos + 2);
+        cursor += crlf_pos + 2;
         if chunk_len == 0 {
             return BodyReadOutcome::Bytes(decoded);
         }
@@ -696,19 +701,44 @@ async fn read_chunked_body(
             return BodyReadOutcome::TooLarge;
         }
         let needed = chunk_len + 2;
-        while buf.len() < needed {
+        while buf.len() - cursor < needed {
             match tokio::time::timeout(CONNECTION_READ_TIMEOUT, stream.read(&mut tmp)).await {
                 Ok(Ok(0)) => return BodyReadOutcome::BadRequest("truncated chunk payload"),
                 Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
                 Ok(Err(_)) | Err(_) => return BodyReadOutcome::IoError,
             }
         }
-        if &buf[chunk_len..chunk_len + 2] != b"\r\n" {
+        if &buf[cursor + chunk_len..cursor + needed] != b"\r\n" {
             return BodyReadOutcome::BadRequest("missing CRLF after chunk payload");
         }
-        decoded.extend_from_slice(&buf[..chunk_len]);
-        buf.drain(..needed);
+        decoded.extend_from_slice(&buf[cursor..cursor + chunk_len]);
+        cursor += needed;
+        if cursor == buf.len() {
+            buf.clear();
+            cursor = 0;
+        } else if cursor >= 4096 {
+            buf.copy_within(cursor.., 0);
+            buf.truncate(buf.len() - cursor);
+            cursor = 0;
+        }
     }
+}
+
+async fn write_sse_frame_with_timeout(
+    stream: &mut TcpStream,
+    bytes: &[u8],
+    flush: bool,
+    timeout: Duration,
+) -> bool {
+    tokio::time::timeout(timeout, async {
+        stream.write_all(bytes).await?;
+        if flush {
+            stream.flush().await?;
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    .is_ok_and(|res| res.is_ok())
 }
 
 async fn write_simple_response(
@@ -1066,8 +1096,13 @@ async fn handle_get_mcp(
             _ = shutdown.cancelled() => break,
             _ = session.cancel.cancelled() => break,
             _ = keepalive.tick() => {
-                if stream.write_all(b": keepalive\n\n").await.is_err()
-                    || stream.flush().await.is_err()
+                if !write_sse_frame_with_timeout(
+                    &mut stream,
+                    b": keepalive\n\n",
+                    true,
+                    CONNECTION_WRITE_TIMEOUT,
+                )
+                .await
                 {
                     break;
                 }
@@ -1076,8 +1111,13 @@ async fn handle_get_mcp(
                 match msg {
                     Ok(payload) => {
                         let frame = format!("event: message\ndata: {payload}\n\n");
-                        if stream.write_all(frame.as_bytes()).await.is_err()
-                            || stream.flush().await.is_err()
+                        if !write_sse_frame_with_timeout(
+                            &mut stream,
+                            frame.as_bytes(),
+                            true,
+                            CONNECTION_WRITE_TIMEOUT,
+                        )
+                        .await
                         {
                             break;
                         }
@@ -1173,9 +1213,10 @@ async fn handle_post_mcp(
         return;
     }
 
-    let parsed_json = serde_json::from_str::<Value>(&body_str).ok();
-    let is_initialize = parsed_json
+    let parsed_result = serde_json::from_str::<Value>(&body_str);
+    let is_initialize = parsed_result
         .as_ref()
+        .ok()
         .and_then(Value::as_object)
         .and_then(|obj| obj.get("method"))
         .and_then(Value::as_str)
@@ -1240,7 +1281,12 @@ async fn handle_post_mcp(
         "{MCP_SESSION_ID_HEADER}: {session_id}\r\n{MCP_PROTOCOL_VERSION_HEADER}: {MCP_PROTOCOL_VERSION}\r\n"
     );
 
-    match parse_and_route(&body_str) {
+    let parsed_request = match parsed_result {
+        Ok(val) => route_parsed_value(val),
+        Err(err) => parse_error_parsed_request(&err),
+    };
+
+    match parsed_request {
         ParsedRequest::ImmediateResponse(resp_line) => {
             if sse_requested && !json_accepted {
                 let sse_body = format!("event: message\ndata: {resp_line}\n\n");
@@ -1327,18 +1373,7 @@ async fn handle_post_mcp(
             }
 
             let inv_id = sessions.next_invocation_id();
-            let req_cancel = shutdown.child_token();
-            let sess_cancel = session.cancel.child_token();
             let combined_cancel = CancellationToken::new();
-            let c1 = combined_cancel.clone();
-            let c2 = combined_cancel.clone();
-            let watch_sess = tokio::spawn(async move {
-                tokio::select! {
-                    _ = req_cancel.cancelled() => c1.cancel(),
-                    _ = sess_cancel.cancelled() => c1.cancel(),
-                    _ = c2.cancelled() => {}
-                }
-            });
 
             if let Ok(mut guard) = session.in_flight.lock() {
                 guard
@@ -1356,10 +1391,16 @@ async fn handle_post_mcp(
                 let header = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n{session_headers}\r\n"
                 );
-                if stream.write_all(header.as_bytes()).await.is_err() {
+                if !write_sse_frame_with_timeout(
+                    &mut stream,
+                    header.as_bytes(),
+                    false,
+                    CONNECTION_WRITE_TIMEOUT,
+                )
+                .await
+                {
                     combined_cancel.cancel();
                     remove_session_in_flight(&session, &id_key, inv_id);
-                    watch_sess.abort();
                     return;
                 }
 
@@ -1377,15 +1418,31 @@ async fn handle_post_mcp(
                 let mut final_line = String::new();
                 while !tool_done {
                     tokio::select! {
+                        _ = shutdown.cancelled(), if !combined_cancel.is_cancelled() => {
+                            combined_cancel.cancel();
+                        }
+                        _ = session.cancel.cancelled(), if !combined_cancel.is_cancelled() => {
+                            combined_cancel.cancel();
+                        }
                         maybe_prog = prog_rx.recv() => {
                             if let Some(prog_line) = maybe_prog {
                                 let sse_evt = format!("event: message\ndata: {prog_line}\n\n");
-                                drop(stream.write_all(sse_evt.as_bytes()).await);
+                                if !write_sse_frame_with_timeout(
+                                    &mut stream,
+                                    sse_evt.as_bytes(),
+                                    true,
+                                    CONNECTION_WRITE_TIMEOUT,
+                                )
+                                .await
+                                {
+                                    combined_cancel.cancel();
+                                    remove_session_in_flight(&session, &id_key, inv_id);
+                                    return;
+                                }
                             }
                         }
                         outcome = &mut tool_fut => {
-                            final_line = tool_outcome_to_rpc_response(id.clone(), outcome)
-                                .to_json_line()
+                            final_line = tool_outcome_to_json_line(id.clone(), outcome)
                                 .unwrap_or_default();
                             tool_done = true;
                         }
@@ -1393,11 +1450,27 @@ async fn handle_post_mcp(
                 }
                 while let Ok(prog_line) = prog_rx.try_recv() {
                     let sse_evt = format!("event: message\ndata: {prog_line}\n\n");
-                    drop(stream.write_all(sse_evt.as_bytes()).await);
+                    if !write_sse_frame_with_timeout(
+                        &mut stream,
+                        sse_evt.as_bytes(),
+                        false,
+                        CONNECTION_WRITE_TIMEOUT,
+                    )
+                    .await
+                    {
+                        combined_cancel.cancel();
+                        remove_session_in_flight(&session, &id_key, inv_id);
+                        return;
+                    }
                 }
                 let final_evt = format!("event: message\ndata: {final_line}\n\n");
-                drop(stream.write_all(final_evt.as_bytes()).await);
-                drop(stream.flush().await);
+                let _ = write_sse_frame_with_timeout(
+                    &mut stream,
+                    final_evt.as_bytes(),
+                    true,
+                    CONNECTION_WRITE_TIMEOUT,
+                )
+                .await;
             } else {
                 let sse_tx = session.sse_tx.clone();
                 let fwd = tokio::spawn(async move {
@@ -1405,19 +1478,27 @@ async fn handle_post_mcp(
                         drop(sse_tx.send(prog_line));
                     }
                 });
-                let outcome = Box::pin(call_tool_rpc_cancellable_with_options_and_progress(
+                let mut tool_fut = Box::pin(call_tool_rpc_cancellable_with_options_and_progress(
                     &name,
                     arguments,
                     &backend,
                     combined_cancel.clone(),
                     &exec_opts,
                     progress,
-                ))
-                .await;
+                ));
+                let outcome = tokio::select! {
+                    outcome = &mut tool_fut => outcome,
+                    _ = shutdown.cancelled() => {
+                        combined_cancel.cancel();
+                        tool_fut.await
+                    }
+                    _ = session.cancel.cancelled() => {
+                        combined_cancel.cancel();
+                        tool_fut.await
+                    }
+                };
                 fwd.abort();
-                let resp_line = tool_outcome_to_rpc_response(id, outcome)
-                    .to_json_line()
-                    .unwrap_or_default();
+                let resp_line = tool_outcome_to_json_line(id, outcome).unwrap_or_default();
                 drop(
                     write_simple_response(
                         &mut stream,
@@ -1431,7 +1512,6 @@ async fn handle_post_mcp(
             }
 
             combined_cancel.cancel();
-            watch_sess.abort();
             remove_session_in_flight(&session, &id_key, inv_id);
         }
         ParsedRequest::ResourceRead { id, id_key, uri } => {
@@ -1456,18 +1536,7 @@ async fn handle_post_mcp(
             }
 
             let inv_id = sessions.next_invocation_id();
-            let req_cancel = shutdown.child_token();
-            let sess_cancel = session.cancel.child_token();
             let combined_cancel = CancellationToken::new();
-            let c1 = combined_cancel.clone();
-            let c2 = combined_cancel.clone();
-            let watch_sess = tokio::spawn(async move {
-                tokio::select! {
-                    _ = req_cancel.cancelled() => c1.cancel(),
-                    _ = sess_cancel.cancelled() => c1.cancel(),
-                    _ = c2.cancelled() => {}
-                }
-            });
 
             if let Ok(mut guard) = session.in_flight.lock() {
                 guard
@@ -1476,20 +1545,27 @@ async fn handle_post_mcp(
                     .push((inv_id, combined_cancel.clone()));
             }
 
-            let outcome = Box::pin(read_resource(
+            let mut res_fut = Box::pin(read_resource(
                 &uri,
                 &backend,
                 combined_cancel.clone(),
                 &config.server_options.execution,
-            ))
-            .await;
+            ));
+            let outcome = tokio::select! {
+                outcome = &mut res_fut => outcome,
+                _ = shutdown.cancelled() => {
+                    combined_cancel.cancel();
+                    res_fut.await
+                }
+                _ = session.cancel.cancelled() => {
+                    combined_cancel.cancel();
+                    res_fut.await
+                }
+            };
             combined_cancel.cancel();
-            watch_sess.abort();
             remove_session_in_flight(&session, &id_key, inv_id);
 
-            let resp_line = resource_outcome_to_rpc_response(id, outcome)
-                .to_json_line()
-                .unwrap_or_default();
+            let resp_line = resource_outcome_to_json_line(id, outcome).unwrap_or_default();
             if sse_requested && !json_accepted {
                 let sse_body = format!("event: message\ndata: {resp_line}\n\n");
                 drop(
@@ -1579,5 +1655,80 @@ mod tests {
         assert!(!newest_state.cancel.is_cancelled());
         assert!(!fresh_state.cancel.is_cancelled());
         assert_eq!(store.sessions.lock().expect("sessions mutex").len(), 3);
+    }
+
+    #[tokio::test]
+    async fn sse_write_times_out_when_peer_stalls() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let peer_fut = TcpStream::connect(addr);
+        let accept_fut = listener.accept();
+        let (peer_res, accept_res) = tokio::join!(peer_fut, accept_fut);
+        let _peer = peer_res.expect("peer connect");
+        let (mut server_stream, _) = accept_res.expect("accept");
+
+        // Fill kernel send buffer until a write would block, then verify timeout trips cleanly.
+        let chunk = vec![b'x'; 64 * 1024];
+        let mut timed_out = false;
+        for _ in 0..256 {
+            if !super::write_sse_frame_with_timeout(
+                &mut server_stream,
+                &chunk,
+                true,
+                Duration::from_millis(25),
+            )
+            .await
+            {
+                timed_out = true;
+                break;
+            }
+        }
+        assert!(timed_out, "stalled peer should trigger SSE write timeout");
+        drop(server_stream.shutdown().await);
+    }
+
+    #[tokio::test]
+    async fn read_chunked_body_decodes_many_small_chunks() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let (client_res, accept_res) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let mut client = client_res.expect("connect");
+        let (mut server, _) = accept_res.expect("accept");
+
+        let mut expected = Vec::new();
+        let mut encoded = Vec::new();
+        for i in 0..600u32 {
+            let piece = format!("chunk-{i:04}-payload;");
+            encoded.extend_from_slice(format!("{:x}\r\n", piece.len()).as_bytes());
+            encoded.extend_from_slice(piece.as_bytes());
+            encoded.extend_from_slice(b"\r\n");
+            expected.extend_from_slice(piece.as_bytes());
+        }
+        encoded.extend_from_slice(b"0\r\n\r\n");
+
+        let writer = tokio::spawn(async move {
+            client.write_all(&encoded).await.expect("write chunks");
+            client.shutdown().await.expect("shutdown");
+        });
+
+        match super::read_chunked_body(&mut server, Vec::new(), 1024 * 1024).await {
+            super::BodyReadOutcome::Bytes(bytes) => assert_eq!(bytes, expected),
+            other => panic!(
+                "expected decoded bytes, got {}",
+                match other {
+                    super::BodyReadOutcome::TooLarge => "TooLarge",
+                    super::BodyReadOutcome::BadRequest(msg) => msg,
+                    super::BodyReadOutcome::IoError => "IoError",
+                    super::BodyReadOutcome::Bytes(_) => unreachable!(),
+                }
+            ),
+        }
+        writer.await.expect("writer join");
     }
 }

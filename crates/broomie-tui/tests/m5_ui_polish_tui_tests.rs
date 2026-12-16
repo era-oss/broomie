@@ -103,8 +103,8 @@ async fn tui_x_shortcut_exports_svg_on_dashboard_monitor_and_space_lens_and_keep
         state.apply_event(ev);
     }
 
-    state.cpu_history = vec![18, 22, 25];
-    state.mem_history = vec![48, 50, 51];
+    state.cpu_history = std::collections::VecDeque::from([18, 22, 25]);
+    state.mem_history = std::collections::VecDeque::from([48, 50, 51]);
     state.disk_tree = Some(DiskTreeNode {
         name: "home".to_string(),
         path: PathBuf::from("/home/mock-user"),

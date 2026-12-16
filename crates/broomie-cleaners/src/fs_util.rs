@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 pub use broomie_platform::is_container_or_vm_storage_path;
 use broomie_platform::{
@@ -707,14 +707,17 @@ pub(crate) fn expand_glob_path_with_cancel_and_cache(
                             continue;
                         };
                         for entry in entries.flatten() {
-                            let entry_path = entry.path();
-                            if !std::fs::symlink_metadata(&entry_path)
-                                .is_ok_and(|m| !is_symlink_or_reparse_point(&m))
-                            {
+                            let name = entry.file_name();
+                            if !matcher.is_match(name.to_string_lossy().as_ref()) {
                                 continue;
                             }
-                            let name = entry.file_name();
-                            if matcher.is_match(name.to_string_lossy().as_ref()) {
+                            if entry.file_type().is_ok_and(|ft| ft.is_symlink()) {
+                                continue;
+                            }
+                            let entry_path = entry.path();
+                            if std::fs::symlink_metadata(&entry_path)
+                                .is_ok_and(|m| !is_symlink_or_reparse_point(&m))
+                            {
                                 next_roots.push(entry_path);
                             }
                         }
@@ -773,8 +776,12 @@ fn expand_recursive_glob(
 
     let raw_text = expanded.to_string_lossy();
     let stripped_text = strip_windows_verbatim_prefix(&raw_text);
-    let normalized = stripped_text.replace('\\', "/");
-    let matcher = Glob::new(&normalized)?.compile_matcher();
+    let normalized: Cow<'_, str> = if stripped_text.contains('\\') {
+        Cow::Owned(stripped_text.replace('\\', "/"))
+    } else {
+        stripped_text
+    };
+    let matcher = Glob::new(normalized.as_ref())?.compile_matcher();
     let results = run_walk_with_serial_fallback(&prefix, |walker| {
         let mut results = BTreeSet::new();
 
@@ -814,17 +821,23 @@ fn expand_recursive_glob(
                 continue;
             }
             let p = entry.path();
+            let p_lossy = p.to_string_lossy();
+            let stripped = strip_windows_verbatim_prefix(&p_lossy);
+            let p_norm: Cow<'_, str> = if stripped.contains('\\') {
+                Cow::Owned(stripped.replace('\\', "/"))
+            } else {
+                stripped
+            };
+            if !matcher.is_match(p_norm.as_ref()) {
+                continue;
+            }
             if entry
                 .metadata()
                 .is_ok_and(|m| is_symlink_or_reparse_point(&m))
             {
                 continue;
             }
-            let p_lossy = p.to_string_lossy();
-            let p_norm = strip_windows_verbatim_prefix(&p_lossy).replace('\\', "/");
-            if matcher.is_match(p_norm.as_str()) {
-                results.insert(p);
-            }
+            results.insert(p);
         }
 
         Ok(results)
@@ -878,58 +891,97 @@ pub(crate) enum ProtectedTargetException {
     DevinCliOldVersion,
 }
 
-fn normalized_lower_segments(path: &Path) -> Vec<String> {
-    path.to_string_lossy()
-        .replace('\\', "/")
-        .to_ascii_lowercase()
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect()
+fn with_path_segments<R>(path: &Path, f: impl FnOnce(&mut dyn Iterator<Item = &str>) -> R) -> R {
+    if let Some(raw) = path.to_str() {
+        let mut iter = raw.split(['/', '\\']).filter(|s| !s.is_empty());
+        f(&mut iter)
+    } else {
+        let lossy = path.to_string_lossy();
+        let mut iter = lossy.split(['/', '\\']).filter(|s| !s.is_empty());
+        f(&mut iter)
+    }
 }
 
-pub(crate) fn is_claude_stale_transcript_path(path: &Path) -> bool {
-    let segs = normalized_lower_segments(path);
-    let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
-    seg_refs
-        .windows(4)
-        .any(|w| w[0] == ".claude" && w[1] == "projects" && !w[2].is_empty())
-        && seg_refs.last().is_some_and(|s| s.ends_with(".jsonl"))
+fn ends_with_ignore_ascii_case(s: &str, suffix_lower: &str) -> bool {
+    let sb = s.as_bytes();
+    let nb = suffix_lower.as_bytes();
+    sb.len() >= nb.len() && sb[sb.len() - nb.len()..].eq_ignore_ascii_case(nb)
+}
+
+fn starts_with_ignore_ascii_case(s: &str, prefix_lower: &str) -> bool {
+    s.get(..prefix_lower.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(prefix_lower))
+}
+
+fn contains_ignore_ascii_case(s: &str, needle_lower: &str) -> bool {
+    let hb = s.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
 }
 
 pub(crate) fn is_claude_unreferenced_plugin_cache_path(path: &Path) -> bool {
-    let segs = normalized_lower_segments(path);
-    let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
-    // Must strictly be a descendant inside `.claude/plugins/cache/<entry>` (not `cache` itself)
-    seg_refs
-        .windows(4)
-        .any(|w| w[0] == ".claude" && w[1] == "plugins" && w[2] == "cache" && !w[3].is_empty())
+    with_path_segments(path, |segs| {
+        let mut prev2 = "";
+        let mut prev1 = "";
+        let mut cur = "";
+        for (len, seg) in segs.enumerate() {
+            if len >= 3
+                && prev2.eq_ignore_ascii_case(".claude")
+                && prev1.eq_ignore_ascii_case("plugins")
+                && cur.eq_ignore_ascii_case("cache")
+                && !seg.is_empty()
+            {
+                return true;
+            }
+            prev2 = prev1;
+            prev1 = cur;
+            cur = seg;
+        }
+        false
+    })
 }
 
 pub(crate) fn is_antigravity_cli_scratch_path(path: &Path) -> bool {
-    let segs = normalized_lower_segments(path);
-    let len = segs.len();
-    // Must strictly end with `.gemini/antigravity-cli/brain/<conv_id>/scratch`.
-    len >= 5
-        && segs[len - 5] == ".gemini"
-        && segs[len - 4] == "antigravity-cli"
-        && segs[len - 3] == "brain"
-        && !segs[len - 2].is_empty()
-        && segs[len - 1] == "scratch"
+    with_path_segments(path, |segs| {
+        let mut w = [""; 5];
+        let mut len = 0usize;
+        for seg in segs {
+            w.copy_within(1.., 0);
+            w[4] = seg;
+            len += 1;
+        }
+        // Must strictly end with `.gemini/antigravity-cli/brain/<conv_id>/scratch`.
+        len >= 5
+            && w[0].eq_ignore_ascii_case(".gemini")
+            && w[1].eq_ignore_ascii_case("antigravity-cli")
+            && w[2].eq_ignore_ascii_case("brain")
+            && !w[3].is_empty()
+            && w[4].eq_ignore_ascii_case("scratch")
+    })
 }
 
 pub(crate) fn is_devin_cli_old_version_path(path: &Path) -> bool {
-    let segs = normalized_lower_segments(path);
-    let len = segs.len();
-    // Must strictly end with `devin/cli/_versions/<version_dir>` (never `sessions.db`).
-    len >= 4
-        && segs[len - 4] == "devin"
-        && segs[len - 3] == "cli"
-        && segs[len - 2] == "_versions"
-        && !segs[len - 1].is_empty()
-        && segs[len - 1] != "current"
-        && !segs[len - 1].starts_with('_')
-        && !segs[len - 1].starts_with('.')
+    with_path_segments(path, |segs| {
+        let mut w = [""; 4];
+        let mut len = 0usize;
+        for seg in segs {
+            w.copy_within(1.., 0);
+            w[3] = seg;
+            len += 1;
+        }
+        // Must strictly end with `devin/cli/_versions/<version_dir>` (never `sessions.db`).
+        len >= 4
+            && w[0].eq_ignore_ascii_case("devin")
+            && w[1].eq_ignore_ascii_case("cli")
+            && w[2].eq_ignore_ascii_case("_versions")
+            && !w[3].is_empty()
+            && !w[3].eq_ignore_ascii_case("current")
+            && !w[3].starts_with('_')
+            && !w[3].starts_with('.')
+    })
 }
 
 /// Returns `true` if `path` falls inside a high-risk protected path that cleaners must never
@@ -937,6 +989,32 @@ pub(crate) fn is_devin_cli_old_version_path(path: &Path) -> bool {
 /// browser MV3 Extension Settings / Service Worker ScriptCache & Database, or EDR/MDM caches).
 pub fn is_protected_cleaner_target(path: &Path) -> bool {
     is_protected_cleaner_target_with_exception(path, ProtectedTargetException::None)
+}
+
+fn is_protected_single_segment(seg: &str) -> bool {
+    seg.eq_ignore_ascii_case(".claude.json")
+        || seg.eq_ignore_ascii_case(".credentials.json")
+        || seg.eq_ignore_ascii_case(".mcp-auth")
+        || seg.eq_ignore_ascii_case("claude.md")
+        || seg.eq_ignore_ascii_case("agents.md")
+        || seg.eq_ignore_ascii_case("gemini.md")
+        || seg.eq_ignore_ascii_case("threads-db.0.mdb")
+        || seg.eq_ignore_ascii_case("extension settings")
+        || contains_ignore_ascii_case(seg, "extension settings")
+        || contains_ignore_ascii_case(seg, "dev.orbstack")
+        || seg.eq_ignore_ascii_case("com.apple.e5rt.e5bundlecache")
+        || seg.eq_ignore_ascii_case("crowdstrike")
+        || seg.eq_ignore_ascii_case("sentinelone")
+        || seg.eq_ignore_ascii_case("jamf")
+        || seg.eq_ignore_ascii_case("eset")
+        || seg.eq_ignore_ascii_case("globalprotect")
+        || seg.eq_ignore_ascii_case("cisco")
+        || starts_with_ignore_ascii_case(seg, "com.crowdstrike.")
+        || starts_with_ignore_ascii_case(seg, "com.sentinelone.")
+        || starts_with_ignore_ascii_case(seg, "com.jamf.")
+        || starts_with_ignore_ascii_case(seg, "com.eset.")
+        || starts_with_ignore_ascii_case(seg, "com.paloaltonetworks.")
+        || starts_with_ignore_ascii_case(seg, "com.cisco.")
 }
 
 /// Unified protected-target predicate shared across `RuleCleaner`, `AgentStorageCleaner`, and
@@ -949,115 +1027,159 @@ pub(crate) fn is_protected_cleaner_target_with_exception(
         return true;
     }
 
-    let norm = path
-        .to_string_lossy()
-        .replace('\\', "/")
-        .to_ascii_lowercase();
-    let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
-    if segs.is_empty() {
-        return false;
-    }
-
-    let allow_claude_projects = exception == ProtectedTargetException::ClaudeStaleTranscript
-        && is_claude_stale_transcript_path(path);
-    let allow_claude_plugins = exception == ProtectedTargetException::ClaudeUnreferencedPluginCache
-        && is_claude_unreferenced_plugin_cache_path(path);
-    let allow_agy_scratch = exception == ProtectedTargetException::AntigravityCliScratch
-        && is_antigravity_cli_scratch_path(path);
-    let allow_devin_old_ver = exception == ProtectedTargetException::DevinCliOldVersion
-        && is_devin_cli_old_version_path(path);
-
-    const PROTECTED_CHAINS: &[&[&str]] = &[
-        &[".yarn", "berry"],
-        &[".jupyter", "runtime"],
-        &["homebrew", "api"],
-        &["homebrew", "bootsnap"],
-        &[".claude", "projects"],
-        &[".claude", "plans"],
-        &[".claude", "tasks"],
-        &[".claude", "plugins"],
-        &[".claude", "skills"],
-        &[".claude", "commands"],
-        &[".claude", "agents"],
-        &[".claude", "hooks"],
-        &[".codex", "auth.json"],
-        &[".codex", "config.toml"],
-        &[".codex", "sessions"],
-        &[".codex", "sqlite"],
-        &[".codex", "memories"],
-        &[".codex", "skills"],
-        &["devin", "cli"],
-        &[".gemini", "oauth_creds.json"],
-        &[".gemini", "google_accounts.json"],
-        &[".gemini", "config", "mcp_config.json"],
-        &[".gemini", "antigravity", "brain"],
-        &[".gemini", "antigravity-cli"],
-        &["opencode", "auth.json"],
-        &["amp", "secrets.json"],
-        &["goose", "secrets.yaml"],
-        &[".factory", "auth.json"],
-        &[".pi", "agent", "auth.json"],
-        &[".augment", "session.json"],
-        &[".qwen", "oauth_creds.json"],
-        &[".openclaw", "credentials"],
-        &[".openclaw", "workspace"],
-        &[".copilot", "mcp-secrets"],
-        &[".copilot", "mcp-oauth-config"],
-        &[".continue", "config.yaml"],
-        &["service worker", "scriptcache"],
-        &["service worker", "database"],
+    const PROTECTED_TWO_CHAINS: &[(&str, &str)] = &[
+        (".yarn", "berry"),
+        (".jupyter", "runtime"),
+        ("homebrew", "api"),
+        ("homebrew", "bootsnap"),
+        (".claude", "plans"),
+        (".claude", "tasks"),
+        (".claude", "skills"),
+        (".claude", "commands"),
+        (".claude", "agents"),
+        (".claude", "hooks"),
+        (".codex", "auth.json"),
+        (".codex", "config.toml"),
+        (".codex", "sessions"),
+        (".codex", "sqlite"),
+        (".codex", "memories"),
+        (".codex", "skills"),
+        (".gemini", "oauth_creds.json"),
+        (".gemini", "google_accounts.json"),
+        ("opencode", "auth.json"),
+        ("amp", "secrets.json"),
+        ("goose", "secrets.yaml"),
+        (".factory", "auth.json"),
+        (".augment", "session.json"),
+        (".qwen", "oauth_creds.json"),
+        (".openclaw", "credentials"),
+        (".openclaw", "workspace"),
+        (".copilot", "mcp-secrets"),
+        (".copilot", "mcp-oauth-config"),
+        (".continue", "config.yaml"),
+        ("service worker", "scriptcache"),
+        ("service worker", "database"),
+    ];
+    const PROTECTED_THREE_CHAINS: &[(&str, &str, &str)] = &[
+        (".gemini", "config", "mcp_config.json"),
+        (".gemini", "antigravity", "brain"),
+        (".pi", "agent", "auth.json"),
     ];
 
-    if PROTECTED_CHAINS.iter().any(|chain| {
-        if (*chain == [".claude", "projects"] && allow_claude_projects)
-            || (*chain == [".claude", "plugins"] && allow_claude_plugins)
-            || (*chain == [".gemini", "antigravity-cli"] && allow_agy_scratch)
-            || (*chain == ["devin", "cli"] && allow_devin_old_ver)
-        {
+    with_path_segments(path, |segs| {
+        let mut w = [""; 5];
+        let mut count = 0usize;
+        let mut saw_claude_projects_chain = false;
+        let mut saw_claude_projects_w4 = false;
+        let mut saw_claude_plugins_chain = false;
+        let mut saw_claude_plugins_w4 = false;
+        let mut saw_agy_chain = false;
+        let mut saw_devin_chain = false;
+
+        for seg in segs {
+            if is_protected_single_segment(seg) {
+                return true;
+            }
+            if count >= 1 {
+                let prev1 = w[4];
+                if prev1.eq_ignore_ascii_case(".claude") && seg.eq_ignore_ascii_case("projects") {
+                    if exception != ProtectedTargetException::ClaudeStaleTranscript {
+                        return true;
+                    }
+                    saw_claude_projects_chain = true;
+                } else if prev1.eq_ignore_ascii_case(".claude")
+                    && seg.eq_ignore_ascii_case("plugins")
+                {
+                    if exception != ProtectedTargetException::ClaudeUnreferencedPluginCache {
+                        return true;
+                    }
+                    saw_claude_plugins_chain = true;
+                } else if prev1.eq_ignore_ascii_case(".gemini")
+                    && seg.eq_ignore_ascii_case("antigravity-cli")
+                {
+                    if exception != ProtectedTargetException::AntigravityCliScratch {
+                        return true;
+                    }
+                    saw_agy_chain = true;
+                } else if prev1.eq_ignore_ascii_case("devin") && seg.eq_ignore_ascii_case("cli") {
+                    if exception != ProtectedTargetException::DevinCliOldVersion {
+                        return true;
+                    }
+                    saw_devin_chain = true;
+                } else if PROTECTED_TWO_CHAINS
+                    .iter()
+                    .any(|&(a, b)| prev1.eq_ignore_ascii_case(a) && seg.eq_ignore_ascii_case(b))
+                {
+                    return true;
+                }
+            }
+            if count >= 2 {
+                let prev2 = w[3];
+                let prev1 = w[4];
+                if PROTECTED_THREE_CHAINS.iter().any(|&(a, b, c)| {
+                    prev2.eq_ignore_ascii_case(a)
+                        && prev1.eq_ignore_ascii_case(b)
+                        && seg.eq_ignore_ascii_case(c)
+                }) {
+                    return true;
+                }
+            }
+            if count >= 3 {
+                if w[2].eq_ignore_ascii_case(".claude")
+                    && w[3].eq_ignore_ascii_case("projects")
+                    && !w[4].is_empty()
+                {
+                    saw_claude_projects_w4 = true;
+                }
+                if w[2].eq_ignore_ascii_case(".claude")
+                    && w[3].eq_ignore_ascii_case("plugins")
+                    && w[4].eq_ignore_ascii_case("cache")
+                    && !seg.is_empty()
+                {
+                    saw_claude_plugins_w4 = true;
+                }
+            }
+            w.copy_within(1.., 0);
+            w[4] = seg;
+            count += 1;
+        }
+
+        if count == 0 {
             return false;
         }
-        has_segment_chain(&segs, chain)
-    }) {
-        return true;
-    }
-
-    for seg in &segs {
-        if *seg == ".claude.json"
-            || *seg == ".credentials.json"
-            || *seg == ".mcp-auth"
-            || *seg == "claude.md"
-            || *seg == "agents.md"
-            || *seg == "gemini.md"
-            || *seg == "threads-db.0.mdb"
-            || *seg == "extension settings"
-            || seg.contains("extension settings")
-            || seg.contains("dev.orbstack")
-            || *seg == "com.apple.e5rt.e5bundlecache"
-            || *seg == "crowdstrike"
-            || *seg == "sentinelone"
-            || *seg == "jamf"
-            || *seg == "eset"
-            || *seg == "globalprotect"
-            || *seg == "cisco"
-            || seg.starts_with("com.crowdstrike.")
-            || seg.starts_with("com.sentinelone.")
-            || seg.starts_with("com.jamf.")
-            || seg.starts_with("com.eset.")
-            || seg.starts_with("com.paloaltonetworks.")
-            || seg.starts_with("com.cisco.")
+        let last = w[4];
+        if saw_claude_projects_chain
+            && !(saw_claude_projects_w4 && ends_with_ignore_ascii_case(last, ".jsonl"))
         {
             return true;
         }
-    }
-
-    false
-}
-
-fn has_segment_chain(segs: &[&str], chain: &[&str]) -> bool {
-    if chain.is_empty() || segs.len() < chain.len() {
-        return false;
-    }
-    segs.windows(chain.len()).any(|w| w == chain)
+        if saw_claude_plugins_chain && !saw_claude_plugins_w4 {
+            return true;
+        }
+        if saw_agy_chain
+            && !(count >= 5
+                && w[0].eq_ignore_ascii_case(".gemini")
+                && w[1].eq_ignore_ascii_case("antigravity-cli")
+                && w[2].eq_ignore_ascii_case("brain")
+                && !w[3].is_empty()
+                && w[4].eq_ignore_ascii_case("scratch"))
+        {
+            return true;
+        }
+        if saw_devin_chain
+            && !(count >= 4
+                && w[1].eq_ignore_ascii_case("devin")
+                && w[2].eq_ignore_ascii_case("cli")
+                && w[3].eq_ignore_ascii_case("_versions")
+                && !last.is_empty()
+                && !last.eq_ignore_ascii_case("current")
+                && !last.starts_with('_')
+                && !last.starts_with('.'))
+        {
+            return true;
+        }
+        false
+    })
 }
 
 const NON_SECRET_ENV_TEMPLATE_SUFFIXES: &[&str] = &[
@@ -1900,6 +2022,12 @@ const SCAN_UNIX_PROTECTED_PREFIXES: &[&str] = &[
 const SCAN_WINDOWS_PROTECTED_PREFIXES: &[&str] =
     &["c:/windows", "c:/program files", "c:/program files (x86)"];
 
+#[derive(Default)]
+struct MountPointCache {
+    cached_at: Option<Instant>,
+    by_anchor: HashMap<PathBuf, Vec<PathBuf>>,
+}
+
 /// Pre-resolved protected root/credential context used by cache scanners to pre-screen
 /// unowned cache directories in a single traversal so cleaners never emit targets that
 /// `SafetyGuard` will reject.
@@ -1913,6 +2041,7 @@ pub(crate) struct ProtectedScanContext {
     home_prefix_segments: Vec<Vec<String>>,
     home_norm_lower: Option<String>,
     canon_home_norm_lower: Option<String>,
+    mount_cache: RwLock<MountPointCache>,
 }
 
 const MAX_PROTECTED_SCAN_CONTEXT_CACHE: usize = 32;
@@ -2098,6 +2227,108 @@ impl ProtectedScanContext {
             home_prefix_segments,
             home_norm_lower,
             canon_home_norm_lower,
+            mount_cache: RwLock::new(MountPointCache::default()),
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    fn cached_mounts_for_anchor_with<F>(&self, anchor: &Path, fetch: F) -> Vec<PathBuf>
+    where
+        F: FnOnce(&Path) -> HashSet<PathBuf>,
+    {
+        const MOUNT_CACHE_TTL: Duration = Duration::from_secs(5);
+        let cached = self.mount_cache.read().ok().and_then(|guard| {
+            let fresh = guard
+                .cached_at
+                .is_some_and(|ts| ts.elapsed() < MOUNT_CACHE_TTL);
+            if fresh {
+                guard.by_anchor.get(anchor).cloned()
+            } else {
+                None
+            }
+        });
+        if let Some(hit) = cached {
+            return hit;
+        }
+        let fetched: Vec<PathBuf> = fetch(anchor).into_iter().collect();
+        if let Ok(mut guard) = self.mount_cache.write() {
+            if guard
+                .cached_at
+                .is_none_or(|ts| ts.elapsed() >= MOUNT_CACHE_TTL)
+            {
+                guard.by_anchor.clear();
+                guard.cached_at = Some(Instant::now());
+            }
+            guard
+                .by_anchor
+                .insert(anchor.to_path_buf(), fetched.clone());
+        }
+        fetched
+    }
+
+    #[cfg(any(unix, windows))]
+    fn child_mounts_under_with<C, F>(
+        &self,
+        path: &Path,
+        windows_semantics: bool,
+        anchor_fn: fn(&Path) -> PathBuf,
+        canon_fn: C,
+        mut fetch_mounts: F,
+    ) -> HashSet<PathBuf>
+    where
+        C: FnOnce(&Path) -> Option<PathBuf>,
+        F: FnMut(&Path) -> HashSet<PathBuf>,
+    {
+        let lex_anchor = anchor_fn(path);
+        let canon = canon_fn(path);
+        let canon_anchor = canon
+            .as_deref()
+            .map(anchor_fn)
+            .filter(|ca| *ca != lex_anchor);
+
+        let mut candidate_mounts =
+            self.cached_mounts_for_anchor_with(&lex_anchor, &mut fetch_mounts);
+        if let Some(ref ca) = canon_anchor {
+            candidate_mounts.extend(self.cached_mounts_for_anchor_with(ca, &mut fetch_mounts));
+        }
+        if candidate_mounts.is_empty() {
+            return HashSet::new();
+        }
+
+        let norm_root = normalize_mount_path_for(path, windows_semantics);
+        let norm_canon = canon
+            .as_deref()
+            .map(|p| normalize_mount_path_for(p, windows_semantics));
+        let mut mounts = HashSet::new();
+        for mp in &candidate_mounts {
+            if let Some(rel) = strip_strict_child_mount_prefix(mp, &norm_root, windows_semantics) {
+                mounts.insert(path.join(rel));
+                mounts.insert(mp.clone());
+            }
+            if let Some(ref cr) = norm_canon
+                && let Some(rel) = strip_strict_child_mount_prefix(mp, cr, windows_semantics)
+            {
+                mounts.insert(path.join(rel));
+                mounts.insert(mp.clone());
+            }
+        }
+        mounts
+    }
+
+    fn child_mounts_under(&self, path: &Path) -> HashSet<PathBuf> {
+        #[cfg(not(any(unix, windows)))]
+        {
+            collect_mount_points_under(path)
+        }
+        #[cfg(any(unix, windows))]
+        {
+            self.child_mounts_under_with(
+                path,
+                cfg!(windows),
+                mount_query_anchor,
+                |p| std::fs::canonicalize(p).ok(),
+                collect_mount_points_under,
+            )
         }
     }
 
@@ -2416,6 +2647,90 @@ pub(crate) struct SafeDirMeasure {
     pub bytes: u64,
     pub files: u64,
     pub requires_elevation: bool,
+    pub latest_mtime: Option<SystemTime>,
+}
+
+#[cfg(any(unix, windows))]
+fn normalize_mount_path_for(path: &Path, strip_windows_verbatim: bool) -> PathBuf {
+    if strip_windows_verbatim {
+        let raw = path.to_string_lossy();
+        let stripped = strip_windows_verbatim_prefix(raw.as_ref());
+        normalize_lexical_path(Path::new(stripped.as_ref()))
+    } else {
+        normalize_lexical_path(path)
+    }
+}
+
+#[cfg(any(windows, test))]
+fn windows_mount_query_anchor(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let stripped = strip_windows_verbatim_prefix(raw.as_ref());
+    let s = stripped.as_ref();
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let drive = (bytes[0] as char).to_ascii_lowercase();
+        if bytes.get(2).is_some_and(|&b| b == b'\\' || b == b'/') {
+            return PathBuf::from(format!("{drive}:\\"));
+        }
+        return PathBuf::from(format!("{drive}:"));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\").or_else(|| s.strip_prefix("//")) {
+        let mut parts = rest.split(['\\', '/']).filter(|p| !p.is_empty());
+        if let (Some(server), Some(share)) = (parts.next(), parts.next()) {
+            return PathBuf::from(format!(
+                "\\\\{}\\{}\\",
+                server.to_ascii_lowercase(),
+                share.to_ascii_lowercase()
+            ));
+        }
+    }
+    PathBuf::from(s)
+}
+
+#[cfg(any(unix, windows))]
+fn mount_query_anchor(path: &Path) -> PathBuf {
+    #[cfg(unix)]
+    {
+        let _ = path;
+        PathBuf::from("/")
+    }
+    #[cfg(windows)]
+    {
+        windows_mount_query_anchor(path)
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn strip_strict_child_mount_prefix(
+    mp: &Path,
+    root: &Path,
+    case_insensitive: bool,
+) -> Option<PathBuf> {
+    if !case_insensitive {
+        if mp == root {
+            return None;
+        }
+        return mp.strip_prefix(root).ok().map(Path::to_path_buf);
+    }
+    let mp_comps: Vec<Component<'_>> = mp.components().collect();
+    let root_comps: Vec<Component<'_>> = root.components().collect();
+    if mp_comps.len() <= root_comps.len() {
+        return None;
+    }
+    for (a, b) in mp_comps.iter().zip(root_comps.iter()) {
+        if !a
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+        {
+            return None;
+        }
+    }
+    let mut rel = PathBuf::new();
+    for comp in &mp_comps[root_comps.len()..] {
+        rel.push(comp.as_os_str());
+    }
+    Some(rel)
 }
 
 #[cfg(unix)]
@@ -2593,12 +2908,14 @@ where
     }) {
         return Ok(None);
     }
+    let mut latest_mtime = meta.modified().ok();
     if !meta.is_dir() {
         if !meta.is_file() {
             return Ok(Some(SafeDirMeasure {
                 bytes: 0,
                 files: 0,
                 requires_elevation,
+                latest_mtime,
             }));
         }
         let allocated = allocated_regular_file_bytes(path, &meta);
@@ -2607,6 +2924,7 @@ where
             bytes: allocated,
             files: 1,
             requires_elevation,
+            latest_mtime,
         }));
     }
 
@@ -2615,7 +2933,7 @@ where
         use std::os::unix::fs::MetadataExt;
         meta.dev()
     };
-    let child_mounts = collect_mount_points_under(path);
+    let child_mounts = ctx.child_mounts_under(path);
     let allow_root_git = ctx.is_ephemeral_git_cache_root(path);
     let allow_root_env = ctx.is_ephemeral_env_build_cache_root(path);
 
@@ -2687,6 +3005,15 @@ where
             }
             let entry_is_reparse =
                 entry_meta.as_ref().is_some_and(is_symlink_or_reparse_point) || ft.is_symlink();
+            if !entry_is_reparse
+                && let Some(ref m) = entry_meta
+                && let Ok(mtime) = m.modified()
+            {
+                latest_mtime = Some(match latest_mtime {
+                    Some(prev) => prev.max(mtime),
+                    None => mtime,
+                });
+            }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::FileTypeExt;
@@ -2806,6 +3133,7 @@ where
             bytes: total_bytes,
             files: file_count,
             requires_elevation,
+            latest_mtime,
         }))
     })
 }
@@ -3417,29 +3745,29 @@ pub fn is_cloud_sync_mount_path(path: &Path) -> bool {
     if is_cloud_placeholder(path) || detect_cloud_provider_for_path(path).is_some() {
         return true;
     }
-    let segs = normalized_lower_segments(path);
-    for (idx, seg) in segs.iter().enumerate() {
-        if matches!(
-            seg.as_str(),
-            "onedrive"
-                | "dropbox"
-                | "google drive"
-                | "googledrive"
-                | "icloud drive"
-                | "iclouddrive"
-        ) || seg.starts_with("onedrive - ")
-        {
-            return true;
+    with_path_segments(path, |segs| {
+        let mut prev = "";
+        for seg in segs {
+            if seg.eq_ignore_ascii_case("onedrive")
+                || seg.eq_ignore_ascii_case("dropbox")
+                || seg.eq_ignore_ascii_case("google drive")
+                || seg.eq_ignore_ascii_case("googledrive")
+                || seg.eq_ignore_ascii_case("icloud drive")
+                || seg.eq_ignore_ascii_case("iclouddrive")
+                || starts_with_ignore_ascii_case(seg, "onedrive - ")
+            {
+                return true;
+            }
+            if prev.eq_ignore_ascii_case("library")
+                && (seg.eq_ignore_ascii_case("mobile documents")
+                    || seg.eq_ignore_ascii_case("cloudstorage"))
+            {
+                return true;
+            }
+            prev = seg;
         }
-        if seg == "library"
-            && segs
-                .get(idx + 1)
-                .is_some_and(|n| matches!(n.as_str(), "mobile documents" | "cloudstorage"))
-        {
-            return true;
-        }
-    }
-    false
+        false
+    })
 }
 
 /// Returns a human-readable protection reason if `path` is covered by an active service
@@ -4572,5 +4900,143 @@ mod tests {
             assert_eq!(files, 1);
             assert!(bytes > 0);
         }
+    }
+
+    #[test]
+    fn protected_cleaner_target_handles_windows_paths_and_scoped_exceptions() {
+        // Windows-style paths (backslashes, mixed case, verbatim prefix) must still be protected.
+        assert!(is_protected_cleaner_target(Path::new(
+            r"C:\Users\Alice\.claude\projects\repo\memory.md"
+        )));
+        assert!(is_protected_cleaner_target(Path::new(
+            r"C:\Users\Alice\.GEMINI\config\mcp_config.json"
+        )));
+        assert!(is_protected_cleaner_target(Path::new(
+            r"C:\Users\Alice\AppData\Local\Google\Chrome\User Data\Default\Service Worker\ScriptCache\abc"
+        )));
+        assert!(is_protected_cleaner_target(Path::new(
+            r"C:\ProgramData\CrowdStrike\Sensor\log.bin"
+        )));
+        assert!(!is_protected_cleaner_target(Path::new(
+            r"C:\Users\Alice\AppData\Local\Temp\safe_cache.tmp"
+        )));
+
+        // Scoped exceptions must exempt only their exact matching subpaths.
+        let stale_transcript = Path::new("/home/u/.claude/projects/repo-hash/session.jsonl");
+        assert!(is_protected_cleaner_target(stale_transcript));
+        assert!(!is_protected_cleaner_target_with_exception(
+            stale_transcript,
+            ProtectedTargetException::ClaudeStaleTranscript
+        ));
+        assert!(is_protected_cleaner_target_with_exception(
+            Path::new("/home/u/.claude/projects/repo-hash/memory.md"),
+            ProtectedTargetException::ClaudeStaleTranscript
+        ));
+
+        let agy_scratch = Path::new("/home/u/.gemini/antigravity-cli/brain/conv-1/scratch");
+        assert!(is_protected_cleaner_target(agy_scratch));
+        assert!(!is_protected_cleaner_target_with_exception(
+            agy_scratch,
+            ProtectedTargetException::AntigravityCliScratch
+        ));
+        assert!(is_protected_cleaner_target_with_exception(
+            Path::new("/home/u/.gemini/antigravity-cli/brain/conv-1/notes.md"),
+            ProtectedTargetException::AntigravityCliScratch
+        ));
+
+        let devin_old = Path::new("/home/u/.local/share/devin/cli/_versions/0.9.1");
+        assert!(is_protected_cleaner_target(devin_old));
+        assert!(!is_protected_cleaner_target_with_exception(
+            devin_old,
+            ProtectedTargetException::DevinCliOldVersion
+        ));
+        assert!(is_protected_cleaner_target_with_exception(
+            Path::new("/home/u/.local/share/devin/cli/_versions/current"),
+            ProtectedTargetException::DevinCliOldVersion
+        ));
+    }
+
+    #[test]
+    fn strip_strict_child_mount_prefix_handles_verbatim_and_case_insensitive_paths() {
+        let stripped = strip_windows_verbatim_prefix(r"\\?\C:\Users\Alice\Cache");
+        assert_eq!(stripped.as_ref(), r"C:\Users\Alice\Cache");
+
+        let rel = strip_strict_child_mount_prefix(
+            Path::new("/var/cache/mount_point"),
+            Path::new("/var/cache"),
+            false,
+        );
+        assert_eq!(rel, Some(PathBuf::from("mount_point")));
+        assert_eq!(
+            strip_strict_child_mount_prefix(
+                Path::new("/var/cache"),
+                Path::new("/var/cache"),
+                false
+            ),
+            None
+        );
+
+        let ci_rel = strip_strict_child_mount_prefix(
+            Path::new("c:/Users/Alice/DataDrive"),
+            Path::new("C:/users/alice"),
+            true,
+        );
+        assert_eq!(ci_rel, Some(PathBuf::from("DataDrive")));
+    }
+
+    #[test]
+    fn child_mounts_under_queries_canonical_anchor_for_cross_volume_windows_junction() {
+        assert_eq!(
+            windows_mount_query_anchor(Path::new(r"C:\Users\Alice\cache")),
+            PathBuf::from(r"c:\")
+        );
+        assert_eq!(
+            windows_mount_query_anchor(Path::new(r"\\?\D:\Alice\cache")),
+            PathBuf::from(r"d:\")
+        );
+        assert_eq!(
+            windows_mount_query_anchor(Path::new(r"\\?\UNC\FileSrv\Share\cache")),
+            PathBuf::from(r"\\filesrv\share\")
+        );
+
+        let ctx = ProtectedScanContext::new_with_roots(None, Vec::new());
+        let lex_path = Path::new("C:/Users/Alice/cache");
+        let mut queried_anchors = Vec::new();
+        let found = ctx.child_mounts_under_with(
+            lex_path,
+            true,
+            windows_mount_query_anchor,
+            |_| Some(PathBuf::from("//?/D:/Alice/cache")),
+            |anchor| {
+                queried_anchors.push(anchor.to_path_buf());
+                if anchor == Path::new(r"d:\") {
+                    [
+                        PathBuf::from("D:/Alice/cache/subvol"),
+                        PathBuf::from("D:/Unrelated/vol"),
+                    ]
+                    .into_iter()
+                    .collect()
+                } else {
+                    HashSet::new()
+                }
+            },
+        );
+
+        assert_eq!(
+            queried_anchors,
+            vec![PathBuf::from(r"c:\"), PathBuf::from(r"d:\")]
+        );
+        assert!(
+            found.contains(Path::new("C:/Users/Alice/cache/subvol")),
+            "expected lexical junction child mount in {found:?}"
+        );
+        assert!(
+            found.contains(Path::new("D:/Alice/cache/subvol")),
+            "expected canonical child mount in {found:?}"
+        );
+        assert!(
+            !found.contains(Path::new("D:/Unrelated/vol")),
+            "unrelated volume mount must not be returned"
+        );
     }
 }

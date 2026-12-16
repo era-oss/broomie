@@ -40,9 +40,9 @@ use crate::components::inspector::{
 use crate::components::skeleton::skeleton_table_rows;
 use crate::state::cleaner::format_selection_summary;
 use crate::state::{
-    AgentStorageSortBy, AiModelSortBy, CargoSweepOption, DevCacheGroup, DevCachesSubView,
-    DevEcosystem, DevEcosystemStat, DevGroupBy, DevSortBy, GitHygieneSortBy, GuiAction,
-    GuiListKind, GuiState, TaskSlot, classify_dev_ecosystem, dev_ecosystem_i18n_key,
+    AgentStorageAgeFilter, AgentStorageSortBy, AiModelSortBy, CargoSweepOption, DevCacheGroup,
+    DevCachesSubView, DevEcosystem, DevEcosystemStat, DevGroupBy, DevSortBy, GitHygieneSortBy,
+    GuiAction, GuiListKind, GuiState, TaskSlot, classify_dev_ecosystem, dev_ecosystem_i18n_key,
     dev_ecosystem_slug, format_activity_localized, format_bytes_localized,
     format_deletion_mode_localized,
 };
@@ -794,12 +794,12 @@ fn render_dev_caches_tab<S: GuiHost>(
     let k = &theme.kit;
     let lang = state.active_lang();
     let all_filtered_items = state.filtered_dev_cache_items();
-    let groups = state.grouped_dev_cache_items();
-    let items = state.visual_dev_cache_items();
+    let groups = state.grouped_dev_cache_items_from(&all_filtered_items);
+    let items = state.visual_dev_cache_items_from(&groups);
     let eco_stats = state.dev_ecosystem_counts();
 
-    let all_dev_selected = state.are_all_filtered_dev_cache_items_selected();
-    let dev_stats = state.dev_cache_selection_stats();
+    let all_dev_selected = state.are_all_dev_cache_items_selected(&all_filtered_items);
+    let dev_stats = state.dev_cache_selection_stats_from(&all_filtered_items);
     let dev_summary_text = format_selection_summary(lang, state.scan_summary.is_some(), dev_stats);
 
     let total_eco_count: usize = eco_stats.iter().map(|s| s.count).sum();
@@ -1895,7 +1895,122 @@ fn render_agent_storage_tab<S: GuiHost>(
     let clean_items = state.selected_agent_storage_clean_items();
     let (ag_sel_count, ag_total_count, ag_sel_bytes, ag_total_bytes) =
         state.agent_storage_selection_stats();
+    let sorted_entries = state.sorted_agent_storage_entries();
     let all_agent_selected = state.are_all_agent_storage_selected();
+
+    let age_opts: Vec<FilterSegmentOption> = AgentStorageAgeFilter::PRESETS
+        .iter()
+        .enumerate()
+        .map(|(idx, &af)| FilterSegmentOption {
+            key: format!("agent-storage-age-{idx}"),
+            label: af.label(lang),
+            count: None,
+            dot_color: None,
+            active: state.agent_storage_age_filter == af,
+            action: GuiAction::SetAgentStorageAgeFilter(af),
+        })
+        .collect();
+    let age_track = filter_segment_track(
+        theme,
+        "agent-storage-age-track",
+        tr(lang, "gui.disk.age_threshold"),
+        age_opts,
+        dispatch,
+    );
+
+    let custom_days_val = match state.agent_storage_age_filter {
+        AgentStorageAgeFilter::Custom(d) => d,
+        _ => 15,
+    };
+    let custom_active = matches!(
+        state.agent_storage_age_filter,
+        AgentStorageAgeFilter::Custom(_)
+    );
+    let step_down_filter = AgentStorageAgeFilter::from_days(
+        state
+            .agent_storage_age_filter
+            .min_days()
+            .unwrap_or(15)
+            .saturating_sub(1),
+    );
+    let step_up_filter = AgentStorageAgeFilter::from_days(
+        state
+            .agent_storage_age_filter
+            .min_days()
+            .map_or(15, |d| d.saturating_add(1)),
+    );
+    let custom_toggle_filter = if custom_active {
+        AgentStorageAgeFilter::All
+    } else {
+        AgentStorageAgeFilter::Custom(15)
+    };
+    let custom_age_stepper = row()
+        .key("agent-storage-custom-age-stepper")
+        .shrink()
+        .min_w(0.0)
+        .gap(2.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            Button::new("-")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .disabled(state.agent_storage_age_filter == AgentStorageAgeFilter::All)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetAgentStorageAgeFilter(step_down_filter));
+                })
+                .build(k)
+                .key("agent-storage-age-dec-btn"),
+        )
+        .child(
+            Button::new(format!(">{custom_days_val}d"))
+                .variant(if custom_active {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SetAgentStorageAgeFilter(custom_toggle_filter),
+                    );
+                })
+                .build(k)
+                .key("agent-storage-age-custom-btn"),
+        )
+        .child(
+            Button::new("+")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetAgentStorageAgeFilter(step_up_filter));
+                })
+                .build(k)
+                .key("agent-storage-age-inc-btn"),
+        );
+
+    let mut active_chips = Vec::new();
+    if state.agent_storage_age_filter != AgentStorageAgeFilter::All {
+        active_chips.push(ActiveFilterChip {
+            key: "agent-storage-chip-age".to_string(),
+            facet: tr(lang, "gui.disk.age_threshold").to_string(),
+            value: state.agent_storage_age_filter.label(lang),
+            dot_color: None,
+            remove_action: GuiAction::SetAgentStorageAgeFilter(AgentStorageAgeFilter::All),
+        });
+    }
+    let active_chips_el = active_filter_chips_bar(
+        theme,
+        "agent-storage-active-chips",
+        active_chips,
+        tr(lang, "gui.filter.reset_all"),
+        Some(GuiAction::SetAgentStorageAgeFilter(
+            AgentStorageAgeFilter::All,
+        )),
+        dispatch,
+    );
 
     let agent_sort_opts: Vec<SortMenuOption> = AgentStorageSortBy::ALL
         .iter()
@@ -1929,22 +2044,26 @@ fn render_agent_storage_tab<S: GuiHost>(
         dispatch,
     );
 
-    let mut ft = FilterToolbar::new("agent-storage-toolbar", tr(lang, "gui.filter.title")).leading(
-        Button::new(tr(lang, "jobs.refresh"))
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::ScanAgentStorage);
-            })
-            .build(k)
-            .key("agent-storage-scan-btn"),
-    );
+    let mut ft = FilterToolbar::new("agent-storage-toolbar", tr(lang, "gui.filter.title"))
+        .leading(
+            Button::new(tr(lang, "jobs.refresh"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ScanAgentStorage);
+                })
+                .build(k)
+                .key("agent-storage-scan-btn"),
+        )
+        .leading(age_track)
+        .leading(custom_age_stepper)
+        .active_chips(active_chips_el);
     ft = ft.trailing(agent_sort_ctrl);
     if state.agent_storage.is_some() {
         ft = ft.trailing(filter_count_label(
             theme,
             lang,
-            ag_total_count,
+            sorted_entries.len(),
             ag_total_count,
         ));
     }
@@ -2100,7 +2219,35 @@ fn render_agent_storage_tab<S: GuiHost>(
         dispatch,
     );
 
-    let sorted_entries = state.sorted_agent_storage_entries();
+    if sorted_entries.is_empty() {
+        let reset_cta = Button::new(tr(lang, "gui.filter.reset_all"))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                s.gui_mut().widgets.search_edit.clear();
+                dispatch(
+                    s,
+                    tx,
+                    GuiAction::SetAgentStorageAgeFilter(AgentStorageAgeFilter::All),
+                );
+                dispatch(s, tx, GuiAction::SetSearchQuery(String::new()));
+            })
+            .build(k)
+            .key("agent-storage-filter-reset-btn");
+        return out
+            .child(empty_state_card(
+                theme,
+                "agent-storage-filter-empty",
+                &glyphs::SPARKLE,
+                Some(theme.ecosystem_color_by_key("ai")),
+                tr(lang, "agent_storage.title"),
+                tr(lang, "agent_storage.filter_empty"),
+                Some(reset_cta),
+            ))
+            .child(el().w_full().h(76.0).a11y_hidden())
+            .child(agent_dock);
+    }
+
     let (ag_start, ag_end, ag_pager) = pagination_bar(
         theme,
         "agent-storage",

@@ -8,7 +8,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 
 use broomie_platform::{LinuxDistro, OsKind, PlatformProfile, StandardPaths};
 use chrono::{DateTime, Utc};
@@ -862,7 +862,20 @@ impl DiagnosticLogStore {
         }
         entry.occurrence_count = entry.occurrence_count.max(1);
 
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let _reentry = DiagnosticReentryGuard::enter();
+        let in_panic_hook = IN_DIAGNOSTIC_PANIC_HOOK.with(std::cell::Cell::get);
+        let mut guard = if in_panic_hook {
+            match self.entries.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    entry.id = self.next_id.fetch_add(1, Ordering::SeqCst);
+                    return entry;
+                }
+            }
+        } else {
+            self.entries.lock().unwrap_or_else(|e| e.into_inner())
+        };
         if entry.origin == DiagnosticOrigin::Live {
             let match_pos = guard
                 .iter()
@@ -946,12 +959,14 @@ impl DiagnosticLogStore {
 
     /// Returns all retained entries ordered newest-first.
     pub fn snapshot(&self) -> Vec<DiagnosticEntry> {
+        let _reentry = DiagnosticReentryGuard::enter();
         let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         guard.iter().rev().cloned().collect()
     }
 
     /// Returns entries with `id > after_id` in chronological ascending `id` order.
     pub fn entries_since(&self, after_id: u64) -> Vec<DiagnosticEntry> {
+        let _reentry = DiagnosticReentryGuard::enter();
         let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         guard.iter().filter(|e| e.id > after_id).cloned().collect()
     }
@@ -963,12 +978,14 @@ impl DiagnosticLogStore {
 
     /// Clears all retained entries from the ring buffer while preserving monotonic IDs.
     pub fn clear(&self) {
+        let _reentry = DiagnosticReentryGuard::enter();
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         guard.clear();
     }
 
     /// Returns severity counts for the entries currently retained in the buffer.
     pub fn counts(&self) -> DiagnosticCounts {
+        let _reentry = DiagnosticReentryGuard::enter();
         let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let mut counts = DiagnosticCounts::default();
         for entry in guard.iter() {
@@ -997,6 +1014,91 @@ pub fn record_diagnostic(
     detail: Option<String>,
 ) -> DiagnosticEntry {
     global_diagnostics().record(level, source, message, detail)
+}
+
+static DIAGNOSTIC_PANIC_HOOK_ONCE: Once = Once::new();
+
+thread_local! {
+    static IN_DIAGNOSTIC_PANIC_HOOK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DIAGNOSTIC_REENTRY_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct DiagnosticReentryGuard;
+
+impl DiagnosticReentryGuard {
+    fn enter() -> Self {
+        DIAGNOSTIC_REENTRY_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+        Self
+    }
+}
+
+impl Drop for DiagnosticReentryGuard {
+    fn drop(&mut self) {
+        DIAGNOSTIC_REENTRY_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+fn in_diagnostic_reentry() -> bool {
+    DIAGNOSTIC_REENTRY_DEPTH.with(|depth| depth.get() > 0)
+}
+
+fn format_panic_payload(info: &std::panic::PanicHookInfo<'_>) -> String {
+    let raw = if let Some(s) = info.payload().downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = info.payload().downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
+    };
+    let single_line = raw.replace(['\r', '\n'], " ");
+    truncate_chars(&scrub_secret_value(single_line.trim()), MAX_MESSAGE_CHARS)
+}
+
+fn format_panic_location(info: &std::panic::PanicHookInfo<'_>) -> String {
+    match info.location() {
+        Some(loc) => scrub_secret_value(&format!("{}:{}:{}", loc.file(), loc.line(), loc.column())),
+        None => "unknown".to_string(),
+    }
+}
+
+/// Installs an idempotent process-wide panic hook that emits a scrubbed `tracing::error!`
+/// event (`error_code = "PANIC"`) before chaining onto the previous panic hook.
+///
+/// Ensures panics in detached daemons (whose `stderr` is `/dev/null`), TUI, or GUI always
+/// persist into `broomie.log` and [`global_diagnostics`] without losing default panic output.
+pub fn install_diagnostic_panic_hook() {
+    DIAGNOSTIC_PANIC_HOOK_ONCE.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            struct ResetGuard;
+            impl Drop for ResetGuard {
+                fn drop(&mut self) {
+                    IN_DIAGNOSTIC_PANIC_HOOK.with(|flag| flag.set(false));
+                }
+            }
+
+            if !in_diagnostic_reentry() {
+                let reentered = IN_DIAGNOSTIC_PANIC_HOOK.with(|flag| flag.replace(true));
+                if !reentered {
+                    let _reset = ResetGuard;
+                    let location = format_panic_location(info);
+                    let payload = format_panic_payload(info);
+                    let thread = std::thread::current()
+                        .name()
+                        .unwrap_or("unnamed")
+                        .to_string();
+                    tracing::error!(
+                        error_code = "PANIC",
+                        location = %location,
+                        payload = %payload,
+                        thread = %thread,
+                        "unhandled panic"
+                    );
+                }
+            }
+            prev(info);
+        }));
+    });
 }
 
 fn format_env_flags(profile: &PlatformProfile) -> String {
@@ -1967,6 +2069,7 @@ where
         id: &tracing::span::Id,
         ctx: tracing_subscriber::layer::Context<'_, S>,
     ) {
+        let _reentry = DiagnosticReentryGuard::enter();
         let Some(span) = ctx.span(id) else {
             return;
         };
@@ -1985,6 +2088,7 @@ where
         values: &tracing::span::Record<'_>,
         ctx: tracing_subscriber::layer::Context<'_, S>,
     ) {
+        let _reentry = DiagnosticReentryGuard::enter();
         let Some(span) = ctx.span(id) else {
             return;
         };
@@ -2005,6 +2109,7 @@ where
     }
 
     fn on_event(&self, event: &tracing::Event<'_>, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        let _reentry = DiagnosticReentryGuard::enter();
         let meta = event.metadata();
         let level = match *meta.level() {
             tracing::Level::ERROR => DiagnosticLevel::Error,
@@ -2368,12 +2473,24 @@ fn find_aws_access_key_span(line: &str, from: usize) -> Option<(usize, usize)> {
 }
 
 fn find_query_secret_value_span(lower: &str, from: usize) -> Option<(usize, usize)> {
+    let bytes = lower.as_bytes();
+    if !bytes.contains(&b'=') || !(bytes.contains(&b'?') || bytes.contains(&b'&')) {
+        return None;
+    }
+    let mut pat_buf = [0u8; 32];
     for key in QUERY_SECRET_KEYS {
-        for sep in ['?', '&'] {
-            let pat = format!("{sep}{key}=");
+        let key_bytes = key.as_bytes();
+        let pat_len = key_bytes.len() + 2;
+        debug_assert!(pat_len <= pat_buf.len());
+        pat_buf[1..1 + key_bytes.len()].copy_from_slice(key_bytes);
+        pat_buf[1 + key_bytes.len()] = b'=';
+        for sep in *b"?&" {
+            pat_buf[0] = sep;
+            // ASCII prefix/suffix + ASCII key is always valid UTF-8.
+            let pat = std::str::from_utf8(&pat_buf[..pat_len]).unwrap_or_default();
             let mut start = from;
-            while let Some(rel) = lower[start..].find(&pat) {
-                let val_start = start + rel + pat.len();
+            while let Some(rel) = lower[start..].find(pat) {
+                let val_start = start + rel + pat_len;
                 if lower[val_start..].starts_with("[redacted]") {
                     start = val_start + "[redacted]".len();
                     continue;
@@ -2606,14 +2723,124 @@ fn is_pem_boundary_break(line: &str) -> bool {
         || parse_fmt_log_line_with_fields(line, 0).is_some()
 }
 
-fn line_has_sensitive_secret(line: &str) -> bool {
-    let lower = line.to_ascii_lowercase();
-    if line_enters_pem_private_key(&lower) || line_exits_pem_private_key(&lower) {
+#[inline]
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let n = needle_lower.len();
+    if n == 0 || haystack.len() < n {
+        return false;
+    }
+    let first = needle_lower[0];
+    let limit = haystack.len() - n;
+    let mut i = 0;
+    while i <= limit {
+        if haystack[i].to_ascii_lowercase() == first {
+            let mut j = 1;
+            while j < n && haystack[i + j].to_ascii_lowercase() == needle_lower[j] {
+                j += 1;
+            }
+            if j == n {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Zero-allocation conservative prefilter for all secret detectors (`find_url_credentials_span`,
+/// `find_query_secret_value_span`, `find_bearer_token_span`, `TOKEN_PREFIX_MIN_LEN`,
+/// `find_aws_access_key_span`, PEM private keys, and `find_secret_kv_value_span`).
+///
+/// Must NEVER return `false` for any input that any detector would match (zero false negatives).
+fn may_contain_secret(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut has_colon = false;
+    let mut has_eq = false;
+    let mut has_at = false;
+    let mut has_dash = false;
+    let mut has_underscore = false;
+    let mut has_upper_a = false;
+    let mut has_q_or_amp = false;
+    let mut has_space = false;
+
+    for &b in bytes {
+        match b {
+            b':' => has_colon = true,
+            b'=' => has_eq = true,
+            b'@' => has_at = true,
+            b'-' => has_dash = true,
+            b'_' => has_underscore = true,
+            b'A' => has_upper_a = true,
+            b'?' | b'&' => has_q_or_amp = true,
+            b' ' => has_space = true,
+            _ => {}
+        }
+    }
+
+    if has_colon && has_at && raw.contains("://") {
         return true;
     }
-    if find_secret_kv_value_span(&lower).is_some()
-        || find_query_secret_value_span(&lower, 0).is_some()
-        || find_bearer_token_span(&lower, 0).is_some()
+    if has_dash && raw.contains("-----") {
+        return true;
+    }
+    if has_space && contains_ascii_ci(bytes, b"bearer ") {
+        return true;
+    }
+    if has_upper_a
+        && (raw.contains("AKIA")
+            || raw.contains("ASIA")
+            || raw.contains("ABSK")
+            || raw.contains("AIza"))
+    {
+        return true;
+    }
+    if has_underscore
+        && (raw.contains("ghp_")
+            || raw.contains("gho_")
+            || raw.contains("ghu_")
+            || raw.contains("ghs_")
+            || raw.contains("ghr_")
+            || raw.contains("github_pat_")
+            || raw.contains("gsk_")
+            || raw.contains("hf_"))
+    {
+        return true;
+    }
+    if has_dash
+        && (raw.contains("sk-")
+            || raw.contains("xai-")
+            || raw.contains("xoxb-")
+            || raw.contains("xoxp-")
+            || raw.contains("xoxa-"))
+    {
+        return true;
+    }
+    if (has_eq || has_colon)
+        && (contains_ascii_ci(bytes, b"key")
+            || contains_ascii_ci(bytes, b"token")
+            || contains_ascii_ci(bytes, b"secret")
+            || contains_ascii_ci(bytes, b"auth")
+            || contains_ascii_ci(bytes, b"pass")
+            || contains_ascii_ci(bytes, b"pwd"))
+    {
+        return true;
+    }
+    if has_eq
+        && has_q_or_amp
+        && (contains_ascii_ci(bytes, b"sig") || contains_ascii_ci(bytes, b"cred"))
+    {
+        return true;
+    }
+    false
+}
+
+fn line_has_sensitive_secret_with_lower(line: &str, lower: &str) -> bool {
+    if line_enters_pem_private_key(lower) || line_exits_pem_private_key(lower) {
+        return true;
+    }
+    if find_secret_kv_value_span(lower).is_some()
+        || find_query_secret_value_span(lower, 0).is_some()
+        || find_bearer_token_span(lower, 0).is_some()
     {
         return true;
     }
@@ -2623,6 +2850,14 @@ fn line_has_sensitive_secret(line: &str) -> bool {
     TOKEN_PREFIX_MIN_LEN
         .iter()
         .any(|(p, min_len)| find_token_prefix_span(line, p, *min_len, 0).is_some())
+}
+
+fn line_has_sensitive_secret(line: &str) -> bool {
+    if !may_contain_secret(line) {
+        return false;
+    }
+    let lower = line.to_ascii_lowercase();
+    line_has_sensitive_secret_with_lower(line, &lower)
 }
 
 fn redact_home_segment_at(s: &mut String, start: usize) -> usize {
@@ -2719,6 +2954,11 @@ pub fn scrub_secret_value(raw: &str) -> String {
     if raw.is_empty() {
         return String::new();
     }
+    // Zero-allocation fast path for ordinary messages without any secret indicator.
+    // Inputs containing `\r` fall through so `\r\n` normalization matches the full path.
+    if !raw.as_bytes().contains(&b'\r') && !may_contain_secret(raw) {
+        return raw.to_string();
+    }
 
     let mut s = raw.to_string();
 
@@ -2728,69 +2968,81 @@ pub fn scrub_secret_value(raw: &str) -> String {
         from = start + "[REDACTED]".len();
     }
 
-    loop {
-        let lower = s.to_ascii_lowercase();
-        let Some((start, end)) = find_query_secret_value_span(&lower, 0) else {
-            break;
-        };
+    // Maintain a single lowercase shadow buffer in lockstep with `s` (`to_ascii_lowercase`
+    // is strictly 1:1 byte-preserving and `"[REDACTED]".len() == "[redacted]".len()`).
+    let mut lower = s.to_ascii_lowercase();
+
+    while let Some((start, end)) = find_query_secret_value_span(&lower, 0) {
         s.replace_range(start..end, "[REDACTED]");
+        lower.replace_range(start..end, "[redacted]");
     }
 
-    loop {
-        let lower = s.to_ascii_lowercase();
-        let Some((start, end)) = find_bearer_token_span(&lower, 0) else {
-            break;
-        };
-        s.replace_range(start..end, "[REDACTED]");
+    if lower.contains("bearer ") {
+        while let Some((start, end)) = find_bearer_token_span(&lower, 0) {
+            s.replace_range(start..end, "[REDACTED]");
+            lower.replace_range(start..end, "[redacted]");
+        }
     }
 
     for (prefix, min_len) in TOKEN_PREFIX_MIN_LEN {
         let mut pos = 0;
         while let Some((start, end)) = find_token_prefix_span(&s, prefix, min_len, pos) {
             s.replace_range(start..end, "[REDACTED]");
+            lower.replace_range(start..end, "[redacted]");
             pos = start + "[REDACTED]".len();
         }
     }
     let mut aws_pos = 0;
     while let Some((start, end)) = find_aws_access_key_span(&s, aws_pos) {
         s.replace_range(start..end, "[REDACTED]");
+        lower.replace_range(start..end, "[redacted]");
         aws_pos = start + "[REDACTED]".len();
     }
 
-    let mut out_lines = Vec::new();
+    let mut out = String::with_capacity(s.len());
+    let mut line_lower_buf = String::new();
     let mut in_pem_private_key = false;
-    for line in s.lines() {
-        let lower_raw = line.to_ascii_lowercase();
-        let enters_pem = line_enters_pem_private_key(&lower_raw);
-        let exits_pem = line_exits_pem_private_key(&lower_raw);
+    let mut first_line = true;
+    for (line, lower_raw) in s.lines().zip(lower.lines()) {
+        if !first_line {
+            out.push('\n');
+        }
+        first_line = false;
+
+        let enters_pem = line_enters_pem_private_key(lower_raw);
+        let exits_pem = line_exits_pem_private_key(lower_raw);
         let pem_active = in_pem_private_key || enters_pem || exits_pem;
-        in_pem_private_key = update_pem_private_key_state(in_pem_private_key, &lower_raw);
+        in_pem_private_key = update_pem_private_key_state(in_pem_private_key, lower_raw);
         if pem_active {
-            out_lines.push("[REDACTED]".to_string());
+            out.push_str("[REDACTED]");
+            continue;
+        }
+
+        if !may_contain_secret(line) {
+            out.push_str(line);
             continue;
         }
 
         let mut scrubbed_line = line.to_string();
+        line_lower_buf.clear();
+        line_lower_buf.push_str(lower_raw);
         for _ in 0..8 {
-            let lower = scrubbed_line.to_ascii_lowercase();
-            let Some((start, end)) = find_secret_kv_value_span(&lower) else {
+            let Some((start, end)) = find_secret_kv_value_span(&line_lower_buf) else {
                 break;
             };
             scrubbed_line.replace_range(start..end, "[REDACTED]");
+            line_lower_buf.replace_range(start..end, "[redacted]");
         }
-        if line_has_sensitive_secret(&scrubbed_line) {
-            out_lines.push("[REDACTED]".to_string());
+        if line_has_sensitive_secret_with_lower(&scrubbed_line, &line_lower_buf) {
+            out.push_str("[REDACTED]");
         } else {
-            out_lines.push(scrubbed_line);
+            out.push_str(&scrubbed_line);
         }
     }
     if s.ends_with('\n') {
-        let mut joined = out_lines.join("\n");
-        joined.push('\n');
-        joined
-    } else {
-        out_lines.join("\n")
+        out.push('\n');
     }
+    out
 }
 
 /// Redacts lines containing credentials, API keys, tokens, URL userinfo, or PEM private keys
@@ -4631,6 +4883,216 @@ rel=\\Users\\frank\\Docs";
                 None,
             ),
             DiagnosticCategory::TccPermission
+        );
+    }
+
+    #[test]
+    fn core6_scrub_secret_prefilter_zero_false_negatives_and_fast_path_exactness() {
+        // Every secret pattern class (including case variations, `pwd=`, `sig=`, AWS keys,
+        // all 15 token prefixes, URL credentials, Bearer, and PEM blocks) must be caught.
+        let secret_cases = [
+            (
+                "url_creds",
+                "https://alice:TopSecret99@example.com/api",
+                "TopSecret99",
+            ),
+            (
+                "query_sig",
+                "https://cdn.example.com/file?sig=deadbeef123456&v=1",
+                "deadbeef123456",
+            ),
+            (
+                "query_cred_upper",
+                "https://s3.example.com/x?X-Amz-Credential=AKIASECRET123&x=1",
+                "AKIASECRET123",
+            ),
+            (
+                "bearer_mixed",
+                "Authorization: BeArEr eyJhbGciOiJIUzI1NiJ9.payload.sig",
+                "eyJhbGciOiJIUzI1NiJ9",
+            ),
+            ("kv_pwd", "db_pwd=mySuperSecret123", "mySuperSecret123"),
+            (
+                "kv_upper_key",
+                "API_KEY: super_secret_987",
+                "super_secret_987",
+            ),
+            (
+                "aws_akia",
+                "aws AKIAIOSFODNN7EXAMPLE done",
+                "AKIAIOSFODNN7EXAMPLE",
+            ),
+            (
+                "aws_asia",
+                "tmp ASIA1234567890ABCDEF done",
+                "ASIA1234567890ABCDEF",
+            ),
+            (
+                "pem_block",
+                "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAK\n-----END RSA PRIVATE KEY-----",
+                "MIIEowIBAAK",
+            ),
+            ("ghp", "ghp_abcdef1234567890", "ghp_abcdef1234567890"),
+            ("gho", "gho_abcdef1234567890", "gho_abcdef1234567890"),
+            ("ghu", "ghu_abcdef1234567890", "ghu_abcdef1234567890"),
+            ("ghs", "ghs_abcdef1234567890", "ghs_abcdef1234567890"),
+            ("ghr", "ghr_abcdef1234567890", "ghr_abcdef1234567890"),
+            (
+                "github_pat",
+                "github_pat_abcdef123456",
+                "github_pat_abcdef123456",
+            ),
+            ("sk", "sk-1234567890abcdefghij", "sk-1234567890abcdefghij"),
+            ("gsk", "gsk_1234567890ab", "gsk_1234567890ab"),
+            ("xai", "xai-1234567890ab", "xai-1234567890ab"),
+            ("absk", "ABSK1234567890ab", "ABSK1234567890ab"),
+            ("hf", "hf_1234567890ab", "hf_1234567890ab"),
+            ("xoxb", "xoxb-1234567890ab", "xoxb-1234567890ab"),
+            ("xoxp", "xoxp-1234567890ab", "xoxp-1234567890ab"),
+            ("xoxa", "xoxa-1234567890ab", "xoxa-1234567890ab"),
+            ("aiza", "AIzaSyAbCdEfGhIj123", "AIzaSyAbCdEfGhIj123"),
+        ];
+
+        for (label, input, leaked) in secret_cases {
+            assert!(
+                may_contain_secret(input),
+                "{label}: prefilter must return true for `{input}`"
+            );
+            let scrubbed = scrub_secret_value(input);
+            assert!(
+                !scrubbed.contains(leaked),
+                "{label}: secret `{leaked}` leaked in `{scrubbed}`"
+            );
+            assert!(
+                scrubbed.contains("[REDACTED]"),
+                "{label}: expected [REDACTED] in `{scrubbed}`"
+            );
+        }
+
+        // Ordinary non-secret log messages take the zero-alloc prefilter fast path unchanged.
+        let clean = "Scanned 1428 files in /var/cache/pkg (24.5 MiB) in 18ms";
+        assert!(!may_contain_secret(clean));
+        assert_eq!(scrub_secret_value(clean), clean);
+        assert_eq!(scrub_secret_value("line1\r\nline2"), "line1\nline2");
+    }
+
+    #[test]
+    fn install_diagnostic_panic_hook_is_idempotent_and_logs_scrubbed_panic_diagnostic() {
+        use tracing_subscriber::prelude::*;
+
+        install_diagnostic_panic_hook();
+        install_diagnostic_panic_hook();
+
+        let store = Arc::new(DiagnosticLogStore::new(32));
+        let subscriber =
+            tracing_subscriber::registry().with(TracingDiagnosticLayer::with_store(store.clone()));
+
+        let caught = tracing::subscriber::with_default(subscriber, || {
+            std::panic::catch_unwind(|| {
+                panic!("synthetic crash with Bearer super-secret-token-9876543210");
+            })
+        });
+        assert!(caught.is_err(), "panic must still unwind normally");
+
+        let entries = store.snapshot();
+        let panic_entry = entries
+            .iter()
+            .find(|e| e.error_code.as_deref() == Some("PANIC"))
+            .unwrap_or_else(|| panic!("expected PANIC diagnostic entry, got: {entries:?}"));
+        assert_eq!(panic_entry.level, DiagnosticLevel::Error);
+        assert_eq!(panic_entry.message, "unhandled panic");
+        let detail = panic_entry
+            .detail
+            .as_deref()
+            .expect("panic entry must include structured detail");
+        assert!(
+            detail.contains("synthetic crash"),
+            "expected panic payload summary in detail: {detail}"
+        );
+        assert!(
+            detail.contains("location="),
+            "expected panic location in detail: {detail}"
+        );
+        assert!(
+            !detail.contains("super-secret-token-9876543210"),
+            "panic payload secret must be scrubbed: {detail}"
+        );
+        assert!(
+            detail.contains("[REDACTED]"),
+            "expected redaction marker in scrubbed panic detail: {detail}"
+        );
+    }
+
+    #[test]
+    fn panic_inside_tracing_layer_or_diagnostic_lock_does_not_deadlock() {
+        use std::fmt;
+        use tracing_subscriber::prelude::*;
+
+        struct PanickingField;
+        impl fmt::Display for PanickingField {
+            fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                panic!("synthetic panic inside tracing field formatter");
+            }
+        }
+
+        install_diagnostic_panic_hook();
+
+        let store = Arc::new(DiagnosticLogStore::new(16));
+
+        // 1. A panic inside `TracingDiagnosticLayer::on_event` (field formatting) must skip
+        //    re-entrant `tracing::error!` and unwind cleanly without deadlocking.
+        let subscriber_one =
+            tracing_subscriber::registry().with(TracingDiagnosticLayer::with_store(store.clone()));
+        let caught_layer = tracing::subscriber::with_default(subscriber_one, || {
+            std::panic::catch_unwind(|| {
+                let bad = PanickingField;
+                tracing::error!(bad = %bad, "triggering layer panic");
+            })
+        });
+        assert!(caught_layer.is_err(), "layer panic must unwind cleanly");
+        assert!(
+            !in_diagnostic_reentry(),
+            "re-entry depth must reset to zero after unwind"
+        );
+        assert!(
+            store.snapshot().is_empty(),
+            "re-entrant panic inside TracingDiagnosticLayer must skip tracing::error!"
+        );
+
+        // 2. While `IN_DIAGNOSTIC_PANIC_HOOK` is set and `DiagnosticLogStore::entries` is already
+        //    locked on this thread, `record_entry` must use `try_lock()` and bail out instead of
+        //    self-deadlocking.
+        let held = store.entries.lock().expect("hold entries lock");
+        let prev_flag = IN_DIAGNOSTIC_PANIC_HOOK.with(|flag| flag.replace(true));
+        let entry = store.record(
+            DiagnosticLevel::Error,
+            "broomie::panic_test",
+            "non-blocking panic record",
+            None,
+        );
+        IN_DIAGNOSTIC_PANIC_HOOK.with(|flag| flag.set(prev_flag));
+        drop(held);
+        assert!(entry.id > 0);
+        assert!(
+            store.snapshot().is_empty(),
+            "WouldBlock during panic hook must return without storing or deadlocking"
+        );
+
+        // 3. Subsequent normal panics still log cleanly after guarded panics unwound.
+        let subscriber_two =
+            tracing_subscriber::registry().with(TracingDiagnosticLayer::with_store(store.clone()));
+        let caught_after = tracing::subscriber::with_default(subscriber_two, || {
+            std::panic::catch_unwind(|| {
+                panic!("follow-up normal panic");
+            })
+        });
+        assert!(caught_after.is_err());
+        assert!(
+            store
+                .snapshot()
+                .iter()
+                .any(|e| e.error_code.as_deref() == Some("PANIC")),
+            "panic hook must remain operational after guarded re-entrant panic"
         );
     }
 }

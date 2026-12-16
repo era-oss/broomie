@@ -1126,6 +1126,24 @@ pub(super) fn execute_cli_command_measured(
     estimated_size_bytes: u64,
     cancel: &CancellationToken,
 ) -> Result<u64, BroomieError> {
+    execute_cli_command_measured_with_prepend_path(
+        program,
+        args,
+        path,
+        estimated_size_bytes,
+        None,
+        cancel,
+    )
+}
+
+pub(super) fn execute_cli_command_measured_with_prepend_path(
+    program: &str,
+    args: &[String],
+    path: &Path,
+    estimated_size_bytes: u64,
+    prepend_path_dir: Option<&Path>,
+    cancel: &CancellationToken,
+) -> Result<u64, BroomieError> {
     let is_virtual = is_virtual_container_path(program, path);
     let pre_local_meta = if !is_virtual && !path.as_os_str().is_empty() {
         std::fs::symlink_metadata(path)
@@ -1143,7 +1161,15 @@ pub(super) fn execute_cli_command_measured(
         0
     };
 
-    let stdout = run_bounded_cli_command(program, args, DEFAULT_CLI_TIMEOUT, Some(path), cancel)?;
+    let stdout = run_bounded_cli_command_inner(
+        program,
+        args,
+        None,
+        DEFAULT_CLI_TIMEOUT,
+        Some(path),
+        prepend_path_dir,
+        cancel,
+    )?;
 
     if pre_local_meta.is_some() {
         let after_bytes = if std::fs::symlink_metadata(path).is_ok() {
@@ -1614,12 +1640,47 @@ pub(crate) fn run_bounded_cli_command(
     run_bounded_cli_command_with_stdin(program, args, None, timeout, error_path, cancel)
 }
 
+pub(super) fn prepend_dir_to_path_os(
+    prepend_dir: &Path,
+    base_path: Option<&std::ffi::OsStr>,
+) -> Option<std::ffi::OsString> {
+    let mut dirs: Vec<PathBuf> = vec![prepend_dir.to_path_buf()];
+    if let Some(raw) = base_path {
+        for dir in std::env::split_paths(raw) {
+            if !dir.as_os_str().is_empty() && dir != prepend_dir {
+                dirs.push(dir);
+            }
+        }
+    }
+    std::env::join_paths(dirs).ok()
+}
+
 pub(crate) fn run_bounded_cli_command_with_stdin(
     program: &str,
     args: &[String],
     stdin_bytes: Option<&[u8]>,
     timeout: Duration,
     error_path: Option<&Path>,
+    cancel: &CancellationToken,
+) -> Result<String, BroomieError> {
+    run_bounded_cli_command_inner(
+        program,
+        args,
+        stdin_bytes,
+        timeout,
+        error_path,
+        None,
+        cancel,
+    )
+}
+
+fn run_bounded_cli_command_inner(
+    program: &str,
+    args: &[String],
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+    error_path: Option<&Path>,
+    prepend_path_dir: Option<&Path>,
     cancel: &CancellationToken,
 ) -> Result<String, BroomieError> {
     if cancel.is_cancelled() {
@@ -1662,7 +1723,16 @@ pub(crate) fn run_bounded_cli_command_with_stdin(
         Some(exe) => Command::new(exe),
         None => Command::new(program),
     };
-    broomie_platform::apply_enriched_path(&mut cmd);
+    if let Some(prepend_dir) = prepend_path_dir {
+        let base_path = broomie_platform::enriched_path_os().or_else(|| std::env::var_os("PATH"));
+        if let Some(merged_path) = prepend_dir_to_path_os(prepend_dir, base_path.as_deref()) {
+            cmd.env("PATH", merged_path);
+        } else {
+            broomie_platform::apply_enriched_path(&mut cmd);
+        }
+    } else {
+        broomie_platform::apply_enriched_path(&mut cmd);
+    }
     cmd.args(args)
         .stdin(if stdin_bytes.is_some() {
             Stdio::piped()

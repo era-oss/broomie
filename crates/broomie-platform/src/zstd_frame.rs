@@ -4,6 +4,9 @@
 //! `broomie-storage` (`disk_snapshots`) and `broomie-analyzer` (`ncdu 2.6+`
 //! out-of-core snapshots).
 
+use std::borrow::Cow;
+use std::sync::OnceLock;
+
 use crate::PlatformError;
 
 const ZSTD_MAGIC: u32 = 0xFD2F_B528;
@@ -917,12 +920,30 @@ impl HuffDTable {
 // Frame & Block Decoder
 // ---------------------------------------------------------------------------
 
+static PREDEFINED_LL_TABLE: OnceLock<FseDTable> = OnceLock::new();
+static PREDEFINED_OF_TABLE: OnceLock<FseDTable> = OnceLock::new();
+static PREDEFINED_ML_TABLE: OnceLock<FseDTable> = OnceLock::new();
+
+fn predefined_seq_fse_table(
+    cell: &'static OnceLock<FseDTable>,
+    counts: &[i16],
+    accuracy_log: u8,
+) -> Result<&'static FseDTable, PlatformError> {
+    if let Some(table) = cell.get() {
+        return Ok(table);
+    }
+    let built = FseDTable::from_normalized_counts(counts, accuracy_log)?;
+    drop(cell.set(built));
+    cell.get()
+        .ok_or_else(|| err_corrupt("failed to initialize predefined FSE table"))
+}
+
 struct FrameState {
     window_size: u64,
     prev_huff: Option<HuffDTable>,
-    prev_ll: Option<FseDTable>,
-    prev_of: Option<FseDTable>,
-    prev_ml: Option<FseDTable>,
+    prev_ll: Option<Cow<'static, FseDTable>>,
+    prev_of: Option<Cow<'static, FseDTable>>,
+    prev_ml: Option<Cow<'static, FseDTable>>,
     rep: [usize; 3],
 }
 
@@ -1271,52 +1292,51 @@ fn decode_compressed_block(
         let of_mode = (modes >> 4) & 0x03;
         let ml_mode = (modes >> 2) & 0x03;
 
-        let ll_table = resolve_seq_fse_table(
+        update_seq_fse_table(
             ll_mode,
             &mut bcur,
+            &PREDEFINED_LL_TABLE,
             &PREDEFINED_LL_COUNTS,
             PREDEFINED_LL_LOG,
             35,
             9,
-            state.prev_ll.as_ref(),
+            &mut state.prev_ll,
         )?;
-        let of_table = resolve_seq_fse_table(
+        update_seq_fse_table(
             of_mode,
             &mut bcur,
+            &PREDEFINED_OF_TABLE,
             &PREDEFINED_OF_COUNTS,
             PREDEFINED_OF_LOG,
             31,
             8,
-            state.prev_of.as_ref(),
+            &mut state.prev_of,
         )?;
-        let ml_table = resolve_seq_fse_table(
+        update_seq_fse_table(
             ml_mode,
             &mut bcur,
+            &PREDEFINED_ML_TABLE,
             &PREDEFINED_ML_COUNTS,
             PREDEFINED_ML_LOG,
             52,
             9,
-            state.prev_ml.as_ref(),
+            &mut state.prev_ml,
         )?;
-
-        state.prev_ll = Some(ll_table);
-        state.prev_of = Some(of_table);
-        state.prev_ml = Some(ml_table);
 
         let seq_stream = bcur.read_slice(bcur.remaining())?;
         let mut br = BackwardBitReader::new(seq_stream)?;
 
         let ll_ref = state
             .prev_ll
-            .as_ref()
+            .as_deref()
             .ok_or_else(|| err_corrupt("missing LL FSE table"))?;
         let of_ref = state
             .prev_of
-            .as_ref()
+            .as_deref()
             .ok_or_else(|| err_corrupt("missing OF FSE table"))?;
         let ml_ref = state
             .prev_ml
-            .as_ref()
+            .as_deref()
             .ok_or_else(|| err_corrupt("missing ML FSE table"))?;
 
         let mut ll_state = FseDState::init(ll_ref, &mut br)?;
@@ -1463,29 +1483,66 @@ fn decode_comp_lit_header(
     }
 }
 
-fn resolve_seq_fse_table(
+#[allow(clippy::too_many_arguments)]
+fn update_seq_fse_table(
     mode: u8,
     cur: &mut ByteCursor<'_>,
+    predefined_cell: &'static OnceLock<FseDTable>,
     predefined_counts: &[i16],
     predefined_log: u8,
     max_sym: u8,
     max_log: u8,
-    prev: Option<&FseDTable>,
-) -> Result<FseDTable, PlatformError> {
+    slot: &mut Option<Cow<'static, FseDTable>>,
+) -> Result<(), PlatformError> {
+    if mode == 3 {
+        if slot.is_none() {
+            return Err(err_corrupt("FSE Repeat_Mode used without previous table"));
+        }
+        return Ok(());
+    }
+    let resolved = resolve_seq_fse_table(
+        mode,
+        cur,
+        predefined_cell,
+        predefined_counts,
+        predefined_log,
+        max_sym,
+        max_log,
+        slot.as_ref(),
+    )?;
+    *slot = Some(resolved);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_seq_fse_table(
+    mode: u8,
+    cur: &mut ByteCursor<'_>,
+    predefined_cell: &'static OnceLock<FseDTable>,
+    predefined_counts: &[i16],
+    predefined_log: u8,
+    max_sym: u8,
+    max_log: u8,
+    prev: Option<&Cow<'static, FseDTable>>,
+) -> Result<Cow<'static, FseDTable>, PlatformError> {
     match mode {
-        0 => FseDTable::from_normalized_counts(predefined_counts, predefined_log),
+        0 => Ok(Cow::Borrowed(predefined_seq_fse_table(
+            predefined_cell,
+            predefined_counts,
+            predefined_log,
+        )?)),
         1 => {
             let sym = cur.read_u8()?;
             if sym > max_sym {
                 return Err(err_corrupt("RLE sequence symbol out of range"));
             }
-            Ok(FseDTable::from_rle(sym))
+            Ok(Cow::Owned(FseDTable::from_rle(sym)))
         }
         2 => {
             let rem = cur.data.get(cur.pos..).unwrap_or(&[]);
             let (table, used) = FseDTable::parse_and_build(rem, (max_sym as usize) + 1, max_log)?;
             let _ = cur.read_slice(used)?;
-            Ok(table)
+            Ok(Cow::Owned(table))
         }
         3 => prev
             .cloned()
@@ -2114,5 +2171,66 @@ mod tests {
             String::from_utf8_lossy(&dec_out.stderr)
         );
         assert_eq!(dec_out.stdout, corpus);
+    }
+
+    #[test]
+    fn zstd_predefined_fse_tables_are_memoized_and_borrowed() {
+        let mut cur1 = ByteCursor::new(&[]);
+        let ll1 = resolve_seq_fse_table(
+            0,
+            &mut cur1,
+            &PREDEFINED_LL_TABLE,
+            &PREDEFINED_LL_COUNTS,
+            PREDEFINED_LL_LOG,
+            35,
+            9,
+            None,
+        )
+        .expect("ll1");
+        let mut cur2 = ByteCursor::new(&[]);
+        let ll2 = resolve_seq_fse_table(
+            0,
+            &mut cur2,
+            &PREDEFINED_LL_TABLE,
+            &PREDEFINED_LL_COUNTS,
+            PREDEFINED_LL_LOG,
+            35,
+            9,
+            None,
+        )
+        .expect("ll2");
+
+        let (Cow::Borrowed(ref_a), Cow::Borrowed(ref_b)) = (ll1, ll2) else {
+            panic!("predefined FSE table must be borrowed from static OnceLock");
+        };
+        assert!(std::ptr::eq(ref_a, ref_b));
+
+        let mut of_cur = ByteCursor::new(&[]);
+        let of = resolve_seq_fse_table(
+            0,
+            &mut of_cur,
+            &PREDEFINED_OF_TABLE,
+            &PREDEFINED_OF_COUNTS,
+            PREDEFINED_OF_LOG,
+            31,
+            8,
+            None,
+        )
+        .expect("of");
+        assert!(matches!(of, Cow::Borrowed(_)));
+
+        let mut ml_cur = ByteCursor::new(&[]);
+        let ml = resolve_seq_fse_table(
+            0,
+            &mut ml_cur,
+            &PREDEFINED_ML_TABLE,
+            &PREDEFINED_ML_COUNTS,
+            PREDEFINED_ML_LOG,
+            52,
+            9,
+            None,
+        )
+        .expect("ml");
+        assert!(matches!(ml, Cow::Borrowed(_)));
     }
 }

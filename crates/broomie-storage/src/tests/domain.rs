@@ -1563,3 +1563,331 @@ fn reader_pool_checkout_times_out_and_handles_missing_tables_on_prune() {
         .is_err()
     );
 }
+
+#[test]
+fn core4_retention_offset_prune_guards_against_concurrent_refresh() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db = StorageDb::open(&tmp.path().join("core4.db")).expect("open db");
+    let now = Utc::now();
+    let stale_ts = now - Duration::days(45);
+    let fresh_ts = now - Duration::days(1);
+    let missing_path = tmp
+        .path()
+        .join("vanished_agent.jsonl")
+        .to_string_lossy()
+        .into_owned();
+
+    db.upsert_agent_usage_offsets_batch(&[crate::AgentUsageOffsetRecord {
+        file_path: missing_path.clone(),
+        harness_id: "codex".to_string(),
+        inode: 1,
+        byte_offset: 100,
+        mtime_ms: 1,
+        file_size_bytes: 100,
+        aggregated_json: "{}".to_string(),
+        updated_at: stale_ts,
+    }])
+    .expect("upsert stale offset");
+
+    // Simulate lock-free candidate selection + symlink_metadata probe outside the write lock,
+    // followed by a concurrent refresh of the same offset before the write transaction commits.
+    let policy = crate::RetentionPolicy::default();
+    let cutoffs = crate::retention::RetentionCutoffs::from_policy(now, &policy);
+    let candidates = db
+        .with_reader(|conn| {
+            crate::retention::select_agent_usage_offset_candidates_before(
+                conn,
+                cutoffs.agent_usage_offset.timestamp_millis(),
+            )
+        })
+        .expect("select candidates");
+    let stale = crate::retention::filter_missing_agent_usage_offset_paths(candidates);
+    assert_eq!(stale, vec![missing_path.clone()]);
+
+    // Concurrent writer updates `updated_at_ms` to a fresh timestamp before prune commits.
+    db.upsert_agent_usage_offsets_batch(&[crate::AgentUsageOffsetRecord {
+        file_path: missing_path.clone(),
+        harness_id: "codex".to_string(),
+        inode: 1,
+        byte_offset: 256,
+        mtime_ms: 2,
+        file_size_bytes: 256,
+        aggregated_json: "{}".to_string(),
+        updated_at: fresh_ts,
+    }])
+    .expect("concurrent refresh");
+
+    let report = db
+        .with_writer_mut(|conn| {
+            crate::retention::prune_with_cutoffs_and_stale_offsets_conn(conn, cutoffs, &stale)
+        })
+        .expect("prune with race guard");
+    assert_eq!(
+        report.deleted_agent_usage_offsets, 0,
+        "freshly updated offset row must not be deleted by stale candidate list"
+    );
+    assert!(
+        db.get_agent_usage_offset(&missing_path)
+            .expect("get offset")
+            .is_some(),
+        "refreshed offset row must remain present"
+    );
+}
+
+#[test]
+fn core9_select_dir_growth_uses_covering_index_and_matches_exact_window_semantics() {
+    let db = StorageDb::open_in_memory().expect("in-memory db");
+    let t0 = chrono::DateTime::from_timestamp_millis(1_700_000_000_000).expect("t0");
+    let t1 = t0 + Duration::hours(1);
+    let t2 = t0 + Duration::hours(2);
+    let t3 = t0 + Duration::hours(3);
+
+    // Dir A: has snapshots before and after `since = t2`.
+    // Dir B: only appears after `since = t2` (falls back to earliest snapshot >= since).
+    // Dir C: only exists strictly before `since = t2` (must be excluded).
+    db.record_dir_snapshots(
+        "s0",
+        t0,
+        &[
+            DirSnapshot {
+                dir_path: "/var/cache/a".to_string(),
+                category: "Cache".to_string(),
+                size_bytes: 100,
+                file_count: 1,
+            },
+            DirSnapshot {
+                dir_path: "/var/cache/c".to_string(),
+                category: "Cache".to_string(),
+                size_bytes: 999,
+                file_count: 9,
+            },
+        ],
+    )
+    .expect("s0");
+    db.record_dir_snapshots(
+        "s1",
+        t1,
+        &[DirSnapshot {
+            dir_path: "/var/cache/a".to_string(),
+            category: "Cache".to_string(),
+            size_bytes: 250,
+            file_count: 2,
+        }],
+    )
+    .expect("s1");
+    db.record_dir_snapshots(
+        "s2",
+        t2,
+        &[DirSnapshot {
+            dir_path: "/var/cache/b".to_string(),
+            category: "Logs".to_string(),
+            size_bytes: 400,
+            file_count: 4,
+        }],
+    )
+    .expect("s2");
+    db.record_dir_snapshots(
+        "s3",
+        t3,
+        &[
+            DirSnapshot {
+                dir_path: "/var/cache/a".to_string(),
+                category: "Cache".to_string(),
+                size_bytes: 700,
+                file_count: 7,
+            },
+            DirSnapshot {
+                dir_path: "/var/cache/b".to_string(),
+                category: "Logs".to_string(),
+                size_bytes: 550,
+                file_count: 5,
+            },
+        ],
+    )
+    .expect("s3");
+
+    let growth = db.query_dir_growth(t2).expect("query_dir_growth");
+    assert_eq!(growth.len(), 2);
+    assert_eq!(growth[0].dir_path, "/var/cache/a");
+    assert_eq!(growth[0].baseline_bytes, 250);
+    assert_eq!(growth[0].current_bytes, 700);
+    assert_eq!(growth[0].delta_bytes, 450);
+    assert_eq!(growth[0].baseline_at, t1);
+    assert_eq!(growth[0].current_at, t3);
+
+    assert_eq!(growth[1].dir_path, "/var/cache/b");
+    assert_eq!(growth[1].baseline_bytes, 400);
+    assert_eq!(growth[1].current_bytes, 550);
+    assert_eq!(growth[1].delta_bytes, 150);
+    assert_eq!(growth[1].baseline_at, t2);
+    assert_eq!(growth[1].current_at, t3);
+
+    // Verify EXPLAIN QUERY PLAN uses `idx_dir_snapshots_path_ts` without window sorts.
+    let plan: Vec<String> = db
+        .with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "EXPLAIN QUERY PLAN
+                 WITH active_dirs AS (
+                     SELECT DISTINCT dir_path FROM dir_snapshots WHERE captured_at_ms >= ?1
+                 ),
+                 ids AS (
+                     SELECT d.dir_path,
+                            (SELECT id FROM dir_snapshots
+                             WHERE dir_path = d.dir_path AND captured_at_ms >= ?1
+                             ORDER BY captured_at_ms DESC, id DESC LIMIT 1) AS latest_id,
+                            COALESCE(
+                                (SELECT id FROM dir_snapshots
+                                 WHERE dir_path = d.dir_path AND captured_at_ms <= ?1
+                                 ORDER BY captured_at_ms DESC, id DESC LIMIT 1),
+                                (SELECT id FROM dir_snapshots
+                                 WHERE dir_path = d.dir_path AND captured_at_ms >= ?1
+                                 ORDER BY captured_at_ms ASC, id ASC LIMIT 1)
+                            ) AS baseline_id
+                     FROM active_dirs d
+                 )
+                 SELECT l.dir_path FROM ids
+                 JOIN dir_snapshots l ON l.id = ids.latest_id
+                 JOIN dir_snapshots b ON b.id = ids.baseline_id",
+            )?;
+            let rows = stmt.query_map([t2.timestamp_millis()], |r| r.get::<_, String>(3))?;
+            let mut lines = Vec::new();
+            for row in rows {
+                lines.push(row?);
+            }
+            Ok(lines)
+        })
+        .expect("explain query plan");
+    let joined = plan.join("\n");
+    assert!(
+        joined.contains("idx_dir_snapshots_path_ts"),
+        "expected covering index idx_dir_snapshots_path_ts in plan:\n{joined}"
+    );
+    assert!(
+        !joined.contains("WINDOW"),
+        "expected zero window functions in plan:\n{joined}"
+    );
+}
+
+#[test]
+fn core13_single_statement_audit_batch_and_unicode_lower_fast_path() {
+    let db = StorageDb::open_in_memory().expect("in-memory db");
+    let old_ts = Utc::now() - Duration::days(120);
+    let new_ts = Utc::now();
+
+    let old_batch: Vec<AuditRecord> = (0..3)
+        .map(|i| AuditRecord {
+            id: None,
+            session_id: "s-old".to_string(),
+            timestamp: old_ts,
+            cleaner_id: "cache".to_string(),
+            path: format!("/tmp/old-{i}"),
+            size_bytes: 100 + i,
+            deletion_mode: "Trash".to_string(),
+            risk_level: "Safe".to_string(),
+            outcome: "Trashed".to_string(),
+            error_msg: None,
+        })
+        .collect();
+    let old_ids = db.record_audits_batch(&old_batch).expect("insert old");
+    assert_eq!(old_ids, vec![1, 2, 3]);
+
+    // Prune all old audit rows and insert a new batch; IDs must continue monotonically past 3
+    // and the BLAKE3 chain must verify cleanly against the retention anchor.
+    db.prune_retention_all(Utc::now() - Duration::days(30))
+        .expect("prune old audits");
+    let new_batch: Vec<AuditRecord> = (0..2)
+        .map(|i| AuditRecord {
+            id: None,
+            session_id: "s-new".to_string(),
+            timestamp: new_ts,
+            cleaner_id: "cache".to_string(),
+            path: format!("/tmp/new-{i}"),
+            size_bytes: 200 + i,
+            deletion_mode: "Trash".to_string(),
+            risk_level: "Safe".to_string(),
+            outcome: "Trashed".to_string(),
+            error_msg: None,
+        })
+        .collect();
+    let new_ids = db.record_audits_batch(&new_batch).expect("insert new");
+    assert_eq!(new_ids, vec![4, 5]);
+    let report = db.verify_audit_log_chain().expect("verify chain");
+    assert!(report.valid, "chain must stay valid: {report:?}");
+    assert_eq!(report.verified_entries, 2);
+
+    // Verify ASCII fast path + Unicode + invalid UTF-8 fallback in registered `lower`/`unicode_lower`.
+    db.with_reader(|conn| {
+        let ascii_low: String =
+            conn.query_row("SELECT lower('already/lower/path')", [], |r| r.get(0))?;
+        let ascii_mix: String =
+            conn.query_row("SELECT lower('C:\\Users\\Alice\\Temp')", [], |r| r.get(0))?;
+        let unicode_mix: String =
+            conn.query_row("SELECT unicode_lower('CAFÉ_ĐƯỜNG')", [], |r| r.get(0))?;
+        let bad_utf8: String =
+            conn.query_row("SELECT unicode_lower(CAST(X'41FF42' AS BLOB))", [], |r| {
+                r.get(0)
+            })?;
+        assert_eq!(ascii_low, "already/lower/path");
+        assert_eq!(ascii_mix, "c:\\users\\alice\\temp");
+        assert_eq!(unicode_mix, "café_đường");
+        assert_eq!(bad_utf8, "a\u{fffd}b");
+        Ok(())
+    })
+    .expect("unicode_lower_fn checks");
+}
+
+#[test]
+fn retention_enforces_max_process_write_samples_row_cap_keeping_newest_rows() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db = StorageDb::open(&tmp.path().join("row_cap.db")).expect("open db");
+    let now = utc_ms(Utc::now());
+
+    // Insert 25 recent samples (all well within the 30-day retention window).
+    let samples: Vec<ProcessWriteSample> = (0..25i64)
+        .map(|idx| ProcessWriteSample {
+            captured_at: now - Duration::seconds(25 - idx),
+            pid: 1000 + idx as u32,
+            process_name: format!("writer-{idx:02}"),
+            app_group: "rust".to_string(),
+            bytes_written_delta: 4096 + idx as u64,
+            rate_bytes_per_sec: 4096.0,
+        })
+        .collect();
+    db.record_process_write_samples(&samples)
+        .expect("insert recent samples");
+
+    let policy = crate::RetentionPolicy {
+        telemetry_days: 30,
+        max_process_write_samples_rows: 10,
+        ..crate::RetentionPolicy::default()
+    };
+    let report = db
+        .prune_retention_with_policy_at(now, &policy)
+        .expect("prune with row cap");
+    assert_eq!(report.deleted_process_write_samples, 15);
+    assert_eq!(report.total_deleted, 15);
+
+    let remaining_names: Vec<String> = db
+        .with_reader(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT process_name FROM process_write_samples ORDER BY id ASC")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .expect("query remaining process_write_samples");
+    assert_eq!(remaining_names.len(), 10);
+    assert_eq!(
+        remaining_names.first().map(String::as_str),
+        Some("writer-15")
+    );
+    assert_eq!(
+        remaining_names.last().map(String::as_str),
+        Some("writer-24")
+    );
+
+    // Subsequent prune under the cap deletes nothing.
+    let second = db
+        .prune_retention_with_policy_at(now, &policy)
+        .expect("second prune under cap");
+    assert_eq!(second.deleted_process_write_samples, 0);
+}

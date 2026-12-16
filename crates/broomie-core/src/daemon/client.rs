@@ -34,6 +34,67 @@ use crate::events::{
     BackendMode, BackendRuntimeInfo, CoreBackend, CoreCommand, CoreEvent, DaemonControl,
 };
 
+const POST_CANCEL_DONE_GRACE: Duration = Duration::from_secs(2);
+
+enum PendingWaitOutcome<T> {
+    Completed(Result<T, PendingTerminalError>),
+    CancelGraceTimedOut,
+}
+
+async fn await_pending_response_with_cancel<T>(
+    conn: &Arc<DaemonConnection>,
+    req_id: u64,
+    done_rx: oneshot::Receiver<Result<T, PendingTerminalError>>,
+    cancel: &CancellationToken,
+    closed_err_msg: &'static str,
+    post_cancel_grace: Duration,
+) -> PendingWaitOutcome<T> {
+    tokio::pin!(done_rx);
+    tokio::select! {
+        biased;
+        recv = &mut done_rx => PendingWaitOutcome::Completed(match recv {
+            Ok(terminal) => terminal,
+            Err(_) => Err(PendingTerminalError::ConnectionLost(
+                closed_err_msg.to_string(),
+            )),
+        }),
+        _ = cancel.cancelled() => {
+            // Notify the daemon to cancel this request, then race `done_rx` against a short
+            // post-cancel grace timeout so a wedged or legacy daemon cannot strand the client.
+            let grace_res = tokio::time::timeout(post_cancel_grace, async {
+                drop(
+                    conn.write_tx
+                        .send(OutboundClientFrame {
+                            frame: ClientFrame::Cancel { req_id },
+                            dispatched_to_socket: None,
+                        })
+                        .await,
+                );
+                done_rx.await
+            })
+            .await;
+
+            match grace_res {
+                Ok(Ok(terminal)) => PendingWaitOutcome::Completed(terminal),
+                Ok(Err(_)) => PendingWaitOutcome::Completed(Err(
+                    PendingTerminalError::ConnectionLost(closed_err_msg.to_string()),
+                )),
+                Err(_) => {
+                    let removed = conn.pending.lock().await.remove(&req_id).is_some();
+                    tracing::warn!(
+                        req_id,
+                        removed,
+                        grace_ms = post_cancel_grace.as_millis() as u64,
+                        error_code = "IPC_CANCEL_GRACE_TIMEOUT",
+                        "daemon did not acknowledge cancellation within grace period; unblocking client request"
+                    );
+                    PendingWaitOutcome::CancelGraceTimedOut
+                }
+            }
+        }
+    }
+}
+
 /// Configuration for connecting to or auto-spawning a Broomie daemon.
 #[derive(Debug, Clone)]
 pub struct DaemonClientConfig {
@@ -76,6 +137,7 @@ pub fn is_idempotent_retryable_command(cmd: &CoreCommand) -> bool {
     cmd.command_policy().idempotent_retryable
 }
 
+#[derive(Debug)]
 enum PendingTerminalError {
     CommandOrServer(BroomieError),
     RejectedBeforeWrite(String),
@@ -1105,6 +1167,25 @@ impl DaemonSessionManager {
         cancel: &CancellationToken,
         dispatched: &Arc<AtomicBool>,
     ) -> Result<(), PendingTerminalError> {
+        Self::send_execute_once_on_conn_with_grace(
+            conn,
+            cmd,
+            events,
+            cancel,
+            dispatched,
+            POST_CANCEL_DONE_GRACE,
+        )
+        .await
+    }
+
+    async fn send_execute_once_on_conn_with_grace(
+        conn: &Arc<DaemonConnection>,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: &CancellationToken,
+        dispatched: &Arc<AtomicBool>,
+        post_cancel_grace: Duration,
+    ) -> Result<(), PendingTerminalError> {
         if cancel.is_cancelled() {
             return Err(PendingTerminalError::CommandOrServer(
                 BroomieError::Cancelled,
@@ -1160,31 +1241,27 @@ impl DaemonSessionManager {
             )));
         }
 
-        let cancel_tx = conn.write_tx.clone();
-        let cancel_listener = cancel.clone();
-        let cancel_guard = CancellationToken::new();
-        let cancel_guard_clone = cancel_guard.clone();
-        let cancel_handle = AbortOnDrop::new(tokio::spawn(async move {
-            tokio::select! {
-                _ = cancel_guard_clone.cancelled() => {}
-                _ = cancel_listener.cancelled() => {
-                    drop(cancel_tx.send(OutboundClientFrame {
-                        frame: ClientFrame::Cancel { req_id },
-                        dispatched_to_socket: None,
-                    }).await);
-                }
+        match await_pending_response_with_cancel(
+            conn,
+            req_id,
+            done_rx,
+            cancel,
+            "daemon execute response channel closed",
+            post_cancel_grace,
+        )
+        .await
+        {
+            PendingWaitOutcome::Completed(res) => {
+                drop(fwd_handle.finish().await);
+                res
             }
-        }));
-
-        let res = done_rx.await.map_err(|_| {
-            PendingTerminalError::ConnectionLost(
-                "daemon execute response channel closed".to_string(),
-            )
-        })?;
-        cancel_guard.cancel();
-        drop(cancel_handle);
-        drop(fwd_handle.finish().await);
-        res
+            PendingWaitOutcome::CancelGraceTimedOut => {
+                drop(fwd_handle);
+                Err(PendingTerminalError::CommandOrServer(
+                    BroomieError::Cancelled,
+                ))
+            }
+        }
     }
 
     async fn send_execute_over_ipc(
@@ -1275,6 +1352,25 @@ impl DaemonSessionManager {
         cancel: &CancellationToken,
         dispatched: &Arc<AtomicBool>,
     ) -> Result<BackgroundJobInfo, PendingTerminalError> {
+        Self::attach_background_job_once_with_grace(
+            conn,
+            job_id,
+            events,
+            cancel,
+            dispatched,
+            POST_CANCEL_DONE_GRACE,
+        )
+        .await
+    }
+
+    async fn attach_background_job_once_with_grace(
+        conn: &Arc<DaemonConnection>,
+        job_id: &str,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: &CancellationToken,
+        dispatched: &Arc<AtomicBool>,
+        post_cancel_grace: Duration,
+    ) -> Result<BackgroundJobInfo, PendingTerminalError> {
         if cancel.is_cancelled() {
             return Err(PendingTerminalError::CommandOrServer(
                 BroomieError::Cancelled,
@@ -1329,31 +1425,27 @@ impl DaemonSessionManager {
             )));
         }
 
-        let cancel_tx = conn.write_tx.clone();
-        let cancel_listener = cancel.clone();
-        let cancel_guard = CancellationToken::new();
-        let cancel_guard_clone = cancel_guard.clone();
-        let cancel_handle = AbortOnDrop::new(tokio::spawn(async move {
-            tokio::select! {
-                _ = cancel_guard_clone.cancelled() => {}
-                _ = cancel_listener.cancelled() => {
-                    drop(cancel_tx.send(OutboundClientFrame {
-                        frame: ClientFrame::Cancel { req_id },
-                        dispatched_to_socket: None,
-                    }).await);
-                }
+        match await_pending_response_with_cancel(
+            conn,
+            req_id,
+            done_rx,
+            cancel,
+            "daemon attach response channel closed",
+            post_cancel_grace,
+        )
+        .await
+        {
+            PendingWaitOutcome::Completed(res) => {
+                drop(fwd_handle.finish().await);
+                res
             }
-        }));
-
-        let res = done_rx.await.map_err(|_| {
-            PendingTerminalError::ConnectionLost(
-                "daemon attach response channel closed".to_string(),
-            )
-        })?;
-        cancel_guard.cancel();
-        drop(cancel_handle);
-        drop(fwd_handle.finish().await);
-        res
+            PendingWaitOutcome::CancelGraceTimedOut => {
+                drop(fwd_handle);
+                Err(PendingTerminalError::CommandOrServer(
+                    BroomieError::Cancelled,
+                ))
+            }
+        }
     }
 
     fn runtime_info(&self) -> BackendRuntimeInfo {
@@ -3671,9 +3763,12 @@ async fn try_connect_checked_raw(
 
     tracing::warn!(
         running_build_id = %welcome.build_id,
+        running_version = %welcome.binary_version,
         client_build_id = %expected_build_id,
+        client_version = env!("CARGO_PKG_VERSION"),
         active_jobs,
         active_mutating_tasks,
+        hint = "run 'broomie daemon stop --force' if a legacy daemon is stuck",
         "daemon build_id mismatch while jobs/tasks are active; falling back locally without killing daemon"
     );
     Err(BroomieError::DaemonBuildMismatch {
@@ -4359,5 +4454,138 @@ mod tests {
             GuiDaemonQuitAction::ShutdownAndWait
         );
         assert_eq!(*calls_stop.lock().expect("lock"), vec![(true, false)]);
+    }
+
+    #[allow(clippy::expect_used)]
+    #[tokio::test]
+    async fn cancel_grace_timeout_unblocks_execute_and_attach_on_silent_daemon() {
+        let (write_tx, mut write_rx) = mpsc::channel::<OutboundClientFrame>(16);
+        let conn = Arc::new(DaemonConnection {
+            generation: 1,
+            daemon_pid: 42,
+            daemon_build_id: "test-build".to_string(),
+            base_uptime_secs: 0,
+            connected_at: Instant::now(),
+            persistent: false,
+            socket_path: "/tmp/broomie-silent-daemon.sock".to_string(),
+            known_active_jobs: Arc::new(AtomicUsize::new(0)),
+            next_req_id: AtomicU64::new(1),
+            write_tx,
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            closed: CancellationToken::new(),
+        });
+
+        // 1. Execute against a silent/wedged daemon unblocks with Cancelled after grace timeout.
+        let (ev_tx, _ev_rx) = mpsc::channel(8);
+        let cancel_exec = CancellationToken::new();
+        let dispatched_exec = Arc::new(AtomicBool::new(false));
+        let conn_exec = Arc::clone(&conn);
+        let cancel_exec_task = cancel_exec.clone();
+        let dispatched_exec_task = Arc::clone(&dispatched_exec);
+        let exec_handle = tokio::spawn(async move {
+            DaemonSessionManager::send_execute_once_on_conn_with_grace(
+                &conn_exec,
+                CoreCommand::DetectPlatform,
+                ev_tx,
+                &cancel_exec_task,
+                &dispatched_exec_task,
+                Duration::from_millis(60),
+            )
+            .await
+        });
+
+        let exec_outbound = tokio::time::timeout(Duration::from_secs(1), write_rx.recv())
+            .await
+            .expect("receive execute frame")
+            .expect("outbound frame");
+        let exec_req_id = match exec_outbound.frame {
+            ClientFrame::Execute { req_id, .. } => req_id,
+            other => panic!("expected ClientFrame::Execute, got {other:?}"),
+        };
+
+        cancel_exec.cancel();
+        let cancel_outbound = tokio::time::timeout(Duration::from_secs(1), write_rx.recv())
+            .await
+            .expect("receive cancel frame")
+            .expect("outbound frame");
+        assert!(matches!(
+            cancel_outbound.frame,
+            ClientFrame::Cancel { req_id } if req_id == exec_req_id
+        ));
+
+        // Never send CommandDone; client must still unblock within grace timeout.
+        let exec_res = tokio::time::timeout(Duration::from_secs(1), exec_handle)
+            .await
+            .expect("cancelled execute must unblock")
+            .expect("join execute");
+        assert!(
+            matches!(
+                exec_res,
+                Err(PendingTerminalError::CommandOrServer(
+                    BroomieError::Cancelled
+                ))
+            ),
+            "expected Cancelled on grace timeout, got {exec_res:?}"
+        );
+        assert!(
+            conn.pending.lock().await.is_empty(),
+            "pending map must not leak req_id after execute cancel timeout"
+        );
+
+        // 2. AttachJob against a silent/wedged daemon also unblocks with Cancelled and cleans up pending.
+        let (attach_ev_tx, _attach_ev_rx) = mpsc::channel(8);
+        let cancel_attach = CancellationToken::new();
+        let dispatched_attach = Arc::new(AtomicBool::new(false));
+        let conn_attach = Arc::clone(&conn);
+        let cancel_attach_task = cancel_attach.clone();
+        let dispatched_attach_task = Arc::clone(&dispatched_attach);
+        let attach_handle = tokio::spawn(async move {
+            DaemonSessionManager::attach_background_job_once_with_grace(
+                &conn_attach,
+                "job-wedged",
+                attach_ev_tx,
+                &cancel_attach_task,
+                &dispatched_attach_task,
+                Duration::from_millis(60),
+            )
+            .await
+        });
+
+        let attach_outbound = tokio::time::timeout(Duration::from_secs(1), write_rx.recv())
+            .await
+            .expect("receive attach frame")
+            .expect("outbound frame");
+        let attach_req_id = match attach_outbound.frame {
+            ClientFrame::AttachJob { req_id, .. } => req_id,
+            other => panic!("expected ClientFrame::AttachJob, got {other:?}"),
+        };
+
+        cancel_attach.cancel();
+        let attach_cancel_outbound = tokio::time::timeout(Duration::from_secs(1), write_rx.recv())
+            .await
+            .expect("receive attach cancel frame")
+            .expect("outbound frame");
+        assert!(matches!(
+            attach_cancel_outbound.frame,
+            ClientFrame::Cancel { req_id } if req_id == attach_req_id
+        ));
+
+        let attach_res = tokio::time::timeout(Duration::from_secs(1), attach_handle)
+            .await
+            .expect("cancelled attach must unblock")
+            .expect("join attach");
+        assert!(
+            matches!(
+                attach_res,
+                Err(PendingTerminalError::CommandOrServer(
+                    BroomieError::Cancelled
+                ))
+            ),
+            "expected Cancelled on attach grace timeout, got {attach_res:?}"
+        );
+        assert!(
+            conn.pending.lock().await.is_empty(),
+            "pending map must not leak req_id after attach cancel timeout"
+        );
     }
 }

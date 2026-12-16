@@ -1,5 +1,28 @@
 use super::*;
 
+/// Applies fail-closed handling for a directory-read / `ReadDir` item error during basket
+/// inspection. Returns `true` when the error is a benign vanished-entry (`NotFound`) error that
+/// the caller may skip, and `false` after populating `report.hard_blocked_reason` on any other
+/// I/O error.
+#[cfg(any(not(unix), test))]
+pub(super) fn handle_basket_dir_io_err(
+    dir_path: &Path,
+    source: std::io::Error,
+    report: &mut BasketItemRiskReport,
+) -> bool {
+    if is_not_found_io_err(&source) {
+        return true;
+    }
+    report.hard_blocked_reason = Some(
+        SafetyError::Io {
+            path: dir_path.to_path_buf(),
+            source,
+        }
+        .to_string(),
+    );
+    false
+}
+
 impl SafetyGuard {
     ///
     /// Uses tri-state process probing: if `inspector.list_processes_light()` fails/is inconclusive
@@ -251,7 +274,7 @@ impl SafetyGuard {
         cancel: &CancellationToken,
         report: &mut BasketItemRiskReport,
     ) -> Result<(), BroomieError> {
-        use std::ffi::OsStr;
+        use std::ffi::{CString, OsStr};
         use std::os::fd::AsFd;
         use std::os::unix::ffi::OsStrExt;
 
@@ -260,11 +283,16 @@ impl SafetyGuard {
         use nix::fcntl::{AtFlags, OFlag, readlinkat};
         use nix::sys::stat::{Mode, SFlag, fstat, fstatat};
 
-        let root_dir = match Dir::open(
-            clean_root,
-            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-            Mode::empty(),
-        ) {
+        struct BasketDirFrame {
+            dir: Dir,
+            dev: u64,
+            pending_subdirs: Vec<CString>,
+            pushed_component: bool,
+        }
+
+        let open_dir_flags =
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+        let mut root_dir = match Dir::open(clean_root, open_dir_flags, Mode::empty()) {
             Ok(d) => d,
             Err(Errno::ENOENT) => return Ok(()),
             Err(err) => {
@@ -280,31 +308,244 @@ impl SafetyGuard {
         };
 
         let canon_clean_root = canonicalize_or_lexical(clean_root);
-        let mut stack: Vec<(Dir, PathBuf)> = vec![(root_dir, canon_clean_root.clone())];
+        let mut dir_path = canon_clean_root.clone();
         let mut seen: usize = 0;
         let mut names_buf: Vec<u8> = Vec::new();
         let mut name_ranges: Vec<(usize, usize, Option<nix::dir::Type>)> = Vec::new();
 
-        while let Some((mut dir, mut dir_path)) = stack.pop() {
+        let mut inspect_dir_entries =
+            |dir: &mut Dir,
+             cur_path: &mut PathBuf,
+             report: &mut BasketItemRiskReport|
+             -> Result<Option<(u64, Vec<CString>)>, BroomieError> {
+                if cancel.is_cancelled() {
+                    return Err(BroomieError::Cancelled);
+                }
+                if broomie_platform::is_fd_read_only_filesystem(dir.as_fd()) {
+                    report.hard_blocked_reason = Some(
+                        SafetyError::ProtectedPath {
+                            path: cur_path.clone(),
+                            reason: "target resides on a read-only filesystem".to_string(),
+                        }
+                        .to_string(),
+                    );
+                    return Ok(None);
+                }
+                let dir_stat = match fstat(dir.as_fd()) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        report.hard_blocked_reason = Some(
+                            SafetyError::Io {
+                                path: cur_path.clone(),
+                                source: std::io::Error::from(err),
+                            }
+                            .to_string(),
+                        );
+                        return Ok(None);
+                    }
+                };
+                if let Err(err) =
+                    collect_dir_entry_cstrs_into(dir, cur_path, &mut names_buf, &mut name_ranges)
+                {
+                    report.hard_blocked_reason = Some(err.to_string());
+                    return Ok(None);
+                }
+
+                let mut pending_subdirs: Vec<CString> = Vec::new();
+                for &(start, end, _d_type) in &name_ranges {
+                    if cancel.is_cancelled() {
+                        return Err(BroomieError::Cancelled);
+                    }
+                    seen += 1;
+                    if seen > MAX_BASKET_INSPECT_ENTRIES {
+                        report.scan_truncated = true;
+                        return Ok(None);
+                    }
+
+                    let Ok(name_cstr) = std::ffi::CStr::from_bytes_with_nul(&names_buf[start..end])
+                    else {
+                        continue;
+                    };
+                    let child_name_os = OsStr::from_bytes(name_cstr.to_bytes());
+                    let st = match fstatat(dir.as_fd(), name_cstr, AtFlags::AT_SYMLINK_NOFOLLOW) {
+                        Ok(st) => st,
+                        Err(Errno::ENOENT) => continue,
+                        Err(err) => {
+                            cur_path.push(child_name_os);
+                            report.hard_blocked_reason = Some(
+                                SafetyError::Io {
+                                    path: cur_path.clone(),
+                                    source: std::io::Error::from(err),
+                                }
+                                .to_string(),
+                            );
+                            cur_path.pop();
+                            return Ok(None);
+                        }
+                    };
+                    let kind = SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT;
+
+                    cur_path.push(child_name_os);
+                    let child_name_raw = child_name_os.to_string_lossy();
+                    let child_name = child_name_raw.as_ref();
+
+                    if self.is_whitelisted_descendant(cur_path) {
+                        report.hard_blocked_reason = Some(
+                            SafetyError::ProtectedPath {
+                                path: cur_path.clone(),
+                                reason: "nested entry matches user whitelist entry".to_string(),
+                            }
+                            .to_string(),
+                        );
+                        cur_path.pop();
+                        return Ok(None);
+                    }
+
+                    if kind == SFlag::S_IFLNK {
+                        if is_protected_credential_component_name(child_name)
+                            || is_active_swapfile(cur_path, active_swaps)
+                        {
+                            let reason = if is_active_swapfile(cur_path, active_swaps) {
+                                "target is or contains an active swapfile"
+                            } else {
+                                "hard-protected credential or system path encountered inside staged folder"
+                            };
+                            report.hard_blocked_reason = Some(
+                                SafetyError::ProtectedPath {
+                                    path: cur_path.clone(),
+                                    reason: reason.to_string(),
+                                }
+                                .to_string(),
+                            );
+                            cur_path.pop();
+                            return Ok(None);
+                        }
+                        let raw_target = match readlinkat(dir.as_fd(), name_cstr) {
+                            Ok(t) => t,
+                            Err(Errno::ENOENT) => {
+                                cur_path.pop();
+                                continue;
+                            }
+                            Err(err) => {
+                                report.hard_blocked_reason = Some(
+                                    SafetyError::Io {
+                                        path: cur_path.clone(),
+                                        source: std::io::Error::from(err),
+                                    }
+                                    .to_string(),
+                                );
+                                cur_path.pop();
+                                return Ok(None);
+                            }
+                        };
+                        if let Err(err) = self.validate_nested_symlink_with_raw(
+                            cur_path,
+                            Some(PathBuf::from(raw_target)),
+                            marker_policy,
+                            Some(&canon_clean_root),
+                            active_swaps,
+                        ) {
+                            report.hard_blocked_reason = Some(err.to_string());
+                            cur_path.pop();
+                            return Ok(None);
+                        }
+                        record_basket_marker(child_name, cur_path, report);
+                    } else {
+                        if is_protected_credential_component_name(child_name)
+                            || is_active_swapfile_lexical(cur_path, active_swaps)
+                            || self.is_protected_path_lexical_with_policy(cur_path, marker_policy)
+                        {
+                            let reason = if is_active_swapfile_lexical(cur_path, active_swaps) {
+                                "target is or contains an active swapfile"
+                            } else {
+                                "hard-protected credential or system path encountered inside staged folder"
+                            };
+                            report.hard_blocked_reason = Some(
+                                SafetyError::ProtectedPath {
+                                    path: cur_path.clone(),
+                                    reason: reason.to_string(),
+                                }
+                                .to_string(),
+                            );
+                            cur_path.pop();
+                            return Ok(None);
+                        }
+
+                        if kind == SFlag::S_IFDIR {
+                            #[allow(clippy::unnecessary_cast)]
+                            if (st.st_dev as u64) != (dir_stat.st_dev as u64) {
+                                report.hard_blocked_reason = Some(
+                                SafetyError::ProtectedPath {
+                                    path: cur_path.clone(),
+                                    reason:
+                                        "cross-mount filesystem boundary encountered inside staged folder"
+                                            .to_string(),
+                                }
+                                .to_string(),
+                            );
+                                cur_path.pop();
+                                return Ok(None);
+                            }
+                            record_basket_marker(child_name, cur_path, report);
+                            pending_subdirs.push(name_cstr.to_owned());
+                        } else {
+                            record_basket_marker(child_name, cur_path, report);
+                        }
+                    }
+                    cur_path.pop();
+                }
+
+                #[allow(clippy::unnecessary_cast)]
+                Ok(Some((dir_stat.st_dev as u64, pending_subdirs)))
+            };
+
+        let Some((root_dev, root_subdirs)) =
+            inspect_dir_entries(&mut root_dir, &mut dir_path, report)?
+        else {
+            return Ok(());
+        };
+        if root_subdirs.is_empty() {
+            return Ok(());
+        }
+
+        // Depth-first frame stack bounds simultaneously open directory FDs to O(depth),
+        // never opening sibling subdirectories at the same time.
+        let mut frames: Vec<BasketDirFrame> = vec![BasketDirFrame {
+            dir: root_dir,
+            dev: root_dev,
+            pending_subdirs: root_subdirs,
+            pushed_component: false,
+        }];
+
+        while let Some(top) = frames.last_mut() {
+            let Some(sub_cstr) = top.pending_subdirs.pop() else {
+                let finished = frames.pop();
+                if finished.is_some_and(|f| f.pushed_component) {
+                    dir_path.pop();
+                }
+                continue;
+            };
             if cancel.is_cancelled() {
                 return Err(BroomieError::Cancelled);
             }
-            if broomie_platform::is_fd_read_only_filesystem(dir.as_fd()) {
-                report.hard_blocked_reason = Some(
-                    SafetyError::ProtectedPath {
-                        path: dir_path,
-                        reason: "target resides on a read-only filesystem".to_string(),
-                    }
-                    .to_string(),
-                );
-                return Ok(());
-            }
-            let dir_stat = match fstat(dir.as_fd()) {
-                Ok(s) => s,
+            let sub_os = OsStr::from_bytes(sub_cstr.as_bytes());
+            dir_path.push(sub_os);
+
+            let mut sub_dir = match Dir::openat(
+                top.dir.as_fd(),
+                sub_cstr.as_c_str(),
+                open_dir_flags,
+                Mode::empty(),
+            ) {
+                Ok(d) => d,
+                Err(Errno::ENOENT) => {
+                    dir_path.pop();
+                    continue;
+                }
                 Err(err) => {
                     report.hard_blocked_reason = Some(
                         SafetyError::Io {
-                            path: dir_path,
+                            path: dir_path.clone(),
                             source: std::io::Error::from(err),
                         }
                         .to_string(),
@@ -312,159 +553,48 @@ impl SafetyGuard {
                     return Ok(());
                 }
             };
-            if let Err(err) =
-                collect_dir_entry_cstrs_into(&mut dir, &dir_path, &mut names_buf, &mut name_ranges)
-            {
-                report.hard_blocked_reason = Some(err.to_string());
-                return Ok(());
-            }
 
-            for &(start, end, _d_type) in &name_ranges {
-                if cancel.is_cancelled() {
-                    return Err(BroomieError::Cancelled);
-                }
-                seen += 1;
-                if seen > MAX_BASKET_INSPECT_ENTRIES {
-                    report.scan_truncated = true;
-                    return Ok(());
-                }
-
-                let Ok(name_cstr) = std::ffi::CStr::from_bytes_with_nul(&names_buf[start..end])
-                else {
-                    continue;
-                };
-                let st = match fstatat(dir.as_fd(), name_cstr, AtFlags::AT_SYMLINK_NOFOLLOW) {
-                    Ok(st) => st,
-                    Err(Errno::ENOENT) => continue,
-                    Err(_) => continue,
-                };
-                let kind = SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT;
-
-                let child_name_os = OsStr::from_bytes(name_cstr.to_bytes());
-                dir_path.push(child_name_os);
-                let child_name_raw = child_name_os.to_string_lossy();
-                let child_name = child_name_raw.as_ref();
-
-                if self.is_whitelisted_descendant(&dir_path) {
+            let sub_stat = match fstat(sub_dir.as_fd()) {
+                Ok(s) => s,
+                Err(err) => {
                     report.hard_blocked_reason = Some(
-                        SafetyError::ProtectedPath {
+                        SafetyError::Io {
                             path: dir_path.clone(),
-                            reason: "nested entry matches user whitelist entry".to_string(),
+                            source: std::io::Error::from(err),
                         }
                         .to_string(),
                     );
                     return Ok(());
                 }
-
-                if kind == SFlag::S_IFLNK {
-                    if is_protected_credential_component_name(child_name)
-                        || is_active_swapfile(&dir_path, active_swaps)
-                    {
-                        let reason = if is_active_swapfile(&dir_path, active_swaps) {
-                            "target is or contains an active swapfile"
-                        } else {
-                            "hard-protected credential or system path encountered inside staged folder"
-                        };
-                        report.hard_blocked_reason = Some(
-                            SafetyError::ProtectedPath {
-                                path: dir_path.clone(),
-                                reason: reason.to_string(),
-                            }
+            };
+            #[allow(clippy::unnecessary_cast)]
+            if (sub_stat.st_dev as u64) != top.dev {
+                report.hard_blocked_reason = Some(
+                    SafetyError::ProtectedPath {
+                        path: dir_path.clone(),
+                        reason: "cross-mount filesystem boundary encountered inside staged folder"
                             .to_string(),
-                        );
-                        return Ok(());
                     }
-                    let raw_target = match readlinkat(dir.as_fd(), name_cstr) {
-                        Ok(t) => t,
-                        Err(Errno::ENOENT) => {
-                            dir_path.pop();
-                            continue;
-                        }
-                        Err(err) => {
-                            report.hard_blocked_reason = Some(
-                                SafetyError::Io {
-                                    path: dir_path.clone(),
-                                    source: std::io::Error::from(err),
-                                }
-                                .to_string(),
-                            );
-                            return Ok(());
-                        }
-                    };
-                    if let Err(err) = self.validate_nested_symlink_with_raw(
-                        &dir_path,
-                        Some(PathBuf::from(raw_target)),
-                        marker_policy,
-                        Some(&canon_clean_root),
-                        active_swaps,
-                    ) {
-                        report.hard_blocked_reason = Some(err.to_string());
-                        return Ok(());
-                    }
-                    record_basket_marker(child_name, &dir_path, report);
-                } else {
-                    if is_protected_credential_component_name(child_name)
-                        || is_active_swapfile_lexical(&dir_path, active_swaps)
-                        || self.is_protected_path_lexical_with_policy(&dir_path, marker_policy)
-                    {
-                        let reason = if is_active_swapfile_lexical(&dir_path, active_swaps) {
-                            "target is or contains an active swapfile"
-                        } else {
-                            "hard-protected credential or system path encountered inside staged folder"
-                        };
-                        report.hard_blocked_reason = Some(
-                            SafetyError::ProtectedPath {
-                                path: dir_path.clone(),
-                                reason: reason.to_string(),
-                            }
-                            .to_string(),
-                        );
-                        return Ok(());
-                    }
+                    .to_string(),
+                );
+                return Ok(());
+            }
 
-                    if kind == SFlag::S_IFDIR {
-                        if st.st_dev != dir_stat.st_dev {
-                            report.hard_blocked_reason = Some(
-                                SafetyError::ProtectedPath {
-                                    path: dir_path.clone(),
-                                    reason:
-                                        "cross-mount filesystem boundary encountered inside staged folder"
-                                            .to_string(),
-                                }
-                                .to_string(),
-                            );
-                            return Ok(());
-                        }
-                        record_basket_marker(child_name, &dir_path, report);
-                        if let Ok(sub_dir) = Dir::openat(
-                            dir.as_fd(),
-                            name_cstr,
-                            OFlag::O_RDONLY
-                                | OFlag::O_DIRECTORY
-                                | OFlag::O_NOFOLLOW
-                                | OFlag::O_CLOEXEC,
-                            Mode::empty(),
-                        ) {
-                            if fstat(sub_dir.as_fd()).is_ok_and(|s| s.st_dev == dir_stat.st_dev) {
-                                stack.push((sub_dir, dir_path.clone()));
-                            } else {
-                                report.hard_blocked_reason = Some(
-                                    SafetyError::ProtectedPath {
-                                        path: dir_path.clone(),
-                                        reason:
-                                            "cross-mount filesystem boundary encountered inside staged folder"
-                                                .to_string(),
-                                    }
-                                    .to_string(),
-                                );
-                                return Ok(());
-                            }
-                        }
-                    } else {
-                        record_basket_marker(child_name, &dir_path, report);
-                    }
-                }
+            let Some((sub_dev, sub_subdirs)) =
+                inspect_dir_entries(&mut sub_dir, &mut dir_path, report)?
+            else {
+                return Ok(());
+            };
+            if sub_subdirs.is_empty() {
+                // Leaf directory: close `sub_dir` immediately without pushing onto `frames`.
                 dir_path.pop();
+            } else {
+                frames.push(BasketDirFrame {
+                    dir: sub_dir,
+                    dev: sub_dev,
+                    pending_subdirs: sub_subdirs,
+                    pushed_component: true,
+                });
             }
         }
         Ok(())
@@ -496,8 +626,14 @@ impl SafetyGuard {
                 );
                 return Ok(());
             }
-            let Ok(entries) = std::fs::read_dir(&dir_path) else {
-                continue;
+            let entries = match std::fs::read_dir(&dir_path) {
+                Ok(entries) => entries,
+                Err(source) => {
+                    if handle_basket_dir_io_err(&dir_path, source, report) {
+                        continue;
+                    }
+                    return Ok(());
+                }
             };
             for entry_res in entries {
                 if cancel.is_cancelled() {
@@ -508,8 +644,14 @@ impl SafetyGuard {
                     report.scan_truncated = true;
                     return Ok(());
                 }
-                let Ok(entry) = entry_res else {
-                    continue;
+                let entry = match entry_res {
+                    Ok(entry) => entry,
+                    Err(source) => {
+                        if handle_basket_dir_io_err(&dir_path, source, report) {
+                            continue;
+                        }
+                        return Ok(());
+                    }
                 };
                 let child_path = entry.path();
                 let raw_name = entry.file_name().to_string_lossy().into_owned();
@@ -533,8 +675,19 @@ impl SafetyGuard {
                     );
                     return Ok(());
                 }
-                let Ok(meta) = std::fs::symlink_metadata(&child_path) else {
-                    continue;
+                let meta = match std::fs::symlink_metadata(&child_path) {
+                    Ok(meta) => meta,
+                    Err(source) if is_not_found_io_err(&source) => continue,
+                    Err(source) => {
+                        report.hard_blocked_reason = Some(
+                            SafetyError::Io {
+                                path: child_path,
+                                source,
+                            }
+                            .to_string(),
+                        );
+                        return Ok(());
+                    }
                 };
                 if self.is_whitelisted_descendant(&child_path) {
                     report.hard_blocked_reason = Some(

@@ -72,6 +72,20 @@ struct XfsParsedFile {
     is_unlinked: bool,
 }
 
+struct ParsedXfsDir {
+    ino: u64,
+    entries: Vec<(u64, String, Option<u8>)>,
+}
+
+#[derive(Default)]
+struct XfsInodeCollector {
+    seen_inos: HashSet<u64>,
+    dir_inos: HashSet<u64>,
+    parsed_dirs: Vec<ParsedXfsDir>,
+    parsed_files: Vec<XfsParsedFile>,
+    dir_blk_buf: Vec<u8>,
+}
+
 /// Scans an XFS volume/image (`XFSB` at offset 0) strictly read-only.
 pub fn scan_xfs(
     reader: &dyn ReadAt,
@@ -83,8 +97,12 @@ pub fn scan_xfs(
 
     let mut free_ranges: Vec<Extent> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
-    let mut dinodes: HashMap<u64, Vec<u8>> = HashMap::new();
-    let mut unlinked_inos: HashSet<u64> = HashSet::new();
+    let mut collector = XfsInodeCollector {
+        dir_blk_buf: vec![0u8; sb.block_size as usize],
+        ..Default::default()
+    };
+    let mut btree_buf = vec![0u8; sb.block_size as usize];
+    let mut ino_buf = vec![0u8; sb.inode_size];
 
     for ag_no in 0..sb.ag_count {
         if cancel.is_cancelled() {
@@ -111,7 +129,8 @@ pub fn scan_xfs(
             );
         }
 
-        // 2. Parse XAGI inode B+tree -> discover allocated and unlinked/freed dinodes.
+        // 2. Parse XAGI inode B+tree -> discover allocated and unlinked/freed dinodes eagerly
+        //    into compact metadata without retaining up to 500k raw dinode buffers.
         let agi_off = ag_base_off.saturating_add(sb.sect_size.saturating_mul(2));
         let mut agi = [0u8; 64];
         if reader.read_exact_or_eof(agi_off, &mut agi).unwrap_or(0) >= 32
@@ -124,20 +143,25 @@ pub fn scan_xfs(
                 ag_no,
                 ino_root,
                 cancel,
-                &mut dinodes,
-                &mut unlinked_inos,
+                &mut btree_buf,
+                &mut ino_buf,
+                &mut collector,
             );
         }
     }
 
     // Ensure root inode is loaded even if AGI wasn't populated in a minimal image.
-    if !dinodes.contains_key(&sb.root_ino)
-        && let Some(raw) = read_xfs_dinode(reader, &sb, sb.root_ino)
+    if !collector.seen_inos.contains(&sb.root_ino)
+        && read_xfs_dinode_into(reader, &sb, sb.root_ino, &mut ino_buf)
+        && ino_buf.len() >= 100
+        && u16::from_be_bytes([ino_buf[0], ino_buf[1]]) == XFS_DINODE_MAGIC
+        && collector.seen_inos.insert(sb.root_ino)
     {
-        dinodes.insert(sb.root_ino, raw);
+        process_xfs_dinode(reader, &sb, sb.root_ino, &ino_buf, false, &mut collector);
     }
 
-    // 3. Parse all directory dinodes (short-form sfdir2/sfdir3 + block/data XD2B/XDB3/XD2D/XDD3).
+    // 3. Resolve directory parent/child relationships using `dir_inos` HashSet in ascending
+    //    inode order for deterministic output.
     let mut dir_nodes = vec![DirNodeInput {
         id: sb.root_ino,
         parent_id: sb.root_ino,
@@ -145,114 +169,31 @@ pub fn scan_xfs(
         is_root: true,
     }];
     let mut child_parents: HashMap<u64, (u64, String)> = HashMap::new();
-    let mut parsed_files: Vec<XfsParsedFile> = Vec::new();
 
-    let mut sorted_inos: Vec<u64> = dinodes.keys().copied().collect();
-    sorted_inos.sort_unstable();
-
-    for ino in sorted_inos {
+    collector.parsed_dirs.sort_unstable_by_key(|d| d.ino);
+    for dir in collector.parsed_dirs {
         if cancel.is_cancelled() {
             break;
         }
-        let Some(raw) = dinodes.get(&ino) else {
-            continue;
-        };
-        if raw.len() < 100 {
-            continue;
-        }
-        let magic = u16::from_be_bytes([raw[0], raw[1]]);
-        if magic != XFS_DINODE_MAGIC {
-            continue;
-        }
-        let mode = u16::from_be_bytes([raw[2], raw[3]]);
-        let version = raw[4];
-        let format = raw[5];
-        let nlink = if version >= 2 {
-            u32::from_be_bytes([raw[16], raw[17], raw[18], raw[19]])
-        } else {
-            u32::from(u16::from_be_bytes([raw[6], raw[7]]))
-        };
-        let fork_start = if version >= 3 { 176usize } else { 100usize };
-        if raw.len() < fork_start {
-            continue;
-        }
-        let fork_off_units = usize::from(raw[82]);
-        let fork_end = if fork_off_units > 0 {
-            (fork_start + fork_off_units * 8).min(raw.len())
-        } else {
-            raw.len()
-        };
-        let data_fork = &raw[fork_start..fork_end];
-
-        if (mode & 0xF000) == 0x4000 {
-            let entries = parse_xfs_directory(reader, &sb, format, raw, data_fork);
-            for (child_ino, name, ftype_opt) in entries {
-                let is_dir = ftype_opt == Some(2)
-                    || dinodes
-                        .get(&child_ino)
-                        .is_some_and(|c| (u16::from_be_bytes([c[2], c[3]]) & 0xF000) == 0x4000);
-                if is_dir && child_ino != sb.root_ino {
-                    dir_nodes.push(DirNodeInput {
-                        id: child_ino,
-                        parent_id: ino,
-                        name: name.clone(),
-                        is_root: false,
-                    });
-                }
-                child_parents.entry(child_ino).or_insert((ino, name));
+        for (child_ino, name, ftype_opt) in dir.entries {
+            let is_dir = ftype_opt == Some(2) || collector.dir_inos.contains(&child_ino);
+            if is_dir && child_ino != sb.root_ino {
+                dir_nodes.push(DirNodeInput {
+                    id: child_ino,
+                    parent_id: dir.ino,
+                    name: name.clone(),
+                    is_root: false,
+                });
             }
-            continue;
+            child_parents.entry(child_ino).or_insert((dir.ino, name));
         }
-
-        // Inspect regular files (or unlinked files whose mode was cleared but size/extents remain).
-        let is_regular = (mode & 0xF000) == 0x8000 || (mode == 0 && unlinked_inos.contains(&ino));
-        if !is_regular {
-            continue;
-        }
-
-        let di_size = i64::from_be_bytes(arr8(raw, 56));
-        if di_size <= 0 {
-            continue;
-        }
-        let size_bytes = di_size as u64;
-        let di_nextents = u32::from_be_bytes([raw[76], raw[77], raw[78], raw[79]]) as usize;
-        let mut extents =
-            extract_xfs_file_extents(reader, &sb, format, di_nextents, data_fork, true);
-        clamp_extents_to_size(&mut extents, size_bytes);
-        if extents.is_empty() {
-            continue;
-        }
-
-        let is_bigtime = version >= 3
-            && raw.len() >= 128
-            && (u64::from_be_bytes(arr8(raw, 120)) & XFS_DIFLAG2_BIGTIME) != 0;
-        let accessed = parse_xfs_ts(&raw[32..40], is_bigtime);
-        let modified = parse_xfs_ts(&raw[40..48], is_bigtime);
-        let mft_changed = parse_xfs_ts(&raw[48..56], is_bigtime);
-        let created = if version >= 3 && raw.len() >= 152 {
-            parse_xfs_ts(&raw[144..152], is_bigtime)
-        } else {
-            None
-        };
-
-        parsed_files.push(XfsParsedFile {
-            ino,
-            size_bytes,
-            extents,
-            timestamps: RecoveryTimestamps {
-                created,
-                modified,
-                accessed,
-                mft_changed,
-            },
-            is_unlinked: nlink == 0 || unlinked_inos.contains(&ino),
-        });
     }
 
     let dir_paths = resolve_parent_paths(&dir_nodes);
-    let mut candidates = Vec::with_capacity(parsed_files.len());
+    collector.parsed_files.sort_unstable_by_key(|f| f.ino);
+    let mut candidates = Vec::with_capacity(collector.parsed_files.len());
 
-    for f in parsed_files {
+    for f in collector.parsed_files {
         let (parent_opt, orig_name) = match child_parents.get(&f.ino) {
             Some((p, n)) => (Some(*p), n.clone()),
             None => (None, format!("xfs_inode_{}.bin", f.ino)),
@@ -479,14 +420,101 @@ fn collect_ag_free_extents(
     }
 }
 
+fn process_xfs_dinode(
+    reader: &dyn ReadAt,
+    sb: &XfsSuperblock,
+    ino: u64,
+    raw: &[u8],
+    is_unlinked_slot: bool,
+    collector: &mut XfsInodeCollector,
+) {
+    let mode = u16::from_be_bytes([raw[2], raw[3]]);
+    let version = raw[4];
+    let format = raw[5];
+    let nlink = if version >= 2 {
+        u32::from_be_bytes([raw[16], raw[17], raw[18], raw[19]])
+    } else {
+        u32::from(u16::from_be_bytes([raw[6], raw[7]]))
+    };
+    let fork_start = if version >= 3 { 176usize } else { 100usize };
+    if raw.len() < fork_start {
+        return;
+    }
+    let fork_off_units = usize::from(raw[82]);
+    let fork_end = if fork_off_units > 0 {
+        (fork_start + fork_off_units * 8).min(raw.len())
+    } else {
+        raw.len()
+    };
+    let data_fork = &raw[fork_start..fork_end];
+
+    if (mode & 0xF000) == 0x4000 {
+        collector.dir_inos.insert(ino);
+        let entries = parse_xfs_directory(
+            reader,
+            sb,
+            format,
+            raw,
+            data_fork,
+            &mut collector.dir_blk_buf,
+        );
+        collector.parsed_dirs.push(ParsedXfsDir { ino, entries });
+        return;
+    }
+
+    // Inspect regular files (or unlinked files whose mode was cleared but size/extents remain).
+    let is_regular = (mode & 0xF000) == 0x8000 || (mode == 0 && is_unlinked_slot);
+    if !is_regular {
+        return;
+    }
+
+    let di_size = i64::from_be_bytes(arr8(raw, 56));
+    if di_size <= 0 {
+        return;
+    }
+    let size_bytes = di_size as u64;
+    let di_nextents = u32::from_be_bytes([raw[76], raw[77], raw[78], raw[79]]) as usize;
+    let mut extents = extract_xfs_file_extents(reader, sb, format, di_nextents, data_fork, true);
+    clamp_extents_to_size(&mut extents, size_bytes);
+    if extents.is_empty() {
+        return;
+    }
+
+    let is_bigtime = version >= 3
+        && raw.len() >= 128
+        && (u64::from_be_bytes(arr8(raw, 120)) & XFS_DIFLAG2_BIGTIME) != 0;
+    let accessed = parse_xfs_ts(&raw[32..40], is_bigtime);
+    let modified = parse_xfs_ts(&raw[40..48], is_bigtime);
+    let mft_changed = parse_xfs_ts(&raw[48..56], is_bigtime);
+    let created = if version >= 3 && raw.len() >= 152 {
+        parse_xfs_ts(&raw[144..152], is_bigtime)
+    } else {
+        None
+    };
+
+    collector.parsed_files.push(XfsParsedFile {
+        ino,
+        size_bytes,
+        extents,
+        timestamps: RecoveryTimestamps {
+            created,
+            modified,
+            accessed,
+            mft_changed,
+        },
+        is_unlinked: nlink == 0 || is_unlinked_slot,
+    });
+}
+
 fn collect_ag_dinodes(
     reader: &dyn ReadAt,
     sb: &XfsSuperblock,
     ag_no: u32,
     root_ag_blk: u32,
     cancel: &CancellationToken,
-    dinodes: &mut HashMap<u64, Vec<u8>>,
-    unlinked_inos: &mut HashSet<u64>,
+    btree_buf: &mut [u8],
+    ino_buf: &mut [u8],
+    collector: &mut XfsInodeCollector,
 ) {
     if root_ag_blk == 0 || root_ag_blk == u32::MAX || root_ag_blk >= sb.ag_blocks {
         return;
@@ -494,12 +522,11 @@ fn collect_ag_dinodes(
     let ag_base_blk = u64::from(ag_no).saturating_mul(u64::from(sb.ag_blocks));
     let mut stack = vec![root_ag_blk];
     let mut visited = HashSet::new();
-    let mut buf = vec![0u8; sb.block_size as usize];
 
     while let Some(ag_blk) = stack.pop() {
         if cancel.is_cancelled()
             || visited.len() >= MAX_XFS_BTREE_NODES
-            || dinodes.len() >= MAX_XFS_INODES
+            || collector.seen_inos.len() >= MAX_XFS_INODES
         {
             break;
         }
@@ -509,11 +536,11 @@ fn collect_ag_dinodes(
         let off = ag_base_blk
             .saturating_add(u64::from(ag_blk))
             .saturating_mul(sb.block_size);
-        let got = reader.read_exact_or_eof(off, &mut buf).unwrap_or(0);
+        let got = reader.read_exact_or_eof(off, btree_buf).unwrap_or(0);
         if got < 16 {
             continue;
         }
-        let magic = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        let magic = u32::from_be_bytes([btree_buf[0], btree_buf[1], btree_buf[2], btree_buf[3]]);
         let hdr_len = if magic == XFS_IBT3_MAGIC {
             56usize
         } else if magic == XFS_IBT_MAGIC {
@@ -525,30 +552,41 @@ fn collect_ag_dinodes(
             continue;
         }
 
-        let level = u16::from_be_bytes([buf[4], buf[5]]);
-        let numrecs = usize::from(u16::from_be_bytes([buf[6], buf[7]]));
+        let level = u16::from_be_bytes([btree_buf[4], btree_buf[5]]);
+        let numrecs = usize::from(u16::from_be_bytes([btree_buf[6], btree_buf[7]]));
 
         if level == 0 {
             let max_recs = (got - hdr_len) / 16;
             for i in 0..numrecs.min(max_recs) {
                 let r = hdr_len + i * 16;
-                let ir_startino = u32::from_be_bytes([buf[r], buf[r + 1], buf[r + 2], buf[r + 3]]);
-                let ir_free = u64::from_be_bytes(arr8(&buf, r + 8));
+                let ir_startino = u32::from_be_bytes([
+                    btree_buf[r],
+                    btree_buf[r + 1],
+                    btree_buf[r + 2],
+                    btree_buf[r + 3],
+                ]);
+                let ir_free = u64::from_be_bytes(arr8(btree_buf, r + 8));
 
                 for bit in 0..64u32 {
-                    if dinodes.len() >= MAX_XFS_INODES {
+                    if collector.seen_inos.len() >= MAX_XFS_INODES {
                         break;
                     }
                     let ag_rel_ino = u64::from(ir_startino).saturating_add(u64::from(bit));
                     let global_ino = (u64::from(ag_no) << (sb.agblklog + sb.inopblog)) | ag_rel_ino;
-                    if let Some(raw_ino) = read_xfs_dinode(reader, sb, global_ino)
-                        && raw_ino.len() >= 100
-                        && u16::from_be_bytes([raw_ino[0], raw_ino[1]]) == XFS_DINODE_MAGIC
+                    if read_xfs_dinode_into(reader, sb, global_ino, ino_buf)
+                        && ino_buf.len() >= 100
+                        && u16::from_be_bytes([ino_buf[0], ino_buf[1]]) == XFS_DINODE_MAGIC
+                        && collector.seen_inos.insert(global_ino)
                     {
-                        if ((ir_free >> bit) & 1) != 0 {
-                            unlinked_inos.insert(global_ino);
-                        }
-                        dinodes.insert(global_ino, raw_ino);
+                        let is_unlinked_slot = ((ir_free >> bit) & 1) != 0;
+                        process_xfs_dinode(
+                            reader,
+                            sb,
+                            global_ino,
+                            ino_buf,
+                            is_unlinked_slot,
+                            collector,
+                        );
                     }
                 }
             }
@@ -560,7 +598,12 @@ fn collect_ag_dinodes(
                 if p + 4 > got {
                     break;
                 }
-                let child = u32::from_be_bytes([buf[p], buf[p + 1], buf[p + 2], buf[p + 3]]);
+                let child = u32::from_be_bytes([
+                    btree_buf[p],
+                    btree_buf[p + 1],
+                    btree_buf[p + 2],
+                    btree_buf[p + 3],
+                ]);
                 if child != 0 && child != u32::MAX && child < sb.ag_blocks {
                     stack.push(child);
                 }
@@ -569,17 +612,25 @@ fn collect_ag_dinodes(
     }
 }
 
-fn read_xfs_dinode(reader: &dyn ReadAt, sb: &XfsSuperblock, global_ino: u64) -> Option<Vec<u8>> {
+fn read_xfs_dinode_into(
+    reader: &dyn ReadAt,
+    sb: &XfsSuperblock,
+    global_ino: u64,
+    buf: &mut [u8],
+) -> bool {
+    if buf.len() < sb.inode_size {
+        return false;
+    }
     let shift = sb.agblklog + sb.inopblog;
     let ag_no = global_ino >> shift;
     if ag_no >= u64::from(sb.ag_count) {
-        return None;
+        return false;
     }
     let ag_rel_ino = global_ino & ((1u64 << shift) - 1);
     let ag_blk = ag_rel_ino >> sb.inopblog;
     let slot = ag_rel_ino & ((1u64 << sb.inopblog) - 1);
     if ag_blk >= u64::from(sb.ag_blocks) || slot >= u64::from(sb.inopblock) {
-        return None;
+        return false;
     }
 
     let phys_blk = ag_no
@@ -588,12 +639,10 @@ fn read_xfs_dinode(reader: &dyn ReadAt, sb: &XfsSuperblock, global_ino: u64) -> 
     let off = phys_blk
         .saturating_mul(sb.block_size)
         .saturating_add(slot.saturating_mul(sb.inode_size as u64));
-    let mut buf = vec![0u8; sb.inode_size];
-    let got = reader.read_exact_or_eof(off, &mut buf).ok()?;
-    if got < sb.inode_size {
-        return None;
-    }
-    Some(buf)
+    let Ok(got) = reader.read_exact_or_eof(off, &mut buf[..sb.inode_size]) else {
+        return false;
+    };
+    got >= sb.inode_size
 }
 
 fn fsbno_to_byte_offset(sb: &XfsSuperblock, fsbno: u64) -> Option<u64> {
@@ -770,6 +819,7 @@ fn parse_xfs_directory(
     format: u8,
     raw_dinode: &[u8],
     data_fork: &[u8],
+    blk_buf: &mut [u8],
 ) -> Vec<(u64, String, Option<u8>)> {
     if format == XFS_DINODE_FMT_LOCAL {
         return parse_xfs_sfdir(data_fork, sb.is_v5 || sb.has_ftype);
@@ -782,7 +832,9 @@ fn parse_xfs_directory(
     ]) as usize;
     let exts = extract_xfs_file_extents(reader, sb, format, di_nextents, data_fork, false);
     let mut entries = Vec::new();
-    let mut blk_buf = vec![0u8; sb.block_size as usize];
+    if blk_buf.len() < sb.block_size as usize {
+        return entries;
+    }
 
     for ext in exts {
         if ext.is_sparse() {
@@ -791,8 +843,16 @@ fn parse_xfs_directory(
         let mut off = ext.offset;
         let end = ext.offset.saturating_add(ext.length);
         while off.saturating_add(sb.block_size) <= end {
-            if reader.read_exact_or_eof(off, &mut blk_buf).unwrap_or(0) >= 64 {
-                parse_xfs_dir_data_block(&blk_buf, sb.has_ftype, &mut entries);
+            if reader
+                .read_exact_or_eof(off, &mut blk_buf[..sb.block_size as usize])
+                .unwrap_or(0)
+                >= 64
+            {
+                parse_xfs_dir_data_block(
+                    &blk_buf[..sb.block_size as usize],
+                    sb.has_ftype,
+                    &mut entries,
+                );
             }
             off = off.saturating_add(sb.block_size);
         }

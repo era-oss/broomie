@@ -1062,33 +1062,48 @@ fn sample_linux_deep_sensors(
         || gpus.iter().any(|g| g.vendor == "NVIDIA");
     let mut nvidia_compute_apps = Vec::new();
     if has_nvidia_dev {
-        if let Some(raw_gpu) = run_command_bounded(
-            "nvidia-smi",
-            &[
-                "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,fan.speed,clocks.gr,clocks.mem",
-                "--format=csv,noheader,nounits",
-            ],
-            Duration::from_millis(450),
-            64 * 1024,
-        ) {
+        let (raw_gpu_opt, raw_apps_opt) = std::thread::scope(|s| {
+            let gpu_handle = s.spawn(|| {
+                run_command_bounded(
+                    "nvidia-smi",
+                    &[
+                        "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,fan.speed,clocks.gr,clocks.mem",
+                        "--format=csv,noheader,nounits",
+                    ],
+                    Duration::from_millis(450),
+                    64 * 1024,
+                )
+            });
+            let apps_handle = s.spawn(|| {
+                run_command_bounded(
+                    "nvidia-smi",
+                    &[
+                        "--query-compute-apps=pid,process_name,used_memory",
+                        "--format=csv,noheader,nounits",
+                    ],
+                    Duration::from_millis(450),
+                    64 * 1024,
+                )
+            });
+            (
+                gpu_handle.join().ok().flatten(),
+                apps_handle.join().ok().flatten(),
+            )
+        });
+        if let Some(raw_gpu) = raw_gpu_opt {
             let smi_gpus = parse_nvidia_smi_gpu_csv(&raw_gpu);
             merge_nvidia_smi_into_gpus(&mut gpus, smi_gpus);
         }
-        if let Some(raw_apps) = run_command_bounded(
-            "nvidia-smi",
-            &[
-                "--query-compute-apps=pid,process_name,used_memory",
-                "--format=csv,noheader,nounits",
-            ],
-            Duration::from_millis(450),
-            64 * 1024,
-        ) {
+        if let Some(raw_apps) = raw_apps_opt {
             nvidia_compute_apps = parse_nvidia_smi_compute_apps_csv(&raw_apps);
         }
     }
 
     let mut process_gpu_usage = Vec::new();
     if let Ok(mut procs) = inspector.list_processes_light() {
+        use std::fmt::Write as _;
+        use std::io::Read as _;
+
         procs.sort_by(|a, b| {
             let score_a = a
                 .memory_bytes
@@ -1101,16 +1116,25 @@ fn sample_linux_deep_sensors(
         procs.truncate(MAX_FDINFO_PIDS);
 
         let mut agg: HashMap<(u32, String), ProcessGpuUsage> = HashMap::new();
+        let mut fdinfo_dir = String::with_capacity(32);
+        let mut fdinfo_scratch = String::with_capacity(1024);
         for proc_info in procs {
-            let fdinfo_dir = format!("/proc/{}/fdinfo", proc_info.pid);
+            fdinfo_dir.clear();
+            if write!(&mut fdinfo_dir, "/proc/{}/fdinfo", proc_info.pid).is_err() {
+                continue;
+            }
             let Ok(fd_entries) = fs::read_dir(Path::new(&fdinfo_dir)) else {
                 continue;
             };
             for entry in fd_entries.take(MAX_FDINFO_FDS_PER_PID).flatten() {
-                let Ok(raw_fdinfo) = fs::read_to_string(entry.path()) else {
+                let Ok(mut file) = fs::File::open(entry.path()) else {
                     continue;
                 };
-                let Some(parsed) = parse_linux_fdinfo_drm(&raw_fdinfo) else {
+                fdinfo_scratch.clear();
+                if file.read_to_string(&mut fdinfo_scratch).is_err() {
+                    continue;
+                }
+                let Some(parsed) = parse_linux_fdinfo_drm(&fdinfo_scratch) else {
                     continue;
                 };
                 if parsed.busy_ns == 0 && parsed.vram_bytes == 0 && parsed.gtt_bytes == 0 {

@@ -64,15 +64,23 @@ pub fn resolve_translation(
 /// Completely unregistered keys return the language-specific unknown sentinel.
 #[must_use]
 pub fn tr(lang: Language, key: &str) -> &'static str {
-    let en = tables::lookup(Language::En, key);
-    let localized = match lang {
-        Language::En => en,
-        Language::Vi => tables::lookup(Language::Vi, key),
+    match lang {
+        Language::En => tables::lookup(Language::En, key)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(unknown_sentinel(Language::En)),
+        Language::Vi => match tables::lookup_en_vi(key) {
+            Some((en, vi)) => resolve_translation(Language::Vi, Some(en), vi),
+            None => unknown_sentinel(Language::Vi),
+        },
         Language::Ja | Language::ZhCn | Language::De | Language::Fr | Language::Es => {
-            locales::lookup(lang, key)
+            if let Some(localized) = locales::lookup(lang, key).filter(|s| !s.trim().is_empty()) {
+                return localized;
+            }
+            tables::lookup(Language::En, key)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(unknown_sentinel(lang))
         }
-    };
-    resolve_translation(lang, en, localized)
+    }
 }
 
 /// Returns `true` if `key` is registered in `broomie-i18n` (either standard or plural tables).
@@ -289,5 +297,41 @@ mod tests {
         assert_eq!(format_datetime(Language::Vi, dt), "09/12/2026 15:24 UTC");
         assert_eq!(format_date(Language::En, dt), "2026-12-09");
         assert_eq!(format_date(Language::Vi, dt), "09/12/2026");
+
+        assert_eq!(format_number(Language::Fr, 1_234_567u64), "1 234 567");
+        assert_eq!(format_number(Language::En, 0u64), "0");
+        assert_eq!(
+            format_number(Language::En, u128::MAX),
+            "340,282,366,920,938,463,463,374,607,431,768,211,455"
+        );
+        assert_eq!(format_decimal(Language::En, f64::NAN, 2), "0");
+        assert_eq!(format_decimal(Language::En, -0.001, 2), "0.00");
+        assert_eq!(format_signed_bytes(Language::En, 0), "0 B");
+        assert_eq!(format_signed_bytes(Language::En, -1000), "-1,000 B");
+        assert_eq!(format_signed_bytes(Language::Vi, 1000), "+1.000 B");
+        assert_eq!(format_rate(Language::En, 1000.0), "1,000 B/s");
+        assert_eq!(format_rate(Language::En, -5.0), "0 B/s");
+    }
+
+    #[test]
+    fn tr_lookup_covers_all_languages_and_unknown_sentinel() {
+        for lang in Language::ALL {
+            assert_eq!(
+                tr(lang, "__definitely_missing_key__"),
+                unknown_sentinel(lang)
+            );
+            let resolved = tr(lang, "nav.section.overview");
+            assert!(!resolved.trim().is_empty());
+            assert_ne!(resolved, unknown_sentinel(lang));
+        }
+        // Single-pass Vi lookup matches En fallback when Vi is missing and Vi when present.
+        assert_eq!(
+            tables::lookup_en_vi("nav.section.overview"),
+            Some((
+                tables::lookup(Language::En, "nav.section.overview").unwrap(),
+                tables::lookup(Language::Vi, "nav.section.overview")
+            ))
+        );
+        assert_eq!(tables::lookup_en_vi("__definitely_missing_key__"), None);
     }
 }

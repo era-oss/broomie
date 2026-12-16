@@ -33,8 +33,15 @@ pub const DEFAULT_DISK_SNAPSHOT_RETENTION_DAYS: i64 = 90;
 pub const DEFAULT_SMART_SAMPLE_RETENTION_DAYS: i64 = 180;
 /// Default bounded freelist pages reclaimed per `PRAGMA incremental_vacuum(N)` cycle.
 pub const DEFAULT_VACUUM_FREELIST_PAGES: u32 = 4096;
+/// Default maximum number of rows retained in `process_write_samples`.
+pub const DEFAULT_MAX_PROCESS_WRITE_SAMPLES_ROWS: usize = 250_000;
 
+const PROCESS_WRITE_SAMPLES_PRUNE_BATCH_SIZE: usize = 25_000;
 const WAL_CHECKPOINT_BOUNDED_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+fn default_max_process_write_samples_rows() -> usize {
+    DEFAULT_MAX_PROCESS_WRITE_SAMPLES_ROWS
+}
 
 /// Configurable per-table retention windows and post-prune compaction budget.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +65,9 @@ pub struct RetentionPolicy {
     pub smart_sample_days: i64,
     /// Maximum freelist pages to reclaim via `PRAGMA incremental_vacuum(N)` (`0` disables vacuum).
     pub vacuum_freelist_pages: u32,
+    /// Maximum number of rows retained in `process_write_samples` (`0` disables the row cap).
+    #[serde(default = "default_max_process_write_samples_rows")]
+    pub max_process_write_samples_rows: usize,
 }
 
 impl Default for RetentionPolicy {
@@ -72,6 +82,7 @@ impl Default for RetentionPolicy {
             disk_snapshot_days: DEFAULT_DISK_SNAPSHOT_RETENTION_DAYS,
             smart_sample_days: DEFAULT_SMART_SAMPLE_RETENTION_DAYS,
             vacuum_freelist_pages: DEFAULT_VACUUM_FREELIST_PAGES,
+            max_process_write_samples_rows: DEFAULT_MAX_PROCESS_WRITE_SAMPLES_ROWS,
         }
     }
 }
@@ -122,20 +133,21 @@ pub struct RetentionPruneReport {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct RetentionCutoffs {
+pub(crate) struct RetentionCutoffs {
     telemetry: DateTime<Utc>,
     audit_log: DateTime<Utc>,
     sentinel_event: DateTime<Utc>,
     privacy_rollback: DateTime<Utc>,
     install_trace: DateTime<Utc>,
-    agent_usage_offset: DateTime<Utc>,
+    pub(crate) agent_usage_offset: DateTime<Utc>,
     disk_snapshot: DateTime<Utc>,
     smart_sample: DateTime<Utc>,
     vacuum_freelist_pages: u32,
+    max_process_write_samples_rows: usize,
 }
 
 impl RetentionCutoffs {
-    fn from_legacy_cutoff(now: DateTime<Utc>, cutoff: DateTime<Utc>) -> Self {
+    pub(crate) fn from_legacy_cutoff(now: DateTime<Utc>, cutoff: DateTime<Utc>) -> Self {
         Self {
             telemetry: cutoff,
             audit_log: cutoff.min(now - Duration::days(DEFAULT_AUDIT_LOG_RETENTION_DAYS)),
@@ -148,10 +160,11 @@ impl RetentionCutoffs {
             disk_snapshot: cutoff.min(now - Duration::days(DEFAULT_DISK_SNAPSHOT_RETENTION_DAYS)),
             smart_sample: cutoff.min(now - Duration::days(DEFAULT_SMART_SAMPLE_RETENTION_DAYS)),
             vacuum_freelist_pages: DEFAULT_VACUUM_FREELIST_PAGES,
+            max_process_write_samples_rows: DEFAULT_MAX_PROCESS_WRITE_SAMPLES_ROWS,
         }
     }
 
-    fn from_policy(now: DateTime<Utc>, policy: &RetentionPolicy) -> Self {
+    pub(crate) fn from_policy(now: DateTime<Utc>, policy: &RetentionPolicy) -> Self {
         let shift = |days: i64| now - Duration::days(days.max(0));
         Self {
             telemetry: shift(policy.telemetry_days),
@@ -163,32 +176,64 @@ impl RetentionCutoffs {
             disk_snapshot: shift(policy.disk_snapshot_days),
             smart_sample: shift(policy.smart_sample_days),
             vacuum_freelist_pages: policy.vacuum_freelist_pages,
+            max_process_write_samples_rows: policy.max_process_write_samples_rows,
         }
     }
 }
 
+#[cfg(test)]
 pub(crate) fn prune_retention_all_conn(
     conn: &mut Connection,
     cutoff: DateTime<Utc>,
 ) -> Result<usize, StorageError> {
     let now = Utc::now();
     let cutoffs = RetentionCutoffs::from_legacy_cutoff(now, cutoff);
-    let report = prune_with_cutoffs_conn(conn, cutoffs)?;
+    let candidates = select_agent_usage_offset_candidates_before(
+        conn,
+        cutoffs.agent_usage_offset.timestamp_millis(),
+    )?;
+    let stale_paths = filter_missing_agent_usage_offset_paths(candidates);
+    let report = prune_with_cutoffs_and_stale_offsets_conn(conn, cutoffs, &stale_paths)?;
     Ok(report.total_deleted)
 }
 
-pub(crate) fn prune_retention_with_policy_conn(
-    conn: &mut Connection,
-    now: DateTime<Utc>,
-    policy: &RetentionPolicy,
-) -> Result<RetentionPruneReport, StorageError> {
-    let cutoffs = RetentionCutoffs::from_policy(now, policy);
-    prune_with_cutoffs_conn(conn, cutoffs)
+pub(crate) fn select_agent_usage_offset_candidates_before(
+    conn: &Connection,
+    cutoff_ms: i64,
+) -> Result<Vec<String>, StorageError> {
+    let mut select_stmt = match conn
+        .prepare_cached("SELECT file_path FROM agent_usage_offsets WHERE updated_at_ms < ?1")
+    {
+        Ok(stmt) => stmt,
+        Err(err) if is_missing_table_error(&err) => return Ok(Vec::new()),
+        Err(err) => return Err(StorageError::Sqlite(err)),
+    };
+    let rows = select_stmt.query_map(params![cutoff_ms], |row| row.get::<_, String>(0))?;
+    let mut candidates = Vec::new();
+    for row in rows {
+        candidates.push(row?);
+    }
+    Ok(candidates)
 }
 
-fn prune_with_cutoffs_conn(
+pub(crate) fn filter_missing_agent_usage_offset_paths(candidates: Vec<String>) -> Vec<String> {
+    let mut stale_paths = Vec::new();
+    for file_path in candidates {
+        // Never purge cached byte offsets while the tracked log file still exists on disk.
+        if matches!(
+            std::fs::symlink_metadata(Path::new(&file_path)),
+            Err(err) if err.kind() == ErrorKind::NotFound
+        ) {
+            stale_paths.push(file_path);
+        }
+    }
+    stale_paths
+}
+
+pub(crate) fn prune_with_cutoffs_and_stale_offsets_conn(
     conn: &mut Connection,
     cutoffs: RetentionCutoffs,
+    stale_agent_offset_paths: &[String],
 ) -> Result<RetentionPruneReport, StorageError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let (del_dirs, del_writes) = snapshots::delete_telemetry_before(&tx, cutoffs.telemetry)?;
@@ -230,12 +275,19 @@ fn prune_with_cutoffs_conn(
         prune_reverted_privacy_rollbacks_before(&tx, cutoffs.privacy_rollback.timestamp_millis())?;
     let del_install_traces =
         prune_install_traces_before(&tx, &format_utc_rfc3339(cutoffs.install_trace))?;
-    let del_agent_offsets = prune_orphaned_agent_usage_offsets_before(
+    let del_agent_offsets = delete_stale_agent_usage_offsets_before(
         &tx,
+        stale_agent_offset_paths,
         cutoffs.agent_usage_offset.timestamp_millis(),
     )?;
 
     tx.commit()?;
+
+    // Enforce bounded max-row retention on `process_write_samples` in short write transactions
+    // after time-based pruning commits, avoiding long lock holds or any FS I/O under locks.
+    let del_excess_writes =
+        prune_excess_process_write_samples_batched(conn, cutoffs.max_process_write_samples_rows)?;
+    let del_writes = del_writes + del_excess_writes;
 
     let total_deleted = del_dirs
         + del_writes
@@ -430,42 +482,81 @@ fn prune_install_traces_before(
     Ok(stmt.execute(params![cutoff_rfc3339])?)
 }
 
-fn prune_orphaned_agent_usage_offsets_before(
+fn delete_stale_agent_usage_offsets_before(
     conn: &Connection,
+    stale_paths: &[String],
     cutoff_ms: i64,
 ) -> Result<usize, StorageError> {
-    let mut select_stmt = match conn
-        .prepare_cached("SELECT file_path FROM agent_usage_offsets WHERE updated_at_ms < ?1")
-    {
-        Ok(stmt) => stmt,
-        Err(err) if is_missing_table_error(&err) => return Ok(0),
-        Err(err) => return Err(StorageError::Sqlite(err)),
-    };
-    let rows = select_stmt.query_map(params![cutoff_ms], |row| row.get::<_, String>(0))?;
-    let mut stale_paths = Vec::new();
-    for row in rows {
-        let file_path = row?;
-        // Never purge cached byte offsets while the tracked log file still exists on disk.
-        if matches!(
-            std::fs::symlink_metadata(Path::new(&file_path)),
-            Err(err) if err.kind() == ErrorKind::NotFound
-        ) {
-            stale_paths.push(file_path);
-        }
-    }
-    drop(select_stmt);
-
     if stale_paths.is_empty() {
         return Ok(0);
     }
 
-    let mut del_stmt =
-        conn.prepare_cached("DELETE FROM agent_usage_offsets WHERE file_path = ?1")?;
+    // Re-check `updated_at_ms < ?2` inside the write transaction so a row refreshed concurrently
+    // after our lock-free `symlink_metadata` probe is never deleted.
+    let mut del_stmt = match conn.prepare_cached(
+        "DELETE FROM agent_usage_offsets WHERE file_path = ?1 AND updated_at_ms < ?2",
+    ) {
+        Ok(stmt) => stmt,
+        Err(err) if is_missing_table_error(&err) => return Ok(0),
+        Err(err) => return Err(StorageError::Sqlite(err)),
+    };
     let mut deleted = 0usize;
     for path in stale_paths {
-        deleted += del_stmt.execute(params![path])?;
+        deleted += del_stmt.execute(params![path, cutoff_ms])?;
     }
     Ok(deleted)
+}
+
+fn prune_excess_process_write_samples_batched(
+    conn: &mut Connection,
+    max_rows: usize,
+) -> Result<usize, StorageError> {
+    if max_rows == 0 {
+        return Ok(0);
+    }
+    let total_rows: i64 =
+        match conn.query_row("SELECT COUNT(*) FROM process_write_samples", [], |r| {
+            r.get(0)
+        }) {
+            Ok(n) => n,
+            Err(err) if is_missing_table_error(&err) => return Ok(0),
+            Err(err) => return Err(StorageError::Sqlite(err)),
+        };
+    let total_usize = usize::try_from(total_rows.max(0)).unwrap_or(usize::MAX);
+    let mut remaining = total_usize.saturating_sub(max_rows);
+    if remaining == 0 {
+        return Ok(0);
+    }
+
+    let mut total_deleted = 0usize;
+    while remaining > 0 {
+        let batch_limit = i64::try_from(remaining.min(PROCESS_WRITE_SAMPLES_PRUNE_BATCH_SIZE))
+            .unwrap_or(i64::MAX);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let deleted = match tx.execute(
+            "DELETE FROM process_write_samples
+             WHERE id IN (
+                 SELECT id FROM process_write_samples
+                 ORDER BY captured_at_ms ASC, id ASC
+                 LIMIT ?1
+             )",
+            params![batch_limit],
+        ) {
+            Ok(n) => n,
+            Err(err) if is_missing_table_error(&err) => {
+                tx.rollback().ok();
+                return Ok(total_deleted);
+            }
+            Err(err) => return Err(StorageError::Sqlite(err)),
+        };
+        tx.commit()?;
+        if deleted == 0 {
+            break;
+        }
+        total_deleted = total_deleted.saturating_add(deleted);
+        remaining = remaining.saturating_sub(deleted);
+    }
+    Ok(total_deleted)
 }
 
 struct BusyTimeoutGuard<'a> {

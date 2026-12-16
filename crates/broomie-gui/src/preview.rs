@@ -461,6 +461,7 @@ pub fn audit_runtime_layout(
             let [px, _py, pw, ph] = p.rect;
             if !p.virtual_extent
                 && !p.scroll_axes[0]
+                && !(el.key.as_deref() == Some("resize") && p.role == "columnheader")
                 && pw > 0.0
                 && ph > 0.0
                 && (x < px - 2.0 || x + w > px + pw + 2.0)

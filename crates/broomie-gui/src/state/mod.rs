@@ -22,6 +22,7 @@ mod v14_events;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use broomie_core::analyzer::{
@@ -91,10 +92,11 @@ pub use actions::{
 };
 pub use agents::{AgentsSubView, FlatAgentRow};
 pub use cleaner::{
-    AgentStorageSortBy, AiModelSortBy, CargoSweepOption, CleanerCategoryFilter, CleanerSortBy,
-    CleanerSubView, CloudSortBy, DevCacheGroup, DevCachesSubView, DevCleanItemMeta, DevEcosystem,
-    DevEcosystemStat, DevGroupBy, DevSortBy, DomainFilterMode, DomainSortBy, DomainStorageStats,
-    ExternalSortBy, GitHygieneSortBy, RiskFilter, classify_dev_ecosystem, dev_ecosystem_i18n_key,
+    AgentStorageAgeFilter, AgentStorageSortBy, AiModelSortBy, CargoSweepOption,
+    CleanerCategoryFilter, CleanerExplainerCache, CleanerQueryCache, CleanerSortBy, CleanerSubView,
+    CloudSortBy, DevCacheGroup, DevCachesSubView, DevCleanItemMeta, DevEcosystem, DevEcosystemStat,
+    DevGroupBy, DevSortBy, DomainFilterMode, DomainSortBy, DomainStorageStats, ExternalSortBy,
+    GitHygieneSortBy, RiskFilter, classify_dev_ecosystem, dev_ecosystem_i18n_key,
     dev_ecosystem_slug,
 };
 pub use disk::{
@@ -192,7 +194,8 @@ pub use palette::{
 #[cfg(feature = "rune-ui")]
 pub use palette::{V13TextEdits, V14TextEdits};
 pub use tasks_toasts::{
-    BottomProgressSource, BottomProgressView, CompletedJobNotice, RunningTaskInfo, TaskSlot,
+    BottomProgressSource, BottomProgressView, CompletedJobNotice, MEDIA_THUMBNAIL_CACHE_CAP,
+    RunningTaskInfo, TaskSlot,
 };
 pub use ui_prefs::{
     FONT_SCALE_DEFAULT, FONT_SCALE_MAX, FONT_SCALE_MIN, FONT_SCALE_PRESETS, GuiUiPreferences,
@@ -260,6 +263,9 @@ pub struct GuiState {
 
     // Cleaner & Dev Caches
     pub scan_summary: Option<ScanSummary>,
+    pub cleaner_data_version: u64,
+    pub cleaner_query_cache: CleanerQueryCache,
+    pub cleaner_explainer_cache: CleanerExplainerCache,
     pub cached_cleaner_item_indices: Vec<usize>,
     pub cached_filtered_cleaner_indices: Vec<usize>,
     pub cached_user_cache_count: usize,
@@ -320,6 +326,7 @@ pub struct GuiState {
     pub dev_sort_desc: bool,
     pub ai_model_sort_by: AiModelSortBy,
     pub ai_model_sort_desc: bool,
+    pub agent_storage_age_filter: AgentStorageAgeFilter,
     pub agent_storage_sort_by: AgentStorageSortBy,
     pub agent_storage_sort_desc: bool,
     pub git_hygiene_sort_by: GitHygieneSortBy,
@@ -474,7 +481,7 @@ pub struct GuiState {
     pub large_files_scanned_min_age: Option<u64>,
     pub pending_large_files_root: Option<PathBuf>,
     pub treemap_hovered_path: Option<PathBuf>,
-    pub disk_tree: Option<DiskTreeNode>,
+    pub disk_tree: Option<Arc<DiskTreeNode>>,
     pub treemap_cache: disk::TreemapCache,
     pub large_files: Vec<LargeFileEntry>,
     pub cached_filtered_large_file_indices: Vec<usize>,
@@ -536,7 +543,7 @@ pub struct GuiState {
     pub disk_include_readonly_mounts: bool,
     pub mounted_volumes: Vec<MountedVolumeInfo>,
     pub disk_session_cache: Vec<DiskSessionCacheEntry>,
-    pub disk_tree_extras: Option<Box<DiskTreeScanExtras>>,
+    pub disk_tree_extras: Option<Arc<DiskTreeScanExtras>>,
     pub disk_tree_version: u64,
     pub space_lens_cache: SpaceLensAnalyticsCache,
     pub disk_btrfs_compsize: Option<Box<BtrfsCompsizeReport>>,
@@ -554,6 +561,7 @@ pub struct GuiState {
     pub media_thumbnail_cache: BTreeMap<PathBuf, Vec<u8>>,
     pub media_thumbnail_lru: VecDeque<PathBuf>,
     pub media_thumbnails_requested: BTreeSet<PathBuf>,
+    pub media_thumbnails_failed: BTreeSet<PathBuf>,
     pub media_smart_strategy: SmartSelectStrategy,
     pub media_manual_override_count: u32,
     pub media_learning_prompt_strategy: Option<SmartSelectStrategy>,
@@ -920,6 +928,9 @@ impl GuiState {
             pending_elevation_password: None,
             pending_cached_elevation_fallback: None,
             scan_summary: None,
+            cleaner_data_version: 0,
+            cleaner_query_cache: CleanerQueryCache::default(),
+            cleaner_explainer_cache: CleanerExplainerCache::default(),
             cached_cleaner_item_indices: Vec::new(),
             cached_filtered_cleaner_indices: Vec::new(),
             cached_user_cache_count: 0,
@@ -978,6 +989,7 @@ impl GuiState {
             dev_sort_desc: DevSortBy::default().default_desc(),
             ai_model_sort_by: AiModelSortBy::default(),
             ai_model_sort_desc: AiModelSortBy::default().default_desc(),
+            agent_storage_age_filter: AgentStorageAgeFilter::default(),
             agent_storage_sort_by: AgentStorageSortBy::default(),
             agent_storage_sort_desc: AgentStorageSortBy::default().default_desc(),
             git_hygiene_sort_by: GitHygieneSortBy::default(),
@@ -1211,6 +1223,7 @@ impl GuiState {
             media_thumbnail_cache: BTreeMap::new(),
             media_thumbnail_lru: VecDeque::new(),
             media_thumbnails_requested: BTreeSet::new(),
+            media_thumbnails_failed: BTreeSet::new(),
             media_smart_strategy,
             media_manual_override_count: 0,
             media_learning_prompt_strategy: None,

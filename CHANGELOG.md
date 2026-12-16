@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0](https://github.com/era-oss/broomie/releases/tag/v1.6.0) - 2026-12-17
+
+### Added
+
+- **Agents Data Age Filtering, Sorting & Bulk Cleanup**: Add customizable age filtering (`All` / `>7d` / `>14d` / `>30d` / `>90d` / custom days), Age sorting, and bulk cleanup of filtered old entries across TUI and GUI with 7-language (`EN`, `VI`, `JA`, `zh-CN`, `DE`, `FR`, `ES`) i18n parity.
+- **CoW Vault Stale-Entry Pruning & CLI (`broomie vault prune`)**: Add automatic and on-demand pruning of stale `pre_mutation_vault` and `broomie_snapshots.json` entries via daemon maintenance and `broomie vault prune`.
+- **Safe `mise` Shim Resolution & Live Diagnostics**: Resolve unconfigured `mise` shims safely to real binaries with actionable fallback hints, install a global diagnostic panic hook, and drain live diagnostics in the GUI.
+- **Release Tooling & Windows CI Speedup**: Add unified `scripts/release/bump_version.sh` version-bump helper and configure faster `lld-link` linking in Windows release/CI workflows.
+
+### Changed
+
+- **On-Demand GUI Scanning**: Stop auto-scanning filesystems, cleaners, and disks on GUI launch or tab/subview navigation; switch to on-demand scanning with empty-state `Scan` CTAs while preserving cached hydration and live telemetry.
+- **SmartDefault CoW Vault Exemptions & Caps**: Exempt regenerable `DevProject`/`DevGlobal` caches and `Safe` Trash from `Auto-CoW-Vault` cloning and bound CoW vault byte quota and file count.
+
+### Fixed
+
+- **macOS Network Probe Hang & Daemon Lifecycle**: Fix the macOS `Network & metrics probe` 33% infinite hang (`CoreCommand::SampleNetworkContext` dispatch bucket mismatch, `DaemonServer` panic isolation on `Execute`/`AttachJob`, client post-cancel grace timeout, macOS `proc_pidinfo` errno check, and bounded post-kill child reaping) and eliminate leaked daemon `active_mutating_tasks`/`active_commands` counters with `ActiveCommandDropGuard`.
+- **Linux Btrfs CoW Vault & Cross-FS Cleaning**: Prevent zero-freed-space extent pinning from `Auto-CoW-Vault` clones on Linux Btrfs and fix multi-root/cross-filesystem regular Cleaner refusals.
+- **SafetyGuard, SQLite, Symlinks, MCP & UI Fixes**: Fix `SafetyGuard` Unix FD exhaustion (`O(depth)`) and Windows fail-closed `ReadDir`, resolve SQLite write-lock stalls during retention pruning, detect symlink cycles and broken symlinks cleanly, add MCP SSE timeouts and pagination clamping, and fix GUI media thumbnail retry loops and TUI sibling-subview clamping.
+
+### Performance
+
+- **Workspace-Wide CPU & Memory Optimizations (13 Crates)**: Share GUI disk trees via `Arc`, cache GUI/TUI query and Space Lens analytics, bound telemetry buffers with `VecDeque`, switch regex matching to `O(N)` streaming NFA and rule dedup to `O(depth)`, optimize audio dedup with BK-Tree/pigeonhole indexing, compute Space Lens indices in a single pass, halve NSRL Bloom filter peak RAM, tile carver scanning, accelerate ACR stitching with `AhoCorasick`/`memchr`, use single-pass Linux lock probes and top-10 process selection, cache TLS/MMDB/MCP tool schemas, and bound `telemetry.db` `process_write_samples` ingestion with a 250k-row retention cap.
+
 ## [1.5.0](https://github.com/era-oss/broomie/releases/tag/v1.5.0) - 2026-12-16
 
 ### Changed

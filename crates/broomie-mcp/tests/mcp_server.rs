@@ -5183,3 +5183,186 @@ async fn m0_mcp_per_tool_timeout_cancels_slow_backend_and_returns_timeout_error(
     .expect("fast backend succeeds");
     assert!(!ok_res.is_error);
 }
+
+struct PaginatedAuditAndFlightBackend {
+    inner: MockCoreBackend,
+    audit_count: usize,
+    flight_count: usize,
+}
+
+impl CoreBackend for PaginatedAuditAndFlightBackend {
+    fn execute<'life0, 'async_trait>(
+        &'life0 self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), BroomieError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        let audit_count = self.audit_count;
+        let flight_count = self.flight_count;
+        let inner = &self.inner;
+        Box::pin(async move {
+            match cmd {
+                CoreCommand::ListAuditLogs { limit } => {
+                    let (tx, mut rx) = mpsc::channel(4);
+                    inner
+                        .execute(CoreCommand::ListAuditLogs { limit: 1 }, tx, cancel)
+                        .await?;
+                    let template_ts = match rx.recv().await {
+                        Some(CoreEvent::AuditLogsReady(mut v)) if !v.is_empty() => {
+                            v.swap_remove(0).timestamp
+                        }
+                        _ => serde_json::from_str("\"2026-01-01T00:00:00Z\"").map_err(|e| {
+                            BroomieError::Other(format!("fallback timestamp parse error: {e}"))
+                        })?,
+                    };
+                    let count = audit_count.min(limit);
+                    let records = (0..count)
+                        .map(|idx| broomie_core::storage::AuditRecord {
+                            id: Some(idx as i64 + 1),
+                            session_id: format!("sess-{idx}"),
+                            timestamp: template_ts,
+                            cleaner_id: format!("clean-{idx}"),
+                            path: format!("/tmp/item-{idx}"),
+                            size_bytes: 1024,
+                            deletion_mode: "DryRun".to_string(),
+                            risk_level: "Safe".to_string(),
+                            outcome: "DryRun".to_string(),
+                            error_msg: None,
+                        })
+                        .collect();
+                    drop(events.send(CoreEvent::AuditLogsReady(records)).await);
+                    Ok(())
+                }
+                CoreCommand::ListAgentFlightSessions { limit } => {
+                    let (tx, mut rx) = mpsc::channel(4);
+                    inner
+                        .execute(
+                            CoreCommand::ListAgentFlightSessions { limit: 1 },
+                            tx,
+                            cancel,
+                        )
+                        .await?;
+                    let template = rx
+                        .recv()
+                        .await
+                        .and_then(|ev| match ev {
+                            CoreEvent::AgentFlightSessionsReady(mut v) => v.pop(),
+                            _ => None,
+                        })
+                        .ok_or_else(|| {
+                            BroomieError::Other("missing mock flight template".to_string())
+                        })?;
+                    let bounded = limit.clamp(1, 500);
+                    let count = flight_count.min(bounded);
+                    let sessions = (0..count)
+                        .map(|idx| {
+                            let mut s = template.clone();
+                            s.session_id = format!("flight-{idx}");
+                            s.pid = 10_000 + idx as u32;
+                            s
+                        })
+                        .collect();
+                    drop(
+                        events
+                            .send(CoreEvent::AgentFlightSessionsReady(sessions))
+                            .await,
+                    );
+                    Ok(())
+                }
+                other => inner.execute(other, events, cancel).await,
+            }
+        })
+    }
+
+    fn profile(&self) -> PlatformProfile {
+        self.inner.profile()
+    }
+
+    fn config(&self) -> BroomieConfig {
+        self.inner.config()
+    }
+
+    fn paths(&self) -> StandardPaths {
+        self.inner.paths()
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.inner.is_read_only()
+    }
+}
+
+#[tokio::test]
+async fn mcp3_pagination_audit_logs_and_flight_sessions_handle_large_offsets_and_has_more() {
+    let backend: Arc<dyn CoreBackend> = Arc::new(PaginatedAuditAndFlightBackend {
+        inner: MockCoreBackend::new(),
+        audit_count: 1_200,
+        flight_count: 60,
+    });
+
+    // Audit logs beyond MAX_PAGINATION_LIMIT (1000) still paginate accurately.
+    let audit_page = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 9100,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_LIST_AUDIT_LOGS,
+                "arguments": { "offset": 1000, "limit": 50 }
+            }
+        }),
+    )
+    .await;
+    let audit_payload: Value = serde_json::from_str(
+        audit_page["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text"),
+    )
+    .expect("json");
+    assert_eq!(audit_payload["count"], 50);
+    assert_eq!(audit_payload["has_more"], true);
+    assert_eq!(audit_payload["entries"][0]["cleaner_id"], "clean-1000");
+
+    // Flight sessions report has_more accurately when offset + limit < total.
+    let flight_page = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 9101,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_AGENT_FLIGHT_SESSIONS,
+                "arguments": { "offset": 0, "limit": 50 }
+            }
+        }),
+    )
+    .await;
+    let flight_payload: Value = serde_json::from_str(
+        flight_page["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text"),
+    )
+    .expect("json");
+    assert_eq!(flight_payload["count"], 50);
+    assert_eq!(flight_payload["has_more"], true);
+
+    // Flight sessions reject offset >= 500 rather than falsely returning empty + has_more:false.
+    let flight_oob = rpc(
+        &backend,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 9102,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_AGENT_FLIGHT_SESSIONS,
+                "arguments": { "offset": 500, "limit": 10 }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(flight_oob["error"]["code"], error_codes::INVALID_PARAMS);
+}

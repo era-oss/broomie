@@ -78,7 +78,7 @@ pub fn build_toolbar<S: GuiHost>(
                     .font(k.ty.small_medium)
                     .color(k.c.text_muted)
                     .truncate()
-                    .shrink()
+                    .shrink_by(4.0)
                     .min_w(0.0),
             );
     }

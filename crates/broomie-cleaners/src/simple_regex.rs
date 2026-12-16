@@ -3,8 +3,6 @@
 //! Runs in `O(input_chars * state_count)` worst-case time (zero catastrophic backtracking / ReDoS)
 //! with strict pattern length and state-count limits.
 
-use std::collections::BTreeSet;
-
 const MAX_PATTERN_BYTES: usize = 2048;
 const MAX_NFA_STATES: usize = 512;
 const MAX_QUANTIFIER_REPEAT: usize = 64;
@@ -104,6 +102,7 @@ pub(crate) struct SimpleRegex {
     states: Vec<State>,
     start: usize,
     case_insensitive: bool,
+    anchored_start: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -149,6 +148,7 @@ impl SimpleRegex {
             ));
         }
 
+        let anchored_start = ast_must_start_at_zero(&ast);
         let mut builder = NfaBuilder { states: Vec::new() };
         let accept = builder.push(State::Accept)?;
         let start = builder.compile(&ast, accept)?;
@@ -157,86 +157,155 @@ impl SimpleRegex {
             states: builder.states,
             start,
             case_insensitive,
+            anchored_start,
         })
     }
 
     /// Returns `true` if `input` matches anywhere (honoring `^`/`$` anchors if present).
     pub(crate) fn is_match(&self, input: &str) -> bool {
-        let chars: Vec<char> = input.chars().collect();
-        for start_idx in 0..=chars.len() {
-            if self.matches_at(&chars, start_idx) {
-                return true;
-            }
-        }
-        false
-    }
+        debug_assert!(self.states.len() <= MAX_NFA_STATES);
+        let mut current = [0u16; MAX_NFA_STATES];
+        let mut current_len = 0usize;
+        let mut next_states = [0u16; MAX_NFA_STATES];
+        let mut stack = [0u16; MAX_NFA_STATES];
+        let mut stamps = [0u32; MAX_NFA_STATES];
+        let mut stamp_gen: u32 = 1;
 
-    fn matches_at(&self, chars: &[char], start_idx: usize) -> bool {
-        let mut current = BTreeSet::new();
-        self.add_epsilon_closure(start_idx, chars.len(), self.start, &mut current);
-
-        if current
-            .iter()
-            .any(|&s| matches!(self.states[s], State::Accept))
-        {
+        let mut chars = input.chars().peekable();
+        let initial_at_end = chars.peek().is_none();
+        if self.add_epsilon_closure(
+            self.start,
+            true,
+            initial_at_end,
+            &mut current,
+            &mut current_len,
+            &mut stack,
+            &mut stamps,
+            stamp_gen,
+        ) {
             return true;
         }
+        if current_len == 0 && self.anchored_start {
+            return false;
+        }
 
-        for (offset, &ch) in chars[start_idx..].iter().enumerate() {
-            let next_pos = start_idx + offset + 1;
-            let mut next_states = BTreeSet::new();
-            for &s in &current {
-                if let State::Match(matcher, out) = &self.states[s]
+        while let Some(ch) = chars.next() {
+            let at_end = chars.peek().is_none();
+            stamp_gen = stamp_gen.wrapping_add(1);
+            if stamp_gen == 0 {
+                stamps.fill(0);
+                stamp_gen = 1;
+            }
+            let mut next_len = 0usize;
+            for &state_idx in &current[..current_len] {
+                if let State::Match(matcher, out) = &self.states[usize::from(state_idx)]
                     && matcher.matches(ch, self.case_insensitive)
+                    && self.add_epsilon_closure(
+                        *out,
+                        false,
+                        at_end,
+                        &mut next_states,
+                        &mut next_len,
+                        &mut stack,
+                        &mut stamps,
+                        stamp_gen,
+                    )
                 {
-                    self.add_epsilon_closure(next_pos, chars.len(), *out, &mut next_states);
+                    return true;
                 }
             }
-            if next_states.is_empty() {
-                return false;
-            }
-            if next_states
-                .iter()
-                .any(|&s| matches!(self.states[s], State::Accept))
+            if !self.anchored_start
+                && self.add_epsilon_closure(
+                    self.start,
+                    false,
+                    at_end,
+                    &mut next_states,
+                    &mut next_len,
+                    &mut stack,
+                    &mut stamps,
+                    stamp_gen,
+                )
             {
                 return true;
             }
-            current = next_states;
+            if next_len == 0 && self.anchored_start {
+                return false;
+            }
+            std::mem::swap(&mut current, &mut next_states);
+            current_len = next_len;
         }
 
         false
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn add_epsilon_closure(
         &self,
-        pos: usize,
-        total_len: usize,
         entry: usize,
-        visited: &mut BTreeSet<usize>,
-    ) {
-        let mut stack = vec![entry];
-        while let Some(idx) = stack.pop() {
-            if !visited.insert(idx) {
+        at_start: bool,
+        at_end: bool,
+        out_states: &mut [u16; MAX_NFA_STATES],
+        out_len: &mut usize,
+        stack: &mut [u16; MAX_NFA_STATES],
+        stamps: &mut [u32; MAX_NFA_STATES],
+        stamp_gen: u32,
+    ) -> bool {
+        let mut sp = 0usize;
+        if let Ok(entry_u16) = u16::try_from(entry) {
+            stack[sp] = entry_u16;
+            sp += 1;
+        }
+        while sp > 0 {
+            sp -= 1;
+            let idx = usize::from(stack[sp]);
+            if stamps[idx] == stamp_gen {
                 continue;
             }
+            stamps[idx] = stamp_gen;
             match self.states[idx] {
+                State::Accept => return true,
+                State::Match(_, _) => {
+                    out_states[*out_len] = idx as u16;
+                    *out_len += 1;
+                }
                 State::Split(a, b) => {
-                    stack.push(a);
-                    stack.push(b);
+                    stack[sp] = a as u16;
+                    stack[sp + 1] = b as u16;
+                    sp += 2;
                 }
                 State::AnchorStart(next) => {
-                    if pos == 0 {
-                        stack.push(next);
+                    if at_start {
+                        stack[sp] = next as u16;
+                        sp += 1;
                     }
                 }
                 State::AnchorEnd(next) => {
-                    if pos == total_len {
-                        stack.push(next);
+                    if at_end {
+                        stack[sp] = next as u16;
+                        sp += 1;
                     }
                 }
-                State::Match(_, _) | State::Accept => {}
             }
         }
+        false
+    }
+}
+
+fn ast_must_start_at_zero(ast: &Ast) -> bool {
+    match ast {
+        Ast::AnchorStart => true,
+        Ast::Seq(items) => {
+            for item in items {
+                if matches!(item, Ast::Empty) {
+                    continue;
+                }
+                return ast_must_start_at_zero(item);
+            }
+            false
+        }
+        Ast::Alt(branches) => !branches.is_empty() && branches.iter().all(ast_must_start_at_zero),
+        Ast::Repeat { inner, min, .. } => *min > 0 && ast_must_start_at_zero(inner),
+        Ast::Empty | Ast::Atom(_) | Ast::AnchorEnd => false,
     }
 }
 
@@ -615,5 +684,39 @@ mod tests {
         assert!(SimpleRegex::compile("(unclosed").is_err());
         assert!(SimpleRegex::compile("*invalid").is_err());
         assert!(SimpleRegex::compile("a{500}").is_err());
+    }
+
+    #[test]
+    fn simple_regex_handles_anchors_newlines_and_long_inputs() {
+        let empty = SimpleRegex::compile("^$").unwrap();
+        assert!(empty.is_match(""));
+        assert!(!empty.is_match("a"));
+
+        let end_only = SimpleRegex::compile("$").unwrap();
+        assert!(end_only.is_match(""));
+        assert!(end_only.is_match("abc"));
+
+        let mixed_alt = SimpleRegex::compile("^alpha|omega$").unwrap();
+        assert!(mixed_alt.is_match("alpha_tail"));
+        assert!(mixed_alt.is_match("head_omega"));
+        assert!(!mixed_alt.is_match("x_alpha_y"));
+        assert!(!mixed_alt.is_match("omega_y"));
+
+        let anchored_alt = SimpleRegex::compile("(^foo|^bar)$").unwrap();
+        assert!(anchored_alt.is_match("foo"));
+        assert!(anchored_alt.is_match("bar"));
+        assert!(!anchored_alt.is_match("xfoo"));
+        assert!(!anchored_alt.is_match("foox"));
+
+        let unanchored = SimpleRegex::compile("needle").unwrap();
+        assert!(unanchored.is_match("line1\nline2\nneedle\n"));
+        assert!(!unanchored.is_match("line1\nline2\nhaystack\n"));
+
+        // Long input against unanchored/anchored patterns must run linearly without allocation blowup.
+        let long = "a".repeat(20_000);
+        let suffix = SimpleRegex::compile("needle$").unwrap();
+        assert!(!suffix.is_match(&long));
+        let anchored = SimpleRegex::compile("^a+b$").unwrap();
+        assert!(!anchored.is_match(&long));
     }
 }

@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -120,16 +120,20 @@ impl PricingCatalog {
 
     /// Resolves a model identifier (stripping provider prefixes/variant tags) to a pricing entry.
     pub fn lookup(&self, model: &str) -> Option<&ModelPricingEntry> {
-        let norm = normalize_model_id(model);
+        let norm = strip_model_id_affixes(model);
         if norm.is_empty() {
             return None;
         }
-        if let Some((_, entry)) = self.patterns.iter().find(|(pat, _)| pat == &norm) {
+        if let Some((_, entry)) = self
+            .patterns
+            .iter()
+            .find(|(pat, _)| pat.eq_ignore_ascii_case(norm))
+        {
             return Some(entry);
         }
         self.patterns
             .iter()
-            .find(|(pat, _)| matches_model_pattern(&norm, pat))
+            .find(|(pat, _)| matches_model_pattern_ascii_ci(norm, pat))
             .map(|(_, entry)| entry)
     }
 
@@ -153,31 +157,57 @@ impl PricingCatalog {
     }
 }
 
-fn normalize_model_id(raw: &str) -> String {
-    let mut s = raw.trim().to_ascii_lowercase();
+fn strip_model_id_affixes(raw: &str) -> &str {
+    let mut s = raw.trim();
     if let Some((_, tail)) = s.rsplit_once('/') {
-        s = tail.to_string();
+        s = tail;
     }
     if let Some((head, _)) = s.split_once(':') {
-        s = head.to_string();
+        s = head;
     }
     if let Some((head, _)) = s.split_once('@') {
-        s = head.to_string();
+        s = head;
     }
     s
 }
 
-fn matches_model_pattern(norm: &str, pat: &str) -> bool {
+fn matches_model_pattern_ascii_ci(norm: &str, pat: &str) -> bool {
     if pat.is_empty() || norm.len() < pat.len() {
         return false;
     }
-    let bytes = norm.as_bytes();
-    norm.match_indices(pat).any(|(start, _)| {
-        let end = start + pat.len();
-        let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
-        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
-        left_ok && right_ok
-    })
+    if !pat.is_ascii() {
+        let norm_lower = norm.to_ascii_lowercase();
+        let bytes = norm_lower.as_bytes();
+        return norm_lower.match_indices(pat).any(|(start, _)| {
+            let end = start + pat.len();
+            let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+            let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+            left_ok && right_ok
+        });
+    }
+    let norm_bytes = norm.as_bytes();
+    let pat_bytes = pat.as_bytes();
+    norm_bytes
+        .windows(pat_bytes.len())
+        .enumerate()
+        .any(|(start, window)| {
+            if !window.eq_ignore_ascii_case(pat_bytes) {
+                return false;
+            }
+            let end = start + pat_bytes.len();
+            let left_ok = start == 0 || !norm_bytes[start - 1].is_ascii_alphanumeric();
+            let right_ok = end == norm_bytes.len() || !norm_bytes[end].is_ascii_alphanumeric();
+            left_ok && right_ok
+        })
+}
+
+fn contains_ascii_ignore_case(haystack: &str, needle: &[u8]) -> bool {
+    let h = haystack.as_bytes();
+    if needle.is_empty() || h.len() < needle.len() {
+        return false;
+    }
+    h.windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
 /// Aggregated token counts, prompt-cache hit ratio, and estimated USD spend.
@@ -389,8 +419,13 @@ struct CachedFileUsageAggregate {
     buckets_15m: BTreeMap<i64, CachedBucketTotals>,
     #[serde(default)]
     mcp_bloat_alerts: Vec<McpContextBloatAlert>,
-    #[serde(default)]
+    /// Legacy string-keyed session set; accepted on deserialization for cache compatibility,
+    /// never persisted again.
+    #[serde(default, skip_serializing)]
     seen_sessions: BTreeMap<String, bool>,
+    /// Compact 64-bit session ID hashes (avoids storing/allocating up to 2,048 session Strings).
+    #[serde(default)]
+    seen_session_hashes: BTreeSet<u64>,
     #[serde(default)]
     last_model: Option<String>,
     #[serde(default)]
@@ -462,15 +497,15 @@ impl CachedFileUsageAggregate {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(default_session_id);
-        let is_first_turn = !self.seen_sessions.contains_key(session_id);
+        let session_hash = fnv1a_64(session_id.as_bytes());
+        let is_first_turn = !self.seen_session_hashes.contains(&session_hash)
+            && !self.seen_sessions.contains_key(session_id);
         if is_first_turn {
-            // Bound seen_sessions map to avoid unbounded growth on multi-session mega logs.
-            if self.seen_sessions.len() >= 2048
-                && let Some(oldest_key) = self.seen_sessions.keys().next().cloned()
-            {
-                self.seen_sessions.remove(&oldest_key);
+            // Bound seen_session_hashes set to avoid unbounded growth on multi-session mega logs.
+            if self.seen_session_hashes.len() >= 2048 {
+                self.seen_session_hashes.pop_first();
             }
-            self.seen_sessions.insert(session_id.to_string(), true);
+            self.seen_session_hashes.insert(session_hash);
 
             let context_tokens = counts.prompt_context_tokens();
             if (counts.cache_create_tokens >= MCP_BLOAT_TURN1_TOKEN_THRESHOLD
@@ -1573,8 +1608,9 @@ fn process_cursor_vscdb(
         };
         for row in rows.flatten() {
             let (key, value) = row;
-            let lower = value.to_ascii_lowercase();
-            if !lower.contains("token") && !lower.contains("usage") {
+            if !contains_ascii_ignore_case(&value, b"token")
+                && !contains_ascii_ignore_case(&value, b"usage")
+            {
                 continue;
             }
             let Ok(val) = serde_json::from_str::<serde_json::Value>(&value) else {
@@ -2105,5 +2141,48 @@ mod tests {
         assert_eq!(agg.totals.output_tokens, 30);
         assert_eq!(agg.totals.total_tokens(), 150);
         Ok(())
+    }
+
+    #[test]
+    fn mon6_pricing_zero_alloc_and_legacy_seen_sessions_compat() {
+        let catalog = PricingCatalog::default();
+        assert!(
+            catalog
+                .lookup("anthropic/CLAUDE-SONNET-4-5:20250929@vertex")
+                .is_some()
+        );
+        assert!(catalog.lookup("  OpenAI/O3-2025-04-16  ").is_some());
+        assert!(catalog.lookup("pro3").is_none());
+
+        // Legacy JSON containing `seen_sessions` still deserializes, and re-serializing drops it.
+        let legacy_json = r#"{
+            "totals":{"input_tokens":10,"output_tokens":5,"cache_create_tokens":0,"cache_read_tokens":0},
+            "estimated_usd":0.01,
+            "unpriced_model_count":0,
+            "seen_sessions":{"sess-legacy":true}
+        }"#;
+        let mut agg: CachedFileUsageAggregate =
+            serde_json::from_str(legacy_json).expect("legacy cached json deserializes");
+        assert!(agg.seen_sessions.contains_key("sess-legacy"));
+
+        let turn = ParsedUsageTurn {
+            counts: RawTokenCounts {
+                input_tokens: 100_000,
+                output_tokens: 10,
+                cache_create_tokens: 100_000,
+                cache_read_tokens: 0,
+            },
+            model: Some("claude-sonnet-4-5".into()),
+            session_id: Some("sess-legacy".into()),
+            cwd: None,
+            timestamp: None,
+            explicit_cost_usd: None,
+        };
+        agg.record_turn("claude", "default", &turn, &catalog);
+        // Should recognize legacy seen_sessions entry and not emit duplicate turn-1 bloat alert.
+        assert!(agg.mcp_bloat_alerts.is_empty());
+
+        let reserialized = serde_json::to_string(&agg).expect("reserialize");
+        assert!(!reserialized.contains("\"seen_sessions\""));
     }
 }

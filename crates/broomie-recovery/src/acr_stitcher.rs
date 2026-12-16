@@ -14,9 +14,15 @@
 //!   `minf`/`stbl` with `stco`/`co64`, `stss`, `stts`, `stsc`, `stsz`) and writes atomically via
 //!   [`write_atomic_noclobber`] after destination validation (`0` bytes written to source!).
 
+use std::collections::VecDeque;
 use std::fs;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
+use memchr::memchr;
+use tokio_util::sync::CancellationToken;
 
 use crate::drives::check_destination;
 use crate::fs_meta::FreeExtentMap;
@@ -153,14 +159,35 @@ pub fn stitch_camera_video_acr(
     options: &AcrStitchOptions,
     forbidden_prefixes: &[PathBuf],
 ) -> Result<AcrStitchReport, RecoveryError> {
+    stitch_camera_video_acr_with_cancel(
+        source_path,
+        output_dir,
+        options,
+        forbidden_prefixes,
+        &CancellationToken::new(),
+    )
+}
+
+/// Cancellable variant of [`stitch_camera_video_acr`].
+pub fn stitch_camera_video_acr_with_cancel(
+    source_path: &Path,
+    output_dir: &Path,
+    options: &AcrStitchOptions,
+    forbidden_prefixes: &[PathBuf],
+    cancel: &CancellationToken,
+) -> Result<AcrStitchReport, RecoveryError> {
+    if cancel.is_cancelled() {
+        return Err(RecoveryError::Cancelled);
+    }
     let source = SourceFile::open(source_path)?;
-    stitch_camera_video_acr_from_reader(
+    stitch_camera_video_acr_from_reader_with_cancel(
         &source,
         source_path,
         output_dir,
         None,
         options,
         forbidden_prefixes,
+        cancel,
     )
 }
 
@@ -175,6 +202,30 @@ pub fn stitch_camera_video_acr_from_reader(
     options: &AcrStitchOptions,
     forbidden_prefixes: &[PathBuf],
 ) -> Result<AcrStitchReport, RecoveryError> {
+    stitch_camera_video_acr_from_reader_with_cancel(
+        reader,
+        source_path,
+        output_dir,
+        free_map,
+        options,
+        forbidden_prefixes,
+        &CancellationToken::new(),
+    )
+}
+
+/// Cancellable variant of [`stitch_camera_video_acr_from_reader`].
+pub fn stitch_camera_video_acr_from_reader_with_cancel(
+    reader: &dyn ReadAt,
+    source_path: &Path,
+    output_dir: &Path,
+    free_map: Option<&FreeExtentMap>,
+    options: &AcrStitchOptions,
+    forbidden_prefixes: &[PathBuf],
+    cancel: &CancellationToken,
+) -> Result<AcrStitchReport, RecoveryError> {
+    if cancel.is_cancelled() {
+        return Err(RecoveryError::Cancelled);
+    }
     let safe_dest = validate_safe_restore_target(output_dir, forbidden_prefixes)?;
     match check_destination(source_path, &safe_dest) {
         DestinationCheck::Separate => {}
@@ -219,12 +270,13 @@ pub fn stitch_camera_video_acr_from_reader(
     let mut telemetry_packets_found = 0usize;
     let mut clusters = Vec::new();
     for range in ranges {
-        scan_extent_for_gop_clusters(
+        scan_extent_for_gop_clusters_with_cancel(
             reader,
             range,
             options.min_gop_frames.max(1),
             &mut telemetry_packets_found,
             &mut clusters,
+            cancel,
         )?;
     }
 
@@ -1164,6 +1216,138 @@ fn is_cluster_start(data: &[u8], pos: usize, min_gop_frames: usize) -> Option<Ac
     }
 }
 
+static IDLE_TAG_AC: LazyLock<AhoCorasick> = LazyLock::new(|| {
+    const IDLE_TAG_PATTERNS: [&[u8; 4]; 10] = [
+        b"ftyp", // 0: box only
+        b"mdat", // 1: box only
+        b"free", // 2: box only
+        b"skip", // 3: box only
+        b"moov", // 4: box only
+        b"GPMF", // 5: box + telemetry
+        b"djmd", // 6: box + telemetry
+        b"dbgi", // 7: box + telemetry
+        b"DEVC", // 8: telemetry only
+        b"STRM", // 9: telemetry only
+    ];
+    #[allow(clippy::expect_used)]
+    AhoCorasickBuilder::new()
+        .match_kind(MatchKind::LeftmostFirst)
+        .prefilter(true)
+        .build(IDLE_TAG_PATTERNS)
+        .expect("ACR idle tag automaton compiles")
+});
+
+/// Tracks upcoming ISOBMFF box and camera telemetry anchor positions in a scan window.
+struct IdleTagCursor {
+    search_from: usize,
+    next_box: Option<usize>,
+    pending_tels: VecDeque<usize>,
+}
+
+impl IdleTagCursor {
+    fn new(start: usize) -> Self {
+        Self {
+            search_from: start,
+            next_box: None,
+            pending_tels: VecDeque::new(),
+        }
+    }
+
+    fn reset(&mut self, start: usize) {
+        self.search_from = start;
+        self.next_box = None;
+        self.pending_tels.clear();
+    }
+
+    fn next_at_or_after(&mut self, window: &[u8], pos: usize, got: usize) -> Option<usize> {
+        if self.next_box.is_some_and(|b| b < pos) {
+            self.next_box = None;
+        }
+        while self.pending_tels.front().is_some_and(|&t| t < pos) {
+            self.pending_tels.pop_front();
+        }
+        while self.next_box.is_none() && self.search_from < got {
+            let from = self.search_from.max(pos);
+            if from >= got {
+                self.search_from = got;
+                break;
+            }
+            let Some(mat) = IDLE_TAG_AC.find(&window[from..got]) else {
+                self.search_from = got;
+                break;
+            };
+            let m = from + mat.start();
+            let pat = mat.pattern().as_usize();
+            self.search_from = m + 1;
+            let is_box = pat < 8;
+            let is_tel = pat >= 5;
+            if is_box && m >= 4 && m - 4 >= pos {
+                self.next_box = Some(m - 4);
+            }
+            if is_tel && m >= pos {
+                self.pending_tels.push_back(m);
+            }
+        }
+        match (self.next_box, self.pending_tels.front().copied()) {
+            (Some(b), Some(t)) => Some(b.min(t)),
+            (b, t) => b.or(t),
+        }
+    }
+}
+
+#[inline]
+fn find_non_zero(slice: &[u8]) -> Option<usize> {
+    let mut i = 0usize;
+    while i + 8 <= slice.len() {
+        if u64::from_ne_bytes([
+            slice[i],
+            slice[i + 1],
+            slice[i + 2],
+            slice[i + 3],
+            slice[i + 4],
+            slice[i + 5],
+            slice[i + 6],
+            slice[i + 7],
+        ]) != 0
+        {
+            break;
+        }
+        i += 8;
+    }
+    while i < slice.len() {
+        if slice[i] != 0 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Finds the next offset `>= cur` (strictly below `safe_limit`) that could start an Annex-B
+/// (`00 00 01` / `00 00 00 01`) or length-prefixed NALU (`<= STREAM_WINDOW_BYTES - 4`),
+/// skipping zero-filled runs in bulk.
+fn next_nalu_anchor(window: &[u8], mut cur: usize, safe_limit: usize, got: usize) -> Option<usize> {
+    let nalu_limit = safe_limit.min(got.saturating_sub(4));
+    while cur < nalu_limit {
+        let rel = memchr(0x00, &window[cur..nalu_limit])?;
+        let z = cur + rel;
+        if window[z + 1] == 0 && window[z + 2] == 0 && window[z + 3] == 0 {
+            let nz_rel = find_non_zero(&window[z + 4..got])?;
+            let cand = (z + 4 + nz_rel) - 3;
+            if cand >= nalu_limit {
+                return None;
+            }
+            return Some(cand);
+        }
+        if window[z + 1] <= 0x1F {
+            return Some(z);
+        }
+        cur = z + 1;
+    }
+    None
+}
+
+#[cfg(test)]
 fn scan_extent_for_gop_clusters(
     reader: &dyn ReadAt,
     extent: Extent,
@@ -1171,14 +1355,36 @@ fn scan_extent_for_gop_clusters(
     telemetry_packets_found: &mut usize,
     clusters: &mut Vec<GopCluster>,
 ) -> Result<(), RecoveryError> {
+    scan_extent_for_gop_clusters_with_cancel(
+        reader,
+        extent,
+        min_gop_frames,
+        telemetry_packets_found,
+        clusters,
+        &CancellationToken::new(),
+    )
+}
+
+fn scan_extent_for_gop_clusters_with_cancel(
+    reader: &dyn ReadAt,
+    extent: Extent,
+    min_gop_frames: usize,
+    telemetry_packets_found: &mut usize,
+    clusters: &mut Vec<GopCluster>,
+    cancel: &CancellationToken,
+) -> Result<(), RecoveryError> {
     let end_abs = extent.offset.saturating_add(extent.length);
     let mut win_start = extent.offset;
     let mut consumed_abs = extent.offset;
     let mut win_buf = vec![0u8; STREAM_WINDOW_BYTES];
     let mut active_lrv_hint = false;
     let mut active_cluster: Option<GopCluster> = None;
+    let mut tag_cursor = IdleTagCursor::new(0);
 
     while win_start < end_abs {
+        if cancel.is_cancelled() {
+            return Err(RecoveryError::Cancelled);
+        }
         let rem = end_abs - win_start;
         let to_read =
             usize::try_from(rem.min(STREAM_WINDOW_BYTES as u64)).unwrap_or(STREAM_WINDOW_BYTES);
@@ -1195,7 +1401,28 @@ fn scan_extent_for_gop_clusters(
         };
 
         let mut pos = usize::try_from(consumed_abs.saturating_sub(win_start)).unwrap_or(0);
+        tag_cursor.reset(pos);
         while pos < safe_limit {
+            if active_cluster.is_none() {
+                if cancel.is_cancelled() {
+                    return Err(RecoveryError::Cancelled);
+                }
+                let nalu_cand = next_nalu_anchor(window, pos, safe_limit, got);
+                let tag_cand = tag_cursor.next_at_or_after(window, pos, got);
+                let next_pos = match (nalu_cand, tag_cand) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                match next_pos {
+                    Some(np) if np < safe_limit => {
+                        pos = np;
+                    }
+                    _ => {
+                        pos = safe_limit;
+                        break;
+                    }
+                }
+            }
             let outer_start_pos = pos;
 
             if active_cluster.is_none() {
@@ -1293,7 +1520,12 @@ fn scan_extent_for_gop_clusters(
             if let Some(cluster) = active_cluster.as_mut() {
                 let cluster_entry_pos = pos;
                 let expected_codec = Some(cluster.codec);
+                let mut cluster_iters = 0u32;
                 while pos < safe_limit {
+                    if (cluster_iters & 1023) == 0 && cancel.is_cancelled() {
+                        return Err(RecoveryError::Cancelled);
+                    }
+                    cluster_iters = cluster_iters.wrapping_add(1);
                     let inner_start_pos = pos;
                     if !is_last_window
                         && looks_like_straddling_nalu(window, pos, got, expected_codec)
@@ -2443,6 +2675,158 @@ mod tests {
             &mut telemetry,
             &mut clusters,
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn eng5_zero_fill_fast_skip_parity_and_cancellation() -> Result<(), RecoveryError> {
+        use crate::io_engine::MemorySource;
+
+        let sps = build_avc_sps(1920, 1080);
+        let pps = vec![0x68, 0xEE, 0x3C, 0x80, 0x11];
+
+        // 1. Multi-window extent with 2.2 MiB of zero-fill, Annex-B cluster, overlapping
+        //    `djmd`/`dbgi` telemetry tags, `ftyp` LRV hint, and length-prefixed cluster.
+        let mut disk = vec![0u8; 2 * 1024 * 1024 + 256 * 1024];
+        let mut off = 2 * 1024 * 1024 + 1024;
+        // 4-byte Annex-B cluster right after 2+ MiB of zeros.
+        for nalu in [
+            sps.as_slice(),
+            pps.as_slice(),
+            &[0x65, 0x11, 0x22, 0x33, 0x44],
+            &[0x41, 0x11, 0x22, 0x33, 0x44],
+        ] {
+            disk[off..off + 4].copy_from_slice(&[0, 0, 0, 1]);
+            off += 4;
+            disk[off..off + nalu.len()].copy_from_slice(nalu);
+            off += nalu.len();
+        }
+        // Terminate the Annex-B stream cleanly before padding/telemetry.
+        disk[off..off + 5].copy_from_slice(&[0, 0, 0, 1, 0x80]);
+        off += 8;
+        // Padding + non-zero 0x00 0x25 noise + overlapping djmd/dbgi telemetry.
+        disk[off..off + 4].copy_from_slice(&[0x00, 0x25, 0x00, 0x30]);
+        off += 16;
+        disk[off..off + 11].copy_from_slice(b"djmd\x00\x00\x00\x10\xAA\xBB\xCC");
+        off += 16;
+        // `ftyp` LRV box + 3-byte Annex-B cluster.
+        let lrv_box = make_box(b"ftyp", b"LRV \x00\x00\x00\x00isom");
+        disk[off..off + lrv_box.len()].copy_from_slice(&lrv_box);
+        off += lrv_box.len();
+        for nalu in [
+            sps.as_slice(),
+            pps.as_slice(),
+            &[0x65, 0x55, 0x66, 0x77, 0x88],
+            &[0x41, 0x55, 0x66, 0x77, 0x88],
+        ] {
+            disk[off..off + 3].copy_from_slice(&[0, 0, 1]);
+            off += 3;
+            disk[off..off + nalu.len()].copy_from_slice(nalu);
+            off += nalu.len();
+        }
+        let _ = off;
+
+        let mem = MemorySource::new(disk.clone());
+        let mut tel = 0usize;
+        let mut clusters = Vec::new();
+        scan_extent_for_gop_clusters(
+            &mem,
+            Extent {
+                offset: 0,
+                length: disk.len() as u64,
+            },
+            2,
+            &mut tel,
+            &mut clusters,
+        )?;
+        assert_eq!(clusters.len(), 2, "expected 2 clusters across zero-fill");
+        assert!(!clusters[0].is_lrv_hint);
+        assert!(clusters[1].is_lrv_hint);
+        assert_eq!(tel, 1);
+
+        // 2. Parity test: verify anchor finder never misses any match found by naive pos += 1.
+        let mut mixed = vec![0u8; 4096];
+        for (i, b) in mixed.iter_mut().enumerate() {
+            *b = ((i * 37 + 13) & 0xFF) as u8;
+        }
+        mixed[64..72].copy_from_slice(b"GPMF\x00\x00\x00\x08");
+        mixed[128..139].copy_from_slice(b"djmdjmd\x00\x00\x00\x08");
+        mixed[160..168].copy_from_slice(&[0, 0, 0, 0, b'm', b'd', b'a', b't']);
+        mixed[200..210].copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1, 0x65, 0x11]);
+        mixed[256..266].copy_from_slice(&[0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xAC, 0xD9, 0x40]);
+        let mut naive_hits = Vec::new();
+        let got = mixed.len();
+        let safe_limit = got;
+        for p in 0..safe_limit {
+            let is_box = p + 8 <= got
+                && matches!(
+                    &mixed[p + 4..p + 8],
+                    b"ftyp" | b"mdat" | b"free" | b"skip" | b"moov" | b"GPMF" | b"djmd" | b"dbgi"
+                );
+            let is_tel = is_telemetry_packet_at(&mixed, p).is_some();
+            let is_straddle = looks_like_straddling_nalu(&mixed, p, got, None);
+            let is_nalu = probe_nalu_at(&mixed, p, None).is_some();
+            if is_box || is_tel || is_straddle || is_nalu {
+                naive_hits.push(p);
+            }
+        }
+        let mut anchor_hits = Vec::new();
+        let mut cur = 0usize;
+        let mut tag_cursor = IdleTagCursor::new(0);
+        while cur < safe_limit {
+            let nalu_cand = next_nalu_anchor(&mixed, cur, safe_limit, got);
+            let tag_cand = tag_cursor.next_at_or_after(&mixed, cur, got);
+            let next_pos = match (nalu_cand, tag_cand) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let Some(np) = next_pos else { break };
+            if np >= safe_limit {
+                break;
+            }
+            anchor_hits.push(np);
+            cur = np + 1;
+        }
+        for h in naive_hits {
+            assert!(
+                anchor_hits.contains(&h),
+                "anchor scanner missed naive hit at {h}"
+            );
+        }
+
+        // 3. Cancellation check on scan_extent_for_gop_clusters_with_cancel and public wrapper.
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let mut tel_c = 0usize;
+        let mut cl_c = Vec::new();
+        let res = scan_extent_for_gop_clusters_with_cancel(
+            &mem,
+            Extent {
+                offset: 0,
+                length: disk.len() as u64,
+            },
+            2,
+            &mut tel_c,
+            &mut cl_c,
+            &cancel,
+        );
+        assert!(matches!(res, Err(RecoveryError::Cancelled)));
+
+        let tmp_out = tempfile::tempdir()?;
+        let res2 = stitch_camera_video_acr_from_reader_with_cancel(
+            &mem,
+            Path::new("/nonexistent/acr.img"),
+            tmp_out.path(),
+            None,
+            &AcrStitchOptions {
+                allow_unknown_destination: true,
+                ..AcrStitchOptions::default()
+            },
+            &[],
+            &cancel,
+        );
+        assert!(matches!(res2, Err(RecoveryError::Cancelled)));
+
         Ok(())
     }
 }

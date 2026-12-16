@@ -7,7 +7,7 @@ use std::io::{BufReader, Read};
 use std::sync::OnceLock;
 
 use flate2::read::DeflateDecoder;
-use memchr::memmem;
+use memchr::{memchr, memmem};
 use tokio_util::sync::CancellationToken;
 
 use crate::carver::formats::{FormatId, FormatSpec};
@@ -2107,6 +2107,38 @@ fn classify_zip_subtype(
     )
 }
 
+fn skip_gzip_cstr(
+    stream: &mut ReadAtCursor<'_, '_>,
+    spec: FormatSpec,
+    cancel: &CancellationToken,
+) -> Option<ValidationOutcome> {
+    const MAX_GZIP_HEADER_CSTR_BYTES: usize = 64 * 1024;
+    let mut scanned = 0usize;
+    loop {
+        if cancel.is_cancelled() {
+            return Some(ValidationOutcome::invalid(spec));
+        }
+        let remaining_cap = MAX_GZIP_HEADER_CSTR_BYTES.saturating_sub(scanned);
+        if remaining_cap == 0 {
+            return Some(ValidationOutcome::invalid(spec));
+        }
+        let slice = stream.current_slice();
+        if slice.is_empty() {
+            return Some(ValidationOutcome::more(spec));
+        }
+        let check_len = slice.len().min(remaining_cap);
+        if let Some(nul_idx) = memchr(0, &slice[..check_len]) {
+            stream.advance_in_slice((nul_idx + 1) as u64);
+            return None;
+        }
+        stream.advance_in_slice(check_len as u64);
+        scanned += check_len;
+        if scanned >= MAX_GZIP_HEADER_CSTR_BYTES {
+            return Some(ValidationOutcome::invalid(spec));
+        }
+    }
+}
+
 fn validate_gzip_stream(
     reader: &dyn ReadAt,
     start_offset: u64,
@@ -2138,23 +2170,15 @@ fn validate_gzip_stream(
             return ValidationOutcome::more(spec);
         }
     }
-    if (flags & 0x08) != 0 {
-        loop {
-            match stream.read_byte() {
-                Some(0) => break,
-                Some(_) => {}
-                None => return ValidationOutcome::more(spec),
-            }
-        }
+    if (flags & 0x08) != 0
+        && let Some(early) = skip_gzip_cstr(&mut stream, spec, cancel)
+    {
+        return early;
     }
-    if (flags & 0x10) != 0 {
-        loop {
-            match stream.read_byte() {
-                Some(0) => break,
-                Some(_) => {}
-                None => return ValidationOutcome::more(spec),
-            }
-        }
+    if (flags & 0x10) != 0
+        && let Some(early) = skip_gzip_cstr(&mut stream, spec, cancel)
+    {
+        return early;
     }
     if (flags & 0x02) != 0 && !stream.skip(2) {
         return ValidationOutcome::more(spec);
@@ -2629,5 +2653,94 @@ fn validate_sqlite(data: &[u8], avail: u64, spec: FormatSpec) -> ValidationOutco
         extension: spec.extension,
         kind: spec.name,
         category: spec.category,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io_engine::MemorySource;
+    use flate2::{Compression, write::DeflateEncoder};
+    use std::io::Write;
+
+    #[test]
+    fn eng16_gzip_header_cstr_cap_and_cancellation() {
+        let spec = FormatSpec::for_id(FormatId::Gzip);
+
+        // 1. Valid gzip with both FNAME and FCOMMENT (> 4 KiB total, well within 64 KiB cap).
+        let payload = b"hello gzip header validation";
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(payload).unwrap();
+        let compressed = enc.finish().unwrap();
+
+        let mut gz = Vec::new();
+        gz.extend_from_slice(&[0x1F, 0x8B, 0x08, 0x18]); // FNAME | FCOMMENT
+        gz.extend_from_slice(&[0u8; 6]);
+        gz.extend(std::iter::repeat_n(b'f', 5000));
+        gz.push(0); // FNAME NUL
+        gz.extend(std::iter::repeat_n(b'c', 5000));
+        gz.push(0); // FCOMMENT NUL
+        gz.extend_from_slice(&compressed);
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(payload);
+        gz.extend_from_slice(&hasher.finalize().to_le_bytes());
+        gz.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+
+        let reader = MemorySource::new(gz.clone());
+        let mut buf = Vec::new();
+        let ok = validate_gzip_stream(
+            &reader,
+            0,
+            &gz[..64],
+            gz.len() as u64,
+            spec,
+            &mut buf,
+            &CancellationToken::new(),
+        );
+        assert_eq!(ok.end, CandidateEnd::Complete(gz.len() as u64));
+
+        // 2. False-positive FNAME without NUL terminator exceeding 64 KiB cap -> Invalid.
+        let mut bad_fname = vec![b'A'; 128 * 1024];
+        bad_fname[0..4].copy_from_slice(&[0x1F, 0x8B, 0x08, 0x08]);
+        let bad_reader = MemorySource::new(bad_fname.clone());
+        let bad_out = validate_gzip_stream(
+            &bad_reader,
+            0,
+            &bad_fname[..64],
+            bad_fname.len() as u64,
+            spec,
+            &mut buf,
+            &CancellationToken::new(),
+        );
+        assert_eq!(bad_out.end, CandidateEnd::Invalid);
+
+        // 3. False-positive FCOMMENT without NUL terminator exceeding 64 KiB cap -> Invalid.
+        let mut bad_fcomment = vec![b'B'; 128 * 1024];
+        bad_fcomment[0..4].copy_from_slice(&[0x1F, 0x8B, 0x08, 0x10]);
+        let bad_c_reader = MemorySource::new(bad_fcomment.clone());
+        let bad_c_out = validate_gzip_stream(
+            &bad_c_reader,
+            0,
+            &bad_fcomment[..64],
+            bad_fcomment.len() as u64,
+            spec,
+            &mut buf,
+            &CancellationToken::new(),
+        );
+        assert_eq!(bad_c_out.end, CandidateEnd::Invalid);
+
+        // 4. Cancelled token during header cstr scan -> Invalid.
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let cancel_out = validate_gzip_stream(
+            &bad_reader,
+            0,
+            &bad_fname[..64],
+            bad_fname.len() as u64,
+            spec,
+            &mut buf,
+            &cancel,
+        );
+        assert_eq!(cancel_out.end, CandidateEnd::Invalid);
     }
 }

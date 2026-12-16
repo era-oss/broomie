@@ -1,15 +1,59 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use broomie_core::monitor::AgentNode;
 use broomie_core::storage::{
     AuditRecord, DirGrowthRecord, ProcessWriteSummary, SentinelEventRecord,
 };
-use broomie_core::{Language, ResolvedSupportedAgent, UiMode, resolve_supported_coding_agents};
-use tui_tree_widget::TreeState;
+use broomie_core::{
+    Language, ResolvedSupportedAgent, SupportedAgentsDirectory, UiMode,
+    resolve_supported_coding_agents,
+};
+use tui_tree_widget::{TreeItem, TreeState};
 
 use crate::i18n::tr;
 
 use super::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SupportedAgentsCacheKey {
+    agents_stamp: (usize, usize, i64, usize),
+    storage_stamp: (usize, usize, u64),
+    scan_stamp: (usize, usize, u64),
+    secret_stamp: (usize, usize, usize),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SupportedAgentsCache {
+    pub(crate) key: SupportedAgentsCacheKey,
+    pub(crate) dir: Arc<SupportedAgentsDirectory>,
+    #[cfg(test)]
+    pub(crate) rebuilds: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AgentTreeItemsCacheKey {
+    pub(crate) roots_ptr: usize,
+    pub(crate) roots_len: usize,
+    pub(crate) captured_nanos: i64,
+    pub(crate) total_agents: usize,
+    pub(crate) active_count: usize,
+    pub(crate) zombie_count: usize,
+    pub(crate) orphan_count: usize,
+    pub(crate) runaway_count: usize,
+    pub(crate) search_needle: String,
+    pub(crate) language: Language,
+    pub(crate) theme_kind: broomie_core::ThemeKind,
+    pub(crate) no_color: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct AgentTreeItemsCache {
+    pub(crate) key: AgentTreeItemsCacheKey,
+    pub(crate) items: Vec<TreeItem<'static, u32>>,
+    #[cfg(test)]
+    pub(crate) rebuilds: u64,
+}
 
 /// Active subview within Tab `[9] Agents`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -344,41 +388,84 @@ impl AppState {
             .collect()
     }
 
-    /// Total number of supported coding agent definitions in the live catalog.
-    pub fn supported_agent_catalog_total(&self) -> usize {
+    fn supported_agents_cache_key(&self) -> SupportedAgentsCacheKey {
+        let agents_stamp = self.agents.as_ref().map_or((0, 0, 0, 0), |a| {
+            (
+                a.roots.as_ptr() as usize,
+                a.roots.len(),
+                a.captured_at.timestamp_nanos_opt().unwrap_or(0),
+                a.total_agents,
+            )
+        });
+        let storage_stamp = self.agent_storage.as_ref().map_or((0, 0, 0), |s| {
+            (s.entries.as_ptr() as usize, s.entries.len(), s.total_bytes)
+        });
+        let scan_stamp = self.scan_summary.as_ref().map_or((0, 0, 0), |s| {
+            (s.items.as_ptr() as usize, s.items.len(), s.total_bytes)
+        });
+        let secret_stamp = self.secret_hygiene.as_ref().map_or((0, 0, 0), |s| {
+            (
+                s.findings.as_ptr() as usize,
+                s.findings.len(),
+                s.scanned_files,
+            )
+        });
+        SupportedAgentsCacheKey {
+            agents_stamp,
+            storage_stamp,
+            scan_stamp,
+            secret_stamp,
+        }
+    }
+
+    /// Returns cached [`SupportedAgentsDirectory`] resolved against live agent, storage, cleaner,
+    /// and secret hygiene snapshots.
+    pub fn resolved_supported_agents(&self) -> Arc<SupportedAgentsDirectory> {
+        let key = self.supported_agents_cache_key();
+        let mut cache = self.cached_supported_agents.borrow_mut();
+        if let Some(existing) = cache.as_ref()
+            && existing.key == key
+        {
+            return Arc::clone(&existing.dir);
+        }
         let scan_items = self
             .scan_summary
             .as_ref()
             .map_or(&[][..], |s| s.items.as_slice());
-        resolve_supported_coding_agents(
+        let dir = Arc::new(resolve_supported_coding_agents(
             self.agents.as_ref(),
             self.agent_storage.as_ref(),
             scan_items,
             self.secret_hygiene.as_ref(),
-        )
-        .total_supported
+        ));
+        #[cfg(test)]
+        let rebuilds = cache.as_ref().map_or(0, |c| c.rebuilds).saturating_add(1);
+        *cache = Some(SupportedAgentsCache {
+            key,
+            dir: Arc::clone(&dir),
+            #[cfg(test)]
+            rebuilds,
+        });
+        dir
+    }
+
+    /// Total number of supported coding agent definitions in the live catalog.
+    pub fn supported_agent_catalog_total(&self) -> usize {
+        self.resolved_supported_agents().total_supported
     }
 
     /// Returns resolved supported coding agent catalog entries filtered by `/` search query.
     pub fn filtered_agent_catalog(&self) -> Vec<ResolvedSupportedAgent> {
         let needle = self.search_input.value().trim().to_ascii_lowercase();
-        let scan_items = self
-            .scan_summary
-            .as_ref()
-            .map_or(&[][..], |s| s.items.as_slice());
-        resolve_supported_coding_agents(
-            self.agents.as_ref(),
-            self.agent_storage.as_ref(),
-            scan_items,
-            self.secret_hygiene.as_ref(),
-        )
-        .agents
-        .into_iter()
-        .filter(|a| {
-            needle.is_empty()
-                || a.agent.display_name.to_ascii_lowercase().contains(&needle)
-                || a.agent.id.to_ascii_lowercase().contains(&needle)
-        })
-        .collect()
+        self.resolved_supported_agents()
+            .agents
+            .iter()
+            .filter(|a| {
+                needle.is_empty()
+                    || a.agent.display_name.to_ascii_lowercase().contains(&needle)
+                    || a.agent.id.to_ascii_lowercase().contains(&needle)
+            })
+            .cloned()
+            .collect()
     }
 }

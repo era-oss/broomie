@@ -298,8 +298,8 @@ pub const IRREVERSIBLE_COUNTDOWN_DURATION_MS: u64 = 5_000;
 #[derive(Debug, Clone)]
 pub struct DiskSessionCacheEntry {
     pub root: PathBuf,
-    pub tree: DiskTreeNode,
-    pub extras: Option<DiskTreeScanExtras>,
+    pub tree: Arc<DiskTreeNode>,
+    pub extras: Option<Arc<DiskTreeScanExtras>>,
     pub scanned_hh_mm: String,
     pub scanned_at_utc: DateTime<Utc>,
 }
@@ -1056,7 +1056,7 @@ impl GuiState {
 
     /// Returns the currently drilled-in [`DiskTreeNode`] based on [`Self::disk_breadcrumb`].
     pub fn active_disk_node(&self) -> Option<&DiskTreeNode> {
-        resolve_active_disk_node(self.disk_tree.as_ref(), &self.disk_breadcrumb)
+        resolve_active_disk_node(self.disk_tree.as_deref(), &self.disk_breadcrumb)
     }
 
     /// Rebuilds [`Self::disk_breadcrumb`] to point at `target_path` inside [`Self::disk_tree`].
@@ -1081,7 +1081,7 @@ impl GuiState {
     /// the exited child folder so Backspace / `.. Up` keeps orientation clear.
     pub fn navigate_disk_breadcrumb(&mut self, depth: usize) {
         let exited_child_path = if depth < self.disk_breadcrumb.len() {
-            resolve_active_disk_node(self.disk_tree.as_ref(), &self.disk_breadcrumb[..=depth])
+            resolve_active_disk_node(self.disk_tree.as_deref(), &self.disk_breadcrumb[..=depth])
                 .map(|n| n.path.clone())
         } else {
             None
@@ -1117,17 +1117,38 @@ impl GuiState {
     /// Splices a lazily scanned subdirectory [`DiskTreeNode`] into [`Self::disk_tree`] while
     /// preserving [`Self::disk_root`] and [`Self::disk_breadcrumb`].
     pub fn merge_disk_subtree(&mut self, subtree: &DiskTreeNode) -> bool {
-        let Some(root) = self.disk_tree.as_mut() else {
+        let Some(root_arc) = self.disk_tree.as_mut() else {
             return false;
         };
-        merge_subtree_recursive(root, subtree)
+        let root_path = root_arc.path.clone();
+        // Temporarily release the duplicate cache Arc ref when shared so `Arc::make_mut`
+        // mutates in place instead of deep-cloning the full `DiskTreeNode` tree.
+        let cache_idx = self
+            .disk_session_cache
+            .iter()
+            .position(|e| e.root == root_path && Arc::ptr_eq(&e.tree, root_arc));
+        if let Some(idx) = cache_idx {
+            self.disk_session_cache[idx].tree = empty_disk_tree_placeholder();
+        }
+        let merged = merge_subtree_recursive(Arc::make_mut(root_arc), subtree);
+        if let Some(idx) = cache_idx {
+            self.disk_session_cache[idx].tree = Arc::clone(root_arc);
+        } else if merged
+            && let Some(entry) = self
+                .disk_session_cache
+                .iter_mut()
+                .find(|e| e.root == root_path)
+        {
+            entry.tree = Arc::clone(root_arc);
+        }
+        merged
     }
 
     /// Re-synchronizes [`GuiWidgets::disk_tree_model`] to match [`Self::active_disk_node`].
     #[cfg(feature = "rune-ui")]
     pub(crate) fn sync_active_disk_tree_widget(&mut self) {
         if let Some(active) =
-            resolve_active_disk_node(self.disk_tree.as_ref(), &self.disk_breadcrumb)
+            resolve_active_disk_node(self.disk_tree.as_deref(), &self.disk_breadcrumb)
         {
             let lang = self.active_lang();
             self.widgets.sync_disk_tree(lang, active);
@@ -1834,8 +1855,8 @@ impl GuiState {
     /// Records or updates a root scan in [`Self::disk_session_cache`] (bounded LRU, max 4 roots).
     pub fn push_disk_session_cache(
         &mut self,
-        tree: DiskTreeNode,
-        extras: Option<DiskTreeScanExtras>,
+        tree: Arc<DiskTreeNode>,
+        extras: Option<Arc<DiskTreeScanExtras>>,
     ) {
         let now_local = Local::now();
         let scanned_hh_mm = now_local.format("%H:%M").to_string();
@@ -1861,13 +1882,13 @@ impl GuiState {
             return false;
         };
         let entry = self.disk_session_cache.remove(pos);
-        let cloned_tree = entry.tree.clone();
-        let cloned_extras = entry.extras.clone();
+        let cached_tree = Arc::clone(&entry.tree);
+        let cached_extras = entry.extras.as_ref().map(Arc::clone);
         self.disk_session_cache.insert(0, entry);
-        self.disk_root = cloned_tree.path.clone();
-        self.disk_scanned_root = Some(cloned_tree.path.clone());
-        self.disk_tree = Some(cloned_tree);
-        self.disk_tree_extras = cloned_extras.map(Box::new);
+        self.disk_root = cached_tree.path.clone();
+        self.disk_scanned_root = Some(cached_tree.path.clone());
+        self.disk_tree = Some(cached_tree);
+        self.disk_tree_extras = cached_extras;
         self.disk_breadcrumb.clear();
         self.disk_drill_scanning_path = None;
         self.disk_expecting_drill_extras = false;
@@ -2250,7 +2271,7 @@ impl GuiState {
 
     /// Builds OmniDiskSweeper-style columns along [`Self::disk_breadcrumb`]: each entry is `(column_node, selected_child_path)`.
     pub fn miller_columns(&self) -> Vec<(&DiskTreeNode, Option<PathBuf>)> {
-        let Some(root) = self.disk_tree.as_ref() else {
+        let Some(root) = self.disk_tree.as_deref() else {
             return Vec::new();
         };
         let mut cols = Vec::with_capacity(self.disk_breadcrumb.len() + 1);
@@ -2549,13 +2570,34 @@ impl GuiState {
         if pruned_paths.is_empty() {
             return;
         }
-        if let Some(root) = self.disk_tree.as_mut() {
-            if pruned_paths.contains(&root.path) {
+        if let Some(root_arc) = self.disk_tree.as_mut() {
+            let root_path = root_arc.path.clone();
+            if pruned_paths.contains(&root_path) {
                 self.disk_tree = None;
                 self.disk_breadcrumb.clear();
-            } else {
+                self.disk_session_cache.retain(|e| e.root != root_path);
+            } else if pruned_paths.iter().any(|p| p.starts_with(&root_path)) {
+                // Temporarily release the duplicate cache Arc ref when shared so `Arc::make_mut`
+                // mutates in place instead of deep-cloning the full `DiskTreeNode` tree.
+                let cache_idx = self
+                    .disk_session_cache
+                    .iter()
+                    .position(|e| e.root == root_path && Arc::ptr_eq(&e.tree, root_arc));
+                if let Some(idx) = cache_idx {
+                    self.disk_session_cache[idx].tree = empty_disk_tree_placeholder();
+                }
+                let root = Arc::make_mut(root_arc);
                 prune_disk_tree_node_recursive(root, pruned_paths);
                 self.disk_breadcrumb = valid_breadcrumb_prefix(root, &self.disk_breadcrumb);
+                if let Some(idx) = cache_idx {
+                    self.disk_session_cache[idx].tree = Arc::clone(root_arc);
+                } else if let Some(entry) = self
+                    .disk_session_cache
+                    .iter_mut()
+                    .find(|e| e.root == root_path)
+                {
+                    entry.tree = Arc::clone(root_arc);
+                }
             }
         }
         self.treemap_hovered_path = None;
@@ -2566,6 +2608,20 @@ impl GuiState {
         #[cfg(feature = "rune-ui")]
         self.sync_active_disk_tree_widget();
     }
+}
+
+fn empty_disk_tree_placeholder() -> Arc<DiskTreeNode> {
+    Arc::new(DiskTreeNode {
+        name: String::new(),
+        path: PathBuf::new(),
+        size_bytes: 0,
+        apparent_bytes: 0,
+        file_count: 0,
+        dir_count: 0,
+        is_dir: false,
+        modified_at: None,
+        children: Vec::new(),
+    })
 }
 
 /// Returns the longest prefix of `breadcrumb` that still resolves to a directory inside `tree`.
@@ -3787,5 +3843,131 @@ mod hidden_insight_tests {
         assert_eq!(state.collector_basket.len(), 1);
         assert_eq!(state.collector_basket.items()[0].size_bytes, 0);
         assert!(state.is_basket_item_cloud_placeholder(&state.collector_basket.items()[0]));
+    }
+
+    #[test]
+    fn disk_session_cache_shares_arc_and_copy_on_writes_only_on_mutation() {
+        let mut state = test_state(Language::En);
+        let file_a = mk_disk_node("a.bin", "/vol1/a.bin", 4096, Vec::new());
+        let sub_dir = mk_disk_node("sub", "/vol1/sub", 8192, Vec::new());
+        let root1 = mk_disk_node("vol1", "/vol1", 12_288, vec![file_a.clone(), sub_dir]);
+        state.apply_event(CoreEvent::DiskTreeReady(root1));
+
+        let mut extras1 = DiskTreeScanExtras::default();
+        extras1.provenance_by_path.insert(
+            PathBuf::from("/vol1/a.bin"),
+            NodeProvenanceFlags::CLOUD_PLACEHOLDER,
+        );
+        state.apply_event(CoreEvent::DiskTreeExtrasReady(extras1));
+
+        // Active tree & extras must share the exact Arc allocation with the session cache entry.
+        let active_tree = state.disk_tree.as_ref().expect("active tree").clone();
+        let active_extras = state
+            .disk_tree_extras
+            .as_ref()
+            .expect("active extras")
+            .clone();
+        assert!(Arc::ptr_eq(&active_tree, &state.disk_session_cache[0].tree));
+        assert!(Arc::ptr_eq(
+            &active_extras,
+            state.disk_session_cache[0]
+                .extras
+                .as_ref()
+                .expect("cached extras")
+        ));
+
+        // Switching to a second root and restoring /vol1 must bump Arc refcounts without deep clone.
+        let root2 = mk_disk_node("vol2", "/vol2", 1024, Vec::new());
+        state.apply_event(CoreEvent::DiskTreeReady(root2));
+        assert!(state.restore_disk_session_cache(Path::new("/vol1")));
+        assert!(Arc::ptr_eq(
+            &active_tree,
+            state.disk_tree.as_ref().expect("restored tree")
+        ));
+        assert!(Arc::ptr_eq(
+            &active_extras,
+            state.disk_tree_extras.as_ref().expect("restored extras")
+        ));
+
+        // Drill-down extras merge mutates in place (drops shared cache ref first) and keeps cache synced.
+        state.disk_expecting_drill_extras = true;
+        let mut drill_extras = DiskTreeScanExtras::default();
+        drill_extras
+            .unreadable_paths
+            .push(PathBuf::from("/vol1/sub/secret"));
+        drill_extras.permission_denied_count = 1;
+        state.apply_event(CoreEvent::DiskTreeExtrasReady(drill_extras));
+        let merged_extras = state.disk_tree_extras.as_ref().expect("merged extras");
+        assert_eq!(merged_extras.unreadable_paths.len(), 1);
+        assert!(Arc::ptr_eq(
+            merged_extras,
+            state.disk_session_cache[0]
+                .extras
+                .as_ref()
+                .expect("updated cached extras")
+        ));
+
+        // Pruning a cleaned path copy-on-writes via Arc::make_mut and updates the cached tree.
+        let mut pruned = BTreeSet::new();
+        pruned.insert(PathBuf::from("/vol1/a.bin"));
+        state.prune_cleaned_disk_tree_paths(&pruned);
+        let pruned_tree = state.disk_tree.as_ref().expect("pruned tree");
+        assert_eq!(pruned_tree.children.len(), 1);
+        assert!(Arc::ptr_eq(pruned_tree, &state.disk_session_cache[0].tree));
+    }
+
+    #[test]
+    fn merge_and_prune_mutate_cached_disk_tree_in_place_without_deep_clone() {
+        let mut state = test_state(Language::En);
+        let file_a = mk_disk_node("a.bin", "/vol1/a.bin", 4096, Vec::new());
+        let sub_dir = mk_disk_node("sub", "/vol1/sub", 8192, Vec::new());
+        let root1 = mk_disk_node("vol1", "/vol1", 12_288, vec![file_a, sub_dir]);
+        state.apply_event(CoreEvent::DiskTreeReady(root1));
+
+        // Capture raw pointer without holding an extra strong Arc ref.
+        let initial_ptr = Arc::as_ptr(state.disk_tree.as_ref().expect("root tree"));
+        assert_eq!(
+            Arc::strong_count(state.disk_tree.as_ref().expect("root tree")),
+            2
+        );
+
+        // 1. Lazy drill-down merge must temporarily drop the cache's Arc ref and mutate in place.
+        let drill_child = mk_disk_node("deep.bin", "/vol1/sub/deep.bin", 8192, Vec::new());
+        let drill_sub = mk_disk_node("sub", "/vol1/sub", 8192, vec![drill_child]);
+        assert!(state.merge_disk_subtree(&drill_sub));
+        assert_eq!(
+            Arc::as_ptr(state.disk_tree.as_ref().expect("merged tree")),
+            initial_ptr,
+            "merge_disk_subtree must mutate in place when only disk_tree + cache hold the Arc"
+        );
+        assert!(Arc::ptr_eq(
+            state.disk_tree.as_ref().expect("merged tree"),
+            &state.disk_session_cache[0].tree
+        ));
+
+        // 2. Pruning unrelated paths outside root_path must skip Arc::make_mut completely
+        // (even when an external Arc ref exists).
+        let external_ref = Arc::clone(state.disk_tree.as_ref().expect("tree"));
+        let mut unrelated = BTreeSet::new();
+        unrelated.insert(PathBuf::from("/other_vol/file.bin"));
+        state.prune_cleaned_disk_tree_paths(&unrelated);
+        assert!(
+            Arc::ptr_eq(&external_ref, state.disk_tree.as_ref().expect("tree")),
+            "unrelated prune must not clone or touch disk_tree"
+        );
+        drop(external_ref);
+
+        // 3. Pruning a path inside root_path must mutate in place when only disk_tree + cache hold the Arc.
+        let mut inside = BTreeSet::new();
+        inside.insert(PathBuf::from("/vol1/a.bin"));
+        state.prune_cleaned_disk_tree_paths(&inside);
+        let pruned_tree = state.disk_tree.as_ref().expect("pruned tree");
+        assert_eq!(
+            Arc::as_ptr(pruned_tree),
+            initial_ptr,
+            "prune_cleaned_disk_tree_paths must mutate in place when only disk_tree + cache hold the Arc"
+        );
+        assert_eq!(pruned_tree.children.len(), 1);
+        assert!(Arc::ptr_eq(pruned_tree, &state.disk_session_cache[0].tree));
     }
 }

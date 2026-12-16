@@ -1645,6 +1645,47 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn linux_inspect_process_light_with_system_prunes_dead_pid_without_dropping_others() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn child");
+        let child_pid = child.id();
+        let self_pid = std::process::id();
+
+        let mut sys = Some(sysinfo::System::new().expect("System::new"));
+        assert!(
+            linux::inspect_process_light_with_system(&mut sys, self_pid)
+                .expect("inspect self")
+                .is_some()
+        );
+        assert!(
+            linux::inspect_process_light_with_system(&mut sys, child_pid)
+                .expect("inspect child")
+                .is_some()
+        );
+
+        drop(child.kill());
+        drop(child.wait());
+
+        assert!(
+            linux::inspect_process_light_with_system(&mut sys, child_pid)
+                .expect("inspect dead child")
+                .is_none()
+        );
+        let guard = sys.as_ref().expect("sys present");
+        assert!(
+            guard.process(sysinfo::Pid::from_u32(child_pid)).is_none(),
+            "dead child PID must be pruned from cached sysinfo::System"
+        );
+        assert!(
+            guard.process(sysinfo::Pid::from_u32(self_pid)).is_some(),
+            "unrelated live PID must remain in cached sysinfo::System"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn linux_request_graceful_app_quit_terminates_child_process() {
         let mut child = std::process::Command::new("sleep")
             .arg("10")

@@ -4945,3 +4945,235 @@ async fn monitor_comprehensive_automation_and_popovers_audit() {
     let checked = run_monitor_audit_matrix(&base, &cases) + run_monitor_popover_audit(&base);
     assert_eq!(checked, 60);
 }
+
+fn assert_font_scale_115_narrow_clean(
+    label: &str,
+    mut state: broomie_gui::GuiState,
+    lang: broomie_core::Language,
+) {
+    let viewport = (960.0_f32, 620.0_f32);
+    state.config.lang = lang;
+    state.settings_draft.lang = lang;
+    state.ui_font_scale = 1.15;
+
+    let mut rt = Runtime::new(
+        state,
+        view_gui,
+        viewport,
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    rt.frame(0.0);
+    rt.frame(0.05);
+    rt.settle_all();
+    rt.frame(0.0);
+
+    let report = audit_runtime_layout(&rt, viewport);
+    assert!(
+        report.total_elements >= 40,
+        "[{label}] expected >= 40 elements, got {}",
+        report.total_elements
+    );
+    assert_eq!(
+        report.toolbar_count, 1,
+        "[{label}] expected exactly 1 toolbar, got {}",
+        report.toolbar_count
+    );
+    assert_eq!(
+        report.empty_toolbars, 0,
+        "[{label}] expected 0 empty toolbars, got {}",
+        report.empty_toolbars
+    );
+    assert!(
+        report.overflow_elements.is_empty(),
+        "[{label}] 1.15x narrow-pane horizontal overflow: {:#?}",
+        report.overflow_elements
+    );
+    assert!(
+        report.parent_box_clip_overflows.is_empty(),
+        "[{label}] 1.15x narrow-pane parent-box overflow: {:#?}",
+        report.parent_box_clip_overflows
+    );
+    assert!(
+        report.sibling_text_overlaps.is_empty(),
+        "[{label}] 1.15x narrow-pane sibling text overlap: {:#?}",
+        report.sibling_text_overlaps
+    );
+    assert!(
+        report.debug_leak_texts.is_empty(),
+        "[{label}] debug text leak: {:#?}",
+        report.debug_leak_texts
+    );
+}
+
+#[test]
+fn font_scale_115_narrow_monitor_overview_and_processes() {
+    run_with_large_stack(|| async move {
+        use broomie_core::Language;
+        use broomie_gui::GuiUiMode;
+        use broomie_gui::state::{MonitorSubView, ProcessViewMode};
+
+        let base = build_rich_mock_state().await;
+        for lang in [Language::En, Language::Vi] {
+            let mut ov = base.clone();
+            apply_scene_preset(&mut ov, "monitor");
+            ov.ui_mode = GuiUiMode::Power;
+            ov.monitor_subview = MonitorSubView::Overview;
+            ov.widgets.inspector_pane.set_open(false);
+            assert_font_scale_115_narrow_clean(
+                &format!("115x-monitor-overview-{lang:?}"),
+                ov,
+                lang,
+            );
+
+            for mode in ProcessViewMode::ALL {
+                let mut pr = base.clone();
+                apply_scene_preset(&mut pr, "monitor");
+                pr.ui_mode = GuiUiMode::Power;
+                pr.monitor_subview = MonitorSubView::Processes;
+                pr.process_view_mode = mode;
+                pr.monitor_apps_view = mode == ProcessViewMode::GroupedApps;
+                pr.widgets.inspector_pane.set_open(false);
+                assert_font_scale_115_narrow_clean(
+                    &format!("115x-monitor-procs-{mode:?}-{lang:?}"),
+                    pr,
+                    lang,
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn font_scale_115_narrow_monitor_hardware_network_automation() {
+    run_with_large_stack(|| async move {
+        use broomie_core::Language;
+        use broomie_gui::GuiUiMode;
+        use broomie_gui::state::MonitorSubView;
+
+        let base = build_rich_mock_state().await;
+        for lang in [Language::En, Language::Vi] {
+            for sv in [
+                MonitorSubView::Hardware,
+                MonitorSubView::Network,
+                MonitorSubView::Automation,
+            ] {
+                let mut st = base.clone();
+                apply_scene_preset(&mut st, "monitor");
+                st.ui_mode = GuiUiMode::Power;
+                st.monitor_subview = sv;
+                st.widgets.inspector_pane.set_open(false);
+                assert_font_scale_115_narrow_clean(
+                    &format!("115x-monitor-{sv:?}-{lang:?}"),
+                    st,
+                    lang,
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn font_scale_115_narrow_cleaner_and_dev_caches() {
+    run_with_large_stack(|| async move {
+        use broomie_core::Language;
+        use broomie_gui::GuiUiMode;
+        use broomie_gui::state::{CleanerSubView, DevCachesSubView};
+
+        let base = build_rich_mock_state().await;
+        for lang in [Language::En, Language::Vi] {
+            for sv in CleanerSubView::ALL {
+                let mut st = base.clone();
+                apply_scene_preset(&mut st, "cleaner");
+                st.ui_mode = GuiUiMode::Power;
+                st.cleaner_subview = sv;
+                st.widgets.inspector_pane.set_open(false);
+                assert_font_scale_115_narrow_clean(
+                    &format!("115x-cleaner-{sv:?}-{lang:?}"),
+                    st,
+                    lang,
+                );
+            }
+            for sv in DevCachesSubView::ALL {
+                let mut st = base.clone();
+                apply_scene_preset(&mut st, "dev-caches");
+                st.ui_mode = GuiUiMode::Power;
+                st.dev_caches_subview = sv;
+                st.widgets.inspector_pane.set_open(false);
+                assert_font_scale_115_narrow_clean(
+                    &format!("115x-devcaches-{sv:?}-{lang:?}"),
+                    st,
+                    lang,
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn font_scale_115_narrow_disk_and_recovery() {
+    run_with_large_stack(|| async move {
+        use broomie_core::Language;
+        use broomie_gui::GuiUiMode;
+        use broomie_gui::state::{DiskSubView, RecoverySubTab};
+
+        let base = build_rich_mock_state().await;
+        for lang in [Language::En, Language::Vi] {
+            for sv in DiskSubView::ALL {
+                let mut st = base.clone();
+                apply_scene_preset(&mut st, "disk");
+                st.ui_mode = GuiUiMode::Power;
+                st.disk_subview = sv;
+                st.widgets.inspector_pane.set_open(false);
+                assert_font_scale_115_narrow_clean(&format!("115x-disk-{sv:?}-{lang:?}"), st, lang);
+            }
+            for tab in RecoverySubTab::ALL {
+                let mut st = base.clone();
+                apply_scene_preset(&mut st, "recovery");
+                st.ui_mode = GuiUiMode::Power;
+                st.recovery.sub_tab = tab;
+                st.widgets.inspector_pane.set_open(false);
+                assert_font_scale_115_narrow_clean(
+                    &format!("115x-recovery-{tab:?}-{lang:?}"),
+                    st,
+                    lang,
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn font_scale_115_narrow_apps_and_settings() {
+    run_with_large_stack(|| async move {
+        use broomie_core::Language;
+        use broomie_gui::GuiUiMode;
+        use broomie_gui::state::{AppsSubView, SettingsTab};
+
+        let base = build_rich_mock_state().await;
+        for lang in [Language::En, Language::Vi] {
+            for sv in AppsSubView::ALL {
+                let mut st = base.clone();
+                apply_scene_preset(&mut st, "apps");
+                st.ui_mode = GuiUiMode::Power;
+                st.apps_subview = sv;
+                st.widgets.inspector_pane.set_open(false);
+                assert_font_scale_115_narrow_clean(&format!("115x-apps-{sv:?}-{lang:?}"), st, lang);
+            }
+            for tab in SettingsTab::ALL {
+                let mut st = base.clone();
+                apply_scene_preset(&mut st, "settings");
+                st.ui_mode = GuiUiMode::Power;
+                st.settings_tab = tab;
+                st.widgets.inspector_pane.set_open(false);
+                assert_font_scale_115_narrow_clean(
+                    &format!("115x-settings-{tab:?}-{lang:?}"),
+                    st,
+                    lang,
+                );
+            }
+        }
+    });
+}

@@ -6,6 +6,8 @@
 //! - Safely inspects dirty state, untracked files, branch, and stash count using
 //!   `GIT_OPTIONAL_LOCKS=0` without ever mutating repository state.
 
+#[cfg(unix)]
+use std::collections::HashMap;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -17,13 +19,15 @@ use broomie_platform::{
     is_container_or_vm_storage_path, is_read_only_filesystem, path_device_id, run_command_bounded,
     run_command_bounded_in_dir, try_cow_clone_file,
 };
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::dev::rust::is_cargo_lock_actively_locked;
 use crate::error::CleanerError;
 use crate::fs_util::{
-    emit_progress, is_excluded, is_protected_cleaner_target, is_real_dir, jwalk_busy_to_timed_out,
+    allocated_regular_file_bytes, emit_progress, is_excluded, is_protected_cleaner_target,
+    is_real_dir, is_symlink_or_reparse_point, jwalk_busy_to_timed_out,
     list_processes_blocking_safe, make_item_id, measure_path, normalize_lexical_path,
     normalize_proc_token, run_blocking_scan, run_walk_with_serial_fallback,
 };
@@ -444,22 +448,18 @@ fn inspect_single_git_repo_with_worktrees(
         .iter()
         .any(|w| w.is_orphaned && w.is_prunable);
 
-    let git_dir_bytes = measure_path(&git_dir, cancel).map(|(b, _)| b).unwrap_or(0);
-    let objects_dir = git_dir.join("objects");
-    let objects_bytes = measure_path(&objects_dir, cancel)
-        .map(|(b, _)| b)
-        .unwrap_or(0);
-    let lfs_bytes = measure_path(&git_dir.join("lfs").join("objects"), cancel)
-        .map(|(b, _)| b)
-        .unwrap_or(0);
-    let fs_loose = count_loose_objects(&objects_dir, cancel);
-    let (fs_pack_bytes, fs_pack_count) = inspect_pack_dir(&objects_dir.join("pack"), cancel);
+    let dir_metrics = inspect_git_dir_metrics(&git_dir, cancel);
+    let git_dir_bytes = dir_metrics.git_dir_bytes;
+    let objects_bytes = dir_metrics.objects_bytes;
+    let lfs_bytes = dir_metrics.lfs_bytes;
+    let fs_loose = dir_metrics.loose_objects;
+    let (fs_pack_bytes, fs_pack_count) = (dir_metrics.pack_bytes, dir_metrics.pack_count);
     let count_obj = inspect_git_count_objects(repo_root);
     let loose_objects_estimate = fs_loose.max(count_obj.loose_count);
     let pack_bytes = fs_pack_bytes.max(count_obj.pack_bytes);
     let pack_count = fs_pack_count.max(count_obj.pack_count);
     let garbage_bytes = count_obj.garbage_bytes;
-    let has_commit_graph = detect_commit_graph(&objects_dir);
+    let has_commit_graph = dir_metrics.has_commit_graph;
     let has_active_lock =
         has_git_lock_markers(&git_dir) || repo_worktrees.iter().any(|wt| wt.has_active_lock);
     let mut active_git_pids = find_active_git_pids_for_path(processes, repo_root);
@@ -596,20 +596,25 @@ pub fn scan_git_hygiene_with_processes(
     }
     repo_roots.sort();
 
-    let mut repos = Vec::with_capacity(repo_roots.len());
+    let results: Vec<(GitRepoBloatInfo, Vec<GitWorktreeInfo>)> = repo_roots
+        .into_par_iter()
+        .filter_map(|repo_root| {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            inspect_single_git_repo_with_worktrees(&repo_root, processes, cancel)
+        })
+        .collect();
+    if cancel.is_cancelled() {
+        return GitHygieneReport::default();
+    }
+
+    let mut repos = Vec::with_capacity(results.len());
     let mut worktrees = Vec::new();
     let mut total_orphaned_worktree_bytes = 0u64;
     let mut total_bloated_git_bytes = 0u64;
 
-    for repo_root in repo_roots {
-        if cancel.is_cancelled() {
-            return GitHygieneReport::default();
-        }
-        let Some((repo_info, repo_worktrees)) =
-            inspect_single_git_repo_with_worktrees(&repo_root, processes, cancel)
-        else {
-            continue;
-        };
+    for (repo_info, repo_worktrees) in results {
         for wt in &repo_worktrees {
             if wt.is_orphaned {
                 total_orphaned_worktree_bytes =
@@ -1247,49 +1252,201 @@ fn inspect_ahead_count(worktree_path: &Path, repo_root: &Path) -> usize {
     }
 }
 
-fn inspect_pack_dir(pack_dir: &Path, cancel: &CancellationToken) -> (u64, usize) {
-    if !is_real_dir(pack_dir) {
-        return (0, 0);
+#[derive(Default)]
+struct GitDirMetrics {
+    git_dir_bytes: u64,
+    objects_bytes: u64,
+    lfs_bytes: u64,
+    loose_objects: u64,
+    pack_bytes: u64,
+    pack_count: usize,
+    has_commit_graph: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GitDirZone {
+    Root,
+    ObjectsRoot,
+    ObjectsInfoRoot,
+    ObjectsInfoCommitGraphs,
+    ObjectsLooseFanout,
+    ObjectsPackRoot,
+    ObjectsPackSub,
+    ObjectsOther,
+    LfsRoot,
+    LfsObjects,
+    Other,
+}
+
+fn inspect_git_dir_metrics(git_dir: &Path, cancel: &CancellationToken) -> GitDirMetrics {
+    const MASK_GIT: u8 = 1 << 0;
+    const MASK_OBJECTS: u8 = 1 << 1;
+    const MASK_PACK: u8 = 1 << 2;
+    const MASK_LFS: u8 = 1 << 3;
+
+    let mut metrics = GitDirMetrics::default();
+    if !is_real_dir(git_dir) {
+        return metrics;
     }
-    let total_bytes = measure_path(pack_dir, cancel).map(|(b, _)| b).unwrap_or(0);
-    let mut pack_count = 0usize;
-    if let Ok(entries) = std::fs::read_dir(pack_dir) {
+
+    #[cfg(unix)]
+    let mut seen_inodes: HashMap<(u64, u64), u8> = HashMap::new();
+    let mut stack = vec![(git_dir.to_path_buf(), GitDirZone::Root)];
+
+    while let Some((dir_path, zone)) = stack.pop() {
+        if cancel.is_cancelled() {
+            return GitDirMetrics::default();
+        }
+        let Ok(entries) = std::fs::read_dir(&dir_path) else {
+            continue;
+        };
         for entry in entries.flatten() {
             if cancel.is_cancelled() {
-                break;
+                return GitDirMetrics::default();
             }
-            if entry.file_type().is_ok_and(|ft| ft.is_file())
-                && entry.path().extension().is_some_and(|ext| ext == "pack")
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let entry_path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&entry_path) else {
+                continue;
+            };
+            if is_symlink_or_reparse_point(&meta) {
+                continue;
+            }
+
+            if meta.is_dir() {
+                let name = entry.file_name();
+                let name_lossy = name.to_string_lossy();
+                let child_zone = match zone {
+                    GitDirZone::Root => {
+                        if name_lossy == "objects" {
+                            GitDirZone::ObjectsRoot
+                        } else if name_lossy == "lfs" {
+                            GitDirZone::LfsRoot
+                        } else {
+                            GitDirZone::Other
+                        }
+                    }
+                    GitDirZone::LfsRoot => {
+                        if name_lossy == "objects" {
+                            GitDirZone::LfsObjects
+                        } else {
+                            GitDirZone::Other
+                        }
+                    }
+                    GitDirZone::LfsObjects => GitDirZone::LfsObjects,
+                    GitDirZone::ObjectsRoot => {
+                        if name_lossy == "pack" {
+                            GitDirZone::ObjectsPackRoot
+                        } else if name_lossy == "info" {
+                            GitDirZone::ObjectsInfoRoot
+                        } else if name_lossy.len() == 2
+                            && name_lossy.bytes().all(|b| b.is_ascii_hexdigit())
+                        {
+                            GitDirZone::ObjectsLooseFanout
+                        } else {
+                            GitDirZone::ObjectsOther
+                        }
+                    }
+                    GitDirZone::ObjectsInfoRoot => {
+                        if name_lossy == "commit-graphs" {
+                            GitDirZone::ObjectsInfoCommitGraphs
+                        } else {
+                            GitDirZone::ObjectsOther
+                        }
+                    }
+                    GitDirZone::ObjectsInfoCommitGraphs
+                    | GitDirZone::ObjectsLooseFanout
+                    | GitDirZone::ObjectsOther => GitDirZone::ObjectsOther,
+                    GitDirZone::ObjectsPackRoot | GitDirZone::ObjectsPackSub => {
+                        GitDirZone::ObjectsPackSub
+                    }
+                    GitDirZone::Other => GitDirZone::Other,
+                };
+                stack.push((entry_path, child_zone));
+                continue;
+            }
+
+            if !meta.is_file() {
+                continue;
+            }
+
+            if zone == GitDirZone::ObjectsLooseFanout {
+                metrics.loose_objects = metrics.loose_objects.saturating_add(1);
+            } else if zone == GitDirZone::ObjectsPackRoot
+                && entry_path.extension().is_some_and(|ext| ext == "pack")
             {
-                pack_count = pack_count.saturating_add(1);
+                metrics.pack_count = metrics.pack_count.saturating_add(1);
+            } else if (zone == GitDirZone::ObjectsInfoRoot && entry.file_name() == "commit-graph")
+                || (zone == GitDirZone::ObjectsInfoCommitGraphs
+                    && (entry.file_name() == "commit-graph-chain"
+                        || entry_path.extension().is_some_and(|ext| ext == "graph")))
+            {
+                metrics.has_commit_graph = true;
+            }
+
+            let in_objects = matches!(
+                zone,
+                GitDirZone::ObjectsRoot
+                    | GitDirZone::ObjectsInfoRoot
+                    | GitDirZone::ObjectsInfoCommitGraphs
+                    | GitDirZone::ObjectsLooseFanout
+                    | GitDirZone::ObjectsPackRoot
+                    | GitDirZone::ObjectsPackSub
+                    | GitDirZone::ObjectsOther
+            );
+            let in_pack = matches!(
+                zone,
+                GitDirZone::ObjectsPackRoot | GitDirZone::ObjectsPackSub
+            );
+            let in_lfs = zone == GitDirZone::LfsObjects;
+            let bytes = allocated_regular_file_bytes(&entry_path, &meta);
+
+            #[cfg(unix)]
+            let mask = {
+                use std::os::unix::fs::MetadataExt;
+                if meta.nlink() > 1 {
+                    let entry_mask = seen_inodes.entry((meta.dev(), meta.ino())).or_insert(0);
+                    let mut needed = MASK_GIT;
+                    if in_objects {
+                        needed |= MASK_OBJECTS;
+                    }
+                    if in_pack {
+                        needed |= MASK_PACK;
+                    }
+                    if in_lfs {
+                        needed |= MASK_LFS;
+                    }
+                    let fresh = needed & !*entry_mask;
+                    *entry_mask |= needed;
+                    fresh
+                } else {
+                    MASK_GIT | MASK_OBJECTS | MASK_PACK | MASK_LFS
+                }
+            };
+            #[cfg(not(unix))]
+            let mask = MASK_GIT | MASK_OBJECTS | MASK_PACK | MASK_LFS;
+
+            if (mask & MASK_GIT) != 0 {
+                metrics.git_dir_bytes = metrics.git_dir_bytes.saturating_add(bytes);
+            }
+            if in_objects && (mask & MASK_OBJECTS) != 0 {
+                metrics.objects_bytes = metrics.objects_bytes.saturating_add(bytes);
+            }
+            if in_pack && (mask & MASK_PACK) != 0 {
+                metrics.pack_bytes = metrics.pack_bytes.saturating_add(bytes);
+            }
+            if in_lfs && (mask & MASK_LFS) != 0 {
+                metrics.lfs_bytes = metrics.lfs_bytes.saturating_add(bytes);
             }
         }
     }
-    (total_bytes, pack_count)
-}
 
-fn is_regular_non_symlink(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
-}
-
-fn detect_commit_graph(objects_dir: &Path) -> bool {
-    let info_dir = objects_dir.join("info");
-    if is_regular_non_symlink(&info_dir.join("commit-graph")) {
-        return true;
-    }
-    let chain_dir = info_dir.join("commit-graphs");
-    if is_regular_non_symlink(&chain_dir.join("commit-graph-chain")) {
-        return true;
-    }
-    if is_real_dir(&chain_dir)
-        && let Ok(entries) = std::fs::read_dir(&chain_dir)
-    {
-        return entries.flatten().any(|e| {
-            e.file_type().is_ok_and(|ft| ft.is_file())
-                && e.path().extension().is_some_and(|ext| ext == "graph")
-        });
-    }
-    false
+    metrics
 }
 
 fn normalize_lexical(path: &Path) -> Option<PathBuf> {
@@ -1308,39 +1465,6 @@ fn normalize_lexical(path: &Path) -> Option<PathBuf> {
         }
     }
     Some(out)
-}
-
-fn count_loose_objects(objects_dir: &Path, cancel: &CancellationToken) -> u64 {
-    if !is_real_dir(objects_dir) {
-        return 0;
-    }
-    let Ok(entries) = std::fs::read_dir(objects_dir) else {
-        return 0;
-    };
-
-    let mut count = 0u64;
-    for entry in entries.flatten() {
-        if cancel.is_cancelled() {
-            break;
-        }
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if name_str.len() != 2 || !name_str.bytes().all(|b| b.is_ascii_hexdigit()) {
-            continue;
-        }
-        let fanout_dir = entry.path();
-        if !is_real_dir(&fanout_dir) {
-            continue;
-        }
-        if let Ok(objs) = std::fs::read_dir(&fanout_dir) {
-            for obj in objs.flatten() {
-                if obj.file_type().is_ok_and(|ft| ft.is_file()) {
-                    count = count.saturating_add(1);
-                }
-            }
-        }
-    }
-    count
 }
 
 fn count_stashes(git_dir: &Path) -> usize {

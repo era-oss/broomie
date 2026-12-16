@@ -433,7 +433,7 @@ pub(super) fn render_large_old<S: GuiHost>(
             reduced_motion,
         )
     } else if filtered_large_len == 0 {
-        let reset_cta = if state.large_files_size_bucket.is_some() {
+        let empty_cta = if state.large_files_size_bucket.is_some() {
             Some(
                 Button::new(tr(lang, "gui.disk.show_all_sizes"))
                     .variant(ButtonVariant::Outline)
@@ -444,7 +444,17 @@ pub(super) fn render_large_old<S: GuiHost>(
                     .build(k),
             )
         } else {
-            None
+            Some(
+                Button::new(tr(lang, "jobs.refresh"))
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .icon(&glyphs::SPARKLE)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::RefreshActiveSection);
+                    })
+                    .build(k)
+                    .key("disk-large-empty-scan-cta"),
+            )
         };
         unified_empty_state(
             theme,
@@ -453,7 +463,7 @@ pub(super) fn render_large_old<S: GuiHost>(
             Some(k.c.info.fg),
             tr(lang, "gui.disk.tab_large"),
             tr(lang, "gui.disk.no_files_match_the_current"),
-            reset_cta,
+            empty_cta,
         )
     } else {
         let theme_cell = theme.clone();
@@ -477,9 +487,9 @@ pub(super) fn render_large_old<S: GuiHost>(
         .column(
             TableColumn::new("sel", "")
                 .label(tr(lang, "gui.disk.select"))
-                .width(34.0)
-                .min(34.0)
-                .max(34.0)
+                .width(48.0)
+                .min(48.0)
+                .max(48.0)
                 .resizable(false),
         )
         .column(

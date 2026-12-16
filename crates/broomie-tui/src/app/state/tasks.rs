@@ -975,7 +975,7 @@ impl AppState {
             let logs_len = self.filtered_diagnostic_logs().len();
             self.logs_selected = clamp_index(self.logs_selected, logs_len);
         } else {
-            self.selection_dirty = true;
+            self.mark_logs_selection_dirty();
         }
     }
 
@@ -1035,7 +1035,7 @@ impl AppState {
             let logs_len = self.filtered_diagnostic_logs().len();
             self.logs_selected = clamp_index(self.logs_selected, logs_len);
         } else {
-            self.selection_dirty = true;
+            self.mark_logs_selection_dirty();
         }
     }
 
@@ -1459,17 +1459,21 @@ impl AppState {
                 });
             }
         }
-        self.mark_dirty_and_clamp_selections();
+        self.mark_logs_selection_dirty();
+        self.clamp_selections();
     }
 
     /// Finishes `op` with explicit cancellation/failure outcome, recording a 2.5s notice if it was the last visible job.
     pub fn finish_busy_with_outcome(&mut self, op: BusyOp, cancelled: bool, failed: bool) {
-        self.busy_ops.remove(&op);
+        let removed_op = self.busy_ops.remove(&op);
         let removed = if let Some(pos) = self.active_tasks.iter().position(|t| t.op == op) {
             Some(self.active_tasks.remove(pos))
         } else {
             None
         };
+        if !removed_op && removed.is_none() {
+            return;
+        }
         if self.busy_ops.is_empty() && self.active_tasks.is_empty() {
             self.is_busy = false;
             self.busy_label = None;
@@ -1490,7 +1494,8 @@ impl AppState {
                 }
             }
         }
-        self.mark_dirty_and_clamp_selections();
+        self.mark_logs_selection_dirty();
+        self.clamp_selections();
     }
 
     /// Computes the primary item for the single 1-row unified bottom progress bar using deterministic 4-tier priority.
@@ -1674,7 +1679,8 @@ impl AppState {
             self.is_busy = false;
             self.busy_label = None;
         }
-        self.mark_dirty_and_clamp_selections();
+        self.mark_logs_selection_dirty();
+        self.clamp_selections();
     }
 
     pub(in crate::app) fn clear_busy(&mut self) {

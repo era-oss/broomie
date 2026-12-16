@@ -1,10 +1,10 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 
 use crate::app::{
-    AgentsSubView, AppState, CleanerCategoryFilter, CleanerSubView, CleanupSortBy, CloudSortBy,
-    DevEcosystem, DevSortBy, DevSubView, DiskSubView, DomainFilterMode, DomainSortBy,
-    LogsJobsOverlayTab, MonitorSubView, OrphanConfidenceFilter, OrphanSortBy, RadarSubView,
-    RecoverySubView, TabId, ToolsSubView,
+    AgentStorageAgeFilter, AgentStorageSortBy, AgentsSubView, AppState, CleanerCategoryFilter,
+    CleanerSubView, CleanupSortBy, CloudSortBy, DevEcosystem, DevSortBy, DevSubView, DiskSubView,
+    DomainFilterMode, DomainSortBy, LogsJobsOverlayTab, MonitorSubView, OrphanConfidenceFilter,
+    OrphanSortBy, RadarSubView, RecoverySubView, TabId, ToolsSubView,
 };
 
 /// Semantic actions driving the Elm/TEA update loop.
@@ -150,6 +150,11 @@ pub enum Action {
     ScanAiModels,
     DedupeAiModelsReflink,
     ScanAgentStorage,
+    CycleAgentStorageAgeFilter,
+    SetAgentStorageAgeFilter(AgentStorageAgeFilter),
+    PromptAgentStorageCustomAgeDays,
+    SelectFilteredAgentStorage,
+    SetAgentStorageSort(AgentStorageSortBy),
     ScanGitHygiene,
     ScanDevInfra,
     AuditPersistence,
@@ -1296,6 +1301,24 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
                 && state.dev_subview == DevSubView::AiModels =>
         {
             Action::DedupeAiModelsReflink
+        }
+        KeyCode::Char('f')
+            if state.active_tab == TabId::DevCaches
+                && state.dev_subview == DevSubView::AgentStorage =>
+        {
+            Action::CycleAgentStorageAgeFilter
+        }
+        KeyCode::Char('F')
+            if state.active_tab == TabId::DevCaches
+                && state.dev_subview == DevSubView::AgentStorage =>
+        {
+            Action::PromptAgentStorageCustomAgeDays
+        }
+        KeyCode::Char('A')
+            if state.active_tab == TabId::DevCaches
+                && state.dev_subview == DevSubView::AgentStorage =>
+        {
+            Action::SelectFilteredAgentStorage
         }
         KeyCode::Char('M') if is_disk && state.disk_subview == DiskSubView::LargeOld => {
             Action::InspectFileMetadata

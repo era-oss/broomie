@@ -488,3 +488,5 @@ cli.unit.clusters	1 Cluster	{count} Cluster
 cli.policy.diff_header	Richtlinien-Diff [{scope}] ({path}): 1 effektive Änderung	Richtlinien-Diff [{scope}] ({path}): {count} effektive Änderungen
 cli.fleet.proposals_header	Flotten-Bereinigungsvorschläge: 1 Vorschlag von {reachable}/{total} Hosts	Flotten-Bereinigungsvorschläge: {count} Vorschläge von {reachable}/{total} Hosts
 cli.fleet.import_header	Flotteninventar-Import: 1 Host importiert (gesamt={total}) -> {path}	Flotteninventar-Import: {count} Hosts importiert (gesamt={total}) -> {path}
+tui_p.selected_filtered_agent_storage	{count} gefilterten Agent-Dateneintrag ausgewählt.	{count} gefilterte Agent-Dateneinträge ausgewählt.
+tui_p.deselected_filtered_agent_storage	Auswahl von {count} gefiltertem Agent-Dateneintrag aufgehoben.	Auswahl von {count} gefilterten Agent-Dateneinträgen aufgehoben.

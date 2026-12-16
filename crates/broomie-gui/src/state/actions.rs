@@ -20,9 +20,10 @@ use broomie_core::{
 use super::agents::AgentsSubView;
 
 use super::cleaner::{
-    AgentStorageSortBy, AiModelSortBy, CargoSweepOption, CleanerCategoryFilter, CleanerSortBy,
-    CleanerSubView, CloudSortBy, DevCachesSubView, DevEcosystem, DevGroupBy, DevSortBy,
-    DomainFilterMode, DomainSortBy, ExternalSortBy, GitHygieneSortBy, RiskFilter,
+    AgentStorageAgeFilter, AgentStorageSortBy, AiModelSortBy, CargoSweepOption,
+    CleanerCategoryFilter, CleanerSortBy, CleanerSubView, CloudSortBy, DevCachesSubView,
+    DevEcosystem, DevGroupBy, DevSortBy, DomainFilterMode, DomainSortBy, ExternalSortBy,
+    GitHygieneSortBy, RiskFilter,
 };
 use super::disk::{
     AgeThresholdFilter, DiskSortBy, DiskSubView, DupesMode, LargeFileCategory, LargeFileSortBy,
@@ -150,6 +151,7 @@ pub enum GuiAction {
     ToggleDevSortDir,
     SetAiModelSortBy(AiModelSortBy),
     ToggleAiModelSortDir,
+    SetAgentStorageAgeFilter(AgentStorageAgeFilter),
     SetAgentStorageSortBy(AgentStorageSortBy),
     ToggleAgentStorageSortDir,
     SetGitHygieneSortBy(GitHygieneSortBy),
@@ -766,6 +768,7 @@ pub enum GuiAction {
     SelectAllMediaNonKeep,
     ApplyMediaLearningPreference(bool),
     LoadVisibleMediaThumbnails,
+    RetryVisibleMediaThumbnails,
     TickIrreversibleCountdown,
     CancelIrreversibleCountdown,
     FlushIrreversibleCountdownNow,

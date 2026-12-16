@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use broomie_core::recovery::RecoveryCandidate;
 use broomie_core::{
-    BroomieError, CoreBackend, CoreCommand, CoreEvent, DiagnosticEntry, Language, RealCoreBackend,
-    ScanProfile, global_diagnostics,
+    BroomieError, CoreBackend, CoreCommand, CoreEvent, DiagnosticEntry, DiagnosticLogStore,
+    Language, RealCoreBackend, ScanProfile, global_diagnostics,
 };
 use broomie_i18n::{format_number, tr, tr_fmt};
 use rune::{AppHandle, Tx};
@@ -97,6 +97,10 @@ impl GuiTaskManager {
             icon_loader,
             lang: Language::En,
         }
+    }
+
+    pub(super) fn last_diag_id(&self) -> &AtomicU64 {
+        &self.last_diag_id
     }
 
     pub(super) fn set_lang(&mut self, lang: Language) {
@@ -445,13 +449,12 @@ impl GuiTaskManager {
                 let (ev_tx, ev_rx) = mpsc::channel::<CoreEvent>(128);
                 let backend_exec = Arc::clone(&backend);
                 let cancel_exec = cancel.clone();
-                let wants_thumb_decode = matches!(&cmd, CoreCommand::LoadMediaThumbnail { .. });
-                let wants_fan_sample = matches!(
-                    &cmd,
-                    CoreCommand::SampleResources
-                        | CoreCommand::SampleResourcesLite
-                        | CoreCommand::SampleDeepSensors
-                );
+                let thumb_path = match &cmd {
+                    CoreCommand::LoadMediaThumbnail { path, .. } => Some(path.clone()),
+                    _ => None,
+                };
+                let wants_thumb_decode = thumb_path.is_some();
+                let wants_fan_sample = command_wants_fan_sample(&cmd);
                 type DecodedThumbnailQueue = Arc<Mutex<VecDeque<(PathBuf, u32, u32, Vec<u8>)>>>;
                 let decoded_thumbs: DecodedThumbnailQueue =
                     Arc::new(Mutex::new(VecDeque::new()));
@@ -740,6 +743,8 @@ impl GuiTaskManager {
                             failed_disconnect = true;
                         }
                         let handle_ref = handle.clone();
+                        let failed_thumb = thumb_path.clone();
+                        let cancel_err = cancel.clone();
                         handle_ref.update(move |s: &mut RuneAppState, tx: &mut Tx| {
                             if slot == TaskSlot::Update && !s.tasks.is_current(slot, gen_id) {
                                 return;
@@ -747,6 +752,17 @@ impl GuiTaskManager {
                             let preserve_auto_restart = slot == TaskSlot::Update
                                 && s.gui.auto_restart_after_update
                                 && broomie_core::is_daemon_busy_error_message(&msg);
+                            if let Some(path) = failed_thumb
+                                && s.tasks.is_same_or_unreplaced(slot, gen_id)
+                            {
+                                s.gui.media_thumbnails_requested.remove(&path);
+                                if !is_disconnect
+                                    && !cancel_err.is_cancelled()
+                                    && !s.gui.has_media_thumbnail(&path)
+                                {
+                                    s.gui.media_thumbnails_failed.insert(path);
+                                }
+                            }
                             if s.tasks.is_same_or_unreplaced(slot, gen_id) {
                                 on_slot_cancelled(&mut s.gui, slot);
                             }
@@ -802,10 +818,10 @@ impl GuiTaskManager {
                 sync_task_state(&mut s.gui, &s.tasks);
                 s.gui.busy = !s.gui.running_tasks.is_empty();
                 s.gui.runtime_info = s.tasks.backend.runtime_info();
-                for entry in diags {
-                    s.gui.push_diagnostic(entry, true);
+                push_live_diagnostics(&mut s.gui, diags);
+                if finished_info.is_some() {
+                    handle_slot_post_completion(s, slot, was_cancelled, failed_disconnect);
                 }
-                handle_slot_post_completion(s, slot, was_cancelled, failed_disconnect);
                 if let Some(info) = finished_info.filter(|_| !automatic_check_unavailable) {
                     record_completed_job_notice_if_last(
                         &mut s.gui,
@@ -935,6 +951,15 @@ pub(super) fn handle_slot_post_completion(
 ) {
     if was_cancelled || failed_disconnect {
         return;
+    }
+    if slot == TaskSlot::MediaThumbnails {
+        let unresolved: Vec<PathBuf> = s.gui.media_thumbnails_requested.iter().cloned().collect();
+        s.gui.media_thumbnails_requested.clear();
+        for path in unresolved {
+            if !s.gui.has_media_thumbnail(&path) {
+                s.gui.media_thumbnails_failed.insert(path);
+            }
+        }
     }
     if slot == TaskSlot::BasketRisk {
         let fallback_err =
@@ -1158,6 +1183,15 @@ fn progress_update_from_event(lang: Language, ev: &CoreEvent) -> Option<(Option<
     }
 }
 
+/// Returns `true` when `cmd` performs a full monitor/sensor sample that should also poll host
+/// fan RPM (`SampleResourcesLite` ticks skip hwmon sysfs reads to stay lightweight).
+pub(crate) fn command_wants_fan_sample(cmd: &CoreCommand) -> bool {
+    matches!(
+        cmd,
+        CoreCommand::SampleResources | CoreCommand::SampleDeepSensors
+    )
+}
+
 #[cfg(target_os = "linux")]
 fn read_linux_hwmon_fan_rpm_sync() -> Option<u32> {
     let entries = std::fs::read_dir(Path::new("/sys/class/hwmon")).ok()?;
@@ -1348,13 +1382,146 @@ pub(crate) fn on_slot_cancelled(gui: &mut GuiState, slot: TaskSlot) {
     }
 }
 
-pub(super) fn drain_live_diagnostics(last_diag_id: &AtomicU64) -> Vec<DiagnosticEntry> {
+pub(super) fn drain_live_diagnostics_from(
+    store: &DiagnosticLogStore,
+    last_diag_id: &AtomicU64,
+) -> Vec<DiagnosticEntry> {
     let since = last_diag_id.load(Ordering::Acquire);
-    let entries = global_diagnostics().entries_since(since);
-    if let Some(max_id) = entries.iter().map(|e| e.id).max() {
-        last_diag_id.store(max_id, Ordering::Release);
+    let latest = store.latest_id();
+    if latest <= since {
+        return Vec::new();
     }
+    let entries = store.entries_since(since);
+    let max_id = entries
+        .iter()
+        .map(|e| e.id)
+        .max()
+        .unwrap_or(latest)
+        .max(latest);
+    last_diag_id.fetch_max(max_id, Ordering::AcqRel);
     entries
+}
+
+pub(super) fn push_live_diagnostics(gui: &mut GuiState, entries: Vec<DiagnosticEntry>) -> bool {
+    let mut pushed_any = false;
+    for entry in entries {
+        if gui
+            .logs_cleared_after
+            .is_some_and(|cleared_at| entry.timestamp <= cleared_at)
+        {
+            continue;
+        }
+        gui.push_diagnostic(entry, true);
+        pushed_any = true;
+    }
+    pushed_any
+}
+
+pub(super) fn drain_live_diagnostics(last_diag_id: &AtomicU64) -> Vec<DiagnosticEntry> {
+    drain_live_diagnostics_from(global_diagnostics(), last_diag_id)
+}
+
+/// Startup-only Dashboard hydration + live telemetry commands dispatched on app launch.
+///
+/// Explicitly excludes filesystem, cleaner, backup, usage, and disk-exhaustion scans so
+/// opening the GUI never auto-scans until the user explicitly requests a scan.
+pub(super) fn build_dashboard_startup_hydration_commands() -> (TaskSlot, Vec<CoreCommand>) {
+    (
+        TaskSlot::DashboardInit,
+        vec![
+            CoreCommand::DetectPlatform,
+            CoreCommand::GetAutoStartStatus,
+            CoreCommand::GetSpaceReclaimedAnalytics { days: 30 },
+            CoreCommand::SampleResources,
+            CoreCommand::SampleHardwareHealth,
+            CoreCommand::ScanAgents,
+            CoreCommand::EvaluateSmartCareContext {
+                policy_override: None,
+            },
+        ],
+    )
+}
+
+/// Non-scan hydration and live telemetry commands allowed when navigating to a section.
+///
+/// Scan sections (`Cleaner`, `DevCaches`, `Disk`, `Recovery`, `AppsStartup`, `Optimize`,
+/// `Agents`, `Dashboard`) return `None` so tab switching never triggers filesystem/cleaner
+/// scans; `Monitor` excludes `ForecastDiskExhaustion` and `InspectStoragePools`.
+pub(super) fn build_section_navigation_hydration_commands(
+    gui: &GuiState,
+    section: GuiSection,
+) -> Option<(TaskSlot, Vec<CoreCommand>)> {
+    match section {
+        GuiSection::Monitor => Some((
+            TaskSlot::MonitorInit,
+            vec![
+                CoreCommand::SampleResources,
+                CoreCommand::SampleAggregatedApps {
+                    include_background_services: gui.monitor_show_bg_services,
+                },
+                CoreCommand::SampleHardwareHealth,
+                CoreCommand::SamplePredictiveSmart,
+                CoreCommand::SampleProcessNetwork { top: 10 },
+                CoreCommand::SampleProcessBandwidth {
+                    enable_packet_probe: None,
+                },
+                CoreCommand::SampleDeepSensors,
+                CoreCommand::ProfileBootTime,
+                CoreCommand::ListTriggerRules,
+                CoreCommand::EvaluateTriggersNow,
+                CoreCommand::ListAppSleepStates,
+                CoreCommand::SampleNetworkTimeline {
+                    since_hours: gui.net_tm_since_hours,
+                    bucket_secs: 60,
+                    process_filter: (!gui.net_tm_process_filter.trim().is_empty())
+                        .then(|| gui.net_tm_process_filter.trim().to_string()),
+                    country_filter: (!gui.net_tm_country_filter.trim().is_empty())
+                        .then(|| gui.net_tm_country_filter.trim().to_string()),
+                },
+                CoreCommand::SampleNetworkAnomalies,
+            ],
+        )),
+        GuiSection::JunkRadar => Some((
+            TaskSlot::Radar,
+            vec![
+                CoreCommand::GenerateJunkReport {
+                    since_hours: gui.radar_since_hours,
+                },
+                CoreCommand::BuildCausalForensicsGraph {
+                    since_hours: gui.radar_since_hours,
+                },
+                CoreCommand::RadarTimerStatus,
+                CoreCommand::SentinelStatus,
+                CoreCommand::ListSentinelEvents { limit: 50 },
+                CoreCommand::ListAuditLogs { limit: 100 },
+                CoreCommand::VerifyAuditChain,
+            ],
+        )),
+        GuiSection::Settings => Some((
+            TaskSlot::Startup,
+            vec![
+                CoreCommand::GetAutoStartStatus,
+                CoreCommand::GetTouchIdStatus,
+                CoreCommand::GetHelperStatus,
+                CoreCommand::ListDatasetStatuses,
+                CoreCommand::InspectPolicyEnvelopes,
+            ],
+        )),
+        GuiSection::Logs => Some((
+            TaskSlot::DaemonJobs,
+            vec![CoreCommand::ListDiagnosticLogs { limit: 200 }],
+        )),
+        GuiSection::Dashboard
+        | GuiSection::Cleaner
+        | GuiSection::DevCaches
+        | GuiSection::Disk
+        | GuiSection::Recovery
+        | GuiSection::Agents
+        | GuiSection::AppsStartup
+        | GuiSection::Optimize
+        | GuiSection::Update
+        | GuiSection::About => None,
+    }
 }
 
 pub(super) fn build_section_commands(

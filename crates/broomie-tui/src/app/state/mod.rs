@@ -96,8 +96,10 @@ mod recovery;
 mod tasks;
 mod tools;
 
-pub(crate) use agents::agent_node_or_descendant_matches;
 pub(in crate::app) use agents::sync_agent_tree_open_state;
+pub(crate) use agents::{
+    AgentTreeItemsCache, AgentTreeItemsCacheKey, agent_node_or_descendant_matches,
+};
 pub use agents::{AgentsSubView, AuditModeFilter, AuditOutcomeFilter, RadarSubView};
 
 pub(in crate::app::state) use cleaner::cmp_dir;
@@ -140,10 +142,11 @@ pub use tasks::{
 
 pub(in crate::app) use tools::take_post_event_dev_sweep_refresh;
 pub use tools::{
-    APPS_SUBVIEWS, AiModelListRow, DevEcosystem, DevInfraRow, DevSubView, ExtensionFilter,
-    GitHygieneRow, OPTIMIZE_SUBVIEWS, OrphanConfidenceFilter, SettingsGroup, SettingsRow,
-    ToolsSubView, UpgradeManagerFilter, classify_dev_ecosystem, is_dev_package_manager,
-    is_personal_remnant_path, take_post_event_commands,
+    APPS_SUBVIEWS, AgentStorageAgeFilter, AgentStorageSortBy, AiModelListRow, DevEcosystem,
+    DevInfraRow, DevSubView, ExtensionFilter, GitHygieneRow, OPTIMIZE_SUBVIEWS,
+    OrphanConfidenceFilter, SettingsGroup, SettingsRow, ToolsSubView, UpgradeManagerFilter,
+    classify_dev_ecosystem, is_dev_package_manager, is_personal_remnant_path,
+    take_post_event_commands,
 };
 
 /// Size threshold presets (in MiB) for `4: Disk -> Large/Old`.
@@ -151,6 +154,9 @@ pub const LARGE_FILE_THRESHOLDS_MB: [u64; 4] = [50, 100, 500, 1024];
 
 /// Maximum number of perceptual media duplicate groups displayed per page.
 pub const MEDIA_DUPE_GROUPS_PER_PAGE: usize = 20;
+
+/// Maximum number of entries retained in [`AppState::explainer_cache`].
+pub const EXPLAINER_CACHE_CAP: usize = 256;
 
 /// Maximum number of diagnostic log entries retained in TUI state.
 pub(in crate::app) const MAX_DIAGNOSTIC_LOGS: usize = 500;
@@ -402,15 +408,15 @@ pub struct AppState {
     pub automation_timeline: VecDeque<AutomationEvent>,
     pub bandwidth_selected: usize,
     pub monitor_bandwidth_table_state: TableState,
-    pub cpu_history: Vec<u64>,
-    pub mem_history: Vec<u64>,
-    pub net_rx_history: Vec<u64>,
-    pub net_tx_history: Vec<u64>,
-    pub disk_read_history: Vec<u64>,
-    pub disk_write_history: Vec<u64>,
-    pub gpu_history: Vec<u64>,
-    pub cpu_temp_history: Vec<u64>,
-    pub gpu_temp_history: Vec<u64>,
+    pub cpu_history: VecDeque<u64>,
+    pub mem_history: VecDeque<u64>,
+    pub net_rx_history: VecDeque<u64>,
+    pub net_tx_history: VecDeque<u64>,
+    pub disk_read_history: VecDeque<u64>,
+    pub disk_write_history: VecDeque<u64>,
+    pub gpu_history: VecDeque<u64>,
+    pub cpu_temp_history: VecDeque<u64>,
+    pub gpu_temp_history: VecDeque<u64>,
     pub monitor_paused: bool,
     pub monitor_window: MonitorTimeWindow,
     pub monitor_cadence: MonitorRefreshCadence,
@@ -421,8 +427,8 @@ pub struct AppState {
     pub process_inspector_open: bool,
     pub selected_process_pid: Option<u32>,
     pub selected_process_detail: Option<ProcessDetailSnapshot>,
-    pub selected_process_cpu_history: Vec<u64>,
-    pub selected_process_ram_history: Vec<u64>,
+    pub selected_process_cpu_history: VecDeque<u64>,
+    pub selected_process_ram_history: VecDeque<u64>,
     pub last_monitor_snapshot_export: Option<(PathBuf, MonitorExportFormat, u64)>,
     pub named_monitor_preset: Option<MonitorPreset>,
     pub monitor_selected: usize,
@@ -465,6 +471,7 @@ pub struct AppState {
     pub locks_body_area: Rect,
     pub last_explanation: Option<PlainEnglishExplanation>,
     pub explainer_cache: HashMap<(ExplainerKind, String), PlainEnglishExplanation>,
+    pub(crate) explainer_cache_order: VecDeque<(ExplainerKind, String)>,
     pub pending_locksmith_command: Option<CoreCommand>,
     pub locksmith_retry_command: Option<CoreCommand>,
     pub locksmith_retry_in_progress: bool,
@@ -540,6 +547,9 @@ pub struct AppState {
     pub docker_runtime_filter: Option<String>,
     pub dev_sort_by: DevSortBy,
     pub dev_sort_desc: bool,
+    pub agent_storage_age_filter: AgentStorageAgeFilter,
+    pub agent_storage_sort_by: AgentStorageSortBy,
+    pub agent_storage_sort_desc: bool,
     pub selected_worktree_ids: BTreeSet<String>,
     pub ai_models: Option<AiModelInventory>,
     pub agent_storage: Option<AgentStorageReport>,
@@ -586,6 +596,7 @@ pub struct AppState {
 
     pub disk_root: PathBuf,
     pub disk_tree: Option<DiskTreeNode>,
+    pub disk_tree_version: u64,
     pub disk_scanned_root: Option<PathBuf>,
     pub disk_rescan_needed: bool,
     pub(in crate::app) disk_drill_scanning_path: Option<PathBuf>,
@@ -981,10 +992,15 @@ pub struct AppState {
     pub pending_cached_elevation_fallback: Option<ElevationModal>,
     pub(in crate::app) next_toast_id: u64,
     pub selection_dirty: bool,
+    pub selection_dirty_tabs: [bool; 13],
+    pub(crate) logs_selection_dirty: bool,
     pub selection_clamp_runs: u64,
     pub(crate) cached_rail_totals: std::cell::Cell<Option<RailTotalsCache>>,
     pub(crate) cached_cleaner_order: std::cell::RefCell<Option<std::sync::Arc<CleanerOrderCache>>>,
     pub(crate) cleaner_row_map_gen: u64,
+    pub(crate) space_lens_cache: std::cell::RefCell<disk::SpaceLensAnalyticsCache>,
+    pub(crate) cached_supported_agents: std::cell::RefCell<Option<agents::SupportedAgentsCache>>,
+    pub(crate) cached_agent_tree_items: std::cell::RefCell<Option<agents::AgentTreeItemsCache>>,
 }
 
 type RailTotalsCache = (
@@ -1032,6 +1048,7 @@ pub(in crate::app) fn shift_index(cur: usize, delta: isize, len: usize) -> usize
     if len == 0 {
         return 0;
     }
+    let cur = cur.min(len - 1);
     if delta < 0 {
         cur.saturating_sub(delta.unsigned_abs())
     } else {
@@ -1143,15 +1160,15 @@ impl AppState {
             automation_timeline: VecDeque::with_capacity(MAX_AUTOMATION_TIMELINE_LEN),
             bandwidth_selected: 0,
             monitor_bandwidth_table_state: TableState::default(),
-            cpu_history: Vec::new(),
-            mem_history: Vec::new(),
-            net_rx_history: Vec::new(),
-            net_tx_history: Vec::new(),
-            disk_read_history: Vec::new(),
-            disk_write_history: Vec::new(),
-            gpu_history: Vec::new(),
-            cpu_temp_history: Vec::new(),
-            gpu_temp_history: Vec::new(),
+            cpu_history: VecDeque::new(),
+            mem_history: VecDeque::new(),
+            net_rx_history: VecDeque::new(),
+            net_tx_history: VecDeque::new(),
+            disk_read_history: VecDeque::new(),
+            disk_write_history: VecDeque::new(),
+            gpu_history: VecDeque::new(),
+            cpu_temp_history: VecDeque::new(),
+            gpu_temp_history: VecDeque::new(),
             monitor_paused: false,
             monitor_window: MonitorTimeWindow::OneMin,
             monitor_cadence: MonitorRefreshCadence::Sec1,
@@ -1162,8 +1179,8 @@ impl AppState {
             process_inspector_open: false,
             selected_process_pid: None,
             selected_process_detail: None,
-            selected_process_cpu_history: Vec::new(),
-            selected_process_ram_history: Vec::new(),
+            selected_process_cpu_history: VecDeque::new(),
+            selected_process_ram_history: VecDeque::new(),
             last_monitor_snapshot_export: None,
             named_monitor_preset: None,
             monitor_selected: 0,
@@ -1205,6 +1222,7 @@ impl AppState {
             locks_body_area: Rect::default(),
             last_explanation: None,
             explainer_cache: HashMap::new(),
+            explainer_cache_order: VecDeque::new(),
             pending_locksmith_command: None,
             locksmith_retry_command: None,
             locksmith_retry_in_progress: false,
@@ -1278,6 +1296,9 @@ impl AppState {
             docker_runtime_filter: None,
             dev_sort_by: DevSortBy::Size,
             dev_sort_desc: true,
+            agent_storage_age_filter: AgentStorageAgeFilter::default(),
+            agent_storage_sort_by: AgentStorageSortBy::default(),
+            agent_storage_sort_desc: AgentStorageSortBy::default().default_desc(),
             selected_worktree_ids: BTreeSet::new(),
             ai_models: None,
             agent_storage: None,
@@ -1323,6 +1344,7 @@ impl AppState {
             post_clean_trash_pending_bytes: 0,
             disk_root,
             disk_tree: None,
+            disk_tree_version: 0,
             disk_scanned_root: None,
             disk_rescan_needed: true,
             disk_drill_scanning_path: None,
@@ -1704,10 +1726,15 @@ impl AppState {
             pending_cached_elevation_fallback: None,
             next_toast_id: 1,
             selection_dirty: false,
+            selection_dirty_tabs: [false; 13],
+            logs_selection_dirty: false,
             selection_clamp_runs: 0,
             cached_rail_totals: std::cell::Cell::new(None),
             cached_cleaner_order: std::cell::RefCell::new(None),
             cleaner_row_map_gen: 0,
+            space_lens_cache: std::cell::RefCell::new(disk::SpaceLensAnalyticsCache::default()),
+            cached_supported_agents: std::cell::RefCell::new(None),
+            cached_agent_tree_items: std::cell::RefCell::new(None),
         }
     }
 
@@ -1815,13 +1842,75 @@ impl AppState {
         self.set_reduced_motion(next);
     }
 
-    /// Marks selection state dirty so [`Self::clamp_selections`] refreshes indices before rendering.
+    /// Inserts an explanation into [`Self::explainer_cache`] bounded to [`EXPLAINER_CACHE_CAP`],
+    /// evicting the oldest entry deterministically when full.
+    pub fn insert_explainer_cache(
+        &mut self,
+        key: (ExplainerKind, String),
+        value: PlainEnglishExplanation,
+    ) {
+        if self.explainer_cache.contains_key(&key) {
+            self.explainer_cache.insert(key.clone(), value);
+            self.explainer_cache_order.retain(|k| k != &key);
+            self.explainer_cache_order.push_back(key);
+            return;
+        }
+        while self.explainer_cache.len() >= EXPLAINER_CACHE_CAP {
+            if let Some(oldest) = self.explainer_cache_order.pop_front() {
+                self.explainer_cache.remove(&oldest);
+            } else if let Some(fallback_key) = self
+                .explainer_cache
+                .keys()
+                .min_by(|(ka, ia), (kb, ib)| {
+                    format!("{ka:?}")
+                        .cmp(&format!("{kb:?}"))
+                        .then_with(|| ia.cmp(ib))
+                })
+                .cloned()
+            {
+                self.explainer_cache.remove(&fallback_key);
+            } else {
+                break;
+            }
+        }
+        self.explainer_cache_order.push_back(key.clone());
+        self.explainer_cache.insert(key, value);
+    }
+
+    /// Marks selection state dirty across all tabs so [`Self::clamp_selections`] refreshes
+    /// each tab lazily when visited or rendered.
     pub fn mark_selection_dirty(&mut self) {
+        self.selection_dirty_tabs = [true; 13];
+        self.logs_selection_dirty = true;
+        self.selection_dirty = true;
+    }
+
+    /// Marks selection state dirty only for `tab`.
+    pub fn mark_tab_selection_dirty(&mut self, tab: TabId) {
+        if !self.selection_dirty {
+            self.selection_dirty_tabs = [false; 13];
+            self.logs_selection_dirty = false;
+        }
+        self.selection_dirty_tabs[tab.index()] = true;
+        self.selection_dirty = true;
+    }
+
+    /// Marks selection state dirty only for the Logs & Jobs overlay.
+    pub fn mark_logs_selection_dirty(&mut self) {
+        if !self.selection_dirty {
+            self.selection_dirty_tabs = [false; 13];
+        }
+        self.logs_selection_dirty = true;
         self.selection_dirty = true;
     }
 
     pub(in crate::app) fn mark_dirty_and_clamp_selections(&mut self) {
-        self.selection_dirty = true;
+        self.mark_selection_dirty();
+        self.clamp_selections();
+    }
+
+    pub(in crate::app) fn mark_active_tab_dirty_and_clamp(&mut self) {
+        self.mark_tab_selection_dirty(self.active_tab);
         self.clamp_selections();
     }
 
@@ -1829,240 +1918,316 @@ impl AppState {
         if !self.selection_dirty {
             return;
         }
-        self.selection_dirty = false;
+        let active_idx = self.active_tab.index();
+        let overlay_dirty = self.show_logs_jobs_overlay && self.logs_selection_dirty;
+        let any_tab_dirty = self.selection_dirty_tabs.iter().any(|&d| d);
+        let active_dirty =
+            self.selection_dirty_tabs[active_idx] || (!any_tab_dirty && !self.logs_selection_dirty);
+        if !active_dirty && !overlay_dirty {
+            return;
+        }
         self.selection_clamp_runs = self.selection_clamp_runs.saturating_add(1);
-        match self.cleaner_subview {
-            CleanerSubView::Items => {
-                let len = self.cleaner_items().len();
-                self.cleaner_selected = clamp_index(self.cleaner_selected, len);
-            }
-            CleanerSubView::OsTraces => {
-                let len = self.filtered_os_traces().len();
-                self.os_trace_selected = clamp_index(self.os_trace_selected, len);
-            }
-            CleanerSubView::DomainPrivacy => {
-                let len = self.filtered_browser_domains().len();
-                self.domain_selected = clamp_index(self.domain_selected, len);
-            }
-            CleanerSubView::CloudStorage => {
-                let len = self.cloud_clean_items().len();
-                self.cloud_selected = clamp_index(self.cloud_selected, len);
-            }
-            CleanerSubView::External => {
-                let len = self.filtered_external_volume_items().len();
-                self.external_volume_selected = clamp_index(self.external_volume_selected, len);
-            }
+        if active_dirty {
+            self.selection_dirty_tabs[active_idx] = false;
+            self.clamp_selections_for_active_tab();
         }
-        match self.dev_subview {
-            DevSubView::Caches => {
-                let dev_len = self.dev_items().len();
-                self.dev_selected = clamp_index(self.dev_selected, dev_len);
-            }
-            DevSubView::Docker => {
-                let docker_len = self.docker_items().len();
-                self.docker_selected = clamp_index(self.docker_selected, docker_len);
-            }
-            DevSubView::AiModels => {
-                let len = self.ai_model_rows().len();
-                self.ai_model_selected = clamp_index(self.ai_model_selected, len);
-            }
-            DevSubView::AgentStorage => {
-                let len = self.filtered_agent_storage_entries().len();
-                self.agent_storage_selected = clamp_index(self.agent_storage_selected, len);
-            }
-            DevSubView::GitHygiene => {
-                let len = self.git_hygiene_rows().len();
-                self.git_hygiene_selected = clamp_index(self.git_hygiene_selected, len);
-            }
-            DevSubView::DevInfra => {
-                let len = self.dev_infra_rows().len();
-                self.dev_infra_selected = clamp_index(self.dev_infra_selected, len);
-            }
+        if overlay_dirty {
+            self.logs_selection_dirty = false;
+            self.daemon_job_selected =
+                clamp_index(self.daemon_job_selected, self.overlay_jobs_count());
+            let logs_len = self.filtered_diagnostic_logs().len();
+            self.logs_selected = clamp_index(self.logs_selected, logs_len);
         }
-        let monitor_len = if self.monitor_app_groups_mode
-            || self.process_view_mode == ProcessViewMode::GroupedApps
-        {
-            self.filtered_aggregated_apps().len()
-        } else if self.process_view_mode == ProcessViewMode::Tree {
-            self.process_tree_rows().len()
-        } else {
-            self.filtered_top_processes().len()
-        };
-        self.monitor_selected = clamp_index(self.monitor_selected, monitor_len);
-        self.aggregated_apps_selected = clamp_index(
-            self.aggregated_apps_selected,
-            self.filtered_aggregated_apps().len(),
-        );
-        self.trigger_rule_selected =
-            clamp_index(self.trigger_rule_selected, self.trigger_rules.len());
-        self.app_sleep_selected = clamp_index(self.app_sleep_selected, self.app_sleep_states.len());
-        let lock_len = self
-            .file_lock_report
-            .as_ref()
-            .map_or(0, |r| r.holders.len());
-        self.file_lock_selected = clamp_index(self.file_lock_selected, lock_len);
-        self.network_anomaly_selected =
-            clamp_index(self.network_anomaly_selected, self.network_anomalies.len());
-        let tm_len = self
-            .network_timeline
-            .as_ref()
-            .map_or(0, |r| r.buckets.len());
-        self.network_timeline_scrub_idx = clamp_index(self.network_timeline_scrub_idx, tm_len);
-        let bw_len = self.filtered_bandwidth_processes().len();
-        self.bandwidth_selected = clamp_index(self.bandwidth_selected, bw_len);
-        let agents_len = if self.agents_catalog_open {
-            self.filtered_agent_catalog().len()
-        } else {
-            self.flattened_agents().len()
-        };
-        if self.agents_catalog_open {
-            self.agents_catalog_selected = clamp_index(self.agents_catalog_selected, agents_len);
-        } else {
-            self.agent_selected = clamp_index(self.agent_selected, agents_len);
-        }
-        let usage_len = self
-            .agent_usage
-            .as_ref()
-            .map_or(0, |r| r.by_harness.len().max(r.by_project.len()));
-        self.agent_usage_selected = clamp_index(self.agent_usage_selected, usage_len);
-        let mcp_len = self
-            .mcp_security
-            .as_ref()
-            .map_or(0, |r| r.findings.len().max(r.servers.len()));
-        self.mcp_sec_selected = clamp_index(self.mcp_sec_selected, mcp_len);
-        let fw_len = self.mcp_firewall.as_ref().map_or(0, |r| r.alerts.len());
-        self.firewall_selected = clamp_index(self.firewall_selected, fw_len);
-        self.flight_selected = clamp_index(self.flight_selected, self.flight_sessions.len());
-        self.proposal_selected = clamp_index(self.proposal_selected, self.signed_proposals.len());
-        let spike_len = self.causal_forensics.as_ref().map_or(0, |g| g.spikes.len());
-        self.causal_spike_selected = clamp_index(self.causal_spike_selected, spike_len);
-        let disk_len = match self.disk_subview {
-            DiskSubView::Tree => self.disk_tree_selectable_len(),
-            DiskSubView::LargeOld => self.filtered_large_files().len(),
-            DiskSubView::Duplicates => {
-                if self.media_dupe_mode {
-                    self.flattened_media_dupe_rows().len()
+        self.selection_dirty =
+            self.selection_dirty_tabs.iter().any(|&d| d) || self.logs_selection_dirty;
+    }
+
+    fn clamp_selections_for_active_tab(&mut self) {
+        match self.active_tab {
+            TabId::Dashboard | TabId::Update | TabId::About => {}
+            TabId::Cleaner => match self.cleaner_subview {
+                CleanerSubView::Items => {
+                    let len = self.cleaner_items().len();
+                    self.cleaner_selected = clamp_index(self.cleaner_selected, len);
+                }
+                CleanerSubView::OsTraces => {
+                    let len = self.filtered_os_traces().len();
+                    self.os_trace_selected = clamp_index(self.os_trace_selected, len);
+                }
+                CleanerSubView::DomainPrivacy => {
+                    let len = self.filtered_browser_domains().len();
+                    self.domain_selected = clamp_index(self.domain_selected, len);
+                }
+                CleanerSubView::CloudStorage => {
+                    let len = self.cloud_clean_items().len();
+                    self.cloud_selected = clamp_index(self.cloud_selected, len);
+                }
+                CleanerSubView::External => {
+                    let len = self.filtered_external_volume_items().len();
+                    self.external_volume_selected = clamp_index(self.external_volume_selected, len);
+                }
+            },
+            TabId::DevCaches => match self.dev_subview {
+                DevSubView::Caches => {
+                    let dev_len = self.dev_items().len();
+                    self.dev_selected = clamp_index(self.dev_selected, dev_len);
+                }
+                DevSubView::Docker => {
+                    let docker_len = self.docker_items().len();
+                    self.docker_selected = clamp_index(self.docker_selected, docker_len);
+                }
+                DevSubView::AiModels => {
+                    let len = self.ai_model_rows().len();
+                    self.ai_model_selected = clamp_index(self.ai_model_selected, len);
+                }
+                DevSubView::AgentStorage => {
+                    let len = self.filtered_agent_storage_entries().len();
+                    self.agent_storage_selected = clamp_index(self.agent_storage_selected, len);
+                }
+                DevSubView::GitHygiene => {
+                    let len = self.git_hygiene_rows().len();
+                    self.git_hygiene_selected = clamp_index(self.git_hygiene_selected, len);
+                }
+                DevSubView::DevInfra => {
+                    let len = self.dev_infra_rows().len();
+                    self.dev_infra_selected = clamp_index(self.dev_infra_selected, len);
+                }
+            },
+            TabId::Monitor => match self.monitor_subview {
+                MonitorSubView::Overview | MonitorSubView::Processes => {
+                    if self.monitor_app_groups_mode
+                        || self.process_view_mode == ProcessViewMode::GroupedApps
+                    {
+                        let agg_len = self.filtered_aggregated_apps().len();
+                        self.monitor_selected = clamp_index(self.monitor_selected, agg_len);
+                        self.aggregated_apps_selected =
+                            clamp_index(self.aggregated_apps_selected, agg_len);
+                    } else if self.process_view_mode == ProcessViewMode::Tree {
+                        let tree_len = self.process_tree_rows().len();
+                        self.monitor_selected = clamp_index(self.monitor_selected, tree_len);
+                    } else {
+                        let proc_len = self.filtered_top_processes().len();
+                        self.monitor_selected = clamp_index(self.monitor_selected, proc_len);
+                    }
+                }
+                MonitorSubView::Hardware => {}
+                MonitorSubView::Network => {
+                    self.network_anomaly_selected =
+                        clamp_index(self.network_anomaly_selected, self.network_anomalies.len());
+                    let tm_len = self
+                        .network_timeline
+                        .as_ref()
+                        .map_or(0, |r| r.buckets.len());
+                    self.network_timeline_scrub_idx =
+                        clamp_index(self.network_timeline_scrub_idx, tm_len);
+                    let bw_len = self.filtered_bandwidth_processes().len();
+                    self.bandwidth_selected = clamp_index(self.bandwidth_selected, bw_len);
+                }
+                MonitorSubView::Automation => {
+                    self.trigger_rule_selected =
+                        clamp_index(self.trigger_rule_selected, self.trigger_rules.len());
+                    self.app_sleep_selected =
+                        clamp_index(self.app_sleep_selected, self.app_sleep_states.len());
+                    let lock_len = self
+                        .file_lock_report
+                        .as_ref()
+                        .map_or(0, |r| r.holders.len());
+                    self.file_lock_selected = clamp_index(self.file_lock_selected, lock_len);
+                }
+            },
+            TabId::Agents => {
+                if self.agents_catalog_open {
+                    let catalog_len = self.filtered_agent_catalog().len();
+                    self.agents_catalog_selected =
+                        clamp_index(self.agents_catalog_selected, catalog_len);
                 } else {
-                    self.flattened_dupe_rows().len()
+                    match self.agents_subview {
+                        AgentsSubView::Agents => {
+                            let agents_len = self.flattened_agents().len();
+                            self.agent_selected = clamp_index(self.agent_selected, agents_len);
+                        }
+                        AgentsSubView::UsageCost => {
+                            let usage_len = self
+                                .agent_usage
+                                .as_ref()
+                                .map_or(0, |r| r.by_harness.len().max(r.by_project.len()));
+                            self.agent_usage_selected =
+                                clamp_index(self.agent_usage_selected, usage_len);
+                        }
+                        AgentsSubView::McpSecurity => {
+                            let mcp_len = self
+                                .mcp_security
+                                .as_ref()
+                                .map_or(0, |r| r.findings.len().max(r.servers.len()));
+                            self.mcp_sec_selected = clamp_index(self.mcp_sec_selected, mcp_len);
+                        }
+                        AgentsSubView::FlightRecorder => {
+                            let fw_len = self.mcp_firewall.as_ref().map_or(0, |r| r.alerts.len());
+                            self.firewall_selected = clamp_index(self.firewall_selected, fw_len);
+                            self.flight_selected =
+                                clamp_index(self.flight_selected, self.flight_sessions.len());
+                        }
+                        AgentsSubView::Proposals => {
+                            self.proposal_selected =
+                                clamp_index(self.proposal_selected, self.signed_proposals.len());
+                            let spike_len =
+                                self.causal_forensics.as_ref().map_or(0, |g| g.spikes.len());
+                            self.causal_spike_selected =
+                                clamp_index(self.causal_spike_selected, spike_len);
+                        }
+                    }
                 }
             }
-            DiskSubView::Basket => self.collector_basket.len(),
-            DiskSubView::Insights => self.hidden_space_insights.len(),
-        };
-        let broken_len = self.broken_and_bad_ext_paths().len();
-        self.broken_selected = clamp_index(self.broken_selected, broken_len);
-        if self.disk_subview == DiskSubView::Duplicates && self.media_dupe_mode {
-            let pages = self.media_total_pages();
-            self.media_page = self.media_page.min(pages.saturating_sub(1));
-            let paged_len = self.flattened_media_dupe_rows().len();
-            self.media_cursor = clamp_index(self.media_cursor, paged_len);
-        } else if self.disk_subview == DiskSubView::Basket {
-            self.disk_basket_selected = clamp_index(self.disk_basket_selected, disk_len);
-        } else if self.disk_subview == DiskSubView::Insights {
-            self.disk_insights_selected = clamp_index(self.disk_insights_selected, disk_len);
-        } else {
-            self.disk_selected = clamp_index(self.disk_selected, disk_len);
+            TabId::Disk => {
+                self.disk_snapshot_selected =
+                    clamp_index(self.disk_snapshot_selected, self.disk_snapshots.len());
+                match self.disk_subview {
+                    DiskSubView::Tree => {
+                        let disk_len = self.disk_tree_selectable_len();
+                        self.disk_selected = clamp_index(self.disk_selected, disk_len);
+                    }
+                    DiskSubView::LargeOld => {
+                        let disk_len = self.filtered_large_files().len();
+                        self.disk_selected = clamp_index(self.disk_selected, disk_len);
+                    }
+                    DiskSubView::Duplicates => {
+                        if self.media_dupe_mode {
+                            let pages = self.media_total_pages();
+                            self.media_page = self.media_page.min(pages.saturating_sub(1));
+                            let paged_len = self.flattened_media_dupe_rows().len();
+                            self.media_cursor = clamp_index(self.media_cursor, paged_len);
+                        } else {
+                            let disk_len = self.flattened_dupe_rows().len();
+                            self.disk_selected = clamp_index(self.disk_selected, disk_len);
+                            let hygiene_len = self.hygiene_display_len();
+                            self.hygiene_selected = clamp_index(self.hygiene_selected, hygiene_len);
+                            let broken_len = self.broken_and_bad_ext_paths().len();
+                            self.broken_selected = clamp_index(self.broken_selected, broken_len);
+                        }
+                    }
+                    DiskSubView::Basket => {
+                        self.disk_basket_selected =
+                            clamp_index(self.disk_basket_selected, self.collector_basket.len());
+                    }
+                    DiskSubView::Insights => {
+                        self.disk_insights_selected = clamp_index(
+                            self.disk_insights_selected,
+                            self.hidden_space_insights.len(),
+                        );
+                    }
+                }
+            }
+            TabId::JunkRadar => {
+                let radar_len = match self.radar_subview {
+                    RadarSubView::Writers => self.filtered_writers().len(),
+                    RadarSubView::Growth => self.filtered_growth().len(),
+                    RadarSubView::Audit => self.filtered_audit_logs().len(),
+                    RadarSubView::Sentinel => self.filtered_sentinel_events().len(),
+                };
+                self.radar_selected = clamp_index(self.radar_selected, radar_len);
+            }
+            TabId::Settings => {
+                let settings_len = self.visible_settings_rows().len();
+                self.settings_selected = clamp_index(self.settings_selected, settings_len);
+            }
+            TabId::Apps | TabId::Optimize => {
+                let tools_len = match self.tools_subview {
+                    ToolsSubView::Apps => self.filtered_installed_apps().len(),
+                    ToolsSubView::Upgrades => self.filtered_upgrade_items().len(),
+                    ToolsSubView::Orphans => self.filtered_orphaned_app_data().len(),
+                    ToolsSubView::Extensions => self.filtered_browser_extensions().len(),
+                    ToolsSubView::Permissions => self.system_permissions.entries.len(),
+                    ToolsSubView::Startup => self.filtered_startup_entries().len(),
+                    ToolsSubView::Optimize => self.filtered_optimizations().len(),
+                    ToolsSubView::Persistence => self.filtered_persistence_entries().len(),
+                    ToolsSubView::Secrets => self.filtered_secret_findings().len(),
+                    ToolsSubView::Privacy => self.filtered_privacy_permissions().len(),
+                };
+                match self.tools_subview {
+                    ToolsSubView::Persistence => {
+                        self.persistence_selected =
+                            clamp_index(self.persistence_selected, tools_len);
+                    }
+                    ToolsSubView::Secrets => {
+                        self.secret_selected = clamp_index(self.secret_selected, tools_len);
+                    }
+                    ToolsSubView::Privacy => {
+                        self.privacy_selected = clamp_index(self.privacy_selected, tools_len);
+                    }
+                    ToolsSubView::Orphans => {
+                        self.orphan_selected = clamp_index(self.orphan_selected, tools_len);
+                    }
+                    ToolsSubView::Extensions => {
+                        self.extension_selected = clamp_index(self.extension_selected, tools_len);
+                    }
+                    ToolsSubView::Permissions => {
+                        self.permissions_selected =
+                            clamp_index(self.permissions_selected, tools_len);
+                    }
+                    _ => {
+                        self.tools_selected = clamp_index(self.tools_selected, tools_len);
+                        self.sync_tools_cursor_from_active();
+                    }
+                }
+            }
+            TabId::Recovery => match self.recovery_subview {
+                RecoverySubView::TrashUndo => {
+                    let trash_len = self.filtered_recovery_trash_items().len();
+                    self.recovery_trash_selected =
+                        clamp_index(self.recovery_trash_selected, trash_len);
+                }
+                RecoverySubView::Vault => {
+                    let vault_len = self.filtered_vault_entries().len();
+                    self.vault_selected = clamp_index(self.vault_selected, vault_len);
+                }
+                RecoverySubView::Snapshots => {
+                    let snap_len = if self.recovery_snapshot_browsing.is_some() {
+                        let parent_row =
+                            usize::from(!self.recovery_snapshot_rel_path.as_os_str().is_empty());
+                        self.recovery_snapshot_entries.len() + parent_row
+                    } else {
+                        self.recovery_snapshots.len()
+                    };
+                    if self.recovery_snapshot_browsing.is_some() {
+                        self.recovery_snapshot_entry_selected =
+                            clamp_index(self.recovery_snapshot_entry_selected, snap_len);
+                    } else {
+                        self.recovery_snapshot_selected =
+                            clamp_index(self.recovery_snapshot_selected, snap_len);
+                    }
+                }
+                RecoverySubView::Quarantine => {
+                    let quar_len = self.filtered_quarantine_entries().len();
+                    self.quarantine_selected = clamp_index(self.quarantine_selected, quar_len);
+                }
+                RecoverySubView::DeepScan => {
+                    self.recovery_drive_selected =
+                        clamp_index(self.recovery_drive_selected, self.recovery_drives.len());
+                    let cand_len =
+                        if self.recovery_view_tree_mode && !self.recovery_virtual_tree.is_empty() {
+                            self.recovery_virtual_tree_rows().len()
+                        } else {
+                            self.filtered_recovery_candidates().len()
+                        };
+                    self.recovery_candidate_selected =
+                        clamp_index(self.recovery_candidate_selected, cand_len);
+                }
+                RecoverySubView::SessionsImaging => {
+                    self.recovery_drive_selected =
+                        clamp_index(self.recovery_drive_selected, self.recovery_drives.len());
+                    self.recovery_session_selected =
+                        clamp_index(self.recovery_session_selected, self.recovery_sessions.len());
+                }
+                RecoverySubView::Partitions => {
+                    self.recovery_drive_selected =
+                        clamp_index(self.recovery_drive_selected, self.recovery_drives.len());
+                    let part_len = self.filtered_lost_partitions().len();
+                    self.lost_partition_selected =
+                        clamp_index(self.lost_partition_selected, part_len);
+                    self.install_trace_selected =
+                        clamp_index(self.install_trace_selected, self.install_traces.len());
+                }
+            },
         }
-        let hygiene_len = self.hygiene_display_len();
-        self.hygiene_selected = clamp_index(self.hygiene_selected, hygiene_len);
-        let radar_len = match self.radar_subview {
-            RadarSubView::Writers => self.filtered_writers().len(),
-            RadarSubView::Growth => self.filtered_growth().len(),
-            RadarSubView::Audit => self.filtered_audit_logs().len(),
-            RadarSubView::Sentinel => self.filtered_sentinel_events().len(),
-        };
-        self.radar_selected = clamp_index(self.radar_selected, radar_len);
-        self.disk_snapshot_selected =
-            clamp_index(self.disk_snapshot_selected, self.disk_snapshots.len());
-        let settings_len = self.visible_settings_rows().len();
-        let tools_len = match self.tools_subview {
-            ToolsSubView::Apps => self.filtered_installed_apps().len(),
-            ToolsSubView::Upgrades => self.filtered_upgrade_items().len(),
-            ToolsSubView::Orphans => self.filtered_orphaned_app_data().len(),
-            ToolsSubView::Extensions => self.filtered_browser_extensions().len(),
-            ToolsSubView::Permissions => self.system_permissions.entries.len(),
-            ToolsSubView::Startup => self.filtered_startup_entries().len(),
-            ToolsSubView::Optimize => self.filtered_optimizations().len(),
-            ToolsSubView::Persistence => self.filtered_persistence_entries().len(),
-            ToolsSubView::Secrets => self.filtered_secret_findings().len(),
-            ToolsSubView::Privacy => self.filtered_privacy_permissions().len(),
-        };
-        self.tools_apps_selected = clamp_index(
-            self.tools_apps_selected,
-            self.filtered_installed_apps().len(),
-        );
-        self.tools_startup_selected = clamp_index(
-            self.tools_startup_selected,
-            self.filtered_startup_entries().len(),
-        );
-        self.tools_optimize_selected = clamp_index(
-            self.tools_optimize_selected,
-            self.filtered_optimizations().len(),
-        );
-        self.tools_upgrades_selected = clamp_index(
-            self.tools_upgrades_selected,
-            self.filtered_upgrade_items().len(),
-        );
-        self.settings_selected = clamp_index(self.settings_selected, settings_len);
-        match self.tools_subview {
-            ToolsSubView::Persistence => {
-                self.persistence_selected = clamp_index(self.persistence_selected, tools_len);
-            }
-            ToolsSubView::Secrets => {
-                self.secret_selected = clamp_index(self.secret_selected, tools_len);
-            }
-            ToolsSubView::Privacy => {
-                self.privacy_selected = clamp_index(self.privacy_selected, tools_len);
-            }
-            ToolsSubView::Orphans => {
-                self.orphan_selected = clamp_index(self.orphan_selected, tools_len);
-            }
-            ToolsSubView::Extensions => {
-                self.extension_selected = clamp_index(self.extension_selected, tools_len);
-            }
-            ToolsSubView::Permissions => {
-                self.permissions_selected = clamp_index(self.permissions_selected, tools_len);
-            }
-            _ => {
-                self.tools_selected = clamp_index(self.tools_selected, tools_len);
-                self.sync_tools_cursor_from_active();
-            }
-        }
-        self.daemon_job_selected = clamp_index(self.daemon_job_selected, self.overlay_jobs_count());
-        let logs_len = self.filtered_diagnostic_logs().len();
-        self.logs_selected = clamp_index(self.logs_selected, logs_len);
-        let trash_len = self.filtered_recovery_trash_items().len();
-        self.recovery_trash_selected = clamp_index(self.recovery_trash_selected, trash_len);
-        let snap_len = if self.recovery_snapshot_browsing.is_some() {
-            let parent_row = usize::from(!self.recovery_snapshot_rel_path.as_os_str().is_empty());
-            self.recovery_snapshot_entries.len() + parent_row
-        } else {
-            self.recovery_snapshots.len()
-        };
-        if self.recovery_snapshot_browsing.is_some() {
-            self.recovery_snapshot_entry_selected =
-                clamp_index(self.recovery_snapshot_entry_selected, snap_len);
-        } else {
-            self.recovery_snapshot_selected =
-                clamp_index(self.recovery_snapshot_selected, snap_len);
-        }
-        self.recovery_drive_selected =
-            clamp_index(self.recovery_drive_selected, self.recovery_drives.len());
-        let cand_len = if self.recovery_view_tree_mode && !self.recovery_virtual_tree.is_empty() {
-            self.recovery_virtual_tree_rows().len()
-        } else {
-            self.filtered_recovery_candidates().len()
-        };
-        self.recovery_candidate_selected = clamp_index(self.recovery_candidate_selected, cand_len);
-        self.recovery_session_selected =
-            clamp_index(self.recovery_session_selected, self.recovery_sessions.len());
-        let part_len = self.filtered_lost_partitions().len();
-        self.lost_partition_selected = clamp_index(self.lost_partition_selected, part_len);
-        self.install_trace_selected =
-            clamp_index(self.install_trace_selected, self.install_traces.len());
-        let vault_len = self.filtered_vault_entries().len();
-        self.vault_selected = clamp_index(self.vault_selected, vault_len);
-        let quar_len = self.filtered_quarantine_entries().len();
-        self.quarantine_selected = clamp_index(self.quarantine_selected, quar_len);
     }
 }

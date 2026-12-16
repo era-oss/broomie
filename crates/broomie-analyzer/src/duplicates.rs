@@ -210,8 +210,14 @@ fn collect_dup_candidates_parallel(
             let Ok(entry) = entry_res else {
                 continue;
             };
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
             let path = entry.path();
-            let Ok(meta) = entry.metadata() else {
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
                 continue;
             };
             if meta.file_type().is_symlink()
@@ -747,16 +753,27 @@ pub fn find_empty_and_broken(
                 let Ok(entry) = entry_res else {
                     continue;
                 };
-                let path = entry.path();
-                let Ok(meta) = entry.metadata() else {
+                let Ok(ft) = entry.file_type() else {
                     continue;
                 };
-                let ft = meta.file_type();
-                if ft.is_symlink() || crate::disk_tree::is_windows_reparse_point_metadata(&meta) {
+                let path = entry.path();
+                if ft.is_symlink() {
                     if !path.exists() {
                         acc.broken_symlinks.push(path);
                     }
-                } else if ft.is_dir() {
+                    continue;
+                }
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                let meta_ft = meta.file_type();
+                if meta_ft.is_symlink()
+                    || crate::disk_tree::is_windows_reparse_point_metadata(&meta)
+                {
+                    if !path.exists() {
+                        acc.broken_symlinks.push(path);
+                    }
+                } else if meta_ft.is_dir() {
                     if is_virtual_pseudo_fs_root(&path)
                         || broomie_platform::is_cloud_placeholder_metadata(&meta)
                     {
@@ -808,4 +825,49 @@ pub fn find_empty_and_broken(
         empty_dirs: acc.empty_dirs,
         broken_symlinks: acc.broken_symlinks,
     })
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use tempfile::tempdir;
+
+    #[test]
+    fn hygiene_and_duplicate_scans_handle_broken_and_cyclic_symlinks() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+
+        let sub = root.join("sub");
+        let empty = sub.join("empty_dir");
+        std::fs::create_dir_all(&empty).unwrap();
+
+        let payload = vec![0x5Au8; 4096];
+        let real_a = sub.join("a.bin");
+        let real_b = sub.join("b.bin");
+        std::fs::write(&real_a, &payload).unwrap();
+        std::fs::write(&real_b, &payload).unwrap();
+
+        // Broken symlink, self-referential symlink cycle, and valid directory symlink cycle.
+        let broken = sub.join("broken.link");
+        let cycle_dir = sub.join("cycle_to_root");
+        let file_link = sub.join("link_to_a.bin");
+        symlink(root.join("missing_target"), &broken).unwrap();
+        symlink(root, &cycle_dir).unwrap();
+        symlink(&real_a, &file_link).unwrap();
+
+        let cancel = CancellationToken::new();
+        let hygiene = find_empty_and_broken(root, &cancel).unwrap();
+        assert_eq!(hygiene.empty_dirs, vec![empty]);
+        assert_eq!(hygiene.broken_symlinks, vec![broken]);
+
+        let dupes = find_duplicates(root, 1024, &cancel).unwrap();
+        assert_eq!(dupes.groups.len(), 1);
+        assert_eq!(dupes.groups[0].paths.len(), 2);
+        assert!(
+            !dupes.groups[0].paths.iter().any(|p| p == &file_link),
+            "symlink to duplicate file must not be counted as a third copy"
+        );
+    }
 }

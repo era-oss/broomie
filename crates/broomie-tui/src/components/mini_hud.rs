@@ -1786,8 +1786,11 @@ pub(crate) fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'s
                 ],
                 DevSubView::AgentStorage => vec![
                     ("Space", "key.select"),
-                    ("o/O", "key.sort"),
+                    ("f", "gui.sort.age"),
+                    ("F", "agent_storage.key_custom_days"),
+                    ("A", "agent_storage.key_select_filtered"),
                     ("a", "key.safe"),
+                    ("o/O", "key.sort"),
                     ("c", "key.clean"),
                     ("h/l", "key.subview"),
                     ("s", "key.scan"),

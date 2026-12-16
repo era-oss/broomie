@@ -81,52 +81,138 @@ pub enum FileAgeBucket {
     Unknown,
 }
 
+fn ext_matches_ascii_lower(ext: &str, candidates: &[&str]) -> bool {
+    candidates.iter().any(|c| ext.eq_ignore_ascii_case(c))
+}
+
+fn ends_with_ignore_ascii_case(s: &str, suffix_lower: &str) -> bool {
+    let sb = s.as_bytes();
+    let nb = suffix_lower.as_bytes();
+    sb.len() >= nb.len() && sb[sb.len() - nb.len()..].eq_ignore_ascii_case(nb)
+}
+
+fn is_cache_or_temp_dir_name(seg: &str) -> bool {
+    seg.eq_ignore_ascii_case("caches")
+        || seg.eq_ignore_ascii_case(".cache")
+        || seg.eq_ignore_ascii_case("tmp")
+        || seg.eq_ignore_ascii_case("temp")
+}
+
+fn has_cache_or_temp_parent_segment(path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let mut saw_prefix_or_sep = false;
+    for comp in parent.components() {
+        match comp {
+            std::path::Component::RootDir
+            | std::path::Component::Prefix(_)
+            | std::path::Component::CurDir
+            | std::path::Component::ParentDir => {
+                saw_prefix_or_sep = true;
+            }
+            std::path::Component::Normal(seg) => {
+                if let Some(s) = seg.to_str() {
+                    if !cfg!(windows) && s.contains('\\') {
+                        for part in s.split('\\').filter(|p| !p.is_empty()) {
+                            if saw_prefix_or_sep && is_cache_or_temp_dir_name(part) {
+                                return true;
+                            }
+                            saw_prefix_or_sep = true;
+                        }
+                        continue;
+                    }
+                    if saw_prefix_or_sep && is_cache_or_temp_dir_name(s) {
+                        return true;
+                    }
+                }
+                saw_prefix_or_sep = true;
+            }
+        }
+    }
+    false
+}
+
 /// Classifies `path` into a [`FileVisualCategory`] using extension and path heuristics.
 #[must_use]
 pub fn classify_file_visual_category(path: &Path) -> FileVisualCategory {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-
-    if let Some(ext) = ext.as_deref() {
-        match ext {
-            "mp4" | "mov" | "mkv" | "avi" | "webm" | "m4v" | "flv" | "wmv" | "mp3" | "wav"
-            | "flac" | "aac" | "ogg" | "m4a" | "opus" | "aiff" | "jpg" | "jpeg" | "png" | "gif"
-            | "webp" | "heic" | "heif" | "tiff" | "tif" | "bmp" | "raw" | "cr2" | "nef" | "arw"
-            | "svg" | "psd" => return FileVisualCategory::Media,
-            "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "7z" | "rar" | "dmg" | "iso"
-            | "img" | "pkg" | "cab" | "lz4" => return FileVisualCategory::Archive,
-            "rs" | "py" | "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "go" | "c" | "h" | "cc"
-            | "cpp" | "cxx" | "hpp" | "java" | "kt" | "kts" | "swift" | "rb" | "php" | "sh"
-            | "bash" | "zsh" | "fish" | "ps1" | "sql" | "html" | "htm" | "css" | "scss"
-            | "sass" | "less" | "json" | "yaml" | "yml" | "toml" | "xml" | "ini" | "lock"
-            | "vue" | "svelte" | "lua" | "zig" | "ex" | "exs" | "erl" | "hs" | "ml" | "r"
-            | "dart" => return FileVisualCategory::Code,
-            "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "md"
-            | "markdown" | "rtf" | "csv" | "tsv" | "odt" | "ods" | "odp" | "pages" | "numbers"
-            | "key" | "epub" | "tex" => return FileVisualCategory::Document,
-            "app" | "exe" | "msi" | "msix" | "appx" | "dll" | "so" | "dylib" | "deb" | "rpm"
-            | "appimage" | "apk" | "ipa" | "wasm" | "bin" | "elf" | "sys" | "kext" => {
-                return FileVisualCategory::AppOrBinary;
-            }
-            "log" | "tmp" | "temp" | "bak" | "old" | "cache" | "swp" | "swo" | "part"
-            | "crdownload" | "dmp" | "etl" | "ds_store" => {
-                return FileVisualCategory::SystemOrCache;
-            }
-            _ => {}
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if ext_matches_ascii_lower(
+            ext,
+            &[
+                "mp4", "mov", "mkv", "avi", "webm", "m4v", "flv", "wmv", "mp3", "wav", "flac",
+                "aac", "ogg", "m4a", "opus", "aiff", "jpg", "jpeg", "png", "gif", "webp", "heic",
+                "heif", "tiff", "tif", "bmp", "raw", "cr2", "nef", "arw", "svg", "psd",
+            ],
+        ) {
+            return FileVisualCategory::Media;
+        }
+        if ext_matches_ascii_lower(
+            ext,
+            &[
+                "zip", "tar", "gz", "tgz", "bz2", "xz", "zst", "7z", "rar", "dmg", "iso", "img",
+                "pkg", "cab", "lz4",
+            ],
+        ) {
+            return FileVisualCategory::Archive;
+        }
+        if ext_matches_ascii_lower(
+            ext,
+            &[
+                "rs", "py", "js", "jsx", "mjs", "cjs", "ts", "tsx", "go", "c", "h", "cc", "cpp",
+                "cxx", "hpp", "java", "kt", "kts", "swift", "rb", "php", "sh", "bash", "zsh",
+                "fish", "ps1", "sql", "html", "htm", "css", "scss", "sass", "less", "json", "yaml",
+                "yml", "toml", "xml", "ini", "lock", "vue", "svelte", "lua", "zig", "ex", "exs",
+                "erl", "hs", "ml", "r", "dart",
+            ],
+        ) {
+            return FileVisualCategory::Code;
+        }
+        if ext_matches_ascii_lower(
+            ext,
+            &[
+                "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "markdown", "rtf",
+                "csv", "tsv", "odt", "ods", "odp", "pages", "numbers", "key", "epub", "tex",
+            ],
+        ) {
+            return FileVisualCategory::Document;
+        }
+        if ext_matches_ascii_lower(
+            ext,
+            &[
+                "app", "exe", "msi", "msix", "appx", "dll", "so", "dylib", "deb", "rpm",
+                "appimage", "apk", "ipa", "wasm", "bin", "elf", "sys", "kext",
+            ],
+        ) {
+            return FileVisualCategory::AppOrBinary;
+        }
+        if ext_matches_ascii_lower(
+            ext,
+            &[
+                "log",
+                "tmp",
+                "temp",
+                "bak",
+                "old",
+                "cache",
+                "swp",
+                "swo",
+                "part",
+                "crdownload",
+                "dmp",
+                "etl",
+                "ds_store",
+            ],
+        ) {
+            return FileVisualCategory::SystemOrCache;
         }
     }
 
-    let lower = path
-        .to_string_lossy()
-        .replace('\\', "/")
-        .to_ascii_lowercase();
-    if lower.ends_with(".ds_store")
-        || lower.contains("/caches/")
-        || lower.contains("/.cache/")
-        || lower.contains("/tmp/")
-        || lower.contains("/temp/")
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|fname| ends_with_ignore_ascii_case(fname, ".ds_store"))
+        || has_cache_or_temp_parent_segment(path)
     {
         return FileVisualCategory::SystemOrCache;
     }
@@ -2781,67 +2867,89 @@ impl Ord for BoundedFlatEntry {
     }
 }
 
-fn normalized_extension_label(path: &Path) -> String {
-    path.extension()
+fn with_normalized_extension_label<R>(path: &Path, f: impl FnOnce(&str) -> R) -> R {
+    let Some(ext) = path
+        .extension()
         .and_then(|e| e.to_str())
-        .map(|s| s.trim().to_ascii_lowercase())
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "(none)".to_string())
-}
-
-/// Iteratively walks `root` to build the top `top_n` global [`FlatFileEntry`] list and full-tree
-/// [`ExtensionBreakdownEntry`] histogram under `basis`.
-#[must_use]
-pub fn build_flat_file_index(
-    root: &DiskTreeNode,
-    basis: DiskSizeBasis,
-    top_n: usize,
-) -> (Vec<FlatFileEntry>, Vec<ExtensionBreakdownEntry>) {
-    let mut heap: BinaryHeap<BoundedFlatEntry> = BinaryHeap::with_capacity(top_n.min(4096));
-    let mut ext_map: HashMap<String, (FileVisualCategory, u64, u64)> = HashMap::new();
-    let mut total_bytes_all: u128 = 0;
-
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        if node.is_dir {
-            for child in &node.children {
-                stack.push(child);
-            }
-            continue;
+    else {
+        return f("(none)");
+    };
+    let mut buf = [0u8; 64];
+    if ext.is_ascii() && ext.len() <= buf.len() {
+        for (dst, &src) in buf.iter_mut().zip(ext.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
         }
-
-        let basis_bytes = basis.node_bytes(node);
-        let ext = normalized_extension_label(&node.path);
-        let category = classify_file_visual_category(&node.path);
-
-        total_bytes_all = total_bytes_all.saturating_add(u128::from(basis_bytes));
-        let agg = ext_map.entry(ext.clone()).or_insert((category, 0, 0));
-        agg.1 = agg.1.saturating_add(1);
-        agg.2 = agg.2.saturating_add(basis_bytes);
-
-        if top_n > 0 {
-            let cand = BoundedFlatEntry {
-                basis_bytes,
-                entry: FlatFileEntry {
-                    name: node.name.clone(),
-                    path: node.path.clone(),
-                    size_bytes: node.size_bytes,
-                    apparent_bytes: node.apparent_bytes,
-                    extension: ext,
-                    category,
-                    modified_at: node.modified_at,
-                },
-            };
-            if heap.len() < top_n {
-                heap.push(cand);
-            } else if let Some(mut worst) = heap.peek_mut()
-                && cand < *worst
-            {
-                *worst = cand;
-            }
+        if let Ok(lower) = std::str::from_utf8(&buf[..ext.len()]) {
+            return f(lower);
         }
     }
+    let owned = ext.to_ascii_lowercase();
+    f(&owned)
+}
 
+fn flat_entry_qualifies(
+    heap: &BinaryHeap<BoundedFlatEntry>,
+    top_n: usize,
+    basis_bytes: u64,
+    apparent_bytes: u64,
+    path: &Path,
+) -> bool {
+    if top_n == 0 {
+        return false;
+    }
+    if heap.len() < top_n {
+        return true;
+    }
+    let Some(worst) = heap.peek() else {
+        return false;
+    };
+    match basis_bytes.cmp(&worst.basis_bytes) {
+        Ordering::Greater => true,
+        Ordering::Less => false,
+        Ordering::Equal => match apparent_bytes.cmp(&worst.entry.apparent_bytes) {
+            Ordering::Greater => true,
+            Ordering::Less => false,
+            Ordering::Equal => path < worst.entry.path.as_path(),
+        },
+    }
+}
+
+fn push_bounded_flat_entry(
+    heap: &mut BinaryHeap<BoundedFlatEntry>,
+    top_n: usize,
+    node: &DiskTreeNode,
+    basis_bytes: u64,
+    ext: &str,
+    category: FileVisualCategory,
+) {
+    if !flat_entry_qualifies(heap, top_n, basis_bytes, node.apparent_bytes, &node.path) {
+        return;
+    }
+    let cand = BoundedFlatEntry {
+        basis_bytes,
+        entry: FlatFileEntry {
+            name: node.name.clone(),
+            path: node.path.clone(),
+            size_bytes: node.size_bytes,
+            apparent_bytes: node.apparent_bytes,
+            extension: ext.to_owned(),
+            category,
+            modified_at: node.modified_at,
+        },
+    };
+    if heap.len() < top_n {
+        heap.push(cand);
+    } else if let Some(mut worst) = heap.peek_mut() {
+        *worst = cand;
+    }
+}
+
+fn finalize_flat_files(
+    heap: BinaryHeap<BoundedFlatEntry>,
+    basis: DiskSizeBasis,
+) -> Vec<FlatFileEntry> {
     let mut flat_files: Vec<FlatFileEntry> = heap.into_iter().map(|b| b.entry).collect();
     flat_files.sort_by(|a, b| {
         let a_sz = match basis {
@@ -2856,7 +2964,13 @@ pub fn build_flat_file_index(
             .then_with(|| b.apparent_bytes.cmp(&a.apparent_bytes))
             .then_with(|| a.path.cmp(&b.path))
     });
+    flat_files
+}
 
+fn finalize_extension_breakdown(
+    ext_map: HashMap<String, (FileVisualCategory, u64, u64)>,
+    total_bytes_all: u128,
+) -> Vec<ExtensionBreakdownEntry> {
     let total_f64 = total_bytes_all as f64;
     let mut extensions: Vec<ExtensionBreakdownEntry> = ext_map
         .into_iter()
@@ -2881,8 +2995,162 @@ pub fn build_flat_file_index(
             .then_with(|| b.file_count.cmp(&a.file_count))
             .then_with(|| a.extension.cmp(&b.extension))
     });
+    extensions
+}
 
-    (flat_files, extensions)
+/// Iteratively walks `root` to build the top `top_n` global [`FlatFileEntry`] list and full-tree
+/// [`ExtensionBreakdownEntry`] histogram under `basis`.
+#[must_use]
+pub fn build_flat_file_index(
+    root: &DiskTreeNode,
+    basis: DiskSizeBasis,
+    top_n: usize,
+) -> (Vec<FlatFileEntry>, Vec<ExtensionBreakdownEntry>) {
+    let mut heap: BinaryHeap<BoundedFlatEntry> = BinaryHeap::with_capacity(top_n.min(4096));
+    let mut ext_map: HashMap<String, (FileVisualCategory, u64, u64)> = HashMap::new();
+    let mut total_bytes_all: u128 = 0;
+
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.is_dir {
+            for child in &node.children {
+                stack.push(child);
+            }
+            continue;
+        }
+
+        let basis_bytes = basis.node_bytes(node);
+        let category = classify_file_visual_category(&node.path);
+        total_bytes_all = total_bytes_all.saturating_add(u128::from(basis_bytes));
+
+        with_normalized_extension_label(&node.path, |ext| {
+            if let Some(agg) = ext_map.get_mut(ext) {
+                agg.1 = agg.1.saturating_add(1);
+                agg.2 = agg.2.saturating_add(basis_bytes);
+            } else {
+                ext_map.insert(ext.to_owned(), (category, 1, basis_bytes));
+            }
+            push_bounded_flat_entry(&mut heap, top_n, node, basis_bytes, ext, category);
+        });
+    }
+
+    (
+        finalize_flat_files(heap, basis),
+        finalize_extension_breakdown(ext_map, total_bytes_all),
+    )
+}
+
+pub(crate) struct PrecompactedIndices {
+    pub allocated_flat: Vec<FlatFileEntry>,
+    pub apparent_flat: Vec<FlatFileEntry>,
+    pub allocated_extensions: Vec<ExtensionBreakdownEntry>,
+    pub apparent_extensions: Vec<ExtensionBreakdownEntry>,
+    pub age_matrix: Vec<AgeMatrixCell>,
+    pub mime_histogram: Vec<MimeHistogramEntry>,
+}
+
+/// Single-traversal builder for all `DiskTreeScanExtras::precompacted_*` Space Lens indices.
+pub(crate) fn build_precompacted_indices(root: &DiskTreeNode, top_n: usize) -> PrecompactedIndices {
+    let heap_cap = top_n.min(4096);
+    let mut alloc_heap: BinaryHeap<BoundedFlatEntry> = BinaryHeap::with_capacity(heap_cap);
+    let mut app_heap: BinaryHeap<BoundedFlatEntry> = BinaryHeap::with_capacity(heap_cap);
+    let mut alloc_ext_map: HashMap<String, (FileVisualCategory, u64, u64)> = HashMap::new();
+    let mut app_ext_map: HashMap<String, (FileVisualCategory, u64, u64)> = HashMap::new();
+    let mut age_map: HashMap<(i32, u8), (u64, u64)> = HashMap::new();
+    let mut mime_map: HashMap<(FileVisualCategory, &'static str), (u64, u64)> = HashMap::new();
+    let mut total_alloc_all: u128 = 0;
+    let mut total_app_all: u128 = 0;
+
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.is_dir {
+            for child in &node.children {
+                stack.push(child);
+            }
+            continue;
+        }
+
+        let alloc_bytes = node.size_bytes;
+        let app_bytes = node.apparent_bytes;
+        total_alloc_all = total_alloc_all.saturating_add(u128::from(alloc_bytes));
+        total_app_all = total_app_all.saturating_add(u128::from(app_bytes));
+
+        let category = classify_file_visual_category(&node.path);
+        let mime_group = classify_mime_group(&node.path, category);
+
+        with_normalized_extension_label(&node.path, |ext| {
+            if let Some(agg) = alloc_ext_map.get_mut(ext) {
+                agg.1 = agg.1.saturating_add(1);
+                agg.2 = agg.2.saturating_add(alloc_bytes);
+            } else {
+                alloc_ext_map.insert(ext.to_owned(), (category, 1, alloc_bytes));
+            }
+            if let Some(agg) = app_ext_map.get_mut(ext) {
+                agg.1 = agg.1.saturating_add(1);
+                agg.2 = agg.2.saturating_add(app_bytes);
+            } else {
+                app_ext_map.insert(ext.to_owned(), (category, 1, app_bytes));
+            }
+            push_bounded_flat_entry(&mut alloc_heap, top_n, node, alloc_bytes, ext, category);
+            push_bounded_flat_entry(&mut app_heap, top_n, node, app_bytes, ext, category);
+        });
+
+        if let Some(ts) = node.modified_at {
+            let key = (ts.year(), ts.month() as u8);
+            let cell = age_map.entry(key).or_insert((0, 0));
+            cell.0 = cell.0.saturating_add(1);
+            cell.1 = cell.1.saturating_add(alloc_bytes);
+        }
+
+        let bucket = mime_map.entry((category, mime_group)).or_insert((0, 0));
+        bucket.0 = bucket.0.saturating_add(1);
+        bucket.1 = bucket.1.saturating_add(alloc_bytes);
+    }
+
+    let mut age_matrix: Vec<AgeMatrixCell> = age_map
+        .into_iter()
+        .map(|((year, month), (file_count, bytes))| AgeMatrixCell {
+            year,
+            month,
+            file_count,
+            bytes,
+        })
+        .collect();
+    age_matrix.sort_by(|a, b| a.year.cmp(&b.year).then_with(|| a.month.cmp(&b.month)));
+
+    let total_alloc_f64 = total_alloc_all as f64;
+    let mut mime_histogram: Vec<MimeHistogramEntry> = mime_map
+        .into_iter()
+        .map(|((category, mime_group), (file_count, bytes))| {
+            let ratio = if total_alloc_f64 > 0.0 {
+                (bytes as f64 / total_alloc_f64) as f32
+            } else {
+                0.0
+            };
+            MimeHistogramEntry {
+                category,
+                mime_group: mime_group.to_string(),
+                file_count,
+                bytes,
+                ratio,
+            }
+        })
+        .collect();
+    mime_histogram.sort_by(|a, b| {
+        b.bytes
+            .cmp(&a.bytes)
+            .then_with(|| b.file_count.cmp(&a.file_count))
+            .then_with(|| a.mime_group.cmp(&b.mime_group))
+    });
+
+    PrecompactedIndices {
+        allocated_flat: finalize_flat_files(alloc_heap, DiskSizeBasis::Allocated),
+        apparent_flat: finalize_flat_files(app_heap, DiskSizeBasis::Apparent),
+        allocated_extensions: finalize_extension_breakdown(alloc_ext_map, total_alloc_all),
+        apparent_extensions: finalize_extension_breakdown(app_ext_map, total_app_all),
+        age_matrix,
+        mime_histogram,
+    }
 }
 
 /// Single `(year, month)` cell in the full-tree file modification age matrix.
@@ -2914,17 +3182,27 @@ pub struct MimeHistogramEntry {
 }
 
 fn classify_mime_group(path: &Path, category: FileVisualCategory) -> &'static str {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-    if let Some(ext) = ext.as_deref() {
-        match ext {
-            "mp4" | "mov" | "mkv" | "avi" | "webm" | "m4v" | "flv" | "wmv" => return "video",
-            "mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" | "opus" | "aiff" => return "audio",
-            "jpg" | "jpeg" | "png" | "gif" | "webp" | "heic" | "heif" | "tiff" | "tif" | "bmp"
-            | "raw" | "cr2" | "nef" | "arw" | "svg" | "psd" => return "image",
-            _ => {}
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if ext_matches_ascii_lower(
+            ext,
+            &["mp4", "mov", "mkv", "avi", "webm", "m4v", "flv", "wmv"],
+        ) {
+            return "video";
+        }
+        if ext_matches_ascii_lower(
+            ext,
+            &["mp3", "wav", "flac", "aac", "ogg", "m4a", "opus", "aiff"],
+        ) {
+            return "audio";
+        }
+        if ext_matches_ascii_lower(
+            ext,
+            &[
+                "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "tiff", "tif", "bmp", "raw",
+                "cr2", "nef", "arw", "svg", "psd",
+            ],
+        ) {
+            return "image";
         }
     }
     match category {
@@ -3416,6 +3694,15 @@ mod tests {
         assert_eq!(mime[0].bytes, 500);
         assert_eq!(mime[1].mime_group, "video");
         assert_eq!(mime[1].bytes, 100);
+
+        let (flat_app_2, ext_app_2) = build_flat_file_index(&root, DiskSizeBasis::Apparent, 2);
+        let fused = build_precompacted_indices(&root, 2);
+        assert_eq!(fused.allocated_flat, flat_alloc);
+        assert_eq!(fused.allocated_extensions, ext_alloc);
+        assert_eq!(fused.apparent_flat, flat_app_2);
+        assert_eq!(fused.apparent_extensions, ext_app_2);
+        assert_eq!(fused.age_matrix, age);
+        assert_eq!(fused.mime_histogram, mime);
 
         // ANA-10: verify APFS snapshot probe mounts include Data volume and Snapshot Mount Point.
         let diskutil_sample = "\

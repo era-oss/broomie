@@ -476,6 +476,7 @@ impl RealCoreBackend {
                         has_caution_or_high_risk: false,
                         dry_run: false,
                         allow_cow_vault_for_plan: true,
+                        smart_default_vault_paths: None,
                     };
                     pre_mutation_guard.protect(&plan)?.snapshot_ref_json
                 } else {

@@ -6921,3 +6921,11 @@ network.sockets_empty	一致するソケット接続はありません。
 network.sockets_title	アクティブなソケット接続
 telemetry.boot.csv_exported	起動プロファイル CSV ({size}) を {path} へ出力しました
 telemetry.boot.export_csv	CSV エクスポート
+agent_storage.key_custom_days	カスタム日数
+agent_storage.key_select_filtered	絞り込み選択
+agent_storage.age_filter_banner	エージェントデータ経過日数フィルター: {lbl}
+agent_storage.custom_days_title	最小経過日数でエージェントデータを絞り込む
+agent_storage.custom_days_hint	最小経過日数を入力してください (例: 15、0 で全期間):
+agent_storage.custom_days_invalid	0 以上の整数日数を入力してください (例: 15、0 で全期間)。
+agent_storage.none_cleanable_filtered	現在のフィルターに一致するクリーン可能なエージェントデータがありません。
+agent_storage.filter_empty	現在の経過日数または検索フィルターに一致するエージェントデータがありません。

@@ -19,9 +19,17 @@ unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_OBJECT_DIRECTORY \
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
 full=1
-if [ "${1:-}" = "--fast" ]; then
-  full=0
-fi
+reuse_verified_tree=0
+for arg in "$@"; do
+  case "$arg" in
+    --fast) full=0 ;;
+    --reuse-verified-tree) reuse_verified_tree=1 ;;
+    *)
+      echo "usage: $0 [--fast] [--reuse-verified-tree]" >&2
+      exit 2
+      ;;
+  esac
+done
 
 step() { printf '\n== %s ==\n' "$1"; }
 skipped=0
@@ -30,6 +38,122 @@ skip() {
   echo "SKIP: $1 not installed on this host; CI enforces it" >&2
   skipped=$((skipped + 1))
 }
+
+resolve_verified_tree_stamp_path() {
+  local common_dir=""
+  common_dir="$(git rev-parse --git-common-dir 2>/dev/null || true)"
+  if [ -z "$common_dir" ] || [ ! -d "$common_dir" ]; then
+    return 1
+  fi
+  common_dir="$(cd "$common_dir" && pwd)"
+  printf '%s/.broomie-verified-tree\n' "$common_dir"
+}
+
+try_reuse_verified_tree() {
+  local max_age_secs=86400
+  if [ "$full" -ne 1 ] || [ "$reuse_verified_tree" -ne 1 ]; then
+    return 1
+  fi
+  case "${BROOMIE_FORCE_VERIFY:-}" in
+    "" | 0 | false | no) ;;
+    *)
+      echo "verify stamp bypassed: BROOMIE_FORCE_VERIFY=${BROOMIE_FORCE_VERIFY}."
+      return 1
+      ;;
+  esac
+
+  local stamp_file=""
+  stamp_file="$(resolve_verified_tree_stamp_path)" || return 1
+  if [ ! -f "$stamp_file" ]; then
+    return 1
+  fi
+
+  # Only reuse when the working tree and index match HEAD cleanly.
+  if ! git diff HEAD --quiet >/dev/null 2>&1 || ! git diff --cached --quiet >/dev/null 2>&1; then
+    echo "verify stamp ignored: working tree or index has uncommitted changes."
+    return 1
+  fi
+
+  local head_tree="" cur_rustc=""
+  head_tree="$(git rev-parse --verify 'HEAD^{tree}' 2>/dev/null || true)"
+  cur_rustc="$(rustc --version 2>/dev/null || true)"
+  if [ -z "$head_tree" ] || [ -z "$cur_rustc" ]; then
+    return 1
+  fi
+
+  local stamp_tree="" stamp_rustc="" stamp_ts=""
+  while IFS='=' read -r key val; do
+    case "$key" in
+      tree_sha) stamp_tree="$val" ;;
+      rustc_version) stamp_rustc="$val" ;;
+      timestamp) stamp_ts="$val" ;;
+    esac
+  done <"$stamp_file"
+
+  if [ -z "$stamp_tree" ] || [ "$head_tree" != "$stamp_tree" ]; then
+    echo "verify stamp stale: HEAD tree (${head_tree}) differs from verified tree (${stamp_tree:-none})."
+    return 1
+  fi
+  if [ -z "$stamp_rustc" ] || [ "$cur_rustc" != "$stamp_rustc" ]; then
+    echo "verify stamp stale: rustc toolchain changed."
+    return 1
+  fi
+  if ! [[ "$stamp_ts" =~ ^[0-9]+$ ]]; then
+    return 1
+  fi
+
+  local now_ts="" age=0
+  now_ts="$(date +%s)"
+  age=$((now_ts - stamp_ts))
+  if [ "$age" -lt 0 ] || [ "$age" -ge "$max_age_secs" ]; then
+    echo "verify stamp expired (age=${age}s >= ${max_age_secs}s)."
+    return 1
+  fi
+
+  # Even when reusing a verified tree, run cargo-audit against the fresh advisory DB.
+  if ! cargo audit --version >/dev/null 2>&1; then
+    skip cargo-audit
+    echo "verify incomplete: cargo-audit missing; cannot reuse verified tree without advisory check." >&2
+    exit 77
+  fi
+  step 'audit (cargo audit against current advisory DB before reusing verified tree)'
+  cargo audit --no-fetch
+
+  echo
+  echo "verify reused: tree ${head_tree} verified ${age}s ago (< ${max_age_secs}s); fresh cargo audit passed."
+  return 0
+}
+
+write_verified_tree_stamp() {
+  if [ "$full" -ne 1 ] || [ "$skipped" -ne 0 ]; then
+    return 0
+  fi
+  # Only stamp when the working tree matches the staged index (`git write-tree` represents what passed).
+  if ! git diff --quiet >/dev/null 2>&1; then
+    echo "verify note: skipping verified-tree stamp because unstaged tracked diffs exist."
+    return 0
+  fi
+  local stamp_file="" tree_sha="" rustc_ver="" now_ts="" tmp_stamp=""
+  stamp_file="$(resolve_verified_tree_stamp_path)" || return 0
+  tree_sha="$(git write-tree 2>/dev/null || true)"
+  rustc_ver="$(rustc --version 2>/dev/null || true)"
+  now_ts="$(date +%s)"
+  if [ -z "$tree_sha" ] || [ -z "$rustc_ver" ]; then
+    return 0
+  fi
+  tmp_stamp="$(mktemp "${stamp_file}.XXXXXX")"
+  {
+    printf 'tree_sha=%s\n' "$tree_sha"
+    printf 'rustc_version=%s\n' "$rustc_ver"
+    printf 'timestamp=%s\n' "$now_ts"
+  } >"$tmp_stamp"
+  mv -f "$tmp_stamp" "$stamp_file"
+  echo "verify stamp recorded: tree ${tree_sha} -> ${stamp_file}"
+}
+
+if try_reuse_verified_tree; then
+  exit 0
+fi
 
 # Exit code a child gate uses when it could not run (missing host tool, no Vulkan adapter, no
 # display). That is not a pass: the child already printed its SKIP line, so count it and move on
@@ -162,6 +286,7 @@ if [ "$skipped" -gt 0 ]; then
   echo "verify incomplete: ${skipped} gate(s) skipped on this host; CI runs the full set." >&2
   exit 77
 else
+  write_verified_tree_stamp
   echo
   echo "verify passed: all requested local gates ran."
 fi

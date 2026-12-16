@@ -485,6 +485,15 @@ fn render_rules<S: GuiHost>(
     );
     let mut list_inner = col().w_full().min_w(0.0).gap(6.0);
     if recs.is_empty() {
+        let scan_cta = Button::new(tr(lang, "jobs.refresh"))
+            .variant(ButtonVariant::Submit)
+            .control_size(ControlSize::Small)
+            .icon(&glyphs::SPARKLE)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::RefreshActiveSection);
+            })
+            .build(k)
+            .key("opt-empty-scan-cta");
         list_inner = list_inner.child(unified_empty_state(
             theme,
             "opt-empty",
@@ -492,7 +501,7 @@ fn render_rules<S: GuiHost>(
             Some(k.c.info.fg),
             tr(lang, "gui.opt.tab_optimizations"),
             tr(lang, "gui.opt.no_optimization_recommendations_match"),
-            None,
+            Some(scan_cta),
         ));
     } else {
         for (local_idx, rec) in recs[start..end].iter().enumerate() {

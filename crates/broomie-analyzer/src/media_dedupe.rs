@@ -468,7 +468,7 @@ pub fn find_media_duplicates(
     #[cfg(unix)]
     let mut seen_hardlinks: HashSet<(u64, u64)> = HashSet::new();
     #[cfg(windows)]
-    let mut win_first_by_size: HashMap<u64, PathBuf> = HashMap::new();
+    let mut win_first_by_size: HashMap<u64, Option<PathBuf>> = HashMap::new();
     #[cfg(windows)]
     let mut win_seen_identities: HashSet<(u32, u32, u32)> = HashSet::new();
 
@@ -525,17 +525,22 @@ pub fn find_media_duplicates(
         #[cfg(windows)]
         {
             let size = meta.len();
-            if let Some(first_path) = win_first_by_size.get(&size) {
-                if let Some(first_id) = crate::reflink::windows_file_identity(first_path) {
-                    win_seen_identities.insert(first_id);
+            match win_first_by_size.get_mut(&size) {
+                Some(pending_first) => {
+                    if let Some(first_path) = pending_first.take()
+                        && let Some(first_id) = crate::reflink::windows_file_identity(&first_path)
+                    {
+                        win_seen_identities.insert(first_id);
+                    }
+                    if let Some(id) = crate::reflink::windows_file_identity(&path)
+                        && !win_seen_identities.insert(id)
+                    {
+                        continue;
+                    }
                 }
-                if let Some(id) = crate::reflink::windows_file_identity(&path)
-                    && !win_seen_identities.insert(id)
-                {
-                    continue;
+                None => {
+                    win_first_by_size.insert(size, Some(path.clone()));
                 }
-            } else {
-                win_first_by_size.insert(size, path.clone());
             }
         }
 
@@ -1059,6 +1064,10 @@ struct DecodedImageMetadata {
 
 fn decode_jpeg_with_zune(path: &Path) -> Option<DecodedImageMetadata> {
     let mut file = File::open(path).ok()?;
+    decode_jpeg_with_zune_from_file(&mut file)
+}
+
+fn decode_jpeg_with_zune_from_file(file: &mut File) -> Option<DecodedImageMetadata> {
     let mut header_probe = [0u8; 64 * 1024];
     let n = file.read(&mut header_probe).ok()?;
     if n < 4 || header_probe[0] != 0xFF || header_probe[1] != 0xD8 {
@@ -1153,10 +1162,14 @@ fn decode_image_metadata_with_exif(path: &Path) -> Option<DecodedImageMetadata> 
         tracing::debug!(path = %path.display(), error = %err, "failed to rewind image file");
         return None;
     }
-    if format == Some(ImageFormat::Jpeg)
-        && let Some(res) = decode_jpeg_with_zune(path)
-    {
-        return Some(res);
+    if format == Some(ImageFormat::Jpeg) {
+        if let Some(res) = decode_jpeg_with_zune_from_file(&mut file) {
+            return Some(res);
+        }
+        if let Err(err) = file.rewind() {
+            tracing::debug!(path = %path.display(), error = %err, "failed to rewind image file");
+            return None;
+        }
     }
     let mut reader = match ImageReader::new(BufReader::new(file)).with_guessed_format() {
         Ok(r) => r,
@@ -2872,30 +2885,99 @@ fn cluster_audio_items_with_kinds(
     if fp_items.len() >= 2 {
         let n = fp_items.len();
         let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-        for i in 0..n {
-            if cancel.is_cancelled() {
-                return Err(AnalyzerError::Cancelled);
+        let mut maybe_link = |u: usize, v: usize| {
+            if !fp_kinds_compatible(fp_items[u].1, fp_items[v].1) {
+                return;
             }
-            let Some(ha) = fp_items[i].0.acoustic_fp.or(fp_items[i].0.dhash) else {
-                continue;
-            };
-            for j in (i + 1)..n {
-                if !fp_kinds_compatible(fp_items[i].1, fp_items[j].1) {
-                    continue;
+            if let (Some(da), Some(db)) = (fp_items[u].0.duration_ms, fp_items[v].0.duration_ms)
+                && da.abs_diff(db) > AUDIO_DURATION_TOLERANCE_MS
+            {
+                return;
+            }
+            adj[u].push(v);
+            adj[v].push(u);
+        };
+
+        if max_hamming_distance == 0 {
+            let mut exact_buckets: HashMap<u64, Vec<usize>> = HashMap::new();
+            for (idx, (item, _)) in fp_items.iter().enumerate() {
+                if let Some(h) = item.acoustic_fp.or(item.dhash) {
+                    exact_buckets.entry(h).or_default().push(idx);
                 }
-                let Some(hb) = fp_items[j].0.acoustic_fp.or(fp_items[j].0.dhash) else {
+            }
+            for bucket in exact_buckets.values() {
+                if cancel.is_cancelled() {
+                    return Err(AnalyzerError::Cancelled);
+                }
+                for (a_pos, &u) in bucket.iter().enumerate() {
+                    for &v in &bucket[(a_pos + 1)..] {
+                        maybe_link(u, v);
+                    }
+                }
+            }
+        } else if max_hamming_distance <= 3 {
+            // 4x16-bit pigeonhole multi-index hashing: any pair with Hamming <= 3
+            // MUST share at least one 16-bit band.
+            let mut bands: [HashMap<u16, Vec<usize>>; 4] = Default::default();
+            for (idx, (item, _)) in fp_items.iter().enumerate() {
+                let Some(h) = item.acoustic_fp.or(item.dhash) else {
                     continue;
                 };
-                if hamming_distance(ha, hb) > max_hamming_distance {
-                    continue;
+                for (b, map) in bands.iter_mut().enumerate() {
+                    let key = ((h >> (b * 16)) & 0xFFFF) as u16;
+                    map.entry(key).or_default().push(idx);
                 }
-                if let (Some(da), Some(db)) = (fp_items[i].0.duration_ms, fp_items[j].0.duration_ms)
-                    && da.abs_diff(db) > AUDIO_DURATION_TOLERANCE_MS
-                {
-                    continue;
+            }
+            let mut seen_stamp = vec![0usize; n];
+            for (u, (item_u, _)) in fp_items.iter().enumerate() {
+                if cancel.is_cancelled() {
+                    return Err(AnalyzerError::Cancelled);
                 }
-                adj[i].push(j);
-                adj[j].push(i);
+                let Some(ha) = item_u.acoustic_fp.or(item_u.dhash) else {
+                    continue;
+                };
+                let stamp = u + 1;
+                for (b, map) in bands.iter().enumerate() {
+                    let key = ((ha >> (b * 16)) & 0xFFFF) as u16;
+                    if let Some(bucket) = map.get(&key) {
+                        for &v in bucket {
+                            if v <= u || seen_stamp[v] == stamp {
+                                continue;
+                            }
+                            seen_stamp[v] = stamp;
+                            let Some(hb) = fp_items[v].0.acoustic_fp.or(fp_items[v].0.dhash) else {
+                                continue;
+                            };
+                            if hamming_distance(ha, hb) <= max_hamming_distance {
+                                maybe_link(u, v);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // BK-Tree exact Hamming-ball query for `max_hamming_distance > 3`.
+            let mut tree = BkTree::new();
+            for (idx, (item, _)) in fp_items.iter().enumerate() {
+                if cancel.is_cancelled() {
+                    return Err(AnalyzerError::Cancelled);
+                }
+                if let Some(h) = item.acoustic_fp.or(item.dhash) {
+                    tree.insert(h, idx);
+                }
+            }
+            for (u, (item_u, _)) in fp_items.iter().enumerate() {
+                if cancel.is_cancelled() {
+                    return Err(AnalyzerError::Cancelled);
+                }
+                let Some(ha) = item_u.acoustic_fp.or(item_u.dhash) else {
+                    continue;
+                };
+                for v in tree.query_within(ha, max_hamming_distance) {
+                    if v > u {
+                        maybe_link(u, v);
+                    }
+                }
             }
         }
 
@@ -2938,7 +3020,9 @@ fn cluster_audio_items_with_kinds(
                     .as_ref()
                     .and_then(|(m, _)| m.acoustic_fp.or(m.dhash))
                     .unwrap_or(0);
-                hamming_distance(seed_hash, ha).cmp(&hamming_distance(seed_hash, hb))
+                hamming_distance(seed_hash, ha)
+                    .cmp(&hamming_distance(seed_hash, hb))
+                    .then_with(|| a.cmp(&b))
             });
 
             for cand in neighbors {
@@ -4146,5 +4230,70 @@ mod tests {
             mixed_groups.is_empty(),
             "FftSimHash and ByteActivity must never be clustered together"
         );
+    }
+
+    #[test]
+    fn cluster_audio_items_with_kinds_covers_exact_band_and_bktree_paths() {
+        let cancel = CancellationToken::new();
+        let mk_audio = |name: &str, h: u64, dur: u64| MediaItem {
+            path: PathBuf::from(name),
+            kind: MediaKind::Audio,
+            size_bytes: 2_000_000,
+            width: None,
+            height: None,
+            bitrate: Some(320),
+            duration_ms: Some(dur),
+            is_lossless: false,
+            dhash: Some(h),
+            audio_key: None,
+            is_recommended_keep: false,
+            exif_taken_at: None,
+            acoustic_fp: Some(h),
+        };
+
+        let items = vec![
+            (
+                mk_audio("/tmp/a1.flac", 0x1000_0000_0000_0000, 180_000),
+                Some(AudioFingerprintKind::FftSimHash),
+            ),
+            (
+                mk_audio("/tmp/a2.mp3", 0x1000_0000_0000_0003, 180_500), // hamming 2
+                Some(AudioFingerprintKind::FftSimHash),
+            ),
+            (
+                mk_audio("/tmp/a3.ogg", 0x1000_0000_0000_003F, 180_800), // hamming 6 from a1
+                Some(AudioFingerprintKind::FftSimHash),
+            ),
+            (
+                mk_audio("/tmp/a4_far_dur.mp3", 0x1000_0000_0000_0000, 220_000), // duration outside tolerance
+                Some(AudioFingerprintKind::FftSimHash),
+            ),
+            (
+                mk_audio("/tmp/b1.mp3", 0xDEAD_BEEF_CAFE_0001, 120_000),
+                Some(AudioFingerprintKind::FftSimHash),
+            ),
+            (
+                mk_audio("/tmp/b2.mp3", 0xDEAD_BEEF_CAFE_0001, 120_000),
+                Some(AudioFingerprintKind::FftSimHash),
+            ),
+        ];
+
+        // 1. max_hamming_distance == 0: exact buckets only (b1+b2, not a1+a4 due to duration).
+        let g0 = cluster_audio_items_with_kinds(items.clone(), 0, &cancel).unwrap();
+        assert_eq!(g0.len(), 1);
+        assert_eq!(g0[0].items.len(), 2);
+
+        // 2. max_hamming_distance == 3: pigeonhole band path groups a1+a2 and b1+b2.
+        let g3 = cluster_audio_items_with_kinds(items.clone(), 3, &cancel).unwrap();
+        assert_eq!(g3.len(), 2);
+
+        // 3. max_hamming_distance == 6: BK-Tree path also pulls in a3 (hamming 6).
+        let g6 = cluster_audio_items_with_kinds(items, 6, &cancel).unwrap();
+        assert_eq!(g6.len(), 2);
+        let a_group = g6
+            .iter()
+            .find(|g| g.items.iter().any(|i| i.path.ends_with("a1.flac")))
+            .expect("a1 cluster");
+        assert_eq!(a_group.items.len(), 3);
     }
 }

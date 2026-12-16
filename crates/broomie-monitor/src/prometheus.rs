@@ -5,11 +5,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::pin::pin;
 use std::sync::Arc;
-use std::task::Poll;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -133,6 +130,39 @@ impl<'a> From<&'a PrometheusExtendedSnapshot> for PrometheusSnapshotRef<'a> {
             junk_report: ext.junk_report.as_ref(),
             active_triggers: &ext.active_triggers,
         }
+    }
+}
+
+/// Snapshot types accepted by Prometheus HTTP server `state_fn` closures.
+///
+/// Supports owned snapshots as well as `Arc`-wrapped snapshots so `/metrics` scrapes
+/// avoid deep-cloning large telemetry structures.
+pub trait IntoPrometheusRender: Send + 'static {
+    /// Renders this snapshot into OpenMetrics / Prometheus text format.
+    fn render_prometheus_text(&self) -> String;
+}
+
+impl IntoPrometheusRender for PrometheusMetricsSnapshot {
+    fn render_prometheus_text(&self) -> String {
+        render_prometheus_metrics_ref(self.into())
+    }
+}
+
+impl IntoPrometheusRender for PrometheusExtendedSnapshot {
+    fn render_prometheus_text(&self) -> String {
+        render_prometheus_metrics_ref(self.into())
+    }
+}
+
+impl IntoPrometheusRender for Arc<PrometheusMetricsSnapshot> {
+    fn render_prometheus_text(&self) -> String {
+        render_prometheus_metrics_ref(self.as_ref().into())
+    }
+}
+
+impl IntoPrometheusRender for Arc<PrometheusExtendedSnapshot> {
+    fn render_prometheus_text(&self) -> String {
+        render_prometheus_metrics_ref(self.as_ref().into())
     }
 }
 
@@ -401,23 +431,18 @@ fn render_prometheus_metrics_ref(input: PrometheusSnapshotRef<'_>) -> String {
             );
         }
 
-        if !res.cpu_per_core.is_empty() {
-            let mut core_lines = Vec::new();
+        if res.cpu_per_core.iter().any(|pct| pct.is_finite()) {
+            push_header(
+                &mut out,
+                "broomie_cpu_core_usage_percent",
+                "Per-logical-core CPU utilization percentage (0..100).",
+            );
             for (idx, pct) in res.cpu_per_core.iter().enumerate() {
                 if pct.is_finite() {
-                    core_lines.push(format!(
+                    emit_line!(
+                        out,
                         "broomie_cpu_core_usage_percent{{core=\"{idx}\"}} {pct:.3}"
-                    ));
-                }
-            }
-            if !core_lines.is_empty() {
-                push_header(
-                    &mut out,
-                    "broomie_cpu_core_usage_percent",
-                    "Per-logical-core CPU utilization percentage (0..100).",
-                );
-                for line in core_lines {
-                    emit_line!(out, "{line}");
+                    );
                 }
             }
         }
@@ -1332,30 +1357,34 @@ async fn handle_prometheus_connection<F, S>(
     mut stream: TcpStream,
     state_fn: Arc<F>,
     config: Arc<PrometheusServerConfig>,
+    cancel: CancellationToken,
 ) where
     F: Fn() -> S + Send + Sync + 'static,
-    S: Into<PrometheusExtendedSnapshot> + Send + 'static,
+    S: IntoPrometheusRender,
 {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
 
-    let read_result = tokio::time::timeout(CONNECTION_IO_TIMEOUT, async {
-        loop {
-            let n = stream.read(&mut chunk).await?;
-            if n == 0 {
-                break;
+    let read_result = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return,
+        res = tokio::time::timeout(CONNECTION_IO_TIMEOUT, async {
+            loop {
+                let n = stream.read(&mut chunk).await?;
+                if n == 0 {
+                    break;
+                }
+                if buf.len().saturating_add(n) > MAX_PROMETHEUS_REQUEST_BYTES {
+                    return Ok::<bool, std::io::Error>(true);
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if find_header_end(&buf).is_some() {
+                    break;
+                }
             }
-            if buf.len().saturating_add(n) > MAX_PROMETHEUS_REQUEST_BYTES {
-                return Ok::<bool, std::io::Error>(true);
-            }
-            buf.extend_from_slice(&chunk[..n]);
-            if find_header_end(&buf).is_some() {
-                break;
-            }
-        }
-        Ok::<bool, std::io::Error>(false)
-    })
-    .await;
+            Ok::<bool, std::io::Error>(false)
+        }) => res,
+    };
 
     let too_large = match read_result {
         Ok(Ok(overflow)) => overflow,
@@ -1531,7 +1560,7 @@ async fn handle_prometheus_connection<F, S>(
         );
         return;
     };
-    let payload = render_prometheus_metrics_extended(&snapshot.into());
+    let payload = snapshot.render_prometheus_text();
     let content_type = "application/openmetrics-text; version=1.0.0; charset=utf-8";
     if method == "HEAD" {
         let header = format!(
@@ -1588,7 +1617,7 @@ pub async fn serve_prometheus_metrics_on_listener_with_config<F, S>(
 ) -> Result<(), MonitorError>
 where
     F: Fn() -> S + Send + Sync + 'static,
-    S: Into<PrometheusExtendedSnapshot> + Send + 'static,
+    S: IntoPrometheusRender,
 {
     let local_addr = listener.local_addr()?;
     validate_bind_auth_policy(local_addr, &config)?;
@@ -1596,46 +1625,51 @@ where
     let state_fn = Arc::new(state_fn);
     let config = Arc::new(config);
     let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+    let mut conn_tasks = tokio::task::JoinSet::new();
 
     loop {
-        let accept_res = {
-            let mut cancelled = pin!(cancel.cancelled());
-            std::future::poll_fn(|cx| {
-                if cancelled.as_mut().poll(cx).is_ready() {
-                    return Poll::Ready(None);
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            Some(join_res) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {
+                if let Err(err) = join_res && !err.is_cancelled() {
+                    tracing::warn!(%err, "prometheus connection task failed");
                 }
-                match listener.poll_accept(cx) {
-                    Poll::Ready(res) => Poll::Ready(Some(res)),
-                    Poll::Pending => Poll::Pending,
-                }
-            })
-            .await
-        };
-
-        let Some(accepted) = accept_res else {
-            break;
-        };
-
-        match accepted {
-            Ok((stream, _peer)) => {
-                let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
-                    drop(stream);
-                    continue;
-                };
-                let state = Arc::clone(&state_fn);
-                let cfg = Arc::clone(&config);
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    handle_prometheus_connection(stream, state, cfg).await;
-                });
             }
-            Err(err) => {
-                if cancel.is_cancelled() {
-                    break;
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, _peer)) => {
+                        let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+                            drop(stream);
+                            continue;
+                        };
+                        let state = Arc::clone(&state_fn);
+                        let cfg = Arc::clone(&config);
+                        let conn_cancel = cancel.child_token();
+                        conn_tasks.spawn(async move {
+                            let _permit = permit;
+                            handle_prometheus_connection(stream, state, cfg, conn_cancel).await;
+                        });
+                    }
+                    Err(err) => {
+                        if cancel.is_cancelled() {
+                            break;
+                        }
+                        tracing::warn!(error = %err, "prometheus listener accept error");
+                    }
                 }
-                tracing::warn!(error = %err, "prometheus listener accept error");
             }
         }
+    }
+
+    if !conn_tasks.is_empty() {
+        drop(
+            tokio::time::timeout(Duration::from_millis(250), async {
+                while conn_tasks.join_next().await.is_some() {}
+            })
+            .await,
+        );
+        conn_tasks.shutdown().await;
     }
 
     Ok(())
@@ -1650,7 +1684,7 @@ pub async fn serve_prometheus_metrics_on_listener<F, S>(
 ) -> Result<(), MonitorError>
 where
     F: Fn() -> S + Send + Sync + 'static,
-    S: Into<PrometheusExtendedSnapshot> + Send + 'static,
+    S: IntoPrometheusRender,
 {
     let bind = listener
         .local_addr()
@@ -1673,7 +1707,7 @@ pub async fn serve_prometheus_metrics_with_config<F, S>(
 ) -> Result<(), MonitorError>
 where
     F: Fn() -> S + Send + Sync + 'static,
-    S: Into<PrometheusExtendedSnapshot> + Send + 'static,
+    S: IntoPrometheusRender,
 {
     validate_bind_auth_policy(config.bind, &config)?;
     let listener = TcpListener::bind(config.bind).await?;
@@ -1689,7 +1723,7 @@ pub async fn serve_prometheus_metrics<F, S>(
 ) -> Result<(), MonitorError>
 where
     F: Fn() -> S + Send + Sync + 'static,
-    S: Into<PrometheusExtendedSnapshot> + Send + 'static,
+    S: IntoPrometheusRender,
 {
     let config = PrometheusServerConfig {
         bind,
@@ -2192,6 +2226,45 @@ mod tests {
                 "Grafana dashboard missing {metric_name}"
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mon7_arc_snapshot_and_idle_connection_shutdown_drains_cleanly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let cancel = CancellationToken::new();
+        let snap = Arc::new(PrometheusMetricsSnapshot::default());
+        let state = Arc::clone(&snap);
+        let server_cancel = cancel.clone();
+        let server_handle = tokio::spawn(async move {
+            serve_prometheus_metrics_on_listener(
+                listener,
+                move || Arc::clone(&state),
+                server_cancel,
+            )
+            .await
+        });
+
+        // Hold an idle TCP connection open without sending an HTTP request.
+        let _idle_peer = TcpStream::connect(addr).await?;
+        // Also perform a live /metrics scrape using Arc<PrometheusMetricsSnapshot>.
+        let mut client = TcpStream::connect(addr).await?;
+        client
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .await?;
+        client.flush().await?;
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await?;
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(resp_str.starts_with("HTTP/1.1 200 OK"));
+
+        cancel.cancel();
+        let join_res = tokio::time::timeout(Duration::from_secs(2), server_handle)
+            .await
+            .expect("prometheus server must drain/abort idle connections promptly on cancel")?;
+        join_res?;
         Ok(())
     }
 }

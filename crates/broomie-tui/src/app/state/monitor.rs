@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::path::Path;
 
 use broomie_core::UiMode;
@@ -21,11 +22,17 @@ pub use broomie_core::ui_model::{
     ProcessViewMode, SortDirection, build_process_tree_sorted,
 };
 
-/// Slices the tail of a history buffer for the active [`MonitorTimeWindow`].
+/// Slices the tail of a [`VecDeque<u64>`] history buffer for the active [`MonitorTimeWindow`].
 #[must_use]
-pub fn windowed_history_u64(hist: &[u64], window: MonitorTimeWindow) -> &[u64] {
+pub fn windowed_history_u64(hist: &VecDeque<u64>, window: MonitorTimeWindow) -> (&[u64], &[u64]) {
     let take = window.sample_count().min(hist.len());
-    &hist[hist.len().saturating_sub(take)..]
+    let skip = hist.len().saturating_sub(take);
+    let (front, back) = hist.as_slices();
+    if skip >= front.len() {
+        (&[], &back[skip - front.len()..])
+    } else {
+        (&front[skip..], back)
+    }
 }
 
 /// Active subview within the unified 5-sub-tab TUI System Monitor.
@@ -75,11 +82,15 @@ impl MonitorSubView {
     }
 }
 
-pub(in crate::app) fn push_bounded(buf: &mut Vec<u64>, val: u64, cap: usize) {
-    if buf.len() >= cap {
-        buf.remove(0);
+pub(in crate::app) fn push_bounded(buf: &mut VecDeque<u64>, val: u64, cap: usize) {
+    if cap == 0 {
+        buf.clear();
+        return;
     }
-    buf.push(val);
+    while buf.len() >= cap {
+        buf.pop_front();
+    }
+    buf.push_back(val);
 }
 
 impl AppState {

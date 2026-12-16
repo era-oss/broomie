@@ -146,7 +146,22 @@ impl StorageDb {
     /// and quarantined `quarantine_entries` never auto-expire.
     /// Returns the total number of deleted rows across those tables.
     pub fn prune_retention_all(&self, cutoff: DateTime<Utc>) -> Result<usize, StorageError> {
-        self.with_writer_mut(|conn| retention::prune_retention_all_conn(conn, cutoff))
+        if self.is_read_only() {
+            return Err(StorageDb::read_only_write_err());
+        }
+        let now = Utc::now();
+        let cutoffs = retention::RetentionCutoffs::from_legacy_cutoff(now, cutoff);
+        let candidates = self.with_reader(|conn| {
+            retention::select_agent_usage_offset_candidates_before(
+                conn,
+                cutoffs.agent_usage_offset.timestamp_millis(),
+            )
+        })?;
+        let stale_paths = retention::filter_missing_agent_usage_offset_paths(candidates);
+        let report = self.with_writer_mut(|conn| {
+            retention::prune_with_cutoffs_and_stale_offsets_conn(conn, cutoffs, &stale_paths)
+        })?;
+        Ok(report.total_deleted)
     }
 
     /// Prunes expired rows according to `policy` relative to `Utc::now()` and performs bounded
@@ -164,7 +179,20 @@ impl StorageDb {
         now: DateTime<Utc>,
         policy: &RetentionPolicy,
     ) -> Result<RetentionPruneReport, StorageError> {
-        self.with_writer_mut(|conn| retention::prune_retention_with_policy_conn(conn, now, policy))
+        if self.is_read_only() {
+            return Err(StorageDb::read_only_write_err());
+        }
+        let cutoffs = retention::RetentionCutoffs::from_policy(now, policy);
+        let candidates = self.with_reader(|conn| {
+            retention::select_agent_usage_offset_candidates_before(
+                conn,
+                cutoffs.agent_usage_offset.timestamp_millis(),
+            )
+        })?;
+        let stale_paths = retention::filter_missing_agent_usage_offset_paths(candidates);
+        self.with_writer_mut(|conn| {
+            retention::prune_with_cutoffs_and_stale_offsets_conn(conn, cutoffs, &stale_paths)
+        })
     }
 
     /// Inserts an [`AuditRecord`] inside an atomic `IMMEDIATE` transaction, chaining its BLAKE3

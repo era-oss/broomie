@@ -339,6 +339,7 @@ impl GuiState {
                         .iter()
                         .any(|d| d.eq_ignore_ascii_case(&entry.domain));
                 }
+                self.bump_cleaner_data_version();
                 self.busy = false;
             }
             CoreEvent::AutoStartStatusReady(status) => {
@@ -425,7 +426,8 @@ impl GuiState {
                 self.disk_tree_version = self.disk_tree_version.wrapping_add(1);
                 self.treemap_cache.invalidate();
                 self.space_lens_cache.invalidate();
-                self.push_disk_session_cache(tree.clone(), None);
+                let tree = Arc::new(tree);
+                self.push_disk_session_cache(Arc::clone(&tree), None);
                 self.disk_tree = Some(tree);
                 self.pending_volume_reconcile_after_root_scan = true;
                 self.mark_section_loaded(GuiSection::Disk);
@@ -445,7 +447,21 @@ impl GuiState {
                         .is_some_and(|p| p != &target_root);
                 if is_drill_extras {
                     self.disk_expecting_drill_extras = false;
-                    if let Some(existing) = self.disk_tree_extras.as_mut() {
+                    if let Some(existing_arc) = self.disk_tree_extras.as_mut() {
+                        // Drop duplicate cache Arc ref temporarily when shared so `Arc::make_mut`
+                        // can mutate in place without deep-cloning `DiskTreeScanExtras`.
+                        if let Some(entry) = self
+                            .disk_session_cache
+                            .iter_mut()
+                            .find(|e| e.root == target_root)
+                            && entry
+                                .extras
+                                .as_ref()
+                                .is_some_and(|ce| Arc::ptr_eq(ce, existing_arc))
+                        {
+                            entry.extras = None;
+                        }
+                        let existing = Arc::make_mut(existing_arc);
                         for (path, flags) in extras.provenance_by_path {
                             *existing.provenance_by_path.entry(path).or_default() |= flags;
                         }
@@ -472,7 +488,7 @@ impl GuiState {
                             .iter_mut()
                             .find(|e| e.root == target_root)
                         {
-                            entry.extras = Some(existing.as_ref().clone());
+                            entry.extras = Some(Arc::clone(existing_arc));
                         }
                     } else {
                         extras.precompacted_allocated_flat.clear();
@@ -481,20 +497,29 @@ impl GuiState {
                         extras.precompacted_apparent_extensions.clear();
                         extras.precompacted_age_matrix.clear();
                         extras.precompacted_mime_histogram.clear();
-                        self.disk_tree_extras = Some(Box::new(extras));
+                        let extras = Arc::new(extras);
+                        if let Some(entry) = self
+                            .disk_session_cache
+                            .iter_mut()
+                            .find(|e| e.root == target_root)
+                        {
+                            entry.extras = Some(Arc::clone(&extras));
+                        }
+                        self.disk_tree_extras = Some(extras);
                     }
                     self.disk_tree_version = self.disk_tree_version.wrapping_add(1);
                     self.treemap_cache.invalidate();
                     self.space_lens_cache.invalidate();
                 } else {
+                    let extras = Arc::new(extras);
                     if let Some(entry) = self
                         .disk_session_cache
                         .iter_mut()
                         .find(|e| e.root == target_root)
                     {
-                        entry.extras = Some(extras.clone());
+                        entry.extras = Some(Arc::clone(&extras));
                     }
-                    self.disk_tree_extras = Some(Box::new(extras));
+                    self.disk_tree_extras = Some(extras);
                     self.disk_tree_version = self.disk_tree_version.wrapping_add(1);
                     self.treemap_cache.invalidate();
                     self.space_lens_cache.invalidate();
@@ -544,12 +569,15 @@ impl GuiState {
             CoreEvent::MediaThumbnailReady { path, png_bytes } => {
                 self.media_thumbnails_requested.remove(&path);
                 if !png_bytes.is_empty() {
+                    self.media_thumbnails_failed.remove(&path);
                     self.record_media_thumbnail_lru(&path);
                     #[cfg(feature = "rune-ui")]
                     if !self.widgets.media_thumbnail_pixels.contains_key(&path) {
                         self.widgets.sync_media_thumbnail_pixels(&path, &png_bytes);
                     }
                     self.media_thumbnail_cache.insert(path, png_bytes);
+                } else if !self.has_media_thumbnail(&path) {
+                    self.media_thumbnails_failed.insert(path);
                 }
             }
             CoreEvent::WslVhdxCompacted(report) => {
@@ -1415,6 +1443,7 @@ impl GuiState {
                 self.media_duplicates = Some(report);
                 self.reset_list_page(GuiListKind::DiskMediaDupes);
                 self.media_thumbnails_requested.clear();
+                self.media_thumbnails_failed.clear();
                 // Perceptual Media Dupes 2.0 invariant: NEVER auto-select similars on scan.
                 self.prune_media_selection();
                 self.busy = false;
@@ -1458,6 +1487,7 @@ impl GuiState {
                 self.status_message =
                     tr_plural_fmt(lang, "gui_p.core.sentinel_events", events.len(), &[]);
                 self.sentinel_events = events;
+                self.reset_list_page(GuiListKind::RadarSentinelEvents);
                 self.busy = false;
             }
             CoreEvent::SentinelStatusReady(status) => {

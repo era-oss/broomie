@@ -488,3 +488,5 @@ cli.unit.clusters	{count} クラスタ	{count} クラスタ
 cli.policy.diff_header	ポリシー差分 [{scope}]（{path}）: {count} 件の有効な変更	ポリシー差分 [{scope}]（{path}）: {count} 件の有効な変更
 cli.fleet.proposals_header	フリートクリーンアップ提案: {reachable}/{total} ホストから {count} 件の提案	フリートクリーンアップ提案: {reachable}/{total} ホストから {count} 件の提案
 cli.fleet.import_header	フリートインベントリインポート: {count} 台のホストをインポートしました（合計={total}）-> {path}	フリートインベントリインポート: {count} 台のホストをインポートしました（合計={total}）-> {path}
+tui_p.selected_filtered_agent_storage	絞り込んだエージェントデータ {count} 件を選択しました。	絞り込んだエージェントデータ {count} 件を選択しました。
+tui_p.deselected_filtered_agent_storage	絞り込んだエージェントデータ {count} 件の選択を解除しました。	絞り込んだエージェントデータ {count} 件の選択を解除しました。

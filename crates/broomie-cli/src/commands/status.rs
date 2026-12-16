@@ -760,7 +760,7 @@ pub(crate) async fn run_status_prometheus_on_listener(
     backend: &Arc<dyn CoreBackend>,
     cancel: CancellationToken,
 ) -> miette::Result<()> {
-    let initial = sample_prometheus_snapshot_from_backend(backend, &cancel).await;
+    let initial = Arc::new(sample_prometheus_snapshot_from_backend(backend, &cancel).await);
     let state = Arc::new(std::sync::RwLock::new(initial));
     let state_reader = Arc::clone(&state);
 
@@ -777,8 +777,9 @@ pub(crate) async fn run_status_prometheus_on_listener(
             if refresh_cancel.is_cancelled() {
                 break;
             }
-            let snap =
-                sample_prometheus_snapshot_from_backend(&refresh_backend, &refresh_cancel).await;
+            let snap = Arc::new(
+                sample_prometheus_snapshot_from_backend(&refresh_backend, &refresh_cancel).await,
+            );
             if let Ok(mut guard) = refresh_state.write() {
                 *guard = snap;
             }
@@ -787,7 +788,12 @@ pub(crate) async fn run_status_prometheus_on_listener(
 
     let serve_res = serve_prometheus_metrics_on_listener(
         listener,
-        move || state_reader.read().map(|g| g.clone()).unwrap_or_default(),
+        move || {
+            state_reader
+                .read()
+                .map(|g| Arc::clone(&*g))
+                .unwrap_or_default()
+        },
         cancel.clone(),
     )
     .await

@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use broomie_core::analyzer::{
@@ -321,8 +321,18 @@ fn paginated_output_schema(
     object_output_schema(Value::Object(extra_props), &required)
 }
 
+/// Returns the cached slice of 60 strictly read-only canonical MCP tool descriptors.
+pub(crate) fn cached_tools() -> &'static [ToolDefinition] {
+    static TOOLS_CACHE: OnceLock<Vec<ToolDefinition>> = OnceLock::new();
+    TOOLS_CACHE.get_or_init(build_tools)
+}
+
 /// Returns the 60 strictly read-only canonical MCP tool descriptors for `tools/list`.
 pub fn list_tools() -> Vec<ToolDefinition> {
+    cached_tools().to_vec()
+}
+
+fn build_tools() -> Vec<ToolDefinition> {
     vec![
         ro_tool(
             TOOL_SYSTEM_HEALTH,
@@ -5682,7 +5692,13 @@ async fn handle_agent_flight_sessions(
     )?
     .unwrap_or(DEFAULT_FLIGHT_SESSIONS_LIMIT);
     let offset = parse_non_negative_usize(args.offset, "offset", TOOL_AGENT_FLIGHT_SESSIONS)?;
-    let fetch_limit = (MAX_FLIGHT_SESSIONS_LIMIT as usize).min(offset.saturating_add(limit));
+    if offset >= MAX_FLIGHT_SESSIONS_LIMIT as usize {
+        return Err(McpError::InvalidParams(format!(
+            "Invalid arguments for {TOOL_AGENT_FLIGHT_SESSIONS}: 'offset' must be less than {MAX_FLIGHT_SESSIONS_LIMIT}"
+        )));
+    }
+    let fetch_limit =
+        (MAX_FLIGHT_SESSIONS_LIMIT as usize).min(offset.saturating_add(limit).saturating_add(1));
 
     let events = run_command(
         backend,
@@ -5838,7 +5854,7 @@ async fn handle_list_audit_logs(
     )?
     .unwrap_or(DEFAULT_AUDIT_LOGS_LIMIT);
     let offset = parse_non_negative_usize(args.offset, "offset", TOOL_LIST_AUDIT_LOGS)?;
-    let fetch_limit = (MAX_PAGINATION_LIMIT as usize).min(offset.saturating_add(limit));
+    let fetch_limit = offset.saturating_add(limit).saturating_add(1);
 
     let events = run_command(
         backend,

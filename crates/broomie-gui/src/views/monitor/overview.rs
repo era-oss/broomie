@@ -150,7 +150,10 @@ pub(super) fn render_summary_strip<S: GuiHost>(
                     res.load_avg[2]
                 ))
                 .font(theme.ty_mono_num)
-                .color(k.c.text_muted),
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
             ),
         theme,
         k.radius.md,
@@ -159,7 +162,7 @@ pub(super) fn render_summary_strip<S: GuiHost>(
     let mut ram_inner = col()
         .key("monitor-ram")
         .grow(1.0)
-        .min_w(210.0)
+        .min_w(235.0)
         .padding(12.0)
         .gap(6.0)
         .child(render_status_progress(
@@ -281,7 +284,10 @@ pub(super) fn render_summary_strip<S: GuiHost>(
                     k.c.warning.fg
                 } else {
                     k.c.text_base
-                }),
+                })
+                .wrap()
+                .w_full()
+                .min_w(0.0),
         );
     if disk_io_high {
         disk_kpi_col = disk_kpi_col.child(
@@ -389,7 +395,10 @@ pub(super) fn render_summary_strip<S: GuiHost>(
                 k.c.danger.fg
             } else {
                 k.c.text_base
-            }),
+            })
+            .wrap()
+            .w_full()
+            .min_w(0.0),
         );
     if hw_warn {
         hw_kpi_col = hw_kpi_col.child(

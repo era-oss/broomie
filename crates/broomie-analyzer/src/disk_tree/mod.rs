@@ -23,8 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::AnalyzerError;
 use crate::space_lens::{
-    AgeMatrixCell, DiskSizeBasis, ExtensionBreakdownEntry, FlatFileEntry, MimeHistogramEntry,
-    build_age_matrix_and_mime_histogram, build_flat_file_index,
+    AgeMatrixCell, ExtensionBreakdownEntry, FlatFileEntry, MimeHistogramEntry,
 };
 
 /// Throttled progress update emitted during long disk tree scans.
@@ -228,18 +227,13 @@ pub struct DiskTreeScanExtras {
 impl DiskTreeScanExtras {
     /// Populates all `precompacted_*` Space Lens 3.0 indices from the full uncompacted `tree`.
     pub fn populate_precompacted_indices(&mut self, tree: &DiskTreeNode, top_n: usize) {
-        let (alloc_flat, extensions) = build_flat_file_index(tree, DiskSizeBasis::Allocated, top_n);
-        let (apparent_flat, apparent_extensions) =
-            build_flat_file_index(tree, DiskSizeBasis::Apparent, top_n);
-        let (age_matrix, mime_histogram) =
-            build_age_matrix_and_mime_histogram(tree, DiskSizeBasis::Allocated);
-
-        self.precompacted_allocated_flat = alloc_flat;
-        self.precompacted_apparent_flat = apparent_flat;
-        self.precompacted_extensions = extensions;
-        self.precompacted_apparent_extensions = apparent_extensions;
-        self.precompacted_age_matrix = age_matrix;
-        self.precompacted_mime_histogram = mime_histogram;
+        let indices = crate::space_lens::build_precompacted_indices(tree, top_n);
+        self.precompacted_allocated_flat = indices.allocated_flat;
+        self.precompacted_apparent_flat = indices.apparent_flat;
+        self.precompacted_extensions = indices.allocated_extensions;
+        self.precompacted_apparent_extensions = indices.apparent_extensions;
+        self.precompacted_age_matrix = indices.age_matrix;
+        self.precompacted_mime_histogram = indices.mime_histogram;
         let _ = crate::space_lens::estimate_worktree_reflink_overlay(tree, self);
     }
 

@@ -10,18 +10,15 @@
 //!   `Permanent`/`Shred`, `skeleton_table_rows` shimmer while scanning, `render_post_clean_impact_card`
 //!   after live cleans, and CleanupPlan JSON export + SHA-256 verification.
 
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use broomie_core::analyzer::{PermissionCategory, SecretFindingKind, SecretSeverity};
 use broomie_core::cleaners::privacy::MetadataFormat;
 use broomie_core::cleaners::{CleanMethod, CleanerCategory};
-use broomie_core::platform::StandardPaths;
 use broomie_core::script_emit::ScriptFormat;
 use broomie_core::{
-    BroomieConfig, CleanItemOutcome, CleanupPlan, DeletionMode, ExplainerKind, Language,
-    ScanProfile, explain_entity, verify_cleanup_plan,
+    CleanItemOutcome, CleanupPlan, DeletionMode, ExplainerKind, Language, ScanProfile,
+    verify_cleanup_plan,
 };
 use broomie_i18n::{tr, tr_args, tr_fmt, tr_plural_fmt};
 use rune::{Color, Cx, El, Icon, Tx, col, el, row, spacer, text};
@@ -59,35 +56,6 @@ use crate::views::pagination_bar_with_page_size;
 use crate::widgets::GuiHost;
 
 const CLEANER_PAGE_SIZE: usize = 25;
-
-static CLEANER_EXPLAINER_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-
-fn cached_cleaner_summary(cleaner_id: &str, label: &str, config: &BroomieConfig) -> String {
-    let cache = CLEANER_EXPLAINER_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock()
-        && let Some(hit) = guard.get(cleaner_id)
-    {
-        return hit.clone();
-    }
-    let paths = StandardPaths::resolve()
-        .unwrap_or_else(|_| StandardPaths::for_home(std::path::PathBuf::from("/tmp")));
-    let exp = explain_entity(
-        ExplainerKind::Cleaner,
-        cleaner_id,
-        Some(label),
-        false,
-        config,
-        &paths,
-    );
-    let summary = exp.summary;
-    if let Ok(mut guard) = cache.lock() {
-        if guard.len() >= 256 {
-            guard.clear();
-        }
-        guard.insert(cleaner_id.to_string(), summary.clone());
-    }
-    summary
-}
 
 /// Wrap-safe Design System 2.0 empty state delegating directly to [`unified_empty_state`].
 #[allow(clippy::too_many_arguments)]
@@ -234,7 +202,7 @@ pub fn render<S: GuiHost>(
     let user_cache_count = state.cleaner_user_cache_count();
     let domain_count = state.browser_domains.len();
     let cloud_count = {
-        let items_n = state.cloud_clean_items().len();
+        let items_n = state.cloud_clean_items_len();
         if items_n > 0 {
             items_n
         } else {
@@ -1099,8 +1067,7 @@ fn render_cleaner_items_card<S: GuiHost>(
             )
         };
 
-        let explainer_caption =
-            cached_cleaner_summary(&item.cleaner_id, &item.label, &state.config);
+        let explainer_caption = state.cleaner_explainer_summary(&item.cleaner_id, &item.label);
         let item_cid = item.cleaner_id.clone();
         let item_lbl = item.label.clone();
 

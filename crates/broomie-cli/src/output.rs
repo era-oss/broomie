@@ -104,6 +104,27 @@ where
     os_fallback
 }
 
+/// Returns `true` when `cli_lang` and high-priority env vars (`BROOMIE_LANG`, `LC_ALL`)
+/// do not already determine the CLI language, so `config_lang` from disk would be consulted.
+#[must_use]
+pub fn cli_lang_needs_config(cli_lang: Option<Language>) -> bool {
+    if cli_lang.is_some() {
+        return false;
+    }
+    if let Ok(raw) = std::env::var("BROOMIE_LANG")
+        && (is_c_or_posix_locale(&raw) || Language::from_code(&raw).is_some())
+    {
+        return false;
+    }
+    if let Ok(raw) = std::env::var("LC_ALL")
+        && !raw.trim().is_empty()
+        && (is_c_or_posix_locale(&raw) || Language::from_code(&raw).is_some())
+    {
+        return false;
+    }
+    true
+}
+
 /// Resolves the effective CLI output language using the process environment and OS locale.
 #[must_use]
 pub fn resolve_cli_language(cli_lang: Option<Language>, config_lang: Option<Language>) -> Language {
@@ -357,7 +378,7 @@ pub fn truncate(s: &str, max_width: usize) -> String {
         return "…".to_string();
     }
     let budget = max_width - 1;
-    let mut out = String::new();
+    let mut out = String::with_capacity(s.len().min(max_width * 4));
     let mut used = 0usize;
     for ch in s.chars() {
         let w = ch.width().unwrap_or(0);
@@ -373,13 +394,37 @@ pub fn truncate(s: &str, max_width: usize) -> String {
 
 /// Truncates `s` to `width` display columns and pads with trailing spaces to exactly `width` columns.
 pub fn pad_display(s: &str, width: usize) -> String {
-    let trimmed = truncate(s, width);
-    let w = trimmed.width();
-    if w >= width {
-        trimmed
-    } else {
-        format!("{trimmed}{}", " ".repeat(width - w))
+    if width == 0 {
+        return String::new();
     }
+    let full_w = s.width();
+    if full_w <= width {
+        let pad = width - full_w;
+        let mut out = String::with_capacity(s.len() + pad);
+        out.push_str(s);
+        out.extend(std::iter::repeat_n(' ', pad));
+        return out;
+    }
+    if width == 1 {
+        return "…".to_string();
+    }
+    let budget = width - 1;
+    let mut out = String::with_capacity(width.saturating_mul(2));
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let w = ch.width().unwrap_or(0);
+        if used + w > budget {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    used += 1;
+    if used < width {
+        out.extend(std::iter::repeat_n(' ', width - used));
+    }
+    out
 }
 
 #[cfg(test)]

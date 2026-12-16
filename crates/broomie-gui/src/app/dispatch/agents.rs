@@ -396,25 +396,6 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
             }
         }
         GuiAction::SetAgentsSubView(sv) => match sv {
-            AgentsSubView::UsageCost if s.gui.agent_usage.is_none() => {
-                let _ = s.try_spawn_scan_cmd(
-                    TaskSlot::Agents,
-                    CoreCommand::ScanAgentUsage {
-                        persist_offsets: false,
-                    },
-                    false,
-                );
-            }
-            AgentsSubView::McpSecurity if s.gui.mcp_security.is_none() => {
-                let _ = s.try_spawn_scan_cmd(
-                    TaskSlot::Agents,
-                    CoreCommand::AuditMcpSecurity {
-                        probe_live_schemas: s.gui.mcp_probe_live,
-                        project_roots: Vec::new(),
-                    },
-                    false,
-                );
-            }
             AgentsSubView::FlightRecorder
                 if s.gui.flight_sessions.is_empty() || s.gui.mcp_firewall.is_none() =>
             {

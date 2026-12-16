@@ -1979,6 +1979,227 @@ pub fn extract_binary_from_archive_bytes(
     Ok(archive_bytes.to_vec())
 }
 
+/// Validates and streams `expected_bin_name` directly from an on-disk release archive
+/// (`.tar.gz`, `.tgz`, `.tar.xz`, `.txz`, `.tar`, `.zip`) or raw binary file into `dest_path`
+/// without loading the archive or extracted binary into RAM.
+pub(crate) fn extract_binary_from_archive_file_to_path(
+    archive_path: &Path,
+    asset_name: &str,
+    expected_bin_name: &str,
+    dest_path: &Path,
+) -> Result<(), BroomieError> {
+    let meta = std::fs::symlink_metadata(archive_path)?;
+    if !meta.file_type().is_file() || meta.len() == 0 {
+        return Err(BroomieError::Other(
+            "downloaded update payload is empty".to_string(),
+        ));
+    }
+
+    let lower = asset_name.trim().to_ascii_lowercase();
+    if lower.ends_with(".tar.zst") {
+        return Err(BroomieError::Other(format!(
+            "unsupported archive format for `{asset_name}`"
+        )));
+    }
+    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        let file = std::io::BufReader::new(std::fs::File::open(archive_path)?);
+        let decoder = flate2::read::MultiGzDecoder::new(file);
+        return extract_tar_binary_to_path(decoder, asset_name, expected_bin_name, dest_path);
+    }
+    if lower.ends_with(".tar.xz") || lower.ends_with(".txz") {
+        let file = std::io::BufReader::new(std::fs::File::open(archive_path)?);
+        let decoder = lzma_rust2::XzReader::new(file, true);
+        return extract_tar_binary_to_path(decoder, asset_name, expected_bin_name, dest_path);
+    }
+    if lower.ends_with(".tar") {
+        let file = std::io::BufReader::new(std::fs::File::open(archive_path)?);
+        return extract_tar_binary_to_path(file, asset_name, expected_bin_name, dest_path);
+    }
+    if lower.ends_with(".zip") {
+        let file = std::fs::File::open(archive_path)?;
+        return extract_zip_binary_reader_to_path(file, asset_name, expected_bin_name, dest_path);
+    }
+
+    let max_bytes = MAX_UPDATE_ARCHIVE_BYTES as u64;
+    if meta.len() > max_bytes {
+        return Err(BroomieError::Other(format!(
+            "extracted binary `{asset_name}` exceeds {MAX_UPDATE_ARCHIVE_BYTES} byte limit"
+        )));
+    }
+    let src = std::fs::File::open(archive_path)?;
+    copy_bounded_entry_to_path(src, asset_name, asset_name, dest_path)
+}
+
+fn copy_bounded_entry_to_path<R: Read>(
+    reader: R,
+    entry_label: &str,
+    asset_name: &str,
+    dest_path: &Path,
+) -> Result<(), BroomieError> {
+    let max_bytes = MAX_UPDATE_ARCHIVE_BYTES as u64;
+    let mut out = std::fs::File::create(dest_path)?;
+    let mut limited = reader.take(max_bytes + 1);
+    let copied = match std::io::copy(&mut limited, &mut out) {
+        Ok(n) => n,
+        Err(e) => {
+            drop(out);
+            drop(std::fs::remove_file(dest_path));
+            return Err(BroomieError::Other(format!(
+                "failed to extract `{entry_label}` from `{asset_name}`: {e}"
+            )));
+        }
+    };
+    if copied > max_bytes {
+        drop(out);
+        drop(std::fs::remove_file(dest_path));
+        return Err(BroomieError::Other(format!(
+            "extracted binary `{entry_label}` exceeds {MAX_UPDATE_ARCHIVE_BYTES} byte limit"
+        )));
+    }
+    if copied == 0 {
+        drop(out);
+        drop(std::fs::remove_file(dest_path));
+        return Err(BroomieError::Other(format!(
+            "extracted binary `{entry_label}` is empty"
+        )));
+    }
+    out.flush()?;
+    Ok(())
+}
+
+fn extract_tar_binary_to_path<R: Read>(
+    reader: R,
+    asset_name: &str,
+    expected_bin_name: &str,
+    dest_path: &Path,
+) -> Result<(), BroomieError> {
+    let max_bytes = MAX_UPDATE_ARCHIVE_BYTES as u64;
+    let limited = reader.take(max_bytes + 1);
+    let mut archive = tar::Archive::new(limited);
+    let mut extracted = false;
+
+    let scan_res: Result<(), BroomieError> = (|| {
+        let entries = archive.entries().map_err(|e| {
+            BroomieError::Other(format!("failed to read tar archive `{asset_name}`: {e}"))
+        })?;
+        for entry_res in entries {
+            let entry = entry_res.map_err(|e| {
+                BroomieError::Other(format!(
+                    "failed to read tar entry in `{asset_name}` (or archive exceeded {MAX_UPDATE_ARCHIVE_BYTES} byte limit): {e}"
+                ))
+            })?;
+            let path_str = entry
+                .path()
+                .map_err(|e| {
+                    BroomieError::Other(format!(
+                        "invalid path in update archive `{asset_name}`: {e}"
+                    ))
+                })?
+                .to_string_lossy()
+                .into_owned();
+            if has_unsafe_archive_path(&path_str) {
+                return Err(BroomieError::Other(format!(
+                    "refusing update archive with unsafe path entry `{path_str}`"
+                )));
+            }
+            let entry_type = entry.header().entry_type();
+            if entry_type.is_symlink() || entry_type.is_hard_link() {
+                return Err(BroomieError::Other(format!(
+                    "refusing update archive containing link entry `{path_str}`"
+                )));
+            }
+            if !extracted
+                && entry_type.is_file()
+                && entry_matches_binary_name(&path_str, expected_bin_name)
+            {
+                copy_bounded_entry_to_path(entry, &path_str, asset_name, dest_path)?;
+                extracted = true;
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = scan_res {
+        drop(std::fs::remove_file(dest_path));
+        return Err(err);
+    }
+
+    if archive.into_inner().limit() == 0 {
+        drop(std::fs::remove_file(dest_path));
+        return Err(BroomieError::Other(format!(
+            "decompressed update archive `{asset_name}` exceeds {MAX_UPDATE_ARCHIVE_BYTES} byte limit"
+        )));
+    }
+
+    if !extracted {
+        return Err(BroomieError::NotFound(format!(
+            "binary `{expected_bin_name}` not found in archive `{asset_name}`"
+        )));
+    }
+    Ok(())
+}
+
+fn extract_zip_binary_reader_to_path<R: Read + std::io::Seek>(
+    reader: R,
+    asset_name: &str,
+    expected_bin_name: &str,
+    dest_path: &Path,
+) -> Result<(), BroomieError> {
+    let mut archive = zip::ZipArchive::new(reader).map_err(|e| {
+        BroomieError::Other(format!("failed to open zip archive `{asset_name}`: {e}"))
+    })?;
+    let max_bytes = MAX_UPDATE_ARCHIVE_BYTES as u64;
+    let mut matched_index: Option<usize> = None;
+
+    for idx in 0..archive.len() {
+        let file = archive.by_index(idx).map_err(|e| {
+            BroomieError::Other(format!("failed to read zip entry in `{asset_name}`: {e}"))
+        })?;
+        let name = file
+            .name()
+            .map_err(|e| {
+                BroomieError::Other(format!("invalid zip entry name in `{asset_name}`: {e}"))
+            })?
+            .into_owned();
+        if has_unsafe_archive_path(&name) {
+            return Err(BroomieError::Other(format!(
+                "refusing zip archive with unsafe path entry `{name}`"
+            )));
+        }
+        if file.is_symlink() {
+            return Err(BroomieError::Other(format!(
+                "refusing zip archive containing symlink entry `{name}`"
+            )));
+        }
+        if matched_index.is_none()
+            && file.is_file()
+            && entry_matches_binary_name(&name, expected_bin_name)
+        {
+            matched_index = Some(idx);
+        }
+    }
+
+    let target_idx = matched_index.ok_or_else(|| {
+        BroomieError::NotFound(format!(
+            "binary `{expected_bin_name}` not found in archive `{asset_name}`"
+        ))
+    })?;
+
+    let file = archive.by_index(target_idx).map_err(|e| {
+        BroomieError::Other(format!("failed to read zip entry in `{asset_name}`: {e}"))
+    })?;
+    let target_name = file
+        .name()
+        .map_err(|e| BroomieError::Other(format!("invalid zip entry name in `{asset_name}`: {e}")))?
+        .into_owned();
+    if file.size() > max_bytes {
+        return Err(BroomieError::Other(format!(
+            "extracted binary `{target_name}` exceeds {MAX_UPDATE_ARCHIVE_BYTES} byte limit"
+        )));
+    }
+    copy_bounded_entry_to_path(file, &target_name, asset_name, dest_path)
+}
+
 fn extract_tar_binary<R: Read>(
     reader: R,
     asset_name: &str,
@@ -2433,9 +2654,10 @@ pub fn apply_github_release_update_for_package(
         let expected_bin = package.binary_name();
         let binary_bytes =
             extract_binary_from_archive_bytes(&archive_bytes, asset_name, expected_bin)?;
+        drop(archive_bytes);
         let (staged_bytes, macos_signing_outcome, tcc_regrant_hint) =
             crate::update_install::prepare_standalone_binary_for_swap(
-                &binary_bytes,
+                binary_bytes,
                 current_exe,
                 expected_bin,
             )?;
@@ -2898,6 +3120,76 @@ BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD *dist/broomie-x
                 "expected URL rejection for {bad}"
             );
         }
+    }
+
+    #[test]
+    fn core14_streaming_archive_extraction_to_path_handles_tar_gz_zip_and_raw() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // 1. Streaming .tar.gz extraction.
+        let tar_gz_path = tmp.path().join("broomie.tar.gz");
+        {
+            let file = std::fs::File::create(&tar_gz_path).expect("create tar.gz");
+            let gz = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+            let mut builder = tar::Builder::new(gz);
+            let payload = b"STREAMED_ELF_BINARY_V1";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "broomie-v2/broomie", &payload[..])
+                .expect("append tar entry");
+            builder
+                .into_inner()
+                .expect("finish tar")
+                .finish()
+                .expect("finish gz");
+        }
+        let dest_tar = tmp.path().join("out_tar");
+        extract_binary_from_archive_file_to_path(
+            &tar_gz_path,
+            "broomie.tar.gz",
+            "broomie",
+            &dest_tar,
+        )
+        .expect("stream extract tar.gz");
+        assert_eq!(
+            std::fs::read(&dest_tar).expect("read tar out"),
+            b"STREAMED_ELF_BINARY_V1"
+        );
+
+        // 2. Streaming .zip extraction.
+        let zip_path = tmp.path().join("broomie.zip");
+        {
+            let file = std::fs::File::create(&zip_path).expect("create zip");
+            let mut writer = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            writer
+                .start_file("pkg/broomie.exe", opts)
+                .expect("start zip");
+            writer.write_all(b"STREAMED_ZIP_PE_V2").expect("write zip");
+            writer.finish().expect("finish zip");
+        }
+        let dest_zip = tmp.path().join("out_zip");
+        extract_binary_from_archive_file_to_path(&zip_path, "broomie.zip", "broomie", &dest_zip)
+            .expect("stream extract zip");
+        assert_eq!(
+            std::fs::read(&dest_zip).expect("read zip out"),
+            b"STREAMED_ZIP_PE_V2"
+        );
+
+        // 3. Raw binary file streaming copy.
+        let raw_path = tmp.path().join("broomie");
+        std::fs::write(&raw_path, b"STREAMED_RAW_V3").expect("write raw");
+        let dest_raw = tmp.path().join("out_raw");
+        extract_binary_from_archive_file_to_path(&raw_path, "broomie", "broomie", &dest_raw)
+            .expect("stream extract raw");
+        assert_eq!(
+            std::fs::read(&dest_raw).expect("read raw out"),
+            b"STREAMED_RAW_V3"
+        );
     }
 
     #[test]

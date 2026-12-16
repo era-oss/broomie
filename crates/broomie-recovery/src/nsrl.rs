@@ -139,26 +139,29 @@ impl NsrlBloomFilter {
         out
     }
 
-    /// Deserializes and validates a `BNSRLB01` Bloom filter byte buffer.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, RecoveryError> {
-        if bytes.len() < NSRL_BLOOM_HEADER_LEN {
+    /// Validates a 32-byte `BNSRLB01` header and returns
+    /// `(bit_count, num_hashes, entry_count, expected_bit_bytes)`.
+    fn parse_header(header: &[u8]) -> Result<(u64, u32, u64, usize), RecoveryError> {
+        if header.len() < NSRL_BLOOM_HEADER_LEN {
             return Err(RecoveryError::InvalidFormat(format!(
                 "NSRL Bloom filter truncated ({} < {NSRL_BLOOM_HEADER_LEN} bytes)",
-                bytes.len()
+                header.len()
             )));
         }
-        if &bytes[0..8] != NSRL_BLOOM_MAGIC {
+        if &header[0..8] != NSRL_BLOOM_MAGIC {
             return Err(RecoveryError::InvalidFormat(
                 "invalid NSRL Bloom filter magic (expected BNSRLB01)".to_string(),
             ));
         }
 
         let bit_count = u64::from_le_bytes([
-            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+            header[8], header[9], header[10], header[11], header[12], header[13], header[14],
+            header[15],
         ]);
-        let num_hashes = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let num_hashes = u32::from_le_bytes([header[16], header[17], header[18], header[19]]);
         let entry_count = u64::from_le_bytes([
-            bytes[20], bytes[21], bytes[22], bytes[23], bytes[24], bytes[25], bytes[26], bytes[27],
+            header[20], header[21], header[22], header[23], header[24], header[25], header[26],
+            header[27],
         ]);
 
         if bit_count == 0 || bit_count > MAX_BLOOM_BITS {
@@ -175,6 +178,12 @@ impl NsrlBloomFilter {
         let expected_bit_bytes = usize::try_from(bit_count.div_ceil(8)).map_err(|_| {
             RecoveryError::InvalidFormat("NSRL Bloom bit array size overflows usize".into())
         })?;
+        Ok((bit_count, num_hashes, entry_count, expected_bit_bytes))
+    }
+
+    /// Deserializes and validates a `BNSRLB01` Bloom filter byte buffer.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, RecoveryError> {
+        let (bit_count, num_hashes, entry_count, expected_bit_bytes) = Self::parse_header(bytes)?;
         let expected_total = NSRL_BLOOM_HEADER_LEN
             .checked_add(expected_bit_bytes)
             .ok_or_else(|| {
@@ -213,9 +222,58 @@ impl NsrlBloomFilter {
             )));
         }
         let mut file = File::open(path)?;
-        let mut buf = Vec::with_capacity(meta.len() as usize);
-        file.read_to_end(&mut buf)?;
-        Self::from_bytes(&buf)
+        let mut header = [0u8; NSRL_BLOOM_HEADER_LEN];
+        let mut hdr_read = 0usize;
+        while hdr_read < NSRL_BLOOM_HEADER_LEN {
+            match file.read(&mut header[hdr_read..]) {
+                Ok(0) => {
+                    return Err(RecoveryError::InvalidFormat(format!(
+                        "NSRL Bloom filter truncated ({hdr_read} < {NSRL_BLOOM_HEADER_LEN} bytes)"
+                    )));
+                }
+                Ok(n) => hdr_read += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(RecoveryError::Io(e)),
+            }
+        }
+
+        let (bit_count, num_hashes, entry_count, expected_bit_bytes) = Self::parse_header(&header)?;
+        let expected_total = NSRL_BLOOM_HEADER_LEN
+            .checked_add(expected_bit_bytes)
+            .ok_or_else(|| {
+                RecoveryError::InvalidFormat("NSRL Bloom total size overflows usize".into())
+            })?;
+
+        let mut bits = vec![0u8; expected_bit_bytes];
+        if let Err(e) = file.read_exact(&mut bits) {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                return Err(RecoveryError::InvalidFormat(format!(
+                    "NSRL Bloom length mismatch: file truncated before expected {expected_total} bytes"
+                )));
+            }
+            return Err(RecoveryError::Io(e));
+        }
+
+        let mut trailing = [0u8; 1];
+        loop {
+            match file.read(&mut trailing) {
+                Ok(0) => break,
+                Ok(_) => {
+                    return Err(RecoveryError::InvalidFormat(format!(
+                        "NSRL Bloom length mismatch: file exceeds expected {expected_total} bytes"
+                    )));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(RecoveryError::Io(e)),
+            }
+        }
+
+        Ok(Self {
+            bit_count,
+            num_hashes,
+            entry_count,
+            bits,
+        })
     }
 }
 
@@ -361,4 +419,64 @@ pub fn filter_known_good_candidates(
         skipped_oversize,
     };
     (retained, report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn eng10_load_from_path_validates_header_and_eof() -> Result<(), RecoveryError> {
+        let tmp = tempfile::tempdir()?;
+        let mut filter = NsrlBloomFilter::new_for_capacity(64, 0.001);
+        let digest = sha256_bytes(b"known-good-system-binary");
+        filter.insert_sha256_bytes(&digest);
+        let bytes = filter.to_bytes();
+
+        let valid_path = tmp.path().join("valid.bloom");
+        std::fs::write(&valid_path, &bytes)?;
+        let loaded = NsrlBloomFilter::load_from_path(&valid_path)?;
+        assert_eq!(loaded, filter);
+        assert!(loaded.contains_sha256_bytes(&digest));
+
+        // 1. Truncated header (< 32 bytes).
+        let short_hdr_path = tmp.path().join("short_hdr.bloom");
+        std::fs::write(&short_hdr_path, &bytes[..16])?;
+        assert!(matches!(
+            NsrlBloomFilter::load_from_path(&short_hdr_path),
+            Err(RecoveryError::InvalidFormat(_))
+        ));
+
+        // 2. Bad magic.
+        let mut bad_magic = bytes.clone();
+        bad_magic[0..8].copy_from_slice(b"BADMAGIC");
+        let bad_magic_path = tmp.path().join("bad_magic.bloom");
+        std::fs::write(&bad_magic_path, &bad_magic)?;
+        assert!(matches!(
+            NsrlBloomFilter::load_from_path(&bad_magic_path),
+            Err(RecoveryError::InvalidFormat(_))
+        ));
+
+        // 3. Truncated bit array.
+        let trunc_bits_path = tmp.path().join("trunc_bits.bloom");
+        std::fs::write(&trunc_bits_path, &bytes[..bytes.len() - 1])?;
+        assert!(matches!(
+            NsrlBloomFilter::load_from_path(&trunc_bits_path),
+            Err(RecoveryError::InvalidFormat(_))
+        ));
+
+        // 4. Trailing extra bytes past expected total.
+        let trailing_path = tmp.path().join("trailing.bloom");
+        let mut f = std::fs::File::create(&trailing_path)?;
+        f.write_all(&bytes)?;
+        f.write_all(&[0xAA])?;
+        drop(f);
+        assert!(matches!(
+            NsrlBloomFilter::load_from_path(&trailing_path),
+            Err(RecoveryError::InvalidFormat(_))
+        ));
+
+        Ok(())
+    }
 }

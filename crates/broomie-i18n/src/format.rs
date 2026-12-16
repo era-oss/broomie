@@ -72,19 +72,60 @@ const fn decimal_separator(lang: Language) -> char {
     }
 }
 
-fn group_integer_digits(digits: &str, sep: char) -> String {
+fn push_grouped_digits(out: &mut String, digits: &str, sep: char) {
     if digits.len() <= 3 {
-        return digits.to_string();
+        out.push_str(digits);
+        return;
     }
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    let rem = digits.len() % 3;
-    for (idx, ch) in digits.chars().enumerate() {
+    let bytes = digits.as_bytes();
+    let rem = bytes.len() % 3;
+    for (idx, &b) in bytes.iter().enumerate() {
         if idx > 0 && (idx == rem || (idx > rem && (idx - rem).is_multiple_of(3))) {
             out.push(sep);
         }
-        out.push(ch);
+        out.push(b as char);
     }
-    out
+}
+
+fn u128_to_stack_buf(mut mag: u128, buf: &mut [u8; 40]) -> &str {
+    if mag == 0 {
+        buf[39] = b'0';
+        return std::str::from_utf8(&buf[39..]).unwrap_or("0");
+    }
+    let mut pos = 40usize;
+    while mag > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (mag % 10) as u8;
+        mag /= 10;
+    }
+    std::str::from_utf8(&buf[pos..40]).unwrap_or("0")
+}
+
+fn push_formatted_number(out: &mut String, lang: Language, neg: bool, mag: u128) {
+    let mut buf = [0u8; 40];
+    let digits = u128_to_stack_buf(mag, &mut buf);
+    out.reserve(usize::from(neg) + digits.len() + digits.len() / 3);
+    if neg {
+        out.push('-');
+    }
+    push_grouped_digits(out, digits, thousands_separator(lang));
+}
+
+struct StackFmtBuf {
+    buf: [u8; 128],
+    len: usize,
+}
+
+impl std::fmt::Write for StackFmtBuf {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let bytes = s.as_bytes();
+        if self.len + bytes.len() > self.buf.len() {
+            return Err(std::fmt::Error);
+        }
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+        Ok(())
+    }
 }
 
 /// Formats an integer with locale-appropriate thousands separators.
@@ -94,8 +135,9 @@ fn group_integer_digits(digits: &str, sep: char) -> String {
 #[must_use]
 pub fn format_number<N: LocaleInteger>(lang: Language, n: N) -> String {
     let (neg, mag) = n.into_sign_and_mag();
-    let grouped = group_integer_digits(&mag.to_string(), thousands_separator(lang));
-    if neg { format!("-{grouped}") } else { grouped }
+    let mut out = String::new();
+    push_formatted_number(&mut out, lang, neg, mag);
+    out
 }
 
 /// Formats a floating-point number with `decimals` fractional digits and locale-aware separators.
@@ -104,23 +146,36 @@ pub fn format_number<N: LocaleInteger>(lang: Language, n: N) -> String {
 /// - Vietnamese (`Vi`): `1.234,56`
 #[must_use]
 pub fn format_decimal(lang: Language, value: f64, decimals: usize) -> String {
+    use std::fmt::Write;
     if !value.is_finite() {
         return "0".to_string();
     }
     let neg = value.is_sign_negative() && value != 0.0;
-    let formatted = format!("{:.decimals$}", value.abs());
+    let abs_val = value.abs();
+    let mut stack = StackFmtBuf {
+        buf: [0u8; 128],
+        len: 0,
+    };
+    let heap_fallback;
+    let formatted = if write!(stack, "{abs_val:.decimals$}").is_ok()
+        && let Ok(s) = std::str::from_utf8(&stack.buf[..stack.len])
+    {
+        s
+    } else {
+        heap_fallback = format!("{abs_val:.decimals$}");
+        heap_fallback.as_str()
+    };
     let (int_part, frac_part) = match formatted.split_once('.') {
         Some((i, f)) => (i, Some(f)),
-        None => (formatted.as_str(), None),
+        None => (formatted, None),
     };
-    let grouped = group_integer_digits(int_part, thousands_separator(lang));
     let is_zero = int_part.bytes().all(|b| b == b'0')
         && frac_part.is_none_or(|f| f.bytes().all(|b| b == b'0'));
-    let mut out = String::with_capacity(grouped.len() + decimals + 2);
+    let mut out = String::with_capacity(int_part.len() + int_part.len() / 3 + decimals + 2);
     if neg && !is_zero {
         out.push('-');
     }
-    out.push_str(&grouped);
+    push_grouped_digits(&mut out, int_part, thousands_separator(lang));
     if let Some(frac) = frac_part
         && !frac.is_empty()
     {
@@ -130,10 +185,8 @@ pub fn format_decimal(lang: Language, value: f64, decimals: usize) -> String {
     out
 }
 
-/// Formats a byte count into human-readable binary IEC units (`B`, `KiB`, `MiB`, `GiB`, `TiB`, `PiB`)
-/// with locale-aware integer grouping on raw bytes (`< 1024 B`).
-#[must_use]
-pub fn format_bytes(lang: Language, bytes: u64) -> String {
+fn push_bytes(out: &mut String, lang: Language, bytes: u64) {
+    use std::fmt::Write;
     const KIB: f64 = 1024.0;
     const MIB: f64 = KIB * 1024.0;
     const GIB: f64 = MIB * 1024.0;
@@ -141,46 +194,55 @@ pub fn format_bytes(lang: Language, bytes: u64) -> String {
     const PIB: f64 = TIB * 1024.0;
 
     if bytes < 1024 {
-        return format!("{} B", format_number(lang, bytes));
+        push_formatted_number(out, lang, false, u128::from(bytes));
+        out.push_str(" B");
+        return;
     }
     let val = bytes as f64;
     if val >= PIB {
-        format!("{:.2} PiB", val / PIB)
+        if write!(out, "{:.2} PiB", val / PIB).is_err() {}
     } else if val >= TIB {
-        format!("{:.2} TiB", val / TIB)
+        if write!(out, "{:.2} TiB", val / TIB).is_err() {}
     } else if val >= GIB {
-        format!("{:.2} GiB", val / GIB)
+        if write!(out, "{:.2} GiB", val / GIB).is_err() {}
     } else if val >= MIB {
-        format!("{:.1} MiB", val / MIB)
-    } else {
-        format!("{:.1} KiB", val / KIB)
+        if write!(out, "{:.1} MiB", val / MIB).is_err() {}
+    } else if write!(out, "{:.1} KiB", val / KIB).is_err() {
     }
+}
+
+/// Formats a byte count into human-readable binary IEC units (`B`, `KiB`, `MiB`, `GiB`, `TiB`, `PiB`)
+/// with locale-aware integer grouping on raw bytes (`< 1024 B`).
+#[must_use]
+pub fn format_bytes(lang: Language, bytes: u64) -> String {
+    let mut out = String::with_capacity(16);
+    push_bytes(&mut out, lang, bytes);
+    out
 }
 
 /// Formats a signed 64-bit byte delta with explicit `+` / `-` sign prefix.
 #[must_use]
 pub fn format_signed_bytes(lang: Language, delta: i64) -> String {
-    if delta < 0 {
-        format!("-{}", format_bytes(lang, delta.unsigned_abs()))
-    } else if delta > 0 {
-        format!("+{}", format_bytes(lang, delta.unsigned_abs()))
-    } else {
-        "0 B".to_string()
+    if delta == 0 {
+        return "0 B".to_string();
     }
+    let mut out = String::with_capacity(16);
+    out.push(if delta < 0 { '-' } else { '+' });
+    push_bytes(&mut out, lang, delta.unsigned_abs());
+    out
 }
 
 /// Formats a signed 128-bit byte delta with explicit `+` / `-` sign prefix.
 #[must_use]
 pub fn format_signed_i128_bytes(lang: Language, delta: i128) -> String {
-    if delta < 0 {
-        let mag = u64::try_from(delta.unsigned_abs()).unwrap_or(u64::MAX);
-        format!("-{}", format_bytes(lang, mag))
-    } else if delta > 0 {
-        let mag = u64::try_from(delta.unsigned_abs()).unwrap_or(u64::MAX);
-        format!("+{}", format_bytes(lang, mag))
-    } else {
-        "0 B".to_string()
+    if delta == 0 {
+        return "0 B".to_string();
     }
+    let mut out = String::with_capacity(16);
+    out.push(if delta < 0 { '-' } else { '+' });
+    let mag = u64::try_from(delta.unsigned_abs()).unwrap_or(u64::MAX);
+    push_bytes(&mut out, lang, mag);
+    out
 }
 
 /// Formats a byte rate per second into human-readable units.
@@ -191,7 +253,10 @@ pub fn format_rate(lang: Language, bytes_per_sec: f64) -> String {
     } else {
         0.0
     };
-    format!("{}/s", format_bytes(lang, clamped as u64))
+    let mut out = String::with_capacity(18);
+    push_bytes(&mut out, lang, clamped as u64);
+    out.push_str("/s");
+    out
 }
 
 /// Formats a byte count compactly for dense telemetry pills and rail badges (`4.2G`, `512M`).
