@@ -39,8 +39,8 @@ pub(in crate::engine::tools_optimize) use broomie_platform::{
     OsKeychainBackend, OsKind, PlatformProfile, PrivilegeLevel, ProcessInspector, StandardPaths,
     probe_volume_sanitization_profile,
 };
-// Only `sync_installed_macos_helper_for_bundle` (macOS) calls it.
-#[cfg(target_os = "macos")]
+// Only `sync_installed_macos_helper_for_bundle` (macOS, `mutating-engine`) calls it.
+#[cfg(all(target_os = "macos", feature = "mutating-engine"))]
 pub(in crate::engine::tools_optimize) use broomie_platform::SystemElevationRunner;
 pub(in crate::engine::tools_optimize) use broomie_recovery::{
     VaultConfig, VaultSnapshotItem, vault_protect_file_with_total,

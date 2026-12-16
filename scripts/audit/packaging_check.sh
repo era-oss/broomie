@@ -16,14 +16,9 @@ skip() {
 python3 scripts/release/update_packaging_manifests.py --check
 
 bash -n \
-  scripts/audit/supply_chain_audit.sh \
-  scripts/audit/gui_smoke.sh \
-  scripts/audit/packaging_check.sh \
-  scripts/audit/dist_plan_check.sh \
-  scripts/bench/run_v100_benchmarks.sh \
-  scripts/release/package-linux-appimage.sh \
-  scripts/release/package-macos-dmg.sh \
-  scripts/release/sign-macos-standalone.sh
+  scripts/audit/*.sh \
+  scripts/bench/*.sh \
+  scripts/release/*.sh
 sh -n scripts/install.sh packaging/linux/deb/postinst
 if have shellcheck; then
   shellcheck \
