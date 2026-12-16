@@ -2713,7 +2713,7 @@ fn extract_mise_shim_single_line(reason: &str, max_chars: usize) -> String {
     truncate_single_line(chosen, max_chars)
 }
 
-fn format_cli_fallback_context(
+pub(super) fn format_cli_fallback_context(
     program: &str,
     initial_err: &BroomieError,
     retry_failure: Option<&(PathBuf, BroomieError)>,
@@ -2751,7 +2751,13 @@ fn format_cli_fallback_context(
     };
 
     if let Some((resolved_exe, retry_err)) = retry_failure {
-        let retry_detail = truncate_single_line(&retry_err.to_string(), MAX_RETRY_DETAIL_CHARS);
+        let retry_raw = match retry_err {
+            BroomieError::CommandFailed { reason, .. } => {
+                strip_ansi_and_normalize_controls_local(reason)
+            }
+            other => other.to_string(),
+        };
+        let retry_detail = truncate_single_line(&retry_raw, MAX_RETRY_DETAIL_CHARS);
         format!(
             "{initial_detail}; resolved installed binary `{}` also failed: {retry_detail}",
             resolved_exe.display()
@@ -3094,14 +3100,7 @@ fn validate_mise_installed_candidate(
             return None;
         }
     }
-    #[cfg(windows)]
-    {
-        let _ = windows_mode;
-        if !has_windows_runnable_ext(&canon_exe) {
-            return None;
-        }
-    }
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(unix))]
     {
         if windows_mode && !has_windows_runnable_ext(&canon_exe) {
             return None;

@@ -3090,10 +3090,12 @@ fn mise_installed_binary_resolution_prefers_latest_highest_version_aliases_and_w
         (k == "MISE_DATA_DIR").then(|| mise_data.as_os_str().to_os_string())
     })
     .expect("must resolve latest go");
-    assert_eq!(
-        with_latest,
+    let expected_latest = if cfg!(unix) {
         std::fs::canonicalize(mise_data.join("installs/go/1.27.5/bin/go")).expect("canon 1.27.5")
-    );
+    } else {
+        std::fs::canonicalize(mise_data.join("installs/go/latest/bin/go")).expect("canon latest")
+    };
+    assert_eq!(with_latest, expected_latest);
 
     // 3. Binary placed at version root `installs/<tool>/<ver>/<prog>` when `bin/` is absent.
     write_test_executable(
@@ -3175,6 +3177,23 @@ fn mise_installed_binary_resolution_prefers_latest_highest_version_aliases_and_w
     .expect("must resolve Windows npm.cmd for bare npm");
     assert!(win_npm.ends_with("npm.cmd"));
 
+    // Windows mode must reject non-runnable files without `.exe`/`.cmd`/`.bat`/`.com`.
+    write_test_executable(
+        &local_app_data.join("mise/installs/ruff/0.9.0/bin/ruff"),
+        "not-a-windows-exe",
+    );
+    write_test_executable(
+        &local_app_data.join("mise/installs/ruff/0.9.0/bin/ruff.txt"),
+        "not-a-windows-exe",
+    );
+    assert!(
+        resolve_mise_installed_binary_with("ruff", &home, false, true, false, |k| {
+            (k == "LOCALAPPDATA").then(|| local_app_data.as_os_str().to_os_string())
+        })
+        .is_none(),
+        "Windows mode must reject extensionless or non-runnable candidates"
+    );
+
     // Stripping Windows `.exe` suffix on non-Windows paths also resolves Unix `go`.
     let unix_from_exe = resolve_mise_installed_binary_with(
         r"C:\Users\alice\AppData\Local\mise\shims\go.exe",
@@ -3185,7 +3204,7 @@ fn mise_installed_binary_resolution_prefers_latest_highest_version_aliases_and_w
         |k| (k == "MISE_DATA_DIR").then(|| mise_data.as_os_str().to_os_string()),
     )
     .expect("must strip .exe when resolving Unix binary");
-    assert!(unix_from_exe.ends_with("1.27.5/bin/go"));
+    assert_eq!(unix_from_exe, expected_latest);
 }
 
 #[cfg(unix)]
@@ -3569,4 +3588,38 @@ fn mise_resolved_retry_prepends_version_bin_dir_for_sibling_wrapper_binaries() {
         std::fs::read_to_string(&sibling_marker).expect("read sibling helper marker"),
         "clean -modcache"
     );
+}
+
+#[test]
+fn format_cli_fallback_context_preserves_retry_reason_for_long_macos_and_windows_paths() {
+    let initial_err = BroomieError::CommandFailed {
+        program: "go".to_string(),
+        reason: "mise ERROR No version is set for shim: go. Run `mise use -g go@1.27.5` to set a default.".to_string(),
+    };
+    for long_exe in [
+        "/private/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T/.tmpEO4oHK/home/.local/share/mise/installs/go/1.27.5/bin/go",
+        r"C:\Users\runneradmin\AppData\Local\Temp\.tmpLongWindowsDir\home\AppData\Local\mise\installs\go\1.27.5\bin\go.exe",
+    ] {
+        let retry_err = BroomieError::CommandFailed {
+            program: long_exe.to_string(),
+            reason: "go: simulated permission error".to_string(),
+        };
+        let context = format_cli_fallback_context(
+            "go",
+            &initial_err,
+            Some(&(PathBuf::from(long_exe), retry_err)),
+        );
+        assert!(
+            context.contains("mise ERROR No version is set for shim: go"),
+            "missing initial mise shim error: {context}"
+        );
+        assert!(
+            context.contains("simulated permission error"),
+            "retry failure reason must not be truncated by duplicated exe path: {context}"
+        );
+        assert!(
+            !context.contains("also failed: command `"),
+            "retry detail must not duplicate the full executable path: {context}"
+        );
+    }
 }

@@ -712,11 +712,22 @@ async fn prune_vault_expired_and_daemon_maintenance_prune_pre_mutation_vault_and
         other => panic!("expected CoreEvent::VaultPruned, got {other:?}"),
     }
     assert!(!orphan_payload.exists(), "legacy orphan must be removed");
-    let reg_after = fs::read_to_string(paths.state_dir.join("broomie_snapshots.json"))
-        .expect("read reconciled registry");
+    let read_registry_ids = || -> Vec<String> {
+        let raw = fs::read_to_string(paths.state_dir.join("broomie_snapshots.json"))
+            .expect("read reconciled registry");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&raw).expect("parse reconciled registry json");
+        parsed["snapshots"]
+            .as_array()
+            .expect("snapshots array")
+            .iter()
+            .filter_map(|entry| entry["snapshot_ref"]["id"].as_str().map(str::to_string))
+            .collect()
+    };
+    let reg_ids = read_registry_ids();
     assert!(
-        !reg_after.contains(&dead_ref.id),
-        "dead CowVault ref must be pruned from broomie_snapshots.json"
+        !reg_ids.contains(&dead_ref.id),
+        "dead CowVault ref must be pruned from broomie_snapshots.json: {reg_ids:?}"
     );
 
     // 2. Daemon maintenance (`run_db_maintenance_once`) automatically prunes stale pre-mutation
@@ -750,9 +761,11 @@ async fn prune_vault_expired_and_daemon_maintenance_prune_pre_mutation_vault_and
         "expected daemon maintenance to prune staging orphan + dead ref, got {pruned}"
     );
     assert!(!orphan_staging.exists(), "stale staging must be removed");
-    let reg_after_daemon = fs::read_to_string(paths.state_dir.join("broomie_snapshots.json"))
-        .expect("read registry after daemon maintenance");
-    assert!(!reg_after_daemon.contains(&dead_ref.id));
+    let reg_ids_after_daemon = read_registry_ids();
+    assert!(
+        !reg_ids_after_daemon.contains(&dead_ref.id),
+        "dead CowVault ref must be pruned after daemon maintenance: {reg_ids_after_daemon:?}"
+    );
 }
 
 #[test]

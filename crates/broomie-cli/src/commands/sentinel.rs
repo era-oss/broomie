@@ -2,10 +2,14 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use broomie_core::monitor::{SentinelStatus, existing_sentinel_watch_paths, run_sentinel_watcher};
+use broomie_core::monitor::{
+    SentinelStatus, existing_sentinel_watch_paths, run_sentinel_watcher,
+    run_sentinel_watcher_with_ready,
+};
 use broomie_core::storage::{SentinelEventRecord, StorageDb};
 use broomie_core::{
-    CleanSummary, CoreBackend, CoreCommand, CoreEvent, DeletionMode, handle_sentinel_candidate,
+    CleanSummary, CoreBackend, CoreCommand, CoreEvent, DeletionMode,
+    handle_sentinel_candidate_with_profile,
 };
 use broomie_i18n::format_datetime_secs;
 use miette::{IntoDiagnostic, miette};
@@ -320,6 +324,30 @@ pub(crate) async fn run_sentinel_daemon_with_paths(
     json: bool,
     out: &mut dyn Write,
 ) -> miette::Result<()> {
+    run_sentinel_daemon_with_paths_and_ready(
+        backend,
+        watch_paths,
+        cancel,
+        listen_ctrl_c,
+        no_notify,
+        json,
+        None,
+        out,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_sentinel_daemon_with_paths_and_ready(
+    backend: &Arc<dyn CoreBackend>,
+    watch_paths: Vec<PathBuf>,
+    cancel: CancellationToken,
+    listen_ctrl_c: bool,
+    no_notify: bool,
+    json: bool,
+    on_ready: Option<tokio::sync::oneshot::Sender<()>>,
+    out: &mut dyn Write,
+) -> miette::Result<()> {
     let paths = backend.paths();
     let has_watch_dirs = watch_paths.iter().any(|p| p.is_dir());
     if !has_watch_dirs && !cancel.is_cancelled() {
@@ -382,15 +410,33 @@ pub(crate) async fn run_sentinel_daemon_with_paths(
     };
     let watcher_paths = watch_paths.clone();
     let core_paths = paths.clone();
+    let core_profile = backend.profile();
 
     let watcher_handle = tokio::task::spawn_blocking(move || {
-        run_sentinel_watcher(&watcher_paths, &watcher_cancel, move |candidate| {
-            let res = handle_sentinel_candidate(&core_paths, db.as_ref(), &candidate, !no_notify)
+        run_sentinel_watcher_with_ready(
+            &watcher_paths,
+            &watcher_cancel,
+            move || {
+                if let Some(ready_tx) = on_ready
+                    && ready_tx.send(()).is_err()
+                {
+                    // Receiver already dropped.
+                }
+            },
+            move |candidate| {
+                let res = handle_sentinel_candidate_with_profile(
+                    &core_profile,
+                    &core_paths,
+                    db.as_ref(),
+                    &candidate,
+                    !no_notify,
+                )
                 .map_err(|e| e.to_string());
-            if tx.blocking_send(res).is_err() {
-                // Receiver closed during shutdown.
-            }
-        })
+                if tx.blocking_send(res).is_err() {
+                    // Receiver closed during shutdown.
+                }
+            },
+        )
     });
 
     let _ctrl_c = listen_ctrl_c.then(|| CtrlCGuard::spawn(&cancel));
@@ -721,9 +767,11 @@ mod tests {
         let app_bundle = apps_dir.join("DummyApp.app");
         std::fs::create_dir_all(&app_bundle).expect("create DummyApp.app");
 
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let trigger = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            drop(std::fs::remove_dir(&app_bundle));
+            if ready_rx.await.is_ok() {
+                drop(std::fs::remove_dir(&app_bundle));
+            }
         });
 
         let backend: Arc<dyn CoreBackend> = Arc::new(TempPathsBackend {
@@ -734,14 +782,15 @@ mod tests {
         let mut out = BrokenPipeWriter;
 
         let res = tokio::time::timeout(
-            Duration::from_secs(5),
-            run_sentinel_daemon_with_paths(
+            Duration::from_secs(10),
+            run_sentinel_daemon_with_paths_and_ready(
                 &backend,
                 vec![apps_dir],
                 cancel.clone(),
                 false,
                 true,
                 true,
+                Some(ready_tx),
                 &mut out,
             ),
         )

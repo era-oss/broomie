@@ -2003,11 +2003,35 @@ mod tests {
             report.pruned_ids
         );
 
-        let reg_raw = std::fs::read_to_string(paths.state_dir.join("broomie_snapshots.json"))
-            .expect("read reconciled registry");
-        assert!(reg_raw.contains(&live_ref.id), "live CowVault ref kept");
-        assert!(reg_raw.contains(&apfs_ref.id), "non-CowVault ref kept");
-        assert!(!reg_raw.contains(&dead_ref.id), "dead CowVault ref removed");
+        let read_registry_ids = || -> Vec<String> {
+            let raw = std::fs::read_to_string(paths.state_dir.join("broomie_snapshots.json"))
+                .expect("read reconciled registry");
+            let parsed: serde_json::Value =
+                serde_json::from_str(&raw).expect("parse reconciled registry json");
+            parsed["snapshots"]
+                .as_array()
+                .expect("snapshots array")
+                .iter()
+                .filter_map(|entry| entry["snapshot_ref"]["id"].as_str().map(str::to_string))
+                .collect()
+        };
+
+        let reg_ids = read_registry_ids();
+        assert!(
+            reg_ids.contains(&live_ref.id),
+            "live CowVault ref kept: expected {} in {reg_ids:?}",
+            live_ref.id
+        );
+        assert!(
+            reg_ids.contains(&apfs_ref.id),
+            "non-CowVault ref kept: expected {} in {reg_ids:?}",
+            apfs_ref.id
+        );
+        assert!(
+            !reg_ids.contains(&dead_ref.id),
+            "dead CowVault ref removed: unexpected {} in {reg_ids:?}",
+            dead_ref.id
+        );
 
         // Corrupt pre_mutation_index.json: prune_stale_vault must still sweep stale orphans,
         // preserve live manifest payloads, and keep non-CowVault registry entries intact.
@@ -2020,11 +2044,9 @@ mod tests {
             .expect("prune_stale_vault must handle corrupt index gracefully");
         assert!(!corrupt_orphan.exists(), "stale orphan must still be swept");
         assert_eq!(corrupt_report.freed_bytes, 48);
-        let reg_after_corrupt =
-            std::fs::read_to_string(paths.state_dir.join("broomie_snapshots.json"))
-                .expect("read registry after corrupt index prune");
-        assert!(reg_after_corrupt.contains(&live_ref.id));
-        assert!(reg_after_corrupt.contains(&apfs_ref.id));
+        let reg_ids_after_corrupt = read_registry_ids();
+        assert!(reg_ids_after_corrupt.contains(&live_ref.id));
+        assert!(reg_ids_after_corrupt.contains(&apfs_ref.id));
     }
 
     #[test]

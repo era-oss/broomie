@@ -334,12 +334,12 @@ fn windows_path_components_ci(raw: &str) -> Vec<String> {
 }
 
 #[cfg(windows)]
-fn path_starts_with(path: &Path, prefix: &Path) -> bool {
+pub(crate) fn path_starts_with(path: &Path, prefix: &Path) -> bool {
     windows_path_starts_with_ci(&path.to_string_lossy(), &prefix.to_string_lossy())
 }
 
 #[cfg(not(windows))]
-fn path_starts_with(path: &Path, prefix: &Path) -> bool {
+pub(crate) fn path_starts_with(path: &Path, prefix: &Path) -> bool {
     path.starts_with(prefix)
 }
 

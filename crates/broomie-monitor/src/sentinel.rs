@@ -549,10 +549,25 @@ impl Drop for AbortJoinHandleGuard {
 pub fn run_sentinel_watcher<F>(
     watch_paths: &[PathBuf],
     cancel: &CancellationToken,
+    on_candidate: F,
+) -> Result<(), MonitorError>
+where
+    F: FnMut(SentinelCandidate),
+{
+    run_sentinel_watcher_with_ready(watch_paths, cancel, || {}, on_candidate)
+}
+
+/// Variant of [`run_sentinel_watcher`] that invokes `on_ready` immediately after all OS
+/// directory watches have been registered and before waiting for filesystem events.
+pub fn run_sentinel_watcher_with_ready<F, R>(
+    watch_paths: &[PathBuf],
+    cancel: &CancellationToken,
+    on_ready: R,
     mut on_candidate: F,
 ) -> Result<(), MonitorError>
 where
     F: FnMut(SentinelCandidate),
+    R: FnOnce(),
 {
     if cancel.is_cancelled() {
         return Ok(());
@@ -603,6 +618,8 @@ where
             "no watchable sentinel directories found",
         )));
     }
+
+    on_ready();
 
     // Wake the condvar immediately when `cancel` fires if a Tokio runtime is available,
     // avoiding 5 Hz idle polling in daemon/CLI deployments.
@@ -1391,16 +1408,27 @@ mod tests {
         let received_clone = Arc::clone(&received);
         let watch_dirs = vec![apps_dir.clone()];
 
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let handle = std::thread::spawn(move || {
-            run_sentinel_watcher(&watch_dirs, &cancel_clone, |cand| {
-                if let Ok(mut guard) = received_clone.lock() {
-                    guard.push(cand);
-                }
-            })
+            run_sentinel_watcher_with_ready(
+                &watch_dirs,
+                &cancel_clone,
+                move || {
+                    if ready_tx.send(()).is_err() {
+                        // Receiver already dropped.
+                    }
+                },
+                |cand| {
+                    if let Ok(mut guard) = received_clone.lock() {
+                        guard.push(cand);
+                    }
+                },
+            )
         });
 
-        // Give inotify watcher a brief moment to register before mutating files.
-        std::thread::sleep(Duration::from_millis(120));
+        ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("watcher should register OS watch promptly");
 
         // Remove twice in rapid succession; dedupe must keep only 1 callback.
         std::fs::remove_file(&desktop_file).expect("remove desktop 1");

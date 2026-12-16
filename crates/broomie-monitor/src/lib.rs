@@ -218,8 +218,8 @@ pub use sensors::{
 pub use sentinel::{
     SentinelCandidate, SentinelStatus, SentinelTriggerKind, classify_sentinel_fs_event,
     default_sentinel_watch_paths, existing_sentinel_watch_paths, install_sentinel_service,
-    run_sentinel_watcher, send_sentinel_notification, sentinel_service_status,
-    uninstall_sentinel_service,
+    run_sentinel_watcher, run_sentinel_watcher_with_ready, send_sentinel_notification,
+    sentinel_service_status, uninstall_sentinel_service,
 };
 pub use triggers::{
     ALLOWED_TRIGGER_HOOK_PRESETS, TriggerActionKind, TriggerAlertEvent, TriggerComparator,

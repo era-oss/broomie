@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 use crate::model::{ConflictPolicy, RecoveryError};
 use crate::safety::{
     available_space_bytes, canonicalize_safe_restore_prefix, create_dir_all_nofollow,
-    lexical_normalize, numbered_filename, open_readonly_nofollow, portable_name,
+    lexical_normalize, numbered_filename, open_readonly_nofollow, path_starts_with, portable_name,
     sanitize_restore_target_leaf, sync_dir_best_effort, validate_safe_restore_target,
     write_atomic_noclobber, write_state_file_atomic,
 };
@@ -373,17 +373,18 @@ pub fn reconcile_cow_vault_tracked_snapshots(
     Ok(removed_ids)
 }
 
-fn is_cow_vault_ref_alive(snapshot_id: &str) -> bool {
-    let Some(rest) = snapshot_id.strip_prefix("vault:") else {
-        return false;
-    };
-    let Some((batch_id, vault_root_raw)) = rest.split_once('@') else {
-        return false;
-    };
+fn parse_cow_vault_snapshot_id(snapshot_id: &str) -> Option<(&str, PathBuf)> {
+    let rest = snapshot_id.strip_prefix("vault:")?;
+    let (batch_id, vault_root_raw) = rest.split_once('@')?;
     if validate_vault_batch_id(batch_id).is_err() {
-        return false;
+        return None;
     }
-    let Ok(vault_root) = lexical_normalize(Path::new(vault_root_raw)) else {
+    let vault_root = lexical_normalize(Path::new(vault_root_raw)).ok()?;
+    Some((batch_id, vault_root))
+}
+
+fn is_cow_vault_ref_alive(snapshot_id: &str) -> bool {
+    let Some((batch_id, vault_root)) = parse_cow_vault_snapshot_id(snapshot_id) else {
         return false;
     };
     let manifest_path = vault_root
@@ -1144,8 +1145,8 @@ pub fn vault_restore_batch(
 
     let mut restored = Vec::with_capacity(manifest.items.len());
     for item in &manifest.items {
-        if !item.vault_path.starts_with(vault_root)
-            && !item.vault_path.starts_with(&safe_vault_root)
+        if !path_starts_with(&item.vault_path, vault_root)
+            && !path_starts_with(&item.vault_path, &safe_vault_root)
         {
             return Err(RecoveryError::UnsafeTargetPath {
                 path: item.vault_path.clone(),
@@ -1260,8 +1261,8 @@ pub fn vault_prune_root(
         freed_bytes = freed_bytes.saturating_add(item.size_bytes);
         pruned_ids.push(item.id.clone());
         if !dry_run
-            && (item.vault_path.starts_with(vault_root)
-                || item.vault_path.starts_with(&safe_vault_root))
+            && (path_starts_with(&item.vault_path, vault_root)
+                || path_starts_with(&item.vault_path, &safe_vault_root))
             && let Ok(meta) = fs::symlink_metadata(&item.vault_path)
             && !meta.file_type().is_symlink()
             && meta.is_file()
@@ -1335,6 +1336,9 @@ fn insert_referenced_path(
         }
         set.insert(norm);
     }
+    if let Ok(canon) = fs::canonicalize(path) {
+        set.insert(canon);
+    }
 }
 
 fn collect_manifest_referenced_paths(
@@ -1382,6 +1386,11 @@ fn is_referenced_payload(path: &Path, referenced: &HashSet<PathBuf>) -> bool {
     }
     if let Ok(norm) = lexical_normalize(path)
         && referenced.contains(&norm)
+    {
+        return true;
+    }
+    if let Ok(canon) = fs::canonicalize(path)
+        && referenced.contains(&canon)
     {
         return true;
     }
@@ -1618,7 +1627,7 @@ fn plan_vault_evictions(
 }
 
 fn remove_vault_payload(item: &VaultSnapshotItem, vault_root: &Path) {
-    if item.vault_path.starts_with(vault_root) {
+    if path_starts_with(&item.vault_path, vault_root) {
         match fs::remove_file(&item.vault_path) {
             Ok(()) => cleanup_empty_batch_parent(&item.vault_path, vault_root),
             Err(err) if err.kind() != ErrorKind::NotFound => {
@@ -3068,5 +3077,41 @@ mod tests {
             "live payload referenced by manifest must be preserved when index is corrupt"
         );
         Ok(())
+    }
+
+    #[test]
+    fn windows_style_cow_vault_ids_and_verbatim_prefixes_parse_and_match_cleanly() {
+        let verbatim_id = r"vault:pmv-1734384000000-7@\\?\C:\Users\Alice\AppData\Local\broomie\pre_mutation_vault";
+        let (batch_id, root) = parse_cow_vault_snapshot_id(verbatim_id)
+            .expect("Windows verbatim CowVault snapshot ID must parse");
+        assert_eq!(batch_id, "pmv-1734384000000-7");
+        assert_eq!(
+            root,
+            PathBuf::from(r"\\?\C:\Users\Alice\AppData\Local\broomie\pre_mutation_vault")
+        );
+
+        let standard_id =
+            r"vault:pmv-1734384000000-8@C:\Users\Alice\AppData\Local\broomie\pre_mutation_vault";
+        let (batch_id_std, root_std) = parse_cow_vault_snapshot_id(standard_id)
+            .expect("Windows standard CowVault snapshot ID must parse");
+        assert_eq!(batch_id_std, "pmv-1734384000000-8");
+        assert_eq!(
+            root_std,
+            PathBuf::from(r"C:\Users\Alice\AppData\Local\broomie\pre_mutation_vault")
+        );
+
+        // Windows verbatim/non-verbatim and case/separator containment must match.
+        assert!(crate::safety::windows_path_starts_with_ci(
+            r"\\?\C:\Users\Alice\AppData\Local\broomie\pre_mutation_vault\batches\pmv-1\item.bin",
+            r"c:\users\alice\appdata\local\broomie\pre_mutation_vault"
+        ));
+        assert!(crate::safety::windows_path_starts_with_ci(
+            r"C:\Users\Alice\AppData\Local\broomie\pre_mutation_vault\batches\pmv-1\item.bin",
+            r"\\?\C:\Users\Alice\AppData\Local\broomie\pre_mutation_vault"
+        ));
+        assert!(
+            parse_cow_vault_snapshot_id(r"vault:bad/id@C:\Users\Alice\vault").is_none(),
+            "batch IDs with path separators must be rejected"
+        );
     }
 }
