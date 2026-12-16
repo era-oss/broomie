@@ -489,3 +489,5 @@ tui_p.tools_domains_hint	{count} domaine ([Enter] + / CLEAR)	{count} domaines ([
 tui_p.tools_jobs_hint	{count} tâche · [Enter] Actualiser · [x] Annuler · [X] Arrêter	{count} tâches · [Enter] Actualiser · [x] Annuler · [X] Arrêter
 tui_p.tools_custom_hooks_count	{count} hook	{count} hooks
 tui_p.quota.violations	{count} violation	{count} violations
+tui_p.selected_filtered_agent_storage	{count} entrée de données Agent filtrée sélectionnée.	{count} entrées de données Agent filtrées sélectionnées.
+tui_p.deselected_filtered_agent_storage	{count} entrée de données Agent filtrée désélectionnée.	{count} entrées de données Agent filtrées désélectionnées.

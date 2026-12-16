@@ -489,3 +489,5 @@ cli.unit.clusters	1 clúster	{count} clústeres
 cli.policy.diff_header	Diferencia de política [{scope}] ({path}): 1 cambio efectivo	Diferencia de política [{scope}] ({path}): {count} cambios efectivos
 cli.fleet.proposals_header	Propuestas de limpieza de flota: 1 propuesta de {reachable}/{total} hosts	Propuestas de limpieza de flota: {count} propuestas de {reachable}/{total} hosts
 cli.fleet.import_header	Importación de inventario de flota: importado 1 host (total={total}) -> {path}	Importación de inventario de flota: importados {count} hosts (total={total}) -> {path}
+tui_p.selected_filtered_agent_storage	Seleccionada {count} entrada filtrada de datos de Agent.	Seleccionadas {count} entradas filtradas de datos de Agent.
+tui_p.deselected_filtered_agent_storage	Deseleccionada {count} entrada filtrada de datos de Agent.	Deseleccionadas {count} entradas filtradas de datos de Agent.

@@ -666,6 +666,7 @@ fn collect_userspace_runtime_events(
     }
 
     if (allow_file_open || allow_socket) && out.len() < max_events && Instant::now() < deadline {
+        let mut seen_listening_ports: HashSet<(u32, u16)> = HashSet::new();
         for proc_info in &procs {
             if out.len() >= max_events || Instant::now() >= deadline {
                 break;
@@ -676,6 +677,7 @@ fn collect_userspace_runtime_events(
 
             #[cfg(target_os = "linux")]
             {
+                let fd_events_start = out.len();
                 collect_linux_proc_fd_events(
                     proc_info.pid,
                     &proc_info.name,
@@ -688,33 +690,75 @@ fn collect_userspace_runtime_events(
                     deadline,
                     &mut out,
                 );
+                if allow_socket {
+                    seed_seen_ports_from_events(
+                        &out[fd_events_start..],
+                        proc_info.pid,
+                        &mut seen_listening_ports,
+                    );
+                }
             }
 
             if allow_socket && out.len() < max_events && Instant::now() < deadline {
-                for port in &proc_info.listening_ports {
-                    if out.len() >= max_events {
-                        break;
-                    }
-                    let detail = format!("listen 0.0.0.0:{port}");
-                    if !out.iter().any(|ev| {
-                        ev.kind == EbpfEventKind::SocketConnect
-                            && ev.pid == proc_info.pid
-                            && ev.detail.contains(&format!(":{port}"))
-                    }) {
-                        out.push(EbpfRuntimeEvent {
-                            timestamp_ms: now_ms,
-                            kind: EbpfEventKind::SocketConnect,
-                            pid: proc_info.pid,
-                            comm: proc_info.name.clone(),
-                            detail,
-                        });
-                    }
-                }
+                append_listening_port_events(
+                    proc_info.pid,
+                    &proc_info.name,
+                    &proc_info.listening_ports,
+                    now_ms,
+                    max_events,
+                    &mut seen_listening_ports,
+                    &mut out,
+                );
             }
         }
     }
 
     out
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn seed_seen_ports_from_events(
+    events: &[EbpfRuntimeEvent],
+    pid: u32,
+    seen_ports: &mut HashSet<(u32, u16)>,
+) {
+    for ev in events {
+        if ev.kind == EbpfEventKind::SocketConnect && ev.pid == pid {
+            for token in ev.detail.split_whitespace() {
+                if let Some((_, port_str)) = token.rsplit_once(':')
+                    && let Ok(port) = port_str.parse::<u16>()
+                    && port > 0
+                {
+                    seen_ports.insert((pid, port));
+                }
+            }
+        }
+    }
+}
+
+fn append_listening_port_events(
+    pid: u32,
+    comm: &str,
+    listening_ports: &[u16],
+    now_ms: u64,
+    max_events: usize,
+    seen_ports: &mut HashSet<(u32, u16)>,
+    out: &mut Vec<EbpfRuntimeEvent>,
+) {
+    for &port in listening_ports {
+        if out.len() >= max_events {
+            break;
+        }
+        if seen_ports.insert((pid, port)) {
+            out.push(EbpfRuntimeEvent {
+                timestamp_ms: now_ms,
+                kind: EbpfEventKind::SocketConnect,
+                pid,
+                comm: comm.to_string(),
+                detail: format!("listen 0.0.0.0:{port}"),
+            });
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -918,5 +962,41 @@ mod tests {
             "expected SocketConnect event for bound loopback port {port}: {sock_events:?}"
         );
         drop(listener);
+    }
+
+    #[test]
+    fn listening_port_events_deduplicate_per_pid_and_port_in_o1() {
+        let mut out = vec![EbpfRuntimeEvent {
+            timestamp_ms: 10,
+            kind: EbpfEventKind::SocketConnect,
+            pid: 42,
+            comm: "svc".to_string(),
+            detail: "LISTEN 0.0.0.0:8080 -> 0.0.0.0:0".to_string(),
+        }];
+        let mut seen = HashSet::new();
+        seed_seen_ports_from_events(&out, 42, &mut seen);
+        assert!(seen.contains(&(42, 8080)));
+
+        // Duplicate 8080 (already in FD event) and duplicate 9090 in listening_ports;
+        // 80 must NOT be falsely suppressed by `:8080` substring!
+        append_listening_port_events(
+            42,
+            "svc",
+            &[8080, 9090, 9090, 80],
+            20,
+            10,
+            &mut seen,
+            &mut out,
+        );
+        // Same port 9090 on a different PID must still be emitted.
+        append_listening_port_events(43, "other", &[9090], 20, 10, &mut seen, &mut out);
+
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[1].detail, "listen 0.0.0.0:9090");
+        assert_eq!(out[1].pid, 42);
+        assert_eq!(out[2].detail, "listen 0.0.0.0:80");
+        assert_eq!(out[2].pid, 42);
+        assert_eq!(out[3].detail, "listen 0.0.0.0:9090");
+        assert_eq!(out[3].pid, 43);
     }
 }

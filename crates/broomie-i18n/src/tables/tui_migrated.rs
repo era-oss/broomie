@@ -783,6 +783,16 @@ crate::i18n_plural_table! {
         other: "Selected {count} safe stale agent storage items.",
         vi: "Đã chọn {count} mục lưu trữ Agent cũ an toàn."
     },
+    "tui_p.selected_filtered_agent_storage" => {
+        one: "Selected {count} filtered agent data entry.",
+        other: "Selected {count} filtered agent data entries.",
+        vi: "Đã chọn {count} mục dữ liệu Agent đang lọc."
+    },
+    "tui_p.deselected_filtered_agent_storage" => {
+        one: "Deselected {count} filtered agent data entry.",
+        other: "Deselected {count} filtered agent data entries.",
+        vi: "Đã bỏ chọn {count} mục dữ liệu Agent đang lọc."
+    },
     "tui_p.selected_safe_stale_items" => {
         one: "Selected {count} safe/stale item.",
         other: "Selected {count} safe/stale items.",

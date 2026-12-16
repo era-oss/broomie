@@ -1,7 +1,9 @@
 #[path = "linux_parsers.rs"]
 mod parsers;
 
+use std::fmt::Write as _;
 use std::fs;
+use std::io::Read as _;
 use std::path::PathBuf;
 
 use nix::sys::signal::{Signal, kill, killpg};
@@ -11,7 +13,21 @@ use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use crate::error::PlatformError;
 use crate::process::{ProcessInfo, SignalKind, map_sysinfo_status};
 
-pub use parsers::{ProcStat, collect_listening_ports_by_pid, parse_proc_net_tcp, parse_proc_stat};
+pub use parsers::{
+    ProcStat, collect_listening_ports_by_pid, parse_proc_net_tcp, parse_proc_stat,
+    parse_proc_stat_fields, proc_stat_state_to_status,
+};
+
+fn read_proc_stat_into(pid: u32, path_buf: &mut String, stat_buf: &mut String) -> bool {
+    path_buf.clear();
+    if write!(path_buf, "/proc/{pid}/stat").is_err() {
+        return false;
+    }
+    stat_buf.clear();
+    fs::File::open(path_buf.as_str())
+        .and_then(|mut f| f.read_to_string(stat_buf))
+        .is_ok()
+}
 
 /// Lists processes on Linux by combining `sysinfo` telemetry with `/proc/<pid>/{stat,cwd,fd}`
 /// and `/proc/net/{tcp,tcp6}` listening socket resolution.
@@ -56,9 +72,21 @@ pub fn inspect_process_light_with_system(
     if pid == 0 {
         return Ok(None);
     }
-    let Ok(stat_raw) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+    let sys_pid = sysinfo::Pid::from_u32(pid);
+    let mut stat_path = String::with_capacity(32);
+    let mut stat_raw = String::with_capacity(512);
+    if !read_proc_stat_into(pid, &mut stat_path, &mut stat_raw) {
+        if let Some(sys) = sys_slot.as_mut()
+            && sys.process(sys_pid).is_some()
+        {
+            sys.refresh_processes_specifics(
+                ProcessesToUpdate::Some(&[sys_pid]),
+                true,
+                ProcessRefreshKind::nothing(),
+            );
+        }
         return Ok(None);
-    };
+    }
     let proc_stat = parse_proc_stat(&stat_raw);
 
     let sys = match sys_slot {
@@ -71,7 +99,6 @@ pub fn inspect_process_light_with_system(
                 .ok_or_else(|| PlatformError::System("missing System instance".to_string()))?
         }
     };
-    let sys_pid = sysinfo::Pid::from_u32(pid);
     let refresh = ProcessRefreshKind::nothing()
         .with_cpu()
         .with_memory()
@@ -80,7 +107,7 @@ pub fn inspect_process_light_with_system(
         .with_exe(UpdateKind::Always)
         .with_cwd(UpdateKind::Always);
     let updated =
-        sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[sys_pid]), false, refresh);
+        sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[sys_pid]), true, refresh);
     if updated == 0 {
         if let Some(st) = proc_stat
             && matches!(st.state, 'Z' | 'X' | 'x')
@@ -176,20 +203,22 @@ fn list_processes_inner(
     };
 
     let mut out = Vec::with_capacity(sys.processes().len());
+    let mut stat_path = String::with_capacity(32);
+    let mut stat_buf = String::with_capacity(512);
     for (sys_pid, proc_entry) in sys.processes() {
         let pid = sys_pid.as_u32();
-        let proc_stat = fs::read_to_string(format!("/proc/{pid}/stat"))
-            .ok()
-            .and_then(|s| parse_proc_stat(&s));
+        let stat_fields = if read_proc_stat_into(pid, &mut stat_path, &mut stat_buf) {
+            parse_proc_stat_fields(&stat_buf)
+        } else {
+            None
+        };
 
-        let ppid = proc_stat
-            .as_ref()
-            .map(|st| st.ppid)
+        let ppid = stat_fields
+            .map(|(_, ppid, _)| ppid)
             .or_else(|| proc_entry.parent().map(|p| p.as_u32()));
-        let pgid = proc_stat.as_ref().map(|st| st.pgid);
-        let status = proc_stat
-            .as_ref()
-            .map(ProcStat::process_status)
+        let pgid = stat_fields.map(|(_, _, pgid)| pgid);
+        let status = stat_fields
+            .map(|(state, _, _)| proc_stat_state_to_status(state))
             .unwrap_or_else(|| map_sysinfo_status(proc_entry.status()));
 
         let cwd = proc_entry

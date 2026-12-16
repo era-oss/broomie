@@ -360,6 +360,8 @@ impl AppState {
                         self.radar_selected = 0;
                         self.focus_pane = FocusPane::Master;
                         self.maybe_append_lazy_trash_scan(&mut effects);
+                        self.mark_tab_selection_dirty(self.active_tab);
+                        self.clamp_selections();
                     }
                 } else if let Some(action) = self
                     .view_action_areas
@@ -1304,6 +1306,8 @@ impl AppState {
             }
             _ => {}
         }
+        self.mark_tab_selection_dirty(self.active_tab);
+        self.clamp_selections();
         effects
     }
 
@@ -1847,24 +1851,31 @@ impl AppState {
             }
             _ => {}
         }
+        self.mark_tab_selection_dirty(self.active_tab);
+        self.clamp_selections();
         effects
     }
 
     pub(super) fn switch_to_tab(&mut self, tab: TabId) {
         self.active_tab = tab;
         let mode = self.ui_mode();
+        let mut subview_changed = false;
         match tab {
             TabId::DevCaches if !self.dev_subview.visible_in(mode) => {
                 self.dev_subview = DevSubView::Caches;
+                subview_changed = true;
             }
             TabId::Monitor if !self.monitor_subview.visible_in(mode) => {
                 self.monitor_subview = MonitorSubView::Overview;
+                subview_changed = true;
             }
             TabId::Agents if !self.agents_subview.visible_in(mode) => {
                 self.agents_subview = AgentsSubView::Agents;
+                subview_changed = true;
             }
             TabId::Recovery if !self.recovery_subview.visible_in(mode) => {
                 self.recovery_subview = RecoverySubView::TrashUndo;
+                subview_changed = true;
             }
             TabId::Apps
                 if !APPS_SUBVIEWS.contains(&self.tools_subview)
@@ -1875,6 +1886,7 @@ impl AppState {
                 } else {
                     ToolsSubView::Apps
                 };
+                subview_changed = self.tools_subview != target;
                 self.switch_tools_subview(target);
             }
             TabId::Optimize
@@ -1886,6 +1898,7 @@ impl AppState {
                 } else {
                     ToolsSubView::Optimize
                 };
+                subview_changed = self.tools_subview != target;
                 self.switch_tools_subview(target);
             }
             _ => {}
@@ -1893,13 +1906,18 @@ impl AppState {
         self.focus_pane = FocusPane::Master;
         self.inspector_scroll = 0;
         self.inspector_max_scroll = None;
-        self.clamp_selections();
+        if subview_changed {
+            self.mark_active_tab_dirty_and_clamp();
+        } else {
+            self.clamp_selections();
+        }
     }
 
-    pub(super) fn switch_to_disk_tree_for_analysis(&mut self) {
+    pub(in crate::app) fn switch_to_disk_tree_for_analysis(&mut self) {
         self.switch_to_tab(TabId::Disk);
         if self.disk_subview == DiskSubView::Duplicates {
             self.disk_subview = DiskSubView::Tree;
+            self.mark_tab_selection_dirty(TabId::Disk);
             self.clamp_selections();
         }
     }

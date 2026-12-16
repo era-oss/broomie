@@ -6921,3 +6921,11 @@ network.sockets_empty	Keine passenden Socket-Verbindungen.
 network.sockets_title	Aktive Socket-Verbindungen
 telemetry.boot.csv_exported	Startprofil-CSV ({size}) nach {path} exportiert
 telemetry.boot.export_csv	CSV exportieren
+agent_storage.key_custom_days	Eigene Tage
+agent_storage.key_select_filtered	Gefilterte wählen
+agent_storage.age_filter_banner	Altersfilter für Agent-Daten: {lbl}
+agent_storage.custom_days_title	Agent-Daten nach Mindestalter filtern
+agent_storage.custom_days_hint	Mindestalter in Tagen eingeben (z. B. 15 oder 0 für Alle):
+agent_storage.custom_days_invalid	Bitte eine ganze Zahl an Tagen eingeben (z. B. 15 oder 0 für Alle).
+agent_storage.none_cleanable_filtered	Keine bereinigbaren Agent-Daten entsprechen dem aktiven Filter.
+agent_storage.filter_empty	Keine Agent-Daten entsprechen dem aktiven Alters- oder Suchfilter.

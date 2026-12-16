@@ -980,9 +980,10 @@ impl AppState {
         let target: Option<(PathBuf, u64, bool)> = match self.disk_subview {
             DiskSubView::Tree => {
                 if self.disk_view_mode == SpaceLensViewMode::FlatFiles {
-                    let files = self.filtered_flat_files();
-                    let idx = clamp_index(self.disk_selected, files.len());
-                    files.get(idx).map(|f| {
+                    let (files, indices) = self.cached_filtered_flat_file_indices();
+                    let idx = clamp_index(self.disk_selected, indices.len());
+                    indices.get(idx).map(|&file_idx| {
+                        let f = &files[file_idx];
                         (
                             f.path.clone(),
                             self.disk_size_basis_bytes(f.size_bytes, f.apparent_bytes),
@@ -1228,6 +1229,7 @@ impl AppState {
             HiddenSpaceInsightGuidance::ReviewInLargeOld { path, min_age_days } => {
                 self.disk_subview = DiskSubView::LargeOld;
                 self.disk_selected = 0;
+                self.mark_active_tab_dirty_and_clamp();
                 if !self.guard_scan_not_active(BusyOp::DiskLargeOld, Some("scan.large_old")) {
                     return Vec::new();
                 }

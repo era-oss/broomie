@@ -210,9 +210,30 @@ pub fn compute_process_energy_impacts(
         return Vec::new();
     }
 
-    let mut impacts: Vec<ProcessEnergyImpact> = inputs
+    #[derive(Clone, Copy)]
+    struct ScoredEnergyCandidate {
+        idx: usize,
+        pid: u32,
+        power_score: f32,
+        cpu_percent: f32,
+        wakeups_per_sec: f64,
+        disk_io_bytes_per_sec: f64,
+        gpu_busy_percent: Option<f32>,
+        impact_tier: EnergyImpactTier,
+    }
+
+    let cmp_candidates = |a: &ScoredEnergyCandidate, b: &ScoredEnergyCandidate| {
+        b.power_score
+            .total_cmp(&a.power_score)
+            .then_with(|| b.cpu_percent.total_cmp(&a.cpu_percent))
+            .then_with(|| b.disk_io_bytes_per_sec.total_cmp(&a.disk_io_bytes_per_sec))
+            .then_with(|| a.pid.cmp(&b.pid))
+    };
+
+    let mut candidates: Vec<ScoredEnergyCandidate> = inputs
         .iter()
-        .map(|input| {
+        .enumerate()
+        .map(|(idx, input)| {
             let cpu_percent = sanitize_nonneg_f32(input.cpu_percent);
             let wakeups_per_sec = sanitize_nonneg_f64(input.wakeups_per_sec);
             let disk_io_bytes_per_sec = sanitize_nonneg_f64(input.disk_io_bytes_per_sec);
@@ -226,9 +247,9 @@ pub fn compute_process_energy_impacts(
                 disk_io_bytes_per_sec,
                 gpu_busy_percent,
             );
-            ProcessEnergyImpact {
+            ScoredEnergyCandidate {
+                idx,
                 pid: input.pid,
-                name: input.name.clone(),
                 power_score,
                 cpu_percent,
                 wakeups_per_sec,
@@ -239,15 +260,25 @@ pub fn compute_process_energy_impacts(
         })
         .collect();
 
-    impacts.sort_by(|a, b| {
-        b.power_score
-            .total_cmp(&a.power_score)
-            .then_with(|| b.cpu_percent.total_cmp(&a.cpu_percent))
-            .then_with(|| b.disk_io_bytes_per_sec.total_cmp(&a.disk_io_bytes_per_sec))
-            .then_with(|| a.pid.cmp(&b.pid))
-    });
-    impacts.truncate(limit);
-    impacts
+    if candidates.len() > limit {
+        candidates.select_nth_unstable_by(limit - 1, cmp_candidates);
+        candidates.truncate(limit);
+    }
+    candidates.sort_by(cmp_candidates);
+
+    candidates
+        .into_iter()
+        .map(|c| ProcessEnergyImpact {
+            pid: c.pid,
+            name: inputs[c.idx].name.clone(),
+            power_score: c.power_score,
+            cpu_percent: c.cpu_percent,
+            wakeups_per_sec: c.wakeups_per_sec,
+            disk_io_bytes_per_sec: c.disk_io_bytes_per_sec,
+            gpu_busy_percent: c.gpu_busy_percent,
+            impact_tier: c.impact_tier,
+        })
+        .collect()
 }
 
 /// Per-disk capacity and I/O throughput statistics.
@@ -609,14 +640,42 @@ impl ResourceMonitor {
 
     /// Initializes `sysinfo` trackers with explicit cadence and optional baseline sleep.
     ///
+    /// Includes the full process baseline (`with_processes(...)`) so the first [`Self::sample`]
+    /// call produces real per-process CPU% and disk I/O rates. Callers that only invoke
+    /// [`Self::sample_lite`] can use [`Self::new_lite_with_options`] to avoid allocating the
+    /// initial process map.
+    ///
     /// Hardware component/GPU discovery runs after the CPU baseline timestamp so its setup cost
     /// overlaps with `sysinfo::MINIMUM_CPU_UPDATE_INTERVAL` instead of adding extra startup delay.
     pub fn new_with_options(
         cadence: ResourceSampleCadence,
         sleep_for_baseline: bool,
     ) -> Result<Self, MonitorError> {
+        Self::new_inner(cadence, sleep_for_baseline, true)
+    }
+
+    /// Initializes `sysinfo` trackers without enumerating OS processes at startup.
+    ///
+    /// Intended for callers that only invoke [`Self::sample_lite`] and never need a baseline
+    /// process map until an explicit full [`Self::sample`] call.
+    pub fn new_lite_with_options(
+        cadence: ResourceSampleCadence,
+        sleep_for_baseline: bool,
+    ) -> Result<Self, MonitorError> {
+        Self::new_inner(cadence, sleep_for_baseline, false)
+    }
+
+    fn new_inner(
+        cadence: ResourceSampleCadence,
+        sleep_for_baseline: bool,
+        with_process_baseline: bool,
+    ) -> Result<Self, MonitorError> {
         let cadence = cadence.normalized();
-        let refresh = Self::system_refresh_kind();
+        let refresh = if with_process_baseline {
+            Self::system_refresh_kind()
+        } else {
+            Self::system_lite_refresh_kind()
+        };
         let system = System::new_with_specifics(refresh)
             .map_err(|e| MonitorError::Sysinfo(e.to_string()))?;
         let disks =
@@ -965,10 +1024,11 @@ impl ResourceMonitor {
         now_instant: Instant,
         refresh_wakeups: bool,
     ) -> (Vec<TopProcessEntry>, Vec<ProcessEnergyImpact>) {
-        struct RawProc {
+        #[derive(Clone, Copy)]
+        struct LightProc {
+            sys_pid: sysinfo::Pid,
             pid: u32,
             ppid: Option<u32>,
-            name: String,
             cpu_percent: f32,
             mem_bytes: u64,
             disk_read_bytes_per_sec: f64,
@@ -976,29 +1036,7 @@ impl ResourceMonitor {
             disk_io_bytes_per_sec: f64,
         }
 
-        let mut raw_procs: Vec<RawProc> = self
-            .system
-            .processes()
-            .values()
-            .map(|proc| {
-                let io = proc.disk_usage();
-                let read_rate = io.read_bytes as f64 / dt_secs;
-                let write_rate = io.written_bytes as f64 / dt_secs;
-                let total_io_rate = io.read_bytes.saturating_add(io.written_bytes) as f64 / dt_secs;
-                RawProc {
-                    pid: proc.pid().as_u32(),
-                    ppid: proc.parent().map(|p| p.as_u32()),
-                    name: proc.name().to_string_lossy().into_owned(),
-                    cpu_percent: proc.cpu_usage(),
-                    mem_bytes: proc.memory(),
-                    disk_read_bytes_per_sec: read_rate,
-                    disk_write_bytes_per_sec: write_rate,
-                    disk_io_bytes_per_sec: total_io_rate,
-                }
-            })
-            .collect();
-
-        raw_procs.sort_by(|a, b| {
+        let cmp_light_proc = |a: &LightProc, b: &LightProc| {
             let a_cpu = if a.cpu_percent.is_finite() {
                 a.cpu_percent
             } else {
@@ -1013,21 +1051,62 @@ impl ResourceMonitor {
                 .total_cmp(&a_cpu)
                 .then_with(|| b.mem_bytes.cmp(&a.mem_bytes))
                 .then_with(|| a.pid.cmp(&b.pid))
-        });
+        };
+
+        let mut light_procs: Vec<LightProc> = self
+            .system
+            .processes()
+            .iter()
+            .map(|(&sys_pid, proc)| {
+                let io = proc.disk_usage();
+                let read_rate = io.read_bytes as f64 / dt_secs;
+                let write_rate = io.written_bytes as f64 / dt_secs;
+                let total_io_rate = io.read_bytes.saturating_add(io.written_bytes) as f64 / dt_secs;
+                LightProc {
+                    sys_pid,
+                    pid: sys_pid.as_u32(),
+                    ppid: proc.parent().map(|p| p.as_u32()),
+                    cpu_percent: proc.cpu_usage(),
+                    mem_bytes: proc.memory(),
+                    disk_read_bytes_per_sec: read_rate,
+                    disk_write_bytes_per_sec: write_rate,
+                    disk_io_bytes_per_sec: total_io_rate,
+                }
+            })
+            .collect();
+
+        if light_procs.len() > TOP_PROCESS_LIMIT {
+            light_procs.select_nth_unstable_by(TOP_PROCESS_LIMIT - 1, cmp_light_proc);
+            light_procs[..TOP_PROCESS_LIMIT].sort_by(cmp_light_proc);
+        } else {
+            light_procs.sort_by(cmp_light_proc);
+        }
 
         #[cfg(target_os = "linux")]
         if refresh_wakeups {
-            let top_pids: Vec<u32> = raw_procs
-                .iter()
-                .enumerate()
-                .filter(|(idx, p)| {
-                    *idx < TOP_PROCESS_LIMIT
-                        || (p.cpu_percent.is_finite() && p.cpu_percent > 0.0)
-                        || p.disk_io_bytes_per_sec > 0.0
-                })
-                .take(MAX_WAKEUP_SAMPLE_PIDS)
-                .map(|(_, p)| p.pid)
-                .collect();
+            let top_slice_len = TOP_PROCESS_LIMIT.min(light_procs.len());
+            let mut top_pids: Vec<u32> =
+                Vec::with_capacity(MAX_WAKEUP_SAMPLE_PIDS.min(light_procs.len()));
+            for p in &light_procs[..top_slice_len] {
+                top_pids.push(p.pid);
+            }
+            if top_pids.len() < MAX_WAKEUP_SAMPLE_PIDS && light_procs.len() > top_slice_len {
+                let mut active_tail: Vec<LightProc> = light_procs[top_slice_len..]
+                    .iter()
+                    .copied()
+                    .filter(|p| {
+                        (p.cpu_percent.is_finite() && p.cpu_percent > 0.0)
+                            || p.disk_io_bytes_per_sec > 0.0
+                    })
+                    .collect();
+                let remaining = MAX_WAKEUP_SAMPLE_PIDS - top_pids.len();
+                if active_tail.len() > remaining {
+                    active_tail.select_nth_unstable_by(remaining - 1, cmp_light_proc);
+                    active_tail.truncate(remaining);
+                }
+                active_tail.sort_by(cmp_light_proc);
+                top_pids.extend(active_tail.into_iter().map(|p| p.pid));
+            }
             let wakeup_dt_secs = now_instant
                 .duration_since(self.last_wakeup_refresh_at)
                 .as_secs_f64()
@@ -1044,27 +1123,79 @@ impl ResourceMonitor {
             }
         }
 
-        let energy_inputs: Vec<ProcessEnergyInput> = raw_procs
+        #[derive(Clone, Copy)]
+        struct ScoredEnergy {
+            sys_pid: sysinfo::Pid,
+            pid: u32,
+            power_score: f32,
+            cpu_percent: f32,
+            wakeups_per_sec: f64,
+            disk_io_bytes_per_sec: f64,
+            impact_tier: EnergyImpactTier,
+        }
+
+        let cmp_energy = |a: &ScoredEnergy, b: &ScoredEnergy| {
+            b.power_score
+                .total_cmp(&a.power_score)
+                .then_with(|| b.cpu_percent.total_cmp(&a.cpu_percent))
+                .then_with(|| b.disk_io_bytes_per_sec.total_cmp(&a.disk_io_bytes_per_sec))
+                .then_with(|| a.pid.cmp(&b.pid))
+        };
+
+        let mut energy_candidates: Vec<ScoredEnergy> = light_procs
             .iter()
             .map(|p| {
                 #[cfg(target_os = "linux")]
-                let wakeups_per_sec = self.cached_wakeup_rates.get(&p.pid).copied().unwrap_or(0.0);
+                let wakeups_per_sec = sanitize_nonneg_f64(
+                    self.cached_wakeup_rates.get(&p.pid).copied().unwrap_or(0.0),
+                );
                 #[cfg(not(target_os = "linux"))]
                 let wakeups_per_sec = 0.0;
-                ProcessEnergyInput {
-                    pid: p.pid,
-                    name: p.name.clone(),
-                    cpu_percent: p.cpu_percent,
+                let cpu_percent = sanitize_nonneg_f32(p.cpu_percent);
+                let disk_io_bytes_per_sec = sanitize_nonneg_f64(p.disk_io_bytes_per_sec);
+                let (power_score, impact_tier) = compute_process_energy_score(
+                    cpu_percent,
                     wakeups_per_sec,
-                    disk_io_bytes_per_sec: p.disk_io_bytes_per_sec,
-                    gpu_busy_percent: None,
+                    disk_io_bytes_per_sec,
+                    None,
+                );
+                ScoredEnergy {
+                    sys_pid: p.sys_pid,
+                    pid: p.pid,
+                    power_score,
+                    cpu_percent,
+                    wakeups_per_sec,
+                    disk_io_bytes_per_sec,
+                    impact_tier,
                 }
             })
             .collect();
 
-        let process_energy = compute_process_energy_impacts(&energy_inputs, TOP_PROCESS_LIMIT);
+        if energy_candidates.len() > TOP_PROCESS_LIMIT {
+            energy_candidates.select_nth_unstable_by(TOP_PROCESS_LIMIT - 1, cmp_energy);
+            energy_candidates.truncate(TOP_PROCESS_LIMIT);
+        }
+        energy_candidates.sort_by(cmp_energy);
 
-        let top_processes = raw_procs
+        let process_energy: Vec<ProcessEnergyImpact> = energy_candidates
+            .into_iter()
+            .map(|e| ProcessEnergyImpact {
+                pid: e.pid,
+                name: self
+                    .system
+                    .process(e.sys_pid)
+                    .map(|proc| proc.name().to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                power_score: e.power_score,
+                cpu_percent: e.cpu_percent,
+                wakeups_per_sec: e.wakeups_per_sec,
+                disk_io_bytes_per_sec: e.disk_io_bytes_per_sec,
+                gpu_busy_percent: None,
+                impact_tier: e.impact_tier,
+            })
+            .collect();
+
+        let top_processes: Vec<TopProcessEntry> = light_procs
             .into_iter()
             .take(TOP_PROCESS_LIMIT)
             .map(|p| {
@@ -1080,7 +1211,11 @@ impl ResourceMonitor {
                 );
                 TopProcessEntry {
                     pid: p.pid,
-                    name: p.name,
+                    name: self
+                        .system
+                        .process(p.sys_pid)
+                        .map(|proc| proc.name().to_string_lossy().into_owned())
+                        .unwrap_or_default(),
                     cpu_percent: p.cpu_percent,
                     mem_bytes: p.mem_bytes,
                     disk_write_bytes_per_sec: p.disk_write_bytes_per_sec,
@@ -2943,22 +3078,65 @@ mod tests {
     #[test]
     fn sample_lite_skips_process_and_wakeup_scans_while_preserving_cpu_mem_and_cadence() {
         let mut monitor =
-            ResourceMonitor::new_with_options(ResourceSampleCadence::default(), false)
-                .expect("resource monitor init");
+            ResourceMonitor::new_lite_with_options(ResourceSampleCadence::default(), false)
+                .expect("resource monitor lite init");
+        assert_eq!(monitor.system.processes().len(), 0);
 
         let lite = monitor.sample_lite();
         assert!(lite.top_processes.is_empty());
         assert!(lite.process_energy.is_empty());
         assert!(lite.cpu_total_percent.is_finite());
         assert!(lite.mem_total_bytes > 0);
+        assert_eq!(monitor.system.processes().len(), 0);
         assert_eq!(monitor.refresh_stats().sample_count, 1);
         assert_eq!(monitor.refresh_stats().wakeup_refreshes, 0);
         assert_eq!(monitor.refresh_stats().disk_refreshes, 1);
 
         let full = monitor.sample_with_force(true);
         assert!(!full.top_processes.is_empty());
+        assert!(!monitor.system.processes().is_empty());
         assert_eq!(monitor.refresh_stats().sample_count, 2);
         assert_eq!(monitor.refresh_stats().wakeup_refreshes, 1);
+    }
+
+    #[test]
+    fn new_and_new_with_options_populate_process_baseline_before_first_sample() {
+        let mut monitor = ResourceMonitor::new().expect("ResourceMonitor::new");
+        assert!(
+            !monitor.system.processes().is_empty(),
+            "ResourceMonitor::new() must populate process table for initial CPU/I/O baseline"
+        );
+        let snap = monitor.sample();
+        assert!(!snap.top_processes.is_empty());
+
+        let no_sleep = ResourceMonitor::new_with_options(ResourceSampleCadence::default(), false)
+            .expect("ResourceMonitor::new_with_options");
+        assert!(
+            !no_sleep.system.processes().is_empty(),
+            "ResourceMonitor::new_with_options() must populate process baseline"
+        );
+    }
+
+    #[test]
+    fn compute_process_energy_impacts_partial_selection_matches_full_sort() {
+        let inputs: Vec<ProcessEnergyInput> = (0..120u32)
+            .map(|i| ProcessEnergyInput {
+                pid: 1000 + (i * 17) % 120,
+                name: format!("proc-{i}"),
+                cpu_percent: ((i * 13) % 97) as f32 * 0.5,
+                wakeups_per_sec: ((i * 7) % 40) as f64 * 10.0,
+                disk_io_bytes_per_sec: ((i * 19) % 30) as f64 * 1024.0 * 1024.0,
+                gpu_busy_percent: None,
+            })
+            .collect();
+        let top10 = compute_process_energy_impacts(&inputs, 10);
+        let all = compute_process_energy_impacts(&inputs, inputs.len());
+        assert_eq!(top10.len(), 10);
+        for (a, b) in top10.iter().zip(all.iter().take(10)) {
+            assert_eq!(a.pid, b.pid);
+            assert_eq!(a.name, b.name);
+            assert_eq!(a.power_score, b.power_score);
+        }
     }
 
     #[test]

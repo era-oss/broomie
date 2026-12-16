@@ -2,6 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use broomie_monitor::{
     AgentSignatures, AgentTreeSnapshot, AgentUsageReport, ClassifierThresholds,
@@ -121,36 +123,22 @@ fn collect_flight_vault_files_recursive(
     }
 }
 
-fn compute_existing_flight_vault_bytes(storage: Option<&StorageDb>, vault_root: &Path) -> u64 {
-    let mut files = Vec::new();
-    collect_flight_vault_files_recursive(vault_root, 0, &mut files);
-    let disk_bytes = files
-        .iter()
-        .fold(0u64, |acc, (_, len, _)| acc.saturating_add(*len));
-    if let Some(db) = storage
-        && let Ok(sessions) = db.list_agent_flight_sessions(usize::MAX)
-    {
-        let db_bytes = sessions
-            .into_iter()
-            .flat_map(|s| parse_checkpoint_items(&s.checkpoint_json))
-            .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
-        return disk_bytes.max(db_bytes);
-    }
-    disk_bytes
+struct FlightVaultState {
+    existing_total_bytes: u64,
+    eviction_candidates: Vec<VaultSnapshotItem>,
+    item_to_session: HashMap<String, String>,
 }
 
-fn collect_flight_vault_eviction_candidates(
-    storage: Option<&StorageDb>,
-    vault_root: &Path,
-) -> (
-    Vec<VaultSnapshotItem>,
-    std::collections::HashMap<String, String>,
-) {
+fn collect_flight_vault_state(storage: Option<&StorageDb>, vault_root: &Path) -> FlightVaultState {
     let mut disk_files = Vec::new();
     collect_flight_vault_files_recursive(vault_root, 0, &mut disk_files);
+    let disk_bytes = disk_files
+        .iter()
+        .fold(0u64, |acc, (_, len, _)| acc.saturating_add(*len));
 
+    let mut db_bytes = 0u64;
     let mut candidates = Vec::new();
-    let mut item_to_session = std::collections::HashMap::new();
+    let mut item_to_session = HashMap::new();
     let mut referenced_paths = HashSet::new();
 
     if let Some(db) = storage
@@ -158,6 +146,7 @@ fn collect_flight_vault_eviction_candidates(
     {
         for rec in sessions {
             for item in parse_checkpoint_items(&rec.checkpoint_json) {
+                db_bytes = db_bytes.saturating_add(item.size_bytes);
                 referenced_paths.insert(item.vault_path.clone());
                 item_to_session.insert(item.id.clone(), rec.session_id.clone());
                 candidates.push(item);
@@ -187,7 +176,16 @@ fn collect_flight_vault_eviction_candidates(
         });
     }
 
-    (candidates, item_to_session)
+    FlightVaultState {
+        existing_total_bytes: disk_bytes.max(db_bytes),
+        eviction_candidates: candidates,
+        item_to_session,
+    }
+}
+
+#[cfg(test)]
+fn compute_existing_flight_vault_bytes(storage: Option<&StorageDb>, vault_root: &Path) -> u64 {
+    collect_flight_vault_state(storage, vault_root).existing_total_bytes
 }
 
 /// Removes unreferenced files inside `flight_vault` that are no longer tracked by any
@@ -725,9 +723,195 @@ fn restore_flight_entry_atomic(
 
 const MAX_FLIGHT_TIMELINE_EVENTS: usize = 64;
 const MAX_WORKSPACE_MUTATION_SCAN_ENTRIES: usize = 512;
+const MAX_MUTATION_HASH_CACHE_ENTRIES: usize = 4096;
+/// Minimum mtime age before a file's `(len, mtime)` may be cached or trusted to bypass BLAKE3
+/// re-hashing, preventing racy-git false hits from same-length writes within a coarse mtime tick.
+const MTIME_CACHE_SAFE_AGE: Duration = Duration::from_secs(2);
+/// Slow-cadence interval for pruning orphaned `flight_vault` blobs on idle ticks (e.g. after a
+/// daemon crash or retention pruning when no new agent sessions start or complete).
+const ORPHAN_VAULT_PRUNE_INTERVAL: Duration = Duration::from_secs(15 * 60);
+const MAX_ORPHAN_VAULT_PRUNE_TRACKED_ROOTS: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    size_bytes: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl FileStamp {
+    fn from_metadata(meta: &fs::Metadata) -> Option<Self> {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return None;
+        }
+        let modified = meta.modified().ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            Some(Self {
+                size_bytes: meta.len(),
+                modified,
+                dev: meta.dev(),
+                ino: meta.ino(),
+                ctime: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Some(Self {
+                size_bytes: meta.len(),
+                modified,
+            })
+        }
+    }
+
+    fn from_path_nofollow(path: &Path) -> Option<Self> {
+        let meta = fs::symlink_metadata(path).ok()?;
+        Self::from_metadata(&meta)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedFileHash {
+    stamp: FileStamp,
+    blake3_hex: String,
+}
+
+fn mutation_hash_cache() -> &'static Mutex<HashMap<PathBuf, CachedFileHash>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedFileHash>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn maybe_prune_orphaned_flight_vault_with<F>(
+    last_prune: &Mutex<HashMap<PathBuf, Instant>>,
+    vault_root: PathBuf,
+    force: bool,
+    prune_fn: F,
+) -> bool
+where
+    F: FnOnce() -> Result<usize, BroomieError>,
+{
+    if !vault_root.is_dir() {
+        return false;
+    }
+    let now = Instant::now();
+    let due = {
+        let Ok(guard) = last_prune.lock() else {
+            return false;
+        };
+        force
+            || guard.get(&vault_root).is_none_or(|prev| {
+                now.saturating_duration_since(*prev) >= ORPHAN_VAULT_PRUNE_INTERVAL
+            })
+    };
+    if !due {
+        return false;
+    }
+    match prune_fn() {
+        Ok(_) => {
+            if let Ok(mut guard) = last_prune.lock() {
+                if guard.len() >= MAX_ORPHAN_VAULT_PRUNE_TRACKED_ROOTS
+                    && !guard.contains_key(&vault_root)
+                {
+                    guard.clear();
+                }
+                guard.insert(vault_root, Instant::now());
+            }
+            true
+        }
+        Err(err) => {
+            tracing::debug!(%err, "failed pruning orphaned flight_vault files");
+            false
+        }
+    }
+}
+
+fn maybe_prune_orphaned_flight_vault_periodic(paths: &StandardPaths, db: &StorageDb, force: bool) {
+    static LAST_PRUNE: OnceLock<Mutex<HashMap<PathBuf, Instant>>> = OnceLock::new();
+    let lock = LAST_PRUNE.get_or_init(|| Mutex::new(HashMap::new()));
+    let vault_root = flight_vault_root(paths);
+    let _ = maybe_prune_orphaned_flight_vault_with(lock, vault_root, force, || {
+        prune_orphaned_flight_vault_files(paths, Some(db))
+    });
+}
+
+fn is_mtime_cacheable(modified: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(modified)
+        .is_ok_and(|age| age >= MTIME_CACHE_SAFE_AGE)
+}
+
+fn insert_mutation_hash_cache_at(path: &Path, stamp: FileStamp, blake3_hex: &str, now: SystemTime) {
+    // Racy-git guard: never cache a hash whose mtime was within `MTIME_CACHE_SAFE_AGE` at hash
+    // time, because a same-length write inside the same coarse mtime tick would otherwise hit
+    // this stale entry on future polls once `now - mtime >= MTIME_CACHE_SAFE_AGE`.
+    if !is_mtime_cacheable(stamp.modified, now) {
+        return;
+    }
+    if let Ok(mut cache) = mutation_hash_cache().lock() {
+        if cache.len() >= MAX_MUTATION_HASH_CACHE_ENTRIES && !cache.contains_key(path) {
+            cache.clear();
+        }
+        cache.insert(
+            path.to_path_buf(),
+            CachedFileHash {
+                stamp,
+                blake3_hex: blake3_hex.to_string(),
+            },
+        );
+    }
+}
+
+fn seed_mutation_hash_cache_if_unchanged(
+    path: &Path,
+    pre_stamp: Option<FileStamp>,
+    size_bytes: u64,
+    blake3_hex: &str,
+    now: SystemTime,
+) {
+    let Some(pre) = pre_stamp else {
+        return;
+    };
+    if pre.size_bytes != size_bytes {
+        return;
+    }
+    let Some(post) = FileStamp::from_path_nofollow(path) else {
+        return;
+    };
+    if pre != post {
+        return;
+    }
+    insert_mutation_hash_cache_at(path, pre, blake3_hex, now);
+}
+
+fn cached_blake3_matches(
+    path: &Path,
+    stamp: Option<FileStamp>,
+    expected_hash: &str,
+    now: SystemTime,
+) -> Option<bool> {
+    let stamp = stamp?;
+    if !is_mtime_cacheable(stamp.modified, now) {
+        return None;
+    }
+    let cache = mutation_hash_cache().lock().ok()?;
+    let entry = cache.get(path)?;
+    if entry.stamp == stamp {
+        Some(entry.blake3_hex == expected_hash)
+    } else {
+        None
+    }
+}
 
 struct FlightLiveContext<'a> {
-    procs: &'a [ProcessInfo],
+    procs_by_pid: &'a HashMap<u32, &'a ProcessInfo>,
     socket_counts: &'a HashMap<u32, u64>,
     usage_report: Option<&'a AgentUsageReport>,
 }
@@ -743,18 +927,52 @@ fn collect_socket_counts_by_pid(inspector: &dyn ProcessInspector) -> HashMap<u32
     map
 }
 
-fn blake3_file_hex_opt(path: &Path) -> Option<String> {
-    let mut file = fs::File::open(path).ok()?;
+fn open_regular_file_nofollow(path: &Path) -> std::io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits());
+    }
+    opts.open(path)
+}
+
+/// Opens `path` without following symlinks on Unix, hashes its contents with BLAKE3, and returns
+/// `(hex_digest, stable_stamp)`. `stable_stamp` is `Some` only when `file.metadata()` captured
+/// before and after hashing are identical regular-file stamps whose size matches `bytes_read`.
+fn blake3_file_hex_and_stamp(path: &Path) -> Option<(String, Option<FileStamp>)> {
+    let mut file = open_regular_file_nofollow(path).ok()?;
+    let pre_meta = file.metadata().ok()?;
+    if !pre_meta.is_file() {
+        return None;
+    }
+    let pre_stamp = FileStamp::from_metadata(&pre_meta);
     let mut hasher = blake3::Hasher::new();
     let mut buf = [0u8; 32 * 1024];
+    let mut bytes_read = 0u64;
     loop {
         let n = file.read(&mut buf).ok()?;
         if n == 0 {
             break;
         }
+        bytes_read = bytes_read.saturating_add(n as u64);
         hasher.update(&buf[..n]);
     }
-    Some(hasher.finalize().to_hex().to_string())
+    let post_stamp = file
+        .metadata()
+        .ok()
+        .and_then(|m| FileStamp::from_metadata(&m));
+    let stable_stamp = match (pre_stamp, post_stamp) {
+        (Some(pre), Some(post)) if pre == post && pre.size_bytes == bytes_read => Some(pre),
+        _ => None,
+    };
+    Some((hasher.finalize().to_hex().to_string(), stable_stamp))
+}
+
+#[cfg(test)]
+fn blake3_file_hex_opt(path: &Path) -> Option<String> {
+    blake3_file_hex_and_stamp(path).map(|(hash, _)| hash)
 }
 
 fn count_workspace_mutations(
@@ -763,19 +981,45 @@ fn count_workspace_mutations(
     started_at: DateTime<Utc>,
 ) -> u64 {
     let mut mutated = 0u64;
-    let mut checked: HashSet<PathBuf> = HashSet::with_capacity(checkpoint_items.len());
+    let now_sys = SystemTime::now();
+    let mut checked: HashSet<&Path> = HashSet::with_capacity(checkpoint_items.len());
     for item in checkpoint_items {
-        checked.insert(item.original_path.clone());
+        checked.insert(item.original_path.as_path());
         let Ok(meta) = fs::symlink_metadata(&item.original_path) else {
             mutated = mutated.saturating_add(1);
             continue;
         };
-        if !meta.is_file() || meta.len() != item.size_bytes {
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != item.size_bytes {
             mutated = mutated.saturating_add(1);
             continue;
         }
-        if blake3_file_hex_opt(&item.original_path).is_none_or(|h| h != item.content_hash) {
-            mutated = mutated.saturating_add(1);
+        let lstat_stamp = FileStamp::from_metadata(&meta);
+        if let Some(matches_hash) = cached_blake3_matches(
+            &item.original_path,
+            lstat_stamp,
+            &item.content_hash,
+            now_sys,
+        ) {
+            if !matches_hash {
+                mutated = mutated.saturating_add(1);
+            }
+            continue;
+        }
+        match blake3_file_hex_and_stamp(&item.original_path) {
+            Some((hash, stable_stamp)) => {
+                if let Some(stable) = stable_stamp
+                    && lstat_stamp == Some(stable)
+                    && FileStamp::from_path_nofollow(&item.original_path) == Some(stable)
+                {
+                    insert_mutation_hash_cache_at(&item.original_path, stable, &hash, now_sys);
+                }
+                if hash != item.content_hash {
+                    mutated = mutated.saturating_add(1);
+                }
+            }
+            None => {
+                mutated = mutated.saturating_add(1);
+            }
         }
     }
 
@@ -818,7 +1062,7 @@ fn count_workspace_mutations(
                 continue;
             }
             if meta.is_file()
-                && !checked.contains(&path)
+                && !checked.contains(path.as_path())
                 && let Ok(mtime) = meta.modified()
                 && DateTime::<Utc>::from(mtime) > started_at
             {
@@ -927,12 +1171,15 @@ fn capture_flight_checkpoint_inner(
     protected_items: &mut Vec<VaultSnapshotItem>,
     live_ctx: Option<&FlightLiveContext<'_>>,
 ) -> Result<AgentFlightSessionSummary, BroomieError> {
-    let mut existing_total = compute_existing_flight_vault_bytes(storage, &vault_cfg.vault_root);
-    let (mut eviction_candidates, item_to_session) =
-        collect_flight_vault_eviction_candidates(storage, &vault_cfg.vault_root);
+    let FlightVaultState {
+        existing_total_bytes: mut existing_total,
+        mut eviction_candidates,
+        item_to_session,
+    } = collect_flight_vault_state(storage, &vault_cfg.vault_root);
     let mut evicted_item_ids = HashSet::new();
 
     for candidate in &spec.candidates.files {
+        let pre_stamp = FileStamp::from_path_nofollow(&candidate.path);
         let outcome = vault_protect_file_with_total(
             &candidate.path,
             &spec.cwd,
@@ -949,6 +1196,13 @@ fn capture_flight_checkpoint_inner(
             }
             eviction_candidates.retain(|item| !evicted_item_ids.contains(&item.id));
         }
+        seed_mutation_hash_cache_if_unchanged(
+            &outcome.outcome.entry.original_path,
+            pre_stamp,
+            outcome.outcome.entry.size_bytes,
+            &outcome.outcome.entry.content_hash,
+            SystemTime::now(),
+        );
         protected_items.push(outcome.outcome.entry);
     }
 
@@ -989,7 +1243,7 @@ fn capture_flight_checkpoint_inner(
         let subtree_written = matched
             .subtree_pids
             .iter()
-            .filter_map(|pid| ctx.procs.iter().find(|p| p.pid == *pid))
+            .filter_map(|pid| ctx.procs_by_pid.get(pid))
             .fold(0u64, |acc, p| acc.saturating_add(p.written_bytes));
         let sockets = matched.subtree_pids.iter().fold(0u64, |acc, pid| {
             acc.saturating_add(ctx.socket_counts.get(pid).copied().unwrap_or(0))
@@ -1143,30 +1397,52 @@ pub(crate) fn run_flight_recorder_auto_pass(
     let tree = scan_agent_tree(inspector, &sigs, &thresholds)?;
     let matches = detect_high_autonomy_agents(&tree, &procs);
 
-    if existing.is_empty() && matches.is_empty() {
+    let mut known_ids: HashSet<String> = HashSet::with_capacity(existing.len());
+    let mut active_existing: Vec<AgentFlightSessionRecord> = Vec::new();
+    for rec in existing {
+        known_ids.insert(rec.session_id.clone());
+        if !matches!(rec.status.as_str(), "completed" | "rewound" | "closed") {
+            active_existing.push(rec);
+        }
+    }
+
+    let mut new_matches: Vec<(HighAutonomyAgentMatch, String)> = Vec::new();
+    for matched in matches {
+        if matched.cwd.is_none() {
+            continue;
+        }
+        let session_id = format!(
+            "flight-{}-{}-{}",
+            matched.harness_id, matched.pid, matched.start_time_secs
+        );
+        if !known_ids.contains(&session_id) {
+            new_matches.push((matched, session_id));
+        }
+    }
+
+    // Fast path: when no active sessions need live metrics and no new high-autonomy agents
+    // appeared, skip socket enumeration and agent usage log scanning; orphan vault cleanup
+    // still runs on a slow startup / 15-minute cadence.
+    if active_existing.is_empty() && new_matches.is_empty() {
+        maybe_prune_orphaned_flight_vault_periodic(paths, db, false);
         return Ok(0);
     }
 
+    let procs_by_pid: HashMap<u32, &ProcessInfo> = procs.iter().map(|p| (p.pid, p)).collect();
     let socket_counts = collect_socket_counts_by_pid(inspector);
     let usage_report = scan_agent_usage(paths, Some(db), false).ok();
     let live_ctx = FlightLiveContext {
-        procs: &procs,
+        procs_by_pid: &procs_by_pid,
         socket_counts: &socket_counts,
         usage_report: usage_report.as_ref(),
     };
     let now = Utc::now();
 
-    let mut known_ids: HashSet<String> = HashSet::with_capacity(existing.len());
-    for rec in existing {
-        known_ids.insert(rec.session_id.clone());
-        if matches!(rec.status.as_str(), "completed" | "rewound" | "closed") {
-            continue;
-        }
-
+    let mut completed_any = false;
+    for rec in active_existing {
         let expected_start = parse_session_expected_start_time(&rec.session_id, rec.pid);
-        let is_alive = procs.iter().any(|p| {
-            p.pid == rec.pid
-                && p.status != ProcessStatus::Zombie
+        let is_alive = procs_by_pid.get(&rec.pid).is_some_and(|p| {
+            p.status != ProcessStatus::Zombie
                 && expected_start.is_none_or(|exp| {
                     exp == 0 || p.start_time_secs == 0 || p.start_time_secs == exp
                 })
@@ -1192,7 +1468,7 @@ pub(crate) fn run_flight_recorder_auto_pass(
                 .collect();
             let subtree_written = subtree
                 .iter()
-                .filter_map(|pid| procs.iter().find(|p| p.pid == *pid))
+                .filter_map(|pid| procs_by_pid.get(pid))
                 .fold(0u64, |acc, p| acc.saturating_add(p.written_bytes));
             let disk_written_bytes = subtree_written.max(rec.disk_written_bytes);
             let outbound_sockets = subtree.iter().fold(0u64, |acc, pid| {
@@ -1243,6 +1519,7 @@ pub(crate) fn run_flight_recorder_auto_pass(
                 db.upsert_agent_flight_session(&updated)?;
             }
         } else {
+            completed_any = true;
             let files_mutated = files_mutated.max(rec.files_mutated);
             push_timeline_bounded(
                 &mut timeline,
@@ -1284,17 +1561,7 @@ pub(crate) fn run_flight_recorder_auto_pass(
 
     let mut created = 0usize;
 
-    for matched in matches {
-        if matched.cwd.is_none() {
-            continue;
-        }
-        let session_id = format!(
-            "flight-{}-{}-{}",
-            matched.harness_id, matched.pid, matched.start_time_secs
-        );
-        if known_ids.contains(&session_id) {
-            continue;
-        }
+    for (matched, session_id) in new_matches {
         match capture_flight_checkpoint_with_context(
             paths,
             Some(db),
@@ -1314,9 +1581,7 @@ pub(crate) fn run_flight_recorder_auto_pass(
         }
     }
 
-    if let Err(err) = prune_orphaned_flight_vault_files(paths, Some(db)) {
-        tracing::debug!(%err, "failed pruning orphaned flight_vault files");
-    }
+    maybe_prune_orphaned_flight_vault_periodic(paths, db, created > 0 || completed_any);
 
     Ok(created)
 }
@@ -1861,5 +2126,214 @@ mod tests {
         let pruned = prune_orphaned_flight_vault_files(&paths, Some(&db)).expect("prune orphans");
         assert!(pruned >= 1);
         assert!(!orphan_blob.exists());
+    }
+
+    #[test]
+    fn core3_mutation_hash_cache_catches_same_length_fresh_write_and_uses_aged_cache() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file_path = tmp.path().join("tracked.rs");
+        fs::write(&file_path, b"aaaaaaaaaaaa").expect("write initial");
+        let initial_hash = blake3_file_hex_opt(&file_path).expect("hash initial");
+        let now = Utc::now();
+        let item = VaultSnapshotItem {
+            id: "item-1".to_string(),
+            original_path: file_path.clone(),
+            vault_path: tmp.path().join("vault-item-1"),
+            size_bytes: 12,
+            content_hash: initial_hash.clone(),
+            created_at: now,
+            expires_at: now + ChronoDuration::days(1),
+            watched_root: tmp.path().to_path_buf(),
+            used_cow_clone: false,
+        };
+
+        let stamp = FileStamp::from_path_nofollow(&file_path).expect("stamp");
+        let mtime = stamp.modified;
+        let future_now = mtime + MTIME_CACHE_SAFE_AGE + Duration::from_secs(1);
+
+        // Seeding a freshly written file (age < MTIME_CACHE_SAFE_AGE) MUST NOT insert into the
+        // cache, so a later poll at `future_now` cannot hit a stale racy-git entry.
+        seed_mutation_hash_cache_if_unchanged(
+            &file_path,
+            Some(stamp),
+            12,
+            &initial_hash,
+            SystemTime::now(),
+        );
+        assert_eq!(
+            cached_blake3_matches(&file_path, Some(stamp), &initial_hash, future_now),
+            None,
+            "freshly-seeded entry must not be cached before mtime ages past MTIME_CACHE_SAFE_AGE"
+        );
+        assert_eq!(
+            count_workspace_mutations(None, std::slice::from_ref(&item), now),
+            0
+        );
+
+        // Same-length overwrite within the fresh mtime guard window MUST still be detected.
+        fs::write(&file_path, b"bbbbbbbbbbbb").expect("overwrite same len");
+        assert_eq!(
+            count_workspace_mutations(None, std::slice::from_ref(&item), now),
+            1
+        );
+        let mutated_stamp = FileStamp::from_path_nofollow(&file_path).expect("mutated stamp");
+        let mutated_hash = blake3_file_hex_opt(&file_path).expect("mutated hash");
+        let aged_hash_time = mutated_stamp.modified + MTIME_CACHE_SAFE_AGE + Duration::from_secs(1);
+
+        // Seeding with a mismatched pre-stamp (simulated concurrent change during vault protect)
+        // MUST NOT populate the cache even when aged.
+        let mut stale_pre_stamp = mutated_stamp;
+        stale_pre_stamp.modified = mutated_stamp
+            .modified
+            .checked_sub(Duration::from_secs(5))
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        seed_mutation_hash_cache_if_unchanged(
+            &file_path,
+            Some(stale_pre_stamp),
+            12,
+            &initial_hash,
+            aged_hash_time,
+        );
+        assert_eq!(
+            cached_blake3_matches(
+                &file_path,
+                Some(stale_pre_stamp),
+                &initial_hash,
+                aged_hash_time + Duration::from_secs(10)
+            ),
+            None,
+            "TOCTOU pre/post stamp mismatch must refuse seeding cache"
+        );
+
+        // Once the file's mtime is already aged past MTIME_CACHE_SAFE_AGE at hash time, inserting
+        // into the cache succeeds and serves subsequent zero-hash lookups.
+        insert_mutation_hash_cache_at(&file_path, mutated_stamp, &mutated_hash, aged_hash_time);
+        assert_eq!(
+            cached_blake3_matches(
+                &file_path,
+                Some(mutated_stamp),
+                &initial_hash,
+                aged_hash_time + Duration::from_secs(10)
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            cached_blake3_matches(
+                &file_path,
+                Some(mutated_stamp),
+                &mutated_hash,
+                aged_hash_time + Duration::from_secs(10)
+            ),
+            Some(true)
+        );
+
+        // On Unix, changing inode or ctime must miss the cache even when (size, mtime) match.
+        #[cfg(unix)]
+        {
+            let mut different_ino = mutated_stamp;
+            different_ino.ino = mutated_stamp.ino.wrapping_add(1);
+            assert_eq!(
+                cached_blake3_matches(
+                    &file_path,
+                    Some(different_ino),
+                    &mutated_hash,
+                    aged_hash_time + Duration::from_secs(10)
+                ),
+                None,
+                "different inode must invalidate cached hash"
+            );
+
+            let mut different_ctime = mutated_stamp;
+            different_ctime.ctime = mutated_stamp.ctime.wrapping_add(1);
+            assert_eq!(
+                cached_blake3_matches(
+                    &file_path,
+                    Some(different_ctime),
+                    &mutated_hash,
+                    aged_hash_time + Duration::from_secs(10)
+                ),
+                None,
+                "different ctime must invalidate cached hash"
+            );
+
+            let symlink_path = tmp.path().join("symlink_target.rs");
+            std::os::unix::fs::symlink(&file_path, &symlink_path).expect("symlink");
+            assert_eq!(
+                blake3_file_hex_and_stamp(&symlink_path),
+                None,
+                "O_NOFOLLOW must reject symlinks when hashing tracked files"
+            );
+        }
+    }
+
+    #[test]
+    fn core3_periodic_orphan_prune_keys_by_vault_root_and_stamps_only_on_success() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root_a = tmp.path().join("home_a/flight_vault");
+        let root_b = tmp.path().join("home_b/flight_vault");
+        let map: Mutex<HashMap<PathBuf, Instant>> = Mutex::new(HashMap::new());
+
+        // 1. Missing vault_root directory returns false without stamping LAST_PRUNE.
+        let mut calls = 0usize;
+        assert!(!maybe_prune_orphaned_flight_vault_with(
+            &map,
+            root_a.clone(),
+            false,
+            || {
+                calls += 1;
+                Ok(0)
+            }
+        ));
+        assert_eq!(calls, 0);
+        assert!(map.lock().expect("lock").is_empty());
+
+        // 2. Once root_a exists, a transient Err must NOT stamp LAST_PRUNE so next tick retries.
+        fs::create_dir_all(&root_a).expect("mkdir root_a");
+        assert!(!maybe_prune_orphaned_flight_vault_with(
+            &map,
+            root_a.clone(),
+            false,
+            || {
+                calls += 1;
+                Err(BroomieError::Other("transient busy".to_string()))
+            }
+        ));
+        assert_eq!(calls, 1);
+        assert!(!map.lock().expect("lock").contains_key(&root_a));
+
+        // 3. Subsequent Ok(_) succeeds and stamps ONLY root_a; immediate retry is throttled.
+        assert!(maybe_prune_orphaned_flight_vault_with(
+            &map,
+            root_a.clone(),
+            false,
+            || {
+                calls += 1;
+                Ok(2)
+            }
+        ));
+        assert_eq!(calls, 2);
+        assert!(!maybe_prune_orphaned_flight_vault_with(
+            &map,
+            root_a.clone(),
+            false,
+            || {
+                calls += 1;
+                Ok(0)
+            }
+        ));
+        assert_eq!(calls, 2);
+
+        // 4. Independent vault_root (root_b) is NOT suppressed by root_a's timestamp.
+        fs::create_dir_all(&root_b).expect("mkdir root_b");
+        assert!(maybe_prune_orphaned_flight_vault_with(
+            &map,
+            root_b.clone(),
+            false,
+            || {
+                calls += 1;
+                Ok(1)
+            }
+        ));
+        assert_eq!(calls, 3);
     }
 }

@@ -41,16 +41,18 @@ macro_rules! i18n_table {
 
         #[must_use]
         pub fn lookup_en(key: &str) -> Option<&'static str> {
-            match key {
-                $( $key => Some($en), )*
-                _ => None,
-            }
+            lookup_en_vi(key).map(|(en, _)| en)
         }
 
         #[must_use]
         pub fn lookup_vi(key: &str) -> Option<&'static str> {
+            lookup_en_vi(key).and_then(|(_, vi)| vi)
+        }
+
+        #[must_use]
+        pub fn lookup_en_vi(key: &str) -> Option<(&'static str, Option<&'static str>)> {
             match key {
-                $( $key => $crate::i18n_opt_str!( $($vi)? ), )*
+                $( $key => Some(($en, $crate::i18n_opt_str!( $($vi)? ))), )*
                 _ => None,
             }
         }

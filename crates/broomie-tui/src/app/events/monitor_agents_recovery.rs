@@ -110,7 +110,7 @@ impl AppState {
                     };
                     self.monitor_selected = clamp_index(self.monitor_selected, monitor_len);
                 } else {
-                    self.selection_dirty = true;
+                    self.mark_tab_selection_dirty(TabId::Monitor);
                 }
             }
             CoreEvent::AgentTick(snap) => {
@@ -127,7 +127,7 @@ impl AppState {
                     let agents_len = self.flattened_agents().len();
                     self.agent_selected = clamp_index(self.agent_selected, agents_len);
                 } else {
-                    self.selection_dirty = true;
+                    self.mark_tab_selection_dirty(TabId::Agents);
                 }
             }
             CoreEvent::AgentsReaped(report) => {
@@ -1367,7 +1367,7 @@ impl AppState {
             CoreEvent::EntityExplained(expl) => {
                 self.finish_busy(BusyOp::ExplainEntity);
                 let key = (expl.kind, expl.identifier.to_ascii_lowercase());
-                self.explainer_cache.insert(key, (*expl).clone());
+                self.insert_explainer_cache(key, (*expl).clone());
                 let title = expl.title.clone();
                 self.last_explanation = Some(*expl);
                 self.set_banner(StatusLevel::Info, title);
@@ -1667,6 +1667,7 @@ impl AppState {
                 self.disk_selected = 0;
                 self.disk_tree = Some(tree);
                 self.disk_scan_extras = Some(extras);
+                self.bump_disk_tree_version();
                 self.remote_ssh_report = Some(*report);
                 self.mark_dirty_and_clamp_selections();
                 self.set_banner(

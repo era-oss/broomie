@@ -352,6 +352,8 @@ impl AppState {
                 self.inspector_max_scroll = None;
                 self.record_nav_breadcrumb();
                 effects.extend(self.effects_for_monitor_subview());
+                self.mark_tab_selection_dirty(TabId::Monitor);
+                self.clamp_selections();
             }
             // v0.13.0 actions
             Action::ToggleMonitorPresetMode => {
@@ -521,6 +523,7 @@ impl AppState {
                         effects.extend(self.apply_ui_mode_change(UiMode::Power, Some(lbl)));
                     }
                     self.monitor_subview = MonitorSubView::Automation;
+                    self.mark_active_tab_dirty_and_clamp();
                     self.triggers_locks_focus = 2;
                     self.start_busy(BusyOp::FileLocks, None);
                     effects.push(TuiEffect::DispatchCore(CoreCommand::InspectFileLocks {
@@ -533,6 +536,7 @@ impl AppState {
                         effects.extend(self.apply_ui_mode_change(UiMode::Power, Some(lbl)));
                     }
                     self.monitor_subview = MonitorSubView::Automation;
+                    self.mark_active_tab_dirty_and_clamp();
                     self.triggers_locks_focus = 2;
                     let seed = exe_opt.unwrap_or_else(|| format!("{name} (PID {pid})"));
                     if std::path::Path::new(&seed).exists() {

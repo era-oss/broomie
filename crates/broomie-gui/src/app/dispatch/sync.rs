@@ -130,8 +130,21 @@ pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiA
             );
         }
         GuiAction::CancelActiveSlot => {
+            let slots: Vec<TaskSlot> = gui.running_tasks.drain(..).map(|t| t.slot).collect();
+            for slot in slots {
+                on_slot_cancelled(gui, slot);
+            }
+            for slot in [
+                TaskSlot::Update,
+                TaskSlot::RecoveryScan,
+                TaskSlot::RecoveryImage,
+                TaskSlot::RecoveryExport,
+                TaskSlot::Mutation,
+                TaskSlot::MediaThumbnails,
+            ] {
+                on_slot_cancelled(gui, slot);
+            }
             gui.disk_drill_scanning_path = None;
-            gui.running_tasks.clear();
             gui.active_slot_count = 0;
             gui.busy = false;
             gui.status_message = tr(gui.active_lang(), "gui_m.dispatch.cancelled_all").to_string();
@@ -448,6 +461,12 @@ pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiA
             gui.ai_model_sort_desc = !gui.ai_model_sort_desc;
             gui.keyboard_list_cursor = None;
         }
+        GuiAction::SetAgentStorageAgeFilter(filter) => {
+            gui.active_filter_menu = None;
+            gui.agent_storage_age_filter = *filter;
+            gui.keyboard_list_cursor = None;
+            gui.reset_list_page(GuiListKind::DevAgentStorage);
+        }
         GuiAction::SetAgentStorageSortBy(sort) => {
             if gui.agent_storage_sort_by == *sort {
                 gui.agent_storage_sort_desc = !gui.agent_storage_sort_desc;
@@ -456,10 +475,12 @@ pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiA
                 gui.agent_storage_sort_desc = sort.default_desc();
             }
             gui.keyboard_list_cursor = None;
+            gui.reset_list_page(GuiListKind::DevAgentStorage);
         }
         GuiAction::ToggleAgentStorageSortDir => {
             gui.agent_storage_sort_desc = !gui.agent_storage_sort_desc;
             gui.keyboard_list_cursor = None;
+            gui.reset_list_page(GuiListKind::DevAgentStorage);
         }
         GuiAction::SetGitHygieneSortBy(sort) => {
             if gui.git_hygiene_sort_by == *sort {

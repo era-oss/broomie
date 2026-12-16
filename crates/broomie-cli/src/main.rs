@@ -11,7 +11,7 @@ use broomie_core::daemon::{ClientKind, connect_or_fallback, init_startup_exe};
 use broomie_core::platform::{PlatformProfile, StandardPaths};
 use broomie_core::{
     DEFAULT_LOG_ROTATE_BYTES, RealCoreBackend, SuppressBenignUpstreamLayer, TracingDiagnosticLayer,
-    init_process_session, rotate_log_file_if_oversized,
+    init_process_session, install_diagnostic_panic_hook, rotate_log_file_if_oversized,
 };
 use clap::{ColorChoice, CommandFactory, FromArgMatches};
 use miette::IntoDiagnostic;
@@ -21,8 +21,8 @@ use tracing_subscriber::prelude::*;
 use crate::cli::{Cli, Commands, DaemonSubcommand, RecoverSubcommand};
 use crate::commands::{command_supports_update_notice, execute_cli, execute_detached_scan};
 use crate::output::{
-    CLI_LANG, CliExitCode, CliRuntimeOptions, classify_error_report, effective_no_color,
-    resolve_cli_language, write_json_error_envelope,
+    CLI_LANG, CliExitCode, CliRuntimeOptions, classify_error_report, cli_lang_needs_config,
+    effective_no_color, resolve_cli_language, write_json_error_envelope,
 };
 
 fn init_tracing(paths: Option<&StandardPaths>, stderr_only: bool, opts: CliRuntimeOptions) {
@@ -310,8 +310,6 @@ fn main() {
         }
     }
 
-    let is_tui = cli.command.is_none()
-        || matches!(&cli.command, Some(Commands::Monitor(m)) if m.locks.is_empty());
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -321,11 +319,12 @@ fn main() {
         Err(err) => exit_with_report(err, json, fallback_lang),
     };
     let res = rt.block_on(async_main(cli, runtime_opts));
-    if is_tui {
-        // After the TUI restores the terminal and exits, do not hang process exit on
-        // cancelled background `spawn_blocking` scans or HTTP update checks.
-        rt.shutdown_timeout(std::time::Duration::from_millis(200));
-    }
+    // Flush output streams and bound runtime shutdown so timed-out background `spawn_blocking`
+    // tasks (such as HTTP update checks on offline/slow networks or cancelled TUI scans) never
+    // hang CLI process exit.
+    drop(std::io::Write::flush(&mut std::io::stdout()));
+    drop(std::io::Write::flush(&mut std::io::stderr()));
+    rt.shutdown_timeout(std::time::Duration::from_millis(200));
     if let Err((err, active_lang)) = res {
         exit_with_report(err, json, active_lang);
     }
@@ -359,6 +358,7 @@ async fn async_main(
         StandardPaths::resolve().ok()
     };
     init_tracing(paths.as_ref(), is_mcp, opts);
+    install_diagnostic_panic_hook();
     if !is_mcp && !is_daemon_run {
         if is_tui {
             tracing::info!(
@@ -407,14 +407,33 @@ async fn async_main(
             .map_err(|e| (e, opts.lang));
     }
 
-    let config_lang = paths.as_ref().and_then(|p| {
-        broomie_core::BroomieConfig::load_or_default_read_only(p)
-            .ok()
-            .map(|c| c.lang)
-    });
-    let mut active_lang = resolve_cli_language(cli.lang.map(Into::into), config_lang);
+    let cli_lang_override = cli.lang.map(Into::into);
+    let is_detached_scan = matches!(&cli.command, Some(Commands::Analyze(a)) if a.detach)
+        || matches!(&cli.command, Some(Commands::Dupes(a)) if a.detach)
+        || matches!(&cli.command, Some(Commands::Scan(a)) if a.detach)
+        || matches!(
+            &cli.command,
+            Some(Commands::Recover(r))
+                if matches!(&r.command, RecoverSubcommand::Scan(s) if s.detach)
+                    || matches!(&r.command, RecoverSubcommand::Image(i) if i.detach)
+                    || matches!(&r.command, RecoverSubcommand::Ddrescue(i) if i.detach)
+        );
+
+    let resolve_lang_with_optional_config = || {
+        let config_lang = if cli_lang_needs_config(cli_lang_override) {
+            paths.as_ref().and_then(|p| {
+                broomie_core::BroomieConfig::load_or_default_read_only(p)
+                    .ok()
+                    .map(|c| c.lang)
+            })
+        } else {
+            None
+        };
+        resolve_cli_language(cli_lang_override, config_lang)
+    };
 
     if let Some(Commands::Daemon(daemon_args)) = cli.command {
+        let active_lang = resolve_lang_with_optional_config();
         CLI_LANG
             .scope(active_lang, async {
                 commands::daemon::run_daemon_command(daemon_args, opts.json, &mut stdout).await?;
@@ -433,17 +452,8 @@ async fn async_main(
         return Ok(());
     }
 
-    let is_detached_scan = matches!(&cli.command, Some(Commands::Analyze(a)) if a.detach)
-        || matches!(&cli.command, Some(Commands::Dupes(a)) if a.detach)
-        || matches!(&cli.command, Some(Commands::Scan(a)) if a.detach)
-        || matches!(
-            &cli.command,
-            Some(Commands::Recover(r))
-                if matches!(&r.command, RecoverSubcommand::Scan(s) if s.detach)
-                    || matches!(&r.command, RecoverSubcommand::Image(i) if i.detach)
-                    || matches!(&r.command, RecoverSubcommand::Ddrescue(i) if i.detach)
-        );
     if is_detached_scan {
+        let active_lang = resolve_lang_with_optional_config();
         CLI_LANG
             .scope(active_lang, async {
                 execute_detached_scan(cli, &mut stdout).await?;
@@ -478,9 +488,8 @@ async fn async_main(
     let backend = connect_or_fallback(force_standalone, client_kind)
         .await
         .into_diagnostic()
-        .map_err(|e| (e, active_lang))?;
-    let cli_lang_override = cli.lang.map(Into::into);
-    active_lang = resolve_cli_language(cli_lang_override, Some(backend.config().lang));
+        .map_err(|e| (e, resolve_lang_with_optional_config()))?;
+    let active_lang = resolve_cli_language(cli_lang_override, Some(backend.config().lang));
     execute_cli(cli, backend.clone(), &mut stdout)
         .await
         .map_err(|e| (e, active_lang))?;

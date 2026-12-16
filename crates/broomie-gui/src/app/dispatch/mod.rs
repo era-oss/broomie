@@ -5,7 +5,7 @@ use broomie_core::{CoreCommand, DeletionMode, OptimizationAction, ThemeKind};
 use broomie_i18n::{next_language, tr, tr_fmt};
 use rune::Tx;
 
-use crate::app::tasks::{SpawnOutcome, TaskSlot, build_section_commands};
+use crate::app::tasks::{SpawnOutcome, TaskSlot, build_section_navigation_hydration_commands};
 use crate::app::tray_poll::{RuneAppState, schedule_toast_prune};
 use crate::components::modals::filtered_palette_entries;
 use crate::state::{
@@ -503,7 +503,7 @@ pub(super) fn keyboard_nav_len(gui: &GuiState) -> usize {
             RecoverySubTab::Vault => gui.recovery.vault_entries.len(),
             RecoverySubTab::Snapshots => gui.recovery.snapshots.len(),
             RecoverySubTab::DeepScan | RecoverySubTab::Imaging => {
-                gui.recovery.filtered_candidates(&gui.search_query).len()
+                gui.recovery.filtered_candidates_len(&gui.search_query)
             }
             RecoverySubTab::QuarantineVault => gui.quarantine_entries.len(),
         },
@@ -1073,45 +1073,21 @@ pub(super) fn try_dispatch_live(
 ) -> DispatchOutcome {
     match action {
         GuiAction::Navigate(section) => {
-            if section == GuiSection::Disk {
-                if !spawn_disk_section_tasks(s, false) {
-                    if !s.tasks.slots.contains_key(&TaskSlot::DiskTree) {
-                        clean::maybe_refresh_trash_totals_bg(s);
-                    }
-                    s.sync_task_state();
-                    s.gui.busy = !s.gui.running_tasks.is_empty();
-                    s.sync_tray_menu();
-                    schedule_toast_prune(&s.gui, tx);
-                    return DispatchOutcome::EarlyReturn;
-                }
-                clean::maybe_refresh_trash_totals_bg(s);
-                s.gui.active_slot_count = s.tasks.active_count();
-                s.sync_task_state();
-                s.gui.busy = !s.gui.running_tasks.is_empty();
-                s.sync_tray_menu();
-                schedule_toast_prune(&s.gui, tx);
-                return DispatchOutcome::EarlyReturn;
-            }
             if section == GuiSection::Update {
                 s.gui.runtime_info = s.backend.runtime_info();
                 s.maybe_spawn_automatic_update_check(Instant::now());
             }
             if !s.gui.section_needs_refresh(section) {
-                clean::maybe_refresh_trash_totals_bg(s);
                 s.sync_task_state();
                 s.gui.busy = !s.gui.running_tasks.is_empty();
                 s.sync_tray_menu();
                 schedule_toast_prune(&s.gui, tx);
                 return DispatchOutcome::EarlyReturn;
             }
-            let (slot, cmds) = build_section_commands(&s.gui, &s.home_dir, section);
-            let spawn_outcome = if !cmds.is_empty() {
-                Some(s.try_spawn_scan(slot, cmds, false))
-            } else {
-                None
-            };
-            if spawn_outcome != Some(SpawnOutcome::AlreadyRunning) {
-                clean::maybe_refresh_trash_totals_bg(s);
+            if let Some((slot, cmds)) = build_section_navigation_hydration_commands(&s.gui, section)
+                && !cmds.is_empty()
+            {
+                let _ = s.try_spawn_scan(slot, cmds, false);
             }
             if section == GuiSection::Settings {
                 s.refresh_daemon_jobs_async();
@@ -1135,9 +1111,11 @@ pub(super) fn try_dispatch_live(
         }
         GuiAction::OpenSettingsTab(tab) => {
             if s.gui.section_needs_refresh(GuiSection::Settings) {
-                let (slot, cmds) =
-                    build_section_commands(&s.gui, &s.home_dir, GuiSection::Settings);
-                let _ = s.try_spawn_scan(slot, cmds, false);
+                if let Some((slot, cmds)) =
+                    build_section_navigation_hydration_commands(&s.gui, GuiSection::Settings)
+                {
+                    let _ = s.try_spawn_scan(slot, cmds, false);
+                }
                 s.refresh_daemon_jobs_async();
                 s.gui.mark_section_loaded(GuiSection::Settings);
             }

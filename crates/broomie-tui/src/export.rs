@@ -491,7 +491,7 @@ fn write_svg_line_card(
     rect: [f32; 4],
     title: &str,
     readout: &str,
-    values: &[u64],
+    values: &std::collections::VecDeque<u64>,
     line_col: &str,
 ) {
     let [x, y, w, h] = rect;
@@ -525,8 +525,8 @@ fn write_svg_line_card(
         c.bg, c.border
     );
     let series: Vec<u64> = if values.len() >= 2 {
-        values.to_vec()
-    } else if let Some(&v) = values.first() {
+        values.iter().copied().collect()
+    } else if let Some(&v) = values.front() {
         vec![v, v]
     } else {
         vec![0, 0]

@@ -360,6 +360,7 @@ where
         cluster_tracker: ClusterAlignmentTracker::default(),
         hits_buf: Vec::new(),
         rejected_builtin_starts: HashSet::new(),
+        meta_scratch: Vec::new(),
         bytes_scanned,
         cancelled: false,
         reached_cap: false,
@@ -458,6 +459,7 @@ struct CombinedPrefilterGroup {
 pub(crate) struct CombinedPrefilter {
     groups: Vec<CombinedPrefilterGroup>,
     max_pat_len: usize,
+    max_backtrack: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -657,7 +659,11 @@ impl CombinedPrefilter {
         let mut patterns: Vec<Vec<u8>> = Vec::with_capacity(BUILTIN_SPECS.len() + 16);
         let mut slots: Vec<PatternSlot> = Vec::with_capacity(BUILTIN_SPECS.len() + 16);
 
+        let mut max_backtrack = 4usize; // MTS 0x47 anchor backtracks 4 bytes.
         for &(pat, rules) in BUILTIN_SPECS {
+            for &(_, bt) in rules {
+                max_backtrack = max_backtrack.max(bt);
+            }
             push_pattern_fused(&mut patterns, &mut slots, pat, rules, &[]);
         }
 
@@ -667,6 +673,7 @@ impl CombinedPrefilter {
             }
             let (anchor, shift) = select_external_anchor(&compiled.header_bytes);
             let total_backtrack = compiled.rule.header_offset.saturating_add(shift);
+            max_backtrack = max_backtrack.max(total_backtrack);
             push_pattern_fused(
                 &mut patterns,
                 &mut slots,
@@ -704,6 +711,7 @@ impl CombinedPrefilter {
         Self {
             groups,
             max_pat_len,
+            max_backtrack,
         }
     }
 }
@@ -728,6 +736,7 @@ struct CarveScanCtx<'a, P, C> {
     cluster_tracker: ClusterAlignmentTracker,
     hits_buf: Vec<(u64, u8, usize, BuiltinOrExternalHit)>,
     rejected_builtin_starts: HashSet<(u64, FormatId)>,
+    meta_scratch: Vec<u8>,
     bytes_scanned: u64,
     cancelled: bool,
     reached_cap: bool,
@@ -1172,9 +1181,15 @@ where
     let max_pat_len = prefilter.max_pat_len.max(1);
     let tile_overlap = max_pat_len.saturating_sub(1);
 
+    ctx.rejected_builtin_starts.clear();
     ctx.hits_buf.clear();
     let mut tile_start = scan_pos;
     while tile_start < read_n {
+        if cancel.is_cancelled() {
+            ctx.cancelled = true;
+            return (tile_start, jump_to);
+        }
+
         let core_end = tile_start.saturating_add(TILE_BYTES).min(read_n);
         let tile_end = core_end.saturating_add(tile_overlap).min(read_n);
         let core_len = core_end - tile_start;
@@ -1246,74 +1261,246 @@ where
             }
         }
 
-        tile_start = core_end;
-    }
-    if ctx.hits_buf.len() > 1 {
-        ctx.hits_buf
-            .sort_unstable_by_key(|&(cand_start, prio, idx, _)| (cand_start, prio, idx));
-    }
-
-    ctx.rejected_builtin_starts.clear();
-
-    for hit_i in 0..ctx.hits_buf.len() {
-        let (cand_start, _prio, idx, hit_kind) = ctx.hits_buf[hit_i];
-        if cancel.is_cancelled() {
-            ctx.cancelled = true;
-            return (idx, jump_to);
-        }
-        if ctx
-            .config
-            .max_candidates
-            .is_some_and(|cap| ctx.candidates.len() >= cap)
-        {
-            ctx.reached_cap = true;
-            return (idx, jump_to);
+        if ctx.hits_buf.len() > 1 {
+            ctx.hits_buf
+                .sort_unstable_by_key(|&(cand_start, prio, idx, _)| (cand_start, prio, idx));
         }
 
-        if cand_start < ctx.start_offset
-            || cand_start < jump_to
-            || ctx.seen_starts.contains(&cand_start)
-            || (!ctx.options.unaligned_mode && ctx.cluster_tracker.rejects_offset(cand_start))
-        {
-            continue;
-        }
+        // Only validate hits strictly earlier than any possible backtracked hit from later tiles.
+        // Remaining hits in the backtrack tail stay in `ctx.hits_buf` and merge-sort with the
+        // next tile (or drain completely on the final tile of the window).
+        let safe_cand_cutoff = if core_end >= read_n {
+            u64::MAX
+        } else {
+            cursor.saturating_add(core_end.saturating_sub(prefilter.max_backtrack) as u64)
+        };
+        let mut processed_end = 0usize;
 
-        match hit_kind {
-            BuiltinOrExternalHit::Builtin(format, start_backtrack) => {
-                if ctx.rejected_builtin_starts.contains(&(cand_start, format))
-                    || !quick_magic_match(format, window, idx, start_backtrack)
-                {
-                    continue;
-                }
-                let spec = FormatSpec::for_id(format);
-                if !category_possibly_enabled(&ctx.config.categories, format, spec) {
-                    continue;
-                }
+        for hit_i in 0..ctx.hits_buf.len() {
+            let (cand_start, _prio, idx, hit_kind) = ctx.hits_buf[hit_i];
+            if cand_start >= safe_cand_cutoff {
+                break;
+            }
+            processed_end = hit_i + 1;
+            if cancel.is_cancelled() {
+                ctx.cancelled = true;
+                return (idx, jump_to);
+            }
+            if ctx
+                .config
+                .max_candidates
+                .is_some_and(|cap| ctx.candidates.len() >= cap)
+            {
+                ctx.reached_cap = true;
+                return (idx, jump_to);
+            }
 
-                let start_in_win = idx - start_backtrack;
-                let outcome = validate_candidate_in_window(
-                    ctx.reader,
-                    format,
-                    cand_start,
-                    area_end,
-                    ctx.max_file_size.min(spec.max_size),
-                    &window[start_in_win..],
-                    &mut ctx.val_scratch,
-                    cancel,
-                );
-                if cancel.is_cancelled() {
-                    ctx.cancelled = true;
-                    return (idx, jump_to);
-                }
-                if !ctx.config.categories.contains(outcome.category) {
-                    continue;
-                }
+            if cand_start < ctx.start_offset
+                || cand_start < jump_to
+                || ctx.seen_starts.contains(&cand_start)
+                || (!ctx.options.unaligned_mode && ctx.cluster_tracker.rejects_offset(cand_start))
+            {
+                continue;
+            }
 
-                if let CandidateEnd::Complete(len) = outcome.end {
-                    if len < spec.min_size || overlaps_bad(cand_start, len) {
+            match hit_kind {
+                BuiltinOrExternalHit::Builtin(format, start_backtrack) => {
+                    if ctx.rejected_builtin_starts.contains(&(cand_start, format))
+                        || !quick_magic_match(format, window, idx, start_backtrack)
+                    {
                         continue;
                     }
-                    if outcome.level == ValidationLevel::Validated {
+                    let spec = FormatSpec::for_id(format);
+                    if !category_possibly_enabled(&ctx.config.categories, format, spec) {
+                        continue;
+                    }
+
+                    let start_in_win = idx - start_backtrack;
+                    let outcome = validate_candidate_in_window(
+                        ctx.reader,
+                        format,
+                        cand_start,
+                        area_end,
+                        ctx.max_file_size.min(spec.max_size),
+                        &window[start_in_win..],
+                        &mut ctx.val_scratch,
+                        cancel,
+                    );
+                    if cancel.is_cancelled() {
+                        ctx.cancelled = true;
+                        return (idx, jump_to);
+                    }
+                    if !ctx.config.categories.contains(outcome.category) {
+                        continue;
+                    }
+
+                    if let CandidateEnd::Complete(len) = outcome.end {
+                        if len < spec.min_size || overlaps_bad(cand_start, len) {
+                            continue;
+                        }
+                        if outcome.level == ValidationLevel::Validated {
+                            ctx.cluster_tracker.record_validated(cand_start);
+                        }
+                        let extents = vec![Extent {
+                            offset: cand_start,
+                            length: len,
+                        }];
+                        let recoverability = if let Some(fm) = ctx.free_map {
+                            compute_recoverability(&extents, Some(fm), ctx.reader, None)
+                        } else {
+                            Recoverability::Unverified
+                        };
+
+                        let id = *ctx.next_candidate_id;
+                        *ctx.next_candidate_id += 1;
+                        ctx.seen_starts.insert(cand_start);
+
+                        let original_name = try_extract_candidate_name(
+                            ctx.reader,
+                            cand_start,
+                            len,
+                            outcome.extension,
+                            &window[start_in_win..],
+                            id,
+                            &mut ctx.meta_scratch,
+                        );
+
+                        let candidate = RecoveryCandidate {
+                            id,
+                            tier: RecoveryTier::RawCarving,
+                            kind: outcome.kind.to_string(),
+                            category: outcome.category,
+                            extension: outcome.extension.to_string(),
+                            original_name,
+                            virtual_path: None,
+                            offset: cand_start,
+                            extents,
+                            size_bytes: len,
+                            validation: outcome.level,
+                            recoverability,
+                            timestamps: RecoveryTimestamps::default(),
+                            resident_data: None,
+                        };
+                        (ctx.on_candidate)(&candidate);
+                        ctx.candidates.push(candidate);
+                        jump_to = cand_start.saturating_add(len);
+                        if ctx
+                            .config
+                            .max_candidates
+                            .is_some_and(|cap| ctx.candidates.len() >= cap)
+                        {
+                            ctx.reached_cap = true;
+                            return (idx, jump_to);
+                        }
+                    } else if ctx.options.bi_fragment_recovery
+                        && !remaining_ranges.is_empty()
+                        && matches!(format, FormatId::Jpeg | FormatId::IsoBmff | FormatId::Pdf)
+                        && let Some((bi_extents, bi_outcome)) = try_validate_bifragment_extents(
+                            ctx.reader,
+                            format,
+                            cand_start,
+                            area_end,
+                            ctx.max_file_size.min(spec.max_size),
+                            remaining_ranges,
+                            cancel,
+                        )
+                    {
+                        let total_len: u64 = bi_extents.iter().map(|e| e.length).sum();
+                        if total_len >= spec.min_size
+                            && !bi_extents.iter().any(|e| overlaps_bad(e.offset, e.length))
+                            && ctx.config.categories.contains(bi_outcome.category)
+                        {
+                            if bi_outcome.level == ValidationLevel::Validated
+                                && !ctx.options.unaligned_mode
+                            {
+                                ctx.cluster_tracker.record_validated(cand_start);
+                            }
+                            let recoverability = if let Some(fm) = ctx.free_map {
+                                compute_recoverability(&bi_extents, Some(fm), ctx.reader, None)
+                            } else {
+                                Recoverability::Unverified
+                            };
+                            let id = *ctx.next_candidate_id;
+                            *ctx.next_candidate_id += 1;
+                            ctx.seen_starts.insert(cand_start);
+                            let frag1_len = bi_extents[0].length;
+                            let original_name = try_extract_candidate_name(
+                                ctx.reader,
+                                cand_start,
+                                total_len,
+                                bi_outcome.extension,
+                                &window[start_in_win..],
+                                id,
+                                &mut ctx.meta_scratch,
+                            );
+                            let candidate = RecoveryCandidate {
+                                id,
+                                tier: RecoveryTier::RawCarving,
+                                kind: format!("{} (Fragmented)", bi_outcome.kind),
+                                category: bi_outcome.category,
+                                extension: bi_outcome.extension.to_string(),
+                                original_name,
+                                virtual_path: None,
+                                offset: cand_start,
+                                extents: bi_extents,
+                                size_bytes: total_len,
+                                validation: bi_outcome.level,
+                                recoverability,
+                                timestamps: RecoveryTimestamps::default(),
+                                resident_data: None,
+                            };
+                            (ctx.on_candidate)(&candidate);
+                            ctx.candidates.push(candidate);
+                            jump_to = cand_start.saturating_add(frag1_len);
+                            if ctx
+                                .config
+                                .max_candidates
+                                .is_some_and(|cap| ctx.candidates.len() >= cap)
+                            {
+                                ctx.reached_cap = true;
+                                return (idx, jump_to);
+                            }
+                        }
+                    } else if matches!(outcome.end, CandidateEnd::Invalid) {
+                        ctx.rejected_builtin_starts.insert((cand_start, format));
+                    }
+                }
+                BuiltinOrExternalHit::External(rule_idx) => {
+                    let compiled = &ctx.external_matcher.rules()[rule_idx];
+                    if !ctx.config.categories.contains(compiled.rule.category) {
+                        continue;
+                    }
+                    // Fast O(1) in-window check of full header bytes before calling ReadAt validation.
+                    if let Some(cand_win_off) = cand_start
+                        .checked_sub(cursor)
+                        .and_then(|d| usize::try_from(d).ok())
+                    {
+                        let hdr_start = cand_win_off.saturating_add(compiled.rule.header_offset);
+                        let hdr_end = hdr_start.saturating_add(compiled.header_bytes.len());
+                        if hdr_end <= window.len()
+                            && window[hdr_start..hdr_end] != compiled.header_bytes[..]
+                        {
+                            continue;
+                        }
+                    }
+                    let Some((len, level)) = validate_external_candidate(
+                        ctx.reader,
+                        compiled,
+                        cand_start,
+                        area_end,
+                        ctx.max_file_size,
+                        cancel,
+                    ) else {
+                        if cancel.is_cancelled() {
+                            ctx.cancelled = true;
+                            return (idx, jump_to);
+                        }
+                        continue;
+                    };
+                    if overlaps_bad(cand_start, len) {
+                        continue;
+                    }
+                    if level == ValidationLevel::Validated {
                         ctx.cluster_tracker.record_validated(cand_start);
                     }
                     let extents = vec![Extent {
@@ -1330,27 +1517,18 @@ where
                     *ctx.next_candidate_id += 1;
                     ctx.seen_starts.insert(cand_start);
 
-                    let original_name = try_extract_candidate_name(
-                        ctx.reader,
-                        cand_start,
-                        len,
-                        outcome.extension,
-                        &window[start_in_win..],
-                        id,
-                    );
-
                     let candidate = RecoveryCandidate {
                         id,
                         tier: RecoveryTier::RawCarving,
-                        kind: outcome.kind.to_string(),
-                        category: outcome.category,
-                        extension: outcome.extension.to_string(),
-                        original_name,
+                        kind: compiled.rule.name.clone(),
+                        category: compiled.rule.category,
+                        extension: compiled.rule.extension.clone(),
+                        original_name: None,
                         virtual_path: None,
                         offset: cand_start,
                         extents,
                         size_bytes: len,
-                        validation: outcome.level,
+                        validation: level,
                         recoverability,
                         timestamps: RecoveryTimestamps::default(),
                         resident_data: None,
@@ -1366,159 +1544,19 @@ where
                         ctx.reached_cap = true;
                         return (idx, jump_to);
                     }
-                } else if ctx.options.bi_fragment_recovery
-                    && !remaining_ranges.is_empty()
-                    && matches!(format, FormatId::Jpeg | FormatId::IsoBmff | FormatId::Pdf)
-                    && let Some((bi_extents, bi_outcome)) = try_validate_bifragment_extents(
-                        ctx.reader,
-                        format,
-                        cand_start,
-                        area_end,
-                        ctx.max_file_size.min(spec.max_size),
-                        remaining_ranges,
-                        cancel,
-                    )
-                {
-                    let total_len: u64 = bi_extents.iter().map(|e| e.length).sum();
-                    if total_len >= spec.min_size
-                        && !bi_extents.iter().any(|e| overlaps_bad(e.offset, e.length))
-                        && ctx.config.categories.contains(bi_outcome.category)
-                    {
-                        if bi_outcome.level == ValidationLevel::Validated
-                            && !ctx.options.unaligned_mode
-                        {
-                            ctx.cluster_tracker.record_validated(cand_start);
-                        }
-                        let recoverability = if let Some(fm) = ctx.free_map {
-                            compute_recoverability(&bi_extents, Some(fm), ctx.reader, None)
-                        } else {
-                            Recoverability::Unverified
-                        };
-                        let id = *ctx.next_candidate_id;
-                        *ctx.next_candidate_id += 1;
-                        ctx.seen_starts.insert(cand_start);
-                        let frag1_len = bi_extents[0].length;
-                        let original_name = try_extract_candidate_name(
-                            ctx.reader,
-                            cand_start,
-                            total_len,
-                            bi_outcome.extension,
-                            &window[start_in_win..],
-                            id,
-                        );
-                        let candidate = RecoveryCandidate {
-                            id,
-                            tier: RecoveryTier::RawCarving,
-                            kind: format!("{} (Fragmented)", bi_outcome.kind),
-                            category: bi_outcome.category,
-                            extension: bi_outcome.extension.to_string(),
-                            original_name,
-                            virtual_path: None,
-                            offset: cand_start,
-                            extents: bi_extents,
-                            size_bytes: total_len,
-                            validation: bi_outcome.level,
-                            recoverability,
-                            timestamps: RecoveryTimestamps::default(),
-                            resident_data: None,
-                        };
-                        (ctx.on_candidate)(&candidate);
-                        ctx.candidates.push(candidate);
-                        jump_to = cand_start.saturating_add(frag1_len);
-                        if ctx
-                            .config
-                            .max_candidates
-                            .is_some_and(|cap| ctx.candidates.len() >= cap)
-                        {
-                            ctx.reached_cap = true;
-                            return (idx, jump_to);
-                        }
-                    }
-                } else if matches!(outcome.end, CandidateEnd::Invalid) {
-                    ctx.rejected_builtin_starts.insert((cand_start, format));
-                }
-            }
-            BuiltinOrExternalHit::External(rule_idx) => {
-                let compiled = &ctx.external_matcher.rules()[rule_idx];
-                if !ctx.config.categories.contains(compiled.rule.category) {
-                    continue;
-                }
-                // Fast O(1) in-window check of full header bytes before calling ReadAt validation.
-                if let Some(cand_win_off) = cand_start
-                    .checked_sub(cursor)
-                    .and_then(|d| usize::try_from(d).ok())
-                {
-                    let hdr_start = cand_win_off.saturating_add(compiled.rule.header_offset);
-                    let hdr_end = hdr_start.saturating_add(compiled.header_bytes.len());
-                    if hdr_end <= window.len()
-                        && window[hdr_start..hdr_end] != compiled.header_bytes[..]
-                    {
-                        continue;
-                    }
-                }
-                let Some((len, level)) = validate_external_candidate(
-                    ctx.reader,
-                    compiled,
-                    cand_start,
-                    area_end,
-                    ctx.max_file_size,
-                    cancel,
-                ) else {
-                    if cancel.is_cancelled() {
-                        ctx.cancelled = true;
-                        return (idx, jump_to);
-                    }
-                    continue;
-                };
-                if overlaps_bad(cand_start, len) {
-                    continue;
-                }
-                if level == ValidationLevel::Validated {
-                    ctx.cluster_tracker.record_validated(cand_start);
-                }
-                let extents = vec![Extent {
-                    offset: cand_start,
-                    length: len,
-                }];
-                let recoverability = if let Some(fm) = ctx.free_map {
-                    compute_recoverability(&extents, Some(fm), ctx.reader, None)
-                } else {
-                    Recoverability::Unverified
-                };
-
-                let id = *ctx.next_candidate_id;
-                *ctx.next_candidate_id += 1;
-                ctx.seen_starts.insert(cand_start);
-
-                let candidate = RecoveryCandidate {
-                    id,
-                    tier: RecoveryTier::RawCarving,
-                    kind: compiled.rule.name.clone(),
-                    category: compiled.rule.category,
-                    extension: compiled.rule.extension.clone(),
-                    original_name: None,
-                    virtual_path: None,
-                    offset: cand_start,
-                    extents,
-                    size_bytes: len,
-                    validation: level,
-                    recoverability,
-                    timestamps: RecoveryTimestamps::default(),
-                    resident_data: None,
-                };
-                (ctx.on_candidate)(&candidate);
-                ctx.candidates.push(candidate);
-                jump_to = cand_start.saturating_add(len);
-                if ctx
-                    .config
-                    .max_candidates
-                    .is_some_and(|cap| ctx.candidates.len() >= cap)
-                {
-                    ctx.reached_cap = true;
-                    return (idx, jump_to);
                 }
             }
         }
+
+        ctx.hits_buf.drain(..processed_end);
+        if jump_to > safe_cand_cutoff {
+            ctx.hits_buf
+                .retain(|&(cand_start, _, _, _)| cand_start >= jump_to);
+        }
+
+        let jump_rel =
+            usize::try_from(jump_to.saturating_sub(cursor).min(read_n as u64)).unwrap_or(read_n);
+        tile_start = core_end.max(jump_rel);
     }
 
     (read_n, jump_to)
@@ -1685,35 +1723,23 @@ fn try_extract_candidate_name(
     extension: &str,
     window_slice: &[u8],
     candidate_id: u64,
+    scratch: &mut Vec<u8>,
 ) -> Option<String> {
-    if !matches!(
-        extension,
-        "jpg"
-            | "jpeg"
-            | "pdf"
-            | "mp3"
-            | "zip"
-            | "docx"
-            | "xlsx"
-            | "pptx"
-            | "odt"
-            | "ods"
-            | "epub"
-            | "mp4"
-            | "mov"
-            | "m4a"
-            | "m4v"
-    ) {
-        return None;
-    }
-    const MAX_META_READ: u64 = 4 * 1024 * 1024;
-    let take = usize::try_from(len.min(MAX_META_READ)).unwrap_or(4 * 1024 * 1024);
+    let max_meta_read: u64 = match extension {
+        "jpg" | "jpeg" | "mp3" => 128 * 1024,
+        "mp4" | "mov" | "m4a" | "m4v" => 512 * 1024,
+        "pdf" | "zip" | "docx" | "xlsx" | "pptx" | "odt" | "ods" | "epub" => 4 * 1024 * 1024,
+        _ => return None,
+    };
+    let take = usize::try_from(len.min(max_meta_read)).unwrap_or(max_meta_read as usize);
     if window_slice.len() >= take {
         return extract_metadata_filename(extension, &window_slice[..take], candidate_id);
     }
-    let mut buf = vec![0u8; take];
-    let got = reader.read_exact_or_eof(cand_start, &mut buf).ok()?;
-    extract_metadata_filename(extension, &buf[..got], candidate_id)
+    scratch.resize(take, 0);
+    let got = reader
+        .read_exact_or_eof(cand_start, &mut scratch[..take])
+        .ok()?;
+    extract_metadata_filename(extension, &scratch[..got], candidate_id)
 }
 
 fn category_possibly_enabled(cats: &ScanCategories, format: FormatId, spec: FormatSpec) -> bool {
@@ -2062,6 +2088,154 @@ mod tests {
             Err(RecoveryError::UnsafeTargetPath { .. })
         ));
         assert!(!tmp.path().join("nonexistent_target").exists());
+
+        Ok(())
+    }
+
+    #[test]
+    fn eng12_per_tile_jump_to_skips_embedded_hits_and_reuses_meta_scratch()
+    -> Result<(), RecoveryError> {
+        fn make_chunk(ctype: &[u8; 4], data: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(12 + data.len());
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(ctype);
+            out.extend_from_slice(data);
+            let mut hasher = crc32fast::Hasher::new();
+            hasher.update(ctype);
+            hasher.update(data);
+            out.extend_from_slice(&hasher.finalize().to_be_bytes());
+            out
+        }
+
+        fn make_png(idat_payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+            let mut ihdr = [0u8; 13];
+            ihdr[0..4].copy_from_slice(&1u32.to_be_bytes());
+            ihdr[4..8].copy_from_slice(&1u32.to_be_bytes());
+            ihdr[8] = 8; // bit depth
+            ihdr[9] = 2; // RGB
+            out.extend_from_slice(&make_chunk(b"IHDR", &ihdr));
+            out.extend_from_slice(&make_chunk(b"IDAT", idat_payload));
+            out.extend_from_slice(&make_chunk(b"IEND", &[]));
+            out
+        }
+
+        // Build an embedded valid PNG inside a 300 KiB outer PNG's IDAT payload at offset
+        // 196_608 (inside tile 1: [128 KiB..256 KiB)), plus a second standalone PNG after it at
+        // offset 393_216 (tile 3).
+        let embedded_png = make_png(&[0x42u8; 64]);
+        let mut idat_data = vec![0xAAu8; 300 * 1024];
+        // Outer PNG header (8) + IHDR chunk (25) + IDAT len+type (8) = 41 bytes before IDAT payload.
+        let embed_rel = 196_608 - 41;
+        idat_data[embed_rel..embed_rel + embedded_png.len()].copy_from_slice(&embedded_png);
+        let outer_png = make_png(&idat_data);
+
+        let second_png = make_png(&[0x42u8; 64]);
+
+        let mut img = vec![0u8; 512 * 1024];
+        img[..outer_png.len()].copy_from_slice(&outer_png);
+        img[393_216..393_216 + second_png.len()].copy_from_slice(&second_png);
+
+        let reader = MemorySource::new(img);
+        let cfg = RecoveryScanConfig {
+            source_path: PathBuf::from("eng12.img"),
+            source_kind: RecoverySourceKind::Image,
+            mode: ScanMode::FullRaw,
+            categories: ScanCategories::all(),
+            max_candidates: None,
+            max_file_size: None,
+            include_resident_data: false,
+        };
+        let mut next_id = 1u64;
+        let out = carve_source(
+            &reader,
+            512,
+            &cfg,
+            None,
+            &HashSet::new(),
+            &mut next_id,
+            &CancellationToken::new(),
+            |_| {},
+            |_| {},
+        )?;
+        assert!(
+            out.candidates
+                .iter()
+                .any(|c| c.offset == 0 && c.extension == "png"),
+            "outer PNG must be carved"
+        );
+        assert!(
+            !out.candidates.iter().any(|c| c.offset == 196_608),
+            "embedded PNG in tile 1 must be skipped by jump_to"
+        );
+        assert!(
+            out.candidates
+                .iter()
+                .any(|c| c.offset == 393_216 && c.extension == "png"),
+            "second PNG after jump_to must still be carved"
+        );
+
+        // Verify meta_scratch reuse and tightened 128 KiB cap for JPEG/MP3.
+        let mut scratch = Vec::new();
+        let mut mp3 = vec![0u8; 256 * 1024];
+        mp3[0..3].copy_from_slice(b"ID3");
+        mp3[3] = 3; // ID3v2.3
+        mp3[6..10].copy_from_slice(&[0x00, 0x00, 0x00, 0x20]);
+        mp3[10..14].copy_from_slice(b"TIT2");
+        mp3[14..18].copy_from_slice(&6u32.to_be_bytes());
+        mp3[20..26].copy_from_slice(b"\x03Track");
+        let mp3_reader = MemorySource::new(mp3);
+        let name =
+            try_extract_candidate_name(&mp3_reader, 0, 256 * 1024, "mp3", &[], 7, &mut scratch);
+        assert_eq!(name.as_deref(), Some("Track_007.mp3"));
+        assert_eq!(scratch.len(), 128 * 1024);
+
+        // 3. Cross-tile backtrack ordering: an ISO9660 container starts in tile 0 (100 KiB),
+        //    its `CD001\x01` trigger lands in tile 1 (132 KiB + 1 > 128 KiB), and an embedded
+        //    valid PNG sits inside tile 0's backtrack tail (108 KiB). The outer ISO9660 must win
+        //    and skip the embedded PNG.
+        let mut iso_img = vec![0u8; 256 * 1024];
+        let iso_start = 100 * 1024;
+        let embedded_start = 108 * 1024;
+        let embedded_in_iso = make_png(&[0x42u8; 64]);
+        iso_img[embedded_start..embedded_start + embedded_in_iso.len()]
+            .copy_from_slice(&embedded_in_iso);
+        let pvd = iso_start + 0x8000;
+        iso_img[pvd] = 1;
+        iso_img[pvd + 1..pvd + 6].copy_from_slice(b"CD001");
+        iso_img[pvd + 6] = 1;
+        iso_img[pvd + 80..pvd + 84].copy_from_slice(&32u32.to_le_bytes()); // 32 * 2048 = 64 KiB
+        iso_img[pvd + 128..pvd + 130].copy_from_slice(&2048u16.to_le_bytes());
+
+        let iso_reader = MemorySource::new(iso_img);
+        let mut iso_next_id = 1u64;
+        let iso_out = carve_source(
+            &iso_reader,
+            512,
+            &cfg,
+            None,
+            &HashSet::new(),
+            &mut iso_next_id,
+            &CancellationToken::new(),
+            |_| {},
+            |_| {},
+        )?;
+        assert!(
+            iso_out
+                .candidates
+                .iter()
+                .any(|c| c.offset == iso_start as u64 && c.extension == "iso"),
+            "outer ISO9660 starting in tile 0 with trigger in tile 1 must be carved: {:?}",
+            iso_out.candidates
+        );
+        assert!(
+            !iso_out
+                .candidates
+                .iter()
+                .any(|c| c.offset == embedded_start as u64),
+            "embedded PNG in tile 0 backtrack tail must be skipped by outer ISO9660"
+        );
 
         Ok(())
     }

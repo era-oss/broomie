@@ -141,7 +141,7 @@ pub use network::{
     parse_proc_net_table, parse_remote_endpoint_host_port, parse_windows_net_tcp_json,
     parse_windows_netstat_ano, parse_windows_netstat_ano_rows, sample_process_bandwidth,
     sample_process_network_connections, sample_process_network_connections_with_processes,
-    sample_single_process_endpoints, sample_socket_inspection,
+    sample_process_network_for_pids, sample_single_process_endpoints, sample_socket_inspection,
     sample_socket_inspection_with_processes,
 };
 pub use network_anomalies::{
@@ -184,11 +184,11 @@ pub use probalance::{
     evaluate_probalance_candidates_at, run_probalance_pass,
 };
 pub use prometheus::{
-    MAX_PROMETHEUS_REQUEST_BYTES, PrometheusExtendedSnapshot, PrometheusMetricsSnapshot,
-    PrometheusServerConfig, PrometheusSnapshotRef, ZeroizingString, normalize_prometheus_bind,
-    render_prometheus_metrics, render_prometheus_metrics_extended, serve_prometheus_metrics,
-    serve_prometheus_metrics_on_listener, serve_prometheus_metrics_on_listener_with_config,
-    serve_prometheus_metrics_with_config,
+    IntoPrometheusRender, MAX_PROMETHEUS_REQUEST_BYTES, PrometheusExtendedSnapshot,
+    PrometheusMetricsSnapshot, PrometheusServerConfig, PrometheusSnapshotRef, ZeroizingString,
+    normalize_prometheus_bind, render_prometheus_metrics, render_prometheus_metrics_extended,
+    serve_prometheus_metrics, serve_prometheus_metrics_on_listener,
+    serve_prometheus_metrics_on_listener_with_config, serve_prometheus_metrics_with_config,
 };
 pub use resources::{
     CoreClusterKind, DiskStats, EnergyImpactTier, MemoryComposition, ProcessDetailSnapshot,

@@ -489,3 +489,5 @@ cli.unit.clusters	{count} 个簇	{count} 个簇
 cli.policy.diff_header	策略差异 [{scope}]（{path}）：{count} 项有效变更	策略差异 [{scope}]（{path}）：{count} 项有效变更
 cli.fleet.proposals_header	集群清理提案：来自 {reachable}/{total} 台主机的 {count} 项提案	集群清理提案：来自 {reachable}/{total} 台主机的 {count} 项提案
 cli.fleet.import_header	集群清单导入：已导入 {count} 台主机（总计={total}）-> {path}	集群清单导入：已导入 {count} 台主机（总计={total}）-> {path}
+tui_p.selected_filtered_agent_storage	已选中 {count} 个已筛选的 Agent 数据项。	已选中 {count} 个已筛选的 Agent 数据项。
+tui_p.deselected_filtered_agent_storage	已取消选中 {count} 个已筛选的 Agent 数据项。	已取消选中 {count} 个已筛选的 Agent 数据项。

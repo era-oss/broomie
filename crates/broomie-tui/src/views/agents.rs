@@ -1,6 +1,6 @@
 use broomie_core::analyzer::{McpBaselineStatus, McpFindingCategory, McpSecuritySeverity};
 use broomie_core::monitor::{AgentNode, AgentState, McpAlertSeverity, McpViolationKind};
-use broomie_core::{Language, ProposalVerifyStatus, resolve_supported_coding_agents};
+use broomie_core::{Language, ProposalVerifyStatus};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -9,7 +9,8 @@ use ratatui::widgets::{Block, BorderType, Borders, ListItem, Paragraph, Wrap};
 use tui_tree_widget::{Tree, TreeItem};
 
 use crate::app::{
-    AgentsSubView, AppState, FocusPane, agent_node_or_descendant_matches, clamp_index,
+    AgentTreeItemsCache, AgentTreeItemsCacheKey, AgentsSubView, AppState, FocusPane,
+    agent_node_or_descendant_matches, clamp_index,
 };
 use crate::components::widgets::{
     agent_state_badge, compute_viewport_window, format_agent_role_label, format_bytes_for,
@@ -142,13 +143,16 @@ fn render_tree_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let palette = state.palette();
     let g = glyphs(state.icon_set);
     let searching = state.search_active || !state.search_input.value().is_empty();
-    let total_nodes = state.agent_total_count();
-    let matched_nodes = state.flattened_agents().len();
-
     if state.agents_catalog_open {
         render_catalog_pane(frame, area, state);
         return;
     }
+    let total_nodes = state.agent_total_count();
+    let matched_nodes = if searching {
+        state.flattened_agents().len()
+    } else {
+        total_nodes
+    };
 
     let total_lbl = tr(state.language, "gui.monitor.total_short");
     let catalog_lbl = tr(state.language, "tui_m.agents_catalog");
@@ -215,16 +219,7 @@ fn render_tree_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     };
 
     let body_area = if body_area.height >= 4 {
-        let clean_items = state
-            .scan_summary
-            .as_ref()
-            .map_or(&[][..], |s| s.items.as_slice());
-        let dir = resolve_supported_coding_agents(
-            state.agents.as_ref(),
-            state.agent_storage.as_ref(),
-            clean_items,
-            state.secret_hygiene.as_ref(),
-        );
+        let dir = state.resolved_supported_agents();
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Min(1)])
@@ -351,13 +346,41 @@ fn render_tree_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
 
     let needle = state.search_input.value().trim().to_ascii_lowercase();
     let lang = state.language;
-    let tree_items = state
-        .agents
-        .as_ref()
-        .map(|snap| build_agent_tree_items(&snap.roots, &needle, lang, &palette))
-        .unwrap_or_default();
+    let has_tree_items = if let Some(snap) = &state.agents {
+        let key = AgentTreeItemsCacheKey {
+            roots_ptr: snap.roots.as_ptr() as usize,
+            roots_len: snap.roots.len(),
+            captured_nanos: snap.captured_at.timestamp_nanos_opt().unwrap_or(0),
+            total_agents: snap.total_agents,
+            active_count: snap.active_count,
+            zombie_count: snap.zombie_count,
+            orphan_count: snap.orphan_count,
+            runaway_count: snap.runaway_count,
+            search_needle: needle.clone(),
+            language: lang,
+            theme_kind: state.theme_kind,
+            no_color: state.no_color,
+        };
+        let mut cache = state.cached_agent_tree_items.borrow_mut();
+        let hit = cache.as_ref().is_some_and(|c| c.key == key);
+        if !hit {
+            let items = build_agent_tree_items(&snap.roots, &needle, lang, &palette);
+            #[cfg(test)]
+            let rebuilds = cache.as_ref().map_or(0, |c| c.rebuilds).saturating_add(1);
+            *cache = Some(AgentTreeItemsCache {
+                key,
+                items,
+                #[cfg(test)]
+                rebuilds,
+            });
+        }
+        !cache.as_ref().is_some_and(|c| c.items.is_empty())
+    } else {
+        *state.cached_agent_tree_items.borrow_mut() = None;
+        false
+    };
 
-    if tree_items.is_empty() {
+    if !has_tree_items {
         state.list_body_area = Rect::default();
         frame.render_widget(
             Paragraph::new(tr(state.language, "agents.empty"))
@@ -372,7 +395,12 @@ fn render_tree_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     if let Some((path, _)) = state.selected_agent_tree_path() {
         state.agent_tree_state.select(path);
     }
-    if let Ok(tree) = Tree::new(&tree_items) {
+    let cache_ref = state.cached_agent_tree_items.borrow();
+    let tree_items = cache_ref
+        .as_ref()
+        .map(|c| c.items.as_slice())
+        .unwrap_or(&[]);
+    if let Ok(tree) = Tree::new(tree_items) {
         let highlight_sym = format!("{} ", g.arrow);
         let tree = tree
             .highlight_style(palette.highlight_style())
@@ -794,7 +822,6 @@ fn render_catalog_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
         state.agents_catalog_list_state.select(None);
         return;
     }
-    drop(entries);
     state.list_body_area = body_area;
     let selected_idx = state.agents_catalog_selected.min(row_count - 1);
     let (start, end) = compute_viewport_window(
@@ -803,7 +830,6 @@ fn render_catalog_pane(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) 
         body_area.height as usize,
         row_count,
     );
-    let entries = state.filtered_agent_catalog();
     let items: Vec<ListItem<'_>> = (start..end)
         .filter_map(|i| entries.get(i))
         .map(|entry| {

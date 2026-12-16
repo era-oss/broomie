@@ -18,7 +18,7 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use thiserror::Error;
@@ -28,7 +28,7 @@ use ureq::config::{Config, RedirectAuthHeaders};
 use ureq::http::{Method, Uri};
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
-use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
+use ureq::unversioned::transport::{ConnectionDetails, Connector, DefaultConnector, NextTimeout};
 
 /// Default User-Agent string sent when [`HttpRequestOptions::user_agent`] is unset.
 pub const DEFAULT_USER_AGENT: &str = concat!("broomie/", env!("CARGO_PKG_VERSION"));
@@ -636,6 +636,184 @@ fn validate_request_url(url: &str, https_only: bool) -> Result<Uri, HttpClientEr
     )))
 }
 
+#[derive(Debug, Clone)]
+struct SharedConnector(Arc<DefaultConnector>);
+
+impl Connector<()> for SharedConnector {
+    type Out = <DefaultConnector as Connector<()>>::Out;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        chained: Option<()>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        self.0.connect(details, chained)
+    }
+}
+
+fn shared_tls_config() -> &'static TlsConfig {
+    static TLS_CONFIG: OnceLock<TlsConfig> = OnceLock::new();
+    TLS_CONFIG.get_or_init(|| {
+        TlsConfig::builder()
+            .provider(TlsProvider::Rustls)
+            .root_certs(RootCerts::PlatformVerifier)
+            .build()
+    })
+}
+
+fn shared_connector() -> SharedConnector {
+    static CONNECTOR: OnceLock<Arc<DefaultConnector>> = OnceLock::new();
+    SharedConnector(Arc::clone(
+        CONNECTOR.get_or_init(|| Arc::new(DefaultConnector::default())),
+    ))
+}
+
+struct CancelEntry {
+    id: u64,
+    cancel: CancellationToken,
+    agent: Agent,
+}
+
+struct CancelWatcherState {
+    entries: Vec<CancelEntry>,
+    next_id: u64,
+    thread_started: bool,
+}
+
+struct CancelWatcher {
+    state: Mutex<CancelWatcherState>,
+    cvar: Condvar,
+}
+
+impl CancelWatcher {
+    fn shared() -> &'static Self {
+        static WATCHER: OnceLock<CancelWatcher> = OnceLock::new();
+        WATCHER.get_or_init(|| Self {
+            state: Mutex::new(CancelWatcherState {
+                entries: Vec::new(),
+                next_id: 1,
+                thread_started: false,
+            }),
+            cvar: Condvar::new(),
+        })
+    }
+
+    fn ensure_thread_started_with_locked<F>(guard: &mut CancelWatcherState, spawn_fn: F) -> bool
+    where
+        F: FnOnce() -> io::Result<()>,
+    {
+        if guard.thread_started {
+            return true;
+        }
+        if spawn_fn().is_ok() {
+            guard.thread_started = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn run(&self) {
+        let mut guard = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        loop {
+            if guard.entries.is_empty() {
+                guard = match self.cvar.wait(guard) {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                continue;
+            }
+            let mut to_shutdown = Vec::new();
+            let mut idx = 0;
+            while idx < guard.entries.len() {
+                if guard.entries[idx].cancel.is_cancelled() {
+                    to_shutdown.push(guard.entries.swap_remove(idx).agent);
+                } else {
+                    idx += 1;
+                }
+            }
+            if !to_shutdown.is_empty() {
+                drop(guard);
+                for agent in to_shutdown {
+                    agent.shutdown();
+                }
+                guard = match self.state.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                continue;
+            }
+            let (next_guard, _) = match self.cvar.wait_timeout(guard, CANCEL_POLL_INTERVAL) {
+                Ok(res) => res,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard = next_guard;
+        }
+    }
+
+    fn register(&'static self, agent: &Agent, cancel: &CancellationToken) -> Option<u64> {
+        let mut guard = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let started = Self::ensure_thread_started_with_locked(&mut guard, || {
+            std::thread::Builder::new()
+                .name("broomie-http-cancel".to_string())
+                .spawn(move || self.run())
+                .map(|_| ())
+        });
+        if !started {
+            return None;
+        }
+        let was_empty = guard.entries.is_empty();
+        let id = guard.next_id;
+        guard.next_id = guard.next_id.wrapping_add(1).max(1);
+        guard.entries.push(CancelEntry {
+            id,
+            cancel: cancel.clone(),
+            agent: agent.clone(),
+        });
+        if was_empty {
+            self.cvar.notify_one();
+        }
+        Some(id)
+    }
+
+    fn unregister(&self, id: u64) {
+        let mut guard = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(pos) = guard.entries.iter().position(|e| e.id == id) {
+            guard.entries.swap_remove(pos);
+        }
+    }
+}
+
+struct CancelRegistration {
+    watcher: &'static CancelWatcher,
+    id: Option<u64>,
+}
+
+impl CancelRegistration {
+    fn new(agent: &Agent, cancel: &CancellationToken) -> Self {
+        let watcher = CancelWatcher::shared();
+        let id = watcher.register(agent, cancel);
+        Self { watcher, id }
+    }
+}
+
+impl Drop for CancelRegistration {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            self.watcher.unregister(id);
+        }
+    }
+}
+
 type BuiltHttpCall = (
     Agent,
     ureq::http::Request<Vec<u8>>,
@@ -655,10 +833,7 @@ fn build_agent_and_request(opts: &HttpRequestOptions) -> Result<BuiltHttpCall, H
         .min(timeout)
         .max(Duration::from_millis(1));
 
-    let tls_config = TlsConfig::builder()
-        .provider(TlsProvider::Rustls)
-        .root_certs(RootCerts::PlatformVerifier)
-        .build();
+    let tls_config = shared_tls_config().clone();
 
     let mut cfg_builder = Config::builder()
         .https_only(opts.https_only)
@@ -685,7 +860,7 @@ fn build_agent_and_request(opts: &HttpRequestOptions) -> Result<BuiltHttpCall, H
         opts.allowed_redirect_hosts.clone(),
         Arc::clone(&rejection),
     );
-    let agent = Agent::with_parts(cfg_builder.build(), DefaultConnector::default(), resolver);
+    let agent = Agent::with_parts(cfg_builder.build(), shared_connector(), resolver);
 
     let mut req_builder = ureq::http::Request::builder()
         .method(opts.method.as_ureq_method())
@@ -717,43 +892,15 @@ where
         return Err(HttpClientError::Cancelled);
     }
 
-    let finished = Mutex::new(false);
-    let cvar = Condvar::new();
-    let agent_cancel = agent.clone();
+    let registration = CancelRegistration::new(agent, cancel);
+    let result = op(agent);
+    drop(registration);
 
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            let mut guard = match finished.lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            while !*guard {
-                if cancel.is_cancelled() {
-                    agent_cancel.shutdown();
-                    break;
-                }
-                let (next_guard, _) = match cvar.wait_timeout(guard, CANCEL_POLL_INTERVAL) {
-                    Ok(res) => res,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
-                guard = next_guard;
-            }
-        });
-
-        let result = op(agent);
-        let mut guard = match finished.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        *guard = true;
-        cvar.notify_all();
-
-        if cancel.is_cancelled() {
-            Err(HttpClientError::Cancelled)
-        } else {
-            result
-        }
-    })
+    if cancel.is_cancelled() {
+        Err(HttpClientError::Cancelled)
+    } else {
+        result
+    }
 }
 
 fn collect_headers(response: &ureq::http::Response<ureq::Body>) -> Vec<(String, String)> {
@@ -1551,5 +1698,68 @@ mod tests {
         drop(hop0_handle.join());
         drop(hop1_handle.join());
         drop(ssrf_handle.join());
+    }
+
+    #[test]
+    fn shared_tls_config_and_connector_are_reused_and_pre_cancelled_short_circuits() {
+        let cfg_a = shared_tls_config();
+        let cfg_b = shared_tls_config();
+        assert!(std::ptr::eq(cfg_a, cfg_b));
+        assert_eq!(cfg_a.provider(), TlsProvider::Rustls);
+        assert!(matches!(cfg_a.root_certs(), RootCerts::PlatformVerifier));
+
+        let conn_a = shared_connector();
+        let conn_b = shared_connector();
+        assert!(Arc::ptr_eq(&conn_a.0, &conn_b.0));
+
+        let pre_cancelled = CancellationToken::new();
+        pre_cancelled.cancel();
+        let mut opts = HttpRequestOptions::get("http://127.0.0.1:9/never-connected");
+        opts.https_only = false;
+        opts.ssrf_policy = SsrfPolicy::allow_local_and_private_lan();
+        let err = execute(&opts, &pre_cancelled).expect_err("pre-cancelled must fail");
+        assert!(matches!(err, HttpClientError::Cancelled));
+    }
+
+    #[test]
+    fn cancel_watcher_retries_thread_spawn_after_transient_failure() {
+        let mut state = CancelWatcherState {
+            entries: Vec::new(),
+            next_id: 1,
+            thread_started: false,
+        };
+        let mut attempts = 0usize;
+
+        // First attempt fails (e.g. transient EAGAIN / RLIMIT_NPROC) -> stays false.
+        assert!(!CancelWatcher::ensure_thread_started_with_locked(
+            &mut state,
+            || {
+                attempts += 1;
+                Err(io::Error::new(io::ErrorKind::WouldBlock, "EAGAIN"))
+            }
+        ));
+        assert_eq!(attempts, 1);
+        assert!(!state.thread_started);
+
+        // Subsequent attempt retries and succeeds -> latches true.
+        assert!(CancelWatcher::ensure_thread_started_with_locked(
+            &mut state,
+            || {
+                attempts += 1;
+                Ok(())
+            }
+        ));
+        assert_eq!(attempts, 2);
+        assert!(state.thread_started);
+
+        // Once started, further calls do not spawn another watcher thread.
+        assert!(CancelWatcher::ensure_thread_started_with_locked(
+            &mut state,
+            || {
+                attempts += 1;
+                Ok(())
+            }
+        ));
+        assert_eq!(attempts, 2);
     }
 }

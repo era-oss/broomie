@@ -1643,7 +1643,7 @@ fn part2_disk_agents_monitor_radar_and_recovery_full_parity() {
             hardware_spec: None,
         },
     )));
-    assert_eq!(state.net_tx_history.last().copied(), Some(6));
+    assert_eq!(state.net_tx_history.back().copied(), Some(6));
 
     state.config.ui_mode = broomie_core::UiMode::Power;
     state.radar_subview = RadarSubView::Audit;
@@ -1925,4 +1925,488 @@ fn pass1_confirm_modal_copy_matches_deletion_mode_across_tabs_and_languages() {
             }
         }
     }
+}
+
+#[test]
+fn ui2_per_tab_selection_dirty_clamps_only_active_tab_and_flushes_lazily_on_switch() {
+    use broomie_core::monitor::{AgentTreeSnapshot, ResourceSnapshot};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut state = AppState::new(
+        PlatformProfile::detect(),
+        BroomieConfig::default(),
+        StandardPaths::for_home(tmp.path().to_path_buf()),
+        None,
+    );
+    state.active_tab = TabId::Dashboard;
+    state.selection_dirty = false;
+    state.selection_dirty_tabs = [false; 13];
+    state.monitor_selected = 999;
+    state.agent_selected = 999;
+    let runs_before = state.selection_clamp_runs;
+
+    // ResourceTick while on Dashboard marks only Monitor dirty.
+    let res_snap = ResourceSnapshot {
+        captured_at: Utc::now(),
+        cpu_total_percent: 10.0,
+        cpu_per_core: vec![10.0],
+        mem_used_bytes: 1024,
+        mem_total_bytes: 4096,
+        mem_available_bytes: 3072,
+        swap_used_bytes: 0,
+        swap_total_bytes: 0,
+        load_avg: [0.2, 0.2, 0.2],
+        net_rx_bytes_per_sec: 0.0,
+        net_tx_bytes_per_sec: 0.0,
+        net_total_rx_bytes: 0,
+        net_total_tx_bytes: 0,
+        disks: Vec::new(),
+        top_processes: Vec::new(),
+        process_energy: Vec::new(),
+        cpu_temp_celsius: None,
+        gpu_temp_celsius: None,
+        gpu_usage_percent: None,
+        memory_composition: None,
+        cpu_core_clusters: Vec::new(),
+        hardware_spec: None,
+    };
+    state.apply_event(CoreEvent::ResourceTick(Box::new(res_snap)));
+    assert!(state.selection_dirty);
+    assert!(state.selection_dirty_tabs[TabId::Monitor.index()]);
+    assert!(!state.selection_dirty_tabs[TabId::Dashboard.index()]);
+    assert!(!state.selection_dirty_tabs[TabId::Agents.index()]);
+
+    // Rendering / clamping on Dashboard must be a no-op and leave Monitor dirty.
+    state.clamp_selections();
+    assert_eq!(state.selection_clamp_runs, runs_before);
+    assert_eq!(state.monitor_selected, 999);
+
+    // AgentTick while on Dashboard marks Agents dirty without clamping Dashboard or Monitor.
+    state.apply_event(CoreEvent::AgentTick(AgentTreeSnapshot::default()));
+    assert!(state.selection_dirty_tabs[TabId::Agents.index()]);
+    state.clamp_selections();
+    assert_eq!(state.selection_clamp_runs, runs_before);
+
+    // Switching to Monitor clamps Monitor once, leaves Agents dirty, keeps selection_dirty true.
+    state.apply_action(Action::SelectTab(TabId::Monitor));
+    assert_eq!(state.selection_clamp_runs, runs_before + 1);
+    assert_eq!(state.monitor_selected, 0);
+    assert!(!state.selection_dirty_tabs[TabId::Monitor.index()]);
+    assert!(state.selection_dirty_tabs[TabId::Agents.index()]);
+    assert!(state.selection_dirty);
+
+    // Switching to Agents clamps Agents and clears remaining dirty state.
+    state.apply_action(Action::SelectTab(TabId::Agents));
+    assert_eq!(state.selection_clamp_runs, runs_before + 2);
+    assert_eq!(state.agent_selected, 0);
+    assert!(!state.selection_dirty_tabs[TabId::Agents.index()]);
+    assert!(!state.selection_dirty);
+
+    // Direct tab/subview switches clamp target subviews even if prior subview was already clean.
+    state.active_tab = TabId::Disk;
+    state.disk_subview = DiskSubView::Duplicates;
+    state.mark_tab_selection_dirty(TabId::Disk);
+    state.clamp_selections();
+    state.disk_selected = 42;
+    state.switch_to_disk_tree_for_analysis();
+    assert_eq!(state.disk_subview, DiskSubView::Tree);
+    assert_eq!(state.disk_selected, 0);
+
+    state.os_trace_selected = 42;
+    state.apply_action(Action::ScanOsTraces);
+    assert_eq!(state.active_tab, TabId::Cleaner);
+    assert_eq!(state.cleaner_subview, CleanerSubView::OsTraces);
+    assert_eq!(state.os_trace_selected, 0);
+
+    state.privacy_selected = 42;
+    state.apply_action(Action::AuditPrivacyPermissions);
+    assert_eq!(state.active_tab, TabId::Optimize);
+    assert_eq!(state.tools_subview, ToolsSubView::Privacy);
+    assert_eq!(state.privacy_selected, 0);
+
+    state.recovery_trash_selected = 42;
+    state.apply_action(Action::OpenCleanerUndo);
+    assert_eq!(state.active_tab, TabId::Recovery);
+    assert_eq!(state.recovery_subview, RecoverySubView::TrashUndo);
+    assert_eq!(state.recovery_trash_selected, 0);
+}
+
+#[test]
+fn ui4_space_lens_analytics_cache_hits_and_invalidates_cleanly() {
+    use broomie_core::analyzer::{DiskSizeBasis, DiskTreeNode};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut state = AppState::new(
+        PlatformProfile::detect(),
+        BroomieConfig::default(),
+        StandardPaths::for_home(tmp.path().to_path_buf()),
+        None,
+    );
+    state.config.ui_mode = broomie_core::UiMode::Power;
+    state.active_tab = TabId::Disk;
+    state.disk_subview = DiskSubView::Tree;
+    state.disk_view_mode = SpaceLensViewMode::FlatFiles;
+
+    let tree = DiskTreeNode {
+        name: "root".to_string(),
+        path: PathBuf::from("/tmp/root"),
+        size_bytes: 3_000,
+        apparent_bytes: 4_500,
+        file_count: 2,
+        dir_count: 1,
+        is_dir: true,
+        modified_at: None,
+        children: vec![
+            DiskTreeNode {
+                name: "alpha.rs".to_string(),
+                path: PathBuf::from("/tmp/root/alpha.rs"),
+                size_bytes: 2_000,
+                apparent_bytes: 2_500,
+                file_count: 1,
+                dir_count: 0,
+                is_dir: false,
+                modified_at: Some(Utc::now()),
+                children: Vec::new(),
+            },
+            DiskTreeNode {
+                name: "beta.log".to_string(),
+                path: PathBuf::from("/tmp/root/beta.log"),
+                size_bytes: 1_000,
+                apparent_bytes: 2_000,
+                file_count: 1,
+                dir_count: 0,
+                is_dir: false,
+                modified_at: Some(Utc::now()),
+                children: Vec::new(),
+            },
+        ],
+    };
+    state.apply_event(CoreEvent::DiskTreeReady(tree));
+
+    // Repeated reads with identical key hit cache without rebuilding.
+    assert_eq!(state.cached_filtered_flat_file_indices().1.len(), 2);
+    assert_eq!(state.cached_disk_extension_breakdown().len(), 2);
+    assert!(!state.cached_disk_age_and_mime().0.is_empty());
+    assert!(!state.cached_disk_age_and_mime().1.is_empty());
+    {
+        let c = state.space_lens_cache.borrow();
+        assert_eq!(c.flat_rebuilds, 1);
+        assert_eq!(c.filtered_rebuilds, 1);
+        assert_eq!(c.age_mime_rebuilds, 1);
+    }
+
+    let backend = TestBackend::new(120, 32);
+    let mut terminal = Terminal::new(backend).expect("terminal");
+    terminal
+        .draw(|frame| render_app(frame, &mut state))
+        .expect("draw 1");
+    terminal
+        .draw(|frame| render_app(frame, &mut state))
+        .expect("draw 2");
+    {
+        let c = state.space_lens_cache.borrow();
+        assert_eq!(c.flat_rebuilds, 1);
+        assert_eq!(c.filtered_rebuilds, 1);
+        assert_eq!(c.age_mime_rebuilds, 1);
+    }
+
+    // Search query change invalidates only the filtered flat-file indices, not tree analytics.
+    state.search_input = tui_input::Input::from("alpha");
+    assert_eq!(state.cached_filtered_flat_file_indices().1.len(), 1);
+    {
+        let c = state.space_lens_cache.borrow();
+        assert_eq!(c.flat_rebuilds, 1);
+        assert_eq!(c.filtered_rebuilds, 2);
+    }
+
+    // Size basis change invalidates flat/extension and age/mime caches.
+    state.disk_size_basis = DiskSizeBasis::Apparent;
+    assert_eq!(state.cached_filtered_flat_file_indices().1.len(), 1);
+    assert!(!state.cached_disk_age_and_mime().0.is_empty());
+    {
+        let c = state.space_lens_cache.borrow();
+        assert_eq!(c.flat_rebuilds, 2);
+        assert_eq!(c.filtered_rebuilds, 3);
+        assert_eq!(c.age_mime_rebuilds, 2);
+    }
+
+    // New DiskTreeReady bumps disk_tree_version and resets cache cleanly.
+    let ver_before = state.disk_tree_version;
+    state.apply_event(CoreEvent::DiskTreeReady(DiskTreeNode {
+        name: "root2".to_string(),
+        path: PathBuf::from("/tmp/root2"),
+        size_bytes: 500,
+        apparent_bytes: 500,
+        file_count: 1,
+        dir_count: 0,
+        is_dir: true,
+        modified_at: None,
+        children: Vec::new(),
+    }));
+    assert!(state.disk_tree_version > ver_before);
+    assert_eq!(state.cached_filtered_flat_file_indices().1.len(), 0);
+}
+
+#[test]
+fn ui9_agents_directory_and_tree_items_cache_reuses_unchanged_frames() {
+    use broomie_core::monitor::{AgentNode, AgentRole, AgentState, AgentTreeSnapshot};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut state = AppState::new(
+        PlatformProfile::detect(),
+        BroomieConfig::default(),
+        StandardPaths::for_home(tmp.path().to_path_buf()),
+        None,
+    );
+    state.active_tab = TabId::Agents;
+    state.agents_subview = AgentsSubView::Agents;
+
+    let snap = AgentTreeSnapshot {
+        captured_at: Utc::now(),
+        roots: vec![AgentNode {
+            pid: 4242,
+            ppid: Some(1),
+            pgid: Some(4242),
+            name: "claude".to_string(),
+            harness_id: "claude_code".to_string(),
+            role: AgentRole::Harness,
+            state: AgentState::Active,
+            reason: "running".to_string(),
+            cpu_percent: 4.5,
+            memory_bytes: 64 * 1024 * 1024,
+            age_secs: 120,
+            start_time_secs: 1_700_000_000,
+            cwd: None,
+            git_branch: None,
+            is_git_worktree: false,
+            listening_ports: vec![3000],
+            children: Vec::new(),
+        }],
+        total_agents: 1,
+        active_count: 1,
+        zombie_count: 0,
+        orphan_count: 0,
+        runaway_count: 0,
+        duplicate_mcp_alerts: Vec::new(),
+    };
+    state.apply_event(CoreEvent::AgentTick(snap));
+
+    let backend = TestBackend::new(120, 32);
+    let mut terminal = Terminal::new(backend).expect("terminal");
+    terminal
+        .draw(|frame| render_app(frame, &mut state))
+        .expect("draw 1");
+    terminal
+        .draw(|frame| render_app(frame, &mut state))
+        .expect("draw 2");
+    {
+        let dir_cache = state.cached_supported_agents.borrow();
+        let tree_cache = state.cached_agent_tree_items.borrow();
+        assert_eq!(dir_cache.as_ref().map(|c| c.rebuilds), Some(1));
+        assert_eq!(tree_cache.as_ref().map(|c| c.rebuilds), Some(1));
+    }
+
+    // Search filter change invalidates only the tree items cache, not supported agents directory.
+    state.search_input = tui_input::Input::from("claude");
+    terminal
+        .draw(|frame| render_app(frame, &mut state))
+        .expect("draw 3");
+    {
+        let dir_cache = state.cached_supported_agents.borrow();
+        let tree_cache = state.cached_agent_tree_items.borrow();
+        assert_eq!(dir_cache.as_ref().map(|c| c.rebuilds), Some(1));
+        assert_eq!(tree_cache.as_ref().map(|c| c.rebuilds), Some(2));
+    }
+}
+
+#[test]
+fn ui10_explainer_cache_is_bounded_with_deterministic_eviction() {
+    use broomie_core::{ExplainerKind, PlainEnglishExplanation};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut state = AppState::new(
+        PlatformProfile::detect(),
+        BroomieConfig::default(),
+        StandardPaths::for_home(tmp.path().to_path_buf()),
+        None,
+    );
+
+    let make_expl = |id: &str| PlainEnglishExplanation {
+        kind: ExplainerKind::Cleaner,
+        identifier: id.to_string(),
+        title: format!("Title {id}"),
+        summary: String::new(),
+        category: String::new(),
+        safe_to_disable_or_clean: true,
+        safety_notes: String::new(),
+        source: "local".to_string(),
+        used_network: false,
+        ai_note: None,
+    };
+
+    for i in 0..(super::state::EXPLAINER_CACHE_CAP + 20) {
+        let id = format!("item-{i:04}");
+        state.insert_explainer_cache((ExplainerKind::Cleaner, id.clone()), make_expl(&id));
+    }
+
+    assert_eq!(
+        state.explainer_cache.len(),
+        super::state::EXPLAINER_CACHE_CAP
+    );
+    assert!(
+        !state
+            .explainer_cache
+            .contains_key(&(ExplainerKind::Cleaner, "item-0000".to_string()))
+    );
+    assert!(
+        !state
+            .explainer_cache
+            .contains_key(&(ExplainerKind::Cleaner, "item-0019".to_string()))
+    );
+    assert!(
+        state
+            .explainer_cache
+            .contains_key(&(ExplainerKind::Cleaner, "item-0020".to_string()))
+    );
+    assert!(state.explainer_cache.contains_key(&(
+        ExplainerKind::Cleaner,
+        format!("item-{:04}", super::state::EXPLAINER_CACHE_CAP + 19)
+    )));
+}
+
+#[test]
+fn ui11_vecdeque_ring_buffer_and_windowed_slices_preserve_tail_order() {
+    use std::collections::VecDeque;
+
+    let mut buf = VecDeque::new();
+    for v in 1..=10 {
+        super::state::push_bounded(&mut buf, v, 5);
+    }
+    assert_eq!(buf.len(), 5);
+    assert_eq!(
+        buf.iter().copied().collect::<Vec<_>>(),
+        vec![6, 7, 8, 9, 10]
+    );
+
+    // Force non-contiguous VecDeque wraparound and verify windowed_history_u64 slices cleanly.
+    buf.pop_front();
+    buf.push_back(11);
+    let (front, back) = windowed_history_u64(&buf, MonitorTimeWindow::OneMin);
+    let combined: Vec<u64> = front.iter().chain(back.iter()).copied().collect();
+    assert_eq!(combined, vec![7, 8, 9, 10, 11]);
+}
+
+#[test]
+fn ui2_shift_index_and_sibling_subview_clamping_across_apps_upgrades_and_overlay() {
+    use broomie_core::analyzer::{
+        UniversalUpgradeCandidate, UpgradeDecision, UpgradePlan, UpgradePlanItem, UpgradePolicy,
+    };
+
+    assert_eq!(super::state::shift_index(50, -1, 2), 0);
+    assert_eq!(super::state::shift_index(50, 1, 2), 1);
+    assert_eq!(super::state::shift_index(50, -1, 0), 0);
+
+    let make_plan = |count: usize| UpgradePlan {
+        generated_at: Utc::now(),
+        items: (0..count)
+            .map(|i| UpgradePlanItem {
+                candidate: UniversalUpgradeCandidate {
+                    manager: "cargo".to_string(),
+                    name: format!("pkg-{i:02}"),
+                    current_version: "1.0.0".to_string(),
+                    latest_version: "1.1.0".to_string(),
+                    update_command: format!("cargo install pkg-{i:02}"),
+                    argv: Vec::new(),
+                    released_at: None,
+                    release_notes_url: None,
+                    requires_elevation: false,
+                    semver_bucket: Default::default(),
+                },
+                decision: UpgradeDecision::Ready,
+            })
+            .collect(),
+        checked_managers: vec!["cargo".to_string()],
+        policy: UpgradePolicy::default(),
+        ready_count: count,
+        skipped_pinned_count: 0,
+        skipped_cooldown_count: 0,
+        manual_only_count: 0,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut state = AppState::new(
+        PlatformProfile::detect(),
+        BroomieConfig::default(),
+        StandardPaths::for_home(tmp.path().to_path_buf()),
+        None,
+    );
+    state.config.ui_mode = broomie_core::UiMode::Power;
+
+    // 1. Visit Apps -> Upgrades with 60 items and move cursor to row #50.
+    state.apply_event(CoreEvent::UniversalUpgradePlanReady(Box::new(make_plan(
+        60,
+    ))));
+    state.apply_action(Action::SelectToolsSubView(ToolsSubView::Upgrades));
+    for _ in 0..50 {
+        state.apply_action(Action::MoveDown);
+    }
+    assert_eq!(state.tools_selected, 50);
+    assert_eq!(state.tools_upgrades_selected, 50);
+
+    // 2. Switch to Apps -> Apps, then receive a 2-item plan (clears Apps dirty flag while Upgrades stays at 50).
+    state.apply_action(Action::SelectToolsSubView(ToolsSubView::Apps));
+    state.apply_event(CoreEvent::UniversalUpgradePlanReady(Box::new(make_plan(2))));
+    assert!(!state.selection_dirty_tabs[TabId::Apps.index()]);
+
+    // 3. Switch back via SelectToolsSubView(Upgrades): cursor must clamp immediately and MoveUp must reach row 0.
+    state.apply_action(Action::SelectToolsSubView(ToolsSubView::Upgrades));
+    assert_eq!(state.tools_selected, 1);
+    assert_eq!(state.tools_upgrades_selected, 1);
+    state.apply_action(Action::MoveUp);
+    assert_eq!(state.tools_selected, 0);
+    assert_eq!(state.tools_upgrades_selected, 0);
+
+    // 4. Repeat via OpenUpgradesSubView after restoring 60 items -> row #50 -> Apps -> 2-item shrink.
+    state.apply_event(CoreEvent::UniversalUpgradePlanReady(Box::new(make_plan(
+        60,
+    ))));
+    for _ in 0..50 {
+        state.apply_action(Action::MoveDown);
+    }
+    assert_eq!(state.tools_upgrades_selected, 50);
+    state.apply_action(Action::SelectToolsSubView(ToolsSubView::Apps));
+    state.apply_event(CoreEvent::UniversalUpgradePlanReady(Box::new(make_plan(2))));
+    state.apply_action(Action::OpenUpgradesSubView);
+    assert_eq!(state.tools_selected, 1);
+    assert_eq!(state.tools_upgrades_selected, 1);
+    state.apply_action(Action::MoveUp);
+    assert_eq!(state.tools_selected, 0);
+
+    // 5. Repeat via switch_to_tab(TabId::Apps) when last_apps_subview is Upgrades and switching from Optimize.
+    state.apply_event(CoreEvent::UniversalUpgradePlanReady(Box::new(make_plan(
+        60,
+    ))));
+    for _ in 0..50 {
+        state.apply_action(Action::MoveDown);
+    }
+    assert_eq!(state.tools_upgrades_selected, 50);
+    state.apply_action(Action::SelectToolsSubView(ToolsSubView::Optimize));
+    state.apply_event(CoreEvent::UniversalUpgradePlanReady(Box::new(make_plan(2))));
+    state.selection_dirty_tabs[TabId::Apps.index()] = false;
+    state.apply_action(Action::SelectTab(TabId::Apps));
+    assert_eq!(state.tools_subview, ToolsSubView::Upgrades);
+    assert_eq!(state.tools_selected, 1);
+    assert_eq!(state.tools_upgrades_selected, 1);
+
+    // 6. SelectLogsJobsOverlayTab clamps oversized logs_selected when logs_selection_dirty is set.
+    state.show_logs_jobs_overlay = true;
+    state.logs_jobs_tab = LogsJobsOverlayTab::Jobs;
+    state.logs_selected = 99;
+    state.mark_logs_selection_dirty();
+    state.apply_action(Action::SelectLogsJobsOverlayTab(LogsJobsOverlayTab::Logs));
+    assert_eq!(state.logs_selected, 0);
 }

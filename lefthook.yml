@@ -2,9 +2,10 @@ min_version: 2.0.0
 
 # Use the same local gate for both hooks. CI additionally runs the native platform matrix.
 #
-# pre-commit: full local gate.
-# pre-push:   the same gate after refreshing the RustSec advisory DB, so a stale local
-#             database cannot hide an advisory the CI audit job would fail on.
+# pre-commit: full local gate (stamps the verified Git tree SHA on a clean 0-skip pass).
+# pre-push:   refreshes the RustSec advisory DB, then reuses the verified tree stamp if
+#             HEAD's tree matches within 24h on a clean tree (always running cargo audit
+#             against the fresh DB); otherwise runs the full local gate.
 
 pre-commit:
   jobs:
@@ -16,7 +17,7 @@ pre-push:
     - name: advisory-db
       run: mise run audit:update-db
     - name: verify
-      run: mise run verify
+      run: mise run verify -- --reuse-verified-tree
 
 # A pull or merge can change mise tools, Rust components or Cargo manifests.
 post-merge:

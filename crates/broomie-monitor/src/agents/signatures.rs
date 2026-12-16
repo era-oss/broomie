@@ -132,23 +132,23 @@ impl CompiledCmdPattern {
         matches!(self, Self::Whitespace(_))
     }
 
-    fn matches(&self, cmd_lower: &[String], cmd_joined: Option<&str>) -> bool {
+    fn matches(&self, cmd_lower: &[NormalizedCmdArg], cmd_joined: Option<&str>) -> bool {
         match self {
             Self::Whitespace(pat) => cmd_joined
                 .is_some_and(|joined| contains_with_token_boundaries(joined, pat.as_str())),
             Self::Flag { exact, eq_prefix } => cmd_lower
                 .iter()
-                .any(|arg| arg == exact || arg.starts_with(eq_prefix.as_str())),
+                .any(|arg| arg.lower == *exact || arg.lower.starts_with(eq_prefix.as_str())),
             Self::PathOrPkg {
                 pat,
                 end_slash,
                 mid_slash,
             } => cmd_lower.iter().any(|arg| {
-                if arg == pat {
+                if arg.lower == *pat {
                     return true;
                 }
-                let normalized = normalize_slashes(arg);
-                if basename_matches(normalized.as_ref(), pat) {
+                let normalized = arg.as_slash_normalized();
+                if basename_matches(normalized, pat) {
                     return true;
                 }
                 normalized.ends_with(end_slash.as_str()) || normalized.contains(mid_slash.as_str())
@@ -158,11 +158,11 @@ impl CompiledCmdPattern {
                 node_modules,
                 bin_dir,
             } => cmd_lower.iter().any(|arg| {
-                if arg == pat {
+                if arg.lower == *pat {
                     return true;
                 }
-                let normalized = normalize_slashes(arg);
-                if basename_matches(normalized.as_ref(), pat) {
+                let normalized = arg.as_slash_normalized();
+                if basename_matches(normalized, pat) {
                     return true;
                 }
                 normalized.contains(node_modules.as_str()) || normalized.contains(bin_dir.as_str())
@@ -381,13 +381,8 @@ impl AgentSignatures {
     /// Returns `Some((harness_id, AgentRole))` when matched directly.
     pub fn match_process(&self, proc: &ProcessInfo) -> Option<(String, AgentRole)> {
         let names = candidate_names(proc);
-        let cmd_lower: Vec<String> = proc
-            .cmd
-            .iter()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect();
-        let allow_cmd = !cmd_lower.is_empty() && !is_non_agent_inspection_tool(&names);
+        let allow_cmd = !proc.cmd.is_empty() && !is_non_agent_inspection_tool(&names);
+        let mut cmd_lower_cache: Option<Vec<NormalizedCmdArg>> = None;
         let mut cmd_joined_cache: Option<String> = None;
 
         // Specialized agent helper roles (ACP adapters, persistent agent daemons, and dedicated
@@ -401,7 +396,8 @@ impl AgentSignatures {
         }) {
             if matches_compiled_rule(
                 &names,
-                &cmd_lower,
+                proc,
+                &mut cmd_lower_cache,
                 allow_cmd,
                 &mut cmd_joined_cache,
                 &helper.proc_names,
@@ -415,7 +411,8 @@ impl AgentSignatures {
         for harness in &self.compiled_harnesses {
             if matches_compiled_rule(
                 &names,
-                &cmd_lower,
+                proc,
+                &mut cmd_lower_cache,
                 allow_cmd,
                 &mut cmd_joined_cache,
                 &harness.proc_names,
@@ -434,7 +431,8 @@ impl AgentSignatures {
         }) {
             if matches_compiled_rule(
                 &names,
-                &cmd_lower,
+                proc,
+                &mut cmd_lower_cache,
                 allow_cmd,
                 &mut cmd_joined_cache,
                 &helper.proc_names,
@@ -452,11 +450,13 @@ impl AgentSignatures {
         // Generic OS sandbox wrappers (bwrap, bubblewrap, sandbox-exec) are only matched
         // globally when their command line shows explicit coding-agent provenance; otherwise
         // they are included only when descended from a matched coding-agent harness.
-        if is_generic_sandbox_binary(&names)
-            && let Some(harness_id) =
-                self.match_sandbox_agent_provenance(&cmd_lower, &mut cmd_joined_cache)
-        {
-            return Some((harness_id, AgentRole::Helper));
+        if is_generic_sandbox_binary(&names) && !proc.cmd.is_empty() {
+            let cmd_lower = ensure_cmd_lower(proc, &mut cmd_lower_cache);
+            if let Some(harness_id) =
+                self.match_sandbox_agent_provenance(cmd_lower, &mut cmd_joined_cache)
+            {
+                return Some((harness_id, AgentRole::Helper));
+            }
         }
 
         None
@@ -464,14 +464,14 @@ impl AgentSignatures {
 
     fn match_sandbox_agent_provenance(
         &self,
-        cmd_lower: &[String],
+        cmd_lower: &[NormalizedCmdArg],
         cmd_joined_cache: &mut Option<String>,
     ) -> Option<String> {
         if cmd_lower.is_empty() {
             return None;
         }
         let joined = cmd_joined_cache
-            .get_or_insert_with(|| cmd_lower.join(" "))
+            .get_or_insert_with(|| join_cmd_lower(cmd_lower))
             .as_str();
         for harness in &self.compiled_harnesses {
             if harness
@@ -608,9 +608,59 @@ fn push_normalized_name(out: &mut Vec<String>, raw: &str) {
     }
 }
 
+struct NormalizedCmdArg {
+    lower: String,
+    slash_norm: Option<String>,
+}
+
+impl NormalizedCmdArg {
+    fn new(raw: &str) -> Option<Self> {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return None;
+        }
+        let slash_norm = if lower.contains('\\') {
+            Some(lower.replace('\\', "/"))
+        } else {
+            None
+        };
+        Some(Self { lower, slash_norm })
+    }
+
+    fn as_slash_normalized(&self) -> &str {
+        self.slash_norm.as_deref().unwrap_or(&self.lower)
+    }
+}
+
+fn ensure_cmd_lower<'a>(
+    proc: &ProcessInfo,
+    cache: &'a mut Option<Vec<NormalizedCmdArg>>,
+) -> &'a [NormalizedCmdArg] {
+    cache.get_or_insert_with(|| {
+        proc.cmd
+            .iter()
+            .filter_map(|s| NormalizedCmdArg::new(s))
+            .collect()
+    })
+}
+
+fn join_cmd_lower(cmd_lower: &[NormalizedCmdArg]) -> String {
+    let total_len: usize = cmd_lower.iter().map(|a| a.lower.len() + 1).sum();
+    let mut joined = String::with_capacity(total_len);
+    for (idx, arg) in cmd_lower.iter().enumerate() {
+        if idx > 0 {
+            joined.push(' ');
+        }
+        joined.push_str(&arg.lower);
+    }
+    joined
+}
+
+#[allow(clippy::too_many_arguments)]
 fn matches_compiled_rule(
     proc_names: &[String],
-    cmd_lower: &[String],
+    proc: &ProcessInfo,
+    cmd_lower_cache: &mut Option<Vec<NormalizedCmdArg>>,
     allow_cmd: bool,
     cmd_joined_cache: &mut Option<String>,
     rule_names: &[String],
@@ -625,10 +675,14 @@ fn matches_compiled_rule(
     }
 
     if allow_cmd && !rule_cmd_patterns.is_empty() {
+        let cmd_lower = ensure_cmd_lower(proc, cmd_lower_cache);
+        if cmd_lower.is_empty() {
+            return false;
+        }
         let joined = if has_whitespace_pattern {
             Some(
                 cmd_joined_cache
-                    .get_or_insert_with(|| cmd_lower.join(" "))
+                    .get_or_insert_with(|| join_cmd_lower(cmd_lower))
                     .as_str(),
             )
         } else {

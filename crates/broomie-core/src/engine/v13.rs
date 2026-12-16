@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 #[cfg(all(test, unix))]
 use std::process::{Command, Stdio};
@@ -62,13 +62,89 @@ const MAX_DATASET_PACK_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_BUNDLE_JSON_BYTES: u64 = 16 * 1024 * 1024;
 const TRIGGER_HARDWARE_TTL: Duration = Duration::from_secs(60);
 const TRIGGER_PUBLIC_IP_TTL: Duration = Duration::from_secs(120);
+const TRIGGER_RULES_CACHE_TTL: Duration = Duration::from_secs(15);
 const PERIODIC_WIFI_LAN_ANOMALY_INTERVAL: Duration = Duration::from_secs(60);
+const MAX_CACHED_MMDB_PATHS: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MmdbFileKey {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+struct CachedMmdb {
+    key: MmdbFileKey,
+    reader: Arc<MmdbReader>,
+}
+
+fn embedded_service_port_catalog() -> Option<&'static ServicePortCatalog> {
+    static CATALOG: OnceLock<Option<ServicePortCatalog>> = OnceLock::new();
+    CATALOG
+        .get_or_init(|| ServicePortCatalog::embedded().ok())
+        .as_ref()
+}
+
+fn open_mmdb_cached(path: &Path) -> Option<Arc<MmdbReader>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedMmdb>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    open_mmdb_cached_in(cache, path)
+}
+
+fn evict_mmdb_cache_path(cache: &Mutex<HashMap<PathBuf, CachedMmdb>>, path: &Path) {
+    if let Ok(mut guard) = cache.lock() {
+        guard.remove(path);
+    }
+}
+
+fn open_mmdb_cached_in(
+    cache: &Mutex<HashMap<PathBuf, CachedMmdb>>,
+    path: &Path,
+) -> Option<Arc<MmdbReader>> {
+    let Ok(meta) = std::fs::metadata(path) else {
+        evict_mmdb_cache_path(cache, path);
+        return None;
+    };
+    if !meta.is_file() {
+        evict_mmdb_cache_path(cache, path);
+        return None;
+    }
+    let key = MmdbFileKey {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    };
+    if let Ok(guard) = cache.lock()
+        && let Some(entry) = guard.get(path)
+        && entry.key == key
+    {
+        return Some(Arc::clone(&entry.reader));
+    }
+    let Ok(reader) = MmdbReader::open(path) else {
+        evict_mmdb_cache_path(cache, path);
+        return None;
+    };
+    let reader = Arc::new(reader);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= MAX_CACHED_MMDB_PATHS && !guard.contains_key(path) {
+            guard.clear();
+        }
+        guard.insert(
+            path.to_path_buf(),
+            CachedMmdb {
+                key,
+                reader: Arc::clone(&reader),
+            },
+        );
+    }
+    Some(reader)
+}
 
 #[derive(Default)]
 pub(crate) struct TriggerTelemetryCache {
     hardware: Option<(Instant, HardwareHealthSnapshot)>,
     smart_reports: Option<(Instant, Vec<SmartPredictiveReport>)>,
     public_ip: Option<(Instant, Option<String>)>,
+    trigger_rules: Option<(Instant, Vec<TriggerRuleRecord>)>,
+    trigger_rules_gen: u64,
     pub(super) disk_forecast: Option<(Instant, DiskForecastReport)>,
     pub(super) pool_health: Option<(Instant, PoolHealthReport)>,
     pub(super) wifi_lan_anomaly_probe_at: Option<Instant>,
@@ -686,10 +762,86 @@ impl RealCoreBackend {
         Ok(())
     }
 
+    fn snapshot_trigger_rules_gen(&self) -> Option<u64> {
+        self.trigger_telemetry_cache
+            .lock()
+            .ok()
+            .map(|guard| guard.trigger_rules_gen)
+    }
+
+    fn store_cached_trigger_rules_if_gen(&self, expected_gen: u64, rules: &[TriggerRuleRecord]) {
+        if let Ok(mut guard) = self.trigger_telemetry_cache.lock()
+            && guard.trigger_rules_gen == expected_gen
+        {
+            guard.trigger_rules = Some((Instant::now(), rules.to_vec()));
+        }
+    }
+
+    fn begin_trigger_rules_mutation(&self) -> Option<u64> {
+        self.trigger_telemetry_cache.lock().ok().map(|mut guard| {
+            guard.trigger_rules_gen = guard.trigger_rules_gen.wrapping_add(1);
+            guard.trigger_rules = None;
+            guard.trigger_rules_gen
+        })
+    }
+
+    fn finish_trigger_rules_mutation(&self, started_gen: Option<u64>, rules: &[TriggerRuleRecord]) {
+        if let Ok(mut guard) = self.trigger_telemetry_cache.lock() {
+            let uncontended = started_gen.is_some_and(|g| guard.trigger_rules_gen == g);
+            guard.trigger_rules_gen = guard.trigger_rules_gen.wrapping_add(1);
+            if uncontended {
+                guard.trigger_rules = Some((Instant::now(), rules.to_vec()));
+            } else {
+                guard.trigger_rules = None;
+            }
+        }
+    }
+
+    fn invalidate_cached_trigger_rules(&self) {
+        if let Ok(mut guard) = self.trigger_telemetry_cache.lock() {
+            guard.trigger_rules_gen = guard.trigger_rules_gen.wrapping_add(1);
+            guard.trigger_rules = None;
+        }
+    }
+
+    /// Returns cached trigger rules within `TRIGGER_RULES_CACHE_TTL`, refreshing from SQLite
+    /// when cold or invalidated by trigger CRUD operations.
+    pub(crate) async fn cached_trigger_rules(
+        &self,
+    ) -> Result<Vec<TriggerRuleRecord>, BroomieError> {
+        let read_gen = {
+            let guard = self.trigger_telemetry_cache.lock().ok();
+            if let Some(ref g) = guard
+                && let Some((ts, ref rules)) = g.trigger_rules
+                && ts.elapsed() < TRIGGER_RULES_CACHE_TTL
+            {
+                return Ok(rules.clone());
+            }
+            guard.map(|g| g.trigger_rules_gen)
+        };
+        let storage = self.open_ro_storage()?;
+        let rules = match storage.as_ref() {
+            Some(db) => {
+                let db_clone = Arc::clone(db);
+                tokio::task::spawn_blocking(move || db_clone.list_trigger_rules())
+                    .await
+                    .map_err(|e| {
+                        BroomieError::Other(format!("list trigger rules join error: {e}"))
+                    })??
+            }
+            None => Vec::new(),
+        };
+        if let Some(expected_gen) = read_gen {
+            self.store_cached_trigger_rules_if_gen(expected_gen, &rules);
+        }
+        Ok(rules)
+    }
+
     pub(super) async fn cmd_list_trigger_rules(
         &self,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
+        let read_gen = self.snapshot_trigger_rules_gen();
         let storage = self.open_ro_storage()?;
         let rules = match storage {
             Some(db) => tokio::task::spawn_blocking(move || db.list_trigger_rules())
@@ -699,6 +851,9 @@ impl RealCoreBackend {
                 })??,
             None => Vec::new(),
         };
+        if let Some(expected_gen) = read_gen {
+            self.store_cached_trigger_rules_if_gen(expected_gen, &rules);
+        }
         Self::emit(&events, CoreEvent::TriggerRulesReady(rules)).await;
         Ok(())
     }
@@ -719,6 +874,7 @@ impl RealCoreBackend {
             validate_trigger_webhook_url(target)?;
         }
         let db = self.require_rw_storage()?;
+        let mutation_gen = self.begin_trigger_rules_mutation();
         let rules =
             tokio::task::spawn_blocking(move || -> Result<Vec<TriggerRuleRecord>, BroomieError> {
                 db.upsert_trigger_rule(&rule)?;
@@ -726,6 +882,7 @@ impl RealCoreBackend {
             })
             .await
             .map_err(|e| BroomieError::Other(format!("upsert trigger rule join error: {e}")))??;
+        self.finish_trigger_rules_mutation(mutation_gen, &rules);
         Self::emit(&events, CoreEvent::TriggerRulesReady(rules)).await;
         Ok(())
     }
@@ -736,6 +893,7 @@ impl RealCoreBackend {
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
         let db = self.require_rw_storage()?;
+        let mutation_gen = self.begin_trigger_rules_mutation();
         let rules =
             tokio::task::spawn_blocking(move || -> Result<Vec<TriggerRuleRecord>, BroomieError> {
                 db.delete_trigger_rule(&id)?;
@@ -743,6 +901,7 @@ impl RealCoreBackend {
             })
             .await
             .map_err(|e| BroomieError::Other(format!("delete trigger rule join error: {e}")))??;
+        self.finish_trigger_rules_mutation(mutation_gen, &rules);
         Self::emit(&events, CoreEvent::TriggerRulesReady(rules)).await;
         Ok(())
     }
@@ -801,7 +960,7 @@ impl RealCoreBackend {
         resources: &ResourceSnapshot,
         hardware: Option<&HardwareHealthSnapshot>,
     ) -> Result<Vec<TriggerAlertEvent>, BroomieError> {
-        let cfg = self.read_config();
+        let read_gen = self.snapshot_trigger_rules_gen();
         let storage = self.open_ro_storage()?;
         let rules = match storage.as_ref() {
             Some(db) => {
@@ -814,9 +973,24 @@ impl RealCoreBackend {
             }
             None => Vec::new(),
         };
+        if let Some(expected_gen) = read_gen {
+            self.store_cached_trigger_rules_if_gen(expected_gen, &rules);
+        }
+        self.evaluate_triggers_with_rules(resources, hardware, &rules, storage)
+            .await
+    }
+
+    async fn evaluate_triggers_with_rules(
+        &self,
+        resources: &ResourceSnapshot,
+        hardware: Option<&HardwareHealthSnapshot>,
+        rules: &[TriggerRuleRecord],
+        storage: Option<Arc<StorageDb>>,
+    ) -> Result<Vec<TriggerAlertEvent>, BroomieError> {
         if rules.is_empty() {
             return Ok(Vec::new());
         }
+        let cfg = self.read_config();
 
         let enabled_metrics: Vec<TriggerMetric> = rules
             .iter()
@@ -865,7 +1039,10 @@ impl RealCoreBackend {
             None
         };
         let disk_forecast = if needs_disk_forecast {
-            let storage_clone = storage.clone();
+            let storage_clone = match storage {
+                Some(db) => Some(db),
+                None => self.open_ro_storage()?,
+            };
             let cache_clone = Arc::clone(&self.trigger_telemetry_cache);
             tokio::task::spawn_blocking(move || {
                 super::m4::cached_disk_forecast_from_parts(storage_clone.as_deref(), &cache_clone)
@@ -891,7 +1068,7 @@ impl RealCoreBackend {
                 .trigger_evaluator
                 .lock()
                 .map_err(|_| BroomieError::Other("trigger evaluator mutex poisoned".to_string()))?;
-            eval.evaluate(&rules, &ctx)
+            eval.evaluate(rules, &ctx)
         };
 
         if !fired.is_empty() && !self.read_only {
@@ -908,11 +1085,24 @@ impl RealCoreBackend {
                     })
                     .await,
                 );
+                self.invalidate_cached_trigger_rules();
             }
             self.dispatch_fired_trigger_alerts(&fired).await;
         }
 
         Ok(fired)
+    }
+
+    fn record_pending_trigger_alerts(&self, fired: &[TriggerAlertEvent]) {
+        if !fired.is_empty()
+            && let Ok(mut pending) = self.pending_trigger_alerts.lock()
+        {
+            for alert in fired {
+                if !pending.iter().any(|existing| existing.id == alert.id) {
+                    push_retained_bounded(&mut pending, alert.clone());
+                }
+            }
+        }
     }
 
     /// Periodic background tick called by `DaemonServer` (every 5s) over warm snapshots.
@@ -924,15 +1114,22 @@ impl RealCoreBackend {
         let fired = self
             .evaluate_triggers_with_snapshots(resources, hardware)
             .await?;
-        if !fired.is_empty()
-            && let Ok(mut pending) = self.pending_trigger_alerts.lock()
-        {
-            for alert in &fired {
-                if !pending.iter().any(|existing| existing.id == alert.id) {
-                    push_retained_bounded(&mut pending, alert.clone());
-                }
-            }
-        }
+        self.record_pending_trigger_alerts(&fired);
+        Ok(fired)
+    }
+
+    /// Variant of [`Self::run_v13_trigger_tick`] reusing pre-loaded trigger rules to avoid
+    /// redundant SQLite queries inside the 5s daemon loop.
+    pub(crate) async fn run_v13_trigger_tick_with_rules(
+        &self,
+        resources: &ResourceSnapshot,
+        hardware: Option<&HardwareHealthSnapshot>,
+        rules: &[TriggerRuleRecord],
+    ) -> Result<Vec<TriggerAlertEvent>, BroomieError> {
+        let fired = self
+            .evaluate_triggers_with_rules(resources, hardware, rules, None)
+            .await?;
+        self.record_pending_trigger_alerts(&fired);
         Ok(fired)
     }
 
@@ -1146,18 +1343,16 @@ impl RealCoreBackend {
                     app_groups_by_pid.insert(pid, grp.group_id.clone());
                 }
             }
-            let catalog = ServicePortCatalog::embedded().ok();
-            let country_db = country_path
-                .as_deref()
-                .and_then(|p| MmdbReader::open(p).ok());
-            let asn_db = asn_path.as_deref().and_then(|p| MmdbReader::open(p).ok());
+            let catalog = embedded_service_port_catalog();
+            let country_db = country_path.as_deref().and_then(open_mmdb_cached);
+            let asn_db = asn_path.as_deref().and_then(open_mmdb_cached);
             let records = build_flow_rollup_records_from_snapshot(
                 &snapshot,
                 60,
                 &app_groups_by_pid,
-                catalog.as_ref(),
-                country_db.as_ref(),
-                asn_db.as_ref(),
+                catalog,
+                country_db.as_deref(),
+                asn_db.as_deref(),
             );
             Ok(db.insert_network_flow_rollups_batch(&records)?)
         })
@@ -1347,20 +1542,62 @@ impl RealCoreBackend {
     pub(super) async fn cmd_sample_network_context(
         &self,
         events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
     ) -> Result<(), BroomieError> {
-        let ctx = tokio::task::spawn_blocking(|| {
+        Self::cmd_sample_network_context_with(events, cancel, |cancel_bg| {
+            if cancel_bg.is_cancelled() {
+                return Err(BroomieError::Cancelled);
+            }
             let wifi = sample_wifi_observations();
+            if cancel_bg.is_cancelled() {
+                return Err(BroomieError::Cancelled);
+            }
             let lan_neighbors = sample_lan_neighbors();
+            if cancel_bg.is_cancelled() {
+                return Err(BroomieError::Cancelled);
+            }
             let interfaces = sample_network_interfaces(&wifi);
-            crate::events::NetworkContextSnapshot {
+            if cancel_bg.is_cancelled() {
+                return Err(BroomieError::Cancelled);
+            }
+            Ok(crate::events::NetworkContextSnapshot {
                 wifi,
                 lan_neighbors,
                 interfaces,
                 sampled_at: Utc::now(),
-            }
+            })
         })
         .await
-        .map_err(|e| BroomieError::Other(format!("network context sample join error: {e}")))?;
+    }
+
+    async fn cmd_sample_network_context_with<F>(
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+        sample_fn: F,
+    ) -> Result<(), BroomieError>
+    where
+        F: FnOnce(CancellationToken) -> Result<crate::events::NetworkContextSnapshot, BroomieError>
+            + Send
+            + 'static,
+    {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let cancel_bg = cancel.clone();
+        let mut handle = tokio::task::spawn_blocking(move || sample_fn(cancel_bg));
+        let ctx = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                handle.abort();
+                return Err(BroomieError::Cancelled);
+            }
+            res = &mut handle => {
+                res.map_err(|e| BroomieError::Other(format!("network context sample join error: {e}")))??
+            }
+        };
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
         Self::emit(&events, CoreEvent::NetworkContextReady(Box::new(ctx))).await;
         Ok(())
     }
@@ -3209,5 +3446,195 @@ mod tests {
             ev2,
             CoreEvent::AlertSinksTested { ref results, .. } if results.is_empty()
         ));
+    }
+
+    #[tokio::test]
+    async fn trigger_rules_cache_generation_blocks_stale_read_after_delete() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let db = broomie_storage::StorageDb::open(&paths.broomie_telemetry_db()).expect("open db");
+        let backend = RealCoreBackend::with_context(
+            crate::platform::PlatformProfile::detect(),
+            paths,
+            BroomieConfig::default(),
+            Some(db),
+        )
+        .expect("backend");
+
+        let (tx, _rx) = mpsc::channel(8);
+        let rule = TriggerRuleRecord {
+            id: "r-stale-race".into(),
+            name: "Race Rule".into(),
+            enabled: true,
+            metric: "cpu_percent".into(),
+            comparator: "gte".into(),
+            threshold_value: 90.0,
+            sustained_secs: 0,
+            action_kind: "notify".into(),
+            action_target: None,
+            cooldown_secs: 60,
+            last_triggered_ms: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        backend
+            .cmd_upsert_trigger_rule(rule.clone(), tx.clone())
+            .await
+            .expect("upsert");
+
+        // Snapshot generation BEFORE deletion (simulating a concurrent read in flight).
+        let stale_gen = backend.snapshot_trigger_rules_gen().expect("snapshot gen");
+        let stale_rules = vec![rule];
+
+        // Delete the rule (bumps generation and caches `[]`).
+        backend
+            .cmd_delete_trigger_rule("r-stale-race".into(), tx)
+            .await
+            .expect("delete");
+
+        // Stale read completes after delete and tries to store `[R1]` with `stale_gen`.
+        backend.store_cached_trigger_rules_if_gen(stale_gen, &stale_rules);
+
+        // Cache MUST still reflect the deletion (`[]`), never resurrecting `r-stale-race`.
+        let cached = backend
+            .cached_trigger_rules()
+            .await
+            .expect("cached trigger rules");
+        assert!(
+            cached.is_empty(),
+            "stale read must not resurrect deleted trigger rule in cache: {cached:?}"
+        );
+    }
+
+    #[test]
+    fn open_mmdb_cached_evicts_entry_when_file_deleted_corrupted_or_non_file() {
+        fn encode_ctrl_len(type_code: u8, len: usize, out: &mut Vec<u8>) {
+            assert!(len < 29);
+            if type_code >= 8 {
+                out.push(len as u8);
+                out.push(type_code - 7);
+            } else {
+                out.push((type_code << 5) | (len as u8));
+            }
+        }
+        fn encode_str(s: &str, out: &mut Vec<u8>) {
+            encode_ctrl_len(2, s.len(), out);
+            out.extend_from_slice(s.as_bytes());
+        }
+        fn encode_uint(type_code: u8, val: u64, out: &mut Vec<u8>) {
+            let bytes = val.to_be_bytes();
+            let first_nz = bytes.iter().position(|&b| b != 0).unwrap_or(8);
+            let slice = &bytes[first_nz..];
+            encode_ctrl_len(type_code, slice.len(), out);
+            out.extend_from_slice(slice);
+        }
+        fn minimal_valid_mmdb_bytes() -> Vec<u8> {
+            // 1 empty 24-bit node (left=1, right=1 => not found), 16-byte data separator,
+            // metadata marker, and minimal required metadata map.
+            let mut out = vec![0, 0, 1, 0, 0, 1];
+            out.extend_from_slice(&[0u8; 16]);
+            out.extend_from_slice(b"\xab\xcd\xefMaxMind.com");
+            encode_ctrl_len(7, 7, &mut out);
+            encode_str("node_count", &mut out);
+            encode_uint(6, 1, &mut out);
+            encode_str("record_size", &mut out);
+            encode_uint(5, 24, &mut out);
+            encode_str("ip_version", &mut out);
+            encode_uint(5, 6, &mut out);
+            encode_str("database_type", &mut out);
+            encode_str("GeoLite2-Test", &mut out);
+            encode_str("binary_format_major_version", &mut out);
+            encode_uint(5, 2, &mut out);
+            encode_str("binary_format_minor_version", &mut out);
+            encode_uint(5, 0, &mut out);
+            encode_str("build_epoch", &mut out);
+            encode_uint(9, 1_700_000_000, &mut out);
+            out
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mmdb_path = tmp.path().join("GeoLite2-Test.mmdb");
+        let valid_bytes = minimal_valid_mmdb_bytes();
+        let cache: Mutex<HashMap<PathBuf, CachedMmdb>> = Mutex::new(HashMap::new());
+
+        // 1. Load valid MMDB -> cached.
+        std::fs::write(&mmdb_path, &valid_bytes).expect("write valid mmdb");
+        assert!(open_mmdb_cached_in(&cache, &mmdb_path).is_some());
+        assert!(cache.lock().expect("lock").contains_key(&mmdb_path));
+
+        // 2. Delete file -> metadata fails -> entry must be evicted.
+        std::fs::remove_file(&mmdb_path).expect("remove mmdb");
+        assert!(open_mmdb_cached_in(&cache, &mmdb_path).is_none());
+        assert!(!cache.lock().expect("lock").contains_key(&mmdb_path));
+
+        // 3. Re-load valid MMDB, then corrupt it -> MmdbReader::open fails -> entry evicted.
+        std::fs::write(&mmdb_path, &valid_bytes).expect("rewrite valid mmdb");
+        assert!(open_mmdb_cached_in(&cache, &mmdb_path).is_some());
+        assert!(cache.lock().expect("lock").contains_key(&mmdb_path));
+        std::fs::write(&mmdb_path, b"corrupt-not-mmdb").expect("write corrupt");
+        assert!(open_mmdb_cached_in(&cache, &mmdb_path).is_none());
+        assert!(!cache.lock().expect("lock").contains_key(&mmdb_path));
+
+        // 4. Re-load valid MMDB, then replace with directory -> !is_file() -> entry evicted.
+        std::fs::write(&mmdb_path, &valid_bytes).expect("rewrite valid mmdb 2");
+        assert!(open_mmdb_cached_in(&cache, &mmdb_path).is_some());
+        assert!(cache.lock().expect("lock").contains_key(&mmdb_path));
+        std::fs::remove_file(&mmdb_path).expect("remove file");
+        std::fs::create_dir(&mmdb_path).expect("mkdir at mmdb_path");
+        assert!(open_mmdb_cached_in(&cache, &mmdb_path).is_none());
+        assert!(!cache.lock().expect("lock").contains_key(&mmdb_path));
+    }
+
+    #[tokio::test]
+    async fn cmd_sample_network_context_returns_cancelled_immediately_while_probe_blocks() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let cancel = CancellationToken::new();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let cancel_trigger = cancel.clone();
+        let task = tokio::spawn(async move {
+            RealCoreBackend::cmd_sample_network_context_with(tx, cancel_trigger, move |cancel_bg| {
+                started_tx.send(()).ok();
+                release_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .ok();
+                if cancel_bg.is_cancelled() {
+                    return Err(BroomieError::Cancelled);
+                }
+                Ok(crate::events::NetworkContextSnapshot {
+                    wifi: Vec::new(),
+                    lan_neighbors: Vec::new(),
+                    interfaces: Vec::new(),
+                    sampled_at: Utc::now(),
+                })
+            })
+            .await
+        });
+
+        // Wait until the blocking probe has entered the blocking thread pool.
+        tokio::time::timeout(std::time::Duration::from_secs(2), started_rx)
+            .await
+            .expect("blocking probe should start within timeout")
+            .expect("blocking probe should signal start");
+
+        // Cancel while the blocking probe is still blocked on `release_rx`.
+        cancel.cancel();
+
+        let res = tokio::time::timeout(std::time::Duration::from_millis(500), task)
+            .await
+            .expect("cmd_sample_network_context must return immediately on cancel without waiting for blocking probe")
+            .expect("task join");
+        assert!(
+            matches!(res, Err(BroomieError::Cancelled)),
+            "expected Cancelled, got {res:?}"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "cancelled sample must not emit NetworkContextReady"
+        );
+
+        // Release the background blocking thread cleanly so test teardown doesn't wait.
+        release_tx.send(()).ok();
     }
 }

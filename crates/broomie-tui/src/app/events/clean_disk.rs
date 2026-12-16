@@ -415,6 +415,15 @@ impl AppState {
                     )
                 };
                 if summary.failed_count > 0 {
+                    tracing::warn!(
+                        session_id = %summary.session_id,
+                        mode = ?summary.mode,
+                        succeeded = summary.succeeded_count,
+                        failed = summary.failed_count,
+                        skipped = summary.skipped_count,
+                        first_error = ?first_error,
+                        "TUI clean completed with failed items"
+                    );
                     self.set_banner_only(StatusLevel::Error, msg.clone());
                     self.push_toast(StatusLevel::Error, "clean", msg);
                 } else {
@@ -445,6 +454,7 @@ impl AppState {
                     self.disk_selected = 0;
                 }
                 self.disk_tree = Some(tree);
+                self.bump_disk_tree_version();
                 self.mark_dirty_and_clamp_selections();
             }
             CoreEvent::HiddenSpaceInsightsReady(insights) => {
@@ -1143,6 +1153,7 @@ impl AppState {
             }
             CoreEvent::DiskTreeExtrasReady(extras) => {
                 self.disk_scan_extras = Some(extras);
+                self.bump_disk_tree_version();
                 self.mark_dirty_and_clamp_selections();
             }
             CoreEvent::CustomDiskHookCompleted {

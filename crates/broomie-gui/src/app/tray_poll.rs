@@ -1,10 +1,11 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use broomie_core::{
-    BackendMode, BroomieError, CoreBackend, CoreCommand, DiagnosticLevel, Language,
-    RealCoreBackend, ScanProfile, write_clean_report_ledger,
+    BackendMode, BroomieError, CoreBackend, CoreCommand, DiagnosticLevel, DiagnosticLogStore,
+    Language, RealCoreBackend, ScanProfile, global_diagnostics, write_clean_report_ledger,
 };
 use broomie_i18n::{tr, tr_fmt};
 use rune::{
@@ -20,9 +21,8 @@ use super::tasks::{
 };
 use crate::state::{
     AppsSubView, DevCachesSubView, DiskSubView, DupesMode, FilePickTarget, FolderPickTarget,
-    GUI_LIST_PAGE_SIZE, GuiAction, GuiListKind, GuiSection, GuiState, GuiToastLevel,
-    MonitorSubView, RecoverySubTab, SpaceLensViewMode, format_tray_menu_summary,
-    format_tray_tooltip, now_epoch_ms,
+    GuiAction, GuiSection, GuiState, GuiToastLevel, MonitorSubView, RecoverySubTab,
+    SpaceLensViewMode, format_tray_menu_summary, format_tray_tooltip, now_epoch_ms,
 };
 use crate::widgets::GuiHost;
 
@@ -36,6 +36,22 @@ pub(super) const TRAY_POLL_INTERVAL: Duration = Duration::from_secs(60);
 pub(super) const TRAY_ANALYTICS_INTERVAL: Duration = Duration::from_secs(600);
 const JOBS_DRAWER_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const JOBS_DRAWER_TICK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Drains newly recorded live diagnostics from `store` into `gui` using a lock-free,
+/// zero-allocation atomic watermark fast path when no new entries exist.
+///
+/// Returns `true` when at least one new entry was surfaced into `gui`.
+pub(crate) fn drain_live_diagnostics_from_store(
+    gui: &mut GuiState,
+    store: &DiagnosticLogStore,
+    last_diag_id: &AtomicU64,
+) -> bool {
+    let entries = super::tasks::drain_live_diagnostics_from(store, last_diag_id);
+    if entries.is_empty() {
+        return false;
+    }
+    super::tasks::push_live_diagnostics(gui, entries)
+}
 
 pub(crate) fn live_section_poll_interval(gui: &GuiState) -> Duration {
     match gui.section {
@@ -74,6 +90,16 @@ pub(crate) fn should_fetch_tray_analytics(gui: &GuiState, now: Instant) -> bool 
         || gui
             .last_space_reclaimed_fetch
             .is_none_or(|prev| now.saturating_duration_since(prev) >= TRAY_ANALYTICS_INTERVAL)
+}
+
+pub(crate) fn overlay_poll_plan(gui: &GuiState) -> Option<(Duration, CoreCommand)> {
+    if gui.tray_popover_open {
+        Some((LIVE_POLL_INTERVAL, CoreCommand::SampleResources))
+    } else if gui.config.tray_floating_widget_enabled && gui.monitor_live {
+        Some((DASHBOARD_POLL_INTERVAL, CoreCommand::SampleResourcesLite))
+    } else {
+        None
+    }
 }
 
 pub(crate) fn hidden_tray_poll_commands(include_analytics: bool) -> Vec<CoreCommand> {
@@ -1164,6 +1190,10 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
         changed = true;
     }
 
+    if drain_live_diagnostics_from_store(&mut s.gui, global_diagnostics(), s.tasks.last_diag_id()) {
+        changed = true;
+    }
+
     let now_ms = now_epoch_ms();
     if s.gui.prune_expired_toasts(now_ms) {
         changed = true;
@@ -1182,23 +1212,10 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
         && s.gui.section == GuiSection::Disk
         && s.gui.disk_subview == DiskSubView::Duplicates
         && s.gui.dupes_mode == DupesMode::Media
-        && let Some(rep) = &s.gui.media_duplicates
+        && s.gui.visible_media_thumbnails_need_load()
     {
-        let (_, _, m_start, m_end) = s.gui.list_page_window(
-            GuiListKind::DiskMediaDupes,
-            rep.groups.len(),
-            GUI_LIST_PAGE_SIZE,
-        );
-        let needs_thumbs = rep.groups[m_start..m_end].iter().any(|grp| {
-            grp.items.iter().any(|item| {
-                !s.gui.has_media_thumbnail(&item.path)
-                    && !s.gui.media_thumbnails_requested.contains(&item.path)
-            })
-        });
-        if needs_thumbs {
-            dispatch_live(s, tx, GuiAction::LoadVisibleMediaThumbnails);
-            changed = true;
-        }
+        dispatch_live(s, tx, GuiAction::LoadVisibleMediaThumbnails);
+        changed = true;
     }
 
     let now = Instant::now();
@@ -1232,18 +1249,18 @@ pub(super) fn poll_app_state(s: &mut RuneAppState, _elapsed_secs: f64, tx: &mut 
             s.sync_task_state();
         }
         tx.wake_after(poll_interval);
-    } else if s.gui.tray_popover_open || s.gui.config.tray_floating_widget_enabled {
-        if now.duration_since(s.last_live_poll) >= LIVE_POLL_INTERVAL {
+    } else if let Some((poll_interval, poll_cmd)) = overlay_poll_plan(&s.gui) {
+        if now.duration_since(s.last_live_poll) >= poll_interval {
             s.last_live_poll = now;
             let _ = s.tasks.try_spawn_commands(
                 TaskSlot::MonitorTick,
-                vec![CoreCommand::SampleResources],
+                vec![poll_cmd],
                 SpawnPolicy::IgnoreIfRunning,
                 &[],
             );
             s.sync_task_state();
         }
-        tx.wake_after(LIVE_POLL_INTERVAL);
+        tx.wake_after(poll_interval);
     } else if !s.window_visible && s.tray.is_some() {
         if now.duration_since(s.last_tray_poll) >= TRAY_POLL_INTERVAL {
             s.last_tray_poll = now;
@@ -1813,4 +1830,165 @@ pub(super) fn handle_pick_export_report_path(s: &mut RuneAppState, tx: &mut Tx) 
             }
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use broomie_core::platform::PlatformProfile;
+    use broomie_core::{BroomieConfig, DiagnosticLevel, DiagnosticLogStore};
+    use chrono::{Duration as ChronoDuration, Utc};
+
+    use super::drain_live_diagnostics_from_store;
+    use crate::state::GuiState;
+
+    #[test]
+    fn live_diagnostic_drain_fast_paths_when_idle_and_surfaces_new_entries() {
+        let store = DiagnosticLogStore::new(32);
+        let watermark = AtomicU64::new(0);
+        let mut gui = GuiState::new(PlatformProfile::detect(), BroomieConfig::default());
+
+        // Empty store -> zero-alloc fast path returns false.
+        assert!(!drain_live_diagnostics_from_store(
+            &mut gui, &store, &watermark
+        ));
+        assert!(gui.diagnostic_logs.is_empty());
+
+        // New live error recorded while a task is still running -> surfaced immediately.
+        let recorded = store.record(
+            DiagnosticLevel::Error,
+            "broomie_core::daemon::server",
+            "daemon command task panicked",
+            Some("error_code=DAEMON_CMD_PANIC".to_string()),
+        );
+        assert!(drain_live_diagnostics_from_store(
+            &mut gui, &store, &watermark
+        ));
+        assert_eq!(watermark.load(Ordering::Acquire), recorded.id);
+        assert_eq!(gui.diagnostic_logs.len(), 1);
+        assert_eq!(
+            gui.diagnostic_logs[0].message,
+            "daemon command task panicked"
+        );
+
+        // Next idle poll -> returns false without duplicating entries.
+        assert!(!drain_live_diagnostics_from_store(
+            &mut gui, &store, &watermark
+        ));
+        assert_eq!(gui.diagnostic_logs.len(), 1);
+
+        // Cleared-after watermark skips older entries while still advancing cursor.
+        gui.logs_cleared_after = Some(Utc::now() + ChronoDuration::seconds(60));
+        let skipped = store.record(
+            DiagnosticLevel::Warn,
+            "broomie_core::daemon::client",
+            "stale warning before clear watermark",
+            None,
+        );
+        assert!(!drain_live_diagnostics_from_store(
+            &mut gui, &store, &watermark
+        ));
+        assert_eq!(watermark.load(Ordering::Acquire), skipped.id);
+        assert_eq!(gui.diagnostic_logs.len(), 1);
+    }
+
+    #[test]
+    fn live_diagnostic_drain_skips_prelaunch_entries_shares_cursor_and_respects_clear_watermark() {
+        use std::sync::Arc;
+
+        use broomie_core::{CoreBackend, MockCoreBackend};
+        use rune::{App, AppSpec};
+
+        use super::super::tasks::{
+            GuiTaskManager, drain_live_diagnostics_from, push_live_diagnostics,
+        };
+        use super::super::view_app_state;
+
+        let store = DiagnosticLogStore::new(32);
+        // Pre-launch boot diagnostic recorded before GUI startup.
+        let prelaunch = store.record(
+            DiagnosticLevel::Warn,
+            "broomie_core::boot",
+            "pre-launch warning must not replay as live toast",
+            None,
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let _guard = rt.enter();
+        let backend: Arc<dyn CoreBackend> = Arc::new(MockCoreBackend::new());
+        let spec = AppSpec::new(
+            "test-live-diag-shared-cursor",
+            (800.0, 600.0),
+            || unreachable!(),
+            view_app_state,
+        );
+        let app = App::new(spec);
+        let handle = app.handle();
+        let seeded_cursor = Arc::new(AtomicU64::new(store.latest_id()));
+        let tasks = GuiTaskManager::new(rt.handle().clone(), backend, handle, seeded_cursor);
+
+        let mut gui = GuiState::new(PlatformProfile::detect(), BroomieConfig::default());
+
+        // 1. First poll with cursor seeded to store.latest_id() does NOT replay pre-launch entries.
+        assert!(!drain_live_diagnostics_from_store(
+            &mut gui,
+            &store,
+            tasks.last_diag_id(),
+        ));
+        assert!(gui.diagnostic_logs.is_empty());
+        assert!(gui.toasts.is_empty());
+        assert_eq!(tasks.last_diag_id().load(Ordering::Acquire), prelaunch.id);
+
+        // 2. Live diagnostic drained on tray_poll is NOT drained a second time by task completion.
+        let live_err = store.record(
+            DiagnosticLevel::Error,
+            "broomie_core::scan",
+            "live scan failure",
+            None,
+        );
+        assert!(drain_live_diagnostics_from_store(
+            &mut gui,
+            &store,
+            tasks.last_diag_id(),
+        ));
+        assert_eq!(gui.diagnostic_logs.len(), 1);
+        assert_eq!(gui.toasts.len(), 1);
+        assert_eq!(tasks.last_diag_id().load(Ordering::Acquire), live_err.id);
+
+        let task_drained = drain_live_diagnostics_from(&store, tasks.last_diag_id());
+        assert!(task_drained.is_empty());
+        assert!(!push_live_diagnostics(&mut gui, task_drained));
+        assert_eq!(gui.diagnostic_logs.len(), 1);
+        assert_eq!(gui.toasts.len(), 1);
+
+        // 3. Monotonic fetch_max prevents a racing/stale cursor update from rolling back.
+        let earlier = store.record(
+            DiagnosticLevel::Warn,
+            "broomie_core::net",
+            "second live warning",
+            None,
+        );
+        let task_batch = drain_live_diagnostics_from(&store, tasks.last_diag_id());
+        assert_eq!(task_batch.len(), 1);
+        assert_eq!(tasks.last_diag_id().load(Ordering::Acquire), earlier.id);
+
+        // User clears logs before task handle.update applies `task_batch` via `push_live_diagnostics`.
+        gui.diagnostic_logs.clear();
+        gui.toasts.clear();
+        gui.logs_cleared_after = Some(Utc::now() + ChronoDuration::seconds(60));
+        assert!(!push_live_diagnostics(&mut gui, task_batch));
+        assert!(gui.diagnostic_logs.is_empty());
+        assert!(gui.toasts.is_empty());
+
+        // Subsequent poll also sees nothing new because shared cursor already advanced to `earlier.id`.
+        assert!(!drain_live_diagnostics_from_store(
+            &mut gui,
+            &store,
+            tasks.last_diag_id(),
+        ));
+    }
 }

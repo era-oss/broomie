@@ -40,8 +40,9 @@ use tokio_util::sync::CancellationToken;
 
 pub use acr_stitcher::{
     AcrVideoCodec, ParsedAvcSps, ParsedHevcSps, parse_avc_sps, parse_hevc_sps,
-    stitch_camera_video_acr, stitch_camera_video_acr_from_reader, synthesize_avcc_stsd_payload,
-    synthesize_hvcc_stsd_payload, synthesize_mp4a_stsd_payload,
+    stitch_camera_video_acr, stitch_camera_video_acr_from_reader,
+    stitch_camera_video_acr_from_reader_with_cancel, stitch_camera_video_acr_with_cancel,
+    synthesize_avcc_stsd_payload, synthesize_hvcc_stsd_payload, synthesize_mp4a_stsd_payload,
 };
 pub use aead::{
     CHACHA20_KEY_LEN, CHACHA20_NONCE_LEN, POLY1305_TAG_LEN, decrypt_chacha20_poly1305,

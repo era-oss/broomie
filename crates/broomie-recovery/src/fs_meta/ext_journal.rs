@@ -337,6 +337,59 @@ impl ExtDirTreeContext {
     }
 }
 
+enum CompactDirExtents {
+    Empty,
+    One(Extent),
+    Many(Vec<Extent>),
+}
+
+impl CompactDirExtents {
+    fn from_vec(mut v: Vec<Extent>) -> Self {
+        match v.len() {
+            0 => Self::Empty,
+            1 => Self::One(v.swap_remove(0)),
+            _ => Self::Many(v),
+        }
+    }
+
+    fn as_slice(&self) -> &[Extent] {
+        match self {
+            Self::Empty => &[],
+            Self::One(ext) => std::slice::from_ref(ext),
+            Self::Many(vec) => vec.as_slice(),
+        }
+    }
+}
+
+struct CompactDirInode {
+    inum: u32,
+    is_htree: bool,
+    extents: CompactDirExtents,
+}
+
+fn build_compact_dir_inode(
+    reader: &dyn ReadAt,
+    sb: &ExtSuperblock,
+    inum: u32,
+    raw_inode: &[u8],
+) -> CompactDirInode {
+    if raw_inode.len() < 100 {
+        return CompactDirInode {
+            inum,
+            is_htree: false,
+            extents: CompactDirExtents::Empty,
+        };
+    }
+    let flags = u32::from_le_bytes([raw_inode[32], raw_inode[33], raw_inode[34], raw_inode[35]]);
+    let is_htree = (flags & EXT4_INDEX_FL) != 0;
+    let extents = CompactDirExtents::from_vec(extract_inode_extents(reader, sb, raw_inode));
+    CompactDirInode {
+        inum,
+        is_htree,
+        extents,
+    }
+}
+
 fn collect_live_directory_tree(
     reader: &dyn ReadAt,
     sb: &ExtSuperblock,
@@ -351,10 +404,11 @@ fn collect_live_directory_tree(
         .min(u64::from(u32::MAX));
 
     // 1. Scan group inode tables (bounded) to discover all directory inodes (root + nested +
-    //    orphaned/unlinked directories) and register their physical directory blocks.
-    let mut dir_inodes: Vec<(u32, Vec<u8>)> = Vec::new();
+    //    orphaned/unlinked directories) and extract only compact extent metadata.
+    let mut dir_inodes: Vec<CompactDirInode> = Vec::new();
     let mut seen_dir_inums = HashSet::new();
     let mut bytes_scanned = 0usize;
+    let mut table_buf: Vec<u8> = Vec::new();
 
     for (g_idx, grp) in sb.groups.iter().enumerate() {
         if cancel.is_cancelled()
@@ -371,10 +425,10 @@ fn collect_live_directory_tree(
         if to_read < sb.inode_size {
             break;
         }
-        let mut table_buf = vec![0u8; to_read];
+        table_buf.resize(to_read, 0);
         let table_off = grp.inode_table.saturating_mul(sb.block_size);
         let got = reader
-            .read_exact_or_eof(table_off, &mut table_buf)
+            .read_exact_or_eof(table_off, &mut table_buf[..to_read])
             .unwrap_or(0);
         if got < sb.inode_size {
             continue;
@@ -394,7 +448,7 @@ fn collect_live_directory_tree(
             let mode = u16::from_le_bytes([raw_inode[0], raw_inode[1]]);
             if (mode & 0xF000) == 0x4000 && seen_dir_inums.insert(inum) {
                 ctx.known_dir_inums.insert(inum);
-                dir_inodes.push((inum, raw_inode.to_vec()));
+                dir_inodes.push(build_compact_dir_inode(reader, sb, inum, raw_inode));
                 if dir_inodes.len() >= MAX_DIR_INODES_WALKED {
                     break;
                 }
@@ -409,16 +463,18 @@ fn collect_live_directory_tree(
         let mode = u16::from_le_bytes([root_inode[0], root_inode[1]]);
         if (mode & 0xF000) == 0x4000 {
             seen_dir_inums.insert(2);
-            dir_inodes.push((2, root_inode));
+            dir_inodes.push(build_compact_dir_inode(reader, sb, 2, &root_inode));
         }
     }
 
     // 2. Walk every discovered directory inode (supporting both linear and HTree blocks).
-    for (dir_inum, raw_inode) in &dir_inodes {
+    let bs = usize::try_from(sb.block_size).unwrap_or(4096);
+    let mut blk_buf = vec![0u8; bs];
+    for dir in &dir_inodes {
         if cancel.is_cancelled() {
             break;
         }
-        walk_directory_inode(reader, sb, *dir_inum, raw_inode, max_inodes, &mut ctx);
+        walk_directory_inode(reader, sb, dir, bs, &mut blk_buf, max_inodes, &mut ctx);
     }
 
     ctx
@@ -427,23 +483,20 @@ fn collect_live_directory_tree(
 fn walk_directory_inode(
     reader: &dyn ReadAt,
     sb: &ExtSuperblock,
-    dir_inum: u32,
-    raw_inode: &[u8],
+    dir: &CompactDirInode,
+    bs: usize,
+    blk_buf: &mut [u8],
     max_inodes: u64,
     ctx: &mut ExtDirTreeContext,
 ) {
-    if raw_inode.len() < 100 {
-        return;
-    }
-    let extents = extract_inode_extents(reader, sb, raw_inode);
+    let extents = dir.extents.as_slice();
     if extents.is_empty() {
         return;
     }
 
-    let bs = usize::try_from(sb.block_size).unwrap_or(4096);
     // Flatten extents into logical block -> physical block offset mapping (bounded).
     let mut logical_blocks: Vec<u64> = Vec::new();
-    for ext in &extents {
+    for ext in extents {
         if ext.is_sparse() {
             let count = (ext.length / sb.block_size.max(1)).min(MAX_DIR_BLOCKS_PER_DIR as u64);
             for _ in 0..count {
@@ -462,7 +515,7 @@ fn walk_directory_inode(
             }
             let pblk = start_pblk.saturating_add(i);
             if pblk > 0 && pblk < sb.total_blocks {
-                ctx.phys_block_to_dir.entry(pblk).or_insert(dir_inum);
+                ctx.phys_block_to_dir.entry(pblk).or_insert(dir.inum);
                 logical_blocks.push(pblk);
             }
         }
@@ -472,25 +525,21 @@ fn walk_directory_inode(
         return;
     }
 
-    let flags = u32::from_le_bytes([raw_inode[32], raw_inode[33], raw_inode[34], raw_inode[35]]);
-    let is_htree = (flags & EXT4_INDEX_FL) != 0;
-
     let mut leaf_logical_indices: Vec<usize> = Vec::new();
-    let mut blk_buf = vec![0u8; bs];
 
-    if is_htree && logical_blocks[0] != 0 {
+    if dir.is_htree && logical_blocks[0] != 0 {
         let p0 = logical_blocks[0];
         if reader
-            .read_exact_or_eof(p0.saturating_mul(sb.block_size), &mut blk_buf)
+            .read_exact_or_eof(p0.saturating_mul(sb.block_size), blk_buf)
             .unwrap_or(0)
             >= 40
-            && looks_like_dx_root(&blk_buf, bs)
+            && looks_like_dx_root(blk_buf, bs)
         {
             collect_htree_leaf_blocks(
                 reader,
                 sb,
                 &logical_blocks,
-                &blk_buf,
+                blk_buf,
                 bs,
                 &mut leaf_logical_indices,
             );
@@ -516,12 +565,12 @@ fn walk_directory_inode(
             continue;
         }
         let got = reader
-            .read_exact_or_eof(pblk.saturating_mul(sb.block_size), &mut blk_buf)
+            .read_exact_or_eof(pblk.saturating_mul(sb.block_size), blk_buf)
             .unwrap_or(0);
         if got < 8 {
             continue;
         }
-        parse_ext_dir_block_into_ctx(reader, sb, &blk_buf[..got], Some(dir_inum), max_inodes, ctx);
+        parse_ext_dir_block_into_ctx(reader, sb, &blk_buf[..got], Some(dir.inum), max_inodes, ctx);
     }
 }
 

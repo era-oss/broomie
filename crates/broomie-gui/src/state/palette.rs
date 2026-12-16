@@ -54,6 +54,7 @@ pub enum GuiListKind {
     AgentsMcpServers,
     AgentsMcpToxicFlows,
     OptimizeRules,
+    RadarSentinelEvents,
 }
 
 /// Interface complexity mode (`Standard` streamlined vs `Power` full forensics & tuning).

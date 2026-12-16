@@ -1193,6 +1193,7 @@ impl SafetyGuard {
             return Ok(());
         }
 
+        let mut cli_fallback_context: Option<String> = None;
         let exec_result: Result<(String, u64), BroomieError> = match &item.method {
             CleanMethod::FileDelete if is_rule_truncate_item(item) => {
                 match broomie_cleaners::execute_safe_truncate(&item.path) {
@@ -1302,46 +1303,111 @@ impl SafetyGuard {
                         ) {
                             Ok(freed) => Ok(("Deleted".to_string(), freed)),
                             Err(BroomieError::Cancelled) => Err(BroomieError::Cancelled),
-                            Err(err)
-                                if is_cli_tool_unavailable(&err)
-                                    && cli_command_supports_safe_dir_fallback(
-                                        item, program, args,
-                                    ) =>
-                            {
-                                tracing::info!(
-                                    item_id = %item.id,
-                                    cleaner = %item.cleaner_id,
-                                    program,
-                                    path = %item.path.display(),
-                                    reason = %err,
-                                    "CLI tool unavailable or unconfigured shim; falling back to SafetyGuard direct cleanup"
-                                );
-                                match self.execute_cli_safe_dir_fallback(
-                                    item,
-                                    mode,
-                                    policy,
-                                    enforce_basket_hard_floor,
-                                    active_swaps,
-                                    cancel,
-                                ) {
-                                    Ok(CliFallbackOutcome::Cleaned {
-                                        outcome_label,
-                                        freed_bytes,
-                                    }) => Ok((outcome_label, freed_bytes)),
-                                    Ok(CliFallbackOutcome::Skipped { reason }) => {
-                                        batch.push_audit(
-                                            item,
-                                            mode,
-                                            "Skipped",
-                                            Some(reason.clone()),
-                                        );
-                                        batch.push_skipped(item, reason);
-                                        return Ok(());
+                            Err(err) => {
+                                let mut retry_outcome: Option<Result<(String, u64), BroomieError>> =
+                                    None;
+                                let mut retry_failure: Option<(PathBuf, BroomieError)> = None;
+
+                                if is_mise_unconfigured_shim_error(program, &err)
+                                    && let Some(resolved) =
+                                        self.resolve_mise_installed_binary(program)
+                                    && let Some(resolved_exe_str) = resolved.exe.to_str()
+                                {
+                                    match execute_cli_command_measured_with_prepend_path(
+                                        resolved_exe_str,
+                                        args,
+                                        &item.path,
+                                        item.size_bytes,
+                                        resolved.bin_dir.as_deref(),
+                                        cancel,
+                                    ) {
+                                        Ok(freed) => {
+                                            tracing::info!(
+                                                item_id = %item.id,
+                                                cleaner = %item.cleaner_id,
+                                                program,
+                                                resolved_binary = %resolved.exe.display(),
+                                                path = %item.path.display(),
+                                                freed_bytes = freed,
+                                                "CLI command hit unconfigured mise shim; succeeded using installed mise binary"
+                                            );
+                                            retry_outcome =
+                                                Some(Ok(("Deleted".to_string(), freed)));
+                                        }
+                                        Err(BroomieError::Cancelled) => {
+                                            retry_outcome = Some(Err(BroomieError::Cancelled));
+                                        }
+                                        Err(retry_err) => {
+                                            tracing::warn!(
+                                                item_id = %item.id,
+                                                cleaner = %item.cleaner_id,
+                                                program,
+                                                resolved_binary = %resolved.exe.display(),
+                                                path = %item.path.display(),
+                                                reason = %retry_err,
+                                                "installed mise binary retry failed after unconfigured shim error"
+                                            );
+                                            retry_failure = Some((resolved.exe, retry_err));
+                                        }
                                     }
-                                    Err(fallback_err) => Err(fallback_err),
+                                }
+
+                                if let Some(outcome) = retry_outcome {
+                                    outcome
+                                } else if is_cli_tool_unavailable(&err)
+                                    && cli_command_supports_safe_dir_fallback(item, program, args)
+                                {
+                                    tracing::info!(
+                                        item_id = %item.id,
+                                        cleaner = %item.cleaner_id,
+                                        program,
+                                        path = %item.path.display(),
+                                        reason = %err,
+                                        "CLI tool unavailable or unconfigured shim; falling back to SafetyGuard direct cleanup"
+                                    );
+                                    match self.execute_cli_safe_dir_fallback(
+                                        item,
+                                        mode,
+                                        policy,
+                                        enforce_basket_hard_floor,
+                                        active_swaps,
+                                        cancel,
+                                    ) {
+                                        Ok(CliFallbackOutcome::Cleaned {
+                                            outcome_label,
+                                            freed_bytes,
+                                        }) => Ok((outcome_label, freed_bytes)),
+                                        Ok(CliFallbackOutcome::Skipped { reason }) => {
+                                            batch.push_audit(
+                                                item,
+                                                mode,
+                                                "Skipped",
+                                                Some(reason.clone()),
+                                            );
+                                            batch.push_skipped(item, reason);
+                                            return Ok(());
+                                        }
+                                        Err(BroomieError::Cancelled) => {
+                                            Err(BroomieError::Cancelled)
+                                        }
+                                        Err(fallback_err) => {
+                                            let context = format_cli_fallback_context(
+                                                program,
+                                                &err,
+                                                retry_failure.as_ref(),
+                                            );
+                                            let (enriched, extra_ctx) =
+                                                enrich_cli_fallback_error(fallback_err, &context);
+                                            cli_fallback_context = extra_ctx;
+                                            Err(enriched)
+                                        }
+                                    }
+                                } else if let Some((_, retry_err)) = retry_failure {
+                                    Err(sanitize_cli_shim_error(program, retry_err))
+                                } else {
+                                    Err(sanitize_cli_shim_error(program, err))
                                 }
                             }
-                            Err(err) => Err(sanitize_cli_shim_error(program, err)),
                         }
                     }
                     Err(err) => Err(err),
@@ -1412,7 +1478,28 @@ impl SafetyGuard {
                 return Err(BroomieError::Cancelled);
             }
             Err(BroomieError::SafetyViolation(err)) => {
-                record_safety_violation(item, audit_mode_label, err, batch, first_safety_violation);
+                if let Some(extra_ctx) = cli_fallback_context {
+                    let err_msg = format!("safety violation: {err}; {extra_ctx}");
+                    batch.push_audit_with_mode_label(
+                        item,
+                        item.size_bytes,
+                        audit_mode_label,
+                        "Failed",
+                        Some(err_msg.clone()),
+                    );
+                    batch.push_failed(item, err_msg);
+                    if first_safety_violation.is_none() {
+                        *first_safety_violation = Some(err);
+                    }
+                } else {
+                    record_safety_violation(
+                        item,
+                        audit_mode_label,
+                        err,
+                        batch,
+                        first_safety_violation,
+                    );
+                }
             }
             Err(err) => {
                 if let BroomieError::Io(ref io_err) = err {
@@ -2402,4 +2489,811 @@ struct FallbackDeleteCtx<'a> {
     has_whitelist: bool,
     may_match_roots: bool,
     whitelist_arc: std::sync::Arc<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd)]
+enum MiseVersionToken {
+    Text(String),
+    Num(u64),
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd)]
+struct MiseVersionKey {
+    core_parts: Vec<MiseVersionToken>,
+    is_stable: bool,
+    pre_parts: Vec<MiseVersionToken>,
+    raw: String,
+}
+
+impl MiseVersionKey {
+    fn parse(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        let stripped = match trimmed.as_bytes() {
+            [b'v' | b'V', next, ..] if next.is_ascii_digit() => &trimmed[1..],
+            _ => trimmed,
+        };
+        let (core, pre) = match stripped.split_once('-') {
+            Some((c, p)) if c.chars().any(|ch| ch.is_ascii_digit()) => (c, Some(p)),
+            _ => (stripped, None),
+        };
+        Self {
+            core_parts: tokenize_mise_version_part(core),
+            is_stable: pre.is_none(),
+            pre_parts: pre.map(tokenize_mise_version_part).unwrap_or_default(),
+            raw: trimmed.to_string(),
+        }
+    }
+}
+
+fn tokenize_mise_version_part(part: &str) -> Vec<MiseVersionToken> {
+    let mut tokens = Vec::new();
+    let mut chars = part.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if matches!(ch, '.' | '-' | '_' | '+') {
+            chars.next();
+            continue;
+        }
+        if ch.is_ascii_digit() {
+            let mut digits = String::new();
+            while let Some(&d) = chars.peek() {
+                if d.is_ascii_digit() {
+                    digits.push(d);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            if let Ok(num) = digits.parse::<u64>() {
+                tokens.push(MiseVersionToken::Num(num));
+            } else {
+                tokens.push(MiseVersionToken::Text(digits));
+            }
+        } else {
+            let mut text = String::new();
+            while let Some(&c) = chars.peek() {
+                if c.is_ascii_digit() || matches!(c, '.' | '-' | '_' | '+') {
+                    break;
+                }
+                text.push(c.to_ascii_lowercase());
+                chars.next();
+            }
+            if !text.is_empty() {
+                tokens.push(MiseVersionToken::Text(text));
+            }
+        }
+    }
+    tokens
+}
+
+fn strip_ansi_and_normalize_controls_local(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    while let Some(&next) = chars.peek() {
+                        if ('\x40'..='\x7e').contains(&next) {
+                            chars.next();
+                            break;
+                        }
+                        if !('\x20'..='\x3f').contains(&next) {
+                            break;
+                        }
+                        chars.next();
+                    }
+                }
+                Some(']' | 'P' | 'X' | '^' | '_') => {
+                    chars.next();
+                    while let Some(&next) = chars.peek() {
+                        if next == '\n' || next == '\r' {
+                            break;
+                        }
+                        chars.next();
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(c) if ('\x20'..='\x2f').contains(&c) => {
+                    chars.next();
+                    while let Some(&next) = chars.peek() {
+                        if ('\x30'..='\x7e').contains(&next) {
+                            chars.next();
+                            break;
+                        }
+                        if !('\x20'..='\x2f').contains(&next) {
+                            break;
+                        }
+                        chars.next();
+                    }
+                }
+                Some(c) if ('\x30'..='\x7e').contains(&c) => {
+                    chars.next();
+                }
+                _ => {}
+            }
+            continue;
+        }
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
+            }
+            '\n' => out.push('\n'),
+            '\t' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn is_mise_shim_text_lower(lower: &str) -> bool {
+    lower.contains("no version is set for shim")
+        || (lower.contains("mise error")
+            && (lower.contains("shim:")
+                || lower.contains("no version")
+                || lower.contains("not installed")))
+}
+
+fn is_mise_boilerplate_line_lower(lower: &str) -> bool {
+    lower.starts_with("mise error version:")
+        || lower.starts_with("mise error run with --verbose")
+        || lower.starts_with("mise error run with `mise")
+}
+
+pub(super) fn is_mise_unconfigured_shim_error(program: &str, err: &BroomieError) -> bool {
+    let BroomieError::CommandFailed {
+        program: err_prog,
+        reason,
+    } = err
+    else {
+        return false;
+    };
+    if classify_cli_tool_unavailable_reason(program, reason)
+        != Some(CliToolUnavailableKind::UnconfiguredShim)
+    {
+        return false;
+    }
+    if classify_cli_tool_unavailable_reason(err_prog, reason)
+        != Some(CliToolUnavailableKind::UnconfiguredShim)
+    {
+        return false;
+    }
+    let cleaned = strip_ansi_and_normalize_controls_local(reason);
+    is_mise_shim_text_lower(&cleaned.to_ascii_lowercase())
+}
+
+fn truncate_single_line(text: &str, max_chars: usize) -> String {
+    let single = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if max_chars == 0 {
+        return String::new();
+    }
+    if let Some((cutoff, _)) = single.char_indices().nth(max_chars) {
+        let prefix_end = single
+            .char_indices()
+            .nth(max_chars - 1)
+            .map_or(cutoff, |(idx, _)| idx);
+        let trimmed = single[..prefix_end].trim_end();
+        format!("{trimmed}…")
+    } else {
+        single
+    }
+}
+
+fn extract_mise_shim_single_line(reason: &str, max_chars: usize) -> String {
+    let cleaned = strip_ansi_and_normalize_controls_local(reason);
+    let lines: Vec<&str> = cleaned
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let chosen = lines
+        .iter()
+        .copied()
+        .find(|line| {
+            let lower = line.to_ascii_lowercase();
+            !is_mise_boilerplate_line_lower(&lower) && is_mise_shim_text_lower(&lower)
+        })
+        .or_else(|| {
+            lines
+                .iter()
+                .copied()
+                .find(|line| !is_mise_boilerplate_line_lower(&line.to_ascii_lowercase()))
+        })
+        .unwrap_or(cleaned.as_str());
+    truncate_single_line(chosen, max_chars)
+}
+
+fn format_cli_fallback_context(
+    program: &str,
+    initial_err: &BroomieError,
+    retry_failure: Option<&(PathBuf, BroomieError)>,
+) -> String {
+    const MAX_CONTEXT_DETAIL_CHARS: usize = 240;
+    const MAX_RETRY_DETAIL_CHARS: usize = 160;
+
+    let initial_detail = match initial_err {
+        BroomieError::CommandFailed { reason, .. } => {
+            if is_mise_unconfigured_shim_error(program, initial_err) {
+                let single_line = extract_mise_shim_single_line(reason, MAX_CONTEXT_DETAIL_CHARS);
+                format!("fallback after `{program}` failed: {single_line}")
+            } else {
+                let sanitized = sanitize_cli_shim_error(
+                    program,
+                    BroomieError::CommandFailed {
+                        program: program.to_string(),
+                        reason: reason.clone(),
+                    },
+                );
+                let sanitized_reason = match sanitized {
+                    BroomieError::CommandFailed { reason, .. } => reason,
+                    other => other.to_string(),
+                };
+                format!(
+                    "fallback after `{program}` unavailable: {}",
+                    truncate_single_line(&sanitized_reason, MAX_CONTEXT_DETAIL_CHARS)
+                )
+            }
+        }
+        other => format!(
+            "fallback after `{program}` failed: {}",
+            truncate_single_line(&other.to_string(), MAX_CONTEXT_DETAIL_CHARS)
+        ),
+    };
+
+    if let Some((resolved_exe, retry_err)) = retry_failure {
+        let retry_detail = truncate_single_line(&retry_err.to_string(), MAX_RETRY_DETAIL_CHARS);
+        format!(
+            "{initial_detail}; resolved installed binary `{}` also failed: {retry_detail}",
+            resolved_exe.display()
+        )
+    } else {
+        initial_detail
+    }
+}
+
+fn enrich_cli_fallback_error(
+    fallback_err: BroomieError,
+    context: &str,
+) -> (BroomieError, Option<String>) {
+    match fallback_err {
+        BroomieError::SafetyViolation(se) => match se {
+            SafetyError::ProtectedPath { path, reason } => (
+                BroomieError::SafetyViolation(SafetyError::ProtectedPath {
+                    path,
+                    reason: format!("{reason}; {context}"),
+                }),
+                None,
+            ),
+            SafetyError::InvalidPath { path, reason } => (
+                BroomieError::SafetyViolation(SafetyError::InvalidPath {
+                    path,
+                    reason: format!("{reason}; {context}"),
+                }),
+                None,
+            ),
+            SafetyError::TrashFailed { path, reason } => (
+                BroomieError::SafetyViolation(SafetyError::TrashFailed {
+                    path,
+                    reason: format!("{reason}; {context}"),
+                }),
+                None,
+            ),
+            SafetyError::ProcessProbeInconclusive { path, reason } => (
+                BroomieError::SafetyViolation(SafetyError::ProcessProbeInconclusive {
+                    path,
+                    reason: format!("{reason}; {context}"),
+                }),
+                None,
+            ),
+            SafetyError::Io { path, source } => {
+                let kind = source.kind();
+                (
+                    BroomieError::SafetyViolation(SafetyError::Io {
+                        path,
+                        source: std::io::Error::new(kind, format!("{source}; {context}")),
+                    }),
+                    None,
+                )
+            }
+            other => (
+                BroomieError::SafetyViolation(other),
+                Some(context.to_string()),
+            ),
+        },
+        BroomieError::Io(source) => {
+            let kind = source.kind();
+            (
+                BroomieError::Io(std::io::Error::new(kind, format!("{source}; {context}"))),
+                None,
+            )
+        }
+        BroomieError::CommandFailed { program, reason } => (
+            BroomieError::CommandFailed {
+                program,
+                reason: format!("{reason}; {context}"),
+            },
+            None,
+        ),
+        BroomieError::Other(msg) => (BroomieError::Other(format!("{msg}; {context}")), None),
+        other => (BroomieError::Other(format!("{other}; {context}")), None),
+    }
+}
+
+const WINDOWS_MISE_EXE_SUFFIXES: &[&str] = &[".exe", ".cmd", ".bat", ".com"];
+
+fn strip_windows_exe_suffix(name: &str) -> &str {
+    let lower = name.to_ascii_lowercase();
+    for suffix in WINDOWS_MISE_EXE_SUFFIXES {
+        if lower.ends_with(suffix) && name.len() > suffix.len() {
+            return &name[..name.len() - suffix.len()];
+        }
+    }
+    name
+}
+
+fn has_windows_runnable_ext(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let dot_ext = format!(".{}", ext.to_ascii_lowercase());
+    WINDOWS_MISE_EXE_SUFFIXES.contains(&dot_ext.as_str())
+}
+
+fn parse_mise_program_names(
+    program: &str,
+    windows_mode: bool,
+) -> Option<(Vec<&'static str>, String, Vec<String>)> {
+    if program.is_empty() || program.starts_with('-') || has_unsafe_control_or_nul(program) {
+        return None;
+    }
+    let basename = basename_any_os(program);
+    if basename.is_empty()
+        || basename == "."
+        || basename == ".."
+        || basename.contains('/')
+        || basename.contains('\\')
+        || basename.contains('\0')
+    {
+        return None;
+    }
+    let stem = strip_windows_exe_suffix(basename);
+    if stem.is_empty() || stem == "." || stem == ".." {
+        return None;
+    }
+    let stem_lower = stem.to_ascii_lowercase();
+    if stem_lower == "shims" {
+        return None;
+    }
+
+    let mut aliases: Vec<&'static str> = match stem_lower.as_str() {
+        "npm" | "npx" | "corepack" => vec!["node"],
+        "pip" | "pip3" | "python3" => vec!["python"],
+        "cargo" | "rustc" | "rustfmt" | "clippy-driver" => vec!["rust"],
+        "gofmt" => vec!["go"],
+        "gem" | "bundle" | "bundler" => vec!["ruby"],
+        "yarn" | "pnpm" => vec!["node"],
+        _ => Vec::new(),
+    };
+    aliases.retain(|a| *a != stem_lower.as_str());
+
+    let mut exe_names = Vec::new();
+    let mut push_exe = |name: String| {
+        if !exe_names
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(&name))
+        {
+            exe_names.push(name);
+        }
+    };
+    if windows_mode {
+        if has_windows_runnable_ext(Path::new(basename)) {
+            push_exe(basename.to_string());
+        }
+        for suffix in WINDOWS_MISE_EXE_SUFFIXES {
+            push_exe(format!("{stem}{suffix}"));
+        }
+    } else {
+        push_exe(stem.to_string());
+    }
+
+    Some((aliases, stem_lower, exe_names))
+}
+
+fn collect_mise_data_dirs<F>(
+    home: &Path,
+    scope_env_to_home: bool,
+    windows_mode: bool,
+    macos_mode: bool,
+    mut get_env: F,
+) -> Vec<PathBuf>
+where
+    F: FnMut(&str) -> Option<std::ffi::OsString>,
+{
+    let mut dirs = Vec::new();
+    let mut push_unique = |dir: PathBuf| {
+        if !dir.as_os_str().is_empty() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    };
+    let scoped_env_path = |raw: Option<std::ffi::OsString>| -> Option<PathBuf> {
+        let val = raw?;
+        if val.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(val);
+        if !path.is_absolute() {
+            return None;
+        }
+        if scope_env_to_home && !path.starts_with(home) {
+            return None;
+        }
+        Some(path)
+    };
+
+    if let Some(mise_data_dir) = scoped_env_path(get_env("MISE_DATA_DIR")) {
+        push_unique(mise_data_dir);
+    }
+    if let Some(xdg_data_home) = scoped_env_path(get_env("XDG_DATA_HOME")) {
+        push_unique(xdg_data_home.join("mise"));
+    }
+    push_unique(home.join(".local").join("share").join("mise"));
+    if macos_mode {
+        push_unique(
+            home.join("Library")
+                .join("Application Support")
+                .join("mise"),
+        );
+    }
+    if windows_mode {
+        if let Some(local_app_data) = scoped_env_path(get_env("LOCALAPPDATA")) {
+            push_unique(local_app_data.join("mise"));
+        }
+        push_unique(home.join("AppData").join("Local").join("mise"));
+    }
+
+    dirs
+}
+
+fn path_has_shims_component(path: &Path) -> bool {
+    path.components().any(|comp| {
+        matches!(
+            comp,
+            Component::Normal(seg) if seg.to_string_lossy().eq_ignore_ascii_case("shims")
+        )
+    })
+}
+
+#[cfg(any(unix, test))]
+pub(super) fn is_mise_uid_owner(owner_uid: u32, euid: u32) -> bool {
+    owner_uid == euid
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ResolvedMiseBinary {
+    pub(super) exe: PathBuf,
+    pub(super) bin_dir: Option<PathBuf>,
+}
+
+fn is_safe_mise_owned_dir(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if !meta.is_dir() || (meta.permissions().mode() & 0o002) != 0 {
+            return false;
+        }
+        let euid = nix::unistd::geteuid().as_raw();
+        is_mise_uid_owner(meta.uid(), euid)
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_dir()
+    }
+}
+
+fn validate_safe_mise_bin_dir(
+    canon_installs: &Path,
+    canon_tool_dir: &Path,
+    dir: &Path,
+) -> Option<PathBuf> {
+    let canon_dir = std::fs::canonicalize(dir).ok()?;
+    if !canonical_path_within(&canon_dir, canon_tool_dir) || canon_dir == canon_tool_dir {
+        return None;
+    }
+    if let Ok(rel) = canon_dir.strip_prefix(canon_installs)
+        && path_has_shims_component(rel)
+    {
+        return None;
+    }
+    let mut cur = Some(canon_dir.as_path());
+    while let Some(d) = cur {
+        if !canonical_path_within(d, canon_tool_dir) {
+            break;
+        }
+        if !is_safe_mise_owned_dir(d) {
+            return None;
+        }
+        if d == canon_tool_dir {
+            break;
+        }
+        cur = d.parent();
+    }
+    Some(canon_dir)
+}
+
+fn validate_mise_installed_candidate(
+    canon_installs: &Path,
+    canon_tool_dir: &Path,
+    candidate: &Path,
+    windows_mode: bool,
+) -> Option<PathBuf> {
+    let canon_exe = std::fs::canonicalize(candidate).ok()?;
+    if !canonical_path_within(&canon_exe, canon_tool_dir) || canon_exe == canon_tool_dir {
+        return None;
+    }
+    if let Ok(rel_cand) = canon_exe.strip_prefix(canon_installs)
+        && path_has_shims_component(rel_cand)
+    {
+        return None;
+    }
+    if canon_exe
+        .parent()
+        .and_then(|p| p.file_name())
+        .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("shims"))
+    {
+        return None;
+    }
+
+    let mut cur = canon_exe.parent();
+    while let Some(dir) = cur {
+        if !canonical_path_within(dir, canon_tool_dir) {
+            break;
+        }
+        if !is_safe_mise_owned_dir(dir) {
+            return None;
+        }
+        if dir == canon_tool_dir {
+            break;
+        }
+        cur = dir.parent();
+    }
+
+    let link_meta = std::fs::symlink_metadata(&canon_exe).ok()?;
+    if is_link_like(&link_meta) || !link_meta.is_file() {
+        return None;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = link_meta.permissions().mode();
+        if (mode & 0o002) != 0 {
+            return None;
+        }
+        let euid = nix::unistd::geteuid().as_raw();
+        if !is_mise_uid_owner(link_meta.uid(), euid) {
+            return None;
+        }
+        if windows_mode {
+            if !has_windows_runnable_ext(&canon_exe) {
+                return None;
+            }
+        } else if (mode & 0o111) == 0 {
+            return None;
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = windows_mode;
+        if !has_windows_runnable_ext(&canon_exe) {
+            return None;
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        if windows_mode && !has_windows_runnable_ext(&canon_exe) {
+            return None;
+        }
+    }
+
+    Some(canon_exe)
+}
+
+fn find_mise_exe_in_version_dir(
+    canon_installs: &Path,
+    canon_tool_dir: &Path,
+    ver_dir: &Path,
+    exe_names: &[String],
+    windows_mode: bool,
+) -> Option<ResolvedMiseBinary> {
+    let bin_dir = ver_dir.join("bin");
+    if let Some(canon_bin_dir) =
+        validate_safe_mise_bin_dir(canon_installs, canon_tool_dir, &bin_dir)
+    {
+        for exe_name in exe_names {
+            let bin_cand = canon_bin_dir.join(exe_name);
+            if let Some(resolved) = validate_mise_installed_candidate(
+                canon_installs,
+                canon_tool_dir,
+                &bin_cand,
+                windows_mode,
+            ) {
+                return Some(ResolvedMiseBinary {
+                    exe: resolved,
+                    bin_dir: Some(canon_bin_dir),
+                });
+            }
+        }
+    }
+    if let Some(canon_ver_dir) = validate_safe_mise_bin_dir(canon_installs, canon_tool_dir, ver_dir)
+    {
+        for exe_name in exe_names {
+            let root_cand = canon_ver_dir.join(exe_name);
+            if let Some(resolved) = validate_mise_installed_candidate(
+                canon_installs,
+                canon_tool_dir,
+                &root_cand,
+                windows_mode,
+            ) {
+                return Some(ResolvedMiseBinary {
+                    exe: resolved,
+                    bin_dir: Some(canon_ver_dir),
+                });
+            }
+        }
+    }
+    None
+}
+
+fn find_mise_exe_in_tool_dir(
+    canon_installs: &Path,
+    tool_dir: &Path,
+    exe_names: &[String],
+    windows_mode: bool,
+) -> Option<ResolvedMiseBinary> {
+    let canon_tool_dir = std::fs::canonicalize(tool_dir).ok()?;
+    if !canonical_path_within(&canon_tool_dir, canon_installs) || canon_tool_dir == canon_installs {
+        return None;
+    }
+    if !is_safe_mise_owned_dir(&canon_tool_dir) {
+        return None;
+    }
+    if let Ok(rel_tool) = canon_tool_dir.strip_prefix(canon_installs)
+        && path_has_shims_component(rel_tool)
+    {
+        return None;
+    }
+
+    let latest_dir = tool_dir.join("latest");
+    if latest_dir.is_dir()
+        && let Some(resolved) = find_mise_exe_in_version_dir(
+            canon_installs,
+            &canon_tool_dir,
+            &latest_dir,
+            exe_names,
+            windows_mode,
+        )
+    {
+        return Some(resolved);
+    }
+
+    let entries = std::fs::read_dir(tool_dir).ok()?;
+    let mut versions: Vec<(MiseVersionKey, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name_os = entry.file_name();
+            let name = name_os.to_str()?;
+            if name.starts_with('.')
+                || name.eq_ignore_ascii_case("latest")
+                || name.eq_ignore_ascii_case("shims")
+            {
+                return None;
+            }
+            let path = entry.path();
+            if !path.is_dir() {
+                return None;
+            }
+            Some((MiseVersionKey::parse(name), path))
+        })
+        .collect();
+    versions.sort_by(|(a_key, _), (b_key, _)| b_key.cmp(a_key));
+
+    for (_, ver_dir) in versions {
+        if let Some(resolved) = find_mise_exe_in_version_dir(
+            canon_installs,
+            &canon_tool_dir,
+            &ver_dir,
+            exe_names,
+            windows_mode,
+        ) {
+            return Some(resolved);
+        }
+    }
+    None
+}
+
+pub(super) fn resolve_mise_installed_target_with<F>(
+    program: &str,
+    home: &Path,
+    scope_env_to_home: bool,
+    windows_mode: bool,
+    macos_mode: bool,
+    get_env: F,
+) -> Option<ResolvedMiseBinary>
+where
+    F: FnMut(&str) -> Option<std::ffi::OsString>,
+{
+    let (aliases, stem_lower, exe_names) = parse_mise_program_names(program, windows_mode)?;
+    let mut tool_candidates = Vec::with_capacity(1 + aliases.len());
+    tool_candidates.push(stem_lower.as_str());
+    tool_candidates.extend(aliases);
+
+    let data_dirs =
+        collect_mise_data_dirs(home, scope_env_to_home, windows_mode, macos_mode, get_env);
+    for data_dir in data_dirs {
+        let installs_root = data_dir.join("installs");
+        let Ok(canon_installs) = std::fs::canonicalize(&installs_root) else {
+            continue;
+        };
+        if !is_safe_mise_owned_dir(&canon_installs) {
+            continue;
+        }
+        for tool_name in &tool_candidates {
+            let tool_dir = installs_root.join(tool_name);
+            if let Some(resolved) =
+                find_mise_exe_in_tool_dir(&canon_installs, &tool_dir, &exe_names, windows_mode)
+            {
+                return Some(resolved);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+pub(super) fn resolve_mise_installed_binary_with<F>(
+    program: &str,
+    home: &Path,
+    scope_env_to_home: bool,
+    windows_mode: bool,
+    macos_mode: bool,
+    get_env: F,
+) -> Option<PathBuf>
+where
+    F: FnMut(&str) -> Option<std::ffi::OsString>,
+{
+    resolve_mise_installed_target_with(
+        program,
+        home,
+        scope_env_to_home,
+        windows_mode,
+        macos_mode,
+        get_env,
+    )
+    .map(|resolved| resolved.exe)
+}
+
+impl SafetyGuard {
+    fn resolve_mise_installed_binary(&self, program: &str) -> Option<ResolvedMiseBinary> {
+        resolve_mise_installed_target_with(
+            program,
+            &self.paths.home,
+            !self.paths.is_real_home(),
+            cfg!(windows),
+            cfg!(target_os = "macos"),
+            |var| std::env::var_os(var),
+        )
+    }
 }

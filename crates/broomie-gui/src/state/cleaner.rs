@@ -1,4 +1,8 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::cmp::Ordering;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use broomie_core::cleaners::dev::docker::{
@@ -13,10 +17,12 @@ use broomie_core::cleaners::{
     ProjectActivityStatus, RiskLevel, agent_storage_to_clean_items, git_worktree_to_clean_item,
     git_worktrees_to_clean_items, git_worktrees_to_selected_clean_items,
 };
-use broomie_core::platform::{CloudProvider, ElevationPlan, detect_cloud_provider_for_path};
+use broomie_core::platform::{
+    CloudProvider, ElevationPlan, StandardPaths, detect_cloud_provider_for_path,
+};
 use broomie_core::{
-    CleanItemOutcome, CleanSummary, DeletionMode, DiagnosticLevel, Language, ScanProfile,
-    ScanSummary,
+    CleanItemOutcome, CleanSummary, DeletionMode, DiagnosticLevel, ExplainerKind, Language,
+    ScanProfile, ScanSummary, explain_entity,
 };
 use broomie_i18n::{format_number, tr, tr_fmt, tr_plural_fmt};
 
@@ -602,6 +608,62 @@ impl AgentStorageSortBy {
     }
 }
 
+/// Minimum age filter for Coding Agent Data & Storage entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AgentStorageAgeFilter {
+    #[default]
+    All,
+    Days7,
+    Days14,
+    Days30,
+    Days90,
+    Custom(u64),
+}
+
+impl AgentStorageAgeFilter {
+    pub const PRESETS: [Self; 5] = [
+        Self::All,
+        Self::Days7,
+        Self::Days14,
+        Self::Days30,
+        Self::Days90,
+    ];
+
+    /// Normalizes a day count into a preset or `Custom(days)` (`0` maps to `All`).
+    pub const fn from_days(days: u64) -> Self {
+        match days {
+            0 => Self::All,
+            7 => Self::Days7,
+            14 => Self::Days14,
+            30 => Self::Days30,
+            90 => Self::Days90,
+            d => Self::Custom(d),
+        }
+    }
+
+    pub const fn min_days(self) -> Option<u64> {
+        match self {
+            Self::All | Self::Custom(0) => None,
+            Self::Days7 => Some(7),
+            Self::Days14 => Some(14),
+            Self::Days30 => Some(30),
+            Self::Days90 => Some(90),
+            Self::Custom(d) => Some(d),
+        }
+    }
+
+    pub fn label(self, lang: Language) -> String {
+        match self {
+            Self::All | Self::Custom(0) => tr(lang, "dev.filter.all").to_string(),
+            Self::Days7 => ">7d".to_string(),
+            Self::Days14 => ">14d".to_string(),
+            Self::Days30 => ">30d".to_string(),
+            Self::Days90 => ">90d".to_string(),
+            Self::Custom(d) => format!(">{d}d"),
+        }
+    }
+}
+
 /// Sort criterion for Git Worktrees & Repository Hygiene entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GitHygieneSortBy {
@@ -747,7 +809,320 @@ pub struct DomainStorageStats {
     pub max_domain_bytes: u64,
 }
 
+#[derive(Debug, Default)]
+struct CleanerExplainerCacheInner {
+    paths: Option<StandardPaths>,
+    entries: HashMap<Language, HashMap<String, String>>,
+    total_entries: usize,
+    #[cfg(test)]
+    miss_count: u64,
+}
+
+/// Per-[`GuiState`] plain-English cleaner summary cache keyed by `(cleaner_id, lang)` with a
+/// lazily resolved [`StandardPaths`] instance (no global mutex, auto-invalidated on language
+/// switch).
+#[derive(Debug, Default)]
+pub struct CleanerExplainerCache {
+    inner: RefCell<CleanerExplainerCacheInner>,
+}
+
+impl Clone for CleanerExplainerCache {
+    fn clone(&self) -> Self {
+        let b = self.inner.borrow();
+        Self {
+            inner: RefCell::new(CleanerExplainerCacheInner {
+                paths: b.paths.clone(),
+                entries: b.entries.clone(),
+                total_entries: b.total_entries,
+                #[cfg(test)]
+                miss_count: 0,
+            }),
+        }
+    }
+}
+
+impl CleanerExplainerCache {
+    #[cfg(test)]
+    pub(crate) fn miss_count(&self) -> u64 {
+        self.inner.borrow().miss_count
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SliceSig {
+    version: u64,
+    ptr: usize,
+    len: usize,
+    checksum: u64,
+}
+
+type DockerFilterKey = (SliceSig, String, Option<String>);
+type DevFilterKey = (SliceSig, String, DevEcosystem, DevSortBy, bool, Language);
+type CloudFilterKey = (
+    SliceSig,
+    String,
+    String,
+    Option<CloudProvider>,
+    CloudSortBy,
+    bool,
+);
+type BrowserDomainsFilterKey = (
+    SliceSig,
+    String,
+    String,
+    DomainFilterMode,
+    Option<String>,
+    DomainSortBy,
+    bool,
+    u64,
+);
+type AiModelsFilterKey = (SliceSig, String, AiModelSortBy, bool);
+type AgentStorageFilterKey = (
+    SliceSig,
+    String,
+    AgentStorageAgeFilter,
+    AgentStorageSortBy,
+    bool,
+);
+type GitHygieneFilterKey = (SliceSig, String, GitHygieneSortBy, bool);
+
+#[derive(Debug, Default)]
+struct CleanerQueryCacheInner {
+    dev_base: Option<(SliceSig, Vec<usize>)>,
+    docker_base: Option<(SliceSig, Vec<usize>)>,
+    docker_filtered: Option<(DockerFilterKey, Vec<usize>)>,
+    dev_filtered: Option<(DevFilterKey, Vec<usize>)>,
+    cloud_base: Option<(SliceSig, Vec<usize>)>,
+    cloud_filtered: Option<(CloudFilterKey, Vec<usize>)>,
+    browser_domains_filtered: Option<(BrowserDomainsFilterKey, Vec<usize>)>,
+    ai_models_sorted: Option<(AiModelsFilterKey, Vec<usize>)>,
+    ai_orphans_sorted: Option<(AiModelsFilterKey, Vec<usize>)>,
+    agent_storage_sorted: Option<(AgentStorageFilterKey, Vec<usize>)>,
+    git_worktrees_sorted: Option<(GitHygieneFilterKey, Vec<usize>)>,
+    git_repos_sorted: Option<(GitHygieneFilterKey, Vec<usize>)>,
+    #[cfg(test)]
+    recompute_count: u64,
+}
+
+/// Self-warming, key-validated filtered/sorted index cache for Cleaner and Dev Caches queries.
+#[derive(Debug, Default)]
+pub struct CleanerQueryCache {
+    inner: RefCell<CleanerQueryCacheInner>,
+}
+
+impl Clone for CleanerQueryCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl CleanerQueryCache {
+    pub fn invalidate(&self) {
+        let mut inner = self.inner.borrow_mut();
+        #[cfg(test)]
+        let recomputes = inner.recompute_count;
+        *inner = CleanerQueryCacheInner::default();
+        #[cfg(test)]
+        {
+            inner.recompute_count = recomputes;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recompute_count(&self) -> u64 {
+        self.inner.borrow().recompute_count
+    }
+}
+
+fn cmp_ascii_case_insensitive(a: &str, b: &str) -> Ordering {
+    a.bytes()
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+}
+
+fn cmp_path_ascii_case_insensitive(a: &Path, b: &Path) -> Ordering {
+    cmp_ascii_case_insensitive(&a.to_string_lossy(), &b.to_string_lossy())
+}
+
+fn scan_summary_sig(version: u64, summary: &ScanSummary) -> SliceSig {
+    let mut h = DefaultHasher::new();
+    summary.total_bytes.hash(&mut h);
+    summary.duration_ms.hash(&mut h);
+    if let Some(first) = summary.items.first() {
+        first.id.hash(&mut h);
+        first.size_bytes.hash(&mut h);
+    }
+    if let Some(last) = summary.items.last() {
+        last.id.hash(&mut h);
+        last.size_bytes.hash(&mut h);
+    }
+    SliceSig {
+        version,
+        ptr: summary.items.as_ptr() as usize,
+        len: summary.items.len(),
+        checksum: h.finish(),
+    }
+}
+
+fn browser_domains_sig(version: u64, entries: &[DomainStorageEntry]) -> SliceSig {
+    let mut h = DefaultHasher::new();
+    if let Some(first) = entries.first() {
+        first.domain.hash(&mut h);
+        first.total_bytes.hash(&mut h);
+        first.cookie_count.hash(&mut h);
+        first.is_allowlisted.hash(&mut h);
+    }
+    if let Some(last) = entries.last() {
+        last.domain.hash(&mut h);
+        last.total_bytes.hash(&mut h);
+        last.cookie_count.hash(&mut h);
+        last.is_allowlisted.hash(&mut h);
+    }
+    SliceSig {
+        version,
+        ptr: entries.as_ptr() as usize,
+        len: entries.len(),
+        checksum: h.finish(),
+    }
+}
+
+fn ai_models_slice_sig(version: u64, total_bytes: u64, items: &[AiModelEntry]) -> SliceSig {
+    let mut h = DefaultHasher::new();
+    total_bytes.hash(&mut h);
+    if let Some(first) = items.first() {
+        first.id.hash(&mut h);
+        first.size_bytes.hash(&mut h);
+    }
+    if let Some(last) = items.last() {
+        last.id.hash(&mut h);
+        last.size_bytes.hash(&mut h);
+    }
+    SliceSig {
+        version,
+        ptr: items.as_ptr() as usize,
+        len: items.len(),
+        checksum: h.finish(),
+    }
+}
+
+fn agent_storage_sig(version: u64, total_bytes: u64, items: &[AgentStorageEntry]) -> SliceSig {
+    let mut h = DefaultHasher::new();
+    total_bytes.hash(&mut h);
+    if let Some(first) = items.first() {
+        first.id.hash(&mut h);
+        first.size_bytes.hash(&mut h);
+        first.age_days.hash(&mut h);
+    }
+    if let Some(last) = items.last() {
+        last.id.hash(&mut h);
+        last.size_bytes.hash(&mut h);
+        last.age_days.hash(&mut h);
+    }
+    SliceSig {
+        version,
+        ptr: items.as_ptr() as usize,
+        len: items.len(),
+        checksum: h.finish(),
+    }
+}
+
+fn git_worktrees_sig(version: u64, total_bytes: u64, items: &[GitWorktreeInfo]) -> SliceSig {
+    let mut h = DefaultHasher::new();
+    total_bytes.hash(&mut h);
+    if let Some(first) = items.first() {
+        first.worktree_path.hash(&mut h);
+        first.size_bytes.hash(&mut h);
+    }
+    if let Some(last) = items.last() {
+        last.worktree_path.hash(&mut h);
+        last.size_bytes.hash(&mut h);
+    }
+    SliceSig {
+        version,
+        ptr: items.as_ptr() as usize,
+        len: items.len(),
+        checksum: h.finish(),
+    }
+}
+
+fn git_repos_sig(version: u64, items: &[GitRepoBloatInfo]) -> SliceSig {
+    let mut h = DefaultHasher::new();
+    if let Some(first) = items.first() {
+        first.repo_root.hash(&mut h);
+        first.git_dir_bytes.hash(&mut h);
+        first.is_dirty.hash(&mut h);
+    }
+    if let Some(last) = items.last() {
+        last.repo_root.hash(&mut h);
+        last.git_dir_bytes.hash(&mut h);
+        last.is_dirty.hash(&mut h);
+    }
+    SliceSig {
+        version,
+        ptr: items.as_ptr() as usize,
+        len: items.len(),
+        checksum: h.finish(),
+    }
+}
+
+fn hash_str_slice(items: &[String]) -> u64 {
+    let mut h = DefaultHasher::new();
+    items.hash(&mut h);
+    h.finish()
+}
+
 impl GuiState {
+    /// Increments [`Self::cleaner_data_version`] and clears derived Cleaner/Dev query caches.
+    pub fn bump_cleaner_data_version(&mut self) {
+        self.cleaner_data_version = self.cleaner_data_version.wrapping_add(1);
+        self.cleaner_query_cache.invalidate();
+    }
+
+    /// Returns the localized plain-English cleaner summary for `cleaner_id`, cached per
+    /// `(cleaner_id, active_lang)` with a lazily resolved [`StandardPaths`] instance.
+    pub fn cleaner_explainer_summary(&self, cleaner_id: &str, label: &str) -> String {
+        const CAP: usize = 256;
+        let effective_config = if self.settings_dirty {
+            &self.settings_draft
+        } else {
+            &self.config
+        };
+        let lang = effective_config.lang;
+        let mut cache = self.cleaner_explainer_cache.inner.borrow_mut();
+        if let Some(hit) = cache.entries.get(&lang).and_then(|m| m.get(cleaner_id)) {
+            return hit.clone();
+        }
+        #[cfg(test)]
+        {
+            cache.miss_count = cache.miss_count.saturating_add(1);
+        }
+        let paths = cache.paths.get_or_insert_with(|| {
+            StandardPaths::resolve()
+                .unwrap_or_else(|_| StandardPaths::for_home(PathBuf::from("/tmp")))
+        });
+        let exp = explain_entity(
+            ExplainerKind::Cleaner,
+            cleaner_id,
+            Some(label),
+            false,
+            effective_config,
+            paths,
+        );
+        let summary = exp.summary;
+        if cache.total_entries >= CAP {
+            cache.entries.clear();
+            cache.total_entries = 0;
+        }
+        let lang_map = cache.entries.entry(lang).or_default();
+        if lang_map
+            .insert(cleaner_id.to_string(), summary.clone())
+            .is_none()
+        {
+            cache.total_entries = cache.total_entries.saturating_add(1);
+        }
+        summary
+    }
+
     /// Rebuilds cached cleaner & filtered cleaner item indices on [`GuiState`].
     pub fn rebuild_cleaner_cache(&mut self) {
         let base = self.compute_cleaner_item_indices();
@@ -864,16 +1239,8 @@ impl GuiState {
                     if desc { o.reverse() } else { o }
                 }
                 CleanerSortBy::Name => {
-                    let o = a
-                        .label
-                        .to_ascii_lowercase()
-                        .cmp(&b.label.to_ascii_lowercase())
-                        .then_with(|| {
-                            a.path
-                                .to_string_lossy()
-                                .to_ascii_lowercase()
-                                .cmp(&b.path.to_string_lossy().to_ascii_lowercase())
-                        });
+                    let o = cmp_ascii_case_insensitive(&a.label, &b.label)
+                        .then_with(|| cmp_path_ascii_case_insensitive(&a.path, &b.path));
                     if desc { o.reverse() } else { o }
                 }
                 CleanerSortBy::Risk => {
@@ -881,17 +1248,15 @@ impl GuiState {
                     if desc { o.reverse() } else { o }
                 }
                 CleanerSortBy::Category => {
-                    let o = format_cleaner_category(a.category)
-                        .to_ascii_lowercase()
-                        .cmp(&format_cleaner_category(b.category).to_ascii_lowercase());
+                    let o = cmp_ascii_case_insensitive(
+                        format_cleaner_category(a.category),
+                        format_cleaner_category(b.category),
+                    );
                     if desc { o.reverse() } else { o }
                 }
             };
             let tie = match self.cleaner_sort_by {
-                CleanerSortBy::Size => a
-                    .label
-                    .to_ascii_lowercase()
-                    .cmp(&b.label.to_ascii_lowercase())
+                CleanerSortBy::Size => cmp_ascii_case_insensitive(&a.label, &b.label)
                     .then_with(|| a.path.cmp(&b.path))
                     .then_with(|| a.id.cmp(&b.id)),
                 CleanerSortBy::Name => b
@@ -901,11 +1266,7 @@ impl GuiState {
                 CleanerSortBy::Risk | CleanerSortBy::Category => b
                     .size_bytes
                     .cmp(&a.size_bytes)
-                    .then_with(|| {
-                        a.label
-                            .to_ascii_lowercase()
-                            .cmp(&b.label.to_ascii_lowercase())
-                    })
+                    .then_with(|| cmp_ascii_case_insensitive(&a.label, &b.label))
                     .then_with(|| a.id.cmp(&b.id)),
             };
             primary.then(tie)
@@ -996,33 +1357,73 @@ impl GuiState {
             .collect()
     }
 
+    fn cached_dev_cache_indices(&self, summary: &ScanSummary) -> Vec<usize> {
+        let sig = scan_summary_sig(self.cleaner_data_version, summary);
+        let mut cache = self.cleaner_query_cache.inner.borrow_mut();
+        if let Some((k, v)) = &cache.dev_base
+            && *k == sig
+        {
+            return v.clone();
+        }
+        #[cfg(test)]
+        {
+            cache.recompute_count = cache.recompute_count.saturating_add(1);
+        }
+        let indices: Vec<usize> = summary
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, item)| {
+                (is_dev_category(item.category) && !is_docker_clean_item(item)).then_some(idx)
+            })
+            .collect();
+        cache.dev_base = Some((sig, indices.clone()));
+        indices
+    }
+
+    fn cached_docker_base_indices(&self, summary: &ScanSummary) -> Vec<usize> {
+        let sig = scan_summary_sig(self.cleaner_data_version, summary);
+        let mut cache = self.cleaner_query_cache.inner.borrow_mut();
+        if let Some((k, v)) = &cache.docker_base
+            && *k == sig
+        {
+            return v.clone();
+        }
+        #[cfg(test)]
+        {
+            cache.recompute_count = cache.recompute_count.saturating_add(1);
+        }
+        let indices: Vec<usize> = summary
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, item)| is_docker_clean_item(item).then_some(idx))
+            .collect();
+        cache.docker_base = Some((sig, indices.clone()));
+        indices
+    }
+
     /// Returns items belonging to developer caches and AI agent caches (excluding `dev.docker`,
     /// which lives in the dedicated `Docker & Containers` sub-tab).
     pub fn dev_cache_items(&self) -> Vec<&CleanItem> {
-        self.scan_summary
-            .as_ref()
-            .map(|summary| {
-                summary
-                    .items
-                    .iter()
-                    .filter(|item| is_dev_category(item.category) && !is_docker_clean_item(item))
-                    .collect()
-            })
-            .unwrap_or_default()
+        let Some(summary) = &self.scan_summary else {
+            return Vec::new();
+        };
+        self.cached_dev_cache_indices(summary)
+            .into_iter()
+            .filter_map(|idx| summary.items.get(idx))
+            .collect()
     }
 
     /// Returns all Docker / Podman container prune items discovered under `dev.docker`.
     pub fn docker_clean_items(&self) -> Vec<&CleanItem> {
-        self.scan_summary
-            .as_ref()
-            .map(|summary| {
-                summary
-                    .items
-                    .iter()
-                    .filter(|item| is_docker_clean_item(item))
-                    .collect()
-            })
-            .unwrap_or_default()
+        let Some(summary) = &self.scan_summary else {
+            return Vec::new();
+        };
+        self.cached_docker_base_indices(summary)
+            .into_iter()
+            .filter_map(|idx| summary.items.get(idx))
+            .collect()
     }
 
     /// Distinct runtime labels (`OrbStack`, `Kiri`, `Docker Desktop`, `Colima`, `Rancher Desktop`, `Podman`)
@@ -1044,12 +1445,33 @@ impl GuiState {
     /// Returns container cleanup items matching [`Self::docker_runtime_filter`] and [`Self::search_query`],
     /// ordered by tier (`Safe -> Moderate -> DangerVolumes`), descending size, then label.
     pub fn filtered_docker_clean_items(&self) -> Vec<&CleanItem> {
+        let Some(summary) = &self.scan_summary else {
+            return Vec::new();
+        };
+        let sig = scan_summary_sig(self.cleaner_data_version, summary);
+        let key: DockerFilterKey = (
+            sig,
+            self.search_query.clone(),
+            self.docker_runtime_filter.clone(),
+        );
+        {
+            let cache = self.cleaner_query_cache.inner.borrow();
+            if let Some((k, indices)) = &cache.docker_filtered
+                && *k == key
+            {
+                return indices
+                    .iter()
+                    .filter_map(|&idx| summary.items.get(idx))
+                    .collect();
+            }
+        }
+        let base_indices = self.cached_docker_base_indices(summary);
         let query = self.search_query.trim().to_ascii_lowercase();
         let rt_filter = self.docker_runtime_filter.as_deref();
-        let mut items: Vec<&CleanItem> = self
-            .docker_clean_items()
+        let mut indices: Vec<usize> = base_indices
             .into_iter()
-            .filter(|item| {
+            .filter(|&idx| {
+                let item = &summary.items[idx];
                 if let Some(target_rt) = rt_filter
                     && !extract_docker_runtime_label(item).eq_ignore_ascii_case(target_rt)
                 {
@@ -1064,14 +1486,26 @@ impl GuiState {
                 hay.contains(&query)
             })
             .collect();
-        items.sort_by(|a, b| {
+        indices.sort_by(|&ia, &ib| {
+            let a = &summary.items[ia];
+            let b = &summary.items[ib];
             docker_risk_tier(a)
                 .cmp(&docker_risk_tier(b))
                 .then_with(|| b.size_bytes.cmp(&a.size_bytes))
                 .then_with(|| a.label.cmp(&b.label))
                 .then_with(|| a.id.cmp(&b.id))
         });
-        items
+        let out: Vec<&CleanItem> = indices
+            .iter()
+            .filter_map(|&idx| summary.items.get(idx))
+            .collect();
+        let mut cache = self.cleaner_query_cache.inner.borrow_mut();
+        #[cfg(test)]
+        {
+            cache.recompute_count = cache.recompute_count.saturating_add(1);
+        }
+        cache.docker_filtered = Some((key, indices));
+        out
     }
 
     /// Splits filtered Docker/Container items into Tier 1 (Safe), Tier 2 (Moderate), and Tier 3 (DangerVolumes).
@@ -1107,22 +1541,44 @@ impl GuiState {
     /// Returns filtered Developer Cleanup items matching the active ecosystem filter and search
     /// query, sorted by [`Self::dev_sort_by`] and [`Self::dev_sort_desc`].
     pub fn filtered_dev_cache_items(&self) -> Vec<&CleanItem> {
+        let Some(summary) = &self.scan_summary else {
+            return Vec::new();
+        };
+        let sig = scan_summary_sig(self.cleaner_data_version, summary);
+        let lang = self.active_lang();
+        let key: DevFilterKey = (
+            sig,
+            self.search_query.clone(),
+            self.dev_ecosystem_filter,
+            self.dev_sort_by,
+            self.dev_sort_desc,
+            lang,
+        );
+        {
+            let cache = self.cleaner_query_cache.inner.borrow();
+            if let Some((k, indices)) = &cache.dev_filtered
+                && *k == key
+            {
+                return indices
+                    .iter()
+                    .filter_map(|&idx| summary.items.get(idx))
+                    .collect();
+            }
+        }
+        let base_indices = self.cached_dev_cache_indices(summary);
         let query = self.search_query.trim().to_ascii_lowercase();
         let eco_filter = self.dev_ecosystem_filter;
-        let mut items: Vec<&CleanItem> = self
-            .dev_cache_items()
+        let mut indices: Vec<usize> = base_indices
             .into_iter()
-            .filter(|item| {
+            .filter(|&idx| {
+                let item = &summary.items[idx];
                 if eco_filter != DevEcosystem::All && classify_dev_ecosystem(item) != eco_filter {
                     return false;
                 }
                 if query.is_empty() {
                     return true;
                 }
-                let eco_label = tr(
-                    self.active_lang(),
-                    dev_ecosystem_i18n_key(classify_dev_ecosystem(item)),
-                );
+                let eco_label = tr(lang, dev_ecosystem_i18n_key(classify_dev_ecosystem(item)));
                 let hay = format!(
                     "{} {} {} {}",
                     item.label,
@@ -1136,23 +1592,17 @@ impl GuiState {
             .collect();
 
         let desc = self.dev_sort_desc;
-        items.sort_by(|a, b| {
+        indices.sort_by(|&ia, &ib| {
+            let a = &summary.items[ia];
+            let b = &summary.items[ib];
             let primary = match self.dev_sort_by {
                 DevSortBy::Size => {
                     let o = a.size_bytes.cmp(&b.size_bytes);
                     if desc { o.reverse() } else { o }
                 }
                 DevSortBy::Name => {
-                    let o = a
-                        .label
-                        .to_ascii_lowercase()
-                        .cmp(&b.label.to_ascii_lowercase())
-                        .then_with(|| {
-                            a.path
-                                .to_string_lossy()
-                                .to_ascii_lowercase()
-                                .cmp(&b.path.to_string_lossy().to_ascii_lowercase())
-                        });
+                    let o = cmp_ascii_case_insensitive(&a.label, &b.label)
+                        .then_with(|| cmp_path_ascii_case_insensitive(&a.path, &b.path));
                     if desc { o.reverse() } else { o }
                 }
                 DevSortBy::Risk => {
@@ -1166,10 +1616,7 @@ impl GuiState {
                 }
             };
             let tie = match self.dev_sort_by {
-                DevSortBy::Size => a
-                    .label
-                    .to_ascii_lowercase()
-                    .cmp(&b.label.to_ascii_lowercase())
+                DevSortBy::Size => cmp_ascii_case_insensitive(&a.label, &b.label)
                     .then_with(|| a.path.cmp(&b.path))
                     .then_with(|| a.id.cmp(&b.id)),
                 DevSortBy::Name => b
@@ -1179,21 +1626,36 @@ impl GuiState {
                 DevSortBy::Risk | DevSortBy::Ecosystem => b
                     .size_bytes
                     .cmp(&a.size_bytes)
-                    .then_with(|| {
-                        a.label
-                            .to_ascii_lowercase()
-                            .cmp(&b.label.to_ascii_lowercase())
-                    })
+                    .then_with(|| cmp_ascii_case_insensitive(&a.label, &b.label))
                     .then_with(|| a.id.cmp(&b.id)),
             };
             primary.then(tie)
         });
-        items
+        let out: Vec<&CleanItem> = indices
+            .iter()
+            .filter_map(|&idx| summary.items.get(idx))
+            .collect();
+        let mut cache = self.cleaner_query_cache.inner.borrow_mut();
+        #[cfg(test)]
+        {
+            cache.recompute_count = cache.recompute_count.saturating_add(1);
+        }
+        cache.dev_filtered = Some((key, indices));
+        out
     }
 
     /// Returns filtered Developer Cleanup items grouped according to [`Self::dev_group_by`].
     pub fn grouped_dev_cache_items(&self) -> Vec<DevCacheGroup<'_>> {
         let items = self.filtered_dev_cache_items();
+        self.grouped_dev_cache_items_from(&items)
+    }
+
+    /// Groups a pre-filtered Developer Cleanup slice according to [`Self::dev_group_by`] without
+    /// re-running filtering or sorting.
+    pub fn grouped_dev_cache_items_from<'a>(
+        &self,
+        items: &[&'a CleanItem],
+    ) -> Vec<DevCacheGroup<'a>> {
         if items.is_empty() {
             return Vec::new();
         }
@@ -1205,15 +1667,15 @@ impl GuiState {
                 "flat".to_string(),
                 tr(lang, "dev.group_by.flat").to_string(),
                 None,
-                items,
+                items.to_vec(),
             )],
             DevGroupBy::Scope => {
-                let global: Vec<&CleanItem> = items
+                let global: Vec<&'a CleanItem> = items
                     .iter()
                     .copied()
                     .filter(|i| i.activity.is_none())
                     .collect();
-                let projects: Vec<&CleanItem> = items
+                let projects: Vec<&'a CleanItem> = items
                     .iter()
                     .copied()
                     .filter(|i| i.activity.is_some())
@@ -1240,9 +1702,9 @@ impl GuiState {
                 groups
             }
             DevGroupBy::Ecosystem => {
-                let mut buckets: BTreeMap<String, (DevEcosystem, Vec<&CleanItem>)> =
+                let mut buckets: BTreeMap<String, (DevEcosystem, Vec<&'a CleanItem>)> =
                     BTreeMap::new();
-                for item in items {
+                for &item in items {
                     let eco = classify_dev_ecosystem(item);
                     buckets
                         .entry(dev_ecosystem_slug(eco).to_string())
@@ -1250,7 +1712,7 @@ impl GuiState {
                         .1
                         .push(item);
                 }
-                let mut groups: Vec<(DevEcosystem, DevCacheGroup<'_>)> = buckets
+                let mut groups: Vec<(DevEcosystem, DevCacheGroup<'a>)> = buckets
                     .into_values()
                     .map(|(eco, bucket)| {
                         let group = build_dev_cache_group(
@@ -1286,8 +1748,8 @@ impl GuiState {
                     is_global: bool,
                     items: Vec<&'a CleanItem>,
                 }
-                let mut buckets: BTreeMap<String, ProjectBucket<'_>> = BTreeMap::new();
-                for item in items {
+                let mut buckets: BTreeMap<String, ProjectBucket<'a>> = BTreeMap::new();
+                for &item in items {
                     let (key, label, is_global) = dev_item_project_group(item, lang);
                     let eco = classify_dev_ecosystem(item);
                     let entry = buckets.entry(key).or_insert_with(|| ProjectBucket {
@@ -1301,7 +1763,7 @@ impl GuiState {
                     }
                     entry.items.push(item);
                 }
-                let mut groups: Vec<(bool, DevCacheGroup<'_>)> = buckets
+                let mut groups: Vec<(bool, DevCacheGroup<'a>)> = buckets
                     .into_iter()
                     .map(|(key, b)| {
                         (
@@ -1320,11 +1782,7 @@ impl GuiState {
                     gb.total_bytes
                         .cmp(&ga.total_bytes)
                         .then_with(|| ga_global.cmp(gb_global))
-                        .then_with(|| {
-                            ga.label
-                                .to_ascii_lowercase()
-                                .cmp(&gb.label.to_ascii_lowercase())
-                        })
+                        .then_with(|| cmp_ascii_case_insensitive(&ga.label, &gb.label))
                 });
                 groups.into_iter().map(|(_, g)| g).collect()
             }
@@ -1335,14 +1793,24 @@ impl GuiState {
     /// the Developer Cleanup view, skipping items inside collapsed groups so keyboard navigation
     /// aligns 1-to-1 with rendered rows.
     pub fn visual_dev_cache_items(&self) -> Vec<&CleanItem> {
+        let groups = self.grouped_dev_cache_items();
+        self.visual_dev_cache_items_from(&groups)
+    }
+
+    /// Flattens pre-computed [`DevCacheGroup`]s into visible visual row order, skipping collapsed
+    /// groups without re-running filtering or grouping.
+    pub fn visual_dev_cache_items_from<'a>(
+        &self,
+        groups: &[DevCacheGroup<'a>],
+    ) -> Vec<&'a CleanItem> {
         let mut ordered = Vec::new();
-        for group in self.grouped_dev_cache_items() {
+        for group in groups {
             if self.dev_group_by != DevGroupBy::Flat
                 && self.collapsed_dev_groups.contains(&group.group_key)
             {
                 continue;
             }
-            ordered.extend(group.items);
+            ordered.extend(group.items.iter().copied());
         }
         ordered
     }
@@ -1477,6 +1945,7 @@ impl GuiState {
 
         recompute_scan_bytes(&mut incoming, &self.selected_clean_ids);
         self.scan_summary = Some(incoming);
+        self.bump_cleaner_data_version();
         self.rebuild_cleaner_cache();
     }
 
@@ -1762,16 +2231,23 @@ impl GuiState {
     /// Returns `true` when every selectable item currently visible in Dev Caches is selected
     /// (accounting for container-runtime mutual exclusion). Returns `false` when empty.
     pub fn are_all_filtered_dev_cache_items_selected(&self) -> bool {
-        are_all_selectable_selected(&self.filtered_dev_cache_items(), &self.selected_clean_ids)
+        self.are_all_dev_cache_items_selected(&self.filtered_dev_cache_items())
+    }
+
+    /// Returns `true` when every selectable item in a pre-filtered Dev Caches slice is selected.
+    pub fn are_all_dev_cache_items_selected(&self, filtered: &[&CleanItem]) -> bool {
+        are_all_selectable_selected(filtered, &self.selected_clean_ids)
     }
 
     /// Returns item counts and deduplicated byte totals for the Dev Caches tab.
     pub fn dev_cache_selection_stats(&self) -> CleanSelectionStats {
-        compute_selection_stats(
-            &self.dev_cache_items(),
-            &self.filtered_dev_cache_items(),
-            &self.selected_clean_ids,
-        )
+        let filtered = self.filtered_dev_cache_items();
+        self.dev_cache_selection_stats_from(&filtered)
+    }
+
+    /// Returns item counts and deduplicated byte totals reusing a pre-filtered Dev Caches slice.
+    pub fn dev_cache_selection_stats_from(&self, filtered: &[&CleanItem]) -> CleanSelectionStats {
+        compute_selection_stats(&self.dev_cache_items(), filtered, &self.selected_clean_ids)
     }
 
     /// Selects safe and stale non-elevated items currently visible in Dev Caches.
@@ -2472,6 +2948,7 @@ impl GuiState {
                 scan.items.retain(|item| !pruned_ids.contains(&item.id));
                 recompute_scan_bytes(scan, &self.selected_clean_ids);
             }
+            self.bump_cleaner_data_version();
             self.rebuild_cleaner_cache();
             if let Some(report) = &mut self.agent_storage {
                 let freed_by_id: BTreeMap<&str, u64> = summary
@@ -2615,6 +3092,7 @@ impl GuiState {
                     .filter(|w| w.is_orphaned)
                     .fold(0u64, |acc, w| acc.saturating_add(w.size_bytes));
             }
+            self.bump_cleaner_data_version();
             if let Some(report) = &mut self.media_duplicates {
                 for group in &mut report.groups {
                     group
@@ -2721,6 +3199,29 @@ impl GuiState {
     /// [`Self::domain_search_query`], [`Self::domain_filter_mode`], and
     /// [`Self::domain_browser_filter`], sorted by [`Self::domain_sort_by`].
     pub fn filtered_browser_domains(&self) -> Vec<&DomainStorageEntry> {
+        let sig = browser_domains_sig(self.cleaner_data_version, &self.browser_domains);
+        let whitelist_hash = hash_str_slice(&self.config.whitelist_domains);
+        let key: BrowserDomainsFilterKey = (
+            sig,
+            self.search_query.clone(),
+            self.domain_search_query.clone(),
+            self.domain_filter_mode,
+            self.domain_browser_filter.clone(),
+            self.domain_sort_by,
+            self.domain_sort_desc,
+            whitelist_hash,
+        );
+        {
+            let cache = self.cleaner_query_cache.inner.borrow();
+            if let Some((k, indices)) = &cache.browser_domains_filtered
+                && *k == key
+            {
+                return indices
+                    .iter()
+                    .filter_map(|&idx| self.browser_domains.get(idx))
+                    .collect();
+            }
+        }
         let global_q = self.search_query.trim().to_ascii_lowercase();
         let local_q = self.domain_search_query.trim().to_ascii_lowercase();
         let browser_q = self
@@ -2729,10 +3230,11 @@ impl GuiState {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        let mut list: Vec<&DomainStorageEntry> = self
+        let mut indices: Vec<usize> = self
             .browser_domains
             .iter()
-            .filter(|entry| {
+            .enumerate()
+            .filter_map(|(idx, entry)| {
                 let allowlisted = entry.is_allowlisted || self.is_domain_allowlisted(&entry.domain);
                 let mode_ok = match self.domain_filter_mode {
                     DomainFilterMode::All => true,
@@ -2741,39 +3243,45 @@ impl GuiState {
                     DomainFilterMode::SuggestedLogins => entry.is_suggested_login,
                 };
                 if !mode_ok {
-                    return false;
+                    return None;
                 }
                 if let Some(bf) = browser_q
                     && !entry.browsers.iter().any(|b| b.eq_ignore_ascii_case(bf))
                 {
-                    return false;
+                    return None;
                 }
                 if !global_q.is_empty() || !local_q.is_empty() {
                     let hay = format!("{} {}", entry.domain, entry.browsers.join(" "))
                         .to_ascii_lowercase();
                     if !global_q.is_empty() && !hay.contains(&global_q) {
-                        return false;
+                        return None;
                     }
                     if !local_q.is_empty() && !hay.contains(&local_q) {
-                        return false;
+                        return None;
                     }
                 }
-                true
+                Some(idx)
             })
             .collect();
 
         let desc = self.domain_sort_desc;
-        list.sort_by(|a, b| {
+        let browser_keys: Option<Vec<String>> = (self.domain_sort_by == DomainSortBy::Browser)
+            .then(|| {
+                self.browser_domains
+                    .iter()
+                    .map(primary_domain_browser_key)
+                    .collect()
+            });
+        indices.sort_by(|&ia, &ib| {
+            let a = &self.browser_domains[ia];
+            let b = &self.browser_domains[ib];
             let primary = match self.domain_sort_by {
                 DomainSortBy::Size => {
                     let o = a.total_bytes.cmp(&b.total_bytes);
                     if desc { o.reverse() } else { o }
                 }
                 DomainSortBy::Name => {
-                    let o = a
-                        .domain
-                        .to_ascii_lowercase()
-                        .cmp(&b.domain.to_ascii_lowercase());
+                    let o = cmp_ascii_case_insensitive(&a.domain, &b.domain);
                     if desc { o.reverse() } else { o }
                 }
                 DomainSortBy::Cookies => {
@@ -2781,7 +3289,8 @@ impl GuiState {
                     if desc { o.reverse() } else { o }
                 }
                 DomainSortBy::Browser => {
-                    let o = primary_domain_browser_key(a).cmp(&primary_domain_browser_key(b));
+                    let keys = browser_keys.as_deref().unwrap_or(&[]);
+                    let o = keys[ia].cmp(&keys[ib]);
                     if desc { o.reverse() } else { o }
                 }
             };
@@ -2797,7 +3306,17 @@ impl GuiState {
             };
             primary.then(tie)
         });
-        list
+        let out: Vec<&DomainStorageEntry> = indices
+            .iter()
+            .filter_map(|&idx| self.browser_domains.get(idx))
+            .collect();
+        let mut cache = self.cleaner_query_cache.inner.borrow_mut();
+        #[cfg(test)]
+        {
+            cache.recompute_count = cache.recompute_count.saturating_add(1);
+        }
+        cache.browser_domains_filtered = Some((key, indices));
+        out
     }
 
     /// Computes overview summary stats for Domain Storage Inspector.
@@ -2946,6 +3465,7 @@ impl GuiState {
                 .iter()
                 .any(|d| d.eq_ignore_ascii_case(&entry.domain));
         }
+        self.bump_cleaner_data_version();
         changed
     }
 
@@ -2998,28 +3518,89 @@ impl GuiState {
         }
     }
 
+    fn cached_cloud_base_indices(&self, summary: &ScanSummary) -> Vec<usize> {
+        let sig = scan_summary_sig(self.cleaner_data_version, summary);
+        let mut cache = self.cleaner_query_cache.inner.borrow_mut();
+        if let Some((k, v)) = &cache.cloud_base
+            && *k == sig
+        {
+            return v.clone();
+        }
+        #[cfg(test)]
+        {
+            cache.recompute_count = cache.recompute_count.saturating_add(1);
+        }
+        let indices: Vec<usize> = summary
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, item)| Self::is_cloud_clean_item(item).then_some(idx))
+            .collect();
+        cache.cloud_base = Some((sig, indices.clone()));
+        indices
+    }
+
+    /// Returns count of cloud dehydration / local cache [`CleanItem`]s without building a `Vec`.
+    pub fn cloud_clean_items_len(&self) -> usize {
+        let Some(summary) = &self.scan_summary else {
+            return 0;
+        };
+        let sig = scan_summary_sig(self.cleaner_data_version, summary);
+        {
+            let cache = self.cleaner_query_cache.inner.borrow();
+            if let Some((k, v)) = &cache.cloud_base
+                && *k == sig
+            {
+                return v.len();
+            }
+        }
+        self.cached_cloud_base_indices(summary).len()
+    }
+
     /// Returns all cloud dehydration / local cache [`CleanItem`]s from the active scan summary.
     pub fn cloud_clean_items(&self) -> Vec<&CleanItem> {
-        self.scan_summary
-            .as_ref()
-            .map(|scan| {
-                scan.items
-                    .iter()
-                    .filter(|item| Self::is_cloud_clean_item(item))
-                    .collect()
-            })
-            .unwrap_or_default()
+        let Some(summary) = &self.scan_summary else {
+            return Vec::new();
+        };
+        self.cached_cloud_base_indices(summary)
+            .into_iter()
+            .filter_map(|idx| summary.items.get(idx))
+            .collect()
     }
 
     /// Returns filtered cloud storage [`CleanItem`]s matching search and provider filter,
     /// sorted by [`Self::cloud_sort_by`] and [`Self::cloud_sort_desc`].
     pub fn filtered_cloud_clean_items(&self) -> Vec<&CleanItem> {
+        let Some(summary) = &self.scan_summary else {
+            return Vec::new();
+        };
+        let sig = scan_summary_sig(self.cleaner_data_version, summary);
+        let key: CloudFilterKey = (
+            sig,
+            self.search_query.clone(),
+            self.cloud_search_query.clone(),
+            self.cloud_provider_filter,
+            self.cloud_sort_by,
+            self.cloud_sort_desc,
+        );
+        {
+            let cache = self.cleaner_query_cache.inner.borrow();
+            if let Some((k, indices)) = &cache.cloud_filtered
+                && *k == key
+            {
+                return indices
+                    .iter()
+                    .filter_map(|&idx| summary.items.get(idx))
+                    .collect();
+            }
+        }
+        let base_indices = self.cached_cloud_base_indices(summary);
         let global_q = self.search_query.trim().to_ascii_lowercase();
         let local_q = self.cloud_search_query.trim().to_ascii_lowercase();
-        let mut items: Vec<&CleanItem> = self
-            .cloud_clean_items()
+        let mut indices: Vec<usize> = base_indices
             .into_iter()
-            .filter(|item| {
+            .filter(|&idx| {
+                let item = &summary.items[idx];
                 if let Some(filter_prov) = self.cloud_provider_filter
                     && Self::cloud_item_provider(item) != filter_prov
                 {
@@ -3040,34 +3621,24 @@ impl GuiState {
             .collect();
 
         let desc = self.cloud_sort_desc;
-        items.sort_by(|a, b| {
+        indices.sort_by(|&ia, &ib| {
+            let a = &summary.items[ia];
+            let b = &summary.items[ib];
             let primary = match self.cloud_sort_by {
                 CloudSortBy::Size => {
                     let o = a.size_bytes.cmp(&b.size_bytes);
                     if desc { o.reverse() } else { o }
                 }
                 CloudSortBy::Name => {
-                    let o = a
-                        .label
-                        .to_ascii_lowercase()
-                        .cmp(&b.label.to_ascii_lowercase())
-                        .then_with(|| {
-                            a.path
-                                .to_string_lossy()
-                                .to_ascii_lowercase()
-                                .cmp(&b.path.to_string_lossy().to_ascii_lowercase())
-                        });
+                    let o = cmp_ascii_case_insensitive(&a.label, &b.label)
+                        .then_with(|| cmp_path_ascii_case_insensitive(&a.path, &b.path));
                     if desc { o.reverse() } else { o }
                 }
                 CloudSortBy::Provider => {
-                    let o = Self::cloud_item_provider(a)
-                        .display_name()
-                        .to_ascii_lowercase()
-                        .cmp(
-                            &Self::cloud_item_provider(b)
-                                .display_name()
-                                .to_ascii_lowercase(),
-                        );
+                    let o = cmp_ascii_case_insensitive(
+                        Self::cloud_item_provider(a).display_name(),
+                        Self::cloud_item_provider(b).display_name(),
+                    );
                     if desc { o.reverse() } else { o }
                 }
                 CloudSortBy::Status => {
@@ -3076,11 +3647,9 @@ impl GuiState {
                 }
             };
             let tie = match self.cloud_sort_by {
-                CloudSortBy::Size => a
-                    .label
-                    .to_ascii_lowercase()
-                    .cmp(&b.label.to_ascii_lowercase())
-                    .then_with(|| a.id.cmp(&b.id)),
+                CloudSortBy::Size => {
+                    cmp_ascii_case_insensitive(&a.label, &b.label).then_with(|| a.id.cmp(&b.id))
+                }
                 CloudSortBy::Name => b
                     .size_bytes
                     .cmp(&a.size_bytes)
@@ -3088,16 +3657,22 @@ impl GuiState {
                 CloudSortBy::Provider | CloudSortBy::Status => b
                     .size_bytes
                     .cmp(&a.size_bytes)
-                    .then_with(|| {
-                        a.label
-                            .to_ascii_lowercase()
-                            .cmp(&b.label.to_ascii_lowercase())
-                    })
+                    .then_with(|| cmp_ascii_case_insensitive(&a.label, &b.label))
                     .then_with(|| a.id.cmp(&b.id)),
             };
             primary.then(tie)
         });
-        items
+        let out: Vec<&CleanItem> = indices
+            .iter()
+            .filter_map(|&idx| summary.items.get(idx))
+            .collect();
+        let mut cache = self.cleaner_query_cache.inner.borrow_mut();
+        #[cfg(test)]
+        {
+            cache.recompute_count = cache.recompute_count.saturating_add(1);
+        }
+        cache.cloud_filtered = Some((key, indices));
+        out
     }
 
     /// Returns selection stats for cloud dehydration / cache [`CleanItem`]s.
@@ -3247,24 +3822,32 @@ impl GuiState {
         }
     }
 
-    /// Returns `true` when all discovered Agent Storage entries are selected.
+    /// Returns `true` when all visible (filtered) Agent Storage entries are selected.
     pub fn are_all_agent_storage_selected(&self) -> bool {
-        self.agent_storage.as_ref().is_some_and(|report| {
-            !report.entries.is_empty()
-                && report
-                    .entries
-                    .iter()
-                    .all(|e| self.selected_agent_storage_ids.contains(&e.id))
-        })
+        let visible = self.sorted_agent_storage_entries();
+        !visible.is_empty()
+            && visible
+                .iter()
+                .all(|e| self.selected_agent_storage_ids.contains(&e.id))
     }
 
-    /// Toggles between selecting all and clearing Agent Storage entries.
+    /// Toggles selection across all currently filtered Agent Storage entries.
     pub fn toggle_select_all_agent_storage(&mut self) {
+        let visible_ids: Vec<String> = self
+            .sorted_agent_storage_entries()
+            .into_iter()
+            .map(|e| e.id.clone())
+            .collect();
+        if visible_ids.is_empty() {
+            return;
+        }
         if self.are_all_agent_storage_selected() {
-            self.selected_agent_storage_ids.clear();
-        } else if let Some(report) = &self.agent_storage {
-            for entry in &report.entries {
-                self.selected_agent_storage_ids.insert(entry.id.clone());
+            for id in &visible_ids {
+                self.selected_agent_storage_ids.remove(id);
+            }
+        } else {
+            for id in visible_ids {
+                self.selected_agent_storage_ids.insert(id);
             }
         }
     }
@@ -3595,26 +4178,41 @@ impl GuiState {
         let Some(inv) = &self.ai_models else {
             return Vec::new();
         };
-        let query = self.search_query.trim().to_ascii_lowercase();
-        let mut items: Vec<&AiModelEntry> = inv
-            .models
+        let sig = ai_models_slice_sig(self.cleaner_data_version, inv.total_bytes, &inv.models);
+        let key: AiModelsFilterKey = (
+            sig,
+            self.search_query.clone(),
+            self.ai_model_sort_by,
+            self.ai_model_sort_desc,
+        );
+        {
+            let cache = self.cleaner_query_cache.inner.borrow();
+            if let Some((k, indices)) = &cache.ai_models_sorted
+                && *k == key
+            {
+                return indices
+                    .iter()
+                    .filter_map(|&idx| inv.models.get(idx))
+                    .collect();
+            }
+        }
+        let indices = compute_sorted_ai_model_indices(
+            &inv.models,
+            &self.search_query,
+            self.ai_model_sort_by,
+            self.ai_model_sort_desc,
+        );
+        let out: Vec<&AiModelEntry> = indices
             .iter()
-            .filter(|m| {
-                if query.is_empty() {
-                    return true;
-                }
-                let hay = format!(
-                    "{} {} {}",
-                    m.model_name,
-                    m.runtime.display_name(),
-                    m.path.display()
-                )
-                .to_ascii_lowercase();
-                hay.contains(&query)
-            })
+            .filter_map(|&idx| inv.models.get(idx))
             .collect();
-        sort_ai_model_slice(&mut items, self.ai_model_sort_by, self.ai_model_sort_desc);
-        items
+        let mut cache = self.cleaner_query_cache.inner.borrow_mut();
+        #[cfg(test)]
+        {
+            cache.recompute_count = cache.recompute_count.saturating_add(1);
+        }
+        cache.ai_models_sorted = Some((key, indices));
+        out
     }
 
     /// Returns orphaned AI model blobs filtered by global search and sorted by
@@ -3623,41 +4221,89 @@ impl GuiState {
         let Some(inv) = &self.ai_models else {
             return Vec::new();
         };
-        let query = self.search_query.trim().to_ascii_lowercase();
-        let mut items: Vec<&AiModelEntry> = inv
-            .orphan_blobs
+        let sig = ai_models_slice_sig(
+            self.cleaner_data_version,
+            inv.orphan_bytes,
+            &inv.orphan_blobs,
+        );
+        let key: AiModelsFilterKey = (
+            sig,
+            self.search_query.clone(),
+            self.ai_model_sort_by,
+            self.ai_model_sort_desc,
+        );
+        {
+            let cache = self.cleaner_query_cache.inner.borrow();
+            if let Some((k, indices)) = &cache.ai_orphans_sorted
+                && *k == key
+            {
+                return indices
+                    .iter()
+                    .filter_map(|&idx| inv.orphan_blobs.get(idx))
+                    .collect();
+            }
+        }
+        let indices = compute_sorted_ai_model_indices(
+            &inv.orphan_blobs,
+            &self.search_query,
+            self.ai_model_sort_by,
+            self.ai_model_sort_desc,
+        );
+        let out: Vec<&AiModelEntry> = indices
             .iter()
-            .filter(|m| {
-                if query.is_empty() {
-                    return true;
-                }
-                let hay = format!(
-                    "{} {} {}",
-                    m.model_name,
-                    m.runtime.display_name(),
-                    m.path.display()
-                )
-                .to_ascii_lowercase();
-                hay.contains(&query)
-            })
+            .filter_map(|&idx| inv.orphan_blobs.get(idx))
             .collect();
-        sort_ai_model_slice(&mut items, self.ai_model_sort_by, self.ai_model_sort_desc);
-        items
+        let mut cache = self.cleaner_query_cache.inner.borrow_mut();
+        #[cfg(test)]
+        {
+            cache.recompute_count = cache.recompute_count.saturating_add(1);
+        }
+        cache.ai_orphans_sorted = Some((key, indices));
+        out
     }
 
-    /// Returns Coding Agent storage entries filtered by global search and sorted by
-    /// [`Self::agent_storage_sort_by`] and [`Self::agent_storage_sort_desc`].
+    /// Returns Coding Agent storage entries filtered by [`Self::agent_storage_age_filter`]
+    /// and global search, sorted by [`Self::agent_storage_sort_by`] and
+    /// [`Self::agent_storage_sort_desc`].
     pub fn sorted_agent_storage_entries(&self) -> Vec<&AgentStorageEntry> {
         let Some(report) = &self.agent_storage else {
             return Vec::new();
         };
+        let sig = agent_storage_sig(
+            self.cleaner_data_version,
+            report.total_bytes,
+            &report.entries,
+        );
+        let key: AgentStorageFilterKey = (
+            sig,
+            self.search_query.clone(),
+            self.agent_storage_age_filter,
+            self.agent_storage_sort_by,
+            self.agent_storage_sort_desc,
+        );
+        {
+            let cache = self.cleaner_query_cache.inner.borrow();
+            if let Some((k, indices)) = &cache.agent_storage_sorted
+                && *k == key
+            {
+                return indices
+                    .iter()
+                    .filter_map(|&idx| report.entries.get(idx))
+                    .collect();
+            }
+        }
         let query = self.search_query.trim().to_ascii_lowercase();
-        let mut items: Vec<&AgentStorageEntry> = report
+        let min_days = self.agent_storage_age_filter.min_days();
+        let mut indices: Vec<usize> = report
             .entries
             .iter()
-            .filter(|e| {
+            .enumerate()
+            .filter_map(|(idx, e)| {
+                if !min_days.is_none_or(|d| e.age_days >= d) {
+                    return None;
+                }
                 if query.is_empty() {
-                    return true;
+                    return Some(idx);
                 }
                 let hay = format!(
                     "{} {} {}",
@@ -3666,21 +4312,20 @@ impl GuiState {
                     e.safe_action_hint
                 )
                 .to_ascii_lowercase();
-                hay.contains(&query)
+                hay.contains(&query).then_some(idx)
             })
             .collect();
         let desc = self.agent_storage_sort_desc;
-        items.sort_by(|a, b| {
+        indices.sort_by(|&ia, &ib| {
+            let a = &report.entries[ia];
+            let b = &report.entries[ib];
             let primary = match self.agent_storage_sort_by {
                 AgentStorageSortBy::Size => {
                     let o = a.size_bytes.cmp(&b.size_bytes);
                     if desc { o.reverse() } else { o }
                 }
                 AgentStorageSortBy::Name => {
-                    let o = a
-                        .agent_name
-                        .to_ascii_lowercase()
-                        .cmp(&b.agent_name.to_ascii_lowercase())
+                    let o = cmp_ascii_case_insensitive(&a.agent_name, &b.agent_name)
                         .then_with(|| a.path.cmp(&b.path));
                     if desc { o.reverse() } else { o }
                 }
@@ -3691,14 +4336,20 @@ impl GuiState {
             };
             primary
                 .then_with(|| b.size_bytes.cmp(&a.size_bytes))
-                .then_with(|| {
-                    a.agent_name
-                        .to_ascii_lowercase()
-                        .cmp(&b.agent_name.to_ascii_lowercase())
-                })
+                .then_with(|| cmp_ascii_case_insensitive(&a.agent_name, &b.agent_name))
                 .then_with(|| a.id.cmp(&b.id))
         });
-        items
+        let out: Vec<&AgentStorageEntry> = indices
+            .iter()
+            .filter_map(|&idx| report.entries.get(idx))
+            .collect();
+        let mut cache = self.cleaner_query_cache.inner.borrow_mut();
+        #[cfg(test)]
+        {
+            cache.recompute_count = cache.recompute_count.saturating_add(1);
+        }
+        cache.agent_storage_sorted = Some((key, indices));
+        out
     }
 
     /// Returns Git worktree entries filtered by global search and sorted by
@@ -3707,13 +4358,36 @@ impl GuiState {
         let Some(report) = &self.git_hygiene else {
             return Vec::new();
         };
+        let sig = git_worktrees_sig(
+            self.cleaner_data_version,
+            report.total_orphaned_worktree_bytes,
+            &report.worktrees,
+        );
+        let key: GitHygieneFilterKey = (
+            sig,
+            self.search_query.clone(),
+            self.git_hygiene_sort_by,
+            self.git_hygiene_sort_desc,
+        );
+        {
+            let cache = self.cleaner_query_cache.inner.borrow();
+            if let Some((k, indices)) = &cache.git_worktrees_sorted
+                && *k == key
+            {
+                return indices
+                    .iter()
+                    .filter_map(|&idx| report.worktrees.get(idx))
+                    .collect();
+            }
+        }
         let query = self.search_query.trim().to_ascii_lowercase();
-        let mut items: Vec<&GitWorktreeInfo> = report
+        let mut indices: Vec<usize> = report
             .worktrees
             .iter()
-            .filter(|wt| {
+            .enumerate()
+            .filter_map(|(idx, wt)| {
                 if query.is_empty() {
-                    return true;
+                    return Some(idx);
                 }
                 let hay = format!(
                     "{} {} {}",
@@ -3722,21 +4396,20 @@ impl GuiState {
                     wt.branch.as_deref().unwrap_or("")
                 )
                 .to_ascii_lowercase();
-                hay.contains(&query)
+                hay.contains(&query).then_some(idx)
             })
             .collect();
         let desc = self.git_hygiene_sort_desc;
-        items.sort_by(|a, b| {
+        indices.sort_by(|&ia, &ib| {
+            let a = &report.worktrees[ia];
+            let b = &report.worktrees[ib];
             let primary = match self.git_hygiene_sort_by {
                 GitHygieneSortBy::Size => {
                     let o = a.size_bytes.cmp(&b.size_bytes);
                     if desc { o.reverse() } else { o }
                 }
                 GitHygieneSortBy::Name => {
-                    let o = a
-                        .worktree_name
-                        .to_ascii_lowercase()
-                        .cmp(&b.worktree_name.to_ascii_lowercase())
+                    let o = cmp_ascii_case_insensitive(&a.worktree_name, &b.worktree_name)
                         .then_with(|| a.worktree_path.cmp(&b.worktree_path));
                     if desc { o.reverse() } else { o }
                 }
@@ -3747,14 +4420,20 @@ impl GuiState {
             };
             primary
                 .then_with(|| b.size_bytes.cmp(&a.size_bytes))
-                .then_with(|| {
-                    a.worktree_name
-                        .to_ascii_lowercase()
-                        .cmp(&b.worktree_name.to_ascii_lowercase())
-                })
+                .then_with(|| cmp_ascii_case_insensitive(&a.worktree_name, &b.worktree_name))
                 .then_with(|| a.worktree_path.cmp(&b.worktree_path))
         });
-        items
+        let out: Vec<&GitWorktreeInfo> = indices
+            .iter()
+            .filter_map(|&idx| report.worktrees.get(idx))
+            .collect();
+        let mut cache = self.cleaner_query_cache.inner.borrow_mut();
+        #[cfg(test)]
+        {
+            cache.recompute_count = cache.recompute_count.saturating_add(1);
+        }
+        cache.git_worktrees_sorted = Some((key, indices));
+        out
     }
 
     /// Returns Git repository bloat entries filtered by global search and sorted by
@@ -3763,13 +4442,32 @@ impl GuiState {
         let Some(report) = &self.git_hygiene else {
             return Vec::new();
         };
+        let sig = git_repos_sig(self.cleaner_data_version, &report.repos);
+        let key: GitHygieneFilterKey = (
+            sig,
+            self.search_query.clone(),
+            self.git_hygiene_sort_by,
+            self.git_hygiene_sort_desc,
+        );
+        {
+            let cache = self.cleaner_query_cache.inner.borrow();
+            if let Some((k, indices)) = &cache.git_repos_sorted
+                && *k == key
+            {
+                return indices
+                    .iter()
+                    .filter_map(|&idx| report.repos.get(idx))
+                    .collect();
+            }
+        }
         let query = self.search_query.trim().to_ascii_lowercase();
-        let mut items: Vec<&GitRepoBloatInfo> = report
+        let mut indices: Vec<usize> = report
             .repos
             .iter()
-            .filter(|r| {
+            .enumerate()
+            .filter_map(|(idx, r)| {
                 if query.is_empty() {
-                    return true;
+                    return Some(idx);
                 }
                 let hay = format!(
                     "{} {}",
@@ -3777,22 +4475,20 @@ impl GuiState {
                     r.branch.as_deref().unwrap_or("")
                 )
                 .to_ascii_lowercase();
-                hay.contains(&query)
+                hay.contains(&query).then_some(idx)
             })
             .collect();
         let desc = self.git_hygiene_sort_desc;
-        items.sort_by(|a, b| {
+        indices.sort_by(|&ia, &ib| {
+            let a = &report.repos[ia];
+            let b = &report.repos[ib];
             let primary = match self.git_hygiene_sort_by {
                 GitHygieneSortBy::Size => {
                     let o = a.git_dir_bytes.cmp(&b.git_dir_bytes);
                     if desc { o.reverse() } else { o }
                 }
                 GitHygieneSortBy::Name => {
-                    let o = a
-                        .repo_root
-                        .to_string_lossy()
-                        .to_ascii_lowercase()
-                        .cmp(&b.repo_root.to_string_lossy().to_ascii_lowercase());
+                    let o = cmp_path_ascii_case_insensitive(&a.repo_root, &b.repo_root);
                     if desc { o.reverse() } else { o }
                 }
                 GitHygieneSortBy::Status => {
@@ -3804,7 +4500,17 @@ impl GuiState {
                 .then_with(|| b.git_dir_bytes.cmp(&a.git_dir_bytes))
                 .then_with(|| a.repo_root.cmp(&b.repo_root))
         });
-        items
+        let out: Vec<&GitRepoBloatInfo> = indices
+            .iter()
+            .filter_map(|&idx| report.repos.get(idx))
+            .collect();
+        let mut cache = self.cleaner_query_cache.inner.borrow_mut();
+        #[cfg(test)]
+        {
+            cache.recompute_count = cache.recompute_count.saturating_add(1);
+        }
+        cache.git_repos_sorted = Some((key, indices));
+        out
     }
 
     /// Converts safe-to-clean OS activity trace entries into [`CleanItem`]s.
@@ -3875,39 +4581,55 @@ fn dev_item_project_group(item: &CleanItem, lang: Language) -> (String, String, 
     )
 }
 
-fn sort_ai_model_slice(items: &mut [&AiModelEntry], sort_by: AiModelSortBy, desc: bool) {
-    items.sort_by(|a, b| {
+fn compute_sorted_ai_model_indices(
+    models: &[AiModelEntry],
+    search_query: &str,
+    sort_by: AiModelSortBy,
+    desc: bool,
+) -> Vec<usize> {
+    let query = search_query.trim().to_ascii_lowercase();
+    let mut indices: Vec<usize> = models
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, m)| {
+            if query.is_empty() {
+                return Some(idx);
+            }
+            let hay = format!(
+                "{} {} {}",
+                m.model_name,
+                m.runtime.display_name(),
+                m.path.display()
+            )
+            .to_ascii_lowercase();
+            hay.contains(&query).then_some(idx)
+        })
+        .collect();
+    indices.sort_by(|&ia, &ib| {
+        let a = &models[ia];
+        let b = &models[ib];
         let primary = match sort_by {
             AiModelSortBy::Size => {
                 let o = a.size_bytes.cmp(&b.size_bytes);
                 if desc { o.reverse() } else { o }
             }
             AiModelSortBy::Name => {
-                let o = a
-                    .model_name
-                    .to_ascii_lowercase()
-                    .cmp(&b.model_name.to_ascii_lowercase())
+                let o = cmp_ascii_case_insensitive(&a.model_name, &b.model_name)
                     .then_with(|| a.path.cmp(&b.path));
                 if desc { o.reverse() } else { o }
             }
             AiModelSortBy::Runtime => {
-                let o = a
-                    .runtime
-                    .display_name()
-                    .to_ascii_lowercase()
-                    .cmp(&b.runtime.display_name().to_ascii_lowercase());
+                let o =
+                    cmp_ascii_case_insensitive(a.runtime.display_name(), b.runtime.display_name());
                 if desc { o.reverse() } else { o }
             }
         };
         primary
             .then_with(|| b.size_bytes.cmp(&a.size_bytes))
-            .then_with(|| {
-                a.model_name
-                    .to_ascii_lowercase()
-                    .cmp(&b.model_name.to_ascii_lowercase())
-            })
+            .then_with(|| cmp_ascii_case_insensitive(&a.model_name, &b.model_name))
             .then_with(|| a.id.cmp(&b.id))
     });
+    indices
 }
 
 fn are_all_selectable_selected(items: &[&CleanItem], selected_ids: &BTreeSet<String>) -> bool {
@@ -5603,5 +6325,394 @@ mod tests {
             .find(|e| e.message.contains("locked.db"))
             .expect("locked skip log");
         assert_eq!(locked_log.level, broomie_core::DiagnosticLevel::Warn);
+    }
+
+    #[test]
+    fn cleaner_and_dev_query_caches_hit_and_invalidate_on_all_mutations() {
+        use broomie_core::cleaners::{
+            AgentStorageKind, AgentStorageReport, AiModelInventory, AiModelRuntime,
+            GitHygieneReport,
+        };
+        use broomie_core::{CoreBackend, MockCoreBackend};
+
+        let backend = MockCoreBackend::new();
+        let mut state = GuiState::new(backend.profile(), backend.config());
+
+        let mk_item = |id: &str, cleaner_id: &str, label: &str, path: &str, cat, size| CleanItem {
+            id: id.to_string(),
+            cleaner_id: cleaner_id.to_string(),
+            label: label.to_string(),
+            category: cat,
+            path: PathBuf::from(path),
+            allowed_root: None,
+            size_bytes: size,
+            file_count: 1,
+            risk: RiskLevel::Safe,
+            method: CleanMethod::FileDelete,
+            selected_by_default: false,
+            requires_elevation: None,
+            active_pids: Vec::new(),
+            activity: None,
+            guard_process_names: Vec::new(),
+            guard_app_label: None,
+            notes: None,
+        };
+
+        state.apply_event(broomie_core::CoreEvent::ScanCompleted(ScanSummary {
+            profile: ScanProfile::Dev,
+            items: vec![
+                mk_item(
+                    "dev:b",
+                    "dev.cargo",
+                    "Beta target",
+                    "/work/beta/target",
+                    CleanerCategory::DevGlobal,
+                    100,
+                ),
+                mk_item(
+                    "dev:a",
+                    "dev.npm",
+                    "alpha cache",
+                    "/work/alpha/.npm",
+                    CleanerCategory::DevGlobal,
+                    300,
+                ),
+                mk_item(
+                    "docker:1",
+                    "dev.docker",
+                    "Docker build cache",
+                    "/var/lib/docker/buildkit",
+                    CleanerCategory::DevGlobal,
+                    500,
+                ),
+                mk_item(
+                    "cloud:1",
+                    "system.cloud_dehydrate",
+                    "OneDrive Cache",
+                    "/Users/u/Library/CloudStorage/OneDrive/doc.zip",
+                    CleanerCategory::App,
+                    400,
+                ),
+            ],
+            total_bytes: 1300,
+            selected_bytes: 0,
+            duration_ms: 10,
+        }));
+
+        // 1. Dev caches: warm hit + slice-reusing helpers + case-insensitive Name sort.
+        state.dev_sort_by = DevSortBy::Name;
+        state.dev_sort_desc = false;
+        let first = state.filtered_dev_cache_items();
+        let ids_first: Vec<&str> = first.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids_first, vec!["dev:a", "dev:b"]);
+        let recomputes_after_warm = state.cleaner_query_cache.recompute_count();
+        let second = state.filtered_dev_cache_items();
+        assert_eq!(second.len(), 2);
+        assert_eq!(
+            state.cleaner_query_cache.recompute_count(),
+            recomputes_after_warm,
+            "repeated filtered_dev_cache_items call must hit cache"
+        );
+
+        let groups_direct = state.grouped_dev_cache_items();
+        let groups_from = state.grouped_dev_cache_items_from(&second);
+        assert_eq!(groups_direct.len(), groups_from.len());
+        assert_eq!(
+            state.visual_dev_cache_items().len(),
+            state.visual_dev_cache_items_from(&groups_from).len()
+        );
+        assert_eq!(
+            state.are_all_filtered_dev_cache_items_selected(),
+            state.are_all_dev_cache_items_selected(&second)
+        );
+        assert_eq!(
+            state.dev_cache_selection_stats(),
+            state.dev_cache_selection_stats_from(&second)
+        );
+
+        // Mutating sort direction invalidates cache immediately.
+        state.dev_sort_desc = true;
+        let reversed = state.filtered_dev_cache_items();
+        assert_eq!(reversed[0].id, "dev:b");
+        assert!(state.cleaner_query_cache.recompute_count() > recomputes_after_warm);
+
+        // 2. Docker & Cloud caches hit on repeat and invalidate on filter/query change.
+        let docker1 = state.filtered_docker_clean_items();
+        assert_eq!(docker1.len(), 1);
+        let c_before = state.cleaner_query_cache.recompute_count();
+        assert_eq!(state.filtered_docker_clean_items().len(), 1);
+        assert_eq!(state.cleaner_query_cache.recompute_count(), c_before);
+
+        assert_eq!(state.cloud_clean_items_len(), 1);
+        let cloud1 = state.filtered_cloud_clean_items();
+        assert_eq!(cloud1.len(), 1);
+        let c_cloud = state.cleaner_query_cache.recompute_count();
+        assert_eq!(state.filtered_cloud_clean_items().len(), 1);
+        assert_eq!(state.cloud_clean_items_len(), 1);
+        assert_eq!(state.cleaner_query_cache.recompute_count(), c_cloud);
+
+        // 3. Browser domains cache invalidates when config.whitelist_domains changes OR when
+        //    in-place `is_allowlisted` sync runs on a middle entry via ConfigReady!
+        let mk_dom = |domain: &str, is_allowlisted: bool| DomainStorageEntry {
+            domain: domain.to_string(),
+            browsers: vec!["Chrome".to_string()],
+            cookie_count: 2,
+            history_count: 1,
+            local_storage_bytes: 0,
+            indexed_db_bytes: 0,
+            service_worker_bytes: 0,
+            total_bytes: 100,
+            is_allowlisted,
+            is_suggested_login: false,
+        };
+        state.browser_domains = vec![
+            mk_dom("first.example", false),
+            mk_dom("middle.example", true),
+            mk_dom("last.example", false),
+        ];
+        state.domain_filter_mode = DomainFilterMode::Protected;
+        assert_eq!(state.filtered_browser_domains().len(), 1);
+        let c_dom = state.cleaner_query_cache.recompute_count();
+        assert_eq!(state.filtered_browser_domains().len(), 1);
+        assert_eq!(state.cleaner_query_cache.recompute_count(), c_dom);
+
+        // Syncing ConfigUpdated with empty whitelist_domains flips middle.example.is_allowlisted
+        // in place -> must bump cleaner_data_version and invalidate the cached domain list.
+        let cfg_empty = state.config.clone();
+        state.apply_event(broomie_core::CoreEvent::ConfigUpdated(cfg_empty));
+        assert!(
+            state.filtered_browser_domains().is_empty(),
+            "ConfigUpdated in-place browser_domains sync must invalidate domain cache"
+        );
+
+        state
+            .config
+            .whitelist_domains
+            .push("first.example".to_string());
+        assert_eq!(
+            state.filtered_browser_domains().len(),
+            1,
+            "whitelist_domains mutation must invalidate browser domain cache"
+        );
+
+        // 4. AI models, agent storage, and git hygiene caches hit & invalidate on sort/search.
+        state.ai_models = Some(AiModelInventory {
+            models: vec![
+                AiModelEntry {
+                    id: "m1".to_string(),
+                    runtime: AiModelRuntime::Ollama,
+                    model_name: "zeta".to_string(),
+                    quant: None,
+                    path: PathBuf::from("/tmp/m1"),
+                    size_bytes: 100,
+                    last_used: None,
+                    blob_paths: Vec::new(),
+                    sha256: None,
+                    is_orphan: false,
+                },
+                AiModelEntry {
+                    id: "m2".to_string(),
+                    runtime: AiModelRuntime::Ollama,
+                    model_name: "Alpha".to_string(),
+                    quant: None,
+                    path: PathBuf::from("/tmp/m2"),
+                    size_bytes: 200,
+                    last_used: None,
+                    blob_paths: Vec::new(),
+                    sha256: None,
+                    is_orphan: false,
+                },
+            ],
+            orphan_blobs: Vec::new(),
+            duplicate_clusters: Vec::new(),
+            total_bytes: 300,
+            orphan_bytes: 0,
+            duplicate_reclaimable_bytes: 0,
+        });
+        state.ai_model_sort_by = AiModelSortBy::Name;
+        state.ai_model_sort_desc = false;
+        assert_eq!(state.sorted_ai_models()[0].id, "m2");
+        let c_ai = state.cleaner_query_cache.recompute_count();
+        assert_eq!(state.sorted_ai_models()[0].id, "m2");
+        assert_eq!(state.cleaner_query_cache.recompute_count(), c_ai);
+
+        state.agent_storage = Some(AgentStorageReport {
+            entries: vec![AgentStorageEntry {
+                id: "ag1".to_string(),
+                agent_name: "Claude".to_string(),
+                kind: AgentStorageKind::ClaudeTranscripts,
+                path: PathBuf::from("/tmp/claude"),
+                size_bytes: 512,
+                item_count: 10,
+                age_days: 5,
+                can_vacuum: false,
+                is_selected_by_default: false,
+                safe_action_hint: "clean".to_string(),
+                active_pids: Vec::new(),
+                guard_process_names: Vec::new(),
+            }],
+            total_bytes: 512,
+            advisories: Vec::new(),
+        });
+        assert_eq!(state.sorted_agent_storage_entries().len(), 1);
+        let c_ag = state.cleaner_query_cache.recompute_count();
+        assert_eq!(state.sorted_agent_storage_entries().len(), 1);
+        assert_eq!(state.cleaner_query_cache.recompute_count(), c_ag);
+
+        state.git_hygiene = Some(GitHygieneReport {
+            repos: vec![GitRepoBloatInfo {
+                repo_root: PathBuf::from("/work/repo-a"),
+                git_dir_bytes: 1024,
+                objects_bytes: 512,
+                lfs_bytes: 0,
+                loose_objects_estimate: 0,
+                is_dirty: false,
+                untracked_count: 0,
+                stash_count: 0,
+                branch: Some("main".to_string()),
+                recommendations: Vec::new(),
+                ..Default::default()
+            }],
+            worktrees: Vec::new(),
+            total_bloated_git_bytes: 1024,
+            total_orphaned_worktree_bytes: 0,
+        });
+        assert_eq!(state.sorted_git_repos().len(), 1);
+        let c_git = state.cleaner_query_cache.recompute_count();
+        assert_eq!(state.sorted_git_repos().len(), 1);
+        assert_eq!(state.cleaner_query_cache.recompute_count(), c_git);
+        state.search_query = "nonexistent".to_string();
+        assert!(state.sorted_git_repos().is_empty());
+    }
+
+    #[test]
+    fn cleaner_explainer_cache_keys_on_language_and_live_preview() {
+        use broomie_core::{CoreBackend, MockCoreBackend};
+
+        let backend = MockCoreBackend::new();
+        let mut state = GuiState::new(backend.profile(), backend.config());
+        state.config.lang = Language::En;
+        state.settings_dirty = false;
+
+        let en_first = state.cleaner_explainer_summary("dev.cargo", "Cargo Target");
+        assert!(!en_first.is_empty());
+        assert_eq!(state.cleaner_explainer_cache.miss_count(), 1);
+
+        // Repeat lookup with same (cleaner_id, lang) hits cache with zero recomputation.
+        let en_second = state.cleaner_explainer_summary("dev.cargo", "Cargo Target");
+        assert_eq!(en_first, en_second);
+        assert_eq!(state.cleaner_explainer_cache.miss_count(), 1);
+
+        // Switching config.lang to Vietnamese misses and caches separately under Language::Vi.
+        state.config.lang = Language::Vi;
+        let vi_first = state.cleaner_explainer_summary("dev.cargo", "Cargo Target");
+        assert!(!vi_first.is_empty());
+        assert_eq!(state.cleaner_explainer_cache.miss_count(), 2);
+        let vi_second = state.cleaner_explainer_summary("dev.cargo", "Cargo Target");
+        assert_eq!(vi_first, vi_second);
+        assert_eq!(state.cleaner_explainer_cache.miss_count(), 2);
+
+        // Live preview via settings_dirty + settings_draft.lang hits the English bucket again.
+        state.settings_dirty = true;
+        state.settings_draft.lang = Language::En;
+        let preview_en = state.cleaner_explainer_summary("dev.cargo", "Cargo Target");
+        assert_eq!(preview_en, en_first);
+        assert_eq!(state.cleaner_explainer_cache.miss_count(), 2);
+    }
+
+    #[test]
+    fn agent_storage_age_filter_cache_invalidation_and_select_all_scoping() {
+        use broomie_core::cleaners::{AgentStorageEntry, AgentStorageKind, AgentStorageReport};
+        use broomie_core::{CoreBackend, MockCoreBackend};
+
+        let backend = MockCoreBackend::new();
+        let mut state = GuiState::new(backend.profile(), backend.config());
+        state.agent_storage = Some(AgentStorageReport {
+            entries: vec![
+                AgentStorageEntry {
+                    id: "ag:5d".to_string(),
+                    agent_name: "Codex".to_string(),
+                    kind: AgentStorageKind::CodexLogs,
+                    path: PathBuf::from("/tmp/codex-5d"),
+                    size_bytes: 100,
+                    item_count: 1,
+                    age_days: 5,
+                    safe_action_hint: "Trash".to_string(),
+                    can_vacuum: false,
+                    is_selected_by_default: true,
+                    active_pids: Vec::new(),
+                    guard_process_names: Vec::new(),
+                },
+                AgentStorageEntry {
+                    id: "ag:15d".to_string(),
+                    agent_name: "Cline".to_string(),
+                    kind: AgentStorageKind::ClineCheckpoints,
+                    path: PathBuf::from("/tmp/cline-15d"),
+                    size_bytes: 200,
+                    item_count: 2,
+                    age_days: 15,
+                    safe_action_hint: "Trash".to_string(),
+                    can_vacuum: false,
+                    is_selected_by_default: false,
+                    active_pids: Vec::new(),
+                    guard_process_names: Vec::new(),
+                },
+                AgentStorageEntry {
+                    id: "ag:45d".to_string(),
+                    agent_name: "Claude".to_string(),
+                    kind: AgentStorageKind::ClaudeFileHistory,
+                    path: PathBuf::from("/tmp/claude-45d"),
+                    size_bytes: 400,
+                    item_count: 3,
+                    age_days: 45,
+                    safe_action_hint: "Trash".to_string(),
+                    can_vacuum: false,
+                    is_selected_by_default: true,
+                    active_pids: Vec::new(),
+                    guard_process_names: Vec::new(),
+                },
+            ],
+            total_bytes: 700,
+            advisories: Vec::new(),
+        });
+
+        assert_eq!(state.sorted_agent_storage_entries().len(), 3);
+        let c0 = state.cleaner_query_cache.recompute_count();
+        assert_eq!(state.sorted_agent_storage_entries().len(), 3);
+        assert_eq!(
+            state.cleaner_query_cache.recompute_count(),
+            c0,
+            "repeat call with unchanged age filter must hit CleanerQueryCache"
+        );
+
+        state.agent_storage_age_filter = AgentStorageAgeFilter::Custom(15);
+        let filtered_15 = state.sorted_agent_storage_entries();
+        assert_eq!(filtered_15.len(), 2);
+        assert_eq!(
+            state.cleaner_query_cache.recompute_count(),
+            c0 + 1,
+            "changing agent_storage_age_filter must invalidate AgentStorageFilterKey"
+        );
+        assert!(filtered_15.iter().all(|e| e.age_days >= 15));
+
+        state.agent_storage_age_filter = AgentStorageAgeFilter::Days30;
+        let filtered_30 = state.sorted_agent_storage_entries();
+        assert_eq!(filtered_30.len(), 1);
+        assert_eq!(filtered_30[0].id, "ag:45d");
+
+        // Pre-select ag:5d (outside >30d filter), then toggle_select_all_agent_storage
+        // only selects/deselects ag:45d within the active filter.
+        state.selected_agent_storage_ids.insert("ag:5d".to_string());
+        assert!(!state.are_all_agent_storage_selected());
+        state.toggle_select_all_agent_storage();
+        assert!(state.are_all_agent_storage_selected());
+        assert!(state.selected_agent_storage_ids.contains("ag:45d"));
+        assert!(!state.selected_agent_storage_ids.contains("ag:15d"));
+        assert!(state.selected_agent_storage_ids.contains("ag:5d"));
+
+        state.toggle_select_all_agent_storage();
+        assert!(!state.are_all_agent_storage_selected());
+        assert!(!state.selected_agent_storage_ids.contains("ag:45d"));
+        assert!(state.selected_agent_storage_ids.contains("ag:5d"));
     }
 }

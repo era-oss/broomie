@@ -521,7 +521,7 @@ pub(super) fn render_tree_master(
         return;
     }
 
-    let Some(node) = state.current_disk_node() else {
+    if state.current_disk_node().is_none() {
         state.list_body_area = Rect::default();
         state.disk_tree_table_state.select(None);
         let msg_area = if show_compact_insights && inner.height >= 2 {
@@ -541,22 +541,9 @@ pub(super) fn render_tree_master(
             msg_area,
         );
         return;
-    };
+    }
 
-    let node_path_disp = node.path.display().to_string();
-    let basis_total = basis.node_bytes(node).max(1);
-    let node_size = basis.node_bytes(node);
-    let node_files = node.file_count;
-    let total_children = state.disk_tree_total_count();
-    let has_parent = !state.disk_breadcrumb.is_empty();
-
-    let filter_trimmed = state.search_input.value().trim().is_empty();
-    let fast_sorted = filter_trimmed && disk_children_sorted_desc(&node.children, basis);
-    let children_len = if fast_sorted {
-        node.children.len()
-    } else {
-        state.filtered_disk_children().len()
-    };
+    let view_mode = state.disk_view_mode;
     let perm_denied_count = state
         .disk_scan_extras
         .as_ref()
@@ -577,14 +564,29 @@ pub(super) fn render_tree_master(
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Min(1)])
             .split(body_area);
-        let matched = children_len;
+        let (matched, total_items) = if view_mode == SpaceLensViewMode::FlatFiles {
+            let (files, indices) = state.cached_filtered_flat_file_indices();
+            (indices.len(), files.len())
+        } else if let Some(node) = state.current_disk_node() {
+            let total_children = node.children.len();
+            let fast_sorted = state.search_input.value().trim().is_empty()
+                && disk_children_sorted_desc(&node.children, basis);
+            let matched = if fast_sorted {
+                total_children
+            } else {
+                state.filtered_disk_children().len()
+            };
+            (matched, total_children)
+        } else {
+            (0, 0)
+        };
         render_inline_search_bar(
             frame,
             chunks[0],
             state.search_input.value(),
             state.search_active,
             matched,
-            total_children,
+            total_items,
             state.icon_set,
             state.language,
             &palette,
@@ -650,15 +652,31 @@ pub(super) fn render_tree_master(
         body_area = chunks[1];
     }
 
-    if state.disk_view_mode == SpaceLensViewMode::FlatFiles {
+    if view_mode == SpaceLensViewMode::FlatFiles {
         render_flat_files_table(frame, body_area, state, &palette);
         return;
     }
 
-    if state.disk_view_mode == SpaceLensViewMode::MillerColumns {
+    if view_mode == SpaceLensViewMode::MillerColumns {
         render_miller_columns(frame, body_area, state, &palette);
         return;
     }
+
+    let Some(node) = state.current_disk_node() else {
+        return;
+    };
+    let node_path_disp = node.path.display().to_string();
+    let basis_total = basis.node_bytes(node).max(1);
+    let node_size = basis.node_bytes(node);
+    let node_files = node.file_count;
+    let has_parent = !state.disk_breadcrumb.is_empty();
+    let filter_trimmed = state.search_input.value().trim().is_empty();
+    let fast_sorted = filter_trimmed && disk_children_sorted_desc(&node.children, basis);
+    let children_len = if fast_sorted {
+        node.children.len()
+    } else {
+        state.filtered_disk_children().len()
+    };
 
     if state.disk_bar_mode {
         if body_area.height >= 3 {
@@ -976,8 +994,8 @@ pub(super) fn render_flat_files_table(
     state: &mut AppState,
     palette: &ThemePalette,
 ) {
-    let files = state.filtered_flat_files();
-    if files.is_empty() {
+    let (files, indices) = state.cached_filtered_flat_file_indices();
+    if indices.is_empty() {
         state.list_body_area = Rect::default();
         state.disk_flat_table_state.select(None);
         frame.render_widget(
@@ -996,7 +1014,7 @@ pub(super) fn render_flat_files_table(
         body_area.height.saturating_sub(1),
     );
     state.list_body_area = list_body_rect;
-    let row_count = files.len();
+    let row_count = indices.len();
     let selected_idx = state.disk_selected.min(row_count - 1);
     let (start, end) = compute_viewport_window(
         Some(selected_idx),
@@ -1006,9 +1024,10 @@ pub(super) fn render_flat_files_table(
     );
     let power_mode = state.is_power_mode();
     let g = glyphs(state.icon_set);
-    let table_rows: Vec<Row<'_>> = files[start..end]
+    let table_rows: Vec<Row<'_>> = indices[start..end]
         .iter()
-        .map(|entry| {
+        .map(|&idx| {
+            let entry = &files[idx];
             let mut spans = vec![Span::raw(format!("{} {} ", g.file, entry.name))];
             let prov_flags = state
                 .disk_scan_extras
@@ -1393,8 +1412,11 @@ pub(super) fn render_tree_inspector(
     let mut lines: Vec<Line<'static>> = Vec::new();
     let basis = state.disk_size_basis;
     if state.disk_view_mode == SpaceLensViewMode::FlatFiles {
-        let files = state.filtered_flat_files();
-        if let Some(entry) = files.get(state.disk_selected.min(files.len().saturating_sub(1))) {
+        let (files, indices) = state.cached_filtered_flat_file_indices();
+        if let Some(&file_idx) =
+            indices.get(state.disk_selected.min(indices.len().saturating_sub(1)))
+        {
+            let entry = &files[file_idx];
             let is_cloud = state
                 .disk_scan_extras
                 .as_ref()
@@ -1455,7 +1477,7 @@ pub(super) fn render_tree_inspector(
                 ]),
             ]);
         }
-        let exts = state.disk_extension_breakdown();
+        let exts = state.cached_disk_extension_breakdown();
         if !exts.is_empty() {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
@@ -1474,8 +1496,9 @@ pub(super) fn render_tree_inspector(
                 )));
             }
         }
-        let (age, mime) = state.disk_age_and_mime();
-        append_age_matrix_lines(&mut lines, &age, state.language, &palette);
+        let age_mime = state.cached_disk_age_and_mime();
+        let (age, mime) = (&age_mime.0, &age_mime.1);
+        append_age_matrix_lines(&mut lines, age, state.language, &palette);
         if !mime.is_empty() {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
@@ -1752,8 +1775,9 @@ pub(super) fn render_tree_inspector(
     append_cloud_storage_lines(&mut lines, state, &palette);
     append_collector_basket_lines(&mut lines, state, &palette);
     if state.is_power_mode() {
-        let (age, mime) = state.disk_age_and_mime();
-        append_age_matrix_lines(&mut lines, &age, state.language, &palette);
+        let age_mime = state.cached_disk_age_and_mime();
+        let (age, mime) = (&age_mime.0, &age_mime.1);
+        append_age_matrix_lines(&mut lines, age, state.language, &palette);
         if !mime.is_empty() {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(

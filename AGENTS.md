@@ -50,6 +50,17 @@ not evidence.
   backslashes break string escaping); always use `serde_json::json!` or `serde_json::to_string`,
   and include Windows-style (`C:\...`) path cases in parser tests.
 
+## GUI layout & visual audit rules
+
+- In narrow panes (`960×620`) and across wider OS font metrics (macOS SF Pro/SF Mono, Windows Segoe
+  UI), dynamically joined or multi-metric `text(...)` nodes must either wrap inside bounded width
+  (`.wrap().w_full().min_w(0.0)`) or explicitly truncate (`.truncate().shrink().min_w(0.0)`), and
+  pill/button bars must wrap cleanly (`.flex_wrap().shrink().min_w(0.0)`). Verify layout changes in
+  `visual_layout_audit` at `ui_font_scale = 1.15` (`EN` and `VI`).
+- Shard combinatorial GUI layout/matrix tests into focused, parallel-safe test functions so each
+  individual test finishes well under `30s` (never stack dozens of scenes into one monolithic test
+  that risks hitting the `ci` nextest per-test timeout).
+
 ## Editing these gates
 
 Change the gate in `scripts/audit/*.sh` (local and CI run that file) or in `mise.toml` tasks, never

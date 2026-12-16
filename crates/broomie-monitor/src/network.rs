@@ -1,7 +1,7 @@
 //! Read-only per-process network connection and socket attribution telemetry.
 
-use std::collections::{BTreeSet, HashMap};
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use std::time::Duration;
 use std::time::Instant;
@@ -182,7 +182,7 @@ fn sort_summaries(summaries: &mut [ProcessSocketSummary]) {
     });
 }
 
-fn decode_proc_ip_port(field: &str, is_ipv6: bool) -> Option<(String, u16)> {
+fn decode_proc_ip_port_addr(field: &str, is_ipv6: bool) -> Option<(IpAddr, u16)> {
     let (addr_hex, port_hex) = field.rsplit_once(':')?;
     let port = u16::from_str_radix(port_hex, 16).ok()?;
 
@@ -192,7 +192,7 @@ fn decode_proc_ip_port(field: &str, is_ipv6: bool) -> Option<(String, u16)> {
         }
         let word = u32::from_str_radix(addr_hex, 16).ok()?;
         let ip = Ipv4Addr::from(word.to_ne_bytes());
-        return Some((ip.to_string(), port));
+        return Some((IpAddr::V4(ip), port));
     }
 
     if addr_hex.len() != 32 {
@@ -211,7 +211,11 @@ fn decode_proc_ip_port(field: &str, is_ipv6: bool) -> Option<(String, u16)> {
         bytes[offset..offset + 4].copy_from_slice(&ne);
     }
     let ip = Ipv6Addr::from(bytes);
-    Some((ip.to_string(), port))
+    Some((IpAddr::V6(ip), port))
+}
+
+fn decode_proc_ip_port(field: &str, is_ipv6: bool) -> Option<(String, u16)> {
+    decode_proc_ip_port_addr(field, is_ipv6).map(|(ip, port)| (ip.to_string(), port))
 }
 
 /// Decodes Linux `/proc/net/{tcp,tcp6,udp,udp6}` table text into [`ProcSocketEntry`] rows.
@@ -500,6 +504,58 @@ pub fn parse_windows_netstat_ano(raw: &str) -> Vec<ProcessSocketSummary> {
     summaries
 }
 
+/// Samples live per-process network connections/sockets ONLY for `target_pids`,
+/// reusing the caller-provided `processes` list without re-listing OS processes or truncating.
+///
+/// Strictly read-only and degrades gracefully on `EPERM` or unsupported environments.
+pub fn sample_process_network_for_pids(
+    processes: &[ProcessInfo],
+    target_pids: &[u32],
+) -> Vec<ProcessSocketSummary> {
+    if target_pids.is_empty() || processes.is_empty() {
+        return Vec::new();
+    }
+
+    let targets: HashSet<u32> = target_pids.iter().copied().collect();
+    let mut pid_to_name: HashMap<u32, String> = HashMap::with_capacity(targets.len());
+    for proc_info in processes {
+        if targets.contains(&proc_info.pid) {
+            pid_to_name.insert(proc_info.pid, proc_info.name.clone());
+        }
+    }
+    for &pid in &targets {
+        pid_to_name
+            .entry(pid)
+            .or_insert_with(|| format!("pid-{pid}"));
+    }
+
+    sample_sockets_for_pid_map(&pid_to_name)
+}
+
+fn sample_sockets_for_pid_map(pid_to_name: &HashMap<u32, String>) -> Vec<ProcessSocketSummary> {
+    if pid_to_name.is_empty() {
+        return Vec::new();
+    }
+
+    #[cfg(target_os = "linux")]
+    let mut summaries = sample_linux_sockets(pid_to_name);
+
+    #[cfg(target_os = "macos")]
+    let mut summaries = sample_macos_sockets(pid_to_name);
+
+    #[cfg(target_os = "windows")]
+    let mut summaries = sample_windows_sockets(pid_to_name);
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    let mut summaries: Vec<ProcessSocketSummary> = {
+        let _ = pid_to_name;
+        Vec::new()
+    };
+
+    sort_summaries(&mut summaries);
+    summaries
+}
+
 /// Samples live per-process network connections/sockets using a caller-provided process list
 /// and returns the top `top` processes ranked by `tcp_established + tcp_listen + udp_sockets`
 /// descending.
@@ -518,26 +574,7 @@ pub fn sample_process_network_connections_with_processes(
         .iter()
         .map(|proc_info| (proc_info.pid, proc_info.name.clone()))
         .collect();
-    if pid_to_name.is_empty() {
-        return Vec::new();
-    }
-
-    #[cfg(target_os = "linux")]
-    let mut summaries = sample_linux_sockets(&pid_to_name);
-
-    #[cfg(target_os = "macos")]
-    let mut summaries = sample_macos_sockets(&pid_to_name);
-
-    #[cfg(target_os = "windows")]
-    let mut summaries = sample_windows_sockets(&pid_to_name);
-
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    let mut summaries: Vec<ProcessSocketSummary> = {
-        let _ = pid_to_name;
-        Vec::new()
-    };
-
-    sort_summaries(&mut summaries);
+    let mut summaries = sample_sockets_for_pid_map(&pid_to_name);
     summaries.truncate(top);
     summaries
 }
@@ -1078,39 +1115,80 @@ fn sample_linux_socket_rows(pid_to_name: &HashMap<u32, String>) -> Vec<SocketCon
     out
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn resolve_native_or_fallback_socket_rows<F>(
+    native: Option<Vec<SocketConnectionRow>>,
+    fallback: F,
+) -> Vec<SocketConnectionRow>
+where
+    F: FnOnce() -> Vec<SocketConnectionRow>,
+{
+    match native {
+        Some(rows) => rows,
+        None => fallback(),
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn sample_macos_socket_rows(pid_to_name: &HashMap<u32, String>) -> Vec<SocketConnectionRow> {
-    let libproc_rows = collect_macos_libproc_socket_rows(pid_to_name);
-    if !libproc_rows.is_empty() {
-        return libproc_rows;
+    resolve_native_or_fallback_socket_rows(
+        collect_macos_libproc_socket_rows_checked(pid_to_name),
+        || {
+            let Some(raw) = run_command_bounded(
+                "lsof",
+                &["-nP", "-iTCP", "-iUDP", "-F", "pcnPT"],
+                NETWORK_CMD_TIMEOUT,
+                MAX_NET_CMD_BYTES,
+            ) else {
+                return Vec::new();
+            };
+            parse_lsof_socket_rows(&raw, pid_to_name)
+        },
+    )
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn combine_windows_native_tables<T, U>(
+    tcp4: Option<Vec<T>>,
+    tcp6: Option<Vec<T>>,
+    udp4: Option<Vec<U>>,
+    udp6: Option<Vec<U>>,
+) -> Option<(Vec<T>, Vec<U>)> {
+    if tcp4.is_none() && tcp6.is_none() && udp4.is_none() && udp6.is_none() {
+        return None;
     }
-    let Some(raw) = run_command_bounded(
-        "lsof",
-        &["-nP", "-iTCP", "-iUDP", "-F", "pcnPT"],
-        NETWORK_CMD_TIMEOUT,
-        MAX_NET_CMD_BYTES,
-    ) else {
-        return Vec::new();
-    };
-    parse_lsof_socket_rows(&raw, pid_to_name)
+    let mut tcp_rows = tcp4.unwrap_or_default();
+    if let Some(v6) = tcp6 {
+        tcp_rows.extend(v6);
+    }
+    let mut udp_rows = udp4.unwrap_or_default();
+    if let Some(v6) = udp6 {
+        udp_rows.extend(v6);
+    }
+    Some((tcp_rows, udp_rows))
 }
 
 #[cfg(target_os = "windows")]
 fn sample_windows_socket_rows(pid_to_name: &HashMap<u32, String>) -> Vec<SocketConnectionRow> {
-    let mut tcp_rows = query_windows_extended_tcp_table(false).unwrap_or_default();
-    if let Some(v6) = query_windows_extended_tcp_table(true) {
-        tcp_rows.extend(v6);
-    }
-    let mut udp_rows = query_windows_extended_udp_table(false).unwrap_or_default();
-    if let Some(v6) = query_windows_extended_udp_table(true) {
-        udp_rows.extend(v6);
-    }
-    if !tcp_rows.is_empty() || !udp_rows.is_empty() {
-        return summarize_windows_socket_connections(&tcp_rows, &udp_rows, pid_to_name);
-    }
-    run_command_bounded("netstat", &["-ano"], NETWORK_CMD_TIMEOUT, MAX_NET_CMD_BYTES)
-        .map(|out| parse_windows_netstat_ano_rows(&out, pid_to_name))
-        .unwrap_or_default()
+    let native = combine_windows_native_tables(
+        query_windows_extended_tcp_table(false),
+        query_windows_extended_tcp_table(true),
+        query_windows_extended_udp_table(false),
+        query_windows_extended_udp_table(true),
+    )
+    .map(|(tcp_rows, udp_rows)| {
+        if tcp_rows.is_empty() && udp_rows.is_empty() {
+            Vec::new()
+        } else {
+            summarize_windows_socket_connections(&tcp_rows, &udp_rows, pid_to_name)
+        }
+    });
+
+    resolve_native_or_fallback_socket_rows(native, || {
+        run_command_bounded("netstat", &["-ano"], NETWORK_CMD_TIMEOUT, MAX_NET_CMD_BYTES)
+            .map(|out| parse_windows_netstat_ano_rows(&out, pid_to_name))
+            .unwrap_or_default()
+    })
 }
 
 /// Samples `(listening_ports, remote_endpoints)` for a single process `pid` on demand.
@@ -1174,13 +1252,8 @@ pub fn sample_single_process_endpoints(pid: u32, process_name: &str) -> (Vec<u16
             {
                 listening.insert(sock.local_port);
             }
-            if let Some((ref remote_ip, remote_port)) = sock.remote_addr {
-                let endpoint = if sock.is_ipv6 {
-                    format!("[{remote_ip}]:{remote_port}")
-                } else {
-                    format!("{remote_ip}:{remote_port}")
-                };
-                remotes.insert(endpoint);
+            if let Some((remote_ip, remote_port)) = sock.remote_addr {
+                remotes.insert(std::net::SocketAddr::new(remote_ip, remote_port).to_string());
             }
         }
         (
@@ -1265,9 +1338,8 @@ pub fn sample_single_process_endpoints(pid: u32, process_name: &str) -> (Vec<u16
 #[cfg(target_os = "linux")]
 struct CompactProcSocket {
     protocol: SocketProtocol,
-    is_ipv6: bool,
     local_port: u16,
-    remote_addr: Option<(String, u16)>,
+    remote_addr: Option<(IpAddr, u16)>,
     state: SocketState,
 }
 
@@ -1312,8 +1384,8 @@ fn parse_proc_net_inodes(
         else {
             continue;
         };
-        let remote_addr = decode_proc_ip_port(remote_field, is_ipv6)
-            .filter(|(addr, port)| *port > 0 && addr != "0.0.0.0" && addr != "::" && addr != "*");
+        let remote_addr = decode_proc_ip_port_addr(remote_field, is_ipv6)
+            .filter(|(ip, port)| *port > 0 && !ip.is_unspecified());
         let state = if state_field.eq_ignore_ascii_case("01") {
             SocketState::Established
         } else if state_field.eq_ignore_ascii_case("0A") {
@@ -1325,7 +1397,6 @@ fn parse_proc_net_inodes(
             inode,
             CompactProcSocket {
                 protocol,
-                is_ipv6,
                 local_port,
                 remote_addr,
                 state,
@@ -1414,13 +1485,9 @@ fn sample_linux_sockets(pid_to_name: &HashMap<u32, String>) -> Vec<ProcessSocket
             if sock.local_port > 0 {
                 acc.local_ports.insert(sock.local_port);
             }
-            if let Some((ref remote_ip, remote_port)) = sock.remote_addr {
-                let endpoint = if sock.is_ipv6 {
-                    format!("[{remote_ip}]:{remote_port}")
-                } else {
-                    format!("{remote_ip}:{remote_port}")
-                };
-                acc.remote_endpoints.insert(endpoint);
+            if let Some((remote_ip, remote_port)) = sock.remote_addr {
+                acc.remote_endpoints
+                    .insert(std::net::SocketAddr::new(remote_ip, remote_port).to_string());
             }
         }
 
@@ -1432,23 +1499,12 @@ fn sample_linux_sockets(pid_to_name: &HashMap<u32, String>) -> Vec<ProcessSocket
     summaries
 }
 
-#[cfg(target_os = "macos")]
-fn sample_macos_sockets(pid_to_name: &HashMap<u32, String>) -> Vec<ProcessSocketSummary> {
-    let libproc_endpoints = collect_macos_libproc_endpoints(pid_to_name);
-    if !libproc_endpoints.is_empty() {
-        return build_macos_socket_summaries_from_endpoints(&libproc_endpoints, pid_to_name);
-    }
-
-    let Some(raw) = run_command_bounded(
-        "lsof",
-        &["-nP", "-iTCP", "-iUDP", "-F", "pcnPT"],
-        NETWORK_CMD_TIMEOUT,
-        MAX_NET_CMD_BYTES,
-    ) else {
-        return Vec::new();
-    };
-
-    let mut summaries = parse_lsof_network_output(&raw);
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn filter_and_name_socket_summaries(
+    mut summaries: Vec<ProcessSocketSummary>,
+    pid_to_name: &HashMap<u32, String>,
+) -> Vec<ProcessSocketSummary> {
+    summaries.retain(|s| pid_to_name.contains_key(&s.pid));
     for summary in &mut summaries {
         if let Some(name) = pid_to_name.get(&summary.pid)
             && !name.is_empty()
@@ -1459,26 +1515,49 @@ fn sample_macos_sockets(pid_to_name: &HashMap<u32, String>) -> Vec<ProcessSocket
     summaries
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn resolve_native_or_fallback_sockets<F>(
+    native: Option<Vec<ProcessSocketSummary>>,
+    pid_to_name: &HashMap<u32, String>,
+    fallback: F,
+) -> Vec<ProcessSocketSummary>
+where
+    F: FnOnce() -> Vec<ProcessSocketSummary>,
+{
+    if let Some(summaries) = native {
+        return summaries;
+    }
+    filter_and_name_socket_summaries(fallback(), pid_to_name)
+}
+
+#[cfg(target_os = "macos")]
+fn sample_macos_sockets(pid_to_name: &HashMap<u32, String>) -> Vec<ProcessSocketSummary> {
+    let native = collect_macos_libproc_endpoints_checked(pid_to_name)
+        .map(|eps| build_macos_socket_summaries_from_endpoints(&eps, pid_to_name));
+    resolve_native_or_fallback_sockets(native, pid_to_name, || {
+        let Some(raw) = run_command_bounded(
+            "lsof",
+            &["-nP", "-iTCP", "-iUDP", "-F", "pcnPT"],
+            NETWORK_CMD_TIMEOUT,
+            MAX_NET_CMD_BYTES,
+        ) else {
+            return Vec::new();
+        };
+        parse_lsof_network_output(&raw)
+    })
+}
+
 #[cfg(target_os = "windows")]
 fn sample_windows_sockets(pid_to_name: &HashMap<u32, String>) -> Vec<ProcessSocketSummary> {
     let native = sample_windows_sockets_native(pid_to_name);
-    if !native.is_empty() {
-        return native;
-    }
-
-    let Some(raw) =
-        run_command_bounded("netstat", &["-ano"], NETWORK_CMD_TIMEOUT, MAX_NET_CMD_BYTES)
-    else {
-        return Vec::new();
-    };
-
-    let mut summaries = parse_windows_netstat_ano(&raw);
-    for summary in &mut summaries {
-        if let Some(name) = pid_to_name.get(&summary.pid) {
-            summary.process_name = name.clone();
-        }
-    }
-    summaries
+    resolve_native_or_fallback_sockets(native, pid_to_name, || {
+        let Some(raw) =
+            run_command_bounded("netstat", &["-ano"], NETWORK_CMD_TIMEOUT, MAX_NET_CMD_BYTES)
+        else {
+            return Vec::new();
+        };
+        parse_windows_netstat_ano(&raw)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -3297,19 +3376,23 @@ fn query_windows_extended_udp_table(is_ipv6: bool) -> Option<Vec<WindowsUdpTable
 }
 
 #[cfg(target_os = "windows")]
-fn sample_windows_sockets_native(pid_to_name: &HashMap<u32, String>) -> Vec<ProcessSocketSummary> {
-    let mut tcp_rows = query_windows_extended_tcp_table(false).unwrap_or_default();
-    if let Some(v6) = query_windows_extended_tcp_table(true) {
-        tcp_rows.extend(v6);
-    }
-    let mut udp_rows = query_windows_extended_udp_table(false).unwrap_or_default();
-    if let Some(v6) = query_windows_extended_udp_table(true) {
-        udp_rows.extend(v6);
-    }
+fn sample_windows_sockets_native(
+    pid_to_name: &HashMap<u32, String>,
+) -> Option<Vec<ProcessSocketSummary>> {
+    let (tcp_rows, udp_rows) = combine_windows_native_tables(
+        query_windows_extended_tcp_table(false),
+        query_windows_extended_tcp_table(true),
+        query_windows_extended_udp_table(false),
+        query_windows_extended_udp_table(true),
+    )?;
     if tcp_rows.is_empty() && udp_rows.is_empty() {
-        return Vec::new();
+        return Some(Vec::new());
     }
-    summarize_windows_socket_rows(&tcp_rows, &udp_rows, pid_to_name)
+    Some(summarize_windows_socket_rows(
+        &tcp_rows,
+        &udp_rows,
+        pid_to_name,
+    ))
 }
 
 #[cfg(target_os = "windows")]
@@ -3643,14 +3726,72 @@ fn compute_macos_fd_buffer_len(needed_bytes: i32, proc_fdinfo_size: usize) -> Op
     Some(needed_fds.saturating_add(64).clamp(256, MAX_MACOS_PROC_FDS))
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MacOsProcPidInfoOutcome {
+    /// Positive byte count returned by `proc_pidinfo`.
+    Bytes(i32),
+    /// Return value `0` with `errno == 0` (process legitimately has zero descriptors).
+    EmptySuccess,
+    /// Syscall failure (`ret < 0`, or `ret == 0` with non-zero `errno` such as `EPERM`/`ESRCH`).
+    Error,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn classify_macos_proc_pidinfo_result(
+    ret: i32,
+    raw_os_error: Option<i32>,
+) -> MacOsProcPidInfoOutcome {
+    if ret > 0 {
+        MacOsProcPidInfoOutcome::Bytes(ret)
+    } else if ret == 0 && raw_os_error == Some(0) {
+        MacOsProcPidInfoOutcome::EmptySuccess
+    } else {
+        MacOsProcPidInfoOutcome::Error
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn query_macos_proc_pidlistfds(
+    pid_i32: libc::c_int,
+    fd_buf: Option<&mut [mac_libproc::ProcFdInfo]>,
+) -> MacOsProcPidInfoOutcome {
+    let (buf_ptr, buf_bytes) = match fd_buf {
+        Some(slice) => {
+            let bytes = libc::c_int::try_from(std::mem::size_of_val(slice)).unwrap_or(i32::MAX);
+            (slice.as_mut_ptr().cast::<libc::c_void>(), bytes)
+        }
+        None => (std::ptr::null_mut(), 0),
+    };
+    // SAFETY: `libc::__error()` returns a valid, thread-local pointer to `errno` on macOS.
+    // Zeroing `errno` immediately before `proc_pidinfo` lets us distinguish a genuine 0-FD
+    // result (`ret == 0 && errno == 0`) from libproc syscall errors (`ret == 0` with `EPERM`
+    // or `ESRCH`). `buf_ptr` is either null with `buf_bytes == 0` (size probe) or points to a
+    // live mutable `ProcFdInfo` slice of at least `buf_bytes` bytes.
+    let ret = unsafe {
+        *libc::__error() = 0;
+        mac_libproc::proc_pidinfo(pid_i32, mac_libproc::PROC_PIDLISTFDS, 0, buf_ptr, buf_bytes)
+    };
+    let raw_os_error = std::io::Error::last_os_error().raw_os_error();
+    classify_macos_proc_pidinfo_result(ret, raw_os_error)
+}
+
 #[cfg(target_os = "macos")]
 fn collect_macos_libproc_endpoints(
     pid_to_name: &HashMap<u32, String>,
 ) -> HashMap<u32, Vec<MacOsProcSocketEndpoint>> {
+    collect_macos_libproc_endpoints_checked(pid_to_name).unwrap_or_default()
+}
+
+#[cfg(target_os = "macos")]
+fn collect_macos_libproc_endpoints_checked(
+    pid_to_name: &HashMap<u32, String>,
+) -> Option<HashMap<u32, Vec<MacOsProcSocketEndpoint>>> {
     use mac_libproc::*;
 
     let mut out: HashMap<u32, Vec<MacOsProcSocketEndpoint>> = HashMap::new();
     let mut fd_buf: Vec<ProcFdInfo> = vec![ProcFdInfo::default(); 256];
+    let mut any_pid_inspected = false;
 
     for &pid in pid_to_name.keys() {
         let Ok(pid_i32) = libc::c_int::try_from(pid) else {
@@ -3659,9 +3800,14 @@ fn collect_macos_libproc_endpoints(
         if pid_i32 <= 0 {
             continue;
         }
-        // SAFETY: Null buffer queries the exact required byte count for `PROC_PIDLISTFDS`.
-        let needed_bytes =
-            unsafe { proc_pidinfo(pid_i32, PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+        let needed_bytes = match query_macos_proc_pidlistfds(pid_i32, None) {
+            MacOsProcPidInfoOutcome::Bytes(n) => n,
+            MacOsProcPidInfoOutcome::EmptySuccess => {
+                any_pid_inspected = true;
+                continue;
+            }
+            MacOsProcPidInfoOutcome::Error => continue,
+        };
         let Some(target_len) =
             compute_macos_fd_buffer_len(needed_bytes, std::mem::size_of::<ProcFdInfo>())
         else {
@@ -3670,21 +3816,17 @@ fn collect_macos_libproc_endpoints(
         if fd_buf.len() < target_len {
             fd_buf.resize_with(target_len, ProcFdInfo::default);
         }
-        let buf_bytes = libc::c_int::try_from(fd_buf.len() * std::mem::size_of::<ProcFdInfo>())
-            .unwrap_or(i32::MAX);
-        // SAFETY: `fd_buf` is a live buffer of `buf_bytes` passed to `proc_pidinfo(PROC_PIDLISTFDS)`.
-        let ret = unsafe {
-            proc_pidinfo(
-                pid_i32,
-                PROC_PIDLISTFDS,
-                0,
-                fd_buf.as_mut_ptr().cast(),
-                buf_bytes,
-            )
+        let ret = match query_macos_proc_pidlistfds(pid_i32, Some(&mut fd_buf)) {
+            MacOsProcPidInfoOutcome::Bytes(n) => {
+                any_pid_inspected = true;
+                n
+            }
+            MacOsProcPidInfoOutcome::EmptySuccess => {
+                any_pid_inspected = true;
+                continue;
+            }
+            MacOsProcPidInfoOutcome::Error => continue,
         };
-        if ret <= 0 {
-            continue;
-        }
         let fd_count = ((ret as usize) / std::mem::size_of::<ProcFdInfo>()).min(fd_buf.len());
         let mut endpoints = Vec::new();
 
@@ -3756,7 +3898,11 @@ fn collect_macos_libproc_endpoints(
         }
     }
 
-    out
+    if !any_pid_inspected && out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -3775,13 +3921,18 @@ fn decode_macos_local_ip(ini: &mac_libproc::InSockInfo, is_ipv6: bool) -> String
 }
 
 #[cfg(target_os = "macos")]
-fn collect_macos_libproc_socket_rows(
+fn collect_macos_libproc_socket_rows_checked(
     pid_to_name: &HashMap<u32, String>,
-) -> Vec<SocketConnectionRow> {
+) -> Option<Vec<SocketConnectionRow>> {
     use mac_libproc::*;
+
+    if pid_to_name.is_empty() {
+        return Some(Vec::new());
+    }
 
     let mut rows = Vec::new();
     let mut fd_buf: Vec<ProcFdInfo> = vec![ProcFdInfo::default(); 256];
+    let mut any_pid_inspected = false;
 
     for (&pid, proc_name) in pid_to_name {
         let Ok(pid_i32) = libc::c_int::try_from(pid) else {
@@ -3790,9 +3941,14 @@ fn collect_macos_libproc_socket_rows(
         if pid_i32 <= 0 {
             continue;
         }
-        // SAFETY: Null buffer queries the exact required byte count for `PROC_PIDLISTFDS`.
-        let needed_bytes =
-            unsafe { proc_pidinfo(pid_i32, PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+        let needed_bytes = match query_macos_proc_pidlistfds(pid_i32, None) {
+            MacOsProcPidInfoOutcome::Bytes(n) => n,
+            MacOsProcPidInfoOutcome::EmptySuccess => {
+                any_pid_inspected = true;
+                continue;
+            }
+            MacOsProcPidInfoOutcome::Error => continue,
+        };
         let Some(target_len) =
             compute_macos_fd_buffer_len(needed_bytes, std::mem::size_of::<ProcFdInfo>())
         else {
@@ -3801,21 +3957,17 @@ fn collect_macos_libproc_socket_rows(
         if fd_buf.len() < target_len {
             fd_buf.resize_with(target_len, ProcFdInfo::default);
         }
-        let buf_bytes = libc::c_int::try_from(fd_buf.len() * std::mem::size_of::<ProcFdInfo>())
-            .unwrap_or(i32::MAX);
-        // SAFETY: `fd_buf` is valid for `buf_bytes`.
-        let ret = unsafe {
-            proc_pidinfo(
-                pid_i32,
-                PROC_PIDLISTFDS,
-                0,
-                fd_buf.as_mut_ptr().cast(),
-                buf_bytes,
-            )
+        let ret = match query_macos_proc_pidlistfds(pid_i32, Some(&mut fd_buf)) {
+            MacOsProcPidInfoOutcome::Bytes(n) => {
+                any_pid_inspected = true;
+                n
+            }
+            MacOsProcPidInfoOutcome::EmptySuccess => {
+                any_pid_inspected = true;
+                continue;
+            }
+            MacOsProcPidInfoOutcome::Error => continue,
         };
-        if ret <= 0 {
-            continue;
-        }
         let fd_count = ((ret as usize) / std::mem::size_of::<ProcFdInfo>()).min(fd_buf.len());
         for fd_info in &fd_buf[..fd_count] {
             if fd_info.proc_fdtype != PROX_FDTYPE_SOCKET {
@@ -3890,7 +4042,11 @@ fn collect_macos_libproc_socket_rows(
             }
         }
     }
-    rows
+    if !any_pid_inspected && rows.is_empty() {
+        None
+    } else {
+        Some(rows)
+    }
 }
 
 #[cfg(test)]
@@ -4172,5 +4328,145 @@ n*:5353
         assert_eq!(win_rows[0].state, "LISTEN");
         assert_eq!(win_rows[0].local_port, 3000);
         assert_eq!(win_rows[1].remote_port, Some(443));
+    }
+
+    #[test]
+    fn fallback_socket_filtering_isolates_target_pids_and_respects_empty_native_success() {
+        let mut pid_to_name = HashMap::new();
+        pid_to_name.insert(4242, "agent-worker".to_string());
+
+        // Native success with 0 open sockets (`Some(empty)`) must NOT invoke fallback.
+        let mut fallback_called = false;
+        let quiet = resolve_native_or_fallback_sockets(Some(Vec::new()), &pid_to_name, || {
+            fallback_called = true;
+            Vec::new()
+        });
+        assert!(quiet.is_empty());
+        assert!(
+            !fallback_called,
+            "native success with 0 sockets must not spawn global fallback"
+        );
+
+        // Native failure (`None`) on macOS `lsof` fallback must retain only target PIDs.
+        let lsof_sample = "\
+p101
+cunrelated-browser
+PTCP
+n10.0.0.5:51234->93.184.216.34:443
+TST=ESTABLISHED
+p4242
+cagent
+PTCP
+n127.0.0.1:49000->127.0.0.1:9000
+TST=ESTABLISHED
+p9999
+csystemd
+PUDP
+n*:5353
+";
+        let lsof_filtered = resolve_native_or_fallback_sockets(None, &pid_to_name, || {
+            parse_lsof_network_output(lsof_sample)
+        });
+        assert_eq!(lsof_filtered.len(), 1);
+        assert_eq!(lsof_filtered[0].pid, 4242);
+        assert_eq!(lsof_filtered[0].process_name, "agent-worker");
+        assert_eq!(lsof_filtered[0].tcp_established, 1);
+
+        // Native failure (`None`) on Windows `netstat -ano` fallback must retain only target PIDs.
+        let netstat_sample = "\
+Active Connections
+
+  Proto  Local Address          Foreign Address        State           PID
+  TCP    10.0.0.5:51234         93.184.216.34:443      ESTABLISHED     101
+  TCP    127.0.0.1:49000        127.0.0.1:9000         ESTABLISHED     4242
+  UDP    0.0.0.0:5353           *:*                                    9999
+";
+        let netstat_filtered = resolve_native_or_fallback_sockets(None, &pid_to_name, || {
+            parse_windows_netstat_ano(netstat_sample)
+        });
+        assert_eq!(netstat_filtered.len(), 1);
+        assert_eq!(netstat_filtered[0].pid, 4242);
+        assert_eq!(netstat_filtered[0].process_name, "agent-worker");
+        assert_eq!(netstat_filtered[0].tcp_established, 1);
+
+        // Checked native socket row sampling: `Some(empty)` must NOT invoke fallback, while `None` must.
+        let mut rows_fallback_called = false;
+        let quiet_rows = resolve_native_or_fallback_socket_rows(Some(Vec::new()), || {
+            rows_fallback_called = true;
+            Vec::new()
+        });
+        assert!(quiet_rows.is_empty());
+        assert!(
+            !rows_fallback_called,
+            "native empty socket rows (Some([])) must not fall back to global lsof"
+        );
+        let fallback_rows = resolve_native_or_fallback_socket_rows(None, || {
+            vec![SocketConnectionRow {
+                pid: 4242,
+                process_name: "agent-worker".to_string(),
+                protocol: "TCP".to_string(),
+                state: "LISTEN".to_string(),
+                local_addr: "127.0.0.1".to_string(),
+                local_port: 8080,
+                remote_addr: None,
+                remote_port: None,
+                service: None,
+                country_code: None,
+                asn_org: None,
+            }]
+        });
+        assert_eq!(fallback_rows.len(), 1);
+        assert_eq!(fallback_rows[0].local_port, 8080);
+    }
+
+    #[test]
+    fn windows_native_table_combination_distinguishes_empty_success_from_total_failure() {
+        // All four native IpHelper calls failing yields `None` so `netstat -ano` fallback runs.
+        let all_failed: Option<(Vec<u8>, Vec<u8>)> =
+            combine_windows_native_tables(None, None, None, None);
+        assert!(all_failed.is_none());
+
+        // At least one native table succeeding with 0 rows yields `Some(([], []))`, preventing fallback.
+        let quiet_success: Option<(Vec<u8>, Vec<u8>)> =
+            combine_windows_native_tables(Some(Vec::new()), None, Some(Vec::new()), None);
+        assert_eq!(quiet_success, Some((Vec::new(), Vec::new())));
+
+        // Partial table availability merges IPv4 and IPv6 rows cleanly.
+        let merged =
+            combine_windows_native_tables(Some(vec![1u8]), Some(vec![2u8]), None, Some(vec![3u8]));
+        assert_eq!(merged, Some((vec![1u8, 2u8], vec![3u8])));
+    }
+
+    #[test]
+    fn macos_proc_pidinfo_classification_treats_zero_with_errno_as_error() {
+        assert_eq!(
+            classify_macos_proc_pidinfo_result(64, Some(0)),
+            MacOsProcPidInfoOutcome::Bytes(64)
+        );
+        assert_eq!(
+            classify_macos_proc_pidinfo_result(64, Some(1)),
+            MacOsProcPidInfoOutcome::Bytes(64)
+        );
+        assert_eq!(
+            classify_macos_proc_pidinfo_result(0, Some(0)),
+            MacOsProcPidInfoOutcome::EmptySuccess
+        );
+        // `proc_pidinfo` converts EPERM (1) / ESRCH (3) into return value `0` with errno set.
+        assert_eq!(
+            classify_macos_proc_pidinfo_result(0, Some(1)),
+            MacOsProcPidInfoOutcome::Error
+        );
+        assert_eq!(
+            classify_macos_proc_pidinfo_result(0, Some(3)),
+            MacOsProcPidInfoOutcome::Error
+        );
+        assert_eq!(
+            classify_macos_proc_pidinfo_result(0, None),
+            MacOsProcPidInfoOutcome::Error
+        );
+        assert_eq!(
+            classify_macos_proc_pidinfo_result(-1, Some(0)),
+            MacOsProcPidInfoOutcome::Error
+        );
     }
 }

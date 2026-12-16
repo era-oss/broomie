@@ -263,9 +263,9 @@ impl AppState {
                     self.selected_process_pid = Some(detail.pid);
                     if self.selected_process_cpu_history.is_empty() {
                         self.selected_process_cpu_history
-                            .push(detail.cpu_percent.round().max(0.0) as u64);
+                            .push_back(detail.cpu_percent.round().max(0.0) as u64);
                         self.selected_process_ram_history
-                            .push((detail.mem_bytes / (1024 * 1024)).max(1));
+                            .push_back((detail.mem_bytes / (1024 * 1024)).max(1));
                     }
                     self.selected_process_detail = Some(*detail);
                 }

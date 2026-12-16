@@ -1240,6 +1240,7 @@ impl StickyActionDock {
                     .gap(8.0)
                     .center_y()
                     .flex_wrap()
+                    .shrink()
                     .min_w(0.0)
                     .children(self.leading),
             );
@@ -1250,6 +1251,7 @@ impl StickyActionDock {
                     .gap(8.0)
                     .center_y()
                     .flex_wrap()
+                    .shrink()
                     .min_w(0.0)
                     .children(self.center),
             );
@@ -1260,6 +1262,7 @@ impl StickyActionDock {
                     .gap(8.0)
                     .center_y()
                     .flex_wrap()
+                    .shrink()
                     .min_w(0.0)
                     .children(self.trailing),
             );
@@ -1284,11 +1287,20 @@ pub fn status_pill(
         .label(label.clone())
         .h(20.0)
         .px(8.0)
+        .shrink()
+        .min_w(0.0)
         .center()
         .radius(k.radius.sm)
         .fill(bg)
         .border(1.0, border)
-        .child(text(label).font(k.ty.small_medium).color(fg).a11y_hidden())
+        .child(
+            text(label)
+                .font(k.ty.small_medium)
+                .color(fg)
+                .truncate()
+                .min_w(0.0)
+                .a11y_hidden(),
+        )
 }
 
 /// Renders a localized risk level pill (`Safe` / `Moderate` / `Caution`).

@@ -354,8 +354,8 @@ fn challenger_gui_pagination_over_250_items_across_all_7_views() {
         precompacted_allocated_flat: flat_files,
         ..Default::default()
     };
-    state.disk_tree = Some(root_node);
-    state.disk_tree_extras = Some(Box::new(extras));
+    state.disk_tree = Some(std::sync::Arc::new(root_node));
+    state.disk_tree_extras = Some(std::sync::Arc::new(extras));
     state.disk_root = PathBuf::from("/tmp/root");
     state.list_pages.insert(GuiListKind::DiskChildren, 5);
     let mut rt_dk = new_headless_runtime(state.clone(), (1280.0, 900.0));

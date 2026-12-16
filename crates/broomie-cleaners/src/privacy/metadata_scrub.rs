@@ -32,6 +32,8 @@ use crate::error::CleanerError;
 
 const JPEG_SOI: [u8; 2] = [0xFF, 0xD8];
 const PNG_SIG: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+const MAX_METADATA_SCRUB_FILE_BYTES: u64 = 256 * 1024 * 1024;
+const MAGIC_HEADER_PROBE_BYTES: usize = 16;
 
 const VP8X_FLAG_EXIF: u8 = 0x08;
 const VP8X_FLAG_XMP: u8 = 0x04;
@@ -104,7 +106,19 @@ struct ProcessedDocument {
 
 /// Inspects embedded metadata in a regular non-symlink file without modifying it.
 pub fn inspect_file_metadata(path: &Path) -> Result<FileMetadataReport, CleanerError> {
-    let (_meta, data) = read_regular_file(path)?;
+    let (_meta, data) = match read_regular_file_if_supported(path)? {
+        RegularFileRead::Supported { meta, data } => (meta, data),
+        RegularFileRead::Unsupported { .. } => {
+            return Ok(FileMetadataReport {
+                path: path.to_path_buf(),
+                format: MetadataFormat::Unknown,
+                findings: Vec::new(),
+                has_gps: false,
+                removable_bytes: 0,
+                supported_for_scrub: false,
+            });
+        }
+    };
     let processed = process_bytes(&data, false)?;
     Ok(FileMetadataReport {
         path: path.to_path_buf(),
@@ -124,7 +138,21 @@ pub fn scrub_file_metadata(
     path: &Path,
     dry_run: bool,
 ) -> Result<MetadataScrubResult, CleanerError> {
-    let (orig_meta, data) = read_regular_file(path)?;
+    let (orig_meta, data) = match read_regular_file_if_supported(path)? {
+        RegularFileRead::Supported { meta, data } => (meta, data),
+        RegularFileRead::Unsupported { bytes_len } => {
+            return Ok(MetadataScrubResult {
+                path: path.to_path_buf(),
+                format: MetadataFormat::Unknown,
+                bytes_before: bytes_len,
+                bytes_after: bytes_len,
+                chunks_removed: 0,
+                dry_run,
+                scrubbed: false,
+                note: "Unsupported file format for metadata scrubbing".to_string(),
+            });
+        }
+    };
     let bytes_before = data.len() as u64;
     let processed = process_bytes(&data, true)?;
 
@@ -198,22 +226,105 @@ pub fn scrub_file_metadata(
     })
 }
 
-fn read_regular_file(path: &Path) -> Result<(fs::Metadata, Vec<u8>), CleanerError> {
-    let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() {
+enum RegularFileRead {
+    Supported { meta: fs::Metadata, data: Vec<u8> },
+    Unsupported { bytes_len: u64 },
+}
+
+fn open_regular_file_nofollow(path: &Path) -> Result<(fs::File, fs::Metadata), CleanerError> {
+    let lmeta = fs::symlink_metadata(path)?;
+    if crate::fs_util::is_symlink_or_reparse_point(&lmeta) {
         return Err(CleanerError::InvalidTarget(format!(
             "refusing to inspect or scrub symlink: {}",
             path.display()
         )));
     }
-    if !meta.is_file() {
+    if !lmeta.is_file() {
         return Err(CleanerError::InvalidTarget(format!(
             "target is not a regular file: {}",
             path.display()
         )));
     }
-    let data = fs::read(path)?;
-    Ok((meta, data))
+
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        opts.custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits());
+        opts.open(path).map_err(|err| {
+            if err.raw_os_error() == Some(nix::errno::Errno::ELOOP as i32) {
+                CleanerError::InvalidTarget(format!(
+                    "refusing to inspect or scrub symlink: {}",
+                    path.display()
+                ))
+            } else {
+                CleanerError::Io(err)
+            }
+        })?
+    };
+    #[cfg(not(unix))]
+    let file = OpenOptions::new().read(true).open(path)?;
+
+    let fmeta = file.metadata()?;
+    if crate::fs_util::is_symlink_or_reparse_point(&fmeta) {
+        return Err(CleanerError::InvalidTarget(format!(
+            "refusing to inspect or scrub symlink: {}",
+            path.display()
+        )));
+    }
+    if !fmeta.is_file() {
+        return Err(CleanerError::InvalidTarget(format!(
+            "target is not a regular file: {}",
+            path.display()
+        )));
+    }
+    Ok((file, fmeta))
+}
+
+fn read_regular_file_if_supported(path: &Path) -> Result<RegularFileRead, CleanerError> {
+    let (mut file, meta) = open_regular_file_nofollow(path)?;
+
+    let mut header = [0u8; MAGIC_HEADER_PROBE_BYTES];
+    let mut head_len = 0usize;
+    while head_len < header.len() {
+        match file.read(&mut header[head_len..]) {
+            Ok(0) => break,
+            Ok(n) => head_len += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(CleanerError::Io(err)),
+        }
+    }
+
+    if detect_format(&header[..head_len]) == MetadataFormat::Unknown {
+        return Ok(RegularFileRead::Unsupported {
+            bytes_len: meta.len(),
+        });
+    }
+
+    if meta.len() > MAX_METADATA_SCRUB_FILE_BYTES {
+        return Err(CleanerError::InvalidTarget(format!(
+            "target exceeds maximum metadata scrub size ({MAX_METADATA_SCRUB_FILE_BYTES} bytes): {}",
+            path.display()
+        )));
+    }
+
+    let reserve = usize::try_from(meta.len())
+        .unwrap_or(0)
+        .min(MAX_METADATA_SCRUB_FILE_BYTES as usize)
+        .max(head_len);
+    let mut data = Vec::with_capacity(reserve);
+    data.extend_from_slice(&header[..head_len]);
+    let remaining_cap = MAX_METADATA_SCRUB_FILE_BYTES - head_len as u64;
+    file.take(remaining_cap.saturating_add(1))
+        .read_to_end(&mut data)?;
+    if data.len() as u64 > MAX_METADATA_SCRUB_FILE_BYTES {
+        return Err(CleanerError::InvalidTarget(format!(
+            "target exceeds maximum metadata scrub size ({MAX_METADATA_SCRUB_FILE_BYTES} bytes): {}",
+            path.display()
+        )));
+    }
+    Ok(RegularFileRead::Supported { meta, data })
 }
 
 fn detect_format(data: &[u8]) -> MetadataFormat {
@@ -2805,7 +2916,7 @@ fn atomic_write_preserving_permissions(
 ) -> Result<(), CleanerError> {
     // Re-verify target is still not a symlink right before replacement.
     let current_meta = fs::symlink_metadata(path)?;
-    if current_meta.file_type().is_symlink() {
+    if crate::fs_util::is_symlink_or_reparse_point(&current_meta) {
         return Err(CleanerError::InvalidTarget(format!(
             "refusing to overwrite symlink: {}",
             path.display()
@@ -2892,4 +3003,58 @@ fn atomic_write_preserving_permissions(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use std::io::Seek;
+
+    #[test]
+    fn metadata_scrub_rejects_oversized_files_and_skips_reading_unknown_formats() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Unknown binary file (even sparse 300 MiB) must return Unknown after 16-byte probe without OOM.
+        let big_unknown = tmp.path().join("blob.mp4");
+        {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&big_unknown)
+                .unwrap();
+            f.write_all(b"0000ftypisom0000").unwrap();
+            f.seek(std::io::SeekFrom::Start(
+                MAX_METADATA_SCRUB_FILE_BYTES + 1024,
+            ))
+            .unwrap();
+            f.write_all(&[0]).unwrap();
+        }
+        let report = inspect_file_metadata(&big_unknown).unwrap();
+        assert_eq!(report.format, MetadataFormat::Unknown);
+        assert!(!report.supported_for_scrub);
+        let scrub = scrub_file_metadata(&big_unknown, false).unwrap();
+        assert_eq!(scrub.format, MetadataFormat::Unknown);
+        assert!(!scrub.scrubbed);
+
+        // 2. Supported JPEG magic header exceeding MAX_METADATA_SCRUB_FILE_BYTES must fail bounded check.
+        let big_jpg = tmp.path().join("huge.jpg");
+        {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&big_jpg)
+                .unwrap();
+            f.write_all(&[0xFF, 0xD8, 0xFF, 0xE0]).unwrap();
+            f.seek(std::io::SeekFrom::Start(
+                MAX_METADATA_SCRUB_FILE_BYTES + 1024,
+            ))
+            .unwrap();
+            f.write_all(&[0xD9]).unwrap();
+        }
+        assert!(inspect_file_metadata(&big_jpg).is_err());
+        assert!(scrub_file_metadata(&big_jpg, false).is_err());
+    }
 }

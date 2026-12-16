@@ -1,7 +1,51 @@
 use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+
+const POST_KILL_REAP_GRACE: Duration = Duration::from_millis(200);
+const POST_KILL_POLL_STEP: Duration = Duration::from_millis(10);
+
+/// Polls `child.try_wait()` up to `grace` so normally exiting processes are reaped inline.
+/// If the process remains stuck past `grace` (e.g., macOS/Linux uninterruptible `U`/`D` sleep),
+/// detaches the blocking `wait()` onto a dedicated `"broomie-reap"` thread so callers (including
+/// Tokio `spawn_blocking` workers) cannot wedge indefinitely.
+///
+/// Returns `true` if reaped inline within `grace`, or `false` if detached for background reaping.
+fn reap_child_bounded(mut child: Child, grace: Duration) -> bool {
+    let reap_deadline = Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= reap_deadline {
+                    break;
+                }
+                let sleep_for = reap_deadline
+                    .saturating_duration_since(now)
+                    .min(POST_KILL_POLL_STEP);
+                std::thread::sleep(sleep_for);
+            }
+            Err(_) => return true,
+        }
+    }
+
+    if let Err(err) = std::thread::Builder::new()
+        .name("broomie-reap".into())
+        .spawn(move || {
+            drop(child.wait());
+        })
+    {
+        tracing::debug!(%err, "failed to spawn background child reaper thread");
+    }
+    false
+}
+
+fn kill_and_reap_bounded(mut child: Child, grace: Duration) -> bool {
+    drop(child.kill());
+    reap_child_bounded(child, grace)
+}
 
 /// Runs a read-only external command with a hard wall-clock timeout and stdout byte cap.
 ///
@@ -56,8 +100,7 @@ pub(crate) fn run_command_bounded(
             Ok(None) => {
                 let now = Instant::now();
                 if now >= deadline {
-                    drop(child.kill());
-                    drop(child.wait());
+                    kill_and_reap_bounded(child, POST_KILL_REAP_GRACE);
                     break false;
                 }
                 let sleep_for = deadline
@@ -66,8 +109,7 @@ pub(crate) fn run_command_bounded(
                 std::thread::sleep(sleep_for);
             }
             Err(_) => {
-                drop(child.kill());
-                drop(child.wait());
+                kill_and_reap_bounded(child, POST_KILL_REAP_GRACE);
                 break false;
             }
         }
@@ -131,6 +173,55 @@ mod tests {
             fd_start.elapsed() < max_wait,
             "inherited stdout FD hung past timeout: {:?}",
             fd_start.elapsed()
+        );
+    }
+
+    #[test]
+    fn bounded_reap_reaps_killed_child_inline_and_detaches_stuck_child_within_grace() {
+        #[cfg(not(windows))]
+        let (kill_prog, kill_args) = ("sh", ["-c", "sleep 10"]);
+        #[cfg(windows)]
+        let (kill_prog, kill_args) = ("cmd", ["/C", "ping -n 10 127.0.0.1 >NUL"]);
+
+        let killed_child = Command::new(kill_prog)
+            .args(kill_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep child");
+        let kill_start = Instant::now();
+        let _reaped_inline = kill_and_reap_bounded(killed_child, POST_KILL_REAP_GRACE);
+        assert!(
+            kill_start.elapsed() < Duration::from_secs(2),
+            "kill_and_reap_bounded took too long: {:?}",
+            kill_start.elapsed()
+        );
+
+        // Simulate a child still alive past grace (e.g., macOS uninterruptible `U`/`D` sleep):
+        // `reap_child_bounded` must return `false` near the grace window and detach onto `broomie-reap`.
+        #[cfg(not(windows))]
+        let (slow_prog, slow_args) = ("sh", ["-c", "sleep 0.35"]);
+        #[cfg(windows)]
+        let (slow_prog, slow_args) = ("cmd", ["/C", "ping -n 2 127.0.0.1 >NUL"]);
+
+        let slow_child = Command::new(slow_prog)
+            .args(slow_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn slow child");
+        let detach_start = Instant::now();
+        let reaped_inline = reap_child_bounded(slow_child, Duration::from_millis(20));
+        assert!(
+            !reaped_inline,
+            "still-running child must detach to background reaper after grace window"
+        );
+        assert!(
+            detach_start.elapsed() < Duration::from_millis(250),
+            "bounded reap must return promptly once grace expires: {:?}",
+            detach_start.elapsed()
         );
     }
 }

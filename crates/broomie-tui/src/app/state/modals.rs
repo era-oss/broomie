@@ -940,6 +940,7 @@ pub enum PromptAction {
         kind: DatasetPackKind,
     },
     AddCustomDiskHookSpec,
+    AgentStorageCustomAgeDays,
     SetPrometheusBindAddr,
     SetLlmProfileApiKey {
         profile_id: String,

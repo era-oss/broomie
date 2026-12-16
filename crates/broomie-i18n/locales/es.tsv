@@ -6922,3 +6922,11 @@ network.sockets_empty	No hay conexiones socket coincidentes.
 network.sockets_title	Conexiones Socket activas
 telemetry.boot.csv_exported	CSV de arranque exportado ({size}) en {path}
 telemetry.boot.export_csv	Exportar CSV
+agent_storage.key_custom_days	Días personalizados
+agent_storage.key_select_filtered	Selec. filtrados
+agent_storage.age_filter_banner	Filtro de antigüedad de datos de Agent: {lbl}
+agent_storage.custom_days_title	Filtrar datos de Agent por antigüedad mínima
+agent_storage.custom_days_hint	Introduce los días mínimos (ej. 15, o 0 para Todos):
+agent_storage.custom_days_invalid	Introduce un número entero de días válido (ej. 15, o 0 para Todos).
+agent_storage.none_cleanable_filtered	Ningún dato de Agent limpiable coincide con el filtro activo.
+agent_storage.filter_empty	Ningún dato de Agent coincide con el filtro de antigüedad o búsqueda actual.

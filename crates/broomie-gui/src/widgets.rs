@@ -116,6 +116,9 @@ pub struct GuiWidgets {
     // Virtualized tree models, decoded thumbnail preview, & bounded app icon cache
     pub disk_tree_model: TreeModel<DiskTreeNodeData>,
     pub recovery_tree_model: TreeModel<RecoveryTreeNodeData>,
+    pub recovery_tree_truncated: bool,
+    pub recovery_tree_shown_nodes: usize,
+    pub recovery_tree_shown_candidates: usize,
     pub recovery_preview_pixels: Option<(u64, Pixels)>,
     pub media_thumbnail_pixels: HashMap<PathBuf, Pixels>,
     pub media_thumbnail_pixels_lru: VecDeque<PathBuf>,
@@ -181,6 +184,9 @@ impl Default for GuiWidgets {
             split_recovery_ratio: 0.52,
             disk_tree_model: TreeModel::new().key("disk-tree-model"),
             recovery_tree_model: TreeModel::new().key("recovery-tree-model"),
+            recovery_tree_truncated: false,
+            recovery_tree_shown_nodes: 0,
+            recovery_tree_shown_candidates: 0,
             recovery_preview_pixels: None,
             media_thumbnail_pixels: HashMap::new(),
             media_thumbnail_pixels_lru: VecDeque::new(),
@@ -246,6 +252,9 @@ impl Clone for GuiWidgets {
             split_recovery_ratio: self.split_recovery_ratio,
             disk_tree_model: TreeModel::new().key("disk-tree-model"),
             recovery_tree_model: TreeModel::new().key("recovery-tree-model"),
+            recovery_tree_truncated: false,
+            recovery_tree_shown_nodes: 0,
+            recovery_tree_shown_candidates: 0,
             recovery_preview_pixels: self.recovery_preview_pixels.clone(),
             media_thumbnail_pixels: self.media_thumbnail_pixels.clone(),
             media_thumbnail_pixels_lru: self.media_thumbnail_pixels_lru.clone(),
@@ -354,14 +363,35 @@ impl GuiWidgets {
         }
     }
 
-    /// Rebuilds [`Self::recovery_tree_model`] from a list of [`VirtualTreeNode`] roots.
+    /// Rebuilds [`Self::recovery_tree_model`] from a list of [`VirtualTreeNode`] roots
+    /// (capped for 60fps on large deep-scan trees).
     pub fn sync_recovery_tree(&mut self, lang: Language, roots: &[VirtualTreeNode]) {
         self.recovery_tree_model.clear();
-        for (idx, root) in roots.iter().enumerate() {
+        let mut remaining = RECOVERY_TREE_MAX_NODES;
+        let mut shown_candidates = 0usize;
+        let mut truncated = roots.len() > RECOVERY_TREE_MAX_CHILDREN;
+        for (idx, root) in roots.iter().take(RECOVERY_TREE_MAX_CHILDREN).enumerate() {
+            if remaining == 0 {
+                truncated = true;
+                break;
+            }
             let prefix = format!("r{idx}");
-            insert_recovery_tree_node(&mut self.recovery_tree_model, lang, None, &prefix, root, 0);
+            insert_recovery_tree_node(
+                &mut self.recovery_tree_model,
+                lang,
+                None,
+                &prefix,
+                root,
+                0,
+                &mut remaining,
+                &mut shown_candidates,
+                &mut truncated,
+            );
             self.recovery_tree_model.set_expanded(&prefix, true);
         }
+        self.recovery_tree_truncated = truncated;
+        self.recovery_tree_shown_nodes = RECOVERY_TREE_MAX_NODES.saturating_sub(remaining);
+        self.recovery_tree_shown_candidates = shown_candidates;
     }
 
     /// Decodes a PNG thumbnail preview payload into cached [`rune::Pixels`].
@@ -412,6 +442,10 @@ fn insert_disk_tree_node(
     }
 }
 
+const RECOVERY_TREE_MAX_NODES: usize = 1_500;
+const RECOVERY_TREE_MAX_CHILDREN: usize = 64;
+
+#[allow(clippy::too_many_arguments)]
 fn insert_recovery_tree_node(
     model: &mut TreeModel<RecoveryTreeNodeData>,
     lang: Language,
@@ -419,7 +453,18 @@ fn insert_recovery_tree_node(
     node_id: &str,
     node: &VirtualTreeNode,
     depth: usize,
+    remaining: &mut usize,
+    shown_candidates: &mut usize,
+    truncated: &mut bool,
 ) {
+    if *remaining == 0 {
+        *truncated = true;
+        return;
+    }
+    *remaining -= 1;
+    if node.candidate_id.is_some() {
+        *shown_candidates += 1;
+    }
     let data = RecoveryTreeNodeData {
         label: node.name.clone(),
         virtual_path: node.virtual_path.clone(),
@@ -427,13 +472,38 @@ fn insert_recovery_tree_node(
         is_dir: node.is_dir,
         candidate_id: node.candidate_id,
     };
-    if node.children.is_empty() || depth >= 5 {
+    if node.children.is_empty() || depth >= 5 || *remaining == 0 {
+        if !node.children.is_empty() {
+            *truncated = true;
+        }
         model.insert(parent, node_id, data);
     } else {
+        if node.children.len() > RECOVERY_TREE_MAX_CHILDREN {
+            *truncated = true;
+        }
         model.insert_branch(parent, node_id, data);
-        for (idx, child) in node.children.iter().enumerate() {
+        for (idx, child) in node
+            .children
+            .iter()
+            .take(RECOVERY_TREE_MAX_CHILDREN)
+            .enumerate()
+        {
+            if *remaining == 0 {
+                *truncated = true;
+                break;
+            }
             let child_id = format!("{node_id}.{idx}");
-            insert_recovery_tree_node(model, lang, Some(node_id), &child_id, child, depth + 1);
+            insert_recovery_tree_node(
+                model,
+                lang,
+                Some(node_id),
+                &child_id,
+                child,
+                depth + 1,
+                remaining,
+                shown_candidates,
+                truncated,
+            );
         }
     }
 }
@@ -475,5 +545,133 @@ mod tests {
                 .contains_key(std::path::Path::new("/tmp/thumb_1.png")),
             "least recently used entry must be evicted"
         );
+    }
+
+    #[test]
+    fn sync_recovery_tree_enforces_per_branch_cap_and_total_node_budget() {
+        let mk_leaf = |name: String| VirtualTreeNode {
+            name: name.clone(),
+            virtual_path: format!("/{name}"),
+            is_dir: false,
+            size_bytes: 128,
+            candidate_id: Some(1),
+            children: Vec::new(),
+        };
+
+        // 1. Per-branch cap: a root with 100 direct children inserts at most 1 + 64 = 65 nodes.
+        let wide_root = VirtualTreeNode {
+            name: "wide".to_string(),
+            virtual_path: "/wide".to_string(),
+            is_dir: true,
+            size_bytes: 12_800,
+            candidate_id: None,
+            children: (0..100).map(|i| mk_leaf(format!("f_{i}"))).collect(),
+        };
+        let mut model: TreeModel<RecoveryTreeNodeData> = TreeModel::new().key("test-wide");
+        let mut remaining = RECOVERY_TREE_MAX_NODES;
+        let mut wide_candidates = 0usize;
+        let mut wide_truncated = false;
+        insert_recovery_tree_node(
+            &mut model,
+            Language::En,
+            None,
+            "r0",
+            &wide_root,
+            0,
+            &mut remaining,
+            &mut wide_candidates,
+            &mut wide_truncated,
+        );
+        assert_eq!(
+            RECOVERY_TREE_MAX_NODES - remaining,
+            1 + RECOVERY_TREE_MAX_CHILDREN,
+            "single branch must cap children at RECOVERY_TREE_MAX_CHILDREN"
+        );
+        assert_eq!(
+            wide_candidates, RECOVERY_TREE_MAX_CHILDREN,
+            "candidate count must exclude directory nodes"
+        );
+        assert!(
+            wide_truncated,
+            "exceeding per-branch cap must mark recovery tree truncated"
+        );
+
+        // 2. Total node budget: 40 branches x 60 children (= 2,441 nodes) must stop at 1,500 total.
+        let deep_root = VirtualTreeNode {
+            name: "huge".to_string(),
+            virtual_path: "/huge".to_string(),
+            is_dir: true,
+            size_bytes: 0,
+            candidate_id: None,
+            children: (0..40)
+                .map(|b| VirtualTreeNode {
+                    name: format!("dir_{b}"),
+                    virtual_path: format!("/huge/dir_{b}"),
+                    is_dir: true,
+                    size_bytes: 0,
+                    candidate_id: None,
+                    children: (0..60).map(|i| mk_leaf(format!("d{b}_f{i}"))).collect(),
+                })
+                .collect(),
+        };
+        let mut budget_model: TreeModel<RecoveryTreeNodeData> = TreeModel::new().key("test-budget");
+        let mut budget_remaining = RECOVERY_TREE_MAX_NODES;
+        let mut budget_candidates = 0usize;
+        let mut budget_truncated = false;
+        insert_recovery_tree_node(
+            &mut budget_model,
+            Language::En,
+            None,
+            "r0",
+            &deep_root,
+            0,
+            &mut budget_remaining,
+            &mut budget_candidates,
+            &mut budget_truncated,
+        );
+        assert_eq!(
+            budget_remaining, 0,
+            "total inserted nodes must exhaust and respect RECOVERY_TREE_MAX_NODES budget"
+        );
+        assert_eq!(budget_candidates, 1_474);
+        assert!(
+            budget_truncated,
+            "exhausting total node budget must mark recovery tree truncated"
+        );
+
+        // 3. Small tree sets recovery_tree_truncated = false; 1-dir + 65-file and huge trees track candidates excluding dirs.
+        let small_root = VirtualTreeNode {
+            name: "small".to_string(),
+            virtual_path: "/small".to_string(),
+            is_dir: true,
+            size_bytes: 256,
+            candidate_id: None,
+            children: vec![mk_leaf("a.jpg".to_string()), mk_leaf("b.jpg".to_string())],
+        };
+        let mut widgets = GuiWidgets::default();
+        widgets.sync_recovery_tree(Language::En, &[small_root]);
+        assert!(!widgets.recovery_tree_model.is_empty());
+        assert!(!widgets.recovery_tree_truncated);
+        assert_eq!(widgets.recovery_tree_shown_nodes, 3);
+        assert_eq!(widgets.recovery_tree_shown_candidates, 2);
+
+        let dir_65_files = VirtualTreeNode {
+            name: "dir65".to_string(),
+            virtual_path: "/dir65".to_string(),
+            is_dir: true,
+            size_bytes: 8_320,
+            candidate_id: None,
+            children: (0..65).map(|i| mk_leaf(format!("c_{i}"))).collect(),
+        };
+        widgets.sync_recovery_tree(Language::En, &[dir_65_files]);
+        assert!(widgets.recovery_tree_truncated);
+        assert_eq!(widgets.recovery_tree_shown_nodes, 65);
+        assert_eq!(widgets.recovery_tree_shown_candidates, 64);
+
+        widgets.sync_recovery_tree(Language::En, &[deep_root]);
+        assert!(!widgets.recovery_tree_model.is_empty());
+        assert!(widgets.recovery_tree_truncated);
+        assert_eq!(widgets.recovery_tree_shown_nodes, RECOVERY_TREE_MAX_NODES);
+        assert_eq!(widgets.recovery_tree_shown_candidates, 1_474);
     }
 }

@@ -47,7 +47,8 @@ fn unescape_value(raw: &'static str) -> &'static str {
 }
 
 fn parse_std_tsv(src: &'static str) -> StdMap {
-    let mut map = HashMap::new();
+    let approx_rows = src.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1;
+    let mut map = HashMap::with_capacity(approx_rows);
     for raw_line in src.split('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if line.trim().is_empty() || line.starts_with('#') {
@@ -66,7 +67,8 @@ fn parse_std_tsv(src: &'static str) -> StdMap {
 }
 
 fn parse_plural_tsv(src: &'static str) -> PluralMap {
-    let mut map = HashMap::new();
+    let approx_rows = src.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1;
+    let mut map = HashMap::with_capacity(approx_rows);
     for raw_line in src.split('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if line.trim().is_empty() || line.starts_with('#') {

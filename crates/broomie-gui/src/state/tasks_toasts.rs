@@ -354,6 +354,9 @@ pub struct RunningTaskInfo {
     pub progress_fraction: Option<f32>,
 }
 
+/// Maximum number of decoded/raw media thumbnails retained in the bounded LRU cache.
+pub const MEDIA_THUMBNAIL_CACHE_CAP: usize = 256;
+
 impl GuiState {
     /// Returns `true` while another modal, drawer, wizard overlay, or preflight blocker check
     /// is active so the "New Version Available" popup queues until it completes or closes.
@@ -377,10 +380,9 @@ impl GuiState {
     /// Promotes `path` inside [`Self::media_thumbnail_lru`] and evicts oldest entries past 256
     /// across bytes cache, decoded pixels, and pending request markers uniformly.
     pub fn record_media_thumbnail_lru(&mut self, path: &Path) {
-        const CAP: usize = 256;
         self.media_thumbnail_lru.retain(|p| p != path);
         self.media_thumbnail_lru.push_back(path.to_path_buf());
-        while self.media_thumbnail_lru.len() > CAP {
+        while self.media_thumbnail_lru.len() > MEDIA_THUMBNAIL_CACHE_CAP {
             if let Some(old) = self.media_thumbnail_lru.pop_front() {
                 self.media_thumbnail_cache.remove(&old);
                 self.media_thumbnails_requested.remove(&old);
@@ -388,6 +390,29 @@ impl GuiState {
                 self.widgets.remove_media_thumbnail(&old);
             }
         }
+    }
+
+    /// Returns `true` when any visible item on the current Media Duplicates page still needs a
+    /// thumbnail loaded (not cached, not in-flight, and not terminally failed).
+    #[must_use]
+    pub fn visible_media_thumbnails_need_load(&self) -> bool {
+        let Some(rep) = &self.media_duplicates else {
+            return false;
+        };
+        let (_, _, m_start, m_end) = self.list_page_window(
+            GuiListKind::DiskMediaDupes,
+            rep.groups.len(),
+            super::GUI_LIST_PAGE_SIZE,
+        );
+        rep.groups[m_start..m_end]
+            .iter()
+            .flat_map(|grp| grp.items.iter())
+            .take(MEDIA_THUMBNAIL_CACHE_CAP)
+            .any(|item| {
+                !self.has_media_thumbnail(&item.path)
+                    && !self.media_thumbnails_requested.contains(&item.path)
+                    && !self.media_thumbnails_failed.contains(&item.path)
+            })
     }
 
     /// Returns `true` if a decoded or raw cached thumbnail is present without modifying LRU order.
@@ -421,8 +446,10 @@ impl GuiState {
     ) {
         self.media_thumbnails_requested.remove(&path);
         if width == 0 || height == 0 || rgba.is_empty() {
+            self.media_thumbnails_failed.insert(path);
             return;
         }
+        self.media_thumbnails_failed.remove(&path);
         self.record_media_thumbnail_lru(&path);
         self.widgets
             .insert_media_thumbnail_rgba(&path, width, height, rgba);
@@ -1372,6 +1399,7 @@ mod tests {
             GuiListKind::AgentsMcpServers,
             GuiListKind::AgentsMcpToxicFlows,
             GuiListKind::OptimizeRules,
+            GuiListKind::RadarSentinelEvents,
         ];
         for kind in kinds {
             gui.list_pages.insert(kind, 9);
@@ -1380,5 +1408,108 @@ mod tests {
             gui.reset_list_page(kind);
             assert_eq!(gui.list_page_window(kind, 60, 25), (0, 3, 0, 25));
         }
+    }
+
+    #[test]
+    fn media_thumbnail_terminal_failure_breaks_reload_loop_and_clears_on_rescan() {
+        use broomie_core::CoreEvent;
+        use broomie_core::analyzer::{
+            MediaDuplicateGroup, MediaDuplicateReport, MediaItem, MediaKind,
+        };
+        use std::path::PathBuf;
+
+        let backend = MockCoreBackend::new();
+        let mut gui = GuiState::from_backend(&backend);
+        let broken = PathBuf::from("/tmp/broken_photo.heic");
+        let valid = PathBuf::from("/tmp/good_photo.png");
+
+        let mk_item = |path: PathBuf| MediaItem {
+            path,
+            kind: MediaKind::Image,
+            size_bytes: 2048,
+            width: Some(100),
+            height: Some(100),
+            bitrate: None,
+            duration_ms: None,
+            is_lossless: false,
+            dhash: Some(42),
+            audio_key: None,
+            exif_taken_at: None,
+            acoustic_fp: None,
+            is_recommended_keep: false,
+        };
+        let report = MediaDuplicateReport {
+            scanned_images: 2,
+            scanned_audio: 0,
+            scanned_video: 0,
+            cache_hits: 0,
+            video_skipped_no_ffmpeg: false,
+            groups: vec![MediaDuplicateGroup {
+                group_key: "g1".to_string(),
+                kind: MediaKind::Image,
+                max_hamming_distance: 4,
+                wasted_bytes: 2048,
+                items: vec![mk_item(broken.clone()), mk_item(valid.clone())],
+            }],
+            total_wasted_bytes: 2048,
+        };
+        gui.apply_event(CoreEvent::MediaDuplicatesReady(report.clone()));
+        assert!(gui.visible_media_thumbnails_need_load());
+
+        // Simulate requesting both thumbnails, one succeeding and one returning empty PNG bytes.
+        gui.media_thumbnails_requested.insert(broken.clone());
+        gui.media_thumbnails_requested.insert(valid.clone());
+        gui.apply_event(CoreEvent::MediaThumbnailReady {
+            path: valid.clone(),
+            png_bytes: vec![1, 2, 3, 4],
+        });
+        gui.apply_event(CoreEvent::MediaThumbnailReady {
+            path: broken.clone(),
+            png_bytes: Vec::new(),
+        });
+
+        assert!(gui.has_media_thumbnail(&valid));
+        assert!(!gui.has_media_thumbnail(&broken));
+        assert!(gui.media_thumbnails_failed.contains(&broken));
+        assert!(!gui.media_thumbnails_failed.contains(&valid));
+        assert!(
+            !gui.visible_media_thumbnails_need_load(),
+            "terminal thumbnail failure must break continuous reload loop"
+        );
+
+        // Rescanning clears terminal failures so repaired files can retry cleanly.
+        gui.apply_event(CoreEvent::MediaDuplicatesReady(report));
+        assert!(gui.media_thumbnails_failed.is_empty());
+        assert!(gui.visible_media_thumbnails_need_load());
+
+        // Visible page with > MEDIA_THUMBNAIL_CACHE_CAP items must not thrash LRU once cap is met.
+        let many_items: Vec<MediaItem> = (0..(MEDIA_THUMBNAIL_CACHE_CAP + 40))
+            .map(|i| mk_item(PathBuf::from(format!("/tmp/page_item_{i}.png"))))
+            .collect();
+        gui.apply_event(CoreEvent::MediaDuplicatesReady(MediaDuplicateReport {
+            scanned_images: many_items.len() as u64,
+            scanned_audio: 0,
+            scanned_video: 0,
+            cache_hits: 0,
+            video_skipped_no_ffmpeg: false,
+            groups: vec![MediaDuplicateGroup {
+                group_key: "huge".to_string(),
+                kind: MediaKind::Image,
+                max_hamming_distance: 4,
+                wasted_bytes: 0,
+                items: many_items.clone(),
+            }],
+            total_wasted_bytes: 0,
+        }));
+        for item in many_items.iter().take(MEDIA_THUMBNAIL_CACHE_CAP) {
+            gui.apply_event(CoreEvent::MediaThumbnailReady {
+                path: item.path.clone(),
+                png_bytes: vec![9, 9],
+            });
+        }
+        assert!(
+            !gui.visible_media_thumbnails_need_load(),
+            "items beyond MEDIA_THUMBNAIL_CACHE_CAP on a single page must not trigger LRU thrash"
+        );
     }
 }

@@ -523,6 +523,31 @@ fn expand_canonical_targets(target_paths: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn is_linux_pseudo_path(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return true;
+    }
+    let bytes = path.as_os_str().as_encoded_bytes();
+    bytes.starts_with(b"[")
+        || bytes.starts_with(b"socket:[")
+        || bytes.starts_with(b"pipe:[")
+        || bytes.starts_with(b"anon_inode:")
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn memoized_canonicalize(
+    path: &Path,
+    cache: &mut HashMap<PathBuf, Option<PathBuf>>,
+) -> Option<PathBuf> {
+    if let Some(cached) = cache.get(path) {
+        return cached.clone();
+    }
+    let resolved = std::fs::canonicalize(path).ok();
+    cache.insert(path.to_path_buf(), resolved.clone());
+    resolved
+}
+
 #[cfg(target_os = "linux")]
 fn inspect_linux_userspace(
     requested_targets: &[PathBuf],
@@ -536,12 +561,21 @@ fn inspect_linux_userspace(
     let self_uid = nix::unistd::geteuid().as_raw();
 
     let mut target_inodes: HashSet<(u32, u32, u64)> = HashSet::new();
+    let mut has_dir_target = false;
+    let mut all_targets_have_inodes = true;
     for target in expanded_targets {
         if let Ok(meta) = std::fs::metadata(target) {
+            if meta.is_dir() {
+                has_dir_target = true;
+            }
             let dev = meta.dev();
             target_inodes.insert((libc::major(dev) as u32, libc::minor(dev) as u32, meta.ino()));
+        } else {
+            all_targets_have_inodes = false;
         }
     }
+    let may_need_canonical_match = has_dir_target || !all_targets_have_inodes;
+    let mut canon_cache: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
 
     let proc_locks_raw = std::fs::read_to_string("/proc/locks").unwrap_or_default();
     let lock_entries = parse_proc_locks_full(&proc_locks_raw);
@@ -599,38 +633,64 @@ fn inspect_linux_userspace(
                     let Ok(link_target) = std::fs::read_link(&fd_path) else {
                         continue;
                     };
-                    // Skip virtual descriptors like `socket:[...]` / `pipe:[...]` before touching CWD/FS (PLAT-17).
-                    if !link_target.is_absolute() {
+                    // Skip virtual descriptors like `socket:[...]` / `pipe:[...]` / `anon_inode:...` before touching CWD/FS (PLAT-17).
+                    if is_linux_pseudo_path(&link_target) {
                         continue;
                     }
                     let (clean_link, is_deleted) = strip_linux_deleted_suffix(&link_target);
-                    let canon_link = if is_deleted {
-                        None
-                    } else {
-                        std::fs::canonicalize(&clean_link).ok()
-                    };
+                    let matches_raw = path_matches_target(&clean_link, expanded_targets);
 
-                    let matches_path = path_matches_target(&clean_link, expanded_targets)
-                        || canon_link
-                            .as_deref()
-                            .is_some_and(|c| path_matches_target(c, expanded_targets));
+                    let mut fd_meta: Option<std::fs::Metadata> = None;
+                    let mut fd_dev_ino: Option<(Option<DevPair>, u64)> = None;
+                    let mut matches_inode = false;
+                    let mut canon_link: Option<PathBuf> = None;
+                    let mut canon_checked = false;
 
-                    // Stat `/proc/<pid>/fd/<n>` directly so open unlinked ("(deleted)") files
-                    // resolve to their real live `(dev, inode)` (PLAT-17).
-                    let fd_meta = std::fs::metadata(&fd_path).ok();
-                    let fd_dev_ino = fd_meta.as_ref().map(|m| {
-                        let d = m.dev();
-                        (
-                            Some((libc::major(d) as u32, libc::minor(d) as u32)),
-                            m.ino(),
-                        )
-                    });
-                    let matches_inode = fd_dev_ino.is_some_and(|(dev_opt, ino)| {
-                        dev_opt.is_some_and(|(maj, min)| target_inodes.contains(&(maj, min, ino)))
-                    });
+                    if !matches_raw {
+                        if !target_inodes.is_empty() {
+                            // Stat `/proc/<pid>/fd/<n>` directly so open unlinked ("(deleted)") files
+                            // resolve to their real live `(dev, inode)` (PLAT-17).
+                            fd_meta = std::fs::metadata(&fd_path).ok();
+                            fd_dev_ino = fd_meta.as_ref().map(|m| {
+                                let d = m.dev();
+                                (
+                                    Some((libc::major(d) as u32, libc::minor(d) as u32)),
+                                    m.ino(),
+                                )
+                            });
+                            matches_inode = fd_dev_ino.is_some_and(|(dev_opt, ino)| {
+                                dev_opt.is_some_and(|(maj, min)| {
+                                    target_inodes.contains(&(maj, min, ino))
+                                })
+                            });
+                        }
+                        if !matches_inode {
+                            if is_deleted || !may_need_canonical_match {
+                                continue;
+                            }
+                            canon_checked = true;
+                            canon_link = memoized_canonicalize(&clean_link, &mut canon_cache);
+                            if !canon_link
+                                .as_deref()
+                                .is_some_and(|c| path_matches_target(c, expanded_targets))
+                            {
+                                continue;
+                            }
+                        }
+                    }
 
-                    if !matches_path && !matches_inode {
-                        continue;
+                    if fd_meta.is_none() {
+                        fd_meta = std::fs::metadata(&fd_path).ok();
+                        fd_dev_ino = fd_meta.as_ref().map(|m| {
+                            let d = m.dev();
+                            (
+                                Some((libc::major(d) as u32, libc::minor(d) as u32)),
+                                m.ino(),
+                            )
+                        });
+                    }
+                    if !is_deleted && !canon_checked {
+                        canon_link = memoized_canonicalize(&clean_link, &mut canon_cache);
                     }
 
                     let matched_path = canon_link.unwrap_or(clean_link);
@@ -688,21 +748,31 @@ fn inspect_linux_userspace(
                 else {
                     continue;
                 };
+                if is_linux_pseudo_path(&mapped_path) {
+                    continue;
+                }
                 let (clean_path, is_deleted) = strip_linux_deleted_suffix(&mapped_path);
-                let canon_path = if is_deleted {
-                    None
-                } else {
-                    std::fs::canonicalize(&clean_path).ok()
-                };
-                let matches_path = path_matches_target(&clean_path, expanded_targets)
-                    || canon_path
-                        .as_deref()
-                        .is_some_and(|c| path_matches_target(c, expanded_targets));
                 let matches_inode = inode > 0
                     && dev_opt.is_some_and(|(maj, min)| target_inodes.contains(&(maj, min, inode)));
+                let matches_raw = path_matches_target(&clean_path, expanded_targets);
+                let mut canon_path: Option<PathBuf> = None;
+                let mut canon_checked = false;
 
-                if !matches_path && !matches_inode {
-                    continue;
+                if !matches_inode && !matches_raw {
+                    if is_deleted || !may_need_canonical_match {
+                        continue;
+                    }
+                    canon_checked = true;
+                    canon_path = memoized_canonicalize(&clean_path, &mut canon_cache);
+                    if !canon_path
+                        .as_deref()
+                        .is_some_and(|c| path_matches_target(c, expanded_targets))
+                    {
+                        continue;
+                    }
+                }
+                if !is_deleted && !canon_checked {
+                    canon_path = memoized_canonicalize(&clean_path, &mut canon_cache);
                 }
 
                 let matched_path = canon_path.unwrap_or(clean_path);
@@ -1582,5 +1652,94 @@ n/Users/alice/workspace/bundle.js
             .expect_err("non-1 failure with empty stdout must error");
             assert!(fatal_exit.to_string().contains("illegal option"));
         }
+    }
+
+    #[test]
+    fn linux_pseudo_path_and_memoized_canonicalize_cache_hits() {
+        assert!(is_linux_pseudo_path(Path::new("socket:[12345]")));
+        assert!(is_linux_pseudo_path(Path::new("pipe:[67890]")));
+        assert!(is_linux_pseudo_path(Path::new("anon_inode:[eventfd]")));
+        assert!(is_linux_pseudo_path(Path::new("[vdso]")));
+        assert!(is_linux_pseudo_path(Path::new("[heap]")));
+        assert!(is_linux_pseudo_path(Path::new("relative/path.txt")));
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real_file = tmp.path().join("real.txt");
+        std::fs::write(&real_file, b"ok").expect("write real file");
+        let missing_file = tmp.path().join("does-not-exist.txt");
+
+        #[cfg(unix)]
+        {
+            assert!(!is_linux_pseudo_path(&real_file));
+        }
+
+        let mut cache: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+        let first = memoized_canonicalize(&real_file, &mut cache);
+        assert!(first.is_some());
+        assert_eq!(cache.len(), 1);
+
+        // Remove the backing file; a cached lookup must still return the memoized result.
+        std::fs::remove_file(&real_file).expect("remove file");
+        assert_eq!(memoized_canonicalize(&real_file, &mut cache), first);
+
+        // Negative lookups are memoized as `None`.
+        assert_eq!(memoized_canonicalize(&missing_file, &mut cache), None);
+        std::fs::write(&missing_file, b"created later").expect("create file");
+        assert_eq!(memoized_canonicalize(&missing_file, &mut cache), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn userspace_linux_detects_symlinked_dir_and_deleted_open_fd() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real_dir = tmp.path().join("real_dir");
+        let link_dir = tmp.path().join("link_dir");
+        std::fs::create_dir_all(&real_dir).expect("mkdir");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).expect("symlink dir");
+
+        let real_file = real_dir.join("held.db");
+        std::fs::write(&real_file, b"db").expect("write db");
+        let opened_via_symlink = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(link_dir.join("held.db"))
+            .expect("open via symlink dir");
+
+        let deleted_file = real_dir.join("unlinked.db");
+        let deleted_handle = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&deleted_file)
+            .expect("open deleted file");
+        std::fs::remove_file(&deleted_file).expect("unlink file");
+
+        let self_pid = std::process::id();
+        let mock = MockProcessBackend::new(vec![make_proc(self_pid, "test-runner", None)], 999_999);
+        let report =
+            inspect_file_locks_userspace(std::slice::from_ref(&real_dir), &mock).expect("report");
+
+        drop(opened_via_symlink);
+        drop(deleted_handle);
+
+        assert!(
+            report
+                .holders
+                .iter()
+                .any(|h| h.pid == self_pid && h.matched_path.ends_with("held.db")),
+            "expected symlinked dir open fd to match real_dir, got: {:?}",
+            report.holders
+        );
+        assert!(
+            report.holders.iter().any(|h| h.pid == self_pid
+                && h.matched_path.ends_with("unlinked.db")
+                && h.access_mode == "open-deleted"
+                || (h.pid == self_pid
+                    && h.matched_path.ends_with("unlinked.db")
+                    && h.access_mode == "read-write")),
+            "expected deleted open fd to match real_dir, got: {:?}",
+            report.holders
+        );
     }
 }

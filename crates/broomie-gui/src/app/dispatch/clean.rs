@@ -8,7 +8,7 @@ use broomie_core::{
 };
 use broomie_i18n::{tr, tr_fmt, tr_plural_fmt};
 
-use crate::app::tasks::{SpawnOutcome, TaskSlot, build_section_commands};
+use crate::app::tasks::{SpawnOutcome, TaskSlot};
 use crate::app::tray_poll::RuneAppState;
 use crate::state::{
     DevCachesSubView, GuiAction, GuiConfirmAction, GuiConfirmModal, GuiOptimizeConfirmOutcome,
@@ -502,26 +502,6 @@ pub(in crate::app) fn request_empty_trash_live(s: &mut RuneAppState) {
             CoreCommand::ScanTrashAndAuditUndo,
             true,
         );
-    }
-}
-
-pub(in crate::app) fn maybe_refresh_trash_totals_bg(s: &mut RuneAppState) {
-    let needs_initial_trash_load =
-        !s.gui.recovery.loaded_once && s.gui.section_needs_refresh(GuiSection::Recovery);
-    if s.gui.is_trash_capable_view()
-        && (needs_initial_trash_load || s.gui.recovery_trash_reload_needed)
-        && !s.gui.recovery_trash_scanning
-        && !s.tasks.slots.contains_key(&TaskSlot::RecoveryMeta)
-    {
-        s.gui.recovery_trash_scanning = true;
-        if s.try_spawn_scan_cmd(
-            TaskSlot::RecoveryMeta,
-            CoreCommand::ScanTrashAndAuditUndo,
-            false,
-        ) != SpawnOutcome::Spawned
-        {
-            s.gui.recovery_trash_scanning = false;
-        }
     }
 }
 
@@ -1432,8 +1412,17 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
             }
         }
         GuiAction::OpenDevCacheSweepSchedule => {
-            let (slot, cmds) = build_section_commands(&s.gui, &s.home_dir, GuiSection::Optimize);
-            let _ = s.try_spawn_scan(slot, cmds, false);
+            let cmds: Vec<CoreCommand> = s
+                .gui
+                .ensured_hygiene_profiles()
+                .into_iter()
+                .map(|profile| CoreCommand::HygieneTimerStatus {
+                    profile_name: profile.name,
+                })
+                .collect();
+            if !cmds.is_empty() {
+                let _ = s.try_spawn_scan(TaskSlot::Optimize, cmds, false);
+            }
         }
         GuiAction::SetHygieneSchedule {
             profile_name,
@@ -2094,21 +2083,10 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                 },
             );
         }
-        GuiAction::SetDevCachesSubView(sv) => {
-            if sv == DevCachesSubView::Docker && s.gui.dev_infra.is_none() {
-                let _ = s.try_spawn_scan_cmd(TaskSlot::DevInfra, CoreCommand::ScanDevInfra, false);
-            }
-            maybe_refresh_trash_totals_bg(s);
-        }
-        GuiAction::OpenDevInfraFromDocker => {
-            if s.gui.dev_infra.is_none() {
-                let _ = s.try_spawn_scan_cmd(TaskSlot::DevInfra, CoreCommand::ScanDevInfra, false);
-            }
-            maybe_refresh_trash_totals_bg(s);
-        }
-        GuiAction::SetCleanerSubView(_) | GuiAction::SetAppsSubView(_) => {
-            maybe_refresh_trash_totals_bg(s);
-        }
+        GuiAction::SetDevCachesSubView(_)
+        | GuiAction::OpenDevInfraFromDocker
+        | GuiAction::SetCleanerSubView(_)
+        | GuiAction::SetAppsSubView(_) => {}
         other => return DispatchOutcome::Unhandled(other),
     }
     DispatchOutcome::Handled

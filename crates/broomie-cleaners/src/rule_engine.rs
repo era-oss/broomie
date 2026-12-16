@@ -16,8 +16,8 @@ use crate::error::CleanerError;
 use crate::fs_util::{
     emit_progress, expand_glob_path_with_cancel_and_cache, has_glob_meta, is_excluded,
     is_protected_cleaner_target, is_symlink_or_reparse_point, list_processes_blocking_safe,
-    make_item_id, matching_process_pids, measure_dir_if_safe_for_clean, run_blocking_scan,
-    run_walk_with_serial_fallback, shared_protected_scan_context,
+    make_item_id, matching_process_pids, measure_dir_if_safe_for_clean_with_ownership,
+    run_blocking_scan, run_walk_with_serial_fallback, shared_protected_scan_context,
 };
 use crate::simple_regex::SimpleRegex;
 use crate::traits::{
@@ -605,7 +605,7 @@ impl CleanerModule for RuleCleaner {
                 return Ok((Vec::new(), 0, 0));
             }
             let protected_ctx = shared_protected_scan_context(&paths);
-            let mut seen_paths: Vec<PathBuf> = Vec::new();
+            let mut seen_paths = PathDedupSet::default();
             let mut items = Vec::new();
             let mut total_files: u64 = 0;
             let mut total_bytes: u64 = 0;
@@ -655,7 +655,10 @@ impl CleanerModule for RuleCleaner {
                     modified: SystemTime,
                 }
                 let mut pending_candidates: Vec<PendingCandidate> = Vec::new();
-                let mut target_seen_paths: Vec<PathBuf> = Vec::new();
+                let mut target_seen_paths = PathDedupSet::default();
+                let needs_mtime = target.min_age_days.is_some()
+                    || target.keep_latest_n.is_some()
+                    || target.max_total_bytes.is_some();
 
                 for template in &target.paths {
                     if cancel_bg.is_cancelled() {
@@ -757,11 +760,7 @@ impl CleanerModule for RuleCleaner {
                                     continue;
                                 }
                             }
-                            if seen_paths
-                                .iter()
-                                .chain(target_seen_paths.iter())
-                                .any(|s| path == *s || path.starts_with(s) || s.starts_with(&path))
-                            {
+                            if seen_paths.overlaps(&path) || target_seen_paths.overlaps(&path) {
                                 continue;
                             }
                             if is_excluded(&path, &target_excludes)
@@ -798,27 +797,15 @@ impl CleanerModule for RuleCleaner {
                                 continue;
                             }
 
-                            let modified = match latest_entry_mtime(&path, &cancel_bg)? {
-                                Some(m) => m,
-                                None if target.min_age_days.is_some() => continue,
-                                None => SystemTime::UNIX_EPOCH,
-                            };
-                            if let Some(min_days) = target.min_age_days {
-                                let min_age =
-                                    Duration::from_secs(u64::from(min_days).saturating_mul(86_400));
-                                if !now
-                                    .duration_since(modified)
-                                    .is_ok_and(|age| age >= min_age)
-                                {
-                                    continue;
-                                }
-                            }
-
-                            let Some((size_bytes, file_count)) =
-                                measure_dir_if_safe_for_clean(&path, &protected_ctx, &cancel_bg)?
+                            let Some(measured) = measure_dir_if_safe_for_clean_with_ownership(
+                                &path,
+                                &protected_ctx,
+                                &cancel_bg,
+                            )?
                             else {
                                 continue;
                             };
+                            let (size_bytes, file_count) = (measured.bytes, measured.files);
                             if size_bytes == 0 && file_count == 0 {
                                 continue;
                             }
@@ -827,8 +814,29 @@ impl CleanerModule for RuleCleaner {
                             {
                                 continue;
                             }
+                            let modified = if needs_mtime {
+                                let m = match measured.latest_mtime {
+                                    Some(m) => m,
+                                    None if target.min_age_days.is_some() => continue,
+                                    None => SystemTime::UNIX_EPOCH,
+                                };
+                                if let Some(min_days) = target.min_age_days {
+                                    let min_age = Duration::from_secs(
+                                        u64::from(min_days).saturating_mul(86_400),
+                                    );
+                                    if !now
+                                        .duration_since(m)
+                                        .is_ok_and(|age| age >= min_age)
+                                    {
+                                        continue;
+                                    }
+                                }
+                                m
+                            } else {
+                                SystemTime::UNIX_EPOCH
+                            };
 
-                            target_seen_paths.push(path.clone());
+                            target_seen_paths.insert(path.clone());
                             pending_candidates.push(PendingCandidate {
                                 path,
                                 size_bytes,
@@ -872,7 +880,7 @@ impl CleanerModule for RuleCleaner {
                         modified: _,
                     } = cand;
 
-                    seen_paths.push(path.clone());
+                    seen_paths.insert(path.clone());
                     total_files = total_files.saturating_add(file_count);
                     total_bytes = total_bytes.saturating_add(size_bytes);
 
@@ -1249,47 +1257,31 @@ fn collect_matching_files_in_dir(
     Ok(out)
 }
 
-fn latest_entry_mtime(
-    path: &Path,
-    cancel: &CancellationToken,
-) -> Result<Option<SystemTime>, CleanerError> {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return Ok(None);
-    };
-    if is_symlink_or_reparse_point(&meta) {
-        return Ok(None);
-    }
-    let mut newest = meta.modified().ok();
-    if !meta.is_dir() {
-        return Ok(newest);
-    }
-    run_walk_with_serial_fallback(path, |walker| {
-        for entry_res in walker {
-            if cancel.is_cancelled() {
-                return Err(CleanerError::Cancelled);
-            }
-            let Ok(entry) = entry_res else {
-                continue;
-            };
-            if entry.depth() == 0 {
-                continue;
-            }
-            let Ok(emeta) = std::fs::symlink_metadata(entry.path()) else {
-                continue;
-            };
-            if is_symlink_or_reparse_point(&emeta) {
-                continue;
-            }
-            if let Ok(m) = emeta.modified() {
-                newest = Some(match newest {
-                    Some(prev) => prev.max(m),
-                    None => m,
-                });
-            }
+#[derive(Default)]
+struct PathDedupSet {
+    paths: HashSet<PathBuf>,
+    strict_ancestors: HashSet<PathBuf>,
+}
+
+impl PathDedupSet {
+    fn overlaps(&self, path: &Path) -> bool {
+        if self.strict_ancestors.contains(path) {
+            return true;
         }
-        Ok(())
-    })?;
-    Ok(newest)
+        path.ancestors()
+            .any(|ancestor| self.paths.contains(ancestor))
+    }
+
+    fn insert(&mut self, path: PathBuf) {
+        let mut cur = path.parent();
+        while let Some(parent) = cur {
+            if !self.strict_ancestors.insert(parent.to_path_buf()) {
+                break;
+            }
+            cur = parent.parent();
+        }
+        self.paths.insert(path);
+    }
 }
 
 fn is_shared_temp_entry_unowned(path: &Path) -> bool {
@@ -1655,5 +1647,25 @@ RegKey1=HKCU\Software\SampleWinapp2App\Recent
             ),
             None
         );
+    }
+
+    #[test]
+    fn path_dedup_set_matches_ancestor_and_descendant_overlap_without_false_positives() {
+        let mut set = PathDedupSet::default();
+        let parent = PathBuf::from("/tmp/cache/app");
+        let child = PathBuf::from("/tmp/cache/app/sub/item.bin");
+        let sibling = PathBuf::from("/tmp/cache/app2/item.bin");
+        let reverse_child = PathBuf::from("/tmp/other/deep/leaf.dat");
+        let reverse_parent = PathBuf::from("/tmp/other");
+
+        set.insert(parent.clone());
+        assert!(set.overlaps(&parent));
+        assert!(set.overlaps(&child));
+        assert!(!set.overlaps(&sibling));
+
+        set.insert(reverse_child.clone());
+        assert!(set.overlaps(&reverse_child));
+        assert!(set.overlaps(&reverse_parent));
+        assert!(!set.overlaps(Path::new("/tmp/other2")));
     }
 }

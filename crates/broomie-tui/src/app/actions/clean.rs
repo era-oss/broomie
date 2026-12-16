@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use broomie_core::cleaners::privacy::os_traces_to_clean_items;
@@ -14,11 +15,11 @@ use crate::components::widgets::format_bytes_for;
 use crate::i18n::{tr, tr_args, tr_fmt, tr_plural_fmt};
 
 use crate::app::state::{
-    AiModelListRow, AppState, BasketRiskReviewState, BusyOp, CleanerCategoryFilter, CleanerSubView,
-    CleanupSortBy, CleanupSortOsTracesLabelExt, CloudSortBy, ConfirmAction, ConfirmModal,
-    DevEcosystem, DevSortBy, DevSubView, DiskSubView, DomainFilterMode, DomainSortBy,
-    GitHygieneRow, PromptAction, PromptModal, RadarSubView, RecoverySubView, StatusLevel, TabId,
-    ToolsSubView, TuiEffect, UiModelLabelExt, clamp_index,
+    AgentStorageAgeFilter, AgentStorageSortBy, AiModelListRow, AppState, BasketRiskReviewState,
+    BusyOp, CleanerCategoryFilter, CleanerSubView, CleanupSortBy, CleanupSortOsTracesLabelExt,
+    CloudSortBy, ConfirmAction, ConfirmModal, DevEcosystem, DevSortBy, DevSubView, DiskSubView,
+    DomainFilterMode, DomainSortBy, GitHygieneRow, PromptAction, PromptModal, RadarSubView,
+    RecoverySubView, StatusLevel, TabId, ToolsSubView, TuiEffect, UiModelLabelExt, clamp_index,
 };
 
 use super::ActionDispatch;
@@ -53,14 +54,51 @@ impl AppState {
                 self.apply_cloud_sort(Some(sort), false);
             }
             Action::CycleDevSort => {
-                let next = self.dev_sort_by.next();
-                self.apply_dev_sort(Some(next), false);
+                if self.active_tab == TabId::DevCaches
+                    && self.dev_subview == DevSubView::AgentStorage
+                {
+                    let next = self.agent_storage_sort_by.next();
+                    self.apply_agent_storage_sort(Some(next), false);
+                } else {
+                    let next = self.dev_sort_by.next();
+                    self.apply_dev_sort(Some(next), false);
+                }
             }
             Action::ToggleDevSortDir => {
-                self.apply_dev_sort(None, true);
+                if self.active_tab == TabId::DevCaches
+                    && self.dev_subview == DevSubView::AgentStorage
+                {
+                    self.apply_agent_storage_sort(None, true);
+                } else {
+                    self.apply_dev_sort(None, true);
+                }
             }
             Action::SetDevSort(sort) => {
                 self.apply_dev_sort(Some(sort), false);
+            }
+            Action::SetAgentStorageSort(sort) => {
+                self.apply_agent_storage_sort(Some(sort), false);
+            }
+            Action::CycleAgentStorageAgeFilter => {
+                let next = self.agent_storage_age_filter.next();
+                self.set_agent_storage_age_filter(next);
+            }
+            Action::SetAgentStorageAgeFilter(filter) => {
+                self.set_agent_storage_age_filter(filter);
+            }
+            Action::PromptAgentStorageCustomAgeDays => {
+                let initial = self
+                    .agent_storage_age_filter
+                    .min_days()
+                    .map(|d| d.to_string())
+                    .unwrap_or_default();
+                self.prompt_modal = Some(PromptModal::new(
+                    tr(self.language, "agent_storage.custom_days_title"),
+                    tr(self.language, "agent_storage.custom_days_hint"),
+                    initial,
+                    false,
+                    PromptAction::AgentStorageCustomAgeDays,
+                ));
             }
             Action::SetCleanerCategoryFilter(filter) => {
                 self.set_cleaner_category_filter(filter);
@@ -667,6 +705,7 @@ impl AppState {
             Action::ScanOsTraces => {
                 self.active_tab = TabId::Cleaner;
                 self.cleaner_subview = CleanerSubView::OsTraces;
+                self.mark_active_tab_dirty_and_clamp();
                 if self.guard_scan_not_active(BusyOp::OsTraces, Some("scan.os_traces")) {
                     self.start_busy(
                         BusyOp::OsTraces,
@@ -682,6 +721,7 @@ impl AppState {
                 self.active_tab = TabId::Optimize;
                 self.switch_tools_subview(ToolsSubView::Privacy);
                 self.last_optimize_subview = ToolsSubView::Privacy;
+                self.mark_active_tab_dirty_and_clamp();
                 if self.guard_scan_not_active(
                     BusyOp::PrivacyPermissions,
                     Some("scan.privacy_permissions"),
@@ -864,6 +904,7 @@ impl AppState {
             Action::OpenCleanerUndo => {
                 self.active_tab = TabId::Recovery;
                 self.recovery_subview = RecoverySubView::TrashUndo;
+                self.mark_active_tab_dirty_and_clamp();
                 if self.guard_scan_not_active(BusyOp::RecoveryTrash, Some("scan.recovery_trash")) {
                     self.start_busy(BusyOp::RecoveryTrash, None);
                     effects.push(TuiEffect::DispatchCore(CoreCommand::ScanTrashAndAuditUndo));
@@ -1146,20 +1187,31 @@ impl AppState {
                     self.set_banner(StatusLevel::Info, tr(self.language, "agent_storage.empty"));
                     return Vec::new();
                 };
+                let (visible_selected_ids, focused_id): (HashSet<String>, Option<String>) = {
+                    let filtered = self.filtered_agent_storage_entries();
+                    let visible_ids: HashSet<&str> =
+                        filtered.iter().map(|e| e.id.as_str()).collect();
+                    let selected: HashSet<String> = self
+                        .selected_agent_storage_ids
+                        .iter()
+                        .filter(|id| visible_ids.contains(id.as_str()))
+                        .cloned()
+                        .collect();
+                    let focused = filtered
+                        .get(clamp_index(self.agent_storage_selected, filtered.len()))
+                        .map(|e| e.id.clone());
+                    (selected, focused)
+                };
                 let all_items = agent_storage_to_clean_items(report);
-                let items: Vec<CleanItem> = if !self.selected_agent_storage_ids.is_empty() {
+                let items: Vec<CleanItem> = if !visible_selected_ids.is_empty() {
                     all_items
                         .into_iter()
-                        .filter(|i| self.selected_agent_storage_ids.contains(&i.id))
+                        .filter(|i| visible_selected_ids.contains(&i.id))
                         .collect()
                 } else {
-                    let filtered = self.filtered_agent_storage_entries();
-                    let focused_id = filtered
-                        .get(clamp_index(self.agent_storage_selected, filtered.len()))
-                        .map(|e| e.id.as_str());
                     all_items
                         .into_iter()
-                        .filter(|i| Some(i.id.as_str()) == focused_id)
+                        .filter(|i| focused_id.as_deref() == Some(i.id.as_str()))
                         .collect()
                 };
                 if items.is_empty() {
@@ -1996,6 +2048,57 @@ impl AppState {
         let lbl = self.cloud_sort_by.label(self.language);
         let desc = self.cloud_sort_desc;
         self.emit_sort_banner(lbl, desc);
+    }
+
+    pub(super) fn apply_agent_storage_sort(
+        &mut self,
+        target: Option<AgentStorageSortBy>,
+        toggle_dir: bool,
+    ) {
+        let saved_agent = {
+            let entries = self.filtered_agent_storage_entries();
+            capture_focus_key(&entries, self.agent_storage_selected, |e| e.id.clone())
+        };
+        if let Some(next) = target {
+            update_sort_field(
+                &mut self.agent_storage_sort_by,
+                &mut self.agent_storage_sort_desc,
+                next,
+                next.default_desc(),
+            );
+        } else if toggle_dir {
+            self.agent_storage_sort_desc = !self.agent_storage_sort_desc;
+        }
+        let agent_entries = self.filtered_agent_storage_entries();
+        self.agent_storage_selected = restore_focus_index(
+            &agent_entries,
+            saved_agent,
+            self.agent_storage_selected,
+            |e| e.id.clone(),
+        );
+        let lbl = self.agent_storage_sort_by.label(self.language);
+        let desc = self.agent_storage_sort_desc;
+        self.emit_sort_banner(lbl, desc);
+    }
+
+    pub(super) fn set_agent_storage_age_filter(&mut self, filter: AgentStorageAgeFilter) {
+        let saved = {
+            let entries = self.filtered_agent_storage_entries();
+            capture_focus_key(&entries, self.agent_storage_selected, |e| e.id.clone())
+        };
+        self.agent_storage_age_filter = filter;
+        self.mark_active_tab_dirty_and_clamp();
+        let entries = self.filtered_agent_storage_entries();
+        self.agent_storage_selected = restore_focus_index(&entries, saved, 0, |e| e.id.clone());
+        self.inspector_scroll = 0;
+        self.inspector_max_scroll = None;
+        let lbl = self.agent_storage_age_filter.label(self.language);
+        let msg = tr_fmt(
+            self.language,
+            "agent_storage.age_filter_banner",
+            &[("lbl", &lbl)],
+        );
+        self.set_banner(StatusLevel::Info, msg);
     }
 
     pub(super) fn apply_dev_sort(&mut self, target: Option<DevSortBy>, toggle_dir: bool) {

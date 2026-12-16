@@ -741,7 +741,7 @@ fn gate2_winapp2_confirm_empty_locksmith_guard_and_no_truncation_pagination() {
     // 4. Disk unreadable_paths > 200 paginate cleanly inside drawer without .take(200) cap.
     state.section = GuiSection::Disk;
     state.disk_unreadable_drawer_open = true;
-    state.disk_tree = Some(DiskTreeNode {
+    state.disk_tree = Some(std::sync::Arc::new(DiskTreeNode {
         name: "home".into(),
         path: PathBuf::from("/tmp"),
         size_bytes: 4096,
@@ -751,7 +751,7 @@ fn gate2_winapp2_confirm_empty_locksmith_guard_and_no_truncation_pagination() {
         is_dir: true,
         modified_at: None,
         children: Vec::new(),
-    });
+    }));
     let extras = DiskTreeScanExtras {
         permission_denied_count: 230,
         unreadable_paths: (0..230)
@@ -759,7 +759,7 @@ fn gate2_winapp2_confirm_empty_locksmith_guard_and_no_truncation_pagination() {
             .collect(),
         ..Default::default()
     };
-    state.disk_tree_extras = Some(Box::new(extras));
+    state.disk_tree_extras = Some(std::sync::Arc::new(extras));
     state.list_pages.insert(GuiListKind::DiskUnreadablePaths, 1);
     let mut rt_disk = Runtime::new(state, view_gui, (1280.0, 900.0), Env::new(true, 1.0));
     rt_disk.frame(0.0);

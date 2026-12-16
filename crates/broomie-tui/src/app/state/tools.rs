@@ -9,7 +9,7 @@ use broomie_core::analyzer::{
 use broomie_core::cleaners::dev::docker::{
     DockerRiskTier, docker_risk_tier, extract_docker_runtime_label,
 };
-use broomie_core::cleaners::{AgentStorageEntry, AgentStorageKind, CleanItem, CleanerCategory};
+use broomie_core::cleaners::{AgentStorageEntry, CleanItem, CleanerCategory};
 use broomie_core::platform::TrustStatus;
 use broomie_core::recovery::ConflictPolicy;
 use broomie_core::ui_model::{
@@ -100,6 +100,115 @@ pub enum UpgradeManagerFilter {
     Os,
     Dev,
     Named(String),
+}
+
+/// Minimum age filter on `[3] Dev Caches -> Agents Data`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AgentStorageAgeFilter {
+    #[default]
+    All,
+    Days7,
+    Days14,
+    Days30,
+    Days90,
+    Custom(u64),
+}
+
+impl AgentStorageAgeFilter {
+    pub const PRESETS: [Self; 5] = [
+        Self::All,
+        Self::Days7,
+        Self::Days14,
+        Self::Days30,
+        Self::Days90,
+    ];
+
+    /// Normalizes a day count into a preset or `Custom(days)` (`0` maps to `All`).
+    pub const fn from_days(days: u64) -> Self {
+        match days {
+            0 => Self::All,
+            7 => Self::Days7,
+            14 => Self::Days14,
+            30 => Self::Days30,
+            90 => Self::Days90,
+            d => Self::Custom(d),
+        }
+    }
+
+    pub const fn min_days(self) -> Option<u64> {
+        match self {
+            Self::All | Self::Custom(0) => None,
+            Self::Days7 => Some(7),
+            Self::Days14 => Some(14),
+            Self::Days30 => Some(30),
+            Self::Days90 => Some(90),
+            Self::Custom(d) => Some(d),
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::All => Self::Days7,
+            Self::Days7 => Self::Days14,
+            Self::Days14 => Self::Days30,
+            Self::Days30 => Self::Days90,
+            Self::Days90 | Self::Custom(_) => Self::All,
+        }
+    }
+
+    pub fn pill_label(self, lang: Language) -> String {
+        match self {
+            Self::All | Self::Custom(0) => tr(lang, "dev.filter.all").to_string(),
+            Self::Days7 => ">7d".to_string(),
+            Self::Days14 => ">14d".to_string(),
+            Self::Days30 => ">30d".to_string(),
+            Self::Days90 => ">90d".to_string(),
+            Self::Custom(d) => format!(">{d}d"),
+        }
+    }
+
+    pub fn label(self, lang: Language) -> String {
+        match self {
+            Self::All | Self::Custom(0) => tr(lang, "tui.state.any_age").to_string(),
+            _ => self.pill_label(lang),
+        }
+    }
+}
+
+/// Sort criterion on `[3] Dev Caches -> Agents Data`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AgentStorageSortBy {
+    #[default]
+    Size,
+    Age,
+    Name,
+    Risk,
+}
+
+impl AgentStorageSortBy {
+    pub const ALL: [Self; 4] = [Self::Size, Self::Age, Self::Name, Self::Risk];
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Size => Self::Age,
+            Self::Age => Self::Name,
+            Self::Name => Self::Risk,
+            Self::Risk => Self::Size,
+        }
+    }
+
+    pub const fn default_desc(self) -> bool {
+        matches!(self, Self::Size | Self::Age)
+    }
+
+    pub fn label(self, lang: Language) -> &'static str {
+        match self {
+            Self::Size => tr(lang, "privacy_domains.sort_size"),
+            Self::Age => tr(lang, "gui.sort.age"),
+            Self::Name => tr(lang, "privacy_domains.sort_name"),
+            Self::Risk => tr(lang, "gui.sort.risk"),
+        }
+    }
 }
 
 /// Active ecosystem filter category on `[3] Developer Cleanup -> Caches`.
@@ -681,19 +790,6 @@ pub(super) fn orphan_confidence_rank(conf: RemnantConfidence) -> u8 {
     }
 }
 
-pub(super) fn agent_storage_kind_rank(kind: AgentStorageKind) -> u8 {
-    match kind {
-        AgentStorageKind::CursorStateDb => 0,
-        AgentStorageKind::ClaudeTranscripts => 1,
-        AgentStorageKind::ClaudeFileHistory => 2,
-        AgentStorageKind::ClineCheckpoints => 3,
-        AgentStorageKind::RooCheckpoints => 4,
-        AgentStorageKind::CodexLogs => 5,
-        AgentStorageKind::AiderCache => 6,
-        AgentStorageKind::Other => 7,
-    }
-}
-
 impl AppState {
     /// Ordered subviews for `[5] Apps & Uninstaller` or `[6] Optimize`.
     pub fn active_tools_subviews(&self) -> &'static [ToolsSubView] {
@@ -946,15 +1042,18 @@ impl AppState {
         rows
     }
 
-    /// Returns coding agent storage entries matching the active search query and sorted by `dev_sort_by`.
+    /// Returns coding agent storage entries matching the active age filter and search query,
+    /// sorted by `agent_storage_sort_by` and `agent_storage_sort_desc`.
     pub fn filtered_agent_storage_entries(&self) -> Vec<&AgentStorageEntry> {
         let Some(report) = &self.agent_storage else {
             return Vec::new();
         };
         let needle = self.search_input.value().trim().to_ascii_lowercase();
+        let min_days = self.agent_storage_age_filter.min_days();
         let mut entries: Vec<&AgentStorageEntry> = report
             .entries
             .iter()
+            .filter(|e| min_days.is_none_or(|d| e.age_days >= d))
             .filter(|e| {
                 needle.is_empty()
                     || e.agent_name.to_ascii_lowercase().contains(&needle)
@@ -965,25 +1064,22 @@ impl AppState {
                     || e.safe_action_hint.to_ascii_lowercase().contains(&needle)
             })
             .collect();
-        let desc = self.dev_sort_desc;
+        let desc = self.agent_storage_sort_desc;
         entries.sort_by(|a, b| {
-            let primary = match self.dev_sort_by {
-                DevSortBy::Size => cmp_dir(a.size_bytes.cmp(&b.size_bytes), desc),
-                DevSortBy::Name => cmp_dir(
+            let primary = match self.agent_storage_sort_by {
+                AgentStorageSortBy::Size => cmp_dir(a.size_bytes.cmp(&b.size_bytes), desc),
+                AgentStorageSortBy::Age => cmp_dir(a.age_days.cmp(&b.age_days), desc),
+                AgentStorageSortBy::Name => cmp_dir(
                     a.agent_name
                         .to_ascii_lowercase()
                         .cmp(&b.agent_name.to_ascii_lowercase()),
                     desc,
                 ),
-                DevSortBy::Risk => {
+                AgentStorageSortBy::Risk => {
                     let ra = u8::from(!a.can_vacuum);
                     let rb = u8::from(!b.can_vacuum);
                     cmp_dir(ra.cmp(&rb), desc)
                 }
-                DevSortBy::Ecosystem => cmp_dir(
-                    agent_storage_kind_rank(a.kind).cmp(&agent_storage_kind_rank(b.kind)),
-                    desc,
-                ),
             };
             primary
                 .then_with(|| b.size_bytes.cmp(&a.size_bytes))

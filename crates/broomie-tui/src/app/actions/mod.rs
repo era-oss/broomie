@@ -185,6 +185,7 @@ impl AppState {
                         }));
                     }
                     effects.push(TuiEffect::RefreshDaemonJobs);
+                    self.clamp_selections();
                 }
             }
             Action::OpenJobsOverlay => {
@@ -194,6 +195,7 @@ impl AppState {
                 self.inspector_scroll = 0;
                 self.inspector_max_scroll = None;
                 effects.push(TuiEffect::SilentRefreshDaemonJobs);
+                self.clamp_selections();
             }
             Action::SwitchLogsJobsOverlayTab => {
                 self.logs_jobs_tab = match self.logs_jobs_tab {
@@ -203,6 +205,7 @@ impl AppState {
                         LogsJobsOverlayTab::Logs
                     }
                 };
+                self.clamp_selections();
                 self.focus_pane = FocusPane::Master;
                 self.inspector_scroll = 0;
                 self.inspector_max_scroll = None;
@@ -218,6 +221,7 @@ impl AppState {
             }
             Action::SelectLogsJobsOverlayTab(tab) => {
                 self.logs_jobs_tab = tab;
+                self.clamp_selections();
                 if tab == LogsJobsOverlayTab::Logs {
                     self.unread_error_count = 0;
                     if !self.logs_loaded && !self.is_scan_active(BusyOp::DiagnosticLogs, None) {
@@ -1046,6 +1050,7 @@ impl AppState {
                 let mut effects = match effective_subview {
                     DiskSubView::Tree | DiskSubView::Basket => {
                         self.disk_scan_extras = None;
+                        self.bump_disk_tree_version();
                         self.start_busy(BusyOp::DiskTree, Some(scan_label));
                         vec![TuiEffect::DispatchCore(CoreCommand::ScanDisk {
                             root,

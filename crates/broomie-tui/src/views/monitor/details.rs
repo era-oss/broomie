@@ -1445,11 +1445,13 @@ pub(super) fn render_boot_view(frame: &mut Frame<'_>, area: Rect, state: &mut Ap
     crate::views::render_inspector_paragraph(frame, inner, lines, state, None);
 }
 
+pub(super) type HistorySlices<'a> = (&'a [u64], &'a [u64]);
+
 pub(super) fn render_braille_dual_canvas(
     frame: &mut Frame<'_>,
     area: Rect,
-    series_a: &[u64],
-    series_b: Option<&[u64]>,
+    series_a: HistorySlices<'_>,
+    series_b: Option<HistorySlices<'_>>,
     fixed_max_y: Option<f64>,
     color_a: Color,
     color_b: Color,
@@ -1457,13 +1459,15 @@ pub(super) fn render_braille_dual_canvas(
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let to_samples = |h: &[u64]| -> Vec<f64> {
-        if h.is_empty() {
+    let to_samples = |h: HistorySlices<'_>| -> Vec<f64> {
+        let len = h.0.len() + h.1.len();
+        if len == 0 {
             vec![0.0, 0.0]
-        } else if h.len() == 1 {
-            vec![h[0] as f64, h[0] as f64]
+        } else if len == 1 {
+            let v = h.0.first().or_else(|| h.1.first()).copied().unwrap_or(0) as f64;
+            vec![v, v]
         } else {
-            h.iter().map(|&v| v as f64).collect()
+            h.0.iter().chain(h.1.iter()).map(|&v| v as f64).collect()
         }
     };
     let samples_a = to_samples(series_a);
@@ -1513,7 +1517,7 @@ pub(super) fn render_braille_dual_canvas(
 pub(super) fn render_braille_canvas(
     frame: &mut Frame<'_>,
     area: Rect,
-    history: &[u64],
+    history: HistorySlices<'_>,
     fixed_max_y: Option<f64>,
     line_color: Color,
 ) {
@@ -1533,8 +1537,8 @@ pub(super) fn render_braille_dual_history_card(
     area: Rect,
     title: &str,
     subtitle: &str,
-    primary: (&[u64], Color),
-    secondary: Option<(&[u64], Color)>,
+    primary: (HistorySlices<'_>, Color),
+    secondary: Option<(HistorySlices<'_>, Color)>,
     fixed_max_y: Option<f64>,
     palette: &ThemePalette,
 ) {
@@ -1574,7 +1578,7 @@ pub(super) fn render_braille_history_card(
     area: Rect,
     title: &str,
     subtitle: &str,
-    history: &[u64],
+    history: HistorySlices<'_>,
     fixed_max_y: Option<f64>,
     line_color: Color,
     palette: &ThemePalette,
@@ -2136,9 +2140,9 @@ pub(super) fn render_process_inspector_drawer(frame: &mut Frame<'_>, area: Rect,
         "PID CPU%",
         &state
             .selected_process_cpu_history
-            .last()
+            .back()
             .map_or_else(|| "—".to_string(), |v| format!("{v}%")),
-        &state.selected_process_cpu_history,
+        state.selected_process_cpu_history.as_slices(),
         Some(100.0),
         palette.accent,
         &palette,
@@ -2149,9 +2153,9 @@ pub(super) fn render_process_inspector_drawer(frame: &mut Frame<'_>, area: Rect,
         "PID RAM MB",
         &state
             .selected_process_ram_history
-            .last()
+            .back()
             .map_or_else(|| "—".to_string(), |v| format!("{v} MB")),
-        &state.selected_process_ram_history,
+        state.selected_process_ram_history.as_slices(),
         None,
         palette.info,
         &palette,

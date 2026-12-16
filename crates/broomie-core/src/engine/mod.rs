@@ -816,6 +816,7 @@ const fn real_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::RunProBalancePass { .. }
         | CoreCommand::SampleNetworkTimeline { .. }
         | CoreCommand::SampleNetworkAnomalies
+        | CoreCommand::SampleNetworkContext
         | CoreCommand::ExportNetworkPcap { .. }
         | CoreCommand::InspectNetworkPcap { .. }
         | CoreCommand::ImportWinapp2Ini { .. }
@@ -877,7 +878,6 @@ const fn real_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::SampleSocketInspection
         | CoreCommand::SampleBootProfileDeltas
         | CoreCommand::ExportBootProfileCsv { .. }
-        | CoreCommand::SampleNetworkContext
         | CoreCommand::ScanTrashAndAuditUndo
         | CoreCommand::RestoreTrashItems { .. }
         | CoreCommand::EmptyTrash { .. }
@@ -1692,7 +1692,9 @@ impl RealCoreBackend {
                 .await
             }
             CoreCommand::SampleNetworkAnomalies => self.cmd_sample_network_anomalies(events).await,
-            CoreCommand::SampleNetworkContext => self.cmd_sample_network_context(events).await,
+            CoreCommand::SampleNetworkContext => {
+                self.cmd_sample_network_context(events, cancel).await
+            }
             CoreCommand::ExportNetworkPcap {
                 out_path,
                 max_packets,
@@ -2239,6 +2241,153 @@ mod tests {
             received.last().copied(),
             Some(500),
             "final progress update 500/500 must NEVER be dropped"
+        );
+    }
+
+    #[test]
+    fn real_dispatch_bucket_matches_exec_real_slices_for_every_command() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        fn extract_core_command_variants(block: &str) -> Vec<String> {
+            let mut out = Vec::new();
+            for line in block.lines() {
+                let code = line.split("//").next().unwrap_or("");
+                let mut rest = code;
+                while let Some(pos) = rest.find("CoreCommand::") {
+                    let after = &rest[pos + "CoreCommand::".len()..];
+                    let ident: String = after
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    if !ident.is_empty() {
+                        out.push(ident);
+                    }
+                    rest = after;
+                }
+            }
+            out
+        }
+
+        fn extract_fn_body<'a>(src: &'a str, signature: &str, closing_delim: &str) -> &'a str {
+            let start = src
+                .find(signature)
+                .unwrap_or_else(|| panic!("missing `{signature}` in engine/mod.rs"));
+            let after_sig = &src[start..];
+            let end = after_sig
+                .find(closing_delim)
+                .unwrap_or_else(|| panic!("missing closing delimiter for `{signature}`"));
+            &after_sig[..end]
+        }
+
+        let src = include_str!("mod.rs");
+
+        // 1. Parse `real_dispatch_bucket`: exhaustive match (compiler-enforced) mapping each
+        //    `CoreCommand::<Variant>` to bucket 1..=5.
+        let bucket_fn = extract_fn_body(
+            src,
+            "const fn real_dispatch_bucket(cmd: &CoreCommand) -> u8 {",
+            "\n}\n",
+        );
+        let mut bucket_map: BTreeMap<String, u8> = BTreeMap::new();
+        let mut current_arm_variants: Vec<String> = Vec::new();
+        for line in bucket_fn.lines() {
+            let code = line.split("//").next().unwrap_or("");
+            current_arm_variants.extend(extract_core_command_variants(code));
+            if let Some((_, rhs)) = code.split_once("=>") {
+                let digit = rhs.trim().trim_end_matches(',');
+                if let Ok(bucket) = digit.parse::<u8>() {
+                    assert!(
+                        (1..=5).contains(&bucket),
+                        "unexpected bucket {bucket} in real_dispatch_bucket"
+                    );
+                    for variant in current_arm_variants.drain(..) {
+                        let prev = bucket_map.insert(variant.clone(), bucket);
+                        assert!(
+                            prev.is_none(),
+                            "CoreCommand::{variant} appeared twice in real_dispatch_bucket"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            current_arm_variants.is_empty(),
+            "unassigned variants in real_dispatch_bucket: {current_arm_variants:?}"
+        );
+        assert!(
+            bucket_map.len() >= 240,
+            "expected >= 240 CoreCommand variants in real_dispatch_bucket, parsed {}",
+            bucket_map.len()
+        );
+        assert_eq!(
+            bucket_map.get("SampleNetworkContext"),
+            Some(&4),
+            "SampleNetworkContext must route to exec_real_slice_4"
+        );
+
+        // 2. Parse each `exec_real_slice_1..=5` and verify exact 1-to-1 alignment with buckets.
+        let mut slice_map: BTreeMap<u8, BTreeSet<String>> = BTreeMap::new();
+        for slice_idx in 1u8..=5 {
+            let sig = format!("async fn exec_real_slice_{slice_idx}(");
+            let body = extract_fn_body(src, &sig, "\n    }\n");
+            let variants: BTreeSet<String> =
+                extract_core_command_variants(body).into_iter().collect();
+            assert!(
+                !variants.is_empty(),
+                "exec_real_slice_{slice_idx} parsed zero CoreCommand variants"
+            );
+            for variant in &variants {
+                let routed = bucket_map.get(variant).copied();
+                assert_eq!(
+                    routed,
+                    Some(slice_idx),
+                    "CoreCommand::{variant} is handled in exec_real_slice_{slice_idx} but real_dispatch_bucket routes it to {routed:?}"
+                );
+            }
+            slice_map.insert(slice_idx, variants);
+        }
+
+        // 3. Verify every variant in `real_dispatch_bucket` is actually handled in its target slice.
+        for (variant, bucket) in &bucket_map {
+            let handled = slice_map
+                .get(bucket)
+                .is_some_and(|set| set.contains(variant));
+            assert!(
+                handled,
+                "CoreCommand::{variant} is routed to bucket {bucket} by real_dispatch_bucket, but exec_real_slice_{bucket} has no match arm for it (would panic via unreachable!)"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sample_network_context_real_backend_routes_and_respects_cancel() {
+        use broomie_platform::StandardPaths;
+        use tokio::sync::mpsc;
+        use tokio_util::sync::CancellationToken;
+
+        use super::{CoreBackend, RealCoreBackend};
+        use crate::{BroomieError, CoreCommand};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).expect("mkdir home");
+        let paths = StandardPaths::for_home(home);
+        let backend = RealCoreBackend::new_with_paths(paths).expect("real backend");
+        let (tx, mut rx) = mpsc::channel(8);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let err = backend
+            .execute(CoreCommand::SampleNetworkContext, tx, cancel)
+            .await
+            .expect_err("cancelled SampleNetworkContext must return Cancelled");
+        assert!(
+            matches!(err, BroomieError::Cancelled),
+            "expected BroomieError::Cancelled, got {err:?}"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "cancelled SampleNetworkContext must not emit NetworkContextReady"
         );
     }
 }

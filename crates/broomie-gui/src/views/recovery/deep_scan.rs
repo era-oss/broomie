@@ -659,15 +659,47 @@ pub(super) fn render_deep_scan<S: GuiHost>(
                 })
                 .scroll_bar(true)
                 .build(host, k);
-                col()
+                let mut tree_col = col()
                     .key("recovery-virtual-tree")
                     .w_full()
                     .h(380.0)
                     .min_h(0.0)
+                    .gap(4.0)
                     .padding(6.0)
                     .radius(k.radius.sm)
-                    .fill(k.c.layer_02)
-                    .child(tree_el)
+                    .fill(k.c.layer_02);
+                if state.widgets.recovery_tree_truncated {
+                    let shown = state.widgets.recovery_tree_shown_candidates;
+                    let start_str = if shown == 0 { "0" } else { "1" };
+                    let shown_str = shown.to_string();
+                    let total_str = rec.candidates.len().max(shown).to_string();
+                    let hint = format!(
+                        "{}: {} ({})",
+                        tr(lang, "recovery.scan.view_tree"),
+                        tr_fmt(
+                            lang,
+                            "gui_m.views.showing_of",
+                            &[
+                                ("start", start_str),
+                                ("end", &shown_str),
+                                ("total", &total_str)
+                            ],
+                        ),
+                        tr(lang, "recovery.scan.view_list"),
+                    );
+                    tree_col = tree_col.child(
+                        row()
+                            .key("recovery-virtual-tree-truncated-hint")
+                            .w_full()
+                            .min_w(0.0)
+                            .padding(6.0)
+                            .radius(k.radius.xs)
+                            .fill(k.c.warning.bg)
+                            .border(1.0, k.c.warning.border)
+                            .child(text(hint).font(k.ty.small).color(k.c.warning.fg).wrap()),
+                    );
+                }
+                tree_col.child(tree_el)
             } else {
                 empty_state(
                     theme,

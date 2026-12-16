@@ -115,34 +115,42 @@ pub(crate) fn select_dir_growth(
     let since_ms = since.timestamp_millis();
 
     let mut stmt = match conn.prepare_cached(
-        "WITH latest AS (
-            SELECT dir_path, category, size_bytes, captured_at_ms,
-                   ROW_NUMBER() OVER (PARTITION BY dir_path ORDER BY captured_at_ms DESC, id DESC) AS rn
+        "WITH active_dirs AS (
+            SELECT DISTINCT dir_path
             FROM dir_snapshots
             WHERE captured_at_ms >= ?1
         ),
-        baseline_before AS (
-            SELECT dir_path, size_bytes, captured_at_ms,
-                   ROW_NUMBER() OVER (PARTITION BY dir_path ORDER BY captured_at_ms DESC, id DESC) AS rn
-            FROM dir_snapshots
-            WHERE captured_at_ms <= ?1
-        ),
-        baseline_after AS (
-            SELECT dir_path, size_bytes, captured_at_ms,
-                   ROW_NUMBER() OVER (PARTITION BY dir_path ORDER BY captured_at_ms ASC, id ASC) AS rn
-            FROM dir_snapshots
-            WHERE captured_at_ms >= ?1
+        ids AS (
+            SELECT
+                d.dir_path,
+                (SELECT id
+                 FROM dir_snapshots
+                 WHERE dir_path = d.dir_path AND captured_at_ms >= ?1
+                 ORDER BY captured_at_ms DESC, id DESC
+                 LIMIT 1) AS latest_id,
+                COALESCE(
+                    (SELECT id
+                     FROM dir_snapshots
+                     WHERE dir_path = d.dir_path AND captured_at_ms <= ?1
+                     ORDER BY captured_at_ms DESC, id DESC
+                     LIMIT 1),
+                    (SELECT id
+                     FROM dir_snapshots
+                     WHERE dir_path = d.dir_path AND captured_at_ms >= ?1
+                     ORDER BY captured_at_ms ASC, id ASC
+                     LIMIT 1)
+                ) AS baseline_id
+            FROM active_dirs d
         )
         SELECT l.dir_path,
                l.category,
-               COALESCE(before.size_bytes, after.size_bytes) AS baseline_bytes,
+               b.size_bytes AS baseline_bytes,
                l.size_bytes AS current_bytes,
-               COALESCE(before.captured_at_ms, after.captured_at_ms) AS baseline_at_ms,
+               b.captured_at_ms AS baseline_at_ms,
                l.captured_at_ms AS current_at_ms
-        FROM latest l
-        LEFT JOIN baseline_before before ON before.dir_path = l.dir_path AND before.rn = 1
-        LEFT JOIN baseline_after after ON after.dir_path = l.dir_path AND after.rn = 1
-        WHERE l.rn = 1",
+        FROM ids
+        JOIN dir_snapshots l ON l.id = ids.latest_id
+        JOIN dir_snapshots b ON b.id = ids.baseline_id",
     ) {
         Ok(stmt) => stmt,
         Err(err) if is_missing_table_error(&err) => return Ok(Vec::new()),

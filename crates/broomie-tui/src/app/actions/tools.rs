@@ -61,7 +61,7 @@ impl AppState {
                 self.switch_tools_subview(ToolsSubView::Upgrades);
                 self.last_apps_subview = ToolsSubView::Upgrades;
                 self.focus_pane = FocusPane::Master;
-                self.clamp_selections();
+                self.mark_active_tab_dirty_and_clamp();
                 if self.universal_upgrade_plan.is_none()
                     && !self.is_scan_active(BusyOp::UniversalUpgradePlan, Some("scan.upgrade_plan"))
                 {
@@ -85,9 +85,10 @@ impl AppState {
             }
             Action::PlanUniversalUpgrade => {
                 self.active_tab = TabId::Apps;
-                self.tools_subview = ToolsSubView::Upgrades;
+                self.switch_tools_subview(ToolsSubView::Upgrades);
                 self.last_apps_subview = ToolsSubView::Upgrades;
                 self.focus_pane = FocusPane::Master;
+                self.mark_active_tab_dirty_and_clamp();
                 if self
                     .guard_scan_not_active(BusyOp::UniversalUpgradePlan, Some("scan.upgrade_plan"))
                 {
@@ -111,8 +112,9 @@ impl AppState {
             }
             Action::ApplyUniversalUpgrade => {
                 self.active_tab = TabId::Apps;
-                self.tools_subview = ToolsSubView::Upgrades;
+                self.switch_tools_subview(ToolsSubView::Upgrades);
                 self.last_apps_subview = ToolsSubView::Upgrades;
+                self.mark_active_tab_dirty_and_clamp();
                 effects.extend(self.request_apply_universal_upgrade());
             }
             Action::ExportMachineBundle => {
@@ -142,7 +144,7 @@ impl AppState {
                 self.focus_pane = FocusPane::Master;
                 self.inspector_scroll = 0;
                 self.inspector_max_scroll = None;
-                self.clamp_selections();
+                self.mark_active_tab_dirty_and_clamp();
                 self.record_nav_breadcrumb();
                 effects.extend(self.effects_for_tools_subview());
             }
@@ -229,6 +231,7 @@ impl AppState {
             Action::ScanAiModels => {
                 self.active_tab = TabId::DevCaches;
                 self.dev_subview = DevSubView::AiModels;
+                self.mark_active_tab_dirty_and_clamp();
                 if self.guard_scan_not_active(BusyOp::AiModels, Some("scan.ai_models")) {
                     self.start_busy(
                         BusyOp::AiModels,
@@ -243,6 +246,7 @@ impl AppState {
             Action::ScanAgentStorage => {
                 self.active_tab = TabId::DevCaches;
                 self.dev_subview = DevSubView::AgentStorage;
+                self.mark_active_tab_dirty_and_clamp();
                 if self.guard_scan_not_active(BusyOp::AgentStorage, Some("scan.agent_storage")) {
                     self.start_busy(
                         BusyOp::AgentStorage,
@@ -254,6 +258,7 @@ impl AppState {
             Action::ScanGitHygiene => {
                 self.active_tab = TabId::DevCaches;
                 self.dev_subview = DevSubView::GitHygiene;
+                self.mark_active_tab_dirty_and_clamp();
                 if self.guard_scan_not_active(BusyOp::GitHygiene, Some("scan.git_hygiene")) {
                     self.start_busy(
                         BusyOp::GitHygiene,
@@ -267,6 +272,7 @@ impl AppState {
             Action::ScanDevInfra => {
                 self.active_tab = TabId::DevCaches;
                 self.dev_subview = DevSubView::DevInfra;
+                self.mark_active_tab_dirty_and_clamp();
                 if self.guard_scan_not_active(BusyOp::DevInfra, Some("scan.dev_infra")) {
                     self.start_busy(
                         BusyOp::DevInfra,
@@ -287,6 +293,7 @@ impl AppState {
             Action::InspectNixGcRoots => {
                 self.active_tab = TabId::DevCaches;
                 self.dev_subview = DevSubView::DevInfra;
+                self.mark_active_tab_dirty_and_clamp();
                 if self.guard_scan_not_active(BusyOp::NixGcRoots, Some("scan.nix_gcroots")) {
                     self.start_busy(
                         BusyOp::NixGcRoots,
@@ -297,8 +304,9 @@ impl AppState {
             }
             Action::AuditPersistence => {
                 self.active_tab = TabId::Apps;
-                self.tools_subview = ToolsSubView::Persistence;
+                self.switch_tools_subview(ToolsSubView::Persistence);
                 self.last_apps_subview = ToolsSubView::Persistence;
+                self.mark_active_tab_dirty_and_clamp();
                 if self.guard_scan_not_active(BusyOp::PersistenceAudit, Some("scan.persistence")) {
                     self.start_busy(
                         BusyOp::PersistenceAudit,
@@ -324,8 +332,9 @@ impl AppState {
             }
             Action::AuditSecretHygiene => {
                 self.active_tab = TabId::Optimize;
-                self.tools_subview = ToolsSubView::Secrets;
+                self.switch_tools_subview(ToolsSubView::Secrets);
                 self.last_optimize_subview = ToolsSubView::Secrets;
+                self.mark_active_tab_dirty_and_clamp();
                 if self.guard_scan_not_active(BusyOp::SecretHygiene, Some("scan.secret_hygiene")) {
                     self.start_busy(
                         BusyOp::SecretHygiene,
@@ -341,8 +350,9 @@ impl AppState {
             }
             Action::CaptureInstallBaseline => {
                 self.active_tab = TabId::Apps;
-                self.tools_subview = ToolsSubView::Apps;
+                self.switch_tools_subview(ToolsSubView::Apps);
                 self.last_apps_subview = ToolsSubView::Apps;
+                self.mark_active_tab_dirty_and_clamp();
                 let label = tr(self.language, "install_trace.capture_before").to_string();
                 self.start_busy(BusyOp::InstallBaseline, Some(label));
                 effects.push(TuiEffect::DispatchCore(
@@ -354,8 +364,9 @@ impl AppState {
             }
             Action::DiffInstallTrace => {
                 self.active_tab = TabId::Apps;
-                self.tools_subview = ToolsSubView::Apps;
+                self.switch_tools_subview(ToolsSubView::Apps);
                 self.last_apps_subview = ToolsSubView::Apps;
+                self.mark_active_tab_dirty_and_clamp();
                 if let Some(before) = self.install_baseline.clone() {
                     let app_name = self
                         .selected_installed_app()
@@ -381,9 +392,10 @@ impl AppState {
             }
             Action::OpenInstallTraces => {
                 self.active_tab = TabId::Apps;
-                self.tools_subview = ToolsSubView::Apps;
+                self.switch_tools_subview(ToolsSubView::Apps);
                 self.last_apps_subview = ToolsSubView::Apps;
                 self.focus_pane = FocusPane::Inspector;
+                self.mark_active_tab_dirty_and_clamp();
                 if self.guard_scan_not_active(BusyOp::InstallTraces, None) {
                     self.start_busy(
                         BusyOp::InstallTraces,
@@ -900,16 +912,18 @@ impl AppState {
             }
             Action::ToggleDevCacheSweepSchedule => {
                 self.active_tab = TabId::Optimize;
-                self.tools_subview = ToolsSubView::Optimize;
+                self.switch_tools_subview(ToolsSubView::Optimize);
                 self.last_optimize_subview = ToolsSubView::Optimize;
+                self.mark_active_tab_dirty_and_clamp();
                 if let Some(prof) = self.select_dev_cache_sweep_profile(&mut effects) {
                     effects.extend(self.toggle_hygiene_profile_timer(&prof));
                 }
             }
             Action::RunDevCacheSweep { dry_run } => {
                 self.active_tab = TabId::Optimize;
-                self.tools_subview = ToolsSubView::Optimize;
+                self.switch_tools_subview(ToolsSubView::Optimize);
                 self.last_optimize_subview = ToolsSubView::Optimize;
+                self.mark_active_tab_dirty_and_clamp();
                 if let Some(prof) = self.select_dev_cache_sweep_profile(&mut effects) {
                     effects.extend(self.prompt_run_hygiene_profile(&prof, dry_run));
                 }
@@ -1181,8 +1195,9 @@ impl AppState {
             }
             Action::AuditSecretHygieneAdvanced => {
                 self.active_tab = TabId::Optimize;
-                self.tools_subview = ToolsSubView::Secrets;
+                self.switch_tools_subview(ToolsSubView::Secrets);
                 self.last_optimize_subview = ToolsSubView::Secrets;
+                self.mark_active_tab_dirty_and_clamp();
                 if self.guard_scan_not_active(BusyOp::SecretHygiene, Some("scan.secret_hygiene")) {
                     self.start_busy(
                         BusyOp::SecretHygiene,

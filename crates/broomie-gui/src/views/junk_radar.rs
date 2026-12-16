@@ -28,10 +28,11 @@ use crate::components::inspector::{
     unified_empty_state,
 };
 use crate::state::{
-    GuiAction, GuiState, RadarSubView, RadarWindow, format_bytes_localized, format_rate_localized,
-    format_signed_bytes_localized,
+    GuiAction, GuiListKind, GuiState, RadarSubView, RadarWindow, format_bytes_localized,
+    format_rate_localized, format_signed_bytes_localized,
 };
 use crate::theme::BroomieTheme;
+use crate::views::pagination_bar;
 use crate::widgets::GuiHost;
 
 /// Renders the Junk Radar & Sentinel view.
@@ -906,8 +907,25 @@ fn render_sentinel<S: GuiHost>(
                 .color(k.c.text_muted),
         );
     } else {
-        for (i, ev) in state.sentinel_events.iter().enumerate() {
-            events_col = events_col.child(render_sentinel_event_row(theme, lang, i, ev, dispatch));
+        let (start, end, page_bar) = pagination_bar(
+            theme,
+            "sentinel-events-pagination",
+            GuiListKind::RadarSentinelEvents,
+            state.sentinel_events.len(),
+            state,
+            dispatch,
+        );
+        for (offset, ev) in state.sentinel_events[start..end].iter().enumerate() {
+            events_col = events_col.child(render_sentinel_event_row(
+                theme,
+                lang,
+                start + offset,
+                ev,
+                dispatch,
+            ));
+        }
+        if let Some(bar) = page_bar {
+            events_col = events_col.child(bar);
         }
     }
 

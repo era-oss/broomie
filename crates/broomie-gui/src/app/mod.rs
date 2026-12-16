@@ -34,7 +34,7 @@ use crate::views;
 use crate::widgets::GuiHost;
 pub(crate) use dispatch::dispatch_headless;
 use dispatch::dispatch_live;
-use tasks::build_section_commands;
+use tasks::build_dashboard_startup_hydration_commands;
 pub use tasks::{GuiTaskManager, TaskSlot};
 pub use tray_poll::{DATASET_PACK_EXTENSIONS, RuneAppState};
 use tray_poll::{
@@ -955,8 +955,7 @@ pub fn run_gui_with_handle(backend: Arc<dyn CoreBackend>, rt_handle: tokio::runt
                     .ensure_prewarmed(&state.app_handle, &state.gui);
                 let boot_paths = state.backend.paths();
                 apply_post_update_boot_outcome(&mut state.gui, &boot_paths);
-                let (slot, cmds) =
-                    build_section_commands(&state.gui, &state.home_dir, GuiSection::Dashboard);
+                let (slot, cmds) = build_dashboard_startup_hydration_commands();
                 let _ = state.try_spawn_scan(slot, cmds, false);
                 state.maybe_spawn_automatic_update_check(Instant::now());
                 let cleanup_paths = state.backend.paths();

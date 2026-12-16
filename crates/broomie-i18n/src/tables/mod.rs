@@ -153,6 +153,54 @@ pub fn lookup(lang: Language, key: &str) -> Option<&'static str> {
     cli::lookup(lang, key)
 }
 
+/// Looks up `(en, vi)` for `key` across all modular domain tables in a single pass.
+#[must_use]
+pub fn lookup_en_vi(key: &str) -> Option<(&'static str, Option<&'static str>)> {
+    if let Some(v) = common::lookup_en_vi(key) {
+        return Some(v);
+    }
+    if let Some(v) = cleaner::lookup_en_vi(key) {
+        return Some(v);
+    }
+    if let Some(v) = dev::lookup_en_vi(key) {
+        return Some(v);
+    }
+    if let Some(v) = disk::lookup_en_vi(key) {
+        return Some(v);
+    }
+    if let Some(v) = permissions::lookup_en_vi(key) {
+        return Some(v);
+    }
+    if let Some(v) = monitor::lookup_en_vi(key) {
+        return Some(v);
+    }
+    if let Some(v) = agents::lookup_en_vi(key) {
+        return Some(v);
+    }
+    if let Some(v) = recovery::lookup_en_vi(key) {
+        return Some(v);
+    }
+    if let Some(v) = tools_settings::lookup_en_vi(key) {
+        return Some(v);
+    }
+    if let Some(v) = tui::lookup_en_vi(key) {
+        return Some(v);
+    }
+    if let Some(v) = tui_migrated::lookup_en_vi(key) {
+        return Some(v);
+    }
+    if let Some(v) = gui_views::lookup_en_vi(key) {
+        return Some(v);
+    }
+    if let Some(v) = gui_ui::lookup_en_vi(key) {
+        return Some(v);
+    }
+    if let Some(v) = gui_migrated::lookup_en_vi(key) {
+        return Some(v);
+    }
+    cli::lookup_en_vi(key)
+}
+
 /// Looks up a pluralized entry across all modular pluralization tables.
 #[must_use]
 pub fn lookup_plural(key: &str) -> Option<PluralEntry> {

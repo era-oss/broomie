@@ -6922,3 +6922,11 @@ network.sockets_empty	没有匹配的套接字连接。
 network.sockets_title	活动套接字连接
 telemetry.boot.csv_exported	已导出启动配置 CSV ({size}) 至 {path}
 telemetry.boot.export_csv	导出 CSV
+agent_storage.key_custom_days	自定义天数
+agent_storage.key_select_filtered	选择已筛选项
+agent_storage.age_filter_banner	Agent 数据存在时长筛选：{lbl}
+agent_storage.custom_days_title	按最小存在天数筛选 Agent 数据
+agent_storage.custom_days_hint	输入最小天数（例如 15，或输入 0 显示全部）：
+agent_storage.custom_days_invalid	请输入有效的非负整数天数（例如 15，或 0 显示全部）。
+agent_storage.none_cleanable_filtered	当前筛选条件下没有可清理的 Agent 数据项。
+agent_storage.filter_empty	没有符合当前时长或搜索筛选条件的 Agent 数据项。

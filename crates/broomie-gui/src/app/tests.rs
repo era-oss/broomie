@@ -18,7 +18,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::dispatch::{handle_request_clean_media_duplicates, handle_request_clean_orphans};
 use super::tasks::{
-    ActiveSlot, GuiTaskManager, TaskSlot, build_section_commands, drain_batched_events,
+    ActiveSlot, GuiTaskManager, TaskSlot, build_dashboard_startup_hydration_commands,
+    build_section_commands, build_section_navigation_hydration_commands, drain_batched_events,
     on_slot_cancelled,
 };
 use super::tray_poll::{
@@ -5299,9 +5300,11 @@ async fn disk_navigation_reuses_cached_tree_defers_large_files_and_invalidates_o
         Env::new(true, 1.0),
     );
 
-    // 1. Entering Storage (SpaceLens tab) runs ScanDisk + metadata, NOT FindLargeOld.
+    // 1. Entering Storage does NOT auto-scan (Option A); explicit ScanDiskRoot runs ScanDisk + metadata, NOT FindLargeOld.
     rt.update(|s, tx| {
         dispatch_live(s, tx, GuiAction::Navigate(GuiSection::Disk));
+        assert!(s.tasks.slots.is_empty());
+        dispatch_live(s, tx, GuiAction::ScanDiskRoot);
         assert!(s.tasks.slots.contains_key(&TaskSlot::DiskTree));
         assert!(s.tasks.slots.contains_key(&TaskSlot::DiskMeta));
         assert!(!s.tasks.slots.contains_key(&TaskSlot::LargeFiles));
@@ -5389,9 +5392,12 @@ async fn disk_navigation_reuses_cached_tree_defers_large_files_and_invalidates_o
         "switching back to Storage with fresh cached tree must spawn zero scans"
     );
 
-    // 2. Switching to LargeOld loads FindLargeOld lazily once, then caches across subview toggles.
+    // 2. Switching to LargeOld does NOT auto-scan (Option A); explicit large-file scan runs FindLargeOld, then caches across subview toggles.
     rt.update(|s, tx| {
         dispatch_live(s, tx, GuiAction::SetDiskSubView(DiskSubView::LargeOld));
+        assert!(!s.tasks.slots.contains_key(&TaskSlot::LargeFiles));
+        let min_mb = s.gui.large_min_size_mb;
+        dispatch_live(s, tx, GuiAction::SetLargeMinSizeMb(min_mb));
         assert!(s.tasks.slots.contains_key(&TaskSlot::LargeFiles));
     });
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -5403,7 +5409,7 @@ async fn disk_navigation_reuses_cached_tree_defers_large_files_and_invalidates_o
         }
     })
     .await
-    .expect("lazy FindLargeOld dispatched");
+    .expect("explicit FindLargeOld dispatched");
 
     rt.update(|s, tx| {
         s.tasks.cancel_all();
@@ -5416,7 +5422,7 @@ async fn disk_navigation_reuses_cached_tree_defers_large_files_and_invalidates_o
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert!(recorded.lock().expect("lock").is_empty());
 
-    // 3. A non-dry-run CleanCompleted marks disk_rescan_needed and invalidates cache.
+    // 3. A non-dry-run CleanCompleted marks disk_rescan_needed and invalidates cache; navigation stays idle, explicit ScanDiskRoot rescans all active slots.
     rt.update(|s, tx| {
         s.gui.apply_event(CoreEvent::CleanCompleted(CleanSummary {
             session_id: "test-disk-clean".to_string(),
@@ -5432,6 +5438,11 @@ async fn disk_navigation_reuses_cached_tree_defers_large_files_and_invalidates_o
 
         recorded.lock().expect("lock").clear();
         dispatch_live(s, tx, GuiAction::Navigate(GuiSection::Disk));
+        assert!(!s.tasks.slots.contains_key(&TaskSlot::DiskTree));
+        assert!(!s.tasks.slots.contains_key(&TaskSlot::DiskMeta));
+        assert!(!s.tasks.slots.contains_key(&TaskSlot::LargeFiles));
+
+        dispatch_live(s, tx, GuiAction::ScanDiskRoot);
         assert!(s.tasks.slots.contains_key(&TaskSlot::DiskTree));
         assert!(s.tasks.slots.contains_key(&TaskSlot::DiskMeta));
         assert!(s.tasks.slots.contains_key(&TaskSlot::LargeFiles));
@@ -5753,7 +5764,7 @@ fn keyboard_list_nav_and_inspect_cleaner_item_semantics() {
     rt.update(|s, _tx| {
         s.section = GuiSection::Disk;
         s.disk_subview = DiskSubView::SpaceLens;
-        s.disk_tree = Some(DiskTreeNode {
+        s.disk_tree = Some(Arc::new(DiskTreeNode {
             name: "root".into(),
             path: PathBuf::from("/tmp/root"),
             size_bytes: 100,
@@ -5773,7 +5784,7 @@ fn keyboard_list_nav_and_inspect_cleaner_item_semantics() {
                 modified_at: None,
                 children: Vec::new(),
             }],
-        });
+        }));
         s.disk_breadcrumb = vec!["child".into()];
     });
     rt.frame(0.0);
@@ -13460,7 +13471,7 @@ fn reset_large_media_optimize_filters_and_default_badges_behave_cleanly() {
     ui_state.ui_mode = crate::state::GuiUiMode::Power;
     ui_state.disk_subview = DiskSubView::SpaceLens;
     ui_state.disk_show_wide_tree = true;
-    ui_state.disk_tree = Some(DiskTreeNode {
+    ui_state.disk_tree = Some(Arc::new(DiskTreeNode {
         name: "home".to_string(),
         path: PathBuf::from("/home/mock-user"),
         size_bytes: 1024,
@@ -13470,7 +13481,7 @@ fn reset_large_media_optimize_filters_and_default_badges_behave_cleanly() {
         is_dir: true,
         modified_at: None,
         children: Vec::new(),
-    });
+    }));
     let mut ui_rt = new_headless_runtime(ui_state, (1440.0, 900.0));
     ui_rt.frame(0.0);
     let wide_btn = ui_rt
@@ -14857,4 +14868,889 @@ async fn wave5b_unified_five_tab_monitor_tree_cadence_inspector_quit_guards_fans
     })
     .await
     .expect("ExportMonitorSnapshot dispatches CoreCommand");
+}
+
+#[test]
+fn ui8_overlay_poll_plan_and_fan_sample_gating() {
+    use super::tasks::command_wants_fan_sample;
+    use super::tray_poll::{DASHBOARD_POLL_INTERVAL, LIVE_POLL_INTERVAL, overlay_poll_plan};
+
+    let backend = MockCoreBackend::new();
+    let mut gui = GuiState::new(backend.profile(), backend.config());
+
+    // Disabled floating widget + closed popover => no overlay polling.
+    gui.tray_popover_open = false;
+    gui.config.tray_floating_widget_enabled = false;
+    gui.monitor_live = true;
+    assert!(overlay_poll_plan(&gui).is_none());
+
+    // Floating widget enabled while live => lightweight SampleResourcesLite at 5s interval.
+    gui.config.tray_floating_widget_enabled = true;
+    gui.monitor_live = true;
+    let plan = overlay_poll_plan(&gui).expect("floating widget live plan");
+    assert_eq!(plan.0, DASHBOARD_POLL_INTERVAL);
+    assert!(matches!(plan.1, CoreCommand::SampleResourcesLite));
+
+    // Floating widget enabled while monitor_live is paused => no 2s/5s overlay wakeups.
+    gui.monitor_live = false;
+    assert!(
+        overlay_poll_plan(&gui).is_none(),
+        "floating widget must respect monitor_live=false when popover is closed"
+    );
+
+    // Popover open => full SampleResources at 2s interval.
+    gui.tray_popover_open = true;
+    let popover_plan = overlay_poll_plan(&gui).expect("popover open plan");
+    assert_eq!(popover_plan.0, LIVE_POLL_INTERVAL);
+    assert!(matches!(popover_plan.1, CoreCommand::SampleResources));
+
+    // Fan RPM sampling only runs on full monitor/sensor commands, never on SampleResourcesLite.
+    assert!(command_wants_fan_sample(&CoreCommand::SampleResources));
+    assert!(command_wants_fan_sample(&CoreCommand::SampleDeepSensors));
+    assert!(!command_wants_fan_sample(&CoreCommand::SampleResourcesLite));
+}
+
+#[test]
+fn ui12_headless_cancel_active_slot_resets_all_running_slot_flags() {
+    use super::dispatch::dispatch_headless;
+    use crate::state::{GuiAction, RunningTaskInfo};
+
+    let backend = MockCoreBackend::new();
+    let mut gui = GuiState::new(backend.profile(), backend.config());
+    gui.disk_rescanning = true;
+    gui.recovery_trash_scanning = true;
+    gui.wsl_compacting = true;
+    gui.smart_care_scanning = true;
+    gui.media_thumbnails_requested
+        .insert(PathBuf::from("/tmp/in_flight.png"));
+    gui.busy = true;
+    gui.running_tasks = vec![
+        RunningTaskInfo {
+            slot: TaskSlot::DiskTree,
+            label: "Disk".to_string(),
+            detail: String::new(),
+            total_steps: 1,
+            completed_steps: 0,
+            started_at_ms: 0,
+            progress_fraction: None,
+        },
+        RunningTaskInfo {
+            slot: TaskSlot::RecoveryMeta,
+            label: "Trash".to_string(),
+            detail: String::new(),
+            total_steps: 1,
+            completed_steps: 0,
+            started_at_ms: 0,
+            progress_fraction: None,
+        },
+        RunningTaskInfo {
+            slot: TaskSlot::Optimize,
+            label: "WSL".to_string(),
+            detail: String::new(),
+            total_steps: 1,
+            completed_steps: 0,
+            started_at_ms: 0,
+            progress_fraction: None,
+        },
+        RunningTaskInfo {
+            slot: TaskSlot::SmartCareScan,
+            label: "Smart Care".to_string(),
+            detail: String::new(),
+            total_steps: 1,
+            completed_steps: 0,
+            started_at_ms: 0,
+            progress_fraction: None,
+        },
+        RunningTaskInfo {
+            slot: TaskSlot::MediaThumbnails,
+            label: "Thumbs".to_string(),
+            detail: String::new(),
+            total_steps: 1,
+            completed_steps: 0,
+            started_at_ms: 0,
+            progress_fraction: None,
+        },
+    ];
+    gui.active_slot_count = gui.running_tasks.len();
+
+    let mut rt = new_headless_runtime(gui, (1280.0, 800.0));
+    rt.update(|s, tx| {
+        dispatch_headless(s, tx, GuiAction::CancelActiveSlot);
+    });
+
+    assert!(rt.state.running_tasks.is_empty());
+    assert_eq!(rt.state.active_slot_count, 0);
+    assert!(!rt.state.busy);
+    assert!(!rt.state.disk_rescanning);
+    assert!(!rt.state.recovery_trash_scanning);
+    assert!(!rt.state.wsl_compacting);
+    assert!(!rt.state.smart_care_scanning);
+    assert!(rt.state.media_thumbnails_requested.is_empty());
+}
+
+#[test]
+fn headless_cancel_active_slot_resets_background_and_always_reset_slots() {
+    use crate::app::dispatch_headless;
+    use crate::state::GuiAction;
+
+    let backend = MockCoreBackend::new();
+    let mut gui = GuiState::from_backend(&backend);
+    // Simulate empty running_tasks while hidden/background/always-reset slots hold busy state.
+    assert!(gui.running_tasks.is_empty());
+    gui.update_checking = true;
+    gui.update_applying = true;
+    gui.recovery.scanning = true;
+    gui.recovery.imaging = true;
+    gui.recovery.exporting = true;
+    gui.apps_reload_needed = true;
+    gui.settings_save_pending = true;
+    gui.media_thumbnails_requested
+        .insert(PathBuf::from("/tmp/hidden_bg_thumb.png"));
+
+    let mut rt = new_headless_runtime(gui, (1280.0, 800.0));
+    rt.update(|s, tx| {
+        dispatch_headless(s, tx, GuiAction::CancelActiveSlot);
+    });
+
+    assert!(!rt.state.update_checking);
+    assert!(!rt.state.update_applying);
+    assert!(!rt.state.recovery.scanning);
+    assert!(!rt.state.recovery.imaging);
+    assert!(!rt.state.recovery.exporting);
+    assert!(!rt.state.apps_reload_needed);
+    assert!(!rt.state.settings_save_pending);
+    assert!(rt.state.media_thumbnails_requested.is_empty());
+}
+
+#[test]
+fn startup_and_navigation_hydration_dispatch_zero_filesystem_or_cleaner_scans() {
+    let backend = MockCoreBackend::new();
+    let gui = GuiState::new(backend.profile(), backend.config());
+
+    let is_disallowed_auto_scan = |cmd: &CoreCommand| {
+        matches!(
+            cmd,
+            CoreCommand::ScanCleaners { .. }
+                | CoreCommand::ScanAgentUsage { .. }
+                | CoreCommand::AuditBackups
+                | CoreCommand::ForecastDiskExhaustion { .. }
+                | CoreCommand::InspectStoragePools
+                | CoreCommand::ScanDisk { .. }
+                | CoreCommand::ScanTrashAndAuditUndo
+                | CoreCommand::FindLargeOld { .. }
+                | CoreCommand::FindDuplicates { .. }
+                | CoreCommand::FindMediaDuplicates { .. }
+                | CoreCommand::ScanDevInfra
+                | CoreCommand::ScanAiModels
+                | CoreCommand::ScanGitHygiene { .. }
+                | CoreCommand::ListInstalledApps
+                | CoreCommand::FindAppRemnants { .. }
+                | CoreCommand::ScanOrphanedAppData
+                | CoreCommand::ScanOutdatedPackages
+                | CoreCommand::ScanOptimizations
+                | CoreCommand::ScanOsTraces
+                | CoreCommand::AuditSecretHygiene { .. }
+                | CoreCommand::AuditPrivacyPermissions
+                | CoreCommand::AuditMcpSecurity { .. }
+                | CoreCommand::ScanAgentStorage
+        )
+    };
+
+    // 1. Startup hydration must run ONLY essential UI hydration + live telemetry (zero auto-scans).
+    let (startup_slot, startup_cmds) = build_dashboard_startup_hydration_commands();
+    assert_eq!(startup_slot, TaskSlot::DashboardInit);
+    assert!(
+        startup_cmds
+            .iter()
+            .any(|c| matches!(c, CoreCommand::DetectPlatform))
+    );
+    assert!(
+        startup_cmds
+            .iter()
+            .any(|c| matches!(c, CoreCommand::GetAutoStartStatus))
+    );
+    assert!(
+        startup_cmds
+            .iter()
+            .any(|c| matches!(c, CoreCommand::GetSpaceReclaimedAnalytics { days: 30 }))
+    );
+    assert!(
+        startup_cmds
+            .iter()
+            .any(|c| matches!(c, CoreCommand::SampleResources))
+    );
+    assert!(
+        startup_cmds
+            .iter()
+            .any(|c| matches!(c, CoreCommand::SampleHardwareHealth))
+    );
+    assert!(
+        startup_cmds
+            .iter()
+            .any(|c| matches!(c, CoreCommand::ScanAgents))
+    );
+    assert!(
+        startup_cmds
+            .iter()
+            .any(|c| matches!(c, CoreCommand::EvaluateSmartCareContext { .. }))
+    );
+    assert!(
+        !startup_cmds.iter().any(is_disallowed_auto_scan),
+        "startup hydration must not run any scan commands: {startup_cmds:?}"
+    );
+
+    // 2. Navigation hydration across ALL sections must never return scan commands.
+    for sec in GuiSection::ALL {
+        let nav = build_section_navigation_hydration_commands(&gui, sec);
+        match sec {
+            GuiSection::Monitor => {
+                let (slot, cmds) = nav.expect("Monitor should hydrate telemetry");
+                assert_eq!(slot, TaskSlot::MonitorInit);
+                assert!(
+                    cmds.iter()
+                        .any(|c| matches!(c, CoreCommand::SampleResources))
+                );
+                assert!(
+                    !cmds.iter().any(is_disallowed_auto_scan),
+                    "Monitor navigate hydration must exclude ForecastDiskExhaustion/InspectStoragePools: {cmds:?}"
+                );
+            }
+            GuiSection::JunkRadar | GuiSection::Settings | GuiSection::Logs => {
+                let (_, cmds) = nav.expect("DB/status section should hydrate");
+                assert!(
+                    !cmds.iter().any(is_disallowed_auto_scan),
+                    "{sec:?} navigate hydration must not run scan commands: {cmds:?}"
+                );
+            }
+            _ => {
+                assert!(
+                    nav.is_none(),
+                    "{sec:?} must not auto-spawn commands on Navigate, got {nav:?}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn live_navigate_and_subview_switches_never_auto_scan_while_explicit_scans_still_work() {
+    use crate::GuiAction;
+    use crate::app::{RuneAppState, dispatch_live};
+    use crate::state::{AgentsSubView, AppsSubView, CleanerSubView, DevCachesSubView};
+    use rune::Env;
+    use std::sync::Mutex;
+    use std::time::Instant;
+    use tokio::sync::{Notify, mpsc};
+    use tokio_util::sync::CancellationToken;
+
+    struct CaptureBackend {
+        inner: MockCoreBackend,
+        cmds: Arc<Mutex<Vec<CoreCommand>>>,
+        notify: Arc<Notify>,
+    }
+
+    impl CoreBackend for CaptureBackend {
+        fn execute<'life0, 'async_trait>(
+            &'life0 self,
+            cmd: CoreCommand,
+            events: mpsc::Sender<CoreEvent>,
+            cancel: CancellationToken,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), BroomieError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            if let Ok(mut guard) = self.cmds.lock() {
+                guard.push(cmd.clone());
+                self.notify.notify_waiters();
+            }
+            self.inner.execute(cmd, events, cancel)
+        }
+        fn profile(&self) -> broomie_core::platform::PlatformProfile {
+            self.inner.profile()
+        }
+        fn config(&self) -> broomie_core::BroomieConfig {
+            self.inner.config()
+        }
+        fn paths(&self) -> broomie_core::platform::StandardPaths {
+            self.inner.paths()
+        }
+        fn is_read_only(&self) -> bool {
+            self.inner.is_read_only()
+        }
+    }
+
+    let cmds = Arc::new(Mutex::new(Vec::new()));
+    let cmd_notify = Arc::new(Notify::new());
+    let backend: Arc<dyn CoreBackend> = Arc::new(CaptureBackend {
+        inner: MockCoreBackend::new(),
+        cmds: Arc::clone(&cmds),
+        notify: Arc::clone(&cmd_notify),
+    });
+
+    // Fresh, unloaded GuiState (section_needs_refresh == true for all sections).
+    let gui = GuiState::from_backend(backend.as_ref());
+    let spec = AppSpec::new(
+        "test-no-auto-scan-option-a",
+        (1280.0, 900.0),
+        || unreachable!(),
+        view_app_state,
+    );
+    let app = App::new(spec);
+    let app_handle = app.handle();
+    let rt_handle = tokio::runtime::Handle::current();
+    let app_state = RuneAppState {
+        gui,
+        backend: Arc::clone(&backend),
+        rt_handle: rt_handle.clone(),
+        tasks: GuiTaskManager::new(
+            rt_handle,
+            Arc::clone(&backend),
+            app_handle.clone(),
+            Arc::new(AtomicU64::new(0)),
+        ),
+        home_dir: backend.paths().home,
+        tray: None,
+        tray_rx: None,
+        last_tray_fingerprint: None,
+        window_visible: false,
+        popup_menu: None,
+        field_menu: None,
+        last_live_poll: Instant::now(),
+        last_tray_poll: Instant::now(),
+        last_auto_fetched_snapshot: None,
+        last_auto_fetched_source: None,
+        force_update_detaching_gen: None,
+        force_update_prep_gen: 0,
+        quitting_for_update: false,
+        app_handle,
+        tray_overlays: Default::default(),
+    };
+
+    let mut rt = app
+        .init(move || app_state)
+        .headless_runtime((1280.0, 900.0), Env::new(true, 1.0));
+
+    // Navigate across ALL unloaded scan sections & switch subviews.
+    rt.update(|s, tx| {
+        for sec in [
+            GuiSection::Cleaner,
+            GuiSection::DevCaches,
+            GuiSection::Disk,
+            GuiSection::Recovery,
+            GuiSection::AppsStartup,
+            GuiSection::Optimize,
+            GuiSection::Agents,
+            GuiSection::Monitor,
+            GuiSection::Dashboard,
+        ] {
+            dispatch_live(s, tx, GuiAction::Navigate(sec));
+        }
+        dispatch_live(s, tx, GuiAction::SetDiskSubView(DiskSubView::LargeOld));
+        dispatch_live(
+            s,
+            tx,
+            GuiAction::SetDevCachesSubView(DevCachesSubView::Docker),
+        );
+        dispatch_live(s, tx, GuiAction::OpenDevInfraFromDocker);
+        dispatch_live(
+            s,
+            tx,
+            GuiAction::SetCleanerSubView(CleanerSubView::CachesJunk),
+        );
+        dispatch_live(s, tx, GuiAction::SetAppsSubView(AppsSubView::Orphans));
+        dispatch_live(s, tx, GuiAction::SetAgentsSubView(AgentsSubView::UsageCost));
+        dispatch_live(
+            s,
+            tx,
+            GuiAction::SetAgentsSubView(AgentsSubView::McpSecurity),
+        );
+        dispatch_live(s, tx, GuiAction::OpenDevCacheSweepSchedule);
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    {
+        let dispatched = cmds.lock().expect("lock");
+        for cmd in dispatched.iter() {
+            assert!(
+                !matches!(
+                    cmd,
+                    CoreCommand::ScanCleaners { .. }
+                        | CoreCommand::ScanDisk { .. }
+                        | CoreCommand::FindLargeOld { .. }
+                        | CoreCommand::ScanTrashAndAuditUndo
+                        | CoreCommand::ScanDevInfra
+                        | CoreCommand::ScanAgentUsage { .. }
+                        | CoreCommand::AuditMcpSecurity { .. }
+                        | CoreCommand::AuditBackups
+                        | CoreCommand::ForecastDiskExhaustion { .. }
+                        | CoreCommand::InspectStoragePools
+                        | CoreCommand::ListInstalledApps
+                        | CoreCommand::ScanOptimizations
+                        | CoreCommand::ScanOsTraces
+                ),
+                "tab/subview navigation must never auto-dispatch scan command: {cmd:?}"
+            );
+        }
+    }
+
+    // Explicit user scan triggers MUST still dispatch scans:
+    // 1. RefreshActiveSection on Cleaner -> ScanCleaners
+    cmds.lock().expect("lock").clear();
+    rt.update(|s, tx| {
+        dispatch_live(s, tx, GuiAction::Navigate(GuiSection::Cleaner));
+        dispatch_live(s, tx, GuiAction::RefreshActiveSection);
+    });
+    let cleaner_scanned = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let notified = cmd_notify.notified();
+            if cmds
+                .lock()
+                .expect("lock")
+                .iter()
+                .any(|c| matches!(c, CoreCommand::ScanCleaners { .. }))
+            {
+                return true;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .expect("explicit RefreshActiveSection on Cleaner must dispatch ScanCleaners");
+    assert!(cleaner_scanned);
+
+    // 2. SmartCareScan -> RunSmartCareScan
+    cmds.lock().expect("lock").clear();
+    rt.update(|s, tx| {
+        dispatch_live(s, tx, GuiAction::SmartCareScan);
+    });
+    let smart_care_scanned = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let notified = cmd_notify.notified();
+            if cmds
+                .lock()
+                .expect("lock")
+                .iter()
+                .any(|c| matches!(c, CoreCommand::RunSmartCareScan))
+            {
+                return true;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .expect("explicit SmartCareScan must dispatch RunSmartCareScan");
+    assert!(smart_care_scanned);
+
+    // 3. ScanDiskRoot -> ScanDisk
+    cmds.lock().expect("lock").clear();
+    rt.update(|s, tx| {
+        dispatch_live(s, tx, GuiAction::Navigate(GuiSection::Disk));
+        dispatch_live(s, tx, GuiAction::ScanDiskRoot);
+    });
+    let disk_scanned = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let notified = cmd_notify.notified();
+            if cmds
+                .lock()
+                .expect("lock")
+                .iter()
+                .any(|c| matches!(c, CoreCommand::ScanDisk { .. }))
+            {
+                return true;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .expect("explicit ScanDiskRoot must dispatch ScanDisk");
+    assert!(disk_scanned);
+}
+
+#[tokio::test]
+async fn media_thumbnails_stale_batch_disconnect_and_explicit_retry() {
+    use crate::GuiAction;
+    use crate::app::{RuneAppState, dispatch_live};
+    use rune::Env;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+    use tokio::sync::{Notify, mpsc};
+    use tokio_util::sync::CancellationToken;
+
+    struct ThumbErrorBackend {
+        inner: MockCoreBackend,
+        cmds: Arc<Mutex<Vec<CoreCommand>>>,
+        notify: Arc<Notify>,
+        fail_next: Arc<AtomicBool>,
+        disconnect_mode: Arc<AtomicBool>,
+        block_first: Arc<Notify>,
+        first_entered: Arc<Notify>,
+    }
+
+    impl CoreBackend for ThumbErrorBackend {
+        fn execute<'life0, 'async_trait>(
+            &'life0 self,
+            cmd: CoreCommand,
+            events: mpsc::Sender<CoreEvent>,
+            cancel: CancellationToken,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), BroomieError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            if let Ok(mut guard) = self.cmds.lock() {
+                guard.push(cmd.clone());
+                self.notify.notify_waiters();
+            }
+            if let CoreCommand::LoadMediaThumbnail { path, .. } = &cmd {
+                let is_page1 = path.ends_with("page1.jpg");
+                let fail = self.fail_next.swap(false, Ordering::AcqRel);
+                let is_disc = self.disconnect_mode.load(Ordering::Acquire);
+                let block_first = Arc::clone(&self.block_first);
+                let first_entered = Arc::clone(&self.first_entered);
+                return Box::pin(async move {
+                    if is_page1 {
+                        first_entered.notify_one();
+                        block_first.notified().await;
+                        return Ok(());
+                    }
+                    if fail {
+                        if is_disc {
+                            return Err(BroomieError::Other("daemon IPC broken pipe".to_string()));
+                        }
+                        return Err(BroomieError::Other("corrupt image".to_string()));
+                    }
+                    Ok(())
+                });
+            }
+            self.inner.execute(cmd, events, cancel)
+        }
+        fn profile(&self) -> broomie_core::platform::PlatformProfile {
+            self.inner.profile()
+        }
+        fn config(&self) -> broomie_core::BroomieConfig {
+            self.inner.config()
+        }
+        fn paths(&self) -> broomie_core::platform::StandardPaths {
+            self.inner.paths()
+        }
+        fn is_read_only(&self) -> bool {
+            self.inner.is_read_only()
+        }
+    }
+
+    let cmds = Arc::new(Mutex::new(Vec::new()));
+    let cmd_notify = Arc::new(Notify::new());
+    let fail_next = Arc::new(AtomicBool::new(false));
+    let disconnect_mode = Arc::new(AtomicBool::new(false));
+    let block_first = Arc::new(Notify::new());
+    let first_entered = Arc::new(Notify::new());
+    let backend: Arc<dyn CoreBackend> = Arc::new(ThumbErrorBackend {
+        inner: MockCoreBackend::new(),
+        cmds: Arc::clone(&cmds),
+        notify: Arc::clone(&cmd_notify),
+        fail_next: Arc::clone(&fail_next),
+        disconnect_mode: Arc::clone(&disconnect_mode),
+        block_first: Arc::clone(&block_first),
+        first_entered: Arc::clone(&first_entered),
+    });
+
+    let p1 = PathBuf::from("/tmp/page1.jpg");
+    let p2 = PathBuf::from("/tmp/page2.jpg");
+    let mk_report = |p: &PathBuf| MediaDuplicateReport {
+        scanned_images: 1,
+        scanned_audio: 0,
+        scanned_video: 0,
+        cache_hits: 0,
+        video_skipped_no_ffmpeg: false,
+        groups: vec![MediaDuplicateGroup {
+            group_key: "g".to_string(),
+            kind: MediaKind::Image,
+            max_hamming_distance: 2,
+            wasted_bytes: 100,
+            items: vec![MediaItem {
+                path: p.clone(),
+                kind: MediaKind::Image,
+                size_bytes: 100,
+                width: Some(10),
+                height: Some(10),
+                bitrate: None,
+                duration_ms: None,
+                is_lossless: false,
+                dhash: Some(1),
+                audio_key: None,
+                exif_taken_at: None,
+                acoustic_fp: None,
+                is_recommended_keep: false,
+            }],
+        }],
+        total_wasted_bytes: 100,
+    };
+
+    let mut gui = GuiState::from_backend(backend.as_ref());
+    gui.media_duplicates = Some(mk_report(&p1));
+
+    let spec = AppSpec::new(
+        "test-thumb-stale-retry",
+        (1280.0, 900.0),
+        || unreachable!(),
+        view_app_state,
+    );
+    let app = App::new(spec);
+    let app_handle = app.handle();
+    let rt_handle = tokio::runtime::Handle::current();
+    let app_state = RuneAppState {
+        gui,
+        backend: Arc::clone(&backend),
+        rt_handle: rt_handle.clone(),
+        tasks: GuiTaskManager::new(
+            rt_handle,
+            Arc::clone(&backend),
+            app_handle.clone(),
+            Arc::new(AtomicU64::new(0)),
+        ),
+        home_dir: backend.paths().home,
+        tray: None,
+        tray_rx: None,
+        last_tray_fingerprint: None,
+        window_visible: false,
+        popup_menu: None,
+        field_menu: None,
+        last_live_poll: Instant::now(),
+        last_tray_poll: Instant::now(),
+        last_auto_fetched_snapshot: None,
+        last_auto_fetched_source: None,
+        force_update_detaching_gen: None,
+        force_update_prep_gen: 0,
+        quitting_for_update: false,
+        app_handle,
+        tray_overlays: Default::default(),
+    };
+
+    let mut rt = app
+        .init(move || app_state)
+        .headless_runtime((1280.0, 900.0), Env::new(true, 1.0));
+
+    // 1. Auto-poll skips paths already in media_thumbnails_failed; explicit RetryVisibleMediaThumbnails clears and retries!
+    rt.update(|s, tx| {
+        s.gui.media_duplicates = Some(mk_report(&p2));
+        s.gui.media_thumbnails_failed.insert(p2.clone());
+        dispatch_live(s, tx, GuiAction::LoadVisibleMediaThumbnails);
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    assert!(
+        cmds.lock().expect("lock").is_empty(),
+        "auto-poll LoadVisibleMediaThumbnails must skip already-failed paths"
+    );
+
+    fail_next.store(false, Ordering::Release);
+    rt.update(|s, tx| {
+        dispatch_live(s, tx, GuiAction::RetryVisibleMediaThumbnails);
+    });
+    let retried =
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let notified = cmd_notify.notified();
+                if cmds.lock().expect("lock").iter().any(
+                    |c| matches!(c, CoreCommand::LoadMediaThumbnail { path, .. } if path == &p2),
+                ) {
+                    return true;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("explicit RetryVisibleMediaThumbnails must clear failed set and re-dispatch");
+    assert!(retried);
+
+    // 2. Stale batch #1 finishing after batch #2 starts must NOT mark batch #2's in-flight path failed.
+    cmds.lock().expect("lock").clear();
+    rt.update(|s, tx| {
+        s.gui.media_thumbnails_failed.clear();
+        s.gui.media_thumbnails_requested.clear();
+        s.gui.media_duplicates = Some(mk_report(&p1));
+        dispatch_live(s, tx, GuiAction::LoadVisibleMediaThumbnails);
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), first_entered.notified())
+        .await
+        .expect("batch #1 should enter execute");
+
+    // Replace slot with batch #2 while batch #1 is in flight, then release batch #1.
+    rt.update(|s, _| {
+        s.gui.media_thumbnails_requested.clear();
+        s.gui.media_thumbnails_requested.insert(p2.clone());
+        // Advance slot generation so batch #1's finish_slot returns None (stale).
+        s.tasks.slots.insert(
+            TaskSlot::MediaThumbnails,
+            ActiveSlot {
+                gen_id: 999_999,
+                cancel: CancellationToken::new(),
+            },
+        );
+    });
+    block_first.notify_one();
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    rt.update(|s, _| {
+        assert!(
+            !s.gui.media_thumbnails_failed.contains(&p2),
+            "stale batch #1 completion must not poison batch #2's path in media_thumbnails_failed"
+        );
+        assert!(
+            s.gui.media_thumbnails_requested.contains(&p2),
+            "stale batch #1 completion must not clear batch #2's media_thumbnails_requested"
+        );
+    });
+}
+
+#[test]
+fn gui_agent_storage_age_filter_dispatch_and_narrow_115_layout_clean() {
+    use broomie_core::cleaners::{AgentStorageEntry, AgentStorageKind, AgentStorageReport};
+    use broomie_core::{CoreBackend, CoreEvent, Language, MockCoreBackend};
+    use rune::{Env, Runtime};
+
+    use crate::state::{AgentStorageAgeFilter, DevCachesSubView, GuiAction, GuiSection};
+    use crate::widgets::GuiHost;
+
+    let backend = MockCoreBackend::new();
+    let mut state = GuiState::new(backend.profile(), backend.config());
+    state.section = GuiSection::DevCaches;
+    state.dev_caches_subview = DevCachesSubView::AgentStorage;
+    state.apply_event(CoreEvent::AgentStorageReady(Box::new(AgentStorageReport {
+        entries: vec![
+            AgentStorageEntry {
+                id: "ag:7d".to_string(),
+                agent_name: "Codex".to_string(),
+                kind: AgentStorageKind::CodexLogs,
+                path: PathBuf::from("/tmp/codex"),
+                size_bytes: 2_048,
+                item_count: 2,
+                age_days: 7,
+                safe_action_hint: "Trash logs".to_string(),
+                can_vacuum: false,
+                is_selected_by_default: true,
+                active_pids: Vec::new(),
+                guard_process_names: Vec::new(),
+            },
+            AgentStorageEntry {
+                id: "ag:20d".to_string(),
+                agent_name: "Cline".to_string(),
+                kind: AgentStorageKind::ClineCheckpoints,
+                path: PathBuf::from("/tmp/cline"),
+                size_bytes: 4_096,
+                item_count: 5,
+                age_days: 20,
+                safe_action_hint: "Trash checkpoints".to_string(),
+                can_vacuum: false,
+                is_selected_by_default: false,
+                active_pids: Vec::new(),
+                guard_process_names: Vec::new(),
+            },
+        ],
+        total_bytes: 6_144,
+        advisories: Vec::new(),
+    })));
+
+    for lang in [Language::En, Language::Vi] {
+        let mut s_lang = state.clone();
+        s_lang.config.lang = lang;
+        s_lang.ui_font_scale = 1.15;
+        let mut rt = Runtime::new(
+            s_lang,
+            super::view_gui,
+            (960.0, 620.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(rt.find("agent-storage-age-track").is_some());
+        assert!(rt.find("agent-storage-custom-age-stepper").is_some());
+
+        rt.update(|s, tx| {
+            GuiHost::dispatch_action(
+                s,
+                tx,
+                GuiAction::SetAgentStorageAgeFilter(AgentStorageAgeFilter::Custom(15)),
+            );
+        });
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert_eq!(rt.state.sorted_agent_storage_entries().len(), 1);
+        assert!(rt.find("agent-storage-active-chips").is_some());
+    }
+}
+
+#[test]
+fn gui_agent_storage_reset_filters_clears_search_and_age_filter() {
+    use broomie_core::cleaners::{AgentStorageEntry, AgentStorageKind, AgentStorageReport};
+    use broomie_core::{CoreBackend, CoreEvent, MockCoreBackend};
+    use rune::{Env, Runtime};
+
+    use crate::state::{AgentStorageAgeFilter, DevCachesSubView, GuiSection};
+
+    let backend = MockCoreBackend::new();
+    let mut state = GuiState::new(backend.profile(), backend.config());
+    state.section = GuiSection::DevCaches;
+    state.dev_caches_subview = DevCachesSubView::AgentStorage;
+    state.apply_event(CoreEvent::AgentStorageReady(Box::new(AgentStorageReport {
+        entries: vec![AgentStorageEntry {
+            id: "ag:7d".to_string(),
+            agent_name: "Codex".to_string(),
+            kind: AgentStorageKind::CodexLogs,
+            path: PathBuf::from("/tmp/codex"),
+            size_bytes: 2_048,
+            item_count: 2,
+            age_days: 7,
+            safe_action_hint: "Trash logs".to_string(),
+            can_vacuum: false,
+            is_selected_by_default: true,
+            active_pids: Vec::new(),
+            guard_process_names: Vec::new(),
+        }],
+        total_bytes: 2_048,
+        advisories: Vec::new(),
+    })));
+    state.agent_storage_age_filter = AgentStorageAgeFilter::Days30;
+    state.search_query = "nomatch".to_string();
+    state.widgets.search_edit.text = "nomatch".to_string();
+    assert!(state.sorted_agent_storage_entries().is_empty());
+
+    let mut rt = Runtime::new(
+        state,
+        super::view_gui,
+        (1240.0, 820.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+
+    let (bx, by) = rt
+        .find("agent-storage-filter-reset-btn")
+        .expect("agent-storage-filter-reset-btn");
+    rt.pointer_down(bx, by);
+    rt.pointer_up(bx, by);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+
+    assert_eq!(
+        rt.state.agent_storage_age_filter,
+        AgentStorageAgeFilter::All
+    );
+    assert!(rt.state.search_query.is_empty());
+    assert!(rt.state.widgets.search_edit.text.is_empty());
+    assert_eq!(rt.state.sorted_agent_storage_entries().len(), 1);
 }

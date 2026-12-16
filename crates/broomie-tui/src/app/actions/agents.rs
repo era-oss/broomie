@@ -30,6 +30,7 @@ impl AppState {
                 self.inspector_max_scroll = None;
                 self.record_nav_breadcrumb();
                 effects.extend(self.effects_for_agents_subview());
+                self.mark_active_tab_dirty_and_clamp();
             }
             Action::ReapSelected => {
                 let flat = self.flattened_agents();

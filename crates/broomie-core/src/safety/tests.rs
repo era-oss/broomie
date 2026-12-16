@@ -2873,3 +2873,700 @@ fn non_docker_oci_cli_allowlist_apple_container_nerdctl_and_finch() {
         }
     }
 }
+
+#[test]
+fn core1_inspect_basket_bounds_open_fds_on_wide_tree_and_fails_closed_on_unreadable_subdir() {
+    use broomie_analyzer::{BasketItem, FileVisualCategory};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let wide_root = home.join("wide_staging");
+    std::fs::create_dir_all(&wide_root).expect("mkdir wide_root");
+
+    // Create 320 sibling subdirectories (exceeding macOS default RLIMIT_NOFILE=256) with a
+    // nested protected `.ssh` marker inside one of the deepest/last siblings.
+    for i in 0..320 {
+        let sub = wide_root.join(format!("pkg-{i:04}"));
+        std::fs::create_dir(&sub).expect("mkdir sibling");
+        if i == 319 {
+            std::fs::create_dir(sub.join(".ssh")).expect("mkdir .ssh");
+        }
+    }
+
+    let paths = StandardPaths::for_home(home.clone());
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let reports = guard
+        .inspect_basket_item_risks(
+            &[BasketItem {
+                path: wide_root.clone(),
+                size_bytes: 0,
+                is_dir: true,
+                category: FileVisualCategory::Other,
+            }],
+            &CancellationToken::new(),
+        )
+        .expect("inspect wide basket dir");
+    assert_eq!(reports.len(), 1);
+    assert!(
+        reports[0].hard_blocked_reason.is_some(),
+        "protected .ssh marker inside 320-wide sibling tree must be detected and hard-blocked"
+    );
+
+    // On Unix (non-root), an unreadable subdirectory must fail-closed rather than be silently skipped.
+    #[cfg(unix)]
+    if nix::unistd::geteuid().as_raw() != 0 {
+        use std::os::unix::fs::PermissionsExt;
+
+        let blocked_root = home.join("unreadable_staging");
+        let secret_sub = blocked_root.join("locked_subdir");
+        std::fs::create_dir_all(&secret_sub).expect("mkdir locked_subdir");
+        std::fs::set_permissions(&secret_sub, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+
+        let blocked_reports = guard
+            .inspect_basket_item_risks(
+                &[BasketItem {
+                    path: blocked_root.clone(),
+                    size_bytes: 0,
+                    is_dir: true,
+                    category: FileVisualCategory::Other,
+                }],
+                &CancellationToken::new(),
+            )
+            .expect("inspect unreadable basket dir");
+
+        // Restore permissions before assertions so TempDir cleanup always succeeds.
+        std::fs::set_permissions(&secret_sub, std::fs::Permissions::from_mode(0o700))
+            .expect("restore chmod 700");
+
+        assert_eq!(blocked_reports.len(), 1);
+        assert!(
+            blocked_reports[0].hard_blocked_reason.is_some(),
+            "unreadable subdirectory inside staged folder must fail-closed with hard_blocked_reason"
+        );
+    }
+}
+
+#[test]
+fn guards_basket_dir_fallback_io_err_skips_not_found_and_fails_closed_otherwise() {
+    let dir = Path::new(r"C:\Users\alice\staged\dir");
+    let mut report = BasketItemRiskReport {
+        path: dir.to_path_buf(),
+        hard_blocked_reason: None,
+        nested_git_samples: Vec::new(),
+        nested_git_count: 0,
+        nested_env_samples: Vec::new(),
+        nested_env_count: 0,
+        scan_truncated: false,
+        is_cloud_placeholder: false,
+        cloud_provider: None,
+    };
+
+    assert!(
+        handle_basket_dir_io_err(
+            dir,
+            std::io::Error::new(std::io::ErrorKind::NotFound, "vanished"),
+            &mut report,
+        ),
+        "NotFound on ReadDir item should be skipped"
+    );
+    assert!(report.hard_blocked_reason.is_none());
+
+    assert!(
+        !handle_basket_dir_io_err(
+            dir,
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "access denied"),
+            &mut report,
+        ),
+        "non-NotFound ReadDir item error must fail closed"
+    );
+    let reason = report
+        .hard_blocked_reason
+        .as_deref()
+        .expect("hard_blocked_reason populated");
+    assert!(
+        reason.contains("access denied") && reason.contains(r"C:\Users\alice\staged\dir"),
+        "unexpected hard_blocked_reason: {reason}"
+    );
+}
+
+#[cfg(unix)]
+static TEST_PATH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(unix)]
+struct TestPathPrependGuard {
+    prev_path: Option<std::ffi::OsString>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(unix)]
+impl TestPathPrependGuard {
+    fn prepend(dir: &Path) -> Self {
+        let lock = TEST_PATH_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev_path = std::env::var_os("PATH");
+        let mut combined = std::ffi::OsString::from(dir.as_os_str());
+        if let Some(ref existing) = prev_path
+            && !existing.is_empty()
+        {
+            combined.push(":");
+            combined.push(existing);
+        }
+        // SAFETY: Serialized across unit tests via `TEST_PATH_LOCK` and restored by `Drop`.
+        unsafe {
+            std::env::set_var("PATH", combined);
+        }
+        Self {
+            prev_path,
+            _lock: lock,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for TestPathPrependGuard {
+    fn drop(&mut self) {
+        // SAFETY: Serialized via `TEST_PATH_LOCK`; restores original process `PATH`.
+        unsafe {
+            match self.prev_path.take() {
+                Some(prev) => std::env::set_var("PATH", prev),
+                None => std::env::remove_var("PATH"),
+            }
+        }
+    }
+}
+
+fn write_test_executable(path: &Path, body: &str) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("mkdir executable parent");
+    }
+    std::fs::write(path, body).expect("write executable");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 0755 executable");
+    }
+}
+
+#[test]
+fn mise_installed_binary_resolution_prefers_latest_highest_version_aliases_and_windows_suffixes() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let mise_data = tmp.path().join("custom_mise_data");
+    let xdg_data = tmp.path().join("xdg_data");
+    let local_app_data = tmp.path().join("local_app_data");
+
+    // 1. MISE_DATA_DIR/installs/go/<ver>/bin/go: picks highest version when `latest` is absent.
+    for ver in ["1.9.0", "1.27.4", "1.27.5-rc1", "1.27.5", "1.27.10"] {
+        write_test_executable(
+            &mise_data.join("installs/go").join(ver).join("bin/go"),
+            "#!/bin/sh\nexit 0\n",
+        );
+    }
+    let no_latest = resolve_mise_installed_binary_with("go", &home, false, false, false, |k| {
+        (k == "MISE_DATA_DIR").then(|| mise_data.as_os_str().to_os_string())
+    })
+    .expect("must resolve highest go version");
+    assert_eq!(
+        no_latest,
+        std::fs::canonicalize(mise_data.join("installs/go/1.27.10/bin/go")).expect("canon 1.27.10")
+    );
+
+    // 2. When `latest` exists (including as an internal symlink), prefer `latest`.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        mise_data.join("installs/go/1.27.5"),
+        mise_data.join("installs/go/latest"),
+    )
+    .expect("symlink latest -> 1.27.5");
+    #[cfg(not(unix))]
+    write_test_executable(
+        &mise_data.join("installs/go/latest/bin/go"),
+        "#!/bin/sh\nexit 0\n",
+    );
+    let with_latest = resolve_mise_installed_binary_with("go", &home, false, false, false, |k| {
+        (k == "MISE_DATA_DIR").then(|| mise_data.as_os_str().to_os_string())
+    })
+    .expect("must resolve latest go");
+    assert_eq!(
+        with_latest,
+        std::fs::canonicalize(mise_data.join("installs/go/1.27.5/bin/go")).expect("canon 1.27.5")
+    );
+
+    // 3. Binary placed at version root `installs/<tool>/<ver>/<prog>` when `bin/` is absent.
+    write_test_executable(
+        &mise_data.join("installs/uv/0.6.1/uv"),
+        "#!/bin/sh\nexit 0\n",
+    );
+    let root_bin = resolve_mise_installed_binary_with("uv", &home, false, false, false, |k| {
+        (k == "MISE_DATA_DIR").then(|| mise_data.as_os_str().to_os_string())
+    })
+    .expect("must resolve root binary");
+    assert_eq!(
+        root_bin,
+        std::fs::canonicalize(mise_data.join("installs/uv/0.6.1/uv")).expect("canon uv")
+    );
+
+    // 4. Common tool aliases (`npm`/`npx`/`corepack` -> `node`, `pip`/`pip3` -> `python`, `cargo`/`rustc` -> `rust`).
+    write_test_executable(
+        &xdg_data.join("mise/installs/node/22.14.0/bin/npm"),
+        "#!/bin/sh\nexit 0\n",
+    );
+    write_test_executable(
+        &xdg_data.join("mise/installs/node/22.14.0/bin/npx"),
+        "#!/bin/sh\nexit 0\n",
+    );
+    write_test_executable(
+        &xdg_data.join("mise/installs/node/22.14.0/bin/corepack"),
+        "#!/bin/sh\nexit 0\n",
+    );
+    write_test_executable(
+        &home.join(".local/share/mise/installs/python/3.13.2/bin/pip3"),
+        "#!/bin/sh\nexit 0\n",
+    );
+    write_test_executable(
+        &home.join("Library/Application Support/mise/installs/rust/1.88.0/bin/cargo"),
+        "#!/bin/sh\nexit 0\n",
+    );
+    let env_lookup = |k: &str| match k {
+        "MISE_DATA_DIR" => Some(mise_data.as_os_str().to_os_string()),
+        "XDG_DATA_HOME" => Some(xdg_data.as_os_str().to_os_string()),
+        "LOCALAPPDATA" => Some(local_app_data.as_os_str().to_os_string()),
+        _ => None,
+    };
+    for prog in ["npm", "npx", "corepack"] {
+        let resolved =
+            resolve_mise_installed_binary_with(prog, &home, false, false, false, env_lookup)
+                .unwrap_or_else(|| panic!("expected node alias resolution for {prog}"));
+        assert!(resolved.ends_with(format!("node/22.14.0/bin/{prog}")));
+    }
+    let pip3 = resolve_mise_installed_binary_with("pip3", &home, false, false, false, env_lookup)
+        .expect("expected python alias for pip3");
+    assert!(pip3.ends_with("python/3.13.2/bin/pip3"));
+    let cargo = resolve_mise_installed_binary_with("cargo", &home, false, false, true, env_lookup)
+        .expect("expected macOS Application Support rust resolution for cargo");
+    assert!(cargo.ends_with("rust/1.88.0/bin/cargo"));
+
+    // 5. Windows-style program path and `.exe`/`.cmd` suffix handling.
+    write_test_executable(
+        &local_app_data.join("mise/installs/go/1.27.5/bin/go.exe"),
+        "fake-pe",
+    );
+    write_test_executable(
+        &local_app_data.join("mise/installs/node/22.14.0/bin/npm.cmd"),
+        "@echo off\r\n",
+    );
+    let win_go = resolve_mise_installed_binary_with(
+        r"C:\Users\alice\AppData\Local\mise\shims\go.exe",
+        &home,
+        false,
+        true,
+        false,
+        |k| (k == "LOCALAPPDATA").then(|| local_app_data.as_os_str().to_os_string()),
+    )
+    .expect("must resolve Windows go.exe from Windows shim path");
+    assert!(win_go.ends_with("go.exe"));
+
+    let win_npm = resolve_mise_installed_binary_with("npm", &home, false, true, false, |k| {
+        (k == "LOCALAPPDATA").then(|| local_app_data.as_os_str().to_os_string())
+    })
+    .expect("must resolve Windows npm.cmd for bare npm");
+    assert!(win_npm.ends_with("npm.cmd"));
+
+    // Stripping Windows `.exe` suffix on non-Windows paths also resolves Unix `go`.
+    let unix_from_exe = resolve_mise_installed_binary_with(
+        r"C:\Users\alice\AppData\Local\mise\shims\go.exe",
+        &home,
+        false,
+        false,
+        false,
+        |k| (k == "MISE_DATA_DIR").then(|| mise_data.as_os_str().to_os_string()),
+    )
+    .expect("must strip .exe when resolving Unix binary");
+    assert!(unix_from_exe.ends_with("1.27.5/bin/go"));
+}
+
+#[cfg(unix)]
+#[test]
+fn mise_installed_binary_security_rejects_escapes_shims_and_world_writable() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let mise_data = tmp.path().join("mise_data");
+    let outside_bin = tmp.path().join("outside_evil_go");
+    write_test_executable(&outside_bin, "#!/bin/sh\nexit 0\n");
+
+    let shims_go = mise_data.join("shims/go");
+    write_test_executable(&shims_go, "#!/bin/sh\nexit 1\n");
+
+    // 1. Symlink escaping `installs/go` must be rejected.
+    let escape_bin = mise_data.join("installs/go/1.27.5/bin/go");
+    std::fs::create_dir_all(escape_bin.parent().expect("parent")).expect("mkdir");
+    symlink(&outside_bin, &escape_bin).expect("symlink escape");
+    assert!(
+        resolve_mise_installed_binary_with("go", &home, false, false, false, |k| {
+            (k == "MISE_DATA_DIR").then(|| mise_data.as_os_str().to_os_string())
+        })
+        .is_none(),
+        "escaping symlink inside installs/go must be rejected"
+    );
+    std::fs::remove_file(&escape_bin).expect("remove escape link");
+
+    // 2. Symlink pointing into `shims/` must be rejected.
+    symlink(&shims_go, &escape_bin).expect("symlink to shims");
+    assert!(
+        resolve_mise_installed_binary_with("go", &home, false, false, false, |k| {
+            (k == "MISE_DATA_DIR").then(|| mise_data.as_os_str().to_os_string())
+        })
+        .is_none(),
+        "symlink to mise/shims must be rejected"
+    );
+    std::fs::remove_file(&escape_bin).expect("remove shims link");
+
+    // 3. `latest` symlink escaping `installs/go` must be rejected.
+    let outside_dir = tmp.path().join("outside_go_dir");
+    write_test_executable(&outside_dir.join("bin/go"), "#!/bin/sh\nexit 0\n");
+    symlink(&outside_dir, mise_data.join("installs/go/latest")).expect("symlink latest escape");
+    assert!(
+        resolve_mise_installed_binary_with("go", &home, false, false, false, |k| {
+            (k == "MISE_DATA_DIR").then(|| mise_data.as_os_str().to_os_string())
+        })
+        .is_none(),
+        "escaping `latest` symlink must be rejected"
+    );
+    std::fs::remove_file(mise_data.join("installs/go/latest")).expect("remove latest escape");
+
+    // 4. World-writable executable (0o777) must be rejected.
+    write_test_executable(&escape_bin, "#!/bin/sh\nexit 0\n");
+    std::fs::set_permissions(&escape_bin, std::fs::Permissions::from_mode(0o777))
+        .expect("chmod 0777");
+    assert!(
+        resolve_mise_installed_binary_with("go", &home, false, false, false, |k| {
+            (k == "MISE_DATA_DIR").then(|| mise_data.as_os_str().to_os_string())
+        })
+        .is_none(),
+        "world-writable binary must be rejected"
+    );
+
+    // 5. World-writable parent bin directory (0o777) with 0o755 binary must also be rejected.
+    std::fs::set_permissions(&escape_bin, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod 0755");
+    std::fs::set_permissions(
+        escape_bin.parent().expect("bin dir"),
+        std::fs::Permissions::from_mode(0o777),
+    )
+    .expect("chmod bin 0777");
+    assert!(
+        resolve_mise_installed_binary_with("go", &home, false, false, false, |k| {
+            (k == "MISE_DATA_DIR").then(|| mise_data.as_os_str().to_os_string())
+        })
+        .is_none(),
+        "binary under world-writable bin dir must be rejected"
+    );
+    std::fs::set_permissions(
+        escape_bin.parent().expect("bin dir"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .expect("restore bin 0755");
+
+    // 6. Non-executable regular file (0o644) must be rejected.
+    std::fs::set_permissions(&escape_bin, std::fs::Permissions::from_mode(0o644))
+        .expect("chmod 0644");
+    assert!(
+        resolve_mise_installed_binary_with("go", &home, false, false, false, |k| {
+            (k == "MISE_DATA_DIR").then(|| mise_data.as_os_str().to_os_string())
+        })
+        .is_none(),
+        "non-executable file must be rejected"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn mise_shim_resolution_and_actionable_fallback_error_end_to_end() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let fake_bin = tmp.path().join("fake_bin");
+    let shim_go = fake_bin.join("go");
+    write_test_executable(
+        &shim_go,
+        "#!/bin/sh\n\
+         echo '\x1b[31mmise ERROR\x1b[0m No version is set for shim: go. Run `mise use -g go@1.27.5` to set a default, or `mise x go@1.27.5 -- go` to run it once.' >&2\n\
+         echo 'mise ERROR Version: 2026.12.4 linux-x64' >&2\n\
+         echo 'mise ERROR Run with --verbose or MISE_VERBOSE=1 for more information' >&2\n\
+         exit 1\n",
+    );
+
+    let mod_root = home.join("go/pkg/mod");
+    let aws_fixture = mod_root.join("github.com/aws/aws-sdk-go-v2/testdata/.aws");
+    std::fs::create_dir_all(&aws_fixture).expect("mkdir .aws fixture");
+    std::fs::write(aws_fixture.join("credentials"), b"[default]\n").expect("write fixture");
+
+    let paths = StandardPaths::for_home(home.clone());
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let inspector = MockProcessBackend::default();
+
+    let go_item = CleanItem {
+        id: "dev.go:modcache_mise_test".to_string(),
+        cleaner_id: "dev.go".to_string(),
+        label: "Go Module Cache (GOMODCACHE)".to_string(),
+        path: mod_root.clone(),
+        allowed_root: Some(home.join("go/pkg")),
+        size_bytes: 1024,
+        file_count: 1,
+        category: CleanerCategory::DevGlobal,
+        risk: RiskLevel::Moderate,
+        method: CleanMethod::CliCommand {
+            program: "go".to_string(),
+            args: vec!["clean".to_string(), "-modcache".to_string()],
+        },
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
+        notes: None,
+    };
+
+    let _path_guard = TestPathPrependGuard::prepend(&fake_bin);
+
+    // 1. Without any installed mise `go` binary, fallback hits `.aws` ProtectedPath and MUST
+    //    preserve `SafetyError::ProtectedPath` while surfacing BOTH `.aws` and the `mise` shim hint.
+    let err_no_install = guard
+        .execute_clean(
+            std::slice::from_ref(&go_item),
+            DeletionMode::Permanent,
+            false,
+            &inspector,
+            None,
+            &CancellationToken::new(),
+        )
+        .expect_err("fallback hitting .aws must fail with ProtectedPath");
+    match &err_no_install {
+        BroomieError::SafetyViolation(SafetyError::ProtectedPath { path, reason }) => {
+            assert!(
+                path.to_string_lossy().contains(".aws")
+                    && reason.contains("protected entry encountered"),
+                "expected `.aws` fallback block reason, got path={} reason={reason}",
+                path.display()
+            );
+            assert!(
+                reason.contains("mise ERROR No version is set for shim: go")
+                    && reason.contains("mise use -g go@1.27.5"),
+                "expected actionable mise shim hint alongside fallback failure, got: {reason}"
+            );
+            assert!(
+                !reason.contains('\x1b') && !reason.contains("Run with --verbose"),
+                "expected ANSI/boilerplate-stripped single-line hint, got: {reason}"
+            );
+            let rendered = err_no_install.to_string();
+            assert!(
+                rendered.contains(".aws")
+                    && rendered.contains("mise ERROR No version is set for shim: go"),
+                "rendered error must surface both .aws and mise shim hint: {rendered}"
+            );
+        }
+        other => panic!("expected SafetyViolation(ProtectedPath), got: {other:?}"),
+    }
+
+    // 2. When a real installed `go` binary fails, retry failure + shim hint + `.aws` are surfaced.
+    let installed_go = home.join(".local/share/mise/installs/go/1.27.5/bin/go");
+    write_test_executable(
+        &installed_go,
+        "#!/bin/sh\necho 'go: simulated permission error' >&2\nexit 2\n",
+    );
+    let err_retry_fail = guard
+        .execute_clean(
+            std::slice::from_ref(&go_item),
+            DeletionMode::Permanent,
+            false,
+            &inspector,
+            None,
+            &CancellationToken::new(),
+        )
+        .expect_err("retry failure + .aws fallback must fail with ProtectedPath");
+    match &err_retry_fail {
+        BroomieError::SafetyViolation(SafetyError::ProtectedPath { path, reason }) => {
+            assert!(
+                path.to_string_lossy().contains(".aws")
+                    && reason.contains("protected entry encountered")
+                    && reason.contains("mise ERROR No version is set for shim: go")
+                    && reason.contains("simulated permission error"),
+                "expected fallback + shim + retry failure details, got path={} reason={reason}",
+                path.display()
+            );
+        }
+        other => panic!("expected SafetyViolation(ProtectedPath), got: {other:?}"),
+    }
+
+    // 3. When the installed `go` binary succeeds with the exact validated args, cleanup succeeds!
+    let args_marker = tmp.path().join("invoked_args.txt");
+    write_test_executable(
+        &installed_go,
+        &format!(
+            "#!/bin/sh\n\
+             printf '%s ' \"$@\" > \"{}\"\n\
+             rm -rf \"{}\"\n",
+            args_marker.display(),
+            mod_root.display(),
+        ),
+    );
+    let ok_sum = guard
+        .execute_clean(
+            &[go_item],
+            DeletionMode::Permanent,
+            false,
+            &inspector,
+            None,
+            &CancellationToken::new(),
+        )
+        .expect("resolved installed mise go binary must succeed cleanly");
+    assert_eq!(ok_sum.succeeded_count, 1);
+    assert_eq!(ok_sum.failed_count, 0);
+    assert!(!mod_root.exists());
+    assert_eq!(
+        std::fs::read_to_string(&args_marker)
+            .expect("read args marker")
+            .trim(),
+        "clean -modcache"
+    );
+}
+
+#[test]
+fn mise_uid_ownership_enforced_unconditionally_including_root() {
+    assert!(is_mise_uid_owner(0, 0));
+    assert!(
+        !is_mise_uid_owner(1000, 0),
+        "elevated euid=0 must still reject non-root-owned mise directories/binaries"
+    );
+    assert!(is_mise_uid_owner(1000, 1000));
+    assert!(!is_mise_uid_owner(0, 1000));
+    assert!(!is_mise_uid_owner(1001, 1000));
+}
+
+#[cfg(unix)]
+#[test]
+fn mise_resolved_retry_prepends_version_bin_dir_for_sibling_wrapper_binaries() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let fake_shims = tmp.path().join("fake_shims");
+
+    // 1. Verify symlinked `node/22.14.0/bin/npm -> ../lib/node_modules/npm/bin/npm-cli.js`
+    //    resolves BOTH the canonical wrapper path AND the version `bin/` dir (not `npm/bin`).
+    let node_ver_dir = home.join(".local/share/mise/installs/node/22.14.0");
+    let node_bin_dir = node_ver_dir.join("bin");
+    let npm_cli_path = node_ver_dir.join("lib/node_modules/npm/bin/npm-cli.js");
+    write_test_executable(&node_bin_dir.join("node"), "#!/bin/sh\nexit 0\n");
+    write_test_executable(&npm_cli_path, "#!/bin/sh\nexec node \"$@\"\n");
+    symlink(
+        "../lib/node_modules/npm/bin/npm-cli.js",
+        node_bin_dir.join("npm"),
+    )
+    .expect("symlink bin/npm -> npm-cli.js");
+
+    let resolved_npm =
+        resolve_mise_installed_target_with("npm", &home, false, false, false, |_| None)
+            .expect("must resolve symlinked npm wrapper");
+    assert_eq!(
+        resolved_npm.exe,
+        std::fs::canonicalize(&npm_cli_path).expect("canon npm-cli.js")
+    );
+    assert_eq!(
+        resolved_npm.bin_dir,
+        Some(std::fs::canonicalize(&node_bin_dir).expect("canon node bin dir"))
+    );
+
+    // 2. End-to-end retry with an allowlisted CLI tool (`go clean -modcache`):
+    //    Place failing unconfigured mise shims for BOTH `go` and its sibling helper `go-helper`
+    //    ahead of PATH, and install `go` as a symlink `bin/go -> ../libexec/go-wrapper` that
+    //    invokes `go-helper` via PATH (just like `npm-cli.js` invokes `#!/usr/bin/env node`).
+    write_test_executable(
+        &fake_shims.join("go"),
+        "#!/bin/sh\n\
+         echo 'mise ERROR No version is set for shim: go. Run `mise use -g go@1.27.5`.' >&2\n\
+         exit 1\n",
+    );
+    write_test_executable(
+        &fake_shims.join("go-helper"),
+        "#!/bin/sh\n\
+         echo 'mise ERROR No version is set for shim: go-helper.' >&2\n\
+         exit 1\n",
+    );
+
+    let go_ver_dir = home.join(".local/share/mise/installs/go/1.27.5");
+    let go_bin_dir = go_ver_dir.join("bin");
+    let go_wrapper_path = go_ver_dir.join("libexec/go-wrapper");
+    let mod_cache_dir = home.join("go/pkg/mod");
+    std::fs::create_dir_all(&mod_cache_dir).expect("mkdir go modcache");
+    std::fs::write(mod_cache_dir.join("entry.dat"), b"cached").expect("write cache file");
+
+    let sibling_marker = tmp.path().join("sibling_helper_invoked.txt");
+    write_test_executable(
+        &go_bin_dir.join("go-helper"),
+        &format!(
+            "#!/bin/sh\n\
+             printf '%s' \"$*\" > \"{}\"\n\
+             rm -rf \"{}\"\n",
+            sibling_marker.display(),
+            mod_cache_dir.display(),
+        ),
+    );
+    write_test_executable(
+        &go_wrapper_path,
+        "#!/bin/sh\n\
+         exec go-helper \"$@\"\n",
+    );
+    symlink("../libexec/go-wrapper", go_bin_dir.join("go"))
+        .expect("symlink bin/go -> ../libexec/go-wrapper");
+
+    let paths = StandardPaths::for_home(home.clone());
+    let guard = SafetyGuard::new(&paths, PrivilegeLevel::User);
+    let inspector = MockProcessBackend::default();
+    let go_item = CleanItem {
+        id: "dev.go:modcache_mise_sibling_test".to_string(),
+        cleaner_id: "dev.go".to_string(),
+        label: "Go Module Cache (GOMODCACHE)".to_string(),
+        path: mod_cache_dir.clone(),
+        allowed_root: Some(home.join("go/pkg")),
+        size_bytes: 512,
+        file_count: 1,
+        category: CleanerCategory::DevGlobal,
+        risk: RiskLevel::Moderate,
+        method: CleanMethod::CliCommand {
+            program: "go".to_string(),
+            args: vec!["clean".to_string(), "-modcache".to_string()],
+        },
+        selected_by_default: false,
+        requires_elevation: None,
+        active_pids: Vec::new(),
+        activity: None,
+        guard_process_names: Vec::new(),
+        guard_app_label: None,
+        notes: None,
+    };
+
+    let _path_guard = TestPathPrependGuard::prepend(&fake_shims);
+    let summary = guard
+        .execute_clean(
+            &[go_item],
+            DeletionMode::Permanent,
+            false,
+            &inspector,
+            None,
+            &CancellationToken::new(),
+        )
+        .expect("mise retry with prepended bin/ must resolve sibling helper cleanly");
+    assert_eq!(summary.succeeded_count, 1);
+    assert_eq!(summary.failed_count, 0);
+    assert!(!mod_cache_dir.exists());
+    assert_eq!(
+        std::fs::read_to_string(&sibling_marker).expect("read sibling helper marker"),
+        "clean -modcache"
+    );
+}

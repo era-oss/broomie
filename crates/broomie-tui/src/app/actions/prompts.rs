@@ -12,8 +12,8 @@ use zeroize::Zeroizing;
 use crate::i18n::{tr, tr_args, tr_fmt};
 
 use crate::app::state::{
-    AppState, BusyOp, CleanerSubView, ConfirmAction, ConfirmModal, MonitorSubView, PromptAction,
-    PromptModal, StatusLevel, TabId, TuiEffect,
+    AgentStorageAgeFilter, AppState, BusyOp, CleanerSubView, ConfirmAction, ConfirmModal,
+    MonitorSubView, PromptAction, PromptModal, StatusLevel, TabId, TuiEffect,
 };
 
 impl AppState {
@@ -39,6 +39,7 @@ impl AppState {
                 if !raw.is_empty() {
                     self.active_tab = TabId::Cleaner;
                     self.cleaner_subview = CleanerSubView::External;
+                    self.mark_active_tab_dirty_and_clamp();
                     if self.guard_scan_not_active(
                         BusyOp::ExternalVolumeScan,
                         Some("scan.external_volume"),
@@ -473,6 +474,8 @@ impl AppState {
             PromptAction::InspectFileLocksPath => {
                 if !raw.is_empty() {
                     self.monitor_subview = MonitorSubView::Automation;
+                    self.mark_tab_selection_dirty(TabId::Monitor);
+                    self.clamp_selections();
                     self.start_busy(BusyOp::FileLocks, None);
                     effects.push(TuiEffect::DispatchCore(CoreCommand::InspectFileLocks {
                         target_paths: vec![PathBuf::from(&raw)],
@@ -967,6 +970,19 @@ impl AppState {
                         });
                         self.config_dirty = true;
                     }
+                }
+            }
+            PromptAction::AgentStorageCustomAgeDays => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    self.set_agent_storage_age_filter(AgentStorageAgeFilter::All);
+                } else if let Ok(days) = trimmed.parse::<u64>() {
+                    self.set_agent_storage_age_filter(AgentStorageAgeFilter::from_days(days));
+                } else {
+                    self.set_banner(
+                        StatusLevel::Warning,
+                        tr(self.language, "agent_storage.custom_days_invalid"),
+                    );
                 }
             }
             PromptAction::SetPrometheusBindAddr => {

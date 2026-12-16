@@ -39,9 +39,9 @@ use crate::update::parse_sha256_checksum;
 use crate::update::run_bounded_binary_command;
 use crate::update::{
     InstallPackaging, ReleaseAsset, Sha256Hasher, UpdateApplyResult, UpdateCheckResult,
-    UpdatePackage, atomic_swap_binary_with_rollback, atomic_swap_file_from_path,
-    detect_install_packaging_with, extract_binary_from_archive_bytes, is_newer_version,
-    sha256_hex_matches, strip_v_prefix, validate_https_url,
+    UpdatePackage, atomic_swap_file_from_path, detect_install_packaging_with,
+    extract_binary_from_archive_file_to_path, is_newer_version, sha256_hex_matches, strip_v_prefix,
+    validate_https_url,
 };
 
 /// Default `CFBundleIdentifier` of `Broomie.app` (see `scripts/release/package-macos-dmg.sh`).
@@ -1572,16 +1572,19 @@ where
                         plan.asset_name
                     )));
                 }
-                let archive = std::fs::read(&download_path)?;
-                let binary = extract_binary_from_archive_bytes(
-                    &archive,
+                let extract_dir = staging.path().join("extracted");
+                std::fs::create_dir_all(&extract_dir)?;
+                let staged_bin = extract_dir.join(req.package.binary_name());
+                extract_binary_from_archive_file_to_path(
+                    &download_path,
                     &plan.asset_name,
                     req.package.binary_name(),
+                    &staged_bin,
                 )?;
-                let (prepared_bin, signing_outcome, tcc_hint) =
-                    prepare_standalone_binary_for_swap(&binary, exe, req.package.binary_name())?;
+                let (signing_outcome, tcc_hint) =
+                    prepare_standalone_binary_file_for_swap(&staged_bin, exe)?;
                 pre_swap_hook()?;
-                result.backup_path = atomic_swap_binary_with_rollback(&prepared_bin, exe)?;
+                result.backup_path = atomic_swap_file_from_path(&staged_bin, exe)?;
                 result.binary_path = exe.clone();
                 result.relaunch_path = Some(exe.clone());
                 result.macos_signing_outcome = signing_outcome;
@@ -1679,7 +1682,9 @@ where
     Ok(result)
 }
 
+#[cfg(feature = "self-update")]
 pub(crate) type PreparedStandaloneBinary = (Vec<u8>, Option<UpdateSigningOutcome>, Option<String>);
+type PreparedStandaloneBinaryFile = (Option<UpdateSigningOutcome>, Option<String>);
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn local_identity_lookup_hints(
@@ -1697,19 +1702,13 @@ fn local_identity_lookup_hints(
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn prepare_standalone_binary_for_swap(
-    binary_bytes: &[u8],
+fn prepare_standalone_binary_file_for_swap_inner(
+    staged_bin: &Path,
     target_exe: &Path,
-    binary_name: &str,
-) -> Result<PreparedStandaloneBinary, BroomieError> {
+) -> Result<(PreparedStandaloneBinaryFile, bool), BroomieError> {
     use std::os::unix::fs::PermissionsExt;
 
-    let stage_dir = tempfile::Builder::new()
-        .prefix("broomie-bin-sign-")
-        .tempdir()?;
-    let staged_bin = stage_dir.path().join(binary_name);
-    std::fs::write(&staged_bin, binary_bytes)?;
-    std::fs::set_permissions(&staged_bin, std::fs::Permissions::from_mode(0o755))?;
+    std::fs::set_permissions(staged_bin, std::fs::Permissions::from_mode(0o755))?;
 
     let current_sig = if target_exe.exists() {
         crate::macos_signing::inspect_bundle_signature(target_exe)?
@@ -1721,7 +1720,7 @@ pub(crate) fn prepare_standalone_binary_for_swap(
             preserves_tcc_across_updates: false,
         }
     };
-    let incoming_sig = crate::macos_signing::inspect_bundle_signature(&staged_bin)?;
+    let incoming_sig = crate::macos_signing::inspect_bundle_signature(staged_bin)?;
 
     let available_local =
         if let Some((pref_sha1, pref_cn)) = local_identity_lookup_hints(&current_sig.kind, false) {
@@ -1746,9 +1745,9 @@ pub(crate) fn prepare_standalone_binary_for_swap(
                 incoming_sig.kind,
                 crate::macos_signing::MacosSigningKind::Unsigned
             ) {
-                crate::macos_signing::verify_standalone_signature(&staged_bin)?;
+                crate::macos_signing::verify_standalone_signature(staged_bin)?;
             }
-            Ok((binary_bytes.to_vec(), Some(outcome), tcc_regrant_hint))
+            Ok(((Some(outcome), tcc_regrant_hint), false))
         }
         UpdateSigningPlan::ResignWithLocalIdentity {
             identity,
@@ -1762,25 +1761,62 @@ pub(crate) fn prepare_standalone_binary_for_swap(
                 .unwrap_or_else(|| {
                     crate::macos_signing::infer_macos_identifier_for_binary(target_exe)
                 });
-            crate::macos_signing::sign_standalone_binary_locally(&staged_bin, ident, &identity)?;
-            let resigned = std::fs::read(&staged_bin)?;
-            Ok((resigned, Some(outcome), tcc_regrant_hint))
+            crate::macos_signing::sign_standalone_binary_locally(staged_bin, ident, &identity)?;
+            Ok(((Some(outcome), tcc_regrant_hint), true))
         }
-        UpdateSigningPlan::ProvisionAndResign { .. } => Ok((
-            binary_bytes.to_vec(),
-            Some(UpdateSigningOutcome::RemainedAdHoc),
-            None,
-        )),
+        UpdateSigningPlan::ProvisionAndResign { .. } => {
+            Ok(((Some(UpdateSigningOutcome::RemainedAdHoc), None), false))
+        }
     }
 }
 
+#[cfg(target_os = "macos")]
+fn prepare_standalone_binary_file_for_swap(
+    staged_bin: &Path,
+    target_exe: &Path,
+) -> Result<PreparedStandaloneBinaryFile, BroomieError> {
+    let (prepared, _resigned) =
+        prepare_standalone_binary_file_for_swap_inner(staged_bin, target_exe)?;
+    Ok(prepared)
+}
+
 #[cfg(not(target_os = "macos"))]
+fn prepare_standalone_binary_file_for_swap(
+    _staged_bin: &Path,
+    _target_exe: &Path,
+) -> Result<PreparedStandaloneBinaryFile, BroomieError> {
+    Ok((None, None))
+}
+
+#[cfg(all(feature = "self-update", target_os = "macos"))]
 pub(crate) fn prepare_standalone_binary_for_swap(
-    binary_bytes: &[u8],
+    binary_bytes: Vec<u8>,
+    target_exe: &Path,
+    binary_name: &str,
+) -> Result<PreparedStandaloneBinary, BroomieError> {
+    let stage_dir = tempfile::Builder::new()
+        .prefix("broomie-bin-sign-")
+        .tempdir()?;
+    let staged_bin = stage_dir.path().join(binary_name);
+    std::fs::write(&staged_bin, &binary_bytes)?;
+    let ((outcome, tcc_regrant_hint), resigned) =
+        prepare_standalone_binary_file_for_swap_inner(&staged_bin, target_exe)?;
+    let final_bytes = if resigned {
+        drop(binary_bytes);
+        std::fs::read(&staged_bin)?
+    } else {
+        binary_bytes
+    };
+    Ok((final_bytes, outcome, tcc_regrant_hint))
+}
+
+#[cfg(all(feature = "self-update", not(target_os = "macos")))]
+pub(crate) fn prepare_standalone_binary_for_swap(
+    binary_bytes: Vec<u8>,
     _target_exe: &Path,
     _binary_name: &str,
 ) -> Result<PreparedStandaloneBinary, BroomieError> {
-    Ok((binary_bytes.to_vec(), None, None))
+    Ok((binary_bytes, None, None))
 }
 
 fn run_homebrew_upgrade(formula: &str, cancel: &CancellationToken) -> Result<(), BroomieError> {

@@ -297,6 +297,12 @@ impl AppState {
         }
 
         if broomie_core::is_daemon_busy_error_message(&msg) {
+            tracing::warn!(
+                ?task_kind,
+                ?finish_op,
+                err = %msg,
+                "daemon busy error received by TUI"
+            );
             self.open_force_update_confirm_from_error(&msg);
             self.set_banner(
                 StatusLevel::Warning,
@@ -310,6 +316,15 @@ impl AppState {
         }
         self.maybe_open_smart_failing_drive_gate(&msg);
         if let Some((cmd_module, cmd_feature, kind_label)) = context_override {
+            tracing::warn!(
+                task_kind = ?task_kind,
+                finish_op = ?finish_op,
+                module = cmd_module,
+                feature = cmd_feature,
+                task = kind_label,
+                err = %msg,
+                "TUI core task reported error"
+            );
             let prefix = format!("[{cmd_module} / {cmd_feature}]");
             let enriched_msg = if msg.starts_with(&prefix) {
                 msg
@@ -318,7 +333,125 @@ impl AppState {
             };
             self.record_structured_core_error(cmd_module, cmd_feature, kind_label, enriched_msg);
         } else {
+            tracing::warn!(
+                task_kind = ?task_kind,
+                finish_op = ?finish_op,
+                err = %msg,
+                "TUI core error received"
+            );
             self.record_core_error(msg);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    use broomie_core::{
+        CleanItemOutcome, CleanSummary, CoreBackend, CoreEvent, DeletionMode, DiagnosticLevel,
+        MockCoreBackend,
+    };
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct WarnCaptureSubscriber {
+        events: Arc<Mutex<Vec<(tracing::Level, String)>>>,
+    }
+
+    struct MsgVisitor(String);
+
+    impl tracing::field::Visit for MsgVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.push_str(&format!("{}={value:?} ", field.name()));
+        }
+    }
+
+    impl tracing::Subscriber for WarnCaptureSubscriber {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.level() <= &tracing::Level::WARN
+        }
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut visitor = MsgVisitor(String::new());
+            event.record(&mut visitor);
+            self.events
+                .lock()
+                .expect("capture lock")
+                .push((*event.metadata().level(), visitor.0));
+        }
+        fn enter(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn clean_core_error_and_failed_clean_summary_emit_warn_logs_and_surface_ui() {
+        let mock = MockCoreBackend::new();
+        let mut state = AppState::new(mock.profile(), mock.config(), mock.paths(), None);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = WarnCaptureSubscriber {
+            events: Arc::clone(&events),
+        };
+
+        tracing::subscriber::with_default(subscriber, || {
+            state.start_busy(BusyOp::Clean, Some("Cleaning".to_string()));
+            state.apply_scoped_core_error(
+                Some(TaskKind::Clean),
+                Some(BusyOp::Clean),
+                Some(("cleaner", "clean_items", "Clean")),
+                "vault copy failed: disk full".to_string(),
+            );
+
+            state.apply_event(CoreEvent::CleanCompleted(CleanSummary {
+                session_id: "s-warn".to_string(),
+                mode: DeletionMode::Trash,
+                freed_bytes: 0,
+                succeeded_count: 0,
+                failed_count: 1,
+                skipped_count: 0,
+                outcomes: vec![CleanItemOutcome {
+                    item_id: "dev.cargo".to_string(),
+                    path: PathBuf::from("/tmp/target"),
+                    size_bytes: 512,
+                    outcome: "Failed".to_string(),
+                    error: Some("permission denied".to_string()),
+                }],
+            }));
+        });
+
+        let captured = events.lock().expect("capture lock");
+        assert_eq!(captured.len(), 2, "expected 2 warn events: {captured:?}");
+        assert!(captured.iter().all(|(lvl, _)| *lvl == tracing::Level::WARN));
+        assert!(captured[0].1.contains("vault copy failed: disk full"));
+        assert!(captured[1].1.contains("permission denied"));
+
+        assert!(!state.busy_ops.contains(&BusyOp::Clean));
+        assert!(
+            state
+                .status_banner
+                .as_ref()
+                .is_some_and(|b| b.level == StatusLevel::Error)
+        );
+        assert!(
+            state
+                .diagnostic_logs
+                .iter()
+                .any(|d| d.level == DiagnosticLevel::Error
+                    && d.message.contains("permission denied"))
+        );
+        assert!(
+            state
+                .diagnostic_logs
+                .iter()
+                .any(|d| d.level == DiagnosticLevel::Error
+                    && d.message.contains("vault copy failed"))
+        );
+        assert!(!state.toasts.is_empty());
     }
 }

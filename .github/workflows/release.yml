@@ -89,7 +89,7 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
           - target: x86_64-apple-darwin
-            runner: macos-15-intel
+            runner: macos-15
           - target: aarch64-apple-darwin
             runner: macos-latest
           - target: x86_64-pc-windows-msvc
@@ -164,6 +164,35 @@ jobs:
             if (Test-Path -LiteralPath $installer) { Remove-Item -LiteralPath $installer -Force }
           }
           Add-Content -Path $env:GITHUB_PATH -Value "$env:USERPROFILE\.cargo\bin"
+
+      - name: Configure lld-link for faster MSVC linking (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $targetEnv = "CARGO_TARGET_" + ("${{ matrix.target }}".ToUpperInvariant() -replace '-', '_') + "_LINKER"
+          $llvmBin = 'C:\Program Files\LLVM\bin'
+          $lldExe = Join-Path $llvmBin 'lld-link.exe'
+          if (Test-Path $lldExe) {
+            $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            "${targetEnv}=lld-link.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-Host "Using LLVM lld-link at $lldExe for ${{ matrix.target }} ($targetEnv)"
+          } elseif ($cmd = Get-Command lld-link.exe -ErrorAction SilentlyContinue) {
+            "${targetEnv}=lld-link.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-Host "Using PATH lld-link at $($cmd.Source) for ${{ matrix.target }} ($targetEnv)"
+          } else {
+            $sysroot = (& rustc --print sysroot).Trim()
+            $rustLld = Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe'
+            if (Test-Path $rustLld) {
+              $shimDir = Join-Path $env:RUNNER_TEMP 'lld-bin'
+              New-Item -ItemType Directory -Force -Path $shimDir | Out-Null
+              Copy-Item $rustLld (Join-Path $shimDir 'lld-link.exe') -Force
+              $shimDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              "${targetEnv}=lld-link.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+              Write-Host "Using rust-lld shim at $shimDir\lld-link.exe for ${{ matrix.target }} ($targetEnv)"
+            } else {
+              Write-Host 'lld-link not found; falling back to default MSVC link.exe'
+            }
+          }
 
       - name: Pre-build and fail-closed sign Windows binaries
         if: runner.os == 'Windows'

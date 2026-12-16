@@ -1,5 +1,5 @@
 #[cfg(target_os = "linux")]
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use broomie_platform::locks::strip_linux_deleted_suffix;
@@ -91,16 +91,50 @@ pub fn inspect_system_locks(
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn is_linux_pseudo_path(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return true;
+    }
+    let bytes = path.as_os_str().as_encoded_bytes();
+    bytes.starts_with(b"[")
+        || bytes.starts_with(b"socket:[")
+        || bytes.starts_with(b"pipe:[")
+        || bytes.starts_with(b"anon_inode:")
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn memoized_canonicalize(
+    path: &Path,
+    cache: &mut std::collections::HashMap<PathBuf, Option<PathBuf>>,
+) -> Option<PathBuf> {
+    if let Some(cached) = cache.get(path) {
+        return cached.clone();
+    }
+    let resolved = std::fs::canonicalize(path).ok();
+    cache.insert(path.to_path_buf(), resolved.clone());
+    resolved
+}
+
 #[cfg(target_os = "linux")]
 fn inspect_linux_locks(targets: &[PathBuf]) -> Vec<SystemFileLock> {
     use std::os::unix::fs::MetadataExt;
 
     let mut target_inodes: HashSet<(u64, u64)> = HashSet::new();
+    let mut has_dir_target = false;
+    let mut all_targets_have_inodes = true;
     for target in targets {
         if let Ok(meta) = std::fs::metadata(target) {
+            if meta.is_dir() {
+                has_dir_target = true;
+            }
             target_inodes.insert((meta.dev(), meta.ino()));
+        } else {
+            all_targets_have_inodes = false;
         }
     }
+    let may_need_canonical_match = has_dir_target || !all_targets_have_inodes;
+    let mut canon_cache: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
 
     let locked_pids_by_inode: HashSet<(u32, u64)> = std::fs::read_to_string("/proc/locks")
         .map(|txt| {
@@ -136,28 +170,45 @@ fn inspect_linux_locks(targets: &[PathBuf]) -> Vec<SystemFileLock> {
                 let Ok(link_target) = std::fs::read_link(fd_entry.path()) else {
                     continue;
                 };
-                if !link_target.is_absolute() {
+                if is_linux_pseudo_path(&link_target) {
                     continue;
                 }
                 let (clean_link, is_deleted) = strip_linux_deleted_suffix(&link_target);
-                let canon_link = if is_deleted {
-                    None
-                } else {
-                    std::fs::canonicalize(&clean_link).ok()
-                };
+                let matches_raw = path_matches_canonical_targets(&clean_link, targets);
 
-                let matches_path = path_matches_canonical_targets(&clean_link, targets)
-                    || canon_link
-                        .as_deref()
-                        .is_some_and(|c| path_matches_canonical_targets(c, targets));
-                // Stat `/proc/<pid>/fd/<n>` directly so unlinked/replaced files report live open inode state.
-                let fd_meta = std::fs::metadata(fd_entry.path()).ok();
-                let matches_inode = fd_meta
-                    .as_ref()
-                    .is_some_and(|m| target_inodes.contains(&(m.dev(), m.ino())));
+                let mut fd_meta: Option<std::fs::Metadata> = None;
+                let mut matches_inode = false;
+                let mut canon_link: Option<PathBuf> = None;
+                let mut canon_checked = false;
 
-                if !matches_path && !matches_inode {
-                    continue;
+                if !matches_raw {
+                    if !target_inodes.is_empty() {
+                        // Stat `/proc/<pid>/fd/<n>` directly so unlinked/replaced files report live open inode state.
+                        fd_meta = std::fs::metadata(fd_entry.path()).ok();
+                        matches_inode = fd_meta
+                            .as_ref()
+                            .is_some_and(|m| target_inodes.contains(&(m.dev(), m.ino())));
+                    }
+                    if !matches_inode {
+                        if is_deleted || !may_need_canonical_match {
+                            continue;
+                        }
+                        canon_checked = true;
+                        canon_link = memoized_canonicalize(&clean_link, &mut canon_cache);
+                        if !canon_link
+                            .as_deref()
+                            .is_some_and(|c| path_matches_canonical_targets(c, targets))
+                        {
+                            continue;
+                        }
+                    }
+                }
+
+                if fd_meta.is_none() {
+                    fd_meta = std::fs::metadata(fd_entry.path()).ok();
+                }
+                if !is_deleted && !canon_checked {
+                    canon_link = memoized_canonicalize(&clean_link, &mut canon_cache);
                 }
 
                 let resolved_path = canon_link.unwrap_or(clean_link);
@@ -189,20 +240,30 @@ fn inspect_linux_locks(targets: &[PathBuf]) -> Vec<SystemFileLock> {
                 let Some((perms, maps_dev, inode, mapped_path)) = parse_proc_maps_line(line) else {
                     continue;
                 };
-                let (clean_path, is_deleted) = strip_linux_deleted_suffix(&mapped_path);
-                let canon_path = if is_deleted {
-                    None
-                } else {
-                    std::fs::canonicalize(&clean_path).ok()
-                };
-                let matches_path = path_matches_canonical_targets(&clean_path, targets)
-                    || canon_path
-                        .as_deref()
-                        .is_some_and(|c| path_matches_canonical_targets(c, targets));
-                let matches_inode = inode > 0 && target_inodes.contains(&(maps_dev, inode));
-
-                if !matches_path && !matches_inode {
+                if is_linux_pseudo_path(&mapped_path) {
                     continue;
+                }
+                let (clean_path, is_deleted) = strip_linux_deleted_suffix(&mapped_path);
+                let matches_inode = inode > 0 && target_inodes.contains(&(maps_dev, inode));
+                let matches_raw = path_matches_canonical_targets(&clean_path, targets);
+                let mut canon_path: Option<PathBuf> = None;
+                let mut canon_checked = false;
+
+                if !matches_inode && !matches_raw {
+                    if is_deleted || !may_need_canonical_match {
+                        continue;
+                    }
+                    canon_checked = true;
+                    canon_path = memoized_canonicalize(&clean_path, &mut canon_cache);
+                    if !canon_path
+                        .as_deref()
+                        .is_some_and(|c| path_matches_canonical_targets(c, targets))
+                    {
+                        continue;
+                    }
+                }
+                if !is_deleted && !canon_checked {
+                    canon_path = memoized_canonicalize(&clean_path, &mut canon_cache);
                 }
 
                 let resolved_path = canon_path.unwrap_or(clean_path);
@@ -569,5 +630,60 @@ mod tests {
             "expected live fd advisory lock on unlinked inode even after replacement, got: {locks:?}"
         );
         drop(file);
+    }
+
+    #[test]
+    fn linux_pseudo_path_and_memoized_canonicalize_cache_hits() {
+        assert!(is_linux_pseudo_path(Path::new("socket:[111]")));
+        assert!(is_linux_pseudo_path(Path::new("pipe:[222]")));
+        assert!(is_linux_pseudo_path(Path::new("anon_inode:[signalfd]")));
+        assert!(is_linux_pseudo_path(Path::new("[vdso]")));
+        assert!(is_linux_pseudo_path(Path::new("[heap]")));
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file = tmp.path().join("cached.bin");
+        std::fs::write(&file, b"1").expect("write file");
+
+        #[cfg(unix)]
+        {
+            assert!(!is_linux_pseudo_path(&file));
+        }
+
+        let mut cache = std::collections::HashMap::new();
+        let first = memoized_canonicalize(&file, &mut cache);
+        assert!(first.is_some());
+        std::fs::remove_file(&file).expect("remove file");
+        assert_eq!(memoized_canonicalize(&file, &mut cache), first);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_detects_symlinked_target_and_symlinked_dir_holder() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real_dir = tmp.path().join("real");
+        let link_dir = tmp.path().join("link");
+        std::fs::create_dir_all(&real_dir).expect("mkdir");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).expect("symlink dir");
+
+        let real_file = real_dir.join("target.lock");
+        std::fs::write(&real_file, b"lock").expect("write");
+        let link_file = tmp.path().join("target_link.lock");
+        std::os::unix::fs::symlink(&real_file, &link_file).expect("symlink file");
+
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(link_dir.join("target.lock"))
+            .expect("open via link dir");
+
+        let locks = inspect_system_locks(&[link_file]).expect("inspect symlinked file target");
+        let self_pid = std::process::id();
+        assert!(
+            locks
+                .iter()
+                .any(|l| l.pid == self_pid && l.path.ends_with("target.lock")),
+            "expected symlinked target lock match, got: {locks:?}"
+        );
+        drop(held);
     }
 }

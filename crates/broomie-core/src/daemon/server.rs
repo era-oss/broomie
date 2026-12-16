@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -27,8 +29,11 @@ use crate::events::{AccessClass, CoreBackend, CoreCommand, CoreEvent};
 use crate::sentinel::handle_sentinel_candidate_with_profile;
 
 const MAX_BUFFERED_JOB_EVENTS: usize = 4096;
+const MAX_RETAINED_FINISHED_JOB_EVENTS: usize = 64;
+const MAX_RETAINED_HEAVY_FINISHED_JOBS: usize = 4;
 const MAX_RETAINED_FINISHED_JOBS: usize = 32;
 const RESOURCE_WARM_TTL: Duration = Duration::from_secs(2);
+const V13_FAST_LOOP_INTERVAL: Duration = Duration::from_secs(5);
 const HARDWARE_HEALTH_TTL: Duration = Duration::from_secs(30);
 const DB_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const DB_STARTUP_MAINTENANCE_DELAY: Duration = Duration::from_secs(5);
@@ -57,8 +62,23 @@ struct JobEntry {
     info: BackgroundJobInfo,
     /// Retained `(seq, event)` ring; `seq` is the 1-based index of the event in the job stream.
     events: VecDeque<JobBroadcast>,
+    /// Highest event sequence number evicted from `events` due to ring overflow or finished-job
+    /// buffer pruning (never incremented by `trim_finished_job_events`, which only drops
+    /// redundant transient progress updates).
+    evicted_before_seq: u64,
     tx: Option<broadcast::Sender<JobBroadcast>>,
     cancel: CancellationToken,
+}
+
+impl JobEntry {
+    fn push_retained_event(&mut self, seq: u64, ev: CoreEvent) {
+        if self.events.len() >= MAX_BUFFERED_JOB_EVENTS
+            && let Some((evicted_seq, _)) = self.events.pop_front()
+        {
+            self.evicted_before_seq = self.evicted_before_seq.max(evicted_seq);
+        }
+        self.events.push_back((seq, ev));
+    }
 }
 
 #[derive(Default)]
@@ -88,6 +108,42 @@ impl Drop for ActiveJobDropGuard {
         self.manager.state_notify.notify_waiters();
         // Release the semaphore permit AFTER active_count has been decremented so a
         // subsequent submitter acquiring the permit observes consistent active_jobs().
+        drop(self.permit.take());
+    }
+}
+
+struct ActiveCommandDropGuard {
+    state: Arc<ServerState>,
+    mutating: bool,
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+impl ActiveCommandDropGuard {
+    fn acquire(state: Arc<ServerState>, mutating: bool, permit: OwnedSemaphorePermit) -> Self {
+        state.active_commands.fetch_add(1, Ordering::SeqCst);
+        if mutating {
+            state.active_mutating_tasks.fetch_add(1, Ordering::SeqCst);
+        }
+        state.state_notify.notify_waiters();
+        Self {
+            state,
+            mutating,
+            permit: Some(permit),
+        }
+    }
+}
+
+impl Drop for ActiveCommandDropGuard {
+    fn drop(&mut self) {
+        if self.mutating {
+            self.state
+                .active_mutating_tasks
+                .fetch_sub(1, Ordering::SeqCst);
+        }
+        self.state.active_commands.fetch_sub(1, Ordering::SeqCst);
+        self.state.state_notify.notify_waiters();
+        // Release the per-client concurrency permit AFTER counters are decremented so a
+        // subsequent request or idle/shutdown observer sees consistent busy counts.
         drop(self.permit.take());
     }
 }
@@ -178,6 +234,7 @@ impl JobManager {
                 JobEntry {
                     info: info.clone(),
                     events: VecDeque::new(),
+                    evicted_before_seq: 0,
                     tx: Some(tx),
                     cancel: job_cancel.clone(),
                 },
@@ -206,13 +263,12 @@ impl JobManager {
                 if let Some(entry) = guard.jobs.get_mut(&job_id) {
                     entry.info.event_count = entry.info.event_count.saturating_add(1);
                     let seq = entry.info.event_count as u64;
-                    if entry.events.len() >= MAX_BUFFERED_JOB_EVENTS {
-                        entry.events.pop_front();
+                    if let Some(ref sender) = entry.tx
+                        && sender.receiver_count() > 0
+                    {
+                        drop(sender.send((seq, ev.clone())));
                     }
-                    entry.events.push_back((seq, ev.clone()));
-                    if let Some(ref sender) = entry.tx {
-                        drop(sender.send((seq, ev)));
-                    }
+                    entry.push_retained_event(seq, ev);
                 }
             }
 
@@ -260,6 +316,7 @@ impl JobManager {
                     }
                     // Drop the broadcast sender so attached receivers drain remaining events and observe Closed.
                     entry.tx = None;
+                    trim_finished_job_events(&mut entry.events);
                 }
                 prune_finished_jobs_locked(&mut guard);
             }
@@ -298,19 +355,13 @@ impl JobManager {
     async fn events_after(&self, job_id: &str, after_seq: u64) -> Option<(Vec<JobBroadcast>, u64)> {
         let guard = self.inner.lock().await;
         let entry = guard.jobs.get(job_id)?;
-        let oldest_retained = entry.events.front().map(|(seq, _)| *seq);
-        let newest = entry.info.event_count as u64;
         let missed: Vec<JobBroadcast> = entry
             .events
             .iter()
             .filter(|(seq, _)| *seq > after_seq)
             .cloned()
             .collect();
-        let gap = match oldest_retained {
-            Some(oldest) if oldest > after_seq.saturating_add(1) => oldest - after_seq - 1,
-            None if newest > after_seq => newest - after_seq,
-            _ => 0,
-        };
+        let gap = entry.evicted_before_seq.saturating_sub(after_seq);
         Some((missed, gap))
     }
 
@@ -331,31 +382,92 @@ impl JobManager {
     }
 }
 
+fn is_transient_job_progress_event(ev: &CoreEvent) -> bool {
+    matches!(
+        ev,
+        CoreEvent::ScanProgress { .. }
+            | CoreEvent::CleanProgress { .. }
+            | CoreEvent::RecoveryScanProgress { .. }
+            | CoreEvent::DiskImageProgress(_)
+            | CoreEvent::UpdateProgress(_)
+    )
+}
+
+fn trim_finished_job_events(events: &mut VecDeque<JobBroadcast>) {
+    if events.len() > MAX_RETAINED_FINISHED_JOB_EVENTS {
+        let non_progress_count = events
+            .iter()
+            .filter(|(_, ev)| !is_transient_job_progress_event(ev))
+            .count();
+        let progress_budget = MAX_RETAINED_FINISHED_JOB_EVENTS.saturating_sub(non_progress_count);
+        let total_progress = events.len().saturating_sub(non_progress_count);
+        let mut drop_progress = total_progress.saturating_sub(progress_budget);
+        events.retain(|(_, ev)| {
+            if is_transient_job_progress_event(ev) && drop_progress > 0 {
+                drop_progress -= 1;
+                false
+            } else {
+                true
+            }
+        });
+    }
+    events.shrink_to_fit();
+}
+
 fn prune_finished_jobs_locked(guard: &mut JobManagerInner) {
     let finished_count = guard
         .jobs
         .values()
         .filter(|e| e.info.state != BackgroundJobState::Running)
         .count();
-    if finished_count <= MAX_RETAINED_FINISHED_JOBS {
-        return;
-    }
-    let mut to_remove = finished_count - MAX_RETAINED_FINISHED_JOBS;
-    let mut idx = 0usize;
-    while to_remove > 0 && idx < guard.order.len() {
-        let id = &guard.order[idx];
-        let is_finished = guard
-            .jobs
-            .get(id)
-            .is_some_and(|e| e.info.state != BackgroundJobState::Running);
-        if is_finished {
-            let removed = guard.order.remove(idx);
-            if let Some(rm_id) = removed {
-                guard.jobs.remove(&rm_id);
+    if finished_count > MAX_RETAINED_FINISHED_JOBS {
+        let mut to_remove = finished_count - MAX_RETAINED_FINISHED_JOBS;
+        let mut idx = 0usize;
+        while to_remove > 0 && idx < guard.order.len() {
+            let id = &guard.order[idx];
+            let is_finished = guard
+                .jobs
+                .get(id)
+                .is_some_and(|e| e.info.state != BackgroundJobState::Running);
+            if is_finished {
+                let removed = guard.order.remove(idx);
+                if let Some(rm_id) = removed {
+                    guard.jobs.remove(&rm_id);
+                }
+                to_remove -= 1;
+            } else {
+                idx += 1;
             }
-            to_remove -= 1;
-        } else {
-            idx += 1;
+        }
+    }
+
+    // Retain full replay payloads only on the most recently *finished* jobs (ranked by
+    // `finished_at`, with start-order tie-breaker) so a long-running job that finishes after
+    // several shorter jobs never loses its replay buffer immediately upon completion.
+    let mut finished_ranked: Vec<(Option<chrono::DateTime<Utc>>, usize, String)> = guard
+        .order
+        .iter()
+        .enumerate()
+        .filter_map(|(order_idx, id)| {
+            let entry = guard.jobs.get(id)?;
+            if entry.info.state != BackgroundJobState::Running {
+                Some((entry.info.finished_at, order_idx, id.clone()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    finished_ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, _, id) in finished_ranked
+        .into_iter()
+        .skip(MAX_RETAINED_HEAVY_FINISHED_JOBS)
+    {
+        if let Some(entry) = guard.jobs.get_mut(&id)
+            && !entry.events.is_empty()
+        {
+            entry.evicted_before_seq = entry.evicted_before_seq.max(entry.info.event_count as u64);
+            entry.events.clear();
+            entry.events.shrink_to_fit();
         }
     }
 }
@@ -407,6 +519,10 @@ struct ServerState {
     jobs: Arc<JobManager>,
     state_notify: Arc<Notify>,
     shutdown: CancellationToken,
+    #[cfg(test)]
+    panic_execute_req_id: AtomicU64,
+    #[cfg(test)]
+    panic_attach_req_id: AtomicU64,
 }
 
 impl ServerState {
@@ -421,11 +537,18 @@ impl ServerState {
     }
 
     async fn sample_resources_warm_or_live(&self) -> Result<ResourceSnapshot, BroomieError> {
+        self.sample_resources_warm_with_ttl(RESOURCE_WARM_TTL).await
+    }
+
+    async fn sample_resources_warm_with_ttl(
+        &self,
+        ttl: Duration,
+    ) -> Result<ResourceSnapshot, BroomieError> {
         {
             let guard = self.warm_resource.read().await;
             if let Some((captured, snap, is_full)) = guard.as_ref()
                 && *is_full
-                && captured.elapsed() < RESOURCE_WARM_TTL
+                && captured.elapsed() < ttl
             {
                 return Ok(snap.clone());
             }
@@ -551,6 +674,10 @@ impl DaemonServer {
             )),
             state_notify,
             shutdown,
+            #[cfg(test)]
+            panic_execute_req_id: AtomicU64::new(0),
+            #[cfg(test)]
+            panic_attach_req_id: AtomicU64::new(0),
         });
         Ok(Self { listener, state })
     }
@@ -622,7 +749,9 @@ impl DaemonServer {
             compute_idle_deadline(&state, state.idle_duration);
 
         loop {
-            while clients.try_join_next().is_some() {}
+            while let Some(res) = clients.try_join_next() {
+                log_unexpected_task_join_error("client_session", res);
+            }
 
             let idle_fut = async {
                 match idle_deadline {
@@ -739,13 +868,17 @@ impl DaemonServer {
         // tearing the runtime down mid-write, which makes clients observe a dropped IPC link.
         let drain_deadline = Duration::from_secs(5);
         if tokio::time::timeout(drain_deadline, async {
-            while clients.join_next().await.is_some() {}
+            while let Some(res) = clients.join_next().await {
+                log_unexpected_task_join_error("client_session", res);
+            }
         })
         .await
         .is_err()
         {
             clients.abort_all();
-            while clients.join_next().await.is_some() {}
+            while let Some(res) = clients.join_next().await {
+                log_unexpected_task_join_error("client_session", res);
+            }
         }
         warm_task.abort();
         maintenance_task.abort();
@@ -796,15 +929,46 @@ pub async fn run_db_maintenance_once(
     backend: &RealCoreBackend,
     retention_days: i64,
 ) -> Result<usize, BroomieError> {
-    let Some(db) = backend.storage_arc() else {
-        return Ok(0);
-    };
+    let db_opt = backend.storage_arc();
+    let pre_mutation_guard = backend.pre_mutation_guard();
     let clamped_days = retention_days.max(1);
     tokio::task::spawn_blocking(move || -> Result<usize, BroomieError> {
-        let cutoff = Utc::now() - chrono::Duration::days(clamped_days);
-        let pruned = db.prune_retention_all(cutoff)?;
-        db.wal_checkpoint_passive()?;
-        Ok(pruned)
+        let mut total_pruned = 0usize;
+        if let Some(db) = db_opt {
+            let policy = crate::storage::RetentionPolicy {
+                telemetry_days: clamped_days,
+                ..crate::storage::RetentionPolicy::default()
+            };
+            let report = db.prune_retention_with_policy(&policy)?;
+            db.wal_checkpoint_passive()?;
+            total_pruned = total_pruned.saturating_add(report.total_deleted);
+        }
+        match pre_mutation_guard.prune_stale_vault() {
+            Ok(vault_report) => {
+                if !vault_report.errors.is_empty() {
+                    tracing::warn!(
+                        errors = ?vault_report.errors,
+                        "daemon maintenance pre-mutation vault prune reported partial errors"
+                    );
+                }
+                let vault_pruned = vault_report.pruned_ids.len();
+                if vault_pruned > 0 || vault_report.freed_bytes > 0 {
+                    tracing::info!(
+                        pruned = vault_pruned,
+                        freed_bytes = vault_report.freed_bytes,
+                        "daemon maintenance pruned stale pre-mutation vault artifacts"
+                    );
+                }
+                total_pruned = total_pruned.saturating_add(vault_pruned);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    "daemon maintenance pre-mutation vault prune failed"
+                );
+            }
+        }
+        Ok(total_pruned)
     })
     .await
     .map_err(|e| BroomieError::Other(format!("daemon db maintenance join error: {e}")))?
@@ -896,16 +1060,11 @@ fn has_clients_or_persistent(state: &ServerState) -> bool {
 }
 
 async fn has_enabled_trigger_rules(backend: &RealCoreBackend) -> bool {
-    let Some(db) = backend.storage_arc() else {
-        return false;
-    };
-    tokio::task::spawn_blocking(move || {
-        db.list_trigger_rules()
-            .map(|rules| rules.iter().any(|r| r.enabled))
-            .unwrap_or(false)
-    })
-    .await
-    .unwrap_or(false)
+    backend
+        .cached_trigger_rules()
+        .await
+        .map(|rules| rules.iter().any(|r| r.enabled))
+        .unwrap_or(false)
 }
 
 fn spawn_flight_recorder_loop(state: Arc<ServerState>) -> tokio::task::JoinHandle<()> {
@@ -973,7 +1132,7 @@ fn spawn_v13_fast_loop(state: Arc<ServerState>) -> tokio::task::JoinHandle<()> {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break,
-                _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                _ = tokio::time::sleep(V13_FAST_LOOP_INTERVAL) => {
                     if !has_clients_or_persistent(&state) {
                         continue;
                     }
@@ -981,13 +1140,20 @@ fn spawn_v13_fast_loop(state: Arc<ServerState>) -> tokio::task::JoinHandle<()> {
                     if swept_volumes > 0 {
                         tracing::debug!(swept_volumes, "swept expired unlocked volume leases");
                     }
-                    if has_enabled_trigger_rules(&state.backend).await
-                        && let Ok(resources) = state.sample_resources_warm_or_live().await
+                    let trigger_rules = state
+                        .backend
+                        .cached_trigger_rules()
+                        .await
+                        .unwrap_or_default();
+                    if trigger_rules.iter().any(|r| r.enabled)
+                        && let Ok(resources) = state
+                            .sample_resources_warm_with_ttl(V13_FAST_LOOP_INTERVAL)
+                            .await
                     {
                         let hw = state.sample_hardware_health_cached().await.ok();
                         if let Err(err) = state
                             .backend
-                            .run_v13_trigger_tick(&resources, hw.as_ref())
+                            .run_v13_trigger_tick_with_rules(&resources, hw.as_ref(), &trigger_rules)
                             .await
                         {
                             tracing::debug!(%err, "v0.13 trigger tick failed");
@@ -1318,6 +1484,29 @@ fn spawn_signal_handlers(shutdown: CancellationToken) -> tokio::task::JoinHandle
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+struct AbortHandleOnDrop(Option<tokio::task::AbortHandle>);
+
+impl Drop for AbortHandleOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+fn log_unexpected_task_join_error(kind: &'static str, res: Result<(), tokio::task::JoinError>) {
+    if let Err(join_err) = res
+        && !join_err.is_cancelled()
+    {
+        tracing::error!(
+            task_kind = kind,
+            %join_err,
+            error_code = "DAEMON_TASK_PANIC",
+            "daemon task exited with unexpected join error"
+        );
+    }
+}
+
 async fn handle_client_connection(
     stream: DaemonStream,
     state: Arc<ServerState>,
@@ -1477,7 +1666,9 @@ async fn handle_client_connection(
     let mut foreground_tasks = tokio::task::JoinSet::new();
     let mut loop_err: Option<BroomieError> = None;
     loop {
-        while foreground_tasks.try_join_next().is_some() {}
+        while let Some(res) = foreground_tasks.try_join_next() {
+            log_unexpected_task_join_error("foreground_request", res);
+        }
         let next = tokio::select! {
             _ = conn_shutdown.cancelled() => break,
             res = read_frame::<_, ClientFrame>(&mut reader) => match res {
@@ -1566,54 +1757,73 @@ async fn handle_client_connection(
 
                 foreground_tasks.spawn(
                     async move {
-                        let _req_permit = req_permit;
                         let mutating = is_mutating_command(&cmd);
-                        req_state.active_commands.fetch_add(1, Ordering::SeqCst);
-                        if mutating {
-                            req_state
-                                .active_mutating_tasks
-                                .fetch_add(1, Ordering::SeqCst);
-                        }
-                        req_state.state_notify.notify_waiters();
+                        let active_guard = ActiveCommandDropGuard::acquire(
+                            Arc::clone(&req_state),
+                            mutating,
+                            req_permit,
+                        );
 
                         let cancel_check = req_cancel.clone();
-                        let res = execute_command_on_server(
-                            &req_state,
-                            req_id,
-                            *cmd,
-                            interactive_staging,
-                            req_out.clone(),
-                            req_cancel,
-                        )
-                        .await;
+                        let inner_state = Arc::clone(&req_state);
+                        let inner_out = req_out.clone();
+                        let inner_cancel = req_cancel.clone();
+                        let inner_span = tracing::Span::current();
+                        let inner_handle = tokio::spawn(
+                            async move {
+                                execute_command_on_server(
+                                    &inner_state,
+                                    req_id,
+                                    *cmd,
+                                    interactive_staging,
+                                    inner_out,
+                                    inner_cancel,
+                                )
+                                .await
+                            }
+                            .instrument(inner_span),
+                        );
+                        let mut abort_guard = AbortHandleOnDrop(Some(inner_handle.abort_handle()));
+                        let join_res = inner_handle.await;
+                        abort_guard.0 = None;
 
                         req_map.lock().await.remove(&req_id);
-                        if mutating {
-                            req_state
-                                .active_mutating_tasks
-                                .fetch_sub(1, Ordering::SeqCst);
-                        }
-                        req_state.active_commands.fetch_sub(1, Ordering::SeqCst);
-                        req_state.state_notify.notify_waiters();
+                        drop(active_guard);
 
-                        let done = match res {
-                            Ok(()) => ServerFrame::CommandDone {
+                        let done = match join_res {
+                            Ok(Ok(())) => ServerFrame::CommandDone {
                                 req_id,
                                 ok: true,
                                 error: None,
                             },
-                            Err(err) if is_cancelled_error(&err) || cancel_check.is_cancelled() => {
+                            Ok(Err(err))
+                                if is_cancelled_error(&err) || cancel_check.is_cancelled() =>
+                            {
                                 ServerFrame::CommandDone {
                                     req_id,
                                     ok: false,
                                     error: Some("operation cancelled".to_string()),
                                 }
                             }
-                            Err(err) => ServerFrame::CommandDone {
+                            Ok(Err(err)) => ServerFrame::CommandDone {
                                 req_id,
                                 ok: false,
                                 error: Some(err.to_string()),
                             },
+                            Err(join_err) => {
+                                tracing::error!(
+                                    req_id,
+                                    cmd = cmd_feature,
+                                    %join_err,
+                                    error_code = "DAEMON_CMD_PANIC",
+                                    "daemon command task panicked"
+                                );
+                                ServerFrame::CommandDone {
+                                    req_id,
+                                    ok: false,
+                                    error: Some(format!("daemon command panicked: {join_err}")),
+                                }
+                            }
                         };
                         drop(req_out.send(done).await);
                     }
@@ -1689,11 +1899,56 @@ async fn handle_client_connection(
                 let req_out = out_tx.clone();
                 let req_map = Arc::clone(&in_flight);
 
-                foreground_tasks.spawn(async move {
-                    let _req_permit = req_permit;
-                    stream_attached_job(&req_state, req_id, &job_id, &req_out, &req_cancel).await;
-                    req_map.lock().await.remove(&req_id);
-                });
+                let req_span = tracing::info_span!("daemon_attach_job", req_id, job_id = %job_id);
+                foreground_tasks.spawn(
+                    async move {
+                        let inner_state = Arc::clone(&req_state);
+                        let inner_job_id = job_id.clone();
+                        let inner_out = req_out.clone();
+                        let inner_cancel = req_cancel.clone();
+                        let inner_span = tracing::Span::current();
+                        let inner_handle = tokio::spawn(
+                            async move {
+                                stream_attached_job(
+                                    &inner_state,
+                                    req_id,
+                                    &inner_job_id,
+                                    &inner_out,
+                                    &inner_cancel,
+                                )
+                                .await;
+                            }
+                            .instrument(inner_span),
+                        );
+                        let mut abort_guard = AbortHandleOnDrop(Some(inner_handle.abort_handle()));
+                        let join_res = inner_handle.await;
+                        abort_guard.0 = None;
+
+                        req_map.lock().await.remove(&req_id);
+                        drop(req_permit);
+
+                        if let Err(join_err) = join_res {
+                            tracing::error!(
+                                req_id,
+                                %job_id,
+                                %join_err,
+                                error_code = "DAEMON_ATTACH_PANIC",
+                                "daemon attach job task panicked"
+                            );
+                            drop(
+                                req_out
+                                    .send(ServerFrame::Error {
+                                        req_id: Some(req_id),
+                                        message: format!(
+                                            "daemon attach job task panicked: {join_err}"
+                                        ),
+                                    })
+                                    .await,
+                            );
+                        }
+                    }
+                    .instrument(req_span),
+                );
             }
             ClientFrame::CancelJob { req_id, job_id } => {
                 let cancelled = state.jobs.cancel_job(&job_id).await;
@@ -1765,13 +2020,17 @@ async fn handle_client_connection(
     }
     conn_shutdown.cancel();
     if tokio::time::timeout(Duration::from_secs(4), async {
-        while foreground_tasks.join_next().await.is_some() {}
+        while let Some(res) = foreground_tasks.join_next().await {
+            log_unexpected_task_join_error("foreground_request", res);
+        }
     })
     .await
     .is_err()
     {
         foreground_tasks.abort_all();
-        while foreground_tasks.join_next().await.is_some() {}
+        while let Some(res) = foreground_tasks.join_next().await {
+            log_unexpected_task_join_error("foreground_request", res);
+        }
     }
     drop(out_tx);
     drop(writer_handle.await);
@@ -1950,6 +2209,11 @@ async fn execute_command_on_server(
     out_tx: mpsc::Sender<ServerFrame>,
     cancel: CancellationToken,
 ) -> Result<(), BroomieError> {
+    #[cfg(test)]
+    if req_id != 0 && state.panic_execute_req_id.load(Ordering::SeqCst) == req_id {
+        panic!("simulated daemon command panic for req_id {req_id}");
+    }
+
     if cancel.is_cancelled() {
         return Err(BroomieError::Cancelled);
     }
@@ -2132,6 +2396,11 @@ async fn stream_attached_job(
     out_tx: &mpsc::Sender<ServerFrame>,
     cancel: &CancellationToken,
 ) {
+    #[cfg(test)]
+    if req_id != 0 && state.panic_attach_req_id.load(Ordering::SeqCst) == req_id {
+        panic!("simulated daemon attach panic for req_id {req_id}");
+    }
+
     let (info, replay, maybe_rx) = match state.jobs.snapshot_for_attach(job_id).await {
         Ok(tuple) => tuple,
         Err(err) => {
@@ -2335,6 +2604,8 @@ mod tests {
             jobs: Arc::new(JobManager::with_limit(Arc::clone(&state_notify), max_jobs)),
             state_notify,
             shutdown: CancellationToken::new(),
+            panic_execute_req_id: AtomicU64::new(0),
+            panic_attach_req_id: AtomicU64::new(0),
         })
     }
 
@@ -2359,6 +2630,7 @@ mod tests {
                     dedup_key: None,
                 },
                 events: VecDeque::new(),
+                evicted_before_seq: 0,
                 tx: Some(tx.clone()),
                 cancel: cancel.clone(),
             },
@@ -2619,10 +2891,7 @@ mod tests {
                 let mut guard = state.jobs.inner.lock().await;
                 let entry = guard.jobs.get_mut(job_id).expect("entry");
                 entry.info.event_count = seq as usize;
-                if entry.events.len() >= MAX_BUFFERED_JOB_EVENTS {
-                    entry.events.pop_front();
-                }
-                entry.events.push_back((seq, ev.clone()));
+                entry.push_retained_event(seq, ev.clone());
             }
             drop(tx.send((seq, ev)));
         }
@@ -3060,5 +3329,456 @@ mod tests {
             .await
             .expect("full warm sample must not return cached lite snapshot");
         assert!(!full.top_processes.is_empty());
+    }
+
+    #[test]
+    fn core14_finished_job_trims_progress_noise_and_clears_older_heavy_buffers() {
+        let mut events = VecDeque::new();
+        for seq in 1u64..=200 {
+            events.push_back((
+                seq,
+                CoreEvent::ScanProgress {
+                    module_id: format!("m-{seq}"),
+                    scanned_files: seq,
+                    found_bytes: seq * 10,
+                },
+            ));
+        }
+        events.push_back((201, CoreEvent::Error("terminal note".to_string())));
+
+        trim_finished_job_events(&mut events);
+        assert!(events.len() <= MAX_RETAINED_FINISHED_JOB_EVENTS);
+        assert!(
+            events
+                .iter()
+                .any(|(seq, ev)| *seq == 201 && matches!(ev, CoreEvent::Error(_))),
+            "non-progress terminal event must be preserved"
+        );
+
+        let base = Utc::now();
+        let mut inner = JobManagerInner::default();
+        for idx in 1..=8usize {
+            let job_id = format!("job-{idx}");
+            let mut evs = VecDeque::new();
+            evs.push_back((1, CoreEvent::Error(format!("done-{idx}"))));
+            // `job-1` started earliest (`order_idx = 0`) but finished LAST (simulating a long
+            // scan finishing after 7 shorter jobs); it must retain its replay events while the
+            // earliest-finished short jobs release theirs.
+            let finished_at = if idx == 1 {
+                base + chrono::Duration::seconds(100)
+            } else {
+                base + chrono::Duration::seconds(idx as i64)
+            };
+            inner.jobs.insert(
+                job_id.clone(),
+                JobEntry {
+                    info: BackgroundJobInfo {
+                        job_id: job_id.clone(),
+                        label: job_id.clone(),
+                        state: BackgroundJobState::Completed,
+                        started_at: base,
+                        finished_at: Some(finished_at),
+                        event_count: 1,
+                        error: None,
+                        dedup_key: None,
+                    },
+                    events: evs,
+                    evicted_before_seq: 0,
+                    tx: None,
+                    cancel: CancellationToken::new(),
+                },
+            );
+            inner.order.push_back(job_id);
+        }
+
+        prune_finished_jobs_locked(&mut inner);
+        assert_eq!(
+            inner.jobs.len(),
+            8,
+            "all 8 finished job infos stay retained"
+        );
+        // Most recently finished 4 jobs: job-1 (t+100), job-8 (t+8), job-7 (t+7), job-6 (t+6).
+        for idx in [1usize, 6, 7, 8] {
+            assert_eq!(
+                inner.jobs[&format!("job-{idx}")].events.len(),
+                1,
+                "recently finished job-{idx} must retain replay events"
+            );
+        }
+        // Earlier-finished jobs: job-2..=job-5 must release heavy event buffers and record eviction.
+        for idx in 2..=5usize {
+            let pruned = &inner.jobs[&format!("job-{idx}")];
+            assert!(
+                pruned.events.is_empty(),
+                "older finished job-{idx} must release heavy event buffers"
+            );
+            assert_eq!(
+                pruned.evicted_before_seq, 1,
+                "pruned finished job-{idx} must record evicted_before_seq"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn core14_trimmed_finished_job_reports_zero_eviction_gap_for_slow_subscriber() {
+        let tmp = TempDir::new().expect("tempdir");
+        let state = test_server_state(&tmp, 8, 8, 8);
+        let (tx, _cancel) = insert_synthetic_running_job(&state, "job-trimmed-replay").await;
+
+        let (out_tx, mut out_rx) = mpsc::channel::<ServerFrame>(1);
+        let cancel = CancellationToken::new();
+        let state_bg = Arc::clone(&state);
+        let attach_task = tokio::spawn(async move {
+            stream_attached_job(&state_bg, 7, "job-trimmed-replay", &out_tx, &cancel).await;
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Emit 300 transient ScanProgress events (> 256 broadcast capacity, < 4096 ring cap)
+        // followed by a non-progress terminal event, then finish and trim progress noise.
+        for seq in 1u64..=300 {
+            let ev = CoreEvent::ScanProgress {
+                module_id: format!("m-{seq}"),
+                scanned_files: seq,
+                found_bytes: seq * 10,
+            };
+            {
+                let mut guard = state.jobs.inner.lock().await;
+                let entry = guard.jobs.get_mut("job-trimmed-replay").expect("entry");
+                entry.info.event_count = seq as usize;
+                entry.push_retained_event(seq, ev.clone());
+            }
+            drop(tx.send((seq, ev)));
+        }
+        let terminal_ev = CoreEvent::HiddenSpaceInsightsReady(Vec::new());
+        {
+            let mut guard = state.jobs.inner.lock().await;
+            let entry = guard.jobs.get_mut("job-trimmed-replay").expect("entry");
+            entry.info.event_count = 301;
+            entry.push_retained_event(301, terminal_ev.clone());
+            entry.info.state = BackgroundJobState::Completed;
+            entry.info.finished_at = Some(Utc::now());
+            entry.tx = None;
+            trim_finished_job_events(&mut entry.events);
+        }
+        drop(tx.send((301, terminal_ev)));
+        drop(tx);
+
+        // Directly verify events_after reports gap == 0 even though events.front().seq > 11.
+        let (missed, gap) = state
+            .jobs
+            .events_after("job-trimmed-replay", 10)
+            .await
+            .expect("job retained");
+        assert_eq!(
+            gap, 0,
+            "trimmed progress noise must NOT report an eviction gap"
+        );
+        assert!(
+            missed.iter().any(
+                |(seq, ev)| *seq == 301 && matches!(ev, CoreEvent::HiddenSpaceInsightsReady(_))
+            ),
+            "non-progress terminal event must remain replayable after trim"
+        );
+
+        let mut saw_lag_error = false;
+        let mut saw_terminal = false;
+        let mut saw_done = false;
+        while let Some(frame) = out_rx.recv().await {
+            match frame {
+                ServerFrame::JobEvent { event, .. } => match *event {
+                    CoreEvent::Error(msg) if msg.contains("event stream lagged") => {
+                        saw_lag_error = true;
+                    }
+                    CoreEvent::HiddenSpaceInsightsReady(_) => {
+                        saw_terminal = true;
+                    }
+                    _ => {}
+                },
+                ServerFrame::JobDone { .. } => saw_done = true,
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+        attach_task.await.expect("attach task");
+        assert!(
+            !saw_lag_error,
+            "slow subscriber replaying a trimmed finished job must NOT receive spurious lag error"
+        );
+        assert!(saw_terminal, "subscriber must still receive ScanComplete");
+        assert!(saw_done, "subscriber must receive JobDone");
+    }
+
+    #[tokio::test]
+    async fn active_command_drop_guard_releases_counters_on_abort_and_panic() {
+        #[cfg(unix)]
+        let tmp = tempfile::tempdir_in("/tmp").expect("short tempdir");
+        #[cfg(windows)]
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = test_server_state(&tmp, 4, 2, 4);
+        let req_sem = Arc::new(Semaphore::new(2));
+
+        // 1. Aborting an in-flight mutating command task must never leak counters.
+        let mut foreground_tasks = tokio::task::JoinSet::new();
+        let started = Arc::new(Notify::new());
+        let started_bg = Arc::clone(&started);
+        let permit = Arc::clone(&req_sem)
+            .try_acquire_owned()
+            .expect("acquire permit");
+        let state_bg = Arc::clone(&state);
+        foreground_tasks.spawn(async move {
+            let _guard = ActiveCommandDropGuard::acquire(state_bg, true, permit);
+            started_bg.notify_one();
+            std::future::pending::<()>().await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("mutating task started");
+        assert_eq!(state.active_commands.load(Ordering::SeqCst), 1);
+        assert_eq!(state.active_mutating_tasks.load(Ordering::SeqCst), 1);
+        assert!(!state.is_idle());
+        assert_eq!(req_sem.available_permits(), 1);
+
+        let idle_notified = state.state_notify.notified();
+        foreground_tasks.abort_all();
+        while foreground_tasks.join_next().await.is_some() {}
+        tokio::time::timeout(Duration::from_secs(2), idle_notified)
+            .await
+            .expect("abort must notify state waiters");
+
+        assert_eq!(state.active_commands.load(Ordering::SeqCst), 0);
+        assert_eq!(state.active_mutating_tasks.load(Ordering::SeqCst), 0);
+        assert!(state.is_idle());
+        assert_eq!(req_sem.available_permits(), 2);
+
+        // 2. Panicking inside an in-flight mutating command task must also unwind counters cleanly.
+        let panic_permit = Arc::clone(&req_sem)
+            .try_acquire_owned()
+            .expect("acquire panic permit");
+        let state_panic = Arc::clone(&state);
+        let panic_notified = state.state_notify.notified();
+        foreground_tasks.spawn(async move {
+            let _guard = ActiveCommandDropGuard::acquire(state_panic, true, panic_permit);
+            panic!("simulated command panic");
+        });
+        while let Some(res) = foreground_tasks.join_next().await {
+            assert!(res.is_err(), "panic task must join as Err");
+        }
+        tokio::time::timeout(Duration::from_secs(2), panic_notified)
+            .await
+            .expect("panic unwind must notify state waiters");
+        assert_eq!(state.active_commands.load(Ordering::SeqCst), 0);
+        assert_eq!(state.active_mutating_tasks.load(Ordering::SeqCst), 0);
+        assert!(state.is_idle());
+        assert_eq!(req_sem.available_permits(), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn panicking_execute_and_attach_send_terminal_error_log_diagnostic_and_keep_session_usable()
+     {
+        use tracing_subscriber::prelude::*;
+
+        use crate::diagnostics::{
+            DiagnosticCategory, DiagnosticLevel, DiagnosticLogStore, TracingDiagnosticLayer,
+        };
+
+        let store = Arc::new(DiagnosticLogStore::new(64));
+        let subscriber =
+            tracing_subscriber::registry().with(TracingDiagnosticLayer::with_store(store.clone()));
+        let _sub_guard = tracing::subscriber::set_default(subscriber);
+
+        let tmp = TempDir::new().expect("tempdir");
+        // Use max_in_flight = 1 so any leaked `in_flight` entry or permit would immediately
+        // reject the follow-up request with "too many concurrent in-flight requests".
+        let state = test_server_state(&tmp, 8, 1, 8);
+        state.panic_execute_req_id.store(41, Ordering::SeqCst);
+        state.panic_attach_req_id.store(42, Ordering::SeqCst);
+
+        let (srv_sock, cli_sock) = tokio::net::UnixStream::pair().expect("pair");
+        let conn_state = Arc::clone(&state);
+        let conn_task = tokio::spawn(async move {
+            handle_client_connection(DaemonStream::Unix(srv_sock), conn_state).await
+        });
+
+        let (r, mut w) = tokio::io::split(cli_sock);
+        let mut reader = BufReader::new(r);
+        write_frame(
+            &mut w,
+            &ClientFrame::Hello {
+                protocol_version: DAEMON_PROTOCOL_VERSION,
+                binary_version: "0.1.0".to_string(),
+                build_id: build_id().to_string(),
+                client_kind: ClientKind::Gui,
+                storage_schema_version: None,
+            },
+        )
+        .await
+        .expect("send hello");
+        assert!(matches!(
+            read_frame::<_, ServerFrame>(&mut reader)
+                .await
+                .expect("read welcome"),
+            Some(ServerFrame::Welcome { .. })
+        ));
+
+        // 1. Panicking Execute (mutating command) must return CommandDone { ok: false, error: Some(...) }.
+        write_frame(
+            &mut w,
+            &ClientFrame::Execute {
+                req_id: 41,
+                cmd: Box::new(CoreCommand::SaveConfig(BroomieConfig::default())),
+            },
+        )
+        .await
+        .expect("send panicking execute");
+
+        let done_41 = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_frame::<_, ServerFrame>(&mut reader),
+        )
+        .await
+        .expect("panicking execute must never hang")
+        .expect("read frame")
+        .expect("CommandDone frame");
+        assert!(
+            matches!(
+                done_41,
+                ServerFrame::CommandDone {
+                    req_id: 41,
+                    ok: false,
+                    error: Some(ref msg),
+                } if msg.contains("daemon command panicked")
+            ),
+            "expected panic CommandDone, got {done_41:?}"
+        );
+        assert_eq!(state.active_commands.load(Ordering::SeqCst), 0);
+        assert_eq!(state.active_mutating_tasks.load(Ordering::SeqCst), 0);
+
+        // 2. Reusing the exact same req_id (41) succeeds, proving `in_flight` and semaphore permit were cleaned.
+        state.panic_execute_req_id.store(0, Ordering::SeqCst);
+        write_frame(
+            &mut w,
+            &ClientFrame::Execute {
+                req_id: 41,
+                cmd: Box::new(CoreCommand::DetectPlatform),
+            },
+        )
+        .await
+        .expect("send follow-up execute");
+
+        let ev_41 = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_frame::<_, ServerFrame>(&mut reader),
+        )
+        .await
+        .expect("follow-up event")
+        .expect("read frame")
+        .expect("Event frame");
+        assert!(matches!(ev_41, ServerFrame::Event { req_id: 41, .. }));
+        let ok_41 = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_frame::<_, ServerFrame>(&mut reader),
+        )
+        .await
+        .expect("follow-up done")
+        .expect("read frame")
+        .expect("CommandDone frame");
+        assert!(matches!(
+            ok_41,
+            ServerFrame::CommandDone {
+                req_id: 41,
+                ok: true,
+                error: None,
+            }
+        ));
+
+        // 3. Panicking AttachJob must return ServerFrame::Error, clean `in_flight`, and keep session usable.
+        write_frame(
+            &mut w,
+            &ClientFrame::AttachJob {
+                req_id: 42,
+                job_id: "job-panic".to_string(),
+            },
+        )
+        .await
+        .expect("send panicking attach");
+
+        let err_42 = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_frame::<_, ServerFrame>(&mut reader),
+        )
+        .await
+        .expect("panicking attach must never hang")
+        .expect("read frame")
+        .expect("Error frame");
+        assert!(
+            matches!(
+                err_42,
+                ServerFrame::Error {
+                    req_id: Some(42),
+                    ref message,
+                } if message.contains("daemon attach job task panicked")
+            ),
+            "expected panic Error frame, got {err_42:?}"
+        );
+
+        // Follow-up command after AttachJob panic succeeds.
+        write_frame(
+            &mut w,
+            &ClientFrame::Execute {
+                req_id: 42,
+                cmd: Box::new(CoreCommand::DetectPlatform),
+            },
+        )
+        .await
+        .expect("send post-attach execute");
+        assert!(matches!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                read_frame::<_, ServerFrame>(&mut reader),
+            )
+            .await
+            .expect("post-attach event")
+            .expect("read frame"),
+            Some(ServerFrame::Event { req_id: 42, .. })
+        ));
+        assert!(matches!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                read_frame::<_, ServerFrame>(&mut reader),
+            )
+            .await
+            .expect("post-attach done")
+            .expect("read frame"),
+            Some(ServerFrame::CommandDone {
+                req_id: 42,
+                ok: true,
+                error: None,
+            })
+        ));
+
+        drop(w);
+        drop(reader);
+        conn_task.await.expect("join").expect("clean eof");
+
+        let diags = store.snapshot();
+        assert!(
+            diags.iter().any(|e| {
+                e.level == DiagnosticLevel::Error
+                    && e.category == DiagnosticCategory::Daemon
+                    && e.error_code.as_deref() == Some("DAEMON_CMD_PANIC")
+                    && e.message.contains("daemon command task panicked")
+            }),
+            "expected DAEMON_CMD_PANIC diagnostic, got: {diags:?}"
+        );
+        assert!(
+            diags.iter().any(|e| {
+                e.level == DiagnosticLevel::Error
+                    && e.category == DiagnosticCategory::Daemon
+                    && e.error_code.as_deref() == Some("DAEMON_ATTACH_PANIC")
+                    && e.message.contains("daemon attach job task panicked")
+            }),
+            "expected DAEMON_ATTACH_PANIC diagnostic, got: {diags:?}"
+        );
     }
 }

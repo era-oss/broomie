@@ -135,7 +135,9 @@ pub use zstd_frame::{compress_zstd_frame, decompress_zstd_frame};
 mod tests {
     use std::path::PathBuf;
 
-    use crate::process::linux::{parse_proc_net_tcp, parse_proc_stat};
+    use crate::process::linux::{
+        parse_proc_net_tcp, parse_proc_stat, parse_proc_stat_fields, proc_stat_state_to_status,
+    };
     use crate::process::macos::parse_lsof_ports;
     use crate::process::windows::parse_netstat_listening_ports;
     use crate::process::{
@@ -173,6 +175,13 @@ mod tests {
         assert_eq!(stat.ppid, 1200);
         assert_eq!(stat.pgid, 4210);
         assert_eq!(stat.process_status(), ProcessStatus::Zombie);
+        assert_eq!(parse_proc_stat_fields(line), Some(('Z', 1200, 4210)));
+        assert_eq!(proc_stat_state_to_status('Z'), ProcessStatus::Zombie);
+        assert_eq!(proc_stat_state_to_status('R'), ProcessStatus::Running);
+        assert_eq!(proc_stat_state_to_status('D'), ProcessStatus::Sleeping);
+        assert_eq!(proc_stat_state_to_status('t'), ProcessStatus::Stopped);
+        assert_eq!(proc_stat_state_to_status('I'), ProcessStatus::Idle);
+        assert!(parse_proc_stat_fields("invalid line").is_none());
     }
 
     #[test]
@@ -182,11 +191,16 @@ mod tests {
    0: 0100007F:0BB8 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 98765 1 00000000 100 0 0 10 0
    1: 0100007F:1F90 0100007F:C350 01 00000000:00000000 00:00000000 00000000  1000        0 55555 1 00000000 100 0 0 10 0
    2: 00000000:1435 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 12345 1 00000000 100 0 0 10 0
+   3: 00000000000000000000000000000000:1F91 00000000000000000000000000000000:0000 0a 00000000:00000000 00:00000000 00000000 1000 0 77777
+   4: short_line 0100007F:0050 00000000:0000 0A
+   5: 00000000:0000 00000000:0000 0A 0 0 0 0 0 88888
 ";
         let map = parse_proc_net_tcp(sample);
         assert_eq!(map.get(&98765), Some(&3000));
         assert_eq!(map.get(&12345), Some(&5173));
+        assert_eq!(map.get(&77777), Some(&8081));
         assert!(!map.contains_key(&55555));
+        assert!(!map.contains_key(&88888));
     }
 
     #[test]

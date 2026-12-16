@@ -31,6 +31,7 @@ impl AppState {
                 self.active_tab = TabId::Recovery;
                 self.recovery_subview = RecoverySubView::Partitions;
                 self.focus_pane = FocusPane::Master;
+                self.mark_active_tab_dirty_and_clamp();
                 effects.extend(self.request_search_lost_partitions());
             }
             Action::RecoveryScanSelectedPartition => {
@@ -234,6 +235,7 @@ impl AppState {
                 self.focus_pane = FocusPane::Master;
                 self.inspector_scroll = 0;
                 self.inspector_max_scroll = None;
+                self.mark_active_tab_dirty_and_clamp();
                 effects.extend(self.effects_for_recovery_subview());
             }
             Action::RecoveryVaultRestore => {
@@ -244,6 +246,7 @@ impl AppState {
             }
             Action::RecoveryRepairMp4 => {
                 self.active_tab = TabId::Recovery;
+                self.mark_active_tab_dirty_and_clamp();
                 self.request_repair_mp4();
             }
             Action::JumpToRecoveryImageFirst => {
@@ -262,6 +265,7 @@ impl AppState {
                     );
                     self.set_banner(StatusLevel::Warning, msg);
                 }
+                self.mark_active_tab_dirty_and_clamp();
                 effects.extend(self.effects_for_recovery_subview());
             }
             Action::PromptVaultProtectFile => {
@@ -527,6 +531,7 @@ impl AppState {
             Action::OpenQuarantineVault => {
                 self.active_tab = TabId::Recovery;
                 self.recovery_subview = RecoverySubView::Quarantine;
+                self.mark_active_tab_dirty_and_clamp();
                 effects.extend(self.effects_for_recovery_subview());
             }
             Action::PromptQuarantineFile => {

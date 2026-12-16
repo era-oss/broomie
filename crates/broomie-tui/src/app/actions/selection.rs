@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use broomie_core::cleaners::dev::docker::{
@@ -5,6 +6,7 @@ use broomie_core::cleaners::dev::docker::{
 };
 use broomie_core::cleaners::{
     CleanItem, CleanMethod, CleanerCategory, ProjectActivityStatus, RiskLevel,
+    agent_storage_to_clean_items,
 };
 use broomie_core::{CoreCommand, SafetyGuard, ScanProfile};
 
@@ -12,10 +14,10 @@ use crate::action::Action;
 use crate::i18n::{tr, tr_args, tr_fmt, tr_plural_fmt};
 
 use crate::app::state::{
-    AgentsSubView, AppState, BusyOp, CleanerSubView, ConfirmAction, DevSubView, DiskSubView,
-    DupeListRow, FocusPane, GitHygieneRow, MediaDupeListRow, MonitorSubView, RadarSubView,
-    RecoverySubView, SpaceLensViewMode, StatusLevel, TabId, ToolsSubView, TuiEffect, clamp_index,
-    find_relative_breadcrumb,
+    AgentStorageAgeFilter, AgentsSubView, AppState, BusyOp, CleanerSubView, ConfirmAction,
+    DevSubView, DiskSubView, DupeListRow, FocusPane, GitHygieneRow, MediaDupeListRow,
+    MonitorSubView, RadarSubView, RecoverySubView, SpaceLensViewMode, StatusLevel, TabId,
+    ToolsSubView, TuiEffect, clamp_index, find_relative_breadcrumb,
 };
 
 use super::ActionDispatch;
@@ -42,6 +44,9 @@ impl AppState {
             }
             Action::SelectAllDockerSafeModerate => {
                 self.select_all_docker_safe_moderate();
+            }
+            Action::SelectFilteredAgentStorage => {
+                self.select_filtered_agent_storage();
             }
             other => return ActionDispatch::Unhandled(other),
         }
@@ -93,6 +98,7 @@ impl AppState {
                         self.focus_pane = FocusPane::Master;
                         self.inspector_scroll = 0;
                         self.inspector_max_scroll = None;
+                        self.mark_active_tab_dirty_and_clamp();
                         self.trigger_tab_scan()
                     }
                     _ => Vec::new(),
@@ -285,6 +291,7 @@ impl AppState {
                             self.selected_process_ram_history.clear();
                         }
                         self.process_inspector_open = true;
+                        self.mark_active_tab_dirty_and_clamp();
                         return vec![TuiEffect::DispatchCore(CoreCommand::InspectProcessDetail {
                             pid,
                         })];
@@ -323,6 +330,7 @@ impl AppState {
                             self.selected_process_ram_history.clear();
                         }
                         self.process_inspector_open = true;
+                        self.mark_active_tab_dirty_and_clamp();
                         return vec![TuiEffect::DispatchCore(CoreCommand::InspectProcessDetail {
                             pid,
                         })];
@@ -1048,7 +1056,19 @@ impl AppState {
         }
         if self.active_tab == TabId::DevCaches && self.dev_subview == DevSubView::AgentStorage {
             let before = self.selected_agent_storage_ids.len();
-            if let Some(report) = &self.agent_storage {
+            let filter_active = self.agent_storage_age_filter != AgentStorageAgeFilter::All
+                || !self.search_input.value().trim().is_empty();
+            if filter_active {
+                let ids: Vec<String> = self
+                    .filtered_agent_storage_entries()
+                    .into_iter()
+                    .filter(|e| e.is_selected_by_default)
+                    .map(|e| e.id.clone())
+                    .collect();
+                for id in ids {
+                    self.selected_agent_storage_ids.insert(id);
+                }
+            } else if let Some(report) = &self.agent_storage {
                 for e in &report.entries {
                     if e.is_selected_by_default {
                         self.selected_agent_storage_ids.insert(e.id.clone());
@@ -1169,5 +1189,65 @@ impl AppState {
         let added = self.selected_item_ids.len().saturating_sub(before);
         let msg = tr_plural_fmt(self.language, "tui_p.selected_safe_stale_items", added, &[]);
         self.set_banner(StatusLevel::Success, msg);
+    }
+
+    /// Toggles selection of all currently filtered cleanable (non-running, non-blocked)
+    /// `AgentStorage` entries.
+    pub(super) fn select_filtered_agent_storage(&mut self) {
+        if self.active_tab != TabId::DevCaches || self.dev_subview != DevSubView::AgentStorage {
+            return;
+        }
+        let Some(report) = &self.agent_storage else {
+            self.set_banner(StatusLevel::Info, tr(self.language, "agent_storage.empty"));
+            return;
+        };
+        let cleanable_ids: HashSet<String> = agent_storage_to_clean_items(report)
+            .into_iter()
+            .filter(|item| {
+                item.active_pids.is_empty()
+                    && !matches!(item.activity, Some(ProjectActivityStatus::Active { .. }))
+                    && item.requires_elevation.is_none()
+            })
+            .map(|item| item.id)
+            .collect();
+        let candidates: Vec<String> = self
+            .filtered_agent_storage_entries()
+            .into_iter()
+            .filter(|e| e.active_pids.is_empty() && cleanable_ids.contains(&e.id))
+            .map(|e| e.id.clone())
+            .collect();
+        if candidates.is_empty() {
+            self.set_banner(
+                StatusLevel::Warning,
+                tr(self.language, "agent_storage.none_cleanable_filtered"),
+            );
+            return;
+        }
+        let all_selected = candidates
+            .iter()
+            .all(|id| self.selected_agent_storage_ids.contains(id));
+        if all_selected {
+            for id in &candidates {
+                self.selected_agent_storage_ids.remove(id);
+            }
+            let msg = tr_plural_fmt(
+                self.language,
+                "tui_p.deselected_filtered_agent_storage",
+                candidates.len(),
+                &[],
+            );
+            self.set_banner(StatusLevel::Info, msg);
+        } else {
+            for id in &candidates {
+                self.selected_agent_storage_ids.insert(id.clone());
+            }
+            let msg = tr_plural_fmt(
+                self.language,
+                "tui_p.selected_filtered_agent_storage",
+                candidates.len(),
+                &[],
+            );
+            self.set_banner(StatusLevel::Success, msg);
+        }
     }
 }

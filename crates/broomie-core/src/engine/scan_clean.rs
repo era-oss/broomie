@@ -136,8 +136,25 @@ impl RealCoreBackend {
         };
 
         let res = tokio::task::spawn_blocking(move || {
-            let plan = PreMutationPlan::for_clean_items(&items, mode);
-            let snap_outcome = pre_mutation_guard.protect(&plan)?;
+            let plan = PreMutationPlan::for_clean_items_with_policy_mode(
+                &items,
+                mode,
+                pre_mutation_guard.policy().mode,
+            );
+            let snap_outcome = pre_mutation_guard.protect_with_cancel(
+                &plan,
+                &cancel_bg,
+                Some(&|prog| {
+                    progress_handle.update(CoreEvent::CleanProgress {
+                        completed: prog.completed_files,
+                        total: prog.total_files,
+                        freed_bytes: 0,
+                    });
+                }),
+            )?;
+            if cancel_bg.is_cancelled() {
+                return Err(BroomieError::Cancelled);
+            }
             guard.execute_clean_with_progress_and_staging(
                 &items,
                 mode,

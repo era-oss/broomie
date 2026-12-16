@@ -24,7 +24,7 @@ use broomie_core::platform::StandardPaths;
 use broomie_core::{
     CoreBackend, DEFAULT_LOG_ROTATE_BYTES, RealCoreBackend, SuppressBenignUpstreamLayer,
     TracingDiagnosticLayer, current_build_target, current_git_sha, current_session_id,
-    init_process_session, rotate_log_file_if_oversized,
+    init_process_session, install_diagnostic_panic_hook, rotate_log_file_if_oversized,
 };
 #[cfg(feature = "rune-ui")]
 use tracing_subscriber::EnvFilter;
@@ -253,6 +253,7 @@ fn run_gui_daemon_child(idle_timeout_secs: Option<u64>) -> Result<(), broomie_co
     init_process_session("daemon");
     let paths = StandardPaths::resolve()?;
     init_tracing(Some(&paths));
+    install_diagnostic_panic_hook();
     let config = DaemonServerConfig {
         endpoint: resolve_daemon_endpoint(&paths)?,
         idle_timeout_secs,
@@ -313,6 +314,7 @@ fn main() {
     init_process_session("gui");
     let paths = StandardPaths::resolve().ok();
     init_tracing(paths.as_ref());
+    install_diagnostic_panic_hook();
 
     let lock_retry_max = single_instance_retry_budget(&startup_dispatch);
     if !acquire_single_instance_with_retry(

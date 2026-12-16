@@ -402,35 +402,52 @@ impl RealCoreBackend {
     ) -> Result<(), BroomieError> {
         let vault_cfg = self.effective_vault_config();
         let storage = self.storage.clone();
+        let pre_mutation_guard = self.pre_mutation_guard();
 
         let summary =
             tokio::task::spawn_blocking(move || -> Result<VaultPruneSummary, BroomieError> {
-                let Some(db) = storage else {
-                    return Ok(VaultPruneSummary {
-                        removed_count: 0,
-                        freed_bytes: 0,
-                    });
-                };
-                let items: Vec<VaultSnapshotItem> = db
-                    .list_vault_entries(usize::MAX)?
-                    .iter()
-                    .map(vault_record_to_item)
-                    .collect();
-                let (_kept, evicted) =
-                    vault_prune_entries(&items, Utc::now(), vault_cfg.max_total_bytes);
-
                 let mut removed_count = 0usize;
                 let mut freed_bytes = 0u64;
-                for item in evicted {
-                    if is_inside_vault_root(&item.vault_path, &vault_cfg.vault_root)
-                        && let Err(err) = std::fs::remove_file(&item.vault_path)
-                        && err.kind() != ErrorKind::NotFound
-                    {
-                        return Err(BroomieError::Io(err));
+
+                if let Some(db) = storage {
+                    let items: Vec<VaultSnapshotItem> = db
+                        .list_vault_entries(usize::MAX)?
+                        .iter()
+                        .map(vault_record_to_item)
+                        .collect();
+                    let (_kept, evicted) =
+                        vault_prune_entries(&items, Utc::now(), vault_cfg.max_total_bytes);
+
+                    for item in evicted {
+                        if is_inside_vault_root(&item.vault_path, &vault_cfg.vault_root)
+                            && let Err(err) = std::fs::remove_file(&item.vault_path)
+                            && err.kind() != ErrorKind::NotFound
+                        {
+                            return Err(BroomieError::Io(err));
+                        }
+                        db.delete_vault_entry(&item.id)?;
+                        removed_count += 1;
+                        freed_bytes = freed_bytes.saturating_add(item.size_bytes);
                     }
-                    db.delete_vault_entry(&item.id)?;
-                    removed_count += 1;
-                    freed_bytes = freed_bytes.saturating_add(item.size_bytes);
+                }
+
+                match pre_mutation_guard.prune_stale_vault() {
+                    Ok(pm_report) => {
+                        if !pm_report.errors.is_empty() {
+                            tracing::warn!(
+                                errors = ?pm_report.errors,
+                                "pre-mutation vault prune reported partial errors during PruneVaultExpired"
+                            );
+                        }
+                        removed_count = removed_count.saturating_add(pm_report.pruned_ids.len());
+                        freed_bytes = freed_bytes.saturating_add(pm_report.freed_bytes);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            %err,
+                            "pre-mutation vault prune failed during PruneVaultExpired command"
+                        );
+                    }
                 }
 
                 Ok(VaultPruneSummary {

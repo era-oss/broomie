@@ -22,19 +22,24 @@ pub struct ProcStat {
 impl ProcStat {
     /// Converts the `/proc/<pid>/stat` state character to [`ProcessStatus`].
     pub fn process_status(&self) -> ProcessStatus {
-        match self.state {
-            'R' => ProcessStatus::Running,
-            'S' | 'D' => ProcessStatus::Sleeping,
-            'Z' => ProcessStatus::Zombie,
-            'T' | 't' => ProcessStatus::Stopped,
-            'I' => ProcessStatus::Idle,
-            _ => ProcessStatus::Unknown,
-        }
+        proc_stat_state_to_status(self.state)
     }
 }
 
-/// Parses a single `/proc/<pid>/stat` line, safely handling spaces and parentheses inside `(comm)`.
-pub fn parse_proc_stat(line: &str) -> Option<ProcStat> {
+/// Maps a raw `/proc/<pid>/stat` state character to [`ProcessStatus`].
+#[inline]
+pub fn proc_stat_state_to_status(state: char) -> ProcessStatus {
+    match state {
+        'R' => ProcessStatus::Running,
+        'S' | 'D' => ProcessStatus::Sleeping,
+        'Z' => ProcessStatus::Zombie,
+        'T' | 't' => ProcessStatus::Stopped,
+        'I' => ProcessStatus::Idle,
+        _ => ProcessStatus::Unknown,
+    }
+}
+
+fn parse_proc_stat_raw(line: &str) -> Option<(u32, &str, char, u32, u32)> {
     let line = line.trim();
     let open_paren = line.find('(')?;
     let close_paren = line.rfind(')')?;
@@ -43,7 +48,7 @@ pub fn parse_proc_stat(line: &str) -> Option<ProcStat> {
     }
 
     let pid: u32 = line[..open_paren].trim().parse().ok()?;
-    let comm = line[open_paren + 1..close_paren].to_string();
+    let comm = &line[open_paren + 1..close_paren];
     let rest = line[close_paren + 1..].trim_start();
     let mut fields = rest.split_whitespace();
 
@@ -51,9 +56,21 @@ pub fn parse_proc_stat(line: &str) -> Option<ProcStat> {
     let ppid: u32 = fields.next()?.parse().ok()?;
     let pgid: u32 = fields.next()?.parse().ok()?;
 
+    Some((pid, comm, state, ppid, pgid))
+}
+
+/// Parses `(state, ppid, pgid)` from a `/proc/<pid>/stat` line without allocating `comm`.
+pub fn parse_proc_stat_fields(line: &str) -> Option<(char, u32, u32)> {
+    let (_, _, state, ppid, pgid) = parse_proc_stat_raw(line)?;
+    Some((state, ppid, pgid))
+}
+
+/// Parses a single `/proc/<pid>/stat` line, safely handling spaces and parentheses inside `(comm)`.
+pub fn parse_proc_stat(line: &str) -> Option<ProcStat> {
+    let (pid, comm, state, ppid, pgid) = parse_proc_stat_raw(line)?;
     Some(ProcStat {
         pid,
-        comm,
+        comm: comm.to_string(),
         state,
         ppid,
         pgid,
@@ -66,22 +83,34 @@ pub fn parse_proc_stat(line: &str) -> Option<ProcStat> {
 pub fn parse_proc_net_tcp(content: &str) -> HashMap<u64, u16> {
     let mut map = HashMap::new();
     for line in content.lines().skip(1) {
-        let fields: Vec<&str> = line.split_whitespace().collect();
+        let mut fields = line.split_whitespace();
         // Format: sl local_address rem_address st tx_queue:rx_queue tr:tm->when retrnsmt uid timeout inode ...
-        if fields.len() < 10 {
+        let Some(_sl) = fields.next() else {
             continue;
-        }
-        let state = fields[3];
+        };
+        let Some(local_addr) = fields.next() else {
+            continue;
+        };
+        let Some(_rem_addr) = fields.next() else {
+            continue;
+        };
+        let Some(state) = fields.next() else {
+            continue;
+        };
         if !state.eq_ignore_ascii_case("0A") {
             continue;
         }
-        let Some((_, port_hex)) = fields[1].rsplit_once(':') else {
+        // Skip fields 4..=8 (`tx_queue:rx_queue`, `tr:tm->when`, `retrnsmt`, `uid`, `timeout`) to reach `fields[9]` (`inode`).
+        let Some(inode_str) = fields.nth(5) else {
+            continue;
+        };
+        let Some((_, port_hex)) = local_addr.rsplit_once(':') else {
             continue;
         };
         let Ok(port) = u16::from_str_radix(port_hex, 16) else {
             continue;
         };
-        let Ok(inode) = fields[9].parse::<u64>() else {
+        let Ok(inode) = inode_str.parse::<u64>() else {
             continue;
         };
         if port > 0 && inode > 0 {
