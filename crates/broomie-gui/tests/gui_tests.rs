@@ -2317,7 +2317,6 @@ mod rune_headless_tests {
 
         assert!(rt.find("monitor-hardware-health").is_some());
         assert!(rt.find("monitor-hardware-battery").is_some());
-        assert!(rt.find("monitor-smart-disk-0").is_some());
 
         let hw_labels = collect_a11y_labels(&rt);
         assert!(
@@ -2326,11 +2325,19 @@ mod rune_headless_tests {
                 .any(|l| l.contains("Battery:") && l.contains("86%")),
             "expected battery health details in labels: {hw_labels:?}"
         );
+
+        rt.update(|s, _tx| {
+            s.hardware_subtab = broomie_gui::state::HardwareSubTab::StorageSmart;
+        });
+        rt.frame(0.0);
+        assert!(rt.find("monitor-smart-disk-0").is_some());
+
+        let hw_smart_labels = collect_a11y_labels(&rt);
         assert!(
-            hw_labels
+            hw_smart_labels
                 .iter()
                 .any(|l| l.contains("/dev/nvme0n1") && l.contains("Samsung SSD 990 PRO 2TB")),
-            "expected NVMe SMART details in labels: {hw_labels:?}"
+            "expected NVMe SMART details in labels: {hw_smart_labels:?}"
         );
 
         rt.update(|s, _tx| {

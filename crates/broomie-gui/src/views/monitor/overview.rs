@@ -48,12 +48,14 @@ pub(super) fn render_summary_strip<S: GuiHost>(
             .min_w(190.0)
             .padding(12.0)
             .gap(6.0)
-            .child(
-                Progress::new(Some((res.cpu_total_percent / 100.0).clamp(0.0, 1.0)))
-                    .label(format!("CPU {:.1}%", res.cpu_total_percent))
-                    .show_value()
-                    .build(k),
-            )
+            .child(crate::components::inspector::labeled_progress_bar(
+                theme,
+                "monitor-cpu-bar",
+                "CPU",
+                format!("{:.1}%", res.cpu_total_percent),
+                Some((res.cpu_total_percent / 100.0).clamp(0.0, 1.0)),
+                None,
+            ))
             .child(
                 text(format!(
                     "{}: {:.2} / {:.2} / {:.2}",
@@ -243,6 +245,7 @@ pub(super) fn render_summary_strip<S: GuiHost>(
                     .map(|c| format!("{c:.1}°C"))
                     .unwrap_or_else(|| "—".to_string())
             ))
+            .key("monitor-health")
             .font(theme.ty_mono_num)
             .color(if hw_warn {
                 k.c.danger.fg
@@ -886,15 +889,14 @@ pub(super) fn render_compute_memory_thermals<S: GuiHost>(
             true,
         ));
     if let Some(gpu_pct) = res.gpu_usage_percent {
-        therm_col = therm_col.child(
-            Progress::new(Some((gpu_pct / 100.0).clamp(0.0, 1.0)))
-                .label(format!(
-                    "{} {gpu_pct:.1}%",
-                    tr(lang, "gui.monitor.gpu_load")
-                ))
-                .show_value()
-                .build(k),
-        );
+        therm_col = therm_col.child(crate::components::inspector::labeled_progress_bar(
+            theme,
+            "monitor-overview-gpu-bar",
+            tr(lang, "gui.monitor.gpu_load"),
+            format!("{gpu_pct:.1}%"),
+            Some((gpu_pct / 100.0).clamp(0.0, 1.0)),
+            None,
+        ));
     } else {
         therm_col = therm_col.child(kv_row(theme, tr(lang, "gui.monitor.gpu_load"), "—", true));
     }
@@ -1056,16 +1058,26 @@ pub(super) fn render_disks_section(
                 .child(
                     row()
                         .w_full()
+                        .min_w(0.0)
                         .gap(8.0)
                         .center_y()
-                        .child(text(&d.name).font(k.ty.ui_medium).color(k.c.text_base))
+                        .child(
+                            text(&d.name)
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base)
+                                .truncate()
+                                .shrink()
+                                .min_w(0.0),
+                        )
                         .child(
                             text(d.mount_point.display().to_string())
                                 .font(k.ty.mono)
                                 .color(k.c.text_faint)
-                                .truncate(),
+                                .truncate_middle()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0),
                         )
-                        .child(spacer())
                         .child(
                             text(format!(
                                 "R {}  •  W {}",

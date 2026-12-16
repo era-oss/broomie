@@ -6773,7 +6773,6 @@ monitor.force_kill_confirm_title	Confirmar cierre forzado (SIGKILL)
 monitor.hot_processes_title	Top 5 procesos activos
 monitor.hot_view_all	Ver todos los procesos
 monitor.inspect_btn	Inspeccionar
-monitor.inspect_selected_btn	Inspeccionar selección
 monitor.inspector_cmdline	Línea de comandos
 monitor.inspector_cwd	Directorio de trabajo
 monitor.inspector_empty_desc	Seleccione un proceso para ver su comando, ruta ejecutable, archivos abiertos, conexiones y gráfico CPU/RAM.
@@ -6806,8 +6805,6 @@ monitor.protected_pid_badge	PID del sistema protegida
 monitor.quit_btn	Salir (SIGTERM)
 monitor.quit_confirm_msg	¿Enviar {signal} a {name} (PID {pid})?
 monitor.quit_confirm_title	Confirmar salida de proceso
-monitor.sort_dir_asc	▲ Asc.
-monitor.sort_dir_desc	▼ Desc.
 monitor.tab.automation_boot	Automatización y Arranque
 monitor.tab.network	Red
 monitor.tab.processes	Procesos
@@ -6816,8 +6813,46 @@ monitor.throttle.fair	Térmica: Moderada
 monitor.throttle.nominal	Térmica: Nominal
 monitor.throttle.serious	Limitación térmica: Grave
 monitor.throttle.unknown	Térmica: Desconocida
-monitor.tree_children_subtree	{count} hijos · CPU {cpu}% · {ram}
 monitor.view_flat	Plano
 monitor.view_tree	Árbol de procesos
 monitor.window_hint	Ventana
 key.hw_net	HW/Red
+ecmp.status_divergent	Divergente
+ecmp.status_single	Ruta única
+ecmp.target_placeholder	IP o host destino (ej. 1.1.1.1)
+locks.col_handle	Manejador / FD
+locks.col_mode	Modo
+locks.col_path	Ruta coincidente
+monitor.auto_tab.boot_profiler	Perfil de arranque
+monitor.auto_tab.exporters	Exportadores
+monitor.auto_tab.locks_sleep	Bloqueos y reposo
+monitor.auto_tab.triggers_probalance	Disparadores y ProBalance
+monitor.col_dest	Destino
+monitor.col_driver	Controlador
+monitor.col_gtt	Compartida
+monitor.col_len	Bytes
+monitor.col_proto	Proto
+monitor.col_rx	Bajada
+monitor.col_source	Origen
+monitor.col_time	Hora
+monitor.col_tx	Subida
+monitor.col_vram	VRAM
+monitor.export_menu_label	Exportar
+monitor.gpu_engine_busy	Carga GPU
+monitor.hw_summary.drives	Unidades
+monitor.hw_tab.gpu_npu	GPU y NPU
+monitor.hw_tab.power_thermals	Energía y térmicos
+monitor.hw_tab.storage_smart	Almacenamiento y S.M.A.R.T.
+monitor.inspector_paths_section	Ejecutable y directorio
+monitor.inspector_ports_section	Puertos y conexiones remotas
+monitor.net_tab.diagnostics	Diagnóstico
+monitor.net_tab.live_ports	Tráfico y puertos en vivo
+monitor.net_tab.security	Seguridad y anomalías
+monitor.net_tab.time_machine	Historial de red
+monitor.no_matches	Ningún proceso coincide con el filtro.
+monitor.presets_label	Preajustes
+triggers.action_label	Acción
+triggers.close_builder_btn	Cerrar editor
+triggers.comparator_label	Comparador
+triggers.metric_label	Métrica
+triggers.new_rule_btn	+ Nueva regla

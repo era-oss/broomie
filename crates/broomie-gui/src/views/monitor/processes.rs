@@ -1,4 +1,178 @@
+use std::borrow::Cow;
+use std::rc::Rc;
+
+use broomie_core::monitor::{ProcessTreeRow, TopProcessEntry};
+use rune_kit::{Checkbox, TableRowNesting};
+
 use super::*;
+use crate::components::filter_bar::{
+    ActiveFilterChip, FilterSegmentOption, FilterToolbar, SortMenuOption, active_filter_chips_bar,
+    filter_popover_chip_grid, filter_popover_footer, filter_popover_section,
+    filter_popover_trigger, filter_segment_track, is_filter_menu_open, sort_menu_control,
+};
+use crate::components::inspector::InteractiveRow;
+
+fn process_table_columns(lang: Language) -> Vec<TableColumn> {
+    vec![
+        TableColumn::new("name", tr(lang, "monitor.col_process"))
+            .flex(2.2)
+            .min(135.0)
+            .sortable(),
+        TableColumn::new("pid", tr(lang, "gui.monitor.col_pid"))
+            .width(60.0)
+            .min(54.0)
+            .align(Align::End)
+            .sortable(),
+        TableColumn::new("cpu", tr(lang, "gui.monitor.col_cpu"))
+            .width(68.0)
+            .min(60.0)
+            .align(Align::End)
+            .sortable(),
+        TableColumn::new("ram", tr(lang, "gui.monitor.col_ram"))
+            .width(76.0)
+            .min(66.0)
+            .align(Align::End)
+            .sortable(),
+        TableColumn::new("disk", tr(lang, "monitor.col_disk_write"))
+            .width(78.0)
+            .min(68.0)
+            .align(Align::End)
+            .sortable(),
+        TableColumn::new("net", tr(lang, "monitor.col_network"))
+            .width(72.0)
+            .min(62.0)
+            .align(Align::End)
+            .sortable(),
+        TableColumn::new("energy", tr(lang, "monitor.col_energy"))
+            .width(66.0)
+            .min(58.0)
+            .align(Align::End)
+            .sortable(),
+    ]
+}
+
+fn render_process_cell(
+    gui: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    p: &TopProcessEntry,
+    col_id: &str,
+    row_key: Option<String>,
+    child_count: usize,
+) -> Cell {
+    let selected = gui.selected_process_pid == Some(p.pid);
+    match col_id {
+        "pid" => Cell::text(p.pid.to_string()).muted().mono(),
+        "name" => {
+            let mut label_row = row().w_full().min_w(0.0).gap(4.0).center_y();
+            let mut title = text(&p.name)
+                .font(if selected {
+                    theme.kit.ty.small_medium
+                } else {
+                    theme.kit.ty.small
+                })
+                .color(if selected {
+                    theme.kit.c.text_accent
+                } else {
+                    theme.kit.c.text_base
+                })
+                .truncate()
+                .shrink()
+                .min_w(0.0);
+            if let Some(k) = row_key {
+                title = title.key(k);
+            }
+            label_row = label_row.child(title);
+            if child_count > 0 {
+                label_row = label_row.child(
+                    text(format!("({child_count})"))
+                        .font(theme.ty_mono_num)
+                        .color(theme.kit.c.text_faint),
+                );
+            }
+            Cell::el(label_row)
+        }
+        "cpu" => {
+            Cell::text(format!("{:.1}%", p.cpu_percent))
+                .mono()
+                .color(if p.cpu_percent >= 50.0 {
+                    theme.kit.c.warning.fg
+                } else {
+                    theme.kit.c.text_base
+                })
+        }
+        "ram" => Cell::text(format_bytes_localized(lang, p.mem_bytes)).mono(),
+        "net" => match p.network_bytes_per_sec {
+            Some(bps) if bps > 0.0 => Cell::text(format_rate_localized(lang, bps)).mono(),
+            _ => Cell::text("—").muted().mono(),
+        },
+        "energy" => {
+            let entry = gui
+                .resources
+                .as_ref()
+                .and_then(|r| r.process_energy.iter().find(|e| e.pid == p.pid));
+            let score_opt = p
+                .energy_impact_score
+                .or_else(|| entry.map(|e| e.power_score));
+            match (score_opt, entry.map(|e| e.impact_tier)) {
+                (Some(score), tier) => {
+                    let fg = match tier {
+                        Some(EnergyImpactTier::High | EnergyImpactTier::VeryHigh) => {
+                            theme.kit.c.danger.fg
+                        }
+                        Some(EnergyImpactTier::Moderate) => theme.kit.c.warning.fg,
+                        _ if score >= 25.0 => theme.kit.c.danger.fg,
+                        _ if score >= 8.0 => theme.kit.c.warning.fg,
+                        _ => theme.kit.c.text_muted,
+                    };
+                    Cell::text(format!("{score:.1}")).mono().color(fg)
+                }
+                _ => Cell::text("—").muted().mono(),
+            }
+        }
+        _ => Cell::text(format_rate_localized(lang, p.disk_write_bytes_per_sec))
+            .muted()
+            .mono(),
+    }
+}
+
+fn map_col_to_sort(col_id: &str) -> ProcessSort {
+    match col_id {
+        "pid" => ProcessSort::Pid,
+        "name" => ProcessSort::Name,
+        "ram" => ProcessSort::Ram,
+        "disk" => ProcessSort::DiskWrite,
+        "energy" => ProcessSort::EnergyImpact,
+        "net" => ProcessSort::Network,
+        _ => ProcessSort::Cpu,
+    }
+}
+
+fn short_sort_label(lang: Language, sort: ProcessSort) -> &'static str {
+    let full = tr(lang, sort.i18n_key());
+    full.split_once(": ")
+        .or_else(|| full.split_once('：'))
+        .map(|(_, short)| short.trim())
+        .unwrap_or(full)
+}
+
+fn process_filter_note(state: &GuiState, lang: Language, count: usize) -> String {
+    let raw_query = if !state.monitor_port_filter.trim().is_empty() {
+        state.monitor_port_filter.trim()
+    } else {
+        state.search_query.trim()
+    };
+    if raw_query.is_empty() {
+        format!("{} {count}", tr(lang, "gui.monitor.showing_procs"))
+    } else {
+        format!(
+            "{} \"{}\" ({count} {})",
+            tr(lang, "gui.monitor.filtered_procs"),
+            raw_query,
+            tr(lang, "gui.monitor.matches_suffix")
+        )
+    }
+}
 
 pub(super) fn render_processes_section<S: GuiHost>(
     host: &S,
@@ -11,12 +185,15 @@ pub(super) fn render_processes_section<S: GuiHost>(
     let procs_len = state.sorted_processes_len();
 
     let body = if procs_len == 0 {
-        text(tr(lang, "monitor.no_telemetry"))
-            .font(k.ty.body)
-            .color(k.c.text_muted)
+        empty_state(
+            theme,
+            "monitor-procs-empty",
+            tr(lang, "monitor.processes"),
+            tr(lang, "monitor.no_matches"),
+        )
     } else {
         let theme_cell = theme.clone();
-        let table = Table::new(
+        let mut table = Table::new(
             |s: &S| &s.gui().widgets.processes_table,
             |s: &mut S| &mut s.gui_mut().widgets.processes_table,
             |s: &S| s.gui().sorted_processes_len(),
@@ -26,150 +203,51 @@ pub(super) fn render_processes_section<S: GuiHost>(
                     .map(|p| Cow::Owned(p.pid.to_string()))
                     .unwrap_or(Cow::Borrowed(""))
             },
-        )
-        .column(
-            TableColumn::new("pid", tr(lang, "gui.monitor.col_pid"))
-                .width(74.0)
-                .min(58.0)
-                .sortable(),
-        )
-        .column(
-            TableColumn::new("name", tr(lang, "monitor.col_process"))
-                .flex(2.2)
-                .min(150.0)
-                .sortable(),
-        )
-        .column(
-            TableColumn::new("cpu", tr(lang, "gui.monitor.col_cpu"))
-                .width(96.0)
-                .min(76.0)
-                .align(Align::End)
-                .sortable(),
-        )
-        .column(
-            TableColumn::new("ram", tr(lang, "gui.monitor.col_ram"))
-                .width(96.0)
-                .min(76.0)
-                .align(Align::End)
-                .sortable(),
-        )
-        .column(
-            TableColumn::new("disk", tr(lang, "monitor.col_disk_write"))
-                .width(108.0)
-                .min(84.0)
-                .align(Align::End)
-                .sortable(),
-        )
-        .column(
-            TableColumn::new("net", tr(lang, "monitor.col_network"))
-                .width(102.0)
-                .min(80.0)
-                .align(Align::End)
-                .sortable(),
-        )
-        .column(
-            TableColumn::new("energy", tr(lang, "energy.title"))
-                .width(88.0)
-                .min(72.0)
-                .align(Align::End)
-                .sortable(),
-        )
-        .style(TableStyle {
-            row_height: 36.0,
-            ..TableStyle::from_kit(k)
-        })
-        .scroll_bar(true)
-        .cell(move |s: &S, i, col_id| {
-            let gui = s.gui();
-            let lang = gui.active_lang();
-            let Some(p) = gui.sorted_process_at(i) else {
-                return Cell::text("");
-            };
-            let selected = gui.selected_process_pid == Some(p.pid);
-            match col_id {
-                "pid" => Cell::text(p.pid.to_string()).muted().mono(),
-                "name" => Cell::el(
-                    text(&p.name)
-                        .key(format!("proc-{i}"))
-                        .font(if selected {
-                            theme_cell.kit.ty.small_medium
-                        } else {
-                            theme_cell.kit.ty.small
-                        })
-                        .color(if selected {
-                            theme_cell.kit.c.text_accent
-                        } else {
-                            theme_cell.kit.c.text_base
-                        })
-                        .truncate(),
-                ),
-                "cpu" => Cell::text(format!("{:.1}%", p.cpu_percent)).mono().color(
-                    if p.cpu_percent >= 50.0 {
-                        theme_cell.kit.c.warning.fg
-                    } else {
-                        theme_cell.kit.c.text_base
-                    },
-                ),
-                "ram" => Cell::text(format_bytes_localized(lang, p.mem_bytes)).mono(),
-                "net" => match p.network_bytes_per_sec {
-                    Some(bps) if bps > 0.0 => Cell::text(format_rate_localized(lang, bps)).mono(),
-                    _ => Cell::text("—").muted().mono(),
-                },
-                "energy" => {
-                    let entry = gui
-                        .resources
-                        .as_ref()
-                        .and_then(|r| r.process_energy.iter().find(|e| e.pid == p.pid));
-                    let score_opt = p
-                        .energy_impact_score
-                        .or_else(|| entry.map(|e| e.power_score));
-                    match (score_opt, entry.map(|e| e.impact_tier)) {
-                        (Some(score), tier) => {
-                            let fg = match tier {
-                                Some(EnergyImpactTier::High | EnergyImpactTier::VeryHigh) => {
-                                    theme_cell.kit.c.danger.fg
-                                }
-                                Some(EnergyImpactTier::Moderate) => theme_cell.kit.c.warning.fg,
-                                _ if score >= 25.0 => theme_cell.kit.c.danger.fg,
-                                _ if score >= 8.0 => theme_cell.kit.c.warning.fg,
-                                _ => theme_cell.kit.c.text_muted,
-                            };
-                            Cell::text(format!("{score:.1}")).mono().color(fg)
-                        }
-                        _ => Cell::text("—").muted().mono(),
-                    }
+        );
+        for col_def in process_table_columns(lang) {
+            table = table.column(col_def);
+        }
+        let table = table
+            .style(TableStyle {
+                row_height: 36.0,
+                ..TableStyle::from_kit(k)
+            })
+            .scroll_wide(true)
+            .scroll_bar(true)
+            .cell(move |s: &S, i, col_id| {
+                let gui = s.gui();
+                let lang = gui.active_lang();
+                let Some(p) = gui.sorted_process_at(i) else {
+                    return Cell::text("");
+                };
+                render_process_cell(
+                    gui,
+                    &theme_cell,
+                    lang,
+                    p,
+                    col_id,
+                    Some(format!("proc-{i}")),
+                    0,
+                )
+            })
+            .on_sort(move |s: &mut S, col_id: &str, dir: SortDir, tx: &mut Tx| {
+                let sort_dir = match dir {
+                    SortDir::Ascending => SortDirection::Asc,
+                    SortDir::Descending => SortDirection::Desc,
+                };
+                dispatch(s, tx, GuiAction::SetProcessSort(map_col_to_sort(col_id)));
+                dispatch(s, tx, GuiAction::SetProcessSortDirection(sort_dir));
+            })
+            .on_select(move |s: &mut S, row_id: &str, tx: &mut Tx| {
+                if let Ok(pid) = row_id.parse::<u32>() {
+                    dispatch(s, tx, GuiAction::SelectMonitorProcess(Some(pid)));
                 }
-                _ => Cell::text(format_rate_localized(lang, p.disk_write_bytes_per_sec))
-                    .muted()
-                    .mono(),
-            }
-        })
-        .on_sort(move |s: &mut S, col_id: &str, dir: SortDir, tx: &mut Tx| {
-            let sort = match col_id {
-                "pid" => ProcessSort::Pid,
-                "name" => ProcessSort::Name,
-                "ram" => ProcessSort::Ram,
-                "disk" => ProcessSort::DiskWrite,
-                "energy" => ProcessSort::EnergyImpact,
-                "net" => ProcessSort::Network,
-                _ => ProcessSort::Cpu,
-            };
-            let sort_dir = match dir {
-                SortDir::Ascending => SortDirection::Asc,
-                SortDir::Descending => SortDirection::Desc,
-            };
-            dispatch(s, tx, GuiAction::SetProcessSort(sort));
-            dispatch(s, tx, GuiAction::SetProcessSortDirection(sort_dir));
-        })
-        .on_select(move |s: &mut S, row_id: &str, tx: &mut Tx| {
-            if let Ok(pid) = row_id.parse::<u32>() {
-                dispatch(s, tx, GuiAction::SelectMonitorProcess(Some(pid)));
-            }
-        })
-        .build(host, k);
+            })
+            .build(host, k);
 
-        let table_h = (procs_len as f32 * 36.0 + 38.0).clamp(180.0, 440.0);
+        let table_h = (procs_len as f32 * 36.0 + 38.0).clamp(180.0, 460.0);
         el().w_full()
+            .min_w(0.0)
             .h(table_h)
             .min_h(0.0)
             .radius(k.radius.sm)
@@ -177,23 +255,11 @@ pub(super) fn render_processes_section<S: GuiHost>(
             .child(table.h_full())
     };
 
-    let filter_note = if state.search_query.trim().is_empty() {
-        format!("{} {}", tr(lang, "gui.monitor.showing_procs"), procs_len)
-    } else {
-        format!(
-            "{} \"{}\" ({} {})",
-            tr(lang, "gui.monitor.filtered_procs"),
-            state.search_query.trim(),
-            procs_len,
-            tr(lang, "gui.monitor.matches_suffix")
-        )
-    };
-
     section_card(
         theme,
         "monitor-procs-card",
         tr(lang, "monitor.processes"),
-        Some(filter_note),
+        Some(process_filter_note(state, lang, procs_len)),
         None,
         None,
         vec![],
@@ -202,157 +268,116 @@ pub(super) fn render_processes_section<S: GuiHost>(
 }
 
 pub(super) fn render_process_tree_section<S: GuiHost>(
+    host: &S,
     state: &GuiState,
     theme: &BroomieTheme,
     lang: Language,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
-    let rows = state.process_tree_rows();
+    let rows: Rc<Vec<ProcessTreeRow>> = Rc::new(state.process_tree_rows());
+    let total = rows.len();
 
-    let mut body = col().w_full().gap(4.0);
-    if rows.is_empty() {
-        body = body.child(empty_state(
+    let body = if total == 0 {
+        empty_state(
             theme,
             "monitor-proc-tree-empty",
             tr(lang, "monitor.view_tree"),
-            tr(lang, "monitor.no_telemetry"),
-        ));
+            tr(lang, "monitor.no_matches"),
+        )
     } else {
-        let (start, end, pager) = pagination_bar_with_page_size(
-            theme,
-            "monitor-proc-tree",
-            GuiListKind::MonitorAppGroups,
-            rows.len(),
-            35,
-            state,
-            dispatch,
-        );
-        for tree_row in &rows[start..end] {
-            let pid = tree_row.pid;
-            let p = &tree_row.entry;
-            let selected = state.selected_process_pid == Some(pid);
-            let indent_px = (tree_row.depth.min(8) as f32) * 16.0;
+        let len_rows = Rc::clone(&rows);
+        let id_rows = Rc::clone(&rows);
+        let nest_rows = Rc::clone(&rows);
+        let cell_rows = Rc::clone(&rows);
+        let theme_cell = theme.clone();
 
-            let mut item_row = row()
-                .key(format!("proc-tree-row-{pid}"))
-                .w_full()
-                .padding(6.0)
-                .gap(8.0)
-                .center_y()
-                .radius(k.radius.xs)
-                .fill(if selected { k.c.layer_03 } else { k.c.layer_02 })
-                .border(
-                    1.0,
-                    if selected {
-                        k.c.info.border
+        let mut table = Table::new(
+            |s: &S| &s.gui().widgets.process_tree_table,
+            |s: &mut S| &mut s.gui_mut().widgets.process_tree_table,
+            move |_s: &S| len_rows.len(),
+            move |_s: &S, i| {
+                id_rows
+                    .get(i)
+                    .map(|r| Cow::Owned(r.pid.to_string()))
+                    .unwrap_or(Cow::Borrowed(""))
+            },
+        )
+        .tree_column("name")
+        .tree_indent(14.0)
+        .row_nesting(move |_s: &S, i| match nest_rows.get(i) {
+            Some(r) if r.has_children => {
+                TableRowNesting::branch(r.depth.min(8) as u32, !r.is_collapsed)
+            }
+            Some(r) => TableRowNesting::leaf(r.depth.min(8) as u32),
+            None => TableRowNesting::leaf(0),
+        });
+        for col_def in process_table_columns(lang) {
+            table = table.column(col_def);
+        }
+        let table = table
+            .style(TableStyle {
+                row_height: 36.0,
+                ..TableStyle::from_kit(k)
+            })
+            .scroll_wide(true)
+            .scroll_bar(true)
+            .cell(move |s: &S, i, col_id| {
+                let gui = s.gui();
+                let lang = gui.active_lang();
+                let Some(tree_row) = cell_rows.get(i) else {
+                    return Cell::text("");
+                };
+                render_process_cell(
+                    gui,
+                    &theme_cell,
+                    lang,
+                    &tree_row.entry,
+                    col_id,
+                    Some(format!("proc-tree-{}", tree_row.pid)),
+                    if tree_row.has_children {
+                        tree_row.child_count
                     } else {
-                        k.c.border_weak
+                        0
                     },
-                );
-
-            if indent_px > 0.0 {
-                item_row = item_row.child(spacer().w(indent_px));
-            }
-            if tree_row.has_children {
-                let chevron = if tree_row.is_collapsed { "▶" } else { "▼" };
-                item_row = item_row.child(
-                    Button::new(chevron)
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Mini)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::ToggleProcessTreeBranch(pid));
-                        })
-                        .build(k)
-                        .key(format!("proc-tree-toggle-{pid}")),
-                );
-            } else {
-                item_row = item_row.child(text("·").font(k.ty.mono).color(k.c.text_faint).w(18.0));
-            }
-
-            item_row = item_row
-                .child(
-                    text(format!("PID {pid}"))
-                        .font(k.ty.mono)
-                        .color(k.c.text_muted),
                 )
-                .child(
-                    text(&p.name)
-                        .font(k.ty.ui_medium)
-                        .color(if selected {
-                            k.c.text_accent
-                        } else {
-                            k.c.text_base
-                        })
-                        .grow(1.0)
-                        .truncate(),
-                );
+            })
+            .on_toggle(move |s: &mut S, row_id: &str, _open: bool, tx: &mut Tx| {
+                if let Ok(pid) = row_id.parse::<u32>() {
+                    dispatch(s, tx, GuiAction::ToggleProcessTreeBranch(pid));
+                }
+            })
+            .on_sort(move |s: &mut S, col_id: &str, dir: SortDir, tx: &mut Tx| {
+                let sort_dir = match dir {
+                    SortDir::Ascending => SortDirection::Asc,
+                    SortDir::Descending => SortDirection::Desc,
+                };
+                dispatch(s, tx, GuiAction::SetProcessSort(map_col_to_sort(col_id)));
+                dispatch(s, tx, GuiAction::SetProcessSortDirection(sort_dir));
+            })
+            .on_select(move |s: &mut S, row_id: &str, tx: &mut Tx| {
+                if let Ok(pid) = row_id.parse::<u32>() {
+                    dispatch(s, tx, GuiAction::SelectMonitorProcess(Some(pid)));
+                }
+            })
+            .build(host, k);
 
-            if tree_row.has_children {
-                item_row = item_row.child(neutral_badge(
-                    theme,
-                    tr_fmt(
-                        lang,
-                        "monitor.tree_children_subtree",
-                        &[
-                            ("count", &tree_row.child_count.to_string()),
-                            ("cpu", &format!("{:.1}", tree_row.subtree_cpu_percent)),
-                            (
-                                "ram",
-                                &format_bytes_localized(lang, tree_row.subtree_mem_bytes),
-                            ),
-                        ],
-                    ),
-                ));
-            }
-
-            item_row = item_row
-                .child(
-                    text(format!("{:.1}%", p.cpu_percent))
-                        .font(theme.ty_mono_num)
-                        .color(if p.cpu_percent >= 50.0 {
-                            k.c.warning.fg
-                        } else {
-                            k.c.text_base
-                        }),
-                )
-                .child(
-                    text(format_bytes_localized(lang, p.mem_bytes))
-                        .font(k.ty.mono)
-                        .color(k.c.text_muted),
-                )
-                .child(
-                    Button::new(tr(lang, "monitor.inspect_btn"))
-                        .variant(if selected {
-                            ButtonVariant::Submit
-                        } else {
-                            ButtonVariant::Outline
-                        })
-                        .control_size(ControlSize::Mini)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::SelectMonitorProcess(Some(pid)));
-                        })
-                        .build(k)
-                        .key(format!("proc-tree-inspect-{pid}")),
-                );
-
-            body = body.child(item_row);
-        }
-        if let Some(pager_el) = pager {
-            body = body.child(pager_el);
-        }
-    }
+        let table_h = (total as f32 * 36.0 + 38.0).clamp(180.0, 460.0);
+        el().w_full()
+            .min_w(0.0)
+            .h(table_h)
+            .min_h(0.0)
+            .radius(k.radius.sm)
+            .border(1.0, k.c.border_weak)
+            .child(table.h_full())
+    };
 
     section_card(
         theme,
-        "monitor-proc-tree-card",
+        "monitor-procs-card",
         tr(lang, "monitor.view_tree"),
-        Some(format!(
-            "{} {}",
-            tr(lang, "gui.monitor.showing_procs"),
-            rows.len()
-        )),
-        Some(theme.chart_palette[0]),
+        Some(process_filter_note(state, lang, total)),
+        None,
         None,
         vec![],
         body,
@@ -363,6 +388,7 @@ pub(super) fn render_processes_mode_bar<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     lang: Language,
+    layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
@@ -371,45 +397,87 @@ pub(super) fn render_processes_mode_bar<S: GuiHost>(
     } else {
         state.process_view_mode
     };
-    let mode_labels = [
-        tr(lang, "monitor.view_flat"),
-        tr(lang, "monitor.view_tree"),
-        tr(lang, "app_group.view_apps"),
-    ];
-    let mode_idx = ProcessViewMode::ALL
-        .iter()
-        .position(|&m| m == effective_mode);
 
-    let filter_labels = [
-        tr(lang, "monitor.filter.all"),
-        tr(lang, "monitor.filter.high_cpu"),
-        tr(lang, "monitor.filter.high_ram"),
-        tr(lang, "monitor.filter.high_energy"),
-        tr(lang, "monitor.filter.networked"),
-    ];
-    let filter_idx = ProcessQuickFilter::ALL
+    let mode_opts: Vec<FilterSegmentOption> = ProcessViewMode::ALL
         .iter()
-        .position(|&f| f == state.process_quick_filter);
+        .map(|&mode| {
+            let (slug, label_key) = match mode {
+                ProcessViewMode::Flat => ("flat", "monitor.view_flat"),
+                ProcessViewMode::Tree => ("tree", "monitor.view_tree"),
+                ProcessViewMode::GroupedApps => ("apps", "app_group.view_apps"),
+            };
+            FilterSegmentOption {
+                key: format!("monitor-proc-mode-{slug}"),
+                label: tr(lang, label_key).to_string(),
+                count: None,
+                dot_color: None,
+                active: effective_mode == mode,
+                action: GuiAction::SetProcessViewMode(mode),
+            }
+        })
+        .collect();
+    let mode_track = filter_segment_track(
+        theme,
+        "monitor-apps-view-toggle",
+        tr(lang, "monitor.processes"),
+        mode_opts,
+        dispatch,
+    );
 
-    let top_row = row()
+    let search_input = el().w(196.0).shrink().min_w(132.0).child(
+        TextInput::new(&state.v13_edits.monitor_port_filter)
+            .placeholder(tr(lang, "monitor.port_filter_hint"))
+            .label(tr(lang, "monitor.port_filter_hint"))
+            .leading_icon(&glyphs::SEARCH)
+            .clear_button()
+            .width(None)
+            .on_edit(|s: &mut S| &mut s.gui_mut().v13_edits.monitor_port_filter)
+            .on_change(move |s: &mut S, tx: &mut Tx| {
+                let q = s.gui().v13_edits.monitor_port_filter.text.clone();
+                dispatch(s, tx, GuiAction::SetMonitorPortFilter(q));
+            })
+            .build(k)
+            .key("monitor-port-filter-input"),
+    );
+
+    let quick_opts: Vec<FilterSegmentOption> = ProcessQuickFilter::ALL
+        .iter()
+        .enumerate()
+        .map(|(idx, &qf)| {
+            let label_key = match qf {
+                ProcessQuickFilter::All => "monitor.filter.all",
+                ProcessQuickFilter::HighCpu => "monitor.filter.high_cpu",
+                ProcessQuickFilter::HighRam => "monitor.filter.high_ram",
+                ProcessQuickFilter::HighEnergy => "monitor.filter.high_energy",
+                ProcessQuickFilter::Networked => "monitor.filter.networked",
+            };
+            FilterSegmentOption {
+                key: format!("monitor-qf-{idx}"),
+                label: tr(lang, label_key).to_string(),
+                count: None,
+                dot_color: None,
+                active: state.process_quick_filter == qf,
+                action: GuiAction::SetProcessQuickFilter(qf),
+            }
+        })
+        .collect();
+
+    let active_filter_count = usize::from(state.process_quick_filter != ProcessQuickFilter::All)
+        + usize::from(
+            effective_mode == ProcessViewMode::GroupedApps && state.monitor_show_bg_services,
+        );
+
+    let pop_body = col()
         .w_full()
         .min_w(0.0)
-        .gap(10.0)
-        .center_y()
-        .flex_wrap()
+        .gap(12.0)
+        .child(filter_popover_section(
+            theme,
+            tr(lang, "gui.filter.title"),
+            filter_popover_chip_grid(theme, "monitor-quick-filter-control", quick_opts, dispatch),
+        ))
         .child(
-            SegmentedControl::new(&mode_labels, mode_idx)
-                .fit()
-                .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
-                    if let Some(&mode) = ProcessViewMode::ALL.get(idx) {
-                        dispatch(s, tx, GuiAction::SetProcessViewMode(mode));
-                    }
-                })
-                .build(k)
-                .key("monitor-apps-view-toggle"),
-        )
-        .child(
-            Switch::new(state.monitor_show_bg_services)
+            Checkbox::new(state.monitor_show_bg_services)
                 .label(tr(lang, "app_group.toggle_bg_services"))
                 .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ToggleMonitorShowBgServices);
@@ -417,67 +485,114 @@ pub(super) fn render_processes_mode_bar<S: GuiHost>(
                 .build(k)
                 .key("monitor-show-bg-services"),
         )
-        .child(
-            el().w(240.0).shrink().min_w(140.0).child(
-                TextInput::new(&state.v13_edits.monitor_port_filter)
-                    .placeholder(tr(lang, "monitor.port_filter_hint"))
-                    .label(tr(lang, "monitor.port_filter_hint"))
-                    .leading_icon(&glyphs::SEARCH)
-                    .clear_button()
-                    .width(None)
-                    .on_edit(|s: &mut S| &mut s.gui_mut().v13_edits.monitor_port_filter)
-                    .on_change(move |s: &mut S, tx: &mut Tx| {
-                        let q = s.gui().v13_edits.monitor_port_filter.text.clone();
-                        dispatch(s, tx, GuiAction::SetMonitorPortFilter(q));
-                    })
-                    .build(k)
-                    .key("monitor-port-filter-input"),
-            ),
-        );
+        .child(filter_popover_footer(
+            theme,
+            lang,
+            state.process_quick_filter != ProcessQuickFilter::All,
+            GuiAction::SetProcessQuickFilter(ProcessQuickFilter::All),
+            dispatch,
+        ));
 
-    let filter_row = row()
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .center_y()
-        .flex_wrap()
-        .child(
-            SegmentedControl::new(&filter_labels, filter_idx)
-                .fit()
-                .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
-                    if let Some(&f) = ProcessQuickFilter::ALL.get(idx) {
-                        dispatch(s, tx, GuiAction::SetProcessQuickFilter(f));
-                    }
-                })
-                .build(k)
-                .key("monitor-quick-filter-control"),
-        )
-        .child(spacer())
-        .child(
-            Button::new(tr(lang, "monitor.inspect_selected_btn"))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .disabled(state.sorted_processes_len() == 0)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    let fallback_pid = s
-                        .gui()
-                        .selected_process_pid
-                        .or_else(|| s.gui().sorted_process_at(0).map(|p| p.pid));
-                    dispatch(s, tx, GuiAction::SelectMonitorProcess(fallback_pid));
-                })
-                .build(k)
-                .key("monitor-inspect-selected-btn"),
-        );
+    let quick_filter_trigger = filter_popover_trigger(
+        theme,
+        "monitor-quick-filter-popover",
+        "monitor-quick-filter-trigger",
+        tr(lang, "gui.filter.button"),
+        tr(lang, "gui.filter.title"),
+        active_filter_count,
+        is_filter_menu_open(state, "monitor-quick-filter-popover"),
+        pop_body,
+        layer,
+        dispatch,
+    );
 
-    let bar = col()
-        .key("monitor-processes-mode-bar")
-        .w_full()
-        .min_w(0.0)
-        .padding(10.0)
-        .gap(8.0)
-        .child(top_row)
-        .child(filter_row);
-    apply_card_surface(bar, theme, k.radius.md)
+    let sort_opts: Vec<SortMenuOption> = ProcessSort::ALL
+        .iter()
+        .enumerate()
+        .map(|(idx, &ps)| SortMenuOption {
+            key: format!("monitor-sort-opt-{idx}"),
+            label: short_sort_label(lang, ps).to_string(),
+            active: state.process_sort == ps,
+            action: GuiAction::SetProcessSort(ps),
+        })
+        .collect();
+    let dir_a11y = tr(
+        lang,
+        if matches!(state.process_sort_dir, SortDirection::Desc) {
+            "gui.filter.sort_direction_desc"
+        } else {
+            "gui.filter.sort_direction_asc"
+        },
+    );
+    let sort_ctrl = sort_menu_control(
+        theme,
+        "monitor-sort-menu",
+        "monitor-sort-control",
+        "monitor-sort-dir-btn",
+        short_sort_label(lang, state.process_sort),
+        matches!(state.process_sort_dir, SortDirection::Desc),
+        dir_a11y,
+        sort_opts,
+        is_filter_menu_open(state, "monitor-sort-menu"),
+        GuiAction::ToggleProcessSortDirection,
+        layer,
+        dispatch,
+    );
+
+    let mut chips = Vec::new();
+    if state.process_quick_filter != ProcessQuickFilter::All {
+        let val_key = match state.process_quick_filter {
+            ProcessQuickFilter::All => "monitor.filter.all",
+            ProcessQuickFilter::HighCpu => "monitor.filter.high_cpu",
+            ProcessQuickFilter::HighRam => "monitor.filter.high_ram",
+            ProcessQuickFilter::HighEnergy => "monitor.filter.high_energy",
+            ProcessQuickFilter::Networked => "monitor.filter.networked",
+        };
+        chips.push(ActiveFilterChip {
+            key: "monitor-chip-quick-filter".to_string(),
+            facet: tr(lang, "gui.filter.button").to_string(),
+            value: tr(lang, val_key).to_string(),
+            dot_color: None,
+            remove_action: GuiAction::SetProcessQuickFilter(ProcessQuickFilter::All),
+        });
+    }
+    if !state.monitor_port_filter.trim().is_empty() {
+        chips.push(ActiveFilterChip {
+            key: "monitor-chip-port-query".to_string(),
+            facet: tr(lang, "gui.filter.title").to_string(),
+            value: state.monitor_port_filter.trim().to_string(),
+            dot_color: None,
+            remove_action: GuiAction::SetMonitorPortFilter(String::new()),
+        });
+    }
+    if effective_mode == ProcessViewMode::GroupedApps && state.monitor_show_bg_services {
+        chips.push(ActiveFilterChip {
+            key: "monitor-chip-bg-services".to_string(),
+            facet: tr(lang, "app_group.view_apps").to_string(),
+            value: tr(lang, "app_group.toggle_bg_services").to_string(),
+            dot_color: None,
+            remove_action: GuiAction::ToggleMonitorShowBgServices,
+        });
+    }
+    let chips_bar = active_filter_chips_bar(
+        theme,
+        "monitor-processes-active-chips",
+        chips,
+        tr(lang, "gui.filter.reset_all"),
+        None,
+        dispatch,
+    );
+
+    FilterToolbar::new(
+        "monitor-processes-filter-toolbar",
+        tr(lang, "monitor.processes"),
+    )
+    .leading(mode_track)
+    .leading(search_input)
+    .trailing(quick_filter_trigger)
+    .trailing(sort_ctrl)
+    .active_chips(chips_bar)
+    .build(theme)
 }
 
 pub(super) fn render_aggregated_apps_section<S: GuiHost>(
@@ -508,7 +623,7 @@ pub(super) fn render_aggregated_apps_section<S: GuiHost>(
         .build(k)
         .key("monitor-app-groups-refresh");
 
-    let mut body = col().w_full().gap(8.0);
+    let mut body = col().w_full().min_w(0.0).gap(6.0);
     if filtered.is_empty() {
         body = body.child(empty_state(
             theme,
@@ -535,6 +650,7 @@ pub(super) fn render_aggregated_apps_section<S: GuiHost>(
                 .app_sleep_states
                 .iter()
                 .any(|st| st.app_id == grp.group_id && st.state == "sleeping");
+            let selected = primary_pid.is_some_and(|p| state.selected_process_pid == Some(p));
             let kind_badge = tr(
                 lang,
                 if grp.is_background_service {
@@ -543,77 +659,93 @@ pub(super) fn render_aggregated_apps_section<S: GuiHost>(
                     "app_group.badge_app"
                 },
             );
-            let mut actions_row = row().gap(6.0).flex_wrap().center_y();
-            let exp_name = display.clone();
-            actions_row = actions_row.child(
-                Button::new(tr(lang, "app_group.action_explain"))
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Mini)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(
-                            s,
-                            tx,
-                            GuiAction::ExplainEntity {
-                                kind: ExplainerKind::Process,
-                                identifier: exp_name.clone(),
-                                detail: None,
-                                use_ai_fallback: false,
-                            },
-                        );
-                    })
-                    .build(k)
-                    .key(format!("app-group-explain-{idx}")),
+
+            let procs_label =
+                tr_plural_fmt(lang, "gui_p.monitor.procs_count", grp.process_count, &[]);
+            let cpu_badge = tr_fmt(
+                lang,
+                "app_group.badge_cpu",
+                &[("pct", &format!("{:.1}", grp.total_cpu_percent))],
             );
+            let ram_badge = tr_fmt(
+                lang,
+                "app_group.badge_ram",
+                &[(
+                    "bytes",
+                    &format_bytes_localized(lang, grp.total_memory_bytes),
+                )],
+            );
+            let net_total = grp.total_net_rx_bytes_per_sec + grp.total_net_tx_bytes_per_sec;
+            let mut stats_line = format!("{procs_label} · {cpu_badge} · {ram_badge}");
+            if net_total > 0 {
+                stats_line.push_str(&format!(
+                    " · {}",
+                    format_rate_localized(lang, net_total as f64)
+                ));
+            }
+            if grp.total_vram_bytes > 0 {
+                stats_line.push_str(&format!(
+                    " · VRAM {}",
+                    format_bytes_localized(lang, grp.total_vram_bytes)
+                ));
+            }
+
+            let mut title_row = row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text(&grp.display_name)
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(neutral_badge(theme, kind_badge));
+            if is_sleeping {
+                title_row = title_row.child(status_pill(
+                    theme,
+                    tr(lang, "sleep.status_sleeping"),
+                    k.c.info.fg,
+                    k.c.info.bg,
+                    k.c.info.border,
+                ));
+            }
+
+            let row_body = col().w_full().min_w(0.0).gap(2.0).child(title_row).child(
+                text(stats_line)
+                    .font(theme.ty_mono_num)
+                    .color(k.c.text_muted)
+                    .truncate()
+                    .w_full(),
+            );
+
+            let mut row_item = InteractiveRow::new(
+                format!("app-group-row-{idx}"),
+                grp.display_name.clone(),
+                row_body,
+            )
+            .selected(selected)
+            .padding(10.0, 8.0);
+
             if let Some(pid) = primary_pid {
-                let lock_name = display.clone();
-                let protected_or_ro = state.backend_read_only
-                    || state
-                        .monitor_process_protected_reason(pid, &display)
-                        .is_some();
-                actions_row = actions_row
-                    .child(
-                        Button::new(tr(lang, "monitor.inspect_btn"))
-                            .variant(ButtonVariant::Ghost)
-                            .control_size(ControlSize::Mini)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                dispatch(s, tx, GuiAction::SelectMonitorProcess(Some(pid)));
-                            })
-                            .build(k)
-                            .key(format!("app-group-inspect-{idx}")),
-                    )
-                    .child(
-                        Button::new(tr(lang, "app_group.action_locks"))
-                            .variant(ButtonVariant::Ghost)
-                            .control_size(ControlSize::Mini)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                dispatch(
-                                    s,
-                                    tx,
-                                    GuiAction::JumpToFileLocksmithWithProcess {
-                                        pid,
-                                        name: lock_name.clone(),
-                                        path: None,
-                                    },
-                                );
-                            })
-                            .build(k)
-                            .key(format!("app-group-locks-{idx}")),
-                    )
-                    .child(
-                        Button::new(tr(lang, "app_group.action_renice"))
-                            .variant(ButtonVariant::Outline)
-                            .control_size(ControlSize::Mini)
-                            .disabled(protected_or_ro)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                dispatch(s, tx, GuiAction::SafeRenicePid { pid, nice: 10 });
-                            })
-                            .build(k)
-                            .key(format!("app-group-renice-{idx}")),
-                    );
+                row_item = row_item.hover_action(
+                    Button::new(tr(lang, "monitor.inspect_btn"))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Mini)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SelectMonitorProcess(Some(pid)));
+                        })
+                        .build(k)
+                        .key(format!("app-group-inspect-{idx}")),
+                );
             }
             if is_sleeping {
                 let wake_id = app_id.clone();
-                actions_row = actions_row.child(
+                row_item = row_item.hover_action(
                     Button::new(tr(lang, "sleep.wake_btn"))
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Mini)
@@ -628,7 +760,7 @@ pub(super) fn render_aggregated_apps_section<S: GuiHost>(
                 let slp_id = app_id.clone();
                 let slp_name = display.clone();
                 let slp_pids = pids.clone();
-                actions_row = actions_row.child(
+                row_item = row_item.hover_action(
                     Button::new(tr(lang, "sleep.sleep_btn"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Mini)
@@ -649,85 +781,17 @@ pub(super) fn render_aggregated_apps_section<S: GuiHost>(
                         .key(format!("app-group-sleep-{idx}")),
                 );
             }
-            if let Some(pid) = primary_pid {
-                let quit_name = display.clone();
-                let protected_or_ro = state.backend_read_only
-                    || state
-                        .monitor_process_protected_reason(pid, &display)
-                        .is_some();
-                actions_row = actions_row.child(
-                    Button::new(tr(lang, "tray.popover.kill_btn"))
-                        .variant(ButtonVariant::Danger)
-                        .control_size(ControlSize::Mini)
-                        .disabled(protected_or_ro)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(
-                                s,
-                                tx,
-                                GuiAction::RequestQuitMonitorProcess {
-                                    pid,
-                                    name: quit_name.clone(),
-                                    force: false,
-                                },
-                            );
-                        })
-                        .build(k)
-                        .key(format!("app-group-kill-{idx}")),
-                );
-            }
 
-            let card = col()
-                .key(format!("app-group-row-{idx}"))
-                .w_full()
-                .padding(8.0)
-                .gap(6.0)
-                .radius(k.radius.xs)
-                .fill(k.c.layer_02)
-                .border(1.0, k.c.border_weak)
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .center_y()
-                        .flex_wrap()
-                        .child(
-                            text(&grp.display_name)
-                                .font(k.ty.ui_medium)
-                                .color(k.c.text_base)
-                                .grow(1.0),
-                        )
-                        .child(neutral_badge(theme, kind_badge))
-                        .child(neutral_badge(
-                            theme,
-                            tr_plural_fmt(
-                                lang,
-                                "gui_p.monitor.procs_count",
-                                grp.process_count,
-                                &[],
-                            ),
-                        ))
-                        .child(neutral_badge(
-                            theme,
-                            tr_fmt(
-                                lang,
-                                "app_group.badge_cpu",
-                                &[("pct", &format!("{:.1}", grp.total_cpu_percent))],
-                            ),
-                        ))
-                        .child(neutral_badge(
-                            theme,
-                            tr_fmt(
-                                lang,
-                                "app_group.badge_ram",
-                                &[(
-                                    "bytes",
-                                    &format_bytes_localized(lang, grp.total_memory_bytes),
-                                )],
-                            ),
-                        )),
+            let built = if let Some(pid) = primary_pid {
+                row_item.build_clickable(
+                    theme,
+                    GuiAction::SelectMonitorProcess(Some(pid)),
+                    dispatch,
                 )
-                .child(actions_row);
-            body = body.child(card);
+            } else {
+                row_item.build(theme)
+            };
+            body = body.child(built);
         }
         if let Some(pager_el) = pager {
             body = body.child(pager_el);
@@ -738,7 +802,7 @@ pub(super) fn render_aggregated_apps_section<S: GuiHost>(
         theme,
         "monitor-app-groups-card",
         tr(lang, "app_group.view_apps"),
-        None,
+        Some(tr_plural_fmt(lang, "gui_p.monitor.procs_count", filtered.len(), &[]).to_string()),
         Some(k.c.info.fg),
         None,
         vec![refresh_btn],

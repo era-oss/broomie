@@ -6773,7 +6773,6 @@ monitor.force_kill_confirm_title	确认强制终止 (SIGKILL)
 monitor.hot_processes_title	前 5 个高负载进程
 monitor.hot_view_all	查看全部进程
 monitor.inspect_btn	检查
-monitor.inspect_selected_btn	检查选中进程
 monitor.inspector_cmdline	命令行
 monitor.inspector_cwd	工作目录
 monitor.inspector_empty_desc	选择一个进程以查看其命令行、可执行路径、打开文件、网络端点及实时 CPU/内存曲线。
@@ -6806,8 +6805,6 @@ monitor.protected_pid_badge	受保护的系统 PID
 monitor.quit_btn	退出 (SIGTERM)
 monitor.quit_confirm_msg	确认向 {name} (PID {pid}) 发送 {signal}？
 monitor.quit_confirm_title	确认结束进程
-monitor.sort_dir_asc	▲ 升序
-monitor.sort_dir_desc	▼ 降序
 monitor.tab.automation_boot	自动化与启动
 monitor.tab.network	网络
 monitor.tab.processes	进程
@@ -6816,8 +6813,46 @@ monitor.throttle.fair	温度状态：尚可
 monitor.throttle.nominal	温度状态：正常
 monitor.throttle.serious	温控降频：严重
 monitor.throttle.unknown	温度状态：未知
-monitor.tree_children_subtree	{count} 子项 · CPU {cpu}% · {ram}
 monitor.view_flat	平铺
 monitor.view_tree	进程树
 monitor.window_hint	时间窗
 key.hw_net	硬件/网络
+ecmp.status_divergent	多路径分流
+ecmp.status_single	单路径
+ecmp.target_placeholder	目标 IP 或主机（如 1.1.1.1）
+locks.col_handle	句柄 / FD
+locks.col_mode	模式
+locks.col_path	匹配路径
+monitor.auto_tab.boot_profiler	启动分析
+monitor.auto_tab.exporters	指标导出
+monitor.auto_tab.locks_sleep	文件锁与休眠
+monitor.auto_tab.triggers_probalance	触发器与 ProBalance
+monitor.col_dest	目标
+monitor.col_driver	驱动
+monitor.col_gtt	共享显存
+monitor.col_len	字节
+monitor.col_proto	协议
+monitor.col_rx	下行
+monitor.col_source	源地址
+monitor.col_time	时间
+monitor.col_tx	上行
+monitor.col_vram	显存
+monitor.export_menu_label	导出
+monitor.gpu_engine_busy	GPU 负载
+monitor.hw_summary.drives	硬盘
+monitor.hw_tab.gpu_npu	GPU 与 NPU
+monitor.hw_tab.power_thermals	功耗与温度
+monitor.hw_tab.storage_smart	存储与 S.M.A.R.T.
+monitor.inspector_paths_section	可执行文件与工作目录
+monitor.inspector_ports_section	监听端口与远程连接
+monitor.net_tab.diagnostics	诊断
+monitor.net_tab.live_ports	实时流量与端口
+monitor.net_tab.security	安全与异常
+monitor.net_tab.time_machine	流量历史
+monitor.no_matches	没有符合当前筛选条件的进程。
+monitor.presets_label	预设
+triggers.action_label	动作
+triggers.close_builder_btn	关闭编辑器
+triggers.comparator_label	比较符
+triggers.metric_label	指标
+triggers.new_rule_btn	+ 新建规则

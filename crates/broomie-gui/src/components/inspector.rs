@@ -103,7 +103,15 @@ pub fn bento_card(
         .child(header_left);
 
     if !actions.is_empty() {
-        header = header.child(row().gap(6.0).center_y().flex_wrap().children(actions));
+        header = header.child(
+            row()
+                .gap(6.0)
+                .center_y()
+                .flex_wrap()
+                .shrink()
+                .min_w(0.0)
+                .children(actions),
+        );
     }
 
     let card = col()
@@ -1329,6 +1337,19 @@ pub fn kv_row(theme: &BroomieTheme, label: &str, value: impl Into<String>, mono:
     let k = &theme.kit;
     let val = value.into();
     let font = if mono { k.ty.mono } else { k.ty.body };
+    let value_text = if mono {
+        text(val.clone())
+            .font(font)
+            .color(k.c.text_base)
+            .wrap_anywhere()
+            .w_full()
+    } else {
+        text(val.clone())
+            .font(font)
+            .color(k.c.text_base)
+            .wrap()
+            .w_full()
+    };
     row()
         .role("group")
         .label(format!("{label}: {val}"))
@@ -1337,14 +1358,145 @@ pub fn kv_row(theme: &BroomieTheme, label: &str, value: impl Into<String>, mono:
         .gap(12.0)
         .items_start()
         .child(
-            el().w(118.0)
-                .child(text(label).font(k.ty.small_medium).color(k.c.text_muted)),
+            el().w(118.0).shrink().min_w(0.0).child(
+                text(label)
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_muted)
+                    .truncate()
+                    .w_full()
+                    .help_when_truncated(label.to_string()),
+            ),
         )
+        .child(el().grow(1.0).shrink().min_w(0.0).child(value_text))
+}
+
+/// Renders a stacked key-value detail pair for narrow inspector panes (`<= 340px`).
+pub fn kv_stacked(theme: &BroomieTheme, label: &str, value: impl Into<String>, mono: bool) -> El {
+    let k = &theme.kit;
+    let val = value.into();
+    let font = if mono { k.ty.mono } else { k.ty.body };
+    let value_text = if mono {
+        text(val.clone())
+            .font(font)
+            .color(k.c.text_base)
+            .wrap_anywhere()
+            .w_full()
+    } else {
+        text(val.clone())
+            .font(font)
+            .color(k.c.text_base)
+            .wrap()
+            .w_full()
+    };
+    col()
+        .role("group")
+        .label(format!("{label}: {val}"))
+        .w_full()
+        .min_w(0.0)
+        .gap(2.0)
         .child(
-            el().grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .child(text(val).font(font).color(k.c.text_base).wrap().w_full()),
+            text(label)
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted)
+                .truncate()
+                .w_full()
+                .help_when_truncated(label.to_string()),
+        )
+        .child(value_text)
+}
+
+/// Renders a non-overlapping labeled progress bar: single-line truncated title on the left and
+/// tabular-mono readout on the right above a bare `rune_kit::Progress` bar.
+pub fn labeled_progress_bar(
+    theme: &BroomieTheme,
+    key: &str,
+    title: impl Into<String>,
+    right_readout: impl Into<String>,
+    frac: Option<f32>,
+    fill_color: Option<Color>,
+) -> El {
+    labeled_progress_bar_styled(
+        theme,
+        key,
+        title,
+        right_readout,
+        frac,
+        fill_color,
+        None,
+        None,
+        6.0,
+    )
+}
+
+/// Styled variant of [`labeled_progress_bar`] allowing explicit track colors and bar height while
+/// assigning `key` directly to the inner `"progressbar"` element.
+#[allow(clippy::too_many_arguments)]
+pub fn labeled_progress_bar_styled(
+    theme: &BroomieTheme,
+    key: &str,
+    title: impl Into<String>,
+    right_readout: impl Into<String>,
+    frac: Option<f32>,
+    fill_color: Option<Color>,
+    track_color: Option<Color>,
+    track_border: Option<Color>,
+    height: f32,
+) -> El {
+    let k = &theme.kit;
+    let title_str = title.into();
+    let readout_str = right_readout.into();
+    let clamped = frac.map(|v| {
+        if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    });
+
+    let mut bar_kit = k.clone();
+    if let Some(fill) = fill_color {
+        bar_kit.c.border_active = fill;
+    }
+    if let Some(track) = track_color {
+        bar_kit.c.surface_base = track;
+    }
+    if let Some(border) = track_border {
+        bar_kit.c.border_weak = border;
+    }
+    bar_kit.metrics.progress = Some(rune_kit::ProgressMetrics {
+        height,
+        border_width: 1.0,
+        fill_radius: 999.0,
+    });
+
+    let mut header = row().w_full().min_w(0.0).gap(8.0).center_y().child(
+        text(title_str.clone())
+            .font(k.ty.small_medium)
+            .color(k.c.text_base)
+            .truncate()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .help_when_truncated(title_str),
+    );
+    if !readout_str.is_empty() {
+        header = header.child(
+            text(readout_str)
+                .font(theme.ty_mono_num)
+                .color(k.c.text_muted),
+        );
+    }
+
+    col()
+        .key(format!("{key}-container"))
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .child(header)
+        .child(
+            rune_kit::Progress::new(clamped)
+                .build(&bar_kit)
+                .key(key.to_string()),
         )
 }
 
@@ -1376,7 +1528,7 @@ pub fn copyable_command_box_localized<S: 'static>(
                 text(command)
                     .font(k.ty.mono)
                     .color(k.c.text_base)
-                    .wrap()
+                    .wrap_anywhere()
                     .w_full(),
             ),
         )

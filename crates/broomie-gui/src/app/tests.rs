@@ -910,6 +910,7 @@ fn v0_3_0_predictive_smart_monitor_and_recovery_gate_ui() {
     state.ui_mode = crate::state::GuiUiMode::Power;
     state.section = GuiSection::Monitor;
     state.monitor_subview = crate::state::MonitorSubView::Hardware;
+    state.hardware_subtab = crate::state::HardwareSubTab::StorageSmart;
     let mut rt = new_headless_runtime(state, (1280.0, 900.0));
     rt.frame(0.0);
     assert!(rt.find("monitor-predictive-smart-card-0").is_some());
@@ -2490,28 +2491,35 @@ fn headless_v0_5_0_space_lens_upgrade_ddrescue_partitions_and_telemetry() {
     });
     rt.update(|s, _tx| {
         s.monitor_subview = crate::state::MonitorSubView::Network;
+        s.network_subtab = crate::state::NetworkSubTab::LiveTrafficPorts;
     });
     rt.frame(0.0);
-    assert!(rt.find("monitor-bandwidth-section").is_some());
+    assert!(rt.find("monitor-process-network").is_some());
     assert!(rt.find("monitor-bandwidth-mode-badge").is_some());
     assert!(rt.find("bw-proc-0").is_some());
 
     rt.update(|s, _tx| {
         s.ui_mode = crate::state::GuiUiMode::Power;
         s.monitor_subview = crate::state::MonitorSubView::Hardware;
+        s.hardware_subtab = crate::state::HardwareSubTab::PowerThermals;
     });
     rt.frame(0.0);
     assert!(rt.find("monitor-sensors-section").is_some());
     assert!(rt.find("monitor-sensors-apple-silicon").is_some());
     assert!(rt.find("monitor-sensors-linux-psi").is_some());
+    rt.update(|s, _tx| {
+        s.hardware_subtab = crate::state::HardwareSubTab::GpuNpu;
+    });
+    rt.frame(0.0);
     assert!(rt.find("gpu-device-0").is_some());
     assert!(rt.find("gpu-proc-0").is_some());
 
     rt.update(|s, _tx| {
         s.monitor_subview = crate::state::MonitorSubView::Automation;
+        s.automation_subtab = crate::state::AutomationSubTab::BootProfiler;
     });
     rt.frame(0.0);
-    assert!(rt.find("monitor-boot-section").is_some());
+    assert!(rt.find("monitor-boot-profile-card").is_some());
     assert!(rt.find("monitor-boot-total-badge").is_some());
     assert!(rt.find("boot-gantt-bar-0").is_some());
     assert!(rt.find("boot-slowest-svc-0").is_some());

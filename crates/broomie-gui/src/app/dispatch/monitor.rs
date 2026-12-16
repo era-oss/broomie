@@ -157,6 +157,7 @@ pub(in crate::app) fn apply_v13_sync_action(gui: &mut GuiState, action: &GuiActi
                 tr(lang, crate::state::MonitorSubView::Automation.i18n_key()),
             );
             gui.monitor_subview = crate::state::MonitorSubView::Automation;
+            gui.automation_subtab = crate::state::AutomationSubTab::LocksSleep;
             gui.file_lock_inspect_path = path
                 .as_deref()
                 .map(str::trim)
@@ -178,6 +179,10 @@ pub(in crate::app) fn apply_v13_sync_action(gui: &mut GuiState, action: &GuiActi
         }
         GuiAction::SetMonitorPortFilter(q) => {
             gui.monitor_port_filter = q.clone();
+            #[cfg(feature = "rune-ui")]
+            if q.is_empty() && !gui.v13_edits.monitor_port_filter.text.is_empty() {
+                gui.v13_edits.monitor_port_filter.clear();
+            }
             gui.rebuild_process_cache();
         }
         GuiAction::SetFileLockInspectPath(p) => {

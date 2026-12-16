@@ -178,8 +178,10 @@ pub use formatting::{
     friendly_orphan_title_localized, now_epoch_ms, orphan_location_root, theme_i18n_key,
 };
 pub use palette::{
-    DiskUiLocalState, GUI_LIST_PAGE_SIZE, GuiListKind, GuiSection, GuiSidebarGroup, GuiUiEphemeral,
-    GuiUiMode, MonitorChartKind, MonitorSubView, RmaExportFormat, SectionCacheMeta, SettingsTab,
+    AutomationSubTab, DiskUiLocalState, GUI_LIST_PAGE_SIZE, GuiListKind, GuiSection,
+    GuiSidebarGroup, GuiUiEphemeral, GuiUiMode, HardwareSubTab, MonitorChartKind,
+    MonitorInspectorOpenSections, MonitorInspectorSection, MonitorSubView, NetworkSubTab,
+    ProcessSparklineMetric, RmaExportFormat, SectionCacheMeta, SettingsTab,
     TreemapContextMenuState, TriggerRuleDraft,
 };
 #[cfg(feature = "rune-ui")]
@@ -700,6 +702,11 @@ pub struct GuiState {
     pub trigger_alerts: Vec<TriggerAlertEvent>,
     pub trigger_draft: Box<TriggerRuleDraft>,
     pub triggers_modal_open: bool,
+    pub hardware_subtab: HardwareSubTab,
+    pub network_subtab: NetworkSubTab,
+    pub automation_subtab: AutomationSubTab,
+    pub process_sparkline_metric: ProcessSparklineMetric,
+    pub monitor_inspector_sections: MonitorInspectorOpenSections,
     pub app_sleep_states: Vec<AppSleepStateRecord>,
     pub probalance_last_report: Option<Box<ProBalancePassReport>>,
     pub network_timeline: Option<Box<NetworkTimelineReport>>,
@@ -1313,6 +1320,11 @@ impl GuiState {
             trigger_alerts: Vec::new(),
             trigger_draft: Box::default(),
             triggers_modal_open: false,
+            hardware_subtab: HardwareSubTab::default(),
+            network_subtab: NetworkSubTab::default(),
+            automation_subtab: AutomationSubTab::default(),
+            process_sparkline_metric: ProcessSparklineMetric::default(),
+            monitor_inspector_sections: MonitorInspectorOpenSections::default(),
             app_sleep_states: Vec::new(),
             probalance_last_report: None,
             network_timeline: None,

@@ -6772,7 +6772,6 @@ monitor.force_kill_confirm_title	強制終了の確認 (SIGKILL)
 monitor.hot_processes_title	上位5件の負荷プロセス
 monitor.hot_view_all	全プロセスを表示
 monitor.inspect_btn	詳細
-monitor.inspect_selected_btn	選択項目を調査
 monitor.inspector_cmdline	コマンドライン
 monitor.inspector_cwd	作業ディレクトリ
 monitor.inspector_empty_desc	プロセスを選択すると、コマンドライン、実行ファイル、開いているファイル、通信先、ライブCPU/RAM履歴を表示します。
@@ -6805,8 +6804,6 @@ monitor.protected_pid_badge	保護されたシステム PID
 monitor.quit_btn	終了 (SIGTERM)
 monitor.quit_confirm_msg	{name} (PID {pid}) に {signal} を送信しますか？
 monitor.quit_confirm_title	プロセス終了の確認
-monitor.sort_dir_asc	▲ 昇順
-monitor.sort_dir_desc	▼ 降順
 monitor.tab.automation_boot	自動化と起動
 monitor.tab.network	ネットワーク
 monitor.tab.processes	プロセス
@@ -6815,8 +6812,46 @@ monitor.throttle.fair	温度状態: やや高め
 monitor.throttle.nominal	温度状態: 正常
 monitor.throttle.serious	サーマルスロットリング: 発生
 monitor.throttle.unknown	温度状態: 不明
-monitor.tree_children_subtree	{count} 子 · CPU {cpu}% · {ram}
 monitor.view_flat	フラット
 monitor.view_tree	プロセスツリー
 monitor.window_hint	表示範囲
 key.hw_net	HW/通信
+ecmp.status_divergent	分岐経路
+ecmp.status_single	単一経路
+ecmp.target_placeholder	宛先 IP またはホスト (例: 1.1.1.1)
+locks.col_handle	ハンドル / FD
+locks.col_mode	モード
+locks.col_path	一致パス
+monitor.auto_tab.boot_profiler	起動プロファイラ
+monitor.auto_tab.exporters	エクスポータ
+monitor.auto_tab.locks_sleep	ロックとアプリ休止
+monitor.auto_tab.triggers_probalance	トリガーと ProBalance
+monitor.col_dest	宛先
+monitor.col_driver	ドライバ
+monitor.col_gtt	共有
+monitor.col_len	バイト
+monitor.col_proto	プロトコル
+monitor.col_rx	受信
+monitor.col_source	送信元
+monitor.col_time	時刻
+monitor.col_tx	送信
+monitor.col_vram	VRAM
+monitor.export_menu_label	エクスポート
+monitor.gpu_engine_busy	エンジン負荷
+monitor.hw_summary.drives	ドライブ
+monitor.hw_tab.gpu_npu	GPU / NPU
+monitor.hw_tab.power_thermals	電力・温度
+monitor.hw_tab.storage_smart	ストレージ & S.M.A.R.T.
+monitor.inspector_paths_section	実行ファイルと作業フォルダ
+monitor.inspector_ports_section	待受ポートとリモート
+monitor.net_tab.diagnostics	診断
+monitor.net_tab.live_ports	通信とポート
+monitor.net_tab.security	セキュリティと異常
+monitor.net_tab.time_machine	タイムマシン
+monitor.no_matches	フィルターに一致するプロセスがありません。
+monitor.presets_label	プリセット
+triggers.action_label	アクション
+triggers.close_builder_btn	作成を閉じる
+triggers.comparator_label	比較演算子
+triggers.metric_label	メトリクス
+triggers.new_rule_btn	+ 新規ルール

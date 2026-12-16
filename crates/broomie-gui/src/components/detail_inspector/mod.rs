@@ -90,10 +90,19 @@ pub fn render_inspector<S: GuiHost>(
         .child(
             row()
                 .w_full()
+                .min_w(0.0)
                 .h(48.0)
                 .px(16.0)
+                .gap(8.0)
                 .center_y()
-                .child(text(title).font(theme.ty_section).color(k.c.text_base))
+                .child(
+                    text(title)
+                        .font(theme.ty_section)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
                 .child(spacer())
                 .child(
                     Button::new("")

@@ -6773,7 +6773,6 @@ monitor.force_kill_confirm_title	Confirmer l'arrêt forcé (SIGKILL)
 monitor.hot_processes_title	Top 5 processus actifs
 monitor.hot_view_all	Voir tous les processus
 monitor.inspect_btn	Inspecter
-monitor.inspect_selected_btn	Inspecter la sélection
 monitor.inspector_cmdline	Ligne de commande
 monitor.inspector_cwd	Répertoire courant
 monitor.inspector_empty_desc	Sélectionnez un processus pour afficher sa commande, son exécutable, ses fichiers ouverts, ses connexions et son historique CPU/RAM.
@@ -6806,8 +6805,6 @@ monitor.protected_pid_badge	PID système protégé
 monitor.quit_btn	Quitter (SIGTERM)
 monitor.quit_confirm_msg	Envoyer {signal} à {name} (PID {pid}) ?
 monitor.quit_confirm_title	Confirmer la fermeture du processus
-monitor.sort_dir_asc	▲ Croiss.
-monitor.sort_dir_desc	▼ Décroiss.
 monitor.tab.automation_boot	Automatisation & Démarrage
 monitor.tab.network	Réseau
 monitor.tab.processes	Processus
@@ -6816,8 +6813,46 @@ monitor.throttle.fair	Thermie : Modérée
 monitor.throttle.nominal	Thermie : Nominale
 monitor.throttle.serious	Limitation thermique : Sérieuse
 monitor.throttle.unknown	Thermie : Inconnue
-monitor.tree_children_subtree	{count} enf. · CPU {cpu}% · {ram}
 monitor.view_flat	À plat
 monitor.view_tree	Arbre des processus
 monitor.window_hint	Fenêtre
 key.hw_net	Mat/Réseau
+ecmp.status_divergent	Divergent
+ecmp.status_single	Chemin unique
+ecmp.target_placeholder	IP ou hôte cible (ex. 1.1.1.1)
+locks.col_handle	Descripteur / FD
+locks.col_mode	Mode
+locks.col_path	Chemin associé
+monitor.auto_tab.boot_profiler	Profil de démarrage
+monitor.auto_tab.exporters	Exportateurs
+monitor.auto_tab.locks_sleep	Verrous & Veille
+monitor.auto_tab.triggers_probalance	Déclencheurs & ProBalance
+monitor.col_dest	Destination
+monitor.col_driver	Pilote
+monitor.col_gtt	Partagée
+monitor.col_len	Octets
+monitor.col_proto	Proto
+monitor.col_rx	Réception
+monitor.col_source	Source
+monitor.col_time	Heure
+monitor.col_tx	Émission
+monitor.col_vram	VRAM
+monitor.export_menu_label	Exporter
+monitor.gpu_engine_busy	Charge GPU
+monitor.hw_summary.drives	Disques
+monitor.hw_tab.gpu_npu	GPU & NPU
+monitor.hw_tab.power_thermals	Énergie & Thermique
+monitor.hw_tab.storage_smart	Stockage & S.M.A.R.T.
+monitor.inspector_paths_section	Exécutable & Répertoire
+monitor.inspector_ports_section	Ports d'écoute & Distants
+monitor.net_tab.diagnostics	Diagnostics
+monitor.net_tab.live_ports	Trafic & Ports en direct
+monitor.net_tab.security	Sécurité & Anomalies
+monitor.net_tab.time_machine	Historique réseau
+monitor.no_matches	Aucun processus ne correspond au filtre.
+monitor.presets_label	Préréglages
+triggers.action_label	Action
+triggers.close_builder_btn	Fermer l'éditeur
+triggers.comparator_label	Comparateur
+triggers.metric_label	Métrique
+triggers.new_rule_btn	+ Nouvelle règle

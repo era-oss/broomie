@@ -1,117 +1,123 @@
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use broomie_core::monitor::{AlertSeverity, BandwidthCaptureMode, NetworkAnomalyKind};
+use broomie_i18n::{tr, tr_fmt, tr_plural_fmt};
+use rune::{Align, El, Tx, col, el, row, text};
+use rune_kit::{Button, ButtonVariant, Cell, ControlSize, Switch, Table, TableColumn, TableStyle};
+
 use super::*;
+use crate::components::charts::BroomieBarChart;
+use crate::components::filter_bar::{FilterSegmentOption, filter_segment_track};
+use crate::components::inspector::{
+    MetricTile, MetricTileSize, bento_card, callout_banner, empty_state, kv_row, neutral_badge,
+    section_card, status_pill,
+};
+use crate::state::{FilePickTarget, NetworkSubTab};
 
-pub(super) fn render_network_processes(
+pub(super) fn render_network_subview<S: GuiHost>(
+    host: &S,
+    state: &GuiState,
     theme: &BroomieTheme,
     lang: Language,
-    procs: &[ProcessSocketSummary],
-) -> El {
-    let k = &theme.kit;
-    let mut net_col = col().w_full().gap(6.0);
-    if procs.is_empty() {
-        net_col = net_col.child(
-            text(tr(lang, "monitor.net_procs_empty"))
-                .font(k.ty.small)
-                .color(k.c.text_muted),
-        );
-    } else {
-        for (i, np) in procs.iter().enumerate() {
-            let ports_str = if np.local_ports.is_empty() {
-                "—".to_string()
-            } else {
-                np.local_ports
-                    .iter()
-                    .take(6)
-                    .map(|p| p.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
-            let remotes_str = if np.remote_endpoints.is_empty() {
-                "—".to_string()
-            } else if np.remote_endpoints.len() > 3 {
-                format!(
-                    "{} (+{})",
-                    np.remote_endpoints[..3].join(", "),
-                    np.remote_endpoints.len() - 3
-                )
-            } else {
-                np.remote_endpoints.join(", ")
-            };
-
-            net_col = net_col.child(
-                col()
-                    .key(format!("net-proc-{i}"))
-                    .role("group")
-                    .label(format!(
-                        "{} (PID {}) — TCP {} est / {} listen • UDP {}",
-                        np.process_name, np.pid, np.tcp_established, np.tcp_listen, np.udp_sockets
-                    ))
-                    .w_full()
-                    .padding(8.0)
-                    .gap(4.0)
-                    .radius(k.radius.xs)
-                    .fill(k.c.layer_02)
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(8.0)
-                            .center_y()
-                            .flex_wrap()
-                            .child(
-                                text(format!("PID {}", np.pid))
-                                    .font(k.ty.mono)
-                                    .color(k.c.text_muted),
-                            )
-                            .child(
-                                text(&np.process_name)
-                                    .font(k.ty.ui_medium)
-                                    .color(k.c.text_base),
-                            )
-                            .child(spacer())
-                            .child(
-                                text(format!(
-                                    "TCP {} {} / {} {}  •  UDP {}",
-                                    np.tcp_established,
-                                    tr(lang, "monitor.est_short"),
-                                    np.tcp_listen,
-                                    tr(lang, "monitor.listen_short"),
-                                    np.udp_sockets
-                                ))
-                                .font(k.ty.small)
-                                .color(k.c.text_accent),
-                            ),
-                    )
-                    .child(
-                        text(format!(
-                            "{}: ports [{ports_str}]  •  remote [{remotes_str}]",
-                            tr(lang, "gui.monitor.col_ports")
-                        ))
-                        .font(k.ty.mono)
-                        .color(k.c.text_muted)
-                        .truncate(),
-                    ),
-            );
-        }
-    }
-
-    section_card(
-        theme,
-        "monitor-process-network",
-        tr(lang, "monitor.net_procs_title"),
-        None,
-        None,
-        None,
-        vec![],
-        net_col,
-    )
-}
-
-pub(super) fn render_bandwidth_section<S: GuiHost>(
-    theme: &BroomieTheme,
-    lang: Language,
-    snap: Option<&ProcessBandwidthSnapshot>,
+    reduced_motion: bool,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
+    let visible_tabs = NetworkSubTab::visible_list(state.ui_mode);
+    let active_tab = if visible_tabs.contains(&state.network_subtab) {
+        state.network_subtab
+    } else {
+        NetworkSubTab::LiveTrafficPorts
+    };
+
+    let mut root = col()
+        .key("monitor-network-root")
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0);
+    if visible_tabs.len() > 1 {
+        let tab_opts: Vec<FilterSegmentOption> = visible_tabs
+            .into_iter()
+            .map(|tab| FilterSegmentOption {
+                key: format!("monitor-net-tab-{}", tab.key_slug()),
+                label: tr(lang, tab.i18n_key()).to_string(),
+                count: None,
+                dot_color: None,
+                active: active_tab == tab,
+                action: GuiAction::SetNetworkSubTab(tab),
+            })
+            .collect();
+        root = root.child(filter_segment_track(
+            theme,
+            "monitor-net-subtab-track",
+            tr(lang, "monitor.tab.network"),
+            tab_opts,
+            dispatch,
+        ));
+    }
+
+    match active_tab {
+        NetworkSubTab::LiveTrafficPorts => {
+            if state.resources.is_none()
+                && state.process_bandwidth.is_none()
+                && state.process_network.is_empty()
+                && (state.busy || state.active_slot_count > 0)
+            {
+                root = root.child(skeleton_table_rows(
+                    theme,
+                    lang,
+                    "monitor-net-skeleton",
+                    4,
+                    reduced_motion,
+                ));
+            } else {
+                root = root.child(render_live_traffic_ports(
+                    host, state, theme, lang, dispatch,
+                ));
+            }
+        }
+        NetworkSubTab::TimeMachine => {
+            root = root.child(render_network_time_machine_section(
+                state, theme, lang, dispatch,
+            ));
+        }
+        NetworkSubTab::SecurityAnomalies => {
+            root = root.child(render_network_anomalies_section(
+                state, theme, lang, dispatch,
+            ));
+        }
+        NetworkSubTab::Diagnostics => {
+            root = root
+                .child(render_pcap_section(host, state, theme, lang, dispatch))
+                .child(render_ecmp_traceroute_section(state, theme, lang, dispatch));
+        }
+    }
+
+    let _ = k;
+    root
+}
+
+struct MergedNetRow {
+    pid: Option<u32>,
+    name: String,
+    rx_bps: Option<u64>,
+    tx_bps: Option<u64>,
+    sockets_label: String,
+    remote_hint: Option<String>,
+}
+
+fn render_live_traffic_ports<S: GuiHost>(
+    host: &S,
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let bw = state.process_bandwidth.as_ref();
+
     let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
@@ -121,181 +127,293 @@ pub(super) fn render_bandwidth_section<S: GuiHost>(
         .build(k)
         .key("monitor-bandwidth-refresh-btn");
 
-    let mut body = col().w_full().gap(8.0);
-    if let Some(bw) = snap {
-        let (mode_label, mode_role) = match bw.capture_mode {
-            BandwidthCaptureMode::KernelZeroDriver => {
-                (tr(lang, "telemetry.bandwidth.zero_driver"), k.c.success)
-            }
-            BandwidthCaptureMode::LinuxPacketCapNetRaw => {
-                (tr(lang, "telemetry.bandwidth.cap_net_raw"), k.c.info)
-            }
-            BandwidthCaptureMode::Unavailable => {
-                (tr(lang, "gui_m.monitor.bw_unavailable"), k.c.warning)
-            }
-        };
+    let (mode_lbl, mode_tone) = match bw.map(|b| b.capture_mode) {
+        Some(BandwidthCaptureMode::KernelZeroDriver) => {
+            (tr(lang, "telemetry.bandwidth.zero_driver"), k.c.success)
+        }
+        Some(BandwidthCaptureMode::LinuxPacketCapNetRaw) => {
+            (tr(lang, "telemetry.bandwidth.cap_net_raw"), k.c.info)
+        }
+        _ => (tr(lang, "gui_m.monitor.bw_unavailable"), k.c.warning),
+    };
+    let mode_badge = status_pill(
+        theme,
+        mode_lbl,
+        mode_tone.fg,
+        mode_tone.bg,
+        mode_tone.border,
+    )
+    .key("monitor-bandwidth-mode-badge");
 
-        body = body.child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .flex_wrap()
-                .center_y()
-                .child(
-                    status_pill(
-                        theme,
-                        mode_label,
-                        mode_role.fg,
-                        mode_role.bg,
-                        mode_role.border,
+    let rx_total = bw
+        .map(|b| format_rate_localized(lang, b.total_rx_bytes_per_sec as f64))
+        .unwrap_or_else(|| "—".to_string());
+    let tx_total = bw
+        .map(|b| format_rate_localized(lang, b.total_tx_bytes_per_sec as f64))
+        .unwrap_or_else(|| "—".to_string());
+
+    // Merge bandwidth entries + socket summaries cleanly by PID/name.
+    let mut by_key: BTreeMap<(u32, String), MergedNetRow> = BTreeMap::new();
+    if let Some(snap) = bw {
+        for entry in &snap.processes {
+            let key = (entry.pid, entry.process_name.clone());
+            by_key.insert(
+                key,
+                MergedNetRow {
+                    pid: Some(entry.pid),
+                    name: entry.process_name.clone(),
+                    rx_bps: Some(entry.rx_bytes_per_sec),
+                    tx_bps: Some(entry.tx_bytes_per_sec),
+                    sockets_label: tr_plural_fmt(
+                        lang,
+                        "gui_p.monitor.sockets",
+                        entry.active_sockets,
+                        &[],
                     )
-                    .key("monitor-bandwidth-mode-badge"),
-                )
-                .child(neutral_badge(
-                    theme,
-                    tr_fmt(
-                        lang,
-                        "gui_m.monitor.total_rx",
-                        &[(
-                            "rate",
-                            &format_rate_localized(lang, bw.total_rx_bytes_per_sec as f64),
-                        )],
-                    ),
-                ))
-                .child(neutral_badge(
-                    theme,
-                    tr_fmt(
-                        lang,
-                        "gui_m.monitor.total_tx",
-                        &[(
-                            "rate",
-                            &format_rate_localized(lang, bw.total_tx_bytes_per_sec as f64),
-                        )],
-                    ),
-                )),
+                    .to_string(),
+                    remote_hint: entry.top_hosts.first().map(|h| match h.remote_port {
+                        Some(p) => format!("{}:{p}", h.remote_host),
+                        None => h.remote_host.clone(),
+                    }),
+                },
+            );
+        }
+    }
+    for np in &state.process_network {
+        let sock_summary = format!(
+            "TCP {} {} · {} {} · {} UDP",
+            np.tcp_established,
+            tr(lang, "monitor.est_short"),
+            np.tcp_listen,
+            tr(lang, "monitor.listen_short"),
+            np.udp_sockets
+        );
+        let key = (np.pid, np.process_name.clone());
+        let remote = np
+            .remote_endpoints
+            .first()
+            .cloned()
+            .or_else(|| np.local_ports.first().map(|p| format!(":{p}")));
+        by_key
+            .entry(key)
+            .and_modify(|existing| {
+                existing.sockets_label = sock_summary.clone();
+                if existing.remote_hint.is_none() {
+                    existing.remote_hint = remote.clone();
+                }
+            })
+            .or_insert(MergedNetRow {
+                pid: Some(np.pid),
+                name: np.process_name.clone(),
+                rx_bps: None,
+                tx_bps: None,
+                sockets_label: sock_summary,
+                remote_hint: remote,
+            });
+    }
+
+    let mut rows: Vec<MergedNetRow> = by_key.into_values().collect();
+    rows.sort_by(|a, b| {
+        let a_bw = a.rx_bps.unwrap_or(0) + a.tx_bps.unwrap_or(0);
+        let b_bw = b.rx_bps.unwrap_or(0) + b.tx_bps.unwrap_or(0);
+        b_bw.cmp(&a_bw).then_with(|| a.name.cmp(&b.name))
+    });
+
+    let summary_strip = el()
+        .w_full()
+        .min_w(0.0)
+        .auto_fit_columns(160.0)
+        .gap(10.0)
+        .child(
+            MetricTile::new(
+                "monitor-net-kpi-rx",
+                tr(lang, "monitor.col_rx"),
+                rx_total.clone(),
+            )
+            .detail(tr_fmt(
+                lang,
+                "gui_m.monitor.total_rx",
+                &[("rate", &rx_total)],
+            ))
+            .accent(theme.chart_palette[0])
+            .size(MetricTileSize::Compact)
+            .build(theme),
+        )
+        .child(
+            MetricTile::new(
+                "monitor-net-kpi-tx",
+                tr(lang, "monitor.col_tx"),
+                tx_total.clone(),
+            )
+            .detail(tr_fmt(
+                lang,
+                "gui_m.monitor.total_tx",
+                &[("rate", &tx_total)],
+            ))
+            .accent(theme.chart_palette[1])
+            .size(MetricTileSize::Compact)
+            .build(theme),
+        )
+        .child(
+            MetricTile::new(
+                "monitor-net-kpi-procs",
+                tr(lang, "monitor.net_procs_title"),
+                rows.len().to_string(),
+            )
+            .detail(mode_lbl)
+            .size(MetricTileSize::Compact)
+            .build(theme),
         );
 
-        if let Some(note) = &bw.fallback_note {
-            body = body.child(text(note).font(k.ty.small).color(k.c.text_muted).wrap());
-        }
+    let mut body = col().w_full().min_w(0.0).gap(10.0).child(summary_strip);
 
-        if bw.processes.is_empty() {
-            body = body.child(
-                text(tr(lang, "telemetry.bandwidth.empty"))
-                    .font(k.ty.small)
-                    .color(k.c.text_muted),
-            );
-        } else {
-            for (i, proc_bw) in bw.processes.iter().take(15).enumerate() {
-                let hosts = if proc_bw.top_hosts.is_empty() {
-                    "—".to_string()
-                } else {
-                    proc_bw
-                        .top_hosts
-                        .iter()
-                        .take(3)
-                        .map(|h| match h.remote_port {
-                            Some(port) => format!("{}:{port}", h.remote_host),
-                            None => h.remote_host.clone(),
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                };
-                body = body.child(
-                    row()
-                        .key(format!("bw-proc-{i}"))
-                        .role("group")
-                        .label(format!(
-                            "{} (PID {}) RX {} TX {}",
-                            proc_bw.process_name,
-                            proc_bw.pid,
-                            format_rate_localized(lang, proc_bw.rx_bytes_per_sec as f64),
-                            format_rate_localized(lang, proc_bw.tx_bytes_per_sec as f64)
-                        ))
-                        .w_full()
-                        .padding(8.0)
-                        .gap(8.0)
-                        .center_y()
-                        .flex_wrap()
-                        .radius(k.radius.xs)
-                        .fill(k.c.layer_02)
-                        .child(
-                            text(format!("PID {}", proc_bw.pid))
-                                .font(k.ty.mono)
-                                .color(k.c.text_muted),
-                        )
-                        .child(
-                            text(&proc_bw.process_name)
-                                .font(k.ty.ui_medium)
-                                .color(k.c.text_base),
-                        )
-                        .child(neutral_badge(
-                            theme,
-                            tr_plural_fmt(
-                                lang,
-                                "gui_p.monitor.sockets",
-                                proc_bw.active_sockets,
-                                &[],
-                            ),
-                        ))
-                        .child(
-                            text(hosts)
-                                .font(k.ty.mono)
-                                .color(k.c.text_muted)
-                                .grow(1.0)
-                                .truncate(),
-                        )
-                        .child(
-                            text(format!(
-                                "RX {} • TX {}",
-                                format_rate_localized(lang, proc_bw.rx_bytes_per_sec as f64),
-                                format_rate_localized(lang, proc_bw.tx_bytes_per_sec as f64)
-                            ))
-                            .font(k.ty.mono)
-                            .color(k.c.text_accent),
-                        ),
-                );
-            }
-        }
+    if let Some(snap) = bw
+        && let Some(note) = &snap.fallback_note
+    {
+        body = body.child(text(note).font(k.ty.small).color(k.c.text_muted).wrap());
+    }
 
-        if !bw.top_remote_hosts.is_empty() {
-            let host_summary: Vec<String> = bw
-                .top_remote_hosts
-                .iter()
-                .take(5)
-                .map(|h| {
-                    format!(
-                        "{} (RX {}, TX {})",
-                        h.remote_host,
-                        format_rate_localized(lang, h.rx_bytes_per_sec as f64),
-                        format_rate_localized(lang, h.tx_bytes_per_sec as f64)
-                    )
-                })
-                .collect();
-            body = body.child(kv_row(
-                theme,
-                tr(lang, "monitor.top_remote_hosts"),
-                host_summary.join(" • "),
-                true,
-            ));
-        }
-    } else {
+    if rows.is_empty() {
         body = body.child(empty_state(
             theme,
-            "monitor-bandwidth-empty",
-            tr(lang, "telemetry.bandwidth.title"),
-            tr(lang, "telemetry.bandwidth.empty"),
+            "monitor-net-empty",
+            tr(lang, "monitor.net_procs_title"),
+            tr(lang, "monitor.net_procs_empty"),
         ));
+    } else {
+        let rows_rc = Rc::new(rows);
+        let len_r = Rc::clone(&rows_rc);
+        let id_r = Rc::clone(&rows_rc);
+        let cell_r = Rc::clone(&rows_rc);
+        let theme_cell = theme.clone();
+
+        let table = Table::new(
+            |s: &S| &s.gui().widgets.network_procs_table,
+            |s: &mut S| &mut s.gui_mut().widgets.network_procs_table,
+            move |_| len_r.len(),
+            move |_, i| {
+                id_r.get(i)
+                    .and_then(|r| r.pid.map(|p| Cow::Owned(p.to_string())))
+                    .unwrap_or(Cow::Borrowed(""))
+            },
+        )
+        .column(
+            TableColumn::new("process", tr(lang, "monitor.col_process"))
+                .flex(1.8)
+                .min(120.0),
+        )
+        .column(
+            TableColumn::new("pid", tr(lang, "gui.monitor.col_pid"))
+                .width(58.0)
+                .min(50.0)
+                .align(Align::End),
+        )
+        .column(
+            TableColumn::new("rx", tr(lang, "monitor.col_rx"))
+                .width(76.0)
+                .min(64.0)
+                .align(Align::End),
+        )
+        .column(
+            TableColumn::new("tx", tr(lang, "monitor.col_tx"))
+                .width(76.0)
+                .min(64.0)
+                .align(Align::End),
+        )
+        .column(
+            TableColumn::new("sockets", tr(lang, "gui.monitor.col_ports"))
+                .flex(1.8)
+                .min(140.0),
+        )
+        .style(TableStyle {
+            row_height: 36.0,
+            ..TableStyle::from_kit(k)
+        })
+        .scroll_wide(true)
+        .scroll_bar(true)
+        .cell(move |s: &S, i, col_id| {
+            let lang = s.gui().active_lang();
+            let Some(item) = cell_r.get(i) else {
+                return Cell::text("");
+            };
+            match col_id {
+                "process" => Cell::el(
+                    row()
+                        .key(format!("bw-proc-{i}"))
+                        .w_full()
+                        .min_w(0.0)
+                        .center_y()
+                        .child(
+                            text(&item.name)
+                                .key(format!("net-proc-{i}"))
+                                .font(theme_cell.kit.ty.small_medium)
+                                .color(theme_cell.kit.c.text_base)
+                                .truncate()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0),
+                        ),
+                ),
+                "pid" => Cell::text(
+                    item.pid
+                        .map(|p| p.to_string())
+                        .unwrap_or_else(|| "—".to_string()),
+                )
+                .muted()
+                .mono(),
+                "rx" => Cell::text(
+                    item.rx_bps
+                        .map(|v| format_rate_localized(lang, v as f64))
+                        .unwrap_or_else(|| "—".to_string()),
+                )
+                .mono(),
+                "tx" => Cell::text(
+                    item.tx_bps
+                        .map(|v| format_rate_localized(lang, v as f64))
+                        .unwrap_or_else(|| "—".to_string()),
+                )
+                .mono(),
+                _ => {
+                    let mut sock_txt = item.sockets_label.clone();
+                    if let Some(ref rem) = item.remote_hint {
+                        sock_txt.push_str(&format!(" · {rem}"));
+                    }
+                    Cell::el(
+                        text(sock_txt)
+                            .font(theme_cell.ty_mono_num)
+                            .color(theme_cell.kit.c.text_muted)
+                            .truncate()
+                            .w_full(),
+                    )
+                }
+            }
+        })
+        .on_select(move |s: &mut S, row_id: &str, tx: &mut Tx| {
+            if let Ok(pid) = row_id.parse::<u32>() {
+                dispatch(s, tx, GuiAction::SelectMonitorProcess(Some(pid)));
+            }
+        })
+        .build(host, k);
+
+        let table_h = (rows_rc.len() as f32 * 36.0 + 38.0).clamp(180.0, 440.0);
+        body = body.child(
+            el().w_full()
+                .min_w(0.0)
+                .h(table_h)
+                .radius(k.radius.sm)
+                .border(1.0, k.c.border_weak)
+                .child(table.h_full()),
+        );
     }
 
     section_card(
         theme,
-        "monitor-bandwidth-section",
-        tr(lang, "telemetry.bandwidth.title"),
+        "monitor-process-network",
+        tr(lang, "monitor.net_procs_title"),
+        Some(tr(lang, "telemetry.bandwidth.title").to_string()),
+        Some(theme.chart_palette[0]),
         None,
-        Some(k.c.info.fg),
-        None,
-        vec![refresh_btn],
+        vec![mode_badge, refresh_btn],
         body,
     )
 }
@@ -314,7 +432,6 @@ pub(super) fn render_network_anomalies_section<S: GuiHost>(
         })
         .build(k)
         .key("net-silent-mode-switch");
-
     let scan_btn = Button::new(tr(lang, "anomalies.scan_btn"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
@@ -324,7 +441,7 @@ pub(super) fn render_network_anomalies_section<S: GuiHost>(
         .build(k)
         .key("net-anomalies-scan-btn");
 
-    let mut body = col().w_full().gap(8.0).child(
+    let mut body = col().w_full().min_w(0.0).gap(8.0).child(
         text(tr(lang, "anomalies.silent_mode_desc"))
             .font(k.ty.small)
             .color(k.c.text_muted)
@@ -332,25 +449,27 @@ pub(super) fn render_network_anomalies_section<S: GuiHost>(
     );
 
     if state.network_anomalies.is_empty() {
-        body = body.child(
-            text(tr(lang, "anomalies.empty"))
-                .font(k.ty.small)
-                .color(k.c.text_muted),
-        );
+        body = body.child(empty_state(
+            theme,
+            "net-anomalies-empty",
+            tr(lang, "anomalies.title"),
+            tr(lang, "anomalies.empty"),
+        ));
     } else {
-        for (i, a) in state.network_anomalies.iter().take(20).enumerate() {
-            let kind_key = match a.kind {
+        for (i, alert) in state.network_anomalies.iter().enumerate() {
+            let kind_key = match alert.kind {
                 NetworkAnomalyKind::FirstSeenBinaryOutbound => "anomalies.first_seen_binary",
                 NetworkAnomalyKind::WifiEvilTwinOrDowngrade => "anomalies.evil_twin",
                 NetworkAnomalyKind::NewLanDevice => "anomalies.new_lan_device",
             };
-            let sev_color = match a.severity {
+            let sev_color = match alert.severity {
                 AlertSeverity::Critical => k.c.danger,
                 AlertSeverity::Warning => k.c.warning,
                 AlertSeverity::Info => k.c.info,
             };
             let mut hdr = row()
                 .w_full()
+                .min_w(0.0)
                 .gap(8.0)
                 .center_y()
                 .flex_wrap()
@@ -361,26 +480,41 @@ pub(super) fn render_network_anomalies_section<S: GuiHost>(
                     sev_color.bg,
                     sev_color.border,
                 ))
-                .child(text(&a.title).font(k.ty.small_medium).color(k.c.text_base));
-            if a.suppressed_by_silent_mode {
+                .child(
+                    text(&alert.title)
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                );
+            if alert.suppressed_by_silent_mode {
                 hdr = hdr.child(neutral_badge(theme, tr(lang, "anomalies.suppressed_badge")));
             }
-            body = body.child(
-                col()
-                    .key(format!("net-anomaly-{i}"))
-                    .w_full()
-                    .padding(8.0)
-                    .gap(4.0)
-                    .radius(k.radius.xs)
-                    .fill(k.c.layer_02)
-                    .child(hdr)
-                    .child(
-                        text(&a.detail)
-                            .font(k.ty.small)
-                            .color(k.c.text_muted)
-                            .wrap(),
-                    ),
-            );
+            let mut card = col()
+                .key(format!("net-anomaly-{i}"))
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .padding(10.0)
+                .radius(k.radius.sm)
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_weak)
+                .child(hdr)
+                .child(
+                    text(&alert.detail)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap(),
+                );
+            if let Some(ep) = &alert.remote_endpoint {
+                card = card.child(kv_row(theme, "Endpoint", ep, true));
+            }
+            if let Some(bin) = &alert.binary_path {
+                card = card.child(kv_row(theme, "Binary", bin.display().to_string(), true));
+            }
+            body = body.child(card);
         }
     }
 
@@ -408,10 +542,17 @@ pub(super) fn render_network_time_machine_section<S: GuiHost>(
         (168i64, tr(lang, "net_tm.window_7d")),
         (720i64, tr(lang, "net_tm.window_30d")),
     ];
-    let win_labels: Vec<&str> = windows.iter().map(|(_, lbl)| *lbl).collect();
-    let win_idx = windows
+    let win_opts: Vec<FilterSegmentOption> = windows
         .iter()
-        .position(|(h, _)| *h == state.net_tm_since_hours);
+        .map(|&(hours, lbl)| FilterSegmentOption {
+            key: format!("net-tm-win-{hours}"),
+            label: lbl.to_string(),
+            count: None,
+            dot_color: None,
+            active: state.net_tm_since_hours == hours,
+            action: GuiAction::SetNetworkTimeMachineWindow(hours),
+        })
+        .collect();
 
     let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
         .variant(ButtonVariant::Outline)
@@ -424,22 +565,19 @@ pub(super) fn render_network_time_machine_section<S: GuiHost>(
 
     let filters_row = row()
         .w_full()
+        .min_w(0.0)
         .gap(8.0)
         .flex_wrap()
         .center_y()
+        .child(filter_segment_track(
+            theme,
+            "net-tm-window-select",
+            tr(lang, "net_tm.title"),
+            win_opts,
+            dispatch,
+        ))
         .child(
-            SegmentedControl::new(&win_labels, win_idx)
-                .fit()
-                .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
-                    if let Some(&(hours, _)) = windows.get(idx) {
-                        dispatch(s, tx, GuiAction::SetNetworkTimeMachineWindow(hours));
-                    }
-                })
-                .build(k)
-                .key("net-tm-window-select"),
-        )
-        .child(
-            el().w(180.0).child(
+            el().w(160.0).shrink().min_w(110.0).child(
                 TextInput::new(&state.v13_edits.net_tm_process)
                     .placeholder(tr(lang, "net_tm.filter_process"))
                     .label(tr(lang, "net_tm.filter_process"))
@@ -454,7 +592,7 @@ pub(super) fn render_network_time_machine_section<S: GuiHost>(
             ),
         )
         .child(
-            el().w(140.0).child(
+            el().w(140.0).shrink().min_w(100.0).child(
                 TextInput::new(&state.v13_edits.net_tm_country)
                     .placeholder(tr(lang, "net_tm.filter_country"))
                     .label(tr(lang, "net_tm.filter_country"))
@@ -469,142 +607,202 @@ pub(super) fn render_network_time_machine_section<S: GuiHost>(
             ),
         );
 
-    let mut body = col().w_full().gap(10.0).child(filters_row);
+    let mut body = col().w_full().min_w(0.0).gap(12.0).child(filters_row);
 
-    if let Some(tm) = &state.network_timeline {
+    if let Some(tm) = state.network_timeline.as_deref() {
+        let total_rx_str = format_bytes_localized(lang, tm.total_rx_bytes);
+        let total_tx_str = format_bytes_localized(lang, tm.total_tx_bytes);
+
         body = body.child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .flex_wrap()
-                .center_y()
-                .child(neutral_badge(
-                    theme,
-                    tr_fmt(
-                        lang,
-                        "net_tm.total_traffic",
-                        &[
-                            ("rx", &format_bytes_localized(lang, tm.total_rx_bytes)),
-                            ("tx", &format_bytes_localized(lang, tm.total_tx_bytes)),
-                        ],
-                    ),
-                )),
+            text(tr_fmt(
+                lang,
+                "net_tm.total_traffic",
+                &[("rx", &total_rx_str), ("tx", &total_tx_str)],
+            ))
+            .font(theme.ty_mono_num)
+            .color(k.c.text_base),
         );
 
         if !tm.buckets.is_empty() {
-            let mut scrub = row().w_full().gap(4.0).flex_wrap().center_y().child(
-                text(tr(lang, "net_tm.scrub_label"))
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_muted),
+            let bucket_slice: Vec<_> = tm
+                .buckets
+                .iter()
+                .rev()
+                .take(12)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            let chart_bars: Vec<(String, f32)> = bucket_slice
+                .iter()
+                .map(|b| {
+                    let lbl = b.bucket_start.format("%H:%M").to_string();
+                    let mb = (b.total_bytes as f64 / (1024.0 * 1024.0)) as f32;
+                    (lbl, mb)
+                })
+                .collect();
+            body = body.child(
+                BroomieBarChart::new("net-tm-timeline-chart")
+                    .label(tr(lang, "net_tm.scrub_label"))
+                    .bars(chart_bars)
+                    .height(150.0)
+                    .color(theme.chart_palette[0])
+                    .build(theme),
             );
-            let step = (tm.buckets.len() / 16).max(1);
-            for (bi, bucket) in tm.buckets.iter().enumerate().step_by(step) {
-                let selected = state.net_tm_bucket_idx == Some(bi);
-                scrub = scrub.child(
-                    Button::new(format_bytes_localized(lang, bucket.total_bytes))
-                        .variant(if selected {
-                            ButtonVariant::Submit
-                        } else {
-                            ButtonVariant::Ghost
-                        })
-                        .control_size(ControlSize::Mini)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::SetNetworkTimeMachineBucket(Some(bi)));
-                        })
-                        .build(k)
-                        .key(format!("net-tm-bucket-{bi}")),
-                );
-            }
-            body = body.child(scrub);
         }
 
-        let mut breakdown = col().w_full().gap(6.0);
+        let mut bento = el().w_full().min_w(0.0).auto_fit_columns(250.0).gap(10.0);
+
         if !tm.top_apps.is_empty() {
-            breakdown = breakdown.child(
-                text(tr(lang, "net_tm.top_apps"))
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_base),
-            );
-            for app in tm.top_apps.iter().take(6) {
-                breakdown = breakdown.child(kv_row(
-                    theme,
-                    &app.process_name,
-                    format!(
-                        "↓{} · ↑{}",
-                        format_bytes_localized(lang, app.rx_bytes),
-                        format_bytes_localized(lang, app.tx_bytes)
-                    ),
-                    true,
-                ));
+            let mut apps_col = col().w_full().min_w(0.0).gap(6.0);
+            for a in tm.top_apps.iter().take(5) {
+                apps_col = apps_col.child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text(&a.process_name)
+                                .font(k.ty.small_medium)
+                                .color(k.c.text_base)
+                                .truncate()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0),
+                        )
+                        .child(
+                            text(format_bytes_localized(lang, a.total_bytes))
+                                .font(theme.ty_mono_num)
+                                .color(k.c.text_muted),
+                        ),
+                );
             }
+            bento = bento.child(bento_card(
+                theme,
+                "net-tm-top-apps-card",
+                tr(lang, "net_tm.top_apps"),
+                None,
+                Some(theme.chart_palette[0]),
+                None,
+                Vec::new(),
+                apps_col,
+            ));
         }
+
         if !tm.top_countries.is_empty() {
-            breakdown = breakdown.child(
-                text(tr(lang, "net_tm.by_country"))
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_base),
-            );
-            for c in tm.top_countries.iter().take(6) {
-                breakdown = breakdown.child(kv_row(
-                    theme,
-                    &c.country_code,
-                    format_bytes_localized(lang, c.total_bytes),
-                    true,
-                ));
+            let mut c_col = col().w_full().min_w(0.0).gap(6.0);
+            for c in tm.top_countries.iter().take(5) {
+                c_col = c_col.child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text(&c.country_code)
+                                .font(k.ty.small_medium)
+                                .color(k.c.text_base)
+                                .truncate()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0),
+                        )
+                        .child(
+                            text(format_bytes_localized(lang, c.total_bytes))
+                                .font(theme.ty_mono_num)
+                                .color(k.c.text_muted),
+                        ),
+                );
             }
+            bento = bento.child(bento_card(
+                theme,
+                "net-tm-countries-card",
+                tr(lang, "net_tm.by_country"),
+                None,
+                Some(theme.chart_palette[1]),
+                None,
+                Vec::new(),
+                c_col,
+            ));
         }
+
         if !tm.top_asns.is_empty() {
-            breakdown = breakdown.child(
-                text(tr(lang, "net_tm.by_asn"))
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_base),
-            );
-            for asn in tm.top_asns.iter().take(6) {
-                let asn_lbl = match asn.asn {
-                    Some(n) => format!("AS{n} {}", asn.asn_org),
-                    None => asn.asn_org.clone(),
-                };
-                breakdown = breakdown.child(kv_row(
-                    theme,
-                    &asn_lbl,
-                    format_bytes_localized(lang, asn.total_bytes),
-                    true,
-                ));
+            let mut asn_col = col().w_full().min_w(0.0).gap(6.0);
+            for asn in tm.top_asns.iter().take(5) {
+                asn_col = asn_col.child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text(&asn.asn_org)
+                                .font(k.ty.small_medium)
+                                .color(k.c.text_base)
+                                .truncate()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0),
+                        )
+                        .child(
+                            text(format_bytes_localized(lang, asn.total_bytes))
+                                .font(theme.ty_mono_num)
+                                .color(k.c.text_muted),
+                        ),
+                );
             }
+            bento = bento.child(bento_card(
+                theme,
+                "net-tm-asn-card",
+                tr(lang, "net_tm.by_asn"),
+                None,
+                Some(theme.chart_palette[2]),
+                None,
+                Vec::new(),
+                asn_col,
+            ));
         }
-        if let Some(catalog) = cached_services_catalog()
+
+        if let Some(cat) = cached_services_catalog()
             && !state.process_network.is_empty()
         {
-            let mut svc_list = Vec::new();
+            let mut seen_services = Vec::new();
             for np in &state.process_network {
                 for &port in &np.local_ports {
-                    if let Some(entry) = catalog.lookup_any_proto(port) {
-                        svc_list.push(format!(":{port} {}", entry.service));
+                    if let Some(svc) = cat.lookup(port, "tcp").or_else(|| cat.lookup(port, "udp"))
+                        && !seen_services.contains(&svc.service)
+                    {
+                        seen_services.push(svc.service.clone());
                     }
-                    if svc_list.len() >= 8 {
-                        break;
-                    }
-                }
-                if svc_list.len() >= 8 {
-                    break;
                 }
             }
-            if !svc_list.is_empty() {
-                breakdown = breakdown.child(kv_row(
+            if !seen_services.is_empty() {
+                let svc_list: Vec<String> = seen_services.into_iter().take(10).collect();
+                bento = bento.child(bento_card(
                     theme,
+                    "net-tm-services-card",
                     tr(lang, "net_tm.by_service"),
-                    svc_list.join(" · "),
-                    true,
+                    None,
+                    Some(theme.chart_palette[3]),
+                    None,
+                    Vec::new(),
+                    text(svc_list.join(" · "))
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_base)
+                        .wrap(),
                 ));
             }
         }
-        body = body.child(breakdown);
+
+        body = body.child(bento);
     } else {
-        body = body.child(
-            text(tr(lang, "net_tm.empty"))
-                .font(k.ty.small)
-                .color(k.c.text_muted),
-        );
+        body = body.child(empty_state(
+            theme,
+            "net-tm-empty",
+            tr(lang, "net_tm.title"),
+            tr(lang, "net_tm.empty"),
+        ));
     }
 
     section_card(
@@ -620,6 +818,7 @@ pub(super) fn render_network_time_machine_section<S: GuiHost>(
 }
 
 pub(super) fn render_pcap_section<S: GuiHost>(
+    host: &S,
     state: &GuiState,
     theme: &BroomieTheme,
     lang: Language,
@@ -629,6 +828,7 @@ pub(super) fn render_pcap_section<S: GuiHost>(
     let export_btn = Button::new(tr(lang, "pcap.export_btn"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
+        .disabled(state.backend_read_only)
         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
             dispatch(
                 s,
@@ -655,66 +855,133 @@ pub(super) fn render_pcap_section<S: GuiHost>(
         .build(k)
         .key("monitor-pcap-inspect-btn");
 
-    let mut body = col().w_full().gap(6.0).child(
+    let mut body = col().w_full().min_w(0.0).gap(8.0).child(
         text(tr_fmt(
             lang,
             "pcap.max_bounds_note",
-            &[("max_packets", "10000"), ("max_mib", "16")],
+            &[("pkts", "10,000"), ("mb", "16")],
         ))
         .font(k.ty.small)
         .color(k.c.text_muted)
         .wrap(),
     );
 
-    if let Some((path, count, bytes)) = state.last_pcap_export.as_deref() {
+    if let Some(boxed) = &state.last_pcap_export {
+        let (ref path, count, _bytes) = **boxed;
         body = body.child(
             text(tr_plural_fmt(
                 lang,
                 "gui_p.monitor.pcap_exported",
-                *count,
-                &[
-                    ("bytes", &format_bytes_localized(lang, *bytes)),
-                    ("path", &path.display().to_string()),
-                ],
+                count,
+                &[("path", &path.display().to_string())],
             ))
-            .font(k.ty.small_medium)
+            .font(theme.ty_mono_path)
             .color(k.c.success.fg)
-            .wrap(),
+            .wrap_anywhere(),
         );
     }
 
-    if let Some(rep) = &state.last_pcap_inspect {
+    if let Some(insp) = &state.last_pcap_inspect {
         body = body.child(kv_row(
             theme,
             tr(lang, "monitor.pcap.header_label"),
             format!(
-                "{} v{}.{} snap={} link={} pkts={} ({})",
-                rep.magic,
-                rep.version_major,
-                rep.version_minor,
-                rep.snaplen,
-                rep.linktype,
-                rep.packet_count,
-                format_bytes_localized(lang, rep.total_bytes),
+                "{} v{}.{} · snap {} · link {} · {} pkts ({})",
+                insp.magic,
+                insp.version_major,
+                insp.version_minor,
+                insp.snaplen,
+                insp.linktype,
+                insp.packet_count,
+                format_bytes_localized(lang, insp.total_bytes),
             ),
             true,
         ));
-        for (pi, pkt) in rep.packets.iter().take(15).enumerate() {
-            let line = format!(
-                "{}:{} -> {}:{} ({}, {}B)",
-                pkt.src_ip.as_deref().unwrap_or("?"),
-                pkt.src_port.map(|p| p.to_string()).unwrap_or_default(),
-                pkt.dst_ip.as_deref().unwrap_or("?"),
-                pkt.dst_port.map(|p| p.to_string()).unwrap_or_default(),
-                pkt.protocol.as_deref().unwrap_or("raw"),
-                pkt.incl_len,
-            );
+        if !insp.packets.is_empty() {
+            let pkts_rc = Rc::new(insp.packets.iter().take(60).cloned().collect::<Vec<_>>());
+            let len_p = Rc::clone(&pkts_rc);
+            let cell_p = Rc::clone(&pkts_rc);
+            let theme_cell = theme.clone();
+
+            let table = Table::new(
+                |s: &S| &s.gui().widgets.pcap_packets_table,
+                |s: &mut S| &mut s.gui_mut().widgets.pcap_packets_table,
+                move |_| len_p.len(),
+                move |_, i| Cow::Owned(i.to_string()),
+            )
+            .column(
+                TableColumn::new("time", tr(lang, "monitor.col_time"))
+                    .width(96.0)
+                    .min(82.0),
+            )
+            .column(
+                TableColumn::new("proto", tr(lang, "monitor.col_proto"))
+                    .width(60.0)
+                    .min(52.0),
+            )
+            .column(
+                TableColumn::new("src", tr(lang, "monitor.col_source"))
+                    .flex(1.2)
+                    .min(115.0),
+            )
+            .column(
+                TableColumn::new("dst", tr(lang, "monitor.col_dest"))
+                    .flex(1.2)
+                    .min(115.0),
+            )
+            .column(
+                TableColumn::new("len", tr(lang, "monitor.col_len"))
+                    .width(62.0)
+                    .min(52.0)
+                    .align(Align::End),
+            )
+            .style(TableStyle {
+                row_height: 32.0,
+                ..TableStyle::from_kit(k)
+            })
+            .scroll_wide(true)
+            .scroll_bar(true)
+            .cell(move |_s: &S, i, col_id| {
+                let Some(pkt) = cell_p.get(i) else {
+                    return Cell::text("");
+                };
+                match col_id {
+                    "time" => Cell::el(
+                        text(format!("{}.{:06}", pkt.ts_sec, pkt.ts_usec))
+                            .key(format!("pcap-pkt-{i}"))
+                            .font(theme_cell.ty_mono_num)
+                            .color(theme_cell.kit.c.text_muted),
+                    ),
+                    "proto" => Cell::text(pkt.protocol.as_deref().unwrap_or("?")).mono(),
+                    "src" => {
+                        let s = match (pkt.src_ip.as_deref(), pkt.src_port) {
+                            (Some(ip), Some(p)) => format!("{ip}:{p}"),
+                            (Some(ip), None) => ip.to_string(),
+                            _ => "?".to_string(),
+                        };
+                        Cell::el(text(s).font(theme_cell.ty_mono_num).truncate().w_full())
+                    }
+                    "dst" => {
+                        let d = match (pkt.dst_ip.as_deref(), pkt.dst_port) {
+                            (Some(ip), Some(p)) => format!("{ip}:{p}"),
+                            (Some(ip), None) => ip.to_string(),
+                            _ => "?".to_string(),
+                        };
+                        Cell::el(text(d).font(theme_cell.ty_mono_num).truncate().w_full())
+                    }
+                    _ => Cell::text(format!("{}B", pkt.incl_len)).mono(),
+                }
+            })
+            .build(host, k);
+
+            let table_h = (pkts_rc.len() as f32 * 32.0 + 38.0).clamp(150.0, 280.0);
             body = body.child(
-                text(line)
-                    .key(format!("pcap-pkt-{pi}"))
-                    .font(k.ty.mono)
-                    .color(k.c.text_muted)
-                    .truncate(),
+                el().w_full()
+                    .min_w(0.0)
+                    .h(table_h)
+                    .radius(k.radius.sm)
+                    .border(1.0, k.c.border_weak)
+                    .child(table.h_full()),
             );
         }
     } else if state.last_pcap_export.is_none() {
@@ -744,94 +1011,120 @@ pub(super) fn render_ecmp_traceroute_section<S: GuiHost>(
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
-    let mut body = col().w_full().gap(8.0).child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .flex_wrap()
-            .center_y()
-            .child(
-                el().w(200.0).child(
-                    TextInput::new(&state.v14_edits.ecmp_target)
-                        .placeholder("Target IP or host (e.g. 1.1.1.1)")
-                        .label("ECMP target IP or host")
-                        .width(None)
-                        .on_edit(|s: &mut S| &mut s.gui_mut().v14_edits.ecmp_target)
-                        .on_change(move |s: &mut S, tx: &mut Tx| {
-                            let val = s.gui().v14_edits.ecmp_target.text.clone();
-                            dispatch(s, tx, GuiAction::SetEcmpTargetHost(val));
-                        })
-                        .on_submit(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::RunEcmpTraceroute);
-                        })
-                        .build(k)
-                        .key("monitor-ecmp-target-input"),
-                ),
-            )
-            .child(
-                Button::new(tr(lang, "ecmp.run_btn"))
-                    .variant(ButtonVariant::Submit)
-                    .control_size(ControlSize::Small)
-                    .disabled(state.ecmp_target_host.trim().is_empty())
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+    let controls = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .flex_wrap()
+        .center_y()
+        .child(
+            el().w(200.0).shrink().min_w(130.0).child(
+                TextInput::new(&state.v14_edits.ecmp_target)
+                    .placeholder(tr(lang, "ecmp.target_placeholder"))
+                    .label(tr(lang, "ecmp.target"))
+                    .width(None)
+                    .on_edit(|s: &mut S| &mut s.gui_mut().v14_edits.ecmp_target)
+                    .on_change(move |s: &mut S, tx: &mut Tx| {
+                        let val = s.gui().v14_edits.ecmp_target.text.clone();
+                        dispatch(s, tx, GuiAction::SetEcmpTargetHost(val));
+                    })
+                    .on_submit(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::RunEcmpTraceroute);
                     })
                     .build(k)
-                    .key("monitor-ecmp-run-btn"),
+                    .key("monitor-ecmp-target-input"),
             ),
-    );
+        )
+        .child(
+            Button::new(tr(lang, "ecmp.run_btn"))
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .disabled(state.ecmp_target_host.trim().is_empty())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RunEcmpTraceroute);
+                })
+                .build(k)
+                .key("monitor-ecmp-run-btn"),
+        );
+
+    let mut body = col().w_full().min_w(0.0).gap(10.0).child(controls);
 
     if let Some(rep) = &state.ecmp_report {
-        body = body.child(
-            row()
-                .key("monitor-ecmp-summary")
-                .w_full()
-                .gap(8.0)
-                .flex_wrap()
-                .child(status_pill(
-                    theme,
-                    tr_plural_fmt(
-                        lang,
-                        "gui_p.monitor.ecmp_paths",
-                        rep.distinct_path_count,
-                        &[],
-                    ),
-                    if rep.ecmp_detected {
-                        k.c.warning.fg
-                    } else {
-                        k.c.success.fg
-                    },
-                    if rep.ecmp_detected {
-                        k.c.warning.bg
-                    } else {
-                        k.c.success.bg
-                    },
-                    if rep.ecmp_detected {
-                        k.c.warning.border
-                    } else {
-                        k.c.success.border
-                    },
-                ))
-                .child(neutral_badge(
-                    theme,
-                    tr_plural_fmt(
-                        lang,
-                        "gui_p.monitor.tool_flows",
-                        rep.flows_probed,
-                        &[("tool", &rep.tool_used)],
-                    ),
-                )),
-        );
-        for (hi, hop) in rep.hops.iter().take(12).enumerate() {
-            let ips = hop.responders.join(", ");
+        let sum_tone = if rep.ecmp_detected {
+            k.c.warning
+        } else {
+            k.c.success
+        };
+        body = body.child(callout_banner(
+            theme,
+            "monitor-ecmp-summary",
+            &rep.target,
+            format!(
+                "{} · {}",
+                tr_plural_fmt(
+                    lang,
+                    "gui_p.monitor.ecmp_paths",
+                    rep.distinct_path_count,
+                    &[]
+                ),
+                tr_plural_fmt(
+                    lang,
+                    "gui_p.monitor.tool_flows",
+                    rep.flows_probed,
+                    &[("tool", &rep.tool_used)],
+                ),
+            ),
+            sum_tone.fg,
+            sum_tone.bg,
+            sum_tone.border,
+            Vec::new(),
+        ));
+
+        for (hi, hop) in rep.hops.iter().enumerate() {
+            let responders = if hop.responders.is_empty() {
+                "*".to_string()
+            } else {
+                hop.responders.join(", ")
+            };
+            let rtt = match (hop.min_rtt_ms, hop.avg_rtt_ms) {
+                (Some(mn), Some(av)) => format!("{mn:.1}/{av:.1} ms"),
+                _ => "—".to_string(),
+            };
+            let (pill_lbl, pill_tone) = if hop.is_divergent {
+                (tr(lang, "ecmp.status_divergent"), k.c.warning)
+            } else {
+                (tr(lang, "ecmp.status_single"), k.c.success)
+            };
+
             body = body.child(
-                kv_row(
-                    theme,
-                    &format!("TTL {}", hop.hop_ttl),
-                    ips,
-                    hop.is_divergent,
-                )
-                .key(format!("monitor-ecmp-hop-{hi}")),
+                row()
+                    .key(format!("monitor-ecmp-hop-{hi}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .center_y()
+                    .padding(8.0)
+                    .radius(k.radius.xs)
+                    .fill(k.c.layer_02)
+                    .child(neutral_badge(theme, format!("TTL {}", hop.hop_ttl)))
+                    .child(
+                        text(responders.clone())
+                            .font(theme.ty_mono_num)
+                            .color(k.c.text_base)
+                            .truncate()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .help_when_truncated(responders),
+                    )
+                    .child(status_pill(
+                        theme,
+                        pill_lbl,
+                        pill_tone.fg,
+                        pill_tone.bg,
+                        pill_tone.border,
+                    ))
+                    .child(text(rtt).font(theme.ty_mono_num).color(k.c.text_muted)),
             );
         }
     }
@@ -843,7 +1136,7 @@ pub(super) fn render_ecmp_traceroute_section<S: GuiHost>(
         None,
         Some(k.c.info.fg),
         None,
-        Vec::new(),
+        vec![],
         body,
     )
 }

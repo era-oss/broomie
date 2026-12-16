@@ -296,7 +296,9 @@ async fn snapshot_export_generates_valid_svg_and_png_and_wires_view_buttons() {
         let mut rt = Runtime::new(st, view_gui, (1240.0, 820.0), Env::new(true, 1.0));
         rt.frame(0.0);
         if rt.find(svg_btn).is_none()
-            && let Some((tx, ty)) = rt.find("disk-tools-trigger")
+            && let Some((tx, ty)) = rt
+                .find("disk-tools-trigger")
+                .or_else(|| rt.find("monitor-export-menu-trigger"))
         {
             rt.pointer_down(tx, ty);
             rt.pointer_up(tx, ty);
@@ -321,7 +323,9 @@ async fn snapshot_export_generates_valid_svg_and_png_and_wires_view_buttons() {
             "expected SVG success toast on {section:?}"
         );
         if rt.find(png_btn).is_none()
-            && let Some((tx, ty)) = rt.find("disk-tools-trigger")
+            && let Some((tx, ty)) = rt
+                .find("disk-tools-trigger")
+                .or_else(|| rt.find("monitor-export-menu-trigger"))
         {
             rt.pointer_down(tx, ty);
             rt.pointer_up(tx, ty);

@@ -4,39 +4,38 @@
 //! Tree & Deep Process Inspector integration, Cooling Fans / Thermal Throttle / GPU sensors,
 //! and 1-click JSON/Markdown snapshot export.
 
-use std::borrow::Cow;
-use std::path::PathBuf;
 use std::sync::OnceLock;
 
+use broomie_core::Language;
 use broomie_core::monitor::{
-    AlertSeverity, BandwidthCaptureMode, BootPhaseKind, BootProfileReport, CoreClusterKind,
-    DeepSensorsSnapshot, DiskSmartHealth, DiskStats, EnergyImpactTier, ForecastConfidence,
-    HardwareHealthSnapshot, HealthGrade, MonitorExportFormat, NetworkAnomalyKind, PoolStatus,
-    ProcessBandwidthSnapshot, ProcessSocketSummary, PsiResourceMetrics, ResourceSnapshot,
-    ServicePortCatalog, SmartHealthGrade, SmartPredictiveReport, SmartProtocol, SmartTrendDelta,
-    SystemHealthScore, ThermalThrottleState, TriggerActionKind, TriggerComparator, TriggerMetric,
+    CoreClusterKind, DiskStats, EnergyImpactTier, ForecastConfidence, MonitorExportFormat,
+    PoolStatus, ResourceSnapshot, ServicePortCatalog, SmartHealthGrade, SystemHealthScore,
+    TriggerMetric,
 };
-use broomie_core::{ExplainerKind, Language};
-use broomie_i18n::{format_decimal, format_number, tr, tr_fmt, tr_plural_fmt};
-use rune::{Align, Color, Cx, El, LoopSpec, Tx, col, el, row, spacer, text};
+use broomie_i18n::{tr, tr_fmt, tr_plural_fmt};
+use rune::{Align, Color, Cx, El, LoopSpec, ScrollSpec, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Button, ButtonVariant, Cell, ControlSize, Progress, ProgressMetrics, SegmentedControl, SortDir,
-    Switch, Table, TableColumn, TableStyle, TextInput, glyphs,
+    Button, ButtonVariant, Cell, ControlSize, MenuEntry, MenuItem, Placement, Popover,
+    ScrollBar as _, SortDir, Switch, Table, TableColumn, TableStyle, TextInput, glyphs,
 };
 
 use crate::components::charts::{
     interactive_sparkline_chart, render_cpu_core_equalizer_interactive,
 };
+use crate::components::filter_bar::{
+    FilterSegmentOption, filter_popover_chip_grid, filter_popover_section, filter_segment_track,
+    is_filter_menu_open, tools_overflow_menu,
+};
 use crate::components::inspector::{
-    HubTabItem, apply_card_surface, callout_banner, empty_state, hub_tabs_bar_with_badges, kv_row,
-    neutral_badge, section_card, status_pill, unified_empty_state,
+    HubTabItem, apply_card_surface, empty_state, hub_tabs_bar_with_badges, kv_row, neutral_badge,
+    section_card, status_pill, unified_empty_state,
 };
 use crate::components::skeleton::{skeleton_kpi_row, skeleton_table_rows};
 use crate::state::{
-    FilePickTarget, GuiAction, GuiListKind, GuiSection, GuiState, MonitorPreset,
-    MonitorRefreshCadence, MonitorSubView, MonitorTimeWindow, ProcessQuickFilter, ProcessSort,
-    ProcessViewMode, RecoverySubTab, SnapshotExportFormat, SnapshotViewKind, SortDirection,
-    format_boot_phase_kind, format_bytes_localized, format_rate_localized, windowed_monitor_series,
+    GuiAction, GuiListKind, GuiSection, GuiState, MonitorPreset, MonitorRefreshCadence,
+    MonitorSubView, MonitorTimeWindow, ProcessQuickFilter, ProcessSort, ProcessViewMode,
+    SnapshotExportFormat, SnapshotViewKind, SortDirection, format_boot_phase_kind,
+    format_bytes_localized, format_rate_localized, windowed_monitor_series,
 };
 use crate::theme::BroomieTheme;
 use crate::views::pagination_bar_with_page_size;
@@ -58,15 +57,6 @@ pub(super) fn cached_services_catalog() -> Option<&'static ServicePortCatalog> {
         .as_ref()
 }
 
-pub(super) fn localized_health_grade(lang: Language, grade: HealthGrade) -> &'static str {
-    match grade {
-        HealthGrade::Healthy => tr(lang, "gui.dash.health_grade_healthy"),
-        HealthGrade::Fair => tr(lang, "gui.dash.health_grade_fair"),
-        HealthGrade::Warning => tr(lang, "gui.dash.health_grade_warning"),
-        HealthGrade::Critical => tr(lang, "gui.dash.health_grade_critical"),
-    }
-}
-
 pub(super) fn sample_time_label(lang: Language, idx: usize, len: usize, step_ms: u64) -> String {
     if len == 0 || idx + 1 >= len {
         tr(lang, "gui.monitor.now").to_string()
@@ -86,21 +76,15 @@ pub fn render<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     cx: &mut Cx<S>,
-    _layer: &mut Vec<El>,
+    layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
     let lang = state.active_lang();
     let reduced_motion = cx.is_reduced_motion();
     let health = state.health_score();
-    let controls = render_controls_bar(
-        state,
-        theme,
-        lang,
-        health.as_ref(),
-        reduced_motion,
-        dispatch,
-    );
+    let trailing_chrome =
+        render_chrome_trailing(state, theme, lang, reduced_motion, layer, dispatch);
 
     let proc_count = state
         .resources
@@ -157,7 +141,7 @@ pub fn render<S: GuiHost>(
         theme,
         "monitor-subview-tabs",
         &sub_tabs,
-        None,
+        Some(trailing_chrome),
         reduced_motion,
         dispatch,
     );
@@ -171,8 +155,7 @@ pub fn render<S: GuiHost>(
         .min_w(0.0)
         .min_h(0.0)
         .gap(12.0)
-        .child(tab_bar)
-        .child(controls);
+        .child(tab_bar);
 
     match state.monitor_subview {
         MonitorSubView::Overview => {
@@ -232,7 +215,7 @@ pub fn render<S: GuiHost>(
         }
         MonitorSubView::Processes => {
             root_col = root_col.child(processes::render_processes_mode_bar(
-                state, theme, lang, dispatch,
+                state, theme, lang, layer, dispatch,
             ));
             if let Some(exp) = &state.last_explanation {
                 root_col = root_col.child(render_explainer_card(theme, lang, exp));
@@ -244,7 +227,7 @@ pub fn render<S: GuiHost>(
             } else if state.resources.is_some() {
                 if state.process_view_mode == ProcessViewMode::Tree {
                     root_col = root_col.child(processes::render_process_tree_section(
-                        state, theme, lang, dispatch,
+                        host, state, theme, lang, dispatch,
                     ));
                 } else {
                     root_col = root_col.child(processes::render_processes_section(
@@ -279,109 +262,41 @@ pub fn render<S: GuiHost>(
             }
         }
         MonitorSubView::Hardware => {
-            if let Some(hw) = &state.hardware_health {
-                root_col = root_col.child(hardware::render_hardware_health(theme, lang, hw));
-            } else if is_initial_loading {
-                root_col = root_col.child(skeleton_kpi_row(
-                    theme,
-                    lang,
-                    "monitor-hw-skeleton",
-                    3,
-                    reduced_motion,
-                ));
-            }
-            if state.ui_mode.is_power() && !state.predictive_smart_reports.is_empty() {
-                root_col = root_col.child(hardware::render_predictive_smart_section(
-                    theme,
-                    lang,
-                    &state.predictive_smart_reports,
-                    &state.predictive_smart_trends,
-                    dispatch,
-                ));
-            }
-            root_col = root_col
-                .child(render_storage_pools_section(state, theme, lang, dispatch))
-                .child(hardware::render_deep_sensors_section(
-                    theme,
-                    lang,
-                    state.deep_sensors.as_ref(),
-                    dispatch,
-                ));
-        }
-        MonitorSubView::Network => {
-            root_col = root_col.child(network::render_bandwidth_section(
+            root_col = root_col.child(hardware::render_hardware_subview(
+                host,
+                state,
                 theme,
                 lang,
-                state.process_bandwidth.as_ref(),
+                reduced_motion,
                 dispatch,
             ));
-            if !state.process_network.is_empty() || state.resources.is_some() {
-                root_col = root_col.child(network::render_network_processes(
-                    theme,
-                    lang,
-                    &state.process_network,
-                ));
-            } else if is_initial_loading {
-                root_col = root_col.child(skeleton_table_rows(
-                    theme,
-                    lang,
-                    "monitor-net-skeleton",
-                    4,
-                    reduced_motion,
-                ));
-            }
-            if state.ui_mode.is_power() {
-                root_col = root_col
-                    .child(network::render_network_anomalies_section(
-                        state, theme, lang, dispatch,
-                    ))
-                    .child(network::render_network_time_machine_section(
-                        state, theme, lang, dispatch,
-                    ))
-                    .child(network::render_pcap_section(state, theme, lang, dispatch))
-                    .child(network::render_ecmp_traceroute_section(
-                        state, theme, lang, dispatch,
-                    ));
-            }
+        }
+        MonitorSubView::Network => {
+            root_col = root_col.child(network::render_network_subview(
+                host,
+                state,
+                theme,
+                lang,
+                reduced_motion,
+                dispatch,
+            ));
         }
         MonitorSubView::Automation => {
-            root_col = root_col
-                .child(automation::render_triggers_panel(
-                    state, theme, lang, dispatch,
-                ))
-                .child(crate::views::optimize::render_probalance_card(
-                    state, theme, lang, dispatch,
-                ))
-                .child(automation::render_file_locksmith_section(
-                    state, theme, lang, dispatch,
-                ))
-                .child(automation::render_app_sleep_section(
-                    state, theme, lang, dispatch,
-                ))
-                .child(automation::render_boot_profile_section(
-                    theme,
-                    lang,
-                    state.boot_profile.as_ref(),
-                    dispatch,
-                ))
-                .child(automation::render_prometheus_metrics_section(
-                    state, theme, lang, dispatch,
-                ))
-                .child(crate::views::disk::render_fleet_overview_card(
-                    state, theme, dispatch,
-                ));
+            root_col = root_col.child(automation::render_automation_subview(
+                host, state, theme, lang, layer, dispatch,
+            ));
         }
     }
 
     root_col
 }
 
-pub(super) fn render_controls_bar<S: GuiHost>(
+fn render_chrome_trailing<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     lang: Language,
-    health: Option<&SystemHealthScore>,
     reduced_motion: bool,
+    layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
@@ -409,12 +324,19 @@ pub(super) fn render_controls_bar<S: GuiHost>(
     } else {
         tr(lang, "gui.monitor.paused").to_string()
     };
-    let live_pill = row()
-        .key("monitor-live-pill")
-        .role("status")
+    let live_open = is_filter_menu_open(state, "monitor-live-popover");
+    let live_fg = if state.monitor_live {
+        k.c.success.fg
+    } else {
+        k.c.text_muted
+    };
+    let live_trigger = row()
+        .key("monitor-live-popover-trigger")
+        .role("button")
         .label(live_status_text.clone())
-        .h(24.0)
-        .px(9.0)
+        .expanded(live_open)
+        .h(28.0)
+        .px(10.0)
         .gap(6.0)
         .center_y()
         .radius(k.radius.sm)
@@ -426,232 +348,246 @@ pub(super) fn render_controls_bar<S: GuiHost>(
         })
         .border(
             1.0,
-            if state.monitor_live {
+            if live_open {
+                k.c.border_active
+            } else if state.monitor_live {
                 k.c.success.border
             } else {
                 k.c.border_muted
             },
         )
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(
+                s,
+                tx,
+                GuiAction::ToggleFilterMenu("monitor-live-popover".to_string()),
+            );
+        })
         .child(status_dot)
         .child(
-            text(live_status_text)
+            text(live_status_text.clone())
                 .font(k.ty.small_medium)
-                .color(if state.monitor_live {
-                    k.c.success.fg
-                } else {
-                    k.c.text_muted
-                })
+                .color(live_fg)
+                .a11y_hidden(),
+        )
+        .child(
+            icon(&glyphs::CHEVRON_DOWN, 12.0)
+                .color(live_fg)
                 .a11y_hidden(),
         );
 
-    let live_switch = Switch::new(state.monitor_live)
-        .label(tr(lang, "gui.monitor.auto_poll"))
-        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
-            dispatch(s, tx, GuiAction::ToggleMonitorLive);
-        })
-        .build(k)
-        .key("monitor-live-switch");
-
-    let cadence_labels: Vec<&str> = MonitorRefreshCadence::ALL
+    let cadence_opts: Vec<FilterSegmentOption> = MonitorRefreshCadence::ALL
         .iter()
-        .map(|c| c.label())
+        .map(|&cad| FilterSegmentOption {
+            key: format!("monitor-cadence-{}", cad.label()),
+            label: cad.label().to_string(),
+            count: None,
+            dot_color: None,
+            active: state.monitor_cadence == cad,
+            action: GuiAction::SetMonitorRefreshCadence(cad),
+        })
         .collect();
-    let cadence_idx = MonitorRefreshCadence::ALL
+    let window_opts: Vec<FilterSegmentOption> = MonitorTimeWindow::ALL
         .iter()
-        .position(|&c| c == state.monitor_cadence);
-    let cadence_control = SegmentedControl::new(&cadence_labels, cadence_idx)
-        .fit()
-        .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
-            if let Some(&cad) = MonitorRefreshCadence::ALL.get(idx) {
-                dispatch(s, tx, GuiAction::SetMonitorRefreshCadence(cad));
-            }
+        .map(|&win| FilterSegmentOption {
+            key: format!("monitor-window-{}", win.label()),
+            label: win.label().to_string(),
+            count: None,
+            dot_color: None,
+            active: state.monitor_window == win,
+            action: GuiAction::SetMonitorTimeWindow(win),
         })
-        .build(k)
-        .key("monitor-cadence-control");
+        .collect();
 
-    let window_labels: Vec<&str> = MonitorTimeWindow::ALL.iter().map(|w| w.label()).collect();
-    let window_idx = MonitorTimeWindow::ALL
-        .iter()
-        .position(|&w| w == state.monitor_window);
-    let window_control = SegmentedControl::new(&window_labels, window_idx)
-        .fit()
-        .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
-            if let Some(&win) = MonitorTimeWindow::ALL.get(idx) {
-                dispatch(s, tx, GuiAction::SetMonitorTimeWindow(win));
-            }
-        })
-        .build(k)
-        .key("monitor-window-control");
-
-    let preset_labels = [
-        tr(lang, "monitor.preset.dev_heavy"),
-        tr(lang, "monitor.preset.network_debug"),
-        tr(lang, "monitor.preset.thermal_battery"),
-        tr(lang, "monitor.preset.compact"),
-    ];
-    let preset_idx = state
-        .active_monitor_preset
-        .and_then(|p| MonitorPreset::ALL.iter().position(|&cand| cand == p));
-    let preset_control = SegmentedControl::new(&preset_labels, preset_idx)
-        .fit()
-        .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
-            if let Some(&preset) = MonitorPreset::ALL.get(idx) {
-                dispatch(s, tx, GuiAction::ApplyMonitorPreset(preset));
-            }
-        })
-        .build(k)
-        .key("monitor-preset-control");
-
-    let health_label = health
-        .map(|h| {
-            format!(
-                "{} {}/100 ({})",
-                tr(lang, "hud.health"),
-                h.score,
-                localized_health_grade(lang, h.grade)
-            )
-        })
-        .unwrap_or_else(|| format!("{} —", tr(lang, "hud.health")));
-    let health_color = health
-        .map(|h| theme.health_color(h.grade))
-        .unwrap_or(k.c.info.fg);
-    let health_pill = status_pill(
-        theme,
-        health_label,
-        health_color,
-        k.c.layer_02,
-        health_color.alpha(0.45),
-    )
-    .key("monitor-health");
-
-    let export_json_btn = Button::new(tr(lang, "monitor.export_json_btn"))
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Small)
-        .disabled(state.backend_read_only)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            dispatch(
-                s,
-                tx,
-                GuiAction::ExportMonitorSnapshot {
-                    format: MonitorExportFormat::Json,
-                },
-            );
-        })
-        .build(k)
-        .key("monitor-export-json-btn");
-
-    let export_md_btn = Button::new(tr(lang, "monitor.export_md_btn"))
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Small)
-        .disabled(state.backend_read_only)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            dispatch(
-                s,
-                tx,
-                GuiAction::ExportMonitorSnapshot {
-                    format: MonitorExportFormat::Markdown,
-                },
-            );
-        })
-        .build(k)
-        .key("monitor-export-md-btn");
-
-    let export_svg_btn = Button::new(tr(lang, "gui_m.export.svg_btn"))
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            dispatch(
-                s,
-                tx,
-                GuiAction::ExportViewSnapshot {
-                    view: SnapshotViewKind::Monitor,
-                    format: SnapshotExportFormat::Svg,
-                },
-            );
-        })
-        .build(k)
-        .label(tr(lang, "gui_m.export.svg_a11y"))
-        .key("monitor-export-svg-btn");
-
-    let export_png_btn = Button::new(tr(lang, "gui_m.export.png_btn"))
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            dispatch(
-                s,
-                tx,
-                GuiAction::ExportViewSnapshot {
-                    view: SnapshotViewKind::Monitor,
-                    format: SnapshotExportFormat::Png,
-                },
-            );
-        })
-        .build(k)
-        .label(tr(lang, "gui_m.export.png_a11y"))
-        .key("monitor-export-png-btn");
-
-    let mut bar = row()
-        .key("monitor-controls")
-        .w_full()
+    let mut live_body = col()
+        .w(272.0)
         .min_w(0.0)
-        .padding(10.0)
-        .gap(8.0)
-        .center_y()
-        .flex_wrap()
-        .child(live_pill)
-        .child(live_switch)
-        .child(cadence_control)
-        .child(window_control)
-        .child(preset_control)
-        .child(health_pill)
-        .child(export_json_btn)
-        .child(export_md_btn)
-        .child(export_svg_btn)
-        .child(export_png_btn);
+        .max_h(440.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .scroll_bar(k)
+        .gap(12.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(tr(lang, "gui.monitor.auto_poll"))
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    Switch::new(state.monitor_live)
+                        .label(tr(lang, "gui.monitor.auto_poll"))
+                        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::ToggleMonitorLive);
+                        })
+                        .build(k)
+                        .key("monitor-live-switch"),
+                ),
+        )
+        .child(filter_popover_section(
+            theme,
+            tr(lang, "monitor.cadence_hint"),
+            filter_segment_track(
+                theme,
+                "monitor-cadence-control",
+                tr(lang, "monitor.cadence_hint"),
+                cadence_opts,
+                dispatch,
+            ),
+        ))
+        .child(filter_popover_section(
+            theme,
+            tr(lang, "monitor.window_hint"),
+            filter_segment_track(
+                theme,
+                "monitor-window-control",
+                tr(lang, "monitor.window_hint"),
+                window_opts,
+                dispatch,
+            ),
+        ));
 
-    if state.monitor_subview == MonitorSubView::Processes {
-        let sort_labels: Vec<&str> = ProcessSort::ALL
+    if state.ui_mode.is_power() {
+        let preset_opts: Vec<FilterSegmentOption> = MonitorPreset::ALL
             .iter()
-            .map(|s| {
-                let full = tr(lang, s.i18n_key());
-                full.split_once(": ")
-                    .or_else(|| full.split_once('：'))
-                    .map(|(_, short)| short.trim())
-                    .unwrap_or(full)
+            .map(|&preset| {
+                let (lbl, slug) = match preset {
+                    MonitorPreset::DevHeavy => (tr(lang, "monitor.preset.dev_heavy"), "dev-heavy"),
+                    MonitorPreset::NetworkDebug => {
+                        (tr(lang, "monitor.preset.network_debug"), "net-debug")
+                    }
+                    MonitorPreset::ThermalBattery => {
+                        (tr(lang, "monitor.preset.thermal_battery"), "thermal")
+                    }
+                    MonitorPreset::Compact => (tr(lang, "monitor.preset.compact"), "compact"),
+                };
+                FilterSegmentOption {
+                    key: format!("monitor-preset-{slug}"),
+                    label: lbl.to_string(),
+                    count: None,
+                    dot_color: None,
+                    active: state.active_monitor_preset == Some(preset),
+                    action: GuiAction::ApplyMonitorPreset(preset),
+                }
             })
             .collect();
-        let sort_idx = ProcessSort::ALL
-            .iter()
-            .position(|&s| s == state.process_sort);
-        let dir_label = match state.process_sort_dir {
-            SortDirection::Asc => tr(lang, "monitor.sort_dir_asc"),
-            SortDirection::Desc => tr(lang, "monitor.sort_dir_desc"),
-        };
-        let dir_btn = Button::new(dir_label)
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::ToggleProcessSortDirection);
-            })
-            .build(k)
-            .key("monitor-sort-dir-btn");
-
-        bar = bar
-            .child(spacer())
-            .child(
-                SegmentedControl::new(&sort_labels, sort_idx)
-                    .fit()
-                    .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
-                        if let Some(&ps) = ProcessSort::ALL.get(idx) {
-                            dispatch(s, tx, GuiAction::SetProcessSort(ps));
-                        }
-                    })
-                    .build(k)
-                    .key("monitor-sort-control"),
-            )
-            .child(dir_btn);
+        live_body = live_body.child(filter_popover_section(
+            theme,
+            tr(lang, "monitor.presets_label"),
+            filter_popover_chip_grid(theme, "monitor-preset-control", preset_opts, dispatch),
+        ));
     }
-    apply_card_surface(bar, theme, k.radius.md)
+
+    let mut live_popover = Popover::new("monitor-live-popover-overlay")
+        .trigger(live_trigger)
+        .title(live_status_text)
+        .open(live_open)
+        .placement(Placement::BottomEnd)
+        .gutter(6.0)
+        .padding(12.0)
+        .modal_wheel_outside(true)
+        .on_close_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::CloseFilterMenu);
+        })
+        .child(live_body);
+    if theme.allows_glass() {
+        live_popover = live_popover
+            .backdrop_blur(18.0)
+            .surface_fill(theme.surface_glass);
+    }
+    let live_popover_el = live_popover.build(k, layer);
+
+    let export_entries = vec![
+        MenuEntry::item(
+            MenuItem::new(tr(lang, "monitor.export_json_btn"))
+                .key("monitor-export-json-btn")
+                .disabled(state.backend_read_only)
+                .on_select_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::CloseFilterMenu);
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::ExportMonitorSnapshot {
+                            format: MonitorExportFormat::Json,
+                        },
+                    );
+                }),
+        ),
+        MenuEntry::item(
+            MenuItem::new(tr(lang, "monitor.export_md_btn"))
+                .key("monitor-export-md-btn")
+                .disabled(state.backend_read_only)
+                .on_select_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::CloseFilterMenu);
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::ExportMonitorSnapshot {
+                            format: MonitorExportFormat::Markdown,
+                        },
+                    );
+                }),
+        ),
+        MenuEntry::item(
+            MenuItem::new(tr(lang, "gui_m.export.svg_btn"))
+                .key("monitor-export-svg-btn")
+                .on_select_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::CloseFilterMenu);
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::ExportViewSnapshot {
+                            view: SnapshotViewKind::Monitor,
+                            format: SnapshotExportFormat::Svg,
+                        },
+                    );
+                }),
+        ),
+        MenuEntry::item(
+            MenuItem::new(tr(lang, "gui_m.export.png_btn"))
+                .key("monitor-export-png-btn")
+                .on_select_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::CloseFilterMenu);
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::ExportViewSnapshot {
+                            view: SnapshotViewKind::Monitor,
+                            format: SnapshotExportFormat::Png,
+                        },
+                    );
+                }),
+        ),
+    ];
+
+    let export_menu_el = tools_overflow_menu(
+        theme,
+        "monitor-export-menu",
+        "monitor-export-menu-trigger",
+        tr(lang, "monitor.export_menu_label"),
+        export_entries,
+        is_filter_menu_open(state, "monitor-export-menu"),
+        layer,
+        dispatch,
+    );
+
+    row()
+        .key("monitor-chrome-trailing")
+        .shrink()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .child(live_popover_el)
+        .child(export_menu_el)
 }
 
 pub(super) fn render_explainer_card(
@@ -674,7 +610,14 @@ pub(super) fn render_explainer_card(
                 .gap(8.0)
                 .center_y()
                 .flex_wrap()
-                .child(text(&exp.title).font(k.ty.ui_medium).color(k.c.text_base))
+                .child(
+                    text(&exp.title)
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
                 .child(neutral_badge(theme, &exp.category))
                 .child(neutral_badge(theme, source_badge)),
         )
@@ -883,22 +826,17 @@ pub(super) fn render_status_progress(
         0.0
     };
     let style = status_bar_style(theme, kind, frac, height);
-    let mut bar_kit = theme.kit.clone();
-    bar_kit.c.border_active = style.fill;
-    bar_kit.c.surface_base = style.track;
-    bar_kit.c.border_weak = style.track_border;
-    bar_kit.c.text_weak = style.value_text;
-    bar_kit.metrics.progress = Some(ProgressMetrics {
-        height: style.height,
-        border_width: 1.0,
-        fill_radius: 999.0,
-    });
-
-    Progress::new(Some(frac))
-        .label(label)
-        .show_value()
-        .build(&bar_kit)
-        .key(key.to_string())
+    crate::components::inspector::labeled_progress_bar_styled(
+        theme,
+        key,
+        label,
+        format!("{:.1}%", frac * 100.0),
+        Some(frac),
+        Some(style.fill),
+        Some(style.track),
+        Some(style.track_border),
+        style.height,
+    )
 }
 
 pub(super) fn format_trigger_metric_label(lang: Language, raw: &str) -> String {

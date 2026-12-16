@@ -5,9 +5,10 @@ use crate::app::tasks::{TaskSlot, on_slot_cancelled};
 use crate::components::modals::filtered_palette_entries;
 use crate::state::{
     CleanerCategoryFilter, CleanerSubView, DiskSubView, GuiAction, GuiConfirmAction, GuiListKind,
-    GuiOptimizeAction, GuiSection, GuiState, GuiToastLevel, MonitorChartKind, MonitorPreset,
-    MonitorSubView, OptimizeSubView, ProcessQuickFilter, ProcessSort, ProcessViewMode,
-    RecoveryInspectorTarget, RecoverySubTab, SortDirection, build_run_hygiene_confirm_modal,
+    GuiOptimizeAction, GuiSection, GuiState, GuiToastLevel, HardwareSubTab, MonitorChartKind,
+    MonitorInspectorSection, MonitorPreset, MonitorSubView, NetworkSubTab, OptimizeSubView,
+    ProcessQuickFilter, ProcessSort, ProcessViewMode, RecoveryInspectorTarget, RecoverySubTab,
+    SortDirection, build_run_hygiene_confirm_modal,
 };
 
 use super::*;
@@ -936,6 +937,32 @@ pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiA
                 gui.collapsed_process_pids.insert(*pid);
             }
         }
+        GuiAction::SetHardwareSubTab(tab) => {
+            gui.hardware_subtab = *tab;
+            gui.active_filter_menu = None;
+        }
+        GuiAction::SetNetworkSubTab(tab) => {
+            gui.network_subtab = *tab;
+            gui.active_filter_menu = None;
+        }
+        GuiAction::SetAutomationSubTab(tab) => {
+            gui.automation_subtab = *tab;
+            gui.active_filter_menu = None;
+        }
+        GuiAction::SetProcessSparklineMetric(metric) => {
+            gui.process_sparkline_metric = *metric;
+        }
+        GuiAction::ToggleMonitorInspectorSection(sec) => match sec {
+            MonitorInspectorSection::Ports => {
+                gui.monitor_inspector_sections.ports = !gui.monitor_inspector_sections.ports;
+            }
+            MonitorInspectorSection::Paths => {
+                gui.monitor_inspector_sections.paths = !gui.monitor_inspector_sections.paths;
+            }
+            MonitorInspectorSection::Cmdline => {
+                gui.monitor_inspector_sections.cmdline = !gui.monitor_inspector_sections.cmdline;
+            }
+        },
         GuiAction::SetMonitorTimeWindow(win) => {
             gui.monitor_window = *win;
         }
@@ -966,6 +993,10 @@ pub(in crate::app) fn apply_shared_sync_action(gui: &mut GuiState, action: &GuiA
             if *preset == MonitorPreset::DevHeavy {
                 gui.process_view_mode = ProcessViewMode::Tree;
                 gui.monitor_apps_view = false;
+            } else if *preset == MonitorPreset::NetworkDebug {
+                gui.network_subtab = NetworkSubTab::LiveTrafficPorts;
+            } else if *preset == MonitorPreset::ThermalBattery {
+                gui.hardware_subtab = HardwareSubTab::PowerThermals;
             } else if *preset == MonitorPreset::Compact {
                 gui.process_view_mode = ProcessViewMode::Flat;
                 gui.monitor_apps_view = false;
