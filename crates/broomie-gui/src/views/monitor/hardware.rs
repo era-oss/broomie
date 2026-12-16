@@ -854,23 +854,24 @@ fn render_gpu_npu_tab<S: GuiHost>(
                 specs.push(format!("{rpm} RPM"));
             }
 
-            let mut hdr = row().w_full().min_w(0.0).gap(8.0).center_y().child(
+            dev_col = dev_col.child(
                 text(format!("{} · {}", gpu.vendor, gpu.card))
                     .font(k.ty.ui_medium)
                     .color(k.c.text_base)
                     .truncate()
-                    .grow(1.0)
-                    .shrink()
+                    .w_full()
                     .min_w(0.0),
             );
             if !specs.is_empty() {
-                hdr = hdr.child(
+                dev_col = dev_col.child(
                     text(specs.join(" · "))
                         .font(theme.ty_mono_num)
-                        .color(k.c.text_muted),
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
                 );
             }
-            dev_col = dev_col.child(hdr);
 
             if let (Some(used), Some(total)) = (gpu.vram_used_bytes, gpu.vram_total_bytes) {
                 let frac = safe_fraction(used as f64, total.max(1) as f64);
@@ -1833,7 +1834,10 @@ pub(crate) fn render_disk_forecast_section<S: GuiHost>(
                                 format_bytes_localized(lang, c.current_bytes)
                             ))
                             .font(theme.ty_mono_num)
-                            .color(k.c.text_muted),
+                            .color(k.c.text_muted)
+                            .wrap()
+                            .w_full()
+                            .min_w(0.0),
                         ),
                 );
             }
