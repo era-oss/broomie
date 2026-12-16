@@ -25,8 +25,8 @@ const HARDWARE_BUDGET: Duration = Duration::from_millis(1900);
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 const MAX_CMD_OUTPUT_BYTES: u64 = 512 * 1024;
 
-/// Battery charge, cycle count, and maximum-capacity health telemetry.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Battery charge, cycle count, power draw, and maximum-capacity health telemetry.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct BatteryHealth {
     /// Whether a battery is physically present.
     pub present: bool,
@@ -40,6 +40,34 @@ pub struct BatteryHealth {
     pub max_capacity_percent: Option<f32>,
     /// Concise human-readable summary.
     pub detail: String,
+    /// Signed battery power rate in Watts (positive when charging, negative when discharging).
+    #[serde(default)]
+    pub power_watts: Option<f32>,
+    /// Estimated time to empty (discharging) or full (charging) in minutes.
+    #[serde(default)]
+    pub time_remaining_mins: Option<u32>,
+    /// Connected AC power adapter wattage, if reported by OS firmware.
+    #[serde(default)]
+    pub adapter_watts: Option<u32>,
+    /// Battery pack temperature in degrees Celsius, if reported.
+    #[serde(default)]
+    pub temp_celsius: Option<f32>,
+}
+
+/// Active OS sleep-prevention / wake assertion holding the host awake.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SleepBlockerEntry {
+    /// Owning process ID, if exposed by the OS power daemon.
+    pub pid: Option<u32>,
+    /// Process or subsystem name holding the assertion.
+    pub process_name: String,
+    /// Assertion classification (e.g. `PreventUserIdleSystemSleep`, `sleep`, `SYSTEM`).
+    pub assertion_type: String,
+    /// Human-readable reason provided by the blocker.
+    pub reason: String,
+    /// How long the assertion has been held in seconds, when reported.
+    #[serde(default)]
+    pub duration_secs: Option<u64>,
 }
 
 /// Per-disk S.M.A.R.T. wear, thermal, and endurance telemetry.
@@ -273,6 +301,84 @@ pub fn parse_linux_battery_values(
         cycle_count,
         max_capacity_percent,
         detail,
+        ..Default::default()
+    }
+}
+
+/// Enriches a parsed Linux [`BatteryHealth`] with optional sysfs power, runtime, and thermal readings.
+#[allow(clippy::too_many_arguments)]
+pub fn enrich_linux_battery_metrics(
+    bat: &mut BatteryHealth,
+    status_raw: Option<&str>,
+    power_now_uw: Option<&str>,
+    current_now_ua: Option<&str>,
+    voltage_uv: Option<&str>,
+    energy_now_uwh: Option<&str>,
+    charge_now_uah: Option<&str>,
+    time_to_empty_secs: Option<&str>,
+    time_to_full_secs: Option<&str>,
+    temp_tenths_c: Option<&str>,
+) {
+    let status_lower = status_raw.map(|s| s.trim().to_ascii_lowercase());
+    let discharging = status_lower.as_deref() == Some("discharging");
+
+    let mag_watts = parse_trimmed_f64(power_now_uw)
+        .filter(|&w| w > 0.0)
+        .map(|uw| uw / 1_000_000.0)
+        .or_else(|| {
+            let cur = parse_trimmed_f64(current_now_ua)?;
+            let volt = parse_trimmed_f64(voltage_uv)?;
+            if cur > 0.0 && volt > 0.0 {
+                Some((cur * volt) / 1_000_000_000_000.0)
+            } else {
+                None
+            }
+        });
+    if let Some(w) = mag_watts {
+        let signed = if discharging || (!bat.charging && status_lower.as_deref() != Some("full")) {
+            -w
+        } else {
+            w
+        };
+        bat.power_watts = Some(signed as f32);
+    }
+
+    let direct_mins = if bat.charging {
+        parse_trimmed_u32(time_to_full_secs)
+    } else {
+        parse_trimmed_u32(time_to_empty_secs)
+    }
+    .filter(|&s| s > 0 && s < 60 * 60 * 100)
+    .map(|s| s / 60);
+    if direct_mins.is_some() {
+        bat.time_remaining_mins = direct_mins;
+    } else if !bat.charging
+        && let Some(w) = mag_watts.filter(|&w| w > 0.1)
+    {
+        let wh_now = parse_trimmed_f64(energy_now_uwh)
+            .map(|uwh| uwh / 1_000_000.0)
+            .or_else(|| {
+                let uah = parse_trimmed_f64(charge_now_uah)?;
+                let uv = parse_trimmed_f64(voltage_uv)?;
+                Some((uah / 1_000_000.0) * (uv / 1_000_000.0))
+            });
+        if let Some(wh) = wh_now.filter(|&wh| wh > 0.0) {
+            let mins = ((wh / w) * 60.0).round();
+            if mins.is_finite() && (1.0..6000.0).contains(&mins) {
+                bat.time_remaining_mins = Some(mins as u32);
+            }
+        }
+    }
+
+    if let Some(raw_temp) = parse_trimmed_f64(temp_tenths_c) {
+        let c = if raw_temp > 200.0 {
+            raw_temp / 10.0
+        } else {
+            raw_temp
+        };
+        if (0.0..=100.0).contains(&c) {
+            bat.temp_celsius = Some(c as f32);
+        }
     }
 }
 
@@ -286,6 +392,12 @@ pub fn parse_macos_ioreg_battery(raw: &str) -> Option<BatteryHealth> {
     let mut nominal_charge_cap: Option<f64> = None;
     let mut design_capacity: Option<f64> = None;
     let mut cycle_count: Option<u32> = None;
+    let mut instant_amperage_ma: Option<i64> = None;
+    let mut voltage_mv: Option<f64> = None;
+    let mut avg_time_to_empty: Option<u32> = None;
+    let mut avg_time_to_full: Option<u32> = None;
+    let mut raw_temperature: Option<f64> = None;
+    let mut adapter_watts: Option<u32> = None;
 
     for line in raw.lines() {
         let Some((lhs, rhs)) = line.split_once('=') else {
@@ -319,6 +431,37 @@ pub fn parse_macos_ioreg_battery(raw: &str) -> Option<BatteryHealth> {
             "CycleCount" if cycle_count.is_none() => {
                 cycle_count = val.parse::<u32>().ok();
             }
+            "InstantAmperage" | "Amperage" if instant_amperage_ma.is_none() => {
+                instant_amperage_ma = val
+                    .parse::<i64>()
+                    .ok()
+                    .or_else(|| val.parse::<u64>().ok().map(|u| u as i64));
+            }
+            "Voltage" if voltage_mv.is_none() => {
+                voltage_mv = val
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v > 0.0);
+            }
+            "AvgTimeToEmpty" if avg_time_to_empty.is_none() => {
+                avg_time_to_empty = val.parse::<u32>().ok().filter(|&m| m > 0 && m < 65_535);
+            }
+            "AvgTimeToFull" if avg_time_to_full.is_none() => {
+                avg_time_to_full = val.parse::<u32>().ok().filter(|&m| m > 0 && m < 65_535);
+            }
+            "Temperature" if raw_temperature.is_none() => {
+                raw_temperature = val.parse::<f64>().ok().filter(|v| v.is_finite());
+            }
+            "Watts" if adapter_watts.is_none() => {
+                adapter_watts = val.parse::<u32>().ok().filter(|&w| w > 0);
+            }
+            "AdapterDetails" if adapter_watts.is_none() => {
+                if let Some(pos) = val.find("\"Watts\"=") {
+                    let after = &val[pos + "\"Watts\"=".len()..];
+                    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    adapter_watts = digits.parse::<u32>().ok().filter(|&w| w > 0);
+                }
+            }
             _ => {}
         }
     }
@@ -341,6 +484,7 @@ pub fn parse_macos_ioreg_battery(raw: &str) -> Option<BatteryHealth> {
             cycle_count: None,
             max_capacity_percent: None,
             detail: "No battery present".to_string(),
+            ..Default::default()
         });
     }
 
@@ -378,6 +522,23 @@ pub fn parse_macos_ioreg_battery(raw: &str) -> Option<BatteryHealth> {
         max_capacity_percent,
     );
 
+    let power_watts = match (instant_amperage_ma, voltage_mv) {
+        (Some(ma), Some(mv)) => {
+            let watts = (ma as f64 / 1000.0) * (mv / 1000.0);
+            watts.is_finite().then_some(watts as f32)
+        }
+        _ => None,
+    };
+    let time_remaining_mins = if charging {
+        avg_time_to_full
+    } else {
+        avg_time_to_empty
+    };
+    let temp_celsius = raw_temperature.and_then(|t| {
+        let c = if t > 1000.0 { t / 100.0 } else { t };
+        (0.0..=100.0).contains(&c).then_some(c as f32)
+    });
+
     Some(BatteryHealth {
         present: true,
         percent,
@@ -385,6 +546,10 @@ pub fn parse_macos_ioreg_battery(raw: &str) -> Option<BatteryHealth> {
         cycle_count,
         max_capacity_percent,
         detail,
+        power_watts,
+        time_remaining_mins,
+        adapter_watts,
+        temp_celsius,
     })
 }
 
@@ -1447,7 +1612,7 @@ fn sample_linux_battery(base: &std::path::Path) -> Option<BatteryHealth> {
             .or_else(|_| fs::read_to_string(dir.join("energy_full_design")))
             .ok();
 
-        let parsed = parse_linux_battery_values(
+        let mut parsed = parse_linux_battery_values(
             capacity.as_deref(),
             status.as_deref(),
             cycles.as_deref(),
@@ -1455,6 +1620,26 @@ fn sample_linux_battery(base: &std::path::Path) -> Option<BatteryHealth> {
             design.as_deref(),
         );
         if parsed.present {
+            let power_now = fs::read_to_string(dir.join("power_now")).ok();
+            let current_now = fs::read_to_string(dir.join("current_now")).ok();
+            let voltage_now = fs::read_to_string(dir.join("voltage_now")).ok();
+            let energy_now = fs::read_to_string(dir.join("energy_now")).ok();
+            let charge_now = fs::read_to_string(dir.join("charge_now")).ok();
+            let time_to_empty = fs::read_to_string(dir.join("time_to_empty_now")).ok();
+            let time_to_full = fs::read_to_string(dir.join("time_to_full_now")).ok();
+            let temp = fs::read_to_string(dir.join("temp")).ok();
+            enrich_linux_battery_metrics(
+                &mut parsed,
+                status.as_deref(),
+                power_now.as_deref(),
+                current_now.as_deref(),
+                voltage_now.as_deref(),
+                energy_now.as_deref(),
+                charge_now.as_deref(),
+                time_to_empty.as_deref(),
+                time_to_full.as_deref(),
+                temp.as_deref(),
+            );
             return Some(parsed);
         }
     }
@@ -1624,6 +1809,25 @@ fn parse_windows_hardware_json(raw: &str) -> Option<HardwareHealthSnapshot> {
         let status_code = bat.get("BatteryStatus").and_then(json_u64);
         // Win32_Battery.BatteryStatus: 2 = AC/Unknown, 6..=9 = Charging states.
         let charging = status_code.is_some_and(|c| matches!(c, 6..=9));
+        let time_remaining_mins = bat
+            .get("EstimatedRunTime")
+            .and_then(json_u64)
+            .filter(|&m| m > 0 && m < 100_000)
+            .map(|m| m as u32);
+        let power_watts = root
+            .get("BatteryStatus")
+            .filter(|v| !v.is_null())
+            .and_then(|st| {
+                let charge_mw = st.get("ChargeRate").and_then(json_f64).unwrap_or(0.0);
+                let discharge_mw = st.get("DischargeRate").and_then(json_f64).unwrap_or(0.0);
+                if charge_mw > 0.0 {
+                    Some((charge_mw / 1000.0) as f32)
+                } else if discharge_mw > 0.0 {
+                    Some((-discharge_mw / 1000.0) as f32)
+                } else {
+                    None
+                }
+            });
         let detail = format_battery_detail(true, percent, charging, None, None, None);
         battery = Some(BatteryHealth {
             present: true,
@@ -1632,6 +1836,9 @@ fn parse_windows_hardware_json(raw: &str) -> Option<HardwareHealthSnapshot> {
             cycle_count: None,
             max_capacity_percent: None,
             detail,
+            power_watts,
+            time_remaining_mins,
+            ..Default::default()
         });
     }
 
@@ -1741,7 +1948,8 @@ fn sample_windows() -> HardwareHealthSnapshot {
     use std::time::Instant;
 
     let ps_script = concat!(
-        "$bat = Get-CimInstance -ClassName Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1 EstimatedChargeRemaining,BatteryStatus;",
+        "$bat = Get-CimInstance -ClassName Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1 EstimatedChargeRemaining,BatteryStatus,EstimatedRunTime;",
+        "$batSt = Get-CimInstance -Namespace root\\wmi -ClassName BatteryStatus -ErrorAction SilentlyContinue | Select-Object -First 1 ChargeRate,DischargeRate;",
         "$disks = @(Get-PhysicalDisk -ErrorAction SilentlyContinue | Where-Object { $null -ne $_ } | ForEach-Object {",
         "  $rel = $_ | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue;",
         "  [PSCustomObject]@{ DeviceId=$_.DeviceId; FriendlyName=$_.FriendlyName; HealthStatus=\"$($_.HealthStatus)\"; Wear=$rel.Wear; Temperature=$rel.Temperature; PowerOnHours=$rel.PowerOnHours }",
@@ -1750,7 +1958,7 @@ fn sample_windows() -> HardwareHealthSnapshot {
         "  $prop = $_ | Get-PnpDeviceProperty -KeyName '{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2' -ErrorAction SilentlyContinue;",
         "  if ($null -ne $prop -and $null -ne $prop.Data) { [PSCustomObject]@{ Name=$_.FriendlyName; InstanceId=$_.InstanceId; Class=$_.Class; BatteryPercent=$prop.Data } }",
         "});",
-        "[PSCustomObject]@{ Battery=$bat; Disks=@($disks | Where-Object { $null -ne $_ }); Bluetooth=@($bt | Where-Object { $null -ne $_ }) } | ConvertTo-Json -Compress -Depth 4"
+        "[PSCustomObject]@{ Battery=$bat; BatteryStatus=$batSt; Disks=@($disks | Where-Object { $null -ne $_ }); Bluetooth=@($bt | Where-Object { $null -ne $_ }) } | ConvertTo-Json -Compress -Depth 4"
     );
 
     let mut snapshot = run_command_bounded(
@@ -4641,6 +4849,258 @@ fn sample_macos_bluetooth_batteries(deadline: Instant) -> Vec<BluetoothBatteryDe
     dedup_bluetooth_batteries(devices)
 }
 
+/// Parses macOS `pmset -g assertions` "Listed by owning process:" lines into [`SleepBlockerEntry`].
+pub fn parse_macos_pmset_assertions(raw: &str) -> Vec<SleepBlockerEntry> {
+    let mut out = Vec::new();
+    let mut in_listed = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.eq_ignore_ascii_case("Listed by owning process:") {
+            in_listed = true;
+            continue;
+        }
+        if !in_listed && !trimmed.starts_with("pid ") {
+            continue;
+        }
+        if trimmed.is_empty()
+            || trimmed.starts_with("Kernel Assertions:")
+            || trimmed.starts_with("Idle sleep")
+        {
+            if in_listed && !trimmed.is_empty() && !trimmed.starts_with("pid ") {
+                in_listed = false;
+            }
+            continue;
+        }
+        let Some(rest) = trimmed.strip_prefix("pid ") else {
+            continue;
+        };
+        let Some((pid_proc, after_colon)) = rest.split_once("):") else {
+            continue;
+        };
+        let Some((pid_str, proc_name)) = pid_proc.split_once('(') else {
+            continue;
+        };
+        let pid = pid_str.trim().parse::<u32>().ok();
+        let after_bracket = after_colon
+            .find(']')
+            .map(|idx| after_colon[idx + 1..].trim())
+            .unwrap_or_else(|| after_colon.trim());
+        let (duration_secs, after_dur) = if let Some((tok, tail)) = after_bracket.split_once(' ') {
+            if let Some(secs) = parse_hms_duration_secs(tok) {
+                (Some(secs), tail.trim())
+            } else {
+                (None, after_bracket)
+            }
+        } else {
+            (None, after_bracket)
+        };
+        let (assertion_type, reason) =
+            if let Some((atype, named_part)) = after_dur.split_once("named:") {
+                (
+                    atype.trim().to_string(),
+                    named_part.trim().trim_matches('"').to_string(),
+                )
+            } else {
+                let mut parts = after_dur.splitn(2, ' ');
+                let atype = parts.next().unwrap_or("").trim().to_string();
+                let reason = parts
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_matches('"')
+                    .to_string();
+                (atype, reason)
+            };
+        if !proc_name.trim().is_empty() && !assertion_type.is_empty() {
+            out.push(SleepBlockerEntry {
+                pid,
+                process_name: proc_name.trim().to_string(),
+                assertion_type,
+                reason,
+                duration_secs,
+            });
+        }
+    }
+    out
+}
+
+fn parse_hms_duration_secs(tok: &str) -> Option<u64> {
+    let mut parts = tok.split(':');
+    let h = parts.next()?.parse::<u64>().ok()?;
+    let m = parts.next()?.parse::<u64>().ok()?;
+    let s = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(h * 3600 + m * 60 + s)
+}
+
+/// Parses Linux `systemd-inhibit --list --no-legend` output (tab or multi-space columns).
+pub fn parse_linux_systemd_inhibit(raw: &str) -> Vec<SleepBlockerEntry> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Format: WHO  UID  USER  PID  COMM  WHAT  WHY  MODE
+        let cols: Vec<&str> = if trimmed.contains('\t') {
+            trimmed.split('\t').map(str::trim).collect()
+        } else {
+            trimmed.split_whitespace().collect()
+        };
+        if cols.len() >= 7 && trimmed.contains('\t') {
+            let pid = cols[3].parse::<u32>().ok();
+            let process_name = if cols[4].is_empty() { cols[0] } else { cols[4] };
+            out.push(SleepBlockerEntry {
+                pid,
+                process_name: process_name.to_string(),
+                assertion_type: cols[5].to_string(),
+                reason: cols[6].to_string(),
+                duration_secs: None,
+            });
+        } else if cols.len() >= 6 {
+            let pid = cols[3].parse::<u32>().ok();
+            let why_end = cols.len().saturating_sub(1);
+            let reason = if why_end > 6 {
+                cols[6..why_end].join(" ")
+            } else {
+                cols.get(6).copied().unwrap_or("").to_string()
+            };
+            out.push(SleepBlockerEntry {
+                pid,
+                process_name: cols[4].to_string(),
+                assertion_type: cols[5].to_string(),
+                reason,
+                duration_secs: None,
+            });
+        }
+    }
+    out
+}
+
+/// Parses Windows `powercfg /requests` output into [`SleepBlockerEntry`] entries.
+pub fn parse_windows_powercfg_requests(raw: &str) -> Vec<SleepBlockerEntry> {
+    let mut out = Vec::new();
+    let mut current_section: Option<String> = None;
+    let mut pending_process: Option<String> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(sec) = trimmed.strip_suffix(':')
+            && !sec.contains(' ')
+            && sec.chars().all(|c| c.is_ascii_uppercase() || c == '_')
+        {
+            if let Some(proc_name) = pending_process.take()
+                && let Some(ref s) = current_section
+            {
+                out.push(SleepBlockerEntry {
+                    pid: None,
+                    process_name: proc_name,
+                    assertion_type: s.clone(),
+                    reason: String::new(),
+                    duration_secs: None,
+                });
+            }
+            current_section = Some(sec.to_string());
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("None.") {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.contains(']') {
+            if let Some(proc_name) = pending_process.take()
+                && let Some(ref s) = current_section
+            {
+                out.push(SleepBlockerEntry {
+                    pid: None,
+                    process_name: proc_name,
+                    assertion_type: s.clone(),
+                    reason: String::new(),
+                    duration_secs: None,
+                });
+            }
+            let after = trimmed
+                .split_once(']')
+                .map(|(_, r)| r.trim())
+                .unwrap_or(trimmed);
+            let short = after
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or(after)
+                .trim()
+                .to_string();
+            pending_process = Some(short);
+        } else if let Some(proc_name) = pending_process.take()
+            && let Some(ref s) = current_section
+        {
+            out.push(SleepBlockerEntry {
+                pid: None,
+                process_name: proc_name,
+                assertion_type: s.clone(),
+                reason: trimmed.to_string(),
+                duration_secs: None,
+            });
+        }
+    }
+    if let Some(proc_name) = pending_process
+        && let Some(ref s) = current_section
+    {
+        out.push(SleepBlockerEntry {
+            pid: None,
+            process_name: proc_name,
+            assertion_type: s.clone(),
+            reason: String::new(),
+            duration_secs: None,
+        });
+    }
+    out
+}
+
+/// Samples active OS sleep-prevention assertions on demand (read-only, zero background overhead).
+pub fn sample_sleep_blockers() -> Vec<SleepBlockerEntry> {
+    #[cfg(target_os = "macos")]
+    {
+        run_command_bounded(
+            "pmset",
+            &["-g", "assertions"],
+            HARDWARE_CMD_TIMEOUT,
+            MAX_CMD_OUTPUT_BYTES,
+        )
+        .map(|out| parse_macos_pmset_assertions(&out))
+        .unwrap_or_default()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        run_command_bounded(
+            "systemd-inhibit",
+            &["--list", "--no-legend"],
+            HARDWARE_CMD_TIMEOUT,
+            MAX_CMD_OUTPUT_BYTES,
+        )
+        .map(|out| parse_linux_systemd_inhibit(&out))
+        .unwrap_or_default()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        run_command_bounded(
+            "powercfg",
+            &["/requests"],
+            HARDWARE_CMD_TIMEOUT,
+            MAX_CMD_OUTPUT_BYTES,
+        )
+        .map(|out| parse_windows_powercfg_requests(&out))
+        .unwrap_or_default()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        Vec::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5541,5 +6001,90 @@ Device: /org/freedesktop/UPower/devices/headset_dev_11_22_33_44_55_66
         assert!(part_cands.contains(&"nvme0n1".to_string()));
         let sda_cands = linux_trim_block_candidates("/dev/sda12");
         assert!(sda_cands.contains(&"sda".to_string()));
+    }
+
+    #[test]
+    fn phase4_battery_watts_and_sleep_blockers_parsers_work_cross_platform() {
+        let mut lin = parse_linux_battery_values(
+            Some("74"),
+            Some("Discharging"),
+            Some("95"),
+            Some("4800"),
+            Some("5200"),
+        );
+        enrich_linux_battery_metrics(
+            &mut lin,
+            Some("Discharging"),
+            Some("11200000"),
+            None,
+            Some("11500000"),
+            Some("36000000"),
+            None,
+            None,
+            None,
+            Some("315"),
+        );
+        assert!(lin.power_watts.is_some_and(|w| (w + 11.2).abs() < 0.05));
+        assert!(lin.time_remaining_mins.is_some_and(|m| m > 180));
+        assert!(lin.temp_celsius.is_some_and(|t| (t - 31.5).abs() < 0.1));
+
+        let ioreg_sample = concat!(
+            "\"BatteryInstalled\" = Yes\n",
+            "\"IsCharging\" = Yes\n",
+            "\"CurrentCapacity\" = 84\n",
+            "\"MaxCapacity\" = 100\n",
+            "\"InstantAmperage\" = 1800\n",
+            "\"Voltage\" = 12000\n",
+            "\"AvgTimeToFull\" = 42\n",
+            "\"Temperature\" = 3025\n",
+            "\"AdapterDetails\" = {\"Watts\"=96,\"Name\"=\"USB-C\"}\n",
+        );
+        let mac_bat = parse_macos_ioreg_battery(ioreg_sample).expect("macos bat");
+        assert!(mac_bat.power_watts.is_some_and(|w| (w - 21.6).abs() < 0.1));
+        assert_eq!(mac_bat.time_remaining_mins, Some(42));
+        assert_eq!(mac_bat.adapter_watts, Some(96));
+        assert!(
+            mac_bat
+                .temp_celsius
+                .is_some_and(|t| (t - 30.25).abs() < 0.1)
+        );
+
+        let pmset = concat!(
+            "Listed by owning process:\n",
+            "   pid 412(caffeinate): [0x00001234] 00:12:05 NoIdleSleepAssertion named: \"Building release\"\n",
+            "   pid 98(powerd): [0x00005678] 01:00:00 PreventUserIdleSystemSleep named: \"Audio playback\"\n",
+        );
+        let mac_sb = parse_macos_pmset_assertions(pmset);
+        assert_eq!(mac_sb.len(), 2);
+        assert_eq!(mac_sb[0].pid, Some(412));
+        assert_eq!(mac_sb[0].process_name, "caffeinate");
+        assert_eq!(mac_sb[0].assertion_type, "NoIdleSleepAssertion");
+        assert_eq!(mac_sb[0].reason, "Building release");
+        assert_eq!(mac_sb[0].duration_secs, Some(725));
+
+        let inhibit = concat!(
+            "ScreenSaver\t1000\talice\t5512\tcaffeinate-ui\tidle:sleep\tPresentation mode\tblock\n",
+            "NetworkManager\t0\troot\t402\tNetworkManager\tsleep\tUpdating routes\tdelay\n",
+        );
+        let lin_sb = parse_linux_systemd_inhibit(inhibit);
+        assert_eq!(lin_sb.len(), 2);
+        assert_eq!(lin_sb[0].pid, Some(5512));
+        assert_eq!(lin_sb[0].process_name, "caffeinate-ui");
+        assert_eq!(lin_sb[0].reason, "Presentation mode");
+
+        let powercfg = concat!(
+            "SYSTEM:\n",
+            "[PROCESS] \\Device\\HarddiskVolume3\\Program Files\\App\\worker.exe\n",
+            "  Uploading backup archive.\n\n",
+            "AWAYMODE:\n",
+            "None.\n\n",
+            "EXECUTION:\n",
+            "None.\n",
+        );
+        let win_sb = parse_windows_powercfg_requests(powercfg);
+        assert_eq!(win_sb.len(), 1);
+        assert_eq!(win_sb[0].assertion_type, "SYSTEM");
+        assert_eq!(win_sb[0].process_name, "worker.exe");
+        assert!(win_sb[0].reason.contains("Uploading backup archive"));
     }
 }

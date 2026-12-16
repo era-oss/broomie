@@ -221,6 +221,25 @@ pub(super) fn render_summary_strip<S: GuiHost>(
             .key("monitor-kpi-swap-alert"),
         );
     }
+    if let Some(comp) = res.memory_composition.as_ref()
+        && (comp.page_ins_per_sec.is_some() || comp.swap_ins_per_sec.is_some())
+    {
+        let p_in = comp.page_ins_per_sec.unwrap_or(0.0);
+        let p_out = comp.page_outs_per_sec.unwrap_or(0.0);
+        let s_in = comp.swap_ins_per_sec.unwrap_or(0.0);
+        let s_out = comp.swap_outs_per_sec.unwrap_or(0.0);
+        ram_inner = ram_inner.child(
+            text(format!(
+                "{}: {p_in:.0}/{p_out:.0}/s · swap {s_in:.0}/{s_out:.0}/s",
+                tr(lang, "monitor.paging_rates")
+            ))
+            .key("monitor-overview-paging-rates")
+            .font(theme.ty_mono_num)
+            .color(k.c.text_muted)
+            .truncate()
+            .w_full(),
+        );
+    }
     let ram_card = apply_card_surface(ram_inner, theme, k.radius.md);
 
     let mut disk_kpi_col = col()
@@ -818,6 +837,20 @@ fn render_memory_composition_bar(
             format!(
                 "Swap: {}",
                 format_bytes_localized(lang, res.swap_used_bytes)
+            ),
+        ));
+    }
+    if let Some(c) = comp
+        && (c.page_ins_per_sec.is_some() || c.swap_ins_per_sec.is_some())
+    {
+        legend_row = legend_row.child(neutral_badge(
+            theme,
+            format!(
+                "pg {:.0}/{:.0}/s · sw {:.0}/{:.0}/s",
+                c.page_ins_per_sec.unwrap_or(0.0),
+                c.page_outs_per_sec.unwrap_or(0.0),
+                c.swap_ins_per_sec.unwrap_or(0.0),
+                c.swap_outs_per_sec.unwrap_or(0.0),
             ),
         ));
     }

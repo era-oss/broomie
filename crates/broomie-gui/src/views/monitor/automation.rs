@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use broomie_core::monitor::{
-    BootPhaseKind, BootProfileReport, TriggerActionKind, TriggerComparator, TriggerMetric,
+    AlertSeverity, BootPhaseKind, BootProfileReport, BootServiceDelta, TriggerActionKind,
+    TriggerComparator, TriggerMetric,
 };
 use broomie_i18n::{format_decimal, format_number, tr, tr_fmt};
 use rune::{Align, Color, El, ScrollSpec, Tx, col, el, row, spacer, text};
@@ -20,7 +21,7 @@ use crate::components::inspector::{
     InteractiveRow, MetricTile, MetricTileSize, callout_banner, empty_state, kv_row, neutral_badge,
     section_card, status_pill,
 };
-use crate::state::AutomationSubTab;
+use crate::state::{AutomationSubTab, GuiSection, RadarSubView};
 
 pub(super) fn render_automation_subview<S: GuiHost>(
     host: &S,
@@ -59,6 +60,9 @@ pub(super) fn render_automation_subview<S: GuiHost>(
         AutomationSubTab::TriggersProBalance => {
             root = root
                 .child(render_triggers_panel(state, theme, lang, layer, dispatch))
+                .child(render_automation_timeline_card(
+                    state, theme, lang, dispatch,
+                ))
                 .child(render_alert_sinks_card(state, theme, lang, dispatch))
                 .child(crate::views::optimize::render_probalance_card(
                     state, theme, lang, dispatch,
@@ -73,6 +77,7 @@ pub(super) fn render_automation_subview<S: GuiHost>(
         }
         AutomationSubTab::BootProfiler => {
             root = root.child(render_boot_profile_section(
+                state,
                 theme,
                 lang,
                 state.boot_profile.as_ref(),
@@ -126,12 +131,22 @@ fn boot_kind_color(theme: &BroomieTheme, kind: BootPhaseKind, critical: bool) ->
 }
 
 pub(super) fn render_boot_profile_section<S: GuiHost>(
+    state: &GuiState,
     theme: &BroomieTheme,
     lang: Language,
     boot: Option<&BootProfileReport>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
+    let export_csv_btn = Button::new(tr(lang, "telemetry.boot.export_csv"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .disabled(boot.is_none() || state.backend_read_only)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::ExportBootProfileCsv);
+        })
+        .build(k)
+        .key("monitor-boot-export-csv-btn");
     let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
@@ -299,33 +314,52 @@ pub(super) fn render_boot_profile_section<S: GuiHost>(
                         .color(k.c.text_base),
                 );
             for (si, svc) in rep.slowest_services.iter().take(6).enumerate() {
-                svc_col = svc_col.child(
-                    row()
-                        .key(format!("boot-slowest-svc-{si}"))
-                        .w_full()
-                        .min_w(0.0)
-                        .gap(8.0)
-                        .center_y()
-                        .padding(6.0)
-                        .radius(k.radius.xs)
-                        .fill(k.c.layer_02)
-                        .child(
-                            text(&svc.name)
-                                .font(theme.ty_mono_path)
-                                .color(k.c.text_base)
-                                .truncate()
-                                .grow(1.0)
-                                .shrink()
-                                .min_w(0.0)
-                                .help_when_truncated(svc.name.clone()),
-                        )
-                        .child(neutral_badge(theme, format_boot_phase_kind(svc.kind, lang)))
-                        .child(
-                            text(format_boot_compact_ms(lang, svc.duration_ms))
-                                .font(theme.ty_mono_num)
-                                .color(k.c.text_muted),
-                        ),
+                let delta_opt: Option<&BootServiceDelta> = state
+                    .boot_profile_deltas
+                    .iter()
+                    .find(|d| d.name == svc.name);
+                let mut svc_row = row()
+                    .key(format!("boot-slowest-svc-{si}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .center_y()
+                    .padding(6.0)
+                    .radius(k.radius.xs)
+                    .fill(k.c.layer_02)
+                    .child(
+                        text(&svc.name)
+                            .font(theme.ty_mono_path)
+                            .color(k.c.text_base)
+                            .truncate()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .help_when_truncated(svc.name.clone()),
+                    )
+                    .child(neutral_badge(theme, format_boot_phase_kind(svc.kind, lang)));
+                if let Some(d) = delta_opt {
+                    let (tone, prefix) = if d.delta_ms > 50 {
+                        (k.c.warning, "+")
+                    } else if d.delta_ms < -50 {
+                        (k.c.success, "")
+                    } else {
+                        (k.c.info, if d.delta_ms > 0 { "+" } else { "" })
+                    };
+                    svc_row = svc_row.child(status_pill(
+                        theme,
+                        format!("{prefix}{} ms", d.delta_ms),
+                        tone.fg,
+                        tone.bg,
+                        tone.border,
+                    ));
+                }
+                svc_row = svc_row.child(
+                    text(format_boot_compact_ms(lang, svc.duration_ms))
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_muted),
                 );
+                svc_col = svc_col.child(svc_row);
             }
             body = body.child(svc_col);
         }
@@ -353,7 +387,99 @@ pub(super) fn render_boot_profile_section<S: GuiHost>(
         subtitle,
         Some(theme.chart_palette[0]),
         None,
-        vec![refresh_btn],
+        vec![export_csv_btn, refresh_btn],
+        body,
+    )
+}
+
+fn render_automation_timeline_card<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let forensics_btn = Button::new(tr(lang, "automation.open_causal_forensics"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::Navigate(GuiSection::JunkRadar));
+            dispatch(
+                s,
+                tx,
+                GuiAction::SetRadarSubView(RadarSubView::CausalForensics),
+            );
+        })
+        .build(k)
+        .key("automation-timeline-forensics-btn");
+
+    let mut body = col().w_full().min_w(0.0).gap(6.0);
+    if state.automation_timeline.is_empty() {
+        body = body.child(empty_state(
+            theme,
+            "automation-timeline-empty",
+            tr(lang, "automation.timeline_title"),
+            tr(lang, "automation.timeline_empty"),
+        ));
+    } else {
+        for (idx, ev) in state.automation_timeline.iter().rev().take(25).enumerate() {
+            let tone = match ev.severity {
+                AlertSeverity::Critical => k.c.danger,
+                AlertSeverity::Warning => k.c.warning,
+                AlertSeverity::Info => k.c.info,
+            };
+            let ts_str = ev.timestamp.format("%H:%M:%S").to_string();
+            let item = col()
+                .key(format!("automation-timeline-row-{idx}"))
+                .w_full()
+                .min_w(0.0)
+                .padding(8.0)
+                .gap(4.0)
+                .radius(k.radius.sm)
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_weak)
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .center_y()
+                        .child(text(ts_str).font(theme.ty_mono_num).color(k.c.text_faint))
+                        .child(status_pill(
+                            theme,
+                            ev.kind.to_ascii_uppercase(),
+                            tone.fg,
+                            tone.bg,
+                            tone.border,
+                        ))
+                        .child(
+                            text(&ev.title)
+                                .font(k.ty.small_medium)
+                                .color(k.c.text_base)
+                                .truncate()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0),
+                        ),
+                )
+                .child(
+                    text(&ev.detail)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap(),
+                );
+            body = body.child(item);
+        }
+    }
+
+    section_card(
+        theme,
+        "automation-timeline-card",
+        tr(lang, "automation.timeline_title"),
+        None,
+        Some(k.c.info.fg),
+        None,
+        vec![forensics_btn],
         body,
     )
 }

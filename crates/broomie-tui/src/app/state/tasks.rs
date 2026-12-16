@@ -237,6 +237,7 @@ pub enum BusyOp {
     FleetProposals,
     QuitProcess,
     ExportMonitorSnapshot,
+    ExportBootProfileCsv,
     PushOtlpMetrics,
     TestAlertSinks,
 }
@@ -613,6 +614,7 @@ impl BusyOp {
             Self::FleetProposals => TaskKind::RunFleetProposals,
             Self::QuitProcess => TaskKind::QuitProcess,
             Self::ExportMonitorSnapshot => TaskKind::ExportMonitorSnapshot,
+            Self::ExportBootProfileCsv => TaskKind::ExportBootProfileCsv,
             Self::PushOtlpMetrics => TaskKind::PushOtlpMetricsNow,
             Self::TestAlertSinks => TaskKind::TestAlertSinksNow,
         }
@@ -701,6 +703,7 @@ impl BusyOp {
             | Self::FleetProposals
             | Self::QuitProcess
             | Self::ExportMonitorSnapshot
+            | Self::ExportBootProfileCsv
             | Self::PushOtlpMetrics
             | Self::TestAlertSinks => "tab.monitor",
             Self::Optimizations | Self::SecretHygiene | Self::PrivacyPermissions => {

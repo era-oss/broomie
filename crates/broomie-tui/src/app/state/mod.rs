@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
 use broomie_core::analyzer::{
@@ -19,16 +19,20 @@ use broomie_core::cleaners::{
     CleanerMlImportReport, CloudStorageSummary, DomainStorageEntry, GitHygieneReport,
     NixGcRootPinReport, Winapp2ImportReport, WipeFreeSpaceReport,
 };
-use broomie_core::events::{AlertSinkTestStatus, NetworkContextSnapshot, OtlpPushReport};
+use broomie_core::events::{
+    AlertSinkTestStatus, AutomationEvent, MAX_AUTOMATION_TIMELINE_LEN, NetworkContextSnapshot,
+    OtlpPushReport,
+};
 use broomie_core::monitor::{
     AgentQuotaReport, AgentTreeSnapshot, AgentUsageReport, AggregatedAppGroup, BackupHealthReport,
-    BootProfileReport, CausalForensicsGraph, DeepSensorsSnapshot, DiskForecastReport,
-    EcmpTracerouteReport, HardwareHealthSnapshot, JunkReport, McpFirewallReport,
-    MonitorExportFormat, NetworkAnomalyAlert, NetworkTimelineReport, PcapInspectReport,
-    PoolHealthReport, ProBalancePassReport, ProcessBandwidthSnapshot, ProcessDetailSnapshot,
-    ProcessSocketSummary, ReapReport, ResourceSnapshot, SentinelStatus, SmartCareContextEvaluation,
-    SmartHealthGrade, SmartPredictiveReport, SmartStoryReport, SmartTrendDelta,
-    SsdTrimAndBenchmarkReport, TimerStatus, TriggerAlertEvent,
+    BootProfileReport, BootServiceDelta, CausalForensicsGraph, DeepSensorsSnapshot,
+    DiskForecastReport, EcmpTracerouteReport, HardwareHealthSnapshot, JunkReport,
+    McpFirewallReport, MonitorExportFormat, NetworkAnomalyAlert, NetworkTimelineReport,
+    PcapInspectReport, PoolHealthReport, ProBalancePassReport, ProcessBandwidthSnapshot,
+    ProcessDetailSnapshot, ProcessSocketSummary, ReapReport, ResourceSnapshot, SentinelStatus,
+    SleepBlockerEntry, SmartCareContextEvaluation, SmartHealthGrade, SmartPredictiveReport,
+    SmartStoryReport, SmartTrendDelta, SocketInspectionSnapshot, SsdTrimAndBenchmarkReport,
+    TimerStatus, TriggerAlertEvent,
 };
 use broomie_core::platform::{
     ElevationPassword, FileLockReport, MountedVolumeInfo, PickedWindowTarget, PlatformProfile,
@@ -384,6 +388,18 @@ pub struct AppState {
     pub process_bandwidth: Option<ProcessBandwidthSnapshot>,
     pub deep_sensors: Option<DeepSensorsSnapshot>,
     pub boot_profile: Option<BootProfileReport>,
+    pub boot_profile_deltas: Vec<BootServiceDelta>,
+    pub sleep_blockers: Vec<SleepBlockerEntry>,
+    pub sleep_blockers_loaded: bool,
+    pub socket_inspection: Option<Box<SocketInspectionSnapshot>>,
+    pub monitor_network_ports_view: bool,
+    pub monitor_socket_state_filter: u8,
+    pub listening_ports_selected: usize,
+    pub listening_ports_table_state: TableState,
+    pub pinned_pids: BTreeSet<u32>,
+    pub pinned_process_names: BTreeSet<String>,
+    pub monitor_process_pinned_only: bool,
+    pub automation_timeline: VecDeque<AutomationEvent>,
     pub bandwidth_selected: usize,
     pub monitor_bandwidth_table_state: TableState,
     pub cpu_history: Vec<u64>,
@@ -1113,6 +1129,18 @@ impl AppState {
             process_bandwidth: None,
             deep_sensors: None,
             boot_profile: None,
+            boot_profile_deltas: Vec::new(),
+            sleep_blockers: Vec::new(),
+            sleep_blockers_loaded: false,
+            socket_inspection: None,
+            monitor_network_ports_view: false,
+            monitor_socket_state_filter: 0,
+            listening_ports_selected: 0,
+            listening_ports_table_state: TableState::default(),
+            pinned_pids: BTreeSet::new(),
+            pinned_process_names: BTreeSet::new(),
+            monitor_process_pinned_only: false,
+            automation_timeline: VecDeque::with_capacity(MAX_AUTOMATION_TIMELINE_LEN),
             bandwidth_selected: 0,
             monitor_bandwidth_table_state: TableState::default(),
             cpu_history: Vec::new(),

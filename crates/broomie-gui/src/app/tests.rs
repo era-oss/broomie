@@ -14601,6 +14601,7 @@ async fn wave5b_unified_five_tab_monitor_tree_cadence_inspector_quit_guards_fans
             free_bytes: 8 * 1024 * 1024 * 1024,
             swap_used_bytes: 5 * 1024 * 1024 * 1024,
             swap_total_bytes: 8 * 1024 * 1024 * 1024,
+            ..Default::default()
         }),
         cpu_core_clusters: vec![
             CoreClusterKind::Performance,

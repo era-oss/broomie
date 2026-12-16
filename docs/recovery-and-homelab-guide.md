@@ -121,19 +121,19 @@ Every Stage A, B, and C recovery engine enforces fail-closed invariants:
   broomie status --prometheus :9100
   ```
   Binds strictly on user opt-in; `:9100` / `9100` normalizes to `127.0.0.1:9100` (never `0.0.0.0` unless explicitly specified), serving read-only `GET /metrics` OpenMetrics telemetry (CPU, RAM, disk, SMART health/temps, NPU, agent USD/tokens, `SystemHealthScore`) and returning `405` on non-`GET` methods. In both GUI (`Automation & Boot -> Exporters` / `Triggers`) and TUI (`Monitor -> Automation` `[O]` / `[W]`), configured OpenTelemetry (`[[otlp]]`) endpoints and secret-redacted `[[alert_sinks]]` (ntfy, Gotify, Slack, Discord, Telegram, webhook) support on-demand test pushes without exposing embedded tokens or credentials.
-- **ECMP Multi-Flow Traceroute, Live Wi-Fi & LAN Neighbors**:
+- **ECMP Multi-Flow Traceroute, Live Wi-Fi, Network Interfaces, Listening Ports & Socket Inspector**:
   ```bash
   broomie network ecmp 1.1.1.1 --flows 8 --max-hops 20
   ```
-  Detects divergent Equal-Cost Multi-Path hops across distinct 5-tuple flows using `paris-traceroute`/`traceroute`/`tracert`/`mtr` or unprivileged UDP/TCP fallback. GUI & TUI `Monitor -> Network` and Process Inspector also enrich active sockets with the embedded 6,000+ service/port catalog and opt-in `.mmdb` Country/ASN badges, plus on-demand live Wi-Fi SSID/RSSI/channel and LAN neighbor discovery (probed only when Monitor -> Network is active).
+  Detects divergent Equal-Cost Multi-Path hops across distinct 5-tuple flows using `paris-traceroute`/`traceroute`/`tracert`/`mtr` or unprivileged UDP/TCP fallback. GUI & TUI `Monitor -> Network` and Process Inspector also enrich active sockets with the embedded 6,000+ service/port catalog and opt-in `.mmdb` Country/ASN badges, plus on-demand live Wi-Fi SSID/RSSI/channel, LAN neighbor discovery, live interface IPv4/IPv6/gateway/DNS summary cards, a Dev Listening Ports Explorer (`Copy URL`, `:port` filter jump, and confirmation-guarded `Safe Stop`), and an Active Socket Connection Inspector (`All | Listen | Established`) probed only when `Monitor -> Network` is active (`[L]`/`[s]`/`[y]`/`[x]` in TUI).
 - **Network Time Machine, `.mmdb` GeoIP & Anomaly Alerts**:
   ```bash
   broomie network timeline --since 7d --country US
   broomie network anomalies
   broomie network pcap-export ./flows.pcap --max-packets 500
   ```
-- **System Spec Strip, Healthy Read Bench, Bluetooth Batteries & Energy Impact (`PowerScore`)**:
-  Reported automatically in `broomie status --json` and `broomie-gui` / `broomie` TUI (`Monitor -> Overview`, `Hardware & Sensors`, and `Processes` across all 5 unified Monitor tabs — featuring cached CPU/core topology, OS/kernel & uptime strip, disk-runway pills, Top Energy Culprits with wakeup/s and disk I/O, on-demand TRIM / healthy sequential read bench `[B]`, and JSON/Markdown snapshot export), operating strictly read-only on inspected drives.
+- **System Spec Strip, VM Paging, Sleep Blockers, Battery Telemetry, Process Pinning, Automation Timeline & Boot Diff**:
+  Reported automatically across `broomie status --json`, `broomie-gui`, and `broomie` TUI (`Monitor -> Overview`, `Processes`, `Hardware & Sensors`, and `Automation & Boot`): cached CPU/core topology, OS/kernel & uptime strip, live VM page-in/swap-in telemetry, pinned `★` process sorting & filtering (`*`/`M`), on-demand OS sleep blockers (`pmset`/`systemd-inhibit`/`powercfg`) with clickable PID inspection, battery power draw/ETA/adapter wattage/temperature, Top Energy Culprits (`PowerScore`), safe read-only sequential SSD bench (`[B]`), unified Automation & Alert Timeline linked to `Junk Radar -> Causal Forensics`, and 5-run `boot_history.json` baseline deltas (`+ms/-ms`) with `SafetyGuard`-validated CSV export (`[X]`).
 
 ## Related Guides
 

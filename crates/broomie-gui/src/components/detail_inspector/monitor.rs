@@ -105,12 +105,17 @@ pub(super) fn render_monitor_inspector<S: GuiHost>(
     let protected_reason = state.monitor_process_protected_reason(pid, &name);
     let protected_or_ro = state.backend_read_only || protected_reason.is_some();
 
+    let is_pinned = state.is_process_pinned(pid, &name);
     let mut sticky_header = row()
         .key("monitor-inspector-sticky-header")
         .w_full()
         .min_w(0.0)
         .gap(6.0)
-        .center_y()
+        .center_y();
+    if is_pinned {
+        sticky_header = sticky_header.child(text("★").font(theme.ty_section).color(k.c.warning.fg));
+    }
+    sticky_header = sticky_header
         .child(
             text(&name)
                 .font(theme.ty_section)
@@ -183,6 +188,7 @@ pub(super) fn render_monitor_inspector<S: GuiHost>(
     let kill_name = name.clone();
     let fk_name = name.clone();
     let exp_name = name.clone();
+    let pin_name = name.clone();
     let lock_path = detail.and_then(|d| {
         d.exe_path
             .as_ref()
@@ -207,6 +213,34 @@ pub(super) fn render_monitor_inspector<S: GuiHost>(
         .min_w(0.0)
         .gap(6.0)
         .flex_wrap()
+        .child(
+            Button::new(tr(
+                lang,
+                if is_pinned {
+                    "monitor.unpin_btn"
+                } else {
+                    "monitor.pin_btn"
+                },
+            ))
+            .variant(if is_pinned {
+                ButtonVariant::Submit
+            } else {
+                ButtonVariant::Outline
+            })
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(
+                    s,
+                    tx,
+                    GuiAction::TogglePinMonitorProcess {
+                        pid,
+                        name: pin_name.clone(),
+                    },
+                );
+            })
+            .build(k)
+            .key("monitor-inspector-pin-btn"),
+        )
         .child(
             Button::new(tr(lang, "monitor.quit_btn"))
                 .variant(ButtonVariant::Outline)

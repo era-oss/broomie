@@ -348,6 +348,7 @@ fn compute_health_score_with_hardware_enforces_smart_caps_and_warnings() {
             cycle_count: Some(720),
             max_capacity_percent: Some(72.5),
             detail: "60%, health 72.5%".to_string(),
+            ..Default::default()
         }),
         smart_disks: Vec::new(),
         bluetooth_batteries: Vec::new(),
@@ -371,6 +372,7 @@ fn compute_health_score_with_hardware_enforces_smart_caps_and_warnings() {
             cycle_count: Some(300),
             max_capacity_percent: Some(75.0),
             detail: "80%, health 75.0%".to_string(),
+            ..Default::default()
         }),
         smart_disks: Vec::new(),
         bluetooth_batteries: Vec::new(),

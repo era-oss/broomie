@@ -114,15 +114,25 @@ fn render_summary_strip(state: &GuiState, theme: &BroomieTheme, lang: Language) 
                 .percent
                 .map(|p| format!("{p:.0}%"))
                 .unwrap_or_else(|| "—".to_string());
-            let mut det = if b.charging {
-                tr(lang, "monitor.charging_short").to_string()
-            } else {
-                b.detail.clone()
-            };
+            let mut det_parts: Vec<String> = Vec::new();
+            if let Some(pw) = b.power_watts {
+                det_parts.push(format!("{pw:+.1} W"));
+            }
+            if let Some(mins) = b.time_remaining_mins {
+                det_parts.push(format_battery_eta(mins));
+            }
+            if det_parts.is_empty() {
+                det_parts.push(if b.charging {
+                    tr(lang, "monitor.charging_short").to_string()
+                } else {
+                    b.detail.clone()
+                });
+            }
             let bt_count = hw.map_or(0, |h| h.bluetooth_batteries.len());
             if bt_count > 0 {
-                det = format!("{det} · {bt_count} BT");
+                det_parts.push(format!("{bt_count} BT"));
             }
+            let det = det_parts.join(" · ");
             let accent = if b.percent.is_some_and(|p| p < 20.0 && !b.charging) {
                 k.c.warning.fg
             } else {
@@ -489,6 +499,25 @@ fn render_power_thermals_tab<S: GuiHost>(
             }
             fans_psi_body = fans_psi_body.child(psi_col);
         }
+        if let Some(comp) = state
+            .resources
+            .as_ref()
+            .and_then(|r| r.memory_composition.as_ref())
+            && (comp.page_ins_per_sec.is_some() || comp.swap_ins_per_sec.is_some())
+        {
+            fans_psi_body = fans_psi_body.child(kv_row(
+                theme,
+                tr(lang, "monitor.paging_rates"),
+                format!(
+                    "{:.0}/{:.0}/s · sw {:.0}/{:.0}/s",
+                    comp.page_ins_per_sec.unwrap_or(0.0),
+                    comp.page_outs_per_sec.unwrap_or(0.0),
+                    comp.swap_ins_per_sec.unwrap_or(0.0),
+                    comp.swap_outs_per_sec.unwrap_or(0.0),
+                ),
+                true,
+            ));
+        }
     } else {
         fans_psi_body = fans_psi_body.child(
             text(tr(lang, "monitor.sensors.empty_desc"))
@@ -570,6 +599,38 @@ fn render_power_thermals_tab<S: GuiHost>(
                     .unwrap_or_else(|| "—".to_string()),
                 true,
             ));
+        if let Some(pw) = bat.power_watts {
+            bat_summary = bat_summary.child(kv_row(
+                theme,
+                tr(lang, "monitor.bat_power_rate"),
+                format!("{pw:+.1} W"),
+                true,
+            ));
+        }
+        if let Some(mins) = bat.time_remaining_mins {
+            bat_summary = bat_summary.child(kv_row(
+                theme,
+                tr(lang, "monitor.bat_time_remaining"),
+                format_battery_eta(mins),
+                true,
+            ));
+        }
+        if let Some(ad_w) = bat.adapter_watts {
+            bat_summary = bat_summary.child(kv_row(
+                theme,
+                tr(lang, "monitor.bat_adapter_watts"),
+                format!("{ad_w} W"),
+                true,
+            ));
+        }
+        if let Some(tc) = bat.temp_celsius {
+            bat_summary = bat_summary.child(kv_row(
+                theme,
+                tr(lang, "monitor.bat_temp"),
+                format!("{tc:.1} °C"),
+                true,
+            ));
+        }
         bat_body = bat_body.child(bat_summary);
     } else {
         bat_body = bat_body.child(
@@ -647,6 +708,7 @@ fn render_power_thermals_tab<S: GuiHost>(
     ));
 
     cards.push(render_energy_culprits_card(state, theme, lang, dispatch));
+    cards.push(render_sleep_blockers_card(state, theme, lang, dispatch));
 
     let mut grid = el()
         .key("monitor-sensors-section")
@@ -658,6 +720,98 @@ fn render_power_thermals_tab<S: GuiHost>(
         grid = grid.child(c);
     }
     grid
+}
+
+fn format_battery_eta(mins: u32) -> String {
+    let h = mins / 60;
+    let m = mins % 60;
+    if h > 0 {
+        format!("{h}h {m:02}m")
+    } else {
+        format!("{m}m")
+    }
+}
+
+fn render_sleep_blockers_card<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Mini)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::RefreshSleepBlockers);
+        })
+        .build(k)
+        .key("monitor-sleep-blockers-refresh");
+
+    let mut body = col().w_full().min_w(0.0).gap(6.0);
+    if state.sleep_blockers.is_empty() {
+        body = body.child(empty_state(
+            theme,
+            "monitor-sleep-blockers-empty",
+            tr(lang, "monitor.sleep_blockers.title"),
+            tr(lang, "monitor.sleep_blockers.empty"),
+        ));
+    } else {
+        for (idx, blocker) in state.sleep_blockers.iter().take(12).enumerate() {
+            let pid_opt = blocker.pid;
+            let mut top_row = row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    text(&blocker.process_name)
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink()
+                        .min_w(60.0),
+                )
+                .child(neutral_badge(theme, &blocker.assertion_type));
+            if let Some(dur) = blocker.duration_secs {
+                top_row = top_row.child(
+                    text(format_elapsed_secs_localized(lang, dur))
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_muted),
+                );
+            }
+            let row_body = col().w_full().min_w(0.0).gap(2.0).child(top_row).child(
+                text(&blocker.reason)
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap(),
+            );
+            let item = InteractiveRow::new(
+                format!("monitor-sleep-blocker-{idx}"),
+                blocker.process_name.clone(),
+                row_body,
+            );
+            let built = if let Some(pid) = pid_opt {
+                item.trailing(neutral_badge(theme, format!("PID {pid}")))
+                    .build_clickable(theme, GuiAction::SelectMonitorProcess(Some(pid)), dispatch)
+            } else {
+                item.build(theme)
+            };
+            body = body.child(built);
+        }
+    }
+
+    section_card(
+        theme,
+        "monitor-sleep-blockers-card",
+        tr(lang, "monitor.sleep_blockers.title"),
+        None,
+        Some(k.c.warning.fg),
+        None,
+        vec![refresh_btn],
+        body,
+    )
 }
 
 fn render_gpu_npu_tab<S: GuiHost>(

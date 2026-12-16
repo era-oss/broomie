@@ -947,6 +947,12 @@ impl AppState {
                     }
                 }
                 MonitorSubView::Network => {
+                    if self.monitor_network_ports_view {
+                        let ports_len = self.filtered_listening_ports().len();
+                        self.listening_ports_selected =
+                            shift_index(self.listening_ports_selected, delta, ports_len);
+                        return;
+                    }
                     let anom_len = self.network_anomalies.len();
                     let bucket_len = self
                         .network_timeline
@@ -1574,6 +1580,13 @@ impl AppState {
                     }
                 }
                 MonitorSubView::Network => {
+                    if self.monitor_network_ports_view {
+                        let ports_len = self.filtered_listening_ports().len();
+                        if ports_len > 0 {
+                            self.listening_ports_selected = index.min(ports_len - 1);
+                        }
+                        return;
+                    }
                     let anom_len = self.network_anomalies.len();
                     let bucket_len = self
                         .network_timeline

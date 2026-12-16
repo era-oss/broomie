@@ -109,12 +109,13 @@ pub use engine::MockCoreBackend;
 pub use engine::{RealCoreBackend, app_uninstall_item_preview, parse_virustotal_file_json};
 pub use error::{BroomieError, SafetyError, is_daemon_busy_error_message};
 pub use events::{
-    AccessClass, AgentFlightSessionSummary, AiModelsVramReport, BackendMode, BackendRuntimeInfo,
-    CleanItemOutcome, CleanSummary, CommandDomain, CommandPolicy, CommunityRulePackSyncReport,
-    CoreBackend, CoreCommand, CoreEvent, DaemonControl, DatasetPackKind, DatasetStatusEntry,
-    DevInfraInventory, FleetImportReport, FleetImportSource, FlightRewindReport, HelperEbpfMode,
-    HelperServiceCapabilities, HelperServiceStatus, RecoverySessionSummary, ScanSummary,
-    VirusTotalHashVerdict, WslVhdxCompactReport, scan_dedup_key,
+    AccessClass, AgentFlightSessionSummary, AiModelsVramReport, AutomationEvent, BackendMode,
+    BackendRuntimeInfo, CleanItemOutcome, CleanSummary, CommandDomain, CommandPolicy,
+    CommunityRulePackSyncReport, CoreBackend, CoreCommand, CoreEvent, DaemonControl,
+    DatasetPackKind, DatasetStatusEntry, DevInfraInventory, FleetImportReport, FleetImportSource,
+    FlightRewindReport, HelperEbpfMode, HelperServiceCapabilities, HelperServiceStatus,
+    MAX_AUTOMATION_TIMELINE_LEN, RecoverySessionSummary, ScanSummary, VirusTotalHashVerdict,
+    WslVhdxCompactReport, scan_dedup_key,
 };
 pub use explainer::{
     ExplainerKind, PlainEnglishExplanation, explain_entity, explain_entity_with_cancel,

@@ -6884,3 +6884,41 @@ otlp.subtitle	Envoi HTTPS optionnel de métriques vers un collecteur OpenTelemet
 smart_story.bench_skipped	Test de lecture ignoré
 smart_story.read_speed	Débit en lecture
 smart_story.run_bench_btn	Lancer le test de lecture sûr
+automation.open_causal_forensics	Analyse causale
+automation.timeline_empty	Aucun déclencheur, limitation ProBalance, anomalie ou mise en veille récent.
+automation.timeline_title	Chronologie d'automatisation et alertes
+monitor.bat_adapter_watts	Adaptateur secteur
+monitor.bat_power_rate	Puissance instantanée
+monitor.bat_temp	Temp. batterie
+monitor.bat_time_remaining	Temps restant
+monitor.filter.pinned	Épinglés ★
+monitor.paging_rates	Pagination VM (E/S · Swap)
+monitor.pin_btn	Épingler ★
+monitor.sleep_blockers.empty	Aucun bloqueur de mise en veille détecté.
+monitor.sleep_blockers.title	Bloqueurs de veille et assertions
+monitor.unpin_btn	Détacher
+network.col_actions	Actions
+network.col_bind	Écoute
+network.col_dns	DNS
+network.col_gateway	Passerelle
+network.col_local	Local
+network.col_port	Port
+network.col_proto	Proto
+network.col_remote	Distant
+network.col_service	Service
+network.col_state	État
+network.copy_url	Copier URL
+network.interfaces_empty	Aucune interface réseau active détectée.
+network.interfaces_title	Interfaces réseau
+network.link_speed	Débit du lien
+network.listening_ports_empty	Aucun port en écoute ne correspond au filtre.
+network.listening_ports_title	Ports dev en écoute
+network.ports_filter_hint	Filtrer par port, processus, service...
+network.safe_stop	Arrêt sûr
+network.sock_state.all	Tous
+network.sock_state.established	Établies
+network.sock_state.listen	Écoute
+network.sockets_empty	Aucune connexion socket correspondante.
+network.sockets_title	Connexions Socket actives
+telemetry.boot.csv_exported	CSV du profil de démarrage exporté ({size}) vers {path}
+telemetry.boot.export_csv	Exporter CSV

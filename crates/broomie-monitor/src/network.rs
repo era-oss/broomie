@@ -85,6 +85,67 @@ pub struct ProcessSocketSummary {
     pub enriched_remotes: Vec<EnrichedRemoteEndpoint>,
 }
 
+/// Active listening port discovered on localhost or LAN interfaces.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListeningPortEntry {
+    /// Bound port number (`> 0`).
+    pub port: u16,
+    /// Protocol label (`"TCP"` or `"UDP"`).
+    pub protocol: String,
+    /// Bound local IP address (`127.0.0.1`, `0.0.0.0`, `::1`, `::`, `*`, etc.).
+    pub bind_addr: String,
+    /// Owning process ID.
+    pub pid: u32,
+    /// Owning process name.
+    pub process_name: String,
+    /// Recognized service name from embedded catalog, if known (`"HTTP"`, `"PostgreSQL"`, etc.).
+    #[serde(default)]
+    pub service: Option<String>,
+    /// `true` when bound strictly to loopback (`127.0.0.1`, `::1`, `localhost`).
+    pub is_loopback: bool,
+}
+
+/// Enriched per-socket connection/listener row for Active Socket Inspector.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SocketConnectionRow {
+    /// Owning process ID.
+    pub pid: u32,
+    /// Owning process name.
+    pub process_name: String,
+    /// Transport protocol (`"TCP"` or `"UDP"`).
+    pub protocol: String,
+    /// Normalized socket state (`"LISTEN"`, `"ESTABLISHED"`, `"UDP"`, `"OTHER"`).
+    pub state: String,
+    /// Local bound address.
+    pub local_addr: String,
+    /// Local port number.
+    pub local_port: u16,
+    /// Remote peer IP address, if connected.
+    #[serde(default)]
+    pub remote_addr: Option<String>,
+    /// Remote port number, if connected.
+    #[serde(default)]
+    pub remote_port: Option<u16>,
+    /// Recognized service name (`HTTPS`, `PostgreSQL`, etc.).
+    #[serde(default)]
+    pub service: Option<String>,
+    /// ISO 3166-1 alpha-2 country code from opt-in GeoIP `.mmdb`.
+    #[serde(default)]
+    pub country_code: Option<String>,
+    /// Autonomous System organization name from opt-in ASN `.mmdb`.
+    #[serde(default)]
+    pub asn_org: Option<String>,
+}
+
+/// Combined live socket connections and deduplicated listening ports snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SocketInspectionSnapshot {
+    /// Enriched live sockets (`LISTEN`, `ESTABLISHED`, `UDP`, etc.).
+    pub connections: Vec<SocketConnectionRow>,
+    /// Deduplicated listening TCP/UDP dev ports ranked cleanly by port ascending.
+    pub listening_ports: Vec<ListeningPortEntry>,
+}
+
 #[derive(Default)]
 struct ProcessAcc {
     process_name: String,
@@ -498,6 +559,558 @@ pub fn sample_process_network_connections(
     };
 
     sample_process_network_connections_with_processes(&processes, top)
+}
+
+/// Returns `true` when a socket bind address is bound strictly to loopback (`127.*`, `::1`, `localhost`).
+#[must_use]
+pub fn is_loopback_bind(addr: &str) -> bool {
+    let trimmed = addr.trim().trim_matches(['[', ']']);
+    trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed == "::1"
+        || trimmed == "127.0.0.1"
+        || trimmed.starts_with("127.")
+}
+
+fn split_endpoint_host_port(raw: &str) -> (String, Option<u16>) {
+    let trimmed = raw.trim();
+    if let Some(port) = extract_port_from_endpoint(trimmed) {
+        let host = if trimmed.starts_with('[')
+            && let Some((h, _)) = trimmed[1..].split_once(']')
+        {
+            h.to_string()
+        } else if let Some((h, _)) = trimmed.rsplit_once(':') {
+            h.to_string()
+        } else {
+            trimmed.to_string()
+        };
+        (host, Some(port))
+    } else {
+        (trimmed.to_string(), None)
+    }
+}
+
+/// Derives sorted deduplicated [`ListeningPortEntry`] rows from enriched [`SocketConnectionRow`] items.
+#[must_use]
+pub fn build_listening_port_entries(rows: &[SocketConnectionRow]) -> Vec<ListeningPortEntry> {
+    let mut seen: BTreeSet<(u16, String, u32, String)> = BTreeSet::new();
+    let mut out = Vec::new();
+    for r in rows {
+        let is_listen = r.state == "LISTEN"
+            || (r.protocol == "UDP" && r.remote_addr.is_none() && r.local_port > 0);
+        if !is_listen || r.local_port == 0 {
+            continue;
+        }
+        let bind = if r.local_addr.trim().is_empty() {
+            "*".to_string()
+        } else {
+            r.local_addr.clone()
+        };
+        let key = (r.local_port, r.protocol.clone(), r.pid, bind.clone());
+        if !seen.insert(key) {
+            continue;
+        }
+        out.push(ListeningPortEntry {
+            port: r.local_port,
+            protocol: r.protocol.clone(),
+            is_loopback: is_loopback_bind(&bind),
+            bind_addr: bind,
+            pid: r.pid,
+            process_name: r.process_name.clone(),
+            service: r.service.clone(),
+        });
+    }
+    out.sort_by(|a, b| {
+        a.port
+            .cmp(&b.port)
+            .then_with(|| a.protocol.cmp(&b.protocol))
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+    out
+}
+
+/// Parses `lsof -nP -iTCP -iUDP -F pcnPT` output directly into [`SocketConnectionRow`] items.
+#[must_use]
+pub fn parse_lsof_socket_rows(
+    raw: &str,
+    pid_to_name: &HashMap<u32, String>,
+) -> Vec<SocketConnectionRow> {
+    let mut out = Vec::new();
+    let mut current_pid: Option<u32> = None;
+    let mut current_cmd = String::new();
+    let mut pending: Option<PendingLsofSocket> = None;
+    let mut pending_proto: Option<SocketProtocol> = None;
+
+    let flush_row = |out: &mut Vec<SocketConnectionRow>,
+                     pid_opt: Option<u32>,
+                     cmd: &str,
+                     sock_opt: &mut Option<PendingLsofSocket>| {
+        let Some(sock) = sock_opt.take() else {
+            return;
+        };
+        let Some(pid) = pid_opt else {
+            return;
+        };
+        let proc_name = pid_to_name
+            .get(&pid)
+            .cloned()
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| cmd.to_string());
+        let is_tcp = sock.tcp_state.is_some() || sock.proto_hint == Some(SocketProtocol::Tcp);
+        let protocol = if is_tcp { "TCP" } else { "UDP" }.to_string();
+        let state = if is_tcp {
+            match sock.tcp_state.as_deref() {
+                Some("LISTEN") => "LISTEN",
+                Some("ESTABLISHED") => "ESTABLISHED",
+                Some(other) => other,
+                None => "OTHER",
+            }
+            .to_string()
+        } else {
+            "UDP".to_string()
+        };
+        let (local_raw, remote_opt) = match sock.name.split_once("->") {
+            Some((l, r)) => (l, Some(r.trim())),
+            None => (sock.name.as_str(), None),
+        };
+        let (local_addr, local_port_opt) = split_endpoint_host_port(local_raw);
+        let local_port = local_port_opt.unwrap_or(0);
+        let (remote_addr, remote_port) = match remote_opt {
+            Some(r) if !is_unspecified_endpoint(r) => {
+                let (h, p) = split_endpoint_host_port(r);
+                (Some(h), p)
+            }
+            _ => (None, None),
+        };
+        if local_port > 0 || remote_port.is_some() {
+            out.push(SocketConnectionRow {
+                pid,
+                process_name: proc_name,
+                protocol,
+                state,
+                local_addr,
+                local_port,
+                remote_addr,
+                remote_port,
+                service: None,
+                country_code: None,
+                asn_org: None,
+            });
+        }
+    };
+
+    for line in raw.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut chars = trimmed.chars();
+        let Some(tag) = chars.next() else {
+            continue;
+        };
+        let value = chars.as_str();
+        match tag {
+            'p' => {
+                flush_row(&mut out, current_pid, &current_cmd, &mut pending);
+                pending_proto = None;
+                current_pid = value.trim().parse::<u32>().ok();
+                current_cmd.clear();
+            }
+            'c' => {
+                current_cmd = value.trim().to_string();
+            }
+            'f' => {
+                flush_row(&mut out, current_pid, &current_cmd, &mut pending);
+                pending_proto = None;
+            }
+            'P' => {
+                flush_row(&mut out, current_pid, &current_cmd, &mut pending);
+                let u = value.trim().to_ascii_uppercase();
+                pending_proto = match u.as_str() {
+                    "TCP" => Some(SocketProtocol::Tcp),
+                    "UDP" => Some(SocketProtocol::Udp),
+                    _ => None,
+                };
+            }
+            'n' => {
+                flush_row(&mut out, current_pid, &current_cmd, &mut pending);
+                pending = Some(PendingLsofSocket {
+                    name: value.trim().to_string(),
+                    proto_hint: pending_proto.take(),
+                    tcp_state: None,
+                });
+            }
+            'T' => {
+                if let Some(ref mut sock) = pending
+                    && let Some(st) = value.strip_prefix("ST=")
+                {
+                    sock.tcp_state = Some(st.trim().to_ascii_uppercase());
+                }
+            }
+            _ => {}
+        }
+    }
+    flush_row(&mut out, current_pid, &current_cmd, &mut pending);
+    out
+}
+
+/// Parses Windows `netstat -ano` output into [`SocketConnectionRow`] items.
+#[must_use]
+pub fn parse_windows_netstat_ano_rows(
+    raw: &str,
+    pid_to_name: &HashMap<u32, String>,
+) -> Vec<SocketConnectionRow> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let mut cols = line.split_whitespace();
+        let Some(proto) = cols.next() else { continue };
+        let Some(local_ep) = cols.next() else {
+            continue;
+        };
+        let Some(remote_ep) = cols.next() else {
+            continue;
+        };
+        let Some(fourth) = cols.next() else { continue };
+
+        let is_tcp = proto.eq_ignore_ascii_case("TCP") || proto.eq_ignore_ascii_case("TCPv6");
+        let is_udp = proto.eq_ignore_ascii_case("UDP") || proto.eq_ignore_ascii_case("UDPv6");
+        if !is_tcp && !is_udp {
+            continue;
+        }
+        let pid_opt = if is_tcp {
+            cols.next().and_then(|c| c.parse::<u32>().ok())
+        } else {
+            fourth.parse::<u32>().ok()
+        };
+        let Some(pid) = pid_opt else { continue };
+        let proc_name = pid_to_name
+            .get(&pid)
+            .cloned()
+            .unwrap_or_else(|| format!("pid-{pid}"));
+        let state = if is_tcp {
+            if fourth.eq_ignore_ascii_case("LISTENING") {
+                "LISTEN"
+            } else if fourth.eq_ignore_ascii_case("ESTABLISHED") {
+                "ESTABLISHED"
+            } else {
+                fourth
+            }
+            .to_string()
+        } else {
+            "UDP".to_string()
+        };
+        let (local_addr, local_port_opt) = split_endpoint_host_port(local_ep);
+        let (remote_addr, remote_port) = if !is_unspecified_endpoint(remote_ep) {
+            let (h, p) = split_endpoint_host_port(remote_ep);
+            (Some(h), p)
+        } else {
+            (None, None)
+        };
+        out.push(SocketConnectionRow {
+            pid,
+            process_name: proc_name,
+            protocol: if is_tcp { "TCP" } else { "UDP" }.to_string(),
+            state,
+            local_addr,
+            local_port: local_port_opt.unwrap_or(0),
+            remote_addr,
+            remote_port,
+            service: None,
+            country_code: None,
+            asn_org: None,
+        });
+    }
+    out
+}
+
+/// Converts Windows `GetExtendedTcpTable` + `GetExtendedUdpTable` rows into [`SocketConnectionRow`] items.
+#[must_use]
+pub fn summarize_windows_socket_connections(
+    tcp_rows: &[WindowsTcpTableRow],
+    udp_rows: &[WindowsUdpTableRow],
+    pid_to_name: &HashMap<u32, String>,
+) -> Vec<SocketConnectionRow> {
+    let mut out = Vec::new();
+    for row in tcp_rows {
+        let Some(proc_name) = pid_to_name.get(&row.pid) else {
+            continue;
+        };
+        let state = match row.state {
+            SocketState::Listen => "LISTEN",
+            SocketState::Established => "ESTABLISHED",
+            SocketState::Other => "OTHER",
+        }
+        .to_string();
+        let (remote_addr, remote_port) =
+            if !is_unspecified_remote_host(&row.remote_addr) && row.remote_port > 0 {
+                (Some(row.remote_addr.clone()), Some(row.remote_port))
+            } else {
+                (None, None)
+            };
+        out.push(SocketConnectionRow {
+            pid: row.pid,
+            process_name: proc_name.clone(),
+            protocol: "TCP".to_string(),
+            state,
+            local_addr: row.local_addr.clone(),
+            local_port: row.local_port,
+            remote_addr,
+            remote_port,
+            service: None,
+            country_code: None,
+            asn_org: None,
+        });
+    }
+    for row in udp_rows {
+        let Some(proc_name) = pid_to_name.get(&row.pid) else {
+            continue;
+        };
+        if row.local_port == 0 {
+            continue;
+        }
+        out.push(SocketConnectionRow {
+            pid: row.pid,
+            process_name: proc_name.clone(),
+            protocol: "UDP".to_string(),
+            state: "UDP".to_string(),
+            local_addr: if row.is_ipv6 { "::" } else { "0.0.0.0" }.to_string(),
+            local_port: row.local_port,
+            remote_addr: None,
+            remote_port: None,
+            service: None,
+            country_code: None,
+            asn_org: None,
+        });
+    }
+    out
+}
+
+/// Samples active enriched socket connections and deduplicated dev listening ports using `inspector`.
+pub fn sample_socket_inspection(
+    inspector: &dyn ProcessInspector,
+    catalog: Option<&ServicePortCatalog>,
+    country_db: Option<&MmdbReader>,
+    asn_db: Option<&MmdbReader>,
+) -> SocketInspectionSnapshot {
+    let Ok(processes) = inspector.list_processes() else {
+        return SocketInspectionSnapshot::default();
+    };
+    sample_socket_inspection_with_processes(&processes, catalog, country_db, asn_db)
+}
+
+/// Samples active enriched socket connections and deduplicated dev listening ports cleanly.
+pub fn sample_socket_inspection_with_processes(
+    processes: &[ProcessInfo],
+    catalog: Option<&ServicePortCatalog>,
+    country_db: Option<&MmdbReader>,
+    asn_db: Option<&MmdbReader>,
+) -> SocketInspectionSnapshot {
+    if processes.is_empty() {
+        return SocketInspectionSnapshot::default();
+    }
+    let pid_to_name: HashMap<u32, String> =
+        processes.iter().map(|p| (p.pid, p.name.clone())).collect();
+
+    #[cfg(target_os = "linux")]
+    let mut connections = sample_linux_socket_rows(&pid_to_name);
+
+    #[cfg(target_os = "macos")]
+    let mut connections = sample_macos_socket_rows(&pid_to_name);
+
+    #[cfg(target_os = "windows")]
+    let mut connections = sample_windows_socket_rows(&pid_to_name);
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    let mut connections: Vec<SocketConnectionRow> = {
+        let _ = pid_to_name;
+        Vec::new()
+    };
+
+    for row in &mut connections {
+        let proto_lc = row.protocol.to_ascii_lowercase();
+        if row.service.is_none()
+            && let Some(cat) = catalog
+        {
+            if row.state == "LISTEN" || row.remote_port.is_none() {
+                if row.local_port > 0 {
+                    row.service = cat
+                        .lookup(row.local_port, &proto_lc)
+                        .map(|s| s.service.clone());
+                }
+            } else if let Some(rp) = row.remote_port {
+                row.service = cat.lookup(rp, &proto_lc).map(|s| s.service.clone());
+            }
+            if row.service.is_none() && row.local_port > 0 {
+                row.service = cat
+                    .lookup(row.local_port, &proto_lc)
+                    .map(|s| s.service.clone());
+            }
+        }
+        if let Some(ref r_ip) = row.remote_addr {
+            let enriched = enrich_remote_endpoint(
+                r_ip,
+                row.remote_port,
+                &proto_lc,
+                catalog,
+                country_db,
+                asn_db,
+            );
+            if row.service.is_none() {
+                row.service = enriched.service_name;
+            }
+            row.country_code = enriched.country_code;
+            row.asn_org = enriched
+                .asn_org
+                .or_else(|| enriched.asn.map(|a| format!("AS{a}")));
+        }
+    }
+
+    connections.sort_by(|a, b| {
+        let rank = |st: &str| match st {
+            "LISTEN" => 0u8,
+            "ESTABLISHED" => 1,
+            "UDP" => 2,
+            _ => 3,
+        };
+        rank(&a.state)
+            .cmp(&rank(&b.state))
+            .then_with(|| a.local_port.cmp(&b.local_port))
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+    let listening_ports = build_listening_port_entries(&connections);
+    connections.truncate(250);
+    SocketInspectionSnapshot {
+        connections,
+        listening_ports,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn sample_linux_socket_rows(pid_to_name: &HashMap<u32, String>) -> Vec<SocketConnectionRow> {
+    use std::collections::HashSet;
+    use std::fmt::Write as _;
+    use std::fs;
+
+    let mut inode_map: HashMap<u64, ProcSocketEntry> = HashMap::new();
+    for (path, is_ipv6, is_udp) in [
+        ("/proc/net/tcp", false, false),
+        ("/proc/net/tcp6", true, false),
+        ("/proc/net/udp", false, true),
+        ("/proc/net/udp6", true, true),
+    ] {
+        if let Ok(raw) = fs::read_to_string(path) {
+            for entry in parse_proc_net_table(&raw, is_ipv6, is_udp) {
+                inode_map.entry(entry.inode).or_insert(entry);
+            }
+        }
+    }
+    if inode_map.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let mut seen_inodes = HashSet::new();
+    let mut fd_dir = String::with_capacity(32);
+
+    for (&pid, proc_name) in pid_to_name {
+        fd_dir.clear();
+        if write!(&mut fd_dir, "/proc/{pid}/fd").is_err() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&fd_dir) else {
+            continue;
+        };
+        seen_inodes.clear();
+        for entry in entries.flatten() {
+            let Ok(target) = fs::read_link(entry.path()) else {
+                continue;
+            };
+            let target_str = target.to_string_lossy();
+            let Some(inode_str) = target_str
+                .strip_prefix("socket:[")
+                .and_then(|s| s.strip_suffix(']'))
+            else {
+                continue;
+            };
+            let Ok(inode) = inode_str.parse::<u64>() else {
+                continue;
+            };
+            if !seen_inodes.insert(inode) {
+                continue;
+            }
+            let Some(sock) = inode_map.get(&inode) else {
+                continue;
+            };
+            let protocol = match sock.protocol {
+                SocketProtocol::Tcp => "TCP",
+                SocketProtocol::Udp => "UDP",
+            }
+            .to_string();
+            let state = match sock.protocol {
+                SocketProtocol::Udp => "UDP",
+                SocketProtocol::Tcp => match sock.state {
+                    SocketState::Listen => "LISTEN",
+                    SocketState::Established => "ESTABLISHED",
+                    SocketState::Other => "OTHER",
+                },
+            }
+            .to_string();
+            let (remote_addr, remote_port) =
+                if sock.remote_port > 0 && !is_unspecified_remote_host(&sock.remote_addr) {
+                    (Some(sock.remote_addr.clone()), Some(sock.remote_port))
+                } else {
+                    (None, None)
+                };
+            out.push(SocketConnectionRow {
+                pid,
+                process_name: proc_name.clone(),
+                protocol,
+                state,
+                local_addr: sock.local_addr.clone(),
+                local_port: sock.local_port,
+                remote_addr,
+                remote_port,
+                service: None,
+                country_code: None,
+                asn_org: None,
+            });
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn sample_macos_socket_rows(pid_to_name: &HashMap<u32, String>) -> Vec<SocketConnectionRow> {
+    let libproc_rows = collect_macos_libproc_socket_rows(pid_to_name);
+    if !libproc_rows.is_empty() {
+        return libproc_rows;
+    }
+    let Some(raw) = run_command_bounded(
+        "lsof",
+        &["-nP", "-iTCP", "-iUDP", "-F", "pcnPT"],
+        NETWORK_CMD_TIMEOUT,
+        MAX_NET_CMD_BYTES,
+    ) else {
+        return Vec::new();
+    };
+    parse_lsof_socket_rows(&raw, pid_to_name)
+}
+
+#[cfg(target_os = "windows")]
+fn sample_windows_socket_rows(pid_to_name: &HashMap<u32, String>) -> Vec<SocketConnectionRow> {
+    let mut tcp_rows = query_windows_extended_tcp_table(false).unwrap_or_default();
+    if let Some(v6) = query_windows_extended_tcp_table(true) {
+        tcp_rows.extend(v6);
+    }
+    let mut udp_rows = query_windows_extended_udp_table(false).unwrap_or_default();
+    if let Some(v6) = query_windows_extended_udp_table(true) {
+        udp_rows.extend(v6);
+    }
+    if !tcp_rows.is_empty() || !udp_rows.is_empty() {
+        return summarize_windows_socket_connections(&tcp_rows, &udp_rows, pid_to_name);
+    }
+    run_command_bounded("netstat", &["-ano"], NETWORK_CMD_TIMEOUT, MAX_NET_CMD_BYTES)
+        .map(|out| parse_windows_netstat_ano_rows(&out, pid_to_name))
+        .unwrap_or_default()
 }
 
 /// Samples `(listening_ports, remote_endpoints)` for a single process `pid` on demand.
@@ -3146,6 +3759,140 @@ fn collect_macos_libproc_endpoints(
     out
 }
 
+#[cfg(target_os = "macos")]
+fn decode_macos_local_ip(ini: &mac_libproc::InSockInfo, is_ipv6: bool) -> String {
+    if is_ipv6 {
+        Ipv6Addr::from(ini.insi_laddr).to_string()
+    } else {
+        Ipv4Addr::new(
+            ini.insi_laddr[12],
+            ini.insi_laddr[13],
+            ini.insi_laddr[14],
+            ini.insi_laddr[15],
+        )
+        .to_string()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn collect_macos_libproc_socket_rows(
+    pid_to_name: &HashMap<u32, String>,
+) -> Vec<SocketConnectionRow> {
+    use mac_libproc::*;
+
+    let mut rows = Vec::new();
+    let mut fd_buf: Vec<ProcFdInfo> = vec![ProcFdInfo::default(); 256];
+
+    for (&pid, proc_name) in pid_to_name {
+        let Ok(pid_i32) = libc::c_int::try_from(pid) else {
+            continue;
+        };
+        if pid_i32 <= 0 {
+            continue;
+        }
+        // SAFETY: Null buffer queries the exact required byte count for `PROC_PIDLISTFDS`.
+        let needed_bytes =
+            unsafe { proc_pidinfo(pid_i32, PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+        let Some(target_len) =
+            compute_macos_fd_buffer_len(needed_bytes, std::mem::size_of::<ProcFdInfo>())
+        else {
+            continue;
+        };
+        if fd_buf.len() < target_len {
+            fd_buf.resize_with(target_len, ProcFdInfo::default);
+        }
+        let buf_bytes = libc::c_int::try_from(fd_buf.len() * std::mem::size_of::<ProcFdInfo>())
+            .unwrap_or(i32::MAX);
+        // SAFETY: `fd_buf` is valid for `buf_bytes`.
+        let ret = unsafe {
+            proc_pidinfo(
+                pid_i32,
+                PROC_PIDLISTFDS,
+                0,
+                fd_buf.as_mut_ptr().cast(),
+                buf_bytes,
+            )
+        };
+        if ret <= 0 {
+            continue;
+        }
+        let fd_count = ((ret as usize) / std::mem::size_of::<ProcFdInfo>()).min(fd_buf.len());
+        for fd_info in &fd_buf[..fd_count] {
+            if fd_info.proc_fdtype != PROX_FDTYPE_SOCKET {
+                continue;
+            }
+            // SAFETY: `SocketFdInfo` is a POD C struct zeroed before `proc_pidfdinfo`.
+            let mut sinfo: SocketFdInfo = unsafe { std::mem::zeroed() };
+            let sinfo_len =
+                libc::c_int::try_from(std::mem::size_of::<SocketFdInfo>()).unwrap_or(792);
+            // SAFETY: `sinfo` is stack-allocated for `sinfo_len` bytes.
+            let sret = unsafe {
+                proc_pidfdinfo(
+                    pid_i32,
+                    fd_info.proc_fd,
+                    PROC_PIDFDSOCKETINFO,
+                    std::ptr::addr_of_mut!(sinfo).cast(),
+                    sinfo_len,
+                )
+            };
+            if sret < sinfo_len {
+                continue;
+            }
+            let family = sinfo.header.soi_family;
+            if family != libc::AF_INET && family != libc::AF_INET6 {
+                continue;
+            }
+            let kind = sinfo.header.soi_kind;
+            if kind == SOCKINFO_TCP {
+                // SAFETY: `soi_kind == SOCKINFO_TCP` selects `pri_tcp`.
+                let tcp = unsafe { sinfo.proto.pri_tcp };
+                let (is_ipv6, local_port, remote_addr, remote_port) =
+                    decode_macos_in_sock_info(&tcp.tcpsi_ini);
+                let local_addr = decode_macos_local_ip(&tcp.tcpsi_ini, is_ipv6);
+                let state = match tcp.tcpsi_state {
+                    TSI_S_ESTABLISHED => "ESTABLISHED",
+                    TSI_S_LISTEN => "LISTEN",
+                    _ => "OTHER",
+                }
+                .to_string();
+                rows.push(SocketConnectionRow {
+                    pid,
+                    process_name: proc_name.clone(),
+                    protocol: "TCP".to_string(),
+                    state,
+                    local_addr,
+                    local_port,
+                    remote_addr,
+                    remote_port,
+                    service: None,
+                    country_code: None,
+                    asn_org: None,
+                });
+            } else if kind == SOCKINFO_IN && sinfo.header.soi_protocol == libc::IPPROTO_UDP {
+                // SAFETY: `soi_kind == SOCKINFO_IN` selects `pri_in`.
+                let ini = unsafe { sinfo.proto.pri_in };
+                let (is_ipv6, local_port, remote_addr, remote_port) =
+                    decode_macos_in_sock_info(&ini);
+                let local_addr = decode_macos_local_ip(&ini, is_ipv6);
+                rows.push(SocketConnectionRow {
+                    pid,
+                    process_name: proc_name.clone(),
+                    protocol: "UDP".to_string(),
+                    state: "UDP".to_string(),
+                    local_addr,
+                    local_port,
+                    remote_addr,
+                    remote_port,
+                    service: None,
+                    country_code: None,
+                    asn_org: None,
+                });
+            }
+        }
+    }
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3389,5 +4136,41 @@ n*:5353
             compute_macos_fd_buffer_len(50_000 * 8, 8),
             Some(MAX_MACOS_PROC_FDS)
         );
+    }
+
+    #[test]
+    fn phase4_listening_ports_and_socket_rows_work_cross_platform() {
+        assert!(is_loopback_bind("127.0.0.1"));
+        assert!(is_loopback_bind("::1"));
+        assert!(is_loopback_bind("localhost"));
+        assert!(!is_loopback_bind("0.0.0.0"));
+        assert!(!is_loopback_bind("::"));
+
+        let mut names = HashMap::new();
+        names.insert(700u32, "vite-dev".to_string());
+        names.insert(800u32, "postgres".to_string());
+        let lsof = concat!(
+            "p700\ncvite-dev\nPTCP\nn127.0.0.1:5173\nTST=LISTEN\n",
+            "p800\ncpostgres\nPTCP\nn0.0.0.0:5432\nTST=LISTEN\n",
+            "PTCP\nn10.0.0.5:50120->1.1.1.1:443\nTST=ESTABLISHED\n",
+        );
+        let rows = parse_lsof_socket_rows(lsof, &names);
+        assert_eq!(rows.len(), 3);
+        let ports = build_listening_port_entries(&rows);
+        assert_eq!(ports.len(), 2);
+        assert_eq!(ports[0].port, 5173);
+        assert!(ports[0].is_loopback);
+        assert_eq!(ports[1].port, 5432);
+        assert!(!ports[1].is_loopback);
+
+        let win_netstat = concat!(
+            "  TCP    127.0.0.1:3000         0.0.0.0:0              LISTENING       700\n",
+            "  TCP    10.0.0.5:50000         93.184.216.34:443      ESTABLISHED     800\n",
+        );
+        let win_rows = parse_windows_netstat_ano_rows(win_netstat, &names);
+        assert_eq!(win_rows.len(), 2);
+        assert_eq!(win_rows[0].state, "LISTEN");
+        assert_eq!(win_rows[0].local_port, 3000);
+        assert_eq!(win_rows[1].remote_port, Some(443));
     }
 }

@@ -6883,3 +6883,41 @@ otlp.subtitle	Optionaler HTTPS-Metrikversand an einen OpenTelemetry Collector.
 smart_story.bench_skipped	Lesetest übersprungen
 smart_story.read_speed	Lesedurchsatz
 smart_story.run_bench_btn	Sicheren Lesetest starten
+automation.open_causal_forensics	Kausale Forensik
+automation.timeline_empty	Noch keine Auslöser, ProBalance-Drosselungen, Anomalien oder Schlafereignisse.
+automation.timeline_title	Automations- & Alarmverlauf
+monitor.bat_adapter_watts	Netzteil-Leistung
+monitor.bat_power_rate	Leistungsaufnahme
+monitor.bat_temp	Akkutemperatur
+monitor.bat_time_remaining	Restlaufzeit
+monitor.filter.pinned	Angeheftet ★
+monitor.paging_rates	VM-Paging (Ein/Aus · Swap)
+monitor.pin_btn	Anheften ★
+monitor.sleep_blockers.empty	Keine aktiven Schlafblocker oder Wake-Assertions erkannt.
+monitor.sleep_blockers.title	Schlafblocker & Wake-Assertions
+monitor.unpin_btn	Lösen
+network.col_actions	Aktionen
+network.col_bind	Bindung
+network.col_dns	DNS
+network.col_gateway	Gateway
+network.col_local	Lokal
+network.col_port	Port
+network.col_proto	Proto
+network.col_remote	Gegenstelle
+network.col_service	Dienst
+network.col_state	Status
+network.copy_url	URL kopieren
+network.interfaces_empty	Keine aktiven Netzwerkschnittstellen erkannt.
+network.interfaces_title	Netzwerkschnittstellen
+network.link_speed	Verbindungsrate
+network.listening_ports_empty	Keine passenden lauschenden Ports gefunden.
+network.listening_ports_title	Lauschende Entwickler-Ports
+network.ports_filter_hint	Nach Port, Prozess oder Dienst filtern...
+network.safe_stop	Sicher beenden
+network.sock_state.all	Alle
+network.sock_state.established	Verbunden
+network.sock_state.listen	Lauschend
+network.sockets_empty	Keine passenden Socket-Verbindungen.
+network.sockets_title	Aktive Socket-Verbindungen
+telemetry.boot.csv_exported	Startprofil-CSV ({size}) nach {path} exportiert
+telemetry.boot.export_csv	CSV exportieren

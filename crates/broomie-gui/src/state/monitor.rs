@@ -118,6 +118,13 @@ impl GuiState {
         }
     }
 
+    /// Returns `true` when `pid` or non-empty `name` is pinned by the user.
+    #[must_use]
+    pub fn is_process_pinned(&self, pid: u32, name: &str) -> bool {
+        self.pinned_pids.contains(&pid)
+            || (!name.trim().is_empty() && self.pinned_process_names.contains(name.trim()))
+    }
+
     /// Rebuilds cached sorted & filtered process indices on [`GuiState`].
     pub fn rebuild_process_cache(&mut self) {
         self.cached_sorted_process_indices = self.compute_sorted_process_indices();
@@ -129,6 +136,9 @@ impl GuiState {
             self.process_sort,
             self.process_sort_dir,
             self.process_quick_filter,
+            self.process_pinned_only,
+            self.pinned_pids.len(),
+            self.pinned_process_names.len(),
         );
     }
 
@@ -140,6 +150,9 @@ impl GuiState {
             && self.cached_process_filter_key.3 == self.process_sort
             && self.cached_process_filter_key.4 == self.process_sort_dir
             && self.cached_process_filter_key.5 == self.process_quick_filter
+            && self.cached_process_filter_key.6 == self.process_pinned_only
+            && self.cached_process_filter_key.7 == self.pinned_pids.len()
+            && self.cached_process_filter_key.8 == self.pinned_process_names.len()
     }
 
     fn process_matches_active_filters(
@@ -148,6 +161,9 @@ impl GuiState {
         query: &str,
         port_filter: Option<u16>,
     ) -> bool {
+        if self.process_pinned_only && !self.is_process_pinned(p.pid, &p.name) {
+            return false;
+        }
         if let Some(port) = port_filter {
             let matches_bw = self.process_bandwidth.as_ref().is_some_and(|bw| {
                 bw.processes.iter().any(|bp| {
@@ -161,7 +177,15 @@ impl GuiState {
                             ep.rsplit(':').next().and_then(|s| s.parse::<u16>().ok()) == Some(port)
                         }))
             });
-            if !(matches_bw || matches_net) {
+            let matches_sock = self.socket_inspection.as_ref().is_some_and(|sock| {
+                sock.listening_ports
+                    .iter()
+                    .any(|lp| lp.pid == p.pid && lp.port == port)
+                    || sock.connections.iter().any(|c| {
+                        c.pid == p.pid && (c.local_port == port || c.remote_port == Some(port))
+                    })
+            });
+            if !(matches_bw || matches_net || matches_sock) {
                 return false;
             }
         } else if !(query.is_empty()
@@ -282,7 +306,12 @@ impl GuiState {
                     if asc { ord } else { ord.reverse() }
                 }
             };
-            primary.then_with(|| a.pid.cmp(&b.pid))
+            let a_pinned = self.is_process_pinned(a.pid, &a.name);
+            let b_pinned = self.is_process_pinned(b.pid, &b.name);
+            b_pinned
+                .cmp(&a_pinned)
+                .then(primary)
+                .then_with(|| a.pid.cmp(&b.pid))
         });
         procs
     }
@@ -306,7 +335,8 @@ impl GuiState {
 
         let has_filter = port_filter.is_some()
             || !query.is_empty()
-            || self.process_quick_filter != ProcessQuickFilter::All;
+            || self.process_quick_filter != ProcessQuickFilter::All
+            || self.process_pinned_only;
         if !has_filter {
             return build_process_tree_sorted(
                 &res.top_processes,

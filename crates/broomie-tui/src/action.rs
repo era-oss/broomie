@@ -379,6 +379,13 @@ pub enum Action {
     PushOtlpMetricsNow,
     TestAlertSinksNow,
     ProbeSsdReadBenchmark,
+    TogglePinSelectedMonitorProcess,
+    ToggleMonitorProcessPinnedOnly,
+    ToggleMonitorNetworkPortsView,
+    CycleMonitorSocketStateFilter,
+    CopySelectedListeningPortUrl,
+    JumpToSelectedListeningPortProcess,
+    ExportBootProfileCsv,
     MouseClick(u16, u16),
     MouseScroll(i16),
     MouseScrollAt { delta: i16, col: u16, row: u16 },
@@ -755,8 +762,47 @@ pub fn map_key_event(key: KeyEvent, state: &AppState) -> Action {
                 KeyCode::Char('n') if key.modifiers == KeyModifiers::NONE => {
                     return Action::ReniceSelectedMonitorProcess;
                 }
+                KeyCode::Char('*') => {
+                    return Action::TogglePinSelectedMonitorProcess;
+                }
+                KeyCode::Char('M') if key.modifiers == KeyModifiers::SHIFT => {
+                    return Action::ToggleMonitorProcessPinnedOnly;
+                }
                 _ => {}
             }
+        }
+        if state.monitor_subview == MonitorSubView::Network {
+            match key.code {
+                KeyCode::Char('L') if key.modifiers == KeyModifiers::SHIFT => {
+                    return Action::ToggleMonitorNetworkPortsView;
+                }
+                KeyCode::Char('s')
+                    if key.modifiers == KeyModifiers::NONE && !state.search_active =>
+                {
+                    return Action::CycleMonitorSocketStateFilter;
+                }
+                KeyCode::Char('y')
+                    if key.modifiers == KeyModifiers::NONE && state.monitor_network_ports_view =>
+                {
+                    return Action::CopySelectedListeningPortUrl;
+                }
+                KeyCode::Char('x')
+                    if key.modifiers == KeyModifiers::NONE && state.monitor_network_ports_view =>
+                {
+                    return Action::RequestQuitMonitorProcess { force: false };
+                }
+                KeyCode::Enter if state.monitor_network_ports_view => {
+                    return Action::JumpToSelectedListeningPortProcess;
+                }
+                _ => {}
+            }
+        }
+        if state.monitor_subview == MonitorSubView::Automation
+            && state.config.ui_mode.is_power()
+            && key.code == KeyCode::Char('X')
+            && key.modifiers == KeyModifiers::SHIFT
+        {
+            return Action::ExportBootProfileCsv;
         }
     }
 

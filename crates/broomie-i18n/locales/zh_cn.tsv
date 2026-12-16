@@ -6884,3 +6884,41 @@ otlp.subtitle	按需通过 HTTPS 向 OpenTelemetry Collector 推送指标。
 smart_story.bench_skipped	已跳过读取测速
 smart_story.read_speed	顺序读取速率
 smart_story.run_bench_btn	运行安全读取测速
+automation.open_causal_forensics	因果取证
+automation.timeline_empty	暂无触发器、ProBalance 抑制、网络异常或应用休眠事件。
+automation.timeline_title	自动化与告警时间线
+monitor.bat_adapter_watts	充电适配器
+monitor.bat_power_rate	实时功率
+monitor.bat_temp	电池温度
+monitor.bat_time_remaining	预计剩余时间
+monitor.filter.pinned	已固定 ★
+monitor.paging_rates	VM 分页速率 (进/出 · Swap)
+monitor.pin_btn	固定 ★
+monitor.sleep_blockers.empty	未检测到阻止系统休眠的进程。
+monitor.sleep_blockers.title	休眠阻止器与唤醒断言
+monitor.unpin_btn	取消固定
+network.col_actions	操作
+network.col_bind	绑定地址
+network.col_dns	DNS
+network.col_gateway	网关
+network.col_local	本地
+network.col_port	端口
+network.col_proto	协议
+network.col_remote	远程
+network.col_service	服务
+network.col_state	状态
+network.copy_url	复制 URL
+network.interfaces_empty	未检测到活动的网络接口。
+network.interfaces_title	网络接口
+network.link_speed	链路速率
+network.listening_ports_empty	没有符合过滤条件的监听端口。
+network.listening_ports_title	开发监听端口
+network.ports_filter_hint	按端口、进程或服务过滤...
+network.safe_stop	安全停止
+network.sock_state.all	全部
+network.sock_state.established	已连接
+network.sock_state.listen	监听中
+network.sockets_empty	没有匹配的套接字连接。
+network.sockets_title	活动套接字连接
+telemetry.boot.csv_exported	已导出启动配置 CSV ({size}) 至 {path}
+telemetry.boot.export_csv	导出 CSV

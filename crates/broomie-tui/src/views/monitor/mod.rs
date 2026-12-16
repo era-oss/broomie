@@ -595,6 +595,34 @@ pub(super) fn render_health_header(frame: &mut Frame<'_>, area: Rect, state: &Ap
             format!("{}/100 ({grade_lbl})", health.score),
             h_style,
         ));
+        if let Some(bat) = state
+            .hardware_health
+            .as_ref()
+            .and_then(|hw| hw.battery.as_ref())
+            .filter(|b| b.present)
+        {
+            let pct = bat
+                .percent
+                .map(|p| format!("{p:.0}%"))
+                .unwrap_or_else(|| "—".to_string());
+            let mut bat_parts = vec![pct];
+            if let Some(pw) = bat.power_watts {
+                bat_parts.push(format!("{pw:+.1}W"));
+            }
+            if let Some(mins) = bat.time_remaining_mins {
+                let h = mins / 60;
+                let m = mins % 60;
+                if h > 0 {
+                    bat_parts.push(format!("{h}h{m:02}m"));
+                } else {
+                    bat_parts.push(format!("{m}m"));
+                }
+            }
+            spans.push(Span::styled(
+                format!(" 🔋{}", bat_parts.join("·")),
+                Style::default().fg(palette.info),
+            ));
+        }
         // Inline threshold KPIs + jump hints (Wave 5B)
         let mut ctas: Vec<(&'static str, String, Style)> = Vec::new();
         if let Some(res) = state.resources.as_ref() {
@@ -1159,6 +1187,17 @@ pub(super) fn render_mem_temp_panel(frame: &mut Frame<'_>, area: Rect, state: &A
             let cmp_s = format_compact_bytes(mc.compressed_bytes);
             let cch_s = format_compact_bytes(mc.cached_reclaimable_bytes);
             let free_s = format_compact_bytes(mc.free_bytes);
+            let paging = if mc.page_ins_per_sec.is_some() || mc.swap_ins_per_sec.is_some() {
+                format!(
+                    " · pg {:.0}/{:.0}/s sw {:.0}/{:.0}/s",
+                    mc.page_ins_per_sec.unwrap_or(0.0),
+                    mc.page_outs_per_sec.unwrap_or(0.0),
+                    mc.swap_ins_per_sec.unwrap_or(0.0),
+                    mc.swap_outs_per_sec.unwrap_or(0.0),
+                )
+            } else {
+                String::new()
+            };
             sensor_lines.push(Line::from(vec![
                 Span::styled(
                     format!("{}: ", tr(state.language, "monitor.mem_comp.title")),
@@ -1171,7 +1210,7 @@ pub(super) fn render_mem_temp_panel(frame: &mut Frame<'_>, area: Rect, state: &A
                 ),
                 Span::styled(format!("Cmp {cmp_s} "), Style::default().fg(palette.danger)),
                 Span::styled(format!("Cch {cch_s} "), Style::default().fg(palette.info)),
-                Span::styled(format!("Free {free_s}"), palette.muted_style()),
+                Span::styled(format!("Free {free_s}{paging}"), palette.muted_style()),
             ]));
         }
         let inner_w = chunks[2].width.max(1);
@@ -1226,6 +1265,24 @@ pub(super) fn format_battery_line(
         .map(|p| format!("{p:.0}%"))
         .unwrap_or_else(|| "—".to_string());
     let mut details = Vec::new();
+    if let Some(pw) = bat.power_watts {
+        details.push(format!("{pw:+.1}W"));
+    }
+    if let Some(mins) = bat.time_remaining_mins {
+        let h = mins / 60;
+        let m = mins % 60;
+        if h > 0 {
+            details.push(format!("{h}h{m:02}m"));
+        } else {
+            details.push(format!("{m}m"));
+        }
+    }
+    if let Some(ad_w) = bat.adapter_watts {
+        details.push(format!("AC {ad_w}W"));
+    }
+    if let Some(tc) = bat.temp_celsius {
+        details.push(format!("{tc:.1}°C"));
+    }
     if let Some(cap) = bat.max_capacity_percent {
         details.push(format!("{cap:.0}% {}", tr(lang, "monitor.cap_short")));
     }

@@ -84,7 +84,7 @@ pub struct AlertSinkTestStatus {
     pub message: String,
 }
 
-/// On-demand live Wi-Fi & LAN neighbor snapshot sampled when inspecting Monitor > Network.
+/// On-demand live Wi-Fi, network interface & LAN neighbor snapshot sampled when inspecting Monitor > Network.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NetworkContextSnapshot {
     /// Active wireless link observations (SSID, BSSID, security, RSSI dBm, channel).
@@ -93,8 +93,29 @@ pub struct NetworkContextSnapshot {
     /// Discovered LAN ARP / neighbor cache entries (`IP`, `MAC`, `Interface`).
     #[serde(default)]
     pub lan_neighbors: Vec<LanNeighborEntry>,
+    /// Active host network interface summaries (IPv4/IPv6, gateway, DNS, link speed).
+    #[serde(default)]
+    pub interfaces: Vec<NetworkInterfaceSummary>,
     /// Capture timestamp.
     pub sampled_at: DateTime<Utc>,
+}
+
+/// Bounded maximum number of automation/anomaly events kept in GUI/TUI timelines.
+pub const MAX_AUTOMATION_TIMELINE_LEN: usize = 200;
+
+/// Unified chronological automation/telemetry event recorded for Monitor timelines.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutomationEvent {
+    /// UTC timestamp when the event occurred.
+    pub timestamp: DateTime<Utc>,
+    /// Source category (`"trigger"`, `"probalance"`, `"anomaly"`, `"app_sleep"`).
+    pub kind: String,
+    /// Concise human-readable title.
+    pub title: String,
+    /// Explanatory detail line.
+    pub detail: String,
+    /// Severity level (`Info`, `Warning`, `Critical`).
+    pub severity: AlertSeverity,
 }
 
 /// Monitor-scoped subset of [`CoreCommand`] variants.
@@ -185,6 +206,12 @@ pub enum MonitorCommand {
     PushOtlpMetricsNow,
     TestAlertSinksNow,
     SampleNetworkContext,
+    SampleSleepBlockers,
+    SampleSocketInspection,
+    SampleBootProfileDeltas,
+    ExportBootProfileCsv {
+        path: PathBuf,
+    },
 }
 
 impl From<MonitorCommand> for CoreCommand {
@@ -272,6 +299,10 @@ impl From<MonitorCommand> for CoreCommand {
             MonitorCommand::PushOtlpMetricsNow => Self::PushOtlpMetricsNow,
             MonitorCommand::TestAlertSinksNow => Self::TestAlertSinksNow,
             MonitorCommand::SampleNetworkContext => Self::SampleNetworkContext,
+            MonitorCommand::SampleSleepBlockers => Self::SampleSleepBlockers,
+            MonitorCommand::SampleSocketInspection => Self::SampleSocketInspection,
+            MonitorCommand::SampleBootProfileDeltas => Self::SampleBootProfileDeltas,
+            MonitorCommand::ExportBootProfileCsv { path } => Self::ExportBootProfileCsv { path },
         }
     }
 }
@@ -363,6 +394,10 @@ impl TryFrom<CoreCommand> for MonitorCommand {
             CoreCommand::PushOtlpMetricsNow => Ok(Self::PushOtlpMetricsNow),
             CoreCommand::TestAlertSinksNow => Ok(Self::TestAlertSinksNow),
             CoreCommand::SampleNetworkContext => Ok(Self::SampleNetworkContext),
+            CoreCommand::SampleSleepBlockers => Ok(Self::SampleSleepBlockers),
+            CoreCommand::SampleSocketInspection => Ok(Self::SampleSocketInspection),
+            CoreCommand::SampleBootProfileDeltas => Ok(Self::SampleBootProfileDeltas),
+            CoreCommand::ExportBootProfileCsv { path } => Ok(Self::ExportBootProfileCsv { path }),
             other => Err(other),
         }
     }
@@ -436,6 +471,14 @@ pub enum MonitorEvent {
         tested_at: DateTime<Utc>,
     },
     NetworkContextReady(Box<NetworkContextSnapshot>),
+    SleepBlockersReady(Vec<SleepBlockerEntry>),
+    SocketInspectionReady(Box<SocketInspectionSnapshot>),
+    BootProfileDeltasReady(Vec<BootServiceDelta>),
+    BootProfileCsvExported {
+        path: PathBuf,
+        bytes_written: u64,
+    },
+    AutomationEventRecorded(AutomationEvent),
 }
 
 impl From<MonitorEvent> for CoreEvent {
@@ -521,6 +564,17 @@ impl From<MonitorEvent> for CoreEvent {
                 Self::AlertSinksTested { results, tested_at }
             }
             MonitorEvent::NetworkContextReady(v0) => Self::NetworkContextReady(v0),
+            MonitorEvent::SleepBlockersReady(v0) => Self::SleepBlockersReady(v0),
+            MonitorEvent::SocketInspectionReady(v0) => Self::SocketInspectionReady(v0),
+            MonitorEvent::BootProfileDeltasReady(v0) => Self::BootProfileDeltasReady(v0),
+            MonitorEvent::BootProfileCsvExported {
+                path,
+                bytes_written,
+            } => Self::BootProfileCsvExported {
+                path,
+                bytes_written,
+            },
+            MonitorEvent::AutomationEventRecorded(v0) => Self::AutomationEventRecorded(v0),
         }
     }
 }
@@ -610,6 +664,17 @@ impl TryFrom<CoreEvent> for MonitorEvent {
                 Ok(Self::AlertSinksTested { results, tested_at })
             }
             CoreEvent::NetworkContextReady(v0) => Ok(Self::NetworkContextReady(v0)),
+            CoreEvent::SleepBlockersReady(v0) => Ok(Self::SleepBlockersReady(v0)),
+            CoreEvent::SocketInspectionReady(v0) => Ok(Self::SocketInspectionReady(v0)),
+            CoreEvent::BootProfileDeltasReady(v0) => Ok(Self::BootProfileDeltasReady(v0)),
+            CoreEvent::BootProfileCsvExported {
+                path,
+                bytes_written,
+            } => Ok(Self::BootProfileCsvExported {
+                path,
+                bytes_written,
+            }),
+            CoreEvent::AutomationEventRecorded(v0) => Ok(Self::AutomationEventRecorded(v0)),
             other => Err(other),
         }
     }

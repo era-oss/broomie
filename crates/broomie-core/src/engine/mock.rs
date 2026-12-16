@@ -45,19 +45,20 @@ use broomie_cleaners::{
 use broomie_monitor::{
     AgentNode, AgentQuotaReport, AgentRole, AgentState, AgentTreeSnapshot, AgentUsageReport,
     AggregatedAppGroup, BackupHealthReport, BandwidthCaptureMode, BatteryHealth, BootPhaseKind,
-    BootPhaseSpan, BootProfileReport, CausalEdge, CausalEdgeKind, CausalForensicsGraph, CausalNode,
-    CausalNodeKind, DeepSensorsSnapshot, DiskSmartHealth, DiskStats, EcmpFlowPath, EcmpHopSummary,
-    EcmpTracerouteReport, GpuDeviceTelemetry, HardwareHealthSnapshot, HarnessUsageSummary,
-    JunkReport, LanNeighborEntry, LinuxPsiMetrics, LowDiskAlert, McpAlertSeverity,
-    McpFirewallAlert, McpFirewallReport, McpViolationKind, NetworkTimelineReport,
-    PcapInspectReport, ProBalancePassReport, ProcessBandwidthEntry, ProcessBandwidthSnapshot,
-    ProcessGpuUsage, ProcessSocketSummary, PsiMetricLine, PsiResourceMetrics, ReapAction,
-    ReapReport, RemoteHostTraffic, ResourceSnapshot, RollingQuotaWindow, SentinelStatus,
-    ServicePortCatalog, SmartCareContextEvaluation, SmartCareDeferReason, SmartHealthGrade,
-    SmartPredictiveReport, SmartProtocol, SmartStoryReport, SmartTrendDelta,
-    SsdTrimAndBenchmarkReport, SystemHardwareSpec, TimerStatus, TopProcessEntry, UsageTokenTotals,
-    WifiConnectionObservation, enrich_remote_endpoint, enrich_socket_remote_endpoints,
-    parse_remote_endpoint_host_port,
+    BootPhaseSpan, BootProfileReport, BootServiceDelta, CausalEdge, CausalEdgeKind,
+    CausalForensicsGraph, CausalNode, CausalNodeKind, DeepSensorsSnapshot, DiskSmartHealth,
+    DiskStats, EcmpFlowPath, EcmpHopSummary, EcmpTracerouteReport, GpuDeviceTelemetry,
+    HardwareHealthSnapshot, HarnessUsageSummary, JunkReport, LanNeighborEntry, LinuxPsiMetrics,
+    ListeningPortEntry, LowDiskAlert, McpAlertSeverity, McpFirewallAlert, McpFirewallReport,
+    McpViolationKind, NetworkInterfaceSummary, NetworkTimelineReport, PcapInspectReport,
+    ProBalancePassReport, ProcessBandwidthEntry, ProcessBandwidthSnapshot, ProcessGpuUsage,
+    ProcessSocketSummary, PsiMetricLine, PsiResourceMetrics, ReapAction, ReapReport,
+    RemoteHostTraffic, ResourceSnapshot, RollingQuotaWindow, SentinelStatus, ServicePortCatalog,
+    SleepBlockerEntry, SmartCareContextEvaluation, SmartCareDeferReason, SmartHealthGrade,
+    SmartPredictiveReport, SmartProtocol, SmartStoryReport, SmartTrendDelta, SocketConnectionRow,
+    SocketInspectionSnapshot, SsdTrimAndBenchmarkReport, SystemHardwareSpec, TimerStatus,
+    TopProcessEntry, UsageTokenTotals, WifiConnectionObservation, enrich_remote_endpoint,
+    enrich_socket_remote_endpoints, parse_remote_endpoint_host_port,
 };
 use broomie_platform::permissions::SystemPermissionsSnapshot;
 use broomie_platform::{
@@ -899,6 +900,10 @@ impl MockCoreBackend {
                 free_bytes: 5 * 1024 * 1024 * 1024,
                 swap_used_bytes: 512 * 1024 * 1024,
                 swap_total_bytes: 8 * 1024 * 1024 * 1024,
+                page_ins_per_sec: Some(42.5),
+                page_outs_per_sec: Some(12.0),
+                swap_ins_per_sec: Some(0.5),
+                swap_outs_per_sec: Some(0.0),
             }),
             cpu_core_clusters: vec![broomie_monitor::CoreClusterKind::Standard; 8],
             hardware_spec: Some(SystemHardwareSpec {
@@ -1567,7 +1572,11 @@ const fn mock_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::QuitProcess { .. }
         | CoreCommand::ExportMonitorSnapshot { .. }
         | CoreCommand::PushOtlpMetricsNow
-        | CoreCommand::TestAlertSinksNow => 8,
+        | CoreCommand::TestAlertSinksNow
+        | CoreCommand::SampleSleepBlockers
+        | CoreCommand::SampleSocketInspection
+        | CoreCommand::SampleBootProfileDeltas
+        | CoreCommand::ExportBootProfileCsv { .. } => 8,
     }
 }
 
@@ -2618,6 +2627,10 @@ impl MockCoreBackend {
                         cycle_count: Some(142),
                         max_capacity_percent: Some(94.5),
                         detail: "86% (discharging), health 94.5%, 142 cycles".to_string(),
+                        power_watts: Some(-11.2),
+                        time_remaining_mins: Some(255),
+                        adapter_watts: None,
+                        temp_celsius: Some(31.4),
                     }),
                     smart_disks: vec![DiskSmartHealth {
                         device: "/dev/nvme0n1".to_string(),
@@ -6219,7 +6232,17 @@ impl MockCoreBackend {
                     slept_at_ms: Utc::now().timestamp_millis(),
                     woken_at_ms: None,
                 };
+                let timeline_ev = (!dry_run).then(|| crate::events::AutomationEvent {
+                    timestamp: Utc::now(),
+                    kind: "app_sleep".to_string(),
+                    title: rec.display_name.clone(),
+                    detail: format!("App Sleep: {}", rec.state),
+                    severity: broomie_monitor::AlertSeverity::Info,
+                });
                 RealCoreBackend::emit(&events, CoreEvent::AppSleepUpdated(Box::new(rec))).await;
+                if let Some(ev) = timeline_ev {
+                    RealCoreBackend::emit(&events, CoreEvent::AutomationEventRecorded(ev)).await;
+                }
                 Ok(())
             }
             CoreCommand::WakeApp { app_id, dry_run } => {
@@ -6235,7 +6258,17 @@ impl MockCoreBackend {
                     slept_at_ms: now_ms.saturating_sub(60_000),
                     woken_at_ms: Some(now_ms),
                 };
+                let timeline_ev = (!dry_run).then(|| crate::events::AutomationEvent {
+                    timestamp: Utc::now(),
+                    kind: "app_sleep".to_string(),
+                    title: rec.display_name.clone(),
+                    detail: format!("App Wake: {}", rec.state),
+                    severity: broomie_monitor::AlertSeverity::Info,
+                });
                 RealCoreBackend::emit(&events, CoreEvent::AppSleepUpdated(Box::new(rec))).await;
+                if let Some(ev) = timeline_ev {
+                    RealCoreBackend::emit(&events, CoreEvent::AutomationEventRecorded(ev)).await;
+                }
                 Ok(())
             }
             CoreCommand::ListAppSleepStates => {
@@ -7615,6 +7648,121 @@ impl MockCoreBackend {
                     .await;
                 Ok(())
             }
+            CoreCommand::SampleSleepBlockers => {
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::SleepBlockersReady(vec![SleepBlockerEntry {
+                        pid: Some(4200),
+                        process_name: "backup-daemon".to_string(),
+                        assertion_type: "PreventUserIdleSystemSleep".to_string(),
+                        reason: "Incremental snapshot backup in progress".to_string(),
+                        duration_secs: Some(1_240),
+                    }]),
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::SampleSocketInspection => {
+                let snap = SocketInspectionSnapshot {
+                    connections: vec![
+                        SocketConnectionRow {
+                            pid: 1200,
+                            process_name: "node".to_string(),
+                            protocol: "tcp".to_string(),
+                            state: "LISTEN".to_string(),
+                            local_addr: "127.0.0.1".to_string(),
+                            local_port: 3000,
+                            remote_addr: None,
+                            remote_port: None,
+                            service: Some("dev-http".to_string()),
+                            country_code: None,
+                            asn_org: None,
+                        },
+                        SocketConnectionRow {
+                            pid: 2450,
+                            process_name: "curl".to_string(),
+                            protocol: "tcp".to_string(),
+                            state: "ESTABLISHED".to_string(),
+                            local_addr: "192.168.1.42".to_string(),
+                            local_port: 54321,
+                            remote_addr: Some("1.1.1.1".to_string()),
+                            remote_port: Some(443),
+                            service: Some("HTTPS".to_string()),
+                            country_code: Some("AU".to_string()),
+                            asn_org: Some("Cloudflare".to_string()),
+                        },
+                    ],
+                    listening_ports: vec![ListeningPortEntry {
+                        port: 3000,
+                        protocol: "tcp".to_string(),
+                        bind_addr: "127.0.0.1".to_string(),
+                        pid: 1200,
+                        process_name: "node".to_string(),
+                        service: Some("dev-http".to_string()),
+                        is_loopback: true,
+                    }],
+                };
+                RealCoreBackend::emit(&events, CoreEvent::SocketInspectionReady(Box::new(snap)))
+                    .await;
+                Ok(())
+            }
+            CoreCommand::SampleBootProfileDeltas => {
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::BootProfileDeltasReady(vec![BootServiceDelta {
+                        name: "NetworkManager-wait-online.service".to_string(),
+                        current_ms: 1_840,
+                        previous_ms: 1_420,
+                        delta_ms: 420,
+                    }]),
+                )
+                .await;
+                Ok(())
+            }
+            CoreCommand::ExportBootProfileCsv { path } => {
+                if self.read_only {
+                    return Err(BroomieError::ReadOnly(
+                        "cannot export boot profile CSV in read-only mode".to_string(),
+                    ));
+                }
+                let guard = crate::safety::SafetyGuard::new(&self.paths, self.profile.privilege);
+                let validated_path = guard.validate_recovery_target(&path)?;
+                let report = BootProfileReport {
+                    platform: "linux".to_string(),
+                    total_boot_ms: 8_420,
+                    firmware_ms: Some(2_100),
+                    loader_ms: Some(620),
+                    kernel_ms: Some(1_450),
+                    userspace_ms: Some(4_250),
+                    phases: Vec::new(),
+                    slowest_services: vec![BootPhaseSpan {
+                        name: "NetworkManager-wait-online.service".to_string(),
+                        kind: BootPhaseKind::Service,
+                        start_ms: 4_500,
+                        duration_ms: 1_840,
+                        is_critical_path: true,
+                        detail: None,
+                    }],
+                    critical_chain: Vec::new(),
+                    notes: Vec::new(),
+                };
+                let deltas = vec![BootServiceDelta {
+                    name: "NetworkManager-wait-online.service".to_string(),
+                    current_ms: 1_840,
+                    previous_ms: 1_420,
+                    delta_ms: 420,
+                }];
+                let csv = broomie_monitor::format_boot_profile_csv(&report, &deltas);
+                RealCoreBackend::emit(
+                    &events,
+                    CoreEvent::BootProfileCsvExported {
+                        path: validated_path,
+                        bytes_written: csv.len() as u64,
+                    },
+                )
+                .await;
+                Ok(())
+            }
             _ => unreachable!("mock slice 8 received unexpected command"),
         }
     }
@@ -7636,6 +7784,16 @@ fn mock_network_context() -> crate::events::NetworkContextSnapshot {
             mac: "aa:bb:cc:dd:ee:01".to_string(),
             interface: Some("wlan0".to_string()),
             state: Some("REACHABLE".to_string()),
+        }],
+        interfaces: vec![NetworkInterfaceSummary {
+            name: "wlan0".to_string(),
+            ipv4: Some("192.168.1.42/24".to_string()),
+            ipv6: Some("fe80::1".to_string()),
+            gateway: Some("192.168.1.1".to_string()),
+            dns_servers: vec!["1.1.1.1".to_string(), "9.9.9.9".to_string()],
+            link_speed_mbps: Some(866),
+            is_up: true,
+            is_wifi: true,
         }],
         sampled_at: Utc::now(),
     }
@@ -7710,7 +7868,7 @@ mod tests {
                 if r.succeeded && r.metrics_sent > 0 && !r.endpoint.contains("secret")
         ));
 
-        mock.execute(CoreCommand::TestAlertSinksNow, tx, cancel)
+        mock.execute(CoreCommand::TestAlertSinksNow, tx.clone(), cancel.clone())
             .await
             .expect("TestAlertSinksNow");
         let ev3 = rx.recv().await.expect("alert sinks tested");
@@ -7720,6 +7878,55 @@ mod tests {
                 if results.len() == 1
                     && results[0].succeeded
                     && !results[0].redacted_target.contains("super-secret")
+        ));
+
+        mock.execute(CoreCommand::SampleSleepBlockers, tx.clone(), cancel.clone())
+            .await
+            .expect("SampleSleepBlockers");
+        assert!(matches!(
+            rx.recv().await,
+            Some(CoreEvent::SleepBlockersReady(ref b)) if !b.is_empty()
+        ));
+
+        mock.execute(
+            CoreCommand::SampleSocketInspection,
+            tx.clone(),
+            cancel.clone(),
+        )
+        .await
+        .expect("SampleSocketInspection");
+        assert!(matches!(
+            rx.recv().await,
+            Some(CoreEvent::SocketInspectionReady(ref s))
+                if !s.connections.is_empty() && !s.listening_ports.is_empty()
+        ));
+
+        mock.execute(
+            CoreCommand::SampleBootProfileDeltas,
+            tx.clone(),
+            cancel.clone(),
+        )
+        .await
+        .expect("SampleBootProfileDeltas");
+        assert!(matches!(
+            rx.recv().await,
+            Some(CoreEvent::BootProfileDeltasReady(ref d)) if !d.is_empty()
+        ));
+
+        let safe_csv = std::env::temp_dir().join("broomie-mock-boot-test.csv");
+        mock.execute(
+            CoreCommand::ExportBootProfileCsv {
+                path: safe_csv.clone(),
+            },
+            tx,
+            cancel,
+        )
+        .await
+        .expect("ExportBootProfileCsv");
+        assert!(matches!(
+            rx.recv().await,
+            Some(CoreEvent::BootProfileCsvExported { path, bytes_written })
+                if path == safe_csv && bytes_written > 20
         ));
     }
 }

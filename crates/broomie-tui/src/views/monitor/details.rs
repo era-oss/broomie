@@ -329,8 +329,13 @@ pub(super) fn render_top_processes(frame: &mut Frame<'_>, area: Rect, state: &mu
     let procs = state.filtered_top_processes();
     let row_count = procs.len();
 
+    let pin_tag = if state.monitor_process_pinned_only {
+        format!(" [★ {}]", tr(state.language, "monitor.filter.pinned"))
+    } else {
+        String::new()
+    };
     let title = format!(
-        " {} ({row_count}) ",
+        " {} ({row_count}){pin_tag} ",
         tr(state.language, "monitor.processes")
     );
     let block = Block::default()
@@ -416,6 +421,11 @@ pub(super) fn render_top_processes(frame: &mut Frame<'_>, area: Rect, state: &mu
                 .map(|s| format!(" ⚡{s:.0}"))
                 .unwrap_or_default();
             let net_total = p.network_bytes_per_sec.unwrap_or(0.0);
+            let pin_mark = if state.is_process_pinned(p.pid, &p.name) {
+                "★ "
+            } else {
+                ""
+            };
             let prot_mark = if state
                 .monitor_process_protected_reason(p.pid, &p.name)
                 .is_some()
@@ -426,7 +436,7 @@ pub(super) fn render_top_processes(frame: &mut Frame<'_>, area: Rect, state: &mu
             };
             let mut cells = vec![
                 Cell::from(p.pid.to_string()),
-                Cell::from(format!("{prot_mark}{}", p.name)),
+                Cell::from(format!("{pin_mark}{prot_mark}{}", p.name)),
                 Cell::from(Span::styled(
                     format!("{:.1}%{pwr_suffix}", p.cpu_percent),
                     cpu_style,
@@ -512,6 +522,10 @@ pub(super) fn render_top_processes(frame: &mut Frame<'_>, area: Rect, state: &mu
 }
 
 pub(super) fn render_bandwidth_view(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    if state.monitor_network_ports_view {
+        render_listening_ports_and_sockets_view(frame, area, state);
+        return;
+    }
     let palette = state.palette();
     let lang = state.language;
     let show_split = state.last_layout_tier.shows_inspector();
@@ -577,6 +591,7 @@ pub(super) fn render_bandwidth_view(frame: &mut Frame<'_>, area: Rect, state: &m
             Span::styled(format!(" {mode_lbl} "), palette.pill_secondary_style()),
             Span::raw(" "),
             Span::styled(total_str, Style::default().fg(palette.info)),
+            Span::styled("  [L] Ports", palette.muted_style()),
         ]));
     let inner = block.inner(procs_area);
     frame.render_widget(block, procs_area);
@@ -784,6 +799,27 @@ pub(super) fn render_bandwidth_hosts_panel(
                 palette.muted_style(),
             ),
         ]));
+        for iface in ctx.interfaces.iter().take(3) {
+            let up = if iface.is_up { "UP" } else { "DOWN" };
+            let ip4 = iface.ipv4.as_deref().unwrap_or("—");
+            let gw = iface.gateway.as_deref().unwrap_or("—");
+            let dns = if iface.dns_servers.is_empty() {
+                "—".to_string()
+            } else {
+                iface.dns_servers.join(",")
+            };
+            let spd = iface
+                .link_speed_mbps
+                .map(|s| format!(" {s}Mbps"))
+                .unwrap_or_default();
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  {} [{up}{spd}] ", iface.name),
+                    palette.title_style(),
+                ),
+                Span::styled(format!("{ip4} gw {gw} dns {dns}"), palette.muted_style()),
+            ]));
+        }
     }
 
     if let Some(bw) = &state.process_bandwidth {
@@ -1183,6 +1219,39 @@ pub(super) fn render_sensors_view(frame: &mut Frame<'_>, area: Rect, state: &mut
     }
 
     append_bluetooth_batteries_lines(&mut lines, state, &palette);
+    if let Some(comp) = state
+        .resources
+        .as_ref()
+        .and_then(|r| r.memory_composition.as_ref())
+        && (comp.page_ins_per_sec.is_some() || comp.swap_ins_per_sec.is_some())
+    {
+        lines.push(Line::from(""));
+        lines.push(Line::from(format!(
+            "{}: pg {:.0}/{:.0}/s · sw {:.0}/{:.0}/s",
+            tr(lang, "monitor.paging_rates"),
+            comp.page_ins_per_sec.unwrap_or(0.0),
+            comp.page_outs_per_sec.unwrap_or(0.0),
+            comp.swap_ins_per_sec.unwrap_or(0.0),
+            comp.swap_outs_per_sec.unwrap_or(0.0),
+        )));
+    }
+    if !state.sleep_blockers.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            tr(lang, "monitor.sleep_blockers.title"),
+            palette.title_style(),
+        )));
+        for blocker in state.sleep_blockers.iter().take(6) {
+            let pid_lbl = blocker
+                .pid
+                .map(|p| format!("PID {p}"))
+                .unwrap_or_else(|| "—".to_string());
+            lines.push(Line::from(format!(
+                "  {} ({pid_lbl}) [{}] {}",
+                blocker.process_name, blocker.assertion_type, blocker.reason
+            )));
+        }
+    }
     if let Some(res) = state.resources.as_ref()
         && let Some(spec) = format_system_spec_line(res, state.language)
     {
@@ -1227,10 +1296,16 @@ pub(super) fn render_boot_view(frame: &mut Frame<'_>, area: Rect, state: &mut Ap
         .border_type(BorderType::Rounded)
         .border_style(border_style)
         .style(palette.base_style())
-        .title(Line::from(Span::styled(
-            format!(" {} ", tr(lang, "telemetry.boot.title")),
-            palette.title_style(),
-        )));
+        .title(Line::from(vec![
+            Span::styled(
+                format!(" {} ", tr(lang, "telemetry.boot.title")),
+                palette.title_style(),
+            ),
+            Span::styled(
+                format!(" [X] {} ", tr(lang, "telemetry.boot.export_csv")),
+                palette.muted_style(),
+            ),
+        ]));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
@@ -1326,6 +1401,25 @@ pub(super) fn render_boot_view(frame: &mut Frame<'_>, area: Rect, state: &mut Ap
             palette.title_style(),
         )));
         for svc in report.slowest_services.iter().take(10) {
+            let delta_span = state
+                .boot_profile_deltas
+                .iter()
+                .find(|d| d.name == svc.name)
+                .map(|d| {
+                    let sign = if d.delta_ms > 0 { "+" } else { "" };
+                    let color = if d.delta_ms > 50 {
+                        palette.warning
+                    } else if d.delta_ms < -50 {
+                        palette.success
+                    } else {
+                        palette.info
+                    };
+                    Span::styled(
+                        format!("({sign}{}ms) ", d.delta_ms),
+                        Style::default().fg(color),
+                    )
+                })
+                .unwrap_or_else(|| Span::raw(""));
             lines.push(Line::from(vec![
                 Span::styled(
                     format!("  {:>6}ms ", svc.duration_ms),
@@ -1333,6 +1427,7 @@ pub(super) fn render_boot_view(frame: &mut Frame<'_>, area: Rect, state: &mut Ap
                         .fg(palette.warning)
                         .add_modifier(Modifier::BOLD),
                 ),
+                delta_span,
                 Span::raw(svc.name.clone()),
             ]));
         }
@@ -1785,6 +1880,11 @@ pub(super) fn render_process_tree(frame: &mut Frame<'_>, area: Rect, state: &mut
             } else {
                 ""
             };
+            let pin_mark = if state.is_process_pinned(node.entry.pid, &node.entry.name) {
+                "★ "
+            } else {
+                ""
+            };
             let sub_hint = if node.child_count > 0 {
                 format!(
                     " [{} sub · {:.1}%]",
@@ -1796,7 +1896,7 @@ pub(super) fn render_process_tree(frame: &mut Frame<'_>, area: Rect, state: &mut
             Row::new(vec![
                 Cell::from(node.entry.pid.to_string()),
                 Cell::from(format!(
-                    "{indent}{glyph} {prot}{}{sub_hint}",
+                    "{indent}{glyph} {pin_mark}{prot}{}{sub_hint}",
                     node.entry.name
                 )),
                 Cell::from(format!("{:.1}%", node.entry.cpu_percent)),
@@ -2108,6 +2208,22 @@ pub(super) fn render_hardware_view(frame: &mut Frame<'_>, area: Rect, state: &mu
     }
     lines.push(Line::from(""));
     super::intel_triggers::append_bluetooth_batteries_lines(&mut lines, state, &palette);
+    if !state.sleep_blockers.is_empty() {
+        lines.push(Line::from(Span::styled(
+            tr(lang, "monitor.sleep_blockers.title"),
+            palette.title_style(),
+        )));
+        for blocker in state.sleep_blockers.iter().take(5) {
+            let pid_lbl = blocker
+                .pid
+                .map(|p| format!("PID {p}"))
+                .unwrap_or_else(|| "—".to_string());
+            lines.push(Line::from(format!(
+                "  {} ({pid_lbl}) [{}] {}",
+                blocker.process_name, blocker.assertion_type, blocker.reason
+            )));
+        }
+    }
     super::intel_triggers::append_smart_story_and_homelab_lines(&mut lines, state, &palette);
     frame.render_widget(
         Paragraph::new(lines)
@@ -2139,5 +2255,174 @@ pub(super) fn render_network_view(frame: &mut Frame<'_>, area: Rect, state: &mut
         super::intel_triggers::render_network_intel_view(frame, rows[1], state);
     } else {
         render_bandwidth_view(frame, area, state);
+    }
+}
+
+fn render_listening_ports_and_sockets_view(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &mut AppState,
+) {
+    let palette = state.palette();
+    let lang = state.language;
+    let ports: Vec<_> = state
+        .filtered_listening_ports()
+        .into_iter()
+        .cloned()
+        .collect();
+    let socks: Vec<_> = state
+        .filtered_socket_connections()
+        .into_iter()
+        .cloned()
+        .collect();
+    let state_lbl = match state.monitor_socket_state_filter {
+        1 => tr(lang, "network.sock_state.listen"),
+        2 => tr(lang, "network.sock_state.established"),
+        _ => tr(lang, "network.sock_state.all"),
+    };
+
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+        .split(area);
+
+    // Left: Dev Listening Ports Explorer
+    let left_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(palette.focused_border_style())
+        .style(palette.base_style())
+        .title(Line::from(vec![
+            Span::styled(
+                format!(
+                    " {} ({}) ",
+                    tr(lang, "network.listening_ports_title"),
+                    ports.len()
+                ),
+                palette.title_style(),
+            ),
+            Span::styled(
+                " [L] BW · [y] URL · [x] Stop · [Enter] :port ",
+                palette.muted_style(),
+            ),
+        ]));
+    let left_inner = left_block.inner(cols[0]);
+    frame.render_widget(left_block, cols[0]);
+    if left_inner.width > 0 && left_inner.height > 0 {
+        if ports.is_empty() {
+            state.list_body_area = Rect::default();
+            state.listening_ports_table_state.select(None);
+            frame.render_widget(
+                Paragraph::new(tr(lang, "network.listening_ports_empty"))
+                    .style(palette.muted_style()),
+                left_inner,
+            );
+        } else {
+            let list_body_rect = Rect::new(
+                left_inner.x,
+                left_inner.y.saturating_add(1),
+                left_inner.width,
+                left_inner.height.saturating_sub(1),
+            );
+            let sel = clamp_index(state.listening_ports_selected, ports.len());
+            let (start, end) = compute_viewport_window(
+                Some(sel),
+                state.listening_ports_table_state.offset(),
+                list_body_rect.height as usize,
+                ports.len(),
+            );
+            let rows: Vec<Row<'_>> = ports[start..end]
+                .iter()
+                .map(|lp| {
+                    Row::new(vec![
+                        Cell::from(format!(":{}/{}", lp.port, lp.protocol)),
+                        Cell::from(lp.service.as_deref().unwrap_or("—").to_string()),
+                        Cell::from(lp.process_name.clone()),
+                        Cell::from(lp.pid.to_string()),
+                        Cell::from(lp.bind_addr.clone()),
+                    ])
+                })
+                .collect();
+            let materialized = rows.len();
+            state.list_body_area = list_body_rect;
+            let table = Table::new(
+                rows,
+                [
+                    Constraint::Length(10),
+                    Constraint::Length(11),
+                    Constraint::Min(12),
+                    Constraint::Length(7),
+                    Constraint::Length(14),
+                ],
+            )
+            .header(
+                Row::new(vec![
+                    tr(lang, "network.col_port"),
+                    tr(lang, "network.col_service"),
+                    tr(lang, "monitor.col_process"),
+                    "PID",
+                    tr(lang, "network.col_bind"),
+                ])
+                .style(palette.title_style()),
+            )
+            .row_highlight_style(palette.highlight_style())
+            .highlight_symbol("▶ ");
+            let mut ts = std::mem::take(&mut state.listening_ports_table_state);
+            render_windowed_table(
+                frame,
+                left_inner,
+                table,
+                materialized,
+                start,
+                Some(sel),
+                &mut ts,
+            );
+            state.listening_ports_table_state = ts;
+        }
+    }
+
+    // Right: Active Socket Connection Inspector
+    let right_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(palette.border_style())
+        .style(palette.base_style())
+        .title(Line::from(vec![
+            Span::styled(
+                format!(" {} ({}) ", tr(lang, "network.sockets_title"), socks.len()),
+                palette.title_style(),
+            ),
+            Span::styled(format!(" [s] {state_lbl} "), palette.pill_secondary_style()),
+        ]));
+    let right_inner = right_block.inner(cols[1]);
+    frame.render_widget(right_block, cols[1]);
+    if right_inner.width > 0 && right_inner.height > 0 {
+        if socks.is_empty() {
+            frame.render_widget(
+                Paragraph::new(tr(lang, "network.sockets_empty")).style(palette.muted_style()),
+                right_inner,
+            );
+        } else {
+            let mut sock_lines = Vec::new();
+            for c in socks.iter().take(right_inner.height as usize) {
+                let remote = match (&c.remote_addr, c.remote_port) {
+                    (Some(a), Some(p)) => format!("{a}:{p}"),
+                    (Some(a), None) => a.clone(),
+                    _ => "—".to_string(),
+                };
+                sock_lines.push(Line::from(format!(
+                    "{} {:<11} {:<14} {}:{} -> {remote}",
+                    c.protocol.to_ascii_uppercase(),
+                    c.state,
+                    truncate_display(&c.process_name, 14),
+                    c.local_addr,
+                    c.local_port,
+                )));
+            }
+            frame.render_widget(
+                Paragraph::new(sock_lines).style(palette.base_style()),
+                right_inner,
+            );
+        }
     }
 }

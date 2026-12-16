@@ -3664,37 +3664,45 @@ async fn anti_overlap_smoke_existing_non_monitor_and_monitor_overview() {
     }
 }
 
-#[tokio::test]
-async fn monitor_comprehensive_anti_overlap_and_overflow_audit() {
+#[derive(Clone, Copy)]
+struct MonitorMatrixCase(
+    &'static str,
+    broomie_gui::state::MonitorSubView,
+    broomie_gui::state::ProcessViewMode,
+    Option<broomie_gui::state::HardwareSubTab>,
+    Option<broomie_gui::state::NetworkSubTab>,
+    Option<broomie_gui::state::AutomationSubTab>,
+    bool,
+);
+
+async fn build_rich_monitor_audit_state() -> broomie_gui::GuiState {
     use std::path::PathBuf;
 
-    use broomie_core::Language;
-    use broomie_core::events::{AlertSinkTestStatus, NetworkContextSnapshot, OtlpPushReport};
+    use broomie_core::events::{
+        AlertSinkTestStatus, AutomationEvent, NetworkContextSnapshot, OtlpPushReport,
+    };
     use broomie_core::monitor::{
         AggregatedAppGroup, AlertSeverity, AlertSinkConfig, AppleSiliconSensors,
         BandwidthCaptureMode, BatteryHealth, BluetoothBatteryDevice, BootPhaseKind, BootPhaseSpan,
-        BootProfileReport, DeepSensorsSnapshot, DirGrowthCulprit, DiskForecastReport,
-        DiskSmartHealth, EcmpHopSummary, EcmpTracerouteReport, EnergyImpactTier,
-        EnrichedRemoteEndpoint, FanSensorReading, ForecastConfidence, GpuDeviceTelemetry,
-        HardwareHealthSnapshot, LanNeighborEntry, LinuxPsiMetrics, NetworkAnomalyAlert,
-        NetworkAnomalyKind, NetworkAppRollupSummary, NetworkAsnRollupSummary,
-        NetworkCountryRollupSummary, NetworkTimelineBucket, NetworkTimelineReport, NpuTelemetry,
-        PcapInspectReport, PcapPacketSummary, PoolHealthReport, PoolKind, PoolStatus,
-        ProBalancePassReport, ProBalanceRestraintOutcome, ProcessBandwidthEntry,
-        ProcessBandwidthSnapshot, ProcessDetailSnapshot, ProcessEnergyImpact, ProcessGpuUsage,
-        ProcessSocketSummary, PsiMetricLine, PsiResourceMetrics, RemoteHostTraffic,
-        SmartHealthGrade, SmartPredictiveReport, SmartProtocol, SmartTrendDelta,
-        SnapshotRetentionAdvisory, SsdTrimAndBenchmarkReport, StoragePoolInfo, SystemHardwareSpec,
-        ThermalSensorReading, ThermalThrottleState, TopProcessEntry, TriggerActionKind,
-        TriggerAlertEvent, TriggerComparator, TriggerMetric, VolumeForecast,
+        BootProfileReport, BootServiceDelta, DeepSensorsSnapshot, DirGrowthCulprit,
+        DiskForecastReport, DiskSmartHealth, EcmpHopSummary, EcmpTracerouteReport,
+        EnergyImpactTier, EnrichedRemoteEndpoint, FanSensorReading, ForecastConfidence,
+        GpuDeviceTelemetry, HardwareHealthSnapshot, LanNeighborEntry, LinuxPsiMetrics,
+        ListeningPortEntry, NetworkAnomalyAlert, NetworkAnomalyKind, NetworkAppRollupSummary,
+        NetworkAsnRollupSummary, NetworkCountryRollupSummary, NetworkInterfaceSummary,
+        NetworkTimelineBucket, NetworkTimelineReport, NpuTelemetry, PcapInspectReport,
+        PcapPacketSummary, PoolHealthReport, PoolKind, PoolStatus, ProBalancePassReport,
+        ProBalanceRestraintOutcome, ProcessBandwidthEntry, ProcessBandwidthSnapshot,
+        ProcessDetailSnapshot, ProcessEnergyImpact, ProcessGpuUsage, ProcessSocketSummary,
+        PsiMetricLine, PsiResourceMetrics, RemoteHostTraffic, SleepBlockerEntry, SmartHealthGrade,
+        SmartPredictiveReport, SmartProtocol, SmartTrendDelta, SnapshotRetentionAdvisory,
+        SocketConnectionRow, SocketInspectionSnapshot, SsdTrimAndBenchmarkReport, StoragePoolInfo,
+        SystemHardwareSpec, ThermalSensorReading, ThermalThrottleState, TopProcessEntry,
+        TriggerActionKind, TriggerAlertEvent, TriggerComparator, TriggerMetric, VolumeForecast,
         WifiConnectionObservation, ZfsArcStats,
     };
     use broomie_core::platform::{AppGroupSource, FileLockHolder, FileLockReport};
     use broomie_core::storage::{AppSleepStateRecord, TriggerRuleRecord};
-    use broomie_gui::state::{
-        AutomationSubTab, GuiUiMode, HardwareSubTab, MonitorInspectorOpenSections, MonitorSubView,
-        NetworkSubTab, ProcessViewMode,
-    };
 
     let mut base = build_rich_mock_state().await;
     let now = chrono::Utc::now();
@@ -3769,7 +3777,17 @@ async fn monitor_comprehensive_anti_overlap_and_overflow_audit() {
             kernel_version: Some("Darwin 24.2.0".to_string()),
             uptime_secs: 284_390,
         });
+        if let Some(comp) = res.memory_composition.as_mut() {
+            comp.page_ins_per_sec = Some(142.5);
+            comp.page_outs_per_sec = Some(18.0);
+            comp.swap_ins_per_sec = Some(4.2);
+            comp.swap_outs_per_sec = Some(0.0);
+        }
     }
+    base.pinned_pids.insert(4201);
+    base.pinned_process_names.insert(
+        "com.apple.WebKit.WebContent.VeryLongUnspacedBundleIdentifierProcessName".to_string(),
+    );
 
     base.selected_process_pid = Some(4201);
     base.selected_process_cpu_history = [18.0, 24.0, 39.0, 64.5, 51.0].into();
@@ -3851,6 +3869,10 @@ async fn monitor_comprehensive_anti_overlap_and_overflow_audit() {
             cycle_count: Some(184),
             max_capacity_percent: Some(93.4),
             detail: "Charging on USB-C PD 100W adapter".to_string(),
+            power_watts: Some(42.8),
+            time_remaining_mins: Some(28),
+            adapter_watts: Some(100),
+            temp_celsius: Some(33.2),
         }),
         smart_disks: vec![DiskSmartHealth {
             device: "/dev/nvme0n1".to_string(),
@@ -4434,170 +4456,115 @@ async fn monitor_comprehensive_anti_overlap_and_overflow_audit() {
                 state: Some("STALE".to_string()),
             },
         ],
+        interfaces: vec![
+            NetworkInterfaceSummary {
+                name: "wlan0".to_string(),
+                ipv4: Some("192.168.1.42/24".to_string()),
+                ipv6: Some("fe80::1ff:fe23:4567:890a".to_string()),
+                gateway: Some("192.168.1.1".to_string()),
+                dns_servers: vec!["1.1.1.1".to_string(), "9.9.9.9".to_string()],
+                link_speed_mbps: Some(866),
+                is_up: true,
+                is_wifi: true,
+            },
+            NetworkInterfaceSummary {
+                name: "enp4s0".to_string(),
+                ipv4: Some("10.44.0.15/24".to_string()),
+                ipv6: None,
+                gateway: Some("10.44.0.1".to_string()),
+                dns_servers: vec!["10.44.0.2".to_string()],
+                link_speed_mbps: Some(2500),
+                is_up: true,
+                is_wifi: false,
+            },
+        ],
         sampled_at: now,
     }));
+    base.sleep_blockers = vec![SleepBlockerEntry {
+        pid: Some(4201),
+        process_name: "vite-dev-server-long-child-worker".to_string(),
+        assertion_type: "PreventUserIdleSystemSleep".to_string(),
+        reason: "Active long-running dev watcher inhibiting idle sleep".to_string(),
+        duration_secs: Some(3_420),
+    }];
+    base.sleep_blockers_loaded = true;
+    base.socket_inspection = Some(Box::new(SocketInspectionSnapshot {
+        connections: vec![
+            SocketConnectionRow {
+                pid: 4203,
+                process_name: "vite-dev-server-long-child-worker".to_string(),
+                protocol: "tcp".to_string(),
+                state: "LISTEN".to_string(),
+                local_addr: "127.0.0.1".to_string(),
+                local_port: 5173,
+                remote_addr: None,
+                remote_port: None,
+                service: Some("vite-hmr".to_string()),
+                country_code: None,
+                asn_org: None,
+            },
+            SocketConnectionRow {
+                pid: 4201,
+                process_name:
+                    "com.apple.WebKit.WebContent.VeryLongUnspacedBundleIdentifierProcessName"
+                        .to_string(),
+                protocol: "tcp".to_string(),
+                state: "ESTABLISHED".to_string(),
+                local_addr: "192.168.1.42".to_string(),
+                local_port: 52412,
+                remote_addr: Some("203.0.113.42".to_string()),
+                remote_port: Some(443),
+                service: Some("HTTPS".to_string()),
+                country_code: Some("US".to_string()),
+                asn_org: Some("Cloudflare".to_string()),
+            },
+        ],
+        listening_ports: vec![ListeningPortEntry {
+            port: 5173,
+            protocol: "tcp".to_string(),
+            bind_addr: "127.0.0.1".to_string(),
+            pid: 4203,
+            process_name: "vite-dev-server-long-child-worker".to_string(),
+            service: Some("vite-hmr".to_string()),
+            is_loopback: true,
+        }],
+    }));
+    base.boot_profile_deltas = vec![BootServiceDelta {
+        name: "docker-containerd-super-long-service-unit-name.service".to_string(),
+        current_ms: 4_850,
+        previous_ms: 4_120,
+        delta_ms: 730,
+    }];
+    base.automation_timeline = [
+        AutomationEvent {
+            timestamp: now,
+            kind: "trigger".to_string(),
+            title: "Sustained CPU Pressure Notification Rule".to_string(),
+            detail: "CPU 94.2% exceeded 90% threshold for 60s".to_string(),
+            severity: AlertSeverity::Warning,
+        },
+        AutomationEvent {
+            timestamp: now,
+            kind: "probalance".to_string(),
+            title: "rust-analyzer (PID 4202)".to_string(),
+            detail: "Reniced to +10 during background compile spike".to_string(),
+            severity: AlertSeverity::Info,
+        },
+    ]
+    .into();
     if let Some(bench) = base.ssd_benchmark_report.as_deref_mut() {
         bench.sequential_read_mb_per_sec = Some(4_820.4);
         bench.benchmark_skipped_reason = None;
     }
 
-    #[derive(Clone, Copy)]
-    struct MonitorMatrixCase(
-        &'static str,
-        MonitorSubView,
-        ProcessViewMode,
-        Option<HardwareSubTab>,
-        Option<NetworkSubTab>,
-        Option<AutomationSubTab>,
-        bool,
-    );
+    base
+}
 
-    let cases = [
-        MonitorMatrixCase(
-            "overview",
-            MonitorSubView::Overview,
-            ProcessViewMode::Flat,
-            None,
-            None,
-            None,
-            false,
-        ),
-        MonitorMatrixCase(
-            "procs-flat",
-            MonitorSubView::Processes,
-            ProcessViewMode::Flat,
-            None,
-            None,
-            None,
-            false,
-        ),
-        MonitorMatrixCase(
-            "procs-tree",
-            MonitorSubView::Processes,
-            ProcessViewMode::Tree,
-            None,
-            None,
-            None,
-            false,
-        ),
-        MonitorMatrixCase(
-            "procs-apps",
-            MonitorSubView::Processes,
-            ProcessViewMode::GroupedApps,
-            None,
-            None,
-            None,
-            false,
-        ),
-        MonitorMatrixCase(
-            "hw-power",
-            MonitorSubView::Hardware,
-            ProcessViewMode::Flat,
-            Some(HardwareSubTab::PowerThermals),
-            None,
-            None,
-            false,
-        ),
-        MonitorMatrixCase(
-            "hw-gpu",
-            MonitorSubView::Hardware,
-            ProcessViewMode::Flat,
-            Some(HardwareSubTab::GpuNpu),
-            None,
-            None,
-            false,
-        ),
-        MonitorMatrixCase(
-            "hw-storage",
-            MonitorSubView::Hardware,
-            ProcessViewMode::Flat,
-            Some(HardwareSubTab::StorageSmart),
-            None,
-            None,
-            false,
-        ),
-        MonitorMatrixCase(
-            "net-live",
-            MonitorSubView::Network,
-            ProcessViewMode::Flat,
-            None,
-            Some(NetworkSubTab::LiveTrafficPorts),
-            None,
-            false,
-        ),
-        MonitorMatrixCase(
-            "net-tm",
-            MonitorSubView::Network,
-            ProcessViewMode::Flat,
-            None,
-            Some(NetworkSubTab::TimeMachine),
-            None,
-            false,
-        ),
-        MonitorMatrixCase(
-            "net-sec",
-            MonitorSubView::Network,
-            ProcessViewMode::Flat,
-            None,
-            Some(NetworkSubTab::SecurityAnomalies),
-            None,
-            false,
-        ),
-        MonitorMatrixCase(
-            "net-diag",
-            MonitorSubView::Network,
-            ProcessViewMode::Flat,
-            None,
-            Some(NetworkSubTab::Diagnostics),
-            None,
-            false,
-        ),
-        MonitorMatrixCase(
-            "auto-trig-closed",
-            MonitorSubView::Automation,
-            ProcessViewMode::Flat,
-            None,
-            None,
-            Some(AutomationSubTab::TriggersProBalance),
-            false,
-        ),
-        MonitorMatrixCase(
-            "auto-trig-builder",
-            MonitorSubView::Automation,
-            ProcessViewMode::Flat,
-            None,
-            None,
-            Some(AutomationSubTab::TriggersProBalance),
-            true,
-        ),
-        MonitorMatrixCase(
-            "auto-locks",
-            MonitorSubView::Automation,
-            ProcessViewMode::Flat,
-            None,
-            None,
-            Some(AutomationSubTab::LocksSleep),
-            false,
-        ),
-        MonitorMatrixCase(
-            "auto-boot",
-            MonitorSubView::Automation,
-            ProcessViewMode::Flat,
-            None,
-            None,
-            Some(AutomationSubTab::BootProfiler),
-            false,
-        ),
-        MonitorMatrixCase(
-            "auto-exporters",
-            MonitorSubView::Automation,
-            ProcessViewMode::Flat,
-            None,
-            None,
-            Some(AutomationSubTab::Exporters),
-            false,
-        ),
-    ];
+fn run_monitor_audit_matrix(base: &broomie_gui::GuiState, cases: &[MonitorMatrixCase]) -> usize {
+    use broomie_core::Language;
+    use broomie_gui::state::{
+        GuiUiMode, MonitorInspectorOpenSections, MonitorSubView, NetworkSubTab, ProcessViewMode,
+    };
 
     let mut checked = 0usize;
     for (vp_name, viewport) in [
@@ -4615,7 +4582,7 @@ async fn monitor_comprehensive_anti_overlap_and_overflow_audit() {
                         net_tab,
                         auto_tab,
                         trig_open,
-                    ) in &cases
+                    ) in cases
                     {
                         if ui_mode == GuiUiMode::Standard
                             && (subview == MonitorSubView::Automation
@@ -4691,7 +4658,13 @@ async fn monitor_comprehensive_anti_overlap_and_overflow_audit() {
             }
         }
     }
-    // Also audit open popovers and dropdown menus across EN/VI at 960x620 and 1280x820.
+    checked
+}
+
+fn run_monitor_popover_audit(base: &broomie_gui::GuiState) -> usize {
+    use broomie_core::Language;
+    use broomie_gui::state::{AutomationSubTab, GuiUiMode, MonitorSubView};
+
     let popover_cases = [
         (
             "live-popover",
@@ -4724,6 +4697,7 @@ async fn monitor_comprehensive_anti_overlap_and_overflow_audit() {
             "trigger-draft-metric",
         ),
     ];
+    let mut checked = 0usize;
     for (vp_name, viewport) in [
         ("960x620", (960.0_f32, 620.0_f32)),
         ("1280x820", (1280.0_f32, 820.0_f32)),
@@ -4781,8 +4755,193 @@ async fn monitor_comprehensive_anti_overlap_and_overflow_audit() {
             }
         }
     }
-    assert!(
-        checked >= 170,
-        "expected full matrix >= 170 layouts, got {checked}"
-    );
+    checked
+}
+
+#[tokio::test]
+async fn monitor_comprehensive_overview_and_processes_audit() {
+    use broomie_gui::state::{MonitorSubView, ProcessViewMode};
+
+    let base = build_rich_monitor_audit_state().await;
+    let cases = [
+        MonitorMatrixCase(
+            "overview",
+            MonitorSubView::Overview,
+            ProcessViewMode::Flat,
+            None,
+            None,
+            None,
+            false,
+        ),
+        MonitorMatrixCase(
+            "procs-flat",
+            MonitorSubView::Processes,
+            ProcessViewMode::Flat,
+            None,
+            None,
+            None,
+            false,
+        ),
+        MonitorMatrixCase(
+            "procs-tree",
+            MonitorSubView::Processes,
+            ProcessViewMode::Tree,
+            None,
+            None,
+            None,
+            false,
+        ),
+        MonitorMatrixCase(
+            "procs-apps",
+            MonitorSubView::Processes,
+            ProcessViewMode::GroupedApps,
+            None,
+            None,
+            None,
+            false,
+        ),
+    ];
+    let checked = run_monitor_audit_matrix(&base, &cases);
+    assert_eq!(checked, 64);
+}
+
+#[tokio::test]
+async fn monitor_comprehensive_hardware_audit() {
+    use broomie_gui::state::{HardwareSubTab, MonitorSubView, ProcessViewMode};
+
+    let base = build_rich_monitor_audit_state().await;
+    let cases = [
+        MonitorMatrixCase(
+            "hw-power",
+            MonitorSubView::Hardware,
+            ProcessViewMode::Flat,
+            Some(HardwareSubTab::PowerThermals),
+            None,
+            None,
+            false,
+        ),
+        MonitorMatrixCase(
+            "hw-gpu",
+            MonitorSubView::Hardware,
+            ProcessViewMode::Flat,
+            Some(HardwareSubTab::GpuNpu),
+            None,
+            None,
+            false,
+        ),
+        MonitorMatrixCase(
+            "hw-storage",
+            MonitorSubView::Hardware,
+            ProcessViewMode::Flat,
+            Some(HardwareSubTab::StorageSmart),
+            None,
+            None,
+            false,
+        ),
+    ];
+    let checked = run_monitor_audit_matrix(&base, &cases);
+    assert_eq!(checked, 48);
+}
+
+#[tokio::test]
+async fn monitor_comprehensive_network_audit() {
+    use broomie_gui::state::{MonitorSubView, NetworkSubTab, ProcessViewMode};
+
+    let base = build_rich_monitor_audit_state().await;
+    let cases = [
+        MonitorMatrixCase(
+            "net-live",
+            MonitorSubView::Network,
+            ProcessViewMode::Flat,
+            None,
+            Some(NetworkSubTab::LiveTrafficPorts),
+            None,
+            false,
+        ),
+        MonitorMatrixCase(
+            "net-tm",
+            MonitorSubView::Network,
+            ProcessViewMode::Flat,
+            None,
+            Some(NetworkSubTab::TimeMachine),
+            None,
+            false,
+        ),
+        MonitorMatrixCase(
+            "net-sec",
+            MonitorSubView::Network,
+            ProcessViewMode::Flat,
+            None,
+            Some(NetworkSubTab::SecurityAnomalies),
+            None,
+            false,
+        ),
+        MonitorMatrixCase(
+            "net-diag",
+            MonitorSubView::Network,
+            ProcessViewMode::Flat,
+            None,
+            Some(NetworkSubTab::Diagnostics),
+            None,
+            false,
+        ),
+    ];
+    let checked = run_monitor_audit_matrix(&base, &cases);
+    assert_eq!(checked, 40);
+}
+
+#[tokio::test]
+async fn monitor_comprehensive_automation_and_popovers_audit() {
+    use broomie_gui::state::{AutomationSubTab, MonitorSubView, ProcessViewMode};
+
+    let base = build_rich_monitor_audit_state().await;
+    let cases = [
+        MonitorMatrixCase(
+            "auto-trig-closed",
+            MonitorSubView::Automation,
+            ProcessViewMode::Flat,
+            None,
+            None,
+            Some(AutomationSubTab::TriggersProBalance),
+            false,
+        ),
+        MonitorMatrixCase(
+            "auto-trig-builder",
+            MonitorSubView::Automation,
+            ProcessViewMode::Flat,
+            None,
+            None,
+            Some(AutomationSubTab::TriggersProBalance),
+            true,
+        ),
+        MonitorMatrixCase(
+            "auto-locks",
+            MonitorSubView::Automation,
+            ProcessViewMode::Flat,
+            None,
+            None,
+            Some(AutomationSubTab::LocksSleep),
+            false,
+        ),
+        MonitorMatrixCase(
+            "auto-boot",
+            MonitorSubView::Automation,
+            ProcessViewMode::Flat,
+            None,
+            None,
+            Some(AutomationSubTab::BootProfiler),
+            false,
+        ),
+        MonitorMatrixCase(
+            "auto-exporters",
+            MonitorSubView::Automation,
+            ProcessViewMode::Flat,
+            None,
+            None,
+            Some(AutomationSubTab::Exporters),
+            false,
+        ),
+    ];
+    let checked = run_monitor_audit_matrix(&base, &cases) + run_monitor_popover_audit(&base);
+    assert_eq!(checked, 60);
 }

@@ -1063,6 +1063,16 @@ fn phase3_monitor_surfaces_otlp_alert_sinks_wifi_energy_and_sys_spec() {
                 interface: Some("wlan0".to_string()),
                 state: Some("REACHABLE".to_string()),
             }],
+            interfaces: vec![broomie_core::monitor::NetworkInterfaceSummary {
+                name: "wlan0".to_string(),
+                ipv4: Some("192.168.1.42/24".to_string()),
+                ipv6: None,
+                gateway: Some("192.168.1.1".to_string()),
+                dns_servers: vec!["1.1.1.1".to_string()],
+                link_speed_mbps: Some(866),
+                is_up: true,
+                is_wifi: true,
+            }],
             sampled_at: Utc::now(),
         },
     )));
@@ -1160,4 +1170,222 @@ fn phase3_monitor_surfaces_otlp_alert_sinks_wifi_energy_and_sys_spec() {
     )));
     let proc_txt = draw_to_string(&mut state, 140, 36);
     assert!(proc_txt.contains("HTTPS") && proc_txt.contains("AS13335"));
+}
+
+#[test]
+fn v14_phase4_monitor_ports_blockers_pinning_timeline_and_boot_diff_parity() {
+    use broomie_core::events::AutomationEvent;
+    use broomie_core::monitor::{
+        AlertSeverity, BatteryHealth, BootPhaseKind, BootPhaseSpan, BootProfileReport,
+        BootServiceDelta, HardwareHealthSnapshot, ListeningPortEntry, MemoryComposition,
+        ResourceSnapshot, SleepBlockerEntry, SocketConnectionRow, SocketInspectionSnapshot,
+        TopProcessEntry,
+    };
+
+    let mock = MockCoreBackend::new();
+    let mut state = AppState::new(mock.profile(), mock.config(), mock.paths(), None);
+    state.config.ui_mode = broomie_core::UiMode::Power;
+    state.backend_read_only = false;
+    state.apply_action(Action::SelectTab(TabId::Monitor));
+
+    state.apply_event(CoreEvent::ResourceTick(Box::new(ResourceSnapshot {
+        captured_at: Utc::now(),
+        cpu_total_percent: 24.0,
+        cpu_per_core: vec![24.0],
+        load_avg: [1.2, 0.9, 0.7],
+        mem_total_bytes: 16_000_000_000,
+        mem_used_bytes: 5_500_000_000,
+        mem_available_bytes: 10_500_000_000,
+        swap_total_bytes: 2_000_000_000,
+        swap_used_bytes: 512_000_000,
+        net_rx_bytes_per_sec: 1024.0,
+        net_tx_bytes_per_sec: 512.0,
+        net_total_rx_bytes: 0,
+        net_total_tx_bytes: 0,
+        disks: Vec::new(),
+        top_processes: vec![TopProcessEntry {
+            pid: 4203,
+            name: "vite".to_string(),
+            cpu_percent: 12.0,
+            mem_bytes: 256 * 1024 * 1024,
+            ..Default::default()
+        }],
+        process_energy: Vec::new(),
+        cpu_temp_celsius: Some(58.0),
+        gpu_temp_celsius: None,
+        gpu_usage_percent: None,
+        memory_composition: Some(MemoryComposition {
+            active_bytes: 4_000_000_000,
+            wired_bytes: 1_000_000_000,
+            compressed_bytes: 500_000_000,
+            cached_reclaimable_bytes: 2_000_000_000,
+            free_bytes: 8_500_000_000,
+            swap_used_bytes: 512_000_000,
+            swap_total_bytes: 2_000_000_000,
+            page_ins_per_sec: Some(95.0),
+            page_outs_per_sec: Some(12.0),
+            swap_ins_per_sec: Some(3.0),
+            swap_outs_per_sec: Some(0.0),
+        }),
+        cpu_core_clusters: Vec::new(),
+        hardware_spec: None,
+    })));
+
+    // Hardware battery power/ETA + Sleep Blockers
+    state.hardware_health = Some(HardwareHealthSnapshot {
+        battery: Some(BatteryHealth {
+            present: true,
+            percent: Some(84.0),
+            charging: false,
+            cycle_count: Some(120),
+            max_capacity_percent: Some(92.0),
+            detail: "Discharging".to_string(),
+            power_watts: Some(-11.2),
+            time_remaining_mins: Some(255),
+            adapter_watts: None,
+            temp_celsius: Some(32.5),
+        }),
+        smart_disks: Vec::new(),
+        bluetooth_batteries: Vec::new(),
+    });
+
+    state.apply_action(Action::SelectMonitorSubView(MonitorSubView::Hardware));
+    state.apply_event(CoreEvent::SleepBlockersReady(vec![SleepBlockerEntry {
+        pid: Some(4201),
+        process_name: "backupd".to_string(),
+        assertion_type: "PreventUserIdleSystemSleep".to_string(),
+        reason: "Nightly backup".to_string(),
+        duration_secs: Some(600),
+    }]));
+    let hw_txt = draw_to_string(&mut state, 140, 38);
+    assert!(hw_txt.contains("backupd") && hw_txt.contains("-11.2W"));
+
+    // Processes pin & pinned filter
+    state.apply_action(Action::SelectMonitorSubView(MonitorSubView::Processes));
+    state.apply_action(map_key_event(
+        KeyEvent::new(KeyCode::Char('*'), KeyModifiers::NONE),
+        &state,
+    ));
+    assert!(!state.pinned_pids.is_empty());
+    let proc_txt = draw_to_string(&mut state, 140, 36);
+    assert!(proc_txt.contains('★'));
+
+    // Network [L] Listening Ports + [s] socket filter + [y] copy URL + [x] confirmed stop
+    state.apply_action(Action::SelectMonitorSubView(MonitorSubView::Network));
+    state.apply_event(CoreEvent::SocketInspectionReady(Box::new(
+        SocketInspectionSnapshot {
+            connections: vec![SocketConnectionRow {
+                pid: 4203,
+                process_name: "vite".to_string(),
+                protocol: "tcp".to_string(),
+                state: "LISTEN".to_string(),
+                local_addr: "127.0.0.1".to_string(),
+                local_port: 5173,
+                remote_addr: None,
+                remote_port: None,
+                service: Some("vite-hmr".to_string()),
+                country_code: None,
+                asn_org: None,
+            }],
+            listening_ports: vec![ListeningPortEntry {
+                port: 5173,
+                protocol: "tcp".to_string(),
+                bind_addr: "127.0.0.1".to_string(),
+                pid: 4203,
+                process_name: "vite".to_string(),
+                service: Some("vite-hmr".to_string()),
+                is_loopback: true,
+            }],
+        },
+    )));
+    let l_act = map_key_event(
+        KeyEvent::new(KeyCode::Char('L'), KeyModifiers::SHIFT),
+        &state,
+    );
+    assert_eq!(l_act, Action::ToggleMonitorNetworkPortsView);
+    state.apply_action(l_act);
+    assert!(state.monitor_network_ports_view);
+
+    let y_act = map_key_event(
+        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+        &state,
+    );
+    assert_eq!(y_act, Action::CopySelectedListeningPortUrl);
+    let y_eff = state.apply_action(y_act);
+    assert!(
+        y_eff
+            .iter()
+            .any(|e| matches!(e, TuiEffect::CopyClipboard(u) if u == "http://localhost:5173"))
+    );
+
+    let s_act = map_key_event(
+        KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+        &state,
+    );
+    assert_eq!(s_act, Action::CycleMonitorSocketStateFilter);
+    state.apply_action(s_act);
+    assert_eq!(state.monitor_socket_state_filter, 1);
+
+    let x_act = map_key_event(
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+        &state,
+    );
+    assert_eq!(x_act, Action::RequestQuitMonitorProcess { force: false });
+    state.apply_action(x_act);
+    assert!(matches!(
+        state.confirm_modal.as_ref().map(|m| &m.action),
+        Some(ConfirmAction::QuitMonitorProcess { pid: 4203, .. })
+    ));
+    state.apply_action(Action::Cancel);
+
+    let ports_txt = draw_to_string(&mut state, 140, 36);
+    assert!(ports_txt.contains("5173") && ports_txt.contains("vite"));
+
+    // Automation timeline + boot baseline diff + [X] CSV export
+    state.apply_action(Action::SelectMonitorSubView(MonitorSubView::Automation));
+    state.apply_event(CoreEvent::BootProfileReady(Box::new(BootProfileReport {
+        platform: "linux".to_string(),
+        total_boot_ms: 8_420,
+        firmware_ms: Some(2_100),
+        loader_ms: Some(620),
+        kernel_ms: Some(1_450),
+        userspace_ms: Some(4_250),
+        phases: Vec::new(),
+        slowest_services: vec![BootPhaseSpan {
+            name: "NetworkManager-wait-online.service".to_string(),
+            kind: BootPhaseKind::Service,
+            start_ms: 4_500,
+            duration_ms: 1_840,
+            is_critical_path: true,
+            detail: None,
+        }],
+        critical_chain: Vec::new(),
+        notes: Vec::new(),
+    })));
+    state.apply_event(CoreEvent::BootProfileDeltasReady(vec![BootServiceDelta {
+        name: "NetworkManager-wait-online.service".to_string(),
+        current_ms: 1_840,
+        previous_ms: 1_420,
+        delta_ms: 420,
+    }]));
+    state.apply_event(CoreEvent::AutomationEventRecorded(AutomationEvent {
+        timestamp: Utc::now(),
+        kind: "trigger".to_string(),
+        title: "High CPU Alert".to_string(),
+        detail: "CPU 95%".to_string(),
+        severity: AlertSeverity::Warning,
+    }));
+    let auto_txt = draw_to_string(&mut state, 140, 40);
+    assert!(auto_txt.contains("+420ms"));
+
+    let x_csv = map_key_event(
+        KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT),
+        &state,
+    );
+    assert_eq!(x_csv, Action::ExportBootProfileCsv);
+    let csv_eff = state.apply_action(x_csv);
+    assert!(csv_eff.iter().any(|e| matches!(
+        e,
+        TuiEffect::DispatchCore(CoreCommand::ExportBootProfileCsv { .. })
+    )));
 }

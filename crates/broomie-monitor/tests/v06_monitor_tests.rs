@@ -92,6 +92,7 @@ fn smart_care_context_guard_evaluates_deferrals_low_disk_and_all_clear() {
         cycle_count: Some(42),
         max_capacity_percent: Some(96.0),
         detail: "AC connected".to_string(),
+        ..Default::default()
     };
     let healthy_disks = vec![make_disk("/", 1_000_000_000_000, 450_000_000_000)];
     let all_clear =
@@ -108,6 +109,7 @@ fn smart_care_context_guard_evaluates_deferrals_low_disk_and_all_clear() {
         cycle_count: Some(42),
         max_capacity_percent: Some(96.0),
         detail: "Discharging".to_string(),
+        ..Default::default()
     };
     let bat_eval =
         evaluate_smart_care_context_pure(&policy, Some(&on_battery), &[], &healthy_disks, 12);

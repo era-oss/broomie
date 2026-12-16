@@ -3,11 +3,14 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use broomie_core::monitor::{
-    AlertSeverity, BandwidthCaptureMode, EnrichedRemoteEndpoint, NetworkAnomalyKind,
+    AlertSeverity, BandwidthCaptureMode, EnrichedRemoteEndpoint, ListeningPortEntry,
+    NetworkAnomalyKind, SocketConnectionRow,
 };
 use broomie_i18n::{tr, tr_fmt, tr_plural_fmt};
 use rune::{Align, El, Tx, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, Cell, ControlSize, Switch, Table, TableColumn, TableStyle};
+use rune_kit::{
+    Button, ButtonVariant, Cell, ControlSize, Switch, Table, TableColumn, TableStyle, TextInput,
+};
 
 use super::*;
 use crate::components::charts::BroomieBarChart;
@@ -16,7 +19,7 @@ use crate::components::inspector::{
     MetricTile, MetricTileSize, bento_card, callout_banner, empty_state, kv_row, neutral_badge,
     section_card, status_pill,
 };
-use crate::state::{FilePickTarget, NetworkSubTab};
+use crate::state::{FilePickTarget, NetworkSubTab, SocketStateFilter};
 
 pub(super) fn render_network_subview<S: GuiHost>(
     host: &S,
@@ -484,7 +487,7 @@ fn render_live_traffic_ports<S: GuiHost>(
         );
     }
 
-    section_card(
+    let procs_card = section_card(
         theme,
         "monitor-process-network",
         tr(lang, "monitor.net_procs_title"),
@@ -492,6 +495,604 @@ fn render_live_traffic_ports<S: GuiHost>(
         Some(theme.chart_palette[0]),
         None,
         vec![mode_badge, refresh_btn],
+        body,
+    );
+
+    col()
+        .key("monitor-live-traffic-ports-stack")
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0)
+        .child(render_network_interfaces_card(state, theme, lang, dispatch))
+        .child(procs_card)
+        .child(render_dev_listening_ports_card(
+            host, state, theme, lang, dispatch,
+        ))
+        .child(render_socket_connections_card(
+            host, state, theme, lang, dispatch,
+        ))
+}
+
+fn render_network_interfaces_card<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Mini)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::SampleNetworkContext);
+        })
+        .build(k)
+        .key("monitor-net-interfaces-refresh");
+
+    let interfaces = state
+        .network_context
+        .as_ref()
+        .map(|ctx| ctx.interfaces.as_slice())
+        .unwrap_or(&[]);
+
+    let body = if interfaces.is_empty() {
+        empty_state(
+            theme,
+            "monitor-net-interfaces-empty",
+            tr(lang, "network.interfaces_title"),
+            tr(lang, "network.interfaces_empty"),
+        )
+    } else {
+        let mut grid = el().w_full().min_w(0.0).auto_fit_columns(250.0).gap(10.0);
+        for (idx, iface) in interfaces.iter().take(8).enumerate() {
+            let status_color = if iface.is_up {
+                k.c.success
+            } else {
+                k.c.warning
+            };
+            let status_txt = if iface.is_up { "UP" } else { "DOWN" };
+            let mut card_col = col()
+                .key(format!("monitor-net-iface-{idx}"))
+                .w_full()
+                .min_w(0.0)
+                .padding(10.0)
+                .gap(6.0)
+                .radius(k.radius.sm)
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_weak)
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            text(&iface.name)
+                                .font(theme.ty_mono_num)
+                                .color(k.c.text_base)
+                                .truncate()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0),
+                        )
+                        .child(if iface.is_wifi {
+                            neutral_badge(theme, "Wi-Fi")
+                        } else {
+                            el().size(0.0, 0.0)
+                        })
+                        .child(status_pill(
+                            theme,
+                            status_txt,
+                            status_color.fg,
+                            status_color.bg,
+                            status_color.border,
+                        )),
+                );
+            if let Some(ip4) = &iface.ipv4 {
+                card_col = card_col.child(kv_row(theme, "IPv4", ip4, true));
+            }
+            if let Some(ip6) = &iface.ipv6 {
+                card_col = card_col.child(kv_row(theme, "IPv6", ip6, true));
+            }
+            if let Some(gw) = &iface.gateway {
+                card_col = card_col.child(kv_row(theme, tr(lang, "network.col_gateway"), gw, true));
+            }
+            if !iface.dns_servers.is_empty() {
+                card_col = card_col.child(kv_row(
+                    theme,
+                    tr(lang, "network.col_dns"),
+                    iface.dns_servers.join(", "),
+                    true,
+                ));
+            }
+            if let Some(mbps) = iface.link_speed_mbps {
+                card_col = card_col.child(kv_row(
+                    theme,
+                    tr(lang, "network.link_speed"),
+                    format!("{mbps} Mbps"),
+                    true,
+                ));
+            }
+            grid = grid.child(card_col);
+        }
+        grid
+    };
+
+    section_card(
+        theme,
+        "monitor-net-interfaces-card",
+        tr(lang, "network.interfaces_title"),
+        None,
+        Some(k.c.info.fg),
+        None,
+        vec![refresh_btn],
+        body,
+    )
+}
+
+fn listening_port_url(lp: &ListeningPortEntry) -> String {
+    let host = if lp.is_loopback
+        || lp.bind_addr == "0.0.0.0"
+        || lp.bind_addr == "::"
+        || lp.bind_addr == "*"
+    {
+        "localhost".to_string()
+    } else if lp.bind_addr.contains(':') && !lp.bind_addr.starts_with('[') {
+        format!("[{}]", lp.bind_addr)
+    } else {
+        lp.bind_addr.clone()
+    };
+    let scheme = if lp.port == 443 || lp.port == 8443 {
+        "https"
+    } else {
+        "http"
+    };
+    format!("{scheme}://{host}:{}", lp.port)
+}
+
+fn render_dev_listening_ports_card<S: GuiHost>(
+    host: &S,
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let q = state.dev_ports_filter.trim().to_ascii_lowercase();
+    let ports: Vec<ListeningPortEntry> = state
+        .socket_inspection
+        .as_ref()
+        .map(|s| {
+            s.listening_ports
+                .iter()
+                .filter(|lp| {
+                    q.is_empty()
+                        || lp.port.to_string().contains(&q)
+                        || lp.process_name.to_ascii_lowercase().contains(&q)
+                        || lp.bind_addr.to_ascii_lowercase().contains(&q)
+                        || lp
+                            .service
+                            .as_ref()
+                            .is_some_and(|svc| svc.to_ascii_lowercase().contains(&q))
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let search_input = el().w(220.0).shrink().min_w(140.0).child(
+        TextInput::new(&state.v13_edits.dev_ports_filter)
+            .placeholder(tr(lang, "network.ports_filter_hint"))
+            .label(tr(lang, "network.ports_filter_hint"))
+            .leading_icon(&glyphs::SEARCH)
+            .clear_button()
+            .width(None)
+            .on_edit(|s: &mut S| &mut s.gui_mut().v13_edits.dev_ports_filter)
+            .on_change(move |s: &mut S, tx: &mut Tx| {
+                let v = s.gui().v13_edits.dev_ports_filter.text.clone();
+                dispatch(s, tx, GuiAction::SetDevPortsFilter(v));
+            })
+            .build(k)
+            .key("monitor-dev-ports-filter-input"),
+    );
+
+    let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Mini)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::RefreshSocketInspection);
+        })
+        .build(k)
+        .key("monitor-dev-ports-refresh");
+
+    let mut body = col().w_full().min_w(0.0).gap(10.0).child(search_input);
+    if ports.is_empty() {
+        body = body.child(empty_state(
+            theme,
+            "monitor-dev-ports-empty",
+            tr(lang, "network.listening_ports_title"),
+            tr(lang, "network.listening_ports_empty"),
+        ));
+    } else {
+        let rows_rc = Rc::new(ports);
+        let len_r = Rc::clone(&rows_rc);
+        let id_r = Rc::clone(&rows_rc);
+        let cell_r = Rc::clone(&rows_rc);
+        let theme_cell = theme.clone();
+
+        let table = Table::new(
+            |s: &S| &s.gui().widgets.dev_ports_table,
+            |s: &mut S| &mut s.gui_mut().widgets.dev_ports_table,
+            move |_| len_r.len(),
+            move |_, i| {
+                id_r.get(i)
+                    .map(|lp| Cow::Owned(format!("{}:{}:{}", lp.pid, lp.protocol, lp.port)))
+                    .unwrap_or(Cow::Borrowed(""))
+            },
+        )
+        .column(
+            TableColumn::new("port", tr(lang, "network.col_port"))
+                .width(84.0)
+                .min(72.0),
+        )
+        .column(
+            TableColumn::new("service", tr(lang, "network.col_service"))
+                .width(92.0)
+                .min(76.0),
+        )
+        .column(
+            TableColumn::new("process", tr(lang, "monitor.col_process"))
+                .flex(1.2)
+                .min(100.0),
+        )
+        .column(
+            TableColumn::new("pid", tr(lang, "gui.monitor.col_pid"))
+                .width(56.0)
+                .min(50.0)
+                .align(Align::End),
+        )
+        .column(
+            TableColumn::new("bind", tr(lang, "network.col_bind"))
+                .width(100.0)
+                .min(84.0),
+        )
+        .column(
+            TableColumn::new("actions", tr(lang, "network.col_actions"))
+                .width(268.0)
+                .min(268.0),
+        )
+        .style(TableStyle {
+            row_height: 38.0,
+            ..TableStyle::from_kit(k)
+        })
+        .scroll_wide(true)
+        .scroll_bar(true)
+        .cell(move |s: &S, i, col_id| {
+            let gui = s.gui();
+            let lang = gui.active_lang();
+            let k_c = &theme_cell.kit;
+            let Some(lp) = cell_r.get(i) else {
+                return Cell::text("");
+            };
+            match col_id {
+                "port" => Cell::text(format!(":{}/{}", lp.port, lp.protocol)).mono(),
+                "service" => Cell::text(lp.service.as_deref().unwrap_or("—")).muted(),
+                "process" => Cell::el(
+                    text(&lp.process_name)
+                        .key(format!("dev-port-proc-{i}"))
+                        .font(k_c.ty.small_medium)
+                        .color(k_c.c.text_base)
+                        .truncate()
+                        .w_full(),
+                ),
+                "pid" => Cell::text(lp.pid.to_string()).muted().mono(),
+                "bind" => Cell::el(
+                    text(&lp.bind_addr)
+                        .font(theme_cell.ty_mono_num)
+                        .color(k_c.c.text_muted)
+                        .truncate()
+                        .w_full(),
+                ),
+                _ => {
+                    let url = listening_port_url(lp);
+                    let copy_toast = url.clone();
+                    let port_num = lp.port;
+                    let stop_pid = lp.pid;
+                    let stop_name = lp.process_name.clone();
+                    let protected_or_ro = gui.backend_read_only
+                        || gui
+                            .monitor_process_protected_reason(lp.pid, &lp.process_name)
+                            .is_some();
+                    Cell::el(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(4.0)
+                            .center_y()
+                            .child(
+                                Button::new(tr(lang, "network.copy_url"))
+                                    .variant(ButtonVariant::Outline)
+                                    .control_size(ControlSize::Mini)
+                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        dispatch(
+                                            s,
+                                            tx,
+                                            GuiAction::CopyText {
+                                                text: url.clone(),
+                                                toast_message: copy_toast.clone(),
+                                            },
+                                        );
+                                    })
+                                    .build(k_c)
+                                    .key(format!("dev-port-copy-{i}")),
+                            )
+                            .child(
+                                Button::new(format!(":{port_num}"))
+                                    .variant(ButtonVariant::Ghost)
+                                    .control_size(ControlSize::Mini)
+                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        dispatch(
+                                            s,
+                                            tx,
+                                            GuiAction::JumpToProcessPortFilter(port_num),
+                                        );
+                                    })
+                                    .build(k_c)
+                                    .key(format!("dev-port-jump-{i}")),
+                            )
+                            .child(
+                                Button::new(tr(lang, "network.safe_stop"))
+                                    .variant(ButtonVariant::Danger)
+                                    .control_size(ControlSize::Mini)
+                                    .disabled(protected_or_ro)
+                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        dispatch(
+                                            s,
+                                            tx,
+                                            GuiAction::RequestQuitMonitorProcess {
+                                                pid: stop_pid,
+                                                name: stop_name.clone(),
+                                                force: false,
+                                            },
+                                        );
+                                    })
+                                    .build(k_c)
+                                    .key(format!("dev-port-stop-{i}")),
+                            ),
+                    )
+                }
+            }
+        })
+        .build(host, k);
+
+        let table_h = (rows_rc.len() as f32 * 38.0 + 38.0).clamp(160.0, 360.0);
+        body = body.child(
+            el().w_full()
+                .min_w(0.0)
+                .h(table_h)
+                .radius(k.radius.sm)
+                .border(1.0, k.c.border_weak)
+                .child(table.h_full()),
+        );
+    }
+
+    section_card(
+        theme,
+        "monitor-dev-listening-ports-card",
+        tr(lang, "network.listening_ports_title"),
+        None,
+        Some(theme.chart_palette[1]),
+        None,
+        vec![refresh_btn],
+        body,
+    )
+}
+
+fn render_socket_connections_card<S: GuiHost>(
+    host: &S,
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let conns: Vec<SocketConnectionRow> = state
+        .socket_inspection
+        .as_ref()
+        .map(|s| {
+            s.connections
+                .iter()
+                .filter(|c| match state.socket_state_filter {
+                    SocketStateFilter::All => true,
+                    SocketStateFilter::Listen => c.state.eq_ignore_ascii_case("LISTEN"),
+                    SocketStateFilter::Established => c.state.eq_ignore_ascii_case("ESTABLISHED"),
+                })
+                .take(120)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let state_opts: Vec<FilterSegmentOption> = SocketStateFilter::ALL
+        .iter()
+        .map(|&f| FilterSegmentOption {
+            key: format!("monitor-sock-state-{}", f.key_slug()),
+            label: tr(lang, f.i18n_key()).to_string(),
+            count: None,
+            dot_color: None,
+            active: state.socket_state_filter == f,
+            action: GuiAction::SetSocketStateFilter(f),
+        })
+        .collect();
+    let state_track = filter_segment_track(
+        theme,
+        "monitor-sock-state-track",
+        tr(lang, "network.sockets_title"),
+        state_opts,
+        dispatch,
+    );
+
+    let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Mini)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::RefreshSocketInspection);
+        })
+        .build(k)
+        .key("monitor-sockets-refresh");
+
+    let mut body = col().w_full().min_w(0.0).gap(10.0).child(state_track);
+    if conns.is_empty() {
+        body = body.child(empty_state(
+            theme,
+            "monitor-sockets-empty",
+            tr(lang, "network.sockets_title"),
+            tr(lang, "network.sockets_empty"),
+        ));
+    } else {
+        let rows_rc = Rc::new(conns);
+        let len_r = Rc::clone(&rows_rc);
+        let id_r = Rc::clone(&rows_rc);
+        let cell_r = Rc::clone(&rows_rc);
+        let theme_cell = theme.clone();
+
+        let table = Table::new(
+            |s: &S| &s.gui().widgets.socket_connections_table,
+            |s: &mut S| &mut s.gui_mut().widgets.socket_connections_table,
+            move |_| len_r.len(),
+            move |_, i| {
+                id_r.get(i)
+                    .map(|c| Cow::Owned(c.pid.to_string()))
+                    .unwrap_or(Cow::Borrowed(""))
+            },
+        )
+        .column(
+            TableColumn::new("proto", tr(lang, "network.col_proto"))
+                .width(58.0)
+                .min(50.0),
+        )
+        .column(
+            TableColumn::new("state", tr(lang, "network.col_state"))
+                .width(102.0)
+                .min(86.0),
+        )
+        .column(
+            TableColumn::new("process", tr(lang, "monitor.col_process"))
+                .flex(1.2)
+                .min(100.0),
+        )
+        .column(
+            TableColumn::new("pid", tr(lang, "gui.monitor.col_pid"))
+                .width(56.0)
+                .min(50.0)
+                .align(Align::End),
+        )
+        .column(
+            TableColumn::new("local", tr(lang, "network.col_local"))
+                .flex(1.2)
+                .min(115.0),
+        )
+        .column(
+            TableColumn::new("remote", tr(lang, "network.col_remote"))
+                .flex(1.5)
+                .min(140.0),
+        )
+        .style(TableStyle {
+            row_height: 34.0,
+            ..TableStyle::from_kit(k)
+        })
+        .scroll_wide(true)
+        .scroll_bar(true)
+        .cell(move |_s: &S, i, col_id| {
+            let k_c = &theme_cell.kit;
+            let Some(c) = cell_r.get(i) else {
+                return Cell::text("");
+            };
+            match col_id {
+                "proto" => Cell::text(c.protocol.to_ascii_uppercase()).mono(),
+                "state" => {
+                    let fg = if c.state.eq_ignore_ascii_case("LISTEN") {
+                        k_c.c.info.fg
+                    } else if c.state.eq_ignore_ascii_case("ESTABLISHED") {
+                        k_c.c.success.fg
+                    } else {
+                        k_c.c.text_muted
+                    };
+                    Cell::text(&c.state).mono().color(fg)
+                }
+                "process" => Cell::el(
+                    text(&c.process_name)
+                        .font(k_c.ty.small_medium)
+                        .color(k_c.c.text_base)
+                        .truncate()
+                        .w_full(),
+                ),
+                "pid" => Cell::text(c.pid.to_string()).muted().mono(),
+                "local" => Cell::el(
+                    text(format!("{}:{}", c.local_addr, c.local_port))
+                        .font(theme_cell.ty_mono_num)
+                        .color(k_c.c.text_muted)
+                        .truncate()
+                        .w_full(),
+                ),
+                _ => {
+                    let remote_base = match (&c.remote_addr, c.remote_port) {
+                        (Some(addr), Some(port)) => format!("{addr}:{port}"),
+                        (Some(addr), None) => addr.clone(),
+                        _ => "—".to_string(),
+                    };
+                    let mut tags: Vec<&str> = Vec::new();
+                    if let Some(svc) = c.service.as_deref() {
+                        tags.push(svc);
+                    }
+                    if let Some(cc) = c.country_code.as_deref() {
+                        tags.push(cc);
+                    }
+                    if let Some(asn) = c.asn_org.as_deref() {
+                        tags.push(asn);
+                    }
+                    let remote_label = if tags.is_empty() {
+                        remote_base
+                    } else {
+                        format!("{remote_base} [{}]", tags.join(" · "))
+                    };
+                    Cell::el(
+                        text(remote_label)
+                            .key(format!("sock-remote-{i}"))
+                            .font(theme_cell.ty_mono_num)
+                            .color(k_c.c.text_muted)
+                            .truncate()
+                            .w_full(),
+                    )
+                }
+            }
+        })
+        .on_select(move |s: &mut S, row_id: &str, tx: &mut Tx| {
+            if let Ok(pid) = row_id.parse::<u32>() {
+                dispatch(s, tx, GuiAction::SelectMonitorProcess(Some(pid)));
+            }
+        })
+        .build(host, k);
+
+        let table_h = (rows_rc.len() as f32 * 34.0 + 38.0).clamp(160.0, 360.0);
+        body = body.child(
+            el().w_full()
+                .min_w(0.0)
+                .h(table_h)
+                .radius(k.radius.sm)
+                .border(1.0, k.c.border_weak)
+                .child(table.h_full()),
+        );
+    }
+
+    section_card(
+        theme,
+        "monitor-sockets-card",
+        tr(lang, "network.sockets_title"),
+        None,
+        Some(theme.chart_palette[2]),
+        None,
+        vec![refresh_btn],
         body,
     )
 }

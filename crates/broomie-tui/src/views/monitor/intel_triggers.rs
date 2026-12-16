@@ -659,6 +659,21 @@ pub(super) fn render_automation_view(frame: &mut Frame<'_>, area: Rect, state: &
                 )));
             }
         }
+        if !state.automation_timeline.is_empty() {
+            lines.push(Line::from(Span::styled(
+                tr(lang, "automation.timeline_title"),
+                palette.title_style(),
+            )));
+            for ev in state.automation_timeline.iter().rev().take(3) {
+                lines.push(Line::from(format!(
+                    "  {} [{}] {} — {}",
+                    ev.timestamp.format("%H:%M:%S"),
+                    ev.kind,
+                    ev.title,
+                    ev.detail
+                )));
+            }
+        }
         frame.render_widget(
             Paragraph::new(lines)
                 .wrap(Wrap { trim: false })

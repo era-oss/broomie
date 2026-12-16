@@ -64,7 +64,15 @@ fn render_process_cell(
     match col_id {
         "pid" => Cell::text(p.pid.to_string()).muted().mono(),
         "name" => {
+            let pinned = gui.is_process_pinned(p.pid, &p.name);
             let mut label_row = row().w_full().min_w(0.0).gap(4.0).center_y();
+            if pinned {
+                label_row = label_row.child(
+                    text("★")
+                        .font(theme.kit.ty.small_medium)
+                        .color(theme.kit.c.warning.fg),
+                );
+            }
             let mut title = text(&p.name)
                 .font(if selected {
                     theme.kit.ty.small_medium
@@ -463,6 +471,7 @@ pub(super) fn render_processes_mode_bar<S: GuiHost>(
         .collect();
 
     let active_filter_count = usize::from(state.process_quick_filter != ProcessQuickFilter::All)
+        + usize::from(state.process_pinned_only)
         + usize::from(
             effective_mode == ProcessViewMode::GroupedApps && state.monitor_show_bg_services,
         );
@@ -477,6 +486,15 @@ pub(super) fn render_processes_mode_bar<S: GuiHost>(
             filter_popover_chip_grid(theme, "monitor-quick-filter-control", quick_opts, dispatch),
         ))
         .child(
+            Checkbox::new(state.process_pinned_only)
+                .label(tr(lang, "monitor.filter.pinned"))
+                .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleProcessPinnedOnly);
+                })
+                .build(k)
+                .key("monitor-filter-pinned-checkbox"),
+        )
+        .child(
             Checkbox::new(state.monitor_show_bg_services)
                 .label(tr(lang, "app_group.toggle_bg_services"))
                 .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
@@ -488,7 +506,7 @@ pub(super) fn render_processes_mode_bar<S: GuiHost>(
         .child(filter_popover_footer(
             theme,
             lang,
-            state.process_quick_filter != ProcessQuickFilter::All,
+            state.process_quick_filter != ProcessQuickFilter::All || state.process_pinned_only,
             GuiAction::SetProcessQuickFilter(ProcessQuickFilter::All),
             dispatch,
         ));
@@ -572,6 +590,15 @@ pub(super) fn render_processes_mode_bar<S: GuiHost>(
             value: tr(lang, "app_group.toggle_bg_services").to_string(),
             dot_color: None,
             remove_action: GuiAction::ToggleMonitorShowBgServices,
+        });
+    }
+    if state.process_pinned_only {
+        chips.push(ActiveFilterChip {
+            key: "monitor-chip-pinned".to_string(),
+            facet: tr(lang, "gui.filter.button").to_string(),
+            value: tr(lang, "monitor.filter.pinned").to_string(),
+            dot_color: Some(k.c.warning.fg),
+            remove_action: GuiAction::ToggleProcessPinnedOnly,
         });
     }
     let chips_bar = active_filter_chips_bar(

@@ -1367,6 +1367,7 @@ async fn refresh_monitor_populates_hardware_health_and_network_and_smart_failure
             cycle_count: Some(500),
             max_capacity_percent: Some(68.0),
             detail: "50% (discharging), health 68.0%, 500 cycles".to_string(),
+            ..Default::default()
         }),
         smart_disks: vec![DiskSmartHealth {
             device: "/dev/nvme0n1".to_string(),

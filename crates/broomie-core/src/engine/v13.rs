@@ -22,14 +22,14 @@ use broomie_cleaners::{
 #[cfg(feature = "mutating-engine")]
 use broomie_helper::{HelperClient, LockAccessMode, MAX_LOCK_TARGET_PATHS};
 use broomie_monitor::{
-    DiskForecastReport, HardwareHealthSnapshot, MmdbReader, NetworkAnomalyAlert,
+    AlertSeverity, DiskForecastReport, HardwareHealthSnapshot, MmdbReader, NetworkAnomalyAlert,
     NetworkTimelineReport, PcapCaptureConfig, PoolHealthReport, ProBalancePassReport,
     ResourceSnapshot, ServicePortCatalog, SmartPredictiveReport, TriggerActionKind,
     TriggerAlertEvent, TriggerEvaluationContext, TriggerMetric, aggregate_processes_by_app,
     build_flow_rollup_records_from_snapshot, build_network_timeline_summary,
     detect_silent_focus_mode, discover_local_mmdb_paths, execute_validated_trigger_hook,
     export_bandwidth_snapshot_to_pcap, inspect_pcap_file, is_local_or_private_ip,
-    run_probalance_pass, sample_hardware_health, sample_lan_neighbors,
+    run_probalance_pass, sample_hardware_health, sample_lan_neighbors, sample_network_interfaces,
     sample_process_network_connections_with_processes, sample_smart_predictive_reports,
     sample_wifi_observations, validate_trigger_hook_target,
 };
@@ -50,7 +50,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::BroomieConfig;
 use crate::error::BroomieError;
-use crate::events::{CoreEvent, DatasetPackKind, DatasetStatusEntry};
+use crate::events::{AutomationEvent, CoreEvent, DatasetPackKind, DatasetStatusEntry};
 use crate::explainer::{ExplainerKind, explain_entity_with_cancel};
 use crate::sleep_mode::{list_app_sleep_states, sleep_app, wake_app};
 use crate::update::{Sha256Hasher, validate_https_url};
@@ -957,7 +957,20 @@ impl RealCoreBackend {
             }
         }
 
+        let timeline_events: Vec<AutomationEvent> = combined
+            .iter()
+            .map(|alert| AutomationEvent {
+                timestamp: alert.triggered_at,
+                kind: "trigger".to_string(),
+                title: alert.rule_name.clone(),
+                detail: alert.detail.clone(),
+                severity: AlertSeverity::Warning,
+            })
+            .collect();
         Self::emit(&events, CoreEvent::TriggersEvaluated(combined)).await;
+        for ev in timeline_events {
+            Self::emit(&events, CoreEvent::AutomationEventRecorded(ev)).await;
+        }
         Ok(())
     }
 
@@ -987,7 +1000,17 @@ impl RealCoreBackend {
         })
         .await
         .map_err(|e| BroomieError::Other(format!("sleep app join error: {e}")))??;
+        let timeline_event = (!dry_run).then(|| AutomationEvent {
+            timestamp: Utc::now(),
+            kind: "app_sleep".to_string(),
+            title: record.display_name.clone(),
+            detail: format!("App Sleep: {}", record.state),
+            severity: AlertSeverity::Info,
+        });
         Self::emit(&events, CoreEvent::AppSleepUpdated(Box::new(record))).await;
+        if let Some(ev) = timeline_event {
+            Self::emit(&events, CoreEvent::AutomationEventRecorded(ev)).await;
+        }
         Ok(())
     }
 
@@ -1005,7 +1028,17 @@ impl RealCoreBackend {
         })
         .await
         .map_err(|e| BroomieError::Other(format!("wake app join error: {e}")))??;
+        let timeline_event = (!dry_run).then(|| AutomationEvent {
+            timestamp: Utc::now(),
+            kind: "app_sleep".to_string(),
+            title: record.display_name.clone(),
+            detail: format!("App Wake: {}", record.state),
+            severity: AlertSeverity::Info,
+        });
         Self::emit(&events, CoreEvent::AppSleepUpdated(Box::new(record))).await;
+        if let Some(ev) = timeline_event {
+            Self::emit(&events, CoreEvent::AutomationEventRecorded(ev)).await;
+        }
         Ok(())
     }
 
@@ -1060,7 +1093,22 @@ impl RealCoreBackend {
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
         let report = self.run_v13_probalance_pass(dry_run).await?;
+        let timeline_events: Vec<AutomationEvent> = report
+            .outcomes
+            .iter()
+            .filter(|o| o.applied)
+            .map(|o| AutomationEvent {
+                timestamp: report.evaluated_at,
+                kind: "probalance".to_string(),
+                title: format!("{} (PID {})", o.process_name, o.pid),
+                detail: o.note.clone(),
+                severity: AlertSeverity::Info,
+            })
+            .collect();
         Self::emit(&events, CoreEvent::ProBalancePassReady(Box::new(report))).await;
+        for ev in timeline_events {
+            Self::emit(&events, CoreEvent::AutomationEventRecorded(ev)).await;
+        }
         Ok(())
     }
 
@@ -1223,9 +1271,11 @@ impl RealCoreBackend {
                 let ctx = if probe_wifi_and_lan {
                     alerts.extend(guard.evaluate_wifi_observations(&wifi, silent_mode, now));
                     alerts.extend(guard.evaluate_lan_neighbors(&lan, silent_mode, now));
+                    let interfaces = sample_network_interfaces(&wifi);
                     Some(crate::events::NetworkContextSnapshot {
                         wifi,
                         lan_neighbors: lan,
+                        interfaces,
                         sampled_at: now,
                     })
                 } else {
@@ -1274,10 +1324,23 @@ impl RealCoreBackend {
                 combined.push(alert);
             }
         }
+        let timeline_events: Vec<AutomationEvent> = combined
+            .iter()
+            .map(|alert| AutomationEvent {
+                timestamp: alert.detected_at,
+                kind: "anomaly".to_string(),
+                title: alert.title.clone(),
+                detail: alert.detail.clone(),
+                severity: alert.severity,
+            })
+            .collect();
         if let Some(ctx) = ctx {
             Self::emit(&events, CoreEvent::NetworkContextReady(Box::new(ctx))).await;
         }
         Self::emit(&events, CoreEvent::NetworkAnomaliesReady(combined)).await;
+        for ev in timeline_events {
+            Self::emit(&events, CoreEvent::AutomationEventRecorded(ev)).await;
+        }
         Ok(())
     }
 
@@ -1285,10 +1348,16 @@ impl RealCoreBackend {
         &self,
         events: mpsc::Sender<CoreEvent>,
     ) -> Result<(), BroomieError> {
-        let ctx = tokio::task::spawn_blocking(|| crate::events::NetworkContextSnapshot {
-            wifi: sample_wifi_observations(),
-            lan_neighbors: sample_lan_neighbors(),
-            sampled_at: Utc::now(),
+        let ctx = tokio::task::spawn_blocking(|| {
+            let wifi = sample_wifi_observations();
+            let lan_neighbors = sample_lan_neighbors();
+            let interfaces = sample_network_interfaces(&wifi);
+            crate::events::NetworkContextSnapshot {
+                wifi,
+                lan_neighbors,
+                interfaces,
+                sampled_at: Utc::now(),
+            }
         })
         .await
         .map_err(|e| BroomieError::Other(format!("network context sample join error: {e}")))?;

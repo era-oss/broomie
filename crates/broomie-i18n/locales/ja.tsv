@@ -6883,3 +6883,41 @@ otlp.subtitle	OpenTelemetry Collector への任意 HTTPS メトリクス送信�
 smart_story.bench_skipped	読み込みベンチマークをスキップ
 smart_story.read_speed	読み込みスループット
 smart_story.run_bench_btn	安全読み込みベンチを実行
+automation.open_causal_forensics	因果フォレンジック
+automation.timeline_empty	最近のトリガー・ProBalance 制御・異常・スリープイベントはありません。
+automation.timeline_title	自動化・アラートタイムライン
+monitor.bat_adapter_watts	充電アダプター
+monitor.bat_power_rate	消費/充電電力
+monitor.bat_temp	バッテリー温度
+monitor.bat_time_remaining	残り時間
+monitor.filter.pinned	ピン留め ★
+monitor.paging_rates	VM ページング (In/Out · Swap)
+monitor.pin_btn	ピン留め ★
+monitor.sleep_blockers.empty	アクティブなスリープ阻害要因はありません。
+monitor.sleep_blockers.title	スリープ阻害 & Wake アサーション
+monitor.unpin_btn	ピン解除
+network.col_actions	操作
+network.col_bind	バインド
+network.col_dns	DNS
+network.col_gateway	ゲートウェイ
+network.col_local	ローカル
+network.col_port	ポート
+network.col_proto	Proto
+network.col_remote	リモート
+network.col_service	サービス
+network.col_state	状態
+network.copy_url	URL コピー
+network.interfaces_empty	有効なネットワークインターフェースが見つかりません。
+network.interfaces_title	ネットワークインターフェース
+network.link_speed	リンク速度
+network.listening_ports_empty	条件に一致する待機ポートはありません。
+network.listening_ports_title	開発リッスンポート
+network.ports_filter_hint	ポート・プロセス・サービスで絞り込み...
+network.safe_stop	安全停止
+network.sock_state.all	すべて
+network.sock_state.established	確立済み
+network.sock_state.listen	待機中
+network.sockets_empty	一致するソケット接続はありません。
+network.sockets_title	アクティブなソケット接続
+telemetry.boot.csv_exported	起動プロファイル CSV ({size}) を {path} へ出力しました
+telemetry.boot.export_csv	CSV エクスポート

@@ -42,7 +42,7 @@ use super::tools::{
 };
 use super::{
     GuiListKind, GuiSection, GuiUiMode, MonitorChartKind, MonitorSubView, RmaExportFormat,
-    SettingsTab, TaskSlot,
+    SettingsTab, SocketStateFilter, TaskSlot,
 };
 use broomie_core::monitor::MonitorExportFormat;
 
@@ -1137,6 +1137,19 @@ pub enum GuiAction {
     PushOtlpMetricsNow,
     TestAlertSinksNow,
     SampleNetworkContext,
+
+    // Monitor Phase 4 (Dev Ports, Sleep Blockers, Pinned PIDs, Socket Inspector, Boot CSV)
+    TogglePinMonitorProcess {
+        pid: u32,
+        name: String,
+    },
+    ToggleProcessPinnedOnly,
+    RefreshSleepBlockers,
+    RefreshSocketInspection,
+    SetSocketStateFilter(SocketStateFilter),
+    SetDevPortsFilter(String),
+    JumpToProcessPortFilter(u16),
+    ExportBootProfileCsv,
 }
 
 /// View surface supported by SVG & PNG snapshot export.

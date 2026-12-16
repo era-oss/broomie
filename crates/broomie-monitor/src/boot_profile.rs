@@ -995,6 +995,100 @@ pub fn parse_windows_boot_events_xml(raw: &str) -> BootProfileReport {
     }
 }
 
+/// Per-service boot-time delta against the previous recorded boot profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootServiceDelta {
+    /// Service / unit or phase name.
+    pub name: String,
+    /// Duration in the current boot sample (ms).
+    pub current_ms: u64,
+    /// Duration in the baseline / previous boot sample (ms).
+    pub previous_ms: u64,
+    /// Signed change (`current_ms - previous_ms`). Positive means slower.
+    pub delta_ms: i64,
+}
+
+/// Computes per-service duration deltas comparing `current` against a `previous` boot profile.
+#[must_use]
+pub fn compute_boot_service_deltas(
+    current: &BootProfileReport,
+    previous: &BootProfileReport,
+) -> Vec<BootServiceDelta> {
+    let mut prev_map: std::collections::HashMap<&str, u64> = std::collections::HashMap::new();
+    for s in &previous.slowest_services {
+        prev_map.entry(s.name.as_str()).or_insert(s.duration_ms);
+    }
+    for p in &previous.phases {
+        prev_map.entry(p.name.as_str()).or_insert(p.duration_ms);
+    }
+
+    let mut deltas = Vec::new();
+    for svc in &current.slowest_services {
+        if let Some(&prev_ms) = prev_map.get(svc.name.as_str()) {
+            let delta_ms = (svc.duration_ms as i64).saturating_sub(prev_ms as i64);
+            deltas.push(BootServiceDelta {
+                name: svc.name.clone(),
+                current_ms: svc.duration_ms,
+                previous_ms: prev_ms,
+                delta_ms,
+            });
+        }
+    }
+    deltas
+}
+
+fn csv_escape(field: &str) -> String {
+    if field.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_string()
+    }
+}
+
+/// Formats a [`BootProfileReport`] and optional baseline [`BootServiceDelta`] slice into CSV.
+#[must_use]
+pub fn format_boot_profile_csv(report: &BootProfileReport, deltas: &[BootServiceDelta]) -> String {
+    let mut out = String::from(
+        "section,name,kind,start_ms,duration_ms,previous_ms,delta_ms,critical_path,detail\n",
+    );
+    let delta_map: std::collections::HashMap<&str, &BootServiceDelta> =
+        deltas.iter().map(|d| (d.name.as_str(), d)).collect();
+
+    for span in &report.phases {
+        let delta = delta_map.get(span.name.as_str());
+        let prev = delta.map(|d| d.previous_ms.to_string()).unwrap_or_default();
+        let dms = delta.map(|d| d.delta_ms.to_string()).unwrap_or_default();
+        out.push_str(&format!(
+            "phase,{},{:?},{},{},{},{},{},{}\n",
+            csv_escape(&span.name),
+            span.kind,
+            span.start_ms,
+            span.duration_ms,
+            prev,
+            dms,
+            span.is_critical_path,
+            csv_escape(span.detail.as_deref().unwrap_or("")),
+        ));
+    }
+    for svc in &report.slowest_services {
+        let delta = delta_map.get(svc.name.as_str());
+        let prev = delta.map(|d| d.previous_ms.to_string()).unwrap_or_default();
+        let dms = delta.map(|d| d.delta_ms.to_string()).unwrap_or_default();
+        out.push_str(&format!(
+            "service,{},{:?},{},{},{},{},{},{}\n",
+            csv_escape(&svc.name),
+            svc.kind,
+            svc.start_ms,
+            svc.duration_ms,
+            prev,
+            dms,
+            svc.is_critical_path,
+            csv_escape(svc.detail.as_deref().unwrap_or("")),
+        ));
+    }
+    out
+}
+
 /// Captures a bounded cross-platform boot-time Gantt profile for the current host.
 pub fn profile_boot_time() -> BootProfileReport {
     #[cfg(target_os = "linux")]
@@ -1320,5 +1414,64 @@ mod tests {
                 .iter()
                 .any(|p| p.name == "explorer-init" && p.duration_ms == 1750)
         );
+    }
+
+    #[test]
+    fn phase4_boot_delta_and_csv_export() {
+        let prev = BootProfileReport {
+            platform: "linux".into(),
+            total_boot_ms: 12_000,
+            firmware_ms: None,
+            loader_ms: None,
+            kernel_ms: None,
+            userspace_ms: None,
+            phases: vec![],
+            slowest_services: vec![BootPhaseSpan {
+                name: "NetworkManager-wait-online.service".into(),
+                kind: BootPhaseKind::Service,
+                start_ms: 0,
+                duration_ms: 3_000,
+                is_critical_path: true,
+                detail: None,
+            }],
+            critical_chain: vec![],
+            notes: vec![],
+        };
+        let cur = BootProfileReport {
+            platform: "linux".into(),
+            total_boot_ms: 13_400,
+            firmware_ms: None,
+            loader_ms: None,
+            kernel_ms: None,
+            userspace_ms: None,
+            phases: vec![BootPhaseSpan {
+                name: "kernel".into(),
+                kind: BootPhaseKind::Kernel,
+                start_ms: 0,
+                duration_ms: 2_100,
+                is_critical_path: true,
+                detail: Some("note, \"quoted\"".into()),
+            }],
+            slowest_services: vec![BootPhaseSpan {
+                name: "NetworkManager-wait-online.service".into(),
+                kind: BootPhaseKind::Service,
+                start_ms: 2_100,
+                duration_ms: 4_250,
+                is_critical_path: true,
+                detail: None,
+            }],
+            critical_chain: vec![],
+            notes: vec![],
+        };
+        let deltas = compute_boot_service_deltas(&cur, &prev);
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0].delta_ms, 1_250);
+
+        let csv = format_boot_profile_csv(&cur, &deltas);
+        assert!(csv.starts_with("section,name,kind,start_ms,duration_ms,previous_ms,delta_ms,"));
+        assert!(csv.contains(
+            "service,NetworkManager-wait-online.service,Service,2100,4250,3000,1250,true,"
+        ));
+        assert!(csv.contains("\"note, \"\"quoted\"\"\""));
     }
 }

@@ -230,6 +230,9 @@ impl CoreCommand {
             | Self::SampleNetworkTimeline { .. }
             | Self::SampleNetworkAnomalies
             | Self::SampleNetworkContext
+            | Self::SampleSleepBlockers
+            | Self::SampleSocketInspection
+            | Self::SampleBootProfileDeltas
             | Self::InspectNetworkPcap { .. } => CommandPolicy::read_only(CommandDomain::Monitor),
             Self::ScanAgents
             | Self::ScanAgentStorage
@@ -303,9 +306,9 @@ impl CoreCommand {
                 CommandPolicy::read_only(CommandDomain::System)
             }
             Self::InspectProcessDetail { .. } => CommandPolicy::read_only(CommandDomain::Monitor),
-            Self::QuitProcess { .. } | Self::ExportMonitorSnapshot { .. } => {
-                CommandPolicy::mutating(CommandDomain::Monitor)
-            }
+            Self::QuitProcess { .. }
+            | Self::ExportMonitorSnapshot { .. }
+            | Self::ExportBootProfileCsv { .. } => CommandPolicy::mutating(CommandDomain::Monitor),
             Self::SyncCommunityRulePack { .. }
             | Self::RunCiClean(_)
             | Self::SignPolicyEnvelope(_)
@@ -1421,6 +1424,22 @@ impl CoreCommand {
             Self::SampleNetworkContext => (
                 "broomie_monitor::network_anomalies",
                 "Monitor -> SampleNetworkContext",
+            ),
+            Self::SampleSleepBlockers => (
+                "broomie_monitor::hardware",
+                "Monitor -> SampleSleepBlockers",
+            ),
+            Self::SampleSocketInspection => (
+                "broomie_monitor::network",
+                "Monitor -> SampleSocketInspection",
+            ),
+            Self::SampleBootProfileDeltas => (
+                "broomie_monitor::boot_profile",
+                "Monitor -> SampleBootProfileDeltas",
+            ),
+            Self::ExportBootProfileCsv { .. } => (
+                "broomie_monitor::boot_profile",
+                "Monitor -> ExportBootProfileCsv",
             ),
         }
     }

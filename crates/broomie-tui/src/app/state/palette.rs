@@ -669,6 +669,24 @@ fn localized_palette_commands(lang: Language) -> Vec<PaletteCommand> {
             action: Action::TestAlertSinksNow,
         },
         PaletteCommand {
+            id: "monitor.toggle_pin_proc",
+            label: tr(lang, "monitor.pin_btn"),
+            hint: "*",
+            action: Action::TogglePinSelectedMonitorProcess,
+        },
+        PaletteCommand {
+            id: "monitor.toggle_listening_ports",
+            label: tr(lang, "network.listening_ports_title"),
+            hint: "L",
+            action: Action::ToggleMonitorNetworkPortsView,
+        },
+        PaletteCommand {
+            id: "monitor.export_boot_csv",
+            label: tr(lang, "telemetry.boot.export_csv"),
+            hint: "X",
+            action: Action::ExportBootProfileCsv,
+        },
+        PaletteCommand {
             id: "monitor.preset.dev_heavy",
             label: tr(lang, "monitor.preset.dev_heavy"),
             hint: "Alt+2",

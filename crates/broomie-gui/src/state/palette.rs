@@ -503,6 +503,44 @@ impl HardwareSubTab {
     }
 }
 
+/// Socket connection state filter inside Monitor -> Network -> Live Traffic & Ports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SocketStateFilter {
+    #[default]
+    All,
+    Listen,
+    Established,
+}
+
+impl SocketStateFilter {
+    pub const ALL: [Self; 3] = [Self::All, Self::Listen, Self::Established];
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::All => Self::Listen,
+            Self::Listen => Self::Established,
+            Self::Established => Self::All,
+        }
+    }
+
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::All => "network.sock_state.all",
+            Self::Listen => "network.sock_state.listen",
+            Self::Established => "network.sock_state.established",
+        }
+    }
+
+    pub const fn key_slug(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Listen => "listen",
+            Self::Established => "established",
+        }
+    }
+}
+
 /// Internal segmented sub-tabs inside Monitor -> Network.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NetworkSubTab {
@@ -816,6 +854,7 @@ impl Default for TriggerRuleDraft {
 #[derive(Debug, Clone, Default)]
 pub struct V13TextEdits {
     pub monitor_port_filter: rune::TextEdit,
+    pub dev_ports_filter: rune::TextEdit,
     pub file_lock_path: rune::TextEdit,
     pub trigger_name: rune::TextEdit,
     pub trigger_threshold: rune::TextEdit,

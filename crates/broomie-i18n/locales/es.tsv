@@ -6884,3 +6884,41 @@ otlp.subtitle	Envío HTTPS opcional de métricas a tu colector OpenTelemetry.
 smart_story.bench_skipped	Prueba de lectura omitida
 smart_story.read_speed	Velocidad de lectura
 smart_story.run_bench_btn	Ejecutar prueba de lectura segura
+automation.open_causal_forensics	Forense causal
+automation.timeline_empty	Sin disparadores, acciones ProBalance, anomalías ni suspensiones recientes.
+automation.timeline_title	Cronología de automatización y alertas
+monitor.bat_adapter_watts	Adaptador de carga
+monitor.bat_power_rate	Consumo energético
+monitor.bat_temp	Temp. de batería
+monitor.bat_time_remaining	Tiempo restante
+monitor.filter.pinned	Fijados ★
+monitor.paging_rates	Paginación VM (Ent/Sal · Swap)
+monitor.pin_btn	Fijar ★
+monitor.sleep_blockers.empty	No se detectaron bloqueadores de suspensión activos.
+monitor.sleep_blockers.title	Bloqueadores de suspensión
+monitor.unpin_btn	Desfijar
+network.col_actions	Acciones
+network.col_bind	Enlace
+network.col_dns	DNS
+network.col_gateway	Puerta de enlace
+network.col_local	Local
+network.col_port	Puerto
+network.col_proto	Proto
+network.col_remote	Remoto
+network.col_service	Servicio
+network.col_state	Estado
+network.copy_url	Copiar URL
+network.interfaces_empty	No se detectaron interfaces de red activas.
+network.interfaces_title	Interfaces de red
+network.link_speed	Velocidad de enlace
+network.listening_ports_empty	No hay puertos en escucha que coincidan con el filtro.
+network.listening_ports_title	Puertos de desarrollo abiertos
+network.ports_filter_hint	Filtrar por puerto, proceso o servicio...
+network.safe_stop	Detención segura
+network.sock_state.all	Todos
+network.sock_state.established	Establecidos
+network.sock_state.listen	Escuchando
+network.sockets_empty	No hay conexiones socket coincidentes.
+network.sockets_title	Conexiones Socket activas
+telemetry.boot.csv_exported	CSV de arranque exportado ({size}) en {path}
+telemetry.boot.export_csv	Exportar CSV

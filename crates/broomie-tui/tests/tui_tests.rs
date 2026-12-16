@@ -3442,6 +3442,7 @@ async fn m2_monitor_hardware_network_and_tools_orphans_outdated_wiring() {
             cycle_count: Some(120),
             max_capacity_percent: Some(92.0),
             detail: "85% (92% cap, 120 cyc)".to_string(),
+            ..Default::default()
         }),
         smart_disks: vec![DiskSmartHealth {
             device: "/dev/nvme0".to_string(),
@@ -4124,6 +4125,7 @@ async fn inspector_focus_gating_and_compact_monitor_hw_net_toggle() {
             cycle_count: Some(120),
             max_capacity_percent: Some(93.0),
             detail: "88% discharging".to_string(),
+            ..Default::default()
         }),
         smart_disks: vec![DiskSmartHealth {
             device: "/dev/nvme0n1".to_string(),
@@ -13540,6 +13542,7 @@ async fn wave5b_tui_five_tab_monitor_tree_pause_cadence_inspector_fans_presets_a
         free_bytes: 5 * 1024 * 1024 * 1024,
         swap_used_bytes: 5 * 1024 * 1024 * 1024,
         swap_total_bytes: 8 * 1024 * 1024 * 1024,
+        ..Default::default()
     });
     res.top_processes = vec![
         TopProcessEntry {
