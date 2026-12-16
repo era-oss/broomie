@@ -56,7 +56,7 @@ pub use agents::{
 };
 pub use alert_sinks::{
     AlertDeliveryPolicy, AlertDeliveryReceipt, AlertNotification, AlertSinkBatchOutcome,
-    AlertSinkConfig, AlertSinkError, NtfyAuth,
+    AlertSinkConfig, AlertSinkError, NtfyAuth, redact_url_for_display,
 };
 #[cfg(feature = "http-client")]
 pub use alert_sinks::{build_sink_http_request, dispatch_alert, dispatch_alert_to_sinks};
@@ -70,10 +70,10 @@ pub use backups::{
     DEFAULT_BACKUP_STALE_LOCK_HOURS, audit_backups, audit_backups_with, parse_tmutil_timestamps,
 };
 pub use boot_profile::{
-    BootPhaseKind, BootPhaseSpan, BootProfileReport, parse_macos_boot_profile,
-    parse_systemd_analyze_blame, parse_systemd_analyze_critical_chain,
-    parse_systemd_analyze_summary, parse_systemd_duration_ms, parse_windows_boot_events_xml,
-    profile_boot_time,
+    BootPhaseKind, BootPhaseSpan, BootProfileReport, BootServiceDelta, compute_boot_service_deltas,
+    format_boot_profile_csv, parse_macos_boot_profile, parse_systemd_analyze_blame,
+    parse_systemd_analyze_critical_chain, parse_systemd_analyze_summary, parse_systemd_duration_ms,
+    parse_windows_boot_events_xml, profile_boot_time,
 };
 pub use causal_forensics::{
     CausalEdge, CausalEdgeKind, CausalForensicsGraph, CausalForensicsInput, CausalNode,
@@ -102,16 +102,19 @@ pub use forecast::{
 };
 pub use hardware::{
     BatteryHealth, BluetoothBatteryDevice, DiskSmartHealth, HardwareHealthSnapshot,
-    SmartAttributeStory, SmartHealthGrade, SmartPredictiveReport, SmartProtocol, SmartStoryReport,
-    SmartTrendDelta, SsdTrimAndBenchmarkReport, apply_smart_trend_to_report,
-    build_smart_story_report, compute_smart_trend, export_rma_diagnostic_bundle,
-    grade_smart_report, parse_linux_battery_values, parse_linux_sysfs_bluetooth_batteries,
+    SleepBlockerEntry, SmartAttributeStory, SmartHealthGrade, SmartPredictiveReport, SmartProtocol,
+    SmartStoryReport, SmartTrendDelta, SsdTrimAndBenchmarkReport, apply_smart_trend_to_report,
+    build_smart_story_report, compute_smart_trend, enrich_linux_battery_metrics,
+    export_rma_diagnostic_bundle, grade_smart_report, parse_linux_battery_values,
+    parse_linux_sysfs_bluetooth_batteries, parse_linux_systemd_inhibit,
     parse_linux_trim_sysfs_bytes, parse_linux_upower_bluetooth_batteries, parse_lsblk_discard_json,
     parse_macos_bluetooth_batteries_json, parse_macos_ioreg_battery,
-    parse_macos_ioreg_bluetooth_batteries, parse_macos_trim_output, parse_nvme_smart_json,
-    parse_smartctl_json, parse_smartctl_predictive_json, parse_windows_bluetooth_batteries_json,
-    parse_windows_fsutil_trim, probe_ssd_trim_and_benchmark, render_rma_markdown,
-    render_rma_pdf_bytes, sample_hardware_health, sample_smart_predictive_reports,
+    parse_macos_ioreg_bluetooth_batteries, parse_macos_pmset_assertions, parse_macos_trim_output,
+    parse_nvme_smart_json, parse_smartctl_json, parse_smartctl_predictive_json,
+    parse_windows_bluetooth_batteries_json, parse_windows_fsutil_trim,
+    parse_windows_powercfg_requests, probe_ssd_trim_and_benchmark, render_rma_markdown,
+    render_rma_pdf_bytes, sample_hardware_health, sample_sleep_blockers,
+    sample_smart_predictive_reports,
 };
 pub use health::{
     BackupReadiness, HealthFactor, HealthGrade, SystemHealthScore, apply_backup_health_report,
@@ -129,19 +132,26 @@ pub use mmdb::{
 };
 pub use network::{
     BandwidthCaptureMode, BandwidthRawSample, BandwidthSampler, EnrichedRemoteEndpoint,
-    LinuxSockTrafficRow, ProcSocketEntry, ProcessBandwidthEntry, ProcessBandwidthSnapshot,
-    ProcessSocketSummary, RemoteHostTraffic, SocketProtocol, SocketState, enrich_remote_endpoint,
-    enrich_remote_host_traffic, enrich_socket_remote_endpoints, parse_linux_cap_eff_has_net_raw,
-    parse_linux_ss_tcp_info, parse_lsof_network_output, parse_macos_nettop_csv,
+    LinuxSockTrafficRow, ListeningPortEntry, ProcSocketEntry, ProcessBandwidthEntry,
+    ProcessBandwidthSnapshot, ProcessSocketSummary, RemoteHostTraffic, SocketConnectionRow,
+    SocketInspectionSnapshot, SocketProtocol, SocketState, build_listening_port_entries,
+    enrich_remote_endpoint, enrich_remote_host_traffic, enrich_socket_remote_endpoints,
+    is_loopback_bind, parse_linux_cap_eff_has_net_raw, parse_linux_ss_tcp_info,
+    parse_lsof_network_output, parse_lsof_socket_rows, parse_macos_nettop_csv,
     parse_proc_net_table, parse_remote_endpoint_host_port, parse_windows_net_tcp_json,
-    parse_windows_netstat_ano, sample_process_bandwidth, sample_process_network_connections,
-    sample_process_network_connections_with_processes, sample_single_process_endpoints,
+    parse_windows_netstat_ano, parse_windows_netstat_ano_rows, sample_process_bandwidth,
+    sample_process_network_connections, sample_process_network_connections_with_processes,
+    sample_single_process_endpoints, sample_socket_inspection,
+    sample_socket_inspection_with_processes,
 };
 pub use network_anomalies::{
     AlertSeverity, LanNeighborEntry, NetworkAnomalyAlert, NetworkAnomalyDetector,
-    NetworkAnomalyKind, WifiConnectionObservation, detect_silent_focus_mode, parse_bsd_win_arp,
-    parse_ip_neigh, parse_linux_iw_link, parse_linux_proc_arp, parse_macos_airport,
-    parse_nmcli_wifi, parse_windows_netsh_wlan, sample_lan_neighbors, sample_wifi_observations,
+    NetworkAnomalyKind, NetworkInterfaceSummary, WifiConnectionObservation,
+    detect_silent_focus_mode, parse_bsd_win_arp, parse_ip_neigh, parse_linux_ip_addr_and_route,
+    parse_linux_iw_link, parse_linux_proc_arp, parse_macos_airport, parse_macos_ifconfig,
+    parse_macos_route_default, parse_macos_scutil_dns, parse_nmcli_wifi, parse_resolv_conf_dns,
+    parse_windows_net_ip_config_json, parse_windows_netsh_wlan, sample_lan_neighbors,
+    sample_network_interfaces, sample_wifi_observations,
 };
 pub use network_intel::{
     NetworkAppRollupSummary, NetworkAsnRollupSummary, NetworkCountryRollupSummary,
@@ -184,9 +194,10 @@ pub use resources::{
     CoreClusterKind, DiskStats, EnergyImpactTier, MemoryComposition, ProcessDetailSnapshot,
     ProcessEnergyImpact, ProcessEnergyInput, ProcessTreeRow, ProcessTreeSort, ProcessTreeSortBy,
     ProcessTreeSortDir, ResourceMonitor, ResourceRefreshStats, ResourceSampleCadence,
-    ResourceSnapshot, TopProcessEntry, build_process_tree, compute_process_energy_impacts,
-    compute_process_energy_score, enrich_top_processes_with_bandwidth, inspect_process_detail,
-    parse_linux_cpu_clusters, parse_linux_meminfo_composition, parse_linux_proc_status_threads,
+    ResourceSnapshot, SystemHardwareSpec, TopProcessEntry, VmPagingCounters, build_process_tree,
+    compute_process_energy_impacts, compute_process_energy_score, compute_vm_paging_rates,
+    enrich_top_processes_with_bandwidth, inspect_process_detail, parse_linux_cpu_clusters,
+    parse_linux_meminfo_composition, parse_linux_proc_status_threads, parse_linux_vmstat_paging,
     parse_macos_perflevel_clusters, parse_macos_vm_stat_composition,
     parse_windows_memory_composition,
 };

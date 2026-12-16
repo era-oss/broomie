@@ -1,4 +1,100 @@
+use std::borrow::Cow;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use broomie_core::monitor::{
+    AlertSeverity, BootPhaseKind, BootProfileReport, BootServiceDelta, TriggerActionKind,
+    TriggerComparator, TriggerMetric,
+};
+use broomie_i18n::{format_decimal, format_number, tr, tr_fmt};
+use rune::{Align, Color, El, ScrollSpec, Tx, col, el, row, spacer, text};
+use rune_kit::{
+    Button, ButtonVariant, Cell, ControlSize, Placement, Table, TableColumn, TableStyle, TextInput,
+};
+
 use super::*;
+use crate::components::filter_bar::{
+    FilterMenuOption, FilterSegmentOption, filter_dropdown_menu, filter_segment_track,
+    is_filter_menu_open,
+};
+use crate::components::inspector::{
+    InteractiveRow, MetricTile, MetricTileSize, callout_banner, empty_state, kv_row, neutral_badge,
+    section_card, status_pill,
+};
+use crate::state::{AutomationSubTab, GuiSection, RadarSubView};
+
+pub(super) fn render_automation_subview<S: GuiHost>(
+    host: &S,
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    layer: &mut Vec<El>,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let tab_opts: Vec<FilterSegmentOption> = AutomationSubTab::ALL
+        .iter()
+        .map(|&tab| FilterSegmentOption {
+            key: format!("monitor-auto-tab-{}", tab.key_slug()),
+            label: tr(lang, tab.i18n_key()).to_string(),
+            count: None,
+            dot_color: None,
+            active: state.automation_subtab == tab,
+            action: GuiAction::SetAutomationSubTab(tab),
+        })
+        .collect();
+
+    let mut root = col()
+        .key("monitor-automation-root")
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0)
+        .child(filter_segment_track(
+            theme,
+            "monitor-auto-subtab-track",
+            tr(lang, "monitor.tab.automation_boot"),
+            tab_opts,
+            dispatch,
+        ));
+
+    match state.automation_subtab {
+        AutomationSubTab::TriggersProBalance => {
+            root = root
+                .child(render_triggers_panel(state, theme, lang, layer, dispatch))
+                .child(render_automation_timeline_card(
+                    state, theme, lang, dispatch,
+                ))
+                .child(render_alert_sinks_card(state, theme, lang, dispatch))
+                .child(crate::views::optimize::render_probalance_card(
+                    state, theme, lang, dispatch,
+                ));
+        }
+        AutomationSubTab::LocksSleep => {
+            root = root
+                .child(render_file_locksmith_section(
+                    host, state, theme, lang, dispatch,
+                ))
+                .child(render_app_sleep_section(state, theme, lang, dispatch));
+        }
+        AutomationSubTab::BootProfiler => {
+            root = root.child(render_boot_profile_section(
+                state,
+                theme,
+                lang,
+                state.boot_profile.as_ref(),
+                dispatch,
+            ));
+        }
+        AutomationSubTab::Exporters => {
+            root = root
+                .child(render_prometheus_metrics_section(
+                    state, theme, lang, dispatch,
+                ))
+                .child(render_otlp_exporter_section(state, theme, lang, dispatch));
+        }
+    }
+
+    root
+}
 
 fn format_boot_ms(lang: Language, ms: u64) -> String {
     if ms >= 1000 {
@@ -15,13 +111,42 @@ fn format_boot_ms(lang: Language, ms: u64) -> String {
     }
 }
 
+fn format_boot_compact_ms(lang: Language, ms: u64) -> String {
+    if ms >= 1000 {
+        format!("{}s", format_decimal(lang, ms as f64 / 1000.0, 2))
+    } else {
+        format!("{} ms", format_number(lang, ms))
+    }
+}
+
+fn boot_kind_color(theme: &BroomieTheme, kind: BootPhaseKind, critical: bool) -> Color {
+    let k = &theme.kit;
+    match kind {
+        BootPhaseKind::Firmware | BootPhaseKind::Bootloader => k.c.info.fg,
+        BootPhaseKind::Kernel | BootPhaseKind::Initrd => k.c.warning.fg,
+        BootPhaseKind::Userspace | BootPhaseKind::Graphical => k.c.success.fg,
+        BootPhaseKind::Service if critical => k.c.danger.fg,
+        BootPhaseKind::Service | BootPhaseKind::Other => theme.chart_palette[0],
+    }
+}
+
 pub(super) fn render_boot_profile_section<S: GuiHost>(
+    state: &GuiState,
     theme: &BroomieTheme,
     lang: Language,
-    report: Option<&BootProfileReport>,
+    boot: Option<&BootProfileReport>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
+    let export_csv_btn = Button::new(tr(lang, "telemetry.boot.export_csv"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .disabled(boot.is_none() || state.backend_read_only)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::ExportBootProfileCsv);
+        })
+        .build(k)
+        .key("monitor-boot-export-csv-btn");
     let refresh_btn = Button::new(tr(lang, "jobs.refresh"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
@@ -31,154 +156,210 @@ pub(super) fn render_boot_profile_section<S: GuiHost>(
         .build(k)
         .key("monitor-boot-refresh-btn");
 
-    let mut body = col().w_full().gap(8.0);
-    if let Some(rep) = report
-        && (rep.total_boot_ms > 0 || !rep.phases.is_empty() || !rep.slowest_services.is_empty())
-    {
-        let mut summary_row = row().w_full().gap(8.0).flex_wrap().center_y().child(
-            neutral_badge(
-                theme,
-                format!(
-                    "{}: {}",
+    let mut body = col().w_full().min_w(0.0).gap(12.0);
+    if let Some(rep) = boot {
+        let mut kpi_strip = el()
+            .w_full()
+            .min_w(0.0)
+            .auto_fit_columns(145.0)
+            .gap(8.0)
+            .child(
+                MetricTile::new(
+                    "monitor-boot-total-badge",
                     tr(lang, "telemetry.boot.total"),
-                    format_boot_ms(lang, rep.total_boot_ms)
-                ),
-            )
-            .key("monitor-boot-total-badge"),
-        );
+                    format_boot_compact_ms(lang, rep.total_boot_ms),
+                )
+                .accent(theme.chart_palette[0])
+                .size(MetricTileSize::Compact)
+                .build(theme),
+            );
+        let stage_title = |key: &'static str| {
+            tr_fmt(lang, key, &[("dur", "")])
+                .trim_end_matches([':', '：', ' '])
+                .to_string()
+        };
         if let Some(fw) = rep.firmware_ms {
-            summary_row = summary_row.child(neutral_badge(
-                theme,
-                tr_fmt(
-                    lang,
-                    "gui_m.monitor.boot_firmware",
-                    &[("dur", &format_boot_ms(lang, fw))],
-                ),
-            ));
+            kpi_strip = kpi_strip.child(
+                MetricTile::new(
+                    "monitor-boot-fw-tile",
+                    stage_title("gui_m.monitor.boot_firmware"),
+                    format_boot_compact_ms(lang, fw),
+                )
+                .size(MetricTileSize::Compact)
+                .build(theme),
+            );
         }
-        if let Some(ld) = rep.loader_ms {
-            summary_row = summary_row.child(neutral_badge(
-                theme,
-                tr_fmt(
-                    lang,
-                    "gui_m.monitor.boot_loader",
-                    &[("dur", &format_boot_ms(lang, ld))],
-                ),
-            ));
+        if let Some(ldr) = rep.loader_ms {
+            kpi_strip = kpi_strip.child(
+                MetricTile::new(
+                    "monitor-boot-ldr-tile",
+                    stage_title("gui_m.monitor.boot_loader"),
+                    format_boot_compact_ms(lang, ldr),
+                )
+                .size(MetricTileSize::Compact)
+                .build(theme),
+            );
         }
-        if let Some(kn) = rep.kernel_ms {
-            summary_row = summary_row.child(neutral_badge(
-                theme,
-                tr_fmt(
-                    lang,
-                    "gui_m.monitor.boot_kernel",
-                    &[("dur", &format_boot_ms(lang, kn))],
-                ),
-            ));
+        if let Some(kern) = rep.kernel_ms {
+            kpi_strip = kpi_strip.child(
+                MetricTile::new(
+                    "monitor-boot-kern-tile",
+                    stage_title("gui_m.monitor.boot_kernel"),
+                    format_boot_compact_ms(lang, kern),
+                )
+                .size(MetricTileSize::Compact)
+                .build(theme),
+            );
         }
-        if let Some(us) = rep.userspace_ms {
-            summary_row = summary_row.child(neutral_badge(
-                theme,
-                tr_fmt(
-                    lang,
-                    "gui_m.monitor.boot_userspace",
-                    &[("dur", &format_boot_ms(lang, us))],
-                ),
-            ));
+        if let Some(usr) = rep.userspace_ms {
+            kpi_strip = kpi_strip.child(
+                MetricTile::new(
+                    "monitor-boot-usr-tile",
+                    stage_title("gui_m.monitor.boot_userspace"),
+                    format_boot_compact_ms(lang, usr),
+                )
+                .size(MetricTileSize::Compact)
+                .build(theme),
+            );
         }
-        body = body.child(summary_row);
+        body = body.child(kpi_strip);
 
         let total_ms = rep.total_boot_ms.max(1) as f32;
-        for (idx, span) in rep.phases.iter().enumerate() {
-            let start_frac = (span.start_ms as f32 / total_ms).clamp(0.0, 0.96);
-            let dur_frac = (span.duration_ms as f32 / total_ms).clamp(0.02, 1.0 - start_frac);
-            let tail_frac = (1.0 - start_frac - dur_frac).max(0.0);
-            let bar_color = match span.kind {
-                BootPhaseKind::Firmware | BootPhaseKind::Bootloader => k.c.info.fg,
-                BootPhaseKind::Kernel | BootPhaseKind::Initrd => k.c.warning.fg,
-                BootPhaseKind::Userspace | BootPhaseKind::Graphical => k.c.success.fg,
-                BootPhaseKind::Service if span.is_critical_path => k.c.danger.fg,
-                BootPhaseKind::Service | BootPhaseKind::Other => theme.chart_palette[0],
-            };
-            let mut gantt_track = row().w_full().h(12.0).radius(3.0).fill(k.c.layer_03);
-            if start_frac > 0.005 {
-                gantt_track = gantt_track.child(el().grow(start_frac).h(12.0));
+        let mut gantt = col().key("monitor-boot-gantt").w_full().min_w(0.0).gap(6.0);
+        for (idx, span) in rep.phases.iter().take(12).enumerate() {
+            let lead_frac = (span.start_ms as f32 / total_ms).clamp(0.0, 0.96);
+            let bar_frac = (span.duration_ms as f32 / total_ms).clamp(0.02, 1.0 - lead_frac);
+            let trail_frac = (1.0 - lead_frac - bar_frac).max(0.0);
+            let bar_color = boot_kind_color(theme, span.kind, span.is_critical_path);
+            let dur_txt = format_boot_compact_ms(lang, span.duration_ms);
+
+            // Strict 3-column non-overlapping Gantt grid:
+            // Col 1 (150px fixed, truncated name + kind dot) | Col 2 (flexible track) | Col 3 (68px compact duration)
+            let mut track_row = row()
+                .w_full()
+                .min_w(0.0)
+                .h(14.0)
+                .center_y()
+                .radius(k.radius.xs)
+                .fill(k.c.layer_02);
+            if lead_frac > 0.001 {
+                track_row = track_row.child(el().grow(lead_frac).min_w(0.0).h(12.0));
             }
-            gantt_track = gantt_track.child(
+            track_row = track_row.child(
                 el().key(format!("boot-gantt-bar-{idx}"))
-                    .grow(dur_frac)
-                    .h(12.0)
+                    .grow(bar_frac)
+                    .min_w(4.0)
+                    .h(10.0)
                     .radius(3.0)
                     .fill(bar_color),
             );
-            if tail_frac > 0.005 {
-                gantt_track = gantt_track.child(el().grow(tail_frac).h(12.0));
+            if trail_frac > 0.001 {
+                track_row = track_row.child(el().grow(trail_frac).min_w(0.0).h(12.0));
             }
-            body = body.child(
-                col()
+
+            gantt = gantt.child(
+                row()
                     .key(format!("boot-gantt-phase-{idx}"))
                     .w_full()
-                    .padding(6.0)
-                    .gap(4.0)
-                    .radius(k.radius.xs)
-                    .fill(k.c.layer_02)
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .center_y()
                     .child(
                         row()
-                            .w_full()
-                            .gap(8.0)
+                            .w(150.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .gap(6.0)
                             .center_y()
+                            .child(
+                                el().size(7.0, 7.0)
+                                    .radius(3.5)
+                                    .fill(bar_color)
+                                    .a11y_hidden(),
+                            )
                             .child(
                                 text(&span.name)
                                     .font(k.ty.small_medium)
-                                    .color(k.c.text_base),
-                            )
-                            .child(neutral_badge(
-                                theme,
-                                format_boot_phase_kind(span.kind, lang),
-                            ))
-                            .child(spacer())
-                            .child(
-                                text(format!(
-                                    "+{} • {}",
-                                    format_boot_ms(lang, span.start_ms),
-                                    format_boot_ms(lang, span.duration_ms)
-                                ))
-                                .font(k.ty.mono)
-                                .color(k.c.text_accent),
+                                    .color(k.c.text_base)
+                                    .truncate()
+                                    .grow(1.0)
+                                    .shrink()
+                                    .min_w(0.0)
+                                    .help_when_truncated(span.name.clone()),
                             ),
                     )
-                    .child(gantt_track),
+                    .child(el().grow(1.0).shrink().min_w(70.0).child(track_row))
+                    .child(
+                        el().w(68.0).shrink().min_w(0.0).child(
+                            text(dur_txt)
+                                .font(theme.ty_mono_num)
+                                .color(k.c.text_muted)
+                                .align(Align::End)
+                                .w_full(),
+                        ),
+                    ),
             );
         }
+        body = body.child(gantt);
 
         if !rep.slowest_services.is_empty() {
-            let mut svc_col = col().key("monitor-boot-slowest").w_full().gap(4.0).child(
-                text(tr(lang, "telemetry.boot.slowest"))
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_base),
-            );
-            for (si, svc) in rep.slowest_services.iter().take(10).enumerate() {
-                svc_col = svc_col.child(
-                    row()
-                        .key(format!("boot-slowest-svc-{si}"))
-                        .w_full()
-                        .padding(6.0)
-                        .gap(8.0)
-                        .center_y()
-                        .radius(k.radius.xs)
-                        .fill(k.c.layer_02)
-                        .child(text(&svc.name).font(k.ty.mono).color(k.c.text_base))
-                        .child(spacer())
-                        .child(
-                            text(format_boot_ms(lang, svc.duration_ms))
-                                .font(k.ty.mono)
-                                .color(if svc.is_critical_path {
-                                    k.c.danger.fg
-                                } else {
-                                    k.c.text_muted
-                                }),
-                        ),
+            let mut svc_col = col()
+                .key("monitor-boot-slowest")
+                .w_full()
+                .min_w(0.0)
+                .gap(4.0)
+                .child(
+                    text(tr(lang, "telemetry.boot.slowest"))
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base),
                 );
+            for (si, svc) in rep.slowest_services.iter().take(6).enumerate() {
+                let delta_opt: Option<&BootServiceDelta> = state
+                    .boot_profile_deltas
+                    .iter()
+                    .find(|d| d.name == svc.name);
+                let mut svc_row = row()
+                    .key(format!("boot-slowest-svc-{si}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .center_y()
+                    .padding(6.0)
+                    .radius(k.radius.xs)
+                    .fill(k.c.layer_02)
+                    .child(
+                        text(&svc.name)
+                            .font(theme.ty_mono_path)
+                            .color(k.c.text_base)
+                            .truncate()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .help_when_truncated(svc.name.clone()),
+                    )
+                    .child(neutral_badge(theme, format_boot_phase_kind(svc.kind, lang)));
+                if let Some(d) = delta_opt {
+                    let (tone, prefix) = if d.delta_ms > 50 {
+                        (k.c.warning, "+")
+                    } else if d.delta_ms < -50 {
+                        (k.c.success, "")
+                    } else {
+                        (k.c.info, if d.delta_ms > 0 { "+" } else { "" })
+                    };
+                    svc_row = svc_row.child(status_pill(
+                        theme,
+                        format!("{prefix}{} ms", d.delta_ms),
+                        tone.fg,
+                        tone.bg,
+                        tone.border,
+                    ));
+                }
+                svc_row = svc_row.child(
+                    text(format_boot_compact_ms(lang, svc.duration_ms))
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_muted),
+                );
+                svc_col = svc_col.child(svc_row);
             }
             body = body.child(svc_col);
         }
@@ -191,32 +372,134 @@ pub(super) fn render_boot_profile_section<S: GuiHost>(
         ));
     }
 
+    let subtitle = boot.map(|b| {
+        format!(
+            "{}: {}",
+            tr(lang, "telemetry.boot.total"),
+            format_boot_ms(lang, b.total_boot_ms)
+        )
+    });
+
     section_card(
         theme,
-        "monitor-boot-section",
+        "monitor-boot-profile-card",
         tr(lang, "telemetry.boot.title"),
+        subtitle,
+        Some(theme.chart_palette[0]),
         None,
-        Some(k.c.success.fg),
-        None,
-        vec![refresh_btn],
+        vec![export_csv_btn, refresh_btn],
         body,
     )
 }
 
-pub(super) fn render_file_locksmith_section<S: GuiHost>(
+fn render_automation_timeline_card<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     lang: Language,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
-    let query_bar = row()
+    let forensics_btn = Button::new(tr(lang, "automation.open_causal_forensics"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::Navigate(GuiSection::JunkRadar));
+            dispatch(
+                s,
+                tx,
+                GuiAction::SetRadarSubView(RadarSubView::CausalForensics),
+            );
+        })
+        .build(k)
+        .key("automation-timeline-forensics-btn");
+
+    let mut body = col().w_full().min_w(0.0).gap(6.0);
+    if state.automation_timeline.is_empty() {
+        body = body.child(empty_state(
+            theme,
+            "automation-timeline-empty",
+            tr(lang, "automation.timeline_title"),
+            tr(lang, "automation.timeline_empty"),
+        ));
+    } else {
+        for (idx, ev) in state.automation_timeline.iter().rev().take(25).enumerate() {
+            let tone = match ev.severity {
+                AlertSeverity::Critical => k.c.danger,
+                AlertSeverity::Warning => k.c.warning,
+                AlertSeverity::Info => k.c.info,
+            };
+            let ts_str = ev.timestamp.format("%H:%M:%S").to_string();
+            let item = col()
+                .key(format!("automation-timeline-row-{idx}"))
+                .w_full()
+                .min_w(0.0)
+                .padding(8.0)
+                .gap(4.0)
+                .radius(k.radius.sm)
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_weak)
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .center_y()
+                        .child(text(ts_str).font(theme.ty_mono_num).color(k.c.text_faint))
+                        .child(status_pill(
+                            theme,
+                            ev.kind.to_ascii_uppercase(),
+                            tone.fg,
+                            tone.bg,
+                            tone.border,
+                        ))
+                        .child(
+                            text(&ev.title)
+                                .font(k.ty.small_medium)
+                                .color(k.c.text_base)
+                                .truncate()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0),
+                        ),
+                )
+                .child(
+                    text(&ev.detail)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap(),
+                );
+            body = body.child(item);
+        }
+    }
+
+    section_card(
+        theme,
+        "automation-timeline-card",
+        tr(lang, "automation.timeline_title"),
+        None,
+        Some(k.c.info.fg),
+        None,
+        vec![forensics_btn],
+        body,
+    )
+}
+
+pub(super) fn render_file_locksmith_section<S: GuiHost>(
+    host: &S,
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let controls = row()
         .w_full()
+        .min_w(0.0)
         .gap(8.0)
-        .center_y()
         .flex_wrap()
+        .center_y()
         .child(
-            el().grow(1.0).min_w(200.0).child(
+            el().grow(1.0).shrink().min_w(160.0).child(
                 TextInput::new(&state.v13_edits.file_lock_path)
                     .placeholder(tr(lang, "locks.path_placeholder"))
                     .label(tr(lang, "locks.path_placeholder"))
@@ -234,6 +517,7 @@ pub(super) fn render_file_locksmith_section<S: GuiHost>(
             Button::new(tr(lang, "locks.inspect_btn"))
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
+                .disabled(state.file_lock_inspect_path.trim().is_empty())
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     let raw = s.gui().file_lock_inspect_path.trim().to_string();
                     if !raw.is_empty() {
@@ -244,71 +528,137 @@ pub(super) fn render_file_locksmith_section<S: GuiHost>(
                 .key("monitor-locksmith-inspect-btn"),
         );
 
-    let mut body = col().w_full().gap(8.0).child(query_bar);
-    if let Some(rep) = &state.file_lock_report {
-        body = body.child(row().w_full().gap(8.0).center_y().child(neutral_badge(
-            theme,
-            tr(
-                lang,
-                if rep.used_helper {
-                    "locks.badge_helper"
-                } else {
-                    "locks.badge_userspace"
-                },
-            ),
-        )));
-        if rep.partial_permission_warning.is_some() {
+    let mut body = col().w_full().min_w(0.0).gap(10.0).child(controls);
+
+    if let Some(report) = state.file_lock_report.as_deref() {
+        let badge_key = if report.used_helper {
+            "locks.badge_helper"
+        } else {
+            "locks.badge_userspace"
+        };
+        body = body.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(neutral_badge(theme, tr(lang, badge_key))),
+        );
+        if let Some(warn_msg) = &report.partial_permission_warning {
             body = body.child(callout_banner(
                 theme,
-                "monitor-locksmith-perm-warn",
+                "locks-perm-warn",
                 tr(lang, "locks.title"),
-                tr(lang, "locks.partial_permission_warn"),
+                format!("{}: {warn_msg}", tr(lang, "locks.partial_permission_warn")),
                 k.c.warning.fg,
                 k.c.warning.bg,
                 k.c.warning.border,
                 Vec::new(),
             ));
         }
-        if rep.holders.is_empty() {
+
+        if report.holders.is_empty() {
             body = body.child(
                 text(tr(lang, "locks.no_locks_found"))
                     .font(k.ty.small)
                     .color(k.c.text_muted),
             );
         } else {
-            for (i, h) in rep.holders.iter().take(40).enumerate() {
-                body = body.child(
-                    row()
-                        .key(format!("lock-holder-{i}"))
-                        .w_full()
-                        .padding(6.0)
-                        .gap(8.0)
-                        .center_y()
-                        .radius(k.radius.xs)
-                        .fill(k.c.layer_02)
-                        .child(neutral_badge(theme, format!("PID {}", h.pid)))
-                        .child(
-                            text(&h.process_name)
-                                .font(k.ty.small_medium)
-                                .color(k.c.text_base),
-                        )
-                        .child(neutral_badge(theme, &h.fd_or_handle))
-                        .child(neutral_badge(theme, &h.access_mode))
-                        .child(
-                            text(h.matched_path.display().to_string())
-                                .font(k.ty.mono)
-                                .color(k.c.text_muted)
-                                .truncate()
-                                .grow(1.0),
-                        ),
-                );
-            }
+            let holders_rc = Rc::new(report.holders.iter().take(40).cloned().collect::<Vec<_>>());
+            let len_h = Rc::clone(&holders_rc);
+            let id_h = Rc::clone(&holders_rc);
+            let cell_h = Rc::clone(&holders_rc);
+            let theme_cell = theme.clone();
+
+            let table = Table::new(
+                |s: &S| &s.gui().widgets.file_locksmith_table,
+                |s: &mut S| &mut s.gui_mut().widgets.file_locksmith_table,
+                move |_| len_h.len(),
+                move |_, i| {
+                    id_h.get(i)
+                        .map(|h| Cow::Owned(h.pid.to_string()))
+                        .unwrap_or(Cow::Borrowed(""))
+                },
+            )
+            .column(
+                TableColumn::new("process", tr(lang, "monitor.col_process"))
+                    .flex(1.6)
+                    .min(120.0),
+            )
+            .column(
+                TableColumn::new("pid", tr(lang, "gui.monitor.col_pid"))
+                    .width(60.0)
+                    .min(50.0)
+                    .align(Align::End),
+            )
+            .column(
+                TableColumn::new("handle", tr(lang, "locks.col_handle"))
+                    .width(92.0)
+                    .min(76.0),
+            )
+            .column(
+                TableColumn::new("mode", tr(lang, "locks.col_mode"))
+                    .width(86.0)
+                    .min(72.0),
+            )
+            .column(
+                TableColumn::new("path", tr(lang, "locks.col_path"))
+                    .flex(2.0)
+                    .min(140.0),
+            )
+            .style(TableStyle {
+                row_height: 34.0,
+                ..TableStyle::from_kit(k)
+            })
+            .scroll_wide(true)
+            .scroll_bar(true)
+            .cell(move |_s: &S, i, col_id| {
+                let Some(h) = cell_h.get(i) else {
+                    return Cell::text("");
+                };
+                match col_id {
+                    "process" => Cell::el(
+                        text(&h.process_name)
+                            .key(format!("lock-holder-{i}"))
+                            .font(theme_cell.kit.ty.small_medium)
+                            .color(theme_cell.kit.c.text_base)
+                            .truncate()
+                            .w_full(),
+                    ),
+                    "pid" => Cell::text(h.pid.to_string()).muted().mono(),
+                    "handle" => Cell::text(&h.fd_or_handle).muted().mono(),
+                    "mode" => Cell::text(&h.access_mode).muted(),
+                    _ => Cell::el(
+                        text(h.matched_path.display().to_string())
+                            .font(theme_cell.ty_mono_path)
+                            .color(theme_cell.kit.c.text_muted)
+                            .truncate_middle()
+                            .w_full(),
+                    ),
+                }
+            })
+            .on_select(move |s: &mut S, row_id: &str, tx: &mut Tx| {
+                if let Ok(pid) = row_id.parse::<u32>() {
+                    dispatch(s, tx, GuiAction::SelectMonitorProcess(Some(pid)));
+                }
+            })
+            .build(host, k);
+
+            let table_h = (holders_rc.len() as f32 * 34.0 + 38.0).clamp(140.0, 320.0);
+            body = body.child(
+                el().w_full()
+                    .min_w(0.0)
+                    .h(table_h)
+                    .radius(k.radius.sm)
+                    .border(1.0, k.c.border_weak)
+                    .child(table.h_full()),
+            );
         }
     }
 
     section_card(
         theme,
-        "monitor-locksmith-card",
+        "monitor-file-locksmith-card",
         tr(lang, "locks.title"),
         Some(tr(lang, "locks.subtitle").to_string()),
         Some(k.c.warning.fg),
@@ -334,13 +684,14 @@ pub(super) fn render_app_sleep_section<S: GuiHost>(
         .build(k)
         .key("monitor-app-sleep-refresh");
 
-    let mut body = col().w_full().gap(6.0);
+    let mut body = col().w_full().min_w(0.0).gap(6.0);
     if state.app_sleep_states.is_empty() {
-        body = body.child(
-            text(tr(lang, "sleep.empty"))
-                .font(k.ty.small)
-                .color(k.c.text_muted),
-        );
+        body = body.child(empty_state(
+            theme,
+            "app-sleep-empty",
+            tr(lang, "sleep.title"),
+            tr(lang, "sleep.empty"),
+        ));
     } else {
         for (i, rec) in state.app_sleep_states.iter().enumerate() {
             let is_sleeping = rec.state == "sleeping";
@@ -352,38 +703,60 @@ pub(super) fn render_app_sleep_section<S: GuiHost>(
                     "sleep.status_awake"
                 },
             );
+            let tone = if is_sleeping { k.c.info } else { k.c.success };
             let app_id = rec.app_id.clone();
-            let mut r = row()
-                .key(format!("app-sleep-row-{i}"))
+
+            let row_body = col()
                 .w_full()
-                .padding(6.0)
-                .gap(8.0)
-                .center_y()
-                .radius(k.radius.xs)
-                .fill(k.c.layer_02)
+                .min_w(0.0)
+                .gap(2.0)
                 .child(
-                    text(&rec.display_name)
-                        .font(k.ty.small_medium)
-                        .color(k.c.text_base)
-                        .grow(1.0),
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text(&rec.display_name)
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base)
+                                .truncate()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0),
+                        )
+                        .child(status_pill(
+                            theme,
+                            status_txt,
+                            tone.fg,
+                            tone.bg,
+                            tone.border,
+                        )),
                 )
-                .child(neutral_badge(theme, status_txt))
-                .child(neutral_badge(
-                    theme,
-                    tr_fmt(
+                .child(
+                    text(tr_fmt(
                         lang,
                         "sleep.ram_reclaimed",
                         &[(
                             "bytes",
                             &format_bytes_localized(lang, rec.estimated_ram_bytes),
                         )],
-                    ),
-                ));
+                    ))
+                    .font(theme.ty_mono_num)
+                    .color(k.c.text_muted),
+                );
+
+            let mut item = InteractiveRow::new(
+                format!("app-sleep-row-{i}"),
+                rec.display_name.clone(),
+                row_body,
+            );
             if is_sleeping {
-                r = r.child(
+                item = item.trailing(
                     Button::new(tr(lang, "sleep.wake_btn"))
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Mini)
+                        .disabled(state.backend_read_only)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::WakeApp(app_id.clone()));
                         })
@@ -391,7 +764,7 @@ pub(super) fn render_app_sleep_section<S: GuiHost>(
                         .key(format!("app-sleep-wake-{i}")),
                 );
             }
-            body = body.child(r);
+            body = body.child(item.build(theme));
         }
     }
 
@@ -411,6 +784,7 @@ pub(super) fn render_triggers_panel<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
     lang: Language,
+    layer: &mut Vec<El>,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
@@ -423,7 +797,29 @@ pub(super) fn render_triggers_panel<S: GuiHost>(
         .build(k)
         .key("triggers-eval-btn");
 
-    let mut body = col().w_full().gap(8.0);
+    let next_modal = !state.triggers_modal_open;
+    let new_rule_btn = Button::new(tr(
+        lang,
+        if state.triggers_modal_open {
+            "triggers.close_builder_btn"
+        } else {
+            "triggers.new_rule_btn"
+        },
+    ))
+    .variant(if state.triggers_modal_open {
+        ButtonVariant::Ghost
+    } else {
+        ButtonVariant::Submit
+    })
+    .control_size(ControlSize::Small)
+    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        dispatch(s, tx, GuiAction::ToggleTriggersModal(next_modal));
+    })
+    .build(k)
+    .key("triggers-new-rule-btn");
+
+    let mut body = col().w_full().min_w(0.0).gap(10.0);
+
     for (i, alert) in state.trigger_alerts.iter().rev().take(5).enumerate() {
         let metric_lbl = format_trigger_metric_label(lang, alert.metric.as_str());
         body = body.child(callout_banner(
@@ -447,195 +843,250 @@ pub(super) fn render_triggers_panel<S: GuiHost>(
     }
 
     if state.triggers_modal_open {
-        let metric_labels = [
-            tr(lang, "triggers.metric_cpu_percent"),
-            tr(lang, "triggers.metric_ram_percent"),
-            tr(lang, "triggers.metric_swap_percent"),
-            tr(lang, "triggers.metric_disk_free_gib"),
-            tr(lang, "gui_m.triggers.metric_disk_days_remaining"),
-            tr(lang, "triggers.metric_nvme_temp_c"),
-        ];
         let metrics = [
-            TriggerMetric::CpuPercent,
-            TriggerMetric::RamPercent,
-            TriggerMetric::SwapPercent,
-            TriggerMetric::DiskFreeGib,
-            TriggerMetric::DiskDaysRemaining,
-            TriggerMetric::NvmeTempCelsius,
+            (
+                TriggerMetric::CpuPercent,
+                tr(lang, "triggers.metric_cpu_percent"),
+            ),
+            (
+                TriggerMetric::RamPercent,
+                tr(lang, "triggers.metric_ram_percent"),
+            ),
+            (
+                TriggerMetric::SwapPercent,
+                tr(lang, "triggers.metric_swap_percent"),
+            ),
+            (
+                TriggerMetric::DiskFreeGib,
+                tr(lang, "triggers.metric_disk_free_gib"),
+            ),
+            (
+                TriggerMetric::DiskDaysRemaining,
+                tr(lang, "gui_m.triggers.metric_disk_days_remaining"),
+            ),
+            (
+                TriggerMetric::NvmeTempCelsius,
+                tr(lang, "triggers.metric_nvme_temp_c"),
+            ),
         ];
-        let metric_idx = metrics
+        let cur_metric_lbl = metrics
             .iter()
-            .position(|&m| m == state.trigger_draft.metric);
-        let cmp_labels = [
-            tr(lang, "triggers.comparator_gt"),
-            tr(lang, "triggers.comparator_gte"),
-            tr(lang, "triggers.comparator_lt"),
-            tr(lang, "triggers.comparator_lte"),
-        ];
+            .find(|&&(m, _)| m == state.trigger_draft.metric)
+            .map(|&(_, l)| l)
+            .unwrap_or("");
+        let metric_opts: Vec<FilterMenuOption> = metrics
+            .iter()
+            .enumerate()
+            .map(|(idx, &(m, lbl))| FilterMenuOption {
+                key: format!("trigger-metric-opt-{idx}"),
+                label: lbl.to_string(),
+                badge: None,
+                active: state.trigger_draft.metric == m,
+                action: GuiAction::SetTriggerDraftMetric(m),
+            })
+            .collect();
+        let metric_dropdown = filter_dropdown_menu(
+            theme,
+            "trigger-metric-menu",
+            "trigger-draft-metric",
+            &format!("{}: {cur_metric_lbl}", tr(lang, "triggers.metric_label")),
+            tr(lang, "triggers.metric_label"),
+            None,
+            0,
+            metric_opts,
+            is_filter_menu_open(state, "trigger-metric-menu"),
+            Placement::BottomStart,
+            layer,
+            dispatch,
+        );
+
         let cmps = [
-            TriggerComparator::Gt,
-            TriggerComparator::Gte,
-            TriggerComparator::Lt,
-            TriggerComparator::Lte,
+            (TriggerComparator::Gt, tr(lang, "triggers.comparator_gt")),
+            (TriggerComparator::Gte, tr(lang, "triggers.comparator_gte")),
+            (TriggerComparator::Lt, tr(lang, "triggers.comparator_lt")),
+            (TriggerComparator::Lte, tr(lang, "triggers.comparator_lte")),
         ];
-        let cmp_idx = cmps
+        let cur_cmp_lbl = cmps
             .iter()
-            .position(|&c| c == state.trigger_draft.comparator);
-        let act_labels = [
-            tr(lang, "triggers.action_os_notification"),
-            tr(lang, "triggers.action_dry_run_clean"),
-            tr(lang, "triggers.action_probalance_restrain"),
-            tr(lang, "triggers.action_hook"),
-        ];
+            .find(|&&(c, _)| c == state.trigger_draft.comparator)
+            .map(|&(_, l)| l)
+            .unwrap_or("");
+        let cmp_opts: Vec<FilterMenuOption> = cmps
+            .iter()
+            .enumerate()
+            .map(|(idx, &(c, lbl))| FilterMenuOption {
+                key: format!("trigger-cmp-opt-{idx}"),
+                label: lbl.to_string(),
+                badge: None,
+                active: state.trigger_draft.comparator == c,
+                action: GuiAction::SetTriggerDraftComparator(c),
+            })
+            .collect();
+        let cmp_dropdown = filter_dropdown_menu(
+            theme,
+            "trigger-cmp-menu",
+            "trigger-draft-cmp",
+            &format!("{}: {cur_cmp_lbl}", tr(lang, "triggers.comparator_label")),
+            tr(lang, "triggers.comparator_label"),
+            None,
+            0,
+            cmp_opts,
+            is_filter_menu_open(state, "trigger-cmp-menu"),
+            Placement::BottomStart,
+            layer,
+            dispatch,
+        );
+
         let acts = [
-            TriggerActionKind::OsNotification,
-            TriggerActionKind::DryRunCleanPreview,
-            TriggerActionKind::ProBalanceRestrain,
-            TriggerActionKind::Hook,
+            (
+                TriggerActionKind::OsNotification,
+                tr(lang, "triggers.action_os_notification"),
+            ),
+            (
+                TriggerActionKind::DryRunCleanPreview,
+                tr(lang, "triggers.action_dry_run_clean"),
+            ),
+            (
+                TriggerActionKind::ProBalanceRestrain,
+                tr(lang, "triggers.action_probalance_restrain"),
+            ),
+            (TriggerActionKind::Hook, tr(lang, "triggers.action_hook")),
         ];
-        let act_idx = acts
+        let cur_act_lbl = acts
             .iter()
-            .position(|&a| a == state.trigger_draft.action_kind);
+            .find(|&&(a, _)| a == state.trigger_draft.action_kind)
+            .map(|&(_, l)| l)
+            .unwrap_or("");
+        let act_opts: Vec<FilterMenuOption> = acts
+            .iter()
+            .enumerate()
+            .map(|(idx, &(a, lbl))| FilterMenuOption {
+                key: format!("trigger-action-opt-{idx}"),
+                label: lbl.to_string(),
+                badge: None,
+                active: state.trigger_draft.action_kind == a,
+                action: GuiAction::SetTriggerDraftActionKind(a),
+            })
+            .collect();
+        let act_dropdown = filter_dropdown_menu(
+            theme,
+            "trigger-action-menu",
+            "trigger-draft-action",
+            &format!("{}: {cur_act_lbl}", tr(lang, "triggers.action_label")),
+            tr(lang, "triggers.action_label"),
+            None,
+            0,
+            act_opts,
+            is_filter_menu_open(state, "trigger-action-menu"),
+            Placement::BottomStart,
+            layer,
+            dispatch,
+        );
+
+        let fields_grid = el()
+            .w_full()
+            .min_w(0.0)
+            .auto_fit_columns(160.0)
+            .gap(8.0)
+            .child(
+                TextInput::new(&state.v13_edits.trigger_name)
+                    .placeholder(tr(lang, "triggers.rule_name"))
+                    .label(tr(lang, "triggers.rule_name"))
+                    .width(None)
+                    .on_edit(|s: &mut S| &mut s.gui_mut().v13_edits.trigger_name)
+                    .on_change(move |s: &mut S, tx: &mut Tx| {
+                        let v = s.gui().v13_edits.trigger_name.text.clone();
+                        dispatch(s, tx, GuiAction::SetTriggerDraftName(v));
+                    })
+                    .build(k)
+                    .key("trigger-draft-name"),
+            )
+            .child(
+                TextInput::new(&state.v13_edits.trigger_threshold)
+                    .placeholder(tr(lang, "triggers.threshold_label"))
+                    .label(tr(lang, "triggers.threshold_label"))
+                    .width(None)
+                    .on_edit(|s: &mut S| &mut s.gui_mut().v13_edits.trigger_threshold)
+                    .on_change(move |s: &mut S, tx: &mut Tx| {
+                        let v = s.gui().v13_edits.trigger_threshold.text.clone();
+                        dispatch(s, tx, GuiAction::SetTriggerDraftThreshold(v));
+                    })
+                    .build(k)
+                    .key("trigger-draft-threshold"),
+            )
+            .child(
+                TextInput::new(&state.v13_edits.trigger_sustained)
+                    .placeholder(tr(lang, "triggers.sustained_secs"))
+                    .label(tr(lang, "triggers.sustained_secs"))
+                    .width(None)
+                    .on_edit(|s: &mut S| &mut s.gui_mut().v13_edits.trigger_sustained)
+                    .on_change(move |s: &mut S, tx: &mut Tx| {
+                        let v = s.gui().v13_edits.trigger_sustained.text.clone();
+                        dispatch(s, tx, GuiAction::SetTriggerDraftSustainedSecs(v));
+                    })
+                    .build(k)
+                    .key("trigger-draft-sustained"),
+            )
+            .child(
+                TextInput::new(&state.v13_edits.trigger_cooldown)
+                    .placeholder(tr(lang, "triggers.cooldown_secs"))
+                    .label(tr(lang, "triggers.cooldown_secs"))
+                    .width(None)
+                    .on_edit(|s: &mut S| &mut s.gui_mut().v13_edits.trigger_cooldown)
+                    .on_change(move |s: &mut S, tx: &mut Tx| {
+                        let v = s.gui().v13_edits.trigger_cooldown.text.clone();
+                        dispatch(s, tx, GuiAction::SetTriggerDraftCooldownSecs(v));
+                    })
+                    .build(k)
+                    .key("trigger-draft-cooldown"),
+            )
+            .child(
+                TextInput::new(&state.v13_edits.trigger_target)
+                    .placeholder(tr(lang, "triggers.action_target"))
+                    .label(tr(lang, "triggers.action_target"))
+                    .width(None)
+                    .on_edit(|s: &mut S| &mut s.gui_mut().v13_edits.trigger_target)
+                    .on_change(move |s: &mut S, tx: &mut Tx| {
+                        let v = s.gui().v13_edits.trigger_target.text.clone();
+                        dispatch(s, tx, GuiAction::SetTriggerDraftActionTarget(v));
+                    })
+                    .build(k)
+                    .key("trigger-draft-target"),
+            );
+
+        let selectors_row = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .flex_wrap()
+            .center_y()
+            .child(metric_dropdown)
+            .child(cmp_dropdown)
+            .child(act_dropdown)
+            .child(spacer())
+            .child(
+                Button::new(tr(lang, "triggers.save_btn"))
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SaveTriggerRuleDraft);
+                    })
+                    .build(k)
+                    .key("trigger-save-rule-btn"),
+            );
 
         body = body.child(
             col()
                 .key("triggers-builder")
                 .w_full()
-                .padding(8.0)
-                .gap(6.0)
-                .radius(k.radius.xs)
+                .min_w(0.0)
+                .padding(10.0)
+                .gap(8.0)
+                .radius(k.radius.sm)
                 .fill(k.c.layer_02)
-                .child(
-                    row()
-                        .w_full()
-                        .gap(6.0)
-                        .flex_wrap()
-                        .center_y()
-                        .child(
-                            el().w(180.0).child(
-                                TextInput::new(&state.v13_edits.trigger_name)
-                                    .placeholder(tr(lang, "triggers.rule_name"))
-                                    .label(tr(lang, "triggers.rule_name"))
-                                    .width(None)
-                                    .on_edit(|s: &mut S| &mut s.gui_mut().v13_edits.trigger_name)
-                                    .on_change(move |s: &mut S, tx: &mut Tx| {
-                                        let v = s.gui().v13_edits.trigger_name.text.clone();
-                                        dispatch(s, tx, GuiAction::SetTriggerDraftName(v));
-                                    })
-                                    .build(k)
-                                    .key("trigger-draft-name"),
-                            ),
-                        )
-                        .child(
-                            el().w(90.0).child(
-                                TextInput::new(&state.v13_edits.trigger_threshold)
-                                    .placeholder(tr(lang, "triggers.threshold_label"))
-                                    .label(tr(lang, "triggers.threshold_label"))
-                                    .width(None)
-                                    .on_edit(|s: &mut S| {
-                                        &mut s.gui_mut().v13_edits.trigger_threshold
-                                    })
-                                    .on_change(move |s: &mut S, tx: &mut Tx| {
-                                        let v = s.gui().v13_edits.trigger_threshold.text.clone();
-                                        dispatch(s, tx, GuiAction::SetTriggerDraftThreshold(v));
-                                    })
-                                    .build(k)
-                                    .key("trigger-draft-threshold"),
-                            ),
-                        )
-                        .child(
-                            el().w(90.0).child(
-                                TextInput::new(&state.v13_edits.trigger_sustained)
-                                    .placeholder(tr(lang, "triggers.sustained_secs"))
-                                    .label(tr(lang, "triggers.sustained_secs"))
-                                    .width(None)
-                                    .on_edit(|s: &mut S| {
-                                        &mut s.gui_mut().v13_edits.trigger_sustained
-                                    })
-                                    .on_change(move |s: &mut S, tx: &mut Tx| {
-                                        let v = s.gui().v13_edits.trigger_sustained.text.clone();
-                                        dispatch(s, tx, GuiAction::SetTriggerDraftSustainedSecs(v));
-                                    })
-                                    .build(k)
-                                    .key("trigger-draft-sustained"),
-                            ),
-                        )
-                        .child(
-                            el().w(95.0).child(
-                                TextInput::new(&state.v13_edits.trigger_cooldown)
-                                    .placeholder(tr(lang, "triggers.cooldown_secs"))
-                                    .label(tr(lang, "triggers.cooldown_secs"))
-                                    .width(None)
-                                    .on_edit(|s: &mut S| {
-                                        &mut s.gui_mut().v13_edits.trigger_cooldown
-                                    })
-                                    .on_change(move |s: &mut S, tx: &mut Tx| {
-                                        let v = s.gui().v13_edits.trigger_cooldown.text.clone();
-                                        dispatch(s, tx, GuiAction::SetTriggerDraftCooldownSecs(v));
-                                    })
-                                    .build(k)
-                                    .key("trigger-draft-cooldown"),
-                            ),
-                        )
-                        .child(
-                            el().w(180.0).child(
-                                TextInput::new(&state.v13_edits.trigger_target)
-                                    .placeholder(tr(lang, "triggers.action_target"))
-                                    .label(tr(lang, "triggers.action_target"))
-                                    .width(None)
-                                    .on_edit(|s: &mut S| &mut s.gui_mut().v13_edits.trigger_target)
-                                    .on_change(move |s: &mut S, tx: &mut Tx| {
-                                        let v = s.gui().v13_edits.trigger_target.text.clone();
-                                        dispatch(s, tx, GuiAction::SetTriggerDraftActionTarget(v));
-                                    })
-                                    .build(k)
-                                    .key("trigger-draft-target"),
-                            ),
-                        )
-                        .child(
-                            Button::new(tr(lang, "triggers.save_btn"))
-                                .variant(ButtonVariant::Submit)
-                                .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                    dispatch(s, tx, GuiAction::SaveTriggerRuleDraft);
-                                })
-                                .build(k)
-                                .key("trigger-save-rule-btn"),
-                        ),
-                )
-                .child(
-                    SegmentedControl::new(&metric_labels, metric_idx)
-                        .fit()
-                        .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
-                            if let Some(&m) = metrics.get(idx) {
-                                dispatch(s, tx, GuiAction::SetTriggerDraftMetric(m));
-                            }
-                        })
-                        .build(k)
-                        .key("trigger-draft-metric"),
-                )
-                .child(
-                    SegmentedControl::new(&cmp_labels, cmp_idx)
-                        .fit()
-                        .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
-                            if let Some(&c) = cmps.get(idx) {
-                                dispatch(s, tx, GuiAction::SetTriggerDraftComparator(c));
-                            }
-                        })
-                        .build(k)
-                        .key("trigger-draft-cmp"),
-                )
-                .child(
-                    SegmentedControl::new(&act_labels, act_idx)
-                        .fit()
-                        .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
-                            if let Some(&a) = acts.get(idx) {
-                                dispatch(s, tx, GuiAction::SetTriggerDraftActionKind(a));
-                            }
-                        })
-                        .build(k)
-                        .key("trigger-draft-action"),
-                )
+                .border(1.0, k.c.border_weak)
+                .child(fields_grid)
+                .child(selectors_row)
                 .child(
                     text(tr(lang, "triggers.hook_allowlist_note"))
                         .font(k.ty.small)
@@ -643,45 +1094,56 @@ pub(super) fn render_triggers_panel<S: GuiHost>(
                         .wrap(),
                 ),
         );
+    }
 
-        if state.trigger_rules.is_empty() {
-            body = body.child(
-                text(tr(lang, "triggers.empty"))
-                    .font(k.ty.small)
-                    .color(k.c.text_muted),
+    if state.trigger_rules.is_empty() {
+        body = body.child(empty_state(
+            theme,
+            "triggers-empty",
+            tr(lang, "triggers.title"),
+            tr(lang, "triggers.empty"),
+        ));
+    } else {
+        for (i, rule) in state.trigger_rules.iter().enumerate() {
+            let metric_lbl = format_trigger_metric_label(lang, &rule.metric);
+            let rule_id = rule.id.clone();
+            let rule_desc = format!(
+                "{metric_lbl} {} {:.1} · {}s",
+                rule.comparator, rule.threshold_value, rule.sustained_secs
             );
-        } else {
-            for (i, r) in state.trigger_rules.iter().enumerate() {
-                let id = r.id.clone();
-                let metric_lbl = format_trigger_metric_label(lang, &r.metric);
-                body = body.child(
-                    row()
-                        .key(format!("trigger-rule-{i}"))
-                        .w_full()
-                        .padding(6.0)
-                        .gap(8.0)
-                        .center_y()
-                        .radius(k.radius.xs)
-                        .fill(k.c.layer_02)
-                        .child(text(&r.name).font(k.ty.small_medium).color(k.c.text_base))
-                        .child(neutral_badge(
-                            theme,
-                            format!("{metric_lbl} {} {}", r.comparator, r.threshold_value),
-                        ))
-                        .child(neutral_badge(theme, &r.action_kind))
-                        .child(spacer())
-                        .child(
-                            Button::new(tr(lang, "triggers.delete_btn"))
-                                .variant(ButtonVariant::Ghost)
-                                .control_size(ControlSize::Mini)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                    dispatch(s, tx, GuiAction::DeleteTriggerRule(id.clone()));
-                                })
-                                .build(k)
-                                .key(format!("trigger-delete-{i}")),
-                        ),
+            let row_body = col()
+                .w_full()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(&rule.name)
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .w_full(),
+                )
+                .child(
+                    text(rule_desc)
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_muted)
+                        .truncate()
+                        .w_full(),
                 );
-            }
+            body = body.child(
+                InteractiveRow::new(format!("trigger-rule-{i}"), rule.name.clone(), row_body)
+                    .trailing(
+                        Button::new(tr(lang, "triggers.delete_btn"))
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Mini)
+                            .disabled(state.backend_read_only)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::DeleteTriggerRule(rule_id.clone()));
+                            })
+                            .build(k)
+                            .key(format!("trigger-delete-{i}")),
+                    )
+                    .build(theme),
+            );
         }
     }
 
@@ -692,7 +1154,7 @@ pub(super) fn render_triggers_panel<S: GuiHost>(
         Some(tr(lang, "triggers.subtitle").to_string()),
         Some(k.c.info.fg),
         None,
-        vec![eval_btn],
+        vec![eval_btn, new_rule_btn],
         body,
     )
 }
@@ -704,68 +1166,107 @@ pub(super) fn render_prometheus_metrics_section<S: GuiHost>(
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
-    let mut body = col().w_full().gap(8.0).child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .flex_wrap()
-            .center_y()
-            .child(
-                text(tr(lang, "prometheus.bind_label"))
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_muted),
-            )
-            .child(
-                el().w(180.0).child(
-                    TextInput::new(&state.v14_edits.prometheus_bind)
-                        .placeholder("127.0.0.1:9100")
-                        .label("Prometheus bind address")
-                        .width(None)
-                        .on_edit(|s: &mut S| &mut s.gui_mut().v14_edits.prometheus_bind)
-                        .on_change(move |s: &mut S, tx: &mut Tx| {
-                            let val = s.gui().v14_edits.prometheus_bind.text.clone();
-                            dispatch(s, tx, GuiAction::SetPrometheusBindDraft(val));
+    let controls = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .flex_wrap()
+        .center_y()
+        .child(
+            text(tr(lang, "prometheus.bind_label"))
+                .font(k.ty.small_medium)
+                .color(k.c.text_base),
+        )
+        .child(
+            el().w(190.0).shrink().min_w(130.0).child(
+                TextInput::new(&state.v14_edits.prometheus_bind)
+                    .placeholder("127.0.0.1:9100")
+                    .label(tr(lang, "prometheus.bind_label"))
+                    .width(None)
+                    .on_edit(|s: &mut S| &mut s.gui_mut().v14_edits.prometheus_bind)
+                    .on_change(move |s: &mut S, tx: &mut Tx| {
+                        let val = s.gui().v14_edits.prometheus_bind.text.clone();
+                        dispatch(s, tx, GuiAction::SetPrometheusBindDraft(val));
+                    })
+                    .build(k)
+                    .key("monitor-prometheus-bind-input"),
+            ),
+        )
+        .child(
+            Button::new(tr(lang, "settings.save"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .disabled(state.backend_read_only)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ApplyPrometheusBindSetting);
+                })
+                .build(k)
+                .key("monitor-prometheus-apply-btn"),
+        )
+        .child(
+            Button::new(tr(lang, "prometheus.preview_btn"))
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RenderPrometheusMetrics);
+                })
+                .build(k)
+                .key("monitor-prometheus-preview-btn"),
+        );
+
+    let mut body = col().w_full().min_w(0.0).gap(10.0).child(controls);
+    if let Some(metrics_text) = &state.prometheus_metrics_text {
+        let preview_txt = metrics_text.clone();
+        body = body.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .child(el().grow(1.0).shrink().min_w(0.0).child(kv_row(
+                    theme,
+                    tr(lang, "prometheus.bind_label"),
+                    &state.prometheus_bind_draft,
+                    true,
+                )))
+                .child(
+                    Button::new(tr(lang, "key.copy"))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Mini)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::CopyText {
+                                    text: preview_txt.clone(),
+                                    toast_message: tr(s.gui().active_lang(), "prometheus.title")
+                                        .to_string(),
+                                },
+                            );
                         })
                         .build(k)
-                        .key("monitor-prometheus-bind-input"),
+                        .key("monitor-prometheus-copy-btn"),
                 ),
-            )
-            .child(
-                Button::new(tr(lang, "settings.save"))
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::ApplyPrometheusBindSetting);
-                    })
-                    .build(k)
-                    .key("monitor-prometheus-apply-btn"),
-            )
-            .child(
-                Button::new(tr(lang, "prometheus.preview_btn"))
-                    .variant(ButtonVariant::Submit)
-                    .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::RenderPrometheusMetrics);
-                    })
-                    .build(k)
-                    .key("monitor-prometheus-preview-btn"),
-            ),
-    );
-
-    if let Some(metrics_text) = &state.prometheus_metrics_text {
-        let snippet: String = metrics_text.lines().take(12).collect::<Vec<_>>().join("\n");
+        );
         body = body.child(
             el().key("monitor-prometheus-preview-box")
                 .w_full()
-                .padding(8.0)
+                .min_w(0.0)
+                .max_h(260.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .scroll_bar(k)
+                .padding(10.0)
                 .radius(k.radius.sm)
                 .fill(k.c.layer_02)
-                .border(1.0, k.c.border_muted)
+                .border(1.0, k.c.border_weak)
                 .child(
-                    text(snippet)
+                    text(metrics_text)
                         .font(k.ty.mono)
-                        .color(k.c.text_muted)
-                        .wrap()
+                        .color(k.c.text_base)
+                        .wrap_anywhere()
                         .w_full(),
                 ),
         );
@@ -778,7 +1279,199 @@ pub(super) fn render_prometheus_metrics_section<S: GuiHost>(
         None,
         Some(k.c.info.fg),
         None,
-        Vec::new(),
+        vec![],
+        body,
+    )
+}
+
+fn render_otlp_exporter_section<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let otlp = &state.config.otlp;
+    let endpoint_display = if otlp.endpoint.trim().is_empty() {
+        "—".to_string()
+    } else {
+        broomie_core::monitor::redact_url_for_display(&otlp.endpoint)
+    };
+    let status_badge = status_pill(
+        theme,
+        tr(
+            lang,
+            if otlp.enabled {
+                "otlp.status_enabled"
+            } else {
+                "otlp.status_disabled"
+            },
+        ),
+        if otlp.enabled {
+            k.c.success.fg
+        } else {
+            k.c.text_muted
+        },
+        if otlp.enabled {
+            k.c.success.bg
+        } else {
+            k.c.layer_02
+        },
+        if otlp.enabled {
+            k.c.success.border
+        } else {
+            k.c.border_weak
+        },
+    )
+    .key("monitor-otlp-status-badge");
+
+    let push_btn = Button::new(tr(lang, "otlp.push_now_btn"))
+        .variant(ButtonVariant::Submit)
+        .control_size(ControlSize::Small)
+        .disabled(state.backend_read_only)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::PushOtlpMetricsNow);
+        })
+        .build(k)
+        .key("monitor-otlp-push-btn");
+
+    let mut body = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .child(status_badge)
+                .child(neutral_badge(
+                    theme,
+                    format!("{}s", otlp.push_interval_secs),
+                )),
+        )
+        .child(kv_row(
+            theme,
+            tr(lang, "otlp.endpoint_label"),
+            endpoint_display,
+            true,
+        ))
+        .child(kv_row(
+            theme,
+            tr(lang, "otlp.service_name"),
+            &otlp.service_name,
+            true,
+        ));
+
+    if let Some(last) = &state.otlp_last_push {
+        let receipt_txt = if let Some(code) = last.status_code {
+            format!("HTTP {code} · {} — {}", last.metrics_sent, last.message)
+        } else {
+            last.message.clone()
+        };
+        body = body.child(kv_row(
+            theme,
+            tr(lang, "otlp.last_push_label"),
+            receipt_txt,
+            false,
+        ));
+    }
+
+    section_card(
+        theme,
+        "monitor-otlp-card",
+        tr(lang, "otlp.card_title"),
+        Some(tr(lang, "otlp.subtitle").to_string()),
+        Some(theme.chart_palette[1]),
+        None,
+        vec![push_btn],
+        body,
+    )
+}
+
+fn render_alert_sinks_card<S: GuiHost>(
+    state: &GuiState,
+    theme: &BroomieTheme,
+    lang: Language,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let sinks = &state.config.alert_sinks;
+    let test_btn = Button::new(tr(lang, "alert_sinks.test_btn"))
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .disabled(state.backend_read_only || sinks.is_empty())
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::TestAlertSinksNow);
+        })
+        .build(k)
+        .key("monitor-alert-sinks-test-btn");
+
+    let mut body = col().w_full().min_w(0.0).gap(8.0);
+    if sinks.is_empty() {
+        body = body.child(empty_state(
+            theme,
+            "monitor-alert-sinks-empty",
+            tr(lang, "alert_sinks.title"),
+            tr(lang, "alert_sinks.empty"),
+        ));
+    } else {
+        for (si, sink) in sinks.iter().enumerate() {
+            let status_entry = state
+                .alert_sink_tests
+                .as_ref()
+                .and_then(|(res, _)| res.iter().find(|r| r.sink_index == si));
+            let target = sink.redacted_target();
+            let mut row_el = row()
+                .key(format!("monitor-alert-sink-{si}"))
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .py(8.0)
+                .px(10.0)
+                .radius(k.radius.sm)
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_weak)
+                .center_y()
+                .flex_wrap()
+                .child(neutral_badge(theme, sink.kind_name()))
+                .child(
+                    text(target)
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_base)
+                        .wrap_anywhere()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(100.0),
+                );
+            if let Some(res) = status_entry {
+                let tone = if res.succeeded {
+                    k.c.success
+                } else {
+                    k.c.danger
+                };
+                row_el = row_el.child(status_pill(
+                    theme,
+                    res.message.clone(),
+                    tone.fg,
+                    tone.bg,
+                    tone.border,
+                ));
+            }
+            body = body.child(row_el);
+        }
+    }
+
+    section_card(
+        theme,
+        "monitor-alert-sinks-card",
+        tr(lang, "alert_sinks.title"),
+        Some(tr(lang, "alert_sinks.subtitle").to_string()),
+        Some(k.c.warning.fg),
+        None,
+        vec![test_btn],
         body,
     )
 }

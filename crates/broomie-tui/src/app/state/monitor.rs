@@ -2,7 +2,8 @@ use std::path::Path;
 
 use broomie_core::UiMode;
 use broomie_core::monitor::{
-    AggregatedAppGroup, ProcessBandwidthEntry, ProcessTreeRow, TopProcessEntry,
+    AggregatedAppGroup, ListeningPortEntry, ProcessBandwidthEntry, ProcessTreeRow,
+    SocketConnectionRow, TopProcessEntry,
 };
 use broomie_i18n::{Language, tr};
 
@@ -129,6 +130,60 @@ impl AppState {
             .collect()
     }
 
+    /// Returns `true` when `pid` or non-empty `name` is pinned (`★`).
+    #[must_use]
+    pub fn is_process_pinned(&self, pid: u32, name: &str) -> bool {
+        self.pinned_pids.contains(&pid)
+            || (!name.trim().is_empty() && self.pinned_process_names.contains(name.trim()))
+    }
+
+    /// Returns dev listening ports matching any active text/port filter.
+    pub fn filtered_listening_ports(&self) -> Vec<&ListeningPortEntry> {
+        let Some(snap) = self.socket_inspection.as_deref() else {
+            return Vec::new();
+        };
+        let q = self.search_input.value().trim().to_ascii_lowercase();
+        let port_q = q.strip_prefix(':').unwrap_or(&q);
+        snap.listening_ports
+            .iter()
+            .filter(|lp| {
+                q.is_empty()
+                    || lp.port.to_string().contains(port_q)
+                    || lp.process_name.to_ascii_lowercase().contains(&q)
+                    || lp.bind_addr.to_ascii_lowercase().contains(&q)
+                    || lp
+                        .service
+                        .as_ref()
+                        .is_some_and(|svc| svc.to_ascii_lowercase().contains(&q))
+            })
+            .collect()
+    }
+
+    /// Returns socket connections filtered by `monitor_socket_state_filter` (`All | Listen | Established`) and search query.
+    pub fn filtered_socket_connections(&self) -> Vec<&SocketConnectionRow> {
+        let Some(snap) = self.socket_inspection.as_deref() else {
+            return Vec::new();
+        };
+        let q = self.search_input.value().trim().to_ascii_lowercase();
+        snap.connections
+            .iter()
+            .filter(|c| match self.monitor_socket_state_filter {
+                1 => c.state.eq_ignore_ascii_case("LISTEN"),
+                2 => c.state.eq_ignore_ascii_case("ESTABLISHED"),
+                _ => true,
+            })
+            .filter(|c| {
+                q.is_empty()
+                    || c.process_name.to_ascii_lowercase().contains(&q)
+                    || c.local_port.to_string().contains(&q)
+                    || c.remote_port.is_some_and(|p| p.to_string().contains(&q))
+                    || c.remote_addr
+                        .as_ref()
+                        .is_some_and(|r| r.to_ascii_lowercase().contains(&q))
+            })
+            .collect()
+    }
+
     /// Returns whether a [`TopProcessEntry`] matches active `:port` / text search & quick filters.
     fn process_matches_active_filters(
         &self,
@@ -136,6 +191,9 @@ impl AppState {
         query: &str,
         port_filter: Option<u16>,
     ) -> bool {
+        if self.monitor_process_pinned_only && !self.is_process_pinned(p.pid, &p.name) {
+            return false;
+        }
         if let Some(port) = port_filter {
             let matches_bw = self.process_bandwidth.as_ref().is_some_and(|bw| {
                 bw.processes.iter().any(|bp| {
@@ -149,7 +207,15 @@ impl AppState {
                             ep.rsplit(':').next().and_then(|s| s.parse::<u16>().ok()) == Some(port)
                         }))
             });
-            if !(matches_bw || matches_net) {
+            let matches_sock = self.socket_inspection.as_ref().is_some_and(|sock| {
+                sock.listening_ports
+                    .iter()
+                    .any(|lp| lp.pid == p.pid && lp.port == port)
+                    || sock.connections.iter().any(|c| {
+                        c.pid == p.pid && (c.local_port == port || c.remote_port == Some(port))
+                    })
+            });
+            if !(matches_bw || matches_net || matches_sock) {
                 return false;
             }
         } else if !(query.is_empty()
@@ -298,8 +364,13 @@ impl AppState {
                     .to_ascii_lowercase()
                     .cmp(&b.name.to_ascii_lowercase()),
             };
+            let a_pinned = self.is_process_pinned(a.pid, &a.name);
+            let b_pinned = self.is_process_pinned(b.pid, &b.name);
             let directed = if asc { ord } else { ord.reverse() };
-            directed.then_with(|| a.pid.cmp(&b.pid))
+            b_pinned
+                .cmp(&a_pinned)
+                .then(directed)
+                .then_with(|| a.pid.cmp(&b.pid))
         });
         procs
     }
@@ -318,7 +389,8 @@ impl AppState {
 
         let has_filter = port_filter.is_some()
             || !q.is_empty()
-            || self.process_quick_filter != ProcessQuickFilter::All;
+            || self.process_quick_filter != ProcessQuickFilter::All
+            || self.monitor_process_pinned_only;
         if !has_filter {
             return build_process_tree_sorted(
                 &res.top_processes,
@@ -402,6 +474,15 @@ impl AppState {
     /// Returns the currently highlighted process `(pid, name, exe_or_cwd)` across active view modes.
     #[must_use]
     pub fn selected_monitor_process_identity(&self) -> Option<(u32, String, Option<String>)> {
+        if self.monitor_subview == super::MonitorSubView::Network && self.monitor_network_ports_view
+        {
+            let ports = self.filtered_listening_ports();
+            let lp = ports.get(
+                self.listening_ports_selected
+                    .min(ports.len().saturating_sub(1)),
+            )?;
+            return Some((lp.pid, lp.process_name.clone(), None));
+        }
         if self.monitor_app_groups_mode || self.process_view_mode == ProcessViewMode::GroupedApps {
             let apps = self.filtered_aggregated_apps();
             let grp = apps.get(

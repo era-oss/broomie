@@ -857,21 +857,38 @@ pub(crate) fn render_probalance_card<S: GuiHost>(
     {
         for (idx, out) in rep.outcomes.iter().take(10).enumerate() {
             body = body.child(
-                row()
+                col()
                     .key(format!("probalance-outcome-{idx}"))
                     .w_full()
-                    .padding(6.0)
-                    .gap(8.0)
-                    .center_y()
+                    .min_w(0.0)
+                    .padding(8.0)
+                    .gap(4.0)
                     .radius(k.radius.xs)
                     .fill(k.c.layer_02)
-                    .child(neutral_badge(theme, format!("PID {}", out.pid)))
                     .child(
-                        text(&out.process_name)
-                            .font(k.ty.small_medium)
-                            .color(k.c.text_base),
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(8.0)
+                            .center_y()
+                            .child(neutral_badge(theme, format!("PID {}", out.pid)))
+                            .child(
+                                text(&out.process_name)
+                                    .font(k.ty.small_medium)
+                                    .color(k.c.text_base)
+                                    .truncate()
+                                    .grow(1.0)
+                                    .shrink()
+                                    .min_w(0.0),
+                            ),
                     )
-                    .child(neutral_badge(theme, &out.note)),
+                    .child(
+                        text(&out.note)
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .wrap()
+                            .w_full(),
+                    ),
             );
         }
     }

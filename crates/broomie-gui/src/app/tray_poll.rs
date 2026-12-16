@@ -880,10 +880,13 @@ pub(crate) fn contextual_search_focus_key(gui: &GuiState) -> Option<&'static str
             RecoverySubTab::DeepScan => Some("recovery-cand-search"),
             _ => Some("header-search-input"),
         },
+        GuiSection::Monitor => match gui.monitor_subview {
+            crate::state::MonitorSubView::Processes => Some("monitor-port-filter-input"),
+            _ => None,
+        },
         GuiSection::Cleaner
         | GuiSection::DevCaches
         | GuiSection::Disk
-        | GuiSection::Monitor
         | GuiSection::Agents
         | GuiSection::Logs => Some("header-search-input"),
         GuiSection::Dashboard

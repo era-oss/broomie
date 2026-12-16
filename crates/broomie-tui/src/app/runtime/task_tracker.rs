@@ -235,6 +235,13 @@ pub enum TaskKind {
     InspectProcessDetail,
     QuitProcess,
     ExportMonitorSnapshot,
+    PushOtlpMetricsNow,
+    TestAlertSinksNow,
+    SampleNetworkContext,
+    SampleSleepBlockers,
+    SampleSocketInspection,
+    SampleBootProfileDeltas,
+    ExportBootProfileCsv,
 }
 
 impl TaskKind {
@@ -479,6 +486,13 @@ impl TaskKind {
             CoreCommand::InspectProcessDetail { .. } => Self::InspectProcessDetail,
             CoreCommand::QuitProcess { .. } => Self::QuitProcess,
             CoreCommand::ExportMonitorSnapshot { .. } => Self::ExportMonitorSnapshot,
+            CoreCommand::PushOtlpMetricsNow => Self::PushOtlpMetricsNow,
+            CoreCommand::TestAlertSinksNow => Self::TestAlertSinksNow,
+            CoreCommand::SampleNetworkContext => Self::SampleNetworkContext,
+            CoreCommand::SampleSleepBlockers => Self::SampleSleepBlockers,
+            CoreCommand::SampleSocketInspection => Self::SampleSocketInspection,
+            CoreCommand::SampleBootProfileDeltas => Self::SampleBootProfileDeltas,
+            CoreCommand::ExportBootProfileCsv { .. } => Self::ExportBootProfileCsv,
         }
     }
 
@@ -580,6 +594,10 @@ impl TaskKind {
                 | Self::ListAppSleepStates
                 | Self::SampleNetworkTimeline
                 | Self::SampleNetworkAnomalies
+                | Self::SampleNetworkContext
+                | Self::SampleSleepBlockers
+                | Self::SampleSocketInspection
+                | Self::SampleBootProfileDeltas
                 | Self::InspectNetworkPcap
                 | Self::ExplainEntity
                 | Self::PickWindowTarget
@@ -837,7 +855,14 @@ impl TaskKind {
             | Self::RevokePolicyEnvelope
             | Self::InspectProcessDetail
             | Self::QuitProcess
-            | Self::ExportMonitorSnapshot => None,
+            | Self::ExportMonitorSnapshot
+            | Self::SampleNetworkContext
+            | Self::SampleSleepBlockers
+            | Self::SampleSocketInspection
+            | Self::SampleBootProfileDeltas
+            | Self::ExportBootProfileCsv => None,
+            Self::PushOtlpMetricsNow => Some(BusyOp::PushOtlpMetrics),
+            Self::TestAlertSinksNow => Some(BusyOp::TestAlertSinks),
         }
     }
 }

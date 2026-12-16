@@ -2,7 +2,7 @@
 
 <img src="../../assets/icons/broomie.svg" width="96" alt="Broomie" />
 
-# Broomie (`v1.4.0`)
+# Broomie (`v1.5.0`)
 
 **Bộ công cụ Rust đa nền tảng để dọn dẹp hệ thống & cache lập trình viên, khôi phục dữ liệu 4 tầng (Giai đoạn A/B/C), giám sát tài nguyên trực tiếp, xử lý tiến trình coding agent treo, phân tích ổ đĩa, tiện ích Homelab và máy chủ MCP chỉ đọc an toàn — đi kèm GUI GPU bản địa, TUI và CLI.**
 
@@ -12,7 +12,7 @@
 [![Rust Edition](https://img.shields.io/badge/rust-Edition%202024-orange)](architecture.md)
 [![Platforms](https://img.shields.io/badge/platforms-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-informational)](#cài-đặt)
 
-[English README](../../README.md) · [Tính năng nổi bật](#tính-năng-nổi-bật-v0100--v140) · [Cài đặt](#cài-đặt) · [Kiến trúc 13 Crate](architecture.md) · [Mô hình An toàn](safety-model.md) · [Tham chiếu CLI](cli-reference.md)
+[English README](../../README.md) · [Tính năng nổi bật](#tính-năng-nổi-bật-v0100--v150) · [Cài đặt](#cài-đặt) · [Kiến trúc 13 Crate](architecture.md) · [Mô hình An toàn](safety-model.md) · [Tham chiếu CLI](cli-reference.md)
 
 </div>
 
@@ -33,7 +33,7 @@ Broomie kết hợp một lõi Rust độc lập giao diện (`broomie-core` tro
 
 ## Kiến trúc 13 Crate & Giao diện Sidebar 5 Nhóm
 
-Không gian làm việc Rust Edition 2024 (`resolver = "3"`, phiên bản `1.4.0`, giấy phép `GPL-3.0-only`) gồm **13 crate** sắp xếp theo đồ thị không chu trình (DAG):
+Không gian làm việc Rust Edition 2024 (`resolver = "3"`, phiên bản `1.5.0`, giấy phép `GPL-3.0-only`) gồm **13 crate** sắp xếp theo đồ thị không chu trình (DAG):
 
 - **Tầng 0**: `broomie-platform` (đường dẫn `StandardPaths`, nâng quyền cục bộ, tiến trình, CoW `try_cow_clone_file`, Keychain OS, SHA-256) · `broomie-storage` (SQLite nhúng `SCHEMA_V11`, WAL + `ReaderPool`, `query_only = ON` khi chỉ đọc).
 - **Tầng 0.5**: `broomie-helper` (daemon tối giản quyền **tùy chọn 100%**, xác thực ngang hàng `SO_PEERCRED`/`LOCAL_PEERCRED` và SDDL Windows, đúng 4 RPC hẹp + `Ping`, hỗ trợ eBPF CO-RE trên Linux với `UserSpaceFallback`).
@@ -49,14 +49,14 @@ Không gian làm việc Rust Edition 2024 (`resolver = "3"`, phiên bản `1.4.0
   1. **Dọn dẹp & Lưu trữ (`Clean & Storage`)**: `Hệ thống & Riêng tư` (`Cleaner`), `Cache Dev & AI` (`DevCaches` — toolchain, mô hình AI, kho lưu trữ agent, Git Worktree CoW, **Docker & Containers** đa ngữ cảnh `docker`/`podman`/Apple `container`/`nerdctl`/`finch` với xác nhận volume nghiêm ngặt, dọn Dev mặc định Xóa vĩnh viễn nhanh với tùy chọn `--trash`), và `Ổ đĩa & Space Lens` (`Disk` — Space Lens 3.0 `Treemap`, `Sunburst`, `Miller Columns`, `Flat Files`, Media Dupes 2.0, kiểm tra tệp lỗi, ảnh chụp đĩa).
   2. **Ứng dụng & Tối ưu (`Apps & Tune`)**: `Ứng dụng & Gỡ bỏ` (`AppsStartup` — Uninstaller 2.0, Dữ liệu mồ côi, Cập nhật ứng dụng & gói, Quản lý khởi động, cùng Extension trình duyệt & Kiểm tra tiến trình nền ở chế độ Nâng cao) và `Tối ưu hóa` (`Optimize` — bộ tối ưu 36 quy tắc, Secret Hygiene 2.0, Quyền riêng tư, System Doctor).
   3. **An toàn & Khôi phục (`Safety & Recovery`)**: `Khôi phục` (`Recovery`) — tách biệt hoàn toàn khỏi `Dọn dẹp & Lưu trữ`, gồm 6 tab con lọc theo chế độ (`Thùng rác & Hoàn tác`, `Kho bảo vệ CoW`, `Bản chụp nhanh`, + Nâng cao: `Kho Cách ly .bqv`, `Quét sâu & Khôi phục thô`, `Ảnh đĩa & Phiên làm việc`).
-  4. **Giám sát & AI (`Monitor & AI`)**: `Giám sát hệ thống` (`Monitor` với 5 mục con đồng bộ 1:1 GUI/TUI: `Overview`, `Processes`, `Hardware & Sensors`, `Network`, và `Automation & Boot` ở chế độ Nâng cao — biểu đồ 900 mẫu `1m|5m|15m`, cụm nhân P/E, cấu phần RAM, cây tiến trình, thanh tra PID & rào chắn thoát an toàn, cảm biến quạt/nhiệt/GPU và xuất JSON/Markdown), `Coding Agent` (`Agents`), `Radar Rác` (`JunkRadar`).
+  4. **Giám sát & AI (`Monitor & AI`)**: `Giám sát hệ thống` (`Monitor` với 5 mục con đồng bộ 1:1 GUI/TUI: `Overview`, `Processes`, `Hardware & Sensors`, `Network`, và `Automation & Boot` ở chế độ Nâng cao — dải thông số CPU/OS/uptime, nhịp phân trang VM/swap-in, huy hiệu dự báo ngày còn lại của ổ đĩa, biểu đồ 900 mẫu `1m|5m|15m`, cụm nhân P/E, cấu phần RAM, ghim tiến trình `★` nổi lên đầu, tiến trình chặn ngủ máy & công suất/ETA pin, giao diện mạng trực tiếp + Dev Listening Ports (`Copy URL`, lọc `:port`, dừng an toàn) + Active Socket Inspector (`[L]`/`[s]`), Top tiến trình tiêu thụ năng lượng, đo tốc độ đọc SSD an toàn, Wi-Fi trực tiếp & láng giềng LAN, gắn nhãn dịch vụ/GeoIP/ASN trên kết nối xa, dòng thời gian Tự động & Cảnh báo liên kết sang `Causal Forensics`, so sánh `+ms/-ms` & xuất CSV hồ sơ khởi động (`[X]`), gửi thử Alert Sinks & đẩy thử OTLP, cây tiến trình, thanh tra PID & rào chắn thoát an toàn, cảm biến quạt/nhiệt/GPU và xuất JSON/Markdown), `Coding Agent` (`Agents`), `Radar Rác` (`JunkRadar`).
   5. **Hệ thống & Ứng dụng (`App & System`)**: `Cài đặt` (`Settings` với 7 tab con: 5 ở Tiêu chuẩn + `Bộ dữ liệu` & `Dịch vụ Hỗ trợ` ở Nâng cao), `Cập nhật` (`Update` — trang cập nhật phần mềm riêng có Ghi chú phát hành lên cao và lưu tức thì tùy chọn tự kiểm tra), và `Thông tin` (`About` — Brand Hero, sao chép thông tin hệ thống, cam kết an toàn, giấy phép & kho mã nguồn).
   - **Ghim cuối thanh bên**: `Nhật ký & Lỗi` (`Logs`), nút chuyển `Tiêu chuẩn | Nâng cao` & nút `Độc lập / Daemon` mở ngăn kéo `Tác vụ nền`.
 - **TUI 5 Nhóm / 13 Mục + Lớp phủ `[L]`/`F9`**: `[1] Tổng quan`, nhóm `Dọn dẹp & Lưu trữ` (`[2] Dọn rác`, `[3] Dọn dẹp Developer`, `[4] Ổ đĩa` tích hợp Trùng lặp), nhóm `Ứng dụng & Tối ưu` (`[5] Ứng dụng & Gỡ bỏ`, `[6] Tối ưu`), nhóm `An toàn & Khôi phục` (`[7]`/`[R] Khôi phục` tách biệt hoàn toàn), nhóm `Giám sát & AI` (`[8] Giám sát`, `[9] Agent AI`, `Radar Rác` độc lập), nhóm `Hệ thống & Ứng dụng` (`[0]`/`,`/`Alt+,` `Cài đặt`, `Cập nhật`, `Thông tin`), cùng lớp phủ `[L]`/`F9` (`Nhật ký & Tác vụ`).
 
 ---
 
-## Tính năng nổi bật (`v0.10.0` – `v1.4.0`)
+## Tính năng nổi bật (`v0.10.0` – `v1.5.0`)
 
 ### Dọn dẹp Thông minh, Dữ liệu Lai & Bảo mật Quy tắc
 - **Smart Care & Dọn dẹp Lai**: Kết hợp mô-đun Rust với quy tắc TOML (`rules/`) và bộ kiểm lỗi **`Winapp2.ini` nghiêm ngặt** (kiểm tra SHA-256 tùy chọn, **không bao giờ** chuyển `RegKey#` thành công cụ dọn registry, chặn mẫu đường dẫn người dùng quá rộng như `C:\Users\*`, `$HOME/*`).
@@ -103,7 +103,7 @@ curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/instal
 curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh -s -- --cli --helper
 
 # Ghim phiên bản cụ thể
-curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh -s -- --version v1.4.0
+curl -fsSL https://raw.githubusercontent.com/era-oss/broomie/main/scripts/install.sh | sh -s -- --version v1.5.0
 ```
 
 ```powershell

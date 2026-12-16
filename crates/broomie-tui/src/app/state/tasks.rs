@@ -237,6 +237,9 @@ pub enum BusyOp {
     FleetProposals,
     QuitProcess,
     ExportMonitorSnapshot,
+    ExportBootProfileCsv,
+    PushOtlpMetrics,
+    TestAlertSinks,
 }
 
 impl BusyOp {
@@ -389,6 +392,8 @@ impl BusyOp {
                     | Self::RmaDiagnosticExport
                     | Self::EcmpTraceroute
                     | Self::PrometheusMetrics
+                    | Self::PushOtlpMetrics
+                    | Self::TestAlertSinks
                     | Self::PickWindowTarget
             ),
             TabId::Agents => matches!(
@@ -609,6 +614,9 @@ impl BusyOp {
             Self::FleetProposals => TaskKind::RunFleetProposals,
             Self::QuitProcess => TaskKind::QuitProcess,
             Self::ExportMonitorSnapshot => TaskKind::ExportMonitorSnapshot,
+            Self::ExportBootProfileCsv => TaskKind::ExportBootProfileCsv,
+            Self::PushOtlpMetrics => TaskKind::PushOtlpMetricsNow,
+            Self::TestAlertSinks => TaskKind::TestAlertSinksNow,
         }
     }
 
@@ -694,7 +702,10 @@ impl BusyOp {
             Self::FleetStatus
             | Self::FleetProposals
             | Self::QuitProcess
-            | Self::ExportMonitorSnapshot => "tab.monitor",
+            | Self::ExportMonitorSnapshot
+            | Self::ExportBootProfileCsv
+            | Self::PushOtlpMetrics
+            | Self::TestAlertSinks => "tab.monitor",
             Self::Optimizations | Self::SecretHygiene | Self::PrivacyPermissions => {
                 "nav.section.optimize_short"
             }

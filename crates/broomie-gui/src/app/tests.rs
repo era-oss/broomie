@@ -910,6 +910,7 @@ fn v0_3_0_predictive_smart_monitor_and_recovery_gate_ui() {
     state.ui_mode = crate::state::GuiUiMode::Power;
     state.section = GuiSection::Monitor;
     state.monitor_subview = crate::state::MonitorSubView::Hardware;
+    state.hardware_subtab = crate::state::HardwareSubTab::StorageSmart;
     let mut rt = new_headless_runtime(state, (1280.0, 900.0));
     rt.frame(0.0);
     assert!(rt.find("monitor-predictive-smart-card-0").is_some());
@@ -2490,28 +2491,35 @@ fn headless_v0_5_0_space_lens_upgrade_ddrescue_partitions_and_telemetry() {
     });
     rt.update(|s, _tx| {
         s.monitor_subview = crate::state::MonitorSubView::Network;
+        s.network_subtab = crate::state::NetworkSubTab::LiveTrafficPorts;
     });
     rt.frame(0.0);
-    assert!(rt.find("monitor-bandwidth-section").is_some());
+    assert!(rt.find("monitor-process-network").is_some());
     assert!(rt.find("monitor-bandwidth-mode-badge").is_some());
     assert!(rt.find("bw-proc-0").is_some());
 
     rt.update(|s, _tx| {
         s.ui_mode = crate::state::GuiUiMode::Power;
         s.monitor_subview = crate::state::MonitorSubView::Hardware;
+        s.hardware_subtab = crate::state::HardwareSubTab::PowerThermals;
     });
     rt.frame(0.0);
     assert!(rt.find("monitor-sensors-section").is_some());
     assert!(rt.find("monitor-sensors-apple-silicon").is_some());
     assert!(rt.find("monitor-sensors-linux-psi").is_some());
+    rt.update(|s, _tx| {
+        s.hardware_subtab = crate::state::HardwareSubTab::GpuNpu;
+    });
+    rt.frame(0.0);
     assert!(rt.find("gpu-device-0").is_some());
     assert!(rt.find("gpu-proc-0").is_some());
 
     rt.update(|s, _tx| {
         s.monitor_subview = crate::state::MonitorSubView::Automation;
+        s.automation_subtab = crate::state::AutomationSubTab::BootProfiler;
     });
     rt.frame(0.0);
-    assert!(rt.find("monitor-boot-section").is_some());
+    assert!(rt.find("monitor-boot-profile-card").is_some());
     assert!(rt.find("monitor-boot-total-badge").is_some());
     assert!(rt.find("boot-gantt-bar-0").is_some());
     assert!(rt.find("boot-slowest-svc-0").is_some());
@@ -6116,6 +6124,7 @@ async fn shared_state_hooks_and_live_dispatch() {
             process_energy: Vec::new(),
             memory_composition: None,
             cpu_core_clusters: Vec::new(),
+            hardware_spec: None,
         })));
     }
     assert_eq!(gui.mem_history.len(), MONITOR_HISTORY_CAP);
@@ -13934,6 +13943,7 @@ fn kill_process_pid_confirm_modal_displays_process_name_and_pid_without_debug_ou
         process_energy: Vec::new(),
         memory_composition: None,
         cpu_core_clusters: Vec::new(),
+        hardware_spec: None,
     })));
 
     let mut rt = headless_key_runtime(gui);
@@ -14458,6 +14468,7 @@ fn idle_poll_intervals_commands_fingerprints_and_overlay_sync_throttle() {
         gpu_usage_percent: None,
         memory_composition: None,
         cpu_core_clusters: Vec::new(),
+        hardware_spec: None,
     };
     gui.apply_event(CoreEvent::ResourceTick(Box::new(base_snap.clone())));
     let fp1 = gui.resources_fingerprint();
@@ -14590,6 +14601,7 @@ async fn wave5b_unified_five_tab_monitor_tree_cadence_inspector_quit_guards_fans
             free_bytes: 8 * 1024 * 1024 * 1024,
             swap_used_bytes: 5 * 1024 * 1024 * 1024,
             swap_total_bytes: 8 * 1024 * 1024 * 1024,
+            ..Default::default()
         }),
         cpu_core_clusters: vec![
             CoreClusterKind::Performance,
@@ -14597,6 +14609,7 @@ async fn wave5b_unified_five_tab_monitor_tree_cadence_inspector_quit_guards_fans
             CoreClusterKind::Efficiency,
             CoreClusterKind::Efficiency,
         ],
+        hardware_spec: None,
     };
 
     rt.update(|s, _tx| {

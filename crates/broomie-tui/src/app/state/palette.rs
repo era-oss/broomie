@@ -488,6 +488,12 @@ fn localized_palette_commands(lang: Language) -> Vec<PaletteCommand> {
             action: Action::ProbeSmartStoryAndBenchmark,
         },
         PaletteCommand {
+            id: "monitor.ssd_read_benchmark",
+            label: tr(lang, "smart_story.run_bench_btn"),
+            hint: "B",
+            action: Action::ProbeSsdReadBenchmark,
+        },
+        PaletteCommand {
             id: "monitor.ecmp_traceroute",
             label: tr(lang, "ecmp.title"),
             hint: "U",
@@ -649,6 +655,36 @@ fn localized_palette_commands(lang: Language) -> Vec<PaletteCommand> {
             label: tr(lang, "monitor.export_md_btn"),
             hint: "C-e",
             action: Action::ExportMonitorSnapshot(broomie_core::MonitorExportFormat::Markdown),
+        },
+        PaletteCommand {
+            id: "monitor.otlp_push_now",
+            label: tr(lang, "otlp.push_now_btn"),
+            hint: "O",
+            action: Action::PushOtlpMetricsNow,
+        },
+        PaletteCommand {
+            id: "monitor.test_alert_sinks",
+            label: tr(lang, "alert_sinks.test_btn"),
+            hint: "W",
+            action: Action::TestAlertSinksNow,
+        },
+        PaletteCommand {
+            id: "monitor.toggle_pin_proc",
+            label: tr(lang, "monitor.pin_btn"),
+            hint: "*",
+            action: Action::TogglePinSelectedMonitorProcess,
+        },
+        PaletteCommand {
+            id: "monitor.toggle_listening_ports",
+            label: tr(lang, "network.listening_ports_title"),
+            hint: "L",
+            action: Action::ToggleMonitorNetworkPortsView,
+        },
+        PaletteCommand {
+            id: "monitor.export_boot_csv",
+            label: tr(lang, "telemetry.boot.export_csv"),
+            hint: "X",
+            action: Action::ExportBootProfileCsv,
         },
         PaletteCommand {
             id: "monitor.preset.dev_heavy",

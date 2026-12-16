@@ -1310,6 +1310,7 @@ pub(super) fn try_dispatch_live(
                     );
                     auto_promote_to_power_for_target(&mut s.gui, target_lbl);
                     s.gui.monitor_subview = crate::state::MonitorSubView::Automation;
+                    s.gui.automation_subtab = crate::state::AutomationSubTab::BootProfiler;
                     dispatch_live(s, tx, GuiAction::Navigate(GuiSection::Monitor));
                     dispatch_live(s, tx, GuiAction::RefreshBootProfile);
                 }
@@ -1381,8 +1382,14 @@ pub(super) fn try_dispatch_live(
                     dispatch_live(s, tx, GuiAction::ToggleNetworkSilentMode);
                 }
                 CommandPaletteAction::EvaluateTriggersNow => {
+                    let target_lbl = tr(
+                        s.gui.active_lang(),
+                        crate::state::MonitorSubView::Automation.i18n_key(),
+                    );
+                    auto_promote_to_power_for_target(&mut s.gui, target_lbl);
+                    s.gui.monitor_subview = crate::state::MonitorSubView::Automation;
+                    s.gui.automation_subtab = crate::state::AutomationSubTab::TriggersProBalance;
                     dispatch_live(s, tx, GuiAction::Navigate(GuiSection::Monitor));
-                    s.gui.triggers_modal_open = true;
                     dispatch_live(s, tx, GuiAction::EvaluateTriggersNow);
                 }
             }

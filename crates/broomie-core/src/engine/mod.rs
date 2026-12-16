@@ -7,9 +7,9 @@ use std::time::Instant;
 use async_trait::async_trait;
 use broomie_cleaners::CleanerRegistry;
 use broomie_monitor::{
-    BandwidthSampler, IoTracker, NetworkAnomalyAlert, NetworkAnomalyDetector, OsTimerCommandRunner,
-    ProBalanceTracker, ResourceSnapshot, SmartHealthGrade, TimerCommandRunner, TriggerAlertEvent,
-    TriggerEvaluator,
+    BandwidthSampler, BootProfileReport, BootServiceDelta, IoTracker, NetworkAnomalyAlert,
+    NetworkAnomalyDetector, OsTimerCommandRunner, ProBalanceTracker, ResourceSnapshot,
+    SmartHealthGrade, TimerCommandRunner, TriggerAlertEvent, TriggerEvaluator,
 };
 use broomie_platform::{
     ElevationRunner, PlatformProfile, ProcessInspector, ProcessSignaler, StandardPaths,
@@ -162,6 +162,8 @@ impl CoalescingProgressSender {
     }
 }
 
+pub(super) type CachedBootProfile = Arc<Mutex<Option<(BootProfileReport, Vec<BootServiceDelta>)>>>;
+
 /// Production [`CoreBackend`] wiring `broomie-platform`, `broomie-storage`, `broomie-cleaners`,
 /// `broomie-monitor`, `broomie-analyzer`, and [`SafetyGuard`].
 pub struct RealCoreBackend {
@@ -197,6 +199,7 @@ pub struct RealCoreBackend {
     pub(super) pending_network_anomalies: Arc<Mutex<Vec<NetworkAnomalyAlert>>>,
     pub(super) unlocked_volumes: Arc<Mutex<HashMap<String, v14::UnlockedVolumeEntry>>>,
     pub(super) last_smart_grades: Arc<Mutex<HashMap<String, SmartHealthGrade>>>,
+    pub(super) last_boot_profile: CachedBootProfile,
     pub(super) trigger_telemetry_cache: Arc<Mutex<v13::TriggerTelemetryCache>>,
     pub(super) process_write_batcher: Arc<Mutex<Option<Arc<broomie_storage::ProcessWriteBatcher>>>>,
 }
@@ -400,6 +403,7 @@ impl RealCoreBackend {
             pending_network_anomalies: Arc::new(Mutex::new(Vec::new())),
             unlocked_volumes: Arc::new(Mutex::new(HashMap::new())),
             last_smart_grades: Arc::new(Mutex::new(HashMap::new())),
+            last_boot_profile: Arc::new(Mutex::new(None)),
             trigger_telemetry_cache: Arc::new(Mutex::new(v13::TriggerTelemetryCache::default())),
             process_write_batcher: Arc::new(Mutex::new(None)),
         })
@@ -867,6 +871,13 @@ const fn real_dispatch_bucket(cmd: &CoreCommand) -> u8 {
         | CoreCommand::InspectProcessDetail { .. }
         | CoreCommand::QuitProcess { .. }
         | CoreCommand::ExportMonitorSnapshot { .. }
+        | CoreCommand::PushOtlpMetricsNow
+        | CoreCommand::TestAlertSinksNow
+        | CoreCommand::SampleSleepBlockers
+        | CoreCommand::SampleSocketInspection
+        | CoreCommand::SampleBootProfileDeltas
+        | CoreCommand::ExportBootProfileCsv { .. }
+        | CoreCommand::SampleNetworkContext
         | CoreCommand::ScanTrashAndAuditUndo
         | CoreCommand::RestoreTrashItems { .. }
         | CoreCommand::EmptyTrash { .. }
@@ -1681,6 +1692,7 @@ impl RealCoreBackend {
                 .await
             }
             CoreCommand::SampleNetworkAnomalies => self.cmd_sample_network_anomalies(events).await,
+            CoreCommand::SampleNetworkContext => self.cmd_sample_network_context(events).await,
             CoreCommand::ExportNetworkPcap {
                 out_path,
                 max_packets,
@@ -1995,6 +2007,20 @@ impl RealCoreBackend {
             CoreCommand::ExportMonitorSnapshot { path, format } => {
                 self.cmd_export_monitor_snapshot(path, format, events, cancel)
                     .await
+            }
+            CoreCommand::PushOtlpMetricsNow => self.cmd_push_otlp_metrics_now(events, cancel).await,
+            CoreCommand::TestAlertSinksNow => self.cmd_test_alert_sinks_now(events, cancel).await,
+            CoreCommand::SampleSleepBlockers => {
+                self.cmd_sample_sleep_blockers(events, cancel).await
+            }
+            CoreCommand::SampleSocketInspection => {
+                self.cmd_sample_socket_inspection(events, cancel).await
+            }
+            CoreCommand::SampleBootProfileDeltas => {
+                self.cmd_sample_boot_profile_deltas(events, cancel).await
+            }
+            CoreCommand::ExportBootProfileCsv { path } => {
+                self.cmd_export_boot_profile_csv(path, events, cancel).await
             }
 
             cmd @ (CoreCommand::ScanTrashAndAuditUndo

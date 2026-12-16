@@ -636,6 +636,7 @@ mod rune_ui_tests {
             }],
             memory_composition: None,
             cpu_core_clusters: Vec::new(),
+            hardware_spec: None,
         });
         state.ecmp_report = Some(Box::new(EcmpTracerouteReport {
             target: "1.1.1.1".to_string(),
@@ -768,12 +769,18 @@ mod rune_ui_tests {
             assert!(rt.find("monitor-bluetooth-batteries").is_some());
             assert!(rt.find("monitor-bt-battery-0").is_some());
 
-            rt.update(|s, _tx| s.monitor_subview = MonitorSubView::Network);
+            rt.update(|s, _tx| {
+                s.monitor_subview = MonitorSubView::Network;
+                s.network_subtab = broomie_gui::state::NetworkSubTab::Diagnostics;
+            });
             rt.frame(0.0);
             assert!(rt.find("monitor-ecmp-card").is_some());
             assert!(rt.find("monitor-ecmp-summary").is_some());
 
-            rt.update(|s, _tx| s.monitor_subview = MonitorSubView::Automation);
+            rt.update(|s, _tx| {
+                s.monitor_subview = MonitorSubView::Automation;
+                s.automation_subtab = broomie_gui::state::AutomationSubTab::Exporters;
+            });
             rt.frame(0.0);
             assert!(rt.find("monitor-prometheus-card").is_some());
             assert!(rt.find("monitor-prometheus-preview-box").is_some());
@@ -1596,13 +1603,20 @@ mod rune_ui_tests {
             );
 
             // 2. Monitor Automation (DiskDaysRemaining Trigger selector)
-            rt.update(|s, _tx| s.monitor_subview = MonitorSubView::Automation);
+            rt.update(|s, _tx| {
+                s.monitor_subview = MonitorSubView::Automation;
+                s.automation_subtab = broomie_gui::state::AutomationSubTab::TriggersProBalance;
+                s.triggers_modal_open = true;
+            });
             rt.frame(0.0);
             assert!(rt.find("monitor-triggers-card").is_some());
             assert!(rt.find("trigger-draft-metric").is_some());
 
             // 3. Monitor Hardware (Storage Pools)
-            rt.update(|s, _tx| s.monitor_subview = MonitorSubView::Hardware);
+            rt.update(|s, _tx| {
+                s.monitor_subview = MonitorSubView::Hardware;
+                s.hardware_subtab = broomie_gui::state::HardwareSubTab::StorageSmart;
+            });
             rt.frame(0.0);
             assert!(rt.find("monitor-storage-pools-card").is_some());
             assert!(rt.find("monitor-pool-0").is_some());
@@ -1618,31 +1632,16 @@ mod rune_ui_tests {
                 audit.debug_leak_texts
             );
 
-            // 4. Monitor Automation (Fleet Overview)
-            rt.update(|s, _tx| s.monitor_subview = MonitorSubView::Automation);
-            rt.frame(0.0);
-            assert!(rt.find("disk-fleet-overview-card").is_some());
-            assert!(rt.find("fleet-node-0").is_some());
-            assert!(rt.find("fleet-node-1").is_some());
-            let audit = audit_runtime_layout(&rt, (1320.0, 960.0));
-            assert!(
-                audit.overflow_elements.is_empty(),
-                "{:?}",
-                audit.overflow_elements
-            );
-            assert!(
-                audit.debug_leak_texts.is_empty(),
-                "{:?}",
-                audit.debug_leak_texts
-            );
-
-            // 5. Disk Insights (3-OS Space Lens + Forecast + Pools + Fleet)
+            // 4. Disk Insights (3-OS Space Lens + Forecast + Pools + Fleet)
             rt.update(|s, _tx| {
                 s.section = GuiSection::Disk;
                 s.disk_subview = broomie_gui::state::DiskSubView::Insights;
             });
             rt.frame(0.0);
             assert!(rt.find("disk-volume-breakdown-card").is_some());
+            assert!(rt.find("disk-fleet-overview-card").is_some());
+            assert!(rt.find("fleet-node-0").is_some());
+            assert!(rt.find("fleet-node-1").is_some());
             assert!(rt.find("fleet-proposal-0").is_some());
             let audit = audit_runtime_layout(&rt, (1320.0, 960.0));
             assert!(

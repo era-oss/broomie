@@ -96,6 +96,7 @@ fn trigger_engine_covers_all_variants_sustained_windows_cooldown_and_safe_hooks(
         gpu_usage_percent: None,
         memory_composition: None,
         cpu_core_clusters: Vec::new(),
+        hardware_spec: None,
     };
     let hw = HardwareHealthSnapshot {
         battery: None,

@@ -127,6 +127,28 @@ pub struct LanNeighborEntry {
     pub state: Option<String>,
 }
 
+/// Live local network interface summary (IPv4/IPv6, default gateway, DNS servers, link speed).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkInterfaceSummary {
+    /// OS interface name (`en0`, `eth0`, `wlan0`, `Ethernet`).
+    pub name: String,
+    /// Primary IPv4 address assigned to the interface.
+    pub ipv4: Option<String>,
+    /// Primary non-loopback IPv6 address assigned to the interface.
+    pub ipv6: Option<String>,
+    /// Default gateway IP associated with this interface, when applicable.
+    pub gateway: Option<String>,
+    /// Configured DNS resolver IP addresses visible to the host/interface.
+    #[serde(default)]
+    pub dns_servers: Vec<String>,
+    /// Link speed in Mbps, if reported.
+    pub link_speed_mbps: Option<u64>,
+    /// Whether the link/carrier is currently up.
+    pub is_up: bool,
+    /// Whether this interface is a wireless Wi-Fi adapter.
+    pub is_wifi: bool,
+}
+
 /// Returns `true` when manual silent mode is enabled or a known presentation/meeting/media
 /// fullscreen application is actively running.
 pub fn detect_silent_focus_mode(procs: &[ProcessInfo], manual_silent: bool) -> bool {
@@ -883,6 +905,439 @@ pub fn sample_lan_neighbors() -> Vec<LanNeighborEntry> {
     }
 }
 
+/// Parses `/etc/resolv.conf` `nameserver` entries cleanly.
+#[must_use]
+pub fn parse_resolv_conf_dns(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let stripped = line.split(['#', ';']).next().unwrap_or("").trim();
+        let mut parts = stripped.split_whitespace();
+        if parts.next() == Some("nameserver")
+            && let Some(ip) = parts.next()
+            && !ip.is_empty()
+            && !out.iter().any(|s| s == ip)
+        {
+            out.push(ip.to_string());
+        }
+    }
+    out
+}
+
+/// Parses Linux `ip -j addr show` + `ip -j route show default` JSON outputs into [`NetworkInterfaceSummary`].
+#[must_use]
+pub fn parse_linux_ip_addr_and_route(
+    addr_json: &str,
+    route_json: &str,
+    dns_servers: &[String],
+    speeds_mbps: &HashMap<String, u64>,
+    wifi_ifaces: &HashSet<String>,
+) -> Vec<NetworkInterfaceSummary> {
+    let mut gateways: HashMap<String, String> = HashMap::new();
+    if let Ok(routes) = serde_json::from_str::<Vec<serde_json::Value>>(route_json.trim()) {
+        for r in routes {
+            let dst = r.get("dst").and_then(|v| v.as_str()).unwrap_or("");
+            if dst != "default" && !dst.is_empty() {
+                continue;
+            }
+            if let (Some(dev), Some(gw)) = (
+                r.get("dev").and_then(|v| v.as_str()),
+                r.get("gateway").and_then(|v| v.as_str()),
+            ) {
+                gateways
+                    .entry(dev.to_string())
+                    .or_insert_with(|| gw.to_string());
+            }
+        }
+    }
+
+    let Ok(ifaces) = serde_json::from_str::<Vec<serde_json::Value>>(addr_json.trim()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in ifaces {
+        let Some(name) = item.get("ifname").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if name == "lo" || name.starts_with("lo:") {
+            continue;
+        }
+        let oper = item.get("operstate").and_then(|v| v.as_str()).unwrap_or("");
+        let is_up = oper.eq_ignore_ascii_case("UP");
+        let mut ipv4 = None;
+        let mut ipv6 = None;
+        if let Some(infos) = item.get("addr_info").and_then(|v| v.as_array()) {
+            for info in infos {
+                let family = info.get("family").and_then(|v| v.as_str()).unwrap_or("");
+                let local = info.get("local").and_then(|v| v.as_str()).unwrap_or("");
+                let scope = info.get("scope").and_then(|v| v.as_str()).unwrap_or("");
+                if family == "inet" && ipv4.is_none() && !local.is_empty() {
+                    ipv4 = Some(local.to_string());
+                } else if family == "inet6"
+                    && ipv6.is_none()
+                    && !local.is_empty()
+                    && !scope.eq_ignore_ascii_case("host")
+                {
+                    ipv6 = Some(local.to_string());
+                }
+            }
+        }
+        if !is_up && ipv4.is_none() && ipv6.is_none() {
+            continue;
+        }
+        let gateway = gateways.get(name).cloned();
+        let iface_dns = if gateway.is_some() || is_up {
+            dns_servers.to_vec()
+        } else {
+            Vec::new()
+        };
+        out.push(NetworkInterfaceSummary {
+            name: name.to_string(),
+            ipv4,
+            ipv6,
+            gateway,
+            dns_servers: iface_dns,
+            link_speed_mbps: speeds_mbps.get(name).copied(),
+            is_up,
+            is_wifi: wifi_ifaces.contains(name),
+        });
+    }
+    out.sort_by(|a, b| {
+        b.is_up
+            .cmp(&a.is_up)
+            .then_with(|| b.gateway.is_some().cmp(&a.gateway.is_some()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    out
+}
+
+/// Parses macOS `route -n get default` output into `(interface, gateway)`.
+#[must_use]
+pub fn parse_macos_route_default(raw: &str) -> Option<(String, String)> {
+    let mut iface = None;
+    let mut gw = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("interface:") {
+            iface = Some(val.trim().to_string());
+        } else if let Some(val) = trimmed.strip_prefix("gateway:") {
+            gw = Some(val.trim().to_string());
+        }
+    }
+    Some((iface?, gw?))
+}
+
+/// Parses macOS `scutil --dns` output into unique nameserver IPs.
+#[must_use]
+pub fn parse_macos_scutil_dns(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("nameserver[")
+            && let Some((_, ip)) = trimmed.split_once(':')
+        {
+            let clean = ip.trim();
+            if !clean.is_empty() && !out.iter().any(|s| s == clean) {
+                out.push(clean.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Parses macOS `ifconfig` output into active non-loopback [`NetworkInterfaceSummary`] entries.
+#[must_use]
+pub fn parse_macos_ifconfig(
+    raw: &str,
+    default_gateway: Option<(&str, &str)>,
+    dns_servers: &[String],
+    wifi_ifaces: &HashSet<String>,
+) -> Vec<NetworkInterfaceSummary> {
+    let mut out = Vec::new();
+    let mut cur_name: Option<String> = None;
+    let mut is_up = false;
+    let mut active_status = false;
+    let mut ipv4: Option<String> = None;
+    let mut ipv6: Option<String> = None;
+    let mut speed_mbps: Option<u64> = None;
+
+    let flush = |out: &mut Vec<NetworkInterfaceSummary>,
+                 name_opt: &mut Option<String>,
+                 up: bool,
+                 active: bool,
+                 v4: &mut Option<String>,
+                 v6: &mut Option<String>,
+                 spd: &mut Option<u64>| {
+        let Some(name) = name_opt.take() else {
+            return;
+        };
+        let ip4 = v4.take();
+        let ip6 = v6.take();
+        let sp = spd.take();
+        if name.starts_with("lo") || (ip4.is_none() && ip6.is_none() && !active) {
+            return;
+        }
+        let gw =
+            default_gateway.and_then(|(iface, addr)| (iface == name).then(|| addr.to_string()));
+        let up_flag = active || (up && ip4.is_some());
+        let dns = if gw.is_some() || up_flag {
+            dns_servers.to_vec()
+        } else {
+            Vec::new()
+        };
+        out.push(NetworkInterfaceSummary {
+            is_wifi: wifi_ifaces.contains(&name),
+            name,
+            ipv4: ip4,
+            ipv6: ip6,
+            gateway: gw,
+            dns_servers: dns,
+            link_speed_mbps: sp,
+            is_up: up_flag,
+        });
+    };
+
+    for line in raw.lines() {
+        if !line.starts_with([' ', '\t']) && !line.trim().is_empty() {
+            flush(
+                &mut out,
+                &mut cur_name,
+                is_up,
+                active_status,
+                &mut ipv4,
+                &mut ipv6,
+                &mut speed_mbps,
+            );
+            is_up = line.contains("<UP,") || line.contains(",UP,") || line.contains(",UP>");
+            active_status = false;
+            if let Some((iface, _)) = line.split_once(':') {
+                cur_name = Some(iface.trim().to_string());
+            }
+            continue;
+        }
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("inet ") {
+            if ipv4.is_none() {
+                ipv4 = rest.split_whitespace().next().map(|s| s.to_string());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("inet6 ") {
+            if ipv6.is_none() {
+                let raw_ip = rest.split_whitespace().next().unwrap_or("");
+                ipv6 = Some(raw_ip.split('%').next().unwrap_or(raw_ip).to_string());
+            }
+        } else if trimmed == "status: active" {
+            active_status = true;
+        } else if trimmed.starts_with("media:") && speed_mbps.is_none() {
+            if trimmed.contains("10Gbase") || trimmed.contains("10000") {
+                speed_mbps = Some(10_000);
+            } else if trimmed.contains("2500base") {
+                speed_mbps = Some(2_500);
+            } else if trimmed.contains("1000base") {
+                speed_mbps = Some(1_000);
+            } else if trimmed.contains("100base") {
+                speed_mbps = Some(100);
+            }
+        }
+    }
+    flush(
+        &mut out,
+        &mut cur_name,
+        is_up,
+        active_status,
+        &mut ipv4,
+        &mut ipv6,
+        &mut speed_mbps,
+    );
+    out.sort_by(|a, b| {
+        b.is_up
+            .cmp(&a.is_up)
+            .then_with(|| b.gateway.is_some().cmp(&a.gateway.is_some()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    out
+}
+
+/// Parses Windows PowerShell JSON interface summaries into [`NetworkInterfaceSummary`].
+#[must_use]
+pub fn parse_windows_net_ip_config_json(
+    raw: &str,
+    wifi_ifaces: &HashSet<String>,
+) -> Vec<NetworkInterfaceSummary> {
+    let val = match serde_json::from_str::<serde_json::Value>(raw.trim()) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    let items: Vec<&serde_json::Value> = match &val {
+        serde_json::Value::Array(arr) => arr.iter().collect(),
+        obj @ serde_json::Value::Object(_) => vec![obj],
+        _ => Vec::new(),
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let Some(name) = item.get("InterfaceAlias").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let ipv4 = item
+            .get("IPv4Address")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let ipv6 = item
+            .get("IPv6Address")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let gateway = item
+            .get("NextHop")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let dns_servers = item
+            .get("DNS")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(str::trim))
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let link_speed_mbps = item.get("LinkSpeedMbps").and_then(|v| v.as_u64());
+        let is_up = item
+            .get("Status")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("Up"))
+            || ipv4.is_some();
+        let is_wifi = wifi_ifaces.contains(name)
+            || name.to_ascii_lowercase().contains("wi-fi")
+            || name.to_ascii_lowercase().contains("wlan");
+        out.push(NetworkInterfaceSummary {
+            name: name.to_string(),
+            ipv4,
+            ipv6,
+            gateway,
+            dns_servers,
+            link_speed_mbps,
+            is_up,
+            is_wifi,
+        });
+    }
+    out
+}
+
+/// Samples active host network interfaces (IPv4/IPv6, gateway, DNS, link speed) on demand.
+pub fn sample_network_interfaces(
+    wifi: &[WifiConnectionObservation],
+) -> Vec<NetworkInterfaceSummary> {
+    let wifi_ifaces: HashSet<String> = wifi.iter().filter_map(|w| w.interface.clone()).collect();
+
+    #[cfg(target_os = "linux")]
+    {
+        let addr_json = run_command_bounded(
+            "ip",
+            &["-j", "addr", "show"],
+            ANOMALY_CMD_TIMEOUT,
+            ANOMALY_CMD_MAX_BYTES,
+        )
+        .unwrap_or_default();
+        let route_json = run_command_bounded(
+            "ip",
+            &["-j", "route", "show", "default"],
+            ANOMALY_CMD_TIMEOUT,
+            ANOMALY_CMD_MAX_BYTES,
+        )
+        .unwrap_or_default();
+        let dns = std::fs::read_to_string("/etc/resolv.conf")
+            .map(|s| parse_resolv_conf_dns(&s))
+            .unwrap_or_default();
+        let mut speeds = HashMap::new();
+        let mut all_wifi = wifi_ifaces;
+        if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if entry.path().join("wireless").exists() {
+                    all_wifi.insert(name.clone());
+                }
+                if let Ok(sp_raw) = std::fs::read_to_string(entry.path().join("speed"))
+                    && let Ok(sp) = sp_raw.trim().parse::<i64>()
+                    && sp > 0
+                {
+                    speeds.insert(name, sp as u64);
+                }
+            }
+        }
+        parse_linux_ip_addr_and_route(&addr_json, &route_json, &dns, &speeds, &all_wifi)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let ifconfig_raw = run_command_bounded(
+            "ifconfig",
+            &["-a"],
+            ANOMALY_CMD_TIMEOUT,
+            ANOMALY_CMD_MAX_BYTES,
+        )
+        .unwrap_or_default();
+        let route_raw = run_command_bounded(
+            "route",
+            &["-n", "get", "default"],
+            ANOMALY_CMD_TIMEOUT,
+            ANOMALY_CMD_MAX_BYTES,
+        )
+        .unwrap_or_default();
+        let scutil_raw = run_command_bounded(
+            "scutil",
+            &["--dns"],
+            ANOMALY_CMD_TIMEOUT,
+            ANOMALY_CMD_MAX_BYTES,
+        )
+        .unwrap_or_default();
+        let default_gw = parse_macos_route_default(&route_raw);
+        let dns = parse_macos_scutil_dns(&scutil_raw);
+        parse_macos_ifconfig(
+            &ifconfig_raw,
+            default_gw.as_ref().map(|(i, g)| (i.as_str(), g.as_str())),
+            &dns,
+            &wifi_ifaces,
+        )
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let ps = concat!(
+            "@(Get-NetIPConfiguration -ErrorAction SilentlyContinue | ForEach-Object {",
+            "  $adp = Get-NetAdapter -InterfaceIndex $_.InterfaceIndex -ErrorAction SilentlyContinue;",
+            "  [PSCustomObject]@{",
+            "    InterfaceAlias = $_.InterfaceAlias;",
+            "    IPv4Address = ($_.IPv4Address | Select-Object -First 1 -ExpandProperty IPAddress);",
+            "    IPv6Address = ($_.IPv6Address | Select-Object -First 1 -ExpandProperty IPAddress);",
+            "    NextHop = ($_.IPv4DefaultGateway | Select-Object -First 1 -ExpandProperty NextHop);",
+            "    DNS = @($_.DNSServer.ServerAddresses | Select-Object -First 3);",
+            "    LinkSpeedMbps = if ($adp -and $adp.LinkSpeed) { [uint64]([double]$adp.LinkSpeed / 1000000) } else { $null };",
+            "    Status = \"$($adp.Status)\"",
+            "  }",
+            "}) | ConvertTo-Json -Compress -Depth 3"
+        );
+        run_command_bounded(
+            "powershell",
+            &["-NoProfile", "-NonInteractive", "-Command", ps],
+            ANOMALY_CMD_TIMEOUT,
+            ANOMALY_CMD_MAX_BYTES,
+        )
+        .map(|out| parse_windows_net_ip_config_json(&out, &wifi_ifaces))
+        .unwrap_or_default()
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = wifi_ifaces;
+        Vec::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -976,5 +1431,69 @@ Connected to aa:bb:cc:dd:ee:ff (on wlan0)
         assert_eq!(a2.len(), 1);
         assert_eq!(a3.len(), 1);
         assert!(a3[0].detail.contains("WPA3-Personal"));
+    }
+
+    #[test]
+    fn phase4_network_interface_parsers_cover_linux_macos_and_windows() {
+        let mut wifi_set = HashSet::new();
+        wifi_set.insert("wlan0".to_string());
+        wifi_set.insert("en0".to_string());
+        wifi_set.insert("Wi-Fi".to_string());
+
+        let ip_addr_json = r#"[
+          {"ifname":"lo","operstate":"UNKNOWN","addr_info":[{"family":"inet","local":"127.0.0.1"}]},
+          {"ifname":"wlan0","operstate":"UP","link_type":"ether","addr_info":[
+            {"family":"inet","local":"192.168.1.42","prefixlen":24},
+            {"family":"inet6","local":"fd00::42","scope":"global"}
+          ]}
+        ]"#;
+        let ip_route_json = r#"[{"dst":"default","gateway":"192.168.1.1","dev":"wlan0"}]"#;
+        let dns = parse_resolv_conf_dns("# comment\nnameserver 1.1.1.1\nnameserver 9.9.9.9\n");
+        let mut speeds = HashMap::new();
+        speeds.insert("wlan0".to_string(), 866u64);
+        let lin_if =
+            parse_linux_ip_addr_and_route(ip_addr_json, ip_route_json, &dns, &speeds, &wifi_set);
+        assert_eq!(lin_if.len(), 1);
+        assert_eq!(lin_if[0].name, "wlan0");
+        assert_eq!(lin_if[0].ipv4.as_deref(), Some("192.168.1.42"));
+        assert_eq!(lin_if[0].ipv6.as_deref(), Some("fd00::42"));
+        assert_eq!(lin_if[0].gateway.as_deref(), Some("192.168.1.1"));
+        assert_eq!(lin_if[0].dns_servers, vec!["1.1.1.1", "9.9.9.9"]);
+        assert_eq!(lin_if[0].link_speed_mbps, Some(866));
+        assert!(lin_if[0].is_up && lin_if[0].is_wifi);
+
+        let route_mac = parse_macos_route_default("   gateway: 10.0.0.1\n interface: en0\n");
+        assert_eq!(route_mac, Some(("en0".to_string(), "10.0.0.1".to_string())));
+        let dns_mac = parse_macos_scutil_dns(
+            "resolver #1\n  nameserver[0] : 8.8.8.8\n  nameserver[1] : 1.1.1.1\n",
+        );
+        assert_eq!(dns_mac, vec!["8.8.8.8", "1.1.1.1"]);
+        let ifconfig_mac = concat!(
+            "lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384\n\tinet 127.0.0.1 netmask 0xff000000\n",
+            "en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n",
+            "\tstatus: active\n\tinet 10.0.0.25 netmask 0xffffff00 broadcast 10.0.0.255\n",
+            "\tinet6 fe80::1%en0 prefixlen 64 scopeid 0x6\n",
+            "\tmedia: autoselect (1000baseT <full-duplex>)\n",
+        );
+        let mac_if = parse_macos_ifconfig(
+            ifconfig_mac,
+            route_mac.as_ref().map(|(i, g)| (i.as_str(), g.as_str())),
+            &dns_mac,
+            &wifi_set,
+        );
+        assert_eq!(mac_if.len(), 1);
+        assert_eq!(mac_if[0].name, "en0");
+        assert_eq!(mac_if[0].ipv4.as_deref(), Some("10.0.0.25"));
+        assert_eq!(mac_if[0].gateway.as_deref(), Some("10.0.0.1"));
+        assert_eq!(mac_if[0].link_speed_mbps, Some(1000));
+        assert!(mac_if[0].is_wifi);
+
+        let win_json = r#"[{"InterfaceAlias":"Wi-Fi","IPv4Address":"192.168.50.10","IPv6Address":null,"NextHop":"192.168.50.1","DNS":["1.1.1.1"],"LinkSpeedMbps":1200,"Status":"Up"}]"#;
+        let win_if = parse_windows_net_ip_config_json(win_json, &wifi_set);
+        assert_eq!(win_if.len(), 1);
+        assert_eq!(win_if[0].ipv4.as_deref(), Some("192.168.50.10"));
+        assert_eq!(win_if[0].gateway.as_deref(), Some("192.168.50.1"));
+        assert_eq!(win_if[0].link_speed_mbps, Some(1200));
+        assert!(win_if[0].is_up && win_if[0].is_wifi);
     }
 }

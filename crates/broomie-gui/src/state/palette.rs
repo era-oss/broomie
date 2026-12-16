@@ -474,6 +474,193 @@ impl MonitorSubView {
     }
 }
 
+/// Internal segmented sub-tabs inside Monitor -> Hardware & Sensors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HardwareSubTab {
+    #[default]
+    PowerThermals,
+    GpuNpu,
+    StorageSmart,
+}
+
+impl HardwareSubTab {
+    pub const ALL: [Self; 3] = [Self::PowerThermals, Self::GpuNpu, Self::StorageSmart];
+
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::PowerThermals => "monitor.hw_tab.power_thermals",
+            Self::GpuNpu => "monitor.hw_tab.gpu_npu",
+            Self::StorageSmart => "monitor.hw_tab.storage_smart",
+        }
+    }
+
+    pub const fn key_slug(self) -> &'static str {
+        match self {
+            Self::PowerThermals => "power",
+            Self::GpuNpu => "gpu",
+            Self::StorageSmart => "storage",
+        }
+    }
+}
+
+/// Socket connection state filter inside Monitor -> Network -> Live Traffic & Ports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SocketStateFilter {
+    #[default]
+    All,
+    Listen,
+    Established,
+}
+
+impl SocketStateFilter {
+    pub const ALL: [Self; 3] = [Self::All, Self::Listen, Self::Established];
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::All => Self::Listen,
+            Self::Listen => Self::Established,
+            Self::Established => Self::All,
+        }
+    }
+
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::All => "network.sock_state.all",
+            Self::Listen => "network.sock_state.listen",
+            Self::Established => "network.sock_state.established",
+        }
+    }
+
+    pub const fn key_slug(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Listen => "listen",
+            Self::Established => "established",
+        }
+    }
+}
+
+/// Internal segmented sub-tabs inside Monitor -> Network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NetworkSubTab {
+    #[default]
+    LiveTrafficPorts,
+    TimeMachine,
+    SecurityAnomalies,
+    Diagnostics,
+}
+
+impl NetworkSubTab {
+    pub const ALL: [Self; 4] = [
+        Self::LiveTrafficPorts,
+        Self::TimeMachine,
+        Self::SecurityAnomalies,
+        Self::Diagnostics,
+    ];
+
+    pub const fn is_power_only(self) -> bool {
+        !matches!(self, Self::LiveTrafficPorts)
+    }
+
+    pub fn visible_list(mode: GuiUiMode) -> Vec<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .filter(|t| !t.is_power_only() || mode.is_power())
+            .collect()
+    }
+
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::LiveTrafficPorts => "monitor.net_tab.live_ports",
+            Self::TimeMachine => "monitor.net_tab.time_machine",
+            Self::SecurityAnomalies => "monitor.net_tab.security",
+            Self::Diagnostics => "monitor.net_tab.diagnostics",
+        }
+    }
+
+    pub const fn key_slug(self) -> &'static str {
+        match self {
+            Self::LiveTrafficPorts => "live",
+            Self::TimeMachine => "timemachine",
+            Self::SecurityAnomalies => "security",
+            Self::Diagnostics => "diagnostics",
+        }
+    }
+}
+
+/// Internal segmented sub-tabs inside Monitor -> Automation & Boot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AutomationSubTab {
+    #[default]
+    TriggersProBalance,
+    LocksSleep,
+    BootProfiler,
+    Exporters,
+}
+
+impl AutomationSubTab {
+    pub const ALL: [Self; 4] = [
+        Self::TriggersProBalance,
+        Self::LocksSleep,
+        Self::BootProfiler,
+        Self::Exporters,
+    ];
+
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::TriggersProBalance => "monitor.auto_tab.triggers_probalance",
+            Self::LocksSleep => "monitor.auto_tab.locks_sleep",
+            Self::BootProfiler => "monitor.auto_tab.boot_profiler",
+            Self::Exporters => "monitor.auto_tab.exporters",
+        }
+    }
+
+    pub const fn key_slug(self) -> &'static str {
+        match self {
+            Self::TriggersProBalance => "triggers",
+            Self::LocksSleep => "locks",
+            Self::BootProfiler => "boot",
+            Self::Exporters => "exporters",
+        }
+    }
+}
+
+/// Sparkline chart selector inside the Monitor Process Detail Inspector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProcessSparklineMetric {
+    #[default]
+    Cpu,
+    Ram,
+}
+
+/// Collapsible sections inside the Monitor Process Detail Inspector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MonitorInspectorSection {
+    Ports,
+    Paths,
+    Cmdline,
+}
+
+/// Expansion state for collapsible metadata sections inside the Process Detail Inspector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorInspectorOpenSections {
+    pub ports: bool,
+    pub paths: bool,
+    pub cmdline: bool,
+}
+
+impl Default for MonitorInspectorOpenSections {
+    fn default() -> Self {
+        Self {
+            ports: true,
+            paths: true,
+            cmdline: false,
+        }
+    }
+}
+
 /// Chart series identifier inside Monitor for hover tooltips and telemetry cards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MonitorChartKind {
@@ -667,6 +854,7 @@ impl Default for TriggerRuleDraft {
 #[derive(Debug, Clone, Default)]
 pub struct V13TextEdits {
     pub monitor_port_filter: rune::TextEdit,
+    pub dev_ports_filter: rune::TextEdit,
     pub file_lock_path: rune::TextEdit,
     pub trigger_name: rune::TextEdit,
     pub trigger_threshold: rune::TextEdit,

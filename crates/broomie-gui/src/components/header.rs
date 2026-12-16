@@ -21,7 +21,6 @@ fn section_shows_header_search(section: GuiSection) -> bool {
         GuiSection::Cleaner
             | GuiSection::DevCaches
             | GuiSection::Disk
-            | GuiSection::Monitor
             | GuiSection::Agents
             | GuiSection::Recovery
             | GuiSection::Logs
@@ -62,7 +61,8 @@ pub fn build_toolbar<S: GuiHost>(
             .font(theme.ty_page_title)
             .color(k.c.text_base)
             .truncate()
-            .shrink(),
+            .shrink()
+            .min_w(0.0),
     );
     if let Some(sub_label) = active_subview_label(state, lang) {
         title_el = title_el
@@ -78,7 +78,8 @@ pub fn build_toolbar<S: GuiHost>(
                     .font(k.ty.small_medium)
                     .color(k.c.text_muted)
                     .truncate()
-                    .shrink(),
+                    .shrink()
+                    .min_w(0.0),
             );
     }
     if state.ui_mode.is_power() {
@@ -88,7 +89,7 @@ pub fn build_toolbar<S: GuiHost>(
                 .key("header-power-mode-badge")
                 .role("button")
                 .label(badge_label)
-                .shrink()
+                .shrink_by(0.0)
                 .center_y()
                 .gap(4.0)
                 .px(7.0)

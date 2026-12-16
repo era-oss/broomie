@@ -90,6 +90,7 @@ fn build_5k_snapshot() -> ResourceSnapshot {
         process_energy: Vec::new(),
         memory_composition: None,
         cpu_core_clusters: Vec::new(),
+        hardware_spec: None,
     }
 }
 

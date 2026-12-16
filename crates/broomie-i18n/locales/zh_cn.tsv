@@ -6773,7 +6773,6 @@ monitor.force_kill_confirm_title	确认强制终止 (SIGKILL)
 monitor.hot_processes_title	前 5 个高负载进程
 monitor.hot_view_all	查看全部进程
 monitor.inspect_btn	检查
-monitor.inspect_selected_btn	检查选中进程
 monitor.inspector_cmdline	命令行
 monitor.inspector_cwd	工作目录
 monitor.inspector_empty_desc	选择一个进程以查看其命令行、可执行路径、打开文件、网络端点及实时 CPU/内存曲线。
@@ -6806,8 +6805,6 @@ monitor.protected_pid_badge	受保护的系统 PID
 monitor.quit_btn	退出 (SIGTERM)
 monitor.quit_confirm_msg	确认向 {name} (PID {pid}) 发送 {signal}？
 monitor.quit_confirm_title	确认结束进程
-monitor.sort_dir_asc	▲ 升序
-monitor.sort_dir_desc	▼ 降序
 monitor.tab.automation_boot	自动化与启动
 monitor.tab.network	网络
 monitor.tab.processes	进程
@@ -6816,8 +6813,112 @@ monitor.throttle.fair	温度状态：尚可
 monitor.throttle.nominal	温度状态：正常
 monitor.throttle.serious	温控降频：严重
 monitor.throttle.unknown	温度状态：未知
-monitor.tree_children_subtree	{count} 子项 · CPU {cpu}% · {ram}
 monitor.view_flat	平铺
 monitor.view_tree	进程树
 monitor.window_hint	时间窗
 key.hw_net	硬件/网络
+ecmp.status_divergent	多路径分流
+ecmp.status_single	单路径
+ecmp.target_placeholder	目标 IP 或主机（如 1.1.1.1）
+locks.col_handle	句柄 / FD
+locks.col_mode	模式
+locks.col_path	匹配路径
+monitor.auto_tab.boot_profiler	启动分析
+monitor.auto_tab.exporters	指标导出
+monitor.auto_tab.locks_sleep	文件锁与休眠
+monitor.auto_tab.triggers_probalance	触发器与 ProBalance
+monitor.col_dest	目标
+monitor.col_driver	驱动
+monitor.col_gtt	共享显存
+monitor.col_len	字节
+monitor.col_proto	协议
+monitor.col_rx	下行
+monitor.col_source	源地址
+monitor.col_time	时间
+monitor.col_tx	上行
+monitor.col_vram	显存
+monitor.export_menu_label	导出
+monitor.gpu_engine_busy	GPU 负载
+monitor.hw_summary.drives	硬盘
+monitor.hw_tab.gpu_npu	GPU 与 NPU
+monitor.hw_tab.power_thermals	功耗与温度
+monitor.hw_tab.storage_smart	存储与 S.M.A.R.T.
+monitor.inspector_paths_section	可执行文件与工作目录
+monitor.inspector_ports_section	监听端口与远程连接
+monitor.net_tab.diagnostics	诊断
+monitor.net_tab.live_ports	实时流量与端口
+monitor.net_tab.security	安全与异常
+monitor.net_tab.time_machine	流量历史
+monitor.no_matches	没有符合当前筛选条件的进程。
+monitor.presets_label	预设
+triggers.action_label	动作
+triggers.close_builder_btn	关闭编辑器
+triggers.comparator_label	比较符
+triggers.metric_label	指标
+triggers.new_rule_btn	+ 新建规则
+alert_sinks.empty	尚未配置告警接收目标。请在 config.toml 中添加 [[alert_sinks]]。
+alert_sinks.subtitle	将阈值告警推送至 ntfy、Gotify、Slack、Discord、Telegram 或 Webhook。
+alert_sinks.test_btn	测试发送
+alert_sinks.tested_status	已测试告警目标：{ok}/{total} 成功
+alert_sinks.title	告警通知接收端
+energy.empty	暂无进程级能耗影响采样数据。
+energy.tier.high	高
+energy.tier.low	低
+energy.tier.moderate	中
+energy.tier.very_high	极高
+monitor.disk_runway_pill	剩余 {days} 天
+monitor.spec_cores_pe	{logical} 核 ({p}P / {e}E)
+monitor.spec_cores_plain	{logical} 核
+network.lan_neighbors_empty	暂未采集到 LAN 邻接设备 (ARP/NDP)。
+network.lan_neighbors_title	LAN 邻接设备
+network.wifi_disconnected	无活动 Wi-Fi
+network.wifi_title	实时 Wi-Fi
+otlp.card_title	OpenTelemetry (OTLP) 推送
+otlp.endpoint_label	端点地址
+otlp.last_push_label	上次推送
+otlp.push_now_btn	立即测试推送
+otlp.service_name	服务名称
+otlp.status_disabled	已禁用 (config.toml)
+otlp.status_enabled	已启用
+otlp.subtitle	按需通过 HTTPS 向 OpenTelemetry Collector 推送指标。
+smart_story.bench_skipped	已跳过读取测速
+smart_story.read_speed	顺序读取速率
+smart_story.run_bench_btn	运行安全读取测速
+automation.open_causal_forensics	因果取证
+automation.timeline_empty	暂无触发器、ProBalance 抑制、网络异常或应用休眠事件。
+automation.timeline_title	自动化与告警时间线
+monitor.bat_adapter_watts	充电适配器
+monitor.bat_power_rate	实时功率
+monitor.bat_temp	电池温度
+monitor.bat_time_remaining	预计剩余时间
+monitor.filter.pinned	已固定 ★
+monitor.paging_rates	VM 分页速率 (进/出 · Swap)
+monitor.pin_btn	固定 ★
+monitor.sleep_blockers.empty	未检测到阻止系统休眠的进程。
+monitor.sleep_blockers.title	休眠阻止器与唤醒断言
+monitor.unpin_btn	取消固定
+network.col_actions	操作
+network.col_bind	绑定地址
+network.col_dns	DNS
+network.col_gateway	网关
+network.col_local	本地
+network.col_port	端口
+network.col_proto	协议
+network.col_remote	远程
+network.col_service	服务
+network.col_state	状态
+network.copy_url	复制 URL
+network.interfaces_empty	未检测到活动的网络接口。
+network.interfaces_title	网络接口
+network.link_speed	链路速率
+network.listening_ports_empty	没有符合过滤条件的监听端口。
+network.listening_ports_title	开发监听端口
+network.ports_filter_hint	按端口、进程或服务过滤...
+network.safe_stop	安全停止
+network.sock_state.all	全部
+network.sock_state.established	已连接
+network.sock_state.listen	监听中
+network.sockets_empty	没有匹配的套接字连接。
+network.sockets_title	活动套接字连接
+telemetry.boot.csv_exported	已导出启动配置 CSV ({size}) 至 {path}
+telemetry.boot.export_csv	导出 CSV

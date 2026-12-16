@@ -215,6 +215,120 @@ impl AppState {
                     ));
                 }
             }
+            Action::TogglePinSelectedMonitorProcess => {
+                if let Some((pid, name, _)) = self.selected_monitor_process_identity() {
+                    let trimmed = name.trim();
+                    let was_pinned = self.is_process_pinned(pid, trimmed);
+                    if was_pinned {
+                        self.pinned_pids.remove(&pid);
+                        if !trimmed.is_empty() {
+                            self.pinned_process_names.remove(trimmed);
+                        }
+                    } else {
+                        self.pinned_pids.insert(pid);
+                        if !trimmed.is_empty() {
+                            self.pinned_process_names.insert(trimmed.to_string());
+                        }
+                    }
+                    self.mark_dirty_and_clamp_selections();
+                }
+            }
+            Action::ToggleMonitorProcessPinnedOnly => {
+                self.monitor_process_pinned_only = !self.monitor_process_pinned_only;
+                self.monitor_selected = 0;
+                self.mark_dirty_and_clamp_selections();
+            }
+            Action::ToggleMonitorNetworkPortsView => {
+                self.monitor_network_ports_view = !self.monitor_network_ports_view;
+                self.listening_ports_selected = 0;
+                if self.monitor_network_ports_view && self.socket_inspection.is_none() {
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::SampleSocketInspection));
+                }
+            }
+            Action::CycleMonitorSocketStateFilter => {
+                self.monitor_socket_state_filter = (self.monitor_socket_state_filter + 1) % 3;
+                if self.socket_inspection.is_none() {
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::SampleSocketInspection));
+                }
+                let state_key = match self.monitor_socket_state_filter {
+                    1 => "network.sock_state.listen",
+                    2 => "network.sock_state.established",
+                    _ => "network.sock_state.all",
+                };
+                self.set_banner(StatusLevel::Info, tr(self.language, state_key).to_string());
+            }
+            Action::CopySelectedListeningPortUrl => {
+                let ports = self.filtered_listening_ports();
+                if let Some(lp) = ports.get(
+                    self.listening_ports_selected
+                        .min(ports.len().saturating_sub(1)),
+                ) {
+                    let host = if lp.is_loopback
+                        || lp.bind_addr == "0.0.0.0"
+                        || lp.bind_addr == "::"
+                        || lp.bind_addr == "*"
+                    {
+                        "localhost".to_string()
+                    } else if lp.bind_addr.contains(':') && !lp.bind_addr.starts_with('[') {
+                        format!("[{}]", lp.bind_addr)
+                    } else {
+                        lp.bind_addr.clone()
+                    };
+                    let scheme = if lp.port == 443 || lp.port == 8443 {
+                        "https"
+                    } else {
+                        "http"
+                    };
+                    let url = format!("{scheme}://{host}:{}", lp.port);
+                    self.set_banner(
+                        StatusLevel::Success,
+                        format!("{}: {url}", tr(self.language, "network.copy_url")),
+                    );
+                    effects.push(TuiEffect::CopyClipboard(url));
+                }
+            }
+            Action::JumpToSelectedListeningPortProcess => {
+                let port_opt = {
+                    let ports = self.filtered_listening_ports();
+                    ports
+                        .get(
+                            self.listening_ports_selected
+                                .min(ports.len().saturating_sub(1)),
+                        )
+                        .map(|lp| lp.port)
+                };
+                if let Some(port) = port_opt {
+                    let filter = format!(":{port}");
+                    self.monitor_network_ports_view = false;
+                    self.monitor_subview = MonitorSubView::Processes;
+                    self.process_view_mode = ProcessViewMode::Flat;
+                    self.monitor_app_groups_mode = false;
+                    self.search_input = tui_input::Input::new(filter);
+                    self.search_active = false;
+                    self.monitor_selected = 0;
+                    self.mark_dirty_and_clamp_selections();
+                }
+            }
+            Action::ExportBootProfileCsv => {
+                if self.backend_read_only {
+                    self.set_banner(
+                        StatusLevel::Warning,
+                        tr(self.language, "gui.cleaner.read_only_blocked").to_string(),
+                    );
+                } else {
+                    let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+                    let path = std::path::Path::new(&self.paths.data_dir)
+                        .join("exports")
+                        .join(format!("broomie-boot-{ts}.csv"));
+                    self.start_busy(
+                        BusyOp::ExportBootProfileCsv,
+                        Some(tr(self.language, "telemetry.boot.export_csv").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::ExportBootProfileCsv {
+                        path,
+                    }));
+                }
+            }
             Action::MonitorJumpProcessesByRam => {
                 self.active_tab = TabId::Monitor;
                 self.monitor_subview = MonitorSubView::Processes;
@@ -717,6 +831,60 @@ impl AppState {
                     ));
                 }
             }
+            Action::ProbeSsdReadBenchmark => {
+                if self.backend_read_only {
+                    self.set_banner(
+                        StatusLevel::Warning,
+                        tr(self.language, "gui.cleaner.read_only_blocked"),
+                    );
+                } else if self
+                    .guard_scan_not_active(BusyOp::SmartStoryBenchmark, Some("scan.smart_story"))
+                {
+                    let device_id = self
+                        .predictive_smart_reports
+                        .first()
+                        .map(|r| r.device_id.clone());
+                    self.start_busy(
+                        BusyOp::SmartStoryBenchmark,
+                        Some(tr(self.language, "smart_story.run_bench_btn").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(
+                        CoreCommand::ProbeSmartStoryAndBenchmark {
+                            device_id,
+                            run_benchmark: true,
+                            benchmark_dir: Some(self.paths.home.clone()),
+                        },
+                    ));
+                }
+            }
+            Action::PushOtlpMetricsNow => {
+                if self.backend_read_only {
+                    self.set_banner(
+                        StatusLevel::Warning,
+                        tr(self.language, "gui.cleaner.read_only_blocked"),
+                    );
+                } else if self.guard_scan_not_active(BusyOp::PushOtlpMetrics, None) {
+                    self.start_busy(
+                        BusyOp::PushOtlpMetrics,
+                        Some(tr(self.language, "otlp.card_title").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::PushOtlpMetricsNow));
+                }
+            }
+            Action::TestAlertSinksNow => {
+                if self.backend_read_only {
+                    self.set_banner(
+                        StatusLevel::Warning,
+                        tr(self.language, "gui.cleaner.read_only_blocked"),
+                    );
+                } else if self.guard_scan_not_active(BusyOp::TestAlertSinks, None) {
+                    self.start_busy(
+                        BusyOp::TestAlertSinks,
+                        Some(tr(self.language, "alert_sinks.title").to_string()),
+                    );
+                    effects.push(TuiEffect::DispatchCore(CoreCommand::TestAlertSinksNow));
+                }
+            }
             Action::PromptExportRmaBundle => {
                 let seed = self
                     .recovery_export_dest
@@ -826,11 +994,14 @@ impl AppState {
                 cmds
             }
             MonitorSubView::Hardware => {
+                let mut cmds = Vec::new();
                 if self.deep_sensors.is_none() {
-                    vec![TuiEffect::DispatchCore(CoreCommand::SampleDeepSensors)]
-                } else {
-                    Vec::new()
+                    cmds.push(TuiEffect::DispatchCore(CoreCommand::SampleDeepSensors));
                 }
+                if !self.sleep_blockers_loaded {
+                    cmds.push(TuiEffect::DispatchCore(CoreCommand::SampleSleepBlockers));
+                }
+                cmds
             }
             MonitorSubView::Network => {
                 let mut cmds = vec![TuiEffect::DispatchCore(CoreCommand::SampleProcessNetwork {
@@ -842,6 +1013,12 @@ impl AppState {
                             enable_packet_probe: Some(self.config.enable_packet_bandwidth_probe),
                         },
                     ));
+                }
+                if self.network_context.is_none() {
+                    cmds.push(TuiEffect::DispatchCore(CoreCommand::SampleNetworkContext));
+                }
+                if self.socket_inspection.is_none() {
+                    cmds.push(TuiEffect::DispatchCore(CoreCommand::SampleSocketInspection));
                 }
                 if self.is_power_mode() {
                     cmds.push(TuiEffect::DispatchCore(
@@ -869,6 +1046,9 @@ impl AppState {
                 if self.boot_profile.is_none() {
                     cmds.push(TuiEffect::DispatchCore(CoreCommand::ProfileBootTime));
                 }
+                cmds.push(TuiEffect::DispatchCore(
+                    CoreCommand::SampleBootProfileDeltas,
+                ));
                 cmds
             }
         }

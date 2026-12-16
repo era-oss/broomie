@@ -52,6 +52,7 @@ fn healthy_snapshot() -> ResourceSnapshot {
         gpu_usage_percent: None,
         memory_composition: None,
         cpu_core_clusters: Vec::new(),
+        hardware_spec: None,
     }
 }
 

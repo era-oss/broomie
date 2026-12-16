@@ -2395,6 +2395,96 @@ impl GuiState {
                 self.prometheus_metrics_text = Some(metrics_text);
                 self.busy = false;
             }
+            CoreEvent::OtlpPushCompleted(report) => {
+                let lang = self.active_lang();
+                self.status_message = report.message.clone();
+                self.push_toast(
+                    if report.succeeded {
+                        GuiToastLevel::Success
+                    } else {
+                        GuiToastLevel::Warn
+                    },
+                    tr(lang, "otlp.card_title"),
+                    report.message.clone(),
+                    (!report.endpoint.is_empty()).then(|| report.endpoint.clone()),
+                );
+                self.otlp_last_push = Some(report);
+                self.busy = false;
+            }
+            CoreEvent::AlertSinksTested { results, tested_at } => {
+                let lang = self.active_lang();
+                let ok_count = results.iter().filter(|r| r.succeeded).count();
+                let total = results.len();
+                let msg = tr_fmt(
+                    lang,
+                    "alert_sinks.tested_status",
+                    &[("ok", &ok_count.to_string()), ("total", &total.to_string())],
+                );
+                self.status_message = msg.clone();
+                self.push_toast(
+                    if total > 0 && ok_count == total {
+                        GuiToastLevel::Success
+                    } else {
+                        GuiToastLevel::Warn
+                    },
+                    tr(lang, "alert_sinks.title"),
+                    msg,
+                    None,
+                );
+                self.alert_sink_tests = Some((results, tested_at));
+                self.busy = false;
+            }
+            CoreEvent::NetworkContextReady(ctx) => {
+                self.network_context = Some(ctx);
+            }
+            CoreEvent::SleepBlockersReady(blockers) => {
+                self.sleep_blockers = blockers;
+                self.sleep_blockers_loaded = true;
+                self.busy = false;
+            }
+            CoreEvent::SocketInspectionReady(snap) => {
+                self.socket_inspection = Some(snap);
+                self.rebuild_process_cache();
+                self.busy = false;
+            }
+            CoreEvent::BootProfileDeltasReady(deltas) => {
+                self.boot_profile_deltas = deltas;
+            }
+            CoreEvent::BootProfileCsvExported {
+                path,
+                bytes_written,
+            } => {
+                let lang = self.active_lang();
+                self.busy = false;
+                let size_str = format_bytes_localized(lang, bytes_written);
+                let path_str = path.display().to_string();
+                let msg = tr_fmt(
+                    lang,
+                    "telemetry.boot.csv_exported",
+                    &[("size", &size_str), ("path", &path_str)],
+                );
+                self.last_boot_csv_export = Some((path, bytes_written));
+                self.status_message = msg.clone();
+                self.push_toast(
+                    GuiToastLevel::Success,
+                    tr(lang, "telemetry.boot.export_csv"),
+                    msg,
+                    None,
+                );
+            }
+            CoreEvent::AutomationEventRecorded(ev) => {
+                let is_dup = self.automation_timeline.iter().any(|existing| {
+                    existing.kind == ev.kind
+                        && existing.title == ev.title
+                        && (existing.timestamp - ev.timestamp).num_seconds().abs() <= 2
+                });
+                if !is_dup {
+                    while self.automation_timeline.len() >= MAX_AUTOMATION_TIMELINE_LEN {
+                        self.automation_timeline.pop_front();
+                    }
+                    self.automation_timeline.push_back(ev);
+                }
+            }
             CoreEvent::NsrlKnownGoodFiltered(report) => {
                 let lang = self.active_lang();
                 self.status_message = tr_plural_fmt(

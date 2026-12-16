@@ -6772,7 +6772,6 @@ monitor.force_kill_confirm_title	Sofortiges Beenden bestätigen (SIGKILL)
 monitor.hot_processes_title	Top 5 aktive Prozesse
 monitor.hot_view_all	Alle Prozesse anzeigen
 monitor.inspect_btn	Prüfen
-monitor.inspect_selected_btn	Auswahl prüfen
 monitor.inspector_cmdline	Befehlszeile
 monitor.inspector_cwd	Arbeitsverzeichnis
 monitor.inspector_empty_desc	Wählen Sie einen Prozess, um Befehlszeile, ausführbare Datei, offene Dateien, Netzwerk-Endpunkte und CPU/RAM-Verlauf anzuzeigen.
@@ -6805,8 +6804,6 @@ monitor.protected_pid_badge	Geschützte System-PID
 monitor.quit_btn	Beenden (SIGTERM)
 monitor.quit_confirm_msg	{signal} an {name} (PID {pid}) senden?
 monitor.quit_confirm_title	Prozessbeendigung bestätigen
-monitor.sort_dir_asc	▲ Aufst.
-monitor.sort_dir_desc	▼ Abst.
 monitor.tab.automation_boot	Automation & Boot
 monitor.tab.network	Netzwerk
 monitor.tab.processes	Prozesse
@@ -6815,8 +6812,112 @@ monitor.throttle.fair	Thermik: Mäßig
 monitor.throttle.nominal	Thermik: Normal
 monitor.throttle.serious	Thermische Drosselung: Hoch
 monitor.throttle.unknown	Thermik: Unbekannt
-monitor.tree_children_subtree	{count} Unter · CPU {cpu}% · {ram}
 monitor.view_flat	Flach
 monitor.view_tree	Prozessbaum
 monitor.window_hint	Zeitfenster
 key.hw_net	HW/Netz
+ecmp.status_divergent	Divergent
+ecmp.status_single	Einzelpfad
+ecmp.target_placeholder	Ziel-IP oder Host (z. B. 1.1.1.1)
+locks.col_handle	Handle / FD
+locks.col_mode	Modus
+locks.col_path	Passender Pfad
+monitor.auto_tab.boot_profiler	Boot-Profiler
+monitor.auto_tab.exporters	Exporter
+monitor.auto_tab.locks_sleep	Sperren & App-Ruhe
+monitor.auto_tab.triggers_probalance	Trigger & ProBalance
+monitor.col_dest	Ziel
+monitor.col_driver	Treiber
+monitor.col_gtt	Geteilt
+monitor.col_len	Bytes
+monitor.col_proto	Protokoll
+monitor.col_rx	Empf.
+monitor.col_source	Quelle
+monitor.col_time	Zeit
+monitor.col_tx	Ges.
+monitor.col_vram	VRAM
+monitor.export_menu_label	Exportieren
+monitor.gpu_engine_busy	GPU-Auslastung
+monitor.hw_summary.drives	Laufwerke
+monitor.hw_tab.gpu_npu	GPU & NPU
+monitor.hw_tab.power_thermals	Leistung & Temperatur
+monitor.hw_tab.storage_smart	Speicher & S.M.A.R.T.
+monitor.inspector_paths_section	Programm & Arbeitsverz.
+monitor.inspector_ports_section	Offene Ports & Gegenstellen
+monitor.net_tab.diagnostics	Diagnose
+monitor.net_tab.live_ports	Live-Datenverkehr & Ports
+monitor.net_tab.security	Sicherheit & Anomalien
+monitor.net_tab.time_machine	Zeitverlauf
+monitor.no_matches	Keine Prozesse entsprechen dem Filter.
+monitor.presets_label	Voreinstellungen
+triggers.action_label	Aktion
+triggers.close_builder_btn	Editor schließen
+triggers.comparator_label	Vergleich
+triggers.metric_label	Metrik
+triggers.new_rule_btn	+ Neue Regel
+alert_sinks.empty	Keine Alarmziele konfiguriert. Füge [[alert_sinks]] in config.toml hinzu.
+alert_sinks.subtitle	Schwellenwertalarme an ntfy, Gotify, Slack, Discord, Telegram oder Webhooks senden.
+alert_sinks.test_btn	Test senden
+alert_sinks.tested_status	Alarmziele getestet: {ok}/{total} erfolgreich
+alert_sinks.title	Benachrichtigungs-Alarmziele
+energy.empty	Noch keine Energieverbrauchsdaten je Prozess verfügbar.
+energy.tier.high	Hoch
+energy.tier.low	Niedrig
+energy.tier.moderate	Mittel
+energy.tier.very_high	Sehr hoch
+monitor.disk_runway_pill	{days}d Reichweite
+monitor.spec_cores_pe	{logical} Kerne ({p}P / {e}E)
+monitor.spec_cores_plain	{logical} Kerne
+network.lan_neighbors_empty	Noch keine LAN-Nachbarn (ARP/NDP) erfasst.
+network.lan_neighbors_title	LAN-Nachbarn
+network.wifi_disconnected	Kein aktives WLAN
+network.wifi_title	Aktives WLAN
+otlp.card_title	OpenTelemetry (OTLP) Export
+otlp.endpoint_label	Endpunkt
+otlp.last_push_label	Letzter Versand
+otlp.push_now_btn	Jetzt testen
+otlp.service_name	Dienstname
+otlp.status_disabled	Deaktiviert (config.toml)
+otlp.status_enabled	Aktiviert
+otlp.subtitle	Optionaler HTTPS-Metrikversand an einen OpenTelemetry Collector.
+smart_story.bench_skipped	Lesetest übersprungen
+smart_story.read_speed	Lesedurchsatz
+smart_story.run_bench_btn	Sicheren Lesetest starten
+automation.open_causal_forensics	Kausale Forensik
+automation.timeline_empty	Noch keine Auslöser, ProBalance-Drosselungen, Anomalien oder Schlafereignisse.
+automation.timeline_title	Automations- & Alarmverlauf
+monitor.bat_adapter_watts	Netzteil-Leistung
+monitor.bat_power_rate	Leistungsaufnahme
+monitor.bat_temp	Akkutemperatur
+monitor.bat_time_remaining	Restlaufzeit
+monitor.filter.pinned	Angeheftet ★
+monitor.paging_rates	VM-Paging (Ein/Aus · Swap)
+monitor.pin_btn	Anheften ★
+monitor.sleep_blockers.empty	Keine aktiven Schlafblocker oder Wake-Assertions erkannt.
+monitor.sleep_blockers.title	Schlafblocker & Wake-Assertions
+monitor.unpin_btn	Lösen
+network.col_actions	Aktionen
+network.col_bind	Bindung
+network.col_dns	DNS
+network.col_gateway	Gateway
+network.col_local	Lokal
+network.col_port	Port
+network.col_proto	Proto
+network.col_remote	Gegenstelle
+network.col_service	Dienst
+network.col_state	Status
+network.copy_url	URL kopieren
+network.interfaces_empty	Keine aktiven Netzwerkschnittstellen erkannt.
+network.interfaces_title	Netzwerkschnittstellen
+network.link_speed	Verbindungsrate
+network.listening_ports_empty	Keine passenden lauschenden Ports gefunden.
+network.listening_ports_title	Lauschende Entwickler-Ports
+network.ports_filter_hint	Nach Port, Prozess oder Dienst filtern...
+network.safe_stop	Sicher beenden
+network.sock_state.all	Alle
+network.sock_state.established	Verbunden
+network.sock_state.listen	Lauschend
+network.sockets_empty	Keine passenden Socket-Verbindungen.
+network.sockets_title	Aktive Socket-Verbindungen
+telemetry.boot.csv_exported	Startprofil-CSV ({size}) nach {path} exportiert
+telemetry.boot.export_csv	CSV exportieren

@@ -157,6 +157,7 @@ pub(in crate::app) fn apply_v13_sync_action(gui: &mut GuiState, action: &GuiActi
                 tr(lang, crate::state::MonitorSubView::Automation.i18n_key()),
             );
             gui.monitor_subview = crate::state::MonitorSubView::Automation;
+            gui.automation_subtab = crate::state::AutomationSubTab::LocksSleep;
             gui.file_lock_inspect_path = path
                 .as_deref()
                 .map(str::trim)
@@ -178,6 +179,52 @@ pub(in crate::app) fn apply_v13_sync_action(gui: &mut GuiState, action: &GuiActi
         }
         GuiAction::SetMonitorPortFilter(q) => {
             gui.monitor_port_filter = q.clone();
+            #[cfg(feature = "rune-ui")]
+            if q.is_empty() && !gui.v13_edits.monitor_port_filter.text.is_empty() {
+                gui.v13_edits.monitor_port_filter.clear();
+            }
+            gui.rebuild_process_cache();
+        }
+        GuiAction::TogglePinMonitorProcess { pid, name } => {
+            let trimmed = name.trim();
+            let was_pinned = gui.is_process_pinned(*pid, trimmed);
+            if was_pinned {
+                gui.pinned_pids.remove(pid);
+                if !trimmed.is_empty() {
+                    gui.pinned_process_names.remove(trimmed);
+                }
+            } else {
+                gui.pinned_pids.insert(*pid);
+                if !trimmed.is_empty() {
+                    gui.pinned_process_names.insert(trimmed.to_string());
+                }
+            }
+            gui.rebuild_process_cache();
+        }
+        GuiAction::ToggleProcessPinnedOnly => {
+            gui.process_pinned_only = !gui.process_pinned_only;
+            gui.rebuild_process_cache();
+        }
+        GuiAction::SetSocketStateFilter(filter) => {
+            gui.socket_state_filter = *filter;
+        }
+        GuiAction::SetDevPortsFilter(q) => {
+            gui.dev_ports_filter = q.clone();
+            #[cfg(feature = "rune-ui")]
+            if q.is_empty() && !gui.v13_edits.dev_ports_filter.text.is_empty() {
+                gui.v13_edits.dev_ports_filter.clear();
+            }
+        }
+        GuiAction::JumpToProcessPortFilter(port) => {
+            let filter_str = format!(":{port}");
+            gui.active_filter_menu = None;
+            gui.section = GuiSection::Monitor;
+            gui.monitor_subview = crate::state::MonitorSubView::Processes;
+            gui.monitor_port_filter = filter_str.clone();
+            #[cfg(feature = "rune-ui")]
+            {
+                gui.v13_edits.monitor_port_filter.text = filter_str;
+            }
             gui.rebuild_process_cache();
         }
         GuiAction::SetFileLockInspectPath(p) => {
@@ -548,6 +595,55 @@ pub(super) fn try_dispatch_headless(gui: &mut GuiState, action: GuiAction) -> Di
         GuiAction::RenderPrometheusMetrics => {
             gui.status_message = tr(gui.active_lang(), "prometheus.preview_btn").to_string();
         }
+        GuiAction::PushOtlpMetricsNow => {
+            let lang = gui.active_lang();
+            if gui.backend_read_only {
+                let msg = tr(lang, "gui.cleaner.read_only_blocked").to_string();
+                gui.status_message = msg.clone();
+                gui.push_toast(GuiToastLevel::Warn, tr(lang, "otlp.card_title"), msg, None);
+            } else {
+                gui.status_message = tr(lang, "otlp.push_now_btn").to_string();
+            }
+        }
+        GuiAction::TestAlertSinksNow => {
+            let lang = gui.active_lang();
+            if gui.backend_read_only {
+                let msg = tr(lang, "gui.cleaner.read_only_blocked").to_string();
+                gui.status_message = msg.clone();
+                gui.push_toast(
+                    GuiToastLevel::Warn,
+                    tr(lang, "alert_sinks.title"),
+                    msg,
+                    None,
+                );
+            } else {
+                gui.status_message = tr(lang, "alert_sinks.test_btn").to_string();
+            }
+        }
+        GuiAction::SampleNetworkContext => {
+            gui.status_message = tr(gui.active_lang(), "network.wifi_title").to_string();
+        }
+        GuiAction::RefreshSleepBlockers => {
+            gui.status_message = tr(gui.active_lang(), "monitor.sleep_blockers.title").to_string();
+        }
+        GuiAction::RefreshSocketInspection => {
+            gui.status_message = tr(gui.active_lang(), "network.sockets_title").to_string();
+        }
+        GuiAction::ExportBootProfileCsv => {
+            let lang = gui.active_lang();
+            if gui.backend_read_only {
+                let msg = tr(lang, "gui.cleaner.read_only_blocked").to_string();
+                gui.status_message = msg.clone();
+                gui.push_toast(
+                    GuiToastLevel::Warn,
+                    tr(lang, "telemetry.boot.export_csv"),
+                    msg,
+                    None,
+                );
+            } else {
+                gui.status_message = tr(lang, "telemetry.boot.export_csv").to_string();
+            }
+        }
         GuiAction::ExportMonitorSnapshot { format } => {
             let lang = gui.active_lang();
             if gui.backend_read_only {
@@ -600,7 +696,14 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                 s.try_spawn_scan_cmd(TaskSlot::MonitorInit, CoreCommand::SampleDeepSensors, true);
         }
         GuiAction::RefreshBootProfile => {
-            let _ = s.try_spawn_scan_cmd(TaskSlot::MonitorInit, CoreCommand::ProfileBootTime, true);
+            let _ = s.try_spawn_scan(
+                TaskSlot::MonitorInit,
+                vec![
+                    CoreCommand::ProfileBootTime,
+                    CoreCommand::SampleBootProfileDeltas,
+                ],
+                true,
+            );
         }
         GuiAction::SetRadarWindow(win) => {
             let _ = s.try_spawn_scan_cmd(
@@ -755,28 +858,46 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
             }
         }
         GuiAction::SetMonitorSubView(sub) => match sub {
-            crate::state::MonitorSubView::Hardware if s.gui.deep_sensors.is_none() => {
-                let _ = s.try_spawn_scan_cmd(
-                    TaskSlot::MonitorInit,
-                    CoreCommand::SampleDeepSensors,
-                    false,
-                );
+            crate::state::MonitorSubView::Hardware => {
+                let mut cmds = Vec::new();
+                if s.gui.deep_sensors.is_none() {
+                    cmds.push(CoreCommand::SampleDeepSensors);
+                }
+                if !s.gui.sleep_blockers_loaded {
+                    cmds.push(CoreCommand::SampleSleepBlockers);
+                }
+                if !cmds.is_empty() {
+                    let _ = s.try_spawn_scan(TaskSlot::MonitorInit, cmds, false);
+                }
             }
-            crate::state::MonitorSubView::Network if s.gui.process_bandwidth.is_none() => {
-                let _ = s.try_spawn_scan_cmd(
-                    TaskSlot::MonitorProbe,
-                    CoreCommand::SampleProcessBandwidth {
+            crate::state::MonitorSubView::Network => {
+                let mut cmds = Vec::new();
+                if s.gui.process_bandwidth.is_none() {
+                    cmds.push(CoreCommand::SampleProcessBandwidth {
                         enable_packet_probe: None,
-                    },
-                    false,
-                );
+                    });
+                }
+                if s.gui.network_context.is_none() {
+                    cmds.push(CoreCommand::SampleNetworkContext);
+                }
+                if s.gui.socket_inspection.is_none() {
+                    cmds.push(CoreCommand::SampleSocketInspection);
+                }
+                if !cmds.is_empty() {
+                    let _ = s.try_spawn_scan(TaskSlot::MonitorProbe, cmds, false);
+                }
             }
-            crate::state::MonitorSubView::Automation if s.gui.boot_profile.is_none() => {
-                let _ = s.try_spawn_scan_cmd(
-                    TaskSlot::MonitorInit,
-                    CoreCommand::ProfileBootTime,
-                    false,
-                );
+            crate::state::MonitorSubView::Automation => {
+                let mut cmds = Vec::new();
+                if s.gui.boot_profile.is_none() {
+                    cmds.push(CoreCommand::ProfileBootTime);
+                    cmds.push(CoreCommand::SampleBootProfileDeltas);
+                } else if s.gui.boot_profile_deltas.is_empty() {
+                    cmds.push(CoreCommand::SampleBootProfileDeltas);
+                }
+                if !cmds.is_empty() {
+                    let _ = s.try_spawn_scan(TaskSlot::MonitorInit, cmds, false);
+                }
             }
             _ => {}
         },
@@ -827,6 +948,46 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
                     CoreCommand::ExportMonitorSnapshot { path: dest, format },
                 );
             }
+        }
+        GuiAction::ExportBootProfileCsv => {
+            let lang = s.gui.active_lang();
+            if s.gui.backend_read_only {
+                let msg = tr(lang, "gui.cleaner.read_only_blocked").to_string();
+                s.gui.status_message = msg.clone();
+                s.gui.push_toast(
+                    GuiToastLevel::Warn,
+                    tr(lang, "telemetry.boot.export_csv"),
+                    msg,
+                    None,
+                );
+            } else {
+                let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+                let dest = s
+                    .backend
+                    .paths()
+                    .data_dir
+                    .join("exports")
+                    .join(format!("broomie-boot-{ts}.csv"));
+                s.gui.busy = true;
+                s.spawn_command(
+                    TaskSlot::MonitorExport,
+                    CoreCommand::ExportBootProfileCsv { path: dest },
+                );
+            }
+        }
+        GuiAction::RefreshSleepBlockers => {
+            let _ = s.try_spawn_scan_cmd(
+                TaskSlot::MonitorProbe,
+                CoreCommand::SampleSleepBlockers,
+                true,
+            );
+        }
+        GuiAction::RefreshSocketInspection => {
+            let _ = s.try_spawn_scan_cmd(
+                TaskSlot::MonitorProbe,
+                CoreCommand::SampleSocketInspection,
+                true,
+            );
         }
         GuiAction::ToggleMonitorShowBgServices => {
             let inc = s.gui.monitor_show_bg_services;
@@ -1042,6 +1203,41 @@ pub(super) fn try_dispatch_live(s: &mut RuneAppState, action: GuiAction) -> Disp
         GuiAction::RenderPrometheusMetrics => {
             s.gui.busy = true;
             s.spawn_command(TaskSlot::MonitorProbe, CoreCommand::RenderPrometheusMetrics);
+        }
+        GuiAction::PushOtlpMetricsNow => {
+            let lang = s.gui.active_lang();
+            if s.gui.backend_read_only {
+                let msg = tr(lang, "gui.cleaner.read_only_blocked").to_string();
+                s.gui.status_message = msg.clone();
+                s.gui
+                    .push_toast(GuiToastLevel::Warn, tr(lang, "otlp.card_title"), msg, None);
+            } else {
+                s.gui.busy = true;
+                s.spawn_command(TaskSlot::MonitorProbe, CoreCommand::PushOtlpMetricsNow);
+            }
+        }
+        GuiAction::TestAlertSinksNow => {
+            let lang = s.gui.active_lang();
+            if s.gui.backend_read_only {
+                let msg = tr(lang, "gui.cleaner.read_only_blocked").to_string();
+                s.gui.status_message = msg.clone();
+                s.gui.push_toast(
+                    GuiToastLevel::Warn,
+                    tr(lang, "alert_sinks.title"),
+                    msg,
+                    None,
+                );
+            } else {
+                s.gui.busy = true;
+                s.spawn_command(TaskSlot::MonitorProbe, CoreCommand::TestAlertSinksNow);
+            }
+        }
+        GuiAction::SampleNetworkContext => {
+            let _ = s.try_spawn_scan_cmd(
+                TaskSlot::MonitorProbe,
+                CoreCommand::SampleNetworkContext,
+                true,
+            );
         }
         other => return DispatchOutcome::Unhandled(other),
     }

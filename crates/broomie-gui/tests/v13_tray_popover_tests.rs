@@ -64,6 +64,7 @@ fn rich_gui_state(lang: Language) -> GuiState {
         process_energy: Vec::new(),
         memory_composition: None,
         cpu_core_clusters: Vec::new(),
+        hardware_spec: None,
     });
     state.cpu_history.extend([25.0, 31.0, 37.0, 42.5]);
     state.mem_history.extend([48.0, 49.0, 50.0, 50.0]);

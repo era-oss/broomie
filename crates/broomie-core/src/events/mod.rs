@@ -20,13 +20,14 @@ use broomie_cleaners::{
 };
 use broomie_monitor::{
     AgentQuotaReport, AgentTreeSnapshot, AgentUsageReport, AggregatedAppGroup, BackupHealthReport,
-    BootProfileReport, CausalForensicsGraph, DeepSensorsSnapshot, DiskForecastReport,
-    EcmpProbeConfig, EcmpTracerouteReport, HardwareHealthSnapshot, JunkReport, McpFirewallReport,
-    MonitorExportFormat, NetworkAnomalyAlert, NetworkTimelineReport, PcapInspectReport,
-    PoolHealthReport, ProBalancePassReport, ProcessBandwidthSnapshot, ProcessDetailSnapshot,
-    ProcessSocketSummary, ReapAction, ReapReport, ResourceSnapshot, SentinelStatus,
-    SmartHealthGrade, SmartPredictiveReport, SmartStoryReport, SmartTrendDelta,
-    SsdTrimAndBenchmarkReport, TimerStatus, TriggerAlertEvent,
+    BootProfileReport, BootServiceDelta, CausalForensicsGraph, DeepSensorsSnapshot,
+    DiskForecastReport, EcmpProbeConfig, EcmpTracerouteReport, HardwareHealthSnapshot, JunkReport,
+    McpFirewallReport, MonitorExportFormat, NetworkAnomalyAlert, NetworkTimelineReport,
+    PcapInspectReport, PoolHealthReport, ProBalancePassReport, ProcessBandwidthSnapshot,
+    ProcessDetailSnapshot, ProcessSocketSummary, ReapAction, ReapReport, ResourceSnapshot,
+    SentinelStatus, SleepBlockerEntry, SmartHealthGrade, SmartPredictiveReport, SmartStoryReport,
+    SmartTrendDelta, SocketInspectionSnapshot, SsdTrimAndBenchmarkReport, TimerStatus,
+    TriggerAlertEvent,
 };
 use broomie_platform::{
     ElevationCredential, FileLockReport, PickedWindowTarget, PlatformProfile, StandardPaths,
@@ -97,7 +98,10 @@ pub use disk::{AiModelsVramReport, DiskCommand, DiskEvent};
 pub use homelab::{
     CommunityRulePackSyncReport, FleetImportReport, FleetImportSource, HomelabCommand, HomelabEvent,
 };
-pub use monitor::{MonitorCommand, MonitorEvent};
+pub use monitor::{
+    AlertSinkTestStatus, AutomationEvent, MAX_AUTOMATION_TIMELINE_LEN, MonitorCommand,
+    MonitorEvent, NetworkContextSnapshot, OtlpPushReport,
+};
 pub use policy::{AccessClass, CommandDomain, CommandPolicy};
 pub use recovery::{RecoveryCommand, RecoveryEvent, RecoverySessionSummary};
 pub use system::{
@@ -1014,6 +1018,15 @@ pub enum CoreCommand {
         path: PathBuf,
         format: MonitorExportFormat,
     },
+    PushOtlpMetricsNow,
+    TestAlertSinksNow,
+    SampleNetworkContext,
+    SampleSleepBlockers,
+    SampleSocketInspection,
+    SampleBootProfileDeltas,
+    ExportBootProfileCsv {
+        path: PathBuf,
+    },
 }
 
 /// Asynchronous events emitted by a [`CoreBackend`] in response to [`CoreCommand`].
@@ -1434,6 +1447,20 @@ pub enum CoreEvent {
         format: MonitorExportFormat,
         bytes_written: u64,
     },
+    OtlpPushCompleted(OtlpPushReport),
+    AlertSinksTested {
+        results: Vec<AlertSinkTestStatus>,
+        tested_at: DateTime<Utc>,
+    },
+    NetworkContextReady(Box<NetworkContextSnapshot>),
+    SleepBlockersReady(Vec<SleepBlockerEntry>),
+    SocketInspectionReady(Box<SocketInspectionSnapshot>),
+    BootProfileDeltasReady(Vec<BootServiceDelta>),
+    BootProfileCsvExported {
+        path: PathBuf,
+        bytes_written: u64,
+    },
+    AutomationEventRecorded(AutomationEvent),
     Error(String),
     SystemPermissionsProbed(broomie_platform::permissions::SystemPermissionsSnapshot),
 }

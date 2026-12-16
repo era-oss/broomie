@@ -6772,7 +6772,6 @@ monitor.force_kill_confirm_title	強制終了の確認 (SIGKILL)
 monitor.hot_processes_title	上位5件の負荷プロセス
 monitor.hot_view_all	全プロセスを表示
 monitor.inspect_btn	詳細
-monitor.inspect_selected_btn	選択項目を調査
 monitor.inspector_cmdline	コマンドライン
 monitor.inspector_cwd	作業ディレクトリ
 monitor.inspector_empty_desc	プロセスを選択すると、コマンドライン、実行ファイル、開いているファイル、通信先、ライブCPU/RAM履歴を表示します。
@@ -6805,8 +6804,6 @@ monitor.protected_pid_badge	保護されたシステム PID
 monitor.quit_btn	終了 (SIGTERM)
 monitor.quit_confirm_msg	{name} (PID {pid}) に {signal} を送信しますか？
 monitor.quit_confirm_title	プロセス終了の確認
-monitor.sort_dir_asc	▲ 昇順
-monitor.sort_dir_desc	▼ 降順
 monitor.tab.automation_boot	自動化と起動
 monitor.tab.network	ネットワーク
 monitor.tab.processes	プロセス
@@ -6815,8 +6812,112 @@ monitor.throttle.fair	温度状態: やや高め
 monitor.throttle.nominal	温度状態: 正常
 monitor.throttle.serious	サーマルスロットリング: 発生
 monitor.throttle.unknown	温度状態: 不明
-monitor.tree_children_subtree	{count} 子 · CPU {cpu}% · {ram}
 monitor.view_flat	フラット
 monitor.view_tree	プロセスツリー
 monitor.window_hint	表示範囲
 key.hw_net	HW/通信
+ecmp.status_divergent	分岐経路
+ecmp.status_single	単一経路
+ecmp.target_placeholder	宛先 IP またはホスト (例: 1.1.1.1)
+locks.col_handle	ハンドル / FD
+locks.col_mode	モード
+locks.col_path	一致パス
+monitor.auto_tab.boot_profiler	起動プロファイラ
+monitor.auto_tab.exporters	エクスポータ
+monitor.auto_tab.locks_sleep	ロックとアプリ休止
+monitor.auto_tab.triggers_probalance	トリガーと ProBalance
+monitor.col_dest	宛先
+monitor.col_driver	ドライバ
+monitor.col_gtt	共有
+monitor.col_len	バイト
+monitor.col_proto	プロトコル
+monitor.col_rx	受信
+monitor.col_source	送信元
+monitor.col_time	時刻
+monitor.col_tx	送信
+monitor.col_vram	VRAM
+monitor.export_menu_label	エクスポート
+monitor.gpu_engine_busy	エンジン負荷
+monitor.hw_summary.drives	ドライブ
+monitor.hw_tab.gpu_npu	GPU / NPU
+monitor.hw_tab.power_thermals	電力・温度
+monitor.hw_tab.storage_smart	ストレージ & S.M.A.R.T.
+monitor.inspector_paths_section	実行ファイルと作業フォルダ
+monitor.inspector_ports_section	待受ポートとリモート
+monitor.net_tab.diagnostics	診断
+monitor.net_tab.live_ports	通信とポート
+monitor.net_tab.security	セキュリティと異常
+monitor.net_tab.time_machine	タイムマシン
+monitor.no_matches	フィルターに一致するプロセスがありません。
+monitor.presets_label	プリセット
+triggers.action_label	アクション
+triggers.close_builder_btn	作成を閉じる
+triggers.comparator_label	比較演算子
+triggers.metric_label	メトリクス
+triggers.new_rule_btn	+ 新規ルール
+alert_sinks.empty	アラート送信先が未設定です。config.toml に [[alert_sinks]] を追加してください。
+alert_sinks.subtitle	しきい値アラートを ntfy、Gotify、Slack、Discord、Telegram、Webhook へ送信します。
+alert_sinks.test_btn	テスト送信
+alert_sinks.tested_status	送信先テスト完了: {ok}/{total} 件成功
+alert_sinks.title	通知アラート送信先
+energy.empty	プロセス別エネルギー影響データがまだありません。
+energy.tier.high	高
+energy.tier.low	低
+energy.tier.moderate	中
+energy.tier.very_high	非常に高
+monitor.disk_runway_pill	残り {days}日
+monitor.spec_cores_pe	{logical} コア ({p}P / {e}E)
+monitor.spec_cores_plain	{logical} コア
+network.lan_neighbors_empty	LAN 隣接ホスト (ARP/NDP) がまだ検出されていません。
+network.lan_neighbors_title	LAN 隣接ホスト
+network.wifi_disconnected	有効な Wi-Fi なし
+network.wifi_title	現在の Wi-Fi
+otlp.card_title	OpenTelemetry (OTLP) 送信
+otlp.endpoint_label	エンドポイント
+otlp.last_push_label	前回の送信
+otlp.push_now_btn	テスト送信
+otlp.service_name	サービス名
+otlp.status_disabled	無効 (config.toml)
+otlp.status_enabled	有効
+otlp.subtitle	OpenTelemetry Collector への任意 HTTPS メトリクス送信。
+smart_story.bench_skipped	読み込みベンチマークをスキップ
+smart_story.read_speed	読み込みスループット
+smart_story.run_bench_btn	安全読み込みベンチを実行
+automation.open_causal_forensics	因果フォレンジック
+automation.timeline_empty	最近のトリガー・ProBalance 制御・異常・スリープイベントはありません。
+automation.timeline_title	自動化・アラートタイムライン
+monitor.bat_adapter_watts	充電アダプター
+monitor.bat_power_rate	消費/充電電力
+monitor.bat_temp	バッテリー温度
+monitor.bat_time_remaining	残り時間
+monitor.filter.pinned	ピン留め ★
+monitor.paging_rates	VM ページング (In/Out · Swap)
+monitor.pin_btn	ピン留め ★
+monitor.sleep_blockers.empty	アクティブなスリープ阻害要因はありません。
+monitor.sleep_blockers.title	スリープ阻害 & Wake アサーション
+monitor.unpin_btn	ピン解除
+network.col_actions	操作
+network.col_bind	バインド
+network.col_dns	DNS
+network.col_gateway	ゲートウェイ
+network.col_local	ローカル
+network.col_port	ポート
+network.col_proto	Proto
+network.col_remote	リモート
+network.col_service	サービス
+network.col_state	状態
+network.copy_url	URL コピー
+network.interfaces_empty	有効なネットワークインターフェースが見つかりません。
+network.interfaces_title	ネットワークインターフェース
+network.link_speed	リンク速度
+network.listening_ports_empty	条件に一致する待機ポートはありません。
+network.listening_ports_title	開発リッスンポート
+network.ports_filter_hint	ポート・プロセス・サービスで絞り込み...
+network.safe_stop	安全停止
+network.sock_state.all	すべて
+network.sock_state.established	確立済み
+network.sock_state.listen	待機中
+network.sockets_empty	一致するソケット接続はありません。
+network.sockets_title	アクティブなソケット接続
+telemetry.boot.csv_exported	起動プロファイル CSV ({size}) を {path} へ出力しました
+telemetry.boot.export_csv	CSV エクスポート

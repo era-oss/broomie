@@ -246,6 +246,138 @@ pub struct LayoutAuditReport {
     pub empty_toolbars: usize,
     pub debug_leak_texts: Vec<String>,
     pub traffic_light_overlaps: Vec<String>,
+    pub sibling_text_overlaps: Vec<String>,
+    pub parent_box_clip_overflows: Vec<String>,
+}
+
+#[cfg(feature = "rune-ui")]
+fn is_overlay_element(el: &rune::ElementInfo) -> bool {
+    el.raised
+        || matches!(
+            el.role,
+            "menu" | "listbox" | "dialog" | "alertdialog" | "tooltip"
+        )
+        || (el.role == "region"
+            && el.key.as_deref().is_some_and(|k| {
+                k.ends_with("-dock")
+                    || k.ends_with("-action-bar")
+                    || k == "disk-collector-basket-card"
+                    || k == "toast-stack"
+            }))
+}
+
+#[cfg(feature = "rune-ui")]
+fn overlay_context_root(idx: usize, elements: &[rune::ElementInfo]) -> Option<usize> {
+    let mut cur = Some(idx);
+    while let Some(i) = cur {
+        let el = &elements[i];
+        if is_overlay_element(el) {
+            return Some(i);
+        }
+        cur = el.parent;
+    }
+    None
+}
+
+#[cfg(feature = "rune-ui")]
+fn is_inside_rolling_text(idx: usize, elements: &[rune::ElementInfo]) -> bool {
+    let mut cur = elements[idx].parent;
+    let mut depth = 0;
+    while let Some(i) = cur {
+        let ancestor = &elements[i];
+        if ancestor.role == "text" {
+            return true;
+        }
+        depth += 1;
+        if depth >= 6 {
+            break;
+        }
+        cur = ancestor.parent;
+    }
+    false
+}
+
+#[cfg(feature = "rune-ui")]
+fn has_scrollable_ancestor_x(idx: usize, elements: &[rune::ElementInfo]) -> bool {
+    let mut cur = elements[idx].parent;
+    while let Some(i) = cur {
+        let ancestor = &elements[i];
+        if ancestor.scroll_axes[0] {
+            return true;
+        }
+        if is_overlay_element(ancestor) {
+            break;
+        }
+        cur = ancestor.parent;
+    }
+    false
+}
+
+#[cfg(feature = "rune-ui")]
+fn horizontal_clip_bounds(
+    idx: usize,
+    elements: &[rune::ElementInfo],
+    viewport_w: f32,
+) -> (f32, f32) {
+    let mut min_x = 0.0_f32;
+    let mut max_x = viewport_w;
+    let mut cur = elements[idx].parent;
+    while let Some(i) = cur {
+        let ancestor = &elements[i];
+        if ancestor.clips || ancestor.scroll_axes[0] || ancestor.scroll_axes[1] {
+            min_x = min_x.max(ancestor.rect[0]);
+            max_x = max_x.min(ancestor.rect[0] + ancestor.rect[2]);
+        }
+        if is_overlay_element(ancestor) {
+            break;
+        }
+        cur = ancestor.parent;
+    }
+    (min_x, max_x)
+}
+
+#[cfg(feature = "rune-ui")]
+fn is_ancestor_of(ancestor: usize, desc: usize, elements: &[rune::ElementInfo]) -> bool {
+    let mut cur = elements[desc].parent;
+    while let Some(i) = cur {
+        if i == ancestor {
+            return true;
+        }
+        cur = elements[i].parent;
+    }
+    false
+}
+
+#[cfg(feature = "rune-ui")]
+fn is_rune_kit_chart_axis_leading_pair(
+    a_idx: usize,
+    b_idx: usize,
+    elements: &[rune::ElementInfo],
+    overlap_y: f32,
+) -> bool {
+    // rune_kit::LineChart puts `readout` 6px above `Frame` while `Frame` offsets
+    // `y-axis` by `-lh/2` (-8px for 16px line-height), creating a fixed <=2.5px
+    // half-leading overlap between `readout` and `y-0` inside the same chart.
+    if overlap_y > 2.5 {
+        return false;
+    }
+    let pa = &elements[a_idx].path;
+    let pb = &elements[b_idx].path;
+    fn split_pair<'a>(p: &'a str, q: &'a str) -> Option<(&'a str, &'a str, &'a str)> {
+        let (ra, _) = p.rsplit_once("/readout/")?;
+        let (rb, y) = q.rsplit_once("/y-axis/")?;
+        Some((ra, rb, y))
+    }
+    if let Some((ra, rb, y_leaf)) = split_pair(pa, pb).or_else(|| split_pair(pb, pa)) {
+        y_leaf == "y-0" && (ra == rb || rb.strip_prefix(ra) == Some("/frame"))
+    } else {
+        false
+    }
+}
+
+#[cfg(feature = "rune-ui")]
+fn el_label_desc(el: &rune::ElementInfo) -> &str {
+    el.key.as_deref().unwrap_or(&el.path)
 }
 
 /// Audits a settled [`rune::Runtime<GuiState>`] for common visual & layout defects.
@@ -260,8 +392,16 @@ pub fn audit_runtime_layout(
         ..LayoutAuditReport::default()
     };
 
-    for el in &elements {
-        if el.exiting || el.opacity <= 0.01 {
+    struct LeafTextBox {
+        idx: usize,
+        overlay_root: Option<usize>,
+        rect: [f32; 4], // [x1, y1, x2, y2]
+        text: String,
+    }
+    let mut leaf_texts: Vec<LeafTextBox> = Vec::new();
+
+    for (idx, el) in elements.iter().enumerate() {
+        if el.exiting || el.virtual_extent || el.opacity <= 0.01 || el.layer_opacity <= 0.01 {
             continue;
         }
         let [x, y, w, h] = el.rect;
@@ -269,10 +409,10 @@ pub fn audit_runtime_layout(
             report.toolbar_count += 1;
             if w > 0.0 && h > 0.0 && el.label.is_none() && el.text.is_none() {
                 // Check if any visible child sits inside this toolbar rect
-                let has_child_inside = elements.iter().any(|other| {
+                let has_child_inside = elements.iter().enumerate().any(|(c_idx, other)| {
                     !other.exiting
-                        && other.path != el.path
-                        && other.path.starts_with(&el.path)
+                        && c_idx != idx
+                        && is_ancestor_of(idx, c_idx, &elements)
                         && (other.text.is_some()
                             || other.role == "button"
                             || other.role == "textbox")
@@ -286,10 +426,17 @@ pub fn audit_runtime_layout(
         }
         // Horizontal overflow check (ignore off-screen elements inside scrolled viewports
         // that have negative x or are non-visible; flag visible elements extending past right edge)
-        if w > 0.0 && h > 0.0 && x >= 0.0 && x + w > viewport.0 + 2.0 {
+        if w > 0.0
+            && h > 0.0
+            && el.visible[2] > 0.5
+            && el.visible[3] > 0.5
+            && x >= 0.0
+            && x + w > viewport.0 + 2.0
+            && !has_scrollable_ancestor_x(idx, &elements)
+        {
             let desc = format!(
                 "{} (role={}, rect=[{:.1},{:.1},{:.1},{:.1}])",
-                el.key.as_deref().unwrap_or(&el.path),
+                el_label_desc(el),
                 el.role,
                 x,
                 y,
@@ -300,11 +447,90 @@ pub fn audit_runtime_layout(
                 report.overflow_elements.push(desc);
             }
         }
+        // Parent box clip / horizontal bleed check for leaf elements inside non-scrolling parents
+        if w > 0.0
+            && h > 0.0
+            && el.visible[2] > 0.5
+            && el.visible[3] > 0.5
+            && !is_overlay_element(el)
+            && !is_inside_rolling_text(idx, &elements)
+            && !has_scrollable_ancestor_x(idx, &elements)
+            && let Some(p_idx) = el.parent
+        {
+            let p = &elements[p_idx];
+            let [px, _py, pw, ph] = p.rect;
+            if !p.virtual_extent
+                && !p.scroll_axes[0]
+                && pw > 0.0
+                && ph > 0.0
+                && (x < px - 2.0 || x + w > px + pw + 2.0)
+                && report.parent_box_clip_overflows.len() < 12
+            {
+                report.parent_box_clip_overflows.push(format!(
+                    "{} rect=[{:.1},{:.1},{:.1},{:.1}] overflows parent {} [x={:.1}..{:.1}]",
+                    el_label_desc(el),
+                    x,
+                    y,
+                    w,
+                    h,
+                    el_label_desc(p),
+                    px,
+                    px + pw
+                ));
+            } else if el.text.as_deref().is_some_and(|t| !t.trim().is_empty())
+                && !el.truncate
+                && !el.wrap
+                && !p.virtual_extent
+                && !p.scroll_axes[0]
+                && pw > 0.0
+                && let Some([tw, _th]) = el.text_size
+                && x + el.inset[3] + tw > px + pw + 3.0
+                && report.parent_box_clip_overflows.len() < 12
+            {
+                report.parent_box_clip_overflows.push(format!(
+                    "unwrapped text {} ({:?}) text_w={:.1} exceeds parent {} [x={:.1}..{:.1}]",
+                    el_label_desc(el),
+                    el.text.as_deref().unwrap_or(""),
+                    tw,
+                    el_label_desc(p),
+                    px,
+                    px + pw
+                ));
+            }
+        }
         if let Some(txt) = &el.text
             && (txt.contains("Some(") || txt.contains("Err(") || txt.contains("GuiSection::"))
             && report.debug_leak_texts.len() < 12
         {
             report.debug_leak_texts.push(txt.clone());
+        }
+        if el.text.as_deref().is_some_and(|t| !t.trim().is_empty())
+            && !is_inside_rolling_text(idx, &elements)
+            && el.visible[2] > 1.0
+            && el.visible[3] > 1.0
+        {
+            let mut x1 = el.visible[0];
+            let y1 = el.visible[1];
+            let mut x2 = el.visible[0] + el.visible[2];
+            let y2 = el.visible[1] + el.visible[3];
+            // Account for unpainted overflow of unwrapped/non-truncated text unless clipped
+            if !el.truncate
+                && !el.wrap
+                && let Some([tw, _th]) = el.text_size
+            {
+                let (clip_l, clip_r) = horizontal_clip_bounds(idx, &elements, viewport.0);
+                let ink_right = (x + el.inset[3] + tw).clamp(clip_l, clip_r);
+                x1 = x1.max(clip_l);
+                x2 = x2.max(ink_right).min(clip_r);
+            }
+            if x2 - x1 > 1.0 && y2 - y1 > 1.0 {
+                leaf_texts.push(LeafTextBox {
+                    idx,
+                    overlay_root: overlay_context_root(idx, &elements),
+                    rect: [x1, y1, x2, y2],
+                    text: el.text.clone().unwrap_or_default(),
+                });
+            }
         }
         // Interactive control overlapping macOS traffic light zone (0..74, 0..38) when titlebar inset active
         if el.focusable
@@ -319,12 +545,54 @@ pub fn audit_runtime_layout(
         {
             report.traffic_light_overlaps.push(format!(
                 "{} (rect=[{:.1},{:.1},{:.1},{:.1}])",
-                el.key.as_deref().unwrap_or(&el.path),
+                el_label_desc(el),
                 x,
                 y,
                 w,
                 h
             ));
+        }
+    }
+
+    for i in 0..leaf_texts.len() {
+        if report.sibling_text_overlaps.len() >= 12 {
+            break;
+        }
+        let a = &leaf_texts[i];
+        for b in leaf_texts.iter().skip(i + 1) {
+            if a.overlay_root != b.overlay_root {
+                continue;
+            }
+            if is_ancestor_of(a.idx, b.idx, &elements) || is_ancestor_of(b.idx, a.idx, &elements) {
+                continue;
+            }
+            let overlap_x = a.rect[2].min(b.rect[2]) - a.rect[0].max(b.rect[0]);
+            let overlap_y = a.rect[3].min(b.rect[3]) - a.rect[1].max(b.rect[1]);
+            if overlap_x > 1.0
+                && overlap_y > 1.0
+                && !is_rune_kit_chart_axis_leading_pair(a.idx, b.idx, &elements, overlap_y)
+            {
+                report.sibling_text_overlaps.push(format!(
+                    "{} ({:?}, [{:.1},{:.1},{:.1},{:.1}]) overlaps {} ({:?}, [{:.1},{:.1},{:.1},{:.1}]) by ({:.1}x{:.1}px)",
+                    el_label_desc(&elements[a.idx]),
+                    a.text,
+                    a.rect[0],
+                    a.rect[1],
+                    a.rect[2],
+                    a.rect[3],
+                    el_label_desc(&elements[b.idx]),
+                    b.text,
+                    b.rect[0],
+                    b.rect[1],
+                    b.rect[2],
+                    b.rect[3],
+                    overlap_x,
+                    overlap_y,
+                ));
+                if report.sibling_text_overlaps.len() >= 12 {
+                    break;
+                }
+            }
         }
     }
 

@@ -1257,6 +1257,84 @@ impl AppState {
                     self.set_banner(StatusLevel::Warning, msg);
                 }
             }
+            CoreEvent::NetworkContextReady(ctx) => {
+                self.network_context = Some(ctx);
+                self.mark_selection_dirty();
+            }
+            CoreEvent::SleepBlockersReady(blockers) => {
+                self.sleep_blockers = blockers;
+                self.sleep_blockers_loaded = true;
+                self.mark_selection_dirty();
+            }
+            CoreEvent::SocketInspectionReady(snap) => {
+                self.socket_inspection = Some(snap);
+                self.mark_dirty_and_clamp_selections();
+            }
+            CoreEvent::BootProfileDeltasReady(deltas) => {
+                self.boot_profile_deltas = deltas;
+                self.mark_selection_dirty();
+            }
+            CoreEvent::BootProfileCsvExported {
+                path,
+                bytes_written,
+            } => {
+                self.finish_busy(BusyOp::ExportBootProfileCsv);
+                let size_str = format_bytes_for(self.language, bytes_written);
+                let path_str = path.display().to_string();
+                let msg = tr_fmt(
+                    self.language,
+                    "telemetry.boot.csv_exported",
+                    &[("size", &size_str), ("path", &path_str)],
+                );
+                self.set_banner(StatusLevel::Success, msg);
+            }
+            CoreEvent::AutomationEventRecorded(ev) => {
+                let is_dup = self.automation_timeline.iter().any(|existing| {
+                    existing.kind == ev.kind
+                        && existing.title == ev.title
+                        && (existing.timestamp - ev.timestamp).num_seconds().abs() <= 2
+                });
+                if !is_dup {
+                    while self.automation_timeline.len()
+                        >= broomie_core::MAX_AUTOMATION_TIMELINE_LEN
+                    {
+                        self.automation_timeline.pop_front();
+                    }
+                    self.automation_timeline.push_back(ev);
+                }
+                self.mark_selection_dirty();
+            }
+            CoreEvent::OtlpPushCompleted(report) => {
+                self.finish_busy(BusyOp::PushOtlpMetrics);
+                let level = if report.succeeded {
+                    StatusLevel::Success
+                } else {
+                    StatusLevel::Warning
+                };
+                self.set_banner(level, report.message.clone());
+                self.otlp_last_push = Some(report);
+                self.mark_selection_dirty();
+            }
+            CoreEvent::AlertSinksTested { results, tested_at } => {
+                self.finish_busy(BusyOp::TestAlertSinks);
+                let ok_count = results.iter().filter(|r| r.succeeded).count();
+                let msg = tr_fmt(
+                    self.language,
+                    "alert_sinks.tested_status",
+                    &[
+                        ("ok", &ok_count.to_string()),
+                        ("total", &results.len().to_string()),
+                    ],
+                );
+                let level = if !results.is_empty() && ok_count == results.len() {
+                    StatusLevel::Success
+                } else {
+                    StatusLevel::Warning
+                };
+                self.alert_sink_tests = Some((results, tested_at));
+                self.set_banner(level, msg);
+                self.mark_selection_dirty();
+            }
             CoreEvent::NetworkPcapExported {
                 out_path,
                 packet_count,

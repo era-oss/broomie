@@ -58,6 +58,7 @@ fn base_healthy_snapshot() -> ResourceSnapshot {
         gpu_usage_percent: Some(3.0),
         memory_composition: None,
         cpu_core_clusters: Vec::new(),
+        hardware_spec: None,
     }
 }
 
@@ -347,6 +348,7 @@ fn compute_health_score_with_hardware_enforces_smart_caps_and_warnings() {
             cycle_count: Some(720),
             max_capacity_percent: Some(72.5),
             detail: "60%, health 72.5%".to_string(),
+            ..Default::default()
         }),
         smart_disks: Vec::new(),
         bluetooth_batteries: Vec::new(),
@@ -370,6 +372,7 @@ fn compute_health_score_with_hardware_enforces_smart_caps_and_warnings() {
             cycle_count: Some(300),
             max_capacity_percent: Some(75.0),
             detail: "80%, health 75.0%".to_string(),
+            ..Default::default()
         }),
         smart_disks: Vec::new(),
         bluetooth_batteries: Vec::new(),
@@ -597,6 +600,7 @@ fn sample_process_network_connections_handles_live_and_failing_inspectors() {
         udp_sockets: 3,
         local_ports: vec![80, 443],
         remote_endpoints: vec!["1.1.1.1:443".to_string()],
+        enriched_remotes: Vec::new(),
     };
     let Ok(encoded) = serde_json::to_string(&sample) else {
         panic!("expected ProcessSocketSummary serialization to succeed");

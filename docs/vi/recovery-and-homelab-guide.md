@@ -137,18 +137,20 @@ broomie upgrade --remote web1.lan db1.lan
 broomie upgrade --remote admin@nas.local:2222 --apply --pre-hook "/usr/local/bin/pre-snapshot"
 ```
 
-### Xuất Chỉ số Prometheus / OpenMetrics (`broomie status --prometheus`)
+### Xuất Prometheus `/metrics`, Đẩy OTLP & Kênh Cảnh báo (`alert_sinks`)
 Tắt mặc định. Khi bật với `:9100` hoặc `9100`, tự động chuẩn hóa về `127.0.0.1:9100` (không bao giờ mở ra `0.0.0.0` trừ khi bạn chỉ định tường minh) và chỉ phục vụ `GET /metrics` (trả `405` cho `POST`):
 ```bash
 broomie status --prometheus :9100
 # Kiểm tra: curl -s http://127.0.0.1:9100/metrics | head
 ```
+Trong cả GUI (`Automation & Boot -> Exporters` / `Triggers`) và TUI (`Monitor -> Automation`, phím `[O]` / `[W]`), cấu hình OpenTelemetry (`[otlp]`) và các kênh `[[alert_sinks]]` (ntfy, Gotify, Slack, Discord, Telegram, webhook) hỗ trợ đẩy/gửi thử trực tiếp mà luôn che giấu token/mật khẩu nhúng.
 
-### Dò Đa đường ECMP, Pin Bluetooth & Chỉ số Năng lượng (`PowerScore`)
-- **Dò định tuyến đa đường ECMP**: Thử nhiều luồng 5-tuple để phát hiện phân nhánh mạng và nút cổ chai:
+### Dò Đa đường ECMP, Giao diện Mạng, Cổng Lắng nghe & Chỉ số Năng lượng (`PowerScore`)
+- **Dò định tuyến đa đường ECMP, Wi-Fi, Giao diện Mạng & Trình duyệt Cổng Dev**: Thử nhiều luồng 5-tuple để phát hiện phân nhánh mạng; tab `Monitor -> Network` và Thanh tra Tiến trình gắn nhãn dịch vụ 6.000+ cổng cùng Quốc gia/ASN `.mmdb`, Wi-Fi SSID/RSSI/kênh, thiết bị LAN, thẻ giao diện mạng (IPv4/IPv6/gateway/DNS/tốc độ), bảng **Cổng đang lắng nghe** (`Copy URL`, lọc `:port`, dừng an toàn có xác nhận) và **Kết nối Socket đang mở** (`All | Listen | Established`) chỉ quét khi mở tab Mạng (`[L]`/`[s]`/`[y]`/`[x]` trong TUI):
   ```bash
   broomie network ecmp 1.1.1.1 --max-hops 24 --flows 4
   ```
+  Kèm cấu hình phần cứng & thời gian chạy hệ thống, nhịp phân trang VM/swap-in, tiến trình chặn ngủ máy (`pmset`/`systemd-inhibit`/`powercfg`), công suất pin (`W`) & thời gian còn lại, ghim tiến trình `★` (`*`/`M`), thẻ dự báo số ngày còn lại của ổ đĩa, dòng thời gian Tự động & Cảnh báo nối sang `Causal Forensics`, so sánh `+ms/-ms` & xuất CSV hồ sơ khởi động (`[X]`), bảng Top tiến trình tiêu thụ năng lượng (`PowerScore`), và đo tốc độ đọc SSD an toàn (`[B]`).
 - **Network Time Machine, GeoIP & PCAP**:
   ```bash
   broomie network timeline --since 7d --country US

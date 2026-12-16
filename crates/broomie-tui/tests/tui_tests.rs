@@ -3442,6 +3442,7 @@ async fn m2_monitor_hardware_network_and_tools_orphans_outdated_wiring() {
             cycle_count: Some(120),
             max_capacity_percent: Some(92.0),
             detail: "85% (92% cap, 120 cyc)".to_string(),
+            ..Default::default()
         }),
         smart_disks: vec![DiskSmartHealth {
             device: "/dev/nvme0".to_string(),
@@ -3481,6 +3482,7 @@ async fn m2_monitor_hardware_network_and_tools_orphans_outdated_wiring() {
         udp_sockets: 0,
         local_ports: vec![8080],
         remote_endpoints: vec!["93.184.216.34:443".to_string()],
+        enriched_remotes: Vec::new(),
     }]));
     let (_buf_fail, txt_fail) = draw_to_string(&mut state, 120, 35);
     assert!(txt_fail.contains("7777") && txt_fail.contains("curl"));
@@ -4123,6 +4125,7 @@ async fn inspector_focus_gating_and_compact_monitor_hw_net_toggle() {
             cycle_count: Some(120),
             max_capacity_percent: Some(93.0),
             detail: "88% discharging".to_string(),
+            ..Default::default()
         }),
         smart_disks: vec![DiskSmartHealth {
             device: "/dev/nvme0n1".to_string(),
@@ -4144,6 +4147,7 @@ async fn inspector_focus_gating_and_compact_monitor_hw_net_toggle() {
         udp_sockets: 2,
         local_ports: vec![8080],
         remote_endpoints: vec!["127.0.0.1:443".to_string()],
+        enriched_remotes: Vec::new(),
     }]));
 
     // 1. Views without an inspector keep focus_pane == Master and never freeze j/k
@@ -13538,6 +13542,7 @@ async fn wave5b_tui_five_tab_monitor_tree_pause_cadence_inspector_fans_presets_a
         free_bytes: 5 * 1024 * 1024 * 1024,
         swap_used_bytes: 5 * 1024 * 1024 * 1024,
         swap_total_bytes: 8 * 1024 * 1024 * 1024,
+        ..Default::default()
     });
     res.top_processes = vec![
         TopProcessEntry {

@@ -93,6 +93,7 @@ fn sample_resources_with_procs(
         process_energy: Vec::new(),
         memory_composition: None,
         cpu_core_clusters: Vec::new(),
+        hardware_spec: None,
     }
 }
 
@@ -250,6 +251,7 @@ fn v13_monitor_port_filter_app_groups_npu_network_intel_and_triggers_render_en_v
             udp_sockets: 0,
             local_ports: vec![443],
             remote_endpoints: vec!["1.1.1.1:443".to_string()],
+            enriched_remotes: Vec::new(),
         },
         ProcessSocketSummary {
             pid: 202,
@@ -259,6 +261,7 @@ fn v13_monitor_port_filter_app_groups_npu_network_intel_and_triggers_render_en_v
             udp_sockets: 0,
             local_ports: vec![5432],
             remote_endpoints: vec!["127.0.0.1:5432".to_string()],
+            enriched_remotes: Vec::new(),
         },
     ]));
 

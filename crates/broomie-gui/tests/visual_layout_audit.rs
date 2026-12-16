@@ -3608,3 +3608,1340 @@ async fn cleaner_filter_toolbar_chrome_reduction_and_single_slot_overlay_invaria
         );
     }
 }
+
+#[tokio::test]
+async fn anti_overlap_smoke_existing_non_monitor_and_monitor_overview() {
+    let base = build_rich_mock_state().await;
+    for (scene, expected_key) in [
+        ("dashboard-dark", "nav-dashboard"),
+        ("cleaner", "view-cleaner"),
+        ("settings", "view-settings"),
+        ("monitor", "view-monitor"),
+    ] {
+        for (vp_name, viewport) in [
+            ("narrow", (960.0_f32, 620.0_f32)),
+            ("desktop", (1280.0_f32, 820.0_f32)),
+        ] {
+            for lang in [broomie_core::Language::En, broomie_core::Language::Vi] {
+                let mut st = base.clone();
+                apply_scene_preset(&mut st, scene);
+                st.config.lang = lang;
+                st.settings_draft.lang = lang;
+                let mut rt = Runtime::new(
+                    st,
+                    view_gui,
+                    viewport,
+                    Env {
+                        system_dark: true,
+                        scale: 1.0,
+                    },
+                );
+                rt.frame(0.0);
+                rt.settle_all();
+                rt.frame(0.0);
+                assert!(
+                    rt.find(expected_key).is_some(),
+                    "[{scene}/{vp_name}/{lang:?}] expected rendered root key {expected_key}"
+                );
+                let report = audit_runtime_layout(&rt, viewport);
+                assert!(
+                    report.overflow_elements.is_empty(),
+                    "[{scene}/{vp_name}/{lang:?}] horizontal overflow: {:#?}",
+                    report.overflow_elements
+                );
+                assert!(
+                    report.sibling_text_overlaps.is_empty(),
+                    "[{scene}/{vp_name}/{lang:?}] sibling text overlap: {:#?}",
+                    report.sibling_text_overlaps
+                );
+                assert!(
+                    report.parent_box_clip_overflows.is_empty(),
+                    "[{scene}/{vp_name}/{lang:?}] parent box overflow: {:#?}",
+                    report.parent_box_clip_overflows
+                );
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MonitorMatrixCase(
+    &'static str,
+    broomie_gui::state::MonitorSubView,
+    broomie_gui::state::ProcessViewMode,
+    Option<broomie_gui::state::HardwareSubTab>,
+    Option<broomie_gui::state::NetworkSubTab>,
+    Option<broomie_gui::state::AutomationSubTab>,
+    bool,
+);
+
+async fn build_rich_monitor_audit_state() -> broomie_gui::GuiState {
+    use std::path::PathBuf;
+
+    use broomie_core::events::{
+        AlertSinkTestStatus, AutomationEvent, NetworkContextSnapshot, OtlpPushReport,
+    };
+    use broomie_core::monitor::{
+        AggregatedAppGroup, AlertSeverity, AlertSinkConfig, AppleSiliconSensors,
+        BandwidthCaptureMode, BatteryHealth, BluetoothBatteryDevice, BootPhaseKind, BootPhaseSpan,
+        BootProfileReport, BootServiceDelta, DeepSensorsSnapshot, DirGrowthCulprit,
+        DiskForecastReport, DiskSmartHealth, EcmpHopSummary, EcmpTracerouteReport,
+        EnergyImpactTier, EnrichedRemoteEndpoint, FanSensorReading, ForecastConfidence,
+        GpuDeviceTelemetry, HardwareHealthSnapshot, LanNeighborEntry, LinuxPsiMetrics,
+        ListeningPortEntry, NetworkAnomalyAlert, NetworkAnomalyKind, NetworkAppRollupSummary,
+        NetworkAsnRollupSummary, NetworkCountryRollupSummary, NetworkInterfaceSummary,
+        NetworkTimelineBucket, NetworkTimelineReport, NpuTelemetry, PcapInspectReport,
+        PcapPacketSummary, PoolHealthReport, PoolKind, PoolStatus, ProBalancePassReport,
+        ProBalanceRestraintOutcome, ProcessBandwidthEntry, ProcessBandwidthSnapshot,
+        ProcessDetailSnapshot, ProcessEnergyImpact, ProcessGpuUsage, ProcessSocketSummary,
+        PsiMetricLine, PsiResourceMetrics, RemoteHostTraffic, SleepBlockerEntry, SmartHealthGrade,
+        SmartPredictiveReport, SmartProtocol, SmartTrendDelta, SnapshotRetentionAdvisory,
+        SocketConnectionRow, SocketInspectionSnapshot, SsdTrimAndBenchmarkReport, StoragePoolInfo,
+        SystemHardwareSpec, ThermalSensorReading, ThermalThrottleState, TopProcessEntry,
+        TriggerActionKind, TriggerAlertEvent, TriggerComparator, TriggerMetric, VolumeForecast,
+        WifiConnectionObservation, ZfsArcStats,
+    };
+    use broomie_core::platform::{AppGroupSource, FileLockHolder, FileLockReport};
+    use broomie_core::storage::{AppSleepStateRecord, TriggerRuleRecord};
+
+    let mut base = build_rich_mock_state().await;
+    let now = chrono::Utc::now();
+
+    if let Some(res) = base.resources.as_mut() {
+        res.top_processes = vec![
+            TopProcessEntry {
+                pid: 4201,
+                name: "com.apple.WebKit.WebContent.VeryLongUnspacedBundleIdentifierProcessName"
+                    .to_string(),
+                cpu_percent: 64.5,
+                mem_bytes: 2_400_000_000,
+                disk_write_bytes_per_sec: 12_500_000.0,
+                energy_impact_score: Some(38.4),
+                ppid: Some(1),
+                disk_read_bytes_per_sec: 4_200_000.0,
+                network_bytes_per_sec: Some(3_100_000.0),
+            },
+            TopProcessEntry {
+                pid: 4202,
+                name: "rust-analyzer-proc-macro-srv".to_string(),
+                cpu_percent: 22.1,
+                mem_bytes: 980_000_000,
+                disk_write_bytes_per_sec: 500_000.0,
+                energy_impact_score: Some(14.2),
+                ppid: Some(4201),
+                disk_read_bytes_per_sec: 120_000.0,
+                network_bytes_per_sec: Some(0.0),
+            },
+            TopProcessEntry {
+                pid: 4203,
+                name: "vite-dev-server-long-child-worker".to_string(),
+                cpu_percent: 8.7,
+                mem_bytes: 340_000_000,
+                disk_write_bytes_per_sec: 40_000.0,
+                energy_impact_score: Some(5.1),
+                ppid: Some(4202),
+                disk_read_bytes_per_sec: 12_000.0,
+                network_bytes_per_sec: Some(820_000.0),
+            },
+        ];
+        res.process_energy = vec![
+            ProcessEnergyImpact {
+                pid: 4201,
+                name: "com.apple.WebKit.WebContent.VeryLongUnspacedBundleIdentifierProcessName"
+                    .to_string(),
+                power_score: 68.4,
+                cpu_percent: 64.5,
+                wakeups_per_sec: 1_240.0,
+                disk_io_bytes_per_sec: 16_700_000.0,
+                gpu_busy_percent: Some(31.2),
+                impact_tier: EnergyImpactTier::VeryHigh,
+            },
+            ProcessEnergyImpact {
+                pid: 4202,
+                name: "rust-analyzer-proc-macro-srv".to_string(),
+                power_score: 14.2,
+                cpu_percent: 22.1,
+                wakeups_per_sec: 320.0,
+                disk_io_bytes_per_sec: 620_000.0,
+                gpu_busy_percent: None,
+                impact_tier: EnergyImpactTier::Moderate,
+            },
+        ];
+        res.hardware_spec = Some(SystemHardwareSpec {
+            cpu_brand: "Apple M3 Max (Very Long Workstation Model String With Cores)".to_string(),
+            logical_cores: 16,
+            p_cores: 12,
+            e_cores: 4,
+            total_memory_bytes: 68_719_476_736,
+            os_version: Some("macOS 15.2 Sequoia".to_string()),
+            kernel_version: Some("Darwin 24.2.0".to_string()),
+            uptime_secs: 284_390,
+        });
+        if let Some(comp) = res.memory_composition.as_mut() {
+            comp.page_ins_per_sec = Some(142.5);
+            comp.page_outs_per_sec = Some(18.0);
+            comp.swap_ins_per_sec = Some(4.2);
+            comp.swap_outs_per_sec = Some(0.0);
+        }
+    }
+    base.pinned_pids.insert(4201);
+    base.pinned_process_names.insert(
+        "com.apple.WebKit.WebContent.VeryLongUnspacedBundleIdentifierProcessName".to_string(),
+    );
+
+    base.selected_process_pid = Some(4201);
+    base.selected_process_cpu_history = [18.0, 24.0, 39.0, 64.5, 51.0].into();
+    base.selected_process_ram_history = [1900.0, 2050.0, 2200.0, 2400.0, 2380.0].into();
+    base.selected_process_detail = Some(ProcessDetailSnapshot {
+        pid: 4201,
+        ppid: Some(1),
+        name: "com.apple.WebKit.WebContent.VeryLongUnspacedBundleIdentifierProcessName".to_string(),
+        cmdline: vec![
+            "/opt/toolchains/super/long/unspaced/workspace/path/to/binary/runner_daemon_x86_64"
+                .to_string(),
+            "--listen=127.0.0.1:8080".to_string(),
+            "--config=/var/lib/broomie/long_configuration_file_name_without_spaces.toml"
+                .to_string(),
+        ],
+        exe_path: Some(PathBuf::from(
+            "/opt/toolchains/super/long/unspaced/workspace/path/to/binary/runner_daemon_x86_64",
+        )),
+        cwd: Some(PathBuf::from(
+            "/home/developer/projects/monorepo/packages/very-long-service-folder/subpath",
+        )),
+        user: Some("developer_account".to_string()),
+        uptime_secs: 9_842,
+        cpu_percent: 64.5,
+        mem_bytes: 2_400_000_000,
+        thread_count: Some(24),
+        open_fd_count: Some(148),
+        disk_read_bytes_per_sec: 4_200_000.0,
+        disk_write_bytes_per_sec: 12_500_000.0,
+        listening_ports: vec![3000, 8080, 9229],
+        remote_endpoints: vec![
+            "203.0.113.42:443".to_string(),
+            "198.51.100.18:8443".to_string(),
+        ],
+        enriched_remotes: vec![
+            EnrichedRemoteEndpoint {
+                endpoint: "203.0.113.42:443".to_string(),
+                remote_host: "203.0.113.42".to_string(),
+                remote_port: Some(443),
+                service_name: Some("HTTPS".to_string()),
+                service_category: Some("Web".to_string()),
+                country_code: Some("US".to_string()),
+                country_name: Some("United States".to_string()),
+                asn: Some(13335),
+                asn_org: Some("Cloudflare".to_string()),
+            },
+            EnrichedRemoteEndpoint {
+                endpoint: "198.51.100.18:8443".to_string(),
+                remote_host: "198.51.100.18".to_string(),
+                remote_port: Some(8443),
+                service_name: Some("HTTPS-Alt".to_string()),
+                service_category: Some("Web".to_string()),
+                country_code: Some("DE".to_string()),
+                country_name: Some("Germany".to_string()),
+                asn: Some(24940),
+                asn_org: Some("Hetzner".to_string()),
+            },
+        ],
+        is_protected_system_pid: false,
+    });
+    base.aggregated_apps = vec![AggregatedAppGroup {
+        group_id: "org.mozilla.firefox.very.long.identifier".to_string(),
+        display_name: "Firefox Nightly Developer Edition Long Bundle Name".to_string(),
+        source: AppGroupSource::Flatpak,
+        is_background_service: false,
+        pids: vec![4201, 4202],
+        process_count: 14,
+        total_cpu_percent: 71.2,
+        total_memory_bytes: 3_380_000_000,
+        total_vram_bytes: 512_000_000,
+        total_net_rx_bytes_per_sec: 1_200_000,
+        total_net_tx_bytes_per_sec: 420_000,
+    }];
+    base.hardware_health = Some(HardwareHealthSnapshot {
+        battery: Some(BatteryHealth {
+            present: true,
+            percent: Some(86.0),
+            charging: true,
+            cycle_count: Some(184),
+            max_capacity_percent: Some(93.4),
+            detail: "Charging on USB-C PD 100W adapter".to_string(),
+            power_watts: Some(42.8),
+            time_remaining_mins: Some(28),
+            adapter_watts: Some(100),
+            temp_celsius: Some(33.2),
+        }),
+        smart_disks: vec![DiskSmartHealth {
+            device: "/dev/nvme0n1".to_string(),
+            model: Some("Samsung SSD 990 PRO 2TB NVMe".to_string()),
+            wear_percent_used: Some(18),
+            temperature_celsius: Some(46.0),
+            power_on_hours: Some(4_120),
+            data_units_written_tb: Some(42.8),
+            healthy: Some(true),
+            detail: "0 media errors · 100% spare capacity remaining".to_string(),
+        }],
+        bluetooth_batteries: vec![BluetoothBatteryDevice {
+            name: "Keychron Q1 Pro Mechanical Keyboard Long Model".to_string(),
+            address: Some("AA:BB:CC:DD:EE:FF".to_string()),
+            kind: "keyboard".to_string(),
+            battery_percent: Some(78),
+            charging: Some(false),
+            source: "upower".to_string(),
+        }],
+    });
+    base.deep_sensors = Some(DeepSensorsSnapshot {
+        captured_at: now,
+        platform: "linux".to_string(),
+        apple_silicon: Some(AppleSiliconSensors {
+            soc_model: Some("Apple M3 Max (16-Core)".to_string()),
+            cpu_power_watts: Some(14.25),
+            gpu_power_watts: Some(8.60),
+            ane_power_watts: Some(1.15),
+            package_power_watts: Some(25.40),
+            cpu_temp_celsius: Some(61.5),
+            gpu_temp_celsius: Some(54.2),
+            memory_pressure_level: Some("normal".to_string()),
+            memory_free_percent: Some(44.5),
+            nvme_temp_celsius: Some(42.0),
+            nvme_percentage_used: Some(12),
+            thermal_zones: vec![ThermalSensorReading {
+                label: "SoC Die Average Temperature Sensor".to_string(),
+                celsius: 58.3,
+            }],
+        }),
+        linux_psi: Some(LinuxPsiMetrics {
+            cpu: Some(PsiResourceMetrics {
+                some: Some(PsiMetricLine {
+                    avg10: 4.2,
+                    avg60: 2.8,
+                    avg300: 1.9,
+                    total_us: 120_000,
+                }),
+                full: None,
+            }),
+            io: Some(PsiResourceMetrics {
+                some: Some(PsiMetricLine {
+                    avg10: 1.4,
+                    avg60: 1.1,
+                    avg300: 0.7,
+                    total_us: 45_000,
+                }),
+                full: None,
+            }),
+            memory: Some(PsiResourceMetrics {
+                some: Some(PsiMetricLine {
+                    avg10: 0.5,
+                    avg60: 0.4,
+                    avg300: 0.2,
+                    total_us: 8_000,
+                }),
+                full: None,
+            }),
+        }),
+        gpus: vec![GpuDeviceTelemetry {
+            card: "card0".to_string(),
+            vendor: "AMD Radeon RX 7900 XTX Graphics Card".to_string(),
+            busy_percent: Some(47.8),
+            vram_used_bytes: Some(9_200_000_000),
+            vram_total_bytes: Some(24_000_000_000),
+            temp_celsius: Some(62.0),
+            fan_percent: Some(38),
+            fan_rpm: Some(1_320),
+            core_clock_mhz: Some(2_410),
+            mem_clock_mhz: Some(1_240),
+            power_watts: Some(186.4),
+        }],
+        process_gpu_usage: vec![ProcessGpuUsage {
+            pid: 4201,
+            process_name: "ollama-llama-server-long-process-name".to_string(),
+            driver: "amdgpu".to_string(),
+            engine: "compute".to_string(),
+            busy_ns: 950_000_000,
+            vram_bytes: 8_400_000_000,
+            gtt_bytes: 512_000_000,
+        }],
+        npu: Some(NpuTelemetry {
+            available: true,
+            vendor: Some("AMD".to_string()),
+            model: Some("Ryzen AI XDNA2 NPU".to_string()),
+            driver: Some("amdxdna".to_string()),
+            utilization_percent: Some(34.0),
+            power_watts: Some(4.8),
+            memory_used_bytes: Some(268_435_456),
+            note: Some(
+                "Active inference session with nominal thermal headroom across all tiles."
+                    .to_string(),
+            ),
+        }),
+        notes: vec![],
+        fans: vec![FanSensorReading {
+            label: "Primary System Chassis & CPU Cooling Fan 1".to_string(),
+            rpm: 2_150,
+            min_rpm: Some(600),
+            max_rpm: Some(4_500),
+            target_rpm: Some(2_100),
+            percent: Some(47.8),
+        }],
+        thermal_throttle: ThermalThrottleState::Nominal,
+        fanless_hint: false,
+    });
+    base.predictive_smart_reports = vec![SmartPredictiveReport {
+        device_id: "/dev/nvme0n1".to_string(),
+        model: "Samsung SSD 990 PRO 2TB NVMe".to_string(),
+        protocol: SmartProtocol::Nvme,
+        grade: SmartHealthGrade::Warning,
+        temperature_c: Some(59),
+        wear_percent: Some(68),
+        power_on_hours: Some(14_800),
+        data_units_written_tb: Some(312.5),
+        reallocated_sectors: Some(0),
+        reported_uncorrect: Some(0),
+        command_timeouts: Some(1),
+        pending_sectors: Some(0),
+        uncorrectable_sectors: Some(0),
+        nvme_critical_warning: Some(0),
+        nvme_available_spare: Some(92),
+        nvme_media_errors: Some(2),
+        reasons: vec![
+            "Elevated write wear and thermal excursions detected over past 7 days.".to_string(),
+        ],
+        recommend_image_first: true,
+    }];
+    base.predictive_smart_trends = vec![SmartTrendDelta {
+        reallocated_delta: 0,
+        pending_delta: 0,
+        uncorrectable_delta: 0,
+        nvme_media_errors_delta: 1,
+        worsening: true,
+        summary: "NVMe media errors increased (+1) since baseline snapshot".to_string(),
+    }];
+    base.ssd_benchmark_report = Some(Box::new(SsdTrimAndBenchmarkReport {
+        device_id: "/dev/nvme0n1".to_string(),
+        trim_supported: Some(true),
+        trim_detail: "Discard enabled (4 KiB granularity)".to_string(),
+        benchmark_dir: None,
+        sequential_read_mb_per_sec: None,
+        sequential_write_mb_per_sec: None,
+        benchmark_skipped_reason: None,
+    }));
+    base.disk_forecast = Some(Box::new(DiskForecastReport {
+        generated_at: now,
+        volumes: vec![VolumeForecast {
+            mount_point: "/home/developer/workspace".to_string(),
+            used_bytes: 720_000_000_000,
+            total_bytes: 1_000_000_000_000,
+            free_bytes: 280_000_000_000,
+            daily_growth_bytes: 12_400_000_000.0,
+            theil_sen_daily_bytes: 11_800_000_000.0,
+            ewma_daily_bytes: 13_100_000_000.0,
+            days_remaining: Some(22.5),
+            confidence: ForecastConfidence::High,
+            sample_count: 14,
+            span_days: 14.0,
+            top_culprits: vec![DirGrowthCulprit {
+                dir_path: "/home/developer/.cache/huggingface/hub/models--super-long-unspaced-repo-identifier-v2".to_string(),
+                category: "AI Models".to_string(),
+                current_bytes: 94_000_000_000,
+                delta_bytes: 18_500_000_000,
+                daily_growth_bytes: 6_200_000_000.0,
+                share_of_growth_percent: Some(50.0),
+            }],
+            buy_days_reclaim_estimate: None,
+        }],
+        soonest_exhaustion_mount: Some("/home/developer/workspace".to_string()),
+        min_days_remaining: Some(22.5),
+    }));
+    base.pool_health = Some(Box::new(PoolHealthReport {
+        generated_at: now,
+        pools: vec![StoragePoolInfo {
+            name: "nvme_fast_pool".to_string(),
+            kind: PoolKind::Zfs,
+            status: PoolStatus::Online,
+            raw_status: "ONLINE".to_string(),
+            mount_point: Some("/tank".to_string()),
+            total_bytes: 2_000_000_000_000,
+            used_bytes: 1_120_000_000_000,
+            free_bytes: 880_000_000_000,
+            unallocated_bytes: None,
+            unallocated_percent: None,
+            unallocated_space_warning: false,
+            fragmentation_percent: Some(12.0),
+            dedup_ratio: Some(1.04),
+            data_ratio: None,
+            metadata_ratio: None,
+            metadata_data_ratio: None,
+            read_errors: 0,
+            write_errors: 0,
+            checksum_errors: 0,
+            flush_errors: 0,
+            generation_errors: 0,
+            scrub_age_days: Some(6.0),
+            scrub_in_progress: false,
+            scrub_errors: Some(0),
+            snapshot_count: Some(36),
+            warnings: vec![],
+        }],
+        zfs_arc: Some(ZfsArcStats {
+            hits: 980_000,
+            misses: 20_000,
+            hit_ratio_percent: 98.0,
+            size_bytes: 8_400_000_000,
+            max_bytes: Some(16_000_000_000),
+        }),
+        retention_advisories: vec![SnapshotRetentionAdvisory {
+            pool_name: "nvme_fast_pool".to_string(),
+            snapshot_count: 36,
+            oldest_snapshot_age_days: Some(30.0),
+            newest_snapshot_age_days: Some(1.0),
+            total_snapshot_bytes: Some(48_000_000_000),
+            excess_snapshot_count: 0,
+            recommended_policy: "7 daily / 4 weekly".to_string(),
+            summary: "Snapshot count within healthy retention budget.".to_string(),
+        }],
+        notes: vec![],
+    }));
+
+    base.process_bandwidth = Some(ProcessBandwidthSnapshot {
+        captured_at: now,
+        capture_mode: BandwidthCaptureMode::KernelZeroDriver,
+        fallback_note: None,
+        total_rx_bytes_per_sec: 4_820_000,
+        total_tx_bytes_per_sec: 980_000,
+        processes: vec![ProcessBandwidthEntry {
+            pid: 4201,
+            process_name: "firefox-nightly-long-process-name".to_string(),
+            rx_bytes_total: 1_240_000_000,
+            tx_bytes_total: 240_000_000,
+            rx_bytes_per_sec: 3_400_000,
+            tx_bytes_per_sec: 640_000,
+            active_sockets: 14,
+            top_hosts: vec![RemoteHostTraffic {
+                remote_host: "cdn.example-edge-long-hostname.net".to_string(),
+                remote_port: Some(443),
+                rx_bytes: 900_000_000,
+                tx_bytes: 120_000_000,
+                rx_bytes_per_sec: 2_800_000,
+                tx_bytes_per_sec: 400_000,
+                connections: 8,
+            }],
+        }],
+        top_remote_hosts: vec![RemoteHostTraffic {
+            remote_host: "cdn.example-edge-long-hostname.net".to_string(),
+            remote_port: Some(443),
+            rx_bytes: 900_000_000,
+            tx_bytes: 120_000_000,
+            rx_bytes_per_sec: 2_800_000,
+            tx_bytes_per_sec: 400_000,
+            connections: 8,
+        }],
+    });
+    base.process_network = vec![ProcessSocketSummary {
+        pid: 4201,
+        process_name: "firefox-nightly-long-process-name".to_string(),
+        tcp_established: 14,
+        tcp_listen: 1,
+        udp_sockets: 3,
+        local_ports: vec![3000, 8080],
+        remote_endpoints: vec!["203.0.113.42:443".to_string()],
+        enriched_remotes: vec![EnrichedRemoteEndpoint {
+            endpoint: "203.0.113.42:443".to_string(),
+            remote_host: "203.0.113.42".to_string(),
+            remote_port: Some(443),
+            service_name: Some("HTTPS".to_string()),
+            service_category: Some("Web".to_string()),
+            country_code: Some("US".to_string()),
+            country_name: Some("United States".to_string()),
+            asn: Some(13335),
+            asn_org: Some("Cloudflare".to_string()),
+        }],
+    }];
+    base.network_timeline = Some(Box::new(NetworkTimelineReport {
+        generated_at: now,
+        since_hours: 24,
+        bucket_secs: 3600,
+        total_rx_bytes: 14_200_000_000,
+        total_tx_bytes: 2_900_000_000,
+        buckets: (0..8)
+            .map(|h| NetworkTimelineBucket {
+                bucket_start: now - chrono::Duration::hours(8 - h),
+                bucket_secs: 3600,
+                rx_bytes: 1_500_000_000,
+                tx_bytes: 320_000_000,
+                total_bytes: 1_820_000_000,
+                flow_count: 42,
+            })
+            .collect(),
+        top_apps: vec![NetworkAppRollupSummary {
+            app_group: "firefox".to_string(),
+            process_name: "firefox-nightly-long-process-name".to_string(),
+            rx_bytes: 9_100_000_000,
+            tx_bytes: 1_100_000_000,
+            total_bytes: 10_200_000_000,
+            flow_count: 140,
+        }],
+        top_asns: vec![NetworkAsnRollupSummary {
+            asn: Some(13335),
+            asn_org: "Cloudflare Edge Global Anycast Network".to_string(),
+            rx_bytes: 6_200_000_000,
+            tx_bytes: 800_000_000,
+            total_bytes: 7_000_000_000,
+        }],
+        top_countries: vec![NetworkCountryRollupSummary {
+            country_code: "US".to_string(),
+            rx_bytes: 8_400_000_000,
+            tx_bytes: 1_200_000_000,
+            total_bytes: 9_600_000_000,
+        }],
+        record_count: 320,
+    }));
+    base.network_anomalies = vec![NetworkAnomalyAlert {
+        id: "anom-1".to_string(),
+        kind: NetworkAnomalyKind::FirstSeenBinaryOutbound,
+        severity: AlertSeverity::Warning,
+        detected_at: now,
+        title: "First-seen outbound TLS connection from custom toolchain binary".to_string(),
+        detail: "Observed initial outbound HTTPS flow without prior baseline fingerprint; verify binary signature.".to_string(),
+        suppressed_by_silent_mode: false,
+        binary_path: Some(PathBuf::from("/opt/toolchains/very/long/unspaced/bin/custom_agent_helper")),
+        remote_endpoint: Some("198.51.100.88:443".to_string()),
+        ssid: None,
+        bssid: None,
+        mac_addr: None,
+    }];
+    base.last_pcap_inspect = Some(Box::new(PcapInspectReport {
+        magic: "0xa1b2c3d4".to_string(),
+        version_major: 2,
+        version_minor: 4,
+        snaplen: 65535,
+        linktype: 1,
+        packet_count: 2,
+        total_bytes: 1_536,
+        truncated: false,
+        packets: vec![PcapPacketSummary {
+            ts_sec: 1710000100,
+            ts_usec: 120450,
+            incl_len: 742,
+            orig_len: 742,
+            src_ip: Some("192.168.1.42".to_string()),
+            dst_ip: Some("203.0.113.42".to_string()),
+            protocol: Some("tcp".to_string()),
+            src_port: Some(52412),
+            dst_port: Some(443),
+        }],
+    }));
+    base.ecmp_report = Some(Box::new(EcmpTracerouteReport {
+        target: "1.1.1.1".to_string(),
+        tool_used: "dublin-traceroute".to_string(),
+        flows_probed: 16,
+        distinct_path_count: 2,
+        ecmp_detected: true,
+        divergent_hops: vec![3],
+        hops: vec![
+            EcmpHopSummary {
+                hop_ttl: 1,
+                responders: vec!["192.168.1.1".to_string()],
+                asns: vec!["AS0".to_string()],
+                distinct_responder_count: 1,
+                is_divergent: false,
+                min_rtt_ms: Some(1.2),
+                avg_rtt_ms: Some(1.4),
+                max_rtt_ms: Some(1.8),
+                lost_flows: 0,
+            },
+            EcmpHopSummary {
+                hop_ttl: 3,
+                responders: vec!["10.44.1.2".to_string(), "10.44.2.2".to_string()],
+                asns: vec!["AS64512".to_string()],
+                distinct_responder_count: 2,
+                is_divergent: true,
+                min_rtt_ms: Some(7.8),
+                avg_rtt_ms: Some(9.2),
+                max_rtt_ms: Some(11.4),
+                lost_flows: 1,
+            },
+        ],
+        flow_paths: vec![],
+        notes: vec![],
+    }));
+    base.trigger_rules = vec![TriggerRuleRecord {
+        id: "rule-1".to_string(),
+        name: "Sustained CPU Pressure Notification Rule".to_string(),
+        enabled: true,
+        metric: "cpu_percent".to_string(),
+        comparator: "gt".to_string(),
+        threshold_value: 90.0,
+        sustained_secs: 60,
+        action_kind: "os_notification".to_string(),
+        action_target: None,
+        cooldown_secs: 300,
+        last_triggered_ms: None,
+        created_at_ms: 1700000000000,
+        updated_at_ms: 1700000000000,
+    }];
+    base.trigger_alerts = vec![TriggerAlertEvent {
+        id: "rule-1:1700000000000".to_string(),
+        rule_id: "rule-1".to_string(),
+        rule_name: "Sustained CPU Pressure Notification Rule".to_string(),
+        metric: TriggerMetric::CpuPercent,
+        comparator: TriggerComparator::Gt,
+        observed_value: 94.2,
+        threshold_value: 90.0,
+        action_kind: TriggerActionKind::OsNotification,
+        action_target: None,
+        triggered_at: now,
+        title: "CPU > 90%".to_string(),
+        detail: "Sustained CPU utilization remained above threshold.".to_string(),
+    }];
+    base.probalance_last_report = Some(Box::new(ProBalancePassReport {
+        evaluated_at: now,
+        enabled: true,
+        dry_run: true,
+        candidates: vec![],
+        outcomes: vec![ProBalanceRestraintOutcome {
+            pid: 4201,
+            process_name: "cargo-rustc-very-long-compiler-invocation".to_string(),
+            applied: false,
+            applied_nice: Some(10),
+            dry_run: true,
+            note: "Dry-run preview: would renice sustained background build worker cleanly without affecting foreground audio or UI compositor responsiveness.".to_string(),
+        }],
+        skipped_protected_count: 1,
+    }));
+    base.file_lock_inspect_path = "/tmp/broomie/long/path/db.sqlite".to_string();
+    base.file_lock_report = Some(Box::new(FileLockReport {
+        target_paths: vec![PathBuf::from("/tmp/broomie/long/path/db.sqlite")],
+        holders: vec![FileLockHolder {
+            pid: 4201,
+            process_name: "sqlite-worker-long-name".to_string(),
+            exe: Some(PathBuf::from("/usr/local/bin/sqlite-worker")),
+            matched_path: PathBuf::from(
+                "/home/developer/very/long/unspaced/workspace/data/storage_index_cache.sqlite3-wal",
+            ),
+            fd_or_handle: "fd:19".to_string(),
+            access_mode: "read-write".to_string(),
+            is_elevated_target: false,
+        }],
+        used_helper: false,
+        partial_permission_warning: None,
+        notes: vec![],
+    }));
+    base.app_sleep_states = vec![AppSleepStateRecord {
+        app_id: "org.mozilla.firefox".to_string(),
+        display_name: "Firefox Nightly Developer Edition Long Bundle Name".to_string(),
+        platform: "linux".to_string(),
+        state: "sleeping".to_string(),
+        suspended_pids_json: "[4201]".to_string(),
+        disabled_units_json: "[]".to_string(),
+        estimated_ram_bytes: 2_400_000_000,
+        slept_at_ms: 1700000000000,
+        woken_at_ms: None,
+    }];
+    base.boot_profile = Some(BootProfileReport {
+        platform: "linux".to_string(),
+        total_boot_ms: 14_850,
+        firmware_ms: Some(2_400),
+        loader_ms: Some(1_150),
+        kernel_ms: Some(3_420),
+        userspace_ms: Some(7_880),
+        phases: vec![
+            BootPhaseSpan {
+                name: "UEFI Firmware & POST Initialization".to_string(),
+                kind: BootPhaseKind::Firmware,
+                start_ms: 0,
+                duration_ms: 2_400,
+                is_critical_path: true,
+                detail: None,
+            },
+            BootPhaseSpan {
+                name: "systemd-networkd-wait-online.very.long.service.unit".to_string(),
+                kind: BootPhaseKind::Service,
+                start_ms: 7_000,
+                duration_ms: 4_850,
+                is_critical_path: true,
+                detail: None,
+            },
+            BootPhaseSpan {
+                name: "quick-daemon".to_string(),
+                kind: BootPhaseKind::Userspace,
+                start_ms: 11_850,
+                duration_ms: 420,
+                is_critical_path: false,
+                detail: None,
+            },
+        ],
+        slowest_services: vec![BootPhaseSpan {
+            name: "docker-containerd-super-long-service-unit-name.service".to_string(),
+            kind: BootPhaseKind::Service,
+            start_ms: 7_000,
+            duration_ms: 4_850,
+            is_critical_path: true,
+            detail: None,
+        }],
+        critical_chain: vec![],
+        notes: vec![],
+    });
+    base.prometheus_metrics_text = Some(
+        "# HELP broomie_cpu_percent Total CPU usage\nbroomie_cpu_percent{host=\"dev-workstation-very-long-hostname\"} 64.5\n".to_string(),
+    );
+    base.config.otlp.enabled = true;
+    base.config.otlp.endpoint =
+        "https://collector.very.long.observability.example.com:4318/v1/metrics?token=secret"
+            .to_string();
+    base.config.otlp.service_name = "broomie-workstation".to_string();
+    base.otlp_last_push = Some(OtlpPushReport {
+        succeeded: true,
+        status_code: Some(200),
+        metrics_sent: 24,
+        endpoint: "https://collector.very.long.observability.example.com:4318/v1/metrics"
+            .to_string(),
+        message: "HTTP 200 · 24 metrics pushed".to_string(),
+        pushed_at: now,
+    });
+    base.config.alert_sinks = vec![
+        AlertSinkConfig::Slack {
+            webhook_url: "https://hooks.slack.com/services/T000/B000/SECRET".to_string(),
+        },
+        AlertSinkConfig::Gotify {
+            server_url: "https://gotify.internal.example.com".to_string(),
+            app_token: "super-secret-token".to_string(),
+            priority: Some(5),
+        },
+    ];
+    base.alert_sink_tests = Some((
+        vec![
+            AlertSinkTestStatus {
+                sink_index: 0,
+                sink_kind: "slack".to_string(),
+                redacted_target: "https://hooks.slack.com/…".to_string(),
+                succeeded: true,
+                status_code: Some(200),
+                message: "HTTP 200 OK".to_string(),
+            },
+            AlertSinkTestStatus {
+                sink_index: 1,
+                sink_kind: "gotify".to_string(),
+                redacted_target: "https://gotify.internal.example.com".to_string(),
+                succeeded: false,
+                status_code: Some(503),
+                message: "HTTP 503 Temporarily Unavailable".to_string(),
+            },
+        ],
+        now,
+    ));
+    base.network_context = Some(Box::new(NetworkContextSnapshot {
+        wifi: vec![WifiConnectionObservation {
+            interface: Some("wlan0".to_string()),
+            ssid: "BroomieStudio-Enterprise-6E-SSID".to_string(),
+            bssid: Some("00:11:22:33:44:55".to_string()),
+            security: Some("WPA3-SAE".to_string()),
+            signal_dbm: Some(-49),
+            channel: Some(149),
+            is_connected: true,
+        }],
+        lan_neighbors: vec![
+            LanNeighborEntry {
+                ip: "192.168.1.1".to_string(),
+                mac: "aa:bb:cc:dd:ee:01".to_string(),
+                interface: Some("wlan0".to_string()),
+                state: Some("REACHABLE".to_string()),
+            },
+            LanNeighborEntry {
+                ip: "fe80::1ff:fe23:4567:890a%wlan0".to_string(),
+                mac: "aa:bb:cc:dd:ee:02".to_string(),
+                interface: Some("enp4s0".to_string()),
+                state: Some("STALE".to_string()),
+            },
+        ],
+        interfaces: vec![
+            NetworkInterfaceSummary {
+                name: "wlan0".to_string(),
+                ipv4: Some("192.168.1.42/24".to_string()),
+                ipv6: Some("fe80::1ff:fe23:4567:890a".to_string()),
+                gateway: Some("192.168.1.1".to_string()),
+                dns_servers: vec!["1.1.1.1".to_string(), "9.9.9.9".to_string()],
+                link_speed_mbps: Some(866),
+                is_up: true,
+                is_wifi: true,
+            },
+            NetworkInterfaceSummary {
+                name: "enp4s0".to_string(),
+                ipv4: Some("10.44.0.15/24".to_string()),
+                ipv6: None,
+                gateway: Some("10.44.0.1".to_string()),
+                dns_servers: vec!["10.44.0.2".to_string()],
+                link_speed_mbps: Some(2500),
+                is_up: true,
+                is_wifi: false,
+            },
+        ],
+        sampled_at: now,
+    }));
+    base.sleep_blockers = vec![SleepBlockerEntry {
+        pid: Some(4201),
+        process_name: "vite-dev-server-long-child-worker".to_string(),
+        assertion_type: "PreventUserIdleSystemSleep".to_string(),
+        reason: "Active long-running dev watcher inhibiting idle sleep".to_string(),
+        duration_secs: Some(3_420),
+    }];
+    base.sleep_blockers_loaded = true;
+    base.socket_inspection = Some(Box::new(SocketInspectionSnapshot {
+        connections: vec![
+            SocketConnectionRow {
+                pid: 4203,
+                process_name: "vite-dev-server-long-child-worker".to_string(),
+                protocol: "tcp".to_string(),
+                state: "LISTEN".to_string(),
+                local_addr: "127.0.0.1".to_string(),
+                local_port: 5173,
+                remote_addr: None,
+                remote_port: None,
+                service: Some("vite-hmr".to_string()),
+                country_code: None,
+                asn_org: None,
+            },
+            SocketConnectionRow {
+                pid: 4201,
+                process_name:
+                    "com.apple.WebKit.WebContent.VeryLongUnspacedBundleIdentifierProcessName"
+                        .to_string(),
+                protocol: "tcp".to_string(),
+                state: "ESTABLISHED".to_string(),
+                local_addr: "192.168.1.42".to_string(),
+                local_port: 52412,
+                remote_addr: Some("203.0.113.42".to_string()),
+                remote_port: Some(443),
+                service: Some("HTTPS".to_string()),
+                country_code: Some("US".to_string()),
+                asn_org: Some("Cloudflare".to_string()),
+            },
+        ],
+        listening_ports: vec![ListeningPortEntry {
+            port: 5173,
+            protocol: "tcp".to_string(),
+            bind_addr: "127.0.0.1".to_string(),
+            pid: 4203,
+            process_name: "vite-dev-server-long-child-worker".to_string(),
+            service: Some("vite-hmr".to_string()),
+            is_loopback: true,
+        }],
+    }));
+    base.boot_profile_deltas = vec![BootServiceDelta {
+        name: "docker-containerd-super-long-service-unit-name.service".to_string(),
+        current_ms: 4_850,
+        previous_ms: 4_120,
+        delta_ms: 730,
+    }];
+    base.automation_timeline = [
+        AutomationEvent {
+            timestamp: now,
+            kind: "trigger".to_string(),
+            title: "Sustained CPU Pressure Notification Rule".to_string(),
+            detail: "CPU 94.2% exceeded 90% threshold for 60s".to_string(),
+            severity: AlertSeverity::Warning,
+        },
+        AutomationEvent {
+            timestamp: now,
+            kind: "probalance".to_string(),
+            title: "rust-analyzer (PID 4202)".to_string(),
+            detail: "Reniced to +10 during background compile spike".to_string(),
+            severity: AlertSeverity::Info,
+        },
+    ]
+    .into();
+    if let Some(bench) = base.ssd_benchmark_report.as_deref_mut() {
+        bench.sequential_read_mb_per_sec = Some(4_820.4);
+        bench.benchmark_skipped_reason = None;
+    }
+
+    base
+}
+
+fn run_monitor_audit_matrix(base: &broomie_gui::GuiState, cases: &[MonitorMatrixCase]) -> usize {
+    use broomie_core::Language;
+    use broomie_gui::state::{
+        GuiUiMode, MonitorInspectorOpenSections, MonitorSubView, NetworkSubTab, ProcessViewMode,
+    };
+
+    let mut checked = 0usize;
+    for (vp_name, viewport) in [
+        ("960x620", (960.0_f32, 620.0_f32)),
+        ("1280x820", (1280.0_f32, 820.0_f32)),
+    ] {
+        for lang in [Language::En, Language::Vi] {
+            for ui_mode in [GuiUiMode::Standard, GuiUiMode::Power] {
+                for inspector_open in [false, true] {
+                    for &MonitorMatrixCase(
+                        case_name,
+                        subview,
+                        proc_mode,
+                        hw_tab,
+                        net_tab,
+                        auto_tab,
+                        trig_open,
+                    ) in cases
+                    {
+                        if ui_mode == GuiUiMode::Standard
+                            && (subview == MonitorSubView::Automation
+                                || net_tab.is_some_and(|t| t != NetworkSubTab::LiveTrafficPorts))
+                        {
+                            continue;
+                        }
+                        let mut st = base.clone();
+                        apply_scene_preset(&mut st, "monitor");
+                        st.config.lang = lang;
+                        st.settings_draft.lang = lang;
+                        st.ui_mode = ui_mode;
+                        st.monitor_subview = subview;
+                        st.process_view_mode = proc_mode;
+                        st.monitor_apps_view = proc_mode == ProcessViewMode::GroupedApps;
+                        if let Some(t) = hw_tab {
+                            st.hardware_subtab = t;
+                        }
+                        if let Some(t) = net_tab {
+                            st.network_subtab = t;
+                        }
+                        if let Some(t) = auto_tab {
+                            st.automation_subtab = t;
+                        }
+                        st.triggers_modal_open = trig_open;
+                        st.widgets.inspector_pane.set_open(inspector_open);
+                        st.monitor_inspector_sections = MonitorInspectorOpenSections {
+                            ports: true,
+                            paths: true,
+                            cmdline: true,
+                        };
+                        st.rebuild_process_cache();
+
+                        let mut rt = Runtime::new(
+                            st,
+                            view_gui,
+                            viewport,
+                            Env {
+                                system_dark: true,
+                                scale: 1.0,
+                            },
+                        );
+                        rt.frame(0.0);
+                        rt.settle_all();
+                        rt.frame(0.0);
+                        assert!(
+                            rt.find("view-monitor").is_some(),
+                            "[{case_name}/{vp_name}/{lang:?}/{ui_mode:?}/insp={inspector_open}] view-monitor missing"
+                        );
+
+                        let report = audit_runtime_layout(&rt, viewport);
+                        let tag = format!(
+                            "{case_name}/{vp_name}/{lang:?}/{ui_mode:?}/insp={inspector_open}"
+                        );
+                        assert!(
+                            report.overflow_elements.is_empty(),
+                            "[{tag}] horizontal overflow: {:#?}",
+                            report.overflow_elements
+                        );
+                        assert!(
+                            report.sibling_text_overlaps.is_empty(),
+                            "[{tag}] sibling text overlap: {:#?}",
+                            report.sibling_text_overlaps
+                        );
+                        assert!(
+                            report.parent_box_clip_overflows.is_empty(),
+                            "[{tag}] parent box overflow: {:#?}",
+                            report.parent_box_clip_overflows
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+    }
+    checked
+}
+
+fn run_monitor_popover_audit(base: &broomie_gui::GuiState) -> usize {
+    use broomie_core::Language;
+    use broomie_gui::state::{AutomationSubTab, GuiUiMode, MonitorSubView};
+
+    let popover_cases = [
+        (
+            "live-popover",
+            MonitorSubView::Overview,
+            false,
+            "monitor-live-popover-trigger",
+        ),
+        (
+            "export-menu",
+            MonitorSubView::Overview,
+            false,
+            "monitor-export-menu-trigger",
+        ),
+        (
+            "quick-filter-popover",
+            MonitorSubView::Processes,
+            false,
+            "monitor-quick-filter-trigger",
+        ),
+        (
+            "sort-menu",
+            MonitorSubView::Processes,
+            false,
+            "monitor-sort-control-trigger",
+        ),
+        (
+            "trigger-metric-menu",
+            MonitorSubView::Automation,
+            true,
+            "trigger-draft-metric",
+        ),
+    ];
+    let mut checked = 0usize;
+    for (vp_name, viewport) in [
+        ("960x620", (960.0_f32, 620.0_f32)),
+        ("1280x820", (1280.0_f32, 820.0_f32)),
+    ] {
+        for lang in [Language::En, Language::Vi] {
+            for &(pop_name, subview, trig_open, trigger_key) in &popover_cases {
+                let mut st = base.clone();
+                apply_scene_preset(&mut st, "monitor");
+                st.config.lang = lang;
+                st.settings_draft.lang = lang;
+                st.ui_mode = GuiUiMode::Power;
+                st.monitor_subview = subview;
+                st.automation_subtab = AutomationSubTab::TriggersProBalance;
+                st.triggers_modal_open = trig_open;
+                st.rebuild_process_cache();
+
+                let mut rt = Runtime::new(
+                    st,
+                    view_gui,
+                    viewport,
+                    Env {
+                        system_dark: true,
+                        scale: 1.0,
+                    },
+                );
+                rt.frame(0.0);
+                rt.settle_all();
+                let found = rt.find(trigger_key);
+                assert!(
+                    found.is_some(),
+                    "[{pop_name}/{vp_name}/{lang:?}] missing popover trigger {trigger_key}"
+                );
+                rt.click(trigger_key);
+                rt.settle_all();
+                rt.frame(0.0);
+
+                let report = audit_runtime_layout(&rt, viewport);
+                let tag = format!("popover-{pop_name}/{vp_name}/{lang:?}");
+                assert!(
+                    report.overflow_elements.is_empty(),
+                    "[{tag}] horizontal overflow: {:#?}",
+                    report.overflow_elements
+                );
+                assert!(
+                    report.sibling_text_overlaps.is_empty(),
+                    "[{tag}] sibling text overlap: {:#?}",
+                    report.sibling_text_overlaps
+                );
+                assert!(
+                    report.parent_box_clip_overflows.is_empty(),
+                    "[{tag}] parent box overflow: {:#?}",
+                    report.parent_box_clip_overflows
+                );
+                checked += 1;
+            }
+        }
+    }
+    checked
+}
+
+#[tokio::test]
+async fn monitor_comprehensive_overview_and_processes_audit() {
+    use broomie_gui::state::{MonitorSubView, ProcessViewMode};
+
+    let base = build_rich_monitor_audit_state().await;
+    let cases = [
+        MonitorMatrixCase(
+            "overview",
+            MonitorSubView::Overview,
+            ProcessViewMode::Flat,
+            None,
+            None,
+            None,
+            false,
+        ),
+        MonitorMatrixCase(
+            "procs-flat",
+            MonitorSubView::Processes,
+            ProcessViewMode::Flat,
+            None,
+            None,
+            None,
+            false,
+        ),
+        MonitorMatrixCase(
+            "procs-tree",
+            MonitorSubView::Processes,
+            ProcessViewMode::Tree,
+            None,
+            None,
+            None,
+            false,
+        ),
+        MonitorMatrixCase(
+            "procs-apps",
+            MonitorSubView::Processes,
+            ProcessViewMode::GroupedApps,
+            None,
+            None,
+            None,
+            false,
+        ),
+    ];
+    let checked = run_monitor_audit_matrix(&base, &cases);
+    assert_eq!(checked, 64);
+}
+
+#[tokio::test]
+async fn monitor_comprehensive_hardware_audit() {
+    use broomie_gui::state::{HardwareSubTab, MonitorSubView, ProcessViewMode};
+
+    let base = build_rich_monitor_audit_state().await;
+    let cases = [
+        MonitorMatrixCase(
+            "hw-power",
+            MonitorSubView::Hardware,
+            ProcessViewMode::Flat,
+            Some(HardwareSubTab::PowerThermals),
+            None,
+            None,
+            false,
+        ),
+        MonitorMatrixCase(
+            "hw-gpu",
+            MonitorSubView::Hardware,
+            ProcessViewMode::Flat,
+            Some(HardwareSubTab::GpuNpu),
+            None,
+            None,
+            false,
+        ),
+        MonitorMatrixCase(
+            "hw-storage",
+            MonitorSubView::Hardware,
+            ProcessViewMode::Flat,
+            Some(HardwareSubTab::StorageSmart),
+            None,
+            None,
+            false,
+        ),
+    ];
+    let checked = run_monitor_audit_matrix(&base, &cases);
+    assert_eq!(checked, 48);
+}
+
+#[tokio::test]
+async fn monitor_comprehensive_network_audit() {
+    use broomie_gui::state::{MonitorSubView, NetworkSubTab, ProcessViewMode};
+
+    let base = build_rich_monitor_audit_state().await;
+    let cases = [
+        MonitorMatrixCase(
+            "net-live",
+            MonitorSubView::Network,
+            ProcessViewMode::Flat,
+            None,
+            Some(NetworkSubTab::LiveTrafficPorts),
+            None,
+            false,
+        ),
+        MonitorMatrixCase(
+            "net-tm",
+            MonitorSubView::Network,
+            ProcessViewMode::Flat,
+            None,
+            Some(NetworkSubTab::TimeMachine),
+            None,
+            false,
+        ),
+        MonitorMatrixCase(
+            "net-sec",
+            MonitorSubView::Network,
+            ProcessViewMode::Flat,
+            None,
+            Some(NetworkSubTab::SecurityAnomalies),
+            None,
+            false,
+        ),
+        MonitorMatrixCase(
+            "net-diag",
+            MonitorSubView::Network,
+            ProcessViewMode::Flat,
+            None,
+            Some(NetworkSubTab::Diagnostics),
+            None,
+            false,
+        ),
+    ];
+    let checked = run_monitor_audit_matrix(&base, &cases);
+    assert_eq!(checked, 40);
+}
+
+#[tokio::test]
+async fn monitor_comprehensive_automation_and_popovers_audit() {
+    use broomie_gui::state::{AutomationSubTab, MonitorSubView, ProcessViewMode};
+
+    let base = build_rich_monitor_audit_state().await;
+    let cases = [
+        MonitorMatrixCase(
+            "auto-trig-closed",
+            MonitorSubView::Automation,
+            ProcessViewMode::Flat,
+            None,
+            None,
+            Some(AutomationSubTab::TriggersProBalance),
+            false,
+        ),
+        MonitorMatrixCase(
+            "auto-trig-builder",
+            MonitorSubView::Automation,
+            ProcessViewMode::Flat,
+            None,
+            None,
+            Some(AutomationSubTab::TriggersProBalance),
+            true,
+        ),
+        MonitorMatrixCase(
+            "auto-locks",
+            MonitorSubView::Automation,
+            ProcessViewMode::Flat,
+            None,
+            None,
+            Some(AutomationSubTab::LocksSleep),
+            false,
+        ),
+        MonitorMatrixCase(
+            "auto-boot",
+            MonitorSubView::Automation,
+            ProcessViewMode::Flat,
+            None,
+            None,
+            Some(AutomationSubTab::BootProfiler),
+            false,
+        ),
+        MonitorMatrixCase(
+            "auto-exporters",
+            MonitorSubView::Automation,
+            ProcessViewMode::Flat,
+            None,
+            None,
+            Some(AutomationSubTab::Exporters),
+            false,
+        ),
+    ];
+    let checked = run_monitor_audit_matrix(&base, &cases) + run_monitor_popover_audit(&base);
+    assert_eq!(checked, 60);
+}

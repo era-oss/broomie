@@ -424,6 +424,7 @@ mod tests {
                 cycle_count: Some(120),
                 max_capacity_percent: Some(94.0),
                 detail: "90%".to_string(),
+                ..Default::default()
             }),
             smart_disks: vec![DiskSmartHealth {
                 device: "/dev/nvme0".to_string(),
@@ -447,6 +448,7 @@ mod tests {
                 cycle_count: Some(850),
                 max_capacity_percent: Some(74.5),
                 detail: "degraded".to_string(),
+                ..Default::default()
             }),
             smart_disks: vec![DiskSmartHealth {
                 device: "/dev/nvme0".to_string(),

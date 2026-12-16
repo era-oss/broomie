@@ -1640,6 +1640,7 @@ fn part2_disk_agents_monitor_radar_and_recovery_full_parity() {
             gpu_usage_percent: None,
             memory_composition: None,
             cpu_core_clusters: Vec::new(),
+            hardware_spec: None,
         },
     )));
     assert_eq!(state.net_tx_history.last().copied(), Some(6));

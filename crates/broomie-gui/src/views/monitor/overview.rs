@@ -1,5 +1,90 @@
 use super::*;
 
+pub(super) fn render_system_spec_strip(
+    theme: &BroomieTheme,
+    lang: Language,
+    res: &ResourceSnapshot,
+    key_prefix: &str,
+) -> Option<El> {
+    let spec = res.hardware_spec.as_ref()?;
+    let k = &theme.kit;
+    let cores_label = if spec.p_cores > 0 || spec.e_cores > 0 {
+        tr_fmt(
+            lang,
+            "monitor.spec_cores_pe",
+            &[
+                ("logical", &spec.logical_cores.to_string()),
+                ("p", &spec.p_cores.to_string()),
+                ("e", &spec.e_cores.to_string()),
+            ],
+        )
+    } else {
+        tr_fmt(
+            lang,
+            "monitor.spec_cores_plain",
+            &[("logical", &spec.logical_cores.to_string())],
+        )
+    };
+    let os_label = match (&spec.os_version, &spec.kernel_version) {
+        (Some(os), Some(kern)) if !kern.is_empty() => format!("{os} ({kern})"),
+        (Some(os), _) => os.clone(),
+        (None, Some(kern)) => kern.clone(),
+        (None, None) => std::env::consts::OS.to_string(),
+    };
+    let uptime_label = format!(
+        "{}: {}",
+        tr(lang, "monitor.inspector_uptime"),
+        format_elapsed_secs_localized(lang, spec.uptime_secs)
+    );
+    let ram_label = format!(
+        "RAM {}",
+        format_bytes_localized(lang, spec.total_memory_bytes)
+    );
+
+    let strip = row()
+        .key(key_prefix.to_string())
+        .w_full()
+        .min_w(0.0)
+        .py(8.0)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            text(&spec.cpu_brand)
+                .key(format!("{key_prefix}-cpu"))
+                .font(k.ty.small_medium)
+                .color(k.c.text_base)
+                .truncate()
+                .grow(1.0)
+                .shrink()
+                .min_w(120.0),
+        )
+        .child(neutral_badge(theme, cores_label).key(format!("{key_prefix}-cores")))
+        .child(neutral_badge(theme, ram_label).key(format!("{key_prefix}-ram")))
+        .child(
+            text(os_label)
+                .key(format!("{key_prefix}-os"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(
+            status_pill(
+                theme,
+                uptime_label,
+                k.c.info.fg,
+                k.c.info.bg,
+                k.c.info.border,
+            )
+            .key(format!("{key_prefix}-uptime")),
+        );
+
+    Some(apply_card_surface(strip, theme, k.radius.md))
+}
+
 pub(super) fn render_summary_strip<S: GuiHost>(
     state: &GuiState,
     theme: &BroomieTheme,
@@ -48,12 +133,14 @@ pub(super) fn render_summary_strip<S: GuiHost>(
             .min_w(190.0)
             .padding(12.0)
             .gap(6.0)
-            .child(
-                Progress::new(Some((res.cpu_total_percent / 100.0).clamp(0.0, 1.0)))
-                    .label(format!("CPU {:.1}%", res.cpu_total_percent))
-                    .show_value()
-                    .build(k),
-            )
+            .child(crate::components::inspector::labeled_progress_bar(
+                theme,
+                "monitor-cpu-bar",
+                "CPU",
+                format!("{:.1}%", res.cpu_total_percent),
+                Some((res.cpu_total_percent / 100.0).clamp(0.0, 1.0)),
+                None,
+            ))
             .child(
                 text(format!(
                     "{}: {:.2} / {:.2} / {:.2}",
@@ -134,6 +221,25 @@ pub(super) fn render_summary_strip<S: GuiHost>(
             .key("monitor-kpi-swap-alert"),
         );
     }
+    if let Some(comp) = res.memory_composition.as_ref()
+        && (comp.page_ins_per_sec.is_some() || comp.swap_ins_per_sec.is_some())
+    {
+        let p_in = comp.page_ins_per_sec.unwrap_or(0.0);
+        let p_out = comp.page_outs_per_sec.unwrap_or(0.0);
+        let s_in = comp.swap_ins_per_sec.unwrap_or(0.0);
+        let s_out = comp.swap_outs_per_sec.unwrap_or(0.0);
+        ram_inner = ram_inner.child(
+            text(format!(
+                "{}: {p_in:.0}/{p_out:.0}/s · swap {s_in:.0}/{s_out:.0}/s",
+                tr(lang, "monitor.paging_rates")
+            ))
+            .key("monitor-overview-paging-rates")
+            .font(theme.ty_mono_num)
+            .color(k.c.text_muted)
+            .truncate()
+            .w_full(),
+        );
+    }
     let ram_card = apply_card_surface(ram_inner, theme, k.radius.md);
 
     let mut disk_kpi_col = col()
@@ -187,6 +293,40 @@ pub(super) fn render_summary_strip<S: GuiHost>(
                 k.c.warning.border,
             )
             .key("monitor-kpi-disk-alert"),
+        );
+    }
+    if let Some(days) = state
+        .disk_forecast
+        .as_ref()
+        .and_then(|f| f.min_days_remaining)
+    {
+        let days_whole = days.round().max(0.0) as u64;
+        disk_kpi_col = disk_kpi_col.child(
+            Button::new(tr_fmt(
+                lang,
+                "monitor.disk_runway_pill",
+                &[("days", &days_whole.to_string())],
+            ))
+            .variant(if days <= 14.0 {
+                ButtonVariant::Submit
+            } else {
+                ButtonVariant::Outline
+            })
+            .control_size(ControlSize::Mini)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(
+                    s,
+                    tx,
+                    GuiAction::SetMonitorSubView(MonitorSubView::Hardware),
+                );
+                dispatch(
+                    s,
+                    tx,
+                    GuiAction::SetHardwareSubTab(HardwareSubTab::StorageSmart),
+                );
+            })
+            .build(k)
+            .key("monitor-kpi-disk-runway-pill"),
         );
     }
     let disk_kpi_card = apply_card_surface(disk_kpi_col, theme, k.radius.md);
@@ -243,6 +383,7 @@ pub(super) fn render_summary_strip<S: GuiHost>(
                     .map(|c| format!("{c:.1}°C"))
                     .unwrap_or_else(|| "—".to_string())
             ))
+            .key("monitor-health")
             .font(theme.ty_mono_num)
             .color(if hw_warn {
                 k.c.danger.fg
@@ -699,6 +840,20 @@ fn render_memory_composition_bar(
             ),
         ));
     }
+    if let Some(c) = comp
+        && (c.page_ins_per_sec.is_some() || c.swap_ins_per_sec.is_some())
+    {
+        legend_row = legend_row.child(neutral_badge(
+            theme,
+            format!(
+                "pg {:.0}/{:.0}/s · sw {:.0}/{:.0}/s",
+                c.page_ins_per_sec.unwrap_or(0.0),
+                c.page_outs_per_sec.unwrap_or(0.0),
+                c.swap_ins_per_sec.unwrap_or(0.0),
+                c.swap_outs_per_sec.unwrap_or(0.0),
+            ),
+        ));
+    }
 
     col()
         .w_full()
@@ -886,15 +1041,14 @@ pub(super) fn render_compute_memory_thermals<S: GuiHost>(
             true,
         ));
     if let Some(gpu_pct) = res.gpu_usage_percent {
-        therm_col = therm_col.child(
-            Progress::new(Some((gpu_pct / 100.0).clamp(0.0, 1.0)))
-                .label(format!(
-                    "{} {gpu_pct:.1}%",
-                    tr(lang, "gui.monitor.gpu_load")
-                ))
-                .show_value()
-                .build(k),
-        );
+        therm_col = therm_col.child(crate::components::inspector::labeled_progress_bar(
+            theme,
+            "monitor-overview-gpu-bar",
+            tr(lang, "gui.monitor.gpu_load"),
+            format!("{gpu_pct:.1}%"),
+            Some((gpu_pct / 100.0).clamp(0.0, 1.0)),
+            None,
+        ));
     } else {
         therm_col = therm_col.child(kv_row(theme, tr(lang, "gui.monitor.gpu_load"), "—", true));
     }
@@ -1056,16 +1210,26 @@ pub(super) fn render_disks_section(
                 .child(
                     row()
                         .w_full()
+                        .min_w(0.0)
                         .gap(8.0)
                         .center_y()
-                        .child(text(&d.name).font(k.ty.ui_medium).color(k.c.text_base))
+                        .child(
+                            text(&d.name)
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base)
+                                .truncate()
+                                .shrink()
+                                .min_w(0.0),
+                        )
                         .child(
                             text(d.mount_point.display().to_string())
                                 .font(k.ty.mono)
                                 .color(k.c.text_faint)
-                                .truncate(),
+                                .truncate_middle()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0),
                         )
-                        .child(spacer())
                         .child(
                             text(format!(
                                 "R {}  •  W {}",

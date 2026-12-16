@@ -9,7 +9,8 @@ use ratatui::widgets::{Block, BorderType, Borders, ListItem, Paragraph, Wrap};
 
 use crate::app::{AppState, clamp_index};
 use crate::components::widgets::{
-    compute_viewport_window, format_bytes_for, format_compact_bytes, render_windowed_list,
+    compute_viewport_window, format_bytes_for, format_compact_bytes, format_rate_for,
+    render_windowed_list,
 };
 use crate::i18n::{tr, tr_fmt, tr_plural_fmt};
 use crate::theme::ThemePalette;
@@ -316,6 +317,20 @@ pub(super) fn render_network_intel_view(frame: &mut Frame<'_>, area: Rect, state
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Min(1)])
             .split(anom_inner);
+        let wifi_lan_txt = state
+            .network_context
+            .as_ref()
+            .map(|ctx| {
+                let ssid = ctx
+                    .wifi
+                    .iter()
+                    .find(|w| w.is_connected)
+                    .or_else(|| ctx.wifi.first())
+                    .map(|w| w.ssid.as_str())
+                    .unwrap_or("—");
+                format!(" · Wi-Fi: {ssid} · LAN: {}", ctx.lan_neighbors.len())
+            })
+            .unwrap_or_default();
         let hdr = Line::from(vec![
             Span::styled(
                 format!("[B] {}: ", tr(lang, "anomalies.silent_mode_toggle")),
@@ -329,6 +344,7 @@ pub(super) fn render_network_intel_view(frame: &mut Frame<'_>, area: Rect, state
                 },
                 Style::default().fg(palette.accent),
             ),
+            Span::styled(wifi_lan_txt, Style::default().fg(palette.info)),
         ]);
         frame.render_widget(Paragraph::new(hdr), chunks[0]);
         if state.network_anomalies.is_empty() {
@@ -579,6 +595,52 @@ pub(super) fn render_automation_view(frame: &mut Frame<'_>, area: Rect, state: &
                 palette.muted_style(),
             )),
         ];
+        // Alert Sinks + [W] Test Send summary
+        let sink_cnt = state.config.alert_sinks.len();
+        let first_sink = state
+            .config
+            .alert_sinks
+            .first()
+            .map(|s| format!("{} ({})", s.kind_name(), s.redacted_target()))
+            .unwrap_or_else(|| tr(lang, "alert_sinks.empty").to_string());
+        let sink_test_txt = state
+            .alert_sink_tests
+            .as_ref()
+            .map(|(res, _)| {
+                let ok = res.iter().filter(|r| r.succeeded).count();
+                format!(" · {ok}/{} OK", res.len())
+            })
+            .unwrap_or_default();
+        lines.push(Line::from(Span::styled(
+            format!(
+                "[W] {} ({sink_cnt}): {first_sink}{sink_test_txt}",
+                tr(lang, "alert_sinks.test_btn")
+            ),
+            Style::default().fg(palette.info),
+        )));
+        // OTLP Exporter + [O] Test Push summary
+        let otlp_status = if state.config.otlp.enabled {
+            tr(lang, "otlp.status_enabled")
+        } else {
+            tr(lang, "otlp.status_disabled")
+        };
+        let otlp_ep = if state.config.otlp.endpoint.trim().is_empty() {
+            "—".to_string()
+        } else {
+            broomie_core::monitor::redact_url_for_display(&state.config.otlp.endpoint)
+        };
+        let otlp_receipt = state
+            .otlp_last_push
+            .as_ref()
+            .map(|r| format!(" · {}", r.message))
+            .unwrap_or_default();
+        lines.push(Line::from(Span::styled(
+            format!(
+                "[O] {} [{otlp_status}] {otlp_ep}{otlp_receipt}",
+                tr(lang, "otlp.push_now_btn")
+            ),
+            Style::default().fg(palette.accent),
+        )));
         if let Some(rep) = &state.last_probalance_report {
             for out in rep.outcomes.iter().take(4) {
                 let nice_str = out
@@ -594,6 +656,21 @@ pub(super) fn render_automation_view(frame: &mut Frame<'_>, area: Rect, state: &
                         ("nice", &nice_str),
                         ("note", &out.note),
                     ],
+                )));
+            }
+        }
+        if !state.automation_timeline.is_empty() {
+            lines.push(Line::from(Span::styled(
+                tr(lang, "automation.timeline_title"),
+                palette.title_style(),
+            )));
+            for ev in state.automation_timeline.iter().rev().take(3) {
+                lines.push(Line::from(format!(
+                    "  {} [{}] {} — {}",
+                    ev.timestamp.format("%H:%M:%S"),
+                    ev.kind,
+                    ev.title,
+                    ev.detail
                 )));
             }
         }
@@ -877,8 +954,11 @@ pub(super) fn append_energy_impact_lines(
                 &[("rate", &format!("{:.0}", pe.wakeups_per_sec))],
             );
             lines.push(Line::from(format!(
-                "  {:>6} {} · {score_str} · {wake_str}",
-                pe.pid, pe.name
+                "  {:>6} {} · {score_str} · CPU {:.1}% · {wake_str} · Disk {}",
+                pe.pid,
+                pe.name,
+                pe.cpu_percent,
+                format_rate_for(lang, pe.disk_io_bytes_per_sec)
             )));
         }
     }
@@ -893,8 +973,9 @@ pub(super) fn append_smart_story_and_homelab_lines(
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         format!(
-            "{} [m] · {} [E]",
+            "{} [m] · {} [B] · {} [E]",
             tr(lang, "smart_story.title"),
+            tr(lang, "smart_story.run_bench_btn"),
             tr(lang, "rma.export_btn")
         ),
         palette.title_style(),
@@ -923,6 +1004,12 @@ pub(super) fn append_smart_story_and_homelab_lines(
             tr(lang, "smart_story.trim_check_btn"),
             bench.device_id
         )));
+        if let Some(mb_s) = bench.sequential_read_mb_per_sec {
+            lines.push(Line::from(Span::styled(
+                format!("  {}: {mb_s:.1} MB/s", tr(lang, "smart_story.read_speed")),
+                Style::default().fg(palette.success),
+            )));
+        }
         if let Some(skip) = &bench.benchmark_skipped_reason {
             lines.push(Line::from(Span::styled(
                 format!(

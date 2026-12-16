@@ -13,20 +13,24 @@ use broomie_helper::{EbpfEventFilter, EbpfEventKind, HelperClient};
 #[cfg(feature = "mutating-engine")]
 use broomie_monitor::McpTelemetryEventKind;
 use broomie_monitor::{
-    AgentReaper, AgentSignatures, AgentTreeSnapshot, BootProfileReport, ClassifierThresholds,
-    DeepSensorsSnapshot, EXPORT_TOP_PROCESS_LIMIT, JunkReport,
-    McpCapabilityTag as FirewallMcpCapabilityTag, McpDeclaredCapabilityProfile,
-    McpRuntimeObservation, MonitorExportFormat, MonitorSnapshotExport, OsTimerCommandRunner,
-    ProcessBandwidthSnapshot, ProcessDetailSnapshot, ReapAction, ReapReport, ResourceMonitor,
-    ResourceSnapshot, SentinelStatus, SmartHealthGrade, SmartPredictiveReport, SmartProtocol,
-    SmartTrendDelta, SystemHealthScore, TimerStatus, TopProcessEntry, apply_smart_trend_to_report,
-    audit_backups, build_causal_forensics_graph, build_junk_report, capture_hot_dir_snapshots,
-    compute_health_score_with_backups, compute_health_score_with_smart_reports,
-    compute_process_energy_score, compute_smart_trend, format_monitor_snapshot,
-    inspect_process_detail, install_radar_timer, install_sentinel_service, profile_boot_time,
-    radar_timer_status, sample_deep_sensors, sample_hardware_health, sample_mcp_firewall,
-    sample_process_network_connections, sample_smart_predictive_reports, scan_agent_tree,
-    scan_agent_usage, sentinel_service_status, uninstall_radar_timer, uninstall_sentinel_service,
+    AgentReaper, AgentSignatures, AgentTreeSnapshot, BootProfileReport, BootServiceDelta,
+    ClassifierThresholds, DeepSensorsSnapshot, EXPORT_TOP_PROCESS_LIMIT, EnrichedRemoteEndpoint,
+    JunkReport, McpCapabilityTag as FirewallMcpCapabilityTag, McpDeclaredCapabilityProfile,
+    McpRuntimeObservation, MmdbReader, MonitorExportFormat, MonitorSnapshotExport,
+    OsTimerCommandRunner, ProcessBandwidthSnapshot, ProcessDetailSnapshot, ReapAction, ReapReport,
+    ResourceMonitor, ResourceSnapshot, SentinelStatus, ServicePortCatalog, SleepBlockerEntry,
+    SmartHealthGrade, SmartPredictiveReport, SmartProtocol, SmartTrendDelta,
+    SocketInspectionSnapshot, SystemHealthScore, TimerStatus, TopProcessEntry,
+    apply_smart_trend_to_report, audit_backups, build_causal_forensics_graph, build_junk_report,
+    capture_hot_dir_snapshots, compute_boot_service_deltas, compute_health_score_with_backups,
+    compute_health_score_with_smart_reports, compute_process_energy_score, compute_smart_trend,
+    enrich_remote_endpoint, enrich_socket_remote_endpoints, format_boot_profile_csv,
+    format_monitor_snapshot, inspect_process_detail, install_radar_timer, install_sentinel_service,
+    parse_remote_endpoint_host_port, profile_boot_time, radar_timer_status, sample_deep_sensors,
+    sample_hardware_health, sample_mcp_firewall, sample_process_network_connections,
+    sample_sleep_blockers, sample_smart_predictive_reports, sample_socket_inspection,
+    scan_agent_tree, scan_agent_usage, sentinel_service_status, uninstall_radar_timer,
+    uninstall_sentinel_service,
 };
 use broomie_storage::{AuditRecord, SentinelEventRecord, SmartSampleRecord, StorageDb};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -42,6 +46,38 @@ use crate::events::CoreEvent;
 use crate::process_quit::{DEFAULT_QUIT_GRACE_TIMEOUT, quit_single_process};
 
 use super::{MonitorReq, RealCoreBackend};
+
+fn open_enrichment_context(
+    cfg: &crate::config::BroomieConfig,
+    paths: &broomie_platform::StandardPaths,
+) -> (
+    Option<ServicePortCatalog>,
+    Option<MmdbReader>,
+    Option<MmdbReader>,
+) {
+    let (country_path, asn_path) = super::v13::resolve_mmdb_paths(cfg, paths);
+    let catalog = ServicePortCatalog::embedded().ok();
+    let country_db = country_path
+        .as_deref()
+        .and_then(|p| MmdbReader::open(p).ok());
+    let asn_db = asn_path.as_deref().and_then(|p| MmdbReader::open(p).ok());
+    (catalog, country_db, asn_db)
+}
+
+fn enrich_endpoint_strings(
+    endpoints: &[String],
+    catalog: Option<&ServicePortCatalog>,
+    country_db: Option<&MmdbReader>,
+    asn_db: Option<&MmdbReader>,
+) -> Vec<EnrichedRemoteEndpoint> {
+    endpoints
+        .iter()
+        .map(|ep| {
+            let (host, port) = parse_remote_endpoint_host_port(ep);
+            enrich_remote_endpoint(&host, port, "tcp", catalog, country_db, asn_db)
+        })
+        .collect()
+}
 
 impl RealCoreBackend {
     fn reset_monitor_sender(&self) {
@@ -332,8 +368,20 @@ impl RealCoreBackend {
             return Err(BroomieError::Cancelled);
         }
         let inspector = self.inspector.clone();
+        let cfg = self.read_config();
+        let paths = self.paths.clone();
         let summaries = tokio::task::spawn_blocking(move || {
-            sample_process_network_connections(inspector.as_ref(), top)
+            let mut summaries = sample_process_network_connections(inspector.as_ref(), top);
+            let (catalog, country_db, asn_db) = open_enrichment_context(&cfg, &paths);
+            for summary in &mut summaries {
+                summary.enriched_remotes = enrich_socket_remote_endpoints(
+                    summary,
+                    catalog.as_ref(),
+                    country_db.as_ref(),
+                    asn_db.as_ref(),
+                );
+            }
+            summaries
         })
         .await
         .map_err(|e| BroomieError::Other(format!("sample process network join error: {e}")))?;
@@ -759,15 +807,234 @@ impl RealCoreBackend {
         if cancel.is_cancelled() {
             return Err(BroomieError::Cancelled);
         }
-        let report: BootProfileReport = tokio::task::spawn_blocking(profile_boot_time)
-            .await
-            .map_err(|e| BroomieError::Other(format!("profile boot time join error: {e}")))?;
+        let state_dir = self.paths.state_dir.clone();
+        let read_only = self.read_only;
+        let last_boot_profile = Arc::clone(&self.last_boot_profile);
+        let report: BootProfileReport = tokio::task::spawn_blocking(move || {
+            let report = profile_boot_time();
+            let mut history = load_boot_history(&state_dir);
+            let deltas = history
+                .last()
+                .map(|prev| compute_boot_service_deltas(&report, prev))
+                .unwrap_or_default();
+            if let Ok(mut cached) = last_boot_profile.lock() {
+                *cached = Some((report.clone(), deltas));
+            }
+            if !read_only {
+                history.push(report.clone());
+                if history.len() > MAX_BOOT_HISTORY_ENTRIES {
+                    let excess = history.len() - MAX_BOOT_HISTORY_ENTRIES;
+                    history.drain(0..excess);
+                }
+                if let Err(err) = save_boot_history_atomic(&state_dir, &history) {
+                    tracing::debug!(%err, "failed persisting boot profile history");
+                }
+            }
+            report
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("profile boot time join error: {e}")))?;
         if cancel.is_cancelled() {
             return Err(BroomieError::Cancelled);
         }
         Self::emit(&events, CoreEvent::BootProfileReady(Box::new(report))).await;
         Ok(())
     }
+
+    pub(super) async fn cmd_sample_boot_profile_deltas(
+        &self,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let cached_deltas = self
+            .last_boot_profile
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|(_, d)| d.clone()));
+        if let Some(deltas) = cached_deltas {
+            Self::emit(&events, CoreEvent::BootProfileDeltasReady(deltas)).await;
+            return Ok(());
+        }
+        let state_dir = self.paths.state_dir.clone();
+        let deltas: Vec<BootServiceDelta> = tokio::task::spawn_blocking(move || {
+            let history = load_boot_history(&state_dir);
+            if history.len() >= 2 {
+                let prev = &history[history.len() - 2];
+                let curr = &history[history.len() - 1];
+                compute_boot_service_deltas(curr, prev)
+            } else {
+                Vec::new()
+            }
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("boot profile deltas join error: {e}")))?;
+        Self::emit(&events, CoreEvent::BootProfileDeltasReady(deltas)).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_export_boot_profile_csv(
+        &self,
+        path: std::path::PathBuf,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        if self.read_only {
+            return Err(BroomieError::ReadOnly(
+                "cannot export boot profile CSV in read-only mode".to_string(),
+            ));
+        }
+        let validated_path = self.guard.validate_recovery_target(&path)?;
+        let guard = self.guard.clone();
+        let state_dir = self.paths.state_dir.clone();
+        let cached_opt = self
+            .last_boot_profile
+            .lock()
+            .ok()
+            .and_then(|guard_inner| guard_inner.clone());
+        let (written_path, bytes_written) = tokio::task::spawn_blocking(
+            move || -> Result<(std::path::PathBuf, u64), BroomieError> {
+                let (report, deltas) = match cached_opt {
+                    Some(pair) => pair,
+                    None => {
+                        let report = profile_boot_time();
+                        let history = load_boot_history(&state_dir);
+                        let deltas = history
+                            .last()
+                            .map(|prev| compute_boot_service_deltas(&report, prev))
+                            .unwrap_or_default();
+                        (report, deltas)
+                    }
+                };
+                let csv = format_boot_profile_csv(&report, &deltas);
+                write_validated_export_file(&guard, &validated_path, csv.as_bytes())
+            },
+        )
+        .await
+        .map_err(|e| BroomieError::Other(format!("export boot profile csv join error: {e}")))??;
+        Self::emit(
+            &events,
+            CoreEvent::BootProfileCsvExported {
+                path: written_path,
+                bytes_written,
+            },
+        )
+        .await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_sample_sleep_blockers(
+        &self,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let blockers: Vec<SleepBlockerEntry> = tokio::task::spawn_blocking(sample_sleep_blockers)
+            .await
+            .map_err(|e| BroomieError::Other(format!("sample sleep blockers join error: {e}")))?;
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        Self::emit(&events, CoreEvent::SleepBlockersReady(blockers)).await;
+        Ok(())
+    }
+
+    pub(super) async fn cmd_sample_socket_inspection(
+        &self,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), BroomieError> {
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        let inspector = self.inspector.clone();
+        let cfg = self.read_config();
+        let paths = self.paths.clone();
+        let snapshot: SocketInspectionSnapshot = tokio::task::spawn_blocking(move || {
+            let (catalog, country_db, asn_db) = open_enrichment_context(&cfg, &paths);
+            sample_socket_inspection(
+                inspector.as_ref(),
+                catalog.as_ref(),
+                country_db.as_ref(),
+                asn_db.as_ref(),
+            )
+        })
+        .await
+        .map_err(|e| BroomieError::Other(format!("sample socket inspection join error: {e}")))?;
+        if cancel.is_cancelled() {
+            return Err(BroomieError::Cancelled);
+        }
+        Self::emit(
+            &events,
+            CoreEvent::SocketInspectionReady(Box::new(snapshot)),
+        )
+        .await;
+        Ok(())
+    }
+}
+
+const BOOT_HISTORY_FILENAME: &str = "boot_history.json";
+const MAX_BOOT_HISTORY_ENTRIES: usize = 5;
+
+fn load_boot_history(state_dir: &std::path::Path) -> Vec<BootProfileReport> {
+    let path = state_dir.join(BOOT_HISTORY_FILENAME);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return Vec::new();
+    };
+    serde_json::from_slice::<Vec<BootProfileReport>>(&bytes).unwrap_or_default()
+}
+
+fn save_boot_history_atomic(
+    state_dir: &std::path::Path,
+    history: &[BootProfileReport],
+) -> Result<(), BroomieError> {
+    std::fs::create_dir_all(state_dir)?;
+    let dest = state_dir.join(BOOT_HISTORY_FILENAME);
+    let tmp = state_dir.join(format!(
+        "{BOOT_HISTORY_FILENAME}.{}.tmp",
+        std::process::id()
+    ));
+    let json = serde_json::to_string_pretty(history)
+        .map_err(|e| BroomieError::Other(format!("serialize boot history failed: {e}")))?;
+    std::fs::write(&tmp, json.as_bytes())?;
+    std::fs::rename(&tmp, &dest)?;
+    Ok(())
+}
+
+fn write_validated_export_file(
+    guard: &crate::safety::SafetyGuard,
+    path: &std::path::Path,
+    payload: &[u8],
+) -> Result<(std::path::PathBuf, u64), BroomieError> {
+    let validated_path = guard.validate_recovery_target(path)?;
+    if let Ok(meta) = std::fs::symlink_metadata(&validated_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(BroomieError::SafetyViolation(SafetyError::SymlinkEscape {
+            path: validated_path.clone(),
+            target: std::fs::read_link(&validated_path).unwrap_or_else(|_| validated_path.clone()),
+            allowed_root: validated_path
+                .parent()
+                .unwrap_or(&validated_path)
+                .to_path_buf(),
+        }));
+    }
+    if let Some(parent) = validated_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    guard.validate_recovery_target(&validated_path)?;
+    let len = payload.len() as u64;
+    std::fs::write(&validated_path, payload)?;
+    Ok((validated_path, len))
 }
 
 pub(crate) fn merge_diagnostic_entries(
@@ -1169,8 +1436,23 @@ impl RealCoreBackend {
             return Err(BroomieError::Cancelled);
         }
         let inspector = self.inspector.clone();
+        let cfg = self.read_config();
+        let paths = self.paths.clone();
         let detail: Option<ProcessDetailSnapshot> = tokio::task::spawn_blocking(move || {
-            inspect_process_detail(pid, inspector.as_ref()).map_err(BroomieError::from)
+            let mut detail =
+                inspect_process_detail(pid, inspector.as_ref()).map_err(BroomieError::from)?;
+            if let Some(ref mut snap) = detail
+                && !snap.remote_endpoints.is_empty()
+            {
+                let (catalog, country_db, asn_db) = open_enrichment_context(&cfg, &paths);
+                snap.enriched_remotes = enrich_endpoint_strings(
+                    &snap.remote_endpoints,
+                    catalog.as_ref(),
+                    country_db.as_ref(),
+                    asn_db.as_ref(),
+                );
+            }
+            Ok::<_, BroomieError>(detail)
         })
         .await
         .map_err(|e| BroomieError::Other(format!("inspect process detail join error: {e}")))??;
@@ -1347,31 +1629,7 @@ impl RealCoreBackend {
                 };
                 let formatted = format_monitor_snapshot(&bundle, format)?;
 
-                guard.validate_recovery_target(&validated_path)?;
-                if let Ok(meta) = std::fs::symlink_metadata(&validated_path)
-                    && meta.file_type().is_symlink()
-                {
-                    return Err(BroomieError::SafetyViolation(SafetyError::SymlinkEscape {
-                        path: validated_path.clone(),
-                        target: std::fs::read_link(&validated_path)
-                            .unwrap_or_else(|_| validated_path.clone()),
-                        allowed_root: validated_path
-                            .parent()
-                            .unwrap_or(&validated_path)
-                            .to_path_buf(),
-                    }));
-                }
-                if let Some(parent) = validated_path.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    std::fs::create_dir_all(parent)?;
-                }
-                guard.validate_recovery_target(&validated_path)?;
-
-                let payload = formatted.into_bytes();
-                let len = payload.len() as u64;
-                std::fs::write(&validated_path, &payload)?;
-                Ok((validated_path, len))
+                write_validated_export_file(&guard, &validated_path, formatted.as_bytes())
             },
         )
         .await
@@ -1729,6 +1987,96 @@ mod tests {
             .command_policy()
             .access_class,
             crate::events::AccessClass::Mutating
+        ));
+        assert!(matches!(
+            CoreCommand::SampleSleepBlockers
+                .command_policy()
+                .access_class,
+            crate::events::AccessClass::ReadOnly
+        ));
+        assert!(matches!(
+            CoreCommand::SampleSocketInspection
+                .command_policy()
+                .access_class,
+            crate::events::AccessClass::ReadOnly
+        ));
+        assert!(matches!(
+            CoreCommand::SampleBootProfileDeltas
+                .command_policy()
+                .access_class,
+            crate::events::AccessClass::ReadOnly
+        ));
+        assert!(matches!(
+            CoreCommand::ExportBootProfileCsv {
+                path: std::path::PathBuf::from("boot.csv"),
+            }
+            .command_policy()
+            .access_class,
+            crate::events::AccessClass::Mutating
+        ));
+
+        // 6. Phase 4 ExportBootProfileCsv safety, read-only guard, and boot history deltas.
+        let (tx, mut rx) = mpsc::channel(4);
+        backend
+            .cmd_profile_boot_time(tx.clone(), CancellationToken::new())
+            .await
+            .expect("first profile_boot_time");
+        assert!(matches!(
+            rx.recv().await,
+            Some(CoreEvent::BootProfileReady(_))
+        ));
+
+        let (tx, mut rx) = mpsc::channel(4);
+        backend
+            .cmd_sample_boot_profile_deltas(tx, CancellationToken::new())
+            .await
+            .expect("deltas after single run");
+        assert!(matches!(
+            rx.recv().await,
+            Some(CoreEvent::BootProfileDeltasReady(_))
+        ));
+
+        let csv_out = tmp.path().join("boot-profile.csv");
+        let (tx, mut rx) = mpsc::channel(4);
+        backend
+            .cmd_export_boot_profile_csv(csv_out.clone(), tx, CancellationToken::new())
+            .await
+            .expect("export boot csv");
+        match rx.recv().await.expect("csv event") {
+            CoreEvent::BootProfileCsvExported {
+                path,
+                bytes_written,
+            } => {
+                assert_eq!(path, csv_out);
+                assert!(bytes_written > 20);
+                let text = std::fs::read_to_string(&path).expect("read boot csv");
+                assert!(text.contains("section,name,kind,start_ms,duration_ms"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let (tx, _rx) = mpsc::channel(4);
+        assert!(
+            backend
+                .cmd_export_boot_profile_csv(
+                    std::path::PathBuf::from("/etc/broomie-boot-forbidden.csv"),
+                    tx,
+                    CancellationToken::new(),
+                )
+                .await
+                .is_err()
+        );
+
+        let (tx, _rx) = mpsc::channel(4);
+        assert!(matches!(
+            ro_backend
+                .cmd_export_boot_profile_csv(
+                    tmp.path().join("ro-boot.csv"),
+                    tx,
+                    CancellationToken::new(),
+                )
+                .await,
+            Err(BroomieError::ReadOnly(_))
         ));
     }
 }

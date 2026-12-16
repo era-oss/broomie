@@ -1210,43 +1210,15 @@ async fn run_m4_otlp_push_once(state: &Arc<ServerState>, cancel: &CancellationTo
     if !state.config.headless || !cfg.otlp.enabled || cfg.otlp.endpoint.trim().is_empty() {
         return;
     }
-    let auth_header = if state.backend.paths().is_real_home() {
-        cfg.otlp
-            .resolve_auth_header(&broomie_platform::OsKeychainBackend)
+    let report = state.backend.push_otlp_once_report(cancel).await;
+    if report.succeeded {
+        tracing::debug!(
+            status = report.status_code,
+            metrics_sent = report.metrics_sent,
+            "pushed OTLP metrics batch"
+        );
     } else {
-        cfg.otlp.resolve_auth_header(&DaemonNoKeychain)
-    };
-    let otlp_cfg = broomie_monitor::OtlpConfig {
-        enabled: cfg.otlp.enabled,
-        endpoint: cfg.otlp.endpoint.clone(),
-        service_name: cfg.otlp.service_name.clone(),
-        host_name: None,
-        headers: auth_header.into_iter().collect(),
-        allowed_private_cidrs: cfg.otlp.allowed_private_cidrs.clone(),
-        https_only: cfg.otlp.https_only,
-        ..broomie_monitor::OtlpConfig::default()
-    };
-    let backend = Arc::clone(&state.backend);
-    let cancel_bg = cancel.clone();
-    match tokio::task::spawn_blocking(move || {
-        let snap = backend.build_prometheus_extended_snapshot_sync();
-        broomie_monitor::push_otlp_metrics(&snap, &otlp_cfg, Some(&cancel_bg))
-    })
-    .await
-    {
-        Ok(Ok(receipt)) => {
-            tracing::debug!(
-                status = receipt.status,
-                metrics_sent = receipt.metrics_sent,
-                "pushed OTLP metrics batch"
-            );
-        }
-        Ok(Err(err)) => {
-            tracing::debug!(%err, "OTLP metrics push failed");
-        }
-        Err(err) => {
-            tracing::debug!(%err, "OTLP metrics push join error");
-        }
+        tracing::debug!(message = %report.message, "OTLP metrics push failed");
     }
 }
 

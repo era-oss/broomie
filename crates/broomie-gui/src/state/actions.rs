@@ -42,7 +42,7 @@ use super::tools::{
 };
 use super::{
     GuiListKind, GuiSection, GuiUiMode, MonitorChartKind, MonitorSubView, RmaExportFormat,
-    SettingsTab, TaskSlot,
+    SettingsTab, SocketStateFilter, TaskSlot,
 };
 use broomie_core::monitor::MonitorExportFormat;
 
@@ -337,6 +337,11 @@ pub enum GuiAction {
     SetProcessViewMode(ProcessViewMode),
     SetProcessQuickFilter(ProcessQuickFilter),
     ToggleProcessTreeBranch(u32),
+    SetHardwareSubTab(super::HardwareSubTab),
+    SetNetworkSubTab(super::NetworkSubTab),
+    SetAutomationSubTab(super::AutomationSubTab),
+    SetProcessSparklineMetric(super::ProcessSparklineMetric),
+    ToggleMonitorInspectorSection(super::MonitorInspectorSection),
     SetMonitorTimeWindow(MonitorTimeWindow),
     SetMonitorRefreshCadence(MonitorRefreshCadence),
     SelectMonitorProcess(Option<u32>),
@@ -1127,6 +1132,24 @@ pub enum GuiAction {
     RevokePolicyEnvelope {
         envelope_id: String,
     },
+
+    // Monitor Phase 3 (OTLP, Alert Sinks, Live Wi-Fi / LAN Context)
+    PushOtlpMetricsNow,
+    TestAlertSinksNow,
+    SampleNetworkContext,
+
+    // Monitor Phase 4 (Dev Ports, Sleep Blockers, Pinned PIDs, Socket Inspector, Boot CSV)
+    TogglePinMonitorProcess {
+        pid: u32,
+        name: String,
+    },
+    ToggleProcessPinnedOnly,
+    RefreshSleepBlockers,
+    RefreshSocketInspection,
+    SetSocketStateFilter(SocketStateFilter),
+    SetDevPortsFilter(String),
+    JumpToProcessPortFilter(u16),
+    ExportBootProfileCsv,
 }
 
 /// View surface supported by SVG & PNG snapshot export.

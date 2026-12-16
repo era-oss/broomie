@@ -426,6 +426,7 @@ fn monitor_npu_app_groups_net_tm_and_cleaner_explainer_render_en_and_vi() {
             thermal_throttle: broomie_core::monitor::ThermalThrottleState::Unknown,
             fanless_hint: false,
         });
+        state.hardware_subtab = broomie_gui::state::HardwareSubTab::GpuNpu;
         let mut rt_hw = Runtime::new(
             state.clone(),
             view_gui,
@@ -442,6 +443,7 @@ fn monitor_npu_app_groups_net_tm_and_cleaner_explainer_render_en_and_vi() {
 
         // Network Time Machine + Anomalies
         state.monitor_subview = MonitorSubView::Network;
+        state.network_subtab = broomie_gui::state::NetworkSubTab::TimeMachine;
         state.network_timeline = Some(Box::new(NetworkTimelineReport {
             generated_at: Utc::now(),
             since_hours: 24,

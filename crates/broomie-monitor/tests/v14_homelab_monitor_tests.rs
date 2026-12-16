@@ -52,6 +52,7 @@ fn sample_prometheus_snapshot() -> PrometheusMetricsSnapshot {
             gpu_usage_percent: None,
             memory_composition: None,
             cpu_core_clusters: Vec::new(),
+            hardware_spec: None,
         }),
         hardware: Some(HardwareHealthSnapshot {
             battery: None,
