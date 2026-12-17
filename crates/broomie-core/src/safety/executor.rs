@@ -3178,13 +3178,12 @@ fn is_absolute_for_mode(path: &Path, windows_mode: bool) -> bool {
     if path.is_absolute() {
         return true;
     }
+    let bytes = path.as_os_str().as_encoded_bytes();
     if !windows_mode {
-        return false;
+        return bytes.starts_with(b"/");
     }
-    let raw = path.to_string_lossy();
-    let bytes = raw.as_bytes();
-    raw.starts_with(r"\\")
-        || raw.starts_with("//")
+    bytes.starts_with(br"\\")
+        || bytes.starts_with(b"//")
         || (bytes.len() >= 3
             && bytes[0].is_ascii_alphabetic()
             && bytes[1] == b':'
