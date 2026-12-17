@@ -1440,8 +1440,38 @@ mod tests {
         assert!(slow_handle.join().is_ok());
 
         // Cancellation -> AlertSinkError::Http(HttpClientError::Cancelled)
-        let (cancel_addr, cancel_handle) =
-            spawn_mock_http_server(1, "200 OK", Duration::from_millis(300));
+        let Ok(cancel_listener) = TcpListener::bind("127.0.0.1:0") else {
+            panic!("bind loopback cancel mock server");
+        };
+        let Ok(cancel_addr) = cancel_listener.local_addr() else {
+            panic!("local_addr");
+        };
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let cancel_handle = thread::spawn(move || {
+            let Ok((mut stream, _)) = cancel_listener.accept() else {
+                return;
+            };
+            let Ok(cloned) = stream.try_clone() else {
+                return;
+            };
+            let mut reader = BufReader::new(cloned);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                if line.trim_end_matches(['\r', '\n']).is_empty() {
+                    break;
+                }
+                line.clear();
+            }
+            if accepted_tx.send(()).is_err() {
+                return;
+            }
+            let _timed_out = release_rx.recv_timeout(Duration::from_secs(5)).is_err();
+            drop(stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+            ));
+            drop(stream.flush());
+        });
         let cancel_sink = AlertSinkConfig::Discord {
             webhook_url: format!("http://{cancel_addr}/cancel"),
             username: None,
@@ -1449,9 +1479,10 @@ mod tests {
         };
         let cancel = CancellationToken::new();
         let cancel_trigger = cancel.clone();
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(40));
-            cancel_trigger.cancel();
+        let cancel_thread = thread::spawn(move || {
+            if accepted_rx.recv_timeout(Duration::from_secs(5)).is_ok() {
+                cancel_trigger.cancel();
+            }
         });
         let cancel_res = dispatch_alert(
             &cancel_sink,
@@ -1459,6 +1490,7 @@ mod tests {
             &loopback_allow_policy(cancel_addr),
             &cancel,
         );
+        drop(release_tx);
         assert!(
             matches!(
                 cancel_res,
@@ -1466,6 +1498,7 @@ mod tests {
             ),
             "expected Cancelled, got {cancel_res:?}"
         );
+        assert!(cancel_thread.join().is_ok());
         assert!(cancel_handle.join().is_ok());
     }
 

@@ -51,7 +51,10 @@ pub use v13::{is_lock_related_error_message, maybe_emit_failure_locks};
 
 pub(super) struct MonitorReq {
     pub(super) lite: bool,
-    pub(super) reply: tokio::sync::oneshot::Sender<Result<ResourceSnapshot, BroomieError>>,
+    pub(super) collect_io: bool,
+    pub(super) reply: tokio::sync::oneshot::Sender<
+        Result<(ResourceSnapshot, Vec<broomie_storage::ProcessWriteSample>), BroomieError>,
+    >,
 }
 
 pub(super) struct CachedDiskScanMetrics {
@@ -181,6 +184,7 @@ pub struct RealCoreBackend {
     pub(super) io_tracker: Arc<Mutex<IoTracker>>,
     pub(super) bandwidth_sampler: Arc<Mutex<BandwidthSampler>>,
     pub(super) inspector: Arc<dyn ProcessInspector>,
+    pub(super) has_custom_inspector: bool,
     pub(super) signaler: Arc<dyn ProcessSignaler>,
     pub(super) elevation_runner: Arc<dyn ElevationRunner>,
     pub(super) hygiene_cli_runner: Arc<dyn HygieneCliRunner>,
@@ -386,6 +390,7 @@ impl RealCoreBackend {
             io_tracker: Arc::new(Mutex::new(IoTracker::new())),
             bandwidth_sampler: Arc::new(Mutex::new(BandwidthSampler::new())),
             inspector: sys.clone(),
+            has_custom_inspector: false,
             signaler: sys,
             elevation_runner: Arc::new(SystemElevationRunner),
             hygiene_cli_runner: Arc::new(OsHygieneCliRunner),
@@ -508,6 +513,7 @@ impl RealCoreBackend {
         signaler: Arc<dyn ProcessSignaler>,
     ) -> Self {
         self.inspector = inspector;
+        self.has_custom_inspector = true;
         self.signaler = signaler;
         self
     }

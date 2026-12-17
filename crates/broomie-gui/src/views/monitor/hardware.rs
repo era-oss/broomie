@@ -285,7 +285,7 @@ fn render_power_thermals_tab<S: GuiHost>(
     let hw = state.hardware_health.as_ref();
     let ds = state.deep_sensors.as_ref();
 
-    if hw.is_none() && ds.is_none() && (state.busy || state.active_slot_count > 0) {
+    if hw.is_none() && ds.is_none() && state.busy {
         return skeleton_kpi_row(theme, lang, "monitor-hw-skeleton", 3, reduced_motion);
     }
 

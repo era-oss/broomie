@@ -31,11 +31,12 @@ use broomie_core::storage::{StorageDb, TriggerRuleRecord};
 use broomie_core::{
     BroomieConfig, BroomieError, CanonicalProposalPayload, CleanupPlan, CoreBackend, CoreCommand,
     CoreEvent, DatasetPackKind, DeletionMode, PROPOSAL_DEFAULT_TTL_SECS, PROPOSAL_KEY_FILENAME,
-    PROPOSAL_URI_PREFIX, ProposalVerifyStatus, RealCoreBackend, RemoteUpgradeHostSpec,
-    SIGNATURE_KIND_BLAKE3_KEYED_DEVICE, SIGNATURE_KIND_UNSIGNED_NO_KEY, SafetyError, SafetyGuard,
-    ScanProfile, build_cleanup_plan, build_signed_cleanup_proposal, constant_time_eq_bytes,
-    ensure_proposal_device_key, load_proposal_device_key, update_check_cache_path,
-    validate_remote_hook, verify_signed_cleanup_proposal, verify_signed_cleanup_proposal_at,
+    PROPOSAL_URI_PREFIX, PreMutationSnapshotProvider, ProposalVerifyStatus, RealCoreBackend,
+    RemoteUpgradeHostSpec, SIGNATURE_KIND_BLAKE3_KEYED_DEVICE, SIGNATURE_KIND_UNSIGNED_NO_KEY,
+    SafetyError, SafetyGuard, ScanProfile, build_cleanup_plan, build_signed_cleanup_proposal,
+    constant_time_eq_bytes, ensure_proposal_device_key, load_proposal_device_key,
+    update_check_cache_path, validate_remote_hook, verify_signed_cleanup_proposal,
+    verify_signed_cleanup_proposal_at,
 };
 use chrono::Duration;
 use tempfile::TempDir;
@@ -577,6 +578,9 @@ async fn safety_guard_collector_basket_hard_floor_blocks_even_when_markers_confi
         );
     }
 
+    let mut cow_cfg = BroomieConfig::default();
+    cow_cfg.pre_mutation_policy.preferred_provider = Some(PreMutationSnapshotProvider::CowVault);
+    cow_cfg.save(&paths)?;
     let backend = RealCoreBackend::new_with_paths(paths.clone())?;
     for blocked in &hard_floor_paths {
         let res = dispatch(

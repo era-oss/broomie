@@ -655,7 +655,7 @@ pub fn vault_protect_paths_with_quota_and_cancel(
                 });
             }
             if meta.is_dir() {
-                let item_watched_root = if norm.starts_with(&default_watched_root) {
+                let item_watched_root = if path_starts_with(&norm, &default_watched_root) {
                     default_watched_root.clone()
                 } else {
                     norm.clone()
@@ -670,7 +670,7 @@ pub fn vault_protect_paths_with_quota_and_cancel(
                     &mut metadata,
                 )?;
             } else if meta.is_file() {
-                let item_watched_root = if norm.starts_with(&default_watched_root) {
+                let item_watched_root = if path_starts_with(&norm, &default_watched_root) {
                     default_watched_root.clone()
                 } else {
                     let parent = norm.parent().map(Path::to_path_buf).ok_or_else(|| {
@@ -1106,11 +1106,12 @@ fn commit_vault_batch_with_cancel(
                 }
                 if batch_dir_created
                     && let Some(batch_dir) = batch_dir_opt
-                    && batch_dir.starts_with(&manifest.vault_root)
+                    && path_starts_with(batch_dir, &manifest.vault_root)
                 {
                     drop(fs::remove_dir_all(batch_dir));
                     if let Some(batches_parent) = batch_dir.parent()
-                        && batches_parent.starts_with(&manifest.vault_root)
+                        && path_starts_with(batches_parent, &manifest.vault_root)
+                        && !path_starts_with(&manifest.vault_root, batches_parent)
                     {
                         drop(fs::remove_dir(batches_parent));
                     }
@@ -1502,9 +1503,8 @@ fn sweep_orphaned_batch_dirs(
 fn cleanup_empty_batch_parent(payload_path: &Path, vault_root: &Path) {
     let batches_dir = vault_root.join(VAULT_BATCHES_SUBDIR);
     if let Some(parent) = payload_path.parent()
-        && parent != vault_root
-        && parent != batches_dir
-        && parent.starts_with(&batches_dir)
+        && path_starts_with(parent, &batches_dir)
+        && !path_starts_with(&batches_dir, parent)
     {
         drop(fs::remove_dir(parent));
     }
@@ -2089,7 +2089,7 @@ fn is_path_within_canon_root(
                 };
                 let tail = norm_path.strip_prefix(ancestor).unwrap_or(Path::new(""));
                 let resolved = lexical_normalize(&canon_ancestor.join(tail))?;
-                return Ok(resolved.starts_with(canon_root));
+                return Ok(path_starts_with(&resolved, canon_root));
             }
             cur = ancestor.parent();
         }
@@ -2097,7 +2097,7 @@ fn is_path_within_canon_root(
     }
 
     // Fallback when `root` itself does not yet exist on disk: still reject any existing symlink prefix.
-    if !norm_path.starts_with(&norm_root) {
+    if !path_starts_with(&norm_path, &norm_root) {
         return Ok(false);
     }
     let mut probe: Option<&Path> = Some(&norm_path);
@@ -2107,7 +2107,7 @@ fn is_path_within_canon_root(
         {
             return Ok(false);
         }
-        if p == norm_root {
+        if p == norm_root || path_starts_with(&norm_root, p) {
             break;
         }
         probe = p.parent();
@@ -2631,7 +2631,7 @@ mod tests {
             .join(&manifest.batch_id);
         for item in &manifest.items {
             assert!(
-                item.vault_path.starts_with(&expected_batch_dir),
+                path_starts_with(&item.vault_path, &expected_batch_dir),
                 "new payload {} must be sharded inside {}",
                 item.vault_path.display(),
                 expected_batch_dir.display()
@@ -3109,9 +3109,49 @@ mod tests {
             r"C:\Users\Alice\AppData\Local\broomie\pre_mutation_vault\batches\pmv-1\item.bin",
             r"\\?\C:\Users\Alice\AppData\Local\broomie\pre_mutation_vault"
         ));
+        assert!(crate::safety::windows_path_starts_with_ci(
+            r"\\?\UNC\Server\Share\vault\batches\pmv-1\item.bin",
+            r"\\server\share\vault"
+        ));
+        assert!(!crate::safety::windows_path_starts_with_ci(
+            r"\\?\C:\Users\Alice\AppData\Local\broomie\pre_mutation_vault_extra\batches\pmv-1\item.bin",
+            r"c:\users\alice\appdata\local\broomie\pre_mutation_vault"
+        ));
+        assert!(!crate::safety::windows_path_starts_with_ci(
+            r"c:\users\alice\appdata\local\broomie\pre_mutation_vault",
+            r"\\?\C:\Users\Alice\AppData\Local\broomie\pre_mutation_vault\batches\pmv-1"
+        ));
         assert!(
             parse_cow_vault_snapshot_id(r"vault:bad/id@C:\Users\Alice\vault").is_none(),
             "batch IDs with path separators must be rejected"
         );
+    }
+
+    #[test]
+    fn cleanup_empty_batch_parent_removes_batch_dir_but_never_batches_root()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let vault_root = tmp.path().join("vault");
+        let batch_dir = vault_root.join(VAULT_BATCHES_SUBDIR).join("pmv-cleanup-1");
+        let payload = batch_dir.join("item.bin");
+        fs::create_dir_all(&batch_dir)?;
+        fs::write(&payload, b"data")?;
+        fs::remove_file(&payload)?;
+
+        cleanup_empty_batch_parent(&payload, &vault_root);
+        assert!(!batch_dir.exists(), "empty batch subdir must be removed");
+        assert!(
+            vault_root.join(VAULT_BATCHES_SUBDIR).is_dir(),
+            "batches parent dir itself must not be removed"
+        );
+
+        // Passing a file directly under `batches/` must not remove `batches/` itself.
+        let direct = vault_root.join(VAULT_BATCHES_SUBDIR).join("direct.bin");
+        cleanup_empty_batch_parent(&direct, &vault_root);
+        assert!(
+            vault_root.join(VAULT_BATCHES_SUBDIR).is_dir(),
+            "batches root must remain intact"
+        );
+        Ok(())
     }
 }

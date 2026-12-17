@@ -26,6 +26,7 @@ use broomie_core::platform::{
     ElevationCredential, ElevationPassword, ElevationPlan, ElevationTool, LinuxDistro,
     MockElevationRunner, OsKind, PlatformProfile, PrivilegeLevel, StandardPaths,
 };
+use broomie_core::recovery::PreMutationSnapshotProvider;
 use broomie_core::storage::StorageDb;
 use broomie_core::{
     BroomieConfig, BroomieError, CoreBackend, CoreCommand, CoreEvent, MockCoreBackend,
@@ -34,6 +35,12 @@ use broomie_core::{
 use tempfile::TempDir;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+fn cow_vault_test_config() -> BroomieConfig {
+    let mut cfg = BroomieConfig::default();
+    cfg.pre_mutation_policy.preferred_provider = Some(PreMutationSnapshotProvider::CowVault);
+    cfg
+}
 
 fn linux_profile(privilege: PrivilegeLevel) -> PlatformProfile {
     PlatformProfile {
@@ -605,7 +612,7 @@ async fn real_core_backend_apply_optimization_with_mock_elevation_runner_and_rea
     let backend = RealCoreBackend::with_context(
         profile.clone(),
         paths.clone(),
-        BroomieConfig::default(),
+        cow_vault_test_config(),
         Some(db),
     )
     .expect("backend")
@@ -828,7 +835,7 @@ async fn real_core_backend_non_elevated_command_and_failure_audit() {
     let paths = StandardPaths::for_home(tmp.path().join("home"));
     let profile = linux_profile(PrivilegeLevel::User);
     let db = StorageDb::open_in_memory().expect("in-memory db");
-    let backend = RealCoreBackend::with_context(profile, paths, BroomieConfig::default(), Some(db))
+    let backend = RealCoreBackend::with_context(profile, paths, cow_vault_test_config(), Some(db))
         .expect("backend");
 
     // Non-elevated NUL-byte command returns Failed without crashing and writes audit log
@@ -1773,7 +1780,7 @@ async fn macos_colima_and_lima_fstrim_discovery_validation_parsing_and_commands(
     // 5. Dry-run execution via RealCoreBackend confirms exact command preview and audit flow.
     let db = StorageDb::open_in_memory().expect("in-memory db");
     let backend =
-        RealCoreBackend::with_context(macos_profile(), paths, BroomieConfig::default(), Some(db))
+        RealCoreBackend::with_context(macos_profile(), paths, cow_vault_test_config(), Some(db))
             .expect("macos backend");
     let dry_evs = dispatch(
         &backend,
@@ -2013,14 +2020,10 @@ Metadata,DUP: Size:30601641984, Used:17958584320 (58.69%)\n";
     let paths = StandardPaths::for_home(tmp.path().join("home"));
     let runner = Arc::new(MockElevationRunner::new().with_expected_password("mock-pw"));
     let db = StorageDb::open_in_memory().expect("in-memory db");
-    let backend = RealCoreBackend::with_context(
-        linux_user.clone(),
-        paths,
-        BroomieConfig::default(),
-        Some(db),
-    )
-    .expect("linux backend")
-    .with_elevation_runner(runner.clone());
+    let backend =
+        RealCoreBackend::with_context(linux_user.clone(), paths, cow_vault_test_config(), Some(db))
+            .expect("linux backend")
+            .with_elevation_runner(runner.clone());
 
     let dry_evs = dispatch(
         &backend,

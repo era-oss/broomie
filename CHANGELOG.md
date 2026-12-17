@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.1](https://github.com/era-oss/broomie/releases/tag/v1.6.1) - 2026-12-17
+
+### Performance
+
+- **macOS Apple Silicon Idle CPU Reduction**: Eliminate continuous 120 Hz ProMotion idle Metal rendering in `broomie-gui` (stop pulsing `runtime-status-dot` when idle in daemon mode, remove passive pulsing loops on Monitor/Agents status dots, cap background animation pacing via `.ambient_fps(30.0)` / `.unfocused_fps(10.0)` while keeping user interaction uncapped, and switch floating mini-widget overlays from `OverlayInput::Regions` to `OverlayInput::All` to stop 120 Hz macOS pointer polling).
+- **GUI Wake & Redraw Efficiency**: Replace all unkeyed `tx.wake_after(...)` timers with keyed `tx.wake_after_key(...)` + `tx.cancel_wake(...)` across live polling, overlays, toasts, and drawers; switch silent `MonitorTick` and daemon-job refreshes to `AppHandle::update_if(...)` gated on window visibility, section telemetry, and fingerprint diffs; remove redundant `theme.kit` clones in Dashboard and disable no-op resource ticks on non-live TUI tabs.
+- **Core, Monitor & Daemon Overhead**: Replace unnecessary `list_processes()` calls (which spawned `lsof` on macOS) with `list_processes_light()`, add targeted `ProcessInspector::list_listening_ports(pids)` for active agent scans, feed `IoTracker` directly from `ResourceMonitor`'s existing process snapshot without a second OS scan, reuse cached `ServicePortCatalog` and GeoIP MMDB readers, and deduplicate process scans in daemon network rollups.
+
+### Fixed
+
+- **Cross-Platform Path Containment & Error Truncation**: Harden `path_starts_with` and `PathMatchMode` across Linux, macOS, and Windows (lexical `..` normalization, UTF-8-safe prefix checks, literal `\` preservation on macOS, `\\?\` verbatim and UNC `{server, share}` handling, Unicode NTFS case-folding) and preserve actionable error tails after long macOS `/private/var/folders/...` paths.
+- **CI & Test Reliability**: Eliminate parallel live Windows VSS / OS snapshot contention across integration tests, replace bare `sleep(...)` test races with `Notify`/bounded polling, deduplicate Linux `v100_*` and cross-OS build/fuzz steps, pin `macos-15` runners with 0-step outage auto-retry, add `bump_version.sh` round-trip verification, and ship `mise run doctor:ci`.
+
 ## [1.6.0](https://github.com/era-oss/broomie/releases/tag/v1.6.0) - 2026-12-17
 
 ### Added

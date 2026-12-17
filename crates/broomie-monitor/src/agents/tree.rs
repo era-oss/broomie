@@ -98,7 +98,7 @@ pub fn scan_agent_tree(
     signatures: &AgentSignatures,
     thresholds: &ClassifierThresholds,
 ) -> Result<AgentTreeSnapshot, MonitorError> {
-    let procs = inspector.list_processes()?;
+    let procs = inspector.list_processes_light()?;
     let self_pid = inspector.current_pid();
 
     let mut procs_by_pid: HashMap<u32, &ProcessInfo> = HashMap::with_capacity(procs.len());
@@ -181,6 +181,21 @@ pub fn scan_agent_tree(
         }
     }
 
+    if included.is_empty() {
+        return Ok(AgentTreeSnapshot {
+            captured_at: Utc::now(),
+            ..Default::default()
+        });
+    }
+
+    // Only resolve listening ports (which on macOS invokes `lsof`) once at least one agent
+    // process has been matched, and query only matched agent PIDs without re-scanning the OS
+    // process table.
+    let included_pids: Vec<u32> = included.keys().copied().collect();
+    let mut ports_by_pid = inspector
+        .list_listening_ports(&included_pids)
+        .unwrap_or_default();
+
     // Step 3: Build nodes and tree hierarchy among included PIDs.
     let mut git_cache: HashMap<PathBuf, (Option<String>, bool)> = HashMap::new();
     let mut nodes_by_pid: HashMap<u32, AgentNode> = HashMap::with_capacity(included.len());
@@ -222,7 +237,7 @@ pub fn scan_agent_tree(
                 cwd: proc.cwd.clone(),
                 git_branch,
                 is_git_worktree,
-                listening_ports: proc.listening_ports.clone(),
+                listening_ports: ports_by_pid.remove(&pid).unwrap_or_default(),
                 cpu_percent: proc.cpu_percent,
                 memory_bytes: proc.memory_bytes,
                 age_secs: proc.run_time_secs,
@@ -657,4 +672,138 @@ fn read_head_branch(head_path: &Path) -> Option<String> {
         return Some(other_ref.trim().to_string());
     }
     Some(trimmed.chars().take(8).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use broomie_platform::{MockProcessBackend, ProcessStatus};
+
+    fn test_proc(pid: u32, ppid: Option<u32>, name: &str, ports: Vec<u16>) -> ProcessInfo {
+        ProcessInfo {
+            pid,
+            ppid,
+            pgid: Some(pid),
+            name: name.to_string(),
+            cmd: vec![name.to_string()],
+            exe: None,
+            cwd: None,
+            status: ProcessStatus::Sleeping,
+            cpu_percent: 0.0,
+            memory_bytes: 1024,
+            written_bytes: 0,
+            start_time_secs: 100,
+            run_time_secs: 10,
+            listening_ports: ports,
+        }
+    }
+
+    #[test]
+    fn scan_agent_tree_skips_full_port_enumeration_when_no_agents_exist() {
+        let backend = MockProcessBackend::new(
+            vec![
+                test_proc(1, None, "systemd", vec![]),
+                test_proc(100, Some(1), "bash", vec![8080]),
+            ],
+            9999,
+        );
+        let sigs = AgentSignatures::default();
+        let snap = scan_agent_tree(&backend, &sigs, &ClassifierThresholds::default())
+            .expect("scan_agent_tree");
+
+        assert_eq!(snap.total_agents, 0);
+        assert!(snap.roots.is_empty());
+        assert_eq!(backend.list_light_calls(), 1);
+        assert_eq!(backend.list_full_calls(), 0);
+    }
+
+    #[test]
+    fn scan_agent_tree_resolves_listening_ports_only_when_agents_exist() {
+        let backend = MockProcessBackend::new(
+            vec![
+                test_proc(1, None, "systemd", vec![]),
+                test_proc(400, Some(1), "claude", vec![3000]),
+            ],
+            9999,
+        );
+        let sigs = AgentSignatures::default();
+        let snap = scan_agent_tree(&backend, &sigs, &ClassifierThresholds::default())
+            .expect("scan_agent_tree");
+
+        assert_eq!(snap.total_agents, 1);
+        assert_eq!(snap.roots[0].listening_ports, vec![3000]);
+        assert_eq!(backend.list_light_calls(), 1);
+        assert_eq!(backend.list_full_calls(), 1);
+    }
+
+    #[test]
+    fn scan_agent_tree_uses_targeted_listening_ports_without_second_full_process_scan() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct TargetedPortInspector {
+            inner: MockProcessBackend,
+            port_calls: AtomicUsize,
+            last_queried_pids: std::sync::Mutex<Vec<u32>>,
+        }
+
+        impl ProcessInspector for TargetedPortInspector {
+            fn list_processes(&self) -> Result<Vec<ProcessInfo>, broomie_platform::PlatformError> {
+                self.inner.list_processes()
+            }
+
+            fn list_processes_light(
+                &self,
+            ) -> Result<Vec<ProcessInfo>, broomie_platform::PlatformError> {
+                self.inner.list_processes_light()
+            }
+
+            fn list_listening_ports(
+                &self,
+                pids: &[u32],
+            ) -> Result<HashMap<u32, Vec<u16>>, broomie_platform::PlatformError> {
+                self.port_calls.fetch_add(1, Ordering::SeqCst);
+                *self.last_queried_pids.lock().expect("lock pids") = pids.to_vec();
+                Ok(HashMap::from([(400, vec![3000, 3001])]))
+            }
+
+            fn is_process_alive(&self, pid: u32) -> bool {
+                self.inner.is_process_alive(pid)
+            }
+
+            fn current_pid(&self) -> u32 {
+                self.inner.current_pid()
+            }
+
+            fn protected_ancestor_pids(&self) -> Vec<u32> {
+                self.inner.protected_ancestor_pids()
+            }
+        }
+
+        let backend = TargetedPortInspector {
+            inner: MockProcessBackend::new(
+                vec![
+                    test_proc(1, None, "systemd", vec![]),
+                    test_proc(400, Some(1), "claude", vec![3000, 3001]),
+                    test_proc(500, Some(1), "unrelated", vec![9090]),
+                ],
+                9999,
+            ),
+            port_calls: AtomicUsize::new(0),
+            last_queried_pids: std::sync::Mutex::new(Vec::new()),
+        };
+
+        let sigs = AgentSignatures::default();
+        let snap = scan_agent_tree(&backend, &sigs, &ClassifierThresholds::default())
+            .expect("scan_agent_tree");
+
+        assert_eq!(snap.total_agents, 1);
+        assert_eq!(snap.roots[0].listening_ports, vec![3000, 3001]);
+        assert_eq!(backend.inner.list_light_calls(), 1);
+        assert_eq!(backend.inner.list_full_calls(), 0);
+        assert_eq!(backend.port_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *backend.last_queried_pids.lock().expect("lock pids"),
+            vec![400]
+        );
+    }
 }

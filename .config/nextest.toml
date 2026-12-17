@@ -2,6 +2,8 @@
 # Limit concurrent heavy end-to-end binary tests so CI runners (especially Windows)
 # do not thrash CPU / Defender when spawning dozens of child `broomie` processes at once.
 cli-e2e = { max-threads = 2 }
+# Serialize live OS hardware/SMART probe timing tests so full-CPU parallelism does not starve them.
+live-os-probes = { max-threads = 1 }
 
 [profile.default]
 fail-fast = true
@@ -9,6 +11,10 @@ fail-fast = true
 [[profile.default.overrides]]
 filter = "(package(broomie-monitor) & binary(v12_usage_perf)) | (package(broomie-gui) & binary(v11_space_lens_perf_tests)) | (package(broomie-tui) & binary(viewport_windowing_bench))"
 threads-required = "num-cpus"
+
+[[profile.default.overrides]]
+filter = "package(broomie-monitor) & (binary(predictive_smart_test) | binary(hardware_health_and_network_test))"
+test-group = "live-os-probes"
 
 [profile.ci]
 fail-fast = false
@@ -28,6 +34,10 @@ slow-timeout = { period = "60s", terminate-after = 10 }
 [[profile.ci.overrides]]
 filter = "(package(broomie-monitor) & binary(v12_usage_perf)) | (package(broomie-gui) & binary(v11_space_lens_perf_tests)) | (package(broomie-tui) & binary(viewport_windowing_bench))"
 threads-required = "num-cpus"
+
+[[profile.ci.overrides]]
+filter = "package(broomie-monitor) & (binary(predictive_smart_test) | binary(hardware_health_and_network_test))"
+test-group = "live-os-probes"
 
 # Keep other tests' I/O out of the timed 10,500-file scan and dedupe on Windows CI.
 [[profile.ci.overrides]]

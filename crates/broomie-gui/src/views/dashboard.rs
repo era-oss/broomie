@@ -19,10 +19,7 @@ use broomie_core::monitor::{HealthGrade, SmartCareDeferReason, SystemHealthScore
 use broomie_core::{DeletionMode, Language};
 use broomie_i18n::{format_decimal, tr, tr_args, tr_fmt, tr_plural_fmt};
 use rune::{Color, Cx, El, Icon, Tx, col, el, icon, row, spacer, text};
-use rune_kit::{
-    Button, ButtonSkin, ButtonVariant, ControlSize, Progress, ProgressMetrics, RollingText, State,
-    glyphs,
-};
+use rune_kit::{Button, ButtonSkin, ButtonVariant, ControlSize, RollingText, State, glyphs};
 
 use crate::components::celebration::{
     PostCleanImpact, render_post_clean_impact_card, should_show_post_clean_impact,
@@ -111,33 +108,57 @@ fn localized_health_factor_detail(lang: Language, detail: &str) -> String {
     }
 }
 
-fn colored_progress(theme: &BroomieTheme, ratio: f32, fill: Color, height: f32) -> El {
-    let k = &theme.kit;
+fn build_progress_bar(
+    ratio: f32,
+    height: f32,
+    fill_color: Color,
+    track_color: Color,
+    track_border: Color,
+) -> El {
     let clamped = if ratio.is_finite() {
         ratio.clamp(0.0, 1.0)
     } else {
         0.0
     };
-    let mut bar_kit = theme.kit.clone();
-    bar_kit.c.border_active = fill;
-    bar_kit.c.surface_base = if theme.is_high_contrast() {
+    let track = row()
+        .key("track")
+        .w_full()
+        .h(height)
+        .radius(999.0)
+        .fill(track_color)
+        .border(1.0, track_border)
+        .clip_soft(0.0)
+        .child(
+            el().key("fill")
+                .h_full()
+                .radius(999.0)
+                .fill(fill_color)
+                .w_frac(clamped),
+        );
+    col()
+        .role("progressbar")
+        .w_full()
+        .gap(4.0)
+        .range_value((f64::from(clamped) * 1e4).round() / 1e4, 0.0, 1.0)
+        .a11y_value(format!("{}%", (clamped * 100.0).round()))
+        .child(track.a11y_hidden())
+}
+
+fn colored_progress(theme: &BroomieTheme, ratio: f32, fill: Color, height: f32) -> El {
+    let k = &theme.kit;
+    let track_color = if theme.is_high_contrast() {
         k.c.bg_deep
     } else if theme.dark {
         k.c.bg_base.mix(fill, 0.10)
     } else {
         k.c.bg_base.mix(fill, 0.08)
     };
-    bar_kit.c.border_weak = if theme.is_high_contrast() {
+    let track_border = if theme.is_high_contrast() {
         k.c.border_base
     } else {
         k.c.border_weak.mix(fill, 0.32)
     };
-    bar_kit.metrics.progress = Some(ProgressMetrics {
-        height,
-        border_width: 1.0,
-        fill_radius: 999.0,
-    });
-    Progress::new(Some(clamped)).build(&bar_kit)
+    build_progress_bar(ratio, height, fill, track_color, track_border)
 }
 
 fn status_progress(theme: &BroomieTheme, kind: StatusBarKind, ratio: f32, height: f32) -> El {
@@ -147,17 +168,13 @@ fn status_progress(theme: &BroomieTheme, kind: StatusBarKind, ratio: f32, height
         0.0
     };
     let style = status_bar_style(theme, kind, clamped, height);
-    let mut bar_kit = theme.kit.clone();
-    bar_kit.c.border_active = style.fill;
-    bar_kit.c.surface_base = style.track;
-    bar_kit.c.border_weak = style.track_border;
-    bar_kit.c.text_weak = style.value_text;
-    bar_kit.metrics.progress = Some(ProgressMetrics {
-        height: style.height,
-        border_width: 1.0,
-        fill_radius: 999.0,
-    });
-    Progress::new(Some(clamped)).build(&bar_kit)
+    build_progress_bar(
+        clamped,
+        style.height,
+        style.fill,
+        style.track,
+        style.track_border,
+    )
 }
 
 fn collect_hardware_warnings(state: &GuiState, lang: Language) -> Vec<String> {

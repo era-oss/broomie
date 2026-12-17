@@ -576,6 +576,16 @@ mod native {
         }
     }
 
+    pub fn collect_listening_ports_by_pid(pids: &[u32]) -> HashMap<u32, Vec<u16>> {
+        if pids.is_empty() {
+            return HashMap::new();
+        }
+        let wanted: std::collections::HashSet<u32> = pids.iter().copied().collect();
+        let mut ports = collect_lsof_ports();
+        ports.retain(|pid, _| wanted.contains(pid));
+        ports
+    }
+
     fn collect_lsof_ports() -> HashMap<u32, Vec<u16>> {
         let mut cmd = Command::new("lsof");
         cmd.args(["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpn"]);
@@ -588,10 +598,10 @@ mod native {
 
 #[cfg(target_os = "macos")]
 pub use native::{
-    inspect_process_light, inspect_process_light_with_system, is_process_alive,
-    is_realtime_scheduled, list_processes, list_processes_light, list_processes_light_with_system,
-    list_processes_with_system, macos_pid_uid, matches_live_process_identity,
-    request_graceful_app_quit, send_signal, send_signal_pgid,
+    collect_listening_ports_by_pid, inspect_process_light, inspect_process_light_with_system,
+    is_process_alive, is_realtime_scheduled, list_processes, list_processes_light,
+    list_processes_light_with_system, list_processes_with_system, macos_pid_uid,
+    matches_live_process_identity, request_graceful_app_quit, send_signal, send_signal_pgid,
 };
 
 #[cfg(all(test, unix))]

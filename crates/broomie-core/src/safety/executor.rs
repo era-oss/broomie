@@ -1779,7 +1779,7 @@ impl SafetyGuard {
             })?;
         if let Some(root) = allowed_root {
             let canon_root = canonicalize_or_lexical(root);
-            if !canon_parent.starts_with(&canon_root) {
+            if !path_starts_with_for_mode(&canon_parent, &canon_root, PathMatchMode::host()) {
                 return Err(SafetyError::SymlinkEscape {
                     path: target.to_path_buf(),
                     target: canon_parent,
@@ -2672,21 +2672,77 @@ pub(super) fn is_mise_unconfigured_shim_error(program: &str, err: &BroomieError)
     is_mise_shim_text_lower(&cleaned.to_ascii_lowercase())
 }
 
-fn truncate_single_line(text: &str, max_chars: usize) -> String {
+fn truncate_middle_single_line(text: &str, max_chars: usize) -> String {
     let single = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if max_chars == 0 {
-        return String::new();
+    truncate_middle_chars(&single, max_chars)
+}
+
+fn format_safety_error_compact(se: &SafetyError) -> String {
+    const COMPACT_PATH_CHARS: usize = 48;
+    match se {
+        SafetyError::ProtectedPath { path, reason } => format!(
+            "safety violation: protected path cannot be cleaned: {} ({})",
+            compact_path_display(path, COMPACT_PATH_CHARS),
+            compact_embedded_long_paths(reason)
+        ),
+        SafetyError::SymlinkEscape {
+            path,
+            target,
+            allowed_root,
+        } => format!(
+            "safety violation: symlink escape rejected: {} points to {} outside {}",
+            compact_path_display(path, COMPACT_PATH_CHARS),
+            compact_path_display(target, COMPACT_PATH_CHARS),
+            compact_path_display(allowed_root, COMPACT_PATH_CHARS)
+        ),
+        SafetyError::ActiveProcess { path, pids } => format!(
+            "safety violation: active process guard blocked clean on {} (PIDs: {pids:?})",
+            compact_path_display(path, COMPACT_PATH_CHARS)
+        ),
+        SafetyError::ProcessProbeInconclusive { path, reason } => format!(
+            "safety violation: Process probe inconclusive (fail-closed) for {}: {}",
+            compact_path_display(path, COMPACT_PATH_CHARS),
+            compact_embedded_long_paths(reason)
+        ),
+        SafetyError::SqliteWalActive { path, wal_path } => format!(
+            "safety violation: Active SQLite WAL in-use for {} ({})",
+            compact_path_display(path, COMPACT_PATH_CHARS),
+            compact_path_display(wal_path, COMPACT_PATH_CHARS)
+        ),
+        SafetyError::RequiresElevation { path, command } => format!(
+            "safety violation: item requires elevation ({}): {}",
+            compact_embedded_long_paths(command),
+            compact_path_display(path, COMPACT_PATH_CHARS)
+        ),
+        SafetyError::InvalidPath { path, reason } => format!(
+            "safety violation: invalid clean target {}: {}",
+            compact_path_display(path, COMPACT_PATH_CHARS),
+            compact_embedded_long_paths(reason)
+        ),
+        SafetyError::Io { path, source } => format!(
+            "safety violation: I/O error on {}: {}",
+            compact_path_display(path, COMPACT_PATH_CHARS),
+            compact_embedded_long_paths(&source.to_string())
+        ),
+        SafetyError::TrashFailed { path, reason } => format!(
+            "safety violation: failed to move {} to Trash: {}",
+            compact_path_display(path, COMPACT_PATH_CHARS),
+            compact_embedded_long_paths(reason)
+        ),
     }
-    if let Some((cutoff, _)) = single.char_indices().nth(max_chars) {
-        let prefix_end = single
-            .char_indices()
-            .nth(max_chars - 1)
-            .map_or(cutoff, |(idx, _)| idx);
-        let trimmed = single[..prefix_end].trim_end();
-        format!("{trimmed}…")
-    } else {
-        single
-    }
+}
+
+fn format_error_detail_for_context(err: &BroomieError, max_chars: usize) -> String {
+    let raw = match err {
+        BroomieError::SafetyViolation(se) => format_safety_error_compact(se),
+        BroomieError::CommandFailed { reason, .. } => {
+            compact_embedded_long_paths(&strip_ansi_and_normalize_controls_local(reason))
+        }
+        other => compact_embedded_long_paths(&strip_ansi_and_normalize_controls_local(
+            &other.to_string(),
+        )),
+    };
+    truncate_middle_single_line(&raw, max_chars)
 }
 
 fn extract_mise_shim_single_line(reason: &str, max_chars: usize) -> String {
@@ -2710,7 +2766,8 @@ fn extract_mise_shim_single_line(reason: &str, max_chars: usize) -> String {
                 .find(|line| !is_mise_boilerplate_line_lower(&line.to_ascii_lowercase()))
         })
         .unwrap_or(cleaned.as_str());
-    truncate_single_line(chosen, max_chars)
+    let compacted = compact_embedded_long_paths(chosen);
+    truncate_middle_single_line(&compacted, max_chars)
 }
 
 pub(super) fn format_cli_fallback_context(
@@ -2738,26 +2795,21 @@ pub(super) fn format_cli_fallback_context(
                     BroomieError::CommandFailed { reason, .. } => reason,
                     other => other.to_string(),
                 };
+                let compacted = compact_embedded_long_paths(&sanitized_reason);
                 format!(
                     "fallback after `{program}` unavailable: {}",
-                    truncate_single_line(&sanitized_reason, MAX_CONTEXT_DETAIL_CHARS)
+                    truncate_middle_single_line(&compacted, MAX_CONTEXT_DETAIL_CHARS)
                 )
             }
         }
         other => format!(
             "fallback after `{program}` failed: {}",
-            truncate_single_line(&other.to_string(), MAX_CONTEXT_DETAIL_CHARS)
+            format_error_detail_for_context(other, MAX_CONTEXT_DETAIL_CHARS)
         ),
     };
 
     if let Some((resolved_exe, retry_err)) = retry_failure {
-        let retry_raw = match retry_err {
-            BroomieError::CommandFailed { reason, .. } => {
-                strip_ansi_and_normalize_controls_local(reason)
-            }
-            other => other.to_string(),
-        };
-        let retry_detail = truncate_single_line(&retry_raw, MAX_RETRY_DETAIL_CHARS);
+        let retry_detail = format_error_detail_for_context(retry_err, MAX_RETRY_DETAIL_CHARS);
         format!(
             "{initial_detail}; resolved installed binary `{}` also failed: {retry_detail}",
             resolved_exe.display()
@@ -2915,7 +2967,231 @@ fn parse_mise_program_names(
     Some((aliases, stem_lower, exe_names))
 }
 
-fn collect_mise_data_dirs<F>(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PathMatchMode {
+    LinuxCaseSensitive,
+    MacosCaseInsensitive,
+    WindowsCaseInsensitive,
+}
+
+impl PathMatchMode {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    const fn host() -> Self {
+        if cfg!(target_os = "windows") {
+            Self::WindowsCaseInsensitive
+        } else if cfg!(target_os = "macos") {
+            Self::MacosCaseInsensitive
+        } else {
+            Self::LinuxCaseSensitive
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WindowsPathRoot {
+    Relative,
+    Rooted,
+    DriveAbs(u8),
+    DriveRel(u8),
+    Unc { server: String, share: String },
+    Device,
+}
+
+fn posix_path_components(path: &Path, case_insensitive: bool) -> (bool, Vec<String>) {
+    let raw = path.to_string_lossy();
+    let is_abs = raw.starts_with('/');
+    let mut parts: Vec<String> = Vec::new();
+    for seg in raw.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|last| last != "..") {
+                    parts.pop();
+                } else if !is_abs {
+                    parts.push("..".to_string());
+                }
+            }
+            other => {
+                if case_insensitive {
+                    parts.push(other.to_lowercase());
+                } else {
+                    parts.push(other.to_string());
+                }
+            }
+        }
+    }
+    (is_abs, parts)
+}
+
+fn windows_path_components(path: &Path) -> Option<(WindowsPathRoot, Vec<String>)> {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let (is_unc, is_verbatim, had_namespace_prefix, rest) = if raw
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"//?/unc/"))
+    {
+        (true, true, true, &raw[8..])
+    } else if raw
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"//./unc/"))
+    {
+        (true, false, true, &raw[8..])
+    } else if let Some(after) = raw.strip_prefix("//?/") {
+        (false, true, true, after)
+    } else if let Some(after) = raw.strip_prefix("//./") {
+        (false, false, true, after)
+    } else if let Some(after) = raw.strip_prefix("//") {
+        (true, false, false, after)
+    } else {
+        (false, false, false, raw.as_str())
+    };
+    if rest.is_empty() {
+        return None;
+    }
+
+    let (root, body) = if is_unc {
+        let mut segs = rest.splitn(3, '/');
+        let server = segs.next().unwrap_or("");
+        let share = segs.next().unwrap_or("");
+        if server.is_empty()
+            || server == "."
+            || server == ".."
+            || share.is_empty()
+            || share == "."
+            || share == ".."
+        {
+            return None;
+        }
+        let remainder = segs.next().unwrap_or("");
+        (
+            WindowsPathRoot::Unc {
+                server: server.to_lowercase(),
+                share: share.to_lowercase(),
+            },
+            remainder,
+        )
+    } else if rest.len() >= 2
+        && rest.as_bytes()[0].is_ascii_alphabetic()
+        && rest.as_bytes()[1] == b':'
+    {
+        let drive = rest.as_bytes()[0].to_ascii_lowercase();
+        let after_drive = &rest[2..];
+        if after_drive.starts_with('/') {
+            (WindowsPathRoot::DriveAbs(drive), after_drive)
+        } else if had_namespace_prefix {
+            (WindowsPathRoot::Device, rest)
+        } else {
+            (WindowsPathRoot::DriveRel(drive), after_drive)
+        }
+    } else if had_namespace_prefix {
+        (WindowsPathRoot::Device, rest)
+    } else if rest.starts_with('/') {
+        (WindowsPathRoot::Rooted, rest)
+    } else {
+        (WindowsPathRoot::Relative, rest)
+    };
+
+    let is_relative = matches!(
+        root,
+        WindowsPathRoot::Relative | WindowsPathRoot::DriveRel(_)
+    );
+    let mut parts: Vec<String> = Vec::new();
+    for seg in body.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|last| last != "..") {
+                    parts.pop();
+                } else if is_relative {
+                    parts.push("..".to_string());
+                }
+            }
+            other => {
+                if is_verbatim {
+                    parts.push(other.to_lowercase());
+                } else {
+                    let cleaned = other.trim_end_matches(['.', ' ']);
+                    if cleaned.is_empty() {
+                        parts.push(other.to_lowercase());
+                    } else {
+                        parts.push(cleaned.to_lowercase());
+                    }
+                }
+            }
+        }
+    }
+    if matches!(root, WindowsPathRoot::Device) && parts.is_empty() {
+        return None;
+    }
+    Some((root, parts))
+}
+
+pub(super) fn path_starts_with_for_mode(path: &Path, prefix: &Path, mode: PathMatchMode) -> bool {
+    if path.as_os_str().is_empty() || prefix.as_os_str().is_empty() {
+        return false;
+    }
+    match mode {
+        PathMatchMode::LinuxCaseSensitive | PathMatchMode::MacosCaseInsensitive => {
+            let case_insensitive = matches!(mode, PathMatchMode::MacosCaseInsensitive);
+            let (path_abs, path_parts) = posix_path_components(path, case_insensitive);
+            let (prefix_abs, prefix_parts) = posix_path_components(prefix, case_insensitive);
+            if path_abs != prefix_abs {
+                return false;
+            }
+            if !prefix_abs && prefix_parts.is_empty() {
+                return path_parts.is_empty();
+            }
+            path_parts.starts_with(&prefix_parts)
+        }
+        PathMatchMode::WindowsCaseInsensitive => {
+            let (Some((path_root, path_parts)), Some((prefix_root, prefix_parts))) = (
+                windows_path_components(path),
+                windows_path_components(prefix),
+            ) else {
+                return false;
+            };
+            if path_root != prefix_root {
+                return false;
+            }
+            match prefix_root {
+                WindowsPathRoot::Relative | WindowsPathRoot::DriveRel(_) => {
+                    if prefix_parts.is_empty() {
+                        return path_parts.is_empty();
+                    }
+                }
+                WindowsPathRoot::Device => {
+                    if prefix_parts.is_empty() {
+                        return false;
+                    }
+                }
+                WindowsPathRoot::Unc { .. }
+                | WindowsPathRoot::Rooted
+                | WindowsPathRoot::DriveAbs(_) => {}
+            }
+            path_parts.starts_with(&prefix_parts)
+        }
+    }
+}
+
+fn is_absolute_for_mode(path: &Path, windows_mode: bool) -> bool {
+    if path.is_absolute() {
+        return true;
+    }
+    if !windows_mode {
+        return false;
+    }
+    let raw = path.to_string_lossy();
+    let bytes = raw.as_bytes();
+    raw.starts_with(r"\\")
+        || raw.starts_with("//")
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/'))
+}
+
+pub(super) fn collect_mise_data_dirs<F>(
     home: &Path,
     scope_env_to_home: bool,
     windows_mode: bool,
@@ -2937,10 +3213,17 @@ where
             return None;
         }
         let path = PathBuf::from(val);
-        if !path.is_absolute() {
+        if !is_absolute_for_mode(&path, windows_mode) {
             return None;
         }
-        if scope_env_to_home && !path.starts_with(home) {
+        let path_mode = if windows_mode {
+            PathMatchMode::WindowsCaseInsensitive
+        } else if macos_mode {
+            PathMatchMode::MacosCaseInsensitive
+        } else {
+            PathMatchMode::LinuxCaseSensitive
+        };
+        if scope_env_to_home && !path_starts_with_for_mode(&path, home, path_mode) {
             return None;
         }
         Some(path)

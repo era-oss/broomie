@@ -60,7 +60,7 @@ Broomie isolates OS-format parsers into pure-Rust modules with zero OS-syscall r
 GitHub Actions runs full native compilation, `clippy --all-targets -- -D warnings`, headless GUI (`--no-default-features`), and `cargo nextest run --workspace --locked --profile ci` on:
 
 - **`ubuntu-latest`** (plus `cargo deny check`, `typos`, and `cargo-dist` dual CLI+GUI plan validation)
-- **`macos-latest`** (native CoreFoundation / DiskArbitration / IOKit / Security / Apple Silicon telemetry)
+- **`macos-15`** (native CoreFoundation / DiskArbitration / IOKit / Security / Apple Silicon telemetry)
 - **`windows-latest`** (native Win32 FFI, NTFS `$MFT`, Named Pipe SDDL, CredReadW, Windows Service & WiX MSI validation)
 
 > **Why Cross-Target `cargo check` on Offline Linux Requires Online Target Crates:** Running `cargo check --target x86_64-pc-windows-msvc` or `--target aarch64-apple-darwin` from an offline Linux host requires target-specific sys crates (such as `anstyle-wincon`, `ntapi`, `winresource`, `core-foundation-sys`) to have been pre-fetched into the Cargo cache for those target triples. On offline Linux hosts, `scripts/audit/supply_chain_audit.sh` scopes `cargo deny` with `--target x86_64-unknown-linux-gnu` while native Windows and macOS compilation is verified directly in the 3-OS CI matrix.

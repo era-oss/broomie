@@ -8,6 +8,7 @@ use broomie_core::platform::{
     MockElevationRunner, MockProcessBackend, OsKind, PlatformProfile, PrivilegeLevel, ProcessInfo,
     ProcessStatus, StandardPaths,
 };
+use broomie_core::recovery::PreMutationSnapshotProvider;
 use broomie_core::storage::StorageDb;
 use broomie_core::{
     AutoStartBackend, AutoStartMode, BroomieConfig, BroomieError, CleanItemOutcome, CleanSummary,
@@ -18,6 +19,12 @@ use broomie_core::{
 use tempfile::TempDir;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+fn cow_vault_test_config() -> BroomieConfig {
+    let mut cfg = BroomieConfig::default();
+    cfg.pre_mutation_policy.preferred_provider = Some(PreMutationSnapshotProvider::CowVault);
+    cfg
+}
 
 #[allow(clippy::expect_used)]
 async fn dispatch(backend: &dyn CoreBackend, cmd: CoreCommand) -> Vec<CoreEvent> {
@@ -507,7 +514,7 @@ async fn real_core_backend_isolated_end_to_end_flows() {
 
     let db = StorageDb::open_in_memory().expect("in-memory db");
     let backend =
-        RealCoreBackend::with_context(profile, paths.clone(), BroomieConfig::default(), Some(db))
+        RealCoreBackend::with_context(profile, paths.clone(), cow_vault_test_config(), Some(db))
             .expect("backend init")
             .with_process_backends(mock_proc.clone(), mock_proc);
 
@@ -1292,7 +1299,7 @@ async fn real_core_backend_clean_items_elevated_with_mock_runner() {
             .with_passwordless(true),
     );
     let backend =
-        RealCoreBackend::with_context(profile.clone(), paths, BroomieConfig::default(), Some(db))
+        RealCoreBackend::with_context(profile.clone(), paths, cow_vault_test_config(), Some(db))
             .expect("backend")
             .with_elevation_runner(runner.clone());
 
@@ -1380,7 +1387,7 @@ async fn real_core_backend_clean_items_elevated_with_mock_runner() {
     let expired_backend = RealCoreBackend::with_context(
         profile,
         StandardPaths::for_home(tmp.path().join("home2")),
-        BroomieConfig::default(),
+        cow_vault_test_config(),
         None,
     )
     .expect("expired backend")
@@ -1712,7 +1719,7 @@ async fn hidden_space_insights_and_uninstaller_edr_guard_and_config_refs() {
     )
     .expect("ro backend")
     .with_read_only(true);
-    let backend = RealCoreBackend::with_context(profile, paths, BroomieConfig::default(), Some(db))
+    let backend = RealCoreBackend::with_context(profile, paths, cow_vault_test_config(), Some(db))
         .expect("backend");
 
     // 1. ListHiddenSpaceInsights is strictly read-only and returns real insights on disk.

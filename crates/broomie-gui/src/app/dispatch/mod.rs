@@ -6,7 +6,9 @@ use broomie_i18n::{next_language, tr, tr_fmt};
 use rune::Tx;
 
 use crate::app::tasks::{SpawnOutcome, TaskSlot, build_section_navigation_hydration_commands};
-use crate::app::tray_poll::{RuneAppState, schedule_toast_prune};
+use crate::app::tray_poll::{
+    RuneAppState, WAKE_JOBS_DRAWER, schedule_toast_prune, sync_live_or_tray_wakes,
+};
 use crate::components::modals::filtered_palette_entries;
 use crate::state::{
     AgentsSubView, AppsSubView, CleanerSubView, CommandPaletteAction, DevCachesSubView,
@@ -1081,6 +1083,7 @@ pub(super) fn try_dispatch_live(
                 s.sync_task_state();
                 s.gui.busy = !s.gui.running_tasks.is_empty();
                 s.sync_tray_menu();
+                sync_live_or_tray_wakes(s, tx, Instant::now());
                 schedule_toast_prune(&s.gui, tx);
                 return DispatchOutcome::EarlyReturn;
             }
@@ -1228,7 +1231,7 @@ pub(super) fn try_dispatch_live(
                     s.gui.jobs_drawer_open = true;
                     s.tasks.last_jobs_poll = Instant::now();
                     s.refresh_daemon_jobs_async();
-                    tx.wake_after(Duration::from_secs(1));
+                    tx.wake_after_key(WAKE_JOBS_DRAWER, Duration::from_secs(1));
                 }
                 CommandPaletteAction::CheckForUpdates => {
                     dispatch_live(s, tx, GuiAction::CheckForUpdates);
@@ -1437,9 +1440,6 @@ pub(super) fn try_dispatch_live(
                 );
             }
         }
-        GuiAction::SetMonitorRefreshCadence(_) if s.gui.monitor_live => {
-            tx.wake_after(s.gui.monitor_cadence.duration());
-        }
         GuiAction::CommandPaletteActivate => {
             let entries =
                 filtered_palette_entries(s.gui.active_lang(), &s.gui.command_palette.query);
@@ -1608,5 +1608,6 @@ pub(super) fn dispatch_live(s: &mut RuneAppState, tx: &mut Tx, action: GuiAction
     s.gui.maybe_flush_pending_update_popup();
     s.sync_task_state();
     s.sync_tray_menu();
+    sync_live_or_tray_wakes(s, tx, Instant::now());
     schedule_toast_prune(&s.gui, tx);
 }

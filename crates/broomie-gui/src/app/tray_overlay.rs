@@ -8,26 +8,27 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use broomie_core::{Language, ThemeKind};
 use broomie_i18n::{tr, tr_fmt};
 use rune::{
     Align, AppHandle, Color, Cx, El, Key, KeyEvent, KeyPolicy, OverlayHandle, OverlayInput,
     OverlayLevel, OverlayOptions, OverlayPlacement, OverlaySpec, PhysicalInput, PhysicalKeyCode,
-    ScreenEdge, Tx, col, el, row, spacer, text,
+    ScreenEdge, Tx, WakeKey, col, el, row, spacer, text,
 };
 use rune_kit::{Button, ButtonVariant, ControlSize, Progress, glyphs};
 use tokio::sync::mpsc;
 
 use super::dispatch::dispatch_live;
-use super::tray_poll::RuneAppState;
+use super::tray_poll::{RuneAppState, sync_live_or_tray_wakes};
 use crate::state::{
     GuiAction, GuiState, format_bytes_localized, format_rate_localized, now_epoch_ms,
 };
 
 const MAX_SPARK_POINTS: usize = 24;
 pub const SCREEN_CLEAN_DURATION_SECS: f32 = 15.0;
+const WAKE_SCREEN_CLEAN: WakeKey = WakeKey::new(7);
 pub const SCREEN_CLEAN_HOLD_ESC_SECS: f32 = 1.2;
 pub const SCREEN_CLEAN_DOUBLE_ESC_WINDOW_MS: u64 = 450;
 
@@ -127,6 +128,8 @@ pub fn handle_tray_overlay_action(
             state.app_handle.open();
             state.app_handle.focus();
             state.window_visible = true;
+            state.sync_tray_menu();
+            sync_live_or_tray_wakes(state, tx, Instant::now());
         }
         TrayOverlayAction::OpenPopoverFromMiniWidget => {
             dispatch_live(state, tx, GuiAction::ShowTrayPopover);
@@ -1018,7 +1021,7 @@ pub fn view_tray_popover(state: &TrayPopoverState, cx: &mut Cx<TrayPopoverState>
 }
 
 /// Isolated state for the optional Floating Mini-Widget strip (`OverlayPlacement::Edge`,
-/// `OverlayInput::Regions`, `KeyPolicy::None`).
+/// `OverlayInput::All`, `KeyPolicy::None`).
 #[derive(Debug, Clone, Default)]
 pub struct FloatingMiniWidgetState {
     pub snapshot: TrayPopoverSnapshot,
@@ -1100,7 +1103,7 @@ pub fn floating_mini_widget_overlay_options() -> OverlayOptions {
         }),
         level: OverlayLevel::Status,
         keys: KeyPolicy::None,
-        input: OverlayInput::Regions,
+        input: OverlayInput::All,
         prewarm: true,
         ..Default::default()
     }
@@ -1321,6 +1324,7 @@ pub fn handle_screen_clean_key(s: &mut ScreenCleanState, ev: &KeyEvent, tx: &mut
 
 pub fn poll_screen_clean(s: &mut ScreenCleanState, elapsed_secs: f64, tx: &mut Tx) -> bool {
     if !s.active {
+        tx.cancel_wake(WAKE_SCREEN_CLEAN);
         return false;
     }
     if s.needs_focus {
@@ -1357,9 +1361,10 @@ pub fn poll_screen_clean(s: &mut ScreenCleanState, elapsed_secs: f64, tx: &mut T
         if let Some(b) = &s.bridge {
             b.send(TrayOverlayAction::ExitScreenClean { cancelled });
         }
+        tx.cancel_wake(WAKE_SCREEN_CLEAN);
         return true;
     }
-    tx.wake_after(Duration::from_millis(100));
+    tx.wake_after_key(WAKE_SCREEN_CLEAN, Duration::from_millis(100));
     true
 }
 
@@ -1706,7 +1711,7 @@ impl TrayOverlays {
             sc.update(move |s, tx| {
                 s.start(lang, theme);
                 tx.focus("screen-clean-curtain", false);
-                tx.wake_after(Duration::from_millis(100));
+                tx.wake_after_key(WAKE_SCREEN_CLEAN, Duration::from_millis(100));
             });
             sc.show();
             sc.request_keys();
@@ -1718,8 +1723,9 @@ impl TrayOverlays {
         gui.screen_clean_active = false;
         if let Some(sc) = &self.screen_clean {
             sc.release_keys();
-            sc.update(|s, _tx| {
+            sc.update(|s, tx| {
                 s.active = false;
+                tx.cancel_wake(WAKE_SCREEN_CLEAN);
             });
             sc.hide();
         }

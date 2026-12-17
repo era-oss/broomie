@@ -48,6 +48,10 @@ run = "cargo run -p broomie-cli"
 description = "Run platform & environment detection diagnostics"
 run = "cargo run -p broomie-cli -- doctor"
 
+[tasks."doctor:ci"]
+description = "Check host tools required for `mise run verify` and print install/repair commands for any gaps"
+run = "bash scripts/audit/doctor.sh"
+
 [tasks.fmt]
 description = "Format Rust and TOML sources in place"
 run = """
@@ -94,11 +98,9 @@ mise run lint
 [tasks.test]
 description = "Run the CI test profile across the workspace and the headless GUI"
 run = """
-cargo nextest run --workspace --locked --profile ci
+cargo nextest run --workspace --locked --profile ci -E 'not binary(/^v100_/)'
 cargo nextest run -p broomie-gui --no-default-features --locked --profile ci
-cargo nextest run -p broomie-cli -p broomie-core --locked --profile ci -E 'binary(/^v100_/)'
-cargo test --locked -p broomie-cli --test v100_packaging_and_docs_audit
-cargo test --locked -p broomie-core --test v100_supply_chain_audit
+cargo nextest run --workspace --locked --profile ci -E 'binary(/^v100_/)'
 """
 
 [tasks.audit]

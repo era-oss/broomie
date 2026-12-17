@@ -137,6 +137,22 @@ pub trait ProcessInspector: Send + Sync {
         self.list_processes()
     }
 
+    /// Resolves listening TCP ports for the requested `pids` without re-scanning the full OS
+    /// process table where supported by the OS backend.
+    fn list_listening_ports(&self, pids: &[u32]) -> Result<HashMap<u32, Vec<u16>>, PlatformError> {
+        if pids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let wanted: HashSet<u32> = pids.iter().copied().collect();
+        let mut ports_by_pid = HashMap::new();
+        for proc_info in self.list_processes()? {
+            if wanted.contains(&proc_info.pid) && !proc_info.listening_ports.is_empty() {
+                ports_by_pid.insert(proc_info.pid, proc_info.listening_ports);
+            }
+        }
+        Ok(ports_by_pid)
+    }
+
     /// Inspects a single process by `pid` without resolving listening TCP ports or scanning
     /// unrelated processes where supported by the OS backend.
     fn inspect_process_light(&self, pid: u32) -> Result<Option<ProcessInfo>, PlatformError> {
@@ -274,6 +290,29 @@ impl ProcessInspector for SysProcessBackend {
             Err(PlatformError::Unsupported(
                 "process listing not implemented for this OS".to_string(),
             ))
+        }
+    }
+
+    fn list_listening_ports(&self, pids: &[u32]) -> Result<HashMap<u32, Vec<u16>>, PlatformError> {
+        if pids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            Ok(linux::collect_listening_ports_by_pid(pids))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Ok(macos::collect_listening_ports_by_pid(pids))
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Ok(windows::collect_listening_ports_by_pid(pids))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            let _ = pids;
+            Ok(HashMap::new())
         }
     }
 

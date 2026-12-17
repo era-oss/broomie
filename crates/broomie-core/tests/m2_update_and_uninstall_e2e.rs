@@ -16,12 +16,13 @@ use broomie_core::platform::{
 };
 use broomie_core::update_install::{copy_hashing, verify_download};
 use broomie_core::{
-    CoreBackend, CoreCommand, CoreEvent, DeletionMode, RealCoreBackend, SelfUpdateRequest,
-    UpdateCheckResult, UpdateInstallTarget, UpdatePackage, UpdateProgress, UpdateStage,
-    atomic_swap_binary_with_rollback, atomic_swap_file_from_path, cleanup_stale_update_artifacts,
-    extract_binary_from_archive_bytes, install_hygiene_timer_with_runner, parse_sha256_checksum,
-    plan_update_install, run_self_update, run_self_update_with_pre_swap, sha256_hex,
-    uninstall_hygiene_timer_with_runner, verify_sha256_bytes,
+    BroomieConfig, CoreBackend, CoreCommand, CoreEvent, DeletionMode, PreMutationSnapshotProvider,
+    RealCoreBackend, SelfUpdateRequest, UpdateCheckResult, UpdateInstallTarget, UpdatePackage,
+    UpdateProgress, UpdateStage, atomic_swap_binary_with_rollback, atomic_swap_file_from_path,
+    cleanup_stale_update_artifacts, extract_binary_from_archive_bytes,
+    install_hygiene_timer_with_runner, parse_sha256_checksum, plan_update_install, run_self_update,
+    run_self_update_with_pre_swap, sha256_hex, uninstall_hygiene_timer_with_runner,
+    verify_sha256_bytes,
 };
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -402,6 +403,9 @@ async fn real_core_backend_app_uninstall_and_hygiene_timer_uninstall_e2e()
         std::fs::write(dir.join(file_name), vec![b'x'; 256])?;
     }
 
+    let mut cow_cfg = BroomieConfig::default();
+    cow_cfg.pre_mutation_policy.preferred_provider = Some(PreMutationSnapshotProvider::CowVault);
+    cow_cfg.save(&paths)?;
     let backend = RealCoreBackend::new_with_paths(paths.clone())?;
     let ro_backend = RealCoreBackend::new_read_only_with_paths(paths.clone())?;
 

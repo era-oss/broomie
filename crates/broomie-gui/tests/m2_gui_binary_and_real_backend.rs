@@ -2,7 +2,9 @@ use std::process::Command;
 use std::sync::Arc;
 
 use broomie_core::platform::StandardPaths;
-use broomie_core::{CoreBackend, DeletionMode, RealCoreBackend};
+use broomie_core::{
+    BroomieConfig, CoreBackend, DeletionMode, PreMutationSnapshotProvider, RealCoreBackend,
+};
 use broomie_gui::{GuiAdapter, GuiSection, GuiState};
 use tempfile::tempdir;
 
@@ -191,6 +193,9 @@ async fn real_core_backend_gui_adapter_core_workflows_e2e() -> Result<(), Box<dy
     let sample_file = sandbox_dir.join("stale.log");
     std::fs::write(&sample_file, vec![b'b'; 4096])?;
 
+    let mut cow_cfg = BroomieConfig::default();
+    cow_cfg.pre_mutation_policy.preferred_provider = Some(PreMutationSnapshotProvider::CowVault);
+    cow_cfg.save(&paths)?;
     let backend_rw = Arc::new(RealCoreBackend::new_with_paths(paths.clone())?);
     let adapter = GuiAdapter::new(backend_rw.clone());
     let mut state: GuiState = adapter.initial_state();

@@ -3873,6 +3873,10 @@ async fn caller_cancel_while_waiting_on_reconnect_does_not_abort_other_waiters()
 
     let spawns = Arc::new(AtomicUsize::new(0));
     let spawns_c = Arc::clone(&spawns);
+    let respawn_entered = Arc::new(tokio::sync::Notify::new());
+    let respawn_entered_sp = Arc::clone(&respawn_entered);
+    let allow_l2_bind = Arc::new(tokio::sync::Notify::new());
+    let allow_l2_bind_sp = Arc::clone(&allow_l2_bind);
     let stop = CancellationToken::new();
     let stop_sp = stop.clone();
     let rt = tokio::runtime::Handle::current();
@@ -3895,9 +3899,16 @@ async fn caller_cancel_while_waiting_on_reconnect_does_not_abort_other_waiters()
                 spawns_c.fetch_add(1, Ordering::SeqCst);
                 let ep_c = spawn_ep.clone();
                 let st = stop_sp.clone();
+                let entered = Arc::clone(&respawn_entered_sp);
+                let allow_bind = Arc::clone(&allow_l2_bind_sp);
                 let j = rt.spawn(async move {
-                    // Simulate slow daemon startup (150ms) so Caller A can cancel mid-reconnect.
-                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    entered.notify_one();
+                    // Hold l2 bind until Caller A has been cancelled and returned, so heavy CI
+                    // scheduling jitter can never race l2 startup against Caller A cancellation.
+                    tokio::select! {
+                        _ = st.cancelled() => return,
+                        _ = allow_bind.notified() => {}
+                    }
                     let mut l2 = DaemonListener::bind(&ep_c).await.expect("bind l2");
                     loop {
                         tokio::select! {
@@ -3956,11 +3967,12 @@ async fn caller_cancel_while_waiting_on_reconnect_does_not_abort_other_waiters()
     .await
     .expect("client observed s1 drop");
 
-    // Caller A cancels its token 25ms into the 150ms shared respawn; Caller B must still complete cleanly.
+    // Caller A cancels as soon as the shared respawn enters; l2 binds only once Caller A exits.
     let cancel_a = CancellationToken::new();
     let cancel_a_trigger = cancel_a.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(25)).await;
+    let respawn_entered_wait = Arc::clone(&respawn_entered);
+    let canceller = tokio::spawn(async move {
+        respawn_entered_wait.notified().await;
         cancel_a_trigger.cancel();
     });
 
@@ -3968,10 +3980,18 @@ async fn caller_cancel_while_waiting_on_reconnect_does_not_abort_other_waiters()
     let c_b = Arc::clone(&client);
     let (tx_a, _rx_a) = mpsc::channel(4);
     let (tx_b, mut rx_b) = mpsc::channel(4);
+    let allow_bind_a = Arc::clone(&allow_l2_bind);
     let (res_a, res_b) = tokio::join!(
-        c_a.execute(CoreCommand::DetectPlatform, tx_a, cancel_a),
+        async move {
+            let res = c_a
+                .execute(CoreCommand::DetectPlatform, tx_a, cancel_a)
+                .await;
+            allow_bind_a.notify_one();
+            res
+        },
         c_b.execute(CoreCommand::DetectPlatform, tx_b, CancellationToken::new()),
     );
+    canceller.await.expect("canceller finished");
 
     assert!(
         matches!(res_a, Err(BroomieError::Cancelled)),

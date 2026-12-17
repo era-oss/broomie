@@ -12,7 +12,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -64,7 +64,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-15, windows-latest]
     steps:
       - name: Preserve LF line endings on Windows
         if: runner.os == 'Windows'
@@ -154,13 +154,17 @@ jobs:
         if: runner.os == 'Linux'
         run: typos
 
-      - name: Clippy (workspace, headless GUI, fuzz)
+      - name: Clippy (workspace and headless GUI)
         run: |
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo clippy --locked -p broomie-gui --no-default-features --all-targets -- -D warnings
-          cargo clippy --locked --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
 
-      - name: Build (workspace + headless GUI)
+      - name: Clippy (fuzz, Linux)
+        if: runner.os == 'Linux'
+        run: cargo clippy --locked --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
+
+      - name: Build (workspace + headless GUI, Linux)
+        if: runner.os == 'Linux'
         run: |
           cargo build --workspace --locked
           cargo build -p broomie-gui --no-default-features --locked
@@ -182,7 +186,12 @@ jobs:
         with:
           tool: cargo-nextest@0.9.154
 
+      - name: Run tests (non-v100_ on Linux)
+        if: runner.os == 'Linux'
+        run: cargo nextest run --workspace --locked --profile ci -E 'not binary(/^v100_/)'
+
       - name: Run tests
+        if: runner.os != 'Linux'
         run: cargo nextest run --workspace --locked --profile ci
 
       - name: Run headless GUI tests (--no-default-features)
@@ -226,10 +235,7 @@ jobs:
 
       - name: Run v1.0.0 GA audit suites (Linux)
         if: runner.os == 'Linux'
-        run: |
-          cargo nextest run --workspace --locked --profile ci -E 'binary(/^v100_/)'
-          cargo test --locked -p broomie-cli --test v100_packaging_and_docs_audit
-          cargo test --locked -p broomie-core --test v100_supply_chain_audit
+        run: cargo nextest run --workspace --locked --profile ci -E 'binary(/^v100_/)'
 
   gui-smoke:
     name: Linux Xvfb GUI Binary Smoke
@@ -467,6 +473,6 @@ jobs:
           # Use the latest execution of each leg, including jobs not repeated on a partial rerun.
           gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100" |
             jq -se '[.[].jobs[]] | group_by(.name) | map(max_by(.id)) as $jobs
-              | all(["ubuntu-latest", "macos-latest", "windows-latest"][];
+              | all(["ubuntu-latest", "macos-15", "windows-latest"][];
                 . as $os | any($jobs[];
                   .name == "Format, Lint, Audit & Test (\($os))" and .conclusion == "success"))'

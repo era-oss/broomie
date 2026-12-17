@@ -13,12 +13,12 @@ use broomie_core::storage::StorageDb;
 use broomie_core::{
     BroomieConfig, BroomieError, CoreBackend, CoreCommand, CoreEvent, DeletionMode, HygieneProfile,
     MockCoreBackend, OptimizationAction, OptimizationCategory, OptimizationRegistry,
-    OptimizationRisk, OptimizationSeverity, OptimizeContext, RealCoreBackend, SlimCandidate,
-    build_slim_execution_plan, build_wsl_vhdx_recommendation, default_hygiene_profiles,
-    filter_smart_care_safe_items, install_hygiene_timer, install_hygiene_timer_with_runner,
-    parse_wslconfig_sparse_vhd, render_launchd_hygiene_plist, render_schtasks_hygiene_args,
-    render_systemd_hygiene_service, render_systemd_hygiene_timer, select_hygiene_items,
-    uninstall_hygiene_timer, uninstall_hygiene_timer_with_runner,
+    OptimizationRisk, OptimizationSeverity, OptimizeContext, PreMutationSnapshotProvider,
+    RealCoreBackend, SlimCandidate, build_slim_execution_plan, build_wsl_vhdx_recommendation,
+    default_hygiene_profiles, filter_smart_care_safe_items, install_hygiene_timer,
+    install_hygiene_timer_with_runner, parse_wslconfig_sparse_vhd, render_launchd_hygiene_plist,
+    render_schtasks_hygiene_args, render_systemd_hygiene_service, render_systemd_hygiene_timer,
+    select_hygiene_items, uninstall_hygiene_timer, uninstall_hygiene_timer_with_runner,
 };
 use tempfile::TempDir;
 use tokio::sync::mpsc;
@@ -910,21 +910,22 @@ async fn dev_cache_sweep_executes_permanent_delete_never_trash_and_respects_guar
     let cli_runner = Arc::new(RecordingHygieneCliRunner::new(vec!["mise", "go"]));
     let timer_runner = Arc::new(RecordingTimerRunner::default());
 
-    let backend =
-        RealCoreBackend::with_context(profile, paths.clone(), BroomieConfig::default(), None)
-            .expect("real backend")
-            .with_process_backends(
-                Arc::new(broomie_platform::MockProcessBackend::new(
-                    Vec::new(),
-                    std::process::id(),
-                )),
-                Arc::new(broomie_platform::MockProcessBackend::new(
-                    Vec::new(),
-                    std::process::id(),
-                )),
-            )
-            .with_hygiene_cli_runner(cli_runner.clone())
-            .with_timer_runner(timer_runner);
+    let mut cfg = BroomieConfig::default();
+    cfg.pre_mutation_policy.preferred_provider = Some(PreMutationSnapshotProvider::CowVault);
+    let backend = RealCoreBackend::with_context(profile, paths.clone(), cfg, None)
+        .expect("real backend")
+        .with_process_backends(
+            Arc::new(broomie_platform::MockProcessBackend::new(
+                Vec::new(),
+                std::process::id(),
+            )),
+            Arc::new(broomie_platform::MockProcessBackend::new(
+                Vec::new(),
+                std::process::id(),
+            )),
+        )
+        .with_hygiene_cli_runner(cli_runner.clone())
+        .with_timer_runner(timer_runner);
 
     // A) Dry-Run works even before enabling schedule and mutates ZERO files/CLI tools!
     let dry_evs = dispatch(

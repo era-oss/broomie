@@ -126,6 +126,26 @@ impl PreMutationCommandRunner for FailingBtrfsRunner {
     }
 }
 
+struct NoLiveOsSnapshotRunner;
+
+impl PreMutationCommandRunner for NoLiveOsSnapshotRunner {
+    fn detect_target_fs(&self, _target_root: &Path) -> Result<DetectedTargetFs, RecoveryError> {
+        panic!("test must not probe live OS filesystems via SystemPreMutationRunner");
+    }
+
+    fn run_command(
+        &self,
+        program: &str,
+        args: &[String],
+    ) -> Result<SnapshotCommandOutput, RecoveryError> {
+        panic!("test must not execute live OS snapshot command: {program} {args:?}");
+    }
+
+    fn create_windows_restore_point(&self, description: &str) -> Result<i64, RecoveryError> {
+        panic!("test must not create live Windows restore point: {description}");
+    }
+}
+
 struct ScriptedTransport {
     requests: Mutex<Vec<WireHttpRequest>>,
     responses: Mutex<Vec<Result<LlmTransportResponse, LlmError>>>,
@@ -181,6 +201,7 @@ async fn pre_mutation_guard_smart_default_rollback_fail_closed_and_audit_chain()
     let cfg = BroomieConfig {
         pre_mutation_policy: PreMutationSnapshotPolicy {
             mode: PreMutationMode::SmartDefault,
+            preferred_provider: Some(PreMutationSnapshotProvider::CowVault),
             ..Default::default()
         },
         ..Default::default()
@@ -191,7 +212,8 @@ async fn pre_mutation_guard_smart_default_rollback_fail_closed_and_audit_chain()
         cfg.clone(),
         Some(db),
     )
-    .expect("real backend");
+    .expect("real backend")
+    .with_pre_mutation_runner(Arc::new(NoLiveOsSnapshotRunner));
 
     let trash_dir = home.join(".local/share/Trash/files");
     let prev_xdg_data = std::env::var_os("XDG_DATA_HOME");
@@ -228,15 +250,9 @@ async fn pre_mutation_guard_smart_default_rollback_fail_closed_and_audit_chain()
         .expect("SmartDefault permanent delete must persist SnapshotRef");
     let snap_ref: SnapshotRef =
         serde_json::from_str(&snap_json).expect("deserialize persisted SnapshotRef");
-    // The native provider differs per OS: APFS/Btrfs/ZFS/VSS on capable volumes, CowVault as the
-    // fallback. CI hosts are not guaranteed to be CoW-capable, so accept the platform's native
-    // provider and only require the *fallback* on filesystems without native snapshots.
-    let expected_provider = if cfg!(windows) {
-        PreMutationSnapshotProvider::WindowsVss
-    } else {
-        PreMutationSnapshotProvider::CowVault
-    };
-    assert_eq!(snap_ref.provider, expected_provider);
+    // Pin CowVault in this test so CI never hits OS-global single-writer VSS / native
+    // snapshot services under parallel test execution.
+    assert_eq!(snap_ref.provider, PreMutationSnapshotProvider::CowVault);
 
     // 2. RollbackPreMutationSnapshot restores deleted target file byte-for-byte.
     let rb_events = exec_all(

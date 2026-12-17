@@ -1336,6 +1336,150 @@ fn is_mise_shim_boilerplate_line(lower: &str) -> bool {
         || lower.starts_with("mise error run with `mise")
 }
 
+pub(super) fn truncate_middle_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let total_chars = text.chars().count();
+    if total_chars <= max_chars {
+        return text.to_string();
+    }
+    if max_chars <= 4 {
+        let end = text
+            .char_indices()
+            .nth(max_chars.saturating_sub(1))
+            .map_or(text.len(), |(idx, _)| idx);
+        return format!("{}…", &text[..end]);
+    }
+    let budget = max_chars - 1;
+    let head_chars = (budget * 2) / 5;
+    let tail_chars = budget - head_chars;
+    let head_end = text
+        .char_indices()
+        .nth(head_chars)
+        .map_or(text.len(), |(idx, _)| idx);
+    let tail_start = text
+        .char_indices()
+        .nth(total_chars - tail_chars)
+        .map_or(0, |(idx, _)| idx);
+    let head = text[..head_end].trim_end();
+    let tail = text[tail_start..].trim_start();
+    format!("{head}…{tail}")
+}
+
+fn looks_like_long_path_token(core: &str, min_chars: usize) -> bool {
+    if core.chars().count() <= min_chars {
+        return false;
+    }
+    let bytes = core.as_bytes();
+    let looks_rooted = core.starts_with('/')
+        || core.starts_with(r"\\")
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/'));
+    if !looks_rooted {
+        return false;
+    }
+    core.bytes().filter(|&b| b == b'/' || b == b'\\').count() >= 3
+}
+
+fn compact_path_str(core: &str, max_chars: usize) -> String {
+    if core.chars().count() <= max_chars {
+        return core.to_string();
+    }
+    let backslash_count = core.bytes().filter(|&b| b == b'\\').count();
+    let slash_count = core.bytes().filter(|&b| b == b'/').count();
+    let sep = if backslash_count > slash_count {
+        '\\'
+    } else {
+        '/'
+    };
+
+    let (prefix_tag, rest) = if core.as_bytes().get(..8).is_some_and(|prefix| {
+        prefix.eq_ignore_ascii_case(br"\\?\unc\") || prefix.eq_ignore_ascii_case(b"//?/unc/")
+    }) {
+        (&core[..8], &core[8..])
+    } else if let Some(after) = core
+        .strip_prefix(r"\\?\")
+        .or_else(|| core.strip_prefix("//?/"))
+    {
+        (&core[..4], after)
+    } else if let Some(after) = core.strip_prefix(r"\\").or_else(|| core.strip_prefix("//")) {
+        (&core[..2], after)
+    } else if let Some(after) = core.strip_prefix('/') {
+        ("/", after)
+    } else {
+        ("", core)
+    };
+
+    let segs: Vec<&str> = rest.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+    if segs.len() >= 4 {
+        let head = format!("{prefix_tag}{}{sep}{}", segs[0], segs[1]);
+        let tail = format!("{}{sep}{}", segs[segs.len() - 2], segs[segs.len() - 1]);
+        let compacted = format!("{head}{sep}…{sep}{tail}");
+        if compacted.chars().count() <= max_chars {
+            return compacted;
+        }
+        if compacted.chars().count() < core.chars().count() {
+            return truncate_middle_chars(&compacted, max_chars);
+        }
+    }
+    truncate_middle_chars(core, max_chars)
+}
+
+pub(super) fn compact_path_display(path: &Path, max_chars: usize) -> String {
+    let raw = path.to_string_lossy();
+    compact_path_str(&raw, max_chars)
+}
+
+pub(super) fn compact_embedded_long_paths(text: &str) -> String {
+    const LONG_PATH_THRESHOLD_CHARS: usize = 64;
+    const COMPACTED_PATH_MAX_CHARS: usize = 48;
+
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        if let Some(ws_end) = rest.find(|c: char| !c.is_whitespace()) {
+            if ws_end > 0 {
+                out.push_str(&rest[..ws_end]);
+                rest = &rest[ws_end..];
+            }
+        } else {
+            out.push_str(rest);
+            break;
+        }
+
+        let tok_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let tok = &rest[..tok_end];
+        rest = &rest[tok_end..];
+
+        let lead_trim: &[char] = &['(', '[', '{', '"', '\'', '`'];
+        let trail_trim: &[char] = &[')', ']', '}', '"', '\'', '`', ':', ',', ';', '.'];
+        let core_start = tok
+            .find(|c: char| !lead_trim.contains(&c))
+            .unwrap_or(tok.len());
+        let after_lead = &tok[core_start..];
+        let core_len = after_lead
+            .rfind(|c: char| !trail_trim.contains(&c))
+            .map_or(0, |idx| {
+                idx + after_lead[idx..].chars().next().map_or(1, char::len_utf8)
+            });
+        let lead = &tok[..core_start];
+        let core = &after_lead[..core_len];
+        let trail = &after_lead[core_len..];
+
+        if looks_like_long_path_token(core, LONG_PATH_THRESHOLD_CHARS) {
+            out.push_str(lead);
+            out.push_str(&compact_path_str(core, COMPACTED_PATH_MAX_CHARS));
+            out.push_str(trail);
+        } else {
+            out.push_str(tok);
+        }
+    }
+    out
+}
+
 fn truncate_chars_with_ellipsis(text: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
@@ -1437,7 +1581,8 @@ pub(crate) fn sanitize_cli_shim_error(program: &str, err: BroomieError) -> Broom
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    let detail = truncate_chars_with_ellipsis(&single_line, MAX_SHIM_ERROR_DETAIL_CHARS);
+    let compacted = compact_embedded_long_paths(&single_line);
+    let detail = truncate_chars_with_ellipsis(&compacted, MAX_SHIM_ERROR_DETAIL_CHARS);
 
     BroomieError::CommandFailed {
         program: err_prog,

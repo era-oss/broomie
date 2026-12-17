@@ -457,29 +457,73 @@ fn run_upgrade_command_bounded_with_cancel(
 
 fn truncate_snippet(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed
-        .char_indices()
-        .nth(OUTPUT_SNIPPET_MAX_CHARS)
-        .is_none()
-    {
+    let total_chars = trimmed.chars().count();
+    if total_chars <= OUTPUT_SNIPPET_MAX_CHARS {
         return trimmed.to_string();
     }
-    let cut_byte = trimmed
+    let budget = OUTPUT_SNIPPET_MAX_CHARS - 1;
+    let head_chars = (budget * 2) / 5;
+    let tail_chars = budget - head_chars;
+    let head_end = trimmed
         .char_indices()
-        .nth(OUTPUT_SNIPPET_MAX_CHARS.saturating_sub(1))
-        .map(|(idx, _)| idx)
-        .unwrap_or(0);
-    let mut out = String::with_capacity(cut_byte + '…'.len_utf8());
-    out.push_str(&trimmed[..cut_byte]);
-    out.push('…');
-    out
+        .nth(head_chars)
+        .map_or(trimmed.len(), |(idx, _)| idx);
+    let tail_start = trimmed
+        .char_indices()
+        .nth(total_chars - tail_chars)
+        .map_or(0, |(idx, _)| idx);
+    let head = trimmed[..head_end].trim_end();
+    let tail = trimmed[tail_start..].trim_start();
+    format!("{head}…{tail}")
 }
 
-// The module's only test drives a `sh -c` child, so it exists on POSIX only.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+
+    fn long_macos_like_temp_dir() -> (tempfile::TempDir, std::path::PathBuf) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let nested = tmp.path().join(
+            "private/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T/.tmpMacOsLikePad00000000000000000000000000",
+        );
+        std::fs::create_dir_all(&nested).expect("create long macOS-like temp subdir");
+        (tmp, nested)
+    }
+
+    #[test]
+    fn truncate_snippet_preserves_trailing_error_after_long_macos_like_prefix() {
+        let (_tmp, long_dir) = long_macos_like_temp_dir();
+        assert!(long_dir.to_string_lossy().chars().count() >= 100);
+        let prefix = format!(
+            "command `{}` exited with exit status: 1: {}",
+            long_dir.join("homebrew/bin/brew").display(),
+            "downloading formula metadata... ".repeat(14)
+        );
+        let tail_cause = format!(
+            "Error: Permission denied @ rb_sysopen - {}: operation not permitted",
+            long_dir.join("Cellar/pkg/1.0/bin/pkg").display()
+        );
+        let combined = format!("{prefix}\n{tail_cause}");
+        assert!(combined.chars().count() > OUTPUT_SNIPPET_MAX_CHARS);
+
+        let snippet = truncate_snippet(&combined);
+        assert!(
+            snippet.chars().count() <= OUTPUT_SNIPPET_MAX_CHARS,
+            "snippet exceeded budget: {}",
+            snippet.chars().count()
+        );
+        assert!(snippet.contains('…'), "expected middle ellipsis: {snippet}");
+        assert!(
+            snippet.starts_with("command `"),
+            "head command context lost: {snippet}"
+        );
+        assert!(
+            snippet.contains("Error: Permission denied @ rb_sysopen")
+                && snippet.ends_with("operation not permitted"),
+            "trailing failure cause was truncated: {snippet}"
+        );
+    }
 
     #[cfg(unix)]
     #[test]

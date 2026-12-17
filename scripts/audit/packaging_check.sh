@@ -15,6 +15,15 @@ skip() {
 
 python3 scripts/release/update_packaging_manifests.py --check
 
+bump_rc=0
+bash scripts/release/bump_version.sh --check || bump_rc=$?
+if [ "$bump_rc" -eq 77 ]; then
+  echo "SKIP: bump_version.sh --check requires cargo (missing on this host; CI enforces it)" >&2
+  skipped=$((skipped + 1))
+elif [ "$bump_rc" -ne 0 ]; then
+  exit "$bump_rc"
+fi
+
 bash -n \
   scripts/audit/*.sh \
   scripts/bench/*.sh \
